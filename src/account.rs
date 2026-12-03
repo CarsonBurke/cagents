@@ -35,6 +35,7 @@ pub mod home;
 pub mod info;
 #[cfg(any(feature = "ui", feature = "host"))]
 pub mod login;
+pub mod observations;
 pub mod omp;
 pub mod preferences;
 pub mod resets;

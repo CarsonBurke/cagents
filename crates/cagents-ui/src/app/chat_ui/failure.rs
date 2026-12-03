@@ -1709,8 +1709,27 @@ impl Runtime {
             matches!(source, Source::Local(text) if Some(text.as_ref()) == self.error.as_deref())
         });
         let blocked_start = self.start_blocked.filter(|_| current_local_error);
+        // A restore still under way is no failure: one quiet line says so,
+        // with the daemon's own words behind it, and the pane reopens by
+        // itself when the restore finishes (#3478).
+        if blocked_start == Some(blocked_recovery::Reopen::UpdateRecovery)
+            && self.update_wait == UpdateWait::Restoring
+        {
+            return (
+                self.notice_line(
+                    incident,
+                    update_recovery::RESTORING_TITLE.to_owned(),
+                    cleared,
+                    Line::Restoring,
+                ),
+                false,
+            );
+        }
         if !notice_blocks(incident, cleared, blocked_start.is_some()) {
-            return (self.notice_line(incident, summary, cleared), false);
+            return (
+                self.notice_line(incident, summary, cleared, Line::Incident),
+                false,
+            );
         }
         let mut rows = vec![
             widget::row::with_children(vec![
@@ -1795,6 +1814,7 @@ impl Runtime {
         incident: &Incident,
         summary: String,
         cleared: bool,
+        line: Line,
     ) -> Element<'static, Message> {
         let open = self.failure_ui.expanded.contains(&incident.key);
         let expandable = !incident.explained;
@@ -1806,8 +1826,11 @@ impl Runtime {
         // What to do next is advice for now. Once the conversation no longer
         // reports the failure, the notice is a record of what happened, and
         // advice such as "Try again in a moment" no longer holds.
-        let advice = (!cleared && incident.current() && !incident.guidance.is_empty())
-            .then_some(incident.guidance);
+        let advice = (line == Line::Incident
+            && !cleared
+            && incident.current()
+            && !incident.guidance.is_empty())
+        .then_some(incident.guidance);
         if let Some(advice) = advice {
             words.push(
                 design::caption(advice)
@@ -1817,7 +1840,15 @@ impl Runtime {
             );
         }
         let mut cells = vec![
-            heading_mark(incident.kind, incident.current() && !cleared, false).view(),
+            match line {
+                Line::Incident => {
+                    heading_mark(incident.kind, incident.current() && !cleared, false).view()
+                }
+                Line::Restoring => crate::ui_controls::activity_spinner(
+                    f32::from(design::LEADING_ICON_SIZE),
+                    design::muted_icon_color,
+                ),
+            },
             widget::column::with_children(words)
                 .spacing(space::XXS)
                 .width(Length::Fill)
@@ -2037,6 +2068,18 @@ impl Runtime {
             .into();
         crate::interaction::keyed_list_rows(vec![(self.failure_controls_owner(incident), body)])
     }
+}
+
+/// What a notice drawn as a line of the timeline speaks for.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Line {
+    /// Something that happened in the conversation, under its own mark and
+    /// with its advice while it holds.
+    Incident,
+    /// A start refused while the daemon still reopens conversations after an
+    /// update: work under way rather than a failure, which asks nothing of
+    /// the reader.
+    Restoring,
 }
 
 /// Whether a notice is drawn as a card, set apart from the timeline, rather

@@ -3843,6 +3843,150 @@ fn growth_above_and_front_eviction_preserve_surviving_rows() {
 }
 
 #[test]
+fn growing_row_above_the_painted_viewport_does_not_steal_the_anchor() {
+    let mut anchor = Anchor::default();
+    let previous = rows(&[
+        ("preceding", 0.0, 100.0),
+        ("reading", 100.0, 500.0),
+        ("tail", 600.0, 1_000.0),
+    ]);
+    let geometry = geometry(1_600.0);
+    anchor.layout(None, &previous, geometry, None);
+
+    // The native viewport paints from 100.0. The logical top only overlaps
+    // the preceding row by a quarter pixel, so the reading row anchors it.
+    let next = rows(&[
+        ("preceding", 0.0, 180.0),
+        ("reading", 180.0, 500.0),
+        ("tail", 680.0, 920.0),
+    ]);
+    assert_eq!(
+        anchor.layout(None, &next, geometry, Some(99.75)),
+        Some(1_020.25)
+    );
+    assert_eq!(anchor.contexts[0].top, Some(179.75));
+}
+
+#[test]
+fn front_eviction_keeps_small_anchor_changes_and_wheel_input_until_they_add_up() {
+    let renderer = crate::app::tests::headless_renderer();
+    let target = Target {
+        card: CardId::new(),
+        generation: 0,
+    };
+    let element = |entries: &[(Option<&'static str>, f32)]| {
+        let ids = entries
+            .iter()
+            .filter_map(|(id, _)| id.map(|id| (item_id(id), id)))
+            .collect();
+        let children = entries.iter().map(|&(id, height)| {
+            let space = widget::Space::new().width(Length::Fill).height(height);
+            match id {
+                Some(id) => item(id, space),
+                None => space.into(),
+            }
+        });
+        transcript(
+            widget::column::with_children(children),
+            target,
+            None,
+            Vec::new(),
+            false,
+            ids,
+        )
+    };
+    let viewport = Rectangle::with_size(Size::new(400.0, 400.0));
+    let limits = layout::Limits::new(Size::ZERO, viewport.size());
+    let mut pane = element(&[
+        (Some("evicted"), 80.0),
+        (Some("reading"), 500.0),
+        (Some("tail"), 1_020.0),
+    ]);
+    let mut tree = Tree::new(&pane);
+    let mut node = pane.as_widget_mut().layout(&mut tree, &renderer, &limits);
+    operated(&mut pane, &mut tree, &node, &renderer, SetBottom(1_100.0));
+    pane.as_widget_mut().layout(&mut tree, &renderer, &limits);
+
+    // History space replaces the evicted row and its estimate is refined.
+    // The streaming tail and new row balance it, keeping the total unchanged.
+    let window = |gap| {
+        element(&[
+            (None, gap),
+            (Some("reading"), 500.0),
+            (Some("tail"), 1_020.0 - gap),
+            (Some("arrived"), 80.0),
+        ])
+    };
+    for shift in [0.25_f32, 0.5, 0.75, 1.0] {
+        let gap = 80.0 - shift;
+        pane = window(gap);
+        tree.diff(pane.as_widget_mut());
+        node = pane.as_widget_mut().layout(&mut tree, &renderer, &limits);
+        assert_eq!(node.children()[0].size().height, 1_600.0);
+        let reading = tree.state.downcast_ref::<ReaderState>().memory.0.borrow();
+        let measured = reading.contexts[0]
+            .rows
+            .iter()
+            .find(|row| row.id == "reading")
+            .unwrap();
+        assert_eq!(measured.bounds.y, gap);
+        drop(reading);
+        let logical = operated(
+            &mut pane,
+            &mut tree,
+            &node,
+            &renderer,
+            ReadAnchorTop::default(),
+        );
+        let painted = operated(&mut pane, &mut tree, &node, &renderer, ReadTop::default());
+        assert_eq!(logical.0, Some(100.0 - shift));
+        assert_eq!(painted.0, logical.0.map(f32::round));
+    }
+
+    // This wheel movement is too small to move the painted position. The
+    // next anchor correction must still account for the reader's movement.
+    pane.as_widget_mut().update(
+        &mut tree,
+        &Event::Mouse(mouse::Event::WheelScrolled {
+            delta: mouse::ScrollDelta::Pixels { x: 0.0, y: 0.25 },
+        }),
+        Layout::new(&node),
+        mouse::Cursor::Available(iced::Point::new(50.0, 50.0)),
+        &renderer,
+        &mut iced::advanced::clipboard::Null,
+        &mut Shell::new(&mut vec![]),
+        &viewport,
+    );
+    let painted = operated(&mut pane, &mut tree, &node, &renderer, ReadTop::default());
+    assert_eq!(painted.0, Some(99.0));
+
+    pane = window(78.75);
+    tree.diff(pane.as_widget_mut());
+    let node = pane.as_widget_mut().layout(&mut tree, &renderer, &limits);
+    let logical = operated(
+        &mut pane,
+        &mut tree,
+        &node,
+        &renderer,
+        ReadAnchorTop::default(),
+    );
+    assert_eq!(logical.0, Some(98.5));
+
+    let node = pane.as_widget_mut().layout(&mut tree, &renderer, &limits);
+    let settled = operated(
+        &mut pane,
+        &mut tree,
+        &node,
+        &renderer,
+        ReadAnchorTop::default(),
+    );
+    assert_eq!(
+        settled.0, logical.0,
+        "an unchanged layout keeps the corrected offset"
+    );
+}
+
+#[test]
 fn following_reader_stays_at_the_end_when_a_long_answer_window_slides() {
     // A streaming answer longer than one transcript window is presented
     // as parts. Parts outside the mounted range report their group's

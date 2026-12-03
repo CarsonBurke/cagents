@@ -5330,7 +5330,7 @@ fn status_detail(status: &Value) -> String {
             .is_some_and(|flags| flags.iter().any(|flag| flag.as_str() == Some(name)))
     };
     match status["type"].as_str() {
-        Some("active") if flag("waitingOnApproval") => "Waiting for your approval".into(),
+        Some("active") if flag("waitingOnApproval") => "Waiting for your permission".into(),
         Some("active") if flag("waitingOnUserInput") => "Waiting for your answer".into(),
         Some("active") => String::new(),
         Some("notLoaded") => "Thread not loaded".into(),

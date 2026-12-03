@@ -1,5 +1,6 @@
 use super::{Adapter, EmbeddedFrame, ProcessSpec, Step};
 use crate::agent_execution::CompactionOutcome;
+use crate::chat::activity::{ActivityStamp, ParentActivity};
 use crate::chat::{
     self, Answer, ChangeKind, Choice, Command, CommandAction, Event, Field, FileChange, Item,
     ItemContent, Launch, Model, Phase, PromptMode, Request, Role, ToolStatus,
@@ -12,7 +13,8 @@ use std::{
     io::Read,
 };
 
-const MAX_PAYLOAD: usize = 16 * 1024 * 1024;
+mod chunks;
+
 const MAX_IMAGE: u64 =
     chat::AttachmentRules::for_provider(crate::agent::Provider::Omp).max_image_bytes;
 /// The same bound the Codex adapter puts on the items it keeps live, so the two
@@ -141,13 +143,13 @@ struct Omp {
     /// changed sessions is not ready again until the new one loads, but it
     /// is running and is not ended for a reply that failed meanwhile.
     started: bool,
-    busy: bool,
+    activity: ParentActivity,
     turn_outcome: Option<crate::notifications::Kind>,
     turn_error: TurnError,
-    agent_turn_active: bool,
     expected_session: Option<String>,
     session_id: Option<String>,
-    state_request: Option<String>,
+    state_request: Option<StateRequest>,
+    legacy_continuation: Option<LegacyContinuation>,
     history_request: Option<String>,
     /// The failure that ended the latest exchange across history pages. A live
     /// turn invalidates the outer option so a late page cannot restore an older
@@ -157,8 +159,7 @@ struct Omp {
     /// missing outer option means a page could not establish coverage.
     history_opening: Option<Option<chat::OpeningTitle>>,
     requests: HashMap<String, String>,
-    chunks: HashMap<String, Chunk>,
-    dropped_chunks: HashMap<String, (usize, usize)>,
+    chunks: chunks::Reader,
     calls: HashMap<String, Call>,
     call_order: VecDeque<String>,
     usage: chat::Usage,
@@ -182,6 +183,20 @@ struct Omp {
     configured_reasoning: Option<String>,
     active_model: Option<chat::ActiveModel>,
 }
+
+struct StateRequest {
+    id: String,
+    activity: ActivityStamp,
+}
+
+/// Old OMP can stop between loops without emitting a terminal agent_end.
+/// Parent boundaries and session changes retire any pending stop proof.
+enum LegacyContinuation {
+    Paused,
+    Aborting(String),
+    AwaitingIdle,
+}
+
 #[derive(Default)]
 struct TurnError {
     reply: Option<AssistantError>,
@@ -227,12 +242,6 @@ struct Execution {
     /// Keep the settled turn's report record until its correlated result, even
     /// if a newer autonomous turn starts before that result arrives.
     turn_error: Option<TurnError>,
-}
-struct Chunk {
-    next: usize,
-    count: usize,
-    bytes: usize,
-    data: Vec<u8>,
 }
 /// What OMP classified a tool call as, together with the arguments it ran with.
 ///
@@ -281,6 +290,28 @@ impl Call {
     }
 }
 impl Omp {
+    fn finish_oversized_child_history(&mut self, request: &str) -> Result<Step, String> {
+        let mut step = Step::default();
+        let Some(id) = self.child_requests.remove(request) else {
+            return Ok(step);
+        };
+        self.child_loaded.insert(id.clone());
+        self.finish_child_history(&id, &[], None, &mut step)?;
+        step.events.push(Event::Subagent {
+            model: None,
+            waiting: None,
+            detail: None,
+            id,
+            kind: String::new(),
+            description:
+                "Earlier child history exceeds the display limit; live activity remains available"
+                    .into(),
+            status: None,
+            background: None,
+        });
+        Ok(step)
+    }
+
     fn finish_execution(
         &mut self,
         request: &str,
@@ -316,7 +347,10 @@ impl Omp {
         self.sequence = self.sequence.wrapping_add(1);
         let id = format!("cagents-{}", self.sequence);
         if kind == "get_state" {
-            self.state_request = Some(id.clone());
+            self.state_request = Some(StateRequest {
+                id: id.clone(),
+                activity: self.activity.stamp(),
+            });
             if let Some((probe, _)) = self
                 .execution
                 .as_mut()
@@ -333,6 +367,22 @@ impl Omp {
         }
         json!({"id":id,"type":kind})
     }
+
+    fn activity_status(&self) -> Event {
+        let busy = self.activity.is_busy();
+        let detail = if self.activity.is_compacting() {
+            "Compacting"
+        } else if busy {
+            "Working"
+        } else {
+            "Ready"
+        };
+        Event::Status {
+            busy,
+            detail: detail.into(),
+        }
+    }
+
     fn refresh(&mut self) -> Step {
         let mut step = Step::default();
         if !self.subscribed && self.subscription_request.is_none() {
@@ -828,7 +878,7 @@ impl Omp {
                 }));
             }
             "setStatus" => step.events.push(Event::Status {
-                busy: self.busy,
+                busy: self.activity.is_busy(),
                 detail: text(frame, "statusText").into(),
             }),
             "setWidget" => {
@@ -892,7 +942,7 @@ impl Adapter for Omp {
         run: crate::model::RunId,
         command: Command,
     ) -> Result<Step, String> {
-        if self.busy
+        if self.activity.is_busy()
             || self.execution.is_some()
             || !matches!(
                 &command,
@@ -952,7 +1002,7 @@ impl Adapter for Omp {
         let mut step = Step::default();
         match command {
             Command::Prompt{text:message,attachments,mode} => {
-                if self.busy && mode == PromptMode::Send {
+                if self.activity.is_busy() && mode == PromptMode::Send {
                     return Err("OMP is busy; steer or queue instead of sending another prompt".into());
                 }
                 let kind=match mode {PromptMode::Send=>"prompt",PromptMode::Steer=>"steer",PromptMode::Queue=>"follow_up"};
@@ -1010,7 +1060,14 @@ impl Adapter for Omp {
                 for attachment in &attachments { crate::chat::attachment_assets::retain(attachment)?; }
                 step.writes.push(request);
             }
-            Command::Interrupt => step.writes.push(self.request("abort")),
+            Command::Interrupt => {
+                let request = self.request("abort");
+                // The conversation-level ACK has no managed prompt outcome.
+                if self.legacy_continuation.is_some() && self.execution.is_none() {
+                    self.legacy_continuation = Some(LegacyContinuation::Aborting(text(&request, "id").into()));
+                }
+                step.writes.push(request);
+            }
             // OMP cancels one background job only through the model's own
             // `hub` tool; its RPC offers no command that stops one subagent.
             Command::StopSubagent { .. } => return Err("This OMP protocol cannot stop a single subagent".into()),
@@ -1025,7 +1082,7 @@ impl Adapter for Omp {
             Command::RemoveQueued { .. } | Command::StartQueued { .. } | Command::SendQueuedNow => return Err("This OMP protocol does not support queue mutation".into()),
             Command::ListBranches => step.writes.push(self.request("get_branch_messages")),
             Command::Branch { id } => {
-                if self.busy { return Err("Branch requires an idle OMP conversation".into()); }
+                if self.activity.is_busy() { return Err("Branch requires an idle OMP conversation".into()); }
                 let mut request = self.request("branch");
                 request["entryId"] = id.ok_or("Choose the prompt to branch before")?.into();
                 step.writes.push(request);
@@ -1066,6 +1123,16 @@ impl Adapter for Omp {
         Ok(step)
     }
     fn receive(&mut self, frame: Value) -> Result<Step, String> {
+        let pending_children = &self.child_requests;
+        let frame = match self.chunks.read(frame, |prefix| {
+            optional_child_history(prefix, pending_children)
+        })? {
+            chunks::Read::Pending => return Ok(Step::default()),
+            chunks::Read::Frame(frame) => frame,
+            chunks::Read::SkippedChild(request) => {
+                return self.finish_oversized_child_history(&request);
+            }
+        };
         let mut step = Step::default();
         let execution_scope = self
             .execution
@@ -1077,87 +1144,6 @@ impl Adapter for Omp {
                 let mut request = self.request("negotiate_protocol");
                 request["protocolVersion"] = 2.into();
                 step.writes.push(request);
-            }
-            "rpc_chunk" => {
-                let id = text(&frame, "chunkId").to_owned();
-                let index = frame["index"].as_u64().ok_or("Invalid OMP chunk index")? as usize;
-                let count = frame["count"].as_u64().ok_or("Invalid OMP chunk count")? as usize;
-                let bytes = frame["byteLength"]
-                    .as_u64()
-                    .ok_or("Invalid OMP chunk size")? as usize;
-                if let Some((expected, next)) = self.dropped_chunks.get_mut(&id) {
-                    if *expected != count || *next != index {
-                        return Err("Out-of-order OMP child history chunks".into());
-                    }
-                    *next += 1;
-                    if *next == count {
-                        self.dropped_chunks.remove(&id);
-                    }
-                    return Ok(step);
-                }
-                if index == 0
-                    && (bytes > MAX_PAYLOAD || count > 1024)
-                    && count <= 1_000_000
-                    && self.dropped_chunks.len() < 4
-                {
-                    let decoded = STANDARD
-                        .decode(text(&frame, "data"))
-                        .map_err(|error| error.to_string())?;
-                    // Chunk zero contains the response envelope before its data.
-                    // Authenticate that request ID before discarding an optional
-                    // transcript; mandatory parent replies still fail normally.
-                    let envelope = decoded
-                        .windows(b"\"data\":".len())
-                        .position(|bytes| bytes == b"\"data\":")
-                        .and_then(|end| std::str::from_utf8(&decoded[..end]).ok())
-                        .and_then(|prefix| {
-                            serde_json::from_str::<Value>(&format!("{prefix}\"data\":null}}")).ok()
-                        });
-                    if let Some(envelope) = envelope
-                        && envelope["command"] == "get_subagent_messages"
-                        && let Some(child_id) = self.child_requests.remove(text(&envelope, "id"))
-                    {
-                        if count > 1 {
-                            self.dropped_chunks.insert(id, (count, 1));
-                        }
-                        self.child_loaded.insert(child_id.clone());
-                        self.finish_child_history(&child_id, &[], None, &mut step)?;
-                        step.events.push(Event::Subagent {
-                            model: None, waiting: None, detail: None,
-                            id: child_id, kind: String::new(),
-                            description: "Earlier child history exceeds the display limit; live activity remains available".into(), status: None, background: None,
-                        });
-                        return Ok(step);
-                    }
-                }
-                if count == 0 || count > 1024 || bytes > MAX_PAYLOAD || self.chunks.len() > 4 {
-                    return Err("OMP chunked frame exceeds protocol limits.".into());
-                }
-                let chunk = self.chunks.entry(id.clone()).or_insert_with(|| Chunk {
-                    next: 0,
-                    count,
-                    bytes,
-                    data: Vec::with_capacity(bytes),
-                });
-                if chunk.next != index || chunk.count != count || chunk.bytes != bytes {
-                    return Err("Out-of-order OMP chunked frame.".into());
-                }
-                let decoded = STANDARD
-                    .decode(text(&frame, "data"))
-                    .map_err(|e| e.to_string())?;
-                if chunk.data.len() + decoded.len() > bytes {
-                    return Err("OMP chunk exceeds declared size.".into());
-                }
-                chunk.data.extend_from_slice(&decoded);
-                chunk.next += 1;
-                if chunk.next == count {
-                    let chunk = self.chunks.remove(&id).unwrap();
-                    if chunk.data.len() != bytes {
-                        return Err("Incomplete OMP chunked frame.".into());
-                    }
-                    return self
-                        .receive(serde_json::from_slice(&chunk.data).map_err(|e| e.to_string())?);
-                }
             }
             "response" => {
                 if text(&frame, "command") == "get_subagent_messages" {
@@ -1179,8 +1165,18 @@ impl Adapter for Omp {
                 // Replies may arrive after a local extension has switched sessions.
                 // Only the current state request and current page may mutate the view.
                 let command = text(&frame, "command");
+                let state_request = if command == "get_state" {
+                    let Some(request) = self
+                        .state_request
+                        .take_if(|request| frame["id"].as_str() == Some(request.id.as_str()))
+                    else {
+                        return Ok(step);
+                    };
+                    Some(request)
+                } else {
+                    None
+                };
                 let pending = match command {
-                    "get_state" => Some(&mut self.state_request),
                     "get_messages_page" => Some(&mut self.history_request),
                     "get_subagents" => Some(&mut self.children_request),
                     "set_subagent_subscription" => Some(&mut self.subscription_request),
@@ -1196,6 +1192,12 @@ impl Adapter for Omp {
                 }
                 let tracked_compaction =
                     command == "compact" && std::mem::take(&mut self.track_compaction);
+                let continuation_abort = command == "abort"
+                    && matches!(&self.legacy_continuation, Some(LegacyContinuation::Aborting(id))
+                        if frame["id"].as_str() == Some(id.as_str()));
+                if continuation_abort {
+                    self.legacy_continuation = Some(LegacyContinuation::Paused);
+                }
                 let success = frame["success"].as_bool();
                 if success != Some(true) {
                     let error = text(&frame, "error");
@@ -1226,11 +1228,8 @@ impl Adapter for Omp {
                     });
                     // A refused prompt started no turn, so the conversation is
                     // idle again rather than waiting for one.
-                    if command == "prompt" && !self.busy {
-                        step.events.push(Event::Status {
-                            busy: false,
-                            detail: "Ready".into(),
-                        });
+                    if command == "prompt" && !self.activity.is_busy() {
+                        step.events.push(self.activity_status());
                     }
                     self.finish_execution(
                         text(&frame, "id"),
@@ -1249,10 +1248,18 @@ impl Adapter for Omp {
                 }
                 match command {
                     "negotiate_protocol" => step = self.refresh(),
+                    "abort" if continuation_abort => {
+                        self.legacy_continuation = Some(LegacyContinuation::AwaitingIdle);
+                        step.writes.push(self.request("get_state"));
+                    }
                     "follow_up" => {
                         step.writes.push(self.request("get_state"));
                     }
                     "get_state" => {
+                        let Some(request) = state_request else {
+                            return Ok(step);
+                        };
+                        let mut requested_at = Some(request.activity);
                         let id = text(data, "sessionId");
                         if id.is_empty() {
                             return Err("OMP did not identify its conversation.".into());
@@ -1273,10 +1280,13 @@ impl Adapter for Omp {
                             .as_deref()
                             .is_some_and(|previous| previous != id)
                         {
+                            requested_at = self.activity.switch_conversation(request.activity);
+                            self.legacy_continuation = None;
                             self.ready = false;
                             self.history_request = None;
                             self.history_error = None;
                             self.history_opening = None;
+                            self.turn_outcome = None;
                             self.turn_error = TurnError::default();
                             self.requests.clear();
                             self.calls.clear();
@@ -1318,25 +1328,44 @@ impl Adapter for Omp {
                                     .collect(),
                             ));
                         }
-                        self.busy = data["isStreaming"].as_bool().unwrap_or(false)
-                            || data["isCompacting"].as_bool().unwrap_or(false);
-                        if !self.ready && !self.busy && self.history_request.is_none() {
+                        let streaming = data["isStreaming"].as_bool();
+                        let compacting = data["isCompacting"].as_bool();
+                        let idle = streaming == Some(false) && compacting == Some(false);
+                        if let Some(requested_at) = requested_at {
+                            let stopped = idle
+                                && self.activity.stamp() == requested_at
+                                && matches!(
+                                    self.legacy_continuation,
+                                    Some(LegacyContinuation::AwaitingIdle)
+                                );
+                            self.activity
+                                .observe_snapshot(requested_at, streaming, compacting);
+                            if stopped {
+                                self.legacy_continuation = None;
+                                if self.activity.end_turn() {
+                                    step.events.push(Event::TurnSettled);
+                                }
+                            }
+                        }
+                        if self.activity.awaits_snapshot() {
+                            step.writes.push(self.request("get_state"));
+                        } else if !self.ready
+                            && !self.activity.is_busy()
+                            && self.history_request.is_none()
+                        {
                             step.writes.push(self.history_page(None));
                         }
                         step.events.push(Event::Session {
                             id: id.into(),
                             title: session_title(&data["sessionName"]),
                         });
-                        step.events.push(Event::Status {
-                            busy: self.busy,
-                            detail: if !self.ready {
-                                "Loading conversation"
-                            } else if self.busy {
-                                "Working"
-                            } else {
-                                "Ready"
+                        step.events.push(if self.ready {
+                            self.activity_status()
+                        } else {
+                            Event::Status {
+                                busy: self.activity.is_busy(),
+                                detail: "Loading conversation".into(),
                             }
-                            .into(),
                         });
                         step.events.push(Event::Capabilities(chat::Capabilities {
                             steer: true,
@@ -1376,8 +1405,7 @@ impl Adapter for Omp {
                         self.usage.context_tokens = usage["tokens"].as_u64().unwrap_or(0);
                         self.usage.context_limit = usage["contextWindow"].as_u64().unwrap_or(0);
                         step.events.push(Event::Usage(self.usage.clone()));
-                        if data["isStreaming"].as_bool() == Some(false)
-                            && data["isCompacting"].as_bool() == Some(false)
+                        if idle
                             && let Some((request, outcome)) =
                                 self.execution.as_ref().and_then(|execution| {
                                     let (probe, outcome) = execution.completion_probe.as_ref()?;
@@ -1508,7 +1536,7 @@ impl Adapter for Omp {
                                 step.events.push(Event::OpeningHistoryComplete);
                             }
                             let error = self.history_error.take().flatten();
-                            if !self.busy
+                            if !self.activity.is_busy()
                                 && let Some(message) = error
                             {
                                 step.events.push(Event::Error {
@@ -1519,10 +1547,7 @@ impl Adapter for Omp {
                             self.ready = true;
                             self.started = true;
                             step.events.push(Event::Ready(true));
-                            step.events.push(Event::Status {
-                                busy: self.busy,
-                                detail: if self.busy { "Working" } else { "Ready" }.into(),
-                            });
+                            step.events.push(self.activity_status());
                         }
                     }
                     "get_session_stats" => {
@@ -1685,60 +1710,54 @@ impl Adapter for Omp {
                         .push(Event::ActiveModel(self.active_model.clone()));
                 }
             }
-            "agent_start" | "auto_compaction_start" => {
-                if text(&frame, "type") == "agent_start" {
-                    step.events.push(Event::TurnStarted);
-                    if !self.agent_turn_active {
-                        step.events.push(Event::TurnStartConfirmed);
-                    }
-                    self.turn_outcome = None;
-                    self.turn_error = TurnError::default();
-                    self.history_error = None;
-                    self.agent_turn_active = true;
-                    if let Some(execution) = &mut self.execution {
-                        // An old idle reply cannot finish a run after a newer
-                        // autonomous/extension turn has begun.
-                        execution.completion_probe = None;
-                    }
-                    if let Some(execution) = self
-                        .execution
-                        .as_mut()
-                        .filter(|execution| !execution.settled)
-                    {
-                        execution.observing = true;
-                        execution.acknowledged_start = execution.accepted;
-                    }
+            "agent_start" => {
+                self.legacy_continuation = None;
+                step.events.push(Event::TurnStarted);
+                if self.activity.start_turn() {
+                    step.events.push(Event::TurnStartConfirmed);
                 }
-                self.busy = true;
-                step.events.push(Event::Status {
-                    busy: true,
-                    detail: if text(&frame, "type") == "agent_start" {
-                        "Working"
-                    } else {
-                        "Compacting"
-                    }
-                    .into(),
-                });
+                self.turn_outcome = None;
+                self.turn_error = TurnError::default();
+                self.history_error = None;
+                if let Some(execution) = &mut self.execution {
+                    // An old idle reply cannot finish a run after a newer
+                    // autonomous/extension turn has begun.
+                    execution.completion_probe = None;
+                }
+                if let Some(execution) = self
+                    .execution
+                    .as_mut()
+                    .filter(|execution| !execution.settled)
+                {
+                    execution.observing = true;
+                    execution.acknowledged_start = execution.accepted;
+                }
+                step.events.push(self.activity_status());
+            }
+            "auto_compaction_start" => {
+                self.activity.set_compacting(true);
+                step.events.push(self.activity_status());
+            }
+            "auto_compaction_end" => {
+                self.activity.set_compacting(false);
+                step = self.refresh();
+                step.events.push(self.activity_status());
             }
             "agent_end" if agent_continues(&frame) => {
                 // OMP can yield for maintenance or asynchronous delivery and
                 // resume the same run. Older runtimes omit this field, so only
                 // an explicit false excludes the terminal boundary below.
-                self.busy = true;
-                step.events.push(Event::Status {
-                    busy: true,
-                    detail: "Working".into(),
-                });
+                self.activity.continue_turn();
+                self.legacy_continuation = frame
+                    .get("yielded")
+                    .is_none()
+                    .then_some(LegacyContinuation::Paused);
+                step.events.push(self.activity_status());
             }
-            "agent_end" | "auto_compaction_end" => {
-                let finished = text(&frame, "type") == "agent_end" && self.agent_turn_active;
-                let outcome = if finished {
-                    self.agent_turn_active = false;
-                    self.turn_outcome.take()
-                } else {
-                    None
-                };
-                self.busy = false;
+            "agent_end" => {
+                self.legacy_continuation = None;
+                let finished = self.activity.end_turn();
+                let outcome = finished.then(|| self.turn_outcome.take()).flatten();
                 step = self.refresh();
                 // A failed assistant reply may be retried within the turn.
                 // Show its reason only once the final outcome is known.
@@ -1795,12 +1814,9 @@ impl Adapter for Omp {
                     && let Some(outcome) = execution.completion_outcome
                     && let Some(probe) = &self.state_request
                 {
-                    execution.completion_probe = Some((probe.clone(), outcome));
+                    execution.completion_probe = Some((probe.id.clone(), outcome));
                 }
-                step.events.push(Event::Status {
-                    busy: false,
-                    detail: "Ready".into(),
-                });
+                step.events.push(self.activity_status());
             }
             "extension_ui_request" => return self.extension(&frame),
             "available_commands_update" => step.events.extend(commands(&frame)),
@@ -1871,6 +1887,22 @@ fn terminal_run_usage(before: &chat::Usage, messages: &Value) -> Option<chat::Us
         });
     }
     observed.then_some(usage)
+}
+
+fn optional_child_history(prefix: &[u8], pending: &HashMap<String, String>) -> Option<String> {
+    // OMP writes the response header before its data. Only that exact
+    // envelope can authorize omitting a body from the child transcript.
+    let key = b"\"data\":";
+    let end = prefix.windows(key.len()).position(|bytes| bytes == key)? + key.len();
+    let mut envelope = prefix[..end].to_vec();
+    envelope.extend_from_slice(b"null}");
+    let envelope: Value = serde_json::from_slice(&envelope).ok()?;
+    let id = envelope["id"].as_str()?;
+    (envelope["type"] == "response"
+        && envelope["command"] == "get_subagent_messages"
+        && envelope["success"] == true
+        && pending.contains_key(id))
+    .then(|| id.to_owned())
 }
 
 fn text<'a>(value: &'a Value, key: &str) -> &'a str {
@@ -2612,7 +2644,7 @@ mod tests {
             .unwrap();
         assert_eq!(timing.writes[0]["type"], "set_interrupt_mode");
         assert_eq!(timing.writes[0]["mode"], "wait");
-        adapter.busy = true;
+        adapter.activity.start_turn();
         let prompt = |mode| Command::Prompt {
             text: "next".into(),
             attachments: Vec::new(),
@@ -2630,7 +2662,7 @@ mod tests {
                 })
                 .is_err()
         );
-        adapter.busy = false;
+        adapter.activity.end_turn();
         let branch = adapter
             .command(Command::Branch {
                 id: Some("entry-exact".into()),
@@ -2669,9 +2701,9 @@ mod tests {
     fn a_background_job_is_neither_stopped_by_abort_nor_stoppable_alone() {
         let mut adapter = Omp {
             ready: true,
-            busy: true,
             ..Default::default()
         };
+        adapter.activity.start_turn();
         let interrupt = adapter.command(Command::Interrupt).unwrap();
         assert_eq!(interrupt.writes[0]["type"], "abort");
         let started = adapter.receive(json!({"type":"subagent_lifecycle","payload":{"id":"child","status":"started","detached":true,"progress":{"id":"child","status":"running"}}})).unwrap();
@@ -2728,38 +2760,93 @@ mod tests {
             Event::Subagent { id, kind, .. } if id == "child" && kind.is_empty())));
     }
 
+    fn rpc_chunks(body: &[u8], chunk_size: usize) -> Vec<Value> {
+        body.chunks(chunk_size)
+            .enumerate()
+            .map(|(index, data)| {
+                json!({
+                    "type": "rpc_chunk",
+                    "chunkId": "rpc-1",
+                    "index": index,
+                    "count": body.len().div_ceil(chunk_size),
+                    "byteLength": body.len(),
+                    "data": STANDARD.encode(data),
+                })
+            })
+            .collect()
+    }
+
     #[test]
     fn oversized_optional_child_history_preserves_parent_control() {
+        const PACKET: usize = 256;
         let mut adapter = Omp {
             ready: true,
-            busy: true,
+            chunks: chunks::Reader::with_limits(2048, PACKET, 512),
             ..Default::default()
         };
+        adapter.activity.start_turn();
         let metadata = adapter.receive(json!({"type":"subagent_lifecycle","payload":{"progress":{"id":"child","status":"running"},"task":"review"}})).unwrap();
         let request_id = metadata.writes[0]["id"].as_str().unwrap();
-        let prefix = format!(
-            "{{\"type\":\"response\",\"id\":\"{request_id}\",\"command\":\"get_subagent_messages\",\"success\":true,\"data\":{{"
+        let data = json!({"messages": [
+            {"role": "assistant", "timestamp": 1, "content": "€".repeat(250)},
+        ]});
+        // Use the field order OMP writes, and split a UTF-8 character at a
+        // chunk boundary so the prefix cannot be parsed as a whole string.
+        let body = format!(
+            r#"{{"type":"response","id":"{request_id}","command":"get_subagent_messages","success":true,"data":{data}}}"#
         );
-        // Chunks can end midway through a UTF-8 code point in the data body.
-        let mut prefix = prefix.into_bytes();
-        prefix.extend_from_slice(&[b'"', 0xe2, 0x82]);
-        let dropped = adapter.receive(json!({"type":"rpc_chunk","chunkId":"large","index":0,"count":2,"byteLength":MAX_PAYLOAD+1,"data":STANDARD.encode(prefix)})).unwrap();
         assert!(
-            dropped
-                .events
-                .iter()
-                .any(|event| matches!(event, Event::Subagent { id, .. } if id == "child"))
+            body.as_bytes()
+                .chunks(PACKET)
+                .any(|part| std::str::from_utf8(part).is_err())
         );
-        adapter.receive(json!({"type":"rpc_chunk","chunkId":"large","index":1,"count":2,"byteLength":MAX_PAYLOAD+1,"data":""})).unwrap();
+        let mut frames = rpc_chunks(body.as_bytes(), PACKET);
+        let last = frames.pop().unwrap();
+        for frame in frames {
+            assert!(adapter.receive(frame).unwrap().events.is_empty());
+            assert!(adapter.child_requests.contains_key(request_id));
+        }
+        let dropped = adapter.receive(last).unwrap();
+        assert!(dropped.events.iter().any(|event| matches!(event,
+            Event::Subagent { id, description, .. }
+                if id == "child" && description.contains("exceeds the display limit")
+        )));
+        assert!(!adapter.child_requests.contains_key(request_id));
         let live = adapter.receive(json!({"type":"subagent_event","payload":{"id":"child","event":{"type":"message_end","message":{"role":"assistant","timestamp":123,"content":[{"type":"text","text":"still live"}]}}}})).unwrap();
         assert!(
             live.events
                 .iter()
                 .any(|event| matches!(event, Event::SubagentItem { id, .. } if id == "child"))
         );
-        assert!(adapter.chunks.is_empty());
-        assert!(adapter.dropped_chunks.is_empty());
         assert!(adapter.command(Command::Interrupt).is_ok());
+    }
+
+    #[test]
+    fn required_history_larger_than_a_child_preview_completes_opening() {
+        use crate::chat::runtime::history_test::HistoryHarness;
+
+        const PACKET: usize = 256;
+        let mut adapter = Omp {
+            chunks: chunks::Reader::with_limits(2048, PACKET, 512),
+            ..Default::default()
+        };
+        let page = adapter.history_page(None);
+        let content = "Saved output\n".repeat(60);
+        let response = json!({
+            "type": "response", "command": "get_messages_page", "id": page["id"],
+            "success": true, "data": {
+                "messages": [{"role": "assistant", "timestamp": 1, "content": content}],
+                "nextCursor": null,
+            },
+        });
+        let mut history = HistoryHarness::default();
+        for frame in rpc_chunks(&serde_json::to_vec(&response).unwrap(), PACKET) {
+            history.apply_step(adapter.receive(frame).unwrap());
+        }
+        assert!(history.ready);
+        assert!(history.items.iter().any(|item| matches!(
+            &item.content, ItemContent::Text { text, .. } if text == &content
+        )));
     }
 
     #[test]
@@ -4099,6 +4186,314 @@ mod tests {
     }
 
     #[test]
+    fn ending_auto_compaction_keeps_a_continuing_turn_busy() {
+        let mut adapter = Omp {
+            ready: true,
+            session_id: Some("session".into()),
+            ..Omp::default()
+        };
+        let prompt = || Command::Prompt {
+            text: "Another prompt".into(),
+            attachments: Vec::new(),
+            mode: PromptMode::Send,
+        };
+
+        adapter.receive(json!({"type":"agent_start"})).unwrap();
+        adapter
+            .receive(json!({"type":"agent_end","isTerminal":false,"yielded":false}))
+            .unwrap();
+        adapter
+            .receive(json!({"type":"auto_compaction_start","reason":"overflow"}))
+            .unwrap();
+        let compacted = adapter
+            .receive(json!({"type":"auto_compaction_end","aborted":false,"willRetry":true}))
+            .unwrap();
+        assert!(compacted.events.contains(&Event::Status {
+            busy: true,
+            detail: "Working".into(),
+        }));
+        assert!(adapter.command(prompt()).is_err());
+        assert!(
+            !compacted
+                .events
+                .iter()
+                .any(|event| matches!(event, Event::TurnSettled | Event::TurnFinished { .. }))
+        );
+        let request = compacted
+            .writes
+            .iter()
+            .find(|frame| frame["type"] == "get_state")
+            .unwrap();
+        // The provider may have no active stream until it starts the retry.
+        let snapshot = adapter.receive(state_reply(request, "session")).unwrap();
+        assert!(snapshot.events.contains(&Event::Status {
+            busy: true,
+            detail: "Working".into(),
+        }));
+        assert!(adapter.command(prompt()).is_err());
+
+        adapter.receive(json!({"type":"agent_start"})).unwrap();
+        let finished = adapter
+            .receive(json!({"type":"agent_end","isTerminal":true,"yielded":true}))
+            .unwrap();
+        assert!(finished.events.contains(&Event::TurnSettled));
+        assert!(finished.events.contains(&Event::Status {
+            busy: false,
+            detail: "Ready".into(),
+        }));
+        assert!(adapter.command(prompt()).is_ok());
+    }
+
+    #[test]
+    fn an_old_abort_recovers_after_a_paused_turn_stops_without_a_terminal_event() {
+        let mut adapter = Omp {
+            ready: true,
+            session_id: Some("session".into()),
+            ..Omp::default()
+        };
+        adapter.receive(json!({"type":"agent_start"})).unwrap();
+        adapter
+            .receive(json!({"type":"agent_end","isTerminal":false}))
+            .unwrap();
+
+        let interrupt = adapter.command(Command::Interrupt).unwrap();
+        let abort = &interrupt.writes[0];
+        adapter
+            .receive(json!({"type":"auto_compaction_start","reason":"overflow"}))
+            .unwrap();
+        let maintenance = adapter
+            .receive(json!({"type":"auto_compaction_end","aborted":true,"willRetry":false}))
+            .unwrap();
+        let old_state = maintenance
+            .writes
+            .iter()
+            .find(|frame| frame["type"] == "get_state")
+            .unwrap();
+        adapter.receive(state_reply(old_state, "session")).unwrap();
+        assert!(adapter.activity.is_busy());
+
+        let wrong_abort = json!({"id":"different-abort"});
+        assert!(
+            adapter
+                .receive(abort_reply(&wrong_abort))
+                .unwrap()
+                .writes
+                .is_empty()
+        );
+        let acknowledged = adapter.receive(abort_reply(abort)).unwrap();
+        let probe = &acknowledged.writes[0];
+        assert_eq!(probe["type"], "get_state");
+        assert!(adapter.activity.is_busy());
+
+        let stopped = adapter.receive(state_reply(probe, "session")).unwrap();
+        assert!(stopped.events.contains(&Event::Status {
+            busy: false,
+            detail: "Ready".into(),
+        }));
+        assert!(stopped.events.contains(&Event::TurnSettled));
+        assert!(
+            !stopped
+                .events
+                .iter()
+                .any(|event| matches!(event, Event::Execution { .. } | Event::TurnFinished { .. }))
+        );
+        assert!(
+            adapter
+                .command(Command::Prompt {
+                    text: "A new prompt".into(),
+                    attachments: Vec::new(),
+                    mode: PromptMode::Send,
+                })
+                .is_ok()
+        );
+        assert!(
+            adapter
+                .receive(abort_reply(abort))
+                .unwrap()
+                .writes
+                .is_empty()
+        );
+    }
+
+    #[test]
+    fn an_old_abort_reply_or_idle_probe_cannot_retire_a_newer_turn() {
+        for acknowledge_before_start in [false, true] {
+            let mut adapter = Omp {
+                ready: true,
+                session_id: Some("session".into()),
+                ..Omp::default()
+            };
+            adapter.receive(json!({"type":"agent_start"})).unwrap();
+            adapter
+                .receive(json!({"type":"agent_end","isTerminal":false}))
+                .unwrap();
+            let interrupt = adapter.command(Command::Interrupt).unwrap();
+            let abort = &interrupt.writes[0];
+            let probe = acknowledge_before_start.then(|| {
+                adapter
+                    .receive(abort_reply(abort))
+                    .unwrap()
+                    .writes
+                    .remove(0)
+            });
+
+            adapter.receive(json!({"type":"agent_start"})).unwrap();
+            let stale = if let Some(probe) = probe {
+                adapter.receive(state_reply(&probe, "session")).unwrap()
+            } else {
+                adapter.receive(abort_reply(abort)).unwrap()
+            };
+            assert!(stale.writes.is_empty());
+            assert!(!stale.events.iter().any(|event| matches!(
+                event,
+                Event::Status { busy: false, .. } | Event::TurnSettled | Event::TurnFinished { .. }
+            )));
+            assert!(adapter.activity.is_busy());
+            let finished = adapter
+                .receive(json!({"type":"agent_end","isTerminal":true}))
+                .unwrap();
+            assert!(finished.events.contains(&Event::TurnSettled));
+            assert!(!adapter.activity.is_busy());
+        }
+    }
+
+    #[test]
+    fn an_abort_ack_does_not_replace_a_managed_runs_exact_outcome() {
+        let (mut adapter, run, _) = captured_legacy_run(true, "stop");
+        adapter
+            .receive(json!({"type":"agent_end","isTerminal":false}))
+            .unwrap();
+        let interrupt = adapter.command(Command::Interrupt).unwrap();
+        let acknowledged = adapter.receive(abort_reply(&interrupt.writes[0])).unwrap();
+        assert!(acknowledged.writes.is_empty());
+        let probe = adapter.request("get_state");
+        let session = adapter.session_id.clone().unwrap();
+        let idle = adapter.receive(state_reply(&probe, &session)).unwrap();
+        assert!(adapter.activity.is_busy());
+        assert!(!idle.events.iter().any(|event| matches!(
+            event,
+            Event::Execution { .. } | Event::TurnSettled | Event::TurnFinished { .. }
+        )));
+        assert!(
+            adapter
+                .execution
+                .as_ref()
+                .is_some_and(|execution| execution.run == run
+                    && execution.observing
+                    && !execution.settled)
+        );
+    }
+
+    #[test]
+    fn an_idle_compaction_returns_to_ready_without_settling_a_turn() {
+        let mut adapter = Omp {
+            ready: true,
+            ..Omp::default()
+        };
+
+        let compacting = adapter
+            .receive(json!({"type":"auto_compaction_start","reason":"idle"}))
+            .unwrap();
+        assert!(compacting.events.contains(&Event::Status {
+            busy: true,
+            detail: "Compacting".into(),
+        }));
+        let compacted = adapter
+            .receive(json!({"type":"auto_compaction_end","aborted":false,"willRetry":false}))
+            .unwrap();
+        assert!(compacted.events.contains(&Event::Status {
+            busy: false,
+            detail: "Ready".into(),
+        }));
+        assert!(
+            !compacted
+                .events
+                .iter()
+                .any(|event| matches!(event, Event::TurnSettled | Event::TurnFinished { .. }))
+        );
+    }
+
+    #[test]
+    fn a_state_reply_from_before_a_turn_keeps_its_activity_and_updates_metadata() {
+        let mut adapter = Omp {
+            ready: true,
+            session_id: Some("session".into()),
+            ..Omp::default()
+        };
+        let request = adapter.request("get_state");
+        adapter.receive(json!({"type":"agent_start"})).unwrap();
+
+        let mut reply = state_reply(&request, "session");
+        reply["data"]["sessionName"] = "Updated session name".into();
+        reply["data"]["interruptMode"] = "wait".into();
+        let step = adapter.receive(reply).unwrap();
+
+        assert!(step.events.contains(&Event::Status {
+            busy: true,
+            detail: "Working".into(),
+        }));
+        assert!(step.events.contains(&Event::Session {
+            id: "session".into(),
+            title: Some("Updated session name".into()),
+        }));
+        assert!(step.events.contains(&Event::InterruptMode("wait".into())));
+    }
+
+    #[test]
+    fn switching_sessions_rechecks_unscoped_activity_before_loading_history() {
+        for turn_in_new_session in [false, true] {
+            let mut adapter = Omp {
+                ready: true,
+                session_id: Some("old".into()),
+                ..Omp::default()
+            };
+            let request = adapter.request("get_state");
+            adapter.receive(json!({"type":"agent_start"})).unwrap();
+
+            let switched = adapter.receive(state_reply(&request, "new")).unwrap();
+            assert_eq!(adapter.session_id.as_deref(), Some("new"));
+            assert!(switched.events.contains(&Event::Ready(false)));
+            assert!(switched.events.contains(&Event::Status {
+                busy: true,
+                detail: "Loading conversation".into(),
+            }));
+            assert_eq!(switched.writes.len(), 1);
+            assert_eq!(switched.writes[0]["type"], "get_state");
+            assert_ne!(switched.writes[0]["id"], request["id"]);
+
+            if turn_in_new_session {
+                // The start arrived after the new session was confirmed.
+                let started = adapter.receive(json!({"type":"agent_start"})).unwrap();
+                assert!(started.events.contains(&Event::TurnStartConfirmed));
+            }
+            let mut loaded = adapter
+                .receive(state_reply(&switched.writes[0], "new"))
+                .unwrap();
+            if turn_in_new_session {
+                assert!(loaded.writes.is_empty());
+                assert!(adapter.activity.is_busy());
+                let ended = adapter
+                    .receive(json!({"type":"agent_end","isTerminal":true}))
+                    .unwrap();
+                assert!(ended.events.contains(&Event::TurnSettled));
+                let request = ended
+                    .writes
+                    .iter()
+                    .find(|frame| frame["type"] == "get_state")
+                    .unwrap();
+                loaded = adapter.receive(state_reply(request, "new")).unwrap();
+            }
+            assert_eq!(loaded.writes.len(), 1);
+            assert_eq!(loaded.writes[0]["type"], "get_messages_page");
+            assert!(!adapter.activity.is_busy());
+            let history = adapter
+                .receive(page_reply(&loaded.writes[0], "New history", None))
+                .unwrap();
+            assert!(history.events.contains(&Event::Ready(true)));
+        }
+    }
+
+    #[test]
     fn intermediate_agent_end_does_not_announce_or_settle_the_run() {
         let mut adapter = Omp::default();
         adapter.receive(json!({"type":"agent_start"})).unwrap();
@@ -4112,7 +4507,7 @@ mod tests {
                 .iter()
                 .any(|event| matches!(event, Event::TurnFinished { .. } | Event::TurnSettled))
         );
-        assert!(adapter.busy);
+        assert!(adapter.activity.is_busy());
         let terminal = adapter
             .receive(json!({"type":"agent_end","isTerminal":true}))
             .unwrap();
@@ -4561,6 +4956,10 @@ mod tests {
         json!({"type":"response","id":request["id"],"command":"get_state","success":true,"data":{"sessionId":id,"isStreaming":false,"isCompacting":false}})
     }
 
+    fn abort_reply(request: &Value) -> Value {
+        json!({"type":"response","id":request["id"],"command":"abort","success":true})
+    }
+
     fn page_reply(request: &Value, message: &str, cursor: Option<&str>) -> Value {
         json!({"type":"response","id":request["id"],"command":"get_messages_page","success":true,"data":{"messages":[{"role":"user","timestamp":1,"content":message}],"nextCursor":cursor,"totalMessages":if cursor.is_some(){2}else{1}}})
     }
@@ -4788,12 +5187,12 @@ mod tests {
         for started in [false, true] {
             let mut adapter = Omp {
                 started,
-                state_request: Some("state".into()),
                 ..Default::default()
             };
             assert_eq!(adapter.initialization_pending(), !started);
+            let state = adapter.request("get_state");
             let failure = adapter
-                .receive(json!({"type":"response","id":"state","command":"get_state","success":false,"error":"No session"}))
+                .receive(json!({"type":"response","id":state["id"],"command":"get_state","success":false,"error":"No session"}))
                 .unwrap();
             assert!(
                 matches!(&failure.events[0], Event::Error { message, fatal } if message == "No session" && *fatal != started),

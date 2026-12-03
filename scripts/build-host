@@ -93,6 +93,13 @@ Environment:
                        rather than the shared jobserver's
 """
 HERE = os.path.dirname(os.path.realpath(__file__))
+LEASE_PHASES = os.environ.get("CAGENTS_BUILD_LEASE_PHASES")
+lease_timing = None
+if LEASE_PHASES:
+    sys.dont_write_bytecode = True
+    sys.path.insert(0, HERE)
+    with contextlib.suppress(ImportError):
+        import cargo_lease_timing as lease_timing
 SHARE = 4 * 2**30
 # Shares beyond the host's count of them, taken only while there is memory
 # for the build: builds' peaks rarely coincide, and with every share held,
@@ -130,6 +137,7 @@ RECLAIM_TICK = 1.0
 # often it counts the builds sharing it.
 TOKEN_TICK = 0.02
 SWEEP_SECONDS = 0.25
+POOL_SHORTFALL_SECONDS = 1.0
 # Where a build's jobserver descriptors start.
 HIGH_DESCRIPTOR = 200
 # Cargo's short names for what this splits.
@@ -575,11 +583,17 @@ class Jobserver:
     says how many tokens it took. A build-host killed outright cannot give
     them back, so another gives back what its record says once its lock is
     free. A pipe's contents go with the last process holding it open, so a
-    build that finds no other using the pool fills it afresh."""
+    build that finds no other using the pool fills it afresh. Token transfers
+    and records change under the join lock. A sweep can therefore observe a
+    real shortfall, once every live build uses that accounting."""
 
     def __init__(self, directory, tokens):
         self.tokens = tokens
         self.taken = 0
+        self.hungry = False
+        self.shortfall = None
+        # Legacy sweepers read only the first 21 bytes of a record.
+        self.accounting = f" {tokens}\n".encode()
         self.users = self.pool = self.record = None
         self.own = []
         try:
@@ -597,7 +611,7 @@ class Jobserver:
                 try:
                     fcntl.flock(self.users, fcntl.LOCK_EX | fcntl.LOCK_NB)
                 except BlockingIOError:
-                    pass
+                    self.known_budget = self.inherits_budget()
                 else:
                     # No build-host is running: what the pool and records
                     # held went with them.
@@ -605,10 +619,12 @@ class Jobserver:
                     for name in os.listdir(self.records):
                         os.unlink(os.path.join(self.records, name))
                     os.write(self.pool, b"+" * tokens)
+                    self.known_budget = True
                 fcntl.flock(self.users, fcntl.LOCK_SH)
                 self.record_path = os.path.join(self.records, f"{os.getpid()}-{time.monotonic_ns()}")
                 self.record = os.open(self.record_path, os.O_RDWR | os.O_CREAT | os.O_EXCL, 0o600)
                 fcntl.flock(self.record, fcntl.LOCK_EX)
+                self.note()
             # Two pipes of the build's own. This end of each never blocks;
             # the build's, which jobserver clients expect to, do.
             with tempfile.TemporaryDirectory(dir=directory) as private:
@@ -629,7 +645,6 @@ class Jobserver:
         except BaseException:
             self.close_descriptors()
             raise
-        self.hungry = False
         self.reserve = 1
         self.stopping = threading.Event()
         self.stocker = threading.Thread(target=self.stock, daemon=True)
@@ -643,30 +658,57 @@ class Jobserver:
 
     @contextlib.contextmanager
     def serialized(self):
-        """One build-host at a time joins or reads the records."""
+        """One build-host at a time changes or inspects token accounting."""
         with open(self.mutex, "a") as mutex:
             fcntl.flock(mutex, fcntl.LOCK_EX)
             yield
 
+    def inherits_budget(self):
+        # Every initializer, including older ones, clears the records before
+        # refilling the pool. A marked record belongs to this pool's lifetime.
+        for name in os.listdir(self.records):
+            try:
+                with open(os.path.join(self.records, name), "rb",
+                          opener=lambda path, flags: os.open(path, flags | os.O_NONBLOCK)) as record:
+                    if (stat.S_ISREG(os.fstat(record.fileno()).st_mode)
+                            and os.pread(record.fileno(), len(self.accounting) + 1, 21) == self.accounting):
+                        return True
+            except OSError:
+                continue
+        return False
+
     def note(self):
         """Records how many tokens the build has, and whether it wants more."""
-        os.pwrite(self.record, f"{self.taken:<20}{int(self.hungry)}".encode(), 0)
+        data = f"{self.taken:<20}{int(self.hungry)}".encode()
+        if self.known_budget:
+            data += self.accounting
+        os.pwrite(self.record, data, 0)
 
-    def move(self, source, target, count):
-        """Moves up to `count` tokens between pipes, returning how many."""
-        if count <= 0:
-            return 0
+    def take(self, count):
+        try:
+            tokens = os.read(self.pool, count)
+        except BlockingIOError:
+            return
+        self.taken += len(tokens)
+        self.note()
+        os.write(self.give, tokens)
+
+    def refund(self, source, count):
         try:
             tokens = os.read(source, count)
         except BlockingIOError:
-            return 0
-        os.write(target, tokens)
-        return len(tokens)
+            return
+        # Publish ledger updates before exposing tokens to another reader.
+        # If killed between these operations, a token can be lost once.
+        self.taken -= len(tokens)
+        self.note()
+        os.write(self.pool, tokens)
 
     def sweep(self):
-        """Gives back what build-hosts killed outright took, and counts the
-        other builds that want more tokens than they have."""
-        hungry = 0
+        """Reclaims dead records, repairs a persistent shortfall and counts
+        the other builds waiting for more tokens."""
+        hungry = live = reclaimed = 0
+        coherent = self.known_budget
         with self.serialized():
             for name in os.listdir(self.records):
                 path = os.path.join(self.records, name)
@@ -677,16 +719,44 @@ class Jobserver:
                 try:
                     try:
                         fcntl.flock(record, fcntl.LOCK_EX | fcntl.LOCK_NB)
+                        active = False
                     except BlockingIOError:
-                        hungry += path != self.record_path and os.pread(record, 21, 0)[20:] == b"1"
+                        active = True
+                    data = os.pread(record, 22 + len(self.accounting), 0)
+                    owned = data[:20].strip()
+                    count = int(owned) if owned.isdigit() else None
+                    if active:
+                        hungry += path != self.record_path and data[20:21] == b"1"
+                        coherent &= (data[21:] == self.accounting
+                                     and count is not None and count <= self.tokens)
+                        live += count or 0
                         continue
-                    owed = os.pread(record, 20, 0).strip()
-                    if owed.isdigit() and int(owed):
-                        os.write(self.pool, b"+" * int(owed))
                     os.unlink(path)
+                    reclaimed += count or 0
                 finally:
                     os.close(record)
+            # A dead legacy record may still count tokens already in the
+            # pool. Cap its refund when the surviving ledger is coherent.
+            missing = max(0, self.tokens - live - pending(self.pool)) if coherent else 0
+            if coherent:
+                reclaimed = min(reclaimed, missing)
+            if reclaimed:
+                os.write(self.pool, b"+" * reclaimed)
+            restored = self.repair_shortfall(missing - reclaimed if coherent else 0, time.monotonic())
+        if restored:
+            say(f"restored {restored} lost jobserver token{'s' if restored != 1 else ''}")
         return hungry
+
+    def repair_shortfall(self, missing, now):
+        if not missing:
+            self.shortfall = None
+        elif self.shortfall is None or self.shortfall[0] != missing:
+            self.shortfall = missing, now
+        elif now - self.shortfall[1] >= POOL_SHORTFALL_SECONDS:
+            os.write(self.pool, b"+" * missing)
+            self.shortfall = None
+            return missing
+        return 0
 
     def stock(self):
         """Passes returned tokens to the pool as they come, and keeps up to
@@ -701,21 +771,28 @@ class Jobserver:
         while not self.stopping.is_set():
             poller.poll(TOKEN_TICK * 1000)
             now = time.monotonic()
-            before = self.taken, self.hungry
-            self.taken -= self.move(self.back, self.pool, self.tokens)
             if now - swept >= SWEEP_SECONDS:
                 others, swept = self.sweep(), now
+            returned = min(self.tokens, pending(self.back))
             level = pending(self.give)
-            self.hungry = level == 0
+            hungry = level == 0
             share = -(-self.tokens // (others + 1))
             self.reserve = min(2 * self.reserve, self.tokens) if level == 0 else max(1, self.reserve // 2)
-            wanted = max(0, min(self.reserve, share - (self.taken - level)))
-            if level > wanted:
-                self.taken -= self.move(self.give, self.pool, level - wanted)
-            else:
-                self.taken += self.move(self.pool, self.give, wanted - level)
-            if (self.taken, self.hungry) != before:
-                self.note()
+            wanted = max(0, min(self.reserve, share - (self.taken - level - returned)))
+            draw = level < wanted and (returned or pending(self.pool))
+            changed_hunger = hungry != self.hungry
+            if not (returned or level > wanted or draw or changed_hunger):
+                continue
+            with self.serialized():
+                self.hungry = hungry
+                if returned:
+                    self.refund(self.back, returned)
+                if level > wanted:
+                    self.refund(self.give, level - wanted)
+                elif draw:
+                    self.take(wanted - level)
+                if changed_hunger:
+                    self.note()
 
     def close(self):
         """Gives back every token taken for the build, which has ended."""
@@ -727,6 +804,7 @@ class Jobserver:
             # emptied by its last holder, or repay this build again.
             with self.serialized():
                 if self.taken > 0:
+                    os.unlink(self.record_path)
                     os.write(self.pool, b"+" * self.taken)
                 self.taken = 0
                 self.close_descriptors()
@@ -1076,6 +1154,19 @@ class Build:
         self.shares, self.deadline, self.runner = shares, deadline, runner
         self.probe = None
         self.retry_links = False
+        self.build_event = "build_ms"
+
+    def mark(self, event, value):
+        if lease_timing is not None:
+            lease_timing.record(LEASE_PHASES, event, value)
+
+    @contextlib.contextmanager
+    def measure(self, event):
+        started = time.monotonic_ns()
+        try:
+            yield
+        finally:
+            self.mark(event, (time.monotonic_ns() - started) // 1_000_000)
 
     def complete(self, steps, probed=False):
         """Runs `steps`, which build with `run`, and returns what they return.
@@ -1093,11 +1184,13 @@ class Build:
                     with tempfile.TemporaryDirectory(prefix="cagents-probe-") as directory:
                         self.probe = Probe(directory, self.deadline)
                         try:
-                            result = steps()
+                            with self.measure("probe_ms"):
+                                result = steps()
                         except Stale:
                             pass
                         else:
                             self.probe.show()
+                            self.mark("share_wait_ms", 0)
                             return result
                         finally:
                             self.probe = None
@@ -1107,10 +1200,13 @@ class Build:
     @contextlib.contextmanager
     def admitted(self, queue_up=True):
         started = time.monotonic()
+        acquired = False
         try:
             # None for a command within the shares of a build that started it.
             with shares(self.shares, self.deadline, queue_up) if self.shares else contextlib.nullcontext():
+                acquired = True
                 waited = time.monotonic() - started
+                self.mark("share_wait_ms", round(waited * 1000) if queue_up else 0)
                 if waited >= 2:
                     say(f"admitted after {waited:.0f}s")
                 # A build that another build-host started, such as Cargo
@@ -1138,16 +1234,23 @@ class Build:
         except Expired:
             say("build admission timed out")
             raise SystemExit(124)
+        finally:
+            if queue_up and not acquired:
+                self.mark("share_wait_ms", round((time.monotonic() - started) * 1000))
 
     def run(self, command, capture=False):
         environment = os.environ
         if self.retry_links:
             environment = dict(environment, RUSTC_WRAPPER=RETRY_WRAPPER)
+        if lease_timing is not None and self.build_event == "combined_ms":
+            environment = dict(environment)
+            environment.pop(lease_timing.ENV, None)
         if self.probe:
             return self.probe.run(command, build_environment(environment, None), capture)
         auth = self.jobserver.auth if self.jobserver else None
-        return run(command, build_environment(environment, auth), self.scoped,
-                   group=not self.nested, capture=capture, idle=idle())
+        with self.measure(self.build_event):
+            return run(command, build_environment(environment, auth), self.scoped,
+                       group=not self.nested, capture=capture, idle=idle())
 
 
 def separate(arguments):
@@ -1257,6 +1360,8 @@ def cargo_command(build, cargo, arguments):
         arguments = [*arguments[:index + 1], "--config", build.runner, *arguments[index + 1:]]
     build.retry_links = retry_links(arguments)
     index = separate(arguments)
+    if tests and index is None:
+        build.build_event = "combined_ms"
 
     def steps():
         """The build, which returns its status, or None when what it built
@@ -1288,6 +1393,9 @@ def cargo_command(build, cargo, arguments):
     command = [cargo, *arguments]
     if tests:
         command = under_test_limit(command)
+    if LEASE_PHASES:
+        os.environ.pop("CAGENTS_BUILD_LEASE_PHASES", None)
+    build.mark("run_started_ns", time.monotonic_ns())
     os.execvp(command[0], command)
 
 

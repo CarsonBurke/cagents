@@ -39,6 +39,13 @@ pub(super) fn install_url(provider: Provider) -> Option<&'static str> {
         Provider::Muse => None,
     }
 }
+#[cfg(test)]
+use cagents_ui_accounts::probe::Request;
+use cagents_ui_accounts::probe::{
+    Admission, Completion, LoginWatch, ProbeOwner, Reply, Usage, reset_since, same_usage_login,
+    window_reset_since,
+};
+
 use crate::account::{
     self, Account, AccountHome, AccountId, Identity, LiveReport, UsageSnapshot, UsageSource,
     UsageStatus, UsageWindow,
@@ -254,9 +261,10 @@ impl State {
         id: &AccountId,
         trigger: Trigger,
         now: Millis,
-    ) -> (u64, ProbeTicket) {
-        let state = self.account_mut(id).expect("fixture account");
-        (state.owner, state.start_probe(trigger, now))
+    ) -> Request {
+        self.account_mut(id)
+            .expect("fixture account")
+            .start_probe(trigger, now)
     }
 
     /// Records what discovery found for `provider`'s CLI, with its accounts
@@ -266,7 +274,7 @@ impl State {
         self.installed.insert(provider, installed);
         for state in self.accounts.iter_mut() {
             if state.account.provider == provider {
-                state.present = installed;
+                state.probe.initialize_presence(installed);
             }
         }
     }
@@ -278,15 +286,14 @@ impl State {
     }
 
     #[cfg(test)]
-    pub(super) fn pending_probe_for_test(&self, id: &AccountId) -> Option<ProbeTicket> {
-        self.account(id)?.pending_probe.clone()
+    pub(super) fn pending_probe_for_test(&self, id: &AccountId) -> Option<Request> {
+        self.account(id)?.probe.pending_for_test()
     }
 
     #[cfg(test)]
     pub(super) fn pending_probe_is_forced_for_test(&self, id: &AccountId) -> bool {
-        self.account(id)
-            .and_then(|state| state.pending_probe.as_ref())
-            .is_some_and(|ticket| ticket.force)
+        self.pending_probe_for_test(id)
+            .is_some_and(|ticket| ticket.force())
     }
 
     /// A pending explicit sign-in can finish without admitting unknown default
@@ -295,12 +302,12 @@ impl State {
         self.registry_ready
             || trigger == Trigger::Manual
             || self.account(id).is_some_and(|state| {
-                state.sign_in_terminal.is_some() || state.schedule.awaiting_login(now)
+                state.sign_in_terminal.is_some() || state.schedule().awaiting_login(now)
             })
     }
 
     fn shown_in_switcher(&self, account: &AccountState) -> bool {
-        account.present || account.account.registry_key().is_some()
+        account.usage().present || account.account.registry_key().is_some()
     }
 
     pub(super) fn provider_settings_status(&self, provider: Provider) -> Cow<'static, str> {
@@ -318,8 +325,9 @@ impl State {
             Some(false) => "CLI not found on PATH",
             Some(true)
                 if self.of(provider).any(|account| {
-                    account.identity.is_some()
+                    account.usage().identity.is_some()
                         && !account
+                            .usage()
                             .snapshot
                             .as_ref()
                             .is_some_and(|snapshot| snapshot.status == UsageStatus::NeedsLogin)
@@ -327,7 +335,11 @@ impl State {
             {
                 "Account available"
             }
-            Some(true) if self.of(provider).any(|account| account.identity.is_some()) => {
+            Some(true)
+                if self
+                    .of(provider)
+                    .any(|account| account.usage().identity.is_some()) =>
+            {
                 "Sign in again"
             }
             Some(true) => "Installed · sign in to get started",
@@ -442,7 +454,7 @@ impl State {
                         let mut state = AccountState::new(account);
                         // Whether its CLI is still installed is the probe's to
                         // find out.
-                        state.present = !state.account.is_system();
+                        state.probe.initialize_presence(!state.account.is_system());
                         state
                     }
                 }
@@ -535,6 +547,7 @@ impl State {
             let email = self.display_address(email);
             // A login whose records disagree is named by both.
             let email = match account
+                .usage()
                 .identity
                 .as_ref()
                 .and_then(|identity| identity.disputed_by.as_deref())
@@ -636,7 +649,7 @@ impl State {
         if account.account.is_brokered() {
             return None;
         }
-        let current = account.identity.as_ref();
+        let current = account.usage().identity.as_ref();
         if let Some(identity) = current
             && let (Some(reported), Some(other)) =
                 (identity.email.as_deref(), identity.disputed_by.as_deref())
@@ -686,7 +699,7 @@ impl State {
                     with: self.referred_name(other),
                 });
             }
-            let (Some(mine), Some(theirs)) = (current, other.identity.as_ref()) else {
+            let (Some(mine), Some(theirs)) = (current, other.usage().identity.as_ref()) else {
                 continue;
             };
             if !mine.claims_same_login(theirs) {
@@ -699,7 +712,7 @@ impl State {
                     because: Contradiction::Disputed,
                 });
             }
-            if let (Some(mine), Some(theirs)) = (&account.snapshot, &other.snapshot)
+            if let (Some(mine), Some(theirs)) = (&account.usage().snapshot, &other.usage().snapshot)
                 && mine.separate_allowance(theirs, (self.now_ms / 1000) as i64)
             {
                 return Some(LoginConflict::Contradicted {
@@ -727,6 +740,7 @@ impl State {
 
     fn reported_login_label(&self, account: &AccountState) -> String {
         let reported = account
+            .usage()
             .identity
             .as_ref()
             .and_then(|identity| identity.email.as_deref())
@@ -744,7 +758,7 @@ impl State {
         Some(Action::UseReportedLogin {
             id: account.id.clone(),
             owner: account.owner,
-            identity: account.identity.clone()?,
+            identity: account.usage().identity.clone()?,
             expected: self.registry.find(account.account.registry_key()?)?.clone(),
         })
     }
@@ -768,12 +782,13 @@ impl State {
         if !self.login_trusted(account) {
             return None;
         }
-        let identity = account.identity.as_ref()?;
+        let identity = account.usage().identity.as_ref()?;
         self.of(account.account.provider)
             .filter(|other| {
                 other.id != account.id
                     && !other.account.is_brokered()
                     && other
+                        .usage()
                         .identity
                         .as_ref()
                         .is_some_and(|known| identity.same_login(known))
@@ -849,7 +864,7 @@ impl State {
     /// starting at once would only compete for the same machine.
     fn provider_busy(&self, provider: Provider, except: &AccountId, now: Millis) -> bool {
         self.of(provider)
-            .any(|account| &account.id != except && account.schedule.in_flight(now))
+            .any(|account| &account.id != except && account.schedule().in_flight(now))
     }
 
     /// The discovery owns CLI presence even when a row has cached usage.
@@ -868,27 +883,13 @@ impl State {
                 continue;
             };
             let provider = state.account.provider;
-            // A device snapshot confirms CLI presence. A usage answer still
-            // owns account presence while that CLI stays installed.
-            if from_device
-                && restored.present
-                && state.snapshot.is_some()
-                && self.installed.get(&provider) == Some(&true)
-            {
+            let retain_presence = from_device && self.installed.get(&provider) == Some(&true);
+            if !state.probe.discover(
+                restored.present,
+                installed.get(&provider).copied(),
+                retain_presence,
+            ) {
                 continue;
-            }
-            if !state.present && restored.present {
-                state.invalidate_usage();
-            }
-            state.present = restored.present;
-            let absent = format!(
-                "{} is not installed",
-                probe::cli_name(state.account.provider)
-            );
-            if installed.get(&state.account.provider) == Some(&false) {
-                state.failure = Some(absent);
-            } else if state.failure.as_ref() == Some(&absent) {
-                state.failure = None;
             }
             if !restored.present && self.popover.as_ref() == Some(&restored.id) {
                 self.popover = None;
@@ -903,21 +904,12 @@ impl State {
             let Some(state) = self.account_mut(&restored.id) else {
                 continue;
             };
-            state.absent_since = (!restored.present).then(now_ms);
-            // A probe that answered first knows better than the load.
-            if state.snapshot.is_some() {
-                continue;
-            }
-            state.present = restored.present;
-            if let Some(entry) = restored.entry.filter(|_| restored.present) {
-                let mut snapshot = entry.snapshot;
-                snapshot.source = UsageSource::Cache;
-                state.schedule.observe(snapshot.observed_at);
-                state.inventory_observed_at = Some(entry.inventory_observed_at.unwrap_or(0));
-                state.identity = entry.identity;
-                state.snapshot = Some(snapshot);
-            }
-            if !restored.present && self.popover.as_ref() == Some(&restored.id) {
+            if state
+                .probe
+                .restore(restored.present, restored.entry, now_ms())
+                && !restored.present
+                && self.popover.as_ref() == Some(&restored.id)
+            {
                 self.popover = None;
             }
         }
@@ -936,8 +928,7 @@ impl State {
                 self.omp.problem = Some(message.clone());
                 for state in &mut self.accounts {
                     if state.account.is_brokered() {
-                        state.schedule.fail(now);
-                        state.failure = Some(message.clone());
+                        state.probe.brokered_failure(message.clone(), now);
                     }
                 }
                 return;
@@ -953,10 +944,9 @@ impl State {
             let Some(state) = self.account_mut(&brokered.account.id()) else {
                 continue;
             };
-            state.schedule.succeed(brokered.snapshot.observed_at);
-            state.identity = Some(brokered.identity);
-            state.snapshot = Some(brokered.snapshot);
-            state.failure = None;
+            state
+                .probe
+                .brokered_answer(brokered.identity, brokered.snapshot);
         }
     }
 
@@ -993,7 +983,7 @@ impl State {
             && (self
                 .catalog(provider)
                 .is_some_and(|catalog| !catalog.models.is_empty())
-                || self.of(provider).any(|account| account.present))
+                || self.of(provider).any(|account| account.usage().present))
     }
 
     /// Takes what the provider listed using the same rules as the shared cache.
@@ -1021,9 +1011,9 @@ impl State {
                 Some((
                     state.account.clone(),
                     Entry {
-                        identity: state.identity.clone(),
-                        snapshot: state.snapshot.clone()?,
-                        inventory_observed_at: state.inventory_observed_at,
+                        identity: state.usage().identity.clone(),
+                        snapshot: state.usage().snapshot.clone()?,
+                        inventory_observed_at: state.probe.inventory_observed_at(),
                     },
                 ))
             })
@@ -1045,7 +1035,9 @@ impl State {
         self.accounts
             .iter()
             .filter(|account| account.account.is_system())
-            .filter_map(|account| Some((account.account.provider, account.identity.clone()?)))
+            .filter_map(|account| {
+                Some((account.account.provider, account.usage().identity.clone()?))
+            })
             .collect()
     }
 }
@@ -1140,74 +1132,12 @@ pub(super) fn chip_id(provider: Provider) -> widget::Id {
     widget::Id::new(format!("account.chip.{provider:?}"))
 }
 
-/// One admitted probe, separate from the home/login row's owner. Its private
-/// allocation stays alive in every delayed or duplicate callback, so a later
-/// admission cannot reissue its identity. This never crosses a wire or cache.
-#[derive(Debug, Clone)]
-pub struct ProbeTicket {
-    identity: std::sync::Arc<()>,
-    force: bool,
-    limit_identity: Option<Option<Identity>>,
-    plan_invalidated: Option<u64>,
-    usage_generation: u64,
-    codex_plan_update: Option<CodexPlanUpdate>,
-}
-
-/// A plan notification that a running inventory read may still verify.
-#[derive(Debug, Clone)]
-struct CodexPlanUpdate {
-    generation: u64,
-    observed_at: Millis,
-    plan: String,
-}
-
-impl ProbeTicket {
-    fn new(force: bool) -> Self {
-        Self {
-            identity: std::sync::Arc::new(()),
-            force,
-            limit_identity: None,
-            plan_invalidated: None,
-            usage_generation: 0,
-            codex_plan_update: None,
-        }
-    }
-
-    pub(super) fn same(&self, other: &Self) -> bool {
-        std::sync::Arc::ptr_eq(&self.identity, &other.identity)
-    }
-}
-
 struct AccountState {
     /// Replacements get a new owner even when a home changes back to its old path.
     owner: u64,
     account: Account,
     id: AccountId,
-    /// Whether the account has anything to report: its CLI is installed and
-    /// its home exists. An absent system account gets no chip, because most
-    /// people use one of the two CLIs rather than both.
-    present: bool,
-    /// When the latest discovery found the CLI or home missing. Live usage
-    /// from a conversation that is still running cannot overrule that
-    /// finding; only a later discovery, or a probe started after it that
-    /// reached the CLI, can.
-    absent_since: Option<Millis>,
-    identity: Option<Identity>,
-    snapshot: Option<UsageSnapshot>,
-    inventory_observed_at: Option<Millis>,
-    usage_invalidated: bool,
-    usage_generation: u64,
-    /// Latest observed Codex auth mode and when it was reported.
-    codex_auth_mode: Option<(Millis, bool)>,
-    /// Latest accepted plan from a login notification.
-    codex_login_plan_observed_at: Option<Millis>,
-    /// A login or auth-mode change fences reports from the previous login.
-    codex_login_changed_at: Option<Millis>,
-    schedule: Schedule,
-    pending_probe: Option<ProbeTicket>,
-    /// Why the latest probe produced nothing, while the figures on screen
-    /// are older than that attempt.
-    failure: Option<String>,
+    probe: ProbeOwner,
     /// A probe that came due while another account of the same provider was
     /// being probed, and starts once that one answers.
     queued: Option<Trigger>,
@@ -1215,21 +1145,9 @@ struct AccountState {
     limit_refresh_identity: Option<Option<Identity>>,
     limit_wake: Option<(u64, Millis)>,
     next_limit_wake: u64,
-    /// The login the account reported when the reader started signing it
-    /// in, while that sign-in is watched for.
-    signing_in_from: Option<Identity>,
     /// This window's explicit re-login intent lasts through its terminal,
     /// including browser handoffs that outlive the usual polling grace.
     sign_in_terminal: Option<TerminalId>,
-    /// Whether this window's sign-in terminal for the account has just
-    /// finished signing in, which the next probe records as settling any
-    /// disagreement between two records of its login (see
-    /// [`Identity::disputed_by`]).
-    settle_records: bool,
-    /// A Claude sign-in can replace profile metadata without changing the account ID.
-    /// Invalidate its shared cached profile before the next usage probe.
-    refresh_plan: bool,
-    plan_generation: u64,
     reset: resets::State,
 }
 
@@ -1240,260 +1158,47 @@ impl AccountState {
         self.owner = NEXT_ACCOUNT_OWNER.fetch_add(1, Ordering::Relaxed);
         self.reset.begin_sign_in();
         self.limit_refresh_identity = None;
-        self.inventory_observed_at = None;
         self.limit_wake = None;
         self.queued = None;
-        self.pending_probe = None;
-        self.schedule.abandon();
-        self.schedule.await_login(now);
-        self.signing_in_from = self.identity.clone();
-        self.invalidate_plan_profile();
-    }
-
-    fn invalidate_usage(&mut self) {
-        self.inventory_observed_at = None;
-        self.usage_invalidated = true;
-        self.usage_generation = self.usage_generation.wrapping_add(1);
-        self.schedule.invalidate();
-    }
-
-    fn invalidate_usage_for_codex_plan(&mut self, plan: String, observed_at: Millis) {
-        let prior = self.usage_generation;
-        self.invalidate_usage();
-        // The notification names a plan, so a forced read already in flight
-        // can still supply inventory if it verifies the plan and login.
-        // An intervening login or presence invalidation breaks that chain.
-        if let Some(ticket) = &mut self.pending_probe
-            && ticket.force
-            && (ticket.usage_generation == prior
-                || ticket
-                    .codex_plan_update
-                    .as_ref()
-                    .is_some_and(|update| update.generation == prior))
-        {
-            ticket.codex_plan_update = Some(CodexPlanUpdate {
-                generation: self.usage_generation,
-                observed_at,
-                plan,
-            });
-        }
-    }
-
-    fn expected_codex_plan(&self) -> Option<&CodexPlanUpdate> {
-        self.pending_probe
-            .as_ref()?
-            .codex_plan_update
-            .as_ref()
-            .filter(|update| update.generation == self.usage_generation)
-    }
-
-    fn codex_login_changed_after(&self, observed_at: Millis, now: Millis) -> bool {
-        self.codex_login_changed_at
-            .is_some_and(|seen| observed_after(seen, observed_at, now))
-    }
-
-    fn record_codex_probe_login(
-        &mut self,
-        snapshot: &UsageSnapshot,
-        identity: Option<&Identity>,
-        now: Millis,
-    ) {
-        let Some(chatgpt) = account::codex::verified_login_mode(Some(snapshot), identity) else {
-            return;
-        };
-        let observed_at = snapshot.observed_at;
-        let previous_mode =
-            account::codex::verified_login_mode(self.snapshot.as_ref(), self.identity.as_ref())
-                .or_else(|| self.snapshot.as_ref().map(account::codex::is_chatgpt_usage));
-        let latest_mode = self
-            .codex_auth_mode
-            .is_none_or(|(seen, _)| !observed_after(seen, observed_at, now));
-        if previous_mode.is_some_and(|mode| mode != chatgpt)
-            || self.snapshot.is_none() && snapshot.status == UsageStatus::NeedsLogin
-            || identity
-                .is_some_and(|reported| !same_usage_login(Some(reported), self.identity.as_ref()))
-            || latest_mode
-                && self
-                    .codex_auth_mode
-                    .is_some_and(|(_, mode)| mode != chatgpt)
-        {
-            self.codex_login_changed_at = Some(observed_at);
-        }
-        if latest_mode {
-            self.codex_auth_mode = Some((observed_at, chatgpt));
-        }
-    }
-
-    fn observe_codex_login(
-        &mut self,
-        login: account::codex::LoginUpdate,
-        observed_at: Millis,
-        now: Millis,
-    ) -> bool {
-        if self.codex_login_changed_after(observed_at, now) {
-            return false;
-        }
-        let auth_mode = self
-            .codex_auth_mode
-            .filter(|(seen, _)| *seen <= now.saturating_add(schedule::CLOCK_SLACK));
-        let mode_changed = auth_mode
-            .map(|(_, chatgpt)| chatgpt)
-            .or_else(|| self.snapshot.as_ref().map(account::codex::is_chatgpt_usage))
-            .is_some_and(|chatgpt| chatgpt != login.chatgpt);
-        let older_mode = auth_mode.is_some_and(|(seen, _)| observed_after(seen, observed_at, now));
-        if older_mode && mode_changed {
-            return false;
-        }
-        if !older_mode {
-            self.codex_auth_mode = Some((observed_at, login.chatgpt));
-        }
-        if mode_changed {
-            self.codex_login_changed_at = Some(observed_at);
-            self.invalidate_usage();
-            return true;
-        }
-        // A planless event advances only auth mode. A delayed event in the
-        // same login can still carry newer plan evidence.
-        if !login.chatgpt
-            || login.plan.is_none()
-            || self
-                .codex_login_plan_observed_at
-                .is_some_and(|seen| observed_after(seen, observed_at, now))
-            || self.snapshot.as_ref().is_some_and(|snapshot| {
-                account::codex::plan_is_newer(snapshot, Some(observed_at), now)
-            })
-        {
-            return false;
-        }
-        self.codex_login_plan_observed_at = Some(observed_at);
-        let plan_changed = self.expected_codex_plan().map_or_else(
-            || !login.describes(self.snapshot.as_ref(), self.identity.as_ref()),
-            |expected| {
-                login
-                    .plan
-                    .as_ref()
-                    .is_some_and(|plan| plan != &expected.plan)
-            },
-        );
-        if plan_changed && let Some(plan) = login.plan {
-            self.invalidate_usage_for_codex_plan(plan, observed_at);
-            return true;
-        }
-        false
-    }
-
-    /// Whether an accepted plan in a limits report contradicts what is known.
-    fn codex_plan_in_report(
-        &self,
-        report: &LiveReport,
-        observed_at: Millis,
-        now: Millis,
-    ) -> Option<bool> {
-        let LiveReport::CodexLimits(update) = report else {
-            return None;
-        };
-        let snapshot = self.snapshot.as_ref()?;
-        let plan = update.plan.as_deref()?;
-        if account::codex::plan_is_newer(snapshot, Some(observed_at), now) {
-            return None;
-        }
-        let previous = self
-            .expected_codex_plan()
-            .map(|update| update.plan.as_str())
-            .or(snapshot.plan.as_deref())
-            .or_else(|| self.identity.as_ref()?.plan.as_deref());
-        Some(previous.is_some_and(|previous| previous != plan))
-    }
-
-    fn invalidate_plan_profile(&mut self) {
-        if self.account.provider != Provider::Claude {
-            return;
-        }
-        self.refresh_plan = true;
-        self.plan_generation = self.plan_generation.wrapping_add(1);
-        if let Some(snapshot) = &mut self.snapshot {
-            snapshot.plan = None;
-            snapshot.plan_display_name = None;
-            snapshot.rate_limit_tier = None;
-        }
-        if let Some(identity) = &mut self.identity {
-            identity.plan = None;
-        }
+        self.probe.begin_sign_in(now);
     }
 
     fn new(account: Account) -> Self {
         Self {
             owner: NEXT_ACCOUNT_OWNER.fetch_add(1, Ordering::Relaxed),
             id: account.id(),
+            probe: ProbeOwner::new(account.clone()),
             account,
-            present: false,
-            absent_since: None,
-            identity: None,
-            snapshot: None,
-            inventory_observed_at: None,
-            usage_invalidated: false,
-            usage_generation: 0,
-            codex_auth_mode: None,
-            codex_login_plan_observed_at: None,
-            codex_login_changed_at: None,
-            schedule: Schedule::default(),
-            pending_probe: None,
-            failure: None,
             queued: None,
             limit_refresh_identity: None,
             limit_wake: None,
             next_limit_wake: 0,
-            signing_in_from: None,
             sign_in_terminal: None,
-            settle_records: false,
-            refresh_plan: false,
-            plan_generation: 0,
             reset: resets::State::default(),
         }
     }
 
     #[cfg(test)]
-    fn start_probe(&mut self, trigger: Trigger, now: Millis) -> ProbeTicket {
-        self.start_probe_force(trigger, now, false)
+    fn start_probe(&mut self, trigger: Trigger, now: Millis) -> Request {
+        self.probe.start_for_test(trigger, now)
     }
 
-    fn start_probe_force(&mut self, trigger: Trigger, now: Millis, full_due: bool) -> ProbeTicket {
-        let mut ticket = ProbeTicket::new(
-            full_due
-                || matches!(trigger, Trigger::Manual | Trigger::Limit)
-                || self.schedule.awaiting_login(now),
-        );
-        ticket.usage_generation = self.usage_generation;
-        if trigger == Trigger::Limit {
-            ticket.limit_identity = Some(self.identity.clone());
-        }
-        self.pending_probe = Some(ticket.clone());
-        self.schedule.start(trigger, now);
-        ticket
+    fn usage(&self) -> &Usage {
+        self.probe.usage()
     }
 
-    fn consume_probe(&mut self, owner: u64, ticket: &mut ProbeTicket) -> bool {
-        if self.owner != owner
-            || !self
-                .pending_probe
-                .as_ref()
-                .is_some_and(|pending| pending.same(ticket))
-        {
-            return false;
-        }
-        ticket.codex_plan_update = self
-            .pending_probe
-            .take()
-            .and_then(|pending| pending.codex_plan_update);
-        if ticket.limit_identity.as_ref().is_some_and(|expected| {
-            expected
-                .as_ref()
-                .is_some_and(|identity| !same_usage_login(Some(identity), self.identity.as_ref()))
-        }) {
-            self.schedule.abandon();
-            return false;
-        }
-        true
+    fn schedule(&self) -> &Schedule {
+        self.probe.schedule()
+    }
+
+    #[cfg(test)]
+    fn usage_for_test(&mut self) -> &mut Usage {
+        self.probe.usage_for_test()
+    }
+
+    #[cfg(test)]
+    fn schedule_for_test(&mut self) -> &mut Schedule {
+        self.probe.schedule_for_test()
     }
 
     fn name(&self) -> &'static str {
@@ -1501,24 +1206,27 @@ impl AccountState {
     }
 
     fn plan(&self) -> Option<String> {
-        if self.refresh_plan {
+        if self.probe.profile_pending() {
             return None;
         }
         let subscription = self
+            .usage()
             .snapshot
             .as_ref()
             .and_then(|snapshot| snapshot.plan.as_deref())
-            .or_else(|| self.identity.as_ref()?.plan.as_deref())
+            .or_else(|| self.usage().identity.as_ref()?.plan.as_deref())
             .map(account::plan_label);
         if self.account.provider != Provider::Claude {
             return subscription;
         }
         account::claude::plan_name(
             subscription.as_deref(),
-            self.snapshot
+            self.usage()
+                .snapshot
                 .as_ref()
                 .and_then(|snapshot| snapshot.plan_display_name.as_deref()),
-            self.snapshot
+            self.usage()
+                .snapshot
                 .as_ref()
                 .and_then(|snapshot| snapshot.rate_limit_tier.as_deref()),
         )
@@ -1526,6 +1234,7 @@ impl AccountState {
 
     fn plan_tooltip(&self) -> Option<RichTip<'static>> {
         let tier = self
+            .usage()
             .snapshot
             .as_ref()
             .and_then(|snapshot| snapshot.rate_limit_tier.as_deref())
@@ -1544,7 +1253,8 @@ impl AccountState {
             .registry_key()
             .and_then(|key| registry.find(key)?.email.as_deref())
             .or_else(|| {
-                self.identity
+                self.usage()
+                    .identity
                     .as_ref()
                     .and_then(|identity| identity.email.as_deref())
             })
@@ -1553,7 +1263,7 @@ impl AccountState {
     /// The window a summary of this account leads with, while its figures
     /// are figures rather than a state.
     fn headline(&self) -> Option<&UsageWindow> {
-        let snapshot = self.snapshot.as_ref()?;
+        let snapshot = self.usage().snapshot.as_ref()?;
         matches!(
             snapshot.status,
             UsageStatus::Ok | UsageStatus::Warning | UsageStatus::Limited
@@ -1564,15 +1274,15 @@ impl AccountState {
 
     fn selection_window(&self) -> Option<&UsageWindow> {
         self.headline()?;
-        selection_window(self.snapshot.as_ref()?)
+        selection_window(self.usage().snapshot.as_ref()?)
     }
 
     /// Urgency follows consumed allowance, independent of the display mode.
     /// Old figures and failed checks must not look like current warnings.
     fn usage_tone(&self, window: &UsageWindow, now: Millis) -> ChipTone {
-        match &self.snapshot {
+        match &self.usage().snapshot {
             Some(snapshot)
-                if self.failure.is_none()
+                if self.usage().failure.is_none()
                     && !is_stale(snapshot, now)
                     && matches!(
                         snapshot.status,
@@ -1712,12 +1422,7 @@ pub enum Action {
         restored: Vec<Restored>,
         installed: BTreeMap<Provider, bool>,
     },
-    Probed {
-        owner: u64,
-        id: AccountId,
-        ticket: ProbeTicket,
-        outcome: Outcome,
-    },
+    ProbeFinished(Reply),
     /// Omp's usage record was read.
     OmpRead(History),
     Refresh(AccountId),
@@ -1965,78 +1670,11 @@ fn restore(
         .collect()
 }
 
-/// Whether figures observed at `observed_at` still describe the account at
-/// `now`: they are recent, and no window has reset since they were read.
-fn merge_complete_inventory(
-    current: &mut UsageSnapshot,
-    full: &UsageSnapshot,
-    now: Millis,
-    retain_window: impl Fn(&UsageWindow) -> bool,
-) {
-    current.merge_reset_inventory(full, now, retain_window);
-    current.ordinary_usage_allowed = current
-        .ordinary_usage_allowed
-        .or(full.ordinary_usage_allowed);
-    if current.credits.is_none() {
-        current.credits.clone_from(&full.credits);
-    }
-    if current.plan.is_none() {
-        current.plan.clone_from(&full.plan);
-        current.codex_plan_observed_at = full.codex_plan_observed_at;
-    }
-    if current.plan_display_name.is_none() {
-        current
-            .plan_display_name
-            .clone_from(&full.plan_display_name);
-    }
-    if current.rate_limit_tier.is_none() {
-        current.rate_limit_tier.clone_from(&full.rate_limit_tier);
-    }
-    if current.ordinary_usage_allowed == Some(false)
-        && matches!(
-            current.status,
-            UsageStatus::Ok | UsageStatus::Warning | UsageStatus::Limited
-        )
-    {
-        current.status = UsageStatus::Limited;
-    }
-}
-
-fn observed_after(seen: Millis, observed_at: Millis, now: Millis) -> bool {
-    seen > observed_at && seen <= now.saturating_add(schedule::CLOCK_SLACK)
-}
-
-/// Whether two observations may share usage and reset inventory. Plan
-/// metadata can change between them. A reported organization must agree on
-/// both sides because its limits and resets are scoped to that organization.
-fn same_usage_login(left: Option<&Identity>, right: Option<&Identity>) -> bool {
-    left == right
-        || (account::resets::may_act_for(left, right) && account::resets::may_act_for(right, left))
-}
-
 fn is_stale(snapshot: &UsageSnapshot, now: Millis) -> bool {
     if now.saturating_sub(snapshot.observed_at) > schedule::DISPLAY_STALE_AFTER {
         return true;
     }
     reset_since(snapshot, now)
-}
-
-/// Whether a window reset between the observation and `now`, which makes
-/// its figure wrong however recent the observation is.
-fn reset_since(snapshot: &UsageSnapshot, now: Millis) -> bool {
-    snapshot
-        .windows
-        .iter()
-        .any(|window| window_reset_since(window, snapshot.observed_at, now))
-}
-
-/// Whether `window` reset between its observation at `observed_at` and `now`.
-fn window_reset_since(window: &UsageWindow, observed_at: Millis, now: Millis) -> bool {
-    window
-        .resets_at
-        .and_then(|seconds| u64::try_from(seconds).ok())
-        .map(|seconds| seconds.saturating_mul(1_000))
-        .is_some_and(|reset| reset > observed_at && reset <= now)
 }
 
 /// One account usage figure: its label and gauge always describe the same
@@ -2292,7 +1930,7 @@ fn preview_chips(
     let Some(selected) = selected else {
         return vec![chip(account, name, now, mode)];
     };
-    let Some(snapshot) = &account.snapshot else {
+    let Some(snapshot) = &account.usage().snapshot else {
         return vec![chip(account, name, now, mode)];
     };
     if !matches!(
@@ -2415,8 +2053,8 @@ fn chip_with_window(
     window_of: impl Fn(&UsageSnapshot) -> Option<&UsageWindow>,
     mode: AccountUsageDisplay,
 ) -> Chip {
-    let Some(snapshot) = &account.snapshot else {
-        return match &account.failure {
+    let Some(snapshot) = &account.usage().snapshot else {
+        return match &account.usage().failure {
             // Whether an ACP agent is signed in is not known, which its
             // popover offers to settle with Sign in.
             Some(failure) if account.account.provider.speaks_acp() => Chip {
@@ -2478,7 +2116,7 @@ fn chip_with_window(
                 }
                 .into(),
                 usage_fraction: None,
-                tone: if is_stale(snapshot, now) || account.failure.is_some() {
+                tone: if is_stale(snapshot, now) || account.usage().failure.is_some() {
                     ChipTone::Stale
                 } else {
                     ChipTone::Attention
@@ -2580,7 +2218,7 @@ fn chip_with_window(
             }
             // The row greys these figures once a check fails; the status bar
             // says the same rather than presenting them as current.
-            if let Some(failure) = &account.failure {
+            if let Some(failure) = &account.usage().failure {
                 tooltip = tooltip.error(format!("Last check failed: {failure}"));
             }
             let tone = account.usage_tone(window, now);
@@ -2678,7 +2316,7 @@ fn account_gauge(
     now: Millis,
     mode: AccountUsageDisplay,
 ) -> Option<AccountGauge> {
-    let snapshot = account.snapshot.as_ref()?;
+    let snapshot = account.usage().snapshot.as_ref()?;
     if !matches!(
         snapshot.status,
         UsageStatus::Ok | UsageStatus::Warning | UsageStatus::Limited
@@ -2702,7 +2340,7 @@ fn account_gauge(
     let old = now.saturating_sub(snapshot.observed_at) > schedule::DISPLAY_STALE_AFTER;
     // Every window refilled since the check leaves no current figure: they
     // are as good as unused, but only the next check can say so.
-    let stale = old || account.failure.is_some() || (lead.is_none() && !limited);
+    let stale = old || account.usage().failure.is_some() || (lead.is_none() && !limited);
     if lead.is_none() && !limited && !any_refilled {
         return None;
     }
@@ -2785,7 +2423,7 @@ fn account_gauge(
             TipTone::Secondary,
         ));
     }
-    if let Some(failure) = &account.failure {
+    if let Some(failure) = &account.usage().failure {
         notes.push((format!("Last check failed: {failure}"), TipTone::Error));
     }
     let (fraction, mut label) = match lead {
@@ -3247,7 +2885,7 @@ impl ProviderChoices {
                 choices.system_exports_home = launch_home(&account.account).is_some();
             }
             let listed = state.listed(account);
-            if listed && account.present {
+            if listed && account.usage().present {
                 choices.present += 1;
             }
             let mut detail = Vec::new();
@@ -3259,7 +2897,7 @@ impl ProviderChoices {
             let tone = window.map_or(ChipTone::Stale, |window| {
                 account.usage_tone(window, state.now_ms)
             });
-            match (&account.snapshot, &usage) {
+            match (&account.usage().snapshot, &usage) {
                 (_, Some(figure)) => detail.push(figure.text.clone()),
                 (Some(snapshot), None) if snapshot.status == UsageStatus::NeedsLogin => {
                     detail.push("Signed out".into())
@@ -3277,7 +2915,7 @@ impl ProviderChoices {
                 tone,
                 gauge: account_gauge(account, state.now_ms, display),
                 listed,
-                present: account.present,
+                present: account.usage().present,
                 system,
                 conflict_free: state.login_conflict(account).is_none(),
             });
@@ -3973,7 +3611,7 @@ impl Cagents {
         };
         let now = now_ms();
         if let Some(state) = self.account_ui.account_mut(&id) {
-            state.limit_refresh_identity = Some(state.identity.clone());
+            state.limit_refresh_identity = Some(state.usage().identity.clone());
             if state.queued != Some(Trigger::Manual) {
                 state.queued = Some(Trigger::Limit);
             }
@@ -4041,7 +3679,7 @@ impl Cagents {
             return None;
         }
         let deadline = state
-            .schedule
+            .schedule()
             .limit_ready_at(now)
             .filter(|deadline| *deadline > now)?;
         if state
@@ -4107,7 +3745,7 @@ impl Cagents {
                 .as_ref()
                 .is_some_and(|expected| {
                     expected.as_ref().is_none_or(|identity| {
-                        same_usage_login(Some(identity), state.identity.as_ref())
+                        same_usage_login(Some(identity), state.usage().identity.as_ref())
                     })
                 })
             {
@@ -4149,99 +3787,41 @@ impl Cagents {
         }
         let busy = self.account_ui.provider_busy(provider, id, now);
         let state = self.account_ui.account_mut(id)?;
-        // Figures from before a reset are wrong however recent they are, so
-        // they are refreshed as eagerly as on the reader's return.
-        let trigger = match trigger {
-            Trigger::Tick
-                if state
-                    .snapshot
-                    .as_ref()
-                    .is_some_and(|snapshot| reset_since(snapshot, now)) =>
-            {
-                Trigger::Focus
-            }
-            trigger => trigger,
-        };
-        let full_observed = matches!(provider, Provider::Claude | Provider::Codex)
-            .then_some(state.inventory_observed_at)
-            .flatten();
-        let periodic = matches!(trigger, Trigger::Tick | Trigger::Focus);
-        let refresh_interval = schedule::refresh_interval(provider, state.snapshot.as_ref());
-        let admitted = if periodic && state.usage_invalidated {
-            // Explicit invalidation is stronger than either observation clock;
-            // zero gives it no usable age while preserving focus/backoff gates.
-            state
-                .schedule
-                .should_probe_full(trigger, now, focused, 0, refresh_interval)
-        } else if periodic && let Some(observed) = full_observed {
-            state
-                .schedule
-                .should_probe_full(trigger, now, focused, observed, refresh_interval)
-        } else {
-            state.schedule.should_probe(trigger, now, focused)
-        };
-        if !admitted {
-            if periodic
-                && focused
-                && state.usage_invalidated
-                && state.schedule.in_flight(now)
-                && !matches!(state.queued, Some(Trigger::Manual | Trigger::Limit))
-            {
-                state.queued = Some(if state.queued == Some(Trigger::Focus) {
-                    Trigger::Focus
-                } else {
-                    trigger
+        let request = match state.probe.admit(trigger, now, focused, busy) {
+            Admission::Idle => return None,
+            Admission::RetryLimit => return self.arm_limit_wake(id, now),
+            Admission::Queue(trigger) => {
+                state.queued = Some(match (state.queued, trigger) {
+                    (Some(Trigger::Manual), _) | (_, Trigger::Manual) => Trigger::Manual,
+                    (Some(Trigger::Limit), _) | (_, Trigger::Limit) => Trigger::Limit,
+                    (Some(Trigger::Focus), _) | (_, Trigger::Focus) => Trigger::Focus,
+                    _ => Trigger::Tick,
                 });
+                return None;
             }
-            return if trigger == Trigger::Limit {
-                self.arm_limit_wake(id, now)
-            } else {
-                None
-            };
-        }
-        if busy {
-            state.queued = Some(match (state.queued, trigger) {
-                (Some(Trigger::Manual), _) | (_, Trigger::Manual) => Trigger::Manual,
-                (Some(Trigger::Limit), _) | (_, Trigger::Limit) => Trigger::Limit,
-                (Some(Trigger::Focus), _) | (_, Trigger::Focus) => Trigger::Focus,
-                _ => Trigger::Tick,
-            });
-            return None;
-        }
+            Admission::Read(request) => request,
+        };
         state.queued = None;
         state.limit_wake = None;
-        // The cache is only as fresh as the last probe, which is exactly
-        // what a reader asking again, or signing in, is trying to get past.
-        let threshold = schedule::periodic_threshold(trigger, refresh_interval);
-        let full_due = state.usage_invalidated
-            || periodic
-                && full_observed.is_some_and(|at| {
-                    at > now.saturating_add(schedule::CLOCK_SLACK)
-                        || now.saturating_sub(at) >= threshold
-                });
-        let ticket = state.start_probe_force(trigger, now, full_due);
-        let force = ticket.force;
-        if trigger == Trigger::Limit || trigger == Trigger::Manual {
+        let trigger = request.trigger();
+        if matches!(trigger, Trigger::Limit | Trigger::Manual) {
             state.limit_refresh_identity = None;
         }
-        let account = state.account.clone();
-        let id = state.id.clone();
-        let owner = state.owner;
-        let login_changed = state.refresh_plan;
-        let plan_generation = state.plan_generation;
+        let account = request.account().clone();
+        let force = request.force();
+        let login_changed = request.refresh_profile();
         let invalidate_plan = login_changed
             .then(|| cache.clone().zip(account.cache_key()))
             .flatten();
         // Only the system Claude login can have a second record, and only
         // while it exports no home of its own (as the probe reads it).
-        let settle = (std::mem::take(&mut state.settle_records)
+        let settle = (request.record_finished_login()
             && account.provider == Provider::Claude
             && matches!(account.home, account::AccountHome::System)
             && account.launch_home().is_none())
         .then(|| cache.clone().zip(account.cache_key()))
         .flatten();
         let probe = cosmic::task::future(async move {
-            let mut ticket = ticket;
             if !crate::device::is_remote()
                 && let Some((cache, key)) = invalidate_plan
             {
@@ -4250,18 +3830,13 @@ impl Cagents {
                     .map_err(|error| error.to_string())
                     .and_then(|result| result.map_err(|error| error.to_string()));
                 if let Err(error) = invalidated {
-                    return Message::AccountUi(Action::Probed {
-                        owner,
-                        id,
-                        ticket,
-                        outcome: Outcome::Failed(format!(
-                            "The signed-in account’s plan could not be refreshed: {error}"
-                        )),
-                    });
+                    let outcome = Outcome::Failed(format!(
+                        "The signed-in account’s plan could not be refreshed: {error}"
+                    ));
+                    return Message::AccountUi(Action::ProbeFinished(
+                        request.answered(outcome, false),
+                    ));
                 }
-            }
-            if login_changed && !crate::device::is_remote() {
-                ticket.plan_invalidated = Some(plan_generation);
             }
             if let Some((cache, key)) = settle
                 && !crate::device::is_remote()
@@ -4298,23 +3873,16 @@ impl Cagents {
             } else {
                 probe::run(account, cache, force).await
             };
-            if login_changed
-                && crate::device::is_remote()
-                && matches!(outcome, Outcome::Answered { .. })
-            {
-                ticket.plan_invalidated = Some(plan_generation);
-            }
-            Message::AccountUi(Action::Probed {
-                owner,
-                id,
-                ticket,
-                outcome,
-            })
+            let profile_refreshed = login_changed
+                && (!crate::device::is_remote() || matches!(outcome, Outcome::Answered { .. }));
+            Message::AccountUi(Action::ProbeFinished(
+                request.answered(outcome, profile_refreshed),
+            ))
         });
         // The refresh control comes back the moment its debounce lifts,
         // rather than on whichever tick next reads the clock.
         let Some(ready_at) = state
-            .schedule
+            .schedule()
             .manual_ready_at()
             .filter(|_| trigger == Trigger::Manual)
         else {
@@ -4347,7 +3915,8 @@ impl Cagents {
                 .iter()
                 .filter(|state| state.account.is_brokered())
         };
-        if trigger == Trigger::Manual && !brokered().all(|state| state.schedule.manual_ready(now)) {
+        if trigger == Trigger::Manual && !brokered().all(|state| state.schedule().manual_ready(now))
+        {
             return None;
         }
         let read = self.start_omp_read()?;
@@ -4355,8 +3924,8 @@ impl Cagents {
         if trigger == Trigger::Manual {
             for state in &mut self.account_ui.accounts {
                 if state.account.is_brokered() {
-                    state.schedule.start(trigger, now);
-                    ready_at = ready_at.or(state.schedule.manual_ready_at());
+                    state.probe.start_brokered_read(now);
+                    ready_at = ready_at.or(state.schedule().manual_ready_at());
                 }
             }
         }
@@ -4414,77 +3983,17 @@ impl Cagents {
         };
         let now = now_ms();
         self.account_ui.now_ms = now;
-        let cli_not_absent = self.account_ui.installed.get(&provider) != Some(&false);
+        let installed = self.account_ui.cli_installed(provider);
         let Some(state) = self.account_ui.account_mut(&id) else {
             return Task::none();
         };
-        let mut observed = false;
-        let mut plan_observed = false;
-        let mut refresh = false;
-        for (mut report, observed_at) in reports {
-            if report.provider() != provider {
-                continue;
-            }
-            if let LiveReport::CodexLogin(login) = report {
-                refresh |= state.observe_codex_login(login, observed_at, now);
-                continue;
-            }
-            if let LiveReport::CodexLimits(update) = &mut report {
-                if state.codex_login_changed_after(observed_at, now) {
-                    continue;
-                }
-                if state
-                    .codex_login_plan_observed_at
-                    .is_some_and(|seen| observed_after(seen, observed_at, now))
-                {
-                    // A delayed limits report cannot replace a newer named expectation.
-                    update.plan = None;
-                }
-            }
-            let plan_changed = state.codex_plan_in_report(&report, observed_at, now);
-            let Some(snapshot) = state.snapshot.as_mut() else {
-                continue;
-            };
-            if report.apply_with_inventory(snapshot, observed_at, now, state.inventory_observed_at)
-            {
-                state.schedule.observe(snapshot.observed_at);
-                observed = true;
-            }
-            plan_observed |= plan_changed.is_some();
-            if plan_changed == Some(true)
-                && let Some(plan) = snapshot.plan.clone()
-            {
-                state.invalidate_usage_for_codex_plan(plan, observed_at);
-                refresh = true;
-            }
-        }
-        if observed {
-            // A running CLI can still report after discovery found its
-            // executable or home absent, and a report may have been buffered
-            // before then. Keep those figures without undoing discovery: only
-            // a fresh discovery restores presence it found missing.
-            if cli_not_absent && state.absent_since.is_none() {
-                state.present = true;
-                state.failure = None;
-            }
-            // A report about one model's allowance leaves a signed-out
-            // reading signed out, and the sign-in watch continues while the
-            // reading still says the account needs a login.
-            if !state.refresh_plan
-                && state
-                    .snapshot
-                    .as_ref()
-                    .is_some_and(|snapshot| snapshot.status != UsageStatus::NeedsLogin)
-            {
-                state.schedule.login_settled();
-            }
-        }
-        let save = if observed || plan_observed {
+        let effects = state.probe.report(reports, installed, now);
+        let save = if effects.save_usage {
             self.save_live(id.clone())
         } else {
             Task::none()
         };
-        let probe = if refresh && self.accounts_surface_visible() {
+        let probe = if effects.refresh && self.accounts_surface_visible() {
             self.probe_account(&id, Trigger::Focus, now)
                 .unwrap_or_else(Task::none)
         } else {
@@ -4821,12 +4330,7 @@ impl Cagents {
                 let drafts = self.move_drafts_off_missing_providers();
                 Task::batch([self.probe_after_discovery(), drafts])
             }
-            Action::Probed {
-                owner,
-                id,
-                ticket,
-                outcome,
-            } => self.account_probed(id, owner, ticket, outcome),
+            Action::ProbeFinished(reply) => self.account_probed(reply),
             Action::OmpRead(history) => {
                 let now = now_ms();
                 self.account_ui.now_ms = now;
@@ -4942,7 +4446,7 @@ impl Cagents {
                 let Some(account) = self.account_ui.account(&id) else {
                     return Task::none();
                 };
-                let Some(snapshot) = account.snapshot.as_ref() else {
+                let Some(snapshot) = account.usage().snapshot.as_ref() else {
                     return Task::none();
                 };
                 let provider = account.account.provider;
@@ -5011,7 +4515,7 @@ impl Cagents {
                     return Task::none();
                 };
                 if state.owner != owner
-                    || state.identity.as_ref() != Some(&identity)
+                    || state.usage().identity.as_ref() != Some(&identity)
                     || state.account.registry_key() != Some(expected.key)
                     || self.account_ui.registry.find(expected.key) != Some(&expected)
                     || !expected.conflicts_with(&identity)
@@ -5539,280 +5043,42 @@ impl Cagents {
         }
     }
 
-    fn account_probed(
-        &mut self,
-        id: AccountId,
-        owner: u64,
-        mut ticket: ProbeTicket,
-        mut outcome: Outcome,
-    ) -> Task<Message> {
-        if !self
-            .account_ui
-            .account_mut(&id)
-            .is_some_and(|state| state.consume_probe(owner, &mut ticket))
-        {
-            return Task::none();
-        }
-        if let Some(state) = self.account_ui.account_mut(&id)
-            && ticket.plan_invalidated == Some(state.plan_generation)
-        {
-            state.refresh_plan = false;
-        }
-        let provider = self
-            .account_ui
-            .account(&id)
-            .expect("owner checked")
-            .account
-            .provider;
-        if self.account_ui.installed.get(&provider) == Some(&false) {
-            // Discovery completed after this probe prepared its executable.
-            // Keep the last history and explicit absence instead of reviving it.
-            if let Some(state) = self.account_ui.account_mut(&id) {
-                state.schedule.abandon();
-                state.queued = None;
-            }
-            return Task::none();
-        }
-        let now = now_ms();
-        self.refresh_login_watch(&id, now);
-        self.account_ui.now_ms = now;
-        if self.account_ui.account(&id).is_some_and(|state| {
-            state.refresh_plan && ticket.plan_invalidated != Some(state.plan_generation)
-        }) && let Outcome::Answered {
-            identity, snapshot, ..
-        } = &mut outcome
-        {
-            // Completion may have changed the login while this older read
-            // was in flight. Its quota can remain useful history; its profile
-            // must wait for the new generation's verified read.
-            snapshot.plan = None;
-            snapshot.plan_display_name = None;
-            snapshot.rate_limit_tier = None;
-            if let Some(identity) = identity {
-                identity.plan = None;
-            }
-        }
-        // The probe cached what its CLI listed itself.
-        if let Outcome::Answered { catalog, .. } = &mut outcome
-            && let Some(catalog) = catalog.take()
-            && let Some(state) = self.account_ui.account(&id)
-        {
-            let provider = state.account.provider;
-            if self.account_ui.take_catalog(provider, catalog, now) {
-                self.refresh_chat_drafts();
-            }
-        }
-        let Some(state) = self.account_ui.account_mut(&id) else {
+    fn account_probed(&mut self, reply: Reply) -> Task<Message> {
+        let id = reply.account_id().clone();
+        let Some(state) = self.account_ui.account(&id) else {
             return Task::none();
         };
         let provider = state.account.provider;
-        let started = state.schedule.started();
-        let mut learned = None;
-        let mut merged_inventory = false;
-        let mut replaces_unidentified_usage = false;
-        let mut verified_codex_login = false;
-        if provider == Provider::Codex
-            && let Outcome::Answered {
-                identity, snapshot, ..
-            } = &outcome
-        {
-            if state.codex_login_changed_after(snapshot.observed_at, now) {
-                // The two RPCs can straddle a login change. A later identity
-                // cannot verify quotas collected before the boundary.
-                outcome = Outcome::Busy;
-            } else {
-                let unidentified =
-                    account::codex::has_unidentified_usage(snapshot, identity.as_ref());
-                let current_unidentified = state.snapshot.as_ref().is_some_and(|current| {
-                    account::codex::has_unidentified_usage(current, state.identity.as_ref())
-                });
-                replaces_unidentified_usage = current_unidentified
-                    && account::codex::verified_login_mode(Some(snapshot), identity.as_ref())
-                        .is_some();
-                if unidentified
-                    && account::codex::verified_login_mode(
-                        state.snapshot.as_ref(),
-                        state.identity.as_ref(),
-                    )
-                    .is_some()
-                {
-                    outcome = Outcome::Failed("Codex could not read usage just now".into());
-                } else {
-                    verified_codex_login =
-                        account::resets::may_act_for(identity.as_ref(), identity.as_ref())
-                            && same_usage_login(identity.as_ref(), state.identity.as_ref());
-                }
-            }
-        }
-        let conflicting_codex_plan = match (&outcome, state.snapshot.as_ref()) {
-            (Outcome::Answered { snapshot, .. }, Some(current))
-                if verified_codex_login
-                    && account::codex::plan_is_newer(
-                        current,
-                        snapshot.codex_plan_observed_at,
-                        now,
-                    ) =>
-            {
-                snapshot
-                    .plan
-                    .as_ref()
-                    .is_some_and(|plan| current.plan.as_ref() != Some(plan))
-            }
-            _ => false,
+        let installed = self.account_ui.cli_installed(provider);
+        let watch = self.login_watch(&id);
+        let now = now_ms();
+        let state = self.account_ui.account_mut(&id).expect("account checked");
+        let Some(completion) = state.probe.complete(reply, installed, watch, now) else {
+            return Task::none();
         };
-        let verified_codex_plan = ticket.codex_plan_update.as_ref().is_some_and(|update| {
-            let Outcome::Answered {
-                identity: Some(identity),
-                snapshot,
-                ..
-            } = &outcome
-            else {
-                return false;
-            };
-            let account_plan = identity.plan.as_deref();
-            let usage_plan = snapshot.plan.as_deref();
-            update.generation == state.usage_generation
-                && snapshot.codex_plan_observed_at.is_some_and(|at| {
-                    at >= update.observed_at
-                        || update.observed_at > now.saturating_add(schedule::CLOCK_SLACK)
-                })
-                && account::codex::is_chatgpt_usage(snapshot)
-                && verified_codex_login
-                && account_plan.or(usage_plan) == Some(update.plan.as_str())
-                && usage_plan.is_none_or(|reported| reported == update.plan)
-        });
-        let inventory_current = !conflicting_codex_plan
-            && (ticket.usage_generation == state.usage_generation || verified_codex_plan);
-        if conflicting_codex_plan && !state.usage_invalidated {
-            state.invalidate_usage();
+        let Completion::Applied(effects) = completion else {
+            state.queued = None;
+            return Task::none();
+        };
+        if effects.clear_login_terminal {
+            state.sign_in_terminal = None;
         }
-        match outcome {
-            // A delayed probe or cached answer can predate live figures.
-            // Keep the newer reading unless its future stamp indicates that
-            // the clock was set back, as when accepting live reports.
-            Outcome::Answered {
-                identity, snapshot, ..
-            } if !replaces_unidentified_usage
-                && state.snapshot.as_ref().is_some_and(|current| {
-                    observed_after(current.observed_at, snapshot.observed_at, now)
-                }) =>
-            {
-                if ticket.force
-                    && inventory_current
-                    && (verified_codex_login
-                        || provider == Provider::Claude
-                            && same_usage_login(identity.as_ref(), state.identity.as_ref()))
-                    && state
-                        .inventory_observed_at
-                        .is_none_or(|observed| !observed_after(observed, snapshot.observed_at, now))
-                    && let Some(current) = state.snapshot.as_mut()
-                {
-                    // A later partial usage frame cannot erase fresh inventory
-                    // returned by this owner/login's forced complete reading.
-                    merge_complete_inventory(current, &snapshot, now, |_| true);
-                    account::codex::retain_newer_plan(current, &snapshot, now);
-                    if verified_codex_login && account::codex::is_chatgpt_usage(&snapshot) {
-                        state.record_codex_probe_login(&snapshot, identity.as_ref(), now);
-                    }
-                    state.inventory_observed_at = Some(snapshot.observed_at);
-                    state.usage_invalidated = false;
-                    merged_inventory = true;
-                }
-                state.schedule.abandon();
-            }
-            Outcome::Answered {
-                identity,
-                mut snapshot,
-                ..
-            } => {
-                if provider == Provider::Claude
-                    && ticket.usage_generation == state.usage_generation
-                    && same_usage_login(identity.as_ref(), state.identity.as_ref())
-                    && let Some(current) = state.snapshot.as_ref()
-                {
-                    merged_inventory =
-                        snapshot.retain_newer_scoped_reset_usage(current, now, |_| true);
-                }
-                if verified_codex_login && let Some(current) = state.snapshot.as_ref() {
-                    merged_inventory =
-                        account::codex::retain_newer_plan(&mut snapshot, current, now);
-                }
-                if provider == Provider::Codex {
-                    state.record_codex_probe_login(&snapshot, identity.as_ref(), now);
-                }
-                // A changed identity confirms that the login attempt ended,
-                // but accepting that identity for this account is separate.
-                // The attempt ends once the home reports
-                // a login other than the one it had when they started it.
-                // Until then an answer is the home as it was, and the watch
-                // for the new login goes on - unless the home was signed
-                // out, when being signed in again, even to the same login,
-                // is that sign-in finishing.
-                let was_signed_out = state
-                    .snapshot
-                    .as_ref()
-                    .is_some_and(|current| current.status == UsageStatus::NeedsLogin);
-                let signed_in_here = state.schedule.awaiting_login(now)
-                    && identity.as_ref().is_some_and(|reported| {
-                        state
-                            .signing_in_from
-                            .as_ref()
-                            .is_none_or(|before| !before.same_login(reported))
-                    });
-                let unchanged_by_login =
-                    state.schedule.awaiting_login(now) && !signed_in_here && !was_signed_out;
-                state.schedule.succeed(snapshot.observed_at);
-                if inventory_current {
-                    state.inventory_observed_at = Some(snapshot.observed_at);
-                    state.usage_invalidated = false;
-                }
-                if snapshot.status != UsageStatus::NeedsLogin
-                    && !unchanged_by_login
-                    && !state.refresh_plan
-                {
-                    state.schedule.login_settled();
-                    state.signing_in_from = None;
-                    state.sign_in_terminal = None;
-                }
-                // Only a probe that started after discovery found the account
-                // missing, and then reached its CLI, shows it is back.
-                if snapshot.status != UsageStatus::Unavailable
-                    && state
-                        .absent_since
-                        .is_some_and(|absent| started.is_some_and(|started| started >= absent))
-                {
-                    state.absent_since = None;
-                }
-                state.present = state.absent_since.is_none()
-                    && (snapshot.status != UsageStatus::Unavailable || !state.account.is_system());
-                // A signed-out answer, or an identity lookup that failed this
-                // time, names nobody; the account last seen is still the one
-                // it is, or the one to sign back in to.
-                if identity.is_some() || snapshot.status == UsageStatus::Unavailable {
-                    state.identity = identity;
-                }
-                if let (Some(key), Some(identity)) =
-                    (state.account.registry_key(), state.identity.as_ref())
-                {
-                    learned = Some((key, identity.clone()));
-                }
-                state.snapshot = Some(*snapshot);
-                state.failure = None;
-            }
-            Outcome::Failed(message) => {
-                state.schedule.fail(now);
-                state.failure = Some(message);
-            }
-            Outcome::Busy => state.schedule.abandon(),
+        let present = state.probe.present();
+        let registry_key = state.account.registry_key();
+        self.account_ui.now_ms = now;
+        if let Some(catalog) = effects.catalog
+            && self.account_ui.take_catalog(provider, catalog, now)
+        {
+            self.refresh_chat_drafts();
         }
-        let present = state.present;
         if !present && self.account_ui.popover.as_ref() == Some(&id) {
             self.close_account_popover();
         }
-        let remember = learned
+        let remember = registry_key
+            .zip(effects.learned_identity)
             .map(|(key, identity)| self.remember_identity(&id, key, identity))
             .unwrap_or_else(Task::none);
-        let publish = if merged_inventory {
+        let publish = if effects.save_usage {
             self.save_live(id.clone())
         } else {
             Task::none()
@@ -5878,7 +5144,7 @@ impl Cagents {
         else {
             return;
         };
-        let Some(identity) = account.identity.clone() else {
+        let Some(identity) = account.usage().identity.clone() else {
             return;
         };
         let name = self.account_ui.display_name(account);
@@ -6055,13 +5321,13 @@ impl Cagents {
         task
     }
 
-    fn refresh_login_watch(&mut self, id: &AccountId, now: Millis) {
+    fn login_watch(&self, id: &AccountId) -> LoginWatch {
         let Some(terminal) = self
             .account_ui
             .account(id)
             .and_then(|state| state.sign_in_terminal)
         else {
-            return;
+            return LoginWatch::NoTerminal;
         };
         let running = self.durable.cards.iter().any(|card| {
             card.existence.is_open()
@@ -6073,21 +5339,19 @@ impl Cagents {
                 matches!(&card.kind, CardKind::Terminal(session)
                     if session.id == terminal && signed_in(session))
             });
-        if let Some(state) = self.account_ui.account_mut(id) {
-            if running {
-                state.schedule.extend_login_watch(now);
-            } else {
-                state.schedule.await_login(now);
-            }
-            if !running {
-                // Give the completed or cancelled terminal one final fresh
-                // verification window, then release its explicit intent.
-                state.sign_in_terminal = None;
-                // The login it finished wrote the record the CLI reads,
-                // which settles a disagreement with an older one.
-                state.settle_records = succeeded;
-                state.invalidate_plan_profile();
-            }
+        if running {
+            LoginWatch::Running
+        } else {
+            LoginWatch::Ended { succeeded }
+        }
+    }
+
+    fn refresh_login_watch(&mut self, id: &AccountId, now: Millis) {
+        let watch = self.login_watch(id);
+        if let Some(state) = self.account_ui.account_mut(id)
+            && state.probe.watch_login(watch, now)
+        {
+            state.sign_in_terminal = None;
         }
     }
 
@@ -7076,15 +6340,9 @@ impl Cagents {
                         )
                     });
                 if let Some(state) = self.account_ui.account_mut(&id) {
-                    // Signing in just ran its CLI in this home.
-                    state.present = true;
-                    state.absent_since = None;
-                    if let Some(snapshot) = snapshot {
-                        state.schedule.start(Trigger::Manual, now);
-                        state.schedule.succeed(snapshot.observed_at);
-                        state.snapshot = Some(*snapshot);
-                    }
-                    state.identity = identity;
+                    state
+                        .probe
+                        .registered_login(identity, snapshot.map(|snapshot| *snapshot), now);
                 }
                 let mut added = format!("{name} was added.");
                 if login.provider == Provider::Antigravity {
@@ -7214,6 +6472,7 @@ impl Cagents {
         let now = now_ms();
         let source = self.account_ui.account(&current.id())?;
         if !source
+            .usage()
             .snapshot
             .as_ref()
             .is_some_and(|snapshot| account::routing::needs_alternate_for(current, snapshot, now))
@@ -7223,7 +6482,9 @@ impl Cagents {
         self.account_ui
             .of(current.provider)
             .filter(|candidate| {
-                candidate.id != source.id && candidate.present && candidate.failure.is_none()
+                candidate.id != source.id
+                    && candidate.usage().present
+                    && candidate.usage().failure.is_none()
             })
             .filter(|candidate| self.account_ui.login_conflict(candidate).is_none())
             .filter(|candidate| {
@@ -7234,6 +6495,7 @@ impl Cagents {
             })
             .filter(|candidate| {
                 candidate
+                    .usage()
                     .snapshot
                     .as_ref()
                     .is_some_and(|snapshot| account::routing::available(snapshot, now))
@@ -7241,6 +6503,7 @@ impl Cagents {
             .max_by(|left, right| {
                 let allowance = |candidate: &AccountState| {
                     candidate
+                        .usage()
                         .snapshot
                         .as_ref()
                         .and_then(UsageSnapshot::binding_window)
@@ -7405,6 +6668,17 @@ impl Cagents {
             )
     }
 
+    /// What the reader calls the account a conversation launched as `recipe`
+    /// runs on, as its composer's account picker names it.
+    pub(super) fn chat_account_name(
+        &self,
+        provider: Provider,
+        recipe: &LaunchRecipe,
+    ) -> Option<&str> {
+        self.running_account(provider, recipe)
+            .map(|account| account.label.as_str())
+    }
+
     /// The account a conversation launched as `recipe` runs on, by the home
     /// its recipe points the provider's CLI at, if it is one cagents knows.
     fn running_account(&self, provider: Provider, recipe: &LaunchRecipe) -> Option<&Choice> {
@@ -7504,7 +6778,7 @@ impl Cagents {
                         // The default is always listed, so the choice shows
                         // what new conversations actually start on.
                         .filter(|account| {
-                            account.present
+                            account.usage().present
                                 || !account.account.is_system()
                                 || state.registry.is_default(&account.account)
                         })
@@ -7768,7 +7042,7 @@ impl Cagents {
                         design::body(state.display_name(account)).into(),
                         design::caption(match &conflict {
                             Some(_) => state.account_origin(account).to_owned(),
-                            None if !account.present => {
+                            None if !account.usage().present => {
                                 format!("{} · Unavailable", state.account_origin(account))
                             }
                             None => state.account_origin(account).to_owned(),
@@ -7875,8 +7149,8 @@ impl Cagents {
                 )
                 .into()
         };
-        match &account.snapshot {
-            None if account.failure.is_none() => {
+        match &account.usage().snapshot {
+            None if account.usage().failure.is_none() => {
                 rows.push(design::caption("Checking usage…").into());
             }
             // No check of an ACP agent's sign-in has answered, so whether it
@@ -8005,7 +7279,7 @@ impl Cagents {
             rows.push(resets.on_surface("popover").view());
         }
         let mut footer: Vec<Element<'a, Message>> = Vec::new();
-        if let Some(snapshot) = &account.snapshot {
+        if let Some(snapshot) = &account.usage().snapshot {
             let ago = account::format_ago(unix_seconds(now) - unix_seconds(snapshot.observed_at));
             let source = match snapshot.source {
                 UsageSource::Probe => "",
@@ -8016,7 +7290,7 @@ impl Cagents {
             let updated = format!("Updated {ago}{source}");
             footer.push(design::caption(updated).into());
         }
-        if let Some(failure) = &account.failure {
+        if let Some(failure) = &account.usage().failure {
             footer.push(
                 design::caption(format!("Last check failed: {failure}"))
                     .class(cosmic::theme::Text::Custom(design::warning_text))
@@ -8071,7 +7345,7 @@ impl Cagents {
         let mut title: Vec<Element<'a, Message>> = vec![design::heading(account.name()).into()];
         let several = state
             .of(account.account.provider)
-            .filter(|other| other.present)
+            .filter(|other| other.usage().present)
             .count()
             > 1;
         // The header is where the card names its login: by the name the
@@ -8110,7 +7384,7 @@ impl Cagents {
                 .align_y(Alignment::Center)
                 .into(),
         ];
-        if account.present || account.snapshot.is_some() {
+        if account.usage().present || account.usage().snapshot.is_some() {
             items.push(refresh_control(account, now).into());
         }
         if placement == Placement::Popover {
@@ -8370,8 +7644,8 @@ fn refresh_control<'a>(
     account: &AccountState,
     now: Millis,
 ) -> crate::ui_controls::IconButton<'a, Message> {
-    let refreshing = account.schedule.in_flight(now) || account.queued.is_some();
-    let ready = !refreshing && account.schedule.manual_ready(now);
+    let refreshing = account.schedule().in_flight(now) || account.queued.is_some();
+    let ready = !refreshing && account.schedule().manual_ready(now);
     let label = if refreshing {
         "Checking…"
     } else if ready {
@@ -8438,7 +7712,7 @@ impl State {
         self.set_registry(registry);
         let id = Account::managed(provider, key, homes.path(provider, key)).id();
         if let Some(state) = self.account_mut(&id) {
-            state.present = true;
+            state.probe.initialize_presence(true);
         }
         id
     }
@@ -8454,7 +7728,7 @@ impl State {
     }
 
     pub(super) fn snapshot_for_test(&self, id: &AccountId) -> Option<&UsageSnapshot> {
-        self.account(id)?.snapshot.as_ref()
+        self.account(id)?.probe.snapshot()
     }
 }
 
@@ -8471,7 +7745,7 @@ impl Cagents {
             .filter(|state| !state.account.is_brokered())
             .map(|state| Restored {
                 id: state.id.clone(),
-                present: state.present,
+                present: state.usage().present,
                 entry: None,
             })
             .collect();
@@ -8521,7 +7795,7 @@ mod tests {
             app.account_ui
                 .accounts
                 .iter()
-                .all(|state| !state.schedule.in_flight(now_ms()) && state.queued.is_none())
+                .all(|state| !state.schedule().in_flight(now_ms()) && state.queued.is_none())
         );
         let registry = store.load().unwrap();
         drop(
@@ -8550,7 +7824,7 @@ mod tests {
             app.account_ui
                 .accounts
                 .iter()
-                .all(|state| !state.schedule.in_flight(now_ms()) && state.queued.is_none())
+                .all(|state| !state.schedule().in_flight(now_ms()) && state.queued.is_none())
         );
         let id = Account::system(Provider::Codex).id();
         drop(app.update(Message::AccountUi(Action::Refresh(id.clone()))));
@@ -8559,7 +7833,7 @@ mod tests {
             app.account_ui
                 .account(&id)
                 .unwrap()
-                .schedule
+                .schedule()
                 .in_flight(now_ms()),
             "explicit refresh remains available under hidden explicit defaults"
         );
@@ -8609,7 +7883,7 @@ mod tests {
             assert_eq!(
                 app.account_ui.accounts.iter().any(|state| {
                     state.account.provider == Provider::Antigravity
-                        && (state.pending_probe.is_some() || state.queued.is_some())
+                        && (state.probe.pending_for_test().is_some() || state.queued.is_some())
                 }),
                 show_chat && installed && enabled,
                 "visible chat: {show_chat}, installed: {installed}, enabled: {enabled}"
@@ -8619,7 +7893,7 @@ mod tests {
                     .accounts
                     .iter()
                     .filter(|state| state.account.provider != Provider::Antigravity)
-                    .all(|state| state.pending_probe.is_none() && state.queued.is_none())
+                    .all(|state| state.probe.pending_for_test().is_none() && state.queued.is_none())
             );
         }
     }
@@ -8653,7 +7927,7 @@ mod tests {
             drop(app.account_limit_reported(provider, &session.launch.recipe));
             let state = app.account_ui.account(&id).unwrap();
             assert_eq!(
-                state.pending_probe.is_some(),
+                state.probe.pending_for_test().is_some(),
                 visible && installed && enabled
             );
             assert!(state.queued.is_none());
@@ -8696,17 +7970,17 @@ mod tests {
             .unwrap();
             let now = now_ms();
             let state = app.account_ui.account_mut(&id).unwrap();
-            state.schedule.start(Trigger::Limit, now);
-            state.schedule.succeed(now);
+            state.schedule_for_test().start(Trigger::Limit, now);
+            state.schedule_for_test().succeed(now);
             drop(app.account_limit_reported(provider, &session.launch.recipe));
 
             let state = app.account_ui.account_mut(&id).unwrap();
             let (generation, _) = state.limit_wake.expect("the rejected account has a retry");
             let owner = state.owner;
             state
-                .schedule
+                .schedule_for_test()
                 .start(Trigger::Limit, now - schedule::LIMIT_DEBOUNCE);
-            state.schedule.succeed(now);
+            state.schedule_for_test().succeed(now);
             app.settings.show_status_bar = visible;
             app.settings.set_uses_provider(provider, enabled);
             app.account_ui.set_turned_off(&app.settings);
@@ -8719,7 +7993,7 @@ mod tests {
 
             let state = app.account_ui.account(&id).unwrap();
             assert_eq!(
-                state.pending_probe.is_some(),
+                state.probe.pending_for_test().is_some(),
                 visible && installed && enabled
             );
             assert!(state.queued.is_none());
@@ -8740,10 +8014,10 @@ mod tests {
         app.account_ui.set_cli_for_test(provider, true);
 
         drop(app.probe_accounts(Trigger::Focus));
-        let (first, owner, ticket) = app
+        let ticket = app
             .account_ui
             .of(provider)
-            .find_map(|state| Some((state.id.clone(), state.owner, state.pending_probe.clone()?)))
+            .find_map(|state| state.probe.pending_for_test())
             .expect("one Antigravity account starts a probe");
         let queued = app
             .account_ui
@@ -8754,14 +8028,11 @@ mod tests {
             .clone();
 
         app.settings.show_status_bar = false;
-        drop(app.update(Message::AccountUi(Action::Probed {
-            id: first,
-            owner,
-            ticket,
-            outcome: Outcome::Busy,
-        })));
+        drop(app.update(Message::AccountUi(Action::ProbeFinished(
+            ticket.answered(Outcome::Busy, false),
+        ))));
         let state = app.account_ui.account(&queued).unwrap();
-        assert!(state.pending_probe.is_none() && state.queued.is_none());
+        assert!(state.probe.pending_for_test().is_none() && state.queued.is_none());
     }
 
     #[test]
@@ -8780,7 +8051,7 @@ mod tests {
             !app.account_ui
                 .account(&id)
                 .unwrap()
-                .schedule
+                .schedule()
                 .in_flight(now_ms())
         );
         // A genuinely absent private registry file is an authoritative default,
@@ -8802,23 +8073,18 @@ mod tests {
                 .accounts
                 .iter()
                 .filter(|state| state.account.provider != Provider::Antigravity)
-                .all(|state| state.schedule.in_flight(now_ms())),
+                .all(|state| state.schedule().in_flight(now_ms())),
             "eligible automatic accounts resume after policy admission"
         );
-        let ticket = app
-            .account_ui
-            .pending_probe_for_test(&id)
-            .expect("the authoritative load admitted this probe");
-        drop(app.update(Message::AccountUi(Action::Probed {
-            id: id.clone(),
-            owner: owner.wrapping_add(1),
-            ticket,
-            outcome: Outcome::Failed("stale owner".into()),
-        })));
+        let mut replaced = ProbeOwner::new(Account::system(Provider::Codex));
+        let stale = replaced.start_for_test(Trigger::Manual, now_ms());
+        drop(app.update(Message::AccountUi(Action::ProbeFinished(
+            stale.answered(Outcome::Failed("stale owner".into()), false),
+        ))));
         let account = app.account_ui.account(&id).unwrap();
-        assert!(account.failure.is_none());
+        assert!(account.usage().failure.is_none());
         assert!(
-            account.schedule.in_flight(now_ms()),
+            account.schedule().in_flight(now_ms()),
             "readiness does not relax stale-owner fencing"
         );
     }
@@ -8841,7 +8107,7 @@ mod tests {
             app.account_ui
                 .accounts
                 .iter()
-                .all(|state| !state.schedule.in_flight(now_ms()))
+                .all(|state| !state.schedule().in_flight(now_ms()))
         );
         drop(app.update(Message::AccountUi(Action::Loaded(Loaded {
             generation: startup,
@@ -8857,7 +8123,7 @@ mod tests {
                 .accounts
                 .iter()
                 .filter(|state| state.account.provider != Provider::Antigravity)
-                .all(|state| state.schedule.in_flight(now_ms())),
+                .all(|state| state.schedule().in_flight(now_ms())),
             "the stale startup read still admits the probes discovery held back"
         );
     }
@@ -8900,7 +8166,7 @@ mod tests {
             app.account_ui
                 .accounts
                 .iter()
-                .all(|state| !state.schedule.in_flight(now_ms()) && state.queued.is_none())
+                .all(|state| !state.schedule().in_flight(now_ms()) && state.queued.is_none())
         );
         drop(app.update(Message::AccountUi(Action::Refresh(id.clone()))));
         app.settle_discovery_for_test();
@@ -8908,7 +8174,7 @@ mod tests {
             app.account_ui
                 .account(&id)
                 .unwrap()
-                .schedule
+                .schedule()
                 .in_flight(now_ms()),
             "an explicit manual request does not silently admit default policy"
         );
@@ -8928,7 +8194,7 @@ mod tests {
             app.account_ui
                 .account(&other)
                 .unwrap()
-                .schedule
+                .schedule()
                 .in_flight(now_ms()),
             "a successful retry admits eligible probes even with unchanged account count"
         );
@@ -8941,7 +8207,10 @@ mod tests {
         app.refresh_ui.focused = true;
         let id = Account::system(Provider::Codex).id();
         let other = Account::system(Provider::Claude).id();
-        let before = app.account_ui.account(&id).unwrap().owner;
+        let before = app.account_ui.probe_owner(&id).unwrap();
+        let stale = app
+            .account_ui
+            .begin_probe_for_test(&id, Trigger::Focus, now_ms());
         // Real existing-account login admission; the terminal task is unpolled.
         drop(app.open_login(&id, Provider::Codex, true, Ok("/tools/codex".into())));
         let state = app.account_ui.account(&id).unwrap();
@@ -8949,11 +8218,10 @@ mod tests {
         assert_ne!(owner, before);
         assert!(state.sign_in_terminal.is_some());
         assert!(
-            !state.refresh_plan,
+            !state.probe.profile_pending(),
             "Codex login does not enter Claude profile verification"
         );
-        assert_eq!(state.plan_generation, 0);
-        assert!(state.schedule.awaiting_login(now_ms()));
+        assert!(state.schedule().awaiting_login(now_ms()));
         drop(app.accounts_focus_changed(true, true));
         drop(app.update(Message::AccountUi(Action::Tick)));
         assert!(!app.account_ui.registry_ready);
@@ -8961,50 +8229,51 @@ mod tests {
             app.account_ui
                 .account(&id)
                 .unwrap()
-                .schedule
+                .schedule()
                 .in_flight(now_ms())
         );
         let unrelated = app.account_ui.account(&other).unwrap();
-        assert!(!unrelated.schedule.in_flight(now_ms()) && unrelated.queued.is_none());
+        assert!(!unrelated.schedule().in_flight(now_ms()) && unrelated.queued.is_none());
         let ticket = app
             .account_ui
             .pending_probe_for_test(&id)
             .expect("the explicit sign-in admitted this probe");
-        drop(app.update(Message::AccountUi(Action::Probed {
-            owner: before,
-            id: id.clone(),
-            ticket: ticket.clone(),
-            outcome: Outcome::Failed("stale pre-login reply".into()),
-        })));
+        drop(app.update(Message::AccountUi(Action::ProbeFinished(
+            stale.answered(Outcome::Failed("stale pre-login reply".into()), false),
+        ))));
         assert!(
             app.account_ui
                 .account(&id)
                 .unwrap()
-                .schedule
+                .schedule()
                 .awaiting_login(now_ms())
         );
-        drop(app.update(Message::AccountUi(Action::Probed {
-            owner,
-            id: id.clone(),
-            ticket,
-            outcome: Outcome::Answered {
-                catalog: None,
-                identity: Some(Identity {
-                    email: Some("signed-in@example.com".into()),
-                    ..Identity::default()
-                }),
-                snapshot: Box::new(UsageSnapshot::state(UsageStatus::Ok, "signed in", now_ms())),
-            },
-        })));
+        drop(
+            app.update(Message::AccountUi(Action::ProbeFinished(ticket.answered(
+                Outcome::Answered {
+                    catalog: None,
+                    identity: Some(Identity {
+                        email: Some("signed-in@example.com".into()),
+                        ..Identity::default()
+                    }),
+                    snapshot: Box::new(UsageSnapshot::state(
+                        UsageStatus::Ok,
+                        "signed in",
+                        now_ms(),
+                    )),
+                },
+                false,
+            )))),
+        );
         let state = app.account_ui.account(&id).unwrap();
         assert!(state.sign_in_terminal.is_none());
         assert!(
-            !state.refresh_plan,
+            !state.probe.profile_pending(),
             "Codex completion keeps its existing sign-in lifecycle"
         );
-        assert!(!state.schedule.awaiting_login(now_ms()));
+        assert!(!state.schedule().awaiting_login(now_ms()));
         assert_eq!(
-            state.identity.as_ref().unwrap().email.as_deref(),
+            state.usage().identity.as_ref().unwrap().email.as_deref(),
             Some("signed-in@example.com")
         );
         assert!(
@@ -9017,7 +8286,7 @@ mod tests {
             app.account_ui
                 .accounts
                 .iter()
-                .all(|state| !state.schedule.in_flight(now_ms()) && state.queued.is_none())
+                .all(|state| !state.schedule().in_flight(now_ms()) && state.queued.is_none())
         );
     }
 
@@ -9028,16 +8297,18 @@ mod tests {
             state.installed.insert(provider, true);
             let system = Account::system(provider).id();
             let account = state.account_mut(&system).unwrap();
-            account.identity = Some(Identity {
+            account.usage_for_test().identity = Some(Identity {
                 email: Some("retained@example.com".into()),
                 ..Identity::default()
             });
-            account.snapshot = Some(UsageSnapshot::state(UsageStatus::NeedsLogin, "", NOW));
+            account.usage_for_test().snapshot =
+                Some(UsageSnapshot::state(UsageStatus::NeedsLogin, "", NOW));
             assert_eq!(state.provider_status(provider), "Sign in again");
             assert_eq!(
                 state
                     .account(&system)
                     .unwrap()
+                    .usage()
                     .identity
                     .as_ref()
                     .unwrap()
@@ -9048,8 +8319,9 @@ mod tests {
 
             let managed = state.add_managed_fixture(provider, 910);
             let account = state.account_mut(&managed).unwrap();
-            account.identity = Some(Identity::default());
-            account.snapshot = Some(UsageSnapshot::state(UsageStatus::Ok, "", NOW));
+            account.usage_for_test().identity = Some(Identity::default());
+            account.usage_for_test().snapshot =
+                Some(UsageSnapshot::state(UsageStatus::Ok, "", NOW));
             assert_eq!(state.provider_status(provider), "Account available");
 
             state.installed.insert(provider, false);
@@ -9063,18 +8335,29 @@ mod tests {
         let system = Account::system(Provider::Codex);
         let managed = app.account_ui.add_managed_fixture(Provider::Codex, 101);
         let now = now_ms();
-        app.account_ui.account_mut(&system.id()).unwrap().snapshot = Some(UsageSnapshot::state(
+        app.account_ui
+            .account_mut(&system.id())
+            .unwrap()
+            .usage_for_test()
+            .snapshot = Some(UsageSnapshot::state(
             UsageStatus::NeedsLogin,
             "signed out",
             now,
         ));
-        app.account_ui.account_mut(&managed).unwrap().snapshot =
-            Some(account::codex::parse_rate_limits(
-                &serde_json::json!({"ordinaryUsageAllowed": true}),
-                now,
-            ));
+        app.account_ui
+            .account_mut(&managed)
+            .unwrap()
+            .usage_for_test()
+            .snapshot = Some(account::codex::parse_rate_limits(
+            &serde_json::json!({"ordinaryUsageAllowed": true}),
+            now,
+        ));
         assert_eq!(app.default_account(Provider::Codex).id(), managed);
-        app.account_ui.account_mut(&system.id()).unwrap().snapshot = Some(UsageSnapshot::state(
+        app.account_ui
+            .account_mut(&system.id())
+            .unwrap()
+            .usage_for_test()
+            .snapshot = Some(UsageSnapshot::state(
             UsageStatus::Unavailable,
             "Codex has not been set up",
             now,
@@ -9086,6 +8369,7 @@ mod tests {
         app.account_ui
             .account_mut(&managed)
             .unwrap()
+            .usage_for_test()
             .snapshot
             .as_mut()
             .unwrap()
@@ -9101,7 +8385,11 @@ mod tests {
         let mut app = context_inspector_test_app(false);
         let system = Account::system(Provider::Codex);
         let managed = app.account_ui.add_managed_fixture(Provider::Codex, 102);
-        app.account_ui.account_mut(&system.id()).unwrap().present = true;
+        app.account_ui
+            .account_mut(&system.id())
+            .unwrap()
+            .usage_for_test()
+            .present = true;
         let now = now_ms();
         let lead = |app: &Cagents| {
             let (lead, others) = app.chip_lead(Provider::Codex).unwrap();
@@ -9109,17 +8397,24 @@ mod tests {
         };
         // Neither has reported yet: the default leads as itself.
         assert_eq!(lead(&app), (system.id(), 1));
-        app.account_ui.account_mut(&system.id()).unwrap().snapshot = Some(UsageSnapshot::state(
+        app.account_ui
+            .account_mut(&system.id())
+            .unwrap()
+            .usage_for_test()
+            .snapshot = Some(UsageSnapshot::state(
             UsageStatus::NeedsLogin,
             "signed out",
             now,
         ));
         assert_eq!(lead(&app), (system.id(), 1));
-        app.account_ui.account_mut(&managed).unwrap().snapshot =
-            Some(account::codex::parse_rate_limits(
-                &serde_json::json!({"ordinaryUsageAllowed": true}),
-                now,
-            ));
+        app.account_ui
+            .account_mut(&managed)
+            .unwrap()
+            .usage_for_test()
+            .snapshot = Some(account::codex::parse_rate_limits(
+            &serde_json::json!({"ordinaryUsageAllowed": true}),
+            now,
+        ));
         assert_eq!(lead(&app), (managed.clone(), 1));
         app.account_ui.registry.set_default(&system);
         assert_eq!(lead(&app), (system.id(), 1));
@@ -9180,8 +8475,8 @@ mod tests {
 
     fn state_with(snapshot: Option<UsageSnapshot>) -> AccountState {
         let mut state = AccountState::new(Account::system(Provider::Claude));
-        state.present = true;
-        state.snapshot = snapshot;
+        state.usage_for_test().present = true;
+        state.usage_for_test().snapshot = snapshot;
         state
     }
 
@@ -9216,7 +8511,7 @@ mod tests {
         fable.label = "Fable".into();
         fable.kind = WindowKind::Scoped;
         let state = state_with(Some(snapshot(vec![window(0.1, None), weekly, fable], NOW)));
-        let usage = state.snapshot.as_ref().unwrap();
+        let usage = state.usage().snapshot.as_ref().unwrap();
         let claude = Provider::Claude;
         assert!(preview_row_included(
             claude,
@@ -9436,7 +8731,7 @@ mod tests {
                     NOW,
                     Some(&vec![preview_window_key(
                         Provider::Claude,
-                        &state.snapshot.as_ref().unwrap().windows[0],
+                        &state.usage().snapshot.as_ref().unwrap().windows[0],
                     )]),
                     mode,
                 );
@@ -9474,7 +8769,11 @@ mod tests {
             // Choices compare weekly allowances even when a session binds.
             let mut reading = snapshot(vec![window(1.0, None), weekly], NOW);
             reading.status = status;
-            app.account_ui.account_mut(&id).unwrap().snapshot = Some(reading);
+            app.account_ui
+                .account_mut(&id)
+                .unwrap()
+                .usage_for_test()
+                .snapshot = Some(reading);
             for (mode, percent, suffix) in [
                 (AccountUsageDisplay::Left, left_percent, "left"),
                 (AccountUsageDisplay::Used, used_percent, "used"),
@@ -9521,8 +8820,8 @@ mod tests {
             (None, None, false),
         ] {
             let account = app.account_ui.account_mut(&id).unwrap();
-            account.snapshot = reading;
-            account.failure = failure;
+            account.usage_for_test().snapshot = reading;
+            account.usage_for_test().failure = failure;
             for mode in [AccountUsageDisplay::Left, AccountUsageDisplay::Used] {
                 app.settings.account_usage_display = mode;
                 let accounts = app.chat_accounts(Provider::Codex, &recipe).unwrap();
@@ -9653,7 +8952,12 @@ mod tests {
         // With every window refilled there is no current figure, but the
         // ring stays, as full and out of date, rather than vanishing.
         let mut all = state;
-        all.snapshot.as_mut().unwrap().windows.remove(0);
+        all.usage_for_test()
+            .snapshot
+            .as_mut()
+            .unwrap()
+            .windows
+            .remove(0);
         let gauge = account_gauge(&all, NOW, AccountUsageDisplay::Left).unwrap();
         assert_eq!(gauge.label, "Usage refilled since last checked");
         assert_eq!(gauge.fraction, 1.0);
@@ -9897,16 +9201,16 @@ mod tests {
         // not a limit that will reset, and a check that failed before any
         // answer, which its popover offers Sign in for.
         let mut muse = AccountState::new(Account::system(Provider::Muse));
-        muse.present = true;
+        muse.usage_for_test().present = true;
         let mut limited = snapshot(Vec::new(), NOW);
         limited.status = UsageStatus::Limited;
-        muse.snapshot = Some(limited);
+        muse.usage_for_test().snapshot = Some(limited);
         assert_eq!(
             chip(&muse, "Muse", NOW, AccountUsageDisplay::Left).text,
             "No allowance"
         );
-        muse.snapshot = None;
-        muse.failure = Some("Muse did not answer within 30 seconds".into());
+        muse.usage_for_test().snapshot = None;
+        muse.usage_for_test().failure = Some("Muse did not answer within 30 seconds".into());
         assert_eq!(
             chip(&muse, "Muse", NOW, AccountUsageDisplay::Left).text,
             "Check failed"
@@ -9958,7 +9262,7 @@ mod tests {
             "Checking…"
         );
         let mut failed = state_with(None);
-        failed.failure = Some("Claude Code did not answer".into());
+        failed.usage_for_test().failure = Some("Claude Code did not answer".into());
         assert_eq!(
             chip(&failed, "Claude", NOW, AccountUsageDisplay::Left).text,
             "Unavailable"
@@ -9973,7 +9277,7 @@ mod tests {
         let current = chip(&state, "Codex", NOW, AccountUsageDisplay::Left);
         assert_ne!(current.tone, ChipTone::Stale);
         assert!(!current.tooltip.plain().contains("Last check failed"));
-        state.failure = Some("Codex could not read usage just now".into());
+        state.usage_for_test().failure = Some("Codex could not read usage just now".into());
         let failed = chip(&state, "Codex", NOW, AccountUsageDisplay::Left);
         assert_eq!(failed.text, current.text);
         assert_eq!(failed.tone, ChipTone::Stale);
@@ -10187,7 +9491,11 @@ mod tests {
         });
         app.account_ui.set_registry(registry);
         for (id, _) in &expected {
-            app.account_ui.account_mut(id).unwrap().present = true;
+            app.account_ui
+                .account_mut(id)
+                .unwrap()
+                .usage_for_test()
+                .present = true;
         }
         let session = crate::chat::fresh_session(
             provider,
@@ -10393,26 +9701,26 @@ mod app_tests {
         assert!(!table::row_ids_for_test(&app.account_ui, provider).contains(&id));
         let answer = |app: &mut Cagents, status, plan: Option<&str>, windows: Vec<UsageWindow>| {
             let now = app.account_ui.now_ms;
-            let (owner, ticket) = admit_actual_ticket(app, &id, now);
+            let (_, ticket) = admit_actual_ticket(app, &id, now);
             let mut snapshot = UsageSnapshot::state(status, TIMED_OUT, now);
             snapshot.plan_display_name = plan.map(str::to_owned);
             if !windows.is_empty() {
                 snapshot.detail = None;
             }
             snapshot.windows = windows;
-            drop(app.update(Message::AccountUi(Action::Probed {
-                owner,
-                id: id.clone(),
-                ticket,
-                outcome: Outcome::Answered {
-                    catalog: None,
-                    identity: plan.map(|plan| Identity {
-                        plan: Some(plan.into()),
-                        ..Identity::default()
-                    }),
-                    snapshot: Box::new(snapshot),
-                },
-            })));
+            drop(
+                app.update(Message::AccountUi(Action::ProbeFinished(ticket.answered(
+                    Outcome::Answered {
+                        catalog: None,
+                        identity: plan.map(|plan| Identity {
+                            plan: Some(plan.into()),
+                            ..Identity::default()
+                        }),
+                        snapshot: Box::new(snapshot),
+                    },
+                    false,
+                )))),
+            );
             app.account_ui.now_ms = now + schedule::MANUAL_DEBOUNCE + 1;
         };
         let shown = |app: &Cagents| {
@@ -10427,7 +9735,7 @@ mod app_tests {
         answer(&mut app, UsageStatus::Ok, Some("Google AI Pro"), Vec::new());
         assert!(table::row_ids_for_test(&app.account_ui, provider).contains(&id));
         let state = app.account_ui.account(&id).unwrap();
-        let snapshot = state.snapshot.as_ref().unwrap();
+        let snapshot = state.usage().snapshot.as_ref().unwrap();
         assert_eq!(snapshot.plan_display_name.as_deref(), Some("Google AI Pro"));
         let unread = shown(&app);
         assert_eq!(unread.text, "Limits unavailable");
@@ -10585,9 +9893,9 @@ mod app_tests {
         let _ = app.open_login(&id, Provider::Codex, true, Ok("/tools/codex".into()));
         let state = app.account_ui.account_mut(&id).unwrap();
         state
-            .schedule
+            .schedule_for_test()
             .await_login(now_ms() - 2 * account::schedule::LOGIN_WATCH);
-        assert!(!state.schedule.awaiting_login(now_ms()));
+        assert!(!state.schedule().awaiting_login(now_ms()));
         assert!(state.sign_in_terminal.is_some());
         let reply = signed_in_as(&mut app, &id, "new@example.com");
         let _ = app.update(reply);
@@ -10602,7 +9910,7 @@ mod app_tests {
         );
         let state = app.account_ui.account(&id).unwrap();
         assert!(state.sign_in_terminal.is_none());
-        assert!(!state.schedule.awaiting_login(now_ms()));
+        assert!(!state.schedule().awaiting_login(now_ms()));
         // Even if the auth terminal remains open, its completed intent cannot
         // authorize a later replacement of this home's credentials.
         let reply = signed_in_as(&mut app, &id, "unexpected@example.com");
@@ -10651,9 +9959,13 @@ mod app_tests {
             app.refresh_login_watch(&id, NOW);
             let state = app.account_ui.account(&id).unwrap();
             assert!(state.sign_in_terminal.is_none());
-            assert_eq!(state.settle_records, settles, "{code:?} {signal:?}");
+            assert_eq!(
+                state.probe.record_finished_login_for_test(),
+                settles,
+                "{code:?} {signal:?}"
+            );
             assert!(
-                state.refresh_plan,
+                state.probe.profile_pending(),
                 "every completed sign-in verifies fresh profile metadata, independently of settlement eligibility"
             );
         }
@@ -10677,13 +9989,13 @@ mod app_tests {
         app.refresh_login_watch(&id, NOW);
         let state = app.account_ui.account(&id).unwrap();
         assert!(state.sign_in_terminal.is_none());
-        assert!(state.schedule.awaiting_login(NOW));
+        assert!(state.schedule().awaiting_login(NOW));
         app.refresh_login_watch(&id, NOW + 2 * account::schedule::LOGIN_WATCH);
         assert!(
             !app.account_ui
                 .account(&id)
                 .unwrap()
-                .schedule
+                .schedule()
                 .awaiting_login(NOW + 2 * account::schedule::LOGIN_WATCH)
         );
     }
@@ -10767,7 +10079,7 @@ mod app_tests {
             .iter_mut()
             .find(|state| state.account.provider == Provider::Claude)
             .unwrap();
-        account.present = true;
+        account.usage_for_test().present = true;
         let mut usage = UsageSnapshot::state(UsageStatus::Ok, "", NOW);
         usage.windows = vec![
             UsageWindow {
@@ -10789,7 +10101,7 @@ mod app_tests {
                 binding: false,
             },
         ];
-        account.snapshot = Some(usage);
+        account.usage_for_test().snapshot = Some(usage);
         let id = account.id.clone();
         for _ in 0..2 {
             let _ = app.update_account_ui(Action::PreviewRow {
@@ -10821,8 +10133,8 @@ mod app_tests {
 
     fn signed_out(app: &mut Cagents) -> AccountId {
         let state = &mut app.account_ui.accounts[0];
-        state.present = true;
-        state.snapshot = Some(UsageSnapshot::state(
+        state.usage_for_test().present = true;
+        state.usage_for_test().snapshot = Some(UsageSnapshot::state(
             UsageStatus::NeedsLogin,
             "signed out",
             NOW,
@@ -11336,8 +10648,11 @@ mod app_tests {
         let other = app.account_ui.add_managed_fixture(Provider::Claude, 1938);
         let current = Account::system(Provider::Claude);
         let now = now_ms();
-        app.account_ui.account_mut(&current.id()).unwrap().snapshot =
-            Some(UsageSnapshot::state(UsageStatus::Limited, "", now));
+        app.account_ui
+            .account_mut(&current.id())
+            .unwrap()
+            .usage_for_test()
+            .snapshot = Some(UsageSnapshot::state(UsageStatus::Limited, "", now));
         let key = app
             .account_ui
             .account(&other)
@@ -11353,10 +10668,10 @@ mod app_tests {
             now,
         );
         let state = app.account_ui.account_mut(&other).unwrap();
-        state.present = true;
-        state.identity = Some(identity);
-        state.schedule.succeed(usage.observed_at);
-        state.snapshot = Some(usage);
+        state.usage_for_test().present = true;
+        state.usage_for_test().identity = Some(identity);
+        state.schedule_for_test().succeed(usage.observed_at);
+        state.usage_for_test().snapshot = Some(usage);
         assert_eq!(app.automatic_account(&current).unwrap().id(), other);
 
         for provider in [Provider::Claude, Provider::Codex] {
@@ -11397,8 +10712,8 @@ mod app_tests {
         let mut app = context_inspector_test_app(false);
         let muse = Account::system(Provider::Muse).id();
         let state = app.account_ui.account_mut(&muse).unwrap();
-        state.present = true;
-        state.snapshot = Some(UsageSnapshot::state(UsageStatus::Ok, "", NOW));
+        state.usage_for_test().present = true;
+        state.usage_for_test().snapshot = Some(UsageSnapshot::state(UsageStatus::Ok, "", NOW));
         assert!(app.account_ui.offers(Provider::Muse));
         assert!(app.chip_lead(Provider::Muse).is_some());
         assert!(table::providers_for_test(&app.account_ui).contains(&Provider::Muse));
@@ -11420,7 +10735,14 @@ mod app_tests {
             "not even a manual check runs"
         );
         // What it last reported is kept for when it is turned back on.
-        assert!(app.account_ui.account(&muse).unwrap().snapshot.is_some());
+        assert!(
+            app.account_ui
+                .account(&muse)
+                .unwrap()
+                .usage()
+                .snapshot
+                .is_some()
+        );
         // Other providers are untouched.
         assert!(app.account_ui.of(Provider::Claude).count() > 0);
 
@@ -11605,20 +10927,10 @@ mod app_tests {
     }
 
     fn signed_in_as(app: &mut Cagents, id: &AccountId, email: &str) -> Message {
-        let (owner, mut ticket) = app.account_ui.begin_probe_for_test(id, Trigger::Focus, NOW);
-        // This helper represents a completed provider read. Its unpolled
-        // synthetic pre-probe has acknowledged the same invalidation that the
-        // production async path performs before reading the signed-in home.
-        if let Some(state) = app.account_ui.account(id)
-            && state.refresh_plan
-        {
-            ticket.plan_invalidated = Some(state.plan_generation);
-        }
-        Message::AccountUi(Action::Probed {
-            owner,
-            ticket,
-            id: id.clone(),
-            outcome: Outcome::Answered {
+        let ticket = app.account_ui.begin_probe_for_test(id, Trigger::Focus, NOW);
+        let refreshed = ticket.refresh_profile();
+        Message::AccountUi(Action::ProbeFinished(ticket.answered(
+            Outcome::Answered {
                 catalog: None,
                 identity: Some(Identity {
                     email: Some(email.into()),
@@ -11626,7 +10938,8 @@ mod app_tests {
                 }),
                 snapshot: Box::new(UsageSnapshot::state(UsageStatus::Ok, "", NOW)),
             },
-        })
+            refreshed,
+        )))
     }
 
     fn accept_reported_login(app: &mut Cagents, id: &AccountId) {
@@ -11669,7 +10982,14 @@ mod app_tests {
         let cards = app.durable.cards.len();
         let _ = app.update(stale_probe);
         assert_eq!(app.account_ui.now_ms, now);
-        assert!(app.account_ui.account(&id).unwrap().identity.is_none());
+        assert!(
+            app.account_ui
+                .account(&id)
+                .unwrap()
+                .usage()
+                .identity
+                .is_none()
+        );
         let _ = app.update(Message::AccountUi(Action::LoginReady {
             owner: old_owner,
             id: id.clone(),
@@ -11706,20 +11026,20 @@ mod app_tests {
         app.account_ui
             .account_mut(&id)
             .unwrap()
-            .schedule
+            .schedule_for_test()
             .start(Trigger::Focus, now_ms());
         let _ = app.open_login(&id, Provider::Codex, true, Ok("/tools/codex".into()));
         let state = app.account_ui.account(&id).unwrap();
         assert_ne!(state.owner, old_owner);
-        assert!(!state.schedule.in_flight(now_ms()));
-        assert!(state.schedule.awaiting_login(now_ms()));
+        assert!(!state.schedule().in_flight(now_ms()));
+        assert!(state.schedule().awaiting_login(now_ms()));
         let _ = app.update(old_reply);
         let state = app.account_ui.account(&id).unwrap();
         assert_eq!(
-            state.identity.as_ref().unwrap().email.as_deref(),
+            state.usage().identity.as_ref().unwrap().email.as_deref(),
             Some("work@example.com")
         );
-        assert!(state.schedule.awaiting_login(now_ms()));
+        assert!(state.schedule().awaiting_login(now_ms()));
         assert_eq!(
             app.account_ui.registry.find(key).unwrap().email.as_deref(),
             Some("work@example.com")
@@ -11990,6 +11310,7 @@ mod app_tests {
             .account_ui
             .account(&id)
             .unwrap()
+            .usage()
             .identity
             .clone()
             .unwrap();
@@ -12119,6 +11440,7 @@ mod app_tests {
         app.account_ui
             .account_mut(&id)
             .unwrap()
+            .usage_for_test()
             .identity
             .as_mut()
             .unwrap()
@@ -12144,9 +11466,13 @@ mod app_tests {
         let (_, id) = linked_logins(&mut app, directory.path(), &["expected@example.com"])
             .pop()
             .unwrap();
-        app.account_ui.account_mut(&id).unwrap().present = false;
+        app.account_ui
+            .account_mut(&id)
+            .unwrap()
+            .usage_for_test()
+            .present = false;
         let unavailable = app.account_ui.account(&id).unwrap();
-        assert!(!unavailable.present);
+        assert!(!unavailable.usage().present);
         assert!(app.account_ui.shown_in_switcher(unavailable));
         let reply = signed_in_as(&mut app, &id, "actual@example.com");
         let _ = app.update(reply);
@@ -12224,8 +11550,8 @@ mod app_tests {
         // replaced login, and chooses nothing.
         let sign_in_again = |app: &mut Cagents| {
             let state = app.account_ui.account_mut(&id).unwrap();
-            state.schedule.await_login(now_ms());
-            state.signing_in_from = state.identity.clone();
+            state.schedule_for_test().await_login(now_ms());
+            state.probe.set_signing_in_from_for_test();
         };
         sign_in_again(&mut app);
         let reply = signed_in_as(&mut app, &id, "personal@example.com");
@@ -12235,7 +11561,7 @@ mod app_tests {
             app.account_ui
                 .account(&id)
                 .unwrap()
-                .schedule
+                .schedule()
                 .awaiting_login(now_ms()),
             "the sign-in is still watched for"
         );
@@ -12245,7 +11571,7 @@ mod app_tests {
         assert_eq!(recorded(&app), "work@example.com");
         let state = app.account_ui.account(&id).unwrap();
         assert_eq!(app.account_ui.login_conflict(state), None);
-        assert!(!state.schedule.awaiting_login(now_ms()));
+        assert!(!state.schedule().awaiting_login(now_ms()));
         // A different login after sign-in still requires explicit acceptance.
         sign_in_again(&mut app);
         let reply = signed_in_as(&mut app, &id, "new@example.com");
@@ -12267,36 +11593,35 @@ mod app_tests {
         let reply = signed_in_as(&mut app, &id, "work@example.com");
         let _ = app.update(reply);
         // Its token expired: signed out, still the account it was.
-        let (owner, ticket) = app
+        let ticket = app
             .account_ui
             .begin_probe_for_test(&id, Trigger::Focus, now_ms());
-        let _ = app.update(Message::AccountUi(Action::Probed {
-            owner,
-            ticket,
-            id: id.clone(),
-            outcome: Outcome::Answered {
+        let _ = app.update(Message::AccountUi(Action::ProbeFinished(ticket.answered(
+            Outcome::Answered {
                 catalog: None,
                 identity: None,
                 snapshot: Box::new(UsageSnapshot::state(UsageStatus::NeedsLogin, "", NOW)),
             },
-        }));
+            false,
+        ))));
         let state = app.account_ui.account_mut(&id).unwrap();
         assert_eq!(
             state
+                .usage()
                 .identity
                 .as_ref()
                 .and_then(|identity| identity.email.as_deref()),
             Some("work@example.com")
         );
-        state.schedule.await_login(now_ms());
-        state.signing_in_from = state.identity.clone();
+        state.schedule_for_test().await_login(now_ms());
+        state.probe.set_signing_in_from_for_test();
 
         // Signed back in to the same login: the sign-in is over.
         let reply = signed_in_as(&mut app, &id, "work@example.com");
         let _ = app.update(reply);
         let state = app.account_ui.account(&id).unwrap();
-        assert!(!state.schedule.awaiting_login(now_ms()));
-        assert_eq!(state.signing_in_from, None);
+        assert!(!state.schedule().awaiting_login(now_ms()));
+        assert_eq!(state.probe.signing_in_from_for_test(), None);
         assert_eq!(app.account_ui.login_conflict(state), None);
 
         // A login that replaces it afterwards is reported, not adopted.
@@ -12436,7 +11761,7 @@ mod app_tests {
         identity: Identity,
         weekly_reset: Option<i64>,
     ) -> Message {
-        let (owner, ticket) = app.account_ui.begin_probe_for_test(id, Trigger::Focus, NOW);
+        let ticket = app.account_ui.begin_probe_for_test(id, Trigger::Focus, NOW);
         let mut snapshot = UsageSnapshot::state(UsageStatus::Ok, "", NOW);
         snapshot.detail = None;
         snapshot.windows = weekly_reset
@@ -12451,16 +11776,14 @@ mod app_tests {
             })
             .into_iter()
             .collect();
-        Message::AccountUi(Action::Probed {
-            owner,
-            ticket,
-            id: id.clone(),
-            outcome: Outcome::Answered {
+        Message::AccountUi(Action::ProbeFinished(ticket.answered(
+            Outcome::Answered {
                 catalog: None,
                 identity: Some(identity),
                 snapshot: Box::new(snapshot),
             },
-        })
+            false,
+        )))
     }
 
     fn email(address: &str) -> Identity {
@@ -12697,47 +12020,39 @@ mod app_tests {
             span_secs: None,
             binding: false,
         }];
-        let (owner, ticket) = app
+        let ticket = app
             .account_ui
             .begin_probe_for_test(&id, Trigger::Focus, now_ms());
-        let _ = app.update(Message::AccountUi(Action::Probed {
-            owner,
-            ticket,
-            id: id.clone(),
-            outcome: Outcome::Answered {
+        let _ = app.update(Message::AccountUi(Action::ProbeFinished(ticket.answered(
+            Outcome::Answered {
                 catalog: None,
                 identity: None,
                 snapshot: Box::new(snapshot.clone()),
             },
-        }));
+            false,
+        ))));
         let state = app.account_ui.account(&id).unwrap();
-        assert!(state.present);
-        assert_eq!(state.snapshot.as_ref(), Some(&snapshot));
-        let (owner, ticket) = app
+        assert!(state.usage().present);
+        assert_eq!(state.usage().snapshot.as_ref(), Some(&snapshot));
+        let ticket = app
             .account_ui
             .begin_probe_for_test(&id, Trigger::Focus, now_ms());
-        let _ = app.update(Message::AccountUi(Action::Probed {
-            owner,
-            ticket,
-            id: id.clone(),
-            outcome: Outcome::Failed("timed out".into()),
-        }));
+        let _ = app.update(Message::AccountUi(Action::ProbeFinished(
+            ticket.answered(Outcome::Failed("timed out".into()), false),
+        )));
         let state = app.account_ui.account(&id).unwrap();
-        assert_eq!(state.snapshot.as_ref(), Some(&snapshot));
-        assert_eq!(state.failure.as_deref(), Some("timed out"));
-        assert_eq!(state.schedule.failures(), 1);
+        assert_eq!(state.usage().snapshot.as_ref(), Some(&snapshot));
+        assert_eq!(state.usage().failure.as_deref(), Some("timed out"));
+        assert_eq!(state.schedule().failures(), 1);
         // Another window's older answer, read back from the cache, changes
         // nothing - not the figures, and not who the account belongs to.
         let mut older = UsageSnapshot::state(UsageStatus::NeedsLogin, "signed out", NOW - 1);
         older.source = UsageSource::Cache;
-        let (owner, ticket) = app
+        let ticket = app
             .account_ui
             .begin_probe_for_test(&id, Trigger::Focus, now_ms());
-        let _ = app.update(Message::AccountUi(Action::Probed {
-            owner,
-            ticket,
-            id: id.clone(),
-            outcome: Outcome::Answered {
+        let _ = app.update(Message::AccountUi(Action::ProbeFinished(ticket.answered(
+            Outcome::Answered {
                 catalog: None,
                 identity: Some(account::Identity {
                     email: Some("someone@example.com".into()),
@@ -12747,11 +12062,12 @@ mod app_tests {
                 }),
                 snapshot: Box::new(older),
             },
-        }));
+            false,
+        ))));
         let state = app.account_ui.account(&id).unwrap();
-        assert_eq!(state.snapshot.as_ref(), Some(&snapshot));
-        assert_eq!(state.identity, None);
-        assert!(!state.schedule.in_flight(NOW));
+        assert_eq!(state.usage().snapshot.as_ref(), Some(&snapshot));
+        assert_eq!(state.usage().identity, None);
+        assert!(!state.schedule().in_flight(NOW));
     }
 
     #[test]
@@ -12769,8 +12085,11 @@ mod app_tests {
             let t2 = now_ms();
             let t1 = t2 - delay;
             let current = Account::system(Provider::Claude);
-            app.account_ui.account_mut(&current.id()).unwrap().snapshot =
-                Some(UsageSnapshot::state(UsageStatus::Limited, "", t2));
+            app.account_ui
+                .account_mut(&current.id())
+                .unwrap()
+                .usage_for_test()
+                .snapshot = Some(UsageSnapshot::state(UsageStatus::Limited, "", t2));
             let key = app
                 .account_ui
                 .account(&id)
@@ -12789,9 +12108,9 @@ mod app_tests {
             );
             let (owner, ticket) = {
                 let state = app.account_ui.account_mut(&id).unwrap();
-                state.identity = Some(identity.clone());
-                state.snapshot = Some(previous.clone());
-                state.schedule.succeed(previous.observed_at);
+                state.usage_for_test().identity = Some(identity.clone());
+                state.usage_for_test().snapshot = Some(previous.clone());
+                state.schedule_for_test().succeed(previous.observed_at);
                 let ticket = state.start_probe(Trigger::Focus, t1);
                 (state.owner, ticket)
             };
@@ -12801,16 +12120,14 @@ mod app_tests {
             delayed.observed_at = t1;
             let mut old_identity = identity.clone();
             old_identity.plan = Some("older plan".into());
-            let held = Message::AccountUi(Action::Probed {
-                owner,
-                ticket,
-                id: id.clone(),
-                outcome: Outcome::Answered {
+            let held = Message::AccountUi(Action::ProbeFinished(ticket.answered(
+                Outcome::Answered {
                     catalog: None,
                     identity: Some(old_identity),
                     snapshot: Box::new(delayed),
                 },
-            });
+                false,
+            )));
             let rejection = LiveReport::Claude(
                 account::claude::parse_rate_limit_event(&serde_json::json!({
                     "status": "rejected",
@@ -12822,28 +12139,32 @@ mod app_tests {
             // provider, daemon or durable account operation is executed.
             drop(app.account_reported(Provider::Claude, &recipe, vec![(rejection, t2)]));
             let state = app.account_ui.account(&id).unwrap();
-            let live = state.snapshot.clone().unwrap();
+            let live = state.usage().snapshot.clone().unwrap();
             assert_eq!(live.status, UsageStatus::Limited);
             assert_eq!(live.source, UsageSource::Live);
             assert_eq!(live.observed_at, t2);
             assert_eq!(state.owner, owner);
-            assert!(state.schedule.in_flight(t2));
+            assert!(state.schedule().in_flight(t2));
             assert!(app.automatic_account(&current).is_none());
 
             drop(app.update(held));
 
             let state = app.account_ui.account(&id).unwrap();
-            assert_eq!(state.snapshot.as_ref(), Some(&live), "{source:?}");
-            assert_eq!(state.identity.as_ref(), Some(&identity), "{source:?}");
-            assert!(state.present);
-            assert!(state.failure.is_none());
-            assert!(!state.schedule.in_flight(t2));
-            assert!(!state.schedule.should_probe(
+            assert_eq!(state.usage().snapshot.as_ref(), Some(&live), "{source:?}");
+            assert_eq!(
+                state.usage().identity.as_ref(),
+                Some(&identity),
+                "{source:?}"
+            );
+            assert!(state.usage().present);
+            assert!(state.usage().failure.is_none());
+            assert!(!state.schedule().in_flight(t2));
+            assert!(!state.schedule().should_probe(
                 Trigger::Tick,
                 t2 + schedule::REFRESH_INTERVAL - 1,
                 true,
             ));
-            assert!(state.schedule.should_probe(
+            assert!(state.schedule().should_probe(
                 Trigger::Tick,
                 t2 + schedule::REFRESH_INTERVAL,
                 true,
@@ -12897,10 +12218,10 @@ mod app_tests {
             );
             assert!(!delayed.resets[0].is_available(unix_seconds(now)));
             let state = app.account_ui.account_mut(&id).unwrap();
-            state.snapshot = Some(delayed.clone());
-            state.inventory_observed_at = Some(delayed.observed_at);
+            state.usage_for_test().snapshot = Some(delayed.clone());
+            state.probe.set_inventory_time_for_test(delayed.observed_at);
             let ticket = state.start_probe(Trigger::Manual, now - 1_000);
-            let (owner, identity) = (state.owner, state.identity.clone());
+            let identity = state.usage().identity.clone();
             delayed.observed_at = now - 1_000;
             if inventory_usable {
                 delayed.resets[0].usable = true;
@@ -12913,26 +12234,25 @@ mod app_tests {
                 .account_ui
                 .account(&id)
                 .unwrap()
+                .usage()
                 .snapshot
                 .as_ref()
                 .unwrap();
             assert!(current.resets[0].is_available(unix_seconds(now)));
             assert!(app.account_ui.live_unsaved.remove(&id));
 
-            drop(app.account_probed(
-                id.clone(),
-                owner,
-                ticket,
+            drop(app.account_probed(ticket.answered(
                 Outcome::Answered {
                     identity,
                     catalog: None,
                     snapshot: Box::new(delayed),
                 },
-            ));
+                false,
+            )));
             let state = app.account_ui.account(&id).unwrap();
             assert!(app.account_ui.live_unsaved.contains(&id));
-            assert_eq!(state.inventory_observed_at, Some(now - 1_000));
-            let current = state.snapshot.as_ref().unwrap();
+            assert_eq!(state.probe.inventory_observed_at(), Some(now - 1_000));
+            let current = state.usage().snapshot.as_ref().unwrap();
             assert_eq!(current.observed_at, now - account_age);
             let fable = current
                 .windows
@@ -12965,10 +12285,10 @@ mod app_tests {
             }]);
             let state = app.account_ui.account(&id).unwrap();
             assert_eq!(
-                state.inventory_observed_at,
+                state.probe.inventory_observed_at(),
                 Some(inventory_observed_at.unwrap_or(0))
             );
-            assert!(!state.schedule.should_probe(Trigger::Focus, now, true));
+            assert!(!state.schedule().should_probe(Trigger::Focus, now, true));
             let probe = app.probe_account(&id, Trigger::Focus, now);
             assert!(probe.is_some(), "{provider:?}");
             assert!(app.account_ui.pending_probe_is_forced_for_test(&id));
@@ -13006,7 +12326,7 @@ mod app_tests {
                 }),
             }]);
             let state = app.account_ui.account(&id).unwrap();
-            assert_eq!(state.inventory_observed_at, Some(now - 2_000));
+            assert_eq!(state.probe.inventory_observed_at(), Some(now - 2_000));
             assert!(
                 app.probe_account(&id, Trigger::Focus, now).is_none(),
                 "{provider:?}"
@@ -13028,8 +12348,9 @@ mod app_tests {
             };
             {
                 let state = app.account_ui.account_mut(&id).unwrap();
-                state.snapshot = Some(UsageSnapshot::state(UsageStatus::Ok, "", live_at - 1));
-                state.schedule.succeed(live_at - 1);
+                state.usage_for_test().snapshot =
+                    Some(UsageSnapshot::state(UsageStatus::Ok, "", live_at - 1));
+                state.schedule_for_test().succeed(live_at - 1);
                 state.start_probe(Trigger::Focus, now);
             }
             let rejection = LiveReport::Claude(
@@ -13038,17 +12359,29 @@ mod app_tests {
             );
             drop(app.account_reported(Provider::Claude, &recipe, vec![(rejection, live_at)]));
             let state = app.account_ui.account(&id).unwrap();
-            assert_eq!(state.snapshot.as_ref().unwrap().source, UsageSource::Live);
-            assert_eq!(state.snapshot.as_ref().unwrap().observed_at, live_at);
-            let owner = state.owner;
-            let ticket = state.pending_probe.clone().unwrap();
+            assert_eq!(
+                state.usage().snapshot.as_ref().unwrap().source,
+                UsageSource::Live
+            );
+            assert_eq!(
+                state.usage().snapshot.as_ref().unwrap().observed_at,
+                live_at
+            );
+            let ticket = state.probe.pending_for_test().unwrap();
             let key = state.account.registry_key().unwrap();
             let mut identity = app.account_ui.registry.find(key).unwrap().identity();
             identity.plan = Some("fresh probe plan".into());
             let current = Account::system(Provider::Claude);
-            app.account_ui.account_mut(&current.id()).unwrap().snapshot =
-                Some(UsageSnapshot::state(UsageStatus::Limited, "", now));
-            app.account_ui.account_mut(&id).unwrap().failure = Some("previous failure".into());
+            app.account_ui
+                .account_mut(&current.id())
+                .unwrap()
+                .usage_for_test()
+                .snapshot = Some(UsageSnapshot::state(UsageStatus::Limited, "", now));
+            app.account_ui
+                .account_mut(&id)
+                .unwrap()
+                .usage_for_test()
+                .failure = Some("previous failure".into());
             let fresh = account::claude::parse_usage(
                 &serde_json::json!({
                     "rate_limits": {"limits": [{"kind": "session", "percent": 30.0}]},
@@ -13056,30 +12389,34 @@ mod app_tests {
                 now,
             );
 
-            drop(app.update(Message::AccountUi(Action::Probed {
-                owner,
-                ticket,
-                id: id.clone(),
-                outcome: Outcome::Answered {
-                    catalog: None,
-                    identity: Some(identity.clone()),
-                    snapshot: Box::new(fresh.clone()),
-                },
-            })));
+            drop(
+                app.update(Message::AccountUi(Action::ProbeFinished(ticket.answered(
+                    Outcome::Answered {
+                        catalog: None,
+                        identity: Some(identity.clone()),
+                        snapshot: Box::new(fresh.clone()),
+                    },
+                    false,
+                )))),
+            );
 
             let state = app.account_ui.account(&id).unwrap();
-            assert_eq!(state.snapshot.as_ref(), Some(&fresh), "{clock_rolled_back}");
-            assert_eq!(state.identity.as_ref(), Some(&identity));
-            assert!(state.present);
-            assert!(state.failure.is_none());
-            assert!(!state.schedule.in_flight(now));
-            assert_eq!(state.schedule.failures(), 0);
-            assert!(!state.schedule.should_probe(
+            assert_eq!(
+                state.usage().snapshot.as_ref(),
+                Some(&fresh),
+                "{clock_rolled_back}"
+            );
+            assert_eq!(state.usage().identity.as_ref(), Some(&identity));
+            assert!(state.usage().present);
+            assert!(state.usage().failure.is_none());
+            assert!(!state.schedule().in_flight(now));
+            assert_eq!(state.schedule().failures(), 0);
+            assert!(!state.schedule().should_probe(
                 Trigger::Tick,
                 now + schedule::REFRESH_INTERVAL - 1,
                 true,
             ));
-            assert!(state.schedule.should_probe(
+            assert!(state.schedule().should_probe(
                 Trigger::Tick,
                 now + schedule::REFRESH_INTERVAL,
                 true,
@@ -13144,8 +12481,11 @@ mod app_tests {
                 | CollectedProbeCase::DelayedPastSlackWithNewerCatalog
                 | CollectedProbeCase::MissingCatalog
         );
-        app.account_ui.account_mut(&current.id()).unwrap().snapshot =
-            Some(UsageSnapshot::state(UsageStatus::Limited, "", now));
+        app.account_ui
+            .account_mut(&current.id())
+            .unwrap()
+            .usage_for_test()
+            .snapshot = Some(UsageSnapshot::state(UsageStatus::Limited, "", now));
         let key = account.registry_key().unwrap();
         let mut identity = app.account_ui.registry.find(key).unwrap().identity();
         identity.plan = Some("retained plan".into());
@@ -13169,9 +12509,9 @@ mod app_tests {
         };
         let (owner, ticket) = {
             let state = app.account_ui.account_mut(&id).unwrap();
-            state.identity = Some(identity.clone());
-            state.snapshot = Some(previous.clone());
-            state.schedule.succeed(previous.observed_at);
+            state.usage_for_test().identity = Some(identity.clone());
+            state.usage_for_test().snapshot = Some(previous.clone());
+            state.schedule_for_test().succeed(previous.observed_at);
             let ticket = state.start_probe(Trigger::Focus, quota_at);
             (state.owner, ticket)
         };
@@ -13297,19 +12637,24 @@ mod app_tests {
         };
         drop(app.account_reported(provider, &recipe, vec![(rejection, live_at)]));
         let state = app.account_ui.account(&id).unwrap();
-        let live = state.snapshot.clone().unwrap();
+        let live = state.usage().snapshot.clone().unwrap();
         assert_eq!(live.status, UsageStatus::Limited, "{case:?}");
         assert_eq!(live.source, UsageSource::Live);
         assert_eq!(live.observed_at, live_at);
         assert_eq!(state.owner, owner);
-        assert!(state.schedule.in_flight(now));
+        assert!(state.schedule().in_flight(now));
         assert!(app.automatic_account(&current).is_none());
 
         nonquota_ready.send(()).unwrap();
         assert_collected_probe_pending(completion.as_mut());
         assert!(clock.borrow().is_empty());
         assert_eq!(
-            app.account_ui.account(&id).unwrap().snapshot.as_ref(),
+            app.account_ui
+                .account(&id)
+                .unwrap()
+                .usage()
+                .snapshot
+                .as_ref(),
             Some(&live)
         );
         close_ready.send(()).unwrap();
@@ -13369,31 +12714,28 @@ mod app_tests {
         }
         // The Outcome is untouched: only the actual production finisher built
         // it. Returned UI/provider/cache Tasks remain unpolled.
-        drop(app.update(Message::AccountUi(Action::Probed {
-            owner,
-            ticket,
-            id: id.clone(),
-            outcome,
-        })));
+        drop(app.update(Message::AccountUi(Action::ProbeFinished(
+            ticket.answered(outcome, false),
+        ))));
         let state = app.account_ui.account(&id).unwrap();
         assert_eq!(state.owner, owner);
         assert_eq!(state.account, account);
-        assert!(state.present);
-        assert!(state.failure.is_none());
-        assert!(!state.schedule.in_flight(now));
-        assert_eq!(state.schedule.failures(), 0);
+        assert!(state.usage().present);
+        assert!(state.usage().failure.is_none());
+        assert!(!state.schedule().in_flight(now));
+        assert_eq!(state.schedule().failures(), 0);
         if keep_live {
-            assert_eq!(state.snapshot.as_ref(), Some(&live), "{case:?}");
-            assert_eq!(state.identity.as_ref(), Some(&identity));
+            assert_eq!(state.usage().snapshot.as_ref(), Some(&live), "{case:?}");
+            assert_eq!(state.usage().identity.as_ref(), Some(&identity));
             assert!(app.automatic_account(&current).is_none());
         } else {
             assert_eq!(
-                state.snapshot.as_ref(),
+                state.usage().snapshot.as_ref(),
                 Some(&produced_snapshot),
                 "{case:?}"
             );
             assert_eq!(
-                state.identity.as_ref(),
+                state.usage().identity.as_ref(),
                 produced_identity.as_ref().or(Some(&identity))
             );
             if signed_out {
@@ -13411,12 +12753,12 @@ mod app_tests {
         } else {
             produced_snapshot.observed_at
         };
-        assert!(!state.schedule.should_probe(
+        assert!(!state.schedule().should_probe(
             Trigger::Tick,
             observed_at + schedule::REFRESH_INTERVAL - 1,
             true
         ));
-        assert!(state.schedule.should_probe(
+        assert!(state.schedule().should_probe(
             Trigger::Tick,
             observed_at + schedule::REFRESH_INTERVAL,
             true
@@ -13561,15 +12903,15 @@ mod app_tests {
             unreachable!()
         };
         let state = app.account_ui.account_mut(id).unwrap();
-        state.present = true;
-        state.identity = identity;
-        state.schedule.succeed(snapshot.observed_at);
-        state.snapshot = Some(*snapshot);
+        state.usage_for_test().present = true;
+        state.usage_for_test().identity = identity;
+        state.schedule_for_test().succeed(snapshot.observed_at);
+        state.usage_for_test().snapshot = Some(*snapshot);
         let provider = state.account.provider;
         app.account_ui.take_catalog(provider, catalog.unwrap(), now);
     }
 
-    fn admit_actual_ticket(app: &mut Cagents, id: &AccountId, now: Millis) -> (u64, ProbeTicket) {
+    fn admit_actual_ticket(app: &mut Cagents, id: &AccountId, now: Millis) -> (u64, Request) {
         // This runs the actual gates and scheduling admission, but never polls
         // a provider, remote request, cache or process task.
         drop(
@@ -13623,13 +12965,16 @@ mod app_tests {
                         state.id.clone(),
                         state.owner,
                         state.account.clone(),
-                        state.present,
-                        state.identity.clone(),
-                        state.snapshot.clone(),
-                        state.schedule.clone(),
-                        state.failure.clone(),
+                        state.usage().present,
+                        state.usage().identity.clone(),
+                        state.usage().snapshot.clone(),
+                        state.schedule().clone(),
+                        state.usage().failure.clone(),
                         state.queued,
-                        (state.signing_in_from.clone(), state.sign_in_terminal),
+                        (
+                            state.probe.signing_in_from_for_test().cloned(),
+                            state.sign_in_terminal,
+                        ),
                     )
                 })
                 .collect(),
@@ -13657,8 +13002,11 @@ mod app_tests {
                 let first = now - schedule::IN_FLIGHT_LIMIT - 1;
                 seed_ticket_account(&mut app, &id, first - 1_000).await;
                 let current = Account::system(provider);
-                app.account_ui.account_mut(&current.id()).unwrap().snapshot =
-                    Some(UsageSnapshot::state(UsageStatus::Limited, "", now));
+                app.account_ui
+                    .account_mut(&current.id())
+                    .unwrap()
+                    .usage_for_test()
+                    .snapshot = Some(UsageSnapshot::state(UsageStatus::Limited, "", now));
                 let (owner, a) = admit_actual_ticket(&mut app, &id, first);
                 // Rejected in-flight/busy admissions cannot replace a ticket.
                 assert!(app.probe_account(&id, Trigger::Manual, first + 1).is_none());
@@ -13674,12 +13022,7 @@ mod app_tests {
                     "busy" => Outcome::Busy,
                     _ => unreachable!(),
                 };
-                let old = Action::Probed {
-                    owner,
-                    id: id.clone(),
-                    ticket: a,
-                    outcome,
-                };
+                let old = Action::ProbeFinished(a.answered(outcome, false));
                 let rejection = match provider {
                     Provider::Claude => LiveReport::Claude(
                         account::claude::parse_rate_limit_event(
@@ -13704,10 +13047,11 @@ mod app_tests {
                 assert_eq!(same_owner, owner);
                 let state = app.account_ui.account_mut(&id).unwrap();
                 // A stale completion must not even refresh this login watch.
-                state.schedule.await_login(now);
-                state.signing_in_from = state.identity.clone();
+                state.schedule_for_test().await_login(now);
+                state.probe.set_signing_in_from_for_test();
                 state.sign_in_terminal = Some(TerminalId::new());
-                state.failure = Some("previous failure retained while B runs".into());
+                state.usage_for_test().failure =
+                    Some("previous failure retained while B runs".into());
                 app.account_ui.account_mut(&queued).unwrap().queued = Some(Trigger::Focus);
                 let before = probe_reply_effects(&app);
                 drop(app.update(Message::AccountUi(old.clone())));
@@ -13722,12 +13066,7 @@ mod app_tests {
 
                 let outcome = collected_ticket_answer(&app, &id, now, now + 20).await;
                 let expected = outcome.clone();
-                let current_reply = Action::Probed {
-                    owner,
-                    id: id.clone(),
-                    ticket: b,
-                    outcome,
-                };
+                let current_reply = Action::ProbeFinished(b.answered(outcome, false));
                 drop(app.update(Message::AccountUi(current_reply.clone())));
                 let Outcome::Answered {
                     identity,
@@ -13738,10 +13077,10 @@ mod app_tests {
                     unreachable!()
                 };
                 let state = app.account_ui.account(&id).unwrap();
-                assert_eq!(state.snapshot.as_ref(), Some(&*snapshot));
-                assert_eq!(state.identity, identity);
-                assert!(state.failure.is_none());
-                assert!(!state.schedule.in_flight(now));
+                assert_eq!(state.usage().snapshot.as_ref(), Some(&*snapshot));
+                assert_eq!(state.usage().identity, identity);
+                assert!(state.usage().failure.is_none());
+                assert!(!state.schedule().in_flight(now));
                 assert!(app.account_ui.pending_probe_for_test(&id).is_none());
                 assert_eq!(app.account_ui.catalog(provider), catalog.as_deref());
                 assert_eq!(app.automatic_account(&current).unwrap().id(), id);
@@ -13774,12 +13113,10 @@ mod app_tests {
         seed_ticket_account(&mut app, &id, first - 1_000).await;
         seed_ticket_account(&mut app, &other, first - 1_000).await;
         let (owner, a) = admit_actual_ticket(&mut app, &id, first);
-        let old = Action::Probed {
-            owner,
-            id: id.clone(),
-            ticket: a,
-            outcome: collected_ticket_answer(&app, &id, first + 1, first + 2).await,
-        };
+        let old = Action::ProbeFinished(a.answered(
+            collected_ticket_answer(&app, &id, first + 1, first + 2).await,
+            false,
+        ));
         drop(app.update(Message::AccountUi(old.clone())));
         assert!(app.account_ui.pending_probe_for_test(&id).is_none());
         let settled = probe_reply_effects(&app);
@@ -13789,33 +13126,17 @@ mod app_tests {
         let (same_owner, b) = admit_actual_ticket(&mut app, &id, now);
         assert_eq!(same_owner, owner);
         let outcome = collected_ticket_answer(&app, &id, now, now + 1).await;
-        let (other_owner, c) = admit_actual_ticket(&mut app, &other, now);
+        let (_, c) = admit_actual_ticket(&mut app, &other, now);
         let current = probe_reply_effects(&app);
-        for rejected in [
-            old,
-            Action::Probed {
-                owner: other_owner,
-                id: other.clone(),
-                ticket: b.clone(),
-                outcome: outcome.clone(),
-            },
-            Action::Probed {
-                owner: other_owner,
-                id: id.clone(),
-                ticket: b.clone(),
-                outcome: outcome.clone(),
-            },
-        ] {
-            drop(app.update(Message::AccountUi(rejected)));
-            assert_eq!(probe_reply_effects(&app), current);
-            assert!(app.account_ui.pending_probe_for_test(&id).unwrap().same(&b));
-            assert!(
-                app.account_ui
-                    .pending_probe_for_test(&other)
-                    .unwrap()
-                    .same(&c)
-            );
-        }
+        drop(app.update(Message::AccountUi(old)));
+        assert_eq!(probe_reply_effects(&app), current);
+        assert!(app.account_ui.pending_probe_for_test(&id).unwrap().same(&b));
+        assert!(
+            app.account_ui
+                .pending_probe_for_test(&other)
+                .unwrap()
+                .same(&c)
+        );
         // Use the actual login lifecycle invalidation. A fresh admission on
         // the same home has a new owner and a new request identity.
         app.account_ui.account_mut(&id).unwrap().begin_sign_in(now);
@@ -13823,28 +13144,18 @@ mod app_tests {
         let (new_owner, d) = admit_actual_ticket(&mut app, &id, now);
         assert_ne!(new_owner, owner);
         let current = probe_reply_effects(&app);
-        for (reply_owner, ticket) in [(owner, b.clone()), (new_owner, b), (owner, d.clone())] {
-            drop(app.update(Message::AccountUi(Action::Probed {
-                owner: reply_owner,
-                id: id.clone(),
-                ticket,
-                outcome: outcome.clone(),
-            })));
-            assert_eq!(probe_reply_effects(&app), current);
-            assert!(app.account_ui.pending_probe_for_test(&id).unwrap().same(&d));
-        }
-        let accepted = Action::Probed {
-            owner: new_owner,
-            id: id.clone(),
-            ticket: d,
-            outcome,
-        };
+        let rejected = Action::ProbeFinished(b.answered(outcome.clone(), false));
+        drop(app.update(Message::AccountUi(rejected)));
+        assert_eq!(probe_reply_effects(&app), current);
+        assert!(app.account_ui.pending_probe_for_test(&id).unwrap().same(&d));
+        let accepted = Action::ProbeFinished(d.answered(outcome, false));
         drop(app.update(Message::AccountUi(accepted.clone())));
         assert!(app.account_ui.pending_probe_for_test(&id).is_none());
         assert_eq!(
             app.account_ui
                 .account(&id)
                 .unwrap()
+                .usage()
                 .snapshot
                 .as_ref()
                 .unwrap()
@@ -13914,7 +13225,7 @@ mod app_tests {
                 };
                 let id = system.id();
                 assert!(system.is_system());
-                app.account_ui.account_mut(&id).unwrap().account = system.clone();
+                *app.account_ui.account_mut(&id).unwrap() = AccountState::new(system.clone());
                 app.account_ui.registry.set_default(&system);
                 app.account_ui.installed.insert(provider, true);
                 assert!(
@@ -13924,7 +13235,11 @@ mod app_tests {
                 let now = now_ms();
                 let first = now - schedule::MANUAL_DEBOUNCE - 1;
                 let prior = now - schedule::STALE_AFTER - 1_000;
-                app.account_ui.account_mut(&exhausted).unwrap().snapshot = Some(match provider {
+                app.account_ui
+                    .account_mut(&exhausted)
+                    .unwrap()
+                    .usage_for_test()
+                    .snapshot = Some(match provider {
                     Provider::Claude => account::claude::parse_usage(
                         &serde_json::json!({
                             "rate_limits":{"limits":[{"kind":"session","percent":100.0}]},
@@ -13989,7 +13304,7 @@ mod app_tests {
                             app.account_ui
                                 .account(&id)
                                 .unwrap()
-                                .schedule
+                                .schedule()
                                 .manual_ready(admitted_at)
                         );
                         // The row's real Refresh action admits recovery; its
@@ -14007,9 +13322,9 @@ mod app_tests {
                     };
                     let state = app.account_ui.account(&id).unwrap();
                     let retained = (
-                        state.snapshot.clone(),
-                        state.identity.clone(),
-                        state.present,
+                        state.usage().snapshot.clone(),
+                        state.usage().identity.clone(),
+                        state.usage().present,
                     );
                     let retained_catalog = app.account_ui.catalog(provider).cloned();
                     let waiting = probe_reply_effects(&app);
@@ -14044,18 +13359,15 @@ mod app_tests {
                     closed.send(()).unwrap();
                     let outcome = completion.await;
                     let produced = outcome.clone();
-                    drop(app.update(Message::AccountUi(Action::Probed {
-                        owner,
-                        id: id.clone(),
-                        ticket,
-                        outcome,
-                    })));
+                    drop(app.update(Message::AccountUi(Action::ProbeFinished(
+                        ticket.answered(outcome, false),
+                    ))));
                     let finished = app.account_ui.now_ms;
                     let state = app.account_ui.account(&id).unwrap();
                     assert_eq!(state.account, system);
                     assert_eq!(state.owner, owner);
                     assert!(app.account_ui.pending_probe_for_test(&id).is_none());
-                    assert!(!state.schedule.in_flight(finished));
+                    assert!(!state.schedule().in_flight(finished));
                     assert!(
                         table::row_ids_for_test(&app.account_ui, provider).contains(&id),
                         "{provider:?} {case} phase {phase} keeps the system row discoverable"
@@ -14085,34 +13397,34 @@ mod app_tests {
                         assert!(!message.is_empty());
                         assert_eq!(
                             (
-                                state.snapshot.clone(),
-                                state.identity.clone(),
-                                state.present
+                                state.usage().snapshot.clone(),
+                                state.usage().identity.clone(),
+                                state.usage().present
                             ),
                             retained,
                             "{provider:?} {case}"
                         );
-                        assert_eq!(state.failure.as_deref(), Some(message.as_str()));
-                        assert_eq!(state.schedule.failures(), 1);
-                        assert!(!state.schedule.should_probe(
+                        assert_eq!(state.usage().failure.as_deref(), Some(message.as_str()));
+                        assert_eq!(state.schedule().failures(), 1);
+                        assert!(!state.schedule().should_probe(
                             Trigger::Focus,
                             finished + schedule::BACKOFF_BASE - 1,
                             true
                         ));
-                        assert!(state.schedule.should_probe(
+                        assert!(state.schedule().should_probe(
                             Trigger::Focus,
                             finished + schedule::BACKOFF_BASE,
                             true
                         ));
-                        assert!(state.schedule.manual_ready(finished));
+                        assert!(state.schedule().manual_ready(finished));
                         assert_eq!(app.account_ui.catalog(provider), retained_catalog.as_ref());
                         assert!(app.automatic_account(&current).is_none());
                         if known {
-                            let previous = state.snapshot.as_ref().unwrap();
+                            let previous = state.usage().snapshot.as_ref().unwrap();
                             assert_eq!(previous.observed_at, prior);
                             assert!(!previous.windows.is_empty());
                             assert!(previous.plan.is_some() && previous.credits.is_some());
-                            assert!(state.identity.is_some() && state.present);
+                            assert!(state.usage().identity.is_some() && state.usage().present);
                             assert!(app.account_ui.shown_in_switcher(state));
                             assert_eq!(app.account_ui.account_origin(state), "System default");
                             assert!(app.provider_chip(provider, finished, false).is_some());
@@ -14122,8 +13434,11 @@ mod app_tests {
                                     .is_some()
                             );
                         } else {
-                            assert!(state.snapshot.is_none() && state.identity.is_none());
-                            assert!(!state.present);
+                            assert!(
+                                state.usage().snapshot.is_none()
+                                    && state.usage().identity.is_none()
+                            );
+                            assert!(!state.usage().present);
                         }
                     } else {
                         let Outcome::Answered {
@@ -14139,10 +13454,10 @@ mod app_tests {
                         assert_eq!(snapshot.observed_at, observed_at);
                         assert!(!snapshot.windows.is_empty());
                         assert!(snapshot.plan.is_some() && snapshot.credits.is_some());
-                        assert_eq!(state.snapshot.as_ref(), Some(&*snapshot));
-                        assert_eq!(state.identity, identity);
-                        assert!(state.present && state.failure.is_none());
-                        assert_eq!(state.schedule.failures(), 0);
+                        assert_eq!(state.usage().snapshot.as_ref(), Some(&*snapshot));
+                        assert_eq!(state.usage().identity, identity);
+                        assert!(state.usage().present && state.usage().failure.is_none());
+                        assert_eq!(state.schedule().failures(), 0);
                         assert_eq!(app.account_ui.catalog(provider), catalog.as_deref());
                         assert!(app.account_ui.shown_in_switcher(state));
                         assert!(app.provider_chip(provider, finished, false).is_some());
@@ -14265,14 +13580,11 @@ mod app_tests {
                         provisional: false,
                     }))),
                     "probe" => {
-                        let (owner, ticket) =
-                            app.account_ui
-                                .begin_probe_for_test(&id, Trigger::Focus, now);
-                        app.update(Message::AccountUi(Action::Probed {
-                            owner,
-                            ticket,
-                            id,
-                            outcome: Outcome::Answered {
+                        let ticket = app
+                            .account_ui
+                            .begin_probe_for_test(&id, Trigger::Focus, now);
+                        app.update(Message::AccountUi(Action::ProbeFinished(ticket.answered(
+                            Outcome::Answered {
                                 identity: None,
                                 snapshot: Box::new(UsageSnapshot::state(
                                     UsageStatus::Ok,
@@ -14281,7 +13593,8 @@ mod app_tests {
                                 )),
                                 catalog: Some(catalog(now, "current").into()),
                             },
-                        }))
+                            false,
+                        ))))
                     }
                     "live" => app.observe_listed_models(provider, vec![model("current")], None),
                     _ => unreachable!(),
@@ -14378,19 +13691,17 @@ mod app_tests {
         // the probe cached it.
         let mut snapshot = UsageSnapshot::state(UsageStatus::Ok, "ok", now - 5_000);
         snapshot.source = UsageSource::Probe;
-        let (owner, ticket) =
-            app.account_ui
-                .begin_probe_for_test(&managed, Trigger::Focus, now_ms());
-        let _ = app.update(Message::AccountUi(Action::Probed {
-            owner,
-            ticket,
-            id: managed.clone(),
-            outcome: Outcome::Answered {
+        let ticket = app
+            .account_ui
+            .begin_probe_for_test(&managed, Trigger::Focus, now_ms());
+        let _ = app.update(Message::AccountUi(Action::ProbeFinished(ticket.answered(
+            Outcome::Answered {
                 identity: None,
                 snapshot: Box::new(snapshot.clone()),
                 catalog: Some(catalog(now - 5_000, "probed").into()),
             },
-        }));
+            false,
+        ))));
         assert_eq!(listed(&app, Provider::Codex).as_deref(), Some("probed"));
         assert!(app.account_ui.catalogs_unsaved.is_empty());
         // An older list, from another window's cache, does not rewind it.
@@ -14425,12 +13736,12 @@ mod app_tests {
         let now = now_ms();
         let observed_at = now - 1_000;
         let state = app.account_ui.account_mut(&managed).unwrap();
-        state.snapshot = Some(UsageSnapshot::state(
+        state.usage_for_test().snapshot = Some(UsageSnapshot::state(
             UsageStatus::NeedsLogin,
             "",
             observed_at,
         ));
-        state.schedule.await_login(now);
+        state.schedule_for_test().await_login(now);
 
         let fable = LiveReport::Claude(
             account::claude::parse_rate_limit_event(&serde_json::json!({
@@ -14441,15 +13752,18 @@ mod app_tests {
         );
         let _ = app.account_reported(Provider::Claude, &recipe, vec![(fable, now)]);
         let state = app.account_ui.account(&managed).unwrap();
-        let snapshot = state.snapshot.as_ref().unwrap();
+        let snapshot = state.usage().snapshot.as_ref().unwrap();
         assert_eq!(snapshot.status, UsageStatus::NeedsLogin);
         assert_eq!(snapshot.observed_at, observed_at);
-        assert!(state.schedule.awaiting_login(now));
+        assert!(state.schedule().awaiting_login(now));
 
         let _ = app.account_reported(Provider::Claude, &recipe, vec![(claude_report(0.2), now)]);
         let state = app.account_ui.account(&managed).unwrap();
-        assert_eq!(state.snapshot.as_ref().unwrap().status, UsageStatus::Ok);
-        assert!(!state.schedule.awaiting_login(now));
+        assert_eq!(
+            state.usage().snapshot.as_ref().unwrap().status,
+            UsageStatus::Ok
+        );
+        assert!(!state.schedule().awaiting_login(now));
     }
 
     #[test]
@@ -14468,8 +13782,8 @@ mod app_tests {
                     observed_at,
                 );
                 let state = app.account_ui.account_mut(&managed).unwrap();
-                state.snapshot = Some(probed);
-                state.schedule.succeed(observed_at);
+                state.usage_for_test().snapshot = Some(probed);
+                state.schedule_for_test().succeed(observed_at);
                 let update = account::codex::parse_update(&serde_json::json!({"rateLimits": {
                     "limitId": limit_id,
                     "primary": {"usedPercent": used, "windowDurationMins": 300},
@@ -14481,9 +13795,12 @@ mod app_tests {
                     vec![(LiveReport::CodexLimits(update), now)],
                 );
                 let state = app.account_ui.account(&managed).unwrap();
-                assert_eq!(state.snapshot.as_ref().unwrap().observed_at, observed_at);
-                assert!(state.schedule.should_probe(Trigger::Tick, now, true));
-                assert!(state.schedule.should_probe(Trigger::Focus, now, true));
+                assert_eq!(
+                    state.usage().snapshot.as_ref().unwrap().observed_at,
+                    observed_at
+                );
+                assert!(state.schedule().should_probe(Trigger::Tick, now, true));
+                assert!(state.schedule().should_probe(Trigger::Focus, now, true));
             }
         }
     }
@@ -14508,7 +13825,7 @@ mod app_tests {
         // waits for its probe, and nothing is queued for the cache.
         let _ = app.account_reported(Provider::Claude, &recipe, vec![(claude_report(0.2), now)]);
         let state = app.account_ui.account(&managed).unwrap();
-        assert!(state.snapshot.is_none());
+        assert!(state.usage().snapshot.is_none());
         assert!(app.account_ui.live_unsaved.is_empty());
 
         // A probe long enough ago that the account is due again.
@@ -14516,22 +13833,20 @@ mod app_tests {
             UsageSnapshot::state(UsageStatus::Ok, "", now - 2 * schedule::REFRESH_INTERVAL);
         probed.detail = None;
         probed.plan = Some("max".into());
-        let (owner, ticket) =
-            app.account_ui
-                .begin_probe_for_test(&managed, Trigger::Focus, now_ms());
-        let _ = app.update(Message::AccountUi(Action::Probed {
-            owner,
-            ticket,
-            id: managed.clone(),
-            outcome: Outcome::Answered {
+        let ticket = app
+            .account_ui
+            .begin_probe_for_test(&managed, Trigger::Focus, now_ms());
+        let _ = app.update(Message::AccountUi(Action::ProbeFinished(ticket.answered(
+            Outcome::Answered {
                 catalog: None,
                 identity: None,
                 snapshot: Box::new(probed),
             },
-        }));
+            false,
+        ))));
         let _ = app.account_reported(Provider::Claude, &recipe, vec![(claude_report(0.43), now)]);
         let state = app.account_ui.account(&managed).unwrap();
-        let snapshot = state.snapshot.clone().unwrap();
+        let snapshot = state.usage().snapshot.clone().unwrap();
         assert_eq!(snapshot.source, UsageSource::Live);
         assert_eq!(snapshot.observed_at, now);
         assert!((snapshot.windows[0].used - 0.43).abs() < 1e-6);
@@ -14540,13 +13855,20 @@ mod app_tests {
             Some("max"),
             "the probe's plan is kept"
         );
-        assert!(app.account_ui.account(&system).unwrap().snapshot.is_none());
+        assert!(
+            app.account_ui
+                .account(&system)
+                .unwrap()
+                .usage()
+                .snapshot
+                .is_none()
+        );
         let _ = app.update(Message::AccountUi(Action::Tick));
         let in_flight = |app: &Cagents, id: &AccountId| {
             app.account_ui
                 .account(id)
                 .unwrap()
-                .schedule
+                .schedule()
                 .in_flight(now_ms())
         };
         assert!(in_flight(&app, &system), "a due account is probed");
@@ -14559,7 +13881,7 @@ mod app_tests {
             vec![(claude_report(0.9), now - 1_000)],
         );
         let state = app.account_ui.account(&managed).unwrap();
-        assert!((state.snapshot.as_ref().unwrap().windows[0].used - 0.43).abs() < 1e-6);
+        assert!((state.usage().snapshot.as_ref().unwrap().windows[0].used - 0.43).abs() < 1e-6);
 
         // The write is coalesced: queued once, written when it comes due.
         let _ = app.account_reported(
@@ -14648,24 +13970,22 @@ mod app_tests {
         })));
         for id in [&claude, &codex] {
             let state = app.account_ui.account(id).unwrap();
-            assert!(state.snapshot.is_none());
+            assert!(state.usage().snapshot.is_none());
         }
 
         let mut probed = cached(0.8).snapshot;
         probed.observed_at = now + 1;
-        let (owner, ticket) = app
+        let ticket = app
             .account_ui
             .begin_probe_for_test(&codex, Trigger::Focus, now_ms());
-        let _ = app.update(Message::AccountUi(Action::Probed {
-            owner,
-            ticket,
-            id: codex.clone(),
-            outcome: Outcome::Answered {
+        let _ = app.update(Message::AccountUi(Action::ProbeFinished(ticket.answered(
+            Outcome::Answered {
                 catalog: None,
                 identity: None,
                 snapshot: Box::new(probed.clone()),
             },
-        }));
+            false,
+        ))));
         let _ = app.update(Message::AccountUi(Action::Located {
             generation: app.account_ui.discovery_generation,
             owners: app.account_ui.discovery_owners(),
@@ -14673,12 +13993,17 @@ mod app_tests {
             installed: BTreeMap::new(),
         }));
         let state = app.account_ui.account(&claude).unwrap();
-        assert!(state.present);
-        let restored = state.snapshot.as_ref().unwrap();
+        assert!(state.usage().present);
+        let restored = state.usage().snapshot.as_ref().unwrap();
         assert_eq!(restored.source, UsageSource::Cache);
         assert!((restored.windows[0].used - 0.3).abs() < 1e-6);
         assert_eq!(
-            app.account_ui.account(&codex).unwrap().snapshot.as_ref(),
+            app.account_ui
+                .account(&codex)
+                .unwrap()
+                .usage()
+                .snapshot
+                .as_ref(),
             Some(&probed)
         );
     }
@@ -14737,7 +14062,7 @@ mod app_tests {
             restored: judged(false),
             installed: BTreeMap::new(),
         }));
-        assert!(!app.account_ui.account(&claude).unwrap().present);
+        assert!(!app.account_ui.account(&claude).unwrap().usage().present);
         assert_eq!(app.account_ui.popover, None);
     }
 
@@ -14757,14 +14082,11 @@ mod app_tests {
         app.refresh_ui.focused = true;
         let id = Account::system(Provider::Codex).id();
         let now = now_ms();
-        let (owner, ticket) = app
+        let ticket = app
             .account_ui
             .begin_probe_for_test(&id, Trigger::Focus, now_ms());
-        let _ = app.update(Message::AccountUi(Action::Probed {
-            owner,
-            ticket,
-            id: id.clone(),
-            outcome: Outcome::Answered {
+        let _ = app.update(Message::AccountUi(Action::ProbeFinished(ticket.answered(
+            Outcome::Answered {
                 catalog: None,
                 identity: None,
                 snapshot: Box::new(UsageSnapshot::state(
@@ -14773,7 +14095,8 @@ mod app_tests {
                     now,
                 )),
             },
-        }));
+            false,
+        ))));
         let recipe = recipe_on(&app, &id);
         let login = |chatgpt| {
             LiveReport::CodexLogin(account::codex::LoginUpdate {
@@ -14783,16 +14106,22 @@ mod app_tests {
         };
         // Still signed out: nothing to ask.
         let _ = app.account_reported(Provider::Codex, &recipe, vec![(login(false), now)]);
-        assert!(!app.account_ui.account(&id).unwrap().schedule.in_flight(now));
+        assert!(
+            !app.account_ui
+                .account(&id)
+                .unwrap()
+                .schedule()
+                .in_flight(now)
+        );
         let _ = app.account_reported(Provider::Codex, &recipe, vec![(login(true), now)]);
         let state = app.account_ui.account(&id).unwrap();
-        assert!(state.schedule.in_flight(now_ms()));
+        assert!(state.schedule().in_flight(now_ms()));
         assert!(
-            state.pending_probe.as_ref().unwrap().force,
+            state.probe.pending_for_test().unwrap().force(),
             "a changed login must bypass the recent cached identity and inventory"
         );
         assert_eq!(
-            state.snapshot.as_ref().unwrap().status,
+            state.usage().snapshot.as_ref().unwrap().status,
             UsageStatus::NeedsLogin,
             "the login report is not itself a reading"
         );
@@ -14811,8 +14140,8 @@ mod app_tests {
             BTreeMap::from([(Provider::Codex, true), (Provider::Claude, true)]),
         );
         let state = app.account_ui.account(&id).unwrap();
-        let ready_at = state.schedule.manual_ready_at().unwrap();
-        assert!(!state.schedule.manual_ready(app.account_ui.now_ms));
+        let ready_at = state.schedule().manual_ready_at().unwrap();
+        assert!(!state.schedule().manual_ready(app.account_ui.now_ms));
         app.account_ui.now_ms = 0;
         let _ = app.update(Message::AccountUi(Action::ManualReady));
         assert!(app.account_ui.now_ms >= ready_at - schedule::MANUAL_DEBOUNCE);
@@ -14887,7 +14216,7 @@ mod app_tests {
             span_secs: None,
             binding: false,
         }];
-        state.snapshot = Some(usage);
+        state.usage_for_test().snapshot = Some(usage);
         let accounts = app
             .chat_accounts(
                 Provider::Claude,
@@ -15757,8 +15086,8 @@ mod app_tests {
             .iter()
             .find(|state| state.account.registry_key() == Some(key))
             .expect("the account is listed");
-        assert!(state.present);
-        assert_eq!(state.identity.as_ref(), Some(&identity));
+        assert!(state.usage().present);
+        assert_eq!(state.usage().identity.as_ref(), Some(&identity));
         let alias = app.account_ui.display_address("new@example.com");
         assert_eq!(app.account_ui.display_name(state), alias);
         assert!(
@@ -16237,8 +15566,8 @@ mod app_tests {
             app.account_ui.display_name(listed[0]),
             "Anthropic · a@example.com"
         );
-        assert!(listed.iter().all(|state| state.present));
-        let snapshot = listed[0].snapshot.as_ref().unwrap();
+        assert!(listed.iter().all(|state| state.usage().present));
+        let snapshot = listed[0].usage().snapshot.as_ref().unwrap();
         assert_eq!(snapshot.source, UsageSource::Recorded);
         assert_eq!(snapshot.windows[0].used, 0.25);
         assert!(app.status_bar().is_some());
@@ -16253,9 +15582,9 @@ mod app_tests {
             "Omp's usage record is damaged".into(),
         ))));
         let state = app.account_ui.account(&anthropic).unwrap();
-        assert!(state.snapshot.is_some());
+        assert!(state.usage().snapshot.is_some());
         assert_eq!(
-            state.failure.as_deref(),
+            state.usage().failure.as_deref(),
             Some("Omp's usage record is damaged")
         );
         // A login the record no longer lists goes, and a read clears the
@@ -16268,7 +15597,10 @@ mod app_tests {
         ))));
         assert!(app.account_ui.account(&codex).is_none());
         assert_eq!(app.account_ui.popover, None);
-        assert_eq!(app.account_ui.account(&anthropic).unwrap().failure, None);
+        assert_eq!(
+            app.account_ui.account(&anthropic).unwrap().usage().failure,
+            None
+        );
         let _ = app.update(Message::AccountUi(Action::OmpRead(History::Missing)));
         assert!(brokered(&app).is_empty());
         assert!(app.account_ui.omp.accounts.is_empty());
@@ -16310,11 +15642,9 @@ mod app_tests {
         let _ = app.update(Message::AccountUi(Action::Refresh(id.clone())));
         assert!(app.account_ui.omp.reading);
         let later = now_ms();
-        assert!(
-            brokered(&app)
-                .iter()
-                .all(|state| state.schedule.in_flight(later) && !state.schedule.manual_ready(later))
-        );
+        assert!(brokered(&app).iter().all(
+            |state| state.schedule().in_flight(later) && !state.schedule().manual_ready(later)
+        ));
         // A second request while the first is being read is the same read.
         let _ = app.update(Message::AccountUi(Action::Refresh(id)));
         assert!(app.account_ui.omp.reading);
@@ -16354,7 +15684,7 @@ mod app_tests {
         assert!(app.read_omp(Trigger::Tick, now).is_some());
         assert!(app.account_ui.omp.reading);
         let state = brokered(&app)[0];
-        assert!(!state.schedule.in_flight(now) && state.schedule.manual_ready(now));
+        assert!(!state.schedule().in_flight(now) && state.schedule().manual_ready(now));
     }
 
     #[test]
@@ -16381,7 +15711,11 @@ mod app_tests {
             let shown = app.account_ui.add_managed_fixture(Provider::Claude, 9913);
             let mut usage = UsageSnapshot::state(UsageStatus::Ok, "fixture", NOW);
             usage.plan = Some(plan.clone());
-            app.account_ui.account_mut(&shown).unwrap().snapshot = Some(usage);
+            app.account_ui
+                .account_mut(&shown)
+                .unwrap()
+                .usage_for_test()
+                .snapshot = Some(usage);
             let account = app.account_ui.account(&shown).unwrap();
             let content = app.account_popover_body(
                 Provider::Claude,
@@ -16499,7 +15833,11 @@ mod app_tests {
         for key in [9911, 9912] {
             app.account_ui.add_managed_fixture(Provider::Codex, key);
         }
-        app.account_ui.account_mut(&shown).unwrap().identity = Some(Identity {
+        app.account_ui
+            .account_mut(&shown)
+            .unwrap()
+            .usage_for_test()
+            .identity = Some(Identity {
             email: Some("other-reported-login@example.test".into()),
             organization: None,
             plan: None,
@@ -16518,7 +15856,11 @@ mod app_tests {
                 binding: false,
             })
             .collect();
-        app.account_ui.account_mut(&shown).unwrap().snapshot = Some(usage);
+        app.account_ui
+            .account_mut(&shown)
+            .unwrap()
+            .usage_for_test()
+            .snapshot = Some(usage);
         let account = app.account_ui.account(&shown).unwrap();
         let mut element = app.account_popover_body(
             Provider::Codex,
@@ -16606,7 +15948,7 @@ mod app_tests {
             app.account_ui
                 .accounts
                 .iter()
-                .all(|state| !state.schedule.in_flight(now_ms()))
+                .all(|state| !state.schedule().in_flight(now_ms()))
         );
         finish_discovery(
             &mut app,
@@ -16620,7 +15962,7 @@ mod app_tests {
             app.account_ui
                 .accounts
                 .iter()
-                .any(|state| state.schedule.in_flight(now_ms()))
+                .any(|state| state.schedule().in_flight(now_ms()))
         );
         let generation = app.account_ui.discovery_generation;
         let _ = app.accounts_focus_changed(false, false);
@@ -16645,9 +15987,10 @@ mod app_tests {
         let codex = Account::system(Provider::Codex).id();
         for id in [&claude, &codex] {
             let state = app.account_ui.account_mut(id).unwrap();
-            state.present = true;
-            state.snapshot = Some(UsageSnapshot::state(UsageStatus::Ok, "history", now_ms()));
-            state.schedule.observe(now_ms());
+            state.usage_for_test().present = true;
+            state.usage_for_test().snapshot =
+                Some(UsageSnapshot::state(UsageStatus::Ok, "history", now_ms()));
+            state.schedule_for_test().observe(now_ms());
         }
         let _ = app.update(Message::AccountUi(Action::Refresh(claude.clone())));
         let older = app.account_ui.discovery_generation;
@@ -16659,7 +16002,7 @@ mod app_tests {
             app.account_ui
                 .accounts
                 .iter()
-                .all(|state| !state.schedule.in_flight(now_ms()))
+                .all(|state| !state.schedule().in_flight(now_ms()))
         );
         let _ = app.update(Message::AccountUi(Action::Located {
             generation: older,
@@ -16679,13 +16022,13 @@ mod app_tests {
         assert!(app.account_ui.discovery_manual.is_empty());
         for id in [&claude, &codex] {
             let state = app.account_ui.account(id).unwrap();
-            assert!(state.schedule.in_flight(now_ms()));
+            assert!(state.schedule().in_flight(now_ms()));
             assert!(
-                !state.schedule.manual_ready(app.account_ui.now_ms),
+                !state.schedule().manual_ready(app.account_ui.now_ms),
                 "current completion continues the manual, not a cache-eligible focus probe"
             );
             assert_eq!(
-                state.snapshot.as_ref().unwrap().detail.as_deref(),
+                state.usage().snapshot.as_ref().unwrap().detail.as_deref(),
                 Some("history")
             );
         }
@@ -16700,16 +16043,18 @@ mod app_tests {
         let provider = Provider::Codex;
         let id = Account::system(provider).id();
         let state = app.account_ui.account_mut(&id).unwrap();
-        state.present = false;
-        state.failure = Some(format!("{} is not installed", probe::cli_name(provider)));
-        state.snapshot = Some(UsageSnapshot::state(UsageStatus::Ok, "cached", now_ms()));
+        state.usage_for_test().present = false;
+        state.usage_for_test().failure =
+            Some(format!("{} is not installed", probe::cli_name(provider)));
+        state.usage_for_test().snapshot =
+            Some(UsageSnapshot::state(UsageStatus::Ok, "cached", now_ms()));
         let owner = state.owner;
         app.account_ui.installed.insert(provider, false);
         app.account_ui.discovery_manual.insert(id.clone(), owner);
         let unavailable = Account::system(Provider::Claude).id();
         let state = app.account_ui.account_mut(&unavailable).unwrap();
-        state.present = false;
-        state.snapshot = Some(UsageSnapshot::state(
+        state.usage_for_test().present = false;
+        state.usage_for_test().snapshot = Some(UsageSnapshot::state(
             UsageStatus::Unavailable,
             "no account home",
             now_ms(),
@@ -16726,6 +16071,7 @@ mod app_tests {
             cache_keys: BTreeMap::new(),
             catalogs: BTreeMap::new(),
             installed: BTreeMap::from([(provider, installed), (Provider::Claude, true)]),
+            antigravity_bypass_accounts: Default::default(),
         };
         drop(app.update(Message::AccountUi(Action::RemoteLoaded(
             generation.wrapping_sub(1),
@@ -16739,25 +16085,25 @@ mod app_tests {
             Ok(snapshot(true)),
         ))));
         let state = app.account_ui.account(&id).unwrap();
-        assert!(state.present);
-        assert!(state.failure.is_none());
+        assert!(state.usage().present);
+        assert!(state.usage().failure.is_none());
         assert_eq!(
-            state.snapshot.as_ref().unwrap().detail.as_deref(),
+            state.usage().snapshot.as_ref().unwrap().detail.as_deref(),
             Some("cached")
         );
         assert_eq!(app.account_ui.installed.get(&provider), Some(&true));
         assert!(app.account_ui.discovery_manual.is_empty());
-        assert!(!state.schedule.manual_ready(app.account_ui.now_ms));
+        assert!(!state.schedule().manual_ready(app.account_ui.now_ms));
 
         let state = app.account_ui.account(&unavailable).unwrap();
         assert!(
-            !state.present,
+            !state.usage().present,
             "installed CLI does not establish account presence"
         );
-        assert!(!state.usage_invalidated);
-        assert!(state.absent_since.is_none());
+        assert!(!state.probe.inventory_invalidated_for_test());
+        assert!(state.usage().absent_since.is_none());
         assert_eq!(
-            state.snapshot.as_ref().unwrap().status,
+            state.usage().snapshot.as_ref().unwrap().status,
             UsageStatus::Unavailable
         );
     }
@@ -16803,7 +16149,14 @@ mod app_tests {
             installed: BTreeMap::from([(Provider::Codex, false)]),
         }));
         assert_eq!(app.account_ui.installed.get(&Provider::Codex), Some(&true));
-        assert!(app.account_ui.account(&id).unwrap().snapshot.is_none());
+        assert!(
+            app.account_ui
+                .account(&id)
+                .unwrap()
+                .usage()
+                .snapshot
+                .is_none()
+        );
 
         // Persisted writes have increasing Store revisions. A delayed startup
         // snapshot must not restore the previous home or erase new pending work.
@@ -16868,23 +16221,23 @@ mod app_tests {
         let owner = app.account_ui.account(&id).unwrap().owner;
         {
             let state = app.account_ui.account_mut(&id).unwrap();
-            state.present = true;
-            state.snapshot = Some(old.clone());
+            state.usage_for_test().present = true;
+            state.usage_for_test().snapshot = Some(old.clone());
         }
-        let (_, ticket) = app
+        let ticket = app
             .account_ui
             .begin_probe_for_test(&id, Trigger::Focus, now_ms());
         let _ = app.locate_accounts();
         finish_discovery(&mut app, BTreeMap::from([(Provider::Codex, false)]));
         let state = app.account_ui.account(&id).unwrap();
-        assert!(!state.present);
-        assert_eq!(state.snapshot.as_ref(), Some(&old));
-        assert_eq!(state.failure.as_deref(), Some("Codex is not installed"));
-        let _ = app.update(Message::AccountUi(Action::Probed {
-            owner,
-            id: id.clone(),
-            ticket,
-            outcome: Outcome::Answered {
+        assert!(!state.usage().present);
+        assert_eq!(state.usage().snapshot.as_ref(), Some(&old));
+        assert_eq!(
+            state.usage().failure.as_deref(),
+            Some("Codex is not installed")
+        );
+        let _ = app.update(Message::AccountUi(Action::ProbeFinished(ticket.answered(
+            Outcome::Answered {
                 identity: Some(Identity::default()),
                 catalog: None,
                 snapshot: Box::new(UsageSnapshot::state(
@@ -16893,13 +16246,17 @@ mod app_tests {
                     now_ms(),
                 )),
             },
-        }));
+            false,
+        ))));
         let state = app.account_ui.account(&id).unwrap();
-        assert!(!state.present);
-        assert_eq!(state.snapshot.as_ref(), Some(&old));
-        assert_eq!(state.failure.as_deref(), Some("Codex is not installed"));
-        assert!(!state.schedule.in_flight(now_ms()));
-        let manual_before = state.schedule.manual_ready_at();
+        assert!(!state.usage().present);
+        assert_eq!(state.usage().snapshot.as_ref(), Some(&old));
+        assert_eq!(
+            state.usage().failure.as_deref(),
+            Some("Codex is not installed")
+        );
+        assert!(!state.schedule().in_flight(now_ms()));
+        let manual_before = state.schedule().manual_ready_at();
         app.refresh_ui.focused = true;
         for tick in 1..=3 {
             let now = now_ms() + tick * schedule::REFRESH_INTERVAL;
@@ -16907,8 +16264,8 @@ mod app_tests {
             assert!(app.probe_account(&id, Trigger::Focus, now).is_none());
             assert!(app.probe_account(&id, Trigger::Manual, now).is_none());
             let state = app.account_ui.account(&id).unwrap();
-            assert!(!state.schedule.in_flight(now));
-            assert_eq!(state.schedule.manual_ready_at(), manual_before);
+            assert!(!state.schedule().in_flight(now));
+            assert_eq!(state.schedule().manual_ready_at(), manual_before);
         }
         // An explicit request still refreshes discovery, but missing metadata
         // does not start/abandon a probe or manufacture a manual debounce.
@@ -16918,7 +16275,7 @@ mod app_tests {
             app.account_ui
                 .account(&id)
                 .unwrap()
-                .schedule
+                .schedule()
                 .manual_ready_at(),
             manual_before
         );
@@ -16926,21 +16283,21 @@ mod app_tests {
             !app.account_ui
                 .account(&id)
                 .unwrap()
-                .schedule
+                .schedule()
                 .in_flight(now_ms())
         );
         let _ = app.update(Message::AccountUi(Action::Refresh(id.clone())));
         finish_discovery(&mut app, BTreeMap::from([(Provider::Codex, true)]));
         let state = app.account_ui.account(&id).unwrap();
-        assert!(state.present);
-        assert!(state.failure.is_none());
-        assert_eq!(state.snapshot.as_ref(), Some(&old));
+        assert!(state.usage().present);
+        assert!(state.usage().failure.is_none());
+        assert_eq!(state.usage().snapshot.as_ref(), Some(&old));
         assert!(
-            state.schedule.in_flight(now_ms()),
+            state.schedule().in_flight(now_ms()),
             "reappearance continues the explicit manual request"
         );
-        assert!(state.schedule.manual_ready_at().is_some());
-        assert!(!state.schedule.manual_ready(app.account_ui.now_ms));
+        assert!(state.schedule().manual_ready_at().is_some());
+        assert!(!state.schedule().manual_ready(app.account_ui.now_ms));
         assert_eq!(
             state.owner, owner,
             "CLI detection does not replace account ownership"
@@ -16960,39 +16317,39 @@ mod app_tests {
         let now = now_ms();
         {
             let state = app.account_ui.account_mut(&id).unwrap();
-            state.present = true;
-            state.snapshot = Some(UsageSnapshot::state(
+            state.usage_for_test().present = true;
+            state.usage_for_test().snapshot = Some(UsageSnapshot::state(
                 UsageStatus::Ok,
                 "previous usage",
                 now - 1,
             ));
         }
-        let (_, late) = app
+        let late = app
             .account_ui
             .begin_probe_for_test(&id, Trigger::Focus, now);
         app.account_ui
             .account_mut(&id)
             .unwrap()
-            .schedule
+            .schedule_for_test()
             .await_login(now);
         let _ = app.locate_accounts();
         finish_discovery(&mut app, BTreeMap::from([(Provider::Claude, false)]));
         let _ = app.account_reported(Provider::Claude, &recipe, vec![(claude_report(0.43), now)]);
         let state = app.account_ui.account(&id).unwrap();
-        let live = state.snapshot.clone().unwrap();
+        let live = state.usage().snapshot.clone().unwrap();
         assert_eq!(live.source, UsageSource::Live);
         assert_eq!(live.observed_at, now);
         assert!((live.windows[0].used - 0.43).abs() < 1e-6);
         assert!(
-            !state.present,
+            !state.usage().present,
             "the still-running actor does not rediscover a CLI"
         );
         assert_eq!(
-            state.failure.as_deref(),
+            state.usage().failure.as_deref(),
             Some("Claude Code is not installed")
         );
         assert!(
-            !state.schedule.awaiting_login(now),
+            !state.schedule().awaiting_login(now),
             "live figures still settle login watching"
         );
         assert!(app.account_ui.live_unsaved.contains(&id));
@@ -17001,60 +16358,67 @@ mod app_tests {
         assert_eq!(app.account_ui.registry, registry);
 
         // Rejection depends on discovery, not mutable user-facing diagnostics.
-        app.account_ui.account_mut(&id).unwrap().failure = Some("another diagnostic".into());
-        let _ = app.update(Message::AccountUi(Action::Probed {
-            owner,
-            id: id.clone(),
-            ticket: late,
-            outcome: Outcome::Answered {
-                identity: Some(Identity::default()),
-                catalog: None,
-                snapshot: Box::new(UsageSnapshot::state(
-                    UsageStatus::Ok,
-                    "late old executable",
-                    now + 1,
-                )),
-            },
-        }));
+        app.account_ui
+            .account_mut(&id)
+            .unwrap()
+            .usage_for_test()
+            .failure = Some("another diagnostic".into());
+        let _ = app.update(Message::AccountUi(Action::ProbeFinished(
+            late.clone().answered(
+                Outcome::Answered {
+                    identity: Some(Identity::default()),
+                    catalog: None,
+                    snapshot: Box::new(UsageSnapshot::state(
+                        UsageStatus::Ok,
+                        "late old executable",
+                        now + 1,
+                    )),
+                },
+                false,
+            ),
+        )));
         let state = app.account_ui.account(&id).unwrap();
-        assert!(!state.present);
-        assert_eq!(state.snapshot.as_ref(), Some(&live));
-        assert_eq!(state.failure.as_deref(), Some("another diagnostic"));
-        assert!(state.identity.is_none());
-        assert!(!state.schedule.in_flight(now));
+        assert!(!state.usage().present);
+        assert_eq!(state.usage().snapshot.as_ref(), Some(&live));
+        assert_eq!(state.usage().failure.as_deref(), Some("another diagnostic"));
+        assert!(state.usage().identity.is_none());
+        assert!(!state.schedule().in_flight(now));
         assert_eq!(state.owner, owner);
         assert!(app.probe_account(&id, Trigger::Manual, now).is_none());
 
         // Fresh discovery can restore presence, but never admits another owner.
         let _ = app.locate_accounts();
         finish_discovery(&mut app, BTreeMap::from([(Provider::Claude, true)]));
-        assert!(app.account_ui.account(&id).unwrap().present);
+        assert!(app.account_ui.account(&id).unwrap().usage().present);
         let fresh = UsageSnapshot::state(UsageStatus::Ok, "fresh executable", now + 2);
-        let (_, ticket) = app
+        let ticket = app
             .account_ui
             .begin_probe_for_test(&id, Trigger::Focus, now_ms());
-        let answer = |owner| {
-            Message::AccountUi(Action::Probed {
-                owner,
-                id: id.clone(),
-                ticket: ticket.clone(),
-                outcome: Outcome::Answered {
+        let answer = |request: Request| {
+            Message::AccountUi(Action::ProbeFinished(request.answered(
+                Outcome::Answered {
                     identity: None,
                     catalog: None,
                     snapshot: Box::new(fresh.clone()),
                 },
-            })
+                false,
+            )))
         };
-        let _ = app.update(answer(owner + 1));
+        let _ = app.update(answer(late));
         assert_eq!(
-            app.account_ui.account(&id).unwrap().snapshot.as_ref(),
+            app.account_ui
+                .account(&id)
+                .unwrap()
+                .usage()
+                .snapshot
+                .as_ref(),
             Some(&live)
         );
-        let _ = app.update(answer(owner));
+        let _ = app.update(answer(ticket));
         let state = app.account_ui.account(&id).unwrap();
-        assert!(state.present);
-        assert!(state.failure.is_none());
-        assert_eq!(state.snapshot.as_ref(), Some(&fresh));
+        assert!(state.usage().present);
+        assert!(state.usage().failure.is_none());
+        assert_eq!(state.usage().snapshot.as_ref(), Some(&fresh));
         assert_eq!(state.owner, owner);
         assert_eq!(state.account, account);
         assert_eq!(app.account_ui.registry, registry);
@@ -17069,9 +16433,9 @@ mod app_tests {
                 app.account_ui.installed.insert(Provider::Claude, installed);
             }
             let state = app.account_ui.account_mut(&id).unwrap();
-            state.present = false;
-            state.failure = Some("previous failure".into());
-            state.snapshot = Some(UsageSnapshot::state(
+            state.usage_for_test().present = false;
+            state.usage_for_test().failure = Some("previous failure".into());
+            state.usage_for_test().snapshot = Some(UsageSnapshot::state(
                 UsageStatus::Ok,
                 "previous usage",
                 now - 1,
@@ -17079,9 +16443,12 @@ mod app_tests {
             let _ =
                 app.account_reported(Provider::Claude, &recipe, vec![(claude_report(0.5), now)]);
             let state = app.account_ui.account(&id).unwrap();
-            assert!(state.present);
-            assert!(state.failure.is_none());
-            assert_eq!(state.snapshot.as_ref().unwrap().source, UsageSource::Live);
+            assert!(state.usage().present);
+            assert!(state.usage().failure.is_none());
+            assert_eq!(
+                state.usage().snapshot.as_ref().unwrap().source,
+                UsageSource::Live
+            );
         }
     }
 
@@ -17094,10 +16461,10 @@ mod app_tests {
         {
             // An earlier probe read this account's usage.
             let state = app.account_ui.account_mut(&id).unwrap();
-            state.present = true;
+            state.usage_for_test().present = true;
             let mut probed = UsageSnapshot::state(UsageStatus::Ok, "", now - 60_000);
             probed.detail = None;
-            state.snapshot = Some(probed);
+            state.usage_for_test().snapshot = Some(probed);
         }
         // The CLI remains installed, but this account's home was moved aside.
         let _ = app.locate_accounts();
@@ -17118,35 +16485,39 @@ mod app_tests {
             restored,
             installed: BTreeMap::from([(Provider::Claude, true)]),
         }));
-        assert!(!app.account_ui.account(&id).unwrap().present);
+        assert!(!app.account_ui.account(&id).unwrap().usage().present);
 
         // A conversation still running from that home keeps reporting usage.
         let _ = app.account_reported(Provider::Claude, &recipe, vec![(claude_report(0.4), now)]);
         let state = app.account_ui.account(&id).unwrap();
-        assert_eq!(state.snapshot.as_ref().unwrap().source, UsageSource::Live);
-        assert!(!state.present, "live usage does not prove the home exists");
+        assert_eq!(
+            state.usage().snapshot.as_ref().unwrap().source,
+            UsageSource::Live
+        );
+        assert!(
+            !state.usage().present,
+            "live usage does not prove the home exists"
+        );
 
         // Only a fresh discovery that finds the home again restores it.
         let _ = app.locate_accounts();
         finish_discovery(&mut app, BTreeMap::from([(Provider::Claude, true)]));
-        assert!(app.account_ui.account(&id).unwrap().present);
+        assert!(app.account_ui.account(&id).unwrap().usage().present);
     }
 
     #[test]
     fn only_a_probe_started_after_discovery_can_restore_a_missing_home() {
         let mut app = context_inspector_test_app(false);
         let id = app.account_ui.add_managed_fixture(Provider::Claude, 913);
-        let answer = |(owner, ticket): (u64, ProbeTicket), status| {
-            Message::AccountUi(Action::Probed {
-                owner,
-                id: id.clone(),
-                ticket,
-                outcome: Outcome::Answered {
+        let answer = |ticket: Request, status| {
+            Message::AccountUi(Action::ProbeFinished(ticket.answered(
+                Outcome::Answered {
                     catalog: None,
                     identity: None,
                     snapshot: Box::new(UsageSnapshot::state(status, "", now_ms())),
                 },
-            })
+                false,
+            )))
         };
         let missing = |app: &mut Cagents| {
             let _ = app.locate_accounts();
@@ -17177,7 +16548,7 @@ mod app_tests {
             .begin_probe_for_test(&id, Trigger::Focus, before);
         missing(&mut app);
         let _ = app.update(answer(probe, UsageStatus::Ok));
-        assert!(!app.account_ui.account(&id).unwrap().present);
+        assert!(!app.account_ui.account(&id).unwrap().usage().present);
 
         // The probe discovery starts next confirms the home is not set up.
         let after = now_ms();
@@ -17185,7 +16556,7 @@ mod app_tests {
             .account_ui
             .begin_probe_for_test(&id, Trigger::Focus, after);
         let _ = app.update(answer(probe, UsageStatus::Unavailable));
-        assert!(!app.account_ui.account(&id).unwrap().present);
+        assert!(!app.account_ui.account(&id).unwrap().usage().present);
 
         // Once the home is back, a later probe that reaches the CLI restores
         // it, and live usage can again clear a failure.
@@ -17194,16 +16565,20 @@ mod app_tests {
             .begin_probe_for_test(&id, Trigger::Focus, now_ms());
         let _ = app.update(answer(probe, UsageStatus::Ok));
         let state = app.account_ui.account(&id).unwrap();
-        assert!(state.present);
-        assert_eq!(state.absent_since, None);
-        app.account_ui.account_mut(&id).unwrap().failure = Some("timed out".into());
+        assert!(state.usage().present);
+        assert_eq!(state.usage().absent_since, None);
+        app.account_ui
+            .account_mut(&id)
+            .unwrap()
+            .usage_for_test()
+            .failure = Some("timed out".into());
         let recipe = recipe_on(&app, &id);
         let _ = app.account_reported(
             Provider::Claude,
             &recipe,
             vec![(claude_report(0.4), now_ms() + 1_000)],
         );
-        assert_eq!(app.account_ui.account(&id).unwrap().failure, None);
+        assert_eq!(app.account_ui.account(&id).unwrap().usage().failure, None);
     }
 
     #[test]
@@ -17220,9 +16595,10 @@ mod app_tests {
         let (_, kept) = linked.pop().unwrap();
         {
             let state = app.account_ui.account_mut(&kept).unwrap();
-            state.present = true;
-            state.snapshot = Some(UsageSnapshot::state(UsageStatus::Ok, "history", now_ms()));
-            state.schedule.observe(now_ms());
+            state.usage_for_test().present = true;
+            state.usage_for_test().snapshot =
+                Some(UsageSnapshot::state(UsageStatus::Ok, "history", now_ms()));
+            state.schedule_for_test().observe(now_ms());
         }
         let _ = app.update(Message::AccountUi(Action::Refresh(kept.clone())));
         let generation = app.account_ui.discovery_generation;
@@ -17249,7 +16625,7 @@ mod app_tests {
             app.account_ui
                 .account(&kept)
                 .unwrap()
-                .schedule
+                .schedule()
                 .in_flight(now_ms()),
             "the retained Check now still probes the kept account"
         );
@@ -17661,7 +17037,7 @@ mod app_tests {
             Some(Trigger::Limit)
         );
         app.account_ui.registry_ready = true;
-        let (owner, old) = app.account_ui.begin_probe_for_test(&id, Trigger::Tick, now);
+        let old = app.account_ui.begin_probe_for_test(&id, Trigger::Tick, now);
         drop(app.account_limit_reported(Provider::Codex, &recipe));
         drop(app.account_limit_reported(Provider::Codex, &recipe));
         assert!(
@@ -17674,10 +17050,7 @@ mod app_tests {
             app.account_ui.account(&id).unwrap().queued,
             Some(Trigger::Limit)
         );
-        drop(app.account_probed(
-            id.clone(),
-            owner,
-            old.clone(),
+        drop(app.account_probed(old.clone().answered(
             Outcome::Answered {
                 identity: Some(known_login.clone()),
                 catalog: None,
@@ -17687,47 +17060,22 @@ mod app_tests {
                     now,
                 )),
             },
-        ));
+            false,
+        )));
         let fresh = app.account_ui.pending_probe_for_test(&id).unwrap();
         assert!(!fresh.same(&old));
         assert!(
-            fresh.force,
+            fresh.force(),
             "an older cached result cannot satisfy the new rejection"
         );
         assert!(app.account_ui.account(&id).unwrap().queued.is_none());
-        let newer_owner = app.account_ui.account(&id).unwrap().owner + 1;
-        app.account_ui.account_mut(&id).unwrap().owner = newer_owner;
-        drop(app.account_probed(
-            id.clone(),
-            owner,
-            fresh.clone(),
-            Outcome::Answered {
-                identity: None,
-                catalog: None,
-                snapshot: Box::new(UsageSnapshot::state(
-                    UsageStatus::Limited,
-                    "old owner",
-                    now + 1,
-                )),
-            },
-        ));
-        assert!(
-            app.account_ui
-                .pending_probe_for_test(&id)
-                .unwrap()
-                .same(&fresh)
-        );
         // A limit probe admitted under one login cannot replace another login's state.
         let state = app.account_ui.account_mut(&id).unwrap();
-        state.owner = owner;
-        state.identity = Some(Identity {
+        state.usage_for_test().identity = Some(Identity {
             organization: Some("fixture-login-changed-during-read".into()),
             ..Identity::default()
         });
-        drop(app.account_probed(
-            id.clone(),
-            owner,
-            fresh,
+        drop(app.account_probed(fresh.answered(
             Outcome::Answered {
                 identity: None,
                 catalog: None,
@@ -17737,12 +17085,14 @@ mod app_tests {
                     now + 1,
                 )),
             },
-        ));
+            false,
+        )));
         assert!(app.account_ui.pending_probe_for_test(&id).is_none());
         assert_eq!(
             app.account_ui
                 .account(&id)
                 .unwrap()
+                .usage()
                 .snapshot
                 .as_ref()
                 .unwrap()
@@ -17752,11 +17102,10 @@ mod app_tests {
         );
         // A queued event from one login cannot force a read for its replacement.
         let state = app.account_ui.account_mut(&id).unwrap();
-        state.pending_probe = None;
-        state.schedule.abandon();
+        state.probe.abandon();
         state.queued = Some(Trigger::Limit);
         state.limit_refresh_identity = Some(Some(known_login));
-        state.identity = Some(Identity {
+        state.usage_for_test().identity = Some(Identity {
             organization: Some("fixture-new-login".into()),
             ..Identity::default()
         });
@@ -17777,8 +17126,12 @@ mod app_tests {
             organization: Some("fixture-org".into()),
             ..Identity::default()
         };
-        app.account_ui.account_mut(&id).unwrap().identity = Some(identity.clone());
-        let (owner, older) = app.account_ui.begin_probe_for_test(&id, Trigger::Tick, now);
+        app.account_ui
+            .account_mut(&id)
+            .unwrap()
+            .usage_for_test()
+            .identity = Some(identity.clone());
+        let older = app.account_ui.begin_probe_for_test(&id, Trigger::Tick, now);
         drop(app.account_limit_reported(Provider::Codex, &recipe));
         assert_eq!(
             app.account_ui.account(&id).unwrap().queued,
@@ -17786,27 +17139,26 @@ mod app_tests {
         );
 
         identity.plan = Some("plus".into());
-        drop(app.account_probed(
-            id.clone(),
-            owner,
-            older,
+        drop(app.account_probed(older.answered(
             Outcome::Answered {
                 identity: Some(identity.clone()),
                 catalog: None,
                 snapshot: Box::new(UsageSnapshot::state(UsageStatus::Ok, "older probe", now)),
             },
-        ));
+            false,
+        )));
         let limit = app
             .account_ui
             .pending_probe_for_test(&id)
             .expect("queued limit probe");
-        assert!(limit.force);
+        assert!(limit.force());
         identity.plan = Some("pro".into());
-        app.account_ui.account_mut(&id).unwrap().identity = Some(identity.clone());
-        drop(app.account_probed(
-            id.clone(),
-            owner,
-            limit,
+        app.account_ui
+            .account_mut(&id)
+            .unwrap()
+            .usage_for_test()
+            .identity = Some(identity.clone());
+        drop(app.account_probed(limit.answered(
             Outcome::Answered {
                 identity: Some(identity),
                 catalog: None,
@@ -17816,13 +17168,14 @@ mod app_tests {
                     now + 1,
                 )),
             },
-        ));
+            false,
+        )));
         let state = app.account_ui.account(&id).unwrap();
         assert_eq!(
-            state.snapshot.as_ref().unwrap().detail.as_deref(),
+            state.usage().snapshot.as_ref().unwrap().detail.as_deref(),
             Some("forced limit probe")
         );
-        assert!(state.pending_probe.is_none() && state.queued.is_none());
+        assert!(state.probe.pending_for_test().is_none() && state.queued.is_none());
     }
     #[test]
     fn live_codex_plan_changes_can_keep_verified_in_flight_inventory() {
@@ -17857,10 +17210,10 @@ mod app_tests {
             let mut snapshot = UsageSnapshot::state(UsageStatus::Ok, "previous", now);
             snapshot.plan = identity.plan.clone();
             snapshot.codex_plan_observed_at = Some(now);
-            state.identity = Some(identity.clone());
-            state.snapshot = Some(snapshot);
-            state.inventory_observed_at = Some(now);
-            let (owner, ticket) = app
+            state.usage_for_test().identity = Some(identity.clone());
+            state.usage_for_test().snapshot = Some(snapshot);
+            state.probe.set_inventory_time_for_test(now);
+            let ticket = app
                 .account_ui
                 .begin_probe_for_test(&id, Trigger::Limit, now);
             let login = |chatgpt, plan: Option<&str>| {
@@ -17893,16 +17246,13 @@ mod app_tests {
                 ));
             }
             let state = app.account_ui.account(&id).unwrap();
-            assert!(state.usage_invalidated);
+            assert!(state.probe.inventory_invalidated_for_test());
             let mut full = UsageSnapshot::state(status, "forced", now + 2);
             if status == UsageStatus::Ok {
                 full.plan = Some("pro".into());
                 full.codex_plan_observed_at = Some(now + 2);
             }
-            drop(app.account_probed(
-                id.clone(),
-                owner,
-                ticket,
+            drop(app.account_probed(ticket.answered(
                 Outcome::Answered {
                     identity: Some(Identity {
                         email: Some(reply_email.into()),
@@ -17912,11 +17262,15 @@ mod app_tests {
                     catalog: None,
                     snapshot: Box::new(full),
                 },
-            ));
+                false,
+            )));
             let state = app.account_ui.account(&id).unwrap();
-            assert_eq!(state.inventory_observed_at, merged.then_some(now + 2));
-            assert_eq!(state.usage_invalidated, !merged);
-            let snapshot = state.snapshot.as_ref().unwrap();
+            assert_eq!(
+                state.probe.inventory_observed_at(),
+                merged.then_some(now + 2)
+            );
+            assert_eq!(state.probe.inventory_invalidated_for_test(), !merged);
+            let snapshot = state.usage().snapshot.as_ref().unwrap();
             assert_eq!(snapshot.windows[0].used, 1.0);
             assert_eq!(
                 snapshot.plan.as_deref(),
@@ -17952,10 +17306,10 @@ mod app_tests {
                 )
             };
             let state = app.account_ui.account_mut(&id).unwrap();
-            state.identity = Some(identity.clone());
-            state.snapshot = Some(reading("plus", 10, now));
-            state.inventory_observed_at = Some(now);
-            let (owner, ticket) = app
+            state.usage_for_test().identity = Some(identity.clone());
+            state.usage_for_test().snapshot = Some(reading("plus", 10, now));
+            state.probe.set_inventory_time_for_test(now);
+            let ticket = app
                 .account_ui
                 .begin_probe_for_test(&id, Trigger::Limit, now);
             let login = || {
@@ -17984,19 +17338,22 @@ mod app_tests {
             let state = app.account_ui.account(&id).unwrap();
             assert_eq!(
                 state
-                    .expected_codex_plan()
-                    .map(|update| update.plan.as_str()),
+                    .probe
+                    .expected_codex_plan_for_test()
+                    .map(|(plan, _)| plan),
                 Some(latest_plan)
             );
-            assert_eq!(state.snapshot.as_ref().unwrap().observed_at, now);
+            assert_eq!(state.usage().snapshot.as_ref().unwrap().observed_at, now);
             assert_eq!(
-                state.snapshot.as_ref().unwrap().codex_plan_observed_at,
+                state
+                    .usage()
+                    .snapshot
+                    .as_ref()
+                    .unwrap()
+                    .codex_plan_observed_at,
                 Some(now + 4)
             );
-            drop(app.account_probed(
-                id.clone(),
-                owner,
-                ticket.clone(),
+            drop(app.account_probed(ticket.clone().answered(
                 Outcome::Answered {
                     identity: Some(Identity {
                         plan: Some("pro".into()),
@@ -18005,16 +17362,17 @@ mod app_tests {
                     catalog: None,
                     snapshot: Box::new(reading("pro", 20, now + 2)),
                 },
-            ));
+                false,
+            )));
             let state = app.account_ui.account(&id).unwrap();
-            let snapshot = state.snapshot.as_ref().unwrap();
+            let snapshot = state.usage().snapshot.as_ref().unwrap();
             assert_eq!(snapshot.plan.as_deref(), Some(latest_plan));
             assert_eq!(snapshot.codex_plan_observed_at, Some(now + 4));
             assert_eq!(snapshot.observed_at, now + 2);
-            assert!(state.inventory_observed_at.is_none());
-            assert!(state.usage_invalidated);
-            let next = state.pending_probe.as_ref().unwrap();
-            assert!(next.force);
+            assert!(state.probe.inventory_observed_at().is_none());
+            assert!(state.probe.inventory_invalidated_for_test());
+            let next = state.probe.pending_for_test().unwrap();
+            assert!(next.force());
             assert!(!next.same(&ticket));
         }
     }
@@ -18026,16 +17384,16 @@ mod app_tests {
         let recipe = recipe_on(&app, &id);
         let now = now_ms() - 100;
         let state = app.account_ui.account_mut(&id).unwrap();
-        state.identity = Some(Identity {
+        state.usage_for_test().identity = Some(Identity {
             email: Some("fixture@example.test".into()),
             plan: Some("plus".into()),
             ..Identity::default()
         });
-        state.snapshot = Some(account::codex::parse_rate_limits(
+        state.usage_for_test().snapshot = Some(account::codex::parse_rate_limits(
             &serde_json::json!({"ordinaryUsageAllowed": true, "rateLimits": {"planType": "plus"}}),
             now + 10,
         ));
-        state.inventory_observed_at = Some(now + 10);
+        state.probe.set_inventory_time_for_test(now + 10);
         app.account_ui
             .begin_probe_for_test(&id, Trigger::Limit, now + 10);
         let login = |chatgpt, plan: Option<&str>| {
@@ -18055,11 +17413,15 @@ mod app_tests {
             ],
         ));
         let state = app.account_ui.account(&id).unwrap();
-        let expected = state.expected_codex_plan().unwrap();
-        assert_eq!(expected.plan, "team");
-        assert_eq!(expected.observed_at, now + 30);
-        assert_eq!(state.codex_auth_mode, Some((now + 40, true)));
-        assert!(state.usage_invalidated);
+        assert_eq!(
+            state.probe.expected_codex_plan_for_test(),
+            Some(("team", now + 30))
+        );
+        assert_eq!(
+            state.probe.codex_auth_mode_for_test(),
+            Some((now + 40, true))
+        );
+        assert!(state.probe.inventory_invalidated_for_test());
     }
 
     #[test]
@@ -18078,24 +17440,22 @@ mod app_tests {
             ..Identity::default()
         };
         let mut reply = |at, identity, snapshot| {
-            let (owner, ticket) = app
+            let ticket = app
                 .account_ui
                 .begin_probe_for_test(&id, Trigger::Manual, at);
-            drop(app.account_probed(
-                id.clone(),
-                owner,
-                ticket,
+            drop(app.account_probed(ticket.answered(
                 Outcome::Answered {
                     identity,
                     catalog: None,
                     snapshot: Box::new(snapshot),
                 },
-            ));
+                false,
+            )));
             let state = app.account_ui.account(&id).unwrap();
             (
-                state.identity.clone(),
-                state.snapshot.clone().unwrap(),
-                state.inventory_observed_at,
+                state.usage().identity.clone(),
+                state.usage().snapshot.clone().unwrap(),
+                state.probe.inventory_observed_at(),
             )
         };
         let first = identity("first@example.test");
@@ -18146,10 +17506,10 @@ mod app_tests {
             ..UsageSnapshot::state(UsageStatus::Ok, "", at)
         };
         let state = app.account_ui.account_mut(&id).unwrap();
-        state.identity = Some(identity.clone());
-        state.snapshot = Some(reading(now + 10));
-        state.inventory_observed_at = Some(now + 10);
-        let (owner, stale) = app
+        state.usage_for_test().identity = Some(identity.clone());
+        state.usage_for_test().snapshot = Some(reading(now + 10));
+        state.probe.set_inventory_time_for_test(now + 10);
+        let stale = app
             .account_ui
             .begin_probe_for_test(&id, Trigger::Manual, now + 10);
         let signed_out = || {
@@ -18161,19 +17521,20 @@ mod app_tests {
         drop(app.account_reported(Provider::Codex, &recipe, vec![(signed_out(), now + 20)]));
         let mut straddled = reading(now + 15);
         straddled.codex_plan_observed_at = Some(now + 25);
-        drop(app.account_probed(
-            id.clone(),
-            owner,
-            stale,
+        drop(app.account_probed(stale.answered(
             Outcome::Answered {
                 identity: Some(identity.clone()),
                 catalog: None,
                 snapshot: Box::new(straddled),
             },
-        ));
+            false,
+        )));
         let state = app.account_ui.account(&id).unwrap();
-        assert_eq!(state.snapshot.as_ref().unwrap().observed_at, now + 10);
-        assert!(state.usage_invalidated);
+        assert_eq!(
+            state.usage().snapshot.as_ref().unwrap().observed_at,
+            now + 10
+        );
+        assert!(state.probe.inventory_invalidated_for_test());
         let limits = account::codex::parse_update(&serde_json::json!({
             "rateLimits": {"rateLimitReachedType": "primary"}
         }))
@@ -18183,27 +17544,34 @@ mod app_tests {
             &recipe,
             vec![(LiveReport::CodexLimits(limits), now + 35)],
         ));
-        let (owner, fresh) = app
+        let fresh = app
             .account_ui
             .begin_probe_for_test(&id, Trigger::Manual, now + 30);
-        drop(app.account_probed(
-            id.clone(),
-            owner,
-            fresh,
+        drop(app.account_probed(fresh.answered(
             Outcome::Answered {
                 identity: Some(identity.clone()),
                 catalog: None,
                 snapshot: Box::new(reading(now + 30)),
             },
-        ));
+            false,
+        )));
         let state = app.account_ui.account(&id).unwrap();
-        assert_eq!(state.codex_auth_mode, Some((now + 30, true)));
-        assert_eq!(state.snapshot.as_ref().unwrap().observed_at, now + 35);
-        assert!(!state.usage_invalidated);
+        assert_eq!(
+            state.probe.codex_auth_mode_for_test(),
+            Some((now + 30, true))
+        );
+        assert_eq!(
+            state.usage().snapshot.as_ref().unwrap().observed_at,
+            now + 35
+        );
+        assert!(!state.probe.inventory_invalidated_for_test());
         drop(app.account_reported(Provider::Codex, &recipe, vec![(signed_out(), now + 40)]));
         let state = app.account_ui.account(&id).unwrap();
-        assert_eq!(state.codex_login_changed_at, Some(now + 40));
-        assert!(state.usage_invalidated);
+        assert_eq!(
+            state.probe.codex_login_changed_at_for_test(),
+            Some(now + 40)
+        );
+        assert!(state.probe.inventory_invalidated_for_test());
     }
 
     #[test]
@@ -18212,27 +17580,28 @@ mod app_tests {
         let id = Account::system(Provider::Codex).id();
         let recipe = recipe_on(&app, &id);
         let now = now_ms() - 100;
-        let (owner, ticket) = app
+        let ticket = app
             .account_ui
             .begin_probe_for_test(&id, Trigger::Manual, now);
-        drop(app.account_probed(
-            id.clone(),
-            owner,
-            ticket,
+        drop(app.account_probed(ticket.answered(
             Outcome::Answered {
                 identity: None,
                 catalog: None,
                 snapshot: Box::new(UsageSnapshot::state(UsageStatus::Unavailable, "", now + 30)),
             },
-        ));
+            false,
+        )));
         let login = LiveReport::CodexLogin(account::codex::LoginUpdate {
             chatgpt: true,
             plan: None,
         });
         drop(app.account_reported(Provider::Codex, &recipe, vec![(login, now + 20)]));
         let state = app.account_ui.account(&id).unwrap();
-        assert_eq!(state.codex_auth_mode, Some((now + 20, true)));
-        assert!(state.usage_invalidated);
+        assert_eq!(
+            state.probe.codex_auth_mode_for_test(),
+            Some((now + 20, true))
+        );
+        assert!(state.probe.inventory_invalidated_for_test());
     }
 
     #[test]
@@ -18257,9 +17626,9 @@ mod app_tests {
             )
         };
         let state = app.account_ui.account_mut(&id).unwrap();
-        state.identity = Some(identity.clone());
-        state.snapshot = Some(reading("plus", now));
-        let (owner, ticket) = app
+        state.usage_for_test().identity = Some(identity.clone());
+        state.usage_for_test().snapshot = Some(reading("plus", now));
+        let ticket = app
             .account_ui
             .begin_probe_for_test(&id, Trigger::Limit, now);
         let login = |auth, plan| {
@@ -18285,12 +17654,12 @@ mod app_tests {
             ],
         ));
         let state = app.account_ui.account(&id).unwrap();
-        assert_eq!(state.codex_auth_mode, Some((now + 3, true)));
-        assert_eq!(state.expected_codex_plan().unwrap().plan, "pro");
-        drop(app.account_probed(
-            id.clone(),
-            owner,
-            ticket,
+        assert_eq!(
+            state.probe.codex_auth_mode_for_test(),
+            Some((now + 3, true))
+        );
+        assert_eq!(state.probe.expected_codex_plan_for_test().unwrap().0, "pro");
+        drop(app.account_probed(ticket.answered(
             Outcome::Answered {
                 identity: Some(Identity {
                     plan: Some("pro".into()),
@@ -18299,11 +17668,15 @@ mod app_tests {
                 catalog: None,
                 snapshot: Box::new(reading("pro", now + 4)),
             },
-        ));
+            false,
+        )));
         let state = app.account_ui.account(&id).unwrap();
-        assert_eq!(state.codex_auth_mode, Some((now + 4, true)));
-        assert_eq!(state.inventory_observed_at, Some(now + 4));
-        assert!(!state.usage_invalidated);
+        assert_eq!(
+            state.probe.codex_auth_mode_for_test(),
+            Some((now + 4, true))
+        );
+        assert_eq!(state.probe.inventory_observed_at(), Some(now + 4));
+        assert!(!state.probe.inventory_invalidated_for_test());
     }
 
     #[test]
@@ -18314,16 +17687,16 @@ mod app_tests {
             let recipe = recipe_on(&app, &id);
             let now = now_ms() - 100;
             let state = app.account_ui.account_mut(&id).unwrap();
-            state.identity = Some(Identity {
+            state.usage_for_test().identity = Some(Identity {
                 email: Some("previous@example.test".into()),
                 plan: Some("plus".into()),
                 ..Identity::default()
             });
-            state.snapshot = Some(account::codex::parse_rate_limits(
+            state.usage_for_test().snapshot = Some(account::codex::parse_rate_limits(
                 &serde_json::json!({"ordinaryUsageAllowed": true, "rateLimits": {"planType": "plus"}}),
                 now,
             ));
-            let (owner, ticket) = app
+            let ticket = app
                 .account_ui
                 .begin_probe_for_test(&id, Trigger::Manual, now);
             let status = if signed_in {
@@ -18331,10 +17704,7 @@ mod app_tests {
             } else {
                 UsageStatus::NeedsLogin
             };
-            drop(app.account_probed(
-                id.clone(),
-                owner,
-                ticket,
+            drop(app.account_probed(ticket.answered(
                 Outcome::Answered {
                     identity: signed_in.then(|| Identity {
                         email: Some("current@example.test".into()),
@@ -18343,7 +17713,8 @@ mod app_tests {
                     catalog: None,
                     snapshot: Box::new(UsageSnapshot::state(status, "fixture", now + 2)),
                 },
-            ));
+                false,
+            )));
             let limits = account::codex::parse_update(
                 &serde_json::json!({"rateLimits": {"planType": "team"}}),
             )
@@ -18363,11 +17734,11 @@ mod app_tests {
                 ],
             ));
             let state = app.account_ui.account(&id).unwrap();
-            let snapshot = state.snapshot.as_ref().unwrap();
+            let snapshot = state.usage().snapshot.as_ref().unwrap();
             assert_eq!(snapshot.status, status);
             assert!(snapshot.plan.is_none());
-            assert_eq!(state.inventory_observed_at, Some(now + 2));
-            assert!(!state.usage_invalidated);
+            assert_eq!(state.probe.inventory_observed_at(), Some(now + 2));
+            assert!(!state.probe.inventory_invalidated_for_test());
         }
     }
 
@@ -18381,12 +17752,12 @@ mod app_tests {
         app.settings.show_status_bar = false;
         app.account_ui.registry_ready = false;
         let state = app.account_ui.account_mut(&id).unwrap();
-        state.snapshot = Some(UsageSnapshot::state(
+        state.usage_for_test().snapshot = Some(UsageSnapshot::state(
             UsageStatus::Ok,
             "recent cached zero",
             now,
         ));
-        state.schedule.observe(now);
+        state.schedule_for_test().observe(now);
         drop(app.account_limit_reported(Provider::Codex, &recipe));
         assert!(app.account_ui.pending_probe_for_test(&id).is_none());
         assert_eq!(
@@ -18397,8 +17768,7 @@ mod app_tests {
         drop(app.probe_accounts(Trigger::Focus));
         assert!(app.account_ui.pending_probe_is_forced_for_test(&id));
         let state = app.account_ui.account_mut(&id).unwrap();
-        state.pending_probe = None;
-        state.schedule.succeed(now);
+        state.probe.settle_for_test(now);
         drop(app.account_limit_reported(Provider::Codex, &recipe));
         let wake = app
             .account_ui
@@ -18419,16 +17789,16 @@ mod app_tests {
         // polling the returned network/timer futures.
         let state = app.account_ui.account_mut(&id).unwrap();
         state
-            .schedule
+            .schedule_for_test()
             .start(Trigger::Limit, now - schedule::LIMIT_DEBOUNCE);
-        state.schedule.succeed(now);
+        state.schedule_for_test().succeed(now);
         drop(app.update_account_ui(Action::LimitReady {
             id: id.clone(),
             owner,
             generation: wake.0,
         }));
         let ticket = app.account_ui.pending_probe_for_test(&id).unwrap();
-        assert!(ticket.force);
+        assert!(ticket.force());
         assert!(app.account_ui.account(&id).unwrap().limit_wake.is_none());
         drop(app.update_account_ui(Action::LimitReady {
             id: id.clone(),
@@ -18458,26 +17828,24 @@ mod app_tests {
         assert!(!app.accounts_surface_visible());
         let now = now_ms();
         let state = app.account_ui.account_mut(&blocked).unwrap();
-        state.schedule.start(Trigger::Limit, now);
-        state.schedule.succeed(now);
+        state.schedule_for_test().start(Trigger::Limit, now);
+        state.schedule_for_test().succeed(now);
         state.queued = Some(Trigger::Limit);
-        state.limit_refresh_identity = Some(state.identity.clone());
+        state.limit_refresh_identity = Some(state.usage().identity.clone());
         let state = app.account_ui.account_mut(&eligible).unwrap();
         state.queued = Some(Trigger::Limit);
-        state.limit_refresh_identity = Some(state.identity.clone());
-        let (owner, old) = app
+        state.limit_refresh_identity = Some(state.usage().identity.clone());
+        let old = app
             .account_ui
             .begin_probe_for_test(&running, Trigger::Tick, now);
-        drop(app.account_probed(
-            running,
-            owner,
-            old,
+        drop(app.account_probed(old.answered(
             Outcome::Answered {
                 identity: None,
                 catalog: None,
                 snapshot: Box::new(UsageSnapshot::state(UsageStatus::Ok, "finished", now)),
             },
-        ));
+            false,
+        )));
         assert!(
             app.account_ui
                 .account(&blocked)
@@ -18494,7 +17862,7 @@ mod app_tests {
         assert_eq!(
             app.account_ui
                 .of(Provider::Codex)
-                .filter(|state| state.schedule.in_flight(now_ms()))
+                .filter(|state| state.schedule().in_flight(now_ms()))
                 .count(),
             1
         );
@@ -18506,25 +17874,35 @@ mod app_tests {
         snapshot.plan = Some("max".into());
         snapshot.plan_display_name = Some("mAX / EDU · Preview!".into());
         snapshot.rate_limit_tier = Some("default_claude_ultra_17x".into());
-        state.snapshot = Some(snapshot);
+        state.usage_for_test().snapshot = Some(snapshot);
         assert_eq!(state.plan().as_deref(), Some("mAX / EDU · Preview!"));
         assert_eq!(
             state.plan_tooltip().map(|tip| tip.plain()).as_deref(),
             Some("Plan: mAX / EDU · Preview!\nReported rate-limit tier: default_claude_ultra_17x")
         );
-        state.snapshot.as_mut().unwrap().plan_display_name = None;
+        state
+            .usage_for_test()
+            .snapshot
+            .as_mut()
+            .unwrap()
+            .plan_display_name = None;
         assert_eq!(state.plan().as_deref(), Some("Max"));
         assert_eq!(
             state.plan_tooltip().map(|tip| tip.plain()).as_deref(),
             Some("Plan: Max\nReported rate-limit tier: default_claude_ultra_17x")
         );
-        state.snapshot.as_mut().unwrap().plan = None;
-        state.identity = Some(Identity {
+        state.usage_for_test().snapshot.as_mut().unwrap().plan = None;
+        state.usage_for_test().identity = Some(Identity {
             plan: Some("pro".into()),
             ..Identity::default()
         });
         assert_eq!(state.plan().as_deref(), Some("Pro"));
-        state.snapshot.as_mut().unwrap().plan_display_name = Some("   ".into());
+        state
+            .usage_for_test()
+            .snapshot
+            .as_mut()
+            .unwrap()
+            .plan_display_name = Some("   ".into());
         assert_eq!(state.plan().as_deref(), Some("Pro"));
     }
 
@@ -18555,7 +17933,7 @@ mod app_tests {
             snapshot.plan = Some(subscription.into());
             snapshot.plan_display_name = display.map(str::to_owned);
             snapshot.rate_limit_tier = Some(tier.into());
-            state.snapshot = Some(snapshot);
+            state.usage_for_test().snapshot = Some(snapshot);
             assert_eq!(
                 state.plan().as_deref(),
                 Some(expected),
@@ -18581,7 +17959,7 @@ mod app_tests {
             snapshot.plan = Some(subscription.into());
             snapshot.plan_display_name = Some("Max".into());
             snapshot.rate_limit_tier = Some("default_claude_max_20x".into());
-            state.snapshot = Some(snapshot);
+            state.usage_for_test().snapshot = Some(snapshot);
             assert_eq!(state.plan().as_deref(), Some(expected));
         }
     }
@@ -18602,42 +17980,64 @@ mod app_tests {
             snapshot.plan = Some("max".into());
             snapshot.plan_display_name = Some("Old display".into());
             snapshot.rate_limit_tier = Some("old-tier".into());
-            state.snapshot = Some(snapshot);
+            state.usage_for_test().snapshot = Some(snapshot);
             state.begin_sign_in(now);
-            assert!(state.refresh_plan);
+            assert!(state.probe.profile_pending());
             assert!(
                 state.plan().is_none(),
                 "sign-in must not fall back to an old profile-derived label"
             );
-            assert!(state.snapshot.as_ref().unwrap().plan_display_name.is_none());
-            assert!(state.snapshot.as_ref().unwrap().rate_limit_tier.is_none());
-            let owner = state.owner;
-            let earlier_generation = state.plan_generation;
-            let mut earlier = state.start_probe(Trigger::Focus, now);
-            earlier.plan_invalidated = Some(earlier_generation);
-            state.invalidate_plan_profile();
-            let current_generation = state.plan_generation;
+            assert!(
+                state
+                    .usage()
+                    .snapshot
+                    .as_ref()
+                    .unwrap()
+                    .plan_display_name
+                    .is_none()
+            );
+            assert!(
+                state
+                    .usage()
+                    .snapshot
+                    .as_ref()
+                    .unwrap()
+                    .rate_limit_tier
+                    .is_none()
+            );
+            let earlier = state.start_probe(Trigger::Focus, now);
+            assert!(
+                state
+                    .probe
+                    .watch_login(LoginWatch::Ended { succeeded: true }, now)
+            );
             let mut old = UsageSnapshot::state(UsageStatus::Ok, "", now + 1);
             old.plan = Some("Ultra 200x".into());
             old.plan_display_name = Some("Superseded display".into());
-            drop(app.account_probed(
-                id.clone(),
-                owner,
-                earlier,
+            drop(app.account_probed(earlier.answered(
                 Outcome::Answered {
                     identity: None,
                     catalog: None,
                     snapshot: Box::new(old),
                 },
-            ));
+                true,
+            )));
             let state = app.account_ui.account_mut(&id).unwrap();
             assert!(
-                state.refresh_plan,
+                state.probe.profile_pending(),
                 "a read admitted before terminal completion cannot acknowledge its new profile invalidation"
             );
-            assert!(state.snapshot.as_ref().unwrap().plan_display_name.is_none());
             assert!(
-                state.schedule.awaiting_login(now_ms()),
+                state
+                    .usage()
+                    .snapshot
+                    .as_ref()
+                    .unwrap()
+                    .plan_display_name
+                    .is_none()
+            );
+            assert!(
+                state.schedule().awaiting_login(now_ms()),
                 "a newer pending profile generation keeps the existing verification watch alive"
             );
             let recipe = recipe_on(&app, &id);
@@ -18648,35 +18048,33 @@ mod app_tests {
             ));
             let state = app.account_ui.account_mut(&id).unwrap();
             assert!(
-                state.schedule.awaiting_login(now_ms()),
+                state.schedule().awaiting_login(now_ms()),
                 "partial quota events do not finish profile verification"
             );
             let failed = state.start_probe(Trigger::Focus, now + 2);
-            drop(app.account_probed(
-                id.clone(),
-                owner,
-                failed,
+            drop(app.account_probed(failed.answered(
                 Outcome::Failed("fixture invalidation failure".into()),
-            ));
+                false,
+            )));
             let state = app.account_ui.account_mut(&id).unwrap();
-            assert!(state.refresh_plan, "failed invalidation remains pending");
-            let mut current = state.start_probe(Trigger::Focus, now + 3);
-            current.plan_invalidated = Some(current_generation);
+            assert!(
+                state.probe.profile_pending(),
+                "failed invalidation remains pending"
+            );
+            let current = state.start_probe(Trigger::Focus, now + 3);
             let mut fresh = UsageSnapshot::state(UsageStatus::Ok, "", now + 4);
             fresh.plan_display_name = Some("Current DISPLAY / Preview".into());
             fresh.rate_limit_tier = Some("new-tier".into());
-            drop(app.account_probed(
-                id.clone(),
-                owner,
-                current,
+            drop(app.account_probed(current.answered(
                 Outcome::Answered {
                     identity: None,
                     catalog: None,
                     snapshot: Box::new(fresh),
                 },
-            ));
+                true,
+            )));
             let state = app.account_ui.account(&id).unwrap();
-            assert!(!state.refresh_plan);
+            assert!(!state.probe.profile_pending());
             assert_eq!(state.plan().as_deref(), Some("Current DISPLAY / Preview"));
         }
     }
@@ -18689,15 +18087,15 @@ mod app_tests {
         let other = app.account_ui.add_managed_fixture(Provider::Codex, 929311);
         let now = now_ms();
         let state = app.account_ui.account_mut(&id).unwrap();
-        state.present = false;
-        state.snapshot = Some(UsageSnapshot::state(
+        state.usage_for_test().present = false;
+        state.usage_for_test().snapshot = Some(UsageSnapshot::state(
             UsageStatus::Ok,
             "recent cached answer",
             now,
         ));
-        state.inventory_observed_at = Some(now);
-        state.schedule.observe(now);
-        let (owner, busy) = app
+        state.probe.set_inventory_time_for_test(now);
+        state.schedule_for_test().observe(now);
+        let busy = app
             .account_ui
             .begin_probe_for_test(&other, Trigger::Focus, now);
         drop(app.update_account_ui(Action::Located {
@@ -18711,20 +18109,18 @@ mod app_tests {
             installed: BTreeMap::from([(Provider::Codex, true)]),
         }));
         let state = app.account_ui.account(&id).unwrap();
-        assert!(state.usage_invalidated);
-        assert!(state.inventory_observed_at.is_none());
+        assert!(state.probe.inventory_invalidated_for_test());
+        assert!(state.probe.inventory_observed_at().is_none());
         assert_eq!(state.queued, Some(Trigger::Focus));
-        drop(app.account_probed(
-            other,
-            owner,
-            busy,
+        drop(app.account_probed(busy.answered(
             Outcome::Answered {
                 identity: None,
                 catalog: None,
                 snapshot: Box::new(UsageSnapshot::state(UsageStatus::Ok, "finished", now)),
             },
-        ));
-        assert!(app.account_ui.pending_probe_for_test(&id).unwrap().force);
+            false,
+        )));
+        assert!(app.account_ui.pending_probe_for_test(&id).unwrap().force());
     }
     #[test]
     fn usage_invalidation_survives_an_older_in_flight_reply_until_its_forced_successor_answers() {
@@ -18734,22 +18130,18 @@ mod app_tests {
         let id = Account::system(Provider::Codex).id();
         let now = now_ms();
         let state = app.account_ui.account_mut(&id).unwrap();
-        state.present = true;
-        state.snapshot = Some(UsageSnapshot::state(UsageStatus::Ok, "original", now));
-        state.inventory_observed_at = Some(now);
-        let owner = state.owner;
+        state.usage_for_test().present = true;
+        state.usage_for_test().snapshot =
+            Some(UsageSnapshot::state(UsageStatus::Ok, "original", now));
+        state.probe.set_inventory_time_for_test(now);
         let old = state.start_probe(Trigger::Focus, now);
-        state.invalidate_usage();
-        let generation = state.usage_generation;
+        state.probe.invalidate_inventory();
         drop(app.probe_account(&id, Trigger::Focus, now + 1));
         assert_eq!(
             app.account_ui.account(&id).unwrap().queued,
             Some(Trigger::Focus)
         );
-        drop(app.account_probed(
-            id.clone(),
-            owner,
-            old.clone(),
+        drop(app.account_probed(old.clone().answered(
             Outcome::Answered {
                 identity: None,
                 catalog: None,
@@ -18759,21 +18151,18 @@ mod app_tests {
                     now + 1,
                 )),
             },
-        ));
+            false,
+        )));
         let state = app.account_ui.account(&id).unwrap();
-        assert!(state.usage_invalidated);
+        assert!(state.probe.inventory_invalidated_for_test());
         assert!(
-            state.inventory_observed_at.is_none(),
+            state.probe.inventory_observed_at().is_none(),
             "an older read cannot renew the invalidated full-reading age"
         );
-        let fresh = state.pending_probe.as_ref().unwrap().clone();
+        let fresh = state.probe.pending_for_test().unwrap().clone();
         assert!(!fresh.same(&old));
-        assert!(fresh.force);
-        assert_eq!(fresh.usage_generation, generation);
-        drop(app.account_probed(
-            id.clone(),
-            owner,
-            fresh,
+        assert!(fresh.force());
+        drop(app.account_probed(fresh.answered(
             Outcome::Answered {
                 identity: None,
                 catalog: None,
@@ -18783,9 +18172,10 @@ mod app_tests {
                     now + 2,
                 )),
             },
-        ));
+            false,
+        )));
         let state = app.account_ui.account(&id).unwrap();
-        assert!(!state.usage_invalidated);
-        assert_eq!(state.inventory_observed_at, Some(now + 2));
+        assert!(!state.probe.inventory_invalidated_for_test());
+        assert_eq!(state.probe.inventory_observed_at(), Some(now + 2));
     }
 }

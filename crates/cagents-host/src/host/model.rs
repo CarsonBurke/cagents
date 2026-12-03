@@ -256,7 +256,11 @@ impl Registry {
     pub(crate) fn at(path: &Path) -> Result<Self, String> {
         let db = schema::open(path)?;
         execution_deltas::install(&db)?;
-        Ok(Self {
+        Ok(Self::with_connection(path, db))
+    }
+
+    fn with_connection(path: &Path, db: Connection) -> Self {
+        Self {
             db,
             path: path.to_owned(),
             reserved_terminal_ids: Default::default(),
@@ -264,7 +268,31 @@ impl Registry {
             concurrency: std::sync::Arc::new(crate::agent_execution::concurrency::Setting::fixed(
                 Default::default(),
             )),
-        })
+        }
+    }
+
+    /// Read the predecessor's committed rows while the selected daemon is
+    /// reopening its writers. This connection never migrates or publishes.
+    #[cfg(target_os = "linux")]
+    pub(in crate::host) fn read_reopening_workspace<T>(
+        read: impl FnOnce(&Self) -> Result<T, String>,
+    ) -> Result<T, String> {
+        let dirs = crate::instance::project_dirs()
+            .ok_or_else(|| "the data directory is unavailable".to_owned())?;
+        let path = dirs.data_dir().join("workspace-model.sqlite3");
+        let registry = Self::with_connection(&path, schema::open_readonly(&path)?);
+        registry
+            .db
+            .busy_timeout(Duration::from_millis(250))
+            .map_err(|error| error.to_string())?;
+        let snapshot = registry
+            .db
+            .unchecked_transaction()
+            .map_err(|e| e.to_string())?;
+        schema::require_published_snapshot(&snapshot)?;
+        let value = read(&registry)?;
+        snapshot.commit().map_err(|e| e.to_string())?;
+        Ok(value)
     }
 
     pub(super) fn path(&self) -> &Path {
@@ -480,13 +508,22 @@ impl Registry {
         &self,
         query: crate::workspace_model::metadata::Query,
     ) -> Result<crate::workspace_model::metadata::Reply, String> {
-        use crate::workspace_model::metadata::{Query, Reply};
         let snapshot = self
             .db
             .unchecked_transaction()
             .map_err(|error| error.to_string())?;
+        let reply = self.metadata_in_snapshot(query)?;
+        snapshot.commit().map_err(|error| error.to_string())?;
+        Ok(reply)
+    }
+
+    pub(super) fn metadata_in_snapshot(
+        &self,
+        query: crate::workspace_model::metadata::Query,
+    ) -> Result<crate::workspace_model::metadata::Reply, String> {
+        use crate::workspace_model::metadata::{Query, Reply};
         let identity = self.identity()?;
-        let reply = match query {
+        Ok(match query {
             Query::Identity => Reply::Identity(identity),
             Query::Projects => Reply::Projects {
                 identity,
@@ -500,9 +537,7 @@ impl Registry {
                 identity,
                 labels: self.agent_labels()?,
             },
-        };
-        snapshot.commit().map_err(|error| error.to_string())?;
-        Ok(reply)
+        })
     }
 
     /// One coherent initial subscriber snapshot, including retained closed identities.
@@ -513,18 +548,16 @@ impl Registry {
             .db
             .unchecked_transaction()
             .map_err(|error| error.to_string())?;
-        let model = self.model_snapshot()?;
-        let closed = self
-            .db
-            .prepare_cached("SELECT DISTINCT pane FROM retired_panes WHERE pane NOT IN (SELECT id FROM panes) ORDER BY pane")
-            .map_err(|error| error.to_string())?
-            .query_map([], |row| row.get::<_, String>(0))
-            .and_then(Iterator::collect::<rusqlite::Result<Vec<_>>>)
-            .map_err(|error| error.to_string())?
-            .into_iter()
-            .map(|id| id.parse().map_err(|error: uuid::Error| error.to_string()))
-            .collect::<Result<Vec<_>, _>>()?;
+        let result = self.subscriber_snapshot_in_snapshot()?;
         snapshot.commit().map_err(|error| error.to_string())?;
+        Ok(result)
+    }
+
+    pub(super) fn subscriber_snapshot_in_snapshot(
+        &self,
+    ) -> Result<(WorkspaceModel, Vec<crate::model::CardId>), String> {
+        let model = self.model_snapshot()?;
+        let closed = views::store::closed_pane_ids(&self.db)?;
         Ok((model, closed))
     }
 

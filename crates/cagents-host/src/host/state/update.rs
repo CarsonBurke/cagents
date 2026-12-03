@@ -858,7 +858,7 @@ impl HostState {
 }
 
 /// Waiting for idle can last as long as a subagent's own background work,
-/// which may never end while the conversation looks finished, so the reason
+/// which may never end after the conversation's turn has, so the reason
 /// names any such subagent and how to update sooner.
 fn waits_for_idle_reason(hold: &crate::chat::WorkHold) -> String {
     let wait = "The update will wait for this conversation to become idle, then resume it.";

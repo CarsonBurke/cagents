@@ -1575,6 +1575,107 @@ fn switch_unasked(error: HandshakeError) -> StartFailure {
     };
     StartFailure { message, recovery }
 }
+/// Lets the person take back the send that started an automatic account
+/// switch while the switch waits for the daemon.
+///
+/// Until the switch's request is written, cancelling keeps it from being
+/// written at all. Once it is written, cancelling closes the connection's
+/// write side: the daemon withdraws a switch still waiting for admission and
+/// refuses it as [`super::Recovery::NotAdmitted`] over the read side, which
+/// stays open, while a switch it had already admitted finishes and is
+/// answered as usual on a connection that then closes.
+#[derive(Clone, Debug, Default)]
+pub struct SwitchCancel(Arc<Mutex<SwitchRequest>>);
+
+#[derive(Debug, Default)]
+struct SwitchRequest {
+    cancelled: bool,
+    /// The switch's connection, from just before its request is written
+    /// until its answer is read.
+    asked: Option<UnixStream>,
+    answered: bool,
+}
+
+/// How far a switch had gone when the person cancelled it.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Cancelled {
+    /// Nothing was asked of the daemon, and nothing will be.
+    BeforeAsking,
+    /// The daemon was asked. Its answer says whether the switch was
+    /// withdrawn in time; a switch that went ahead arrives on a connection
+    /// that can no longer send.
+    WhileWaiting,
+    /// The daemon had already answered; its answer stands.
+    AfterAnswer,
+}
+
+impl SwitchCancel {
+    pub fn cancel(&self) -> Cancelled {
+        let mut request = self.0.lock().unwrap_or_else(|p| p.into_inner());
+        let first = !std::mem::replace(&mut request.cancelled, true);
+        if request.answered {
+            Cancelled::AfterAnswer
+        } else if let Some(stream) = &request.asked {
+            if first {
+                // Only the write side: the answer is still to be read.
+                let _ = stream.shutdown(Shutdown::Write);
+            }
+            Cancelled::WhileWaiting
+        } else {
+            Cancelled::BeforeAsking
+        }
+    }
+
+    /// Records that the switch's request is about to be written on `stream`,
+    /// unless it was cancelled first. The returned guard records the answer
+    /// once dropped, after which cancelling leaves the connection alone.
+    fn ask(&self, stream: &UnixStream) -> Result<SwitchAsked<'_>, StartFailure> {
+        let mut request = self.0.lock().unwrap_or_else(|p| p.into_inner());
+        if request.cancelled {
+            return Err(switch_withdrawn());
+        }
+        request.asked = Some(stream.try_clone().map_err(|error| StartFailure {
+            message: error.to_string(),
+            recovery: super::Recovery::NotAdmitted,
+        })?);
+        Ok(SwitchAsked(self))
+    }
+
+    fn cancelled(&self) -> bool {
+        self.0.lock().unwrap_or_else(|p| p.into_inner()).cancelled
+    }
+
+    /// Plays the switch's request having been written on `stream`, and, with
+    /// `answered`, its answer having been read, for a window's tests that
+    /// answer the switch themselves.
+    #[cfg(any(test, feature = "test-support"))]
+    #[doc(hidden)]
+    pub fn reached_for_test(&self, stream: &UnixStream, answered: bool) {
+        let asked = self.ask(stream).expect("the switch was not cancelled");
+        if !answered {
+            std::mem::forget(asked);
+        }
+    }
+}
+
+struct SwitchAsked<'a>(&'a SwitchCancel);
+
+impl Drop for SwitchAsked<'_> {
+    fn drop(&mut self) {
+        let mut request = self.0.0.lock().unwrap_or_else(|p| p.into_inner());
+        request.asked = None;
+        request.answered = true;
+    }
+}
+
+/// A switch cancelled before anything was asked of the daemon.
+fn switch_withdrawn() -> StartFailure {
+    StartFailure {
+        message: "The send was cancelled before the account changed.".into(),
+        recovery: super::Recovery::NotAdmitted,
+    }
+}
+
 /// Opens a native chat connection with its `Connect` handshake, and returns
 /// the daemon's proof. No request has been written yet when this fails.
 fn connect_handshake(
@@ -2683,10 +2784,13 @@ impl ClientHandle {
         )
     }
 
+    /// Moves the idle conversation `source` to `replacement`'s account
+    /// before a send, unless `cancel` takes the send back first.
     pub fn switch_account(
         source: Session,
         replacement: Session,
         generation: u64,
+        cancel: SwitchCancel,
         wake: impl Fn(Wake) + Send + Sync + 'static,
     ) -> Result<Self, StartFailure> {
         if !super::is_account_recovery(&source, &replacement) {
@@ -2695,8 +2799,15 @@ impl ClientHandle {
                 recovery: super::Recovery::NotAdmitted,
             });
         }
+        if cancel.cancelled() {
+            return Err(switch_withdrawn());
+        }
         let ready = crate::terminal::connect_ready_daemon_for_explicit_action()
             .map_err(switch_unadmitted)?;
+        // Reaching a busy daemon can take a while.
+        if cancel.cancelled() {
+            return Err(switch_withdrawn());
+        }
         Self::connect_on(
             ready,
             replacement,
@@ -2704,7 +2815,7 @@ impl ClientHandle {
             None,
             false,
             None,
-            Some((source, Some(generation))),
+            Some((source, Some((generation, cancel)))),
             None,
             wake,
         )
@@ -2764,7 +2875,7 @@ impl ClientHandle {
         source: Option<HostSessionProof>,
         terminate_source: bool,
         selection: Option<String>,
-        account_recovery: Option<(Session, Option<u64>)>,
+        account_recovery: Option<(Session, Option<(u64, SwitchCancel)>)>,
         upgrade_expected: Option<Session>,
         wake: impl Fn(Wake) + Send + Sync + 'static,
     ) -> Result<Self, StartFailure> {
@@ -2789,7 +2900,7 @@ impl ClientHandle {
         source: Option<HostSessionProof>,
         terminate_source: bool,
         selection: Option<String>,
-        account_recovery: Option<(Session, Option<u64>)>,
+        account_recovery: Option<(Session, Option<(u64, SwitchCancel)>)>,
         upgrade_expected: Option<Session>,
         pane: Option<ipc::PaneChatStart>,
         wake: impl Fn(Wake) + Send + Sync + 'static,
@@ -2797,6 +2908,10 @@ impl ClientHandle {
         // Nothing has been asked of the daemon until the request below is
         // written. A switch that fails before then moved nothing.
         let unasked = account_recovery.is_some();
+        let switch_cancel = account_recovery
+            .as_ref()
+            .and_then(|(_, automatic)| automatic.as_ref())
+            .map(|(_, cancel)| cancel.clone());
         let retirement = ClientRetirement::for_client(session.id).map_err(|message| {
             if unasked {
                 StartFailure {
@@ -2917,12 +3032,12 @@ impl ClientHandle {
             }
             upgrade_recovery = Some((session, expected.clone()));
             ClientRequest::ChatAttach { session: expected }
-        } else if let Some((source, idle_generation)) = account_recovery {
+        } else if let Some((source, automatic)) = account_recovery {
             let execution_environment = native_environment(&session, true);
             ClientRequest::ChatRecoverAccount {
                 source,
                 replacement: session,
-                idle_generation,
+                idle_generation: automatic.map(|(generation, _)| generation),
                 execution_environment,
             }
         } else if let Some(token) = selection {
@@ -3075,6 +3190,12 @@ impl ClientHandle {
             matches!(&request, ClientRequest::ChatStartInPane { .. }).then(|| request.clone());
         let pane_deadline = Instant::now() + Duration::from_secs(15);
         let mut pane_wait = Duration::from_millis(50);
+        // A switch cancelled by now is never asked for; one cancelled from
+        // here on is withdrawn through this connection until it is answered.
+        let switch_asked = switch_cancel
+            .as_ref()
+            .map(|cancel| cancel.ask(&stream))
+            .transpose()?;
         codec
             .write(
                 &mut DeadlineWriter::new(&mut stream, Instant::now() + CHAT_IO_TIMEOUT),
@@ -3085,7 +3206,15 @@ impl ClientHandle {
                     request,
                 },
             )
-            .map_err(|e| e.to_string())?;
+            .map_err(|error| {
+                // Cancelling closed the write side under the request, so
+                // the daemon read at most part of it and did nothing.
+                if switch_cancel.as_ref().is_some_and(SwitchCancel::cancelled) {
+                    switch_withdrawn()
+                } else {
+                    error.to_string().into()
+                }
+            })?;
         // Activity can race the attach response after subscription is installed.
         // Keep only the newest scalar state; the snapshot generation fences any
         // edge older than the handshake snapshot.
@@ -3241,6 +3370,7 @@ impl ClientHandle {
                 _ => return Err("Daemon did not attach the exact native chat".into()),
             }
         };
+        drop(switch_asked);
         if let Some(source) = direct_resume
             && (!matches_direct_resume(&source, &session, &initial)
                 || initial.exited

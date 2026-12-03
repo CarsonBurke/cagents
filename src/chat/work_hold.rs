@@ -1,10 +1,11 @@
 //! What keeps a conversation from settling, told in the terms its reader
 //! knows it by: the turn they can see, and the subagents by their tasks.
 //!
-//! A subagent waiting on background work of its own leaves its conversation
-//! looking finished, and that work, such as a dev server, may never end. Every
-//! surface that waits for or refuses such a conversation names what holds it
-//! and how to let it go, rather than leaving the hold unexplained.
+//! A subagent waiting on background work of its own holds its conversation
+//! after the turn has ended, and that work, such as a dev server, may never
+//! end. Every surface that waits for or refuses such a conversation names
+//! what holds it and how to let it go, rather than leaving the hold
+//! unexplained.
 use super::{Snapshot, Subagent, ToolStatus};
 use serde::{Deserialize, Serialize};
 
@@ -254,7 +255,7 @@ fn names(agents: &[&HeldSubagent]) -> Option<String> {
     })
 }
 
-#[cfg(test)]
+#[cfg(all(test, not(any(feature = "host", feature = "ui"))))]
 mod tests {
     use super::*;
 

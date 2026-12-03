@@ -1258,6 +1258,7 @@ dependencies = [
  "base64 0.22.1",
  "bitflags 2.13.1",
  "cagents-mobile-api",
+ "cagents-source-control",
  "clap",
  "clap_complete",
  "croner",
@@ -1302,7 +1303,6 @@ dependencies = [
  "tracing-log",
  "tracing-subscriber",
  "tungstenite",
- "unicode-segmentation",
  "unicode-width",
  "url",
  "uuid",
@@ -1348,6 +1348,7 @@ version = "0.0.0"
 dependencies = [
  "base64 0.22.1",
  "cagents",
+ "cagents-fixture-workspace",
  "crossbeam-channel",
  "jiff",
  "libc",
@@ -1411,6 +1412,20 @@ dependencies = [
 ]
 
 [[package]]
+name = "cagents-fixture-workspace"
+version = "0.0.0"
+dependencies = [
+ "cagents",
+ "libc",
+ "serde",
+ "serde_json",
+ "sha2 0.10.9",
+ "tempfile",
+ "url",
+ "uuid",
+]
+
+[[package]]
 name = "cagents-git-watch"
 version = "0.0.0"
 dependencies = [
@@ -1426,7 +1441,9 @@ dependencies = [
  "ashpd 0.12.3",
  "cagents",
  "cagents-chat-host",
+ "cagents-fixture-workspace",
  "cagents-git-watch",
+ "cagents-source-control",
  "cagents-terminal-host",
  "clap",
  "crossbeam-channel",
@@ -1481,6 +1498,17 @@ dependencies = [
 ]
 
 [[package]]
+name = "cagents-source-control"
+version = "0.0.0"
+dependencies = [
+ "cagents",
+ "libc",
+ "postcard",
+ "serde_json",
+ "tempfile",
+]
+
+[[package]]
 name = "cagents-terminal-host"
 version = "0.0.0"
 dependencies = [
@@ -1517,7 +1545,11 @@ dependencies = [
  "cagents-browser",
  "cagents-browser-import",
  "cagents-dictate",
+ "cagents-fixture-workspace",
  "cagents-git-watch",
+ "cagents-source-control",
+ "cagents-ui-accounts",
+ "cagents-ui-composer",
  "cagents-ui-kit",
  "cagents-ui-settings",
  "cagents-ui-transcript",
@@ -1574,6 +1606,22 @@ dependencies = [
 ]
 
 [[package]]
+name = "cagents-ui-accounts"
+version = "0.0.0"
+dependencies = [
+ "cagents",
+]
+
+[[package]]
+name = "cagents-ui-composer"
+version = "0.0.0"
+dependencies = [
+ "cagents",
+ "cagents-ui-kit",
+ "libcosmic",
+]
+
+[[package]]
 name = "cagents-ui-kit"
 version = "0.0.0"
 dependencies = [
@@ -1583,6 +1631,8 @@ dependencies = [
  "blake3",
  "cagents",
  "cagents-dictate",
+ "cagents-source-control",
+ "crossbeam-channel",
  "directories",
  "foldhash 0.2.0",
  "glob",
@@ -1615,6 +1665,7 @@ dependencies = [
  "unicode-casefold",
  "unicode-linebreak",
  "unicode-segmentation",
+ "unicode-width",
  "url",
  "uuid",
  "yaml-rust",
@@ -1729,6 +1780,7 @@ name = "ceditor"
 version = "0.2.7"
 dependencies = [
  "cagents",
+ "cagents-source-control",
  "cagents-ui-kit",
  "clap",
  "directories",

@@ -153,3 +153,10 @@ ASCII runs also skip the Unicode script lookup for font fallback. A line
 without attribute spans shares its default attributes across glyphs. The
 wrapped_ellipsis contract checks the long-line span allocation and the final
 glyph's source range.
+
+Uniform same-line editor edits keep the unchanged byte ranges of the previous
+shape. For long printable ASCII paragraphs without tabs or inline padding, a
+whole word can keep its glyphs when line breaking finds the same range again
+under the same font database. Moved words have their source offsets rebased.
+The wrapped editor contract compares edited layout and caret positions against
+a fresh layout, including a Unicode edit and a change in wrap width.

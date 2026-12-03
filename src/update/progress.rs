@@ -226,31 +226,37 @@ impl TerminalChanges {
 #[cfg(test)]
 #[test]
 fn terminal_status_follows_a_published_phase_without_waiting_for_the_deadline() {
+    use std::{io::Write, time::Duration};
+
     let directory = tempfile::tempdir().unwrap();
     let active = super::acquire_lock(directory.path()).unwrap();
     let changes = TerminalChanges::watch_directory(directory.path()).unwrap();
     let (input, mut writer) = std::os::unix::net::UnixStream::pair().unwrap();
+    let wait = |deadline| {
+        TerminalChanges::wait_with_input(Some(&changes), Some(input.as_raw_fd()), Some(deadline))
+    };
     let staged = directory.path().join("status.tmp");
     std::fs::write(&staged, "new phase").unwrap();
     std::fs::rename(staged, directory.path().join("status.json")).unwrap();
     assert_eq!(
-        TerminalChanges::wait_with_input(
-            Some(&changes),
-            Some(input.as_raw_fd()),
-            Some(Instant::now() + std::time::Duration::from_secs(5)),
-        ),
+        wait(Instant::now() + Duration::from_secs(5)),
         TerminalWake::Changed,
     );
-    use std::io::Write;
+
     writer.write_all(b"i\n").unwrap();
-    assert_eq!(
-        TerminalChanges::wait_with_input(
-            Some(&changes),
-            Some(input.as_raw_fd()),
-            Some(Instant::now() + std::time::Duration::from_secs(5)),
-        ),
-        TerminalWake::Input,
-    );
+    // Guarantee a pending change with input ready, independently of how the
+    // native watcher batches the rename events. The follower observes status
+    // before handling that input.
+    TerminalChanges::reporter(changes.sender.clone(), changes.available.clone())(Edge::Changed);
+    let deadline = Instant::now() + Duration::from_secs(5);
+    assert_eq!(wait(deadline), TerminalWake::Changed);
+    loop {
+        match wait(deadline) {
+            TerminalWake::Input => break,
+            TerminalWake::Changed if Instant::now() < deadline => {}
+            wake => panic!("expected input before the deadline, got {wake:?}"),
+        }
+    }
     drop(active);
 }
 

@@ -1438,9 +1438,11 @@ fn notification_exact_early_ack_restores_streamed_context_without_reappending_de
     assert_eq!(callbacks[0].1.conversation, "Review B migration");
     assert_eq!(callbacks[0].1.preview, "Exact streamed B response.");
     assert_eq!(
-        state
-            .notification_content(crate::notifications::Kind::Succeeded)
-            .preview,
+        crate::chat::notification::notification_content(
+            &state,
+            crate::notifications::Kind::Succeeded,
+        )
+        .preview,
         "Exact streamed B response."
     );
 }
@@ -1480,9 +1482,11 @@ fn notification_observed_start_transfers_early_context_before_live_deltas_and_ac
     assert_eq!(callbacks[0].1.conversation, "Review B migration");
     assert_eq!(callbacks[0].1.preview, "First part. Second part.");
     assert_eq!(
-        state
-            .notification_content(crate::notifications::Kind::Succeeded)
-            .preview,
+        crate::chat::notification::notification_content(
+            &state,
+            crate::notifications::Kind::Succeeded,
+        )
+        .preview,
         "First part. Second part."
     );
 }
@@ -5162,7 +5166,7 @@ fn child_model_and_waiting_state_follow_its_own_thread_lifecycle() {
             .any(|event| matches!(event, Event::Subagent { model: None, .. }))
     );
     let attached = parent.receive(json!({"id":discovered.writes[0]["id"],"result":{"model":"gpt-child","thread":{"id":"child","status":{"type":"active","activeFlags":["waitingOnApproval"]}},"initialTurnsPage":{"data":[],"nextCursor":null}}})).unwrap();
-    assert!(attached.events.iter().any(|event| matches!(event, Event::Subagent { model:Some(model), waiting:Some(true), detail:Some(detail), .. } if model == "gpt-child" && detail == "Waiting for your approval")));
+    assert!(attached.events.iter().any(|event| matches!(event, Event::Subagent { model:Some(model), waiting:Some(true), detail:Some(detail), .. } if model == "gpt-child" && detail == "Waiting for your permission")));
     parent.receive(json!({"method":"turn/started","params":{"threadId":"child","turn":{"id":"latest","status":"inProgress","items":[]}}})).unwrap();
     let answered = parent.receive(json!({"method":"thread/status/changed","params":{"threadId":"child","status":{"type":"active","activeFlags":[]}}})).unwrap();
     assert!(answered.events.iter().any(|event| matches!(event, Event::Subagent { model:Some(model), waiting:Some(false), detail:Some(detail), status:Some(ToolStatus::Running), .. } if model == "gpt-child" && detail.is_empty())));
@@ -6488,6 +6492,120 @@ fn paired_live_and_saved_history_preserves_command_and_answer_through_store() {
         matches!(&live.snapshot.items[1].content, ItemContent::Text {
         text, thinking: false, phase: Phase::Final,
     } if text == "Hello")
+    );
+}
+
+#[test]
+fn paired_fork_rollout_preserves_completed_work_and_the_interrupted_turn() {
+    use crate::chat::runtime::history_test::HistoryHarness;
+    use std::io::Write as _;
+
+    let output = format!("{}\nlast line", "Check passed\n".repeat(3000));
+    let mut live_adapter = adapter();
+    let mut live = HistoryHarness::default();
+    for frame in [
+        json!({"method":"turn/started","params":{"threadId":"thread-exact",
+            "turn":{"id":"fork-turn","status":"inProgress","items":[]}}}),
+        json!({"method":"item/completed","params":{"threadId":"thread-exact",
+            "turnId":"fork-turn","item":{"id":"reused-call","type":"commandExecution",
+                "command":"./check","cwd":"/work/project","status":"completed",
+                "exitCode":1,"aggregatedOutput":output}}}),
+        json!({"method":"turn/completed","params":{"threadId":"thread-exact",
+            "turn":{"id":"fork-turn","status":"interrupted","items":[]}}}),
+    ] {
+        live.apply_step(live_adapter.receive(frame).unwrap());
+    }
+    assert!(matches!(
+        live.completions.as_slice(),
+        [Event::TurnFinished {
+            outcome: crate::notifications::Kind::Cancelled,
+            ..
+        }]
+    ));
+
+    // The fork's exec wrapper has its own ID. Its richer child reuses an ID
+    // from the legacy prefix, where the parent's raw call must stay visible.
+    let mut file = tempfile::NamedTempFile::new().unwrap();
+    for record in [
+        json!({"type":"response_item","payload":{"type":"function_call","call_id":"reused-call",
+            "name":"exec_command","arguments":"{\"cmd\":\"./parent-check\"}"}}),
+        json!({"type":"response_item","payload":{"type":"function_call_output",
+            "call_id":"reused-call","output":"parent result"}}),
+        json!({"type":"event_msg","payload":{"type":"task_started","turn_id":"fork-turn"}}),
+        json!({"type":"response_item","payload":{"type":"custom_tool_call","call_id":"wrapper",
+            "name":"exec","input":"./check"}}),
+        json!({"type":"event_msg","payload":{"type":"item_completed","item":{
+            "id":"reused-call","type":"CommandExecution","command":["/bin/sh","-lc","./check"],
+            "cwd":"file:///work/project","status":"completed","exit_code":1,
+            "aggregated_output":output}}}),
+        json!({"type":"response_item","payload":{"type":"custom_tool_call_output",
+            "call_id":"wrapper","output":"wrapper result"}}),
+        json!({"type":"event_msg","payload":{"type":"turn_aborted",
+            "turn_id":"fork-turn","reason":"interrupted"}}),
+    ] {
+        writeln!(file, "{record}").unwrap();
+    }
+
+    let rollout = rollout::Rollout::open(file.path()).unwrap();
+    let batches = rollout.batches(1, false).unwrap();
+    assert_eq!(batches.len(), 2, "the replayed prefix is a separate batch");
+    let items: Vec<_> = batches
+        .iter()
+        .flat_map(|batch| rollout.replay(batch).unwrap())
+        .collect();
+    assert_eq!(
+        rollout::read(file.path()).unwrap(),
+        items,
+        "the turn boundary must also protect replayed calls within a single batch"
+    );
+    let mut saved = HistoryHarness::default();
+    saved.apply(vec![Event::LatestHistory {
+        items,
+        has_earlier: false,
+        unfetched: None,
+    }]);
+
+    let saved_items = saved.items();
+    assert_eq!(
+        saved_items
+            .iter()
+            .map(|item| item.id.as_str())
+            .collect::<Vec<_>>(),
+        ["line-0", "reused-call", "line-6"]
+    );
+    assert!(matches!(
+        &saved_items[0].content,
+        ItemContent::Tool { name, input, output, status: ToolStatus::Succeeded }
+            if name == "exec_command" && input == "{\"cmd\":\"./parent-check\"}"
+                && output == "parent result"
+    ));
+    assert!(matches!(
+        &saved_items[1].content,
+        ItemContent::Command { status: ToolStatus::Succeeded, exit_code: Some(1), output: body, .. }
+            if body == &output
+    ));
+    assert!(chat::is_stopped_notice(&saved_items[2].content));
+    let live_items = live.items();
+    assert_eq!(
+        live_items
+            .iter()
+            .map(|item| item.id.as_str())
+            .collect::<Vec<_>>(),
+        ["fork-turn/reused-call", "codex-stopped:fork-turn"]
+    );
+    live.assert_matches_with(
+        &mut saved,
+        "the rollout holds replayed parent work, uses file-local IDs, and has no daemon observation times",
+        |live, saved| {
+            // The parent was only in the rollout. Its full row and both ID
+            // sequences are checked above, before comparing the fork's work.
+            saved.remove(0);
+            for (live, saved) in live.iter_mut().zip(saved) {
+                saved.id.clone_from(&live.id);
+                live.at = None;
+                live.started_at = None;
+            }
+        },
     );
 }
 

@@ -1104,6 +1104,83 @@ fn an_unreadable_transcript_still_resumes_and_a_missing_one_refuses() {
 }
 
 #[test]
+fn resumed_history_title_and_plan_share_the_relative_home() {
+    let root = crate::test_fixture::tempdir().unwrap();
+    let cwd = root.path().join("project");
+    std::fs::create_dir(&cwd).unwrap();
+    let cwd = cwd.canonicalize().unwrap();
+    let config = cwd.join("relative-home/.claude");
+    let project: String = cwd
+        .to_str()
+        .unwrap()
+        .chars()
+        .map(|c| if c.is_ascii_alphanumeric() { c } else { '-' })
+        .collect();
+    let project = config.join("projects").join(project);
+    std::fs::create_dir_all(&project).unwrap();
+    let id = "00000000-0000-4000-8000-000000000001";
+    std::fs::write(
+        project.join(format!("{id}.jsonl")),
+        format!(
+            "{}\n{}\n",
+            json!({"type":"user","uuid":"saved-prompt","parentUuid":null,"sessionId":id,"cwd":cwd,"message":{"role":"user","content":"Saved prompt"}}),
+            json!({"type":"custom-title","sessionId":id,"customTitle":"Saved title"})
+        ),
+    )
+    .unwrap();
+    let plans = config.join("plans");
+    std::fs::create_dir(&plans).unwrap();
+    let plan = plans.join("resume.md");
+    std::fs::write(&plan, "# Saved plan").unwrap();
+
+    let mut launch = Launch {
+        provider: Provider::Claude,
+        session_id: Some(id.into()),
+        recipe: crate::model::LaunchRecipe {
+            program: "claude".into(),
+            arguments: Vec::new(),
+            working_directory: cwd,
+            environment: [("HOME".into(), "relative-home".into())].into(),
+            unset_environment: Default::default(),
+        },
+        draft_model: None,
+    };
+    for recorded in [None, Some("other-config")] {
+        if let Some(recorded) = recorded {
+            launch
+                .recipe
+                .environment
+                .insert("CLAUDE_CONFIG_DIR".into(), recorded.into());
+            launch
+                .recipe
+                .unset_environment
+                .insert("CLAUDE_CONFIG_DIR".into());
+        }
+        let (_, mut adapter) = create_for_start(&launch).unwrap();
+        let initial = adapter.initialize_for_start().unwrap();
+        assert!(initial.events.iter().any(|event| matches!(event,
+            Event::History { items, .. } if items.iter().any(|item| matches!(
+                &item.content, ItemContent::Text { text, .. } if text == "Saved prompt"))
+        )));
+        let turn = adapter
+            .receive(json!({"type":"result","subtype":"success","session_id":id}))
+            .unwrap();
+        assert!(turn.events.iter().any(|event| matches!(event,
+            Event::Session { id: actual, title: Some(title) } if actual == id && title == "Saved title"
+        )));
+        let proposal = adapter
+            .receive(plan_request("plan", json!({"planFilePath": plan})))
+            .unwrap();
+        assert_eq!(requested(&proposal).description, "# Saved plan");
+    }
+    launch.recipe.unset_environment.insert("HOME".into());
+    assert!(matches!(
+        create_for_start(&launch),
+        Err(SetupError::Invalid(_))
+    ));
+}
+
+#[test]
 fn typed_start_and_read_only_history_keep_damaged_message_markers() {
     let root = tempfile::tempdir().unwrap();
     let cwd = root.path().join("project");

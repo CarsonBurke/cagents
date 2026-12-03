@@ -4682,6 +4682,7 @@ impl Cagents {
             _ if self.reopen_preparing(id) => Some(("Reopening conversation", true)),
             _ if self.first_send_held(id) => Some(("Waiting to send", true)),
             _ if self.terminal_switch_pending(id) => Some(("Switching to native chat", true)),
+            _ if self.chat_account_move_pending(id) => Some(("Moving account", true)),
             _ if self.chat_start_pending(id) => Some(("Updating conversation", true)),
             _ if self.saved_terminal_current(id).is_some() => self.saved_terminal_status(id),
             Some(CardRuntime::Loading) if self.startup_terminal_tab_status(id).is_some() => {

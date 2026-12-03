@@ -40,10 +40,10 @@ use std::time::{Duration, Instant};
 pub mod antigravity;
 mod config;
 use super::elicitation;
+mod antigravity_records;
 mod history;
 pub mod muse;
 mod prompt;
-mod question_records;
 mod rpc;
 mod subagent_records;
 mod subagents;
@@ -147,6 +147,7 @@ pub struct Startup {
     pub program: String,
     pub arguments: Vec<String>,
     pub settings: Settings,
+    pub bypass: bool,
 }
 
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
@@ -155,6 +156,11 @@ pub struct Settings {
     pub reasoning: Option<String>,
     pub mode: Option<String>,
 }
+
+/// What a conversation that approves every tool request is in, by its
+/// meaning: Antigravity's `--dangerously-skip-permissions`, which is a switch
+/// beside its modes rather than one of them.
+const BYPASS: &str = chat::ANTIGRAVITY_BYPASS;
 
 /// ACP's own sign-in signal, the `auth_required` error code.
 pub fn auth_required(error: &Value) -> bool {
@@ -209,6 +215,34 @@ pub fn create(
 
 fn prepare(profile: &'static Profile, launch: &Launch) -> Result<(ProcessSpec, Acp), String> {
     let startup = (profile.launch)(launch)?;
+    let records = (launch.provider == crate::agent::Provider::Antigravity)
+        .then(|| antigravity_records::Records::for_launch(&launch.recipe))
+        .flatten();
+    prepare_startup(profile, launch, startup, records)
+}
+
+pub(super) fn create_antigravity_for_start(
+    launch: &Launch,
+    restore_confirmed: bool,
+) -> Result<(ProcessSpec, Box<dyn Adapter>), String> {
+    let records = antigravity_records::Records::for_launch(&launch.recipe);
+    let startup = antigravity::startup_for_chat(launch, records.as_ref(), restore_confirmed)?;
+    let (mut spec, mut adapter) = prepare_startup(&antigravity::PROFILE, launch, startup, records)?;
+    if !adapter.bypass {
+        adapter.permission_settings = Some(antigravity::pin_permission_settings(
+            launch,
+            &mut spec.arguments,
+        )?);
+    }
+    Ok((spec, Box::new(adapter)))
+}
+
+fn prepare_startup(
+    profile: &'static Profile,
+    launch: &Launch,
+    startup: Startup,
+    antigravity_records: Option<antigravity_records::Records>,
+) -> Result<(ProcessSpec, Acp), String> {
     let directory = &launch.recipe.working_directory;
     if !directory.is_absolute() {
         return Err(format!(
@@ -237,6 +271,11 @@ fn prepare(profile: &'static Profile, launch: &Launch) -> Result<(ProcessSpec, A
     let mut spec = ProcessSpec::from(&launch.recipe);
     spec.program = startup.program;
     spec.arguments = startup.arguments;
+    let bypass = startup.bypass;
+    if bypass {
+        spec.arguments
+            .push(crate::agent::antigravity::BYPASS_SWITCH.into());
+    }
     // An agent's launcher or shell startup may print to stdout; such a line
     // is skipped unless it hides a protocol frame.
     spec.stdout_noise = Some(rpc::embedded_frame);
@@ -250,11 +289,6 @@ fn prepare(profile: &'static Profile, launch: &Launch) -> Result<(ProcessSpec, A
         Some(model) => Some(Setting::Model { model, reasoning }),
         None => reasoning.map(Setting::Reasoning),
     };
-    let question_records = if launch.provider == crate::agent::Provider::Antigravity {
-        question_records::Records::for_launch(&launch.recipe)
-    } else {
-        None
-    };
     let subagent_records = (launch.provider == crate::agent::Provider::Antigravity)
         .then(|| subagent_records::Records::for_launch(&launch.recipe))
         .flatten();
@@ -264,10 +298,11 @@ fn prepare(profile: &'static Profile, launch: &Launch) -> Result<(ProcessSpec, A
             profile,
             cwd,
             resume: launch.session_id.clone(),
-            question_records,
+            antigravity_records,
             subagents: subagents::Subagents::new(subagent_records),
             separate_antigravity_home: launch.provider == crate::agent::Provider::Antigravity
                 && crate::agent::antigravity::selected_home(&launch.recipe.arguments)?.is_some(),
+            bypass,
             settings: [selection, mode.map(Setting::Mode)]
                 .into_iter()
                 .flatten()
@@ -329,6 +364,7 @@ enum Pending {
     Setting {
         setting: Setting,
         setter: config::Setter,
+        prior_mode: Option<String>,
     },
     Prompt,
 }
@@ -481,7 +517,12 @@ struct Acp {
     first_run_mode: Option<ConfirmedChoice>,
     commands: Vec<SlashCommand>,
     replay: Option<history::Replay>,
-    question_records: Option<question_records::Records>,
+    antigravity_records: Option<antigravity_records::Records>,
+    last_saved_antigravity_mode: Option<String>,
+    permission_settings: Option<antigravity::PermissionSettings>,
+    /// Whether the agent approves every tool request itself, which it shows
+    /// no sign of: its mode stays the one it started in.
+    bypass: bool,
     calls: tools::Calls,
     subagents: subagents::Subagents,
     segment: Option<Segment>,
@@ -527,7 +568,10 @@ impl Acp {
             first_run_mode: None,
             commands: Vec::new(),
             replay: None,
-            question_records: None,
+            antigravity_records: None,
+            last_saved_antigravity_mode: None,
+            permission_settings: None,
+            bypass: false,
             calls: tools::Calls::default(),
             subagents: subagents::Subagents::default(),
             segment: None,
@@ -679,6 +723,11 @@ impl Acp {
     /// The modes the session offers, by what each means, in the profile's
     /// order; a mode the profile does not know follows in the agent's own.
     fn permission_modes(&self) -> Vec<String> {
+        // A conversation that approves everything cannot be put back to
+        // asking, since the switch lasts as long as the process.
+        if self.bypass {
+            return vec![BYPASS.to_owned()];
+        }
         let mut modes = self.config.mode_ids();
         modes.sort_by_key(|mode| {
             self.profile
@@ -691,6 +740,104 @@ impl Acp {
             .iter()
             .map(|mode| self.profile.mode_meaning(mode).to_owned())
             .collect()
+    }
+
+    /// What the reader is told the agent's mode `own` means: that nothing
+    /// asks, where the agent was started to approve everything.
+    fn shown_mode(&self, own: &str) -> String {
+        if self.bypass {
+            BYPASS.to_owned()
+        } else {
+            self.profile.mode_meaning(own).to_owned()
+        }
+    }
+
+    fn guard_antigravity_mode_change(&mut self, requested: &str) -> std::io::Result<()> {
+        let Some((records, session)) = self.antigravity_records.as_ref().zip(self.session.as_ref())
+        else {
+            return Ok(());
+        };
+        // A crash or failed write after the setter cannot revive a broader
+        // mode. Keep Plan if the request or either known prior choice needs it.
+        let fallback = if requested == "plan"
+            || self.config.current_mode() == Some("plan")
+            || self.last_saved_antigravity_mode.as_deref() == Some("plan")
+        {
+            "plan"
+        } else {
+            "default"
+        };
+        self.last_saved_antigravity_mode = records
+            .save_permission_mode(session, fallback)?
+            .then(|| fallback.into());
+        Ok(())
+    }
+
+    fn save_antigravity_mode(&mut self, mode: &str, step: &mut Step) {
+        let Some((records, session)) = self.antigravity_records.as_ref().zip(self.session.as_ref())
+        else {
+            return;
+        };
+        if self.stage != Stage::Ready
+            || self.last_saved_antigravity_mode.as_deref() == Some(mode)
+            || self.setting_in_flight
+                && self.pending.values().any(|pending| {
+                    matches!(
+                        pending,
+                        Pending::Setting {
+                            setting: Setting::Mode(_),
+                            ..
+                        }
+                    )
+                })
+        {
+            return;
+        }
+
+        let error = match records.save_permission_mode(session, mode) {
+            Ok(saved) => {
+                self.last_saved_antigravity_mode = saved.then(|| mode.to_owned());
+                return;
+            }
+            Err(error) => error,
+        };
+        let fallback = if mode == "plan" { "plan" } else { "default" };
+        let previous = self.last_saved_antigravity_mode.take();
+        let protected = match previous.as_deref() {
+            Some("plan") => true,
+            Some("default") => fallback == "default",
+            _ => false,
+        } && records.permission_mode(session) == previous;
+        if protected {
+            self.last_saved_antigravity_mode = previous;
+        } else {
+            // An unsolicited change had no guard. Try to replace or clear the
+            // older receipt before reporting a failure to save the new mode.
+            if records
+                .save_permission_mode(session, fallback)
+                .is_ok_and(|saved| saved)
+            {
+                self.last_saved_antigravity_mode = Some(fallback.into());
+            } else if records.invalidate_permission_mode(session).is_ok() && fallback == "default" {
+                self.last_saved_antigravity_mode = None;
+            } else {
+                self.fail_settings(
+                    format!("Antigravity stopped because its saved permission mode could not be updated safely: {error}. Repair access to cagents' local data before reopening the conversation."),
+                    step,
+                );
+                return;
+            }
+        }
+        step.events.push(Event::Error {
+            message: format!("Antigravity could not save its current permission mode: {error}. The conversation will reopen in a safer mode."),
+            fatal: false,
+        });
+    }
+
+    fn save_current_antigravity_mode(&mut self, step: &mut Step) {
+        if let Some(mode) = self.config.current_mode().map(|own| self.shown_mode(own)) {
+            self.save_antigravity_mode(&mode, step);
+        }
     }
 
     fn compacts(&self) -> bool {
@@ -706,8 +853,11 @@ impl Acp {
                     .events(observed_options)
                     .into_iter()
                     .map(|event| match event {
+                        Event::PermissionMode(_) if self.bypass => {
+                            Event::PermissionMode(Some(BYPASS.into()))
+                        }
                         Event::PermissionMode(Some(mode)) => {
-                            Event::PermissionMode(Some(self.profile.mode_meaning(&mode).to_owned()))
+                            Event::PermissionMode(Some(self.shown_mode(&mode)))
                         }
                         event => event,
                     }),
@@ -770,6 +920,17 @@ impl Acp {
                 }
                 continue;
             };
+            if let Setting::Mode(requested) = &setting
+                && (self.stage == Stage::Ready || self.resume.is_some())
+                && let Err(error) = self.guard_antigravity_mode_change(requested)
+            {
+                self.setting_failed(
+                    &setting,
+                    format!("Could not protect Antigravity's saved permission mode: {error}. The mode change was not sent."),
+                    step,
+                );
+                continue;
+            }
             let session = self.session_id().to_owned();
             let (method, params) = match &setter {
                 config::Setter::Option(id) => (
@@ -785,7 +946,20 @@ impl Acp {
                     json!({"sessionId": session, "modeId": value}),
                 ),
             };
-            let (_, frame) = self.request(method, params, Pending::Setting { setting, setter });
+            let prior_mode = if self.stage == Stage::Ready && matches!(setting, Setting::Mode(_)) {
+                self.config.current_mode().map(str::to_owned)
+            } else {
+                None
+            };
+            let (_, frame) = self.request(
+                method,
+                params,
+                Pending::Setting {
+                    setting,
+                    setter,
+                    prior_mode,
+                },
+            );
             step.writes.push(frame);
             self.setting_in_flight = true;
         }
@@ -955,13 +1129,20 @@ impl Acp {
                     config::Setter::Model => false,
                 };
                 let confirmed = replied && self.config.confirms_mode(&setter, mode);
-                if confirmed && self.stage == Stage::Configuring {
+                if confirmed
+                    && (self.stage == Stage::Configuring
+                        || (std::ptr::eq(self.profile, &antigravity::PROFILE)
+                            && !self.first_prompt_started))
+                {
                     self.first_run_mode = Some(choice(mode));
                 }
                 confirmed
             }
         };
         self.configuration_changed(step, options.is_some());
+        if confirmed || !matches!(setting, Setting::Mode(_)) {
+            self.save_current_antigravity_mode(step);
+        }
         if !confirmed {
             let (what, value) = setting.choice();
             let what = if matches!(setting, Setting::Mode(_)) {
@@ -975,6 +1156,14 @@ impl Acp {
 
     fn become_ready(&mut self, step: &mut Step) {
         self.stage = Stage::Ready;
+        if self.bypass {
+            self.save_antigravity_mode(BYPASS, step);
+        } else {
+            self.save_current_antigravity_mode(step);
+        }
+        if self.stage == Stage::Failed {
+            return;
+        }
         step.events.push(self.capabilities());
         step.events.push(Event::Ready(true));
         step.events.push(Event::Status {
@@ -1006,6 +1195,24 @@ impl Acp {
         }
         if let Some(message) = self.unconfirmed_first_selection() {
             return Err(message);
+        }
+        if std::ptr::eq(self.profile, &antigravity::PROFILE) {
+            self.require_first_run_mode()?;
+        }
+        Ok(())
+    }
+
+    fn require_first_run_mode(&self) -> Result<(), String> {
+        if let Some(ConfirmedChoice {
+            value: mode,
+            setter,
+        }) = &self.first_run_mode
+            && (self.setting_in_flight || !self.config.confirms_mode(setter, mode))
+        {
+            return Err(format!(
+                "{} has not confirmed permission mode {mode:?} for the first prompt.",
+                self.profile.label
+            ));
         }
         Ok(())
     }
@@ -1308,12 +1515,34 @@ impl Acp {
         for (id, content) in self.calls.stop_running() {
             step.events.push(Event::Item(tool_item(id, content)));
         }
+        let stop_background = turn.cancelling && self.profile.cancel_stops_background;
+        // A child can retain its request after a successful parent reply,
+        // or if the provider has shown that another of its tools is running.
+        if !turn.cancelling && kind != Kind::Cancelled {
+            for permission in self.permissions.values_mut() {
+                if permission.subagent.as_deref().is_some_and(|child| {
+                    (kind == Kind::Succeeded && self.subagents.is_live(child))
+                        || self
+                            .subagents
+                            .calls(&permission.call)
+                            .is_some_and(tools::Calls::has_confirmed_work)
+                }) {
+                    permission.background = true;
+                }
+            }
+        }
         self.cancel_requests("The turn ended before it was answered", false, step);
-        step.events.extend(self.subagents.settle(
-            kind,
-            self.session.as_deref(),
-            turn.cancelling && self.profile.cancel_stops_background,
-        ));
+        step.events.extend(
+            self.subagents
+                .settle(kind, self.session.as_deref(), stop_background),
+        );
+        // Settlement can resolve a provisional child's identity. Keep
+        // its surviving requests bound to the row where its tools now go.
+        for permission in self.permissions.values_mut() {
+            if let Some(owner) = self.subagents.owner(&permission.call) {
+                permission.subagent = Some(owner.to_owned());
+            }
+        }
         if let Some(message) = notice {
             step.events.push(Event::Error {
                 message,
@@ -1396,7 +1625,11 @@ impl Acp {
                 }
             },
             Pending::ListTitle { pages_left } => self.listed_title(outcome, pages_left, step),
-            Pending::Setting { setting, setter } => {
+            Pending::Setting {
+                setting,
+                setter,
+                prior_mode,
+            } => {
                 self.setting_in_flight = false;
                 match outcome {
                     Ok(result) => self.setting_applied(&setting, setter, result, step),
@@ -1413,6 +1646,11 @@ impl Acp {
                                 )
                             };
                         self.setting_failed(&setting, message, step);
+                        if let Some(prior_mode) = prior_mode
+                            && self.config.current_mode() == Some(prior_mode.as_str())
+                        {
+                            self.save_current_antigravity_mode(step);
+                        }
                     }
                 }
                 self.advance_settings(step);
@@ -1536,6 +1774,9 @@ impl Acp {
                 has_earlier: false,
                 unfetched: None,
             });
+            // The transcript store consumes History before it reaches the
+            // snapshot. End loading after the replay has been saved.
+            step.events.push(Event::HistoryLoading(false));
         }
         self.segment = None;
         step.events.push(Event::Session {
@@ -1564,7 +1805,7 @@ impl Acp {
         let live = self.turn.is_some() && self.replay.is_none();
         let session = self.session.as_deref().filter(|_| self.replay.is_none());
         let child = if self.profile.subagents {
-            self.subagents.step(call, live, session, None)
+            self.subagents.step(false, call, live, session, None)
         } else {
             None
         };
@@ -1584,7 +1825,7 @@ impl Acp {
                 if self.profile.subagents {
                     step.events.extend(self.subagents.invoked(call, live));
                 }
-                if let Some((id, content)) = self.calls.merge(call, None) {
+                if let Some((id, content)) = self.calls.merge(true, call, None) {
                     self.segment = None;
                     step.events.push(Event::Item(tool_item(id, content)));
                 }
@@ -1731,10 +1972,14 @@ impl Acp {
         {
             let update =
                 json!({"toolCallId": call, "title": "Run ask_question", "status": "pending"});
-            let questions = self.question_records.as_ref().zip(self.session.as_deref());
+            let questions = self
+                .antigravity_records
+                .as_ref()
+                .zip(self.session.as_deref());
             step.events.extend(
                 self.subagents
                     .step(
+                        false,
                         &update,
                         self.turn.is_some(),
                         self.session.as_deref(),
@@ -1864,7 +2109,10 @@ impl Acp {
     /// card is gone.
     fn record(&mut self, permission: &Permission, record: String, events: &mut Vec<Event>) {
         // A subagent's call is kept with the subagent's own steps.
-        let questions = self.question_records.as_ref().zip(self.session.as_deref());
+        let questions = self
+            .antigravity_records
+            .as_ref()
+            .zip(self.session.as_deref());
         if permission.subagent.is_some() {
             events.extend(self.subagents.answered(&permission.call, record, questions));
         } else if let Some((id, content)) = self.calls.answered(&permission.call, record, questions)
@@ -1921,7 +2169,7 @@ impl Acp {
                 .values()
                 .any(|open| open.subagent.as_ref() == Some(&subagent))
             {
-                events.push(subagents::waiting(subagent, false, background));
+                events.push(self.subagents.request_released(subagent, background));
             }
         }
     }
@@ -2030,12 +2278,19 @@ impl Acp {
                 }
             }
             "tool_call" | "tool_call_update" => {
-                let questions = self.question_records.as_ref().zip(self.session.as_deref());
+                let questions = self
+                    .antigravity_records
+                    .as_ref()
+                    .zip(self.session.as_deref());
                 // A subagent's step is its own, not the parent's, though the
                 // turn is at work on it.
                 let child = if self.profile.subagents {
                     let session = self.session.as_deref().filter(|_| self.replay.is_none());
-                    self.subagents.step(update, live, session, questions)
+                    let observe_start = session.is_some()
+                        && self.stage == Stage::Ready
+                        && !self.turn.as_ref().is_some_and(|turn| turn.cancelling);
+                    self.subagents
+                        .step(observe_start, update, live, session, questions)
                 } else {
                     None
                 };
@@ -2064,7 +2319,7 @@ impl Acp {
                     if self.profile.subagents {
                         events.extend(self.subagents.invoked(update, live));
                     }
-                    if let Some((id, content)) = self.calls.merge(update, questions) {
+                    if let Some((id, content)) = self.calls.merge(true, update, questions) {
                         self.segment = None;
                         events.push(Event::Item(tool_item(id, content)));
                     }
@@ -2117,9 +2372,9 @@ impl Acp {
             "current_mode_update" => {
                 if let Some(mode) = update["currentModeId"].as_str() {
                     self.config.mode_changed(mode);
-                    events.push(Event::PermissionMode(Some(
-                        self.profile.mode_meaning(mode).to_owned(),
-                    )));
+                    let mode = self.shown_mode(mode);
+                    events.push(Event::PermissionMode(Some(mode.clone())));
+                    self.save_antigravity_mode(&mode, step);
                 }
             }
             "config_option_update" => {
@@ -2128,6 +2383,7 @@ impl Acp {
                     self.config.retain_models(self.profile.offers_model);
                     let mut changed = Step::default();
                     self.configuration_changed(&mut changed, true);
+                    self.save_current_antigravity_mode(&mut changed);
                     events.extend(changed.events);
                 }
             }
@@ -2359,6 +2615,12 @@ fn tool_item(id: String, content: ItemContent) -> Item {
 }
 
 impl Adapter for Acp {
+    fn delegation_restriction(&self) -> Option<&'static str> {
+        self.permission_settings
+            .as_ref()
+            .and_then(|settings| settings.delegation_restriction)
+    }
+
     fn interrupt_interactive_turn(&mut self) -> Result<Step, String> {
         // ACP's queue lives here. A successor prompt cannot reach the
         // provider before this actor processes the current turn's result.
@@ -2413,6 +2675,11 @@ impl Adapter for Acp {
 
     fn initialization_pending(&self) -> bool {
         !matches!(self.stage, Stage::Ready | Stage::Failed)
+    }
+
+    fn antigravity_login_version(&self) -> Option<&str> {
+        self.profile.rereads_sign_in.then_some(())?;
+        self.agent_version.as_deref()
     }
 
     fn first_model_pending(&self) -> bool {
@@ -2486,17 +2753,7 @@ impl Adapter for Acp {
                 self.profile.label
             ));
         }
-        if let Some(ConfirmedChoice {
-            value: mode,
-            setter,
-        }) = &self.first_run_mode
-            && (self.setting_in_flight || !self.config.confirms_mode(setter, mode))
-        {
-            return Err(format!(
-                "{} has not confirmed permission mode {mode:?} for the first prompt.",
-                self.profile.label
-            ));
-        }
+        self.require_first_run_mode()?;
         let mut step = self.command(command)?;
         let turn = self
             .turn
@@ -2729,6 +2986,15 @@ impl Adapter for Acp {
                 if self.stage != Stage::Ready {
                     return Err(format!("{label} is still starting its conversation."));
                 }
+                if self.bypass {
+                    return if mode == BYPASS {
+                        Ok(Step::default())
+                    } else {
+                        Err(format!(
+                            "{label} was started to approve every action itself and can't be put back to asking. Start a new conversation to change that."
+                        ))
+                    };
+                }
                 let own = self.profile.own_mode(&mode).to_owned();
                 if !self.config.offers_mode(&own) {
                     return Err(format!("{label} does not offer the mode {mode:?}."));
@@ -2758,24 +3024,31 @@ impl Adapter for Acp {
             Command::LoadFileChanges { .. } | Command::LoadFileChangePatches { .. } => {
                 Err("File changes are served by the transcript cache".into())
             }
-            // An agent that reads its sign-in again for every request uses
-            // one made since in another process for its next turn, so the
-            // failure only has to be lifted for that turn to be sent. A
-            // sign-in that still doesn't work fails that turn the same way.
             Command::ResumeAfterLogin { .. } if !self.profile.rereads_sign_in => Err(format!(
                 "Signing in again is not yet available for {label} chats."
             )),
-            Command::ResumeAfterLogin { failure, .. } => {
+            Command::ResumeAfterLogin { failure, expected } => {
                 if self.stage != Stage::Ready || self.turn.is_some() {
                     return Err("Finish the active turn before resuming".into());
                 }
                 if !failure.starts_with(SIGN_IN_PREFIX) {
                     return Err("This conversation has no recognized sign-in failure".into());
                 }
-                Ok(Step {
-                    events: vec![Event::LoginRecovered { failure }],
-                    ..Step::default()
-                })
+                if chat::sign_in_needs_update(crate::agent::Provider::Antigravity, &failure) {
+                    return Err("Update Antigravity before resuming this conversation".into());
+                }
+                if self.antigravity_login_version().is_none() {
+                    return Err("The running Antigravity version could not be verified".into());
+                }
+                if expected.is_some_and(|identity| {
+                    identity.email.is_some()
+                        || identity.organization.is_some()
+                        || identity.disputed_by.is_some()
+                }) {
+                    return Err("Antigravity does not report which login opened its session".into());
+                }
+                // The runtime checks the exact launch account before clearing the failure.
+                Ok(Step::default())
             }
             Command::StopSubagent { .. } => Err(format!("{label} cannot stop a single subagent.")),
             Command::SetFastMode { .. } => Err(format!("{label} has no fast mode.")),
@@ -3005,6 +3278,7 @@ fn test_launch(launch: &Launch) -> Result<Startup, String> {
         );
     }
     Ok(Startup {
+        bypass: false,
         program: launch.recipe.program.clone(),
         arguments,
         settings,

@@ -286,7 +286,9 @@ fn only_an_unknown_flag_means_the_device_has_no_multiplexing() {
     };
     let old_multiplex = detail("error: unexpected argument '--multiplex' found");
     let old_no_start = detail("error: unexpected argument '--no-start' found");
+    let shipped = detail("cagents: error: unexpected argument '--multiplex' found");
     assert!(unsupported(code(2), &old_multiplex, false));
+    assert!(unsupported(code(2), &shipped, false));
     assert!(unsupported(code(2), &old_no_start, false));
     assert!(!unsupported(code(2), &old_multiplex, true));
     assert!(!unsupported(code(255), &old_multiplex, false));

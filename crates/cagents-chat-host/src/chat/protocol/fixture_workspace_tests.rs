@@ -1,8 +1,8 @@
 //! The providers' history readers, run over the transcripts and rollouts
 //! scripts/fixture-workspace generates.
 use crate::chat::{Command, Event, ItemContent, Role};
-use crate::fixture_workspace::{Plan, test_support};
 use crate::model::LaunchRecipe;
+use cagents_fixture_workspace::{Plan, test_support};
 use std::collections::BTreeMap;
 
 /// Opens a conversation the way a restored chat card does, and pages

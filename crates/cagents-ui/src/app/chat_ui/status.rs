@@ -23,10 +23,16 @@ struct State {
     reconnecting: bool,
     choosing_attachments: bool,
     sending: bool,
+    /// Refused only while the daemon still reopens conversations after an
+    /// update: a wait that ends by itself, not a lost connection.
+    restoring_update: bool,
     disconnected: bool,
     exited: bool,
     owns_listener: bool,
     wait: Option<ActivityState>,
+    /// Whether a usage limit stops the conversation, as the daemon judges
+    /// it: the same judgment that marks its tab and sidebar row.
+    limited: bool,
     busy: bool,
     activity: &'static str,
     finished: Option<&'static str>,
@@ -201,14 +207,18 @@ impl Runtime {
     #[cfg(test)]
     pub(super) fn conversation_status_base(&self, transitioning: bool) -> (Option<Icon>, &str) {
         let (state, text) = self.status_inputs(&mut self.status.borrow_mut());
-        state.base(text, transitioning)
+        state.base(
+            text,
+            transitioning,
+            state.errs(text, state.failure(text).as_ref()),
+        )
     }
 
     fn status_inputs(&self, memo: &mut Memo) -> (State, Text<&str>) {
         let snapshot = &self.snapshot;
         let (wait, children, first_failed) = memo.snapshot_facts(snapshot);
         let working = snapshot.busy || children.working + children.waiting > 0;
-        let choosing_attachments = self.attachment_chooser_pending.is_some();
+        let choosing_attachments = self.choosing_attachments();
         let state = State {
             provider: self.session.launch.provider,
             closed: self
@@ -218,10 +228,14 @@ impl Runtime {
             reconnecting: self.disconnected && self.reattaching && !choosing_attachments,
             choosing_attachments,
             sending: self.on_its_way() && !(working && self.queue_sending()),
+            restoring_update: self.start_blocked
+                == Some(super::blocked_recovery::Reopen::UpdateRecovery)
+                && self.update_wait == super::update_recovery::UpdateWait::Restoring,
             disconnected: self.disconnected,
             exited: snapshot.exited,
             owns_listener: snapshot.exited && self.session.owns_codex_listener(),
             wait,
+            limited: self.usage_limit.is_some(),
             busy: snapshot.busy,
             activity: view::activity_label(snapshot),
             finished: snapshot.finished_at.map(|at| {
@@ -267,7 +281,28 @@ impl<'a> Text<&'a str> {
 }
 
 impl State {
-    fn base<'a>(&self, text: Text<&'a str>, transitioning: bool) -> (Option<Icon>, &'a str) {
+    /// The first failure the conversation reports that status can name.
+    fn failure<'a>(&self, text: Text<&'a str>) -> Option<chat::failure::Failure<'a>> {
+        text.reported_errors()
+            .find_map(|message| chat::failure::Failure::parse(self.provider, message))
+    }
+
+    /// Whether the conversation reports an error that still stands: a usage
+    /// limit the daemon says has lifted no longer does, though the provider's
+    /// report stays until the next turn.
+    fn errs(&self, text: Text<&str>, failure: Option<&chat::failure::Failure<'_>>) -> bool {
+        text.reported_errors().next().is_some()
+            && (self.limited
+                || failure
+                    .is_none_or(|failure| failure.kind != chat::failure::FailureKind::AccountLimit))
+    }
+
+    fn base<'a>(
+        &self,
+        text: Text<&'a str>,
+        transitioning: bool,
+        errs: bool,
+    ) -> (Option<Icon>, &'a str) {
         if let Some(retained) = self.closed {
             (
                 Some(Icon::Close),
@@ -287,6 +322,12 @@ impl State {
             (Some(Icon::AgentWorking), "Choosing attachments")
         } else if self.sending {
             (Some(Icon::AgentWorking), "Sending")
+        } else if self.restoring_update {
+            // As the pane's own notice says it.
+            (
+                Some(Icon::AgentWorking),
+                super::update_recovery::RESTORING_TITLE,
+            )
         } else if self.disconnected {
             (Some(Icon::Warning), "Disconnected")
         } else if self.exited && self.owns_listener {
@@ -294,12 +335,11 @@ impl State {
         } else if self.exited {
             (Some(Icon::Warning), "Exited")
         } else if let Some(wait) = self.wait {
-            match wait {
-                ActivityState::Plan => (Some(Icon::Plan), "Waiting for you to review a plan"),
-                ActivityState::Approval => (Some(Icon::Permission), "Waiting for your permission"),
-                ActivityState::Question => (Some(Icon::Question), "Waiting for your answer"),
-                _ => (Some(Icon::AgentWaiting), "Waiting for you"),
-            }
+            // Said as the tab and sidebar say it.
+            let state = crate::sidebar::AttentionState::of_activity(wait)
+                .filter(|state| state.waits_on_user())
+                .unwrap_or(crate::sidebar::AttentionState::Waiting);
+            (state.glyph(), state.look().label)
         } else if !self.busy && self.children.waiting > 0 && self.children.working == 0 {
             (Some(Icon::AgentWaiting), "Subagents waiting")
         } else if self.busy && text.detail == chat::TURN_STOPPING {
@@ -321,7 +361,7 @@ impl State {
                 },
             )
         } else if let Some(outcome) = self.finished {
-            let label = if outcome == "Finished" && text.reported_errors().next().is_some() {
+            let label = if outcome == "Finished" && errs {
                 "Finished with error"
             } else {
                 outcome
@@ -334,7 +374,7 @@ impl State {
                 }),
                 label,
             )
-        } else if text.reported_errors().next().is_some() {
+        } else if errs {
             (Some(Icon::Error), "Error")
         } else if self.draft {
             (None, "Draft")
@@ -346,12 +386,14 @@ impl State {
     }
 
     fn label(&self, text: Text<&str>, transitioning: bool, scope: Scope) -> Label {
-        let (glyph, label) = self.base(text, transitioning);
+        let active = self.failure(text);
+        let (glyph, label) = self.base(text, transitioning, self.errs(text, active.as_ref()));
         if self.closed.is_some()
             || self.starting
             || transitioning
             || self.choosing_attachments
             || self.sending
+            || self.restoring_update
             || self.disconnected
             || self.exited
         {
@@ -367,21 +409,21 @@ impl State {
         } else {
             self.children
         };
-        let active = text
-            .reported_errors()
-            .find_map(|message| chat::failure::Failure::parse(self.provider, message));
-        // The reset is when the conversation can carry on, so a limit that
-        // still holds, as the daemon judges it, says it.
-        let limit_reset = text
-            .resets
-            .filter(|_| {
-                active
-                    .as_ref()
-                    .is_some_and(|failure| failure.kind == chat::failure::FailureKind::AccountLimit)
-            })
-            .map(|reset| format!("Account limit reached · resets {reset}"));
+        // A usage limit is said as the tab says it, and only while it holds
+        // as the daemon judges it, so the two never disagree. A wait outranks
+        // it there, so it does here too. The reset is when the conversation
+        // can carry on.
+        let limited = self.limited && self.wait.is_none();
+        let limit_label = limited.then(|| {
+            let limit = crate::sidebar::AttentionState::Limited.look().label;
+            text.resets.map_or_else(
+                || limit.to_owned(),
+                |reset| format!("{limit} · resets {reset}"),
+            )
+        });
         let failure_label = active.as_ref().and_then(|failure| match failure.kind {
-            chat::failure::FailureKind::AccountLimit => Some("Account limit reached"),
+            // Said above while it holds; one that has lifted is no failure.
+            chat::failure::FailureKind::AccountLimit => None,
             chat::failure::FailureKind::Authentication => Some("Sign-in required"),
             chat::failure::FailureKind::NoAllowance => Some("No usage allowance"),
             chat::failure::FailureKind::Capacity => Some("Provider at capacity"),
@@ -394,8 +436,8 @@ impl State {
             chat::failure::FailureKind::Unresponsive => Some("Not responding"),
         });
         let mut parts = Vec::new();
-        if let Some(label) = limit_reset.as_deref().or(failure_label) {
-            parts.push(label.to_owned());
+        if let Some(label) = limit_label.or(failure_label.map(str::to_owned)) {
+            parts.push(label);
         } else if self.busy
             || self.wait.is_some()
             || (working == 0 && waiting == 0 && on_background_work == 0 && failed == 0)
@@ -448,17 +490,16 @@ impl State {
                 None => format!("{failed} failed"),
             });
         }
-        if working + waiting + on_background_work + failed > 0 || failure_label.is_some() {
+        if working + waiting + on_background_work + failed > 0 || failure_label.is_some() || limited
+        {
             return (
-                if working > 0 || self.busy {
-                    Some(Icon::AgentWorking)
-                } else if active
-                    .as_ref()
-                    .is_some_and(|failure| failure.kind == chat::failure::FailureKind::AccountLimit)
-                {
+                if limited {
                     // A usage limit waits on a reset or another account,
-                    // not on a fix: the limit's own mark, not a failure's.
-                    Some(Icon::UsageLimit)
+                    // not on a fix: the limit's own mark, not a failure's,
+                    // and the tab's, which a limit outranks work on too.
+                    crate::sidebar::AttentionState::Limited.glyph()
+                } else if working > 0 || self.busy {
+                    Some(Icon::AgentWorking)
                 } else if failure_label.is_some() || failed > 0 {
                     Some(Icon::Error)
                 } else if waiting > 0 {

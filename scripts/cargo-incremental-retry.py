@@ -10,6 +10,7 @@ import os
 from pathlib import Path
 import re
 import signal
+import stat
 import subprocess
 import sys
 import time
@@ -20,6 +21,18 @@ WORKSPACE_DIRS = "CAGENTS_BUILD_OFFLOAD_WORKSPACE_DIRS"
 UNDEFINED = re.compile(rb"\bundefined (?:hidden symbol|symbol|reference to)\b", re.I)
 COLOR = re.compile(rb"\x1b\[[0-9;]*m")
 HUMAN_DIAGNOSTIC = re.compile(rb"^(?:error|warning|note|help)(?:\[[^]]+\])?:")
+SHADOW_CRATE = "cagents_git_watch"
+SHADOW_JOURNAL = "metadata-shadow.jsonl"
+SHADOW_JOURNAL_BYTES = 1024 * 1024
+SHADOW_READ_BYTES = 128 * 1024 * 1024
+SHADOW_DEP_INFO_BYTES = 64 * 1024
+LEASE_PHASES = os.environ.get("CAGENTS_BUILD_LEASE_PHASES")
+lease_timing = None
+if LEASE_PHASES:
+    sys.dont_write_bytecode = True
+    sys.path.insert(0, str(Path(__file__).resolve().parent))
+    with contextlib.suppress(ImportError):
+        import cargo_lease_timing as lease_timing
 
 
 def flag(arguments, name):
@@ -145,10 +158,202 @@ def follow_parent(parent):
         os.kill(os.getpid(), signal.SIGTERM)
 
 
+@contextlib.contextmanager
 def compiler(arguments):
     parent = os.getpid()
-    return subprocess.Popen(arguments, stderr=subprocess.PIPE, close_fds=False,
-                            preexec_fn=lambda: follow_parent(parent))
+    started = time.monotonic_ns() if lease_timing is not None else None
+    with subprocess.Popen(arguments, stderr=subprocess.PIPE, close_fds=False,
+                          preexec_fn=lambda: follow_parent(parent)) as rustc:
+        if lease_timing is None:
+            yield rustc
+        else:
+            with lease_timing.compiler_unit(LEASE_PHASES, rustc, arguments, started):
+                yield rustc
+
+
+def metadata_shadow(arguments, target):
+    return (os.environ.get("CAGENTS_METADATA_SHADOW") == "1"
+            and target[0] == SHADOW_CRATE
+            and Path(arguments[0]).is_absolute()
+            and Path(arguments[0]).name == "rustc"
+            and flag(arguments, "--crate-type") == "lib"
+            and flag(arguments, "--emit") in ("dep-info,metadata", "metadata,dep-info")
+            and not any(word == "--test" or word.startswith(("@", "--test="))
+                        for word in arguments[1:]))
+
+
+def artifact_notification(record):
+    # Cargo still receives these JSON records. Compare diagnostics separately
+    # because the compiler reports each artifact's slot-specific path here.
+    if record.startswith(b"{") and b'"artifact"' in record:
+        with contextlib.suppress(ValueError, RecursionError):
+            data = json.loads(record)
+            return isinstance(data, dict) and data.get("$message_type") == "artifact"
+    return False
+
+
+def shadow_dep_info(data, targets):
+    """Accept Rustc's simple dep-info records. Decline Make escaping and extensions."""
+    if re.search(rb"[\x00-\x08\x0b-\x1f\x7f\\]", data):
+        raise ValueError("unsupported dep-info escape")
+    inputs = None
+    rules, phony, environment = set(), set(), {}
+    for line in data.decode("utf-8").split("\n"):
+        if not line:
+            continue
+        if line.startswith("# env-dep:"):
+            name, equal, value = line.removeprefix("# env-dep:").partition("=")
+            value = value if equal else None
+            if not re.fullmatch(r"[A-Za-z_]\w*", name, re.ASCII) or name in environment:
+                raise ValueError("invalid dep-info environment name")
+            if os.environ.get(name) != value:
+                raise ValueError("dep-info environment disagrees with the compiler's")
+            environment[name] = value
+            continue
+        target, colon, dependencies = line.partition(":")
+        if not colon or not target or re.search(r"[\s#$:]", target):
+            raise ValueError("invalid dep-info target")
+        dependencies = dependencies.strip(" \t")
+        files = set(re.split(r"[ \t]+", dependencies)) if dependencies else set()
+        if any(re.search(r"[\s#$:]", name) for name in files):
+            raise ValueError("invalid dep-info dependency")
+        if not files:
+            phony.add(target)
+            continue
+        path = Path(target).resolve()
+        if path not in targets or path in rules or (inputs is not None and inputs != files):
+            raise ValueError("unexpected dep-info rule")
+        rules.add(path)
+        inputs = files
+    if rules != targets or not inputs or len(inputs) > 128 or not phony <= inputs:
+        raise ValueError("incomplete or oversized dep-info")
+    return inputs, environment
+
+
+def shadow_journal_has_room(info):
+    # Leave enough room for a record before spending time reading artifacts.
+    return (stat.S_ISREG(info.st_mode) and info.st_uid == os.geteuid()
+            and not info.st_mode & 0o077 and info.st_nlink == 1
+            and info.st_size <= SHADOW_JOURNAL_BYTES - 2048)
+
+
+def append_shadow(path, entry):
+    line = json.dumps(entry, separators=(",", ":")).encode() + b"\n"
+    fd = os.open(path, os.O_WRONLY | os.O_APPEND | os.O_CREAT
+                 | os.O_NOFOLLOW | os.O_NONBLOCK, 0o600)
+    try:
+        fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        info = os.fstat(fd)
+        if shadow_journal_has_room(info) and info.st_size + len(line) <= SHADOW_JOURNAL_BYTES:
+            if os.write(fd, line) != len(line):
+                os.ftruncate(fd, info.st_size)
+    finally:
+        os.close(fd)
+
+
+def record_metadata_shadow(arguments, started, elapsed_ms, diagnostic_digest):
+    """Describe candidate input identities as observed after compilation."""
+    from hashlib import sha256
+
+    observed = time.monotonic_ns()
+    slot = Path(os.environ["CAGENTS_OFFLOAD_SLOT"]).resolve(strict=True)
+    source = (slot / "src").resolve(strict=True)
+    build = Path(os.environ[BUILD_DIR]).resolve(strict=True)
+    manifest = Path(os.environ["CARGO_MANIFEST_DIR"]).resolve(strict=True)
+    out = Path(flag(arguments, "--out-dir")).resolve(strict=True)
+    cwd = Path.cwd()
+    extra = codegen(arguments, "extra-filename")
+    rustc = Path(arguments[0]).resolve(strict=True)
+    if (not source.is_relative_to(slot) or not build.is_relative_to(slot)
+            or not cwd.is_relative_to(source) or manifest != source / "crates/cagents-git-watch"
+            or not out.is_relative_to(build) or out.parent.name != "debug"
+            or out.name != "deps" or rustc.name != "rustc"
+            or not re.fullmatch(r"-[0-9a-f]+", extra)):
+        return
+    dep_info = out / f"{SHADOW_CRATE}{extra}.d"
+    metadata = out / f"lib{SHADOW_CRATE}{extra}.rmeta"
+    journal = slot / SHADOW_JOURNAL
+    with contextlib.suppress(FileNotFoundError):
+        if not shadow_journal_has_room(journal.lstat()):
+            return
+    remaining = SHADOW_READ_BYTES
+
+    def digest(value):
+        return sha256(json.dumps(value, ensure_ascii=True, separators=(",", ":")).encode()).hexdigest()
+
+    def normalize(value):
+        # Replace only absolute path boundaries in ordinary Cargo options.
+        for root, marker in ((build, "$BUILD"), (source, "$SOURCE"), (slot, "$SLOT")):
+            value = re.sub(r"(^|=)" + re.escape(str(root)) + r"(?=$|[/=])",
+                           lambda match: match[1] + marker, value)
+        return value
+
+    def read(path, *, content=False, output=False):
+        nonlocal remaining
+
+        def identity(file):
+            return file.st_dev, file.st_ino, file.st_size, file.st_mtime_ns, file.st_ctime_ns
+
+        with os.fdopen(os.open(path, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK), "rb", buffering=0) as file:
+            info = os.fstat(file.fileno())
+            size = info.st_size
+            if (not stat.S_ISREG(info.st_mode) or size > remaining
+                    or (content and size > SHADOW_DEP_INFO_BYTES)
+                    or (output and info.st_ctime_ns < started)):
+                raise ValueError("missing fresh bounded input")
+            remaining -= size
+            file_digest, data = sha256(), bytearray()
+            while size:
+                chunk = file.read(min(65536, size))
+                if not chunk:
+                    raise ValueError("file shrank during observation")
+                size -= len(chunk)
+                if content:
+                    data.extend(chunk)
+                else:
+                    file_digest.update(chunk)
+            if identity(os.stat(path, follow_symlinks=False)) != identity(info):
+                raise ValueError("file changed during observation")
+        return bytes(data) if content else file_digest.hexdigest()
+
+    files, tracked = shadow_dep_info(read(dep_info, content=True, output=True), {dep_info, metadata})
+    inputs = {name: Path(name).resolve(strict=True) for name in files}
+    if manifest / "src/lib.rs" not in inputs.values() or any(
+            not (path.is_relative_to(source) or path.is_relative_to(build)) for path in inputs.values()):
+        return
+    rmeta_digest = read(metadata, output=True)
+    values = (word.removeprefix("--extern=") if word.startswith("--extern=")
+              else arguments[index + 1] for index, word in enumerate(arguments)
+              if word == "--extern" or word.startswith("--extern="))
+    externs = []
+    for value in values:
+        name, equal, filename = value.partition("=")
+        if len(externs) >= 32 or not equal or not re.fullmatch(r"\w+", name, re.ASCII):
+            return
+        path = Path(filename).resolve(strict=True)
+        if not path.is_relative_to(build) or path.suffix not in (".rmeta", ".rlib"):
+            return  # Proc macros can read inputs not recorded in dep-info.
+        externs.append((name, normalize(str(path)), read(path)))
+    compiler_id = [str(rustc), read(rustc)]
+    source_inputs = sorted((normalize(name), read(path)) for name, path in inputs.items())
+    candidate = [compiler_id, normalize(str(cwd)), [normalize(arg) for arg in arguments[1:]],
+                 source_inputs, externs,
+                 sorted((key, None if value is None else normalize(value))
+                        for key, value in tracked.items())]
+    entry = {
+        "version": 1, "crate": SHADOW_CRATE, "kind": "metadata",
+        "started_ns": started, "elapsed_ms": elapsed_ms,
+        "unproven_candidate": digest(candidate),
+        "compiler": digest(compiler_id),
+        "ordered_flags": digest(arguments[1:]),
+        "tracked_environment": digest(sorted(tracked.items())),
+        "full_environment": digest(sorted(os.environ.items())),
+        "dep_info_inputs": digest(source_inputs),
+        "externs": digest(externs),
+        "rmeta": rmeta_digest, "diagnostics": diagnostic_digest,
+    }
+    entry["observation_ms"] = (time.monotonic_ns() - observed) // 1_000_000
+    append_shadow(journal, entry)
 
 
 def main(arguments):
@@ -162,8 +367,16 @@ def main(arguments):
     forwarded = Counter()
     undefined = False
     human_link = False
+    shadow = metadata_shadow(arguments, target)
+    if shadow:
+        from hashlib import sha256
+
+        started, monotonic = time.time_ns(), time.monotonic_ns()
+        diagnostic_digest = sha256()
     with compiler(arguments) as rustc:
         for record in diagnostics(rustc.stderr):
+            if shadow and not artifact_notification(record):
+                diagnostic_digest.update(record)
             plain = COLOR.sub(b"", record)
             human_link = human_link or plain.startswith(b"error: linking with ")
             undefined = undefined or diagnostic(record) or (human_link and bool(UNDEFINED.search(plain)))
@@ -173,6 +386,8 @@ def main(arguments):
                 forward(record)
                 forwarded[record] += 1
         status = rustc.wait()
+    if shadow:
+        elapsed_ms = (time.monotonic_ns() - monotonic) // 1_000_000
 
     if status == 1 and undefined:
         try:
@@ -197,6 +412,9 @@ def main(arguments):
 
     for line in held:
         forward(line)
+    if shadow and status == 0 and not undefined and not human_link:
+        with contextlib.suppress(OSError, ValueError, KeyError, IndexError, RuntimeError):
+            record_metadata_shadow(arguments, started, elapsed_ms, diagnostic_digest.hexdigest())
     if status < 0:
         ctypes.CDLL(None).prctl(4, 0)  # PR_SET_DUMPABLE
         number = -status

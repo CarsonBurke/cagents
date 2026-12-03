@@ -101,6 +101,7 @@ fn shared_preferences_stream_inner(
                         settings.context_usage_display,
                         settings::Confirmation::ALL.map(|kind| settings.asks(kind)),
                         settings.sidebar_worktrees_when_shown,
+                        settings.providers.clone(),
                     );
                     if previous.as_ref() != Some(&current) {
                         previous = Some(current);
@@ -201,10 +202,9 @@ fn shared_preferences_stream_inner(
     })
 }
 
-/// Observe preferences another window may change while this one is open - the
-/// sidebar's worktree display, the account usage display and which routine
-/// questions are asked - off the UI thread. The subscription restarts after a
-/// local save, so a skipped observation during that save is read again.
+/// Observe shared display preferences, confirmations and provider availability
+/// off the UI thread. The subscription restarts after a local save, so a
+/// skipped observation during that save is read again.
 pub(super) fn shared_preferences_stream(
     path: Option<PathBuf>,
 ) -> impl cosmic::iced::futures::Stream<Item = AppSettings> {
@@ -332,6 +332,31 @@ mod tests {
             observed.sidebar_worktree_overrides,
             initial.sidebar_worktree_overrides
         );
+    }
+
+    #[tokio::test]
+    async fn shared_preferences_observes_provider_only_changes() {
+        use cosmic::iced::futures::pin_mut;
+
+        let directory = tempfile::tempdir().unwrap();
+        let path = directory.path().join("settings.toml");
+        let mut settings = AppSettings::default();
+        let provider = crate::agent::Provider::Muse;
+        settings::save(&path, &settings).unwrap();
+        let (stream, arm_failures) = watched_stream(&path);
+        pin_mut!(stream);
+        assert!(
+            observe(&mut stream, &arm_failures)
+                .await
+                .uses_provider(provider)
+        );
+
+        for enabled in [false, true] {
+            settings.set_uses_provider(provider, enabled);
+            settings::save(&path, &settings).unwrap();
+            let observed = observe(&mut stream, &arm_failures).await;
+            assert_eq!(observed.uses_provider(provider), enabled);
+        }
     }
 
     #[tokio::test]

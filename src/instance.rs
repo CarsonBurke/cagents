@@ -237,7 +237,7 @@ pub fn runtime_directory() -> io::Result<PathBuf> {
 /// use. The temporary directories there and `/tmp` are unsuitable: macOS
 /// cleans files from them that it has not seen used, which would unlink a lock
 /// a long-running daemon still holds.
-pub(crate) fn runtime_base() -> io::Result<Option<PathBuf>> {
+pub fn runtime_base() -> io::Result<Option<PathBuf>> {
     if let Some(path) = env::var_os("XDG_RUNTIME_DIR")
         .map(PathBuf::from)
         .filter(|path| path.is_absolute())

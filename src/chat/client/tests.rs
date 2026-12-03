@@ -605,6 +605,159 @@ fn a_switch_handshake_that_times_out_or_closes_is_typed_by_how_it_ended() {
     }
 }
 
+/// A daemon fixture for one automatic account switch on `peer`: it answers
+/// the handshake once `proceed` says so, then hands each later frame (or
+/// the end of the client's writing) to `then`.
+fn switch_daemon(
+    mut peer: UnixStream,
+    proceed: std::sync::mpsc::Receiver<()>,
+    then: impl FnOnce(&mut UnixStream, &HostSessionProof) + Send + 'static,
+) -> JoinHandle<()> {
+    use ipc::{read_frame, write_frame};
+    peer.set_read_timeout(Some(Duration::from_secs(5))).unwrap();
+    thread::spawn(move || {
+        let proof = host_proof("switch");
+        let hello: ClientEnvelope = read_frame(&mut peer).unwrap().unwrap();
+        proceed.recv().unwrap();
+        write_frame(
+            &mut peer,
+            &ServerEnvelope {
+                version: PROTOCOL_VERSION,
+                request_id: Some(hello.request_id),
+                proof: proof.clone(),
+                message: ServerMessage::Response {
+                    response: ServerResponse::Connected {
+                        proof: proof.clone(),
+                        resumed: vec![],
+                    },
+                },
+            },
+        )
+        .unwrap();
+        then(&mut peer, &proof);
+    })
+}
+
+/// Starts an automatic switch of a conversation to another account on
+/// `stream`, on a thread of its own as the window does.
+fn switch_on(
+    stream: UnixStream,
+    cancel: SwitchCancel,
+) -> JoinHandle<Result<ClientHandle, StartFailure>> {
+    let source = omp_card(Some(CONVERSATION), Some(host_proof("switch")));
+    let mut replacement = source.clone();
+    replacement.id = TerminalId::new();
+    replacement.proof = None;
+    thread::spawn(move || {
+        ClientHandle::connect_on(
+            stream,
+            replacement,
+            Intent::Start,
+            None,
+            false,
+            None,
+            Some((source, Some((7, cancel)))),
+            None,
+            |_| {},
+        )
+    })
+}
+
+/// A send cancelled while its switch was still connecting never asks the
+/// daemon for the switch, however late the connection is made.
+#[test]
+fn a_switch_cancelled_while_connecting_asks_the_daemon_nothing() {
+    let (stream, peer) = UnixStream::pair().unwrap();
+    let (proceed, connected) = std::sync::mpsc::channel();
+    let cancel = SwitchCancel::default();
+    let daemon = switch_daemon(peer, connected, |peer, _| {
+        assert!(
+            ipc::read_frame::<ClientEnvelope>(peer).unwrap().is_none(),
+            "a cancelled switch writes no request"
+        );
+    });
+    let switch = switch_on(stream, cancel.clone());
+    assert_eq!(cancel.cancel(), Cancelled::BeforeAsking);
+    proceed.send(()).unwrap();
+    let failure = switch.join().unwrap().err().expect("nothing was switched");
+    assert_eq!(failure.recovery, super::super::Recovery::NotAdmitted);
+    daemon.join().unwrap();
+}
+
+/// A send cancelled once the daemon has the switch request closes only the
+/// connection's write side, which is how the daemon learns to withdraw a
+/// switch still waiting for admission, and still reads the daemon's answer.
+/// Once that answer is in, cancelling leaves the connection alone.
+#[test]
+fn a_switch_cancelled_while_waiting_is_withdrawn_through_its_write_side() {
+    use ipc::{ProtocolError, ProtocolErrorCode, read_frame, write_frame};
+    const WITHDRAWN: &str = "The client withdrew the request while it was waiting for the daemon";
+    let (stream, peer) = UnixStream::pair().unwrap();
+    let (proceed, connected) = std::sync::mpsc::channel();
+    let (asked, request_read) = std::sync::mpsc::channel();
+    let (cancelled, withdrawn) = std::sync::mpsc::channel::<()>();
+    let cancel = SwitchCancel::default();
+    let daemon = switch_daemon(peer, connected, move |peer, proof| {
+        let request: ClientEnvelope = read_frame(peer).unwrap().unwrap();
+        assert!(matches!(
+            request.request,
+            ClientRequest::ChatRecoverAccount {
+                idle_generation: Some(7),
+                ..
+            }
+        ));
+        asked.send(()).unwrap();
+        withdrawn.recv().unwrap();
+        assert!(
+            read_frame::<ClientEnvelope>(peer).unwrap().is_none(),
+            "cancelling ends what the client writes"
+        );
+        write_frame(
+            peer,
+            &ServerEnvelope {
+                version: PROTOCOL_VERSION,
+                request_id: Some(request.request_id),
+                proof: proof.clone(),
+                message: ServerMessage::Error(ProtocolError::new(
+                    ProtocolErrorCode::NotAdmitted,
+                    WITHDRAWN,
+                    false,
+                )),
+            },
+        )
+        .unwrap();
+    });
+    let switch = switch_on(stream, cancel.clone());
+    proceed.send(()).unwrap();
+    request_read.recv().unwrap();
+    assert_eq!(cancel.cancel(), Cancelled::WhileWaiting);
+    cancelled.send(()).unwrap();
+    let failure = switch
+        .join()
+        .unwrap()
+        .err()
+        .expect("the switch was withdrawn");
+    assert_eq!(failure.recovery, super::super::Recovery::NotAdmitted);
+    assert_eq!(failure.message, WITHDRAWN);
+    assert_eq!(cancel.cancel(), Cancelled::AfterAnswer);
+    daemon.join().unwrap();
+}
+
+/// A cancel that comes after the daemon answered leaves the connection
+/// alone, since a switch that went ahead goes on using it.
+#[test]
+fn a_switch_cancelled_after_its_answer_keeps_its_connection() {
+    use std::io::{Read as _, Write as _};
+    let (mut stream, mut peer) = UnixStream::pair().unwrap();
+    let cancel = SwitchCancel::default();
+    drop(cancel.ask(&stream).unwrap());
+    assert_eq!(cancel.cancel(), Cancelled::AfterAnswer);
+    stream.write_all(b"still open").unwrap();
+    let mut written = [0; 10];
+    peer.read_exact(&mut written).unwrap();
+    assert_eq!(&written, b"still open");
+}
+
 #[test]
 fn a_partial_connect_reply_obeys_the_chat_deadline() {
     use std::io::Write;

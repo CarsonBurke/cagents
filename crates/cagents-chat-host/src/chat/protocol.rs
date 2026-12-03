@@ -626,6 +626,12 @@ pub trait Adapter: Send {
         false
     }
 
+    /// An enforced launch restriction the provider's mode does not report.
+    /// A conversation with one cannot give a child a mode above Ask.
+    fn delegation_restriction(&self) -> Option<&'static str> {
+        None
+    }
+
     /// Private launch selection, distinct from a provider-confirmed session.
     /// Only a provider with a retained bootstrap contract supplies this value.
     fn prepared_launch_identity(&self) -> Option<claude::PreparedIdentity> {
@@ -720,6 +726,12 @@ pub trait Adapter: Send {
     fn busy_only_for_courier(&self) -> bool {
         false
     }
+    /// The initialized Antigravity process can reread its file sign-in.
+    /// Runtime uses this version when checking its exact launch account.
+    fn antigravity_login_version(&self) -> Option<&str> {
+        None
+    }
+
     /// An earlier provider operation can still start work before this
     /// compaction. Recheck at dispatch, since the resident can look idle.
     fn compaction_admission_pending(&self) -> bool {
@@ -827,20 +839,46 @@ fn create_chat(launch: &Launch) -> Result<(ProcessSpec, Box<dyn Adapter>), Strin
 pub fn create_for_terminal_handoff(
     launch: &Launch,
 ) -> Result<(ProcessSpec, Box<dyn Adapter>), SetupError> {
-    let (spec, adapter) = create_for_start(launch)?;
+    let pinned = pin_unreported_antigravity_terminal_mode(launch);
+    let (spec, adapter) = create_for_start(pinned.as_ref().unwrap_or(launch))?;
     if launch.provider == crate::agent::Provider::Muse && spec.program != launch.recipe.program {
         return Err("Switching to chat would bypass the Muse launcher. Its approval and sandbox options cannot be verified. Resume this conversation directly with muse-upstream and the options you want, then switch to chat.".into());
     }
     Ok((spec, adapter))
 }
 
+fn pin_unreported_antigravity_terminal_mode(launch: &Launch) -> Option<Launch> {
+    let provider = crate::agent::Provider::Antigravity;
+    if launch.provider != provider || super::antigravity_names_permissions(&launch.recipe) {
+        return None;
+    }
+    // A live terminal may have changed modes since this conversation last ran
+    // in native chat. Its observed recipe takes precedence over that receipt.
+    let mut pinned = launch.clone();
+    super::apply_native_permission_mode(&mut pinned.recipe, provider, "default");
+    Some(pinned)
+}
+
 pub fn create_for_start(launch: &Launch) -> Result<(ProcessSpec, Box<dyn Adapter>), SetupError> {
     match launch.provider {
         crate::agent::Provider::Codex => codex::create_for_start(launch),
         crate::agent::Provider::Claude => claude::create_for_start(launch),
+        crate::agent::Provider::Antigravity => {
+            acp::create_antigravity_for_start(launch, false).map_err(SetupError::Invalid)
+        }
         _ => return create(launch).map_err(SetupError::Invalid),
     }
     .map(|created| pinned(launch, created))
+}
+
+/// Restore a saved Antigravity card using its last provider-confirmed mode,
+/// even when the immutable launch recipe records the original choice.
+pub fn create_for_antigravity_restart(
+    launch: &Launch,
+) -> Result<(ProcessSpec, Box<dyn Adapter>), SetupError> {
+    acp::create_antigravity_for_start(launch, true)
+        .map(|created| pinned(launch, created))
+        .map_err(SetupError::Invalid)
 }
 
 /// The provider's process keeps its sign-in where the daemon can read it,
@@ -981,6 +1019,33 @@ mod launch_tests {
         fn cleanup(&self) -> Result<LaunchOutcome, String> {
             Ok(*self.0.lock().unwrap())
         }
+    }
+
+    #[test]
+    fn an_antigravity_terminal_without_a_mode_carries_ask_into_native_chat() {
+        let mut launch = Launch {
+            provider: crate::agent::Provider::Antigravity,
+            recipe: crate::model::LaunchRecipe {
+                program: "agy".into(),
+                arguments: vec!["--conversation".into(), "existing".into()],
+                working_directory: "/".into(),
+                environment: Default::default(),
+                unset_environment: Default::default(),
+            },
+            session_id: Some("existing".into()),
+            draft_model: None,
+        };
+        let pinned = pin_unreported_antigravity_terminal_mode(&launch).unwrap();
+        assert_eq!(pinned.session_id, launch.session_id);
+        assert_eq!(
+            pinned.recipe.arguments,
+            ["--mode", "default", "--conversation", "existing"]
+        );
+        launch
+            .recipe
+            .arguments
+            .push(crate::agent::antigravity::BYPASS_SWITCH.into());
+        assert!(pin_unreported_antigravity_terminal_mode(&launch).is_none());
     }
 
     #[test]

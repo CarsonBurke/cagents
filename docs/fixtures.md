@@ -92,9 +92,15 @@ checkpoints**. Its 260 numbered exchanges include a 4 MiB Bash result every 32
 turns, numbered line by line. Each is one command row whose expanded output
 shows its first and last lines, with a line between them saying how much is
 left out, and whose Copy takes the whole result. Page backward past several of
-them, then wheel downward to check that newer history loads without clicking
-its fallback button. Check that the visible checkpoint stays anchored when the
-next page arrives. No provider command is executed.
+them, then wheel downward to check that newer history loads as you reach it.
+Check that the visible checkpoint stays anchored when the next page arrives.
+No provider command is executed.
+
+`--final-bytes N` makes the last answer N bytes of numbered lines, such as
+`4194304`, longer than the transcript keeps loaded at once. Opening the
+conversation shows that answer's end; scroll up within it and back down to
+check that the end stays loaded and the conversation's newest lines are still
+there.
 
 Omit `--tool-bytes` for ordinary completed prose. `--scale 64` increases the
 paragraph count enough to exercise provider history paging with prose alone.
@@ -933,7 +939,11 @@ even the switch's connection waits. Remove the file to
 free the daemon. Release builds and any other home ignore it.
 [`tests/fixtures/account-switch-busy-scene.sh`](../tests/fixtures/account-switch-busy-scene.sh)
 prepares both accounts and plays the refused switch, sending again once the
-daemon is free; see the script for its seed and the exit variant.
+daemon is free; see the script for its seed and the exit variant. With
+`CANCEL=1` the scene cancels the waiting send instead, checks that the message
+is still in the composer with nothing reported, frees the daemon and sends it
+again. With the `exclusive` marker that cancel lands before the switch reached
+the daemon; otherwise the daemon withdraws the switch it was holding.
 
 A switch the daemon refuses for a reason of its own needs no hold. Its
 `diverged` variant writes a different copy of each rollout under the second

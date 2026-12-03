@@ -17,8 +17,9 @@ use iced::{Event, Point, Rectangle, Size, Vector};
 use std::{
     cell::{Cell, OnceCell},
     collections::{HashMap, HashSet},
+    ops::Range,
     rc::Rc,
-    sync::atomic::Ordering,
+    sync::{Arc, atomic::Ordering},
 };
 
 const OVERSCAN: f32 = 600.0;
@@ -231,7 +232,7 @@ pub fn column<'a, Message: 'a>(
     window: Window,
 ) -> Element<'a, Message> {
     Element::new(Column {
-        rows,
+        rows: Rows::Explicit(rows),
         window,
         revision: NEXT_COLUMN.fetch_add(1, Ordering::Relaxed),
         axis: Axis::Vertical,
@@ -247,7 +248,7 @@ pub fn row<'a, Message: 'a>(
     window: Window,
 ) -> Element<'a, Message> {
     Element::new(Column {
-        rows,
+        rows: Rows::Explicit(rows),
         window,
         revision: NEXT_COLUMN.fetch_add(1, Ordering::Relaxed),
         axis: Axis::Horizontal,
@@ -255,11 +256,190 @@ pub fn row<'a, Message: 'a>(
     })
 }
 
+/// Byte ranges of physical lines, including their original endings. A final
+/// newline belongs to its line and does not create an extra visual row.
+#[derive(Clone, Debug)]
+pub struct LineRanges(Arc<Vec<usize>>);
+
+impl LineRanges {
+    pub fn new(text: &str) -> Self {
+        let mut end = 0;
+        Self(Arc::new(
+            text.split_inclusive('\n')
+                .map(|line| {
+                    end += line.len();
+                    end
+                })
+                .collect(),
+        ))
+    }
+
+    pub fn len(&self) -> usize {
+        self.0.len()
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.0.is_empty()
+    }
+
+    fn range(&self, index: usize) -> Range<usize> {
+        let start = index.checked_sub(1).map_or(0, |previous| self.0[previous]);
+        start..self.0[index]
+    }
+
+    fn row_at(&self, byte: usize) -> Option<usize> {
+        let last = self.len().checked_sub(1)?;
+        (byte <= self.0[last]).then(|| self.0.partition_point(|end| *end <= byte).min(last))
+    }
+}
+
+/// A line column keeps one factory and prepares widgets only for its mounted
+/// window. The input offsets also locate offscreen Find hits and reader anchors.
+pub fn lines<'a, Message: 'a>(
+    ranges: LineRanges,
+    revision: u64,
+    estimate: f32,
+    logical: Option<(u64, usize)>,
+    build: impl Fn(Range<usize>) -> Element<'a, Message> + 'a,
+) -> Element<'a, Message> {
+    Element::new(Column {
+        rows: Rows::Lines(LineRows {
+            source: Lines::new(ranges, revision, estimate, logical),
+            build: Box::new(build),
+            window: 0..0,
+            mounted: Vec::new(),
+        }),
+        window: Window::default(),
+        revision: NEXT_COLUMN.fetch_add(1, Ordering::Relaxed),
+        axis: Axis::Vertical,
+        cross_estimate: 0.0,
+    })
+}
+
+#[derive(Clone)]
+struct Lines {
+    ranges: LineRanges,
+    revision: u64,
+    estimate: f32,
+    logical: Option<(u64, usize)>,
+    namespace: u64,
+}
+
+impl Lines {
+    fn new(
+        ranges: LineRanges,
+        revision: u64,
+        estimate: f32,
+        logical: Option<(u64, usize)>,
+    ) -> Self {
+        use std::hash::{Hash, Hasher};
+        let mut namespace = cagents_ui_kit::fingerprint::hasher();
+        ("physical-code-line", logical.map(|(identity, _)| identity)).hash(&mut namespace);
+        Self {
+            ranges,
+            revision,
+            estimate,
+            logical,
+            namespace: namespace.finish(),
+        }
+    }
+
+    fn key(&self, start: usize) -> u64 {
+        self.namespace ^ start as u64
+    }
+
+    /// Restore an anchor even in a newly mounted tree. Its byte position
+    /// must still name a physical line's exact start in this source.
+    fn position(&self, key: u64) -> Option<usize> {
+        let start = usize::try_from(self.namespace ^ key).ok()?;
+        let row = self.ranges.row_at(start)?;
+        (self.ranges.range(row).start == start).then_some(row)
+    }
+}
+
+struct LineRows<'a, Message> {
+    source: Lines,
+    build: Box<dyn Fn(Range<usize>) -> Element<'a, Message> + 'a>,
+    window: Range<usize>,
+    mounted: Vec<Row<'a, Message>>,
+}
+
+enum Rows<'a, Message> {
+    Explicit(Vec<Row<'a, Message>>),
+    Lines(LineRows<'a, Message>),
+}
+
+impl<'a, Message: 'a> Rows<'a, Message> {
+    fn mount(&mut self, window: Range<usize>) {
+        let Self::Lines(lines) = self else {
+            return;
+        };
+        if lines.window == window {
+            return;
+        }
+        let mut previous = std::mem::replace(&mut lines.window, window.clone())
+            .zip(std::mem::take(&mut lines.mounted))
+            .peekable();
+        lines.mounted.reserve(window.len());
+        for index in window {
+            while previous.peek().is_some_and(|(old, _)| *old < index) {
+                drop(previous.next());
+            }
+            let row = if previous.peek().is_some_and(|(old, _)| *old == index) {
+                previous.next().unwrap().1
+            } else {
+                let range = lines.source.ranges.range(index);
+                #[cfg(any(test, feature = "test-support"))]
+                CONSTRUCTED.with(|count| count.set(count.get() + 1));
+                Row {
+                    key: lines.source.key(range.start),
+                    revision: lines.source.revision,
+                    estimate: lines.source.estimate,
+                    aliases: Vec::new(),
+                    anchor: true,
+                    logical: None,
+                    descendants: LogicalRanges::default(),
+                    source: Source::Once(None),
+                    content: Some((lines.build)(range)),
+                }
+            };
+            lines.mounted.push(row);
+        }
+    }
+
+    fn slice_mut(&mut self) -> (&mut [Row<'a, Message>], usize) {
+        match self {
+            Self::Explicit(rows) => (rows, 0),
+            Self::Lines(lines) => (&mut lines.mounted, lines.window.start),
+        }
+    }
+}
+
+impl<'a, Message> std::ops::Index<usize> for Rows<'a, Message> {
+    type Output = Row<'a, Message>;
+
+    fn index(&self, index: usize) -> &Self::Output {
+        match self {
+            Self::Explicit(rows) => &rows[index],
+            Self::Lines(lines) => &lines.mounted[index - lines.window.start],
+        }
+    }
+}
+
+impl<Message> std::ops::IndexMut<usize> for Rows<'_, Message> {
+    fn index_mut(&mut self, index: usize) -> &mut Self::Output {
+        match self {
+            Self::Explicit(rows) => &mut rows[index],
+            Self::Lines(lines) => &mut lines.mounted[index - lines.window.start],
+        }
+    }
+}
+
 struct Column<'a, Message> {
     axis: Axis,
     cross_estimate: f32,
     revision: u64,
-    rows: Vec<Row<'a, Message>>,
+    rows: Rows<'a, Message>,
     window: Window,
 }
 #[derive(Clone, Copy)]
@@ -271,10 +451,14 @@ struct Height {
 }
 impl Height {
     fn for_row<Message>(&self, row: &Row<'_, Message>) -> f32 {
-        if self.revision == row.revision {
+        self.with_estimate(row.revision, row.estimate)
+    }
+
+    fn with_estimate(&self, revision: u64, estimate: f32) -> f32 {
+        if self.revision == revision {
             self.height
         } else {
-            (self.height + row.estimate - self.estimate).max(0.0)
+            (self.height + estimate - self.estimate).max(0.0)
         }
     }
 }
@@ -336,52 +520,276 @@ struct State {
     logical: OnceCell<LogicalIndex>,
     aliased: Vec<usize>,
     aliases: HashMap<Id, Vec<usize>>,
+    /// Line positions come from this range index instead of `positions`.
+    lines: Option<Lines>,
+}
+
+impl State {
+    fn prepare_rows<Message>(
+        &mut self,
+        rows: &[Row<'_, Message>],
+        revision: u64,
+        constraint_changed: bool,
+    ) {
+        let switched = self.lines.take().is_some();
+        // A transcript builds its column again for every frame, mostly with
+        // the same rows: a streaming answer changes one row's revision.
+        // Rebuilding every index for that is work in the length of the
+        // transcript on every frame, so only a changed row is corrected.
+        let reshaped = switched
+            || self.descriptors != revision
+                && (self.shapes.len() != rows.len()
+                    || !rows
+                        .iter()
+                        .zip(&self.shapes)
+                        .all(|(row, shape)| shape.indexes(row)));
+        if constraint_changed || switched {
+            self.cross_extents.clear();
+            let measured = std::mem::take(&mut self.heights);
+            if !reshaped {
+                // A resize invalidates measured geometry, not row identities.
+                // Reset just the measured offsets unless enough rows have
+                // been visited for a linear pass to be cheaper.
+                let count = rows.len();
+                let update_cost = count.checked_ilog2().unwrap_or(0) as usize + 1;
+                if measured.len() > count / update_cost || self.positions.len() != count {
+                    self.offsets =
+                        PrefixSums::new(rows.iter().map(|row| row.estimate.max(0.0)).collect());
+                } else {
+                    for key in measured.into_keys() {
+                        let index = self.positions[&key];
+                        self.offsets.set(index, rows[index].estimate.max(0.0));
+                    }
+                }
+            }
+        }
+        if !reshaped && self.descriptors != revision {
+            for (index, (row, shape)) in rows.iter().zip(&mut self.shapes).enumerate() {
+                if shape.revision != row.revision || shape.estimate != row.estimate {
+                    shape.revision = row.revision;
+                    shape.estimate = row.estimate;
+                    self.offsets.set(
+                        index,
+                        self.heights
+                            .get(&row.key)
+                            .map_or(row.estimate, |height| height.for_row(row))
+                            .max(0.0),
+                    );
+                }
+            }
+            self.descriptors = revision;
+        }
+        if reshaped {
+            #[cfg(test)]
+            REINDEXES.with(|count| count.set(count.get() + 1));
+            self.shapes = rows.iter().map(Shape::of).collect();
+            self.positions = rows
+                .iter()
+                .enumerate()
+                .map(|(index, row)| (row.key, index))
+                .collect();
+            self.aliases.clear();
+            self.aliased.clear();
+            for (index, row) in rows
+                .iter()
+                .enumerate()
+                .filter(|(_, row)| !row.aliases.is_empty())
+            {
+                self.aliased.push(index);
+                for id in &row.aliases {
+                    let positions = self.aliases.entry(id.clone()).or_default();
+                    if positions.last() != Some(&index) {
+                        positions.push(index);
+                    }
+                }
+            }
+            self.logical.take();
+            // Retain only descriptors still loaded by the transcript window.
+            self.heights
+                .retain(|key, _| self.positions.contains_key(key));
+            self.cross_extents.clear();
+            for measured in self.heights.values() {
+                *self
+                    .cross_extents
+                    .entry(measured.cross.to_bits())
+                    .or_default() += 1;
+            }
+            self.offsets = PrefixSums::new(
+                rows.iter()
+                    .map(|row| {
+                        self.heights
+                            .get(&row.key)
+                            .map_or(row.estimate, |height| height.for_row(row))
+                            .max(0.0)
+                    })
+                    .collect(),
+            );
+            self.descriptors = revision;
+        }
+    }
+
+    fn prepare_lines(&mut self, lines: &Lines, revision: u64, constraint_changed: bool) {
+        if !constraint_changed && self.descriptors == revision {
+            return;
+        }
+        let previous = self.lines.replace(lines.clone());
+        self.descriptors = revision;
+        if !constraint_changed
+            && let Some(previous) = &previous
+            && previous.estimate == lines.estimate
+            && previous.logical == lines.logical
+            && Arc::ptr_eq(&previous.ranges.0, &lines.ranges.0)
+        {
+            return;
+        }
+
+        self.offsets = PrefixSums::uniform(lines.ranges.len(), lines.estimate.max(0.0));
+        self.cross_extents.clear();
+        if constraint_changed
+            || previous.as_ref().is_none_or(|previous| {
+                previous.logical.map(|(identity, _)| identity)
+                    != lines.logical.map(|(identity, _)| identity)
+            })
+        {
+            self.heights.clear();
+            self.positions.clear();
+            self.shapes.clear();
+            self.aliases.clear();
+            self.aliased.clear();
+            self.logical.take();
+            return;
+        }
+
+        // An append may change the line count or extend the last measured
+        // line. Keep geometry by actual byte start, as explicit rows did.
+        self.heights.retain(|key, height| {
+            let Some(index) = lines.position(*key) else {
+                return false;
+            };
+            *self
+                .cross_extents
+                .entry(height.cross.to_bits())
+                .or_default() += 1;
+            self.offsets.set(
+                index,
+                height
+                    .with_estimate(lines.revision, lines.estimate)
+                    .max(0.0),
+            );
+            true
+        });
+    }
 }
 
 /// Mutable measured heights with logarithmic corrections and prefix lookup.
 /// Ordinary wheel/layout passes never rebuild an all-history offset vector.
-#[derive(Default)]
-struct PrefixSums {
-    values: Vec<f32>,
-    // Measurements come and go as rows are laid out and resize invalidates
-    // them. Extra precision keeps those corrections from accumulating drift.
-    tree: Vec<f64>,
+enum PrefixSums {
+    Dense {
+        values: Vec<f32>,
+        tree: Vec<f64>,
+    },
+    Uniform {
+        count: usize,
+        estimate: f32,
+        values: HashMap<usize, f32>,
+        // Corrections to the uniform estimate, indexed only when a mounted
+        // row measured differently. f64 avoids cumulative layout drift.
+        tree: HashMap<usize, f64>,
+    },
+}
+impl Default for PrefixSums {
+    fn default() -> Self {
+        Self::Dense {
+            values: Vec::new(),
+            tree: Vec::new(),
+        }
+    }
 }
 impl PrefixSums {
     fn new(values: Vec<f32>) -> Self {
-        let mut index = Self {
-            tree: vec![0.0; values.len() + 1],
-            values,
-        };
-        for at in 1..index.tree.len() {
-            index.tree[at] += f64::from(index.values[at - 1]);
+        let mut tree = vec![0.0; values.len() + 1];
+        for at in 1..tree.len() {
+            tree[at] += f64::from(values[at - 1]);
             let next = at + (at & at.wrapping_neg());
-            if next < index.tree.len() {
-                index.tree[next] += index.tree[at];
+            if next < tree.len() {
+                tree[next] += tree[at];
             }
         }
-        index
+        Self::Dense { values, tree }
+    }
+    fn uniform(count: usize, estimate: f32) -> Self {
+        Self::Uniform {
+            count,
+            estimate,
+            values: HashMap::new(),
+            tree: HashMap::new(),
+        }
+    }
+    fn len(&self) -> usize {
+        match self {
+            Self::Dense { values, .. } => values.len(),
+            Self::Uniform { count, .. } => *count,
+        }
+    }
+    fn height(&self, index: usize) -> f32 {
+        match self {
+            Self::Dense { values, .. } => values[index],
+            Self::Uniform {
+                estimate, values, ..
+            } => values.get(&index).copied().unwrap_or(*estimate),
+        }
+    }
+    fn span(&self, at: usize) -> f64 {
+        match self {
+            Self::Dense { tree, .. } => tree[at],
+            Self::Uniform { estimate, tree, .. } => {
+                let width = at & at.wrapping_neg();
+                width as f64 * f64::from(*estimate) + tree.get(&at).copied().unwrap_or(0.0)
+            }
+        }
     }
     fn prefix(&self, mut end: usize) -> f32 {
         let mut sum = 0.0;
         while end > 0 {
-            sum += self.tree[end];
+            sum += self.span(end);
             end &= end - 1;
         }
         sum as f32
     }
     fn total(&self) -> f32 {
-        self.prefix(self.values.len())
+        self.prefix(self.len())
     }
     fn set(&mut self, index: usize, value: f32) {
-        if self.values[index] == value {
+        let previous = self.height(index);
+        if previous == value {
             return;
         }
-        let delta = f64::from(value) - f64::from(self.values[index]);
-        self.values[index] = value;
+        let count = self.len();
+        let delta = f64::from(value) - f64::from(previous);
+        match self {
+            Self::Dense { values, .. } => values[index] = value,
+            Self::Uniform {
+                estimate, values, ..
+            } => {
+                if value == *estimate {
+                    values.remove(&index);
+                } else {
+                    values.insert(index, value);
+                }
+            }
+        }
         let mut at = index + 1;
-        while at < self.tree.len() {
-            self.tree[at] += delta;
+        while at <= count {
+            match self {
+                Self::Dense { tree, .. } => tree[at] += delta,
+                Self::Uniform { tree, .. } => {
+                    let correction = tree.entry(at).or_default();
+                    *correction += delta;
+                    if *correction == 0.0 {
+                        tree.remove(&at);
+                    }
+                }
+            }
             at += at & at.wrapping_neg();
         }
     }
@@ -391,14 +799,14 @@ impl PrefixSums {
         }
         // Fenwick cells hold successive power-of-two spans. Walk those spans
         // directly, so selecting a viewport takes one logarithmic lookup.
-        let count = self.values.len();
+        let count = self.len();
         let mut span = count.checked_ilog2().map_or(0, |exponent| 1 << exponent);
         let mut index = 0;
         let mut offset = 0.0;
         while span != 0 {
             let next = index + span;
             if next <= count {
-                let candidate = offset + self.tree[next];
+                let candidate = offset + self.span(next);
                 if predicate(candidate as f32) {
                     index = next;
                     offset = candidate;
@@ -411,7 +819,7 @@ impl PrefixSums {
 }
 
 fn visible(offsets: &PrefixSums, top: f32, height: f32) -> std::ops::Range<usize> {
-    let count = offsets.values.len();
+    let count = offsets.len();
     let first = offsets
         .partition_point(|offset| offset < top - OVERSCAN)
         .saturating_sub(1)
@@ -462,107 +870,14 @@ impl<'a, Message: 'a> Widget<Message, cosmic::Theme, cosmic::Renderer> for Colum
         };
         let constraint_changed = state.constraint != constraint || state.axis != self.axis;
         state.axis = self.axis;
-        // A transcript builds its column again for every frame, mostly with
-        // the same rows: a streaming answer changes one row's revision.
-        // Rebuilding every index for that is work in the length of the
-        // transcript on every frame, so only a changed row is corrected.
-        let reshaped = state.descriptors != self.revision
-            && (state.shapes.len() != self.rows.len()
-                || !self
-                    .rows
-                    .iter()
-                    .zip(&state.shapes)
-                    .all(|(row, shape)| shape.indexes(row)));
-        if constraint_changed {
-            state.constraint = constraint;
-            state.cross_extents.clear();
-            let measured = std::mem::take(&mut state.heights);
-            if !reshaped {
-                // A resize invalidates measured geometry, not row identities.
-                // Reset just the measured offsets unless enough rows have
-                // been visited for a linear pass to be cheaper.
-                let count = self.rows.len();
-                let update_cost = count.checked_ilog2().unwrap_or(0) as usize + 1;
-                if measured.len() > count / update_cost || state.positions.len() != count {
-                    state.offsets = PrefixSums::new(
-                        self.rows.iter().map(|row| row.estimate.max(0.0)).collect(),
-                    );
-                } else {
-                    for key in measured.into_keys() {
-                        let index = state.positions[&key];
-                        state.offsets.set(index, self.rows[index].estimate.max(0.0));
-                    }
-                }
+        state.constraint = constraint;
+        match &self.rows {
+            Rows::Explicit(rows) => {
+                state.prepare_rows(rows, self.revision, constraint_changed);
             }
-        }
-        if !reshaped && state.descriptors != self.revision {
-            for (index, (row, shape)) in self.rows.iter().zip(&mut state.shapes).enumerate() {
-                if shape.revision != row.revision || shape.estimate != row.estimate {
-                    shape.revision = row.revision;
-                    shape.estimate = row.estimate;
-                    state.offsets.set(
-                        index,
-                        state
-                            .heights
-                            .get(&row.key)
-                            .map_or(row.estimate, |height| height.for_row(row))
-                            .max(0.0),
-                    );
-                }
+            Rows::Lines(lines) => {
+                state.prepare_lines(&lines.source, self.revision, constraint_changed);
             }
-            state.descriptors = self.revision;
-        }
-        if reshaped {
-            #[cfg(test)]
-            REINDEXES.with(|count| count.set(count.get() + 1));
-            state.shapes = self.rows.iter().map(Shape::of).collect();
-            state.positions = self
-                .rows
-                .iter()
-                .enumerate()
-                .map(|(index, row)| (row.key, index))
-                .collect();
-            state.aliases.clear();
-            state.aliased.clear();
-            for (index, row) in self
-                .rows
-                .iter()
-                .enumerate()
-                .filter(|(_, row)| !row.aliases.is_empty())
-            {
-                state.aliased.push(index);
-                for id in &row.aliases {
-                    let positions = state.aliases.entry(id.clone()).or_default();
-                    if positions.last() != Some(&index) {
-                        positions.push(index);
-                    }
-                }
-            }
-            state.logical.take();
-            // Retain only descriptors still loaded by the transcript window.
-            state
-                .heights
-                .retain(|key, _| state.positions.contains_key(key));
-            state.cross_extents.clear();
-            for measured in state.heights.values() {
-                *state
-                    .cross_extents
-                    .entry(measured.cross.to_bits())
-                    .or_default() += 1;
-            }
-            state.offsets = PrefixSums::new(
-                self.rows
-                    .iter()
-                    .map(|row| {
-                        state
-                            .heights
-                            .get(&row.key)
-                            .map_or(row.estimate, |height| height.for_row(row))
-                            .max(0.0)
-                    })
-                    .collect(),
-            );
-            state.descriptors = self.revision;
         }
         let mut nodes = Vec::new();
         for _ in 0..3 {
@@ -587,6 +902,7 @@ impl<'a, Message: 'a> Widget<Message, cosmic::Theme, cosmic::Renderer> for Colum
                 break;
             }
             state.realized = range.clone();
+            self.rows.mount(range.clone());
             let mut previous: HashMap<_, _> = state
                 .mounted
                 .drain(..)
@@ -626,7 +942,7 @@ impl<'a, Message: 'a> Widget<Message, cosmic::Theme, cosmic::Renderer> for Colum
                     ),
                 );
                 let height = self.axis.main(node.size());
-                changed |= (height - state.offsets.values[index]).abs() > 0.5;
+                changed |= (height - state.offsets.height(index)).abs() > 0.5;
                 let cross = self.axis.cross(node.size()).max(0.0);
                 if let Some(previous) = state.heights.insert(
                     key,
@@ -652,11 +968,13 @@ impl<'a, Message: 'a> Widget<Message, cosmic::Theme, cosmic::Renderer> for Colum
             }
             // Reusable descriptors retain logical sources, never visited
             // widget elements or styled fragments once their tree is evicted.
-            for key in previous.keys() {
-                if let Some(index) = state.positions.get(key) {
-                    let row = &mut self.rows[*index];
-                    if !matches!(row.source, Source::Once(_)) {
-                        row.content = None;
+            if let Rows::Explicit(rows) = &mut self.rows {
+                for key in previous.keys() {
+                    if let Some(index) = state.positions.get(key) {
+                        let row = &mut rows[*index];
+                        if !matches!(row.source, Source::Once(_)) {
+                            row.content = None;
+                        }
                     }
                 }
             }
@@ -709,7 +1027,7 @@ impl<'a, Message: 'a> Widget<Message, cosmic::Theme, cosmic::Renderer> for Colum
             let row = &self.rows[index];
             let start = state.offsets.prefix(index);
             let size = self.axis.size(
-                state.offsets.values[index],
+                state.offsets.height(index),
                 self.axis.cross(layout.bounds().size()),
             );
             let bounds = Rectangle::new(
@@ -866,8 +1184,7 @@ impl<'a, Message: 'a> Widget<Message, cosmic::Theme, cosmic::Renderer> for Colum
         let state = tree.state.downcast_ref::<State>();
         let mut overlays = Vec::new();
         // Rows and trees are disjoint, in the same monotonically increasing order.
-        let mut remaining = self.rows.as_mut_slice();
-        let mut offset = 0;
+        let (mut remaining, mut offset) = self.rows.slice_mut();
         for (((index, _), child), child_layout) in state
             .mounted
             .iter()
@@ -928,6 +1245,18 @@ pub fn logical_bounds(
     byte: usize,
 ) -> Option<(Rectangle, u8)> {
     let state = state.downcast_ref::<State>()?;
+    if let Some(lines) = &state.lines {
+        let (source, start) = lines.logical?;
+        if identity != source {
+            return None;
+        }
+        let byte = byte.checked_sub(start)?;
+        let index = lines.ranges.row_at(byte)?;
+        return Some((
+            range_bounds(state, bounds, index, lines.ranges.range(index), byte),
+            1,
+        ));
+    }
     // Only explicit Find navigation needs the index over every logical range.
     // Layout, scrolling and reader anchoring can use the sparse row geometry.
     let ranges = state
@@ -958,10 +1287,23 @@ pub fn logical_bounds(
     if byte > range.end {
         return None;
     }
-    let top = state.offsets.prefix(*index);
-    let height = state.offsets.prefix(*index + 1) - top;
+    Some((
+        range_bounds(state, bounds, *index, range.clone(), byte),
+        if *chunk { 2 } else { 1 },
+    ))
+}
+
+fn range_bounds(
+    state: &State,
+    bounds: Rectangle,
+    index: usize,
+    range: Range<usize>,
+    byte: usize,
+) -> Rectangle {
+    let top = state.offsets.prefix(index);
+    let height = state.offsets.prefix(index + 1) - top;
     let fraction = byte.saturating_sub(range.start) as f32 / range.len().max(1) as f32;
-    let rectangle = match state.axis {
+    match state.axis {
         Axis::Vertical => Rectangle {
             x: bounds.x,
             y: bounds.y + top + height * fraction,
@@ -974,8 +1316,7 @@ pub fn logical_bounds(
             width: 1.0,
             height: bounds.height,
         },
-    };
-    Some((rectangle, if *chunk { 2 } else { 1 }))
+    }
 }
 
 /// Fine-grained anchors include the visible window and previously anchored
@@ -992,12 +1333,15 @@ pub fn anchor_points(
     };
     let mounted = state.mounted.iter().map(|&(index, key)| (index, key, true));
     let remembered = wanted.iter().filter_map(|key| {
-        let index = *state.positions.get(key)?;
+        let index = match &state.lines {
+            Some(lines) => lines.position(*key)?,
+            None => *state.positions.get(key)?,
+        };
         (!state.realized.contains(&index)).then_some((index, *key, false))
     });
     mounted
         .chain(remembered)
-        .filter(|(index, ..)| state.shapes[*index].anchor)
+        .filter(|(index, ..)| state.lines.is_some() || state.shapes[*index].anchor)
         .map(|(index, key, mounted)| {
             let top = state.offsets.prefix(index);
             let rectangle = match state.axis {
@@ -1005,12 +1349,12 @@ pub fn anchor_points(
                     x: bounds.x,
                     y: bounds.y + top,
                     width: bounds.width,
-                    height: state.offsets.values[index],
+                    height: state.offsets.height(index),
                 },
                 Axis::Horizontal => Rectangle {
                     x: bounds.x + top,
                     y: bounds.y,
-                    width: state.offsets.values[index],
+                    width: state.offsets.height(index),
                     height: bounds.height,
                 },
             };
@@ -1126,6 +1470,113 @@ mod tests {
                 self.0.insert(id.clone(), bounds);
             }
         }
+    }
+
+    #[test]
+    fn code_lines_mount_only_the_viewport_and_find_uses_unmounted_source_ranges() {
+        const COUNT: usize = 6_000;
+        const IDENTITY: u64 = 70;
+        const START: usize = 8;
+        const ESTIMATE: f32 = 20.0;
+        let line = "α\r\n";
+        let text = line.repeat(COUNT);
+        let ranges = LineRanges::new(&text);
+        assert_eq!(ranges.len(), COUNT);
+        assert_eq!(&text[ranges.range(0)], line);
+        assert_eq!(ranges.row_at(text.len()), Some(COUNT - 1));
+        let calls = Cell::new(0);
+        let mut column = lines::<Message>(
+            ranges.clone(),
+            1,
+            ESTIMATE,
+            Some((IDENTITY, START)),
+            |range| {
+                calls.set(calls.get() + 1);
+                let (width, height) = if range.start == 0 {
+                    (400.0, 35.0)
+                } else {
+                    (20.0, ESTIMATE)
+                };
+                widget::Space::new().width(width).height(height).into()
+            },
+        );
+        let mut tree = Tree::new(&column);
+        assert_eq!(calls.get(), 0);
+        tree.state.downcast_mut::<State>().observed = Some(Viewport {
+            top: 0.0,
+            height: 400.0,
+            bottom: false,
+        });
+        let renderer = crate::tests::headless_renderer();
+        let limits = layout::Limits::new(Size::ZERO, Size::new(f32::INFINITY, f32::INFINITY));
+        let first = column.as_widget_mut().layout(&mut tree, &renderer, &limits);
+        let initial_calls = calls.get();
+        assert!(initial_calls > 0 && initial_calls < 60);
+        let state = tree.state.downcast_ref::<State>();
+        assert!(
+            state.shapes.is_empty(),
+            "the first layout must not build one descriptor per source line"
+        );
+        assert!(state.positions.is_empty());
+        assert_eq!(state.heights.len(), initial_calls);
+        let PrefixSums::Uniform {
+            values,
+            tree: corrections,
+            ..
+        } = &state.offsets
+        else {
+            panic!("every untouched line must use the common estimate");
+        };
+        assert_eq!(values.len(), 1, "only the tall line differs");
+        assert!(
+            corrections.len() < 16,
+            "the height index stores sparse corrections"
+        );
+        let anchor = state.mounted[0].1;
+        let bounds = Rectangle::new(Point::ORIGIN, first.size());
+        let target_line = 4_800;
+        let target_anchor = state
+            .lines
+            .as_ref()
+            .unwrap()
+            .key(ranges.range(target_line).start);
+        let target = ranges.range(target_line).start + START;
+        let (destination, priority) = logical_bounds(state, bounds, IDENTITY, target).unwrap();
+        assert_eq!(priority, 1);
+        assert_eq!(destination.y, ESTIMATE * target_line as f32 + 15.0);
+        assert_eq!(calls.get(), initial_calls);
+        assert!(logical_bounds(state, bounds, IDENTITY, START - 1).is_none());
+        let state = tree.state.downcast_mut::<State>();
+        let anchors = anchor_points(state, bounds, &HashSet::from([target_anchor]));
+        assert!(
+            anchors
+                .iter()
+                .any(|&(key, rectangle, mounted)| key == target_anchor
+                    && rectangle.y == destination.y
+                    && !mounted)
+        );
+        assert_eq!(calls.get(), initial_calls);
+
+        tree.state.downcast_mut::<State>().observed = Some(Viewport {
+            top: destination.y,
+            height: 400.0,
+            bottom: false,
+        });
+        let next = column.as_widget_mut().layout(&mut tree, &renderer, &limits);
+        let state = tree.state.downcast_mut::<State>();
+        assert!(state.realized.contains(&target_line));
+        assert!(calls.get() - initial_calls < 100);
+        assert_eq!(
+            next.size(),
+            first.size(),
+            "eviction keeps horizontal extent"
+        );
+        let old = anchor_points(state, bounds, &HashSet::from([anchor]));
+        assert!(old.iter().any(|&(key, rectangle, mounted)| key == anchor
+            && rectangle.height == 35.0
+            && !mounted));
+        let (end, _) = logical_bounds(state, bounds, IDENTITY, START + text.len()).unwrap();
+        assert_eq!(end.y, next.size().height);
     }
 
     #[test]

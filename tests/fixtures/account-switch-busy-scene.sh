@@ -21,7 +21,10 @@
 # copy and sends again. VARIANT=late introduces a conflict during shutdown,
 # after the copy was staged, and verifies the draft and source account.
 # VARIANT=late-stopped also refuses the original account's resume and asks a
-# side question while the pane is stopped.
+# side question while the pane is stopped. With CANCEL=1, the person cancels
+# the waiting send instead of waiting for the refusal (with VARIANT=exclusive,
+# before the switch has reached the daemon at all); the scene checks that the
+# message stays in the composer, frees the daemon and sends it again.
 set -euo pipefail
 . "$(dirname -- "$(readlink -f -- "${BASH_SOURCE[0]}")")/lib/fixture-home.sh"
 require_fixture_home HOME "${CAGENTS_EVIDENCE_TASK:+$CAGENTS_EVIDENCE_TASK/fixture/home}"
@@ -114,12 +117,16 @@ refresh() { # Ask the app to check the system Codex account again now.
     "$ne" drive click "$((x - 55)),$y" >/dev/null
     "$ne" drive wait 'System default' --timeout 10 >/dev/null
     step refresh-open
-    # The check button sits just right of the account's plan chip.
+    # The check button sits just right of the account's plan chip. Without
+    # a chip to find, the popover opens with the keyboard on that button.
     at=$("$ne" drive observe 2>/dev/null |
         sed -nE '/ Free$/s/^ *\[t[0-9]+\] +([0-9]+), +([0-9]+) +([0-9]+)x([0-9]+).*/\1 \2 \3 \4/p' |
         head -1 | awk '{printf "%d,%d", $1 + $3 + 21, $2 + $4 / 2}')
-    [ -n "$at" ] || { echo 'Could not locate the account check button.' >&2; return 1; }
-    "$ne" drive click "$at" >/dev/null
+    if [ -n "$at" ]; then
+        "$ne" drive click "$at" >/dev/null
+    else
+        "$ne" drive key Return >/dev/null
+    fi
     if ! "$ne" drive wait 'Limited' --timeout 12 >/dev/null 2>&1 &&
         ! "$ne" drive wait '0% left' --timeout 5 >/dev/null; then
         step refresh-failed
@@ -271,6 +278,31 @@ hold
 "$ne" drive key Return >/dev/null
 sleep 5
 shot waiting
+if [ -n "${CANCEL:-}" ]; then
+    at=$(locate ' Cancel$')
+    [ -n "$at" ] || { echo 'Could not locate the waiting send'"'"'s Cancel.' >&2; exit 1; }
+    "$ne" drive click "$at" >/dev/null
+    "$ne" drive wait 'Moving this conversation' --gone --timeout 10 >/dev/null
+    "$ne" drive wait 'Cancelling' --gone --timeout 10 >/dev/null
+    sleep 1
+    shot cancelled
+    # The message is back in the composer, with nothing reported.
+    "$ne" drive wait questions --timeout 5 >/dev/null
+    if "$ne" drive observe 2>/dev/null | rg "wasn.t sent|already moved" >/dev/null; then
+        step cancel-reported
+        echo 'The cancelled send was reported.' >&2
+        exit 1
+    fi
+    # And editable: a word typed at its end goes out with it.
+    release
+    composer
+    "$ne" drive key End >/dev/null
+    "$ne" drive type ' Briefly.' >/dev/null
+    "$ne" drive key Return >/dev/null
+    sleep 15
+    shot sent-after-cancel
+    exit 0
+fi
 # The switch waits at the gate for its 35 second deadline.
 if [ "${VARIANT:-}" = exit ]; then
     peer_exits

@@ -12,7 +12,7 @@ workspace = true
 [features]
 # The browserless UI. The packaged product selects `integrated-browser`.
 default = []
-development = ["cagents/development"]
+development = ["cagents/development", "cagents-fixture-workspace/development"]
 # Experimental Linux-only UI iteration; never selected by production defaults.
 hot-reload = ["development", "dep:iced_hot", "iced_hot/hot"]
 # Opt-in local redraw-scheduling fixture; ordinary builds use a zero-state recorder.
@@ -63,9 +63,13 @@ bench = false
 required-features = ["hot-reload"]
 
 [dependencies]
+cagents-source-control = { path = "../cagents-source-control", features = ["ui"] }
+cagents-fixture-workspace = { path = "../cagents-fixture-workspace" }
 cagents = { path = "../..", default-features = false, features = ["ui"] }
 cagents-dictate = { path = "../cagents-dictate" }
 cagents-git-watch = { path = "../cagents-git-watch" }
+cagents-ui-accounts = { path = "../cagents-ui-accounts" }
+cagents-ui-composer = { path = "../cagents-ui-composer" }
 # The widgets and views the application composes; see crates/cagents-ui-kit.
 cagents-ui-kit = { path = "../cagents-ui-kit" }
 cagents-ui-settings = { path = "../cagents-ui-settings" }
@@ -156,8 +160,11 @@ objc2-core-graphics = { version = "0.3.2", default-features = false, features = 
 objc2-foundation = { version = "0.3.2", default-features = false, features = ["std", "NSObject", "NSGeometry", "NSString"] }
 
 [dev-dependencies]
+cagents-fixture-workspace = { path = "../cagents-fixture-workspace", features = ["test-support"] }
 # The shared library's test fixtures, which the UI's tests also use.
 cagents = { path = "../..", default-features = false, features = ["ui", "test-support"] }
+cagents-ui-accounts = { path = "../cagents-ui-accounts", features = ["test-support"] }
+cagents-ui-composer = { path = "../cagents-ui-composer", features = ["test-support"] }
 cagents-ui-kit = { path = "../cagents-ui-kit", features = ["test-support"] }
 cagents-ui-transcript = { path = "../cagents-ui-transcript", features = ["test-support"] }
 tokio = { version = "1.47", features = ["test-util"] }

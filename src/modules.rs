@@ -70,8 +70,6 @@ pub mod filesystem_recovery_context;
 ))]
 #[doc(hidden)]
 pub mod fixture_startup;
-#[cfg(any(feature = "ui", feature = "host"))]
-pub mod fixture_workspace;
 #[doc(hidden)]
 pub mod flock;
 pub mod fs_safety;
@@ -145,7 +143,6 @@ pub mod unified_diff;
 pub mod update;
 pub mod upgrade;
 pub mod work;
-pub mod worktree_branch;
 pub mod worktree_cleanup;
 pub mod worktree_content;
 #[cfg(any(feature = "ui", feature = "host"))]

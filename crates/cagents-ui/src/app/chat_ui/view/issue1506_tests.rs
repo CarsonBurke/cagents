@@ -31,6 +31,16 @@ fn child(id: &str, status: ToolStatus, waiting: bool) -> chat::Subagent {
     }
 }
 
+/// The daemon's judgment that a usage limit stops the conversation, which
+/// its tab and its own status both follow.
+fn judged_limit() -> Option<crate::agent_execution::directory::UsageLimit> {
+    Some(crate::agent_execution::directory::UsageLimit {
+        summary: "Claude limit reached".into(),
+        reset: None,
+        resets_at: None,
+    })
+}
+
 fn quota(reset: &str, request: &str) -> String {
     format!(
         "You've hit your limit · resets {reset} (America/Los_Angeles)\nAPI Error: 429\nrequest-id: {request}\nmodel: disposable-fixture"
@@ -447,10 +457,11 @@ fn a_usage_limited_main_conversation_marks_its_tab() {
     snapshot.error = Some(quota("1:30pm", "parent-tab"));
     snapshot.generation += 1;
     handle.publish_snapshot_for_test(snapshot);
+    runtime.usage_limit = judged_limit();
     runtime.refresh();
     assert_eq!(
         runtime.parent_tab_state(),
-        Some((Icon::UsageLimit, "Account limit reached".to_owned()))
+        Some((Icon::UsageLimit, "Stopped by a usage limit".to_owned()))
     );
 }
 
@@ -482,12 +493,13 @@ fn one_working_child_remains_in_the_footer_while_the_parent_waits_or_is_blocked(
     let (mut runtime, handle) = frame_cost::live_runtime(&[]);
     let mut snapshot = runtime.snapshot.as_ref().clone();
     snapshot.subagents = vec![child("only-worker", ToolStatus::Running, false)];
-    let mut publish = |snapshot: &mut chat::Snapshot| {
+    let publish_to = |runtime: &mut Runtime, snapshot: &mut chat::Snapshot| {
         snapshot.generation += 1;
         handle.publish_snapshot_for_test(snapshot.clone());
         runtime.refresh();
         runtime.conversation_status(false)
     };
+    let mut publish = |snapshot: &mut chat::Snapshot| publish_to(&mut runtime, snapshot);
     assert_eq!(
         publish(&mut snapshot),
         (Some(Icon::AgentWorking), "1 subagent working".into())
@@ -496,7 +508,7 @@ fn one_working_child_remains_in_the_footer_while_the_parent_waits_or_is_blocked(
     snapshot.waiting = true;
     let parent_and_child = (
         Some(Icon::AgentWorking),
-        "Waiting for you · 1 subagent working".to_owned(),
+        "Waiting for your input · 1 subagent working".to_owned(),
     );
     assert_eq!(publish(&mut snapshot), parent_and_child);
     snapshot.detail = "Background command completed".into();
@@ -520,12 +532,17 @@ fn one_working_child_remains_in_the_footer_while_the_parent_waits_or_is_blocked(
         )
     );
 
+    // A usage limit stops the parent while its child works on. The limit
+    // outranks the child's work, as it does on the tab; the child is named.
+    let question = snapshot.requests.pop().expect("the parent's question");
     snapshot.error = Some(quota("1:30pm", "single-child-parent"));
+    runtime.usage_limit = judged_limit();
+    let mut publish = |snapshot: &mut chat::Snapshot| publish_to(&mut runtime, snapshot);
     assert_eq!(
         publish(&mut snapshot),
         (
-            Some(Icon::AgentWorking),
-            "Account limit reached · 1 subagent working".into(),
+            Some(Icon::UsageLimit),
+            "Stopped by a usage limit · 1 subagent working".into(),
         )
     );
     snapshot.subagents[0].waiting = true;
@@ -533,16 +550,24 @@ fn one_working_child_remains_in_the_footer_while_the_parent_waits_or_is_blocked(
         publish(&mut snapshot),
         (
             Some(Icon::UsageLimit),
-            "Account limit reached · 1 subagent waiting".into(),
+            "Stopped by a usage limit · 1 subagent waiting".into(),
         )
     );
     snapshot.subagents[0].status = ToolStatus::Succeeded;
     snapshot.subagents[0].waiting = false;
     assert_eq!(
         publish(&mut snapshot),
-        (Some(Icon::UsageLimit), "Account limit reached".into())
+        (Some(Icon::UsageLimit), "Stopped by a usage limit".into())
+    );
+    // A question outranks the limit, as on the tab.
+    snapshot.requests.push(question);
+    assert_eq!(
+        publish(&mut snapshot),
+        (Some(Icon::Question), "Waiting for your answer".into())
     );
     snapshot.error = None;
+    runtime.usage_limit = None;
+    let mut publish = |snapshot: &mut chat::Snapshot| publish_to(&mut runtime, snapshot);
     for status in [
         ToolStatus::Succeeded,
         ToolStatus::Stopped,
@@ -582,11 +607,12 @@ fn mixed_blocked_waiting_and_working_children_do_not_hide_real_work_or_clear_par
         child("failed", ToolStatus::Failed, false),
     ];
     handle.publish_snapshot_for_test(snapshot.clone());
+    runtime.usage_limit = judged_limit();
     runtime.refresh();
     let (icon, status) = runtime.conversation_status(false);
-    assert_eq!(icon, Some(Icon::AgentWorking));
+    assert_eq!(icon, Some(Icon::UsageLimit), "as its tab marks it");
     for text in [
-        "Account limit reached",
+        "Stopped by a usage limit",
         "1 subagent working",
         "1 waiting",
         "1 failed:",
@@ -604,7 +630,7 @@ fn mixed_blocked_waiting_and_working_children_do_not_hide_real_work_or_clear_par
     runtime.refresh();
     let (icon, status) = runtime.conversation_status(false);
     assert_ne!(icon, Some(Icon::AgentWorking));
-    assert!(status.contains("Account limit reached"));
+    assert!(status.contains("Stopped by a usage limit"));
     assert!(!status.contains("working"));
 }
 
@@ -613,28 +639,44 @@ fn generic_local_error_does_not_mask_an_active_provider_failure_in_the_footer() 
     let local =
         "The image insertion point changed while loading. Attach the image again at the new caret.";
     let local_capacity = "overloaded_error: provider temporarily at capacity";
-    for (provider_error, label) in [
-        (quota("1:30pm", "snapshot-quota"), "Account limit reached"),
+    // A usage limit the daemon judges is said as its tab says it, ahead of
+    // any local failure; the others keep their precedence.
+    for (provider_error, label, limited) in [
+        (
+            quota("1:30pm", "snapshot-quota"),
+            "Stopped by a usage limit",
+            true,
+        ),
         (
             "authentication_error: invalid credentials".into(),
             "Sign-in required",
+            false,
         ),
-        ("connection reset by peer".into(), "Connection interrupted"),
+        (
+            "connection reset by peer".into(),
+            "Connection interrupted",
+            false,
+        ),
     ] {
+        let icon = Some(if limited {
+            Icon::UsageLimit
+        } else {
+            Icon::AgentWorking
+        });
         let (mut runtime, handle) = frame_cost::live_runtime(&[]);
         let mut snapshot = runtime.snapshot.as_ref().clone();
         snapshot.generation += 1;
         snapshot.error = Some(provider_error.clone());
         snapshot.subagents = vec![child("independent-worker", ToolStatus::Running, false)];
         runtime.error = Some(local.into());
+        if limited {
+            runtime.usage_limit = judged_limit();
+        }
         handle.publish_snapshot_for_test(snapshot.clone());
         runtime.refresh();
         assert_eq!(
             runtime.conversation_status(false),
-            (
-                Some(Icon::AgentWorking),
-                format!("{label} · 1 subagent working")
-            )
+            (icon, format!("{label} · 1 subagent working"))
         );
         let details: Vec<_> = runtime
             .failure_ui
@@ -651,10 +693,14 @@ fn generic_local_error_does_not_mask_an_active_provider_failure_in_the_footer() 
         runtime.reconcile_failure_ui();
         assert_eq!(
             runtime.conversation_status(false),
-            (
-                Some(Icon::AgentWorking),
-                "Provider at capacity · 1 subagent working".into(),
-            )
+            if limited {
+                (icon, format!("{label} · 1 subagent working"))
+            } else {
+                (
+                    Some(Icon::AgentWorking),
+                    "Provider at capacity · 1 subagent working".into(),
+                )
+            }
         );
         assert!(runtime.failure_ui.incidents.iter().any(|incident| {
             runtime.failure_details(&incident.key).as_deref() == Some(provider_error.as_str())
@@ -663,10 +709,7 @@ fn generic_local_error_does_not_mask_an_active_provider_failure_in_the_footer() 
         runtime.reconcile_failure_ui();
         assert_eq!(
             runtime.conversation_status(false),
-            (
-                Some(Icon::AgentWorking),
-                format!("{label} · 1 subagent working")
-            )
+            (icon, format!("{label} · 1 subagent working"))
         );
 
         // Clearing provider state must not promote a historical failure into
@@ -674,6 +717,8 @@ fn generic_local_error_does_not_mask_an_active_provider_failure_in_the_footer() 
         runtime.error = Some(local.into());
         snapshot.generation += 1;
         snapshot.error = None;
+        // The daemon judges a limit lifted once the provider stops reporting it.
+        runtime.usage_limit = None;
         handle.publish_snapshot_for_test(snapshot.clone());
         runtime.refresh();
         assert_eq!(

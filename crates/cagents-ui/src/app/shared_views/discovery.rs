@@ -1564,7 +1564,7 @@ mod tests {
 
     /// What a publication leaves of the state it writes, without operation
     /// identities.
-    fn publication_state(views: &State) -> impl PartialEq + std::fmt::Debug {
+    fn publication_state(views: &State) -> impl PartialEq + std::fmt::Debug + use<> {
         publication_state_without(views, &HashSet::new())
     }
 
@@ -1789,6 +1789,126 @@ mod tests {
         assert!(
             ambiguous < compared / 10,
             "{ambiguous} of {compared} differ"
+        );
+    }
+
+    #[test]
+    fn a_metadata_edge_reuses_a_settled_reconciled_publication() {
+        use crate::app::workspace_model_sync::{EdgeChanges, ModelUpdate};
+        use crate::workspace_model::{
+            ModelEdit,
+            delta::{EditEffects, ViewChanges},
+        };
+
+        let scale = Scale {
+            loose_terminals: 0,
+            ..SMALL
+        };
+        let (mut app, channels, _directory) = large_workspace(&scale);
+        let (tx, requests) = crate::app::workspace_model_sync::test_model_channel();
+        app.workspace_model_tx = tx;
+        let mut agent = crate::agent_execution::Agent::fixture_placed_in(channels[0]);
+        agent.spec.target.repository = app.workspace_model.channels[0].repository.clone();
+        let mut edge = |app: &mut Cagents, name: &str| {
+            agent.name = Some(name.to_owned());
+            let sequence = app.workspace_model.sequence + 1;
+            let identity = app.workspace_model.identity;
+            drop(
+                app.update(Message::WorkspaceModelObserved(ModelUpdate::Changed {
+                    sequence,
+                    edit: ModelEdit::AgentsChanged,
+                    changes: EdgeChanges {
+                        identity: Some(identity),
+                        effects: EditEffects {
+                            agents: vec![agent.clone()],
+                            ..EditEffects::default()
+                        },
+                        ..EdgeChanges::default()
+                    },
+                })),
+            );
+        };
+
+        app.persist();
+        settle_seeds(&mut app);
+        // Finish admissions before the pair. The agent has no session to
+        // mount, so its renames change only the registry's agent row.
+        while requests.try_recv().is_ok() {}
+        edge(&mut app, "warm up");
+        let _ = published(&requests);
+        assert!(app.shared_views.pending.is_empty());
+
+        app.shared_views.settled_publication = None;
+        edge(&mut app, "eager");
+        let revision = app.view_topology_revision();
+        assert!(app.reconciled_publication_still_holds(revision));
+        let expected = published(&requests);
+        let eager = publication_state(&app.shared_views);
+        let projections = app.shared_views.local_projection_count.get();
+        let reconciliations = app.shared_views.structural_pass_count.get();
+        edge(&mut app, "reuse");
+        assert_eq!(published(&requests), expected);
+        assert_eq!(publication_state(&app.shared_views), eager);
+        assert_eq!(
+            app.shared_views.structural_pass_count.get(),
+            reconciliations + 1,
+            "the model edge still reconciles"
+        );
+        assert_eq!(
+            app.shared_views.local_projection_count.get(),
+            projections,
+            "the complete reconciliation reuses its publication"
+        );
+
+        // A scoped read may advance a view at the same registry watermark.
+        // Receipt processing must still take the new canonical baseline.
+        let mut view = app.workspace_model.views[0].clone();
+        view.revision += 1;
+        view.panes[0].width_fraction = 0.65;
+        let sequence = app.workspace_model.sequence;
+        let identity = app.workspace_model.identity;
+        drop(
+            app.update(Message::WorkspaceModelObserved(ModelUpdate::Changed {
+                sequence,
+                edit: ModelEdit::AgentsChanged,
+                changes: EdgeChanges {
+                    identity: Some(identity),
+                    views: ViewChanges {
+                        sequence,
+                        views: vec![view.clone()],
+                        ..ViewChanges::default()
+                    },
+                    ..EdgeChanges::default()
+                },
+            })),
+        );
+        assert_eq!(app.workspace_model.views[0], view);
+        assert_eq!(
+            app.card_state(view.panes[0].id).unwrap().width_fraction,
+            view.panes[0].width_fraction
+        );
+        assert!(app.shared_views.local_projection_count.get() > projections);
+        assert_eq!(published(&requests), expected);
+
+        edge(&mut app, "settle the canonical resize");
+        let revision = app.view_topology_revision();
+        assert!(app.reconciled_publication_still_holds(revision));
+        let before = view.panes[0].clone();
+        let mut pane = before.clone();
+        pane.title = "Rename awaiting its receipt".into();
+        let operation = uuid::Uuid::new_v4();
+        app.shared_views
+            .pending
+            .push((operation, view.scope, Change::Update { before, pane }));
+        let projections = app.shared_views.local_projection_count.get();
+        edge(&mut app, "while the rename is pending");
+        assert!(app.shared_views.local_projection_count.get() > projections);
+        assert!(
+            app.shared_views
+                .pending
+                .iter()
+                .any(|(id, _, _)| *id == operation),
+            "the originating operation still waits for its receipt"
         );
     }
 

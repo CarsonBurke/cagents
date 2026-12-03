@@ -826,7 +826,7 @@ fn resident_transcript_names() -> Result<HashSet<String>, String> {
     if crate::device::is_remote() {
         return Err("this window's terminals run on a remote device".into());
     }
-    let socket = crate::terminal::ipc::daemon_socket_path().map_err(|error| error.to_string())?;
+    let socket = cagents::terminal::ipc::daemon_socket_path().map_err(|error| error.to_string())?;
     let mut client =
         crate::control::ControlClient::connect(&socket).map_err(|error| error.to_string())?;
     let resident = client

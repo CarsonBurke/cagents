@@ -140,6 +140,18 @@ pub(super) struct Session {
     names: HashSet<String>,
 }
 
+impl Runtime {
+    pub(super) fn has_deferred_dictation_send(&self) -> bool {
+        matches!(&self.dictation, Some(Pane::Session(session)) if session.send.is_some())
+    }
+
+    pub(super) fn cancel_deferred_dictation_send(&mut self) {
+        if let Some(Pane::Session(session)) = &mut self.dictation {
+            session.send = None;
+        }
+    }
+}
+
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum Phase {
     /// The microphone is opening.
@@ -263,8 +275,7 @@ impl Runtime {
         ) else {
             return;
         };
-        self.attachment_inserts.track_edit(&change);
-        self.attachment_inserts.cancel_invalid();
+        self.mutate_attachment_draft(draft_input::Mutation::Text(&change));
         self.scan_for_file_mentions = true;
         self.refresh_reference_counts();
         let undo_change = change.clone();
@@ -354,8 +365,7 @@ impl Runtime {
         );
         if let Some(change) = attachment_draft::edit(&mut self.composer, text_editor::Edit::Delete)
         {
-            self.attachment_inserts.track_edit(&change);
-            self.attachment_inserts.cancel_invalid();
+            self.mutate_attachment_draft(draft_input::Mutation::Text(&change));
             // Discarding is a step too, so undo brings the words back.
             self.composer_undo.record(
                 change,

@@ -168,7 +168,10 @@ class IncrementalLinkRecovery(unittest.TestCase):
         )
 
     def test_undefined_symbol_retries_only_the_failed_incremental_unit(self):
-        result = self.compile()
+        journal = self.slot / f"lease-phases-{'b' * 32}.jsonl"
+        journal.touch(mode=0o600)
+        result = self.compile(environment={"CAGENTS_BUILD_LEASE_PHASES": str(journal),
+                                           "CARGO_PKG_NAME": "fixture", "CARGO_PKG_VERSION": "1.0.0"})
         self.assertEqual(result.returncode, 0, result.stderr)
         self.assertEqual(result.stdout.splitlines(), ["wrapper: cargo-incremental-retry.py",
                                                        "compiled with cached state", "compiled with fresh state"])
@@ -178,6 +181,9 @@ class IncrementalLinkRecovery(unittest.TestCase):
         self.assertTrue(self.same_name.exists())
         (evicted,) = (self.slot / "evicted").iterdir()
         self.assertTrue(evicted.name.endswith(self.cache.name))
+        units = [row for line in journal.read_text().splitlines()
+                 if (row := json.loads(line))[0] == "compiler"]
+        self.assertEqual([unit[1:4] for unit in units], [["fixture", "1.0.0", "lib"]] * 2)
 
     def test_a_second_undefined_symbol_failure_is_returned_without_another_retry(self):
         warning = json.dumps({"level": "warning", "message": "fixture warning"})
@@ -242,6 +248,173 @@ class IncrementalLinkRecovery(unittest.TestCase):
         result = self.compile(flags=("--config", 'build.rustc-wrapper="/bin/true"'))
         self.assertIn("wrapper: none", result.stdout)
         self.assertTrue(self.cache.exists())
+
+
+class MetadataShadow(unittest.TestCase):
+    def setUp(self):
+        temporary = tempfile.TemporaryDirectory(prefix="cagents-metadata-shadow-", dir="/var/tmp")
+        self.addCleanup(temporary.cleanup)
+        self.root = Path(temporary.name)
+        self.rustc = self.root / "rustc"
+        self.rustc.write_text(textwrap.dedent(f"""\
+            #!{sys.executable}
+            import json, os, sys
+            from pathlib import Path
+            args = sys.argv[1:]
+            out = Path(args[args.index("--out-dir") + 1])
+            crate = args[args.index("--crate-name") + 1]
+            print("compiler stdout")
+            print(os.getenv("FIXTURE_WARNING", "compiler stderr"), file=sys.stderr)
+            if os.getenv("FIXTURE_FAILURE"):
+                sys.exit(9)
+            if not os.getenv("FIXTURE_SKIP_OUTPUT"):
+                dep = out / (crate + "-0123.d")
+                artifact = out / ("lib" + crate + "-0123.rmeta")
+                inputs = ["crates/cagents-git-watch/src/lib.rs", "included.rs"]
+                if os.getenv("FIXTURE_BAD_DEP_INFO"):
+                    inputs.append(os.getenv("FIXTURE_BAD_DEP_INFO"))
+                dependencies = " ".join(inputs)
+                dep.write_text(f"{{dep}}: {{dependencies}}\\n{{artifact}}: {{dependencies}}\\n\\n"
+                               + "".join(f"{{name}}:\\n" for name in inputs)
+                               + "# env-dep:CAGENTS_CHECKOUT_ROOT=" + os.environ["CAGENTS_CHECKOUT_ROOT"]
+                               + "\\n# env-dep:FIXTURE_TRACKED\\n")
+                artifact.write_text(os.getenv("FIXTURE_METADATA", "metadata bytes"))
+                if "--json=artifacts" in args:
+                    print(json.dumps({{"$message_type": "artifact", "artifact": str(artifact),
+                                      "emit": "metadata"}}), file=sys.stderr)
+            """))
+        self.rustc.chmod(0o700)
+
+    def slot(self, name):
+        slot = self.root / name
+        manifest = slot / "src/crates/cagents-git-watch"
+        (manifest / "src").mkdir(parents=True)
+        (manifest / "src/lib.rs").write_text('include!("../../../included.rs");')
+        (slot / "src/included.rs").write_text("const INPUT: i32 = 1;")
+        out = slot / "build/debug/deps"
+        out.mkdir(parents=True)
+        (out / "libcagents-abc.rmeta").write_text("dependency bytes")
+        return slot
+
+    def compile(self, slot, *, flags=(), overrides=None, crate="cagents_git_watch"):
+        source = slot / "src"
+        manifest = str(source / "crates/cagents-git-watch")
+        build = slot / "build"
+        out = build / "debug/deps"
+        env = os.environ | {
+            "CAGENTS_METADATA_SHADOW": "1",
+            "CAGENTS_OFFLOAD_SLOT": str(slot),
+            "CAGENTS_BUILD_OFFLOAD_BUILD_DIR": str(build),
+            "CAGENTS_BUILD_OFFLOAD_WORKSPACE_DIRS": json.dumps([manifest]),
+            "CARGO_MANIFEST_DIR": manifest, "CAGENTS_CHECKOUT_ROOT": str(source),
+            "FIXTURE_PRIVATE": "private-fixture-value",
+        } | (overrides or {})
+        return subprocess.run(
+            [str(ROOT / "scripts/cargo-incremental-retry.py"), str(self.rustc),
+             "--crate-name", crate, "--emit=dep-info,metadata", "--crate-type", "lib",
+             "--out-dir", str(out), "-C", f"incremental={build / 'debug/incremental'}",
+             "-Cextra-filename=-0123", "--extern", f"cagents={out / 'libcagents-abc.rmeta'}", *flags],
+            cwd=source, env=env, capture_output=True, text=True, timeout=HANG_GUARD,
+        )
+
+    def records(self, slot):
+        return [json.loads(line) for line in (slot / "metadata-shadow.jsonl").read_text().splitlines()]
+
+    def test_opt_in_preserves_output_and_compares_two_slots_without_serving_a_hit(self):
+        first = self.slot("slot-0")
+        second = self.slot("slot-1")
+        flags = ("--json=artifacts",)
+        forwarded = []
+        for slot in (first, second):
+            disabled = self.compile(slot, flags=flags, overrides={"CAGENTS_METADATA_SHADOW": "0"})
+            self.assertEqual(disabled.returncode, 0, disabled.stderr)
+            self.assertFalse((slot / "metadata-shadow.jsonl").exists())
+            result = self.compile(slot, flags=flags)
+            self.assertEqual((result.returncode, result.stdout, result.stderr),
+                             (0, disabled.stdout, disabled.stderr))
+            forwarded.append(result.stderr)
+            self.assertEqual((slot / "metadata-shadow.jsonl").stat().st_mode & 0o777, 0o600)
+            self.assertNotIn("private-fixture-value", (slot / "metadata-shadow.jsonl").read_text())
+        (left,), (right,) = self.records(first), self.records(second)
+        self.assertNotEqual(*forwarded)
+        self.assertEqual(left["unproven_candidate"], right["unproven_candidate"])
+        self.assertEqual(left["rmeta"], right["rmeta"])
+        self.assertEqual(left["diagnostics"], right["diagnostics"])
+        self.assertNotEqual(left["ordered_flags"], right["ordered_flags"])
+        self.assertNotEqual(left["tracked_environment"], right["tracked_environment"])
+        self.assertNotEqual(left["full_environment"], right["full_environment"])
+        changed = self.compile(second, flags=flags, overrides={"FIXTURE_WARNING": "new warning",
+                                                               "FIXTURE_METADATA": "different metadata"})
+        self.assertEqual(changed.stderr.splitlines()[0], "new warning")
+        observed = self.records(second)[1]
+        self.assertEqual(right["unproven_candidate"], observed["unproven_candidate"])
+        self.assertNotEqual(right["full_environment"], observed["full_environment"])
+        self.assertNotEqual(right["rmeta"], observed["rmeta"])
+        self.assertNotEqual(right["diagnostics"], observed["diagnostics"])
+
+    def test_candidate_changes_when_same_named_sources_or_dependencies_change(self):
+        slot = self.slot("slot-0")
+        self.assertEqual(self.compile(slot).returncode, 0)
+        (slot / "src/included.rs").write_text("const INPUT: i32 = 2;")
+        self.assertEqual(self.compile(slot).returncode, 0)
+        (slot / "build/debug/deps/libcagents-abc.rmeta").write_text("changed dependency bytes")
+        self.assertEqual(self.compile(slot).returncode, 0)
+        original, source_changed, dependency_changed = self.records(slot)
+        self.assertNotEqual(original["dep_info_inputs"], source_changed["dep_info_inputs"])
+        self.assertNotEqual(original["unproven_candidate"], source_changed["unproven_candidate"])
+        self.assertNotEqual(source_changed["externs"], dependency_changed["externs"])
+        self.assertNotEqual(source_changed["unproven_candidate"], dependency_changed["unproven_candidate"])
+
+    def test_unsupported_or_stale_evidence_does_not_change_compiler_exit(self):
+        slot = self.slot("slot-0")
+        baseline = self.compile(slot)
+        self.assertEqual(baseline.returncode, 0, baseline.stderr)
+        for options in ({"crate": "other"}, {"flags": ("--test",)},
+                        {"overrides": {"FIXTURE_SKIP_OUTPUT": "1"}},
+                        {"overrides": {"FIXTURE_BAD_DEP_INFO": "invalid\\ path"}},
+                        {"overrides": {"FIXTURE_BAD_DEP_INFO": "../rustc"}},
+                        {"overrides": {"FIXTURE_TRACKED": "not recorded by the compiler"}}):
+            with self.subTest(options=options):
+                result = self.compile(slot, **options)
+                self.assertEqual((result.returncode, result.stdout, result.stderr),
+                                 (0, baseline.stdout, baseline.stderr))
+                self.assertEqual(len(self.records(slot)), 1)
+        self.assertEqual(self.compile(slot, overrides={"FIXTURE_FAILURE": "1"}).returncode, 9)
+        self.assertEqual(len(self.records(slot)), 1)
+
+    def test_evidence_journal_is_bounded_and_nonblocking(self):
+        slot = self.slot("slot-0")
+        self.assertEqual(self.compile(slot).returncode, 0)
+        journal = slot / "metadata-shadow.jsonl"
+        with journal.open("r+b") as held:
+            fcntl.flock(held, fcntl.LOCK_EX)
+            self.assertEqual(self.compile(slot).returncode, 0)
+            self.assertEqual(len(self.records(slot)), 1)
+            held.truncate(1024 * 1024)
+        self.assertEqual(self.compile(slot).returncode, 0)
+        self.assertEqual(journal.stat().st_size, 1024 * 1024)
+
+    def test_macro_and_oversized_externs_skip_observation(self):
+        slot = self.slot("slot-0")
+        out = slot / "build/debug/deps"
+        macro = out / "libmacro-abc.so"
+        macro.write_text("macro fixture")
+        result = self.compile(slot, flags=("--extern", f"macro={macro}"))
+        self.assertEqual(result.returncode, 0, result.stderr)
+        with (out / "libcagents-abc.rmeta").open("r+b") as sparse:
+            sparse.truncate(128 * 1024 * 1024 + 1)
+        result = self.compile(slot)
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertFalse((slot / "metadata-shadow.jsonl").exists())
+
+    def test_journal_never_follows_a_symlink(self):
+        slot = self.slot("slot-0")
+        fixture = self.root / "private"
+        fixture.write_text("original bytes")
+        fixture.chmod(0o600)
+        (slot / "metadata-shadow.jsonl").symlink_to(fixture)
+        self.assertEqual(self.compile(slot).returncode, 0)
+        self.assertEqual(fixture.read_text(), "original bytes")
 
 
 class ThroughAMiseShim(unittest.TestCase):
@@ -347,7 +520,7 @@ class InstalledGateSync(unittest.TestCase):
     """A gate change merged into main is installed by the next gate run."""
 
     files = ("cargo-gate", "build-host", "cargo-gate-command.py", "cargo-gate-sync.py",
-             "cargo-host-test-helper.py", "cargo_artifacts.py", "cargo_build_layout.py",
+             "cargo-host-test-helper.py", "cargo_artifacts.py", "cargo_build_layout.py", "cargo_lease_timing.py",
              "cargo-gate-rustc-guard", "cargo-incremental-retry.py", "cargo-offload", "git_ancestry.py", "memory-capped",
              "offload_client.py", "native_slots.py",
              "seed-build-dir", "build-disk-guard", "prune-build-dirs", "install-cargo-gate")
@@ -1815,7 +1988,8 @@ class PreflightCancellation(unittest.TestCase):
 
     def install_offload(self):
         # The real router, with the helper it reads beside itself.
-        for name in ("cargo-offload", "git_ancestry.py", "offload_client.py", "native_slots.py", "cargo_build_layout.py"):
+        for name in ("cargo-offload", "git_ancestry.py", "offload_client.py", "native_slots.py", "cargo_build_layout.py",
+                     "cargo_lease_timing.py"):
             shutil.copy2(ROOT / "scripts" / name, self.root / name)
 
     def test_read_only_cargo_queries_skip_build_preflight_and_admission(self):

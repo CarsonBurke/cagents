@@ -162,6 +162,11 @@ class BuildHostFixture(unittest.TestCase):
                 self.fail(f"timed out waiting for {label}")
             time.sleep(0.01)
 
+    def assert_waiting_for_share(self, build):
+        ready, _, _ = select.select([build.stderr], [], [], HANG_GUARD)
+        self.assertTrue(ready, "timed out waiting for the build to queue")
+        self.assertIn(f"waiting for 1 of the {self.slots} build memory shares", build.stderr.readline())
+
     def start(self, kind, *arguments, env=None):
         return self.scope.popen([str(self.build_host), kind, *arguments], env=env or self.env,
                                 cwd=self.root, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True)
@@ -202,6 +207,23 @@ class Admission(BuildHostFixture):
         self.assertEqual(status, 0, stderr)
         self.assertNotIn("waiting", stderr)
         self.assertFalse(any(self.is_locked(self.share(index)) for index in range(self.slots)))
+
+    def test_blocking_share_admission_is_recorded_separately_from_cargo(self):
+        shutil.copy2(ROOT / "scripts/cargo_lease_timing.py", self.build_host.parent)
+        journal = self.root / f"lease-phases-{'a' * 32}.jsonl"
+        journal.touch(mode=0o600)
+        held = [self.hold(self.share(index)) for index in range(self.slots)]
+        build = self.start("cargo", "--", str(self.cargo), "test",
+                           env=self.env | {"CAGENTS_BUILD_LEASE_PHASES": str(journal), "CAGENTS_BUILD_PROBE": "0"})
+        self.assert_waiting_for_share(build)
+        self.assertEqual(journal.read_bytes(), b"")
+        self.assertEqual(self.calls(), [])
+        held[0].close()
+        status, _, stderr = self.finish(build)
+        self.assertEqual(status, 0, stderr)
+        records = dict(json.loads(line) for line in journal.read_text().splitlines())
+        self.assertEqual(set(records), {"share_wait_ms", "build_ms", "run_started_ns"})
+        self.assertGreaterEqual(records["share_wait_ms"], 0)
 
     def test_a_build_needing_two_waits_while_one_is_free_and_starts_when_freed(self):
         first, second = self.hold(self.share(0)), self.hold(self.share(1))
@@ -379,19 +401,18 @@ class ReadOnlyLocks(BuildHostFixture):
         self.assertEqual(status, 0, stderr)
         self.hold_read_only(self.share(1))
         waiting = self.held_build("waiting", 1)
-        time.sleep(0.4)
+        self.assert_waiting_for_share(waiting)
         self.assertFalse(self.started("waiting"), "both shares were held read-only")
         self.holders.pop().close()
         self.wait_for(lambda: self.started("waiting"), "the build after its share freed")
         status, _stdout, stderr = self.finish(waiting, "waiting")
         self.assertEqual(status, 0, stderr)
-        self.assertIn("waiting for 1 of the 2 build memory shares", stderr)
 
     def test_a_share_whose_lock_cannot_be_created_is_passed_over(self):
         self.read_only(self.share(0), f"{self.lock}.queue")
         self.hold_read_only(self.share(0))
         build = self.held_build("build", 1)
-        time.sleep(0.4)
+        self.assert_waiting_for_share(build)
         self.assertFalse(self.started("build"), "the share that exists was held")
         self.holders.pop().close()
         self.wait_for(lambda: self.started("build"), "the build after its share freed")
@@ -805,12 +826,9 @@ class Probing(BuildHostFixture):
         self.others = [self.hold(self.share(index)) for index in range(self.slots)]
 
     def queued(self, build):
-        """Waits until `build` is in the queue for shares and has stayed
-        there, past the moment a probe would have run."""
-        queue = f"{self.lock}.queue"
-        self.wait_for(lambda: self.is_locked(queue), "the build to queue")
-        time.sleep(0.5)
-        self.assertTrue(self.is_locked(queue) and build.poll() is None, "the build left the queue")
+        """Waits for the blocking admission after any probe has finished."""
+        self.assert_waiting_for_share(build)
+        self.assertTrue(self.is_locked(f"{self.lock}.queue") and build.poll() is None, "the build left the queue")
 
     def free_shares(self):
         for holder in self.others:
@@ -845,20 +863,19 @@ class Probing(BuildHostFixture):
     def test_a_build_that_compiles_waits_for_its_shares_and_builds_again(self):
         build = self.start("cargo", "--", str(self.cargo), "build",
                            env=self.env | {"FIXTURE_COMPILE": "1", "FIXTURE_SAY": "built"})
-        self.wait_for(lambda: len(self.calls()) == 1, "the probe")
         self.queued(build)
         [probe] = self.calls()
         self.assertIsNotNone(probe["environment"]["CAGENTS_BUILD_PROBE_DIRECTORY"])
-        self.free_shares()
+        # The queued build can acquire only the first share. The fixture still holds the second.
+        self.others[0].close()
         status, stdout, stderr = self.finish(build)
         self.assertEqual(status, 0, stderr)
         [_, admitted] = self.calls()
-        self.assertEqual(admitted["held"], [0])
+        self.assertEqual(admitted["held"], [0, 1])
         self.assertIsNone(admitted["environment"]["CAGENTS_BUILD_PROBE_DIRECTORY"])
         self.assertIsNone(admitted["environment"]["RUSTC_WRAPPER"])
         # Only the admitted build's output shows.
         self.assertEqual(stdout, "out built\n")
-        self.assertIn("waiting for 1 of the 2 build memory shares", stderr)
         self.assertEqual(stderr.count("err built"), 1)
 
     def test_queries_reach_the_compiler_through_the_callers_wrapper(self):
@@ -896,10 +913,11 @@ class Probing(BuildHostFixture):
         build = self.start("cargo", "--", str(self.cargo), "check")
         self.queued(build)
         self.assertEqual(self.calls(), [])
-        self.free_shares()
+        self.others[0].close()
         status, _stdout, stderr = self.finish(build)
         self.assertEqual(status, 0, stderr)
-        self.assertEqual(self.calls()[0]["held"], [0])
+        [admitted] = self.calls()
+        self.assertEqual(admitted["held"], [0, 1])
 
     def test_probing_can_be_turned_off(self):
         build = self.start("cargo", "--", str(self.cargo), "check", env=self.env | {"CAGENTS_BUILD_PROBE": "0"})
@@ -1428,6 +1446,10 @@ class Jobserver(unittest.TestCase):
         return (waiting(jobservers[0].pool),
                 [waiting(j.give) + waiting(j.back) + j.client.held for j in jobservers])
 
+    def sweep_at(self, jobserver, now):
+        with unittest.mock.patch.object(build_host.time, "monotonic", return_value=now):
+            jobserver.sweep()
+
     def test_the_first_build_fills_the_pool_and_gets_pipes_of_its_own(self):
         jobserver = self.join()
         self.wait_for(lambda: jobserver.taken == 1 and waiting(jobserver.give) == 1, "a token in its pipe")
@@ -1446,9 +1468,7 @@ class Jobserver(unittest.TestCase):
     def test_a_build_gets_more_as_it_takes_them_and_what_it_gives_back_goes_to_the_pool(self):
         jobserver = self.join()
         self.take(jobserver, self.TOKENS)
-        # The stocker counts a token after writing it, so the build can hold
-        # the last ones before it has counted them.
-        self.wait_for(lambda: jobserver.taken == self.TOKENS, "every token counted as taken")
+        self.assertEqual(jobserver.taken, self.TOKENS)
         self.give_back(jobserver, 3)
         self.wait_for(lambda: jobserver.taken < self.TOKENS, "the returned tokens to go back")
         self.settle(jobserver)
@@ -1550,6 +1570,77 @@ class Jobserver(unittest.TestCase):
         self.assertEqual(os.listdir(self.directory / "builds"), [Path(second.record_path).name])
         self.settle(second)
         self.assertEqual(waiting(second.pool) + waiting(second.give), self.TOKENS)
+
+    def test_a_persistent_pool_shortfall_is_restored_once(self):
+        first, second = self.join(), self.join()
+        self.wait_for(lambda: waiting(first.give) == waiting(second.give) == 1,
+                      "both idle builds to reserve one token")
+        self.settle(first, second)
+        self.assertGreaterEqual(waiting(first.pool), 1)
+        # This is the fixture's private pool. Simulate a token being lost.
+        self.assertEqual(os.read(first.pool, 1), b"+")
+        before = waiting(first.pool)
+        self.sweep_at(first, 10.0)
+        self.sweep_at(second, 10.0)
+        self.sweep_at(first, 10.5)
+        self.assertEqual(waiting(first.pool), before)
+        self.sweep_at(second, 11.0)
+        self.sweep_at(first, 11.0)
+        self.assertEqual(waiting(first.pool), before + 1)
+        self.assertEqual(waiting(first.pool) + sum(self.counts(first, second)[1]), self.TOKENS)
+
+    def test_repair_waits_for_a_legacy_build_to_leave(self):
+        jobserver = self.join()
+        self.settle(jobserver)
+        with (self.directory / "builds" / "legacy").open("wb") as legacy:
+            legacy.write(b"0".ljust(20) + b"0")
+            legacy.flush()
+            fcntl.flock(legacy, fcntl.LOCK_EX)
+            self.assertEqual(os.read(jobserver.pool, 1), b"+")
+            before = waiting(jobserver.pool)
+            self.sweep_at(jobserver, 10.0)
+            self.sweep_at(jobserver, 12.0)
+            self.assertEqual(waiting(jobserver.pool), before)
+        self.sweep_at(jobserver, 13.0)
+        self.assertEqual(waiting(jobserver.pool), before)
+        self.sweep_at(jobserver, 14.0)
+        self.assertEqual(waiting(jobserver.pool), before + 1)
+
+    def test_a_legacy_initialized_pool_cannot_supply_a_repair_budget(self):
+        legacy = self.join()
+        self.settle(legacy)
+        # Model the record an older gate leaves after initializing the pool.
+        os.ftruncate(legacy.record, 21)
+        jobserver = self.join()
+        self.settle(jobserver)
+        self.assertFalse(jobserver.known_budget)
+        legacy.close()
+        self.assertEqual(os.read(jobserver.pool, 1), b"+")
+        before = waiting(jobserver.pool)
+        self.sweep_at(jobserver, 10.0)
+        self.sweep_at(jobserver, 12.0)
+        self.assertEqual(waiting(jobserver.pool), before)
+
+    def test_a_dead_record_cannot_refund_tokens_already_in_the_pool(self):
+        jobserver = self.join()
+        self.settle(jobserver)
+        (self.directory / "builds" / "legacy").write_bytes(b"1".ljust(20) + b"0")
+        self.sweep_at(jobserver, 10.0)
+        self.assertEqual(waiting(jobserver.pool) + sum(self.counts(jobserver)[1]), self.TOKENS)
+
+    def test_an_interrupted_return_leaves_a_shortfall_and_no_duplicate_refund(self):
+        survivor, jobserver = self.join(), self.join()
+        self.take(jobserver, 1)
+        self.settle(survivor, jobserver)
+        self.give_back(jobserver, 1)
+        with jobserver.serialized(), unittest.mock.patch.object(build_host.os, "write", side_effect=OSError):
+            with self.assertRaises(OSError):
+                jobserver.refund(jobserver.back, 1)
+        jobserver.close()
+        self.sweep_at(survivor, 10.0)
+        self.assertEqual(waiting(survivor.pool) + sum(self.counts(survivor)[1]), self.TOKENS - 1)
+        self.sweep_at(survivor, 11.0)
+        self.assertEqual(waiting(survivor.pool) + sum(self.counts(survivor)[1]), self.TOKENS)
 
     def test_a_pool_that_is_not_a_pipe_is_not_joined(self):
         (self.directory / "pool").write_text("")

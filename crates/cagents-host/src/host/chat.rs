@@ -75,6 +75,8 @@ use crate::{
 };
 pub(super) use native_cleanup::{NativeClose, close_retained as close_retained_native};
 pub(super) use native_recovery::AdoptionFailures;
+#[cfg(target_os = "linux")]
+pub(in crate::host) use native_recovery::reconcile_reopened_authority;
 pub(super) use native_recovery::restore_orphaned_native;
 pub(super) use native_recovery::restore_orphaned_native_preserving;
 use std::{
@@ -2969,7 +2971,7 @@ fn start_publishing(
     let mut resume_environment = None;
     if let Some((original, Some(mode))) = direct_resume {
         let mut launch = recorded_process_launch.clone();
-        if !chat::apply_acp_permission_mode(&mut launch.recipe, launch.provider, mode) {
+        if !chat::apply_native_permission_mode(&mut launch.recipe, launch.provider, mode) {
             return Err(unavailable(
                 "The stopped conversation's permission mode cannot be restored.",
             ));
@@ -3134,6 +3136,13 @@ fn start_publishing(
         chat::protocol::codex::create_with_listener_for_start(&process_launch, owned_socket)
     } else if source.is_some() {
         chat::protocol::create_for_terminal_handoff(&process_launch)
+    } else if process_launch.provider == Provider::Antigravity
+        && direct_resume.is_none()
+        && (restart_launch.is_some() || requested_source.proof.as_ref() == Some(&allocator))
+    {
+        // A saved card still carries its immutable original launch. An
+        // exact restart uses its later confirmed permission mode instead.
+        chat::protocol::create_for_antigravity_restart(&process_launch)
     } else {
         chat::protocol::create_for_start(&process_launch)
     }
@@ -4657,12 +4666,47 @@ enum ResumeExecution {
     Reopened(uuid::Uuid),
 }
 
-fn terminal_handoff_source_closed() -> ProtocolError {
+fn terminal_handoff_source_closed(provider: Provider) -> ProtocolError {
     ProtocolError::new(
         ProtocolErrorCode::TerminalHandoffSourceClosed,
-        "Muse stopped during the switch because the terminal cannot use its current permission mode. Resume the conversation in chat to continue.",
+        format!(
+            "{} stopped during the switch because the terminal cannot use its current permission mode. Resume the conversation in chat to continue.",
+            provider.label(),
+        ),
         false,
     )
+}
+
+/// A handoff uses the native actor's execution environment, with the paired
+/// cagents path prepended by the terminal worker. Check before ending the
+/// actor so an older agy can leave the conversation usable in chat.
+fn check_antigravity_terminal_permissions(
+    recipe: &crate::model::LaunchRecipe,
+    environment: &crate::terminal_ipc::ChatExecutionEnvironment,
+) -> Result<bool, &'static str> {
+    use crate::agent::antigravity::{
+        check_terminal_permission_support, terminal_permission_override,
+    };
+    if Provider::from_program(&recipe.program) != Some(Provider::Antigravity)
+        || terminal_permission_override(&recipe.arguments).is_none()
+    {
+        return Ok(false);
+    }
+    let value = |name| {
+        (!recipe.unset_environment.contains(name))
+            .then(|| environment.0.get(name).map(String::as_str))
+            .flatten()
+    };
+    let path = crate::agent_execution::bundled::matched_path(value("PATH"));
+    check_terminal_permission_support(
+        &recipe.program,
+        &recipe.working_directory,
+        path.as_deref()
+            .or_else(|| value("PATH"))
+            .map(std::ffi::OsStr::new),
+        value("HOME").map(std::ffi::OsStr::new),
+    )?;
+    Ok(true)
 }
 
 /// Everything [`recover_account`] checks before it changes anything. An
@@ -5317,9 +5361,70 @@ pub(super) fn process(
     client: ClientId,
     request: ClientRequest,
 ) -> Result<ServerResponse, ProtocolError> {
+    #[cfg(target_os = "linux")]
+    if let ClientRequest::ChatCommand { chat_id, command }
+    | ClientRequest::ChatDeliver {
+        chat_id, command, ..
+    } = &request
+        && defer_interactive_claim(host, client, *chat_id, command)
+    {
+        return process_inner(host, client, request);
+    }
     super::agent_execution::interactive(host, client, request, |request| {
         process_inner(host, client, request)
     })
+}
+
+#[cfg(target_os = "linux")]
+fn defer_interactive_claim(
+    host: &SharedHost,
+    client: ClientId,
+    chat: TerminalId,
+    command: &crate::chat::Command,
+) -> bool {
+    let (instance, handle, provider) = {
+        let state = host.lock().unwrap_or_else(|p| p.into_inner());
+        if !input_has_deferred_authority(&state, client, chat) {
+            return false;
+        }
+        let record = &state.chats[&chat];
+        (
+            record.execution_instance,
+            record.handle.clone(),
+            record.session.launch.provider,
+        )
+    };
+    if !super::agent_execution::claims_deferred_interaction(host, &handle, provider, command) {
+        return true;
+    }
+    // The normal path claims before sending. This one records that same
+    // intention against the exact attachment, without queueing the command.
+    let mut state = host.lock().unwrap_or_else(|p| p.into_inner());
+    if !input_has_deferred_authority(&state, client, chat)
+        || state.workspace_deferred_native.get(&chat) != Some(&instance)
+    {
+        return false;
+    }
+    state.workspace_deferred_interaction.insert(chat, instance);
+    true
+}
+
+fn input_has_deferred_authority(state: &HostState, client: ClientId, chat: TerminalId) -> bool {
+    #[cfg(target_os = "linux")]
+    {
+        client != super::agent_execution::EXECUTION_CLIENT
+            && !state.agent_clients.contains_key(&client)
+            && state.chats.get(&chat).is_some_and(|record| {
+                state.workspace_deferred_native.get(&chat) == Some(&record.execution_instance)
+                    && record.subscribers.contains_key(&client)
+                    && record.session.proof.as_ref() == Some(state.proof())
+            })
+    }
+    #[cfg(not(target_os = "linux"))]
+    {
+        let _ = (state, client, chat);
+        false
+    }
 }
 
 pub(super) fn read_presentation(
@@ -5382,16 +5487,19 @@ fn chat_command(
 ) -> Result<ServerResponse, ProtocolError> {
     let gives_work = command.gives_work();
     let delivery = delivery.filter(|_| gives_work);
-    let (handle, deliveries, registry) = {
+    let (handle, deliveries, registry, reopening) = {
         let state = host.lock().unwrap_or_else(|p| p.into_inner());
         if state.shutting_down {
             return Err(unavailable("Daemon is shutting down"));
         }
         let handle = attached(&state, client, chat_id)?.handle.clone();
         let deliveries = delivery.and_then(|_| state.chat_deliveries.clone());
+        let reopening = input_has_deferred_authority(&state, client, chat_id);
         let registry = delivery.and_then(|_| state.execution_registry.clone());
-        (handle, deliveries, registry)
+        (handle, deliveries, registry, reopening)
     };
+    #[cfg(not(target_os = "linux"))]
+    let _ = reopening;
     if let crate::chat::Command::ReadTextCopy { source, offset } = &command {
         let page = handle.text_copy(source, *offset).map_err(unavailable)?;
         return Ok(ServerResponse::ChatTextCopy { chat_id, page });
@@ -5416,16 +5524,24 @@ fn chat_command(
         let deliveries = deliveries.ok_or_else(|| unavailable(DELIVERY_NOT_SENT))?;
         // Explicit resume can allocate a new chat ID for the same lineage.
         // Look it up outside the host lock, just like the ledger writes.
-        let registry = registry.ok_or_else(|| unavailable(DELIVERY_NOT_SENT))?;
-        let lineage = registry
-            .lock()
-            .unwrap_or_else(|p| p.into_inner())
-            .session_lineage(chat_id)
-            .map_err(|error| {
-                tracing::error!(%chat_id, %error, "cannot read the message delivery lineage");
-                unavailable(DELIVERY_NOT_SENT)
-            })?
-            .map_or(chat_id, |lineage| lineage.0);
+        let lineage = match registry {
+            Some(registry) => registry
+                .lock()
+                .unwrap_or_else(|p| p.into_inner())
+                .session_lineage(chat_id),
+            // Preserve the delivery key's canonical lineage across reopen.
+            // Falling back to the pane ID would replay previously sent input.
+            #[cfg(target_os = "linux")]
+            None if reopening => super::model::Registry::read_reopening_workspace(|registry| {
+                registry.session_lineage(chat_id)
+            }),
+            None => return Err(unavailable(DELIVERY_NOT_SENT)),
+        }
+        .map_err(|error| {
+            tracing::error!(%chat_id, %error, "cannot read the message delivery lineage");
+            unavailable(DELIVERY_NOT_SENT)
+        })?
+        .map_or(chat_id, |lineage| lineage.0);
         handle.deliver(&deliveries, lineage, command, key, || {
             let work = super::agent_execution::begin_work(host, chat_id, &handle);
             move |accepted| work.finish(accepted)
@@ -6283,7 +6399,9 @@ fn process_inner(
                                 == ResumeExecution::Stopped(record.execution_instance)
                     })
                 {
-                    return Err(terminal_handoff_source_closed());
+                    return Err(terminal_handoff_source_closed(
+                        record.session.launch.provider,
+                    ));
                 }
                 let owners = paired_close::Owners::capture(&state, record)?;
                 let closing =
@@ -6301,6 +6419,10 @@ fn process_inner(
                 .launch
                 .terminal_recipe_with_permission_mode(snapshot.permission_mode.as_deref())
                 .map_err(unavailable)?;
+            let execution_environment = handle.execution_environment();
+            let permissions_checked =
+                check_antigravity_terminal_permissions(&recipe, &execution_environment)
+                    .map_err(unavailable)?;
             if session.launch.provider == Provider::Codex
                 && (session.terminal.is_some()
                     || session
@@ -6394,7 +6516,12 @@ fn process_inner(
             let recipe = match session
                 .launch
                 .terminal_recipe_with_permission_mode(snapshot.permission_mode.as_deref())
-            {
+                .and_then(|recipe| {
+                    if !permissions_checked {
+                        check_antigravity_terminal_permissions(&recipe, &execution_environment)?;
+                    }
+                    Ok(recipe)
+                }) {
                 Ok(recipe) => recipe,
                 Err(reason) => {
                     let mut state = host.lock().unwrap_or_else(|p| p.into_inner());
@@ -6405,8 +6532,12 @@ fn process_inner(
                         .permission_mode
                         .as_ref()
                         .filter(|mode| {
-                            session.launch.provider == Provider::Muse
-                                && mode.as_str() == "dontAsk"
+                            ((session.launch.provider == Provider::Muse
+                                && mode.as_str() == "dontAsk")
+                                || (session.launch.provider == Provider::Antigravity
+                                    && Provider::Antigravity
+                                        .permission_modes()
+                                        .contains(&mode.as_str())))
                                 && session.launch.session_id.is_some()
                                 && record.handle.is_completed()
                                 && record.handle.actor_identity().is_none()
@@ -6432,7 +6563,7 @@ fn process_inner(
                         },
                     );
                     return Err(if can_resume {
-                        terminal_handoff_source_closed()
+                        terminal_handoff_source_closed(session.launch.provider)
                     } else {
                         unavailable(format!("{reason} The chat stopped during the switch."))
                     });
@@ -6504,7 +6635,7 @@ fn process_inner(
                     initially_visible: false,
                     ..Default::default()
                 },
-                handle.execution_environment(),
+                execution_environment,
                 directory,
             )?;
             let publication = (|| {

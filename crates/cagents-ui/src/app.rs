@@ -17,6 +17,7 @@ mod chrome_popup;
 #[cfg(feature = "integrated-browser")]
 mod chrome_tip;
 mod chrome_ui;
+use cagents_ui_kit::terminal::TerminalWidget;
 use cagents_ui_transcript::command_text;
 mod context_sections;
 mod daemon_health_ui;
@@ -203,9 +204,7 @@ use crate::{
         SidebarPullRequest, SidebarState, SidebarWorktree, SourceControlModel,
     },
     splitter::{Edge as SplitterEdge, Splitter},
-    terminal::{
-        HostedTerminalHandle, TerminalConfig, TerminalEvent, TerminalSurface, TerminalWidget,
-    },
+    terminal::{HostedTerminalHandle, TerminalConfig, TerminalEvent, TerminalSurface},
     ui_controls::Icon,
     workspace::{
         CardWidth, ViewportUpdate, VisibilityClass, VisibilityTransition, Workspace, WorkspaceCard,
@@ -4802,7 +4801,7 @@ pub struct Cagents {
     terminal_review_card: Option<CardId>,
     terminal_review_revision: u64,
     terminal_review_identity: Option<crate::model::TerminalId>,
-    terminal_review_input: crate::terminal::ReviewInputBarrier,
+    terminal_review_input: cagents_ui_kit::terminal::ReviewInputBarrier,
     terminal_context: Option<terminal_ui::Context>,
     terminal_paste: Option<(CardId, String)>,
     card_chrome: HashMap<CardId, CardChrome>,
@@ -6682,7 +6681,7 @@ impl Cagents {
         });
         runtime.set_standalone(true);
         runtime.set_editor_font(
-            crate::terminal::monospace_font(self.settings.editor_font_family()),
+            cagents_ui_kit::terminal::monospace_font(self.settings.editor_font_family()),
             self.settings.editor_font_size(),
         );
         runtime.set_wrap(self.settings.editor_wrap());
@@ -7436,7 +7435,7 @@ impl Cagents {
         };
         runtime.set_auto_save(self.settings.editor_auto_save);
         runtime.set_editor_font(
-            crate::terminal::monospace_font(self.settings.editor_font_family()),
+            cagents_ui_kit::terminal::monospace_font(self.settings.editor_font_family()),
             self.settings.editor_font_size(),
         );
         runtime.set_wrap(self.settings.editor_wrap());
@@ -12305,12 +12304,22 @@ impl Cagents {
                 widget::container(
                     widget::column::with_children(vec![
                         widget::row::with_children(vec![
-                            Icon::Warning
-                                .handle()
-                                .icon()
-                                .size(design::STATUS_ICON_SIZE)
-                                .into(),
-                            design::title(if self.reopen_failed(id) {
+                            if self.update_restore_wait(id).is_some() {
+                                // Under way, not failed: it reopens by itself.
+                                crate::ui_controls::activity_spinner(
+                                    f32::from(design::STATUS_ICON_SIZE),
+                                    design::muted_icon_color,
+                                )
+                            } else {
+                                Icon::Warning
+                                    .handle()
+                                    .icon()
+                                    .size(design::STATUS_ICON_SIZE)
+                                    .into()
+                            },
+                            design::title(if let Some((title, _)) = self.update_restore_wait(id) {
+                                std::borrow::Cow::Borrowed(title)
+                            } else if self.reopen_failed(id) {
                                 std::borrow::Cow::Borrowed("Couldn't reopen this conversation")
                             } else if self.terminal_creation_failed(id) {
                                 terminal_failure::creation_title(None)
@@ -12334,6 +12343,8 @@ impl Cagents {
                             } else {
                                 std::borrow::Cow::Borrowed("This build does not include the integrated browser. Open the saved page in your system browser.")
                             }
+                        } else if let Some((_, sentence)) = self.update_restore_wait(id) {
+                            std::borrow::Cow::Borrowed(sentence)
                         } else if let Some(blocked) = self.blocked_failure(id) {
                             std::borrow::Cow::Borrowed(blocked.reopen.headline())
                         } else if self.chat_capacity_guidance(id).is_some() {
@@ -12360,6 +12371,7 @@ impl Cagents {
                         self.account_recovery_controls(id)
                             .unwrap_or_else(|| iced::widget::Space::new().into()),
                         self.blocked_failure_guidance(id)
+                            .filter(|guidance| !guidance.is_empty())
                             .or_else(|| self.chat_capacity_guidance(id).map(str::to_owned))
                             .or_else(|| message.creation_guidance().map(str::to_owned))
                             .map(|guidance| design::caption(guidance)
@@ -14074,7 +14086,7 @@ impl Cagents {
         let key_for_read = key.clone();
         cosmic::task::future(async move {
             let result = tokio::task::spawn_blocking(move || {
-                let read = crate::device_service::answer_repository(
+                let read = cagents_source_control::answer_repository(
                     RepositoryRequest::Snapshot {
                         worktree: worktree.clone(),
                         options,
@@ -14144,7 +14156,7 @@ impl Cagents {
         };
         cosmic::task::future(async move {
             let result = tokio::task::spawn_blocking(move || {
-                crate::device_service::answer_repository(
+                cagents_source_control::answer_repository(
                     RepositoryRequest::History(request),
                     &CancellationToken::default(),
                 )?
@@ -14224,7 +14236,7 @@ impl Cagents {
             };
             let joined = tokio::task::spawn_blocking(move || {
                 let selection = request.selection.clone();
-                let outcome = crate::device_service::answer_repository(
+                let outcome = cagents_source_control::answer_repository(
                     RepositoryRequest::Stage(request),
                     &CancellationToken::default(),
                 )
@@ -14270,7 +14282,7 @@ impl Cagents {
     ) -> Task<Message> {
         cosmic::task::future(async move {
             let joined = tokio::task::spawn_blocking(move || {
-                report(crate::device_service::answer_repository(
+                report(cagents_source_control::answer_repository(
                     request,
                     &CancellationToken::default(),
                 ))
@@ -15831,7 +15843,7 @@ impl Cagents {
         if previous.editor_font_family() != self.settings.editor_font_family()
             || previous.editor_font_size() != self.settings.editor_font_size()
         {
-            let font = crate::terminal::monospace_font(self.settings.editor_font_family());
+            let font = cagents_ui_kit::terminal::monospace_font(self.settings.editor_font_family());
             let size = self.settings.editor_font_size();
             for (&card, runtime) in self.cards.iter_mut() {
                 let runtime = match runtime {
@@ -16498,7 +16510,7 @@ impl Application for Cagents {
         // Before any system theme is applied, so none shows the stock warning.
         cosmic::theme::adjust_system_themes(crate::settings::attention_in_yellow);
         // Before anything is shaped: no text may select a face swash cannot shape.
-        let unusable_faces = crate::terminal::drop_faces_without_advances();
+        let unusable_faces = cagents_ui_kit::terminal::drop_faces_without_advances();
         if unusable_faces > 0 {
             tracing::info!(
                 unusable_faces,
@@ -16629,7 +16641,7 @@ impl Application for Cagents {
             terminal_review_card: None,
             terminal_review_revision: 0,
             terminal_review_identity: None,
-            terminal_review_input: crate::terminal::ReviewInputBarrier::default(),
+            terminal_review_input: cagents_ui_kit::terminal::ReviewInputBarrier::default(),
             terminal_context: None,
             terminal_paste: None,
             card_chrome: HashMap::new(),
@@ -17647,16 +17659,7 @@ impl Cagents {
                     project_ui::Action::EditorsLoaded(_) | project_ui::Action::AvatarLoaded { .. },
                 ) => return ControlFlow::Break(Task::none()),
                 Message::ProjectUi(action) if project_ui::runs_in_device_window(action) => {}
-                Message::ChatUi(
-                    chat_ui::Action::Attach(_)
-                    | chat_ui::Action::Attached(..)
-                    | chat_ui::Action::Dropped(..),
-                )
-                | Message::TerminalDropped { .. } => {
-                    // The refusal answers the `+` menu's choice as a chooser would.
-                    if let Message::ChatUi(chat_ui::Action::Attach(target)) = &message {
-                        self.close_composer_actions(*target);
-                    }
+                Message::ChatUi(chat_ui::Action::Dropped(..)) | Message::TerminalDropped { .. } => {
                     self.status = Some(TransientNotice::warning(
                         "File attachments require transfer to the selected device; use files already on that device",
                     ));
@@ -17704,7 +17707,9 @@ impl Cagents {
         };
         let sending = match &message {
             Message::ChatUi(
-                chat_ui::Action::Submit(target, _) | chat_ui::Action::SubmitControl(target, _),
+                chat_ui::Action::Submit(target, _)
+                | chat_ui::Action::SubmitControl(target, _)
+                | chat_ui::Action::SubmitDraftWithPermission(target, ..),
             ) => Some(*target),
             _ => None,
         };

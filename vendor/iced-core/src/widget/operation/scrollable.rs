@@ -4,6 +4,16 @@ use crate::{Rectangle, Vector};
 
 /// The internal state of a widget that can be scrolled.
 pub trait Scrollable {
+    /// Returns the logical offset from the widget's configured anchor on each
+    /// axis when available, before rounding its painted translation.
+    fn absolute_offset(
+        &self,
+        _bounds: Rectangle,
+        _content_bounds: Rectangle,
+    ) -> Option<AbsoluteOffset> {
+        None
+    }
+
     /// Snaps the scroll of the widget to the given `percentage` along the horizontal & vertical axis.
     fn snap_to(&mut self, offset: RelativeOffset<Option<f32>>);
 

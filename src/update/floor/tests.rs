@@ -90,6 +90,7 @@ struct FakeSource {
     retire_kept_terminal: Option<Arc<AtomicBool>>,
     retire_listed_chat_in_inventory: Option<(TerminalId, Arc<AtomicBool>)>,
     change_after_interrupt: bool,
+    title_after_interrupt: Option<(TerminalId, String)>,
     cancel_on_interrupt: Option<PathBuf>,
 }
 
@@ -400,6 +401,11 @@ impl FloorSource for FakeSource {
         }
         self.event("provider interruption confirmed; run inactive");
         for item in &mut self.preview.daemon.as_mut().unwrap().sessions {
+            if let Some((id, title)) = &self.title_after_interrupt
+                && item.id == *id
+            {
+                item.title.clone_from(title);
+            }
             if self.interrupt_pending.contains(&item.id) {
                 item.disposition = impact::Disposition::Resumes;
                 item.interrupted_subagents.clear();
@@ -761,6 +767,7 @@ fn fixture() -> FakeSource {
         retire_kept_terminal: None,
         retire_listed_chat_in_inventory: None,
         change_after_interrupt: false,
+        title_after_interrupt: None,
         cancel_on_interrupt: None,
     }
 }
@@ -1323,6 +1330,57 @@ fn changed_owner_after_interrupt_never_prepares_or_stops_service() {
             .any(|event| event.contains("Prepare") || event.contains("shutdown"))
     );
     source.assert_running_panes_are_unmarked();
+}
+
+#[test]
+fn stopping_a_turn_can_publish_the_title_of_its_saved_conversation() {
+    for (interrupted_title, saved_label, owner_changed) in [
+        (true, true, false),
+        (true, false, false),
+        (false, true, false),
+        (true, true, true),
+    ] {
+        let directory = tempfile::tempdir().unwrap();
+        let path = directory.path();
+        let (mut source, interrupted) = interrupt_fixture();
+        let idle = add_chat(&mut source, impact::Disposition::Resumes, true);
+        source.preview.labels.names.insert(idle, "Idle chat".into());
+        let renamed = if interrupted_title { interrupted } else { idle };
+        if !saved_label {
+            source.preview.labels.names.remove(&renamed);
+        }
+        source.change_after_interrupt = owner_changed;
+        let title = "Title published by the provider";
+        source.title_after_interrupt = Some((renamed, title.into()));
+        let preview = source.preview.clone();
+        let settled = settle_interrupts(
+            path,
+            &mut job(path),
+            preview.clone(),
+            &mut source,
+            Duration::from_secs(1),
+        );
+        if interrupted_title && saved_label && !owner_changed {
+            let settled = settled.unwrap();
+            assert_eq!(settled.labels.names, preview.labels.names);
+            let renamed = settled
+                .daemon
+                .unwrap()
+                .sessions
+                .into_iter()
+                .find(|item| item.id == renamed)
+                .unwrap();
+            assert_eq!(renamed.title, title);
+            assert_eq!(renamed.disposition, impact::Disposition::Resumes);
+        } else {
+            assert!(
+                settled
+                    .unwrap_err()
+                    .to_string()
+                    .contains("Conversations changed")
+            );
+        }
+    }
 }
 
 #[test]

@@ -8,7 +8,7 @@ use std::{
 mod objects;
 
 impl DiscardCheckout {
-    pub(in crate::repository) fn git<E: ProcessExecutor>(
+    pub fn git<E: ProcessExecutor>(
         &self,
         service: &RepositoryService<E>,
         index: &Path,

@@ -45,11 +45,11 @@ TITLE = "Main Rust build sentinel: compilation failure"
 # test-support feature its tests enable.
 LANES = {
     "cli": ["-p", "cagents", "-p", "cagents-cli"],
-    "host": ["-p", "cagents", "-p", "cagents-chat-host", "-p", "cagents-terminal-host", "-p", "cagents-git-watch", "-p", "cagents-host", "-p", "ghostty-vt", "--features", "cagents/host"],
-    "daemon": ["-p", "cagents", "-p", "cagents-chat-host", "-p", "cagents-terminal-host", "-p", "cagents-git-watch", "-p", "cagents-host", "--features", "cagents/host"],
+    "host": ["-p", "cagents", "-p", "cagents-chat-host", "-p", "cagents-terminal-host", "-p", "cagents-git-watch", "-p", "cagents-source-control", "-p", "cagents-fixture-workspace", "-p", "cagents-host", "-p", "ghostty-vt", "--features", "cagents/host"],
+    "daemon": ["-p", "cagents", "-p", "cagents-chat-host", "-p", "cagents-terminal-host", "-p", "cagents-git-watch", "-p", "cagents-source-control", "-p", "cagents-fixture-workspace", "-p", "cagents-host", "--features", "cagents/host"],
     "ui": ["-p", "cagents", "--features", "ui"],
-    "app": ["-p", "cagents-ui", "-p", "cagents-ui-kit", "-p", "cagents-ui-settings", "-p", "cagents-ui-transcript", "-p", "cagents-git-watch"],
-    "browser": ["-p", "cagents-ui", "-p", "cagents-ui-kit", "-p", "cagents-ui-settings", "-p", "cagents-ui-transcript", "-p", "cagents-git-watch",
+    "app": ["-p", "cagents-ui", "-p", "cagents-ui-accounts", "-p", "cagents-ui-composer", "-p", "cagents-ui-kit", "-p", "cagents-ui-settings", "-p", "cagents-ui-transcript", "-p", "cagents-git-watch", "-p", "cagents-source-control", "-p", "cagents-fixture-workspace"],
+    "browser": ["-p", "cagents-ui", "-p", "cagents-ui-accounts", "-p", "cagents-ui-composer", "-p", "cagents-ui-kit", "-p", "cagents-ui-settings", "-p", "cagents-ui-transcript", "-p", "cagents-git-watch", "-p", "cagents-source-control", "-p", "cagents-fixture-workspace",
                 "--features", "cagents-ui/browser-protocol-fixture"],
     "dictate": ["-p", "cagents-dictate", "--features", "engine"],
     "cef": ["-p", "cagents-browser", "--features", "engine"],
@@ -100,16 +100,20 @@ LANE_MANIFESTS["transcript"] = "crates/cagents-ui-transcript/Cargo.toml"
 # still tests them there.
 TEST_LANES = {
     "cli": ["--no-default-features", "-p", "cagents", "-p", "cagents-cli"],
-    "host": ["--no-default-features", "-p", "cagents", "-p", "cagents-chat-host", "-p", "cagents-terminal-host", "-p", "cagents-git-watch", "-p", "cagents-host", "-p", "ghostty-vt",
+    "host": ["--no-default-features", "-p", "cagents", "-p", "cagents-chat-host", "-p", "cagents-terminal-host", "-p", "cagents-git-watch", "-p", "cagents-source-control", "-p", "cagents-fixture-workspace", "-p", "cagents-host", "-p", "ghostty-vt",
              "--features", "cagents/host"],
-    "ui": ["--no-default-features", "-p", "cagents", "-p", "cagents-ui", "-p", "cagents-ui-kit",
-           "-p", "cagents-ui-settings", "-p", "cagents-ui-transcript", "-p", "cagents-git-watch", "--features", "cagents/ui"],
-    "browser": ["--no-default-features", "-p", "cagents", "-p", "cagents-ui", "-p", "cagents-ui-kit",
-                "-p", "cagents-ui-settings", "-p", "cagents-ui-transcript", "-p", "cagents-git-watch", "--features", "cagents-ui/browser-protocol-fixture"],
+    "ui": ["--no-default-features", "-p", "cagents", "-p", "cagents-ui", "-p", "cagents-ui-accounts", "-p", "cagents-ui-composer", "-p", "cagents-ui-kit",
+           "-p", "cagents-ui-settings", "-p", "cagents-ui-transcript", "-p", "cagents-git-watch", "-p", "cagents-source-control", "-p", "cagents-fixture-workspace", "--features", "cagents/ui"],
+    "browser": ["--no-default-features", "-p", "cagents", "-p", "cagents-ui", "-p", "cagents-ui-accounts", "-p", "cagents-ui-composer", "-p", "cagents-ui-kit",
+                "-p", "cagents-ui-settings", "-p", "cagents-ui-transcript", "-p", "cagents-git-watch", "-p", "cagents-source-control", "-p", "cagents-fixture-workspace", "--features", "cagents-ui/browser-protocol-fixture"],
     "editor": ["-p", "ceditor"],
     "dictate": ["--no-default-features", "-p", "cagents-dictate", "--features", "engine"],
     "cef": ["--no-default-features", "-p", "cagents-browser", "--features", "engine"],
 }
+# These test targets run in the browserless UI lane. Keep the older browser
+# selection until the checkout contains the relocated engine-thread contract.
+BROWSER_ENGINE_CONTRACT = "crates/cagents-ui/tests/ui_contracts/browser_engine_thread.rs"
+BROWSER_REPEAT_PACKAGES = {"cagents", "cagents-ui-accounts", "cagents-ui-composer", "cagents-ui-transcript", "cagents-git-watch", "cagents-source-control"}
 TEST_LANE_MANIFESTS = {"ui": "crates/cagents-ui/Cargo.toml", "browser": "crates/cagents-ui/Cargo.toml",
                        "editor": "crates/ceditor/Cargo.toml",
                        "dictate": "crates/cagents-dictate/Cargo.toml",
@@ -118,6 +122,9 @@ TEST_TITLE = "Main test sentinel: test failure"
 # Lanes whose UI fixtures still interfere with each other at higher
 # parallelism (#2058); the others take a test thread per CPU.
 TEST_THREADS = {"ui": "2", "browser": "2"}
+# Leave time for check-only ticks and other builds between automatic full
+# passes. A release can still demand the tests for its exact commit.
+TEST_PASS_COOLDOWN = 60 * 60
 # Cargo exits 101 when a test fails or the code does not compile. Any other
 # status, such as the disk guard's refusal or a kill, says nothing about the
 # commit, so it leaves no verdict and the lane is tested again.
@@ -269,17 +276,15 @@ def workspace_packages(checkout):
         return None
 
 
-def present(arguments, packages):
+def present(arguments, packages, *, exclude=()):
     """A lane's arguments without the packages a commit from before they were
-    split out does not have; all of them when its members are unknown."""
-    if packages is None:
-        return list(arguments)
+    split out does not have, or the test targets covered in another lane."""
     kept = []
     pairs = iter(arguments)
     for argument in pairs:
         if argument == "-p":
             package = next(pairs)
-            if package in packages:
+            if package not in exclude and (packages is None or package in packages):
                 kept += [argument, package]
         else:
             kept.append(argument)
@@ -563,9 +568,12 @@ def read_verdict(directory, sha):
     return json.loads(path.read_text()) if path.exists() else None
 
 
-def test_command(lane, packages=None):
+def test_command(lane, packages=None, checkout=None):
+    exclude = ()
+    if lane == "browser" and checkout is not None and (checkout / BROWSER_ENGINE_CONTRACT).is_file():
+        exclude = BROWSER_REPEAT_PACKAGES
     return ["scripts/cargo-gate", "test", "--locked", "--all-targets", "--no-fail-fast",
-            *present(TEST_LANES[lane], packages)]
+            *present(TEST_LANES[lane], packages, exclude=exclude)]
 
 
 def test_environment(lane):
@@ -664,13 +672,13 @@ def test_commit(repository, directory, state, sha):
             continue
         print(f"main-build-sentinel: {sha} test {lane}", flush=True)
         started = time.monotonic()
-        command = test_command(lane, packages)
+        command = test_command(lane, packages, checkout)
         path = directory / "logs" / f"{sha}-test-{lane}.log"
         with path.open("w") as log:
             status = subprocess.run([str(checkout / command[0]), *command[1:]], cwd=checkout,
                                     env=test_environment(lane), stdout=log,
                                     stderr=subprocess.STDOUT).returncode
-        lanes[lane] = {"status": status, "seconds": round(time.monotonic() - started)}
+        lanes[lane] = {"status": status, "seconds": round(time.monotonic() - started), "command": command}
         if status == CODE_FAILURE:
             markers_after = enclosing_git_markers(os.environ, repository)
             markers = stray_git_markers(path, {
@@ -777,7 +785,8 @@ def report_tests(directory, state, verdict):
             continue
         log = directory / "logs" / f"{sha}-test-{lane}.log"
         threads = f"RUST_TEST_THREADS={TEST_THREADS[lane]} " if lane in TEST_THREADS else ""
-        body += f"\n{lane}, as `{threads}{' '.join(test_command(lane))}` "
+        command = entry.get("command") or test_command(lane)
+        body += f"\n{lane}, as `{threads}{' '.join(command)}` "
         try:
             output = log.read_text(errors="replace")
         except FileNotFoundError:
@@ -803,12 +812,24 @@ def test_main(repository, directory, state):
     sha = state.get("checked")
     if state.get("tests_pending") or not sha or state.get("compiled") != sha:
         return
-    # A verdict removed by hand has the commit tested again.
-    if state.get("tested") == sha and read_verdict(directory, sha) is not None:
+    tested = state.get("tested")
+    verdict = read_verdict(directory, sha)
+    if tested == sha and verdict is not None:
         return
-    if time.time() < state.get("tests_retry_after", 0):
-        return
-    verdict = read_verdict(directory, sha) or test_commit(repository, directory, state, sha)
+    if verdict is None:
+        now = time.time()
+        if now < state.get("tests_retry_after", 0):
+            return
+        # Only a different, previously reported verdict can delay this pass.
+        # Deleting the last reported verdict requests a rerun of that tip.
+        if tested and tested != sha:
+            with contextlib.suppress(OSError, ValueError):
+                previous = read_verdict(directory, tested)
+                if isinstance(previous, dict) and previous.get("sha") == tested:
+                    finished = previous.get("finished")
+                    if type(finished) in (int, float) and now - TEST_PASS_COOLDOWN < finished <= now:
+                        return
+        verdict = test_commit(repository, directory, state, sha)
     if verdict.get("outside_code"):
         # Not the code's verdict; tested again after a pause.
         state["tests_retry_after"] = time.time() + 1800

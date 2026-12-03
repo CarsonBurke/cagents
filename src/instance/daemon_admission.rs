@@ -520,6 +520,10 @@ fn forward_fence(
 pub fn inherit_daemon_fence(command: &mut process::Command) -> io::Result<()> {
     if let Some((file, descriptor)) = inherited_fence()? {
         forward_fence(command, file, Some(descriptor))?;
+        #[cfg(target_os = "linux")]
+        if let Some(target) = env::var_os(crate::install_guard::INSTALL_CANDIDATE_DAEMON_ENV) {
+            command.env(crate::install_guard::INSTALL_CANDIDATE_DAEMON_ENV, target);
+        }
     }
     Ok(())
 }

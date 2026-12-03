@@ -51,7 +51,7 @@ dependencies and compiles. Run tasks from anywhere in the checkout.
 | `doctor` | Report each missing prerequisite with its fix, and whether the build host answers |
 | `dev` | Run the browserless [development UI](#development-runner) |
 | `dev:browser` | Run the development UI with the embedded browser |
-| `check:cli`, `check:host`, `check:ui`, `check:settings`, `check:browser` | Type-check and lint one [lane](#feature-boundaries), all targets by default |
+| `check:cli`, `check:host`, `check:ui`, `check:accounts`, `check:composer`, `check:settings`, `check:browser` | Type-check and lint one [lane](#feature-boundaries), all targets by default |
 | `check:editor` | Type-check and lint ceditor |
 | `check:macos:cli`, `check:macos:host`, `check:macos:ui` | Type-check and lint one lane for Apple Silicon macOS on the build host, without a Mac; see [macOS](#macos) |
 | `check:dictate`, `test:dictate` | Type-check and lint, or test, the [dictation helper](#feature-boundaries) |
@@ -230,15 +230,28 @@ kit and on top of it. The Settings pane, form draft, and validation live in
 `crates/cagents-ui-settings`. Run `mise run check:settings` or
 `mise run test:lib -- ui-settings --prefix pane:: --prefix form::` for Settings-only edits. The application
 routes actions to window, account, and other feature state and saves accepted
-settings. The application (`crates/cagents-ui/src/app`, the integrated browser) and the
-`cagents-ui` binary are the `cagents-ui` package in `crates/cagents-ui`, on top
-of those packages. Its `crate::settings_widgets` and the like are re-exports
+settings. Composer completion and its tests live in `cagents-ui-composer`.
+Use `mise run check:composer` or `mise run test:lib -- ui-composer --prefix completion::`
+to work on token matching, file and skill choices, and insertion without
+checking or testing the application. The application supplies the local
+commands available in each window.
+
+The account usage probe owner lives in
+`cagents-ui-accounts`. Run `mise run check:accounts` or
+`mise run test:lib -- ui-accounts --prefix probe::` to work on admission,
+retry, and usage observations without building a renderer. The application
+runs the local or device probe and delivers the reply to its account owner.
+
+The application (`crates/cagents-ui/src/app`
+and the integrated browser) and the `cagents-ui` binary are the `cagents-ui`
+package in `crates/cagents-ui`, on top of those packages. Its
+`crate::settings_widgets` and the like are re-exports
 of the kit's modules, and its `chat_ui::markdown` and the like of the transcript
 crate's. ceditor depends on the kit alone. Editing the application recompiles
-only that package; editing the transcript crate recompiles it and the
-application, and its tests (`scripts/test-lib ui-transcript`) build without
-the application's. Editing the kit recompiles the kit, the transcript and
-Settings crates, the application and ceditor. Editing the shared library
+only that package. Editing the transcript, composer, or Accounts crate
+rebuilds that crate and the application. Their tests build without the application.
+Editing the kit rebuilds it, the transcript, composer and Settings crates,
+the application and ceditor. Editing the shared library
 recompiles all of them. A module moves into the transcript crate once nothing it names is the
 application's: its widgets take the message type as a parameter rather than
 naming `Message`, and an `impl Cagents` block that glues it to the application
@@ -343,36 +356,33 @@ dependencies under `vendor/`: Cargo shows warnings for every path dependency,
 and stable Cargo has no per-dependency switch to hide them, so they are expected
 and do not count.
 
-Each of these commands waits in the build host's queue on its own, and on a
-busy host the wait is most of its time: on fw16 under a full queue, the CLI
-check above took 26 s to compile and 19 minutes in all. The CLI, host and
-browserless UI lanes' tests (`scripts/cargo-gate test ... --all-targets`,
-[below](#testing)) type-check everything the lane's check does, so when you are
-about to run them, skip that check. The integrated UI has no test lane; keep
-its check.
+Start an edit-and-test loop with the test you need. Clippy produces metadata
+for its check units, while the test units produce linked executables. Running
+Clippy first adds workspace compilation and a separate build host admission.
+Under a full queue, the CLI check above took 26 s to compile and 19 minutes in
+all.
 
-A test lane narrowed with arguments, such as `mise run test:ui -- --lib`, and
-`mise run test:lib` may build the lane's library only under `cfg(test)`,
-where an item only tests use looks used. So once its tests pass, a narrowed
-test lane also lints the lane's library, binaries and examples, as main's build
-check does, and its status is that check's. A method only tests called reached
-main that way (#3006, fixed by #3035): its author ran a narrowed test lane and
-no check. On fw16 this check took about 20 s to compile where the slot had
-checked before and 70 to 95 s where it had not, after a narrowed UI test build
-of about 3 minutes. `test:lib` is the edit-and-test loop, and runs only its
-tests: the lane's check, or its tests with every target, catches the same
-before review. Linting on every iteration took about 17 s of a 39 s CLI loop,
-and 35 s of 70 s when the check waited 24 s for a build memory share on a busy
-host. `mise run test:lib -- LANE --clippy ...` adds the check. It then builds
-its tests and checks the lane under one `exec --hold` of a build host slot, so
-it waits for a slot there once and the check finds the slot the tests built in;
-building here, each still waits for its own shares, as the hold would keep them
-through the tests. Without `--clippy`, it is one `scripts/cargo-gate test`
-command, which leases its slot as any other does. Even with `--clippy`, it does
-not check the test targets the narrowed run skipped, so before review still run
-the lane's check, or its tests with every target. `scripts/cargo-gate check -p cagents --features ui`
-without `--package cagents-ui` checks only the shared library, not the
-application; `mise run check:ui` checks the shared library, the kit and the
+Use `mise run test:lib -- shared-host --prefix update::source::` to build one
+library harness and run the relevant tests. If a full lane run will follow,
+`mise run test:host -- --all-targets update::source::` keeps the full host test
+graph and filters which tests run. A later unfiltered run can reuse the test
+artifacts in the same slot if Cargo still finds them fresh. A focused
+`test:lib` run can select different dependency features, including
+`test-support`, and compile a different shared-library harness.
+
+Run the affected checks once on the final head before review. A library built
+only under `cfg(test)` can hide warnings in production code (#3006, fixed by
+#3035). A narrowed lane task such as `mise run test:ui -- --lib` follows a
+passing test run with Clippy on the lane's library, binaries and examples. Add
+`--clippy` to `test:lib` for the same follow-up. It uses one build slot for the
+tests and lint on a build host, with separate memory admission for each compile.
+The regular all-target check still covers test targets outside that focused
+run. The default `check:host` checks the opt-in `qualification` targets, and
+`check:ui` checks `measurements`. Ordinary test builds leave those targets out.
+The integrated browser has its own `check:browser` and sentinel test selection.
+
+`scripts/cargo-gate check -p cagents --features ui` checks only the shared
+library. `mise run check:ui` checks the shared library, the kit and the
 application.
 
 Changes to ceditor, to the kit, or to shared UI, editor, or notification public
@@ -907,7 +917,10 @@ more tokens than they have, each gets an equal share; a build alone in
 wanting more gets everything the others leave. When a build ends, cancelled
 or killed included, every token taken for it returns to the pool. If
 `build-host` itself is killed outright, another build gives back what it had
-taken, from the record each keeps under `builds/`. No service runs the pool:
+taken, from the record each keeps under `builds/`. The sweep also replenishes
+a persistent shortage in the pool after checking every live record under the
+join lock. A pool started by an older gate gets this accounting after its last
+holder exits and a new build initializes the pool. No service runs the pool:
 the first build to find nobody using it fills it. A build that another
 `build-host` started, such as Cargo under `cargo-gate exec`, runs in that
 build's scope with its tokens.
@@ -1023,12 +1036,18 @@ the one main is held to. Its logs hold Cargo's rendered diagnostics, and
 compiled, the issue shows those rather than the log's tail.
 
 Once the newest checked commit compiles, the sentinel starts its release
-prebuild and runs every lane's tests on that commit in the ordinary test
-profile on the sentinel's warm build directory:
+prebuild. The watcher starts another automatic test run at least an hour
+after its last reported run finished. During that hour it still checks the
+newest tips, reports failures, and bisects breakages. When the window opens,
+it uses the newest checked commit. A release can request an exact commit's
+tests without waiting for the window.
+
+Each pass runs every lane's tests in the ordinary test profile on the
+sentinel's warm build directory:
 `scripts/cargo-gate test --locked --all-targets --no-fail-fast` for the CLI,
-the shared library with `host` and the daemon, the shared library and application with `ui`, the same
-with the integrated browser (`cagents-ui/browser-protocol-fixture`, which
-gives the shared library its `full` identity and browser paths), `-p ceditor`
+the shared library with `host` and the daemon, the shared library and application with `ui`,
+the application, UI kit and Settings with the integrated browser
+(`cagents-ui/browser-protocol-fixture`), `-p ceditor`
 and the dictation helper: at least what each `mise run test:*` lane runs. The
 UI and browser lanes run two test threads (#2058), the others one per CPU, and
 a caller's `CAGENTS_TEST_*`, `RUST_TEST_*` and compiler-flag variables are
@@ -1036,7 +1055,9 @@ not passed on. These are the test targets a release once ran itself, now in
 the test profile, with debug assertions on and workspace crates unoptimized
 (Cargo.toml optimizes the few dependencies tests spend their time in); the
 release smoke checks the packaged
-artifacts' production identity.
+artifacts' production identity. The integrated application exercises the
+browser engine's thread guard through its integration contracts. The shared
+library, transcript and Git watcher test targets run in the browserless lane.
 `verdicts/SHA.json` in the state directory records each lane's exit status and
 time, and `logs/SHA-test-LANE.log` its output. Main moves faster than the tests
 run, so only the newest checked commit is tested, when it compiled; while main
@@ -1342,7 +1363,29 @@ with recent leases of its kind that had lasted as long. It starts waiting
 only when another worktree's slot is free, and otherwise keeps its place in
 line. It says so, and until the record has enough of both it does not wait.
 `leases.log` records each lease, whether it found the worktree's own slot,
-how long it waited for it and how far the slot was by that measure. A slot's checkout path never changes,
+how long it waited for it and how far the slot was by that measure.
+
+For a direct offloaded `test:2:run` lease, `holds.log` can also carry
+`phases`. `sync_ms` covers the client source-copy pipeline. `prepare_ms`
+covers host preparation before the command, including the wait for a slot
+trim. `share_wait_ms` is memory admission after the lease and is independent
+of the own-slot wait in `leases.log`. `probe_ms` covers a freshness probe
+when used. `build_ms` covers the admitted Cargo build and any matched helper.
+`run_ms` covers the subsequent Cargo test phase, including its freshness
+check. An explicit doctest request records `combined_ms` because Cargo builds
+and runs it in one command. The total hold includes transport, setup and
+cleanup outside those phases. An interrupted or older command can leave fields
+absent.
+
+`phases.compiler` aggregates workspace units observed through the gate's
+default incremental wrapper, including compiler retries. The `rustc_ms`
+figures include linking and may overlap between units. A separate
+`link_sample_lower_bound_ms` appears where Linux process samples observed
+the same live linker between polls. Short links and external wrappers can
+leave compiler or linker measurements absent. Each hold keeps a bounded
+list of the longest recorded package and target-kind groups.
+
+A slot's checkout path never changes,
 so a worktree reuses what any other built in that slot and recompiles only
 what differs. Files are copied when their content differs, and a copied file
 gets the time it arrives: Cargo judges the checkout's crates, including the
@@ -1480,6 +1523,17 @@ the gate's default compiler wrapper, an undefined-symbol link error in a
 workspace crate moves out that crate's incremental cache and retries the
 compiler once, suppressing repeated diagnostics. The compiler fix is tracked in
 [rust-lang/rust#159287](https://github.com/rust-lang/rust/pull/159287).
+
+Set `CAGENTS_METADATA_SHADOW=1` on an ordinary offloaded check to observe
+debug library metadata compiles of `cagents-git-watch` through this wrapper.
+An eligible successful compile can append fingerprints, compile duration and
+observation duration to the slot's private `metadata-shadow.jsonl`, capped at
+1 MiB per slot. Comparable candidate fingerprints can be checked against the
+recorded metadata and diagnostic digests from other slots. The input
+fingerprints describe files observed after rustc completes. Each command
+still runs its compiler and uses its own incremental state. If a sample
+cannot be read or written, the compiler result stands. Compare the accepted
+samples as a pilot cohort. Leave the variable unset to skip the observer.
 
 A checkout's gate defers to the installed one, `/var/tmp/cagents-cargo-gate`
 (`CAGENTS_BUILD_INSTALLED_GATE`; empty disables this), when the installed
@@ -2029,7 +2083,8 @@ mise run test         # all three, in order
 together with the widgets and views. The lane already names the packages, so
 arguments narrow targets, not packages; for the application's tests alone, run
 `scripts/cargo-gate test --locked -p cagents-ui --all-targets`, for the kit's,
-`-p cagents-ui-kit`, for the Settings crate's, `-p cagents-ui-settings`, and for the
+`-p cagents-ui-kit`, for account usage, `-p cagents-ui-accounts`, for the
+composer's, `-p cagents-ui-composer`, for the Settings crate's, `-p cagents-ui-settings`, and for the
 transcript crate's, `-p cagents-ui-transcript`. `test:host` likewise tests the shared library with `host`,
 the daemon's native chat and terminal worker, and the daemon's package; for the daemon's tests alone, run
 `scripts/cargo-gate test --locked --no-default-features -p cagents-host --all-targets`.
@@ -2052,19 +2107,19 @@ An SSH login has a soft limit of 1024 open files, and whatever it starts, with
 `nohup` or `setsid` included, inherits that. A UI test run can exceed it and fail
 with `Too many open files`, so run `ulimit -n 65536` first.
 
-The gate prepares HOST fixtures automatically. Before running tests of the
-daemon's package it builds `cagentsd`, and the `cagents` CLI beside it, with the
-shared library's `test-support` as the test build has it, so the daemon is built
-once; before the shared library's tests with `host` it builds `cagentsd` alone,
-which their retained-helper cases run. It builds in the same admitted build slot, from the same source copy and Cargo environment, then
-sets `CAGENTS_TEST_RETAINED_ACTOR_HELPER` to Cargo's exact executable path. The
-daemon's integration tests drive that CLI, which Cargo would not otherwise
-build for them because it belongs to another package; built here, it is never
-older than the library under test, even in a run narrowed to one test. It keeps the test command's profile, target, feature and config
-options; with no profile option, the helper uses the test profile. A failed helper
-build stops the command before the tests run. CLI and UI lanes do not build it.
-This also works for narrow HOST library tests. An explicitly supplied helper
-variable is preserved, for qualifications that prepare their own matched binary.
+The gate prepares matched helpers for HOST tests. The daemon package gets
+`cagentsd` with the same test-support features as its tests, plus the `cagents`
+CLI that its integration tests drive from the same directory. The native chat
+package gets `cagentsd` alone. In checkouts from before native chat moved out of
+the shared library, the shared library's `host` tests get `cagentsd` too.
+Current `test:lib shared-host` runs build just the shared library's test harness.
+
+The helpers build in the same admitted slot from the same source copy and
+Cargo environment. The gate sets `CAGENTS_TEST_RETAINED_ACTOR_HELPER` to Cargo's
+exact executable path and preserves any explicit value. Helper builds keep the
+test command's target and configuration and use its profile or the test profile
+by default. This applies even to a run narrowed to one test. A failed helper
+build stops the command before the tests run.
 
 The build host gives each offload slot a short, private `TMPDIR` such as
 `/run/user/1000/cof/cagents-0`, which the slot's next command clears.
@@ -2224,7 +2279,7 @@ ignored cases, after satisfying their fixture and authority requirements.
 The tests run where the gate runs any other test: on the build host, from the
 copy of the checkout that built them, or here after a local build. Tests that
 reach repository files through `env!("CARGO_MANIFEST_DIR")`, such as the
-`fixture_workspace::` tests that run `scripts/fixture-workspace`, therefore find
+`cagents-fixture-workspace` tests that run `scripts/fixture-workspace`, therefore find
 them, and each test starts in its package's root, as under `cargo test`. To do
 this, `test-lib` makes itself Cargo's runner for the harness
 (`target.'cfg(all())'.runner`, which keeps the gate from adding its own). Cargo
@@ -2436,17 +2491,14 @@ built only with the host's `qualification` feature ([qualifying a Codex
 version](daemon.md#native-provider-continuity)); `check:host` enables it so
 the target keeps compiling.
 
-The 40,000-path mutation regression lives in `repository_scale_contract`, so a
-library-suite run does not also create and mutate that filesystem fixture.
-`--all-targets` still runs it in both HOST and UI lanes. When changing repository
-mutations or pathspec handling, include its explicit target:
+The browserless UI lane runs `repository_scale_contract` on Linux. It stages,
+unstages and discards 40,000 paths through the local Git implementation shared
+with the host lane. When changing repository mutations or pathspec handling,
+run the contract directly.
 
 ```sh
-scripts/cargo-gate test --locked --no-default-features -p cagents --features host --test shared_contracts repository_scale_contract::
+scripts/cargo-gate test --locked --no-default-features -p cagents --features ui --test shared_contracts repository_scale_contract::
 ```
-
-The fixture retains its disk-backed private namespace, subprocess deadline and
-process-family cleanup checks. Its test count and workload are unchanged.
 
 Run `mise run fmt:check` (`scripts/check-format`) after Rust edits, or
 `mise run fmt` to rewrite the same files. The check runs `cargo fmt --check` for

@@ -12154,7 +12154,7 @@ pub(super) fn context_inspector_test_app(with_focused_card: bool) -> Cagents {
         terminal_review_card: None,
         terminal_review_revision: 0,
         terminal_review_identity: None,
-        terminal_review_input: crate::terminal::ReviewInputBarrier::default(),
+        terminal_review_input: cagents_ui_kit::terminal::ReviewInputBarrier::default(),
         #[cfg(feature = "integrated-browser")]
         browser_factory: None,
         #[cfg(feature = "integrated-browser")]

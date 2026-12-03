@@ -30,7 +30,7 @@ ROOT = Path(__file__).resolve().parents[1]
 # `chat-host` its native conversations; `terminal-host` its terminal worker;
 # `shared-host` is the shared library
 # compiled for the daemon. `ui` is the application crate;
-# `ui-kit` the widgets and views it composes; `ui-transcript` the chat pane's
+# `ui-accounts` the usage probe owner; `ui-kit` the widgets and views it composes; `ui-transcript` the chat pane's
 # rendering leaves beneath it; `shared-ui` is the shared library compiled for
 # the UI; `browser` is the application with the integrated
 # browser, whose `browser::` modules the other lanes compile out.
@@ -43,6 +43,8 @@ LANES = {
     "shared-host": ("cagents", ROOT / "Cargo.toml", ("--features", "host")),
     "shared-ui": ("cagents", ROOT / "Cargo.toml", ("--features", "ui")),
     "ui": ("cagents-ui", ROOT / "crates/cagents-ui/Cargo.toml", ()),
+    "ui-accounts": ("cagents-ui-accounts", ROOT / "crates/cagents-ui-accounts/Cargo.toml", ()),
+    "ui-composer": ("cagents-ui-composer", ROOT / "crates/cagents-ui-composer/Cargo.toml", ()),
     "ui-kit": ("cagents-ui-kit", ROOT / "crates/cagents-ui-kit/Cargo.toml", ()),
     "ui-settings": ("cagents-ui-settings", ROOT / "crates/cagents-ui-settings/Cargo.toml", ()),
     "ui-transcript": ("cagents-ui-transcript", ROOT / "crates/cagents-ui-transcript/Cargo.toml", ()),
@@ -56,6 +58,8 @@ LANES = {
 # the lanes. The transcript's leaves are checked alone, as main's `transcript`
 # lane is, so an edit to them is not followed by a check of the application.
 CHECKED_AS = {"cli": "cli", "shared-cli": "cli", "host": "host", "chat-host": "host", "terminal-host": "host", "shared-host": "host", "shared-ui": "ui", "ui": "ui", "ui-kit": "ui",
+              "ui-accounts": "accounts",
+              "ui-composer": "composer",
               "ui-settings": "settings",
               "ui-transcript": "transcript",
               "browser": "browser"}

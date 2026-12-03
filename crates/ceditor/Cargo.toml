@@ -14,6 +14,7 @@ default = []
 development = ["cagents/development"]
 
 [dependencies]
+cagents-source-control = { path = "../cagents-source-control", features = ["ui"] }
 cagents = { path = "../..", default-features = false, features = ["ui"] }
 cagents-ui-kit = { path = "../cagents-ui-kit" }
 clap = { version = "4.5", features = ["derive"] }
