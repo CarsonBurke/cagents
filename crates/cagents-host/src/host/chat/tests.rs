@@ -903,6 +903,12 @@ fn a_conversation_takes_the_graphical_session_current_as_it_starts() {
             ("DISPLAY", ":0"),
             ("SSH_AUTH_SOCK", "/run/agent"),
         ]),
+        &pairs(&[
+            ("XDG_CURRENT_DESKTOP", "niri"),
+            ("NIRI_SOCKET", "/run/daemon.sock"),
+        ])
+        .into_iter()
+        .collect(),
     );
     let get = |name: &str| process.environment.get(name).map(String::as_str);
     // The client's own first, then the user manager's.
@@ -911,8 +917,10 @@ fn a_conversation_takes_the_graphical_session_current_as_it_starts() {
     // What the recipe sets or unsets is the recipe's.
     assert_eq!(get("DISPLAY"), Some(":5"));
     assert_eq!(get("SSH_AUTH_SOCK"), None);
-    // Neither has one: the recorded value stays, as do other variables.
-    assert_eq!(get("XDG_SESSION_TYPE"), Some("x11"));
+    // Then the daemon's own; one none has is not handed on from the
+    // recorded login. Other variables stay as recorded.
+    assert_eq!(get("XDG_CURRENT_DESKTOP"), Some("niri"));
+    assert_eq!(get("XDG_SESSION_TYPE"), None);
     assert_eq!(get("PATH"), Some("/recorded/bin"));
 }
 
