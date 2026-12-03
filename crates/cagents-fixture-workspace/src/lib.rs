@@ -526,8 +526,8 @@ pub mod test_support {
     /// The small profile with every edge case, at `directory/workspace`.
     pub fn small(directory: &std::path::Path) -> Plan {
         let root = directory.join("workspace");
-        let generator =
-            std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../scripts/fixture-workspace");
+        let generator = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("../../scripts/fixture-workspace");
         let output = std::process::Command::new(&generator)
             .args([
                 "generate",

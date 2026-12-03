@@ -122,8 +122,8 @@ impl Instance {
             .map_err(|error| format!("Cannot create {}: {error}", directories.data.display()))?;
         let lock = File::open(&directories.data)
             .map_err(|error| format!("Cannot open {}: {error}", directories.data.display()))?;
-        let lock = cagents::instance::owned_file_lock(lock, libc::LOCK_EX | libc::LOCK_NB).map_err(
-            |error| {
+        let lock = cagents::instance::owned_file_lock(lock, libc::LOCK_EX | libc::LOCK_NB)
+            .map_err(|error| {
                 if error.kind() == io::ErrorKind::WouldBlock {
                     format!(
                         "Another seed is writing this instance ({}). Let it finish first.",
@@ -132,8 +132,7 @@ impl Instance {
                 } else {
                     format!("Cannot lock {}: {error}", directories.data.display())
                 }
-            },
-        )?;
+            })?;
         Ok(Self {
             directories,
             _lock: lock,
