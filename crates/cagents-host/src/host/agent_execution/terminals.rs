@@ -114,6 +114,7 @@ fn access(request: &ClientRequest) -> Access<'_> {
         | R::SignDeviceChallenge { authority, .. } => Access::Scoped(authority),
         R::ReserveTerminalIds
         | R::CompletePendingTerminal { .. }
+        | R::SpawnTerminalRetry { .. }
         | R::RetryPendingTerminalSave { .. }
         | R::DeviceOperation { .. }
         | R::DeviceTrust { .. }

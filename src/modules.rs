@@ -33,6 +33,7 @@ pub mod agent_execution;
 pub mod automations;
 pub mod browser_agent;
 pub mod chat;
+pub mod close_proof;
 pub mod companion;
 pub mod control;
 #[doc(hidden)]

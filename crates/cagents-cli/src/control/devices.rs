@@ -159,6 +159,15 @@ fn check_update(name: &str) -> Result<CommandOutput, AppError> {
                 protocol.map_or_else(String::new, |protocol| format!(" (protocol {protocol})"))
             ),
         ),
+        Check::UpdateWhenStopped { protocol } => (
+            "update_when_stopped",
+            Some(protocol),
+            cagents::device::Incompatible {
+                device: name.to_owned(),
+                actual: protocol,
+            }
+            .to_string(),
+        ),
         Check::Install => (
             "install",
             None,

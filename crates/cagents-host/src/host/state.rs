@@ -35,7 +35,7 @@ use crate::{
         ShutdownPreflight, StartupState, TerminalDescriptor, TerminalSnapshot,
         TerminalSpawnOptions, TerminalVisibility, WireTerminalEvent,
     },
-    workspace_model::ModelEdit,
+    workspace_model::{ModelEdit, views::CapturedTerminalSource},
 };
 
 use super::delivery::{DEFAULT_CLIENT_QUEUE_CAPACITY, DeliveryQueue, Outbound, publish};
@@ -174,6 +174,7 @@ struct ClientPeer {
 
 pub(crate) struct HostState {
     recover_holders: bool,
+    pub(super) recovery_socket: Option<PathBuf>,
     /// Shared, never mutated: a redraw broadcast hands the same proof to every
     /// subscriber's queue, and cloning three `String`s per subscriber per frame
     /// made per-frame allocation scale with the number of attached views.
@@ -190,6 +191,8 @@ pub(crate) struct HostState {
     /// What each terminal still spawning will run, so a Close can tell one
     /// about to start a Codex CLI on its conversation.
     spawning_terminals: BTreeMap<TerminalId, TerminalSession>,
+    /// Terminal source and lineage protected while its retained chat closes.
+    retained_terminal_closes: BTreeMap<TerminalId, TerminalId>,
     /// Terminals a chat is returning to, each by the chat whose claim covers
     /// it while it spawns.
     pub(super) handoff_terminals: BTreeMap<TerminalId, TerminalId>,
@@ -472,6 +475,7 @@ impl HostState {
     pub(crate) fn new(proof: HostSessionProof) -> Self {
         Self {
             recover_holders: false,
+            recovery_socket: None,
             account_lifecycle: Default::default(),
             worktree_removals: Default::default(),
             proof: Arc::new(proof),
@@ -482,6 +486,7 @@ impl HostState {
             spawning: BTreeSet::new(),
             spawning_transcripts: BTreeMap::new(),
             spawning_terminals: BTreeMap::new(),
+            retained_terminal_closes: BTreeMap::new(),
             handoff_terminals: BTreeMap::new(),
             startup_custody: BTreeSet::new(),
             #[cfg(any(target_os = "linux", target_os = "macos"))]
@@ -2022,6 +2027,13 @@ impl HostState {
                 true,
             ));
         }
+        if self.retained_terminal_close_conflicts(terminal_id, spawned) {
+            return Err(ProtocolError::new(
+                ProtocolErrorCode::TerminalUnavailable,
+                "This terminal's conversation is closing. Try again after Close finishes.",
+                true,
+            ));
+        }
         let local_startups = self
             .native_actor_startups
             .values()
@@ -2102,6 +2114,9 @@ impl HostState {
                 .insert(terminal_id, transcript.to_owned());
         }
         if let Some(spawned) = spawned {
+            if spawned.predecessor.is_some() || spawned.recovery_origin.is_some() {
+                self.published_terminal_workers.invalidate_absence();
+            }
             self.spawning_terminals.insert(terminal_id, spawned.clone());
         }
         self.inventory_changed();
@@ -5874,11 +5889,49 @@ fn close_failed_restore(
     Ok(())
 }
 
+enum TerminalPaneStart<'a> {
+    Unbound,
+    Pending(CardId),
+    Retry(&'a CapturedTerminalSource),
+}
+
 pub(crate) fn spawn_terminal(
+    shared: &SharedHost,
+    client_id: ClientId,
+    session: TerminalSession,
+    options: TerminalSpawnOptions,
+) -> Result<TerminalDescriptor, ProtocolError> {
+    spawn_client_terminal(
+        shared,
+        client_id,
+        session,
+        options,
+        TerminalPaneStart::Unbound,
+    )
+}
+
+pub(super) fn spawn_terminal_retry(
+    shared: &SharedHost,
+    client_id: ClientId,
+    session: TerminalSession,
+    options: TerminalSpawnOptions,
+    capture: &CapturedTerminalSource,
+) -> Result<TerminalDescriptor, ProtocolError> {
+    spawn_client_terminal(
+        shared,
+        client_id,
+        session,
+        options,
+        TerminalPaneStart::Retry(capture),
+    )
+}
+
+fn spawn_client_terminal(
     shared: &SharedHost,
     client_id: ClientId,
     mut session: TerminalSession,
     options: TerminalSpawnOptions,
+    pane: TerminalPaneStart<'_>,
 ) -> Result<TerminalDescriptor, ProtocolError> {
     // Only a native actor's paired view or a trusted checkpoint can issue
     // allocation evidence. A generic client spawn is an ordinary terminal.
@@ -5892,7 +5945,7 @@ pub(crate) fn spawn_terminal(
         false,
         None,
         None,
-        None,
+        pane,
         None,
         None,
         None,
@@ -6044,7 +6097,7 @@ pub(super) fn spawn_handoff_terminal(
         false,
         None,
         None,
-        None,
+        TerminalPaneStart::Unbound,
         None,
         None,
         directory,
@@ -6105,7 +6158,7 @@ fn start_terminal_view_owned(
         paired,
         adoption,
         previous,
-        pending_pane,
+        pending_pane.map_or(TerminalPaneStart::Unbound, TerminalPaneStart::Pending),
         execution_recipe,
         None,
         None,
@@ -6130,7 +6183,7 @@ pub(super) fn spawn_codex_view_reserved(
         true,
         None,
         None,
-        None,
+        TerminalPaneStart::Unbound,
         None,
         Some(transition),
         None,
@@ -6181,7 +6234,7 @@ pub(super) fn spawn_console_replacement(
         true,
         None,
         Some(previous),
-        None,
+        TerminalPaneStart::Unbound,
         None,
         Some(&super::chat::TerminalViewReservation::retained_console(
             requested,
@@ -6203,12 +6256,28 @@ fn start_terminal_view_owned_reserved(
     paired: bool,
     adoption: Option<std::path::PathBuf>,
     previous: Option<crate::terminal::holder::Recovery>,
-    pending_pane: Option<crate::model::CardId>,
+    pane: TerminalPaneStart<'_>,
     execution_recipe: Option<crate::model::LaunchRecipe>,
     transition: Option<&super::chat::TerminalViewReservation<'_>>,
     mut directory: Option<ManagedTerminalDirectory>,
     owner: Option<crate::agent_execution::Lineage>,
 ) -> Result<(TerminalDescriptor, TerminalHandle), ProtocolError> {
+    let (pending_pane, retry) = match pane {
+        TerminalPaneStart::Unbound => (None, None),
+        TerminalPaneStart::Pending(pane) => (Some(pane), None),
+        TerminalPaneStart::Retry(capture) => {
+            let crate::model::CardKind::Terminal(source) = &capture.before.kind else {
+                return Err(pending_save_conflict());
+            };
+            if session.id == source.id
+                || session.predecessor != Some(source.id)
+                || session.recovery_origin != Some(source.recovery_origin.unwrap_or(source.id))
+            {
+                return Err(pending_save_conflict());
+            }
+            (None, Some((capture, source)))
+        }
+    };
     if shared
         .lock()
         .unwrap_or_else(|p| p.into_inner())
@@ -6228,7 +6297,7 @@ fn start_terminal_view_owned_reserved(
     // else. The window attaches the terminal on a terminal connection once it
     // has the handoff, so that requester never subscribes to it here.
     let subscriber = execution_environment.is_none().then_some(client_id);
-    if owner.is_none() {
+    if owner.is_none() && retry.is_none() {
         let repair = {
             let state = shared.lock().unwrap_or_else(|p| p.into_inner());
             state
@@ -6356,12 +6425,12 @@ fn start_terminal_view_owned_reserved(
         match super::workspace::writer(shared) {
             Ok(writer) => Some(writer),
             #[cfg(test)]
-            Err(_) if pending_pane.is_none() => None,
+            Err(_) if pending_pane.is_none() && retry.is_none() => None,
             Err(error) => return Err(error),
         }
     };
     let (holder_recovery, publication_source, pending_reservation) = {
-        let registry = pending_writer
+        let mut registry = pending_writer
             .as_ref()
             .map(|writer| writer.lock().unwrap_or_else(|p| p.into_inner()));
         let reservation = registry
@@ -6375,6 +6444,23 @@ fn start_terminal_view_owned_reserved(
             .transpose()
             .map_err(model_unavailable)?
             .flatten();
+        // Close and Retry serialize on this pane's canonical source. Keep
+        // SQL admission until HostState exposes the replacement reservation:
+        // a Close that commits first removes the source, and a Close that
+        // follows this reservation has to keep the pane.
+        let retry_admission = if let Some((capture, _)) = retry {
+            let admission = registry
+                .as_deref_mut()
+                .ok_or_else(missing_registry)?
+                .source_admission()
+                .map_err(model_unavailable)?;
+            admission
+                .validate(capture)
+                .map_err(|_| pending_save_conflict())?;
+            Some(admission)
+        } else {
+            None
+        };
         let mut state = shared.lock().unwrap_or_else(|p| p.into_inner());
         if let Some(pending) = state.publication_pending.get(&terminal_id) {
             if owner.is_some() {
@@ -6387,6 +6473,7 @@ fn start_terminal_view_owned_reserved(
             }
             let handle = pending.handle.clone();
             drop(state);
+            drop(retry_admission);
             drop(registry);
             let descriptor =
                 publish_installed_terminal(shared, subscriber, terminal_id, &handle, &options)?;
@@ -6424,6 +6511,13 @@ fn start_terminal_view_owned_reserved(
                 "Worktree setup was interrupted; review and explicitly resume it instead of replaying its saved recipe",
                 false,
             ));
+        }
+        if let Some((_, predecessor)) = retry
+            && (state.is_live(&predecessor.id)
+                || state.removal_in_transition(predecessor.id)
+                || state.removal_has_terminal_successor(predecessor))
+        {
+            return Err(pending_save_conflict());
         }
         let executed = execution_recipe.as_ref().map_or_else(
             || session.clone(),

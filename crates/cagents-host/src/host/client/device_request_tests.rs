@@ -488,3 +488,39 @@ fn project_close_honors_the_device_windows_saved_ownership() {
     };
     worker.shutdown().unwrap();
 }
+
+/// The proof reads the device's lease and processes and may end a lost agent's
+/// conversation, which only a person's window may ask for.
+#[test]
+fn authenticated_agent_cannot_ask_the_device_to_prove_a_terminal_gone() {
+    use crate::{
+        close_proof::CloseProofRequest, model::TerminalSession,
+        workspace_model::removal::TerminalCleanupAuthority,
+    };
+    let host = fixture();
+    let session = TerminalSession {
+        id: TerminalId::new(),
+        launch: LaunchRecipe::shell(PathBuf::from("/")).unwrap(),
+        owned_codex_listener: None,
+        predecessor: None,
+        recovery_origin: None,
+        transcript_path: None,
+        resume_hint: None,
+        continuity: crate::model::TerminalContinuity::Exited {
+            last_exit: crate::model::TerminalExit {
+                code: Some(0),
+                signal: None,
+                occurred_at_unix_ms: 1,
+            },
+        },
+    };
+    let request = ClientRequest::DeviceOperation {
+        operation: Operation::CloseTerminalProof(Box::new(CloseProofRequest {
+            session,
+            leave: Vec::new(),
+            authority: TerminalCleanupAuthority::Local,
+        })),
+    };
+    let error = process_request(&host, AGENT, request).unwrap_err();
+    assert_eq!(error.code, ProtocolErrorCode::PermissionDenied);
+}

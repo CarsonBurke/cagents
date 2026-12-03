@@ -62,6 +62,13 @@ impl SourceAdmission<'_> {
         Ok(())
     }
 
+    pub(in crate::host) fn agent_for_session(
+        &self,
+        session: crate::model::TerminalId,
+    ) -> Result<Option<crate::agent_execution::Agent>, String> {
+        super::execution::agent_for_session_in(&self.0, session)
+    }
+
     pub(in crate::host) fn validate_pending(
         &self,
         scope: &Scope,

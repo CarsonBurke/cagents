@@ -100,7 +100,7 @@ fn scan_pids(
         let process = UnreadableProcess {
             pid,
             start: after.start,
-            boot: Some(boot.clone()),
+            boot: boot.clone(),
             name,
             cgroup: None,
         };
@@ -503,7 +503,7 @@ mod tests {
         let mut stale_start = process.clone();
         stale_start.start = stale_start.start.map(|start| start.wrapping_add(1));
         let mut stale_boot = process.clone();
-        stale_boot.boot = Some(BootId::new("prior-boot"));
+        stale_boot.boot = BootId::new("prior-boot");
         for stale in [stale_start, stale_boot] {
             assert_eq!(
                 scan_child(&source, &child, &[stale], None),

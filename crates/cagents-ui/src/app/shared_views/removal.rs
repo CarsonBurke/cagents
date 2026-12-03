@@ -1,105 +1,14 @@
 //! Close retains its original shared source through asynchronous cleanup.
 use super::*;
-use crate::workspace_model::views::{CapturedTerminalSource, TerminalRemovalBasis};
+use crate::workspace_model::{
+    removal::{TerminalCleanupAuthority, TerminalRemovalReceipt},
+    views::{CapturedTerminalSource, TerminalRemovalBasis},
+};
 
 #[derive(Clone, Debug)]
 pub(in crate::app) struct RemovalSource {
     scope: Scope,
     change: Change,
-}
-
-/// A basis read for this immutable gesture, never an unscoped inventory reply.
-#[derive(Clone, Debug)]
-pub struct TerminalRemovalReceipt {
-    pub basis: TerminalRemovalBasis,
-    pub capture: Option<CapturedTerminalSource>,
-}
-
-impl From<TerminalRemovalBasis> for TerminalRemovalReceipt {
-    fn from(basis: TerminalRemovalBasis) -> Self {
-        Self {
-            basis,
-            capture: None,
-        }
-    }
-}
-
-// Derived on demand for one Close and used at once, so boxing would only add an allocation.
-#[allow(clippy::large_enum_variant)]
-#[derive(Clone, Debug)]
-pub(in crate::app) enum TerminalCleanupAuthority {
-    Local,
-    Shared {
-        basis: Option<TerminalRemovalBasis>,
-        capture: Option<CapturedTerminalSource>,
-    },
-}
-
-impl TerminalCleanupAuthority {
-    pub(in crate::app) fn receipt(&self, basis: TerminalRemovalBasis) -> TerminalRemovalReceipt {
-        TerminalRemovalReceipt {
-            basis,
-            capture: self.capture().cloned(),
-        }
-    }
-    pub(in crate::app) fn capture(&self) -> Option<&CapturedTerminalSource> {
-        match self {
-            Self::Shared { capture, .. } => capture.as_ref(),
-            Self::Local => None,
-        }
-    }
-    pub(in crate::app) fn read_basis(
-        &self,
-        client: &mut crate::control::ControlClient,
-        source: &TerminalSession,
-    ) -> Result<TerminalRemovalBasis, crate::control::ControlError> {
-        if let Some(capture) = self.capture() {
-            client.captured_terminal_removal_basis(capture.clone())
-        } else {
-            client.terminal_removal_basis(source.clone())
-        }
-    }
-    pub(in crate::app) fn worker(&self) -> Option<&TerminalRemovalBasis> {
-        match self {
-            Self::Shared {
-                basis: Some(basis @ TerminalRemovalBasis::Worker { .. }),
-                ..
-            } => Some(basis),
-            _ => None,
-        }
-    }
-    #[cfg(test)]
-    pub(in crate::app) fn requires_absence(&self) -> bool {
-        matches!(
-            self,
-            Self::Shared {
-                basis: None | Some(TerminalRemovalBasis::Absent { .. }),
-                ..
-            }
-        )
-    }
-
-    /// Called only after read_basis validated the original canonical context.
-    pub(in crate::app) fn permits_resolved(&self, observed: &TerminalRemovalBasis) -> bool {
-        matches!(
-            self,
-            Self::Shared {
-                basis: None,
-                capture: Some(_)
-            }
-        ) || self.permits(observed)
-    }
-
-    pub(in crate::app) fn permits(&self, observed: &TerminalRemovalBasis) -> bool {
-        match self {
-            Self::Local => true,
-            Self::Shared {
-                basis: Some(expected),
-                ..
-            } => observed.follows_captured(Some(expected)),
-            Self::Shared { basis: None, .. } => false,
-        }
-    }
 }
 
 impl Cagents {
@@ -277,6 +186,34 @@ impl Cagents {
                 expected.as_ref().map(|(scope, pane)| (scope, pane)),
             )
         })
+    }
+
+    pub(in crate::app) fn capture_shared_terminal_retry(
+        &self,
+        card: CardId,
+        predecessor: TerminalId,
+    ) -> Option<CapturedTerminalSource> {
+        if self.workspace_model.identity == crate::workspace_model::NO_REGISTRY {
+            return None;
+        }
+        let mut owners = self.workspace_model.views.iter().filter_map(|view| {
+            view.panes
+                .iter()
+                .find(|pane| pane.id == card)
+                .map(|pane| (view, pane))
+        });
+        let (view, pane) = owners.next()?;
+        if owners.next().is_some()
+            || pane.pending_terminal_start
+            || !matches!(&pane.kind, CardKind::Terminal(source) if source.id == predecessor)
+        {
+            return None;
+        }
+        let repository = match &view.scope {
+            Scope::Channel(id) => &self.workspace_model.channel(*id)?.repository,
+            Scope::Worktree { repository, .. } => repository,
+        };
+        Some(self.capture_terminal_pane(&view.scope, pane, view.revision, repository.clone()))
     }
 
     fn capture_terminal_pane(
