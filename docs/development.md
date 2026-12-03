@@ -348,36 +348,33 @@ dependencies under `vendor/`: Cargo shows warnings for every path dependency,
 and stable Cargo has no per-dependency switch to hide them, so they are expected
 and do not count.
 
-Each of these commands waits in the build host's queue on its own, and on a
-busy host the wait is most of its time: on fw16 under a full queue, the CLI
-check above took 26 s to compile and 19 minutes in all. The CLI, host and
-browserless UI lanes' tests (`scripts/cargo-gate test ... --all-targets`,
-[below](#testing)) type-check everything the lane's check does, so when you are
-about to run them, skip that check. The integrated UI has no test lane; keep
-its check.
+Start an edit-and-test loop with the test you need. Clippy produces metadata
+for its check units, while the test units produce linked executables. Running
+Clippy first adds workspace compilation and a separate build host admission.
+Under a full queue, the CLI check above took 26 s to compile and 19 minutes in
+all.
 
-A test lane narrowed with arguments, such as `mise run test:ui -- --lib`, and
-`mise run test:lib` may build the lane's library only under `cfg(test)`,
-where an item only tests use looks used. So once its tests pass, a narrowed
-test lane also lints the lane's library, binaries and examples, as main's build
-check does, and its status is that check's. A method only tests called reached
-main that way (#3006, fixed by #3035): its author ran a narrowed test lane and
-no check. On fw16 this check took about 20 s to compile where the slot had
-checked before and 70 to 95 s where it had not, after a narrowed UI test build
-of about 3 minutes. `test:lib` is the edit-and-test loop, and runs only its
-tests: the lane's check, or its tests with every target, catches the same
-before review. Linting on every iteration took about 17 s of a 39 s CLI loop,
-and 35 s of 70 s when the check waited 24 s for a build memory share on a busy
-host. `mise run test:lib -- LANE --clippy ...` adds the check. It then builds
-its tests and checks the lane under one `exec --hold` of a build host slot, so
-it waits for a slot there once and the check finds the slot the tests built in;
-building here, each still waits for its own shares, as the hold would keep them
-through the tests. Without `--clippy`, it is one `scripts/cargo-gate test`
-command, which leases its slot as any other does. Even with `--clippy`, it does
-not check the test targets the narrowed run skipped, so before review still run
-the lane's check, or its tests with every target. `scripts/cargo-gate check -p cagents --features ui`
-without `--package cagents-ui` checks only the shared library, not the
-application; `mise run check:ui` checks the shared library, the kit and the
+Use `mise run test:lib -- shared-host --prefix update::source::` to build one
+library harness and run the relevant tests. If a full lane run will follow,
+`mise run test:host -- --all-targets update::source::` keeps the full host test
+graph and filters which tests run. A later unfiltered run can reuse the test
+artifacts in the same slot if Cargo still finds them fresh. A focused
+`test:lib` run can select different dependency features, including
+`test-support`, and compile a different shared-library harness.
+
+Run the affected checks once on the final head before review. A library built
+only under `cfg(test)` can hide warnings in production code (#3006, fixed by
+#3035). A narrowed lane task such as `mise run test:ui -- --lib` follows a
+passing test run with Clippy on the lane's library, binaries and examples. Add
+`--clippy` to `test:lib` for the same follow-up. It uses one build slot for the
+tests and lint on a build host, with separate memory admission for each compile.
+The regular all-target check still covers test targets outside that focused
+run. The default `check:host` checks the opt-in `qualification` targets, and
+`check:ui` checks `measurements`. Ordinary test builds leave those targets out.
+The integrated browser has its own `check:browser` and sentinel test selection.
+
+`scripts/cargo-gate check -p cagents --features ui` checks only the shared
+library. `mise run check:ui` checks the shared library, the kit and the
 application.
 
 Changes to ceditor, to the kit, or to shared UI, editor, or notification public
