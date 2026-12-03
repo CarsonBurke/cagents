@@ -2755,7 +2755,7 @@ fn child_metadata_survives_sparse_updates_and_completion_clears_waiting() {
             background: Some(true),
             model: Some("gpt-child".into()),
             waiting: Some(true),
-            detail: Some("Waiting for your approval".into()),
+            detail: Some("Waiting for your permission".into()),
         },
     );
     assert_eq!(state.activity(), ActivityState::Waiting);

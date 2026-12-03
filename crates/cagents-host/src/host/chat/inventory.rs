@@ -120,7 +120,7 @@ pub(in crate::host) fn reply(
         message: &message,
     };
     let size = postcard::experimental::serialized_size(&envelope).map_err(|_| {
-        crate::terminal_ipc::older_client(version).map_or_else(
+        crate::host::client::older_clients::older_client(version).map_or_else(
             || error("Could not encode the chat inventory"),
             |client| client.refusal(),
         )

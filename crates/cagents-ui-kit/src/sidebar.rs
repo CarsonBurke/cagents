@@ -8661,12 +8661,7 @@ fn compact_project_identity(
     }
     if let Some(state) = activity.filter(|state| state.waits_on_user()) {
         description.push_str("\nAn agent is ");
-        description.push_str(match state {
-            crate::agent::ActivityState::Approval => "waiting for your permission",
-            crate::agent::ActivityState::Plan => "waiting for you to review a plan",
-            crate::agent::ActivityState::Question => "waiting for your answer",
-            _ => "waiting for input",
-        });
+        description.push_str(agent_wait_name(state));
     }
     // The tooltip names the project and says what is going on in it; the
     // per-worktree breakdown is for a screen reader, which cannot glance at
@@ -9169,13 +9164,14 @@ pub fn status_glyph<'a, Message: Clone + 'a>(glyph: Icon, size: u16) -> Element<
 }
 
 /// What a row's accessible name says of an agent waiting on the user, by
-/// what it waits for.
-fn agent_wait_name(state: crate::agent::ActivityState) -> &'static str {
+/// what it waits for: the words its mark's tooltip says, inside a sentence
+/// (see [`AttentionState::in_sentence`]).
+pub(crate) fn agent_wait_name(state: crate::agent::ActivityState) -> &'static str {
     match state {
-        crate::agent::ActivityState::Approval => "needs your permission",
-        crate::agent::ActivityState::Plan => "has a plan for you to review",
-        crate::agent::ActivityState::Question => "has a question for you",
-        _ => "needs input",
+        crate::agent::ActivityState::Approval => "waiting for your permission",
+        crate::agent::ActivityState::Plan => "waiting for you to review a plan",
+        crate::agent::ActivityState::Question => "waiting for your answer",
+        _ => "waiting for your input",
     }
 }
 

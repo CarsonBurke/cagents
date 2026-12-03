@@ -336,3 +336,71 @@ fn a_lone_steps_open_choice_survives_its_strip() {
         "the group follows its step"
     );
 }
+
+/// The reported case: one command, then the agent thinks for long with
+/// nothing to read before it answers. While it thinks, the group counts on
+/// as its strip; once it has answered, the command's row is back where the
+/// strip was, with the command's own time, and a line under it says how long
+/// the agent thought. Thinking before the command is left out.
+#[test]
+fn a_lone_steps_long_thinking_still_shows_once_its_turn_ends() {
+    let (mut runtime, handle) = prepared_runtime_for_test(&[
+        prompt(),
+        thought("before", 500, 3_500),
+        command("c1", 4_000, 5_000),
+    ]);
+    let mut tree = None;
+    let publish = |runtime: &mut Runtime, tree: &mut Option<Tree>, item: chat::Item, busy: bool| {
+        let mut snapshot = (*handle.snapshot()).clone();
+        snapshot.generation += 1;
+        snapshot.busy = busy;
+        snapshot.items.push(Arc::new(item));
+        handle.publish_delta_snapshot_for_test(snapshot);
+        runtime.refresh();
+        preparation::drain_fixture(runtime);
+        placed_texts(runtime, tree);
+        placed_texts(runtime, tree)
+    };
+    let line = |shown: &[(String, f32, f32)], text: &str| {
+        shown
+            .iter()
+            .find(|(shown, ..)| shown == text)
+            .map(|(_, y, height)| (*y, *height))
+            .unwrap_or_else(|| panic!("no {text:?} line: {shown:?}"))
+    };
+    let thinking = publish(&mut runtime, &mut tree, thought("t", 5_000, 22_000), true);
+    assert!(runtime.strip_stands_for_step(&runtime.turns[0]));
+    let answered = publish(
+        &mut runtime,
+        &mut tree,
+        stamped(
+            "answer",
+            chat::Role::Assistant,
+            ItemContent::Text {
+                text: "The tests pass.".into(),
+                thinking: false,
+                phase: chat::Phase::Final,
+            },
+            22_000,
+            23_000,
+        ),
+        false,
+    );
+    let turn = &runtime.turns[0];
+    assert!(runtime.lone_step(turn).is_some(), "{turn:?}");
+    let (row, height) = line(&answered, "Ran cargo test c1");
+    assert_eq!((row, height), line(&thinking, "Ran cargo test c1"));
+    let (thought_at, _) = line(&answered, "Thought for 17s");
+    assert!(row < thought_at, "{answered:?}");
+    let thoughts: Vec<_> = answered
+        .iter()
+        .filter(|(text, ..)| text.starts_with("Thought for"))
+        .collect();
+    assert_eq!(thoughts.len(), 1, "only the thought after it: {answered:?}");
+    // The row's time is the command's own.
+    let command_time = disclosure::duration(1_000);
+    assert!(
+        answered.iter().any(|(text, ..)| *text == command_time),
+        "{answered:?}"
+    );
+}

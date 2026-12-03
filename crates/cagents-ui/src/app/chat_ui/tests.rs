@@ -2074,12 +2074,12 @@ fn a_usage_limit_the_daemon_judges_reads_limited_until_it_lifts_even_unseen() {
     republish(&handle, |snapshot| snapshot.error = Some(failure.into()));
     drop(app.handle_chat_ui(Action::Wake(target, Wake::Changed)));
     // The provider's words alone do not make it limited: the daemon,
-    // which knows the account's readings, judges that.
+    // which knows the account's readings, judges that, for the tab and the
+    // conversation's own status alike, so the two never disagree (#3594).
     assert_eq!(app.sidebar_state.card_attention(card).limited, 0);
-    assert_eq!(
-        chat_runtime(&app, card).conversation_status(false).1,
-        "Account limit reached"
-    );
+    let (glyph, status) = chat_runtime(&app, card).conversation_status(false);
+    assert!(!status.contains("limit"), "{status}");
+    assert_ne!(glyph, Some(Icon::UsageLimit));
     let judge = |app: &mut Cagents, limit: Option<UsageLimit>| {
         handle.judge_limit_for_test(limit);
         // Without a transcript read, as a hidden conversation hears of it.
@@ -2100,15 +2100,23 @@ fn a_usage_limit_the_daemon_judges_reads_limited_until_it_lifts_even_unseen() {
     );
     assert_eq!(limited.working, 0);
     assert_eq!(
-        chat_runtime(&app, card).conversation_status(false).1,
-        "Account limit reached · resets Nov 8, 8am (America/Vancouver)"
+        chat_runtime(&app, card).conversation_status(false),
+        (
+            Some(Icon::UsageLimit),
+            "Stopped by a usage limit · resets Nov 8, 8am (America/Vancouver)".to_owned()
+        )
     );
     // Once the reset passes, the failure is still the last outcome, but
-    // nothing stops the conversation.
+    // nothing stops the conversation, and nothing says it failed.
     assert_eq!(judge(&mut app, None).limited, 0);
-    assert_eq!(
-        chat_runtime(&app, card).conversation_status(false).1,
-        "Account limit reached"
+    let (glyph, status) = chat_runtime(&app, card).conversation_status(false);
+    assert!(
+        !status.contains("limit") && !status.contains("rror"),
+        "{status}"
+    );
+    assert!(
+        !matches!(glyph, Some(Icon::UsageLimit | Icon::Error)),
+        "{glyph:?}"
     );
 }
 
@@ -9691,6 +9699,9 @@ fn a_device_transfer_reports_its_progress_until_its_attachment_settles() {
         Some("Sending to the device… 25%")
     );
     assert!(runtime.finish_attachment_insert(&second, "", Vec::new()));
+    // Its load is over, so its worker goes back to the pool, as it does when
+    // the app's load ends; the third image below needs that slot.
+    drop(second);
     assert_eq!(
         runtime.attachment_loading_caption().as_deref(),
         Some("Sending to the device… 62%")

@@ -1994,14 +1994,7 @@ fn session_label(session: &crate::work::Session) -> &str {
 }
 
 fn session_state(state: ActivityState) -> &'static str {
-    match state {
-        ActivityState::Idle | ActivityState::Unknown => "Idle",
-        ActivityState::Waiting => "Waiting for your input",
-        ActivityState::Approval => "Waiting for your permission",
-        ActivityState::Plan => "Waiting for you to review a plan",
-        ActivityState::Question => "Waiting for your answer",
-        ActivityState::Working => "Working",
-    }
+    crate::sidebar::AttentionState::of_activity(state).map_or("Idle", |state| state.look().label)
 }
 
 fn status_glyph<'a>(item: &Item) -> Element<'a, Action> {
@@ -2035,15 +2028,9 @@ fn spoken_label(item: &Item) -> String {
 /// What a card's leading glyph says, and the column it is in: `Draft pull
 /// request · In review`. Its tooltip, and part of its accessible name.
 fn status_words(item: &Item) -> String {
-    use crate::sidebar::AttentionState;
     let glyph = match Leading::of(item) {
         Leading::Working => "An agent is working".to_owned(),
-        Leading::Waiting(AttentionState::Approval) => "An agent needs your permission".to_owned(),
-        Leading::Waiting(AttentionState::Plan) => {
-            "An agent has a plan for you to review".to_owned()
-        }
-        Leading::Waiting(AttentionState::Question) => "An agent asked you a question".to_owned(),
-        Leading::Waiting(_) => "An agent is waiting for you".to_owned(),
+        Leading::Waiting(state) => format!("An agent is {}", state.in_sentence()),
         Leading::PullRequest(pull_request) => format!(
             "{} pull request",
             crate::sidebar::WorktreePullRequestState::from_work(pull_request).label()
@@ -3823,7 +3810,7 @@ mod tests {
                 .collect::<Vec<_>>(),
             [terminal(4), terminal(3), terminal(1), terminal(2)]
         );
-        assert!(status_words(&card).starts_with("An agent needs your permission"));
+        assert!(status_words(&card).starts_with("An agent is waiting for your permission"));
         let (texts, names) = card_words(&state, &card);
         // One mark and its count, not a glyph per agent.
         assert_eq!(

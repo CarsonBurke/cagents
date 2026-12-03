@@ -8,9 +8,9 @@ use cagents::{
         BootId, CardId, CardKind, CardState, Existence, LaunchRecipe, TerminalContinuity,
         WorkspaceId,
     },
-    persistence::{SnapshotBase, StateStore},
     workspace_model::views::{Pane, Scope},
 };
+use cagents_window_store::{SnapshotBase, StateStore};
 use serde::Deserialize;
 use std::{collections::BTreeMap, path::PathBuf};
 

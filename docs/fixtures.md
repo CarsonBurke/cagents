@@ -695,7 +695,7 @@ evidence shot offline-review
 
 The button appears once the app has read the project's GitHub remote.
 `tests/offline_review_cache_fixture.py` checks the rows the
-script writes against the tables `src/persistence.rs` creates, and that the
+script writes against the tables `crates/cagents-window-store` creates, and that the
 forge lists #57 at the cached head; the native review is what shows the app
 reads them.
 
@@ -1444,6 +1444,19 @@ are real ones and the text is invented. The first passage's frame also lists
 it in `narration_block_indexes`, and the second is known only by its
 signature. The scene captures the finished turn, where the prose should read
 as the agent's commentary rather than as thinking rows.
+
+`settled-notices` replays
+[`settled-notices.jsonl`](../tests/fixtures/reasoning-row-scene/settled-notices.jsonl):
+a command, a second one left running in the background, then four more while
+it ends. Its ending arrives as Claude Code sends one that lands mid-turn:
+a `task_notification` frame as it ends, then the queued notification replayed
+as a user frame once it reaches the model. The scene captures the finished
+turn with its work closed, then open; that work should read as one group,
+with no notice row between its commands.
+
+```sh
+CAGENTS_EVIDENCE_TASK=$task "$tool/tests/fixtures/reasoning-row-scene.sh" settled-notices
+```
 
 `agents` has the lead start a background command and three background
 subagents, one of which finishes before the lead answers, so two subagents

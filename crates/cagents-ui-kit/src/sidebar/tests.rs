@@ -1060,7 +1060,7 @@ fn compact_project_identity_and_waiting_badge_are_deterministic() {
         names
             .iter()
             .any(|name| name.contains(&project.name)
-                && name.contains("agent is waiting for input")),
+                && name.contains("agent is waiting for your input")),
         "{names:?}"
     );
 }
@@ -1875,14 +1875,14 @@ fn worktree_display_rolls_up_strongest_attention_without_opening_group() {
         names
             .iter()
             .any(|name| name.starts_with("Expand Worktrees (1)")
-                && name.contains("waiting for input"))
+                && name.contains("waiting for your input"))
     );
     state.set_sidebar_worktrees(crate::settings::SidebarWorktrees::Hidden);
     let names = accessible_names(&renderer, project_list(&model, &state, false, false));
     assert!(
         names
             .iter()
-            .any(|name| name.contains("Cagents") && name.contains("agent needs input"))
+            .any(|name| name.contains("Cagents") && name.contains("agent waiting for your input"))
     );
 }
 
@@ -8286,7 +8286,7 @@ fn attention_keeps_a_waiting_pane_visible_beside_a_working_pane() {
     let names = accessible_names(&headless_renderer(), collapsed);
     assert!(
         names.contains(&format!(
-            "{}, agent needs input",
+            "{}, agent waiting for your input",
             model.projects[0].chrome.open_name
         )),
         "the collapsed project button describes its waiting indicator: {names:?}"
@@ -8470,7 +8470,7 @@ fn attention_lists_working_rows_last_under_in_progress() {
     }
     let names = accessible_names(&renderer, project_list(&model, &state, false, false));
     for name in [
-        "Open pane Agent in main, 1 waiting for input",
+        "Open pane Agent in main, 1 waiting for your input",
         "Collapse In progress, 2 agents working",
         "Open channel Investigate in Cagents, 1 working",
         "Open pane Agent in Cagents › fix-sidebar, 1 working",
@@ -10887,7 +10887,7 @@ fn folder_root_panes_list_as_pane_rows_in_attention() {
     let (rows, _) = sidebar.attention_frame();
     assert!(
         rows.iter()
-            .any(|(name, _)| name == &format!("{plain}, agent needs input")),
+            .any(|(name, _)| name == &format!("{plain}, agent waiting for your input")),
         "the collapsed header aggregates the child's outstanding wait"
     );
     assert!(
@@ -10900,7 +10900,7 @@ fn folder_root_panes_list_as_pane_rows_in_attention() {
         body(&sidebar.model, &sidebar.state, true, false),
     );
     assert!(compact.iter().any(|name| name.starts_with(&folder.name)
-        && name.contains("An agent is waiting for input")
+        && name.contains("An agent is waiting for your input")
         && !name.ends_with(", read")));
     sidebar
         .state
@@ -11113,7 +11113,7 @@ fn folder_root_attention_is_rendered_and_filtered_without_a_child_worktree() {
     let (rows, _) = sidebar.attention_frame();
     assert!(
         rows.iter()
-            .any(|(name, _)| name == "Open pane Agent, 1 waiting for input")
+            .any(|(name, _)| name == "Open pane Agent, 1 waiting for your input")
     );
     let compact_names = accessible_names(
         &sidebar.renderer,
@@ -11125,7 +11125,7 @@ fn folder_root_attention_is_rendered_and_filtered_without_a_child_worktree() {
             .any(|name| name.starts_with(&sidebar.model.projects[0].name))
             && compact_names
                 .iter()
-                .any(|name| name == "Open pane Agent, 1 waiting for input"),
+                .any(|name| name == "Open pane Agent, 1 waiting for your input"),
         "the compact rail lists the Folder and its waiting pane: {compact_names:?}"
     );
     sidebar.state.apply(&SidebarAction::ToggleControls);
@@ -11401,7 +11401,7 @@ fn folder_root_attention_does_not_duplicate_children_or_change_git_headers() {
     assert!(
         !rows
             .iter()
-            .any(|(name, _)| name == &format!("{plain}, agent needs input")),
+            .any(|(name, _)| name == &format!("{plain}, agent waiting for your input")),
         "expanded root does not repeat the child's aggregate wait"
     );
     assert!(
@@ -11444,7 +11444,7 @@ fn folder_root_attention_does_not_duplicate_children_or_change_git_headers() {
     let (rows, _) = sidebar.attention_frame();
     assert!(
         rows.iter()
-            .any(|(name, _)| name == &format!("{plain}, agent needs input")),
+            .any(|(name, _)| name == &format!("{plain}, agent waiting for your input")),
         "collapsed header retains the existing full-project aggregate"
     );
     // The same header policy for Git is unchanged: expanded worktree rows
@@ -11453,7 +11453,7 @@ fn folder_root_attention_does_not_duplicate_children_or_change_git_headers() {
     let (rows, _) = sidebar.attention_frame();
     assert!(
         rows.iter()
-            .any(|(name, _)| name == &format!("{plain}, agent needs input"))
+            .any(|(name, _)| name == &format!("{plain}, agent waiting for your input"))
     );
     sidebar
         .state

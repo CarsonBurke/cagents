@@ -68,7 +68,6 @@ qrcode = { version = "0.15", default-features = false, features = ["std"] }
 mermaid-rs-renderer = { version = "0.3.1", default-features = false }
 resvg = { version = "0.45.1", default-features = false, features = ["text"] }
 roxmltree = "0.20"
-rusqlite = { version = "0.37", features = ["bundled"] }
 jiff = "0.2.35"
 serde = { version = "1.0", features = ["derive", "rc"] }
 serde_json = "1.0"
@@ -91,6 +90,7 @@ ashpd = { version = "0.12.3", default-features = false, features = ["tokio", "wa
 
 [dev-dependencies]
 cagents-source-control = { path = "../cagents-source-control", features = ["ui"] }
+cagents-window-store = { path = "../cagents-window-store", features = ["ui"] }
 # The shared library's test fixtures, which these tests also use.
 cagents = { path = "../..", default-features = false, features = ["ui", "test-support"] }
 crossbeam-channel = "0.5"

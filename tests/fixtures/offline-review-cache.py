@@ -326,7 +326,7 @@ def store_path(fixture):
 
 
 def write_cache(database, oids, entries):
-    """One transaction, as src/persistence/review_cache.rs's save makes it."""
+    """One transaction, as the window store's review-cache adapter's save makes it."""
     record = json.dumps(snapshot(oids), separators=(",", ":"))
     files = [json.dumps(entry, separators=(",", ":")) for entry in entries]
     byte_size = len(record.encode()) + sum(len(entry.encode()) for entry in files)

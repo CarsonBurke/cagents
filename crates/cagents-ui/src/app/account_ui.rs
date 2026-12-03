@@ -16072,6 +16072,7 @@ mod app_tests {
             catalogs: BTreeMap::new(),
             installed: BTreeMap::from([(provider, installed), (Provider::Claude, true)]),
             antigravity_bypass_accounts: Default::default(),
+            supports_antigravity_resume_policy: true,
         };
         drop(app.update(Message::AccountUi(Action::RemoteLoaded(
             generation.wrapping_sub(1),
