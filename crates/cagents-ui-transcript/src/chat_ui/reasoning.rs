@@ -2,6 +2,7 @@
 
 use crate::chat::ItemContent;
 use pulldown_cmark::{Event, Options, Parser};
+use std::borrow::Cow;
 
 #[derive(Debug, Default, PartialEq, Eq)]
 pub struct Preview {
@@ -59,6 +60,42 @@ pub fn contentless(content: &ItemContent) -> bool {
 // More than any visible row can show; expanded prose keeps the full source.
 const PREVIEW_CHARS: usize = 1024;
 
+/// How much of a line [`one_line`] reads for its markdown: more than any tab,
+/// row or tooltip that shows one line of a prompt says of it.
+const ONE_LINE_CHARS: usize = 512;
+
+/// `line`, one line of a prompt or a name, as the words it says, for a place
+/// that shows it on one line rather than rendered: inline code, emphasis,
+/// links and heading, quote or list marks give up their markers, so a task
+/// that asks to run `make check` reads as the words. Words that only look like markup,
+/// such as `snake_case` or `2 * 3`, stay as written.
+///
+/// Tabs and rows name things by such lines while they draw, so a line with
+/// nothing markdown could read differently is borrowed without parsing, and
+/// a long one is parsed only as far as any of them shows. A line made of
+/// markers alone, such as a rule, stays as written.
+pub fn one_line(line: &str) -> Cow<'_, str> {
+    let line = line.trim();
+    // Punctuation that starts no inline markup and, after a letter, no block.
+    const INERT: &[u8] = b",.:;'\"?()/%@$=";
+    if !line.starts_with(|first: char| first.is_ascii_digit())
+        && line
+            .bytes()
+            .all(|byte| !byte.is_ascii_punctuation() || INERT.contains(&byte))
+    {
+        return Cow::Borrowed(line);
+    }
+    let end = line
+        .char_indices()
+        .nth(ONE_LINE_CHARS)
+        .map_or(line.len(), |(end, _)| end);
+    match plain_line(&line[..end]) {
+        Some(plain) if end < line.len() => Cow::Owned(format!("{plain}…")),
+        Some(plain) => Cow::Owned(plain),
+        None => Cow::Borrowed(line),
+    }
+}
+
 fn plain_line(line: &str) -> Option<String> {
     if line.chars().all(|character| {
         character.is_whitespace() || matches!(character, '*' | '_' | '#' | '>' | '-' | '`')
@@ -113,6 +150,43 @@ mod tests {
             Preview::new("  ~~Old~~ **new** &amp; useful  ").latest,
             "Old new & useful"
         );
+    }
+
+    #[test]
+    fn one_line_reads_a_prompt_as_its_words() {
+        for (line, words) in [
+            (
+                "Run `make check` in the project and report whether it passes.",
+                "Run make check in the project and report whether it passes.",
+            ),
+            (
+                "## **Audit** the [release notes](https://example.test)",
+                "Audit the release notes",
+            ),
+            ("> - Retry the `probe`", "Retry the probe"),
+            ("1. Fix `parse_args`", "Fix parse_args"),
+            ("Keep snake_case and 2 * 3", "Keep snake_case and 2 * 3"),
+            (
+                "Inspect Option<String> & Vec<u8>",
+                "Inspect Option<String> & Vec<u8>",
+            ),
+            (
+                "  Review the change: does it hold?  ",
+                "Review the change: does it hold?",
+            ),
+            ("---", "---"),
+        ] {
+            assert_eq!(one_line(line), words, "{line:?}");
+        }
+        // Plain words are borrowed as they are, however long.
+        let plain = "Review the release checklist and verify its evidence. ".repeat(512);
+        assert!(matches!(one_line(&plain), Cow::Borrowed(_)));
+        // Markdown is read only as far as anything shows, and says it goes on.
+        let long = format!("Run `make check` {}", "and then the rest ".repeat(2_000));
+        let shown = one_line(&long);
+        assert!(shown.starts_with("Run make check and then"), "{shown}");
+        assert!(shown.ends_with('…'), "{shown}");
+        assert!(shown.chars().count() <= ONE_LINE_CHARS + 1);
     }
 
     #[test]

@@ -2739,17 +2739,23 @@ impl Runtime {
     /// the first line of the task it was given, which tells apart agents of
     /// one type better than the type does. Claude and OMP report a name, then
     /// a short description, then the type; Codex reports only a nickname.
-    pub(super) fn native_child_name(agent: &chat::Subagent) -> &str {
+    /// It reads as plain words, without the markdown a task is written in.
+    pub(super) fn native_child_name(agent: &chat::Subagent) -> Cow<'_, str> {
         Some(agent.kind.trim())
             .filter(|name| !name.is_empty())
+            .map(reasoning::one_line)
             .or_else(|| Self::native_child_task(agent))
-            .unwrap_or("Subagent")
+            .unwrap_or(Cow::Borrowed("Subagent"))
     }
 
     /// Whether `agent` goes by the task it was given, which its tab then
     /// already says.
     pub(super) fn named_by_task(agent: &chat::Subagent) -> bool {
-        Self::native_child_task(agent) == Some(Self::native_child_name(agent))
+        let task = Self::native_child_task_source(agent);
+        match agent.kind.trim() {
+            "" => task.is_some(),
+            name => task == Some(name),
+        }
     }
 
     /// How `agent` stands now, in the words every row, tab and notice about
@@ -2876,6 +2882,7 @@ impl Runtime {
         if let Some(task) = Self::native_child_task(agent).filter(|task| {
             !Self::named_by_task(agent) || task.chars().nth(CHILD_LABEL_CHARS).is_some()
         }) {
+            let task = &*task;
             identity.push_str(" · Task: ");
             identity.push_str(&Self::short_description(task, TASK_CHARS));
         }
@@ -2883,8 +2890,17 @@ impl Runtime {
     }
 
     /// The first line of the task a child was given, which can be a whole
-    /// prompt. It describes a child's tab; it never names one.
-    pub(super) fn native_child_task(agent: &chat::Subagent) -> Option<&str> {
+    /// prompt, in plain words: it is shown on one line, where the markdown
+    /// it is written in would show its markers. It describes a child's tab,
+    /// and names one only that its provider gave no name.
+    pub(super) fn native_child_task(agent: &chat::Subagent) -> Option<Cow<'_, str>> {
+        Self::native_child_task_source(agent).map(reasoning::one_line)
+    }
+
+    /// The first line of the task a child was given, as its provider gave
+    /// it. Search reads it whole; anything shown reads
+    /// [`Self::native_child_task`].
+    pub(super) fn native_child_task_source(agent: &chat::Subagent) -> Option<&str> {
         agent
             .description
             .lines()
@@ -2892,8 +2908,17 @@ impl Runtime {
             .find(|line| !line.is_empty())
     }
 
-    pub(super) fn agent_failure_task(agent: &chat::Subagent) -> &str {
-        Self::native_child_task(agent).unwrap_or_else(|| Self::native_child_name(agent))
+    /// What a one-line notice of a failed child calls it, as its provider
+    /// gave it: its task's first line, else its name. Show it through
+    /// [`reasoning::one_line`].
+    pub(super) fn agent_failure_source(agent: &chat::Subagent) -> &str {
+        Self::native_child_task_source(agent)
+            .or_else(|| Some(agent.kind.trim()).filter(|name| !name.is_empty()))
+            .unwrap_or("Subagent")
+    }
+
+    pub(super) fn agent_failure_task(agent: &chat::Subagent) -> Cow<'_, str> {
+        reasoning::one_line(Self::agent_failure_source(agent))
     }
 
     fn agent_failure_label(failed: &[&chat::Subagent]) -> String {
@@ -2937,7 +2962,7 @@ impl Runtime {
             .map(|agent| {
                 let task = Self::agent_failure_task(agent);
                 if agent.detail.trim().is_empty() {
-                    task.to_owned()
+                    task.into_owned()
                 } else {
                     format!("{task}: {}", agent.detail.trim())
                 }
@@ -3945,6 +3970,16 @@ impl Runtime {
         let child_has_activity = selected
             .is_some_and(|agent| self.closing_activity(transitioning, Some(agent)).is_some());
         if let Some(agent) = selected.filter(|_| show_transcript) {
+            // Antigravity streams a subagent's steps that need approval, and
+            // may leave out its reads, its messages and its report, so a short
+            // transcript is not a broken one.
+            if self.session.launch.provider == Provider::Antigravity {
+                transcript.push(
+                    design::caption(ANTIGRAVITY_CHILD_STEPS)
+                        .class(cosmic::theme::Text::Custom(design::muted_text))
+                        .into(),
+                );
+            }
             if let Some(placeholder) = child_placeholder(agent, child_has_activity) {
                 transcript.push(transcript_body(placeholder, target));
             }
@@ -9199,6 +9234,11 @@ impl Runtime {
 /// with its own detail says it instead, and so does the line closing the
 /// transcript, `closing`, which already says a running child is at work:
 /// one fact, said once, rather than a wait above a spinning "Working".
+/// What heads an Antigravity subagent's transcript: Antigravity reports only
+/// some of a subagent's steps, so the reader knows the rest are not lost here.
+pub(super) const ANTIGRAVITY_CHILD_STEPS: &str =
+    "Antigravity shows only some of a subagent's steps, such as those that need your approval.";
+
 fn child_placeholder(agent: &chat::Subagent, closing: bool) -> Option<&'static str> {
     let shown = agent
         .items

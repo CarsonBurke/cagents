@@ -416,13 +416,17 @@ fn message_verb(kind: OutboundKind) -> &'static str {
 }
 
 /// Whom started agents are, as one phrase. One agent goes by its name, else
-/// its task's first line, else its type, as its tab will name it.
+/// its task's first line, else its type, as its tab will name it, in plain
+/// words.
 fn started(spawn: &Spawn) -> String {
     match spawn.agents.as_slice() {
         [only] => [&only.name, &only.description, &only.kind]
             .into_iter()
             .find_map(|text| text.lines().map(str::trim).find(|line| !line.is_empty()))
-            .map_or_else(|| "an agent".to_owned(), str::to_owned),
+            .map_or_else(
+                || "an agent".to_owned(),
+                |line| reasoning::one_line(line).into_owned(),
+            ),
         agents => format!("{} agents", agents.len()),
     }
 }
@@ -1701,7 +1705,7 @@ impl Runtime {
     /// or the start of what was said, and apart from the number that tells
     /// it from another of its name, which the row keeps whole.
     fn row_agent_name(&self, agent: &chat::Subagent) -> (String, String) {
-        let name = Self::short_description(Self::native_child_name(agent), ROW_NAME_CHARS);
+        let name = Self::short_description(&Self::native_child_name(agent), ROW_NAME_CHARS);
         match self.child_ordinal(agent) {
             1 => (name, String::new()),
             ordinal => (name, format!(" {ordinal}")),
@@ -2382,6 +2386,7 @@ impl Runtime {
                             .into_iter()
                             .map(|part| part.trim())
                             .filter(|part| !part.is_empty())
+                            .map(reasoning::one_line)
                             .collect::<Vec<_>>()
                             .join(" · ");
                         if !title.is_empty() {
