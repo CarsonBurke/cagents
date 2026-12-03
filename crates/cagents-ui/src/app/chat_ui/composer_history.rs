@@ -174,6 +174,14 @@ impl Runtime {
         self.refresh_reference_counts();
     }
 
+    /// Restores the draft so incoming content replaces it rather than the
+    /// sent prompt temporarily shown in the editor.
+    pub(in crate::app) fn restore_unsent_after_recall(&mut self) {
+        if let Some(browse) = self.history.browse.take() {
+            self.restore_history_draft(browse.draft);
+        }
+    }
+
     /// Makes the prompt now shown the unsent draft.
     pub(super) fn end_history_walk(&mut self) {
         self.history.browse = None;
@@ -230,9 +238,8 @@ impl Runtime {
             (Some(browse), false) if browse.index + 1 < self.history.entries.len() => {
                 browse.index += 1;
             }
-            (browse @ Some(_), false) => {
-                let draft = browse.take().unwrap().draft;
-                self.restore_history_draft(draft);
+            (Some(_), false) => {
+                self.restore_unsent_after_recall();
                 return;
             }
         }
