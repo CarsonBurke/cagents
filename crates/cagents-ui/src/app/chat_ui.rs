@@ -10,6 +10,7 @@ use crate::model::{
     ChatDraftDelivery, ChatDraftModel, ExitedQueueKey, RestoredQueue, SavedQueue, SentAfter,
 };
 use crate::performance::chat_stage::{self, Stage};
+use crate::terminal_ipc::RemovedAccount;
 use crate::update::in_flight::ResumePoint;
 use base64::Engine as _;
 use cagents_ui_composer::admission as draft_input;
@@ -1641,8 +1642,6 @@ fn chat_account_home(session: &chat::Session) -> Option<&str> {
 struct RestorableAccount {
     provider: Provider,
     key: uuid::Uuid,
-    /// The home the refused start used, as its launch named it.
-    home: String,
     /// While the device is restoring it.
     restoring: bool,
     /// Why the last restore left it unlisted.
@@ -10077,17 +10076,19 @@ impl Cagents {
         Some(self.load_draft_details(target))
     }
 
-    /// The managed account `session` was recorded on, when the account list
-    /// lost it but its home may still be on the device, and that home.
+    /// Match the daemon's restore offer to the home the refused launch used.
     fn restorable_chat_account(
-        &self,
         session: &chat::Session,
-    ) -> Option<(Provider, uuid::Uuid, String)> {
-        let home = chat_account_home(session)?;
-        self.account_ui
-            .restorable_home(Path::new(home))
-            .filter(|(provider, _)| *provider == session.launch.provider)
-            .map(|(provider, key)| (provider, key, home.to_owned()))
+        removed: Option<RemovedAccount>,
+    ) -> Option<RemovedAccount> {
+        let removed = removed?;
+        if !removed.restorable_home || removed.provider != session.launch.provider {
+            return None;
+        }
+        let path = Path::new(chat_account_home(session)?);
+        let root = path.parent()?.parent()?;
+        (account::managed_home_identity(root, path) == Some((removed.provider, removed.key)))
+            .then_some(removed)
     }
 
     /// Offers to restore `own`'s account after the daemon refused `card`
@@ -10103,9 +10104,12 @@ impl Cagents {
         &mut self,
         card: CardId,
         own: &chat::Session,
+        removed: Option<RemovedAccount>,
         again: bool,
     ) -> Task<Message> {
-        let Some((provider, key, home)) = self.restorable_chat_account(own) else {
+        let Some(RemovedAccount { provider, key, .. }) =
+            Self::restorable_chat_account(own, removed)
+        else {
             self.chat_ui.restorable_accounts.remove(&card);
             return Task::none();
         };
@@ -10127,7 +10131,6 @@ impl Cagents {
             RestorableAccount {
                 provider,
                 key,
-                home,
                 restoring,
                 failure: None,
                 resend,
@@ -17470,9 +17473,10 @@ impl Cagents {
                         // an identity of its own.
                         // Each refusal follows the reader's own send, so
                         // each one asks for its account to be restored.
-                        let account_refused = failure.recovery == chat::Recovery::Account
-                            && attempt.session.launch.provider == Provider::Antigravity
-                            && chat_account_home(&attempt.session).is_some();
+                        let account_refused =
+                            matches!(failure.recovery, chat::Recovery::Account(_))
+                                && attempt.session.launch.provider == Provider::Antigravity
+                                && chat_account_home(&attempt.session).is_some();
                         if account_refused {
                             // The local account list can still be catching up
                             // with the daemon's refusal.
@@ -17494,9 +17498,12 @@ impl Cagents {
                             runtime.error = (!needs_link).then_some(failure.message);
                         }
                         let restore = match failure.recovery {
-                            chat::Recovery::Account => {
-                                self.offer_chat_account_restore(target.card, &attempt.session, true)
-                            }
+                            chat::Recovery::Account(removed) => self.offer_chat_account_restore(
+                                target.card,
+                                &attempt.session,
+                                removed,
+                                true,
+                            ),
                             chat::Recovery::UpdateRecovery => self.update_refused(),
                             _ => Task::none(),
                         };
@@ -17637,14 +17644,23 @@ impl Cagents {
                             Some(CardKind::Terminal(_))
                         );
                         let account_removed =
-                            failure.recovery == chat::Recovery::Account || account_source.is_some();
-                        let mut restore = Task::none();
+                            matches!(failure.recovery, chat::Recovery::Account(_))
+                                || account_source.is_some();
                         if account_removed {
                             self.chat_ui.removed_accounts.insert(target.card);
-                            // The conversation's own account, also while
-                            // another one was being tried for it.
-                            let own = account_source.as_ref().unwrap_or(&attempt.session);
-                            restore = self.offer_chat_account_restore(target.card, own, false);
+                        }
+                        let mut restore = Task::none();
+                        // A refused replacement describes that attempt. Keep
+                        // any earlier restore offer for the original account.
+                        if account_source.is_none()
+                            && let chat::Recovery::Account(removed) = failure.recovery
+                        {
+                            restore = self.offer_chat_account_restore(
+                                target.card,
+                                &attempt.session,
+                                removed,
+                                false,
+                            );
                         }
                         // A card that cannot resume has to say what refused it
                         // and offer the action that answers that refusal, so

@@ -21152,7 +21152,7 @@ fn a_forgotten_antigravity_chat_waits_for_its_original_home_to_be_relinked() {
             &mut app,
             target,
             "This Antigravity account was removed.",
-            chat::Recovery::Account,
+            chat::Recovery::Account(None),
         );
         assert!(!app.chat_ui.restorable_accounts.contains_key(&card));
         assert_eq!(app.antigravity_recovery_home(card), home.to_str());
@@ -21225,7 +21225,7 @@ fn a_forgotten_antigravity_draft_can_relink_and_send_its_first_message() {
         &mut app,
         attempt,
         "This Antigravity account was removed.",
-        chat::Recovery::Account,
+        chat::Recovery::Account(None),
     );
 
     assert_eq!(app.antigravity_recovery_home(card), home.to_str());
@@ -21303,9 +21303,10 @@ fn a_conversation_whose_account_list_lost_its_kept_home_offers_to_restore_it() {
     let card = live_chat(&mut app, Some(KNOWN_THREAD));
     let directory = tempfile::tempdir().unwrap();
     let homes = crate::account::home::Homes::at(directory.path().join("accounts"));
-    let (key, home) = homes.create(Provider::Codex, None).unwrap();
+    let key = uuid::Uuid::new_v4();
+    let home = homes.path(Provider::Codex, key);
     app.account_ui.use_homes(homes.clone());
-    let refuse = |app: &mut Cagents, source: &chat::Session| {
+    let refuse = |app: &mut Cagents, source: &chat::Session, removed| {
         app.install_chat_session(card, source.clone());
         app.chat_forget(card);
         app.cards.insert(card, CardRuntime::Loading);
@@ -21315,23 +21316,41 @@ fn a_conversation_whose_account_list_lost_its_kept_home_offers_to_restore_it() {
             app,
             target,
             "This Codex account isn't in the account list",
-            chat::Recovery::Account,
+            chat::Recovery::Account(removed),
         );
     };
 
-    // A home whose files are gone is plainly removed: no restore offer.
-    let mut gone = chat_runtime(&app, card).session.clone();
-    gone.launch.recipe.environment.insert(
-        "CODEX_HOME".into(),
-        homes
-            .path(Provider::Codex, uuid::Uuid::new_v4())
-            .to_str()
-            .unwrap()
-            .into(),
-    );
-    refuse(&mut app, &gone);
-    assert!(app.chat_ui.removed_accounts.contains(&card));
-    assert!(!app.chat_ui.restorable_accounts.contains_key(&card));
+    let mut source = chat_runtime(&app, card).session.clone();
+    source
+        .launch
+        .recipe
+        .environment
+        .insert("CODEX_HOME".into(), home.to_str().unwrap().into());
+    let removed = RemovedAccount {
+        provider: Provider::Codex,
+        key,
+        restorable_home: true,
+    };
+    for refusal in [
+        None,
+        Some(RemovedAccount {
+            restorable_home: false,
+            ..removed
+        }),
+        Some(RemovedAccount {
+            key: uuid::Uuid::new_v4(),
+            ..removed
+        }),
+        Some(RemovedAccount {
+            provider: Provider::Claude,
+            ..removed
+        }),
+    ] {
+        refuse(&mut app, &source, refusal);
+        assert!(app.chat_ui.removed_accounts.contains(&card));
+        assert!(!app.chat_ui.restorable_accounts.contains_key(&card));
+        assert!(app.account_recovery_controls(card).is_some());
+    }
 
     let restored = || {
         let mut registry = crate::account::registry::Registry::default();
@@ -21354,16 +21373,11 @@ fn a_conversation_whose_account_list_lost_its_kept_home_offers_to_restore_it() {
         );
         registry
     };
-    // This window's copy of the list still names the account: the list
-    // was reset under it. The daemon's refusal is the current answer.
+    // A remote window has no local copy of the account's files. Its cached
+    // list can still name the account even though the daemon lost the row.
+    assert!(!home.exists());
     app.account_ui.set_registry(restored());
-    let mut source = gone.clone();
-    source
-        .launch
-        .recipe
-        .environment
-        .insert("CODEX_HOME".into(), home.to_str().unwrap().into());
-    refuse(&mut app, &source);
+    refuse(&mut app, &source, Some(removed));
     assert_eq!(
         app.chat_ui.restorable_accounts.get(&card).map(|offer| (
             offer.provider,
@@ -21465,7 +21479,11 @@ fn a_draft_whose_account_list_lost_its_kept_home_restores_it_and_sends() {
             app,
             target,
             "This Codex account isn't in the account list",
-            chat::Recovery::Account,
+            chat::Recovery::Account(Some(RemovedAccount {
+                provider: Provider::Codex,
+                key,
+                restorable_home: true,
+            })),
         );
     };
     refuse(&mut app, target);
@@ -21535,7 +21553,7 @@ fn a_draft_restored_before_its_refused_start_retires_still_sends_once() {
     let mut app = crate::app::tests::context_inspector_test_app(false);
     let directory = tempfile::tempdir().unwrap();
     let homes = crate::account::home::Homes::at(directory.path().join("accounts"));
-    let (_, home) = homes.create(Provider::Codex, None).unwrap();
+    let (key, home) = homes.create(Provider::Codex, None).unwrap();
     app.account_ui.use_homes(homes);
     let (card, target) = starting_chat(&mut app);
     let Some(Phase::Starting(attempt)) = app.chat_ui.phases.get_mut(&card) else {
@@ -21552,7 +21570,11 @@ fn a_draft_restored_before_its_refused_start_retires_still_sends_once() {
         &mut app,
         target,
         "This Codex account isn't in the account list",
-        chat::Recovery::Account,
+        chat::Recovery::Account(Some(RemovedAccount {
+            provider: Provider::Codex,
+            key,
+            restorable_home: true,
+        })),
     );
     let retirement = retired(&mut app, card);
     let storage = tempfile::tempdir().unwrap();
@@ -21600,7 +21622,7 @@ fn a_refused_draft_the_reader_changed_is_not_sent_when_its_account_is_restored()
         let mut app = crate::app::tests::context_inspector_test_app(false);
         let directory = tempfile::tempdir().unwrap();
         let homes = crate::account::home::Homes::at(directory.path().join("accounts"));
-        let (_, home) = homes.create(Provider::Codex, None).unwrap();
+        let (key, home) = homes.create(Provider::Codex, None).unwrap();
         let (_, other) = homes.create(Provider::Codex, None).unwrap();
         app.account_ui.use_homes(homes);
         let (card, target) = starting_chat(&mut app);
@@ -21617,7 +21639,11 @@ fn a_refused_draft_the_reader_changed_is_not_sent_when_its_account_is_restored()
             &mut app,
             target,
             "This Codex account isn't in the account list",
-            chat::Recovery::Account,
+            chat::Recovery::Account(Some(RemovedAccount {
+                provider: Provider::Codex,
+                key,
+                restorable_home: true,
+            })),
         );
         assert!(app.chat_ui.restorable_accounts[&card].resend.is_some());
         let retirement = retired(&mut app, card);
@@ -21928,7 +21954,7 @@ fn account_recovery_keeps_the_saved_identity_until_exact_confirmation() {
             &mut app,
             target,
             "The saved account was removed",
-            chat::Recovery::Account,
+            chat::Recovery::Account(None),
         );
         assert!(app.chat_ui.removed_accounts.contains(&card));
         assert_eq!(
@@ -22153,7 +22179,7 @@ fn confirmed_account_replacement_retires_only_predecessor_attention_without_ackn
         &mut app,
         target,
         "The saved account was removed",
-        chat::Recovery::Account,
+        chat::Recovery::Account(None),
     );
     assert!(app.chat_ui.removed_accounts.contains(&card));
     assert!(app.sidebar_state.has_card_update(card));

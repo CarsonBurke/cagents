@@ -512,24 +512,34 @@ fn retryable_unavailable(message: impl Into<String>) -> ProtocolError {
 }
 
 fn launch_account_error(failure: crate::account::registry::LaunchAccountError) -> ProtocolError {
-    let retryable = matches!(&failure,
-        crate::account::registry::LaunchAccountError::Unreadable(error)
-            if !matches!(error.kind(), std::io::ErrorKind::InvalidData | std::io::ErrorKind::Unsupported)
-    );
-    ProtocolError::new(
-        if matches!(
-            failure,
-            crate::account::registry::LaunchAccountError::Removed { .. }
-                | crate::account::registry::LaunchAccountError::Archived { .. }
-                | crate::account::registry::LaunchAccountError::UnregisteredAntigravityHome
-        ) {
-            ProtocolErrorCode::AccountRemoved
-        } else {
-            ProtocolErrorCode::TerminalUnavailable
-        },
-        failure.to_string(),
-        retryable,
-    )
+    use crate::account::registry::LaunchAccountError;
+
+    let message = failure.to_string();
+    match failure {
+        LaunchAccountError::Removed {
+            provider,
+            key,
+            restorable_home,
+        } => ProtocolError::new(
+            ProtocolErrorCode::ManagedAccountRemoved(crate::terminal_ipc::RemovedAccount {
+                provider,
+                key,
+                restorable_home,
+            }),
+            message,
+            false,
+        ),
+        LaunchAccountError::Archived { .. } | LaunchAccountError::UnregisteredAntigravityHome => {
+            ProtocolError::new(ProtocolErrorCode::AccountRemoved, message, false)
+        }
+        LaunchAccountError::Unreadable(error) => {
+            let retryable = !matches!(
+                error.kind(),
+                std::io::ErrorKind::InvalidData | std::io::ErrorKind::Unsupported
+            );
+            ProtocolError::new(ProtocolErrorCode::TerminalUnavailable, message, retryable)
+        }
+    }
 }
 fn check_launch_account(launch: &chat::Launch) -> Result<(), ProtocolError> {
     crate::account::registry::authorize_spawn(
@@ -4737,7 +4747,11 @@ fn admit_account_recovery(
         ));
     }
     match check_launch_account(&source.launch) {
-        Err(failure) if failure.code == ProtocolErrorCode::AccountRemoved => {}
+        Err(failure)
+            if matches!(
+                failure.code,
+                ProtocolErrorCode::AccountRemoved | ProtocolErrorCode::ManagedAccountRemoved(_)
+            ) => {}
         Err(failure) => return Err(failure),
         Ok(()) if automatic => {}
         Ok(()) => {

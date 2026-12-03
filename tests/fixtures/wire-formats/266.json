@@ -11719,6 +11719,32 @@
         [
           "terminal_handoff_source_closed",
           "Unit"
+        ],
+        [
+          "managed_account_removed",
+          {
+            "Newtype": {
+              "Container": "cagents::terminal::ipc::RemovedAccount"
+            }
+          }
+        ]
+      ]
+    },
+    "cagents::terminal::ipc::RemovedAccount": {
+      "Struct": [
+        [
+          "provider",
+          {
+            "Container": "cagents::agent::Provider"
+          }
+        ],
+        [
+          "key",
+          "Bytes"
+        ],
+        [
+          "restorable_home",
+          "Bool"
         ]
       ]
     },

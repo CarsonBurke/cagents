@@ -589,7 +589,7 @@ fn blocked_first_message_disables_unchanged_send_and_close_requires_discard() {
 
 #[test]
 fn typed_remediable_first_message_keeps_send_enabled() {
-    for recovery in [chat::Recovery::Account, chat::Recovery::Retry] {
+    for recovery in [chat::Recovery::Account(None), chat::Recovery::Retry] {
         let mut app = crate::app::tests::context_inspector_test_app(false);
         app.workspace.resize_viewport(1200.0);
         let card = tests::draft_chat(&mut app);
@@ -762,7 +762,7 @@ fn blocked_saved_source_cannot_retry_through_auth_text_or_stale_account_recovery
         let other = app.account_ui.add_managed_fixture(Provider::Codex, 7844);
         let directory = tempfile::tempdir().unwrap();
         let homes = crate::account::home::Homes::at(directory.path().join("accounts"));
-        let (key, home) = homes.create(Provider::Codex, None).unwrap();
+        let (key, _) = homes.create(Provider::Codex, None).unwrap();
         app.account_ui.use_homes(homes.clone());
         app.chat_ui.removed_accounts.insert(card);
         app.chat_ui.restorable_accounts.insert(
@@ -770,7 +770,6 @@ fn blocked_saved_source_cannot_retry_through_auth_text_or_stale_account_recovery
             RestorableAccount {
                 provider: Provider::Codex,
                 key,
-                home: home.to_string_lossy().into_owned(),
                 restoring: false,
                 failure: None,
                 resend: None,
@@ -913,7 +912,7 @@ fn each_blocked_refusal_kind_renders_its_own_headline_and_caption() {
     }
     // Every other recovery has an action of its own and is no refusal kind.
     for recovery in [
-        chat::Recovery::Account,
+        chat::Recovery::Account(None),
         chat::Recovery::Retry,
         chat::Recovery::Busy,
         chat::Recovery::Unresponsive,

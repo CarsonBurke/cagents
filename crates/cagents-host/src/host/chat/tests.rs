@@ -1404,11 +1404,42 @@ fn removed_claude_account_is_reported_before_missing_resume_history() {
             host_incarnation: HostIncarnation::new("incarnation"),
         },
     )));
-    let failure = start(&host, 1, session, None, false, None, Default::default()).unwrap_err();
-    assert_eq!(failure.code, ProtocolErrorCode::AccountRemoved);
+    let failure = start(
+        &host,
+        1,
+        session.clone(),
+        None,
+        false,
+        None,
+        Default::default(),
+    )
+    .unwrap_err();
+    assert_eq!(
+        failure.code,
+        ProtocolErrorCode::ManagedAccountRemoved(crate::terminal_ipc::RemovedAccount {
+            provider: Provider::Claude,
+            key,
+            restorable_home: false,
+        })
+    );
     assert!(
         !home.exists(),
         "preparation never recreates the removed home"
+    );
+    let (kept_key, kept_home) = homes.create(Provider::Claude, None).unwrap();
+    let mut session = session;
+    session.launch.recipe.environment.insert(
+        "CLAUDE_CONFIG_DIR".into(),
+        kept_home.to_str().unwrap().into(),
+    );
+    let failure = start(&host, 1, session, None, false, None, Default::default()).unwrap_err();
+    assert_eq!(
+        failure.code,
+        ProtocolErrorCode::ManagedAccountRemoved(crate::terminal_ipc::RemovedAccount {
+            provider: Provider::Claude,
+            key: kept_key,
+            restorable_home: true,
+        })
     );
     assert!(host.lock().unwrap().chat_spawning.is_empty());
 }
