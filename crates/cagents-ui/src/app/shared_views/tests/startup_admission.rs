@@ -1767,9 +1767,13 @@ fn exercise_reopening_attachment(change_while_attaching: bool) {
     let mut shared = model(identity, active, hidden, view);
     // A completed transfer retires the old membership only. The one pane
     // matching the saved destination remains the exact owner.
-    let mut former_view = View::empty(active);
-    former_view.retired.push(pane.id);
-    shared.views.push(former_view);
+    shared
+        .views
+        .iter_mut()
+        .find(|view| view.scope == Scope::Channel(active))
+        .expect("former view")
+        .retired
+        .push(pane.id);
     let scope = Scope::Channel(hidden);
     let (tx, requests) = test_model_channel();
     app.workspace_model_tx = tx;
@@ -1865,7 +1869,13 @@ fn exercise_reopening_attachment(change_while_attaching: bool) {
     app.session = Some(writer);
     let mut writable = shared;
     writable.sequence += 1;
-    writable.views[0].panes[0].kind = CardKind::Chat(canonical.clone());
+    writable
+        .views
+        .iter_mut()
+        .find(|view| view.scope == scope)
+        .and_then(|view| view.panes.iter_mut().find(|saved| saved.id == pane.id))
+        .expect("retained pane in its committed view")
+        .kind = CardKind::Chat(canonical.clone());
     let connected = app.apply_workspace_model_update(ModelUpdate::ConnectedClosed {
         model: writable.clone(),
         closed: vec![],
