@@ -109,7 +109,7 @@ fn serve(socket: &Path, input: &mut impl BufRead, outbox: &Outbox) -> Result<(),
     outbox.send(api::ServerLine::Welcome(api::Welcome {
         api: api_version,
         server_version: cagents::version().into(),
-        host: host_name(),
+        host: cagents::mobile::host_name(),
         conversation_details: true,
     }));
     let mut bridge = Bridge::new(socket.to_owned(), control, outbox.clone());
