@@ -11,7 +11,7 @@ use cosmic::{
 use crate::{
     design::{self, space},
     interaction::tooltip,
-    ui_controls::{hover_fill, selected_fill},
+    ui_controls::{hover_fill, pressed_fill, selected_fill},
 };
 
 /// One entry of a [`view_tabs`] bar.
@@ -275,9 +275,7 @@ fn quiet_tab_style(selected: bool) -> cosmic::theme::Button {
         }),
         // Pressing the selected tab chooses nothing, so it does not give way.
         pressed: Box::new(move |focused, theme| widget::button::Style {
-            background: (!selected).then(|| {
-                iced::Background::Color(theme.current_container().component.pressed.into())
-            }),
+            background: (!selected).then(|| iced::Background::Color(pressed_fill(theme))),
             text_color: Some(theme.current_container().component.on.into()),
             ..appearance(focused, theme)
         }),
@@ -374,9 +372,7 @@ fn view_tab_style(selected: bool) -> cosmic::theme::Button {
             ..appearance(focused, theme)
         }),
         pressed: Box::new(move |focused, theme| widget::button::Style {
-            background: Some(iced::Background::Color(
-                theme.current_container().component.pressed.into(),
-            )),
+            background: Some(iced::Background::Color(pressed_fill(theme))),
             ..appearance(focused, theme)
         }),
     }

@@ -548,7 +548,7 @@ impl<Message> Widget<Message, Theme, Renderer> for Ink<'_, Message> {
                 let tone = if self.tone == TipTone::Error {
                     design::destructive_color(theme)
                 } else {
-                    design::warning_color(theme)
+                    design::tone_text_color(theme, design::warning_color(theme))
                 };
                 scaled(tone, strength)
             }

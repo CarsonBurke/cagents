@@ -95,7 +95,8 @@ impl AppTheme {
     }
 
     /// App surfaces use their own selection; terminal overrides and syntax
-    /// palettes remain independent. COSMIC derives accessible component states.
+    /// palettes remain independent. COSMIC derives the component states,
+    /// which `component_states_toward_ink` keeps visible.
     #[cfg(feature = "ui")]
     pub fn resolve(self, system: &cosmic::Theme) -> cosmic::Theme {
         use crate::terminal::TerminalTheme;
@@ -104,19 +105,19 @@ impl AppTheme {
             palette::{Srgb, Srgba},
         };
         let palette = match self {
-            // Applying it passes it through `attention_in_yellow`, which
+            // Applying it passes it through `shell_palette`, which
             // `cosmic::theme::adjust_system_themes` registers, as it does each
             // theme the desktop sends later.
             Self::System => {
                 return cosmic::Theme::system(std::sync::Arc::new(system.cosmic().clone()));
             }
             Self::Dark => {
-                return cosmic::Theme::custom(std::sync::Arc::new(attention_in_yellow(
+                return cosmic::Theme::custom(std::sync::Arc::new(shell_palette(
                     cosmic::Theme::dark().cosmic().clone(),
                 )));
             }
             Self::Light => {
-                return cosmic::Theme::custom(std::sync::Arc::new(attention_in_yellow(
+                return cosmic::Theme::custom(std::sync::Arc::new(shell_palette(
                     cosmic::Theme::light().cosmic().clone(),
                 )));
             }
@@ -157,18 +158,37 @@ impl AppTheme {
         builder.success = Some(rgb(palette.ansi[2]));
         builder.warning = Some(rgb(palette.ansi[3]));
         builder.destructive = Some(rgb(palette.ansi[1]));
-        cosmic::Theme::custom(std::sync::Arc::new(builder.build()))
+        cosmic::Theme::custom(std::sync::Arc::new(component_states_toward_ink(
+            builder.build(),
+        )))
     }
 }
 
 /// The warning tone on a dark surface: COSMIC's own yellow.
 #[cfg(feature = "ui")]
 const ATTENTION_ON_DARK: (u8, u8, u8) = (0xF7, 0xE0, 0x62);
-/// The warning tone on a light surface: a dark gold, since a bright yellow
-/// vanishes into white. About 4.8:1 against the darkest light surface, a
-/// component's #D7D7D7, and 6.9:1 for white text on it.
+/// The warning tone on a light surface: an amber, since a bright yellow
+/// vanishes into white. It marks with glyphs, frames and gauges, which need
+/// 3:1 against what they are drawn on: about 3.9:1 on the pane's #D7D7D7 and
+/// 3:1 on a selected tab or row there, and 5.5:1 for white text on it. The
+/// darker gold before it, chosen to read as text everywhere, read as olive
+/// in a 14px glyph; text in this tone takes `design::tone_text_color`, which
+/// darkens it as far as it needs.
 #[cfg(feature = "ui")]
-const ATTENTION_ON_LIGHT: (u8, u8, u8) = (0x72, 0x56, 0x00);
+const ATTENTION_ON_LIGHT: (u8, u8, u8) = (0x8E, 0x5F, 0x00);
+
+/// Every theme the shell applies: COSMIC's, as the shell adjusts it.
+#[cfg(feature = "ui")]
+pub fn shell_palette(theme: cosmic::cosmic_theme::Theme) -> cosmic::cosmic_theme::Theme {
+    component_states_toward_ink(warning_in_yellow(theme))
+}
+
+/// [`shell_palette`], under the name the application registers for the
+/// desktop's themes: the attention tone and the component states both.
+#[cfg(feature = "ui")]
+pub fn attention_in_yellow(theme: cosmic::cosmic_theme::Theme) -> cosmic::cosmic_theme::Theme {
+    shell_palette(theme)
+}
 
 /// COSMIC's warning is a salmon orange that, on a dark theme, is hard to tell
 /// from its destructive red, so a row waiting on the user read as an error.
@@ -176,7 +196,7 @@ const ATTENTION_ON_LIGHT: (u8, u8, u8) = (0x72, 0x56, 0x00);
 /// leaving red to failures alone. The terminal palettes already take warning
 /// from their own yellow.
 #[cfg(feature = "ui")]
-pub fn attention_in_yellow(mut theme: cosmic::cosmic_theme::Theme) -> cosmic::cosmic_theme::Theme {
+fn warning_in_yellow(mut theme: cosmic::cosmic_theme::Theme) -> cosmic::cosmic_theme::Theme {
     use cosmic::cosmic_theme::palette::Srgba;
     let (r, g, b) = if theme.is_dark {
         ATTENTION_ON_DARK
@@ -215,6 +235,104 @@ fn recolor(
     shift(&mut component.border, 1.0);
     shift(&mut component.disabled_border, 1.0);
     component.base = base;
+}
+
+/// How far COSMIC moves a component's hover and selected states off the
+/// component's fill.
+#[cfg(feature = "ui")]
+const COMPONENT_HOVER_SHARE: f32 = 0.1;
+/// How far COSMIC moves a component's pressed state off its fill.
+#[cfg(feature = "ui")]
+const COMPONENT_PRESSED_SHARE: f32 = 0.2;
+
+/// COSMIC derives a container's component hover, selected and pressed
+/// states by laying one end of its neutral ramp over the component's fill,
+/// choosing the end from how light the container is. A light theme's
+/// component fill is nearly white and it chose the white end for it, so the
+/// states landed on the fill itself: a hovered menu item or a selected row
+/// on a popover looked like the rest. Where a component's states lean away
+/// from its ink, or do not move off an opaque fill at all, they are moved
+/// toward the ink instead, by COSMIC's own shares. A dark theme's lean
+/// toward it and are kept, as are a translucent container's states that do
+/// not move, which COSMIC makes with clear overlays; a theme with nothing to
+/// change is returned as it came.
+///
+/// The states are made for the component's fill. A widget that lays one on
+/// the container's own surface instead, as the editor's tabs did, takes the
+/// shell's translucent fills in `ui_controls`, which read on either.
+#[cfg(feature = "ui")]
+fn component_states_toward_ink(theme: cosmic::cosmic_theme::Theme) -> cosmic::cosmic_theme::Theme {
+    use cosmic::cosmic_theme::{Component, palette::Srgba};
+    /// How far the step from `from` to `to` goes toward `ink`: positive
+    /// toward it, negative away and zero for no step at all.
+    fn lean(from: Srgba, to: Srgba, ink: Srgba) -> f32 {
+        let step = [
+            to.red - from.red,
+            to.green - from.green,
+            to.blue - from.blue,
+        ];
+        let toward = [
+            ink.red - from.red,
+            ink.green - from.green,
+            ink.blue - from.blue,
+        ];
+        step.iter().zip(toward).map(|(a, b)| a * b).sum::<f32>()
+    }
+    fn toward(base: Srgba, ink: Srgba, share: f32) -> Srgba {
+        let mix = |under: f32, over: f32| under + (over - under) * share;
+        Srgba::new(
+            mix(base.red, ink.red),
+            mix(base.green, ink.green),
+            mix(base.blue, ink.blue),
+            base.alpha,
+        )
+    }
+    // The containers are private to cosmic_theme; their serialized form is
+    // the only way to set them, as the theme fade in `interaction` does. The
+    // theme's colors serialize as hex, so a theme that changes comes back
+    // rounded to 8 bits a channel, which no display shows.
+    let mut serialized = match serde_json::to_value(&theme) {
+        Ok(serialized) => serialized,
+        Err(_) => return theme,
+    };
+    let mut changed = false;
+    for key in [
+        "background",
+        "primary",
+        "secondary",
+        "transparent_background",
+        "transparent_primary",
+        "transparent_secondary",
+    ] {
+        let Ok(mut component) =
+            serde_json::from_value::<Component>(serialized[key]["component"].clone())
+        else {
+            continue;
+        };
+        let (base, ink) = (component.base, component.on);
+        let lean = lean(base, component.hover, ink);
+        let translucent = key.starts_with("transparent_");
+        if lean > 0.0 || (translucent && lean == 0.0) {
+            continue;
+        }
+        component.hover = toward(base, ink, COMPONENT_HOVER_SHARE);
+        component.selected = component.hover;
+        component.pressed = toward(base, ink, COMPONENT_PRESSED_SHARE);
+        if let Ok(value) = serde_json::to_value(&component) {
+            serialized[key]["component"] = value;
+            changed = true;
+        }
+    }
+    if !changed {
+        return theme;
+    }
+    match cosmic::cosmic_theme::Theme::deserialize(&serialized) {
+        Ok(repaired) => repaired,
+        Err(error) => {
+            debug_assert!(false, "a COSMIC theme reads back: {error}");
+            theme
+        }
+    }
 }
 
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
@@ -4352,50 +4470,82 @@ fn unsafe_path_error(path: &Path, message: impl std::fmt::Display) -> io::Error 
 
 #[cfg(test)]
 mod tests {
-    /// Attention is yellow in the stock themes, legible on their surfaces and
-    /// never mistakable for the destructive red failures keep to themselves.
+    /// The desktop's theme, light or dark, as libcosmic applies it, both when
+    /// the app first sets it and whenever the desktop sends another.
+    #[cfg(feature = "ui")]
+    fn applied_system_theme(dark: bool) -> cosmic::Theme {
+        cosmic::theme::adjust_system_themes(shell_palette);
+        let desktop = if dark {
+            cosmic::cosmic_theme::Theme::dark_default()
+        } else {
+            cosmic::cosmic_theme::Theme::light_default()
+        };
+        let mut applied = cosmic::Theme::default();
+        applied.set_theme(
+            AppTheme::System
+                .resolve(&cosmic::Theme::system(std::sync::Arc::new(desktop)))
+                .theme_type,
+        );
+        applied
+    }
+
+    /// The stock themes and the desktop's, as the shell applies them.
+    #[cfg(feature = "ui")]
+    fn stock_themes() -> [(&'static str, cosmic::Theme); 4] {
+        let system = cosmic::Theme::dark();
+        [
+            ("Dark", AppTheme::Dark.resolve(&system)),
+            ("Light", AppTheme::Light.resolve(&system)),
+            ("System dark", applied_system_theme(true)),
+            ("System light", applied_system_theme(false)),
+        ]
+    }
+
+    /// Every opaque surface a stock theme paints: its three containers and
+    /// the component fill on each.
+    #[cfg(feature = "ui")]
+    fn surfaces(theme: &cosmic::cosmic_theme::Theme) -> Vec<cosmic::iced::Color> {
+        containers(theme)
+            .flat_map(|container| [container.base.into(), container.component.base.into()])
+            .collect()
+    }
+
+    /// The ground under a selected tab, toggle or row on each surface: the
+    /// surface with the selected fill's share of its container's ink.
+    #[cfg(feature = "ui")]
+    fn selected_grounds(theme: &cosmic::cosmic_theme::Theme) -> Vec<cosmic::iced::Color> {
+        containers(theme)
+            .flat_map(|container| {
+                let ink: cosmic::iced::Color = container.on.into();
+                [container.base.into(), container.component.base.into()].map(
+                    |surface: cosmic::iced::Color| {
+                        crate::design::mix(surface, ink, crate::design::SELECTED_TINT)
+                    },
+                )
+            })
+            .collect()
+    }
+
+    #[cfg(feature = "ui")]
+    fn containers(
+        theme: &cosmic::cosmic_theme::Theme,
+    ) -> impl Iterator<Item = &cosmic::cosmic_theme::Container> {
+        [
+            theme.background(false),
+            theme.primary(false),
+            theme.secondary(false),
+        ]
+        .into_iter()
+    }
+
+    /// Attention is yellow in the stock themes, amber on a light one, seen on
+    /// every surface, legible as text and never mistakable for the
+    /// destructive red failures keep to themselves.
     #[cfg(feature = "ui")]
     #[test]
     fn stock_themes_paint_attention_a_legible_yellow_apart_from_failure() {
-        use cosmic::cosmic_theme::palette::Srgba;
-        fn luminance(color: Srgba) -> f32 {
-            let linear = |channel: f32| {
-                if channel <= 0.04045 {
-                    channel / 12.92
-                } else {
-                    ((channel + 0.055) / 1.055).powf(2.4)
-                }
-            };
-            0.2126 * linear(color.red) + 0.7152 * linear(color.green) + 0.0722 * linear(color.blue)
-        }
-        fn contrast(a: Srgba, b: Srgba) -> f32 {
-            let (a, b) = (luminance(a), luminance(b));
-            (a.max(b) + 0.05) / (a.min(b) + 0.05)
-        }
-        // The desktop's theme, light or dark, as libcosmic applies it, both
-        // when the app first sets it and whenever the desktop sends another.
-        cosmic::theme::adjust_system_themes(attention_in_yellow);
-        let applied_system = |dark: bool| {
-            let desktop = if dark {
-                cosmic::cosmic_theme::Theme::dark_default()
-            } else {
-                cosmic::cosmic_theme::Theme::light_default()
-            };
-            let mut applied = cosmic::Theme::default();
-            applied.set_theme(
-                AppTheme::System
-                    .resolve(&cosmic::Theme::system(std::sync::Arc::new(desktop)))
-                    .theme_type,
-            );
-            applied
-        };
-        let system = cosmic::Theme::dark();
-        for (theme, resolved) in [
-            ("Dark", AppTheme::Dark.resolve(&system)),
-            ("Light", AppTheme::Light.resolve(&system)),
-            ("System dark", applied_system(true)),
-            ("System light", applied_system(false)),
-        ] {
+        use crate::design::{contrast, tone_text_color};
+        for (theme, resolved) in stock_themes() {
             let cosmic = resolved.cosmic();
             let warning = cosmic.warning.base;
             // Yellow: red and green both well above blue, and close together.
@@ -4403,10 +4553,33 @@ mod tests {
                 warning.blue < warning.green * 0.5 && (warning.red - warning.green).abs() < 0.3,
                 "{theme} warning {warning:?} is not yellow"
             );
-            for surface in [cosmic.bg_color(), cosmic.primary_container_color()] {
+            let mark: cosmic::iced::Color = warning.into();
+            let text = tone_text_color(&resolved, mark);
+            // A glyph, frame or gauge needs the 3:1 of non-text UI, on a
+            // bare surface and on a selected row or tab alike.
+            for surface in surfaces(cosmic).into_iter().chain(selected_grounds(cosmic)) {
                 assert!(
-                    contrast(warning, surface) >= 4.5,
-                    "{theme} warning is illegible on {surface:?}"
+                    contrast(mark, surface) >= 3.0,
+                    "{theme} warning is not seen on {surface:?}"
+                );
+            }
+            let pane = resolved.current_container();
+            for surface in [pane.base.into(), pane.component.base.into()] {
+                assert!(
+                    contrast(text, surface) >= 4.5,
+                    "{theme} warning text is illegible on {surface:?}"
+                );
+            }
+            if !cosmic.is_dark {
+                // No darker than a mark needs: a gold darkened to read as text
+                // on the pane read as olive in a 14px glyph.
+                let least = selected_grounds(cosmic)
+                    .into_iter()
+                    .map(|surface| contrast(mark, surface))
+                    .fold(f32::INFINITY, f32::min);
+                assert!(
+                    least < 3.5,
+                    "{theme} warning is darker than a mark needs: {least}"
                 );
             }
             let red = cosmic.destructive.base;
@@ -4414,8 +4587,87 @@ mod tests {
                 (warning.green - red.green).abs() > 0.2,
                 "{theme} warning reads as the destructive red"
             );
-            assert!(contrast(cosmic.warning.on, warning) >= 4.5);
+            assert!(contrast(cosmic.warning.on.into(), mark) >= 4.5);
         }
+    }
+
+    /// A component's hover, selected and pressed states stand apart from its
+    /// fill and lean toward its ink, in every theme the shell applies: a
+    /// hovered menu item or a selected row on a popover is seen.
+    #[cfg(feature = "ui")]
+    #[test]
+    fn component_states_stand_apart_from_the_component_fill() {
+        use crate::design::contrast;
+        let system = cosmic::Theme::dark();
+        let themes = stock_themes().into_iter().chain(
+            AppTheme::ALL
+                .into_iter()
+                .filter(|theme| !matches!(theme, AppTheme::System))
+                .map(|theme| (theme.label(), theme.resolve(&system))),
+        );
+        for (theme, resolved) in themes {
+            let cosmic = resolved.cosmic();
+            for container in [
+                cosmic.background(false),
+                cosmic.primary(false),
+                cosmic.secondary(false),
+            ] {
+                let component = &container.component;
+                let base: cosmic::iced::Color = component.base.into();
+                for (state, color, least) in [
+                    ("hover", component.hover, 1.15),
+                    ("selected", component.selected, 1.15),
+                    ("pressed", component.pressed, 1.3),
+                ] {
+                    let ratio = contrast(color.into(), base);
+                    assert!(
+                        ratio >= least,
+                        "{theme} {state} {color:?} on {base:?}: {ratio}"
+                    );
+                    let toward_ink = [
+                        (color.red - component.base.red) * (component.on.red - component.base.red),
+                        (color.green - component.base.green)
+                            * (component.on.green - component.base.green),
+                        (color.blue - component.base.blue)
+                            * (component.on.blue - component.base.blue),
+                    ]
+                    .iter()
+                    .sum::<f32>()
+                        > 0.0;
+                    assert!(toward_ink, "{theme} {state} leans away from the ink");
+                }
+            }
+        }
+    }
+
+    /// A theme whose component states already lean toward the ink, as
+    /// COSMIC's dark theme's do, comes back exactly as it was.
+    #[cfg(feature = "ui")]
+    #[test]
+    fn component_states_that_lean_toward_the_ink_are_kept() {
+        let dark = cosmic::cosmic_theme::Theme::dark_default();
+        assert_eq!(component_states_toward_ink(dark.clone()), dark);
+    }
+
+    /// An opaque component whose states sit on its fill, as a desktop theme
+    /// that lays a white overlay on a white fill makes them, has them moved
+    /// toward the ink.
+    #[cfg(feature = "ui")]
+    #[test]
+    fn opaque_component_states_that_do_not_move_are_repaired() {
+        let mut serialized =
+            serde_json::to_value(cosmic::cosmic_theme::Theme::dark_default()).unwrap();
+        let component = &mut serialized["primary"]["component"];
+        let base = component["base"].clone();
+        for state in ["hover", "selected", "pressed"] {
+            component[state] = base.clone();
+        }
+        let flat: cosmic::cosmic_theme::Theme =
+            cosmic::cosmic_theme::Theme::deserialize(&serialized).unwrap();
+        let repaired = component_states_toward_ink(flat);
+        let component = &repaired.primary(false).component;
+        assert_ne!(component.hover, component.base);
+        assert_ne!(component.pressed, component.base);
     }
 
     #[test]

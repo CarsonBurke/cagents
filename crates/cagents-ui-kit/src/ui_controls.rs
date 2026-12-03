@@ -56,7 +56,7 @@ pub use icon::{
 };
 pub use icon_button::{
     IconButton, control_style, floating_control_style, focus_ring, hover_fill, icon_button,
-    outlined_control_style, segmented_controls, selected_fill, toolbar_actions,
+    outlined_control_style, pressed_fill, segmented_controls, selected_fill, toolbar_actions,
 };
 pub use labeled_controls::labeled_controls;
 pub use labelled::labelled;

@@ -2626,7 +2626,7 @@ mod tab_style_tests {
             assert!(style(false, true).background.is_some());
             assert_eq!(style(true, true).background, style(true, false).background);
             // The tab under the pointer must not look like the focused
-            // pane's: COSMIC derives both fills from the same color.
+            // pane's.
             assert_ne!(style(false, true).background, style(true, false).background);
         }
     }
