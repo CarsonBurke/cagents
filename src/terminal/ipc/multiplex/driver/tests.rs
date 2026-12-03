@@ -43,7 +43,10 @@ fn fill_commands(lane: &Lane) -> Vec<oneshot::Receiver<Result<(), FlowError>>> {
                 lane.commands
                     .try_send(Command {
                         id: lane.id,
-                        operation: Operation::Queue(vec![1]),
+                        operation: Operation::Queue {
+                            bytes: vec![1],
+                            wake: None
+                        },
                         completed,
                     })
                     .is_ok()
