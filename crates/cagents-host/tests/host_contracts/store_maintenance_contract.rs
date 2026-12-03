@@ -4,16 +4,21 @@
 use crate::{cli, host_fixture::retained_fixture, user_fixture};
 use cagents::{
     agent::Provider,
-    agent_execution::Authority,
+    agent_execution::{
+        Agent, Authority, Destination, Operation, Reply, Spec, State, Submit, Surface, Target,
+    },
     chat::{self, Intent, ItemContent, NativeContinuity, PromptMode, client::ClientHandle},
     control::{ControlClient, ControlError},
     daemon::{self, HostLease, RuntimePaths, holder_registry, lease_handoff::LeaseHandoff},
     instance::{self, UiUpdateGuard},
     model::{
-        BrowserId, BrowserRestoreFidelity, BrowserSession, CardId, CardKind, HostSessionProof,
-        LaunchRecipe, ProjectKind, TerminalContinuity, TerminalId, TerminalSession,
+        AgentId, BrowserId, BrowserRestoreFidelity, BrowserSession, CardId, CardKind,
+        HostSessionProof, LaunchRecipe, ProjectKind, TerminalContinuity, TerminalId,
+        TerminalSession,
     },
-    terminal_ipc::{ProtocolErrorCode, ShutdownOutcome, StartupState},
+    terminal_ipc::{
+        ClientRequest, ProtocolErrorCode, ServerResponse, ShutdownOutcome, StartupState,
+    },
     upgrade::handoff::{Phase, Store},
     workspace_model::{
         CheckoutFixture, ModelEdit,
@@ -31,7 +36,7 @@ use std::{
             process::CommandExt,
         },
     },
-    path::Path,
+    path::{Path, PathBuf},
     process::{Command, Output},
     thread,
     time::{Duration, Instant},
@@ -127,13 +132,23 @@ impl WorkspaceDaemon {
         lease: Option<&LeaseHandoff>,
     ) -> (Self, ControlClient) {
         let executable = cli::cagentsd().canonicalize().unwrap();
-        let log = std::env::current_dir().unwrap().join("fixture-daemon.log");
+        let root = std::env::current_dir().unwrap();
+        let log = root.join("fixture-daemon.log");
         let mut command = Command::new(cli::cagents());
         command
             .args(["daemon", "start"])
             .env(cagents::account::probe::login_path::ADOPTED_ENV, "1")
             .env("CAGENTS_LOCAL_DEBUG", "1")
             .env(instance::DEVELOPMENT_DAEMON_LOG_ENV, &log);
+        let bin = root.join("bin");
+        if bin.join("claude").is_file() {
+            let path =
+                std::env::join_paths([bin, PathBuf::from("/usr/bin"), PathBuf::from("/bin")])
+                    .unwrap();
+            command
+                .env("PATH", path)
+                .env("CLAUDE_CONFIG_DIR", root.join("home/.claude"));
+        }
         if let Some(guard) = guard {
             guard.inherit_for_install(&mut command).unwrap();
         }
@@ -426,7 +441,7 @@ fn a_failed_strip_repair_keeps_the_managed_workspace_usable() {
     assert_eq!(receipt["outcome"]["state"], "usable");
 }
 
-fn retained_chat(root: &Path, socket: &Path) -> ClientHandle {
+fn install_claude_fixture(root: &Path) -> (PathBuf, PathBuf) {
     let bin = root.join("bin");
     let provider = bin.join("claude");
     let config = root.join("home/.claude");
@@ -449,6 +464,11 @@ fn retained_chat(root: &Path, socket: &Path) -> ClientHandle {
     )
     .unwrap();
     fs::set_permissions(&provider, fs::Permissions::from_mode(0o700)).unwrap();
+    (provider, config)
+}
+
+fn retained_chat(root: &Path, socket: &Path) -> ClientHandle {
+    let (provider, config) = install_claude_fixture(root);
     let session = chat::Session {
         id: TerminalId::new(),
         launch: chat::Launch {
@@ -473,6 +493,93 @@ fn retained_chat(root: &Path, socket: &Path) -> ClientHandle {
             .unwrap();
     chat.set_visible(true).unwrap();
     chat
+}
+
+fn start_managed_chat(client: &mut ControlClient, directory: &Path) -> Agent {
+    let request = |operation| ClientRequest::Agent {
+        authority: Authority::default(),
+        operation,
+    };
+    let reply = client
+        .request_strict(request(Operation::Submit(Submit {
+            name: Some("retained".into()),
+            destination: Destination::New(Spec {
+                provider: Provider::Claude,
+                account: None,
+                target: Target {
+                    repository: directory.into(),
+                    directory: directory.into(),
+                    placement: None,
+                },
+                surface: Surface::Chat,
+                model: None,
+                permission_mode: None,
+                reasoning_effort: None,
+            }),
+            // The fixture completes this initial turn without a user
+            // approval, so taking over during the lock is the first claim.
+            prompt: "QUEUE_ORDER_1".into(),
+            idempotency_key: "workspace-reopen-native-agent".into(),
+        })))
+        .unwrap();
+    let ServerResponse::Agent(Reply::Accepted(accepted)) = reply else {
+        panic!("expected an accepted managed chat: {reply:?}");
+    };
+    let id = accepted.agent.id;
+    let deadline = Instant::now() + WAIT;
+    loop {
+        let reply = client
+            .request_strict(request(Operation::Status(id)))
+            .unwrap();
+        let ServerResponse::Agent(Reply::Status { agent, run }) = reply else {
+            panic!("expected managed chat status: {reply:?}");
+        };
+        if run.state == State::Succeeded && agent.session.is_some() {
+            return agent;
+        }
+        assert!(
+            !run.state.is_terminal() && Instant::now() < deadline,
+            "managed Claude did not finish its first turn: {run:?}\n{}",
+            daemon_log()
+        );
+        thread::sleep(Duration::from_millis(20));
+    }
+}
+
+fn managed_chat_authority(
+    database: &rusqlite::Connection,
+    agent: AgentId,
+    session: TerminalId,
+) -> (bool, [HostSessionProof; 3]) {
+    let (interactive, proofs) = database
+        .query_row(
+            "SELECT COALESCE(policy.interactive, 0),
+                    json_extract(agent.record, '$.session.Chat.proof'),
+                    json_extract(authority.source, '$.Chat.proof'),
+                    json_extract(actor.ownership, '$.source.proof')
+             FROM agents agent
+             JOIN agent_authorities authority ON authority.session_id = agent.session_id
+             JOIN native_actor_ownerships actor
+                  ON json_extract(actor.ownership, '$.source.id') = agent.session_id
+             LEFT JOIN agent_policies policy ON policy.agent = agent.id
+             WHERE agent.id = ?1 AND agent.session_id = ?2",
+            (agent.to_string(), session.to_string()),
+            |row| {
+                Ok((
+                    row.get::<_, bool>(0)?,
+                    [
+                        row.get::<_, String>(1)?,
+                        row.get::<_, String>(2)?,
+                        row.get::<_, String>(3)?,
+                    ],
+                ))
+            },
+        )
+        .unwrap();
+    (
+        interactive,
+        proofs.map(|proof| serde_json::from_str(&proof).unwrap()),
+    )
 }
 
 fn prompt(text: &str) -> chat::Command {
@@ -737,8 +844,18 @@ fn adopted_terminal_and_chat_stay_usable_while_a_managed_workspace_reopens() {
     let census_path = root.join("live-census.json");
     let outcome_path = root.join("live-outcome.json");
     let paths = RuntimePaths::discover().unwrap();
+    install_claude_fixture(&root);
     let (old, mut client) = WorkspaceDaemon::start(None, false, None);
     let identity = client.workspace_registry_identity().unwrap();
+    let saved_project = root.join("opened");
+    fs::create_dir(&saved_project).unwrap();
+    client
+        .edit_workspace_model(ModelEdit::OpenProject {
+            repository: saved_project.clone(),
+            name: "Saved project".into(),
+            kind: ProjectKind::Folder,
+        })
+        .unwrap();
     let terminal = start_terminal(&mut client, &root);
     terminal_exchange(&mut client, terminal, "before");
     let terminal_pids = fs::read_to_string(root.join("terminal-pids")).unwrap();
@@ -750,10 +867,27 @@ fn adopted_terminal_and_chat_stay_usable_while_a_managed_workspace_reopens() {
         terminal_pids.trim().parse::<i32>().unwrap()
     );
 
-    let chat = retained_chat(&root, &paths.socket);
-    begin_chat(&chat);
+    let agent = start_managed_chat(&mut client, &saved_project);
     let original = confirmed_chat(&mut client);
-    drop(chat);
+    let pane = CardId::from_uuid(agent.id.as_uuid());
+    client
+        .edit_workspace_model(ModelEdit::SeedView {
+            scope: agent.placement,
+            panes: vec![Pane {
+                id: pane,
+                title: "Retained Claude".into(),
+                user_title: None,
+                pending_terminal_start: false,
+                width_fraction: 1.,
+                scope: None,
+                kind: CardKind::Chat(original.clone()),
+            }],
+            closed: Vec::new(),
+        })
+        .unwrap();
+    let original_actor = holder_owner(original.id, holder_registry::Kind::Native)
+        .unwrap()
+        .unwrap();
 
     capture_census(&census_path);
     let source_proof = client.proof().clone();
@@ -790,6 +924,10 @@ fn adopted_terminal_and_chat_stay_usable_while_a_managed_workspace_reopens() {
     let delivery = uuid::Uuid::new_v4();
     chat.send_once(locked_prompt.clone(), delivery).unwrap();
     wait_for_reply(&chat, "CONSOLE_RESULT_2");
+    assert_eq!(
+        managed_chat_authority(&lock, agent.id, original.id),
+        (false, std::array::from_fn(|_| source_proof.clone()))
+    );
     assert_eq!(client.startup_state().unwrap(), StartupState::Ready);
     assert!(matches!(
         client.shutdown_with_policy(true, None).unwrap(),
@@ -809,6 +947,29 @@ fn adopted_terminal_and_chat_stay_usable_while_a_managed_workspace_reopens() {
             .iter()
             .any(|project| project.repository == root)
     );
+    let deadline = Instant::now() + WAIT;
+    loop {
+        let authority = managed_chat_authority(&lock, agent.id, original.id);
+        if authority == (true, std::array::from_fn(|_| candidate_proof.clone())) {
+            break;
+        }
+        assert!(
+            Instant::now() < deadline,
+            "the adopted Claude actor did not publish its agent, issuing authority, census and interactive claim: {authority:?}\n{}",
+            daemon_log()
+        );
+        thread::sleep(Duration::from_millis(50));
+    }
+    let shared = client.read_workspace_model().unwrap();
+    assert!(
+        shared
+            .views
+            .iter()
+            .flat_map(|view| &view.panes)
+            .any(|current| current.id == pane
+                && matches!(&current.kind, CardKind::Chat(chat)
+            if chat.id == original.id && chat.proof.as_ref() == Some(&candidate_proof)))
+    );
     terminal_exchange(&mut client, terminal, "after unlock");
     // A prompt can be retried after reconnection. Its original acceptance
     // must survive the transition from the locked workspace to its writer.
@@ -825,6 +986,10 @@ fn adopted_terminal_and_chat_stay_usable_while_a_managed_workspace_reopens() {
         .unwrap();
     assert_eq!(owner.root, original_terminal_owner.root);
     assert_eq!(owner.holder, original_terminal_owner.holder);
+    assert_eq!(
+        holder_owner(original.id, holder_registry::Kind::Native).unwrap(),
+        Some(original_actor)
+    );
     assert_eq!(fs::read_to_string(root.join("spawns")).unwrap(), "spawn\n");
     assert_eq!(
         fs::read_to_string(root.join("prompts")).unwrap(),

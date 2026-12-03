@@ -5032,7 +5032,12 @@ pub(super) fn publish_reopened_authority(
         })
         .collect::<Result<Vec<_>, _>>()?;
     let until = Instant::now() + Duration::from_secs(2);
-    handle.recognize_retained_sources_until(&issued, until)?;
+    // A managed agent contributes both its issuing authority and its saved
+    // binding in addition to the actor census. The helper accepts at most
+    // two exact sources per request.
+    for sources in issued.chunks(2) {
+        handle.recognize_retained_sources_until(sources, until)?;
+    }
     if handle.is_completed() || !handle.owns_work() {
         return Err("The helper stopped before the workspace reopened".into());
     }
