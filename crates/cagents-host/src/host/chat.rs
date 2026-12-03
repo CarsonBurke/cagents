@@ -2639,6 +2639,10 @@ fn start_publishing(
             "This conversation was stopped for the update, and this start cannot continue it. Its saved files are kept; nothing was restarted.",
         ));
     }
+    let login_registry = direct_resume
+        .filter(|(_, resume)| resume.login_refusal && resume.source.launch.session_id.is_none())
+        .map(|_| super::agent_execution::registry(host).map_err(setup_error))
+        .transpose()?;
     // A helper may have committed installation before host publication failed.
     // Recover its durable outbox through authenticated adoption before asking
     // an unexposed startup guard to retire it without a semantic consumer.
@@ -3908,9 +3912,6 @@ fn start_publishing(
 
         // Agent and pane must follow the new provider before it becomes
         // attachable. The registry lock precedes the host lock.
-        let login_registry = direct_resume
-            .filter(|(_, resume)| resume.login_refusal && resume.source.launch.session_id.is_none())
-            .and_then(|_| super::agent_execution::registry(host).ok());
         let mut publication_store = reconnect
             .map(|reconnect| &reconnect.registry)
             .or_else(|| managed_handoff.as_ref().map(|(registry, _)| registry))
