@@ -1,0 +1,65 @@
+//! Private device endpoints for in-process IPC fixtures.
+
+use super::{
+    Bridge, Cancellation, Cleanup, ConnectionContext, Device, SELECTED, SshCarrier, Transport,
+};
+use std::{
+    fs, io,
+    os::unix::net::UnixListener,
+    path::Path,
+    sync::{Arc, Mutex},
+};
+
+pub struct ExistingOnlyDevice {
+    _cleanup: Cleanup,
+    _directory: tempfile::TempDir,
+}
+
+impl ExistingOnlyDevice {
+    /// Select a device with a private listener in the existing-only slot. The
+    /// ordinary slot has no listener. Neither route starts SSH or reads a
+    /// device profile. Use this in a separate test process.
+    pub fn select(fixture_root: &Path) -> io::Result<(Self, UnixListener)> {
+        let directory = tempfile::Builder::new()
+            .prefix("restore-device-")
+            .tempdir_in(fixture_root)?;
+        let device = Device {
+            name: "fixture-device".into(),
+            host: "fixture.invalid".into(),
+            executable: "cagents".into(),
+        };
+        let mut context = ConnectionContext::new(device.clone());
+        for (index, bridge) in context.bridges.get_mut().unwrap().iter_mut().enumerate() {
+            let path = directory
+                .path()
+                .join(if index == 0 { "ordinary" } else { "existing" });
+            fs::create_dir(&path)?;
+            *bridge = Some(Bridge {
+                transport: Arc::new(Transport {
+                    device: device.clone(),
+                    carrier: Arc::new(SshCarrier),
+                    no_start: index == 1,
+                    directory: path,
+                    pool: Arc::new(Mutex::new(Vec::new())),
+                    paused: Mutex::new(None),
+                    accept_error: Mutex::new(None),
+                    stream: Mutex::new(None),
+                    cancelled: Cancellation::new()?,
+                }),
+                worker: None,
+            });
+        }
+        let listener = crate::descriptor::bind(directory.path().join("existing/daemon.sock"))?;
+        crate::device_selection::select_remote();
+        SELECTED
+            .set(context)
+            .map_err(|_| io::Error::other("the fixture needs an unused device selection"))?;
+        Ok((
+            Self {
+                _cleanup: Cleanup,
+                _directory: directory,
+            },
+            listener,
+        ))
+    }
+}

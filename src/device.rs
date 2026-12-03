@@ -35,6 +35,9 @@ pub use reachability::{
 use ssh_diagnostics::ssh_exit_diagnostics;
 #[cfg(test)]
 use ssh_diagnostics::ssh_reason;
+#[cfg(all(feature = "test-support", feature = "ui", target_os = "linux"))]
+#[doc(hidden)]
+pub mod test_support;
 pub mod window_retirement;
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
