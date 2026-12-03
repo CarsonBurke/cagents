@@ -3627,9 +3627,7 @@ fn crumb_style() -> cosmic::theme::Button {
             ..appearance(focused, theme)
         }),
         pressed: Box::new(move |focused, theme| widget::button::Style {
-            background: Some(Background::Color(
-                theme.current_container().component.pressed.into(),
-            )),
+            background: Some(Background::Color(crate::ui_controls::pressed_fill(theme))),
             text_color: Some(theme.current_container().component.on.into()),
             ..appearance(focused, theme)
         }),

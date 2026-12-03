@@ -12827,10 +12827,7 @@ fn semantic_caption<'a>(
                 color: Some(theme.cosmic().success.base.into()),
                 ..Default::default()
             },
-            BadgeTone::Warning => |theme| cosmic::iced::widget::text::Style {
-                color: Some(theme.cosmic().warning.base.into()),
-                ..Default::default()
-            },
+            BadgeTone::Warning => design::warning_text,
             BadgeTone::Danger => |theme| cosmic::iced::widget::text::Style {
                 color: Some(theme.cosmic().destructive.base.into()),
                 ..Default::default()

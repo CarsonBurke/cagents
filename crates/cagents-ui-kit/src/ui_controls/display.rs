@@ -63,11 +63,12 @@ fn badge_with_width<'a, Message: 'a>(
             let color = tone.resolve(theme);
             let mut wash = color;
             // Strong enough to read as a filled pill, weak enough that the label
-            // on top keeps its contrast at either theme polarity.
+            // on top keeps its tone; where the tone alone would not read on the
+            // pill, the label leans toward the ink as far as it needs to.
             wash.a *= 0.18;
             widget::container::Style {
                 background: Some(iced::Background::Color(wash)),
-                text_color: Some(color),
+                text_color: Some(design::tone_text_color_on_wash(theme, color, wash.a)),
                 border: iced::Border {
                     radius: design::RADIUS_XS.into(),
                     ..Default::default()
@@ -234,7 +235,10 @@ fn count_badge_paint(theme: &Theme, tone: CountTone) -> (iced::Color, Option<ice
         // A light wash keeps the tone's ink readable on grey surfaces too.
         CountTone::Warning => {
             let color = design::warning_color(theme);
-            (wash(color, 0.12), Some(color))
+            (
+                wash(color, 0.12),
+                Some(design::tone_text_color_on_wash(theme, color, 0.12)),
+            )
         }
         CountTone::Danger => {
             let color = design::destructive_color(theme);
