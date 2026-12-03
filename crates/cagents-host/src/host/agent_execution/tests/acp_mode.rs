@@ -645,9 +645,12 @@ fn stopped_antigravity_recovers_a_mode_confirmed_after_readiness() {
         || old.is_completed(),
         "the provider did not exit after the refusal",
     );
+    let failure = old.failure();
     assert!(
-        old.failure()
-            .is_some_and(|failure| chat::requires_sign_in(Provider::Antigravity, &failure))
+        failure
+            .as_deref()
+            .is_some_and(|failure| chat::requires_sign_in(Provider::Antigravity, failure)),
+        "expected the sign-in refusal after clean exit, got {failure:?}"
     );
     assert_eq!(old.stopped_antigravity_policy().unwrap().mode(), "plan");
 
