@@ -19,6 +19,7 @@ enum ViewTransition<'a> {
     /// The conversation is going back to its terminal.
     Returning,
     Closing,
+    WaitingForWorkspace,
     SessionChange,
 }
 
@@ -99,6 +100,7 @@ fn transition_status(transition: ViewTransition<'_>, card: CardId) -> Element<'s
         ViewTransition::Connecting => "Connecting to this conversation…".into(),
         ViewTransition::Returning => "Returning this conversation to its terminal…".into(),
         ViewTransition::Closing => "Closing this conversation…".into(),
+        ViewTransition::WaitingForWorkspace => WAITING_FOR_WORKSPACE.into(),
         _ => "Updating this conversation…".into(),
     };
     let ViewTransition::MovingAccount {
@@ -2160,7 +2162,11 @@ impl Cagents {
                 };
                 let view = runtime.view_with_resets(
                     self.chat_auth_recovery(runtime),
-                    self.chat_view_transition(card),
+                    if self.waiting_workspace_chat_transition(card) {
+                        ViewTransition::WaitingForWorkspace
+                    } else {
+                        self.chat_view_transition(card)
+                    },
                     self.settings.chat_enter_sends,
                     self.settings.context_usage_display,
                     &self.settings.keyboard_shortcuts,
@@ -2182,6 +2188,7 @@ impl Cagents {
                     self.chat_offers_fresh_conversation(card),
                     self.draft_provider_note(card),
                     self.antigravity_account_recovery_required(card),
+                    self.workspace_holds_chat_start(card),
                     self.chat_provider_available(current),
                     self.card_state(card)
                         .map(|state| self.card_display_title(state)),
@@ -3878,6 +3885,7 @@ impl Runtime {
             fresh_available,
             None,
             false,
+            false,
             true,
             None,
         )
@@ -3901,6 +3909,7 @@ impl Runtime {
         fresh_available: bool,
         provider_note: Option<String>,
         waiting_for_account_home: bool,
+        waiting_for_workspace: bool,
         provider_available: bool,
         pane_title: Option<&str>,
     ) -> Element<'a, Message> {
@@ -3909,7 +3918,10 @@ impl Runtime {
         if self.awaiting_admission() {
             return self.pending_admission_view(
                 transcript_clearance,
-                super::pending_admission::PendingPane::Waiting { held: None },
+                super::pending_admission::PendingPane::Waiting {
+                    held: None,
+                    retry: false,
+                },
             );
         }
         let target = self.target;
@@ -4619,6 +4631,9 @@ impl Runtime {
         }
         if self.closed_elsewhere {
             content.push(self.closed_draft_controls(transitioning));
+        } else if waiting_for_workspace && (self.view_refused.is_some() || self.capacity_refused())
+        {
+            content.push(design::caption(WAITING_FOR_WORKSPACE).into());
         } else if self.view_refused.is_some() {
             let enabled = !transitioning
                 && self.commands.is_idle()
@@ -4656,6 +4671,7 @@ impl Runtime {
                 transitioning,
                 matches!(transition, ViewTransition::Resuming),
                 fresh_available,
+                waiting_for_workspace,
             ));
         }
         if let Some((url, instructions)) = &snapshot.open_url {
@@ -4672,7 +4688,12 @@ impl Runtime {
             );
         }
         if !self.closed_elsewhere && !waiting_for_account_home && self.auth_error().is_some() {
-            content.push(auth_recovery::view(self, recovery, !transitioning));
+            content.push(auth_recovery::view(
+                self,
+                recovery,
+                !transitioning,
+                waiting_for_workspace,
+            ));
         }
         // A question stays on this surface until the reader resolves it: no
         // answer is synthesized from a default, a timeout, or a closing pane.
@@ -4879,10 +4900,17 @@ impl Runtime {
         // the moment the preference changed. The steering and queueing modes
         // still say so, because there the mode is not what a reader expects
         // Enter to do.
-        let unsendable = waiting_for_account_home
+        let submission_waits = self.workspace_holds_submission(waiting_for_workspace);
+        let unsendable = submission_waits
             .then_some(blocked_recovery::Unsendable {
-                placeholder: "Relink to send",
-                reason: "relink the original account home before sending",
+                placeholder: WAITING_FOR_WORKSPACE,
+                reason: WAITING_FOR_WORKSPACE,
+            })
+            .or_else(|| {
+                waiting_for_account_home.then_some(blocked_recovery::Unsendable {
+                    placeholder: "Relink to send",
+                    reason: "relink the original account home before sending",
+                })
             })
             .or_else(|| {
                 self.start_blocked
@@ -5202,6 +5230,7 @@ impl Runtime {
                         .on_press_maybe(
                             (available
                                 && !self.start_blocked.is_some()
+                                && !submission_waits
                                 && !waiting_for_account_home
                                 && !self.provider_coming_up())
                             .then(|| action(self.submit_action(mode, true))),
@@ -5222,7 +5251,7 @@ impl Runtime {
                 .padding(iced::Padding::ZERO.bottom(COMPOSER_CONTROL_INSET))
                 .into()
         };
-        let (plus, menu) = match self.composer_actions(transitioning) {
+        let (plus, menu) = match self.composer_actions(transitioning, waiting_for_workspace) {
             Some((plus, menu)) => (Some(plus), menu),
             None => (None, None),
         };
@@ -5243,6 +5272,10 @@ impl Runtime {
                             .chain(self.restored_waiting_notice())
                             .chain(self.dictation_view())
                             .chain(self.side_question_view())
+                            .chain(
+                                submission_waits
+                                    .then(|| design::caption(WAITING_FOR_WORKSPACE).into()),
+                            )
                             .chain(self.composer_note_view(provider_note, can_copy_draft))
                             // Above the draft, so the row with Stop keeps
                             // its place for the second press.
@@ -5940,6 +5973,7 @@ impl Runtime {
     fn composer_actions(
         &self,
         transitioning: bool,
+        waiting_for_workspace: bool,
     ) -> Option<(Element<'_, Message>, Option<Element<'_, Message>>)> {
         let target = self.target;
         let snapshot = &self.snapshot;
@@ -5962,9 +5996,13 @@ impl Runtime {
             .on_press(action(Action::ComposerActions(target, !open)));
         let popup = open.then(|| {
             let content: Element<'_, Message> = if self.branch_picker {
+                let enabled = enabled && !waiting_for_workspace;
                 let mut choices: Vec<Element<'_, Message>> = Vec::new();
                 let codex = self.session.launch.provider == Provider::Codex;
                 choices.push(design::heading("Fork chat").into());
+                if waiting_for_workspace {
+                    choices.push(design::caption(WAITING_FOR_WORKSPACE).into());
+                }
                 choices.push(
                     design::caption(if codex {
                         "Start a new chat after a completed turn, or copy the whole conversation."
@@ -6011,7 +6049,7 @@ impl Runtime {
                     .spacing(step::GAP_S)
                     .into()
             } else {
-                self.composer_menu_view(transitioning)
+                self.composer_menu_view(transitioning, waiting_for_workspace)
             };
             widget::container(content).width(COMPOSER_MENU_WIDTH).into()
         });
@@ -6021,7 +6059,11 @@ impl Runtime {
     /// The `+` menu's own list: a search when there are commands or skills
     /// to find, then the composer's actions, then the commands and skills
     /// the search matches.
-    fn composer_menu_view(&self, transitioning: bool) -> Element<'_, Message> {
+    fn composer_menu_view(
+        &self,
+        transitioning: bool,
+        waiting_for_workspace: bool,
+    ) -> Element<'_, Message> {
         let target = self.target;
         let snapshot = &self.snapshot;
         let entries = self.composer_menu(transitioning);
@@ -6033,6 +6075,7 @@ impl Runtime {
             .enumerate()
             .map(|(index, (entry, enabled))| match entry {
                 MenuEntry::Row(row) => {
+                    let enabled = enabled && !(waiting_for_workspace && row == ComposerRow::Fork);
                     let pressed = enabled.then(|| action(self.composer_row_action(row)));
                     let (icon, label, description, name): (_, Cow<'_, str>, Cow<'_, str>, _) =
                         match row {

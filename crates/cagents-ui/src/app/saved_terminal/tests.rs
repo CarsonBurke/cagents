@@ -228,6 +228,81 @@ fn pending_then_exact_absence_keeps_the_original_descriptor_and_clears_start_sta
 }
 
 #[test]
+fn saved_terminal_relaunch_waits_but_reconnect_can_inspect_while_reopening() {
+    let (mut app, card, source) = fixture();
+    let request = pending(&mut app, card, &source);
+    drop(app.update_saved_terminal(complete(card, source.clone(), request, Ok(None))));
+    app.set_workspace_reopening(Some(shared_views::WorkspaceReopening::Unverified));
+
+    let held = app.update_saved_terminal(Action::User {
+        card,
+        request,
+        command: Command::Relaunch,
+    });
+    assert_eq!(held.units(), 0);
+    assert_eq!(app.saved_terminal_current(card).unwrap().request, request);
+    assert!(app.saved_terminal_ready(card));
+    assert!(app.saved_terminals.outstanding.is_empty());
+    assert!(app.saved_terminals.queue.is_empty());
+    assert_eq!(
+        app.card_state(card).unwrap().kind,
+        CardKind::Terminal(source)
+    );
+
+    let inspect = app.update_saved_terminal(Action::User {
+        card,
+        request,
+        command: Command::Reconnect,
+    });
+    assert!(inspect.units() > 0);
+    assert!(app.terminal_start_in_flight(card));
+}
+
+#[test]
+fn a_late_absent_relaunch_inspection_keeps_its_saved_reader_while_reopening() {
+    let (mut app, card, source) = fixture();
+    let request = pending(&mut app, card, &source);
+    drop(app.update_saved_terminal(complete(card, source.clone(), request, Ok(None))));
+    drop(app.update_saved_terminal(Action::User {
+        card,
+        request,
+        command: Command::Relaunch,
+    }));
+    assert!(app.terminal_start_in_flight(card));
+    let request = app.saved_terminal_current(card).unwrap().request;
+    app.set_workspace_reopening(Some(shared_views::WorkspaceReopening::Unverified));
+    let mut reply = complete(card, source.clone(), request, Ok(None));
+    let Action::Inspected { relaunch, .. } = &mut reply else {
+        unreachable!();
+    };
+    *relaunch = true;
+    drop(app.update_saved_terminal(reply));
+
+    assert_eq!(app.saved_terminal_current(card).unwrap().request, request);
+    assert!(app.saved_terminal_view(card).is_some());
+    assert!(app.saved_terminal_ready(card));
+    assert!(!app.terminal_start_in_flight(card));
+    assert_eq!(
+        app.card_state(card).unwrap().kind,
+        CardKind::Terminal(source)
+    );
+    assert_eq!(
+        app.status.as_ref().map(|status| status.message.as_str()),
+        app.workspace_write_hold_reason()
+    );
+
+    app.set_workspace_reopening(None);
+    assert!(!app.terminal_start_in_flight(card));
+    let inspect = app.update_saved_terminal(Action::User {
+        card,
+        request,
+        command: Command::Relaunch,
+    });
+    assert!(inspect.units() > 0);
+    assert!(app.terminal_start_in_flight(card));
+}
+
+#[test]
 fn reconnect_keeps_saved_terminal_controls_in_place_while_checking() {
     use cosmic::iced::Size;
     use cosmic::iced::advanced::{Layout, layout, mouse, widget::Tree};

@@ -340,6 +340,9 @@ impl Cagents {
     /// Relaunches an ended terminal from Enter on its final screen, unless the
     /// key followed the end too closely to have been meant for it.
     pub(super) fn relaunch_from_ended_screen(&mut self, card: CardId) -> Task<Message> {
+        if self.refuse_workspace_write() {
+            return Task::none();
+        }
         let settled = self.ended_terminal(card).is_some_and(|session| {
             terminal_end_report(session)
                 .at_unix_ms

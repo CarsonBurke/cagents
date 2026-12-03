@@ -360,6 +360,7 @@ pub(super) struct State {
     choosing: bool,
     /// A chosen project's key and folder, entered once its checkouts load.
     entering: Option<ProjectEntry>,
+    held_project_discovery: Option<HeldProjectDiscovery>,
     /// Projects whose last read lost the connection to the device. Unlike a
     /// checkout that cannot be read, these are read again by `probe`, so
     /// they come back by themselves within seconds of the connection.
@@ -507,6 +508,13 @@ struct ProjectEntry {
     repository: PathBuf,
     path: PathBuf,
     exact_checkout: bool,
+    held_registry: Option<uuid::Uuid>,
+}
+
+struct HeldProjectDiscovery {
+    registry: uuid::Uuid,
+    generation: u64,
+    reply: Reply,
 }
 
 struct WorktreeSource {
@@ -579,6 +587,7 @@ impl Default for State {
                 .collect(),
             choosing: false,
             entering: None,
+            held_project_discovery: None,
             disconnected: HashSet::new(),
             probe: LostProbe::default(),
         }
@@ -901,9 +910,27 @@ impl Cagents {
     /// known, as a local Open repository does: the checkout holding the chosen
     /// folder opens in its channel, with a pane when the channel is new.
     fn enter_chosen_device_project(&mut self) -> Task<Message> {
+        if self.workspace_write_held() {
+            if let Some(entry) = self.device_ui.entering.as_mut() {
+                entry
+                    .held_registry
+                    .get_or_insert(self.workspace_model.identity);
+            }
+            return Task::none();
+        }
         let Some(entry) = &self.device_ui.entering else {
             return Task::none();
         };
+        if entry
+            .held_registry
+            .is_some_and(|registry| registry != self.workspace_model.identity)
+        {
+            self.device_ui.entering = None;
+            self.status = Some(TransientNotice::warning(
+                "The workspace changed. Open the project again.",
+            ));
+            return Task::none();
+        }
         let Some(project) = self.sidebar_model.projects.iter().find(|project| {
             project.repository == entry.repository
                 && !project.reloading
@@ -930,6 +957,24 @@ impl Cagents {
         }
         self.open_checkout(entry.path, true, DurableChange::Content)
             .1
+    }
+
+    pub(super) fn resume_device_workspace_open(&mut self) -> Task<Message> {
+        if self.workspace_write_held() {
+            return Task::none();
+        }
+        if let Some(held) = self.device_ui.held_project_discovery.take() {
+            let result = if held.registry == self.workspace_model.identity {
+                Ok(held.reply)
+            } else {
+                Err("The workspace changed. Open the project again.".into())
+            };
+            return self.update_device(Action::Loaded {
+                generation: held.generation,
+                result,
+            });
+        }
+        self.enter_chosen_device_project()
     }
 
     /// The sidebar checkout Device worktrees names `name` in the project
@@ -1057,6 +1102,9 @@ impl Cagents {
     }
 
     pub(super) fn update_device(&mut self, action: Action) -> Task<Message> {
+        if matches!(action, Action::OpenProject) && self.refuse_workspace_write() {
+            return Task::none();
+        }
         if let Action::Menu(open) = action {
             if !(open && self.settings.show_status_bar && !self.modal_is_open()) {
                 self.chrome_ui.close_popup(chrome_ui::Popup::Device);
@@ -1392,6 +1440,7 @@ impl Cagents {
                     self.device_ui.generation = self.device_ui.generation.wrapping_add(1);
                     self.device_ui.pending = None;
                     self.device_ui.busy = false;
+                    self.device_ui.held_project_discovery = None;
                     // Nor does the file a link was opening.
                     self.device_ui.linked_file = None;
                     self.device_ui.linked_fragment = None;
@@ -1497,6 +1546,9 @@ impl Cagents {
             Action::Git(GitOperation::RemoveWorktree { ref name })
                 if self.device_checkout_named(name).is_some() =>
             {
+                if self.refuse_workspace_write() {
+                    return Task::none();
+                }
                 let (project_id, worktree_id) =
                     self.device_checkout_named(name).expect("checked above");
                 // A checkout this window shows is deleted as its row's Delete
@@ -1529,6 +1581,19 @@ impl Cagents {
                 if generation != self.device_ui.generation || self.device_ui.image.is_some() {
                     return Task::none();
                 }
+                let result = match result {
+                    Ok(reply @ Reply::Project { .. }) if self.workspace_write_held() => {
+                        self.device_ui.held_project_discovery = Some(HeldProjectDiscovery {
+                            registry: self.workspace_model.identity,
+                            generation,
+                            reply,
+                        });
+                        self.device_ui.notice =
+                            self.workspace_write_hold_reason().map(str::to_owned);
+                        return Task::none();
+                    }
+                    result => result,
+                };
                 self.device_ui.busy = false;
                 let pending = self.device_ui.pending.take();
                 match result {
@@ -1618,6 +1683,9 @@ impl Cagents {
                                 repository: source.repository.clone(),
                                 path,
                                 exact_checkout: true,
+                                held_registry: self
+                                    .workspace_write_held()
+                                    .then_some(self.workspace_model.identity),
                             });
                             return self.repository_load_task(
                                 source.repository,
@@ -1683,6 +1751,7 @@ impl Cagents {
                                 repository: key,
                                 path,
                                 exact_checkout: false,
+                                held_registry: None,
                             });
                             return self.enter_chosen_device_project();
                         }
@@ -2087,9 +2156,10 @@ impl Cagents {
                 icon(Icon::Refresh, "Browse directory", Action::Browse, true),
                 icon(
                     Icon::OpenFolder,
-                    "Open this folder as a project",
+                    self.workspace_write_hold_reason()
+                        .unwrap_or("Open this folder as a project"),
                     Action::OpenProject,
-                    true,
+                    !self.workspace_write_held(),
                 ),
             ])
             .align_y(Alignment::Center)
@@ -2590,6 +2660,9 @@ impl Cagents {
             )
         };
         rows.push(list);
+        if let Some(reason) = self.workspace_write_hold_reason() {
+            rows.push(design::caption(reason).into());
+        }
         // Open project opens what the folder field names, typed or browsed.
         let folder = Path::new(state.path.trim())
             .file_name()
@@ -2599,7 +2672,7 @@ impl Cagents {
             None => "Open project".into(),
         })
         .on_press_maybe(
-            (enabled && !state.path.trim().is_empty())
+            (enabled && !self.workspace_write_held() && !state.path.trim().is_empty())
                 .then_some(Message::Device(Action::OpenProject)),
         );
         dialog_ui::scrolling_surface_with_actions(
@@ -4439,6 +4512,50 @@ mod tests {
                 shown.as_deref(),
                 Some(resume_ui::unavailable_message().as_str())
             );
+        }
+    }
+
+    #[test]
+    fn device_project_discovery_waits_for_the_writer_and_can_be_cancelled() {
+        for cancel in [false, true] {
+            let mut app = super::super::tests::context_inspector_test_app(false);
+            let (send, queued) = workspace_model_sync::test_model_channel();
+            app.workspace_model_tx = send;
+            app.workspace_model.identity = uuid::Uuid::new_v4();
+            let path = PathBuf::from("/srv/project");
+            let key = path.join(".git");
+            app.device_ui.generation = 1;
+            app.device_ui.open = true;
+            app.device_ui.choosing = true;
+            app.device_ui.busy = true;
+            app.device_ui.pending = Some(Operation::Discover { path: path.clone() });
+            app.set_workspace_reopening(Some(shared_views::WorkspaceReopening::Unverified));
+
+            drop(app.update_device(Action::Loaded {
+                generation: 1,
+                result: Ok(Reply::Project {
+                    path,
+                    key: key.clone(),
+                    kind: ProjectKind::Git,
+                }),
+            }));
+            assert!(app.device_ui.open && app.device_ui.choosing);
+            assert!(app.device_ui.entering.is_none());
+            assert!(queued.try_recv().is_err());
+            if cancel {
+                drop(app.update_device(Action::Close));
+            }
+
+            app.set_workspace_reopening(None);
+            drop(app.resume_device_workspace_open());
+            assert!(!app.device_ui.open && !app.device_ui.choosing);
+            if !cancel {
+                assert!(
+                    matches!(queued.try_recv().unwrap(), crate::workspace_model::ModelEdit::ReopenProject { repository, .. } if repository == key)
+                );
+            }
+            drop(app.resume_device_workspace_open());
+            assert!(queued.try_recv().is_err());
         }
     }
 

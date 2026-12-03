@@ -291,13 +291,24 @@ impl Runtime {
         transitioning: bool,
         resuming: bool,
         fresh_available: bool,
+        waiting_for_workspace: bool,
     ) -> Element<'_, Message> {
         let Stopped {
-            guidance,
-            primary,
-            secondary,
+            mut guidance,
+            mut primary,
+            mut secondary,
             primary_labels,
         } = self.stopped_with_offer(transitioning, resuming, fresh_available);
+        if waiting_for_workspace
+            && [primary, secondary]
+                .into_iter()
+                .flatten()
+                .any(|(_, press, _)| press != Press::Close)
+        {
+            guidance = WAITING_FOR_WORKSPACE.into();
+            primary = primary.filter(|(_, press, _)| *press == Press::Close);
+            secondary = secondary.filter(|(_, press, _)| *press == Press::Close);
+        }
         let mut controls = Vec::new();
         let emphasize = self.emphasizes_recovery();
         if let Some((label, pressed, enabled)) = primary {

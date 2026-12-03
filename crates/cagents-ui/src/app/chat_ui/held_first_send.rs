@@ -91,6 +91,9 @@ impl Cagents {
     /// elsewhere. The daemon still retries a start that reaches it before the
     /// Insert does, so ordering between the two connections is not needed.
     pub(in crate::app) fn release_admitted_first_sends(&mut self) -> Task<Message> {
+        if self.shared_views.reopening.is_some() {
+            return Task::none();
+        }
         self.withdraw_settled_view_refusals();
         if self.chat_ui.admission_holds.is_empty() {
             return Task::none();

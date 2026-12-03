@@ -1428,6 +1428,11 @@ impl Cagents {
             let Some(activation) = managed else {
                 return Task::none();
             };
+            if self.refuse_workspace_write() {
+                self.notification_ui.session_activation = None;
+                self.notification_ui.activation_attempt = None;
+                return Task::none();
+            }
             // General managed adoption belongs to the model/inventory path.
             // Only explicit automation activation may mount a headless actor.
             if !matches!(

@@ -40,7 +40,8 @@ impl Cagents {
     /// The task is the read, when one starts.
     pub(super) fn request_opening_name(&mut self, target: Target) -> Option<Task<Message>> {
         // The transcript is on the device, which a remote window cannot read.
-        if crate::device::is_remote()
+        if self.workspace_write_held()
+            || crate::device::is_remote()
             || self
                 .chat_ui
                 .channel_names
@@ -377,8 +378,39 @@ mod tests {
         assert_eq!(app.durable.channels[0].title, "");
 
         app.chat_ui.opening_names.clear();
-        assert!(reads(app.request_opening_name(target)));
+        app.chat_ui.channel_names.insert(target, unnamed());
+        app.set_workspace_reopening(Some(
+            crate::app::shared_views::WorkspaceReopening::Unverified,
+        ));
+        assert!(!reads(app.request_opening_name(target)));
+        assert!(
+            cosmic::iced::runtime::task::into_stream(app.refresh_channel_title_suggestions())
+                .is_none()
+        );
+        assert!(app.chat_ui.channel_names[&target].last_view.is_none());
+
+        // The same view revision is eligible once the workspace is writable.
+        app.set_workspace_reopening(None);
+        assert!(
+            cosmic::iced::runtime::task::into_stream(app.refresh_channel_title_suggestions())
+                .is_some()
+        );
+        assert!(
+            app.chat_ui
+                .opening_names
+                .contains_key(&(card, ID.to_owned()))
+        );
+
+        // A read that answers during another hold keeps its observation.
+        app.set_workspace_reopening(Some(
+            crate::app::shared_views::WorkspaceReopening::Unverified,
+        ));
         app.opening_name_read(card, ID.into(), Some("Fix the token refresh race".into()));
+        assert!(app.chat_ui.channel_names[&target].pending);
+        assert!(app.durable.channels[0].title.is_empty());
+        assert!(requests.try_recv().is_err());
+        app.set_workspace_reopening(None);
+        drop(app.refresh_channel_title_suggestions());
         let named = |app: &Cagents| {
             (
                 app.durable.channels[0].title.clone(),

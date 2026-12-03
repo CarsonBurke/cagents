@@ -797,6 +797,22 @@ def focused_card_in_channel(root, slot, card_id, channel_id):
     return active is not None and json.loads(active[0])==channel_id
 
 
+def pane_number_in_channel(root, slot, card_id, channel_id):
+    with closing(sqlite3.connect(window_store(root, slot).as_uri()+'?mode=ro', uri=True, timeout=1)) as db:
+        selection = db.execute(
+            'SELECT active.value, threads.value FROM cards c '
+            "JOIN metadata active ON active.key='workspace:'||c.workspace_id||':navigation:active_thread' "
+            "JOIN metadata threads ON threads.key='workspace:'||c.workspace_id||':navigation:threads' "
+            'WHERE c.card_id=? AND c.existence_json=?', (card_id, '"open"')).fetchone()
+    if selection is None or json.loads(selection[0])!=channel_id:
+        return None
+    for thread in json.loads(selection[1]):
+        if thread['id']==channel_id and thread['cards'].count(card_id)==1:
+            number = thread['cards'].index(card_id)+1
+            return number if number<=9 else None
+    return None
+
+
 def shared_chat_descriptor(root, card_id, channel_id):
     database = Path(root)/'home/.local/share/cagents/workspace-model.sqlite3'
     try:
@@ -1270,7 +1286,9 @@ class Rehearsal:
         if not focused_card_in_channel(self.root,'second',original['card'],original['channel']):
             raise RuntimeError('native Claude pane selection changed during handoff')
         prompt = f'Workspace {label} prompt {uuid.uuid4().hex}'
-        reply = f'Workspace {label} Claude response'
+        # A single short word fits within a tile in the split pane. Longer
+        # replies can leave interleaved fragments in the merged OCR runs.
+        reply = {'locked':'Juniper','unlocked':'Magnolia'}[label]
         with atomic_fixture_write('CLAUDE_CONFIG_DIR',self.root/'home/.claude/fixture-reply.md') as stream:
             stream.write(reply+'\n')
         deadline = time.monotonic()+12
@@ -1286,6 +1304,8 @@ class Rehearsal:
                     self.save_observed_shot(f'{label}-chat-input-unavailable',observation)
                 raise RuntimeError(f'expected one visible Claude composer {label}, found {len(candidates)}')
             time.sleep(.2)
+        if label=='locked':
+            self.save_observed_shot('locked-chat-composer',observation)
         self.call('drive','click','--stale-ok',candidates[0],timeout=30)
         self.call('drive','type',prompt,timeout=30)
         self.call('drive','key','ctrl+Return',timeout=30)
@@ -1293,10 +1313,15 @@ class Rehearsal:
         while time.monotonic()<deadline:
             starts = queued.starts(queued.turn_log(self.root),prompt)
             observation = self.observe_focused_window(window)
-            text = ' '.join(run.get('text','') for run in observation['runs']) if observation else ''
+            if observation is None:
+                continue
+            text = ' '.join(run.get('text','') for run in observation['runs'])
             if len(starts)==1 and visible_phrase(text,reply):
                 self.save_observed_shot(f'{label}-chat',observation)
                 return starts[0]
+        observation = self.observe_window(window)
+        if observation is not None:
+            self.save_observed_shot(f'{label}-chat-reply-unavailable',observation)
         raise RuntimeError(f'no matching native Claude reply appeared {label}')
 
     def verify_locked_handoff(self, fault, version, code, census, chat, terminal, shell_pid, holder):
@@ -1909,16 +1934,25 @@ class Rehearsal:
     def focus_seeded_card(self, slot, window, title, card_id, channel_id):
         self.call('wm','action','focus-window','--id',window['id'])
         # The published app debounces navigation saves for one second.
-        for persistence_wait in (3,3,15):
+        for attempt,persistence_wait in enumerate((3,3,15)):
             observation = self.observe_focused_window(window)
             if observation is None:
                 raise RuntimeError(f'channel navigation selected the wrong window for {slot}')
-            reference = sidebar_channel_ref(observation,title)
-            code, output = self.call('drive','click','--stale-ok',reference,'--settle','0',timeout=30,check=False)
-            if code:
-                if 'no such reference' in output:
-                    continue
-                raise RuntimeError(f'channel click for {slot} failed: {output[-1500:]}')
+            # A channel click can retain the terminal this test focused.
+            # Once the correct channel is showing, use its exact pane order.
+            try:
+                pane = pane_number_in_channel(self.root,slot,card_id,channel_id) if attempt else None
+            except (sqlite3.Error, OSError):
+                pane = None
+            if pane is not None:
+                self.call('drive','key',f'alt+{pane}')
+            else:
+                reference = sidebar_channel_ref(observation,title)
+                code, output = self.call('drive','click','--stale-ok',reference,'--settle','0',timeout=30,check=False)
+                if code:
+                    if 'no such reference' in output:
+                        continue
+                    raise RuntimeError(f'channel click for {slot} failed: {output[-1500:]}')
             self.park_pointer()
             # A row can move between OCR and the click. Give persistence time
             # to record the selected card before locating the row again.

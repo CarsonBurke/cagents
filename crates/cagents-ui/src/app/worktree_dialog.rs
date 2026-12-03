@@ -321,6 +321,9 @@ impl Cagents {
 
     /// Resolves the dialog's request, keeping it open until Git answers.
     pub(super) fn submit_worktree_dialog(&mut self) -> Task<Message> {
+        if self.refuse_workspace_write() {
+            return Task::none();
+        }
         if self.session.is_none() {
             if let Some(dialog) = &mut self.worktree_dialog {
                 dialog.error = Some(WorktreeInputError::general(
@@ -401,6 +404,19 @@ impl Cagents {
         operation_id: OperationId,
         result: Result<CreateWorktreeRequest, WorktreeInputError>,
     ) -> Task<Message> {
+        if self.workspace_write_held()
+            && result.is_ok()
+            && let Some(dialog) = self.worktree_dialog.as_mut().filter(|dialog| {
+                dialog.project_id == project_id
+                    && dialog
+                        .resolving
+                        .as_ref()
+                        .is_some_and(|resolution| resolution.id == operation_id)
+            })
+        {
+            dialog.resolving = None;
+            return dialog.show_error(WorktreeInputError::general(chat_ui::WAITING_FOR_WORKSPACE));
+        }
         if self
             .worktree_dialog
             .as_ref()

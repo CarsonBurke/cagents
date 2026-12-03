@@ -24,6 +24,133 @@ use super::test_server::{
 };
 
 #[test]
+fn reopening_watch_requires_an_explicit_reply() {
+    use crate::terminal_ipc::{ProtocolError, ProtocolErrorCode};
+
+    #[derive(Clone, Copy, PartialEq, Eq)]
+    enum Watch {
+        OlderDaemon,
+        Reopening,
+        WriterRecovered,
+    }
+    for watch in [Watch::OlderDaemon, Watch::Reopening, Watch::WriterRecovered] {
+        let identity = uuid::Uuid::new_v4();
+        let label = (crate::model::AgentId::new(), "Existing task".to_owned());
+        let expected_label = label.clone();
+        let (mut client, server) = publisher_connection(move |peer, proof| {
+            let legacy: ClientEnvelope = read_frame(peer).unwrap().unwrap();
+            assert_eq!(legacy.request, ClientRequest::WatchWorkspaceModel);
+            publisher_reply(
+                peer,
+                proof,
+                legacy.request_id,
+                ServerMessage::Error(ProtocolError::new(
+                    ProtocolErrorCode::Internal,
+                    crate::workspace_model::WORKSPACE_WRITER_UNAVAILABLE,
+                    false,
+                )),
+            );
+            let identity_request: ClientEnvelope = read_frame(peer).unwrap().unwrap();
+            assert_eq!(
+                identity_request.request,
+                ClientRequest::ReadWorkspaceMetadata {
+                    query: crate::workspace_model::metadata::Query::Identity
+                }
+            );
+            let message = if watch == Watch::OlderDaemon {
+                "The replacement is reopening the shared workspace and its writers"
+            } else {
+                crate::workspace_model::REOPENING_WATCH_AVAILABLE
+            };
+            publisher_reply(
+                peer,
+                proof,
+                identity_request.request_id,
+                ServerMessage::Error(ProtocolError::new(
+                    ProtocolErrorCode::StoreBusy,
+                    message,
+                    true,
+                )),
+            );
+            if watch == Watch::OlderDaemon {
+                assert!(read_frame::<ClientEnvelope>(peer).unwrap().is_none());
+                return;
+            }
+            let opted_in: ClientEnvelope = read_frame(peer).unwrap().unwrap();
+            assert_eq!(opted_in.request, ClientRequest::WatchWorkspaceModel);
+            if watch == Watch::WriterRecovered {
+                publisher_reply(
+                    peer,
+                    proof,
+                    opted_in.request_id,
+                    ServerMessage::Error(ProtocolError::new(
+                        ProtocolErrorCode::Internal,
+                        crate::workspace_model::WORKSPACE_WRITER_UNAVAILABLE,
+                        false,
+                    )),
+                );
+                return;
+            }
+            let model = WorkspaceModel {
+                identity,
+                ..Default::default()
+            };
+            publisher_reply(
+                peer,
+                proof,
+                opted_in.request_id,
+                ServerMessage::Response {
+                    response: ServerResponse::WorkspaceSnapshot {
+                        model,
+                        closed: vec![],
+                    },
+                },
+            );
+            let labels: ClientEnvelope = read_frame(peer).unwrap().unwrap();
+            assert_eq!(
+                labels.request,
+                ClientRequest::ReadWorkspaceMetadata {
+                    query: crate::workspace_model::metadata::Query::AgentLabels
+                }
+            );
+            publisher_reply(
+                peer,
+                proof,
+                labels.request_id,
+                ServerMessage::Response {
+                    response: ServerResponse::WorkspaceMetadata(
+                        crate::workspace_model::metadata::Reply::AgentLabels {
+                            identity,
+                            labels: vec![label],
+                        },
+                    ),
+                },
+            );
+        });
+        let (tx, rx) = async_channel::unbounded();
+        let proof = client.proof().clone();
+        let mut carry = None;
+        let observed = WorkspaceObservation::start(&mut client, &tx, None, &mut carry).unwrap();
+        assert_eq!(
+            matches!(observed, Some(WorkspaceWatch::Reopening)),
+            watch == Watch::Reopening
+        );
+        assert!(carry.is_none());
+        drop(client);
+        server.join().unwrap();
+        if watch == Watch::Reopening {
+            assert!(
+                matches!(rx.try_recv().unwrap(), ModelUpdate::ConnectedReopening { model, proof: owner, .. } if model.identity == identity && owner == proof)
+            );
+            assert!(
+                matches!(rx.try_recv().unwrap(), ModelUpdate::AgentLabels(labels) if labels == vec![expected_label])
+            );
+        }
+        assert!(rx.try_recv().is_err());
+    }
+}
+
+#[test]
 fn refused_seed_is_reported_to_the_window() {
     let seed = ModelRequest::from(ModelEdit::SeedView {
         scope: crate::workspace_model::views::Scope::Channel(ChannelId::new()),
@@ -3356,6 +3483,7 @@ fn closed_identity_survives_deleted_scope_reconnect_until_registry_changes() {
     }];
     drop(
         app.apply_workspace_model_update(ModelUpdate::ConnectedClosed {
+            proof: None,
             model: baseline.clone(),
             closed: vec![],
         }),
@@ -3382,6 +3510,7 @@ fn closed_identity_survives_deleted_scope_reconnect_until_registry_changes() {
     // the already observed close across a connection loss.
     drop(
         app.apply_workspace_model_update(ModelUpdate::ConnectedClosed {
+            proof: None,
             model: baseline.clone(),
             closed: vec![],
         }),
@@ -3391,6 +3520,7 @@ fn closed_identity_survives_deleted_scope_reconnect_until_registry_changes() {
     baseline.identity = uuid::Uuid::new_v4();
     drop(
         app.apply_workspace_model_update(ModelUpdate::ConnectedClosed {
+            proof: None,
             model: baseline,
             closed: vec![],
         }),
@@ -3428,6 +3558,7 @@ fn absent_close_survives_scope_deletion_and_blocks_a_delayed_agent_arrival() {
         app.workspace_model_tx = sent;
         drop(
             app.apply_workspace_model_update(ModelUpdate::ConnectedClosed {
+                proof: None,
                 model: baseline,
                 closed: vec![],
             }),
@@ -3560,6 +3691,7 @@ fn baseline_closed_identities_fence_adoption_before_reconciliation() {
     assert!(!app.durable.cards.iter().any(|card| card.id == pane.id));
     drop(
         app.apply_workspace_model_update(ModelUpdate::ConnectedClosed {
+            proof: None,
             model: replacement,
             closed: vec![pane.id],
         }),
@@ -3730,6 +3862,7 @@ fn publisher_waits_for_observer_identity_and_acknowledges_every_baseline() {
     let old = registry(vec![shared(channel, &repository, "Old", 0)]);
     drop(
         app.apply_workspace_model_update(ModelUpdate::ConnectedClosed {
+            proof: None,
             model: old.clone(),
             closed: vec![],
         }),
@@ -3751,6 +3884,7 @@ fn publisher_waits_for_observer_identity_and_acknowledges_every_baseline() {
     assert_eq!(app.workspace_model.identity, old.identity);
     drop(
         app.apply_workspace_model_update(ModelUpdate::ConnectedClosed {
+            proof: None,
             model: replacement.clone(),
             closed: vec![],
         }),
@@ -3801,6 +3935,7 @@ fn delayed_observer_edge_cannot_mutate_a_replacement_registry() {
     let original = registry(vec![shared(channel, &repository, "Old registry", 0)]);
     drop(
         app.apply_workspace_model_update(ModelUpdate::ConnectedClosed {
+            proof: None,
             model: original.clone(),
             closed: vec![],
         }),
@@ -3810,6 +3945,7 @@ fn delayed_observer_edge_cannot_mutate_a_replacement_registry() {
     replacement.channels[0].title = "Replacement registry".into();
     drop(
         app.apply_workspace_model_update(ModelUpdate::ConnectedClosed {
+            proof: None,
             model: replacement.clone(),
             closed: vec![],
         }),
@@ -5574,6 +5710,7 @@ fn a_closed_identity_baseline_runs_the_restore_ready_empty_channel_sweep() {
     };
     drop(
         app.apply_workspace_model_update(ModelUpdate::ConnectedClosed {
+            proof: None,
             model,
             closed: vec![],
         }),
@@ -6470,6 +6607,7 @@ fn a_connection_while_loads_wait_reconciles_them_first() {
 
     drop(app.update(Message::WorkspaceModelObserved(
         ModelUpdate::ConnectedClosed {
+            proof: None,
             model,
             closed: Vec::new(),
         },
@@ -7766,6 +7904,7 @@ fn a_reconnection_in_a_run_meets_the_window_reconciled_and_leaves_nothing_owed()
         .channels
         .push(shared(created, &repository, "Spawned", 1));
     edges.push(ModelUpdate::ConnectedClosed {
+        proof: None,
         model: connected,
         closed: Vec::new(),
     });

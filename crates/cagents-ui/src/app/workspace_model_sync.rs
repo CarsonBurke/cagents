@@ -151,6 +151,14 @@ pub enum ModelUpdate {
     ConnectedClosed {
         model: WorkspaceModel,
         closed: Vec<CardId>,
+        proof: Option<crate::model::HostSessionProof>,
+    },
+    /// The authenticated watcher can read the committed model while the
+    /// managed successor is still reopening its writer.
+    ConnectedReopening {
+        model: WorkspaceModel,
+        closed: Vec<CardId>,
+        proof: crate::model::HostSessionProof,
     },
     /// The publisher waits until the observer establishes this registry before
     /// draining edits. Its reconnect snapshot remains private to its mirror.
@@ -744,8 +752,7 @@ fn observe_with_client(
             let inventory_ready = match watch_inventory(client, sender, shared_budget) {
                 Ok(ready) => ready,
                 Err(error) => {
-                    let pending =
-                        workspace.map(|watch| WorkspaceCarry::from_watch(client, watch, None));
+                    let pending = workspace.and_then(|watch| watch.carry(client, None));
                     return Err(observation_request_failure(client, None, pending, error));
                 }
             };
@@ -768,8 +775,7 @@ fn observe_with_client(
                 return Err(ObserveFailure::Connection(error));
             }
             Err(error) => {
-                let pending =
-                    workspace.map(|watch| WorkspaceCarry::from_watch(client, watch, None));
+                let pending = workspace.and_then(|watch| watch.carry(client, None));
                 return Err(observation_request_failure(
                     client,
                     inventory.filter(|_| inventory_retry.is_none()),
@@ -785,7 +791,23 @@ fn observe_with_client(
                 }
             }
             Some(WindowObservation::WorkspaceChanged(edge)) => {
-                if let (Some(sender), Some(watch)) = (model, workspace.as_mut()) {
+                if matches!(workspace.as_ref(), Some(WorkspaceWatch::Reopening)) {
+                    // Recovery closes this subscription once the writable
+                    // model is installed. An edge here has no writable
+                    // baseline and must never enter the resubscribe carry.
+                    return Err(observation_request_failure(
+                        client,
+                        inventory.filter(|_| inventory_retry.is_none()),
+                        None,
+                        ControlError::UnexpectedMessage {
+                            expected: "read-only workspace observation to end",
+                            actual: "workspace_model_edited",
+                        },
+                    ));
+                }
+                if let (Some(sender), Some(WorkspaceWatch::Writable(watch))) =
+                    (model, workspace.as_mut())
+                {
                     let deadline = shared_budget.map(|budget| Instant::now() + budget);
                     match watch.resolve(client, sender, &edge, deadline) {
                         Ok(Some(views)) => {
@@ -795,9 +817,9 @@ fn observe_with_client(
                         }
                         Ok(None) => {}
                         Err(error) => {
-                            let pending = workspace.take().map(|watch| {
-                                WorkspaceCarry::from_watch(client, watch, Some(*edge))
-                            });
+                            let pending = workspace
+                                .take()
+                                .and_then(|watch| watch.carry(client, Some(*edge)));
                             return Err(observation_request_failure(
                                 client,
                                 inventory.filter(|_| inventory_retry.is_none()),
@@ -864,6 +886,24 @@ fn watch_inventory(
     }
 }
 
+enum WorkspaceWatch {
+    Writable(WorkspaceObservation),
+    Reopening,
+}
+
+impl WorkspaceWatch {
+    fn carry(
+        self,
+        client: &ControlClient,
+        first: Option<ModelEdge>,
+    ) -> Option<Box<WorkspaceCarry>> {
+        match self {
+            Self::Writable(watch) => Some(WorkspaceCarry::from_watch(client, watch, first)),
+            Self::Reopening => None,
+        }
+    }
+}
+
 struct WorkspaceObservation {
     mirror: Mirror,
     identity: uuid::Uuid,
@@ -876,11 +916,15 @@ impl WorkspaceObservation {
         sender: &async_channel::Sender<ModelUpdate>,
         deadline: Option<Instant>,
         pending_workspace: &mut Option<Box<WorkspaceCarry>>,
-    ) -> Result<Option<Self>, ControlError> {
+    ) -> Result<Option<WorkspaceWatch>, ControlError> {
         // The daemon subscribes and reads in one request, leaving no gap
         // between the snapshot and later edits.
         client.prepare_window_watch(WindowWatch::Workspace, WIRE_BACKLOG);
-        let (model, closed) = match client.watch_workspace_state_before(deadline) {
+        let crate::control::WorkspaceObservation {
+            model,
+            closed,
+            reopening_labels,
+        } = match client.watch_workspace_with_reopening_before(deadline) {
             Ok(state) => state,
             Err(error) => {
                 if let ControlError::Remote { message, .. } = &error {
@@ -895,6 +939,24 @@ impl WorkspaceObservation {
                 return Err(error);
             }
         };
+        if let Some(labels) = reopening_labels {
+            *pending_workspace = None;
+            // Labels trigger reconciliation. Install the writer hold before
+            // publishing them, even when this connection also watches PTYs.
+            if sender
+                .try_send(ModelUpdate::ConnectedReopening {
+                    model,
+                    closed,
+                    proof: client.proof().clone(),
+                })
+                .is_err()
+                || (!labels.is_empty()
+                    && sender.try_send(ModelUpdate::AgentLabels(labels)).is_err())
+            {
+                return Ok(None);
+            }
+            return Ok(Some(WorkspaceWatch::Reopening));
+        }
         // The watch is already registered. Replay old actions from this
         // snapshot before publishing it, without issuing per-scope reads.
         if let Some(pending) = pending_workspace.as_mut() {
@@ -924,12 +986,16 @@ impl WorkspaceObservation {
             }
         }
         if sender
-            .try_send(ModelUpdate::ConnectedClosed { model, closed })
+            .try_send(ModelUpdate::ConnectedClosed {
+                model,
+                closed,
+                proof: Some(client.proof().clone()),
+            })
             .is_err()
         {
             return Ok(None);
         }
-        Ok(Some(watch))
+        Ok(Some(WorkspaceWatch::Writable(watch)))
     }
 
     fn resolve(
@@ -1574,6 +1640,9 @@ impl Cagents {
         before: Option<crate::sidebar::SelectionRow>,
     ) -> Task<Message> {
         use crate::workspace_model::{ModelEdit, NavigationItem};
+        if self.refuse_workspace_write() {
+            return Task::none();
+        }
         let Some(entity) = self.sidebar_model.project(project) else {
             return Task::none();
         };
@@ -2488,24 +2557,61 @@ impl Cagents {
             ModelUpdate::SeedCommitted { .. } => {
                 unreachable!("seed receipts are fenced before projection")
             }
-            ModelUpdate::ConnectedClosed { model, closed } => {
+            ModelUpdate::ConnectedClosed {
+                model,
+                closed,
+                proof,
+            } => {
                 if model.identity == self.workspace_model.identity
                     && model.sequence < self.shared_views.snapshot_sequence
                 {
                     return Task::none();
                 }
-                self.shared_views.registry_unavailable = false;
-                self.browser_agents.reconnected();
-                self.join_workspace_model(model.identity);
-                self.install_workspace_model_snapshot(model);
-                self.shared_views.closed.extend(closed);
-                let closed = self.apply_closed_project_tombstones();
-                let reconciled = self.reconcile_workspace_model();
+                let was_reopening = self.shared_views.reopening.is_some();
+                self.set_workspace_reopening(None);
+                let reconciled = self.apply_connected_model(model, closed, proof.as_ref());
+                if !was_reopening {
+                    self.sweep_empty_channels();
+                    return reconciled;
+                }
+                let channels = self.resume_workspace_channel_writes();
+                let projects = self.resume_workspace_project_writes();
+                let chats = self.resume_workspace_chat_transitions();
                 self.sweep_empty_channels();
-                Task::batch([closed, reconciled])
+                self.retire_settled_empty_channels();
+                Task::batch([reconciled, channels, projects, chats])
+            }
+            ModelUpdate::ConnectedReopening {
+                model,
+                closed,
+                proof,
+            } => {
+                if self.durable.workspace_model_identity != Some(model.identity)
+                    || (model.identity == self.workspace_model.identity
+                        && (model.sequence < self.workspace_model.sequence
+                            || model.sequence < self.shared_views.snapshot_sequence
+                            || self
+                                .shared_views
+                                .view_sequences
+                                .values()
+                                .chain(self.shared_views.scope_absences.values())
+                                .any(|sequence| *sequence > model.sequence)))
+                {
+                    self.set_workspace_reopening(Some(
+                        super::shared_views::WorkspaceReopening::Unverified,
+                    ));
+                    self.validate_reopening_chat_attachments(&model, &closed, None);
+                    return Task::none();
+                }
+                self.set_workspace_reopening(Some(
+                    super::shared_views::WorkspaceReopening::Observed(proof.clone()),
+                ));
+                self.apply_connected_model(model, closed, Some(&proof))
             }
             ModelUpdate::PublisherConnected { identity, ready } => {
-                let _ = ready.send(self.workspace_model.observes_registry(identity));
+                let matches = !self.workspace_write_held()
+                    && self.workspace_model.observes_registry(identity);
+                let _ = ready.send(matches);
                 Task::none()
             }
             ModelUpdate::Committed {
@@ -2705,6 +2811,14 @@ impl Cagents {
                 Task::none()
             }
             ModelUpdate::Unavailable(error) => {
+                if self.shared_views.reopening.is_some() {
+                    self.set_workspace_reopening(Some(
+                        super::shared_views::WorkspaceReopening::Unverified,
+                    ));
+                    let model = self.workspace_model.clone();
+                    self.validate_reopening_chat_attachments(&model, &[], None);
+                    return Task::none();
+                }
                 tracing::debug!(%error, "this daemon has no shared workspace model");
                 self.shared_views.registry_unavailable = true;
                 let attach = self.attach_next_restored_agent();
@@ -2742,6 +2856,39 @@ impl Cagents {
                 unreachable!("a changed edge is applied with its own projection")
             }
         }
+    }
+
+    fn apply_connected_model(
+        &mut self,
+        model: WorkspaceModel,
+        closed: Vec<CardId>,
+        proof: Option<&crate::model::HostSessionProof>,
+    ) -> Task<Message> {
+        self.validate_reopening_chat_attachments(&model, &closed, proof);
+        self.shared_views.registry_unavailable = false;
+        self.browser_agents.reconnected();
+        let old_seed_refusals = self.join_workspace_model(model.identity);
+        self.install_workspace_model_snapshot(model);
+        self.shared_views.closed.extend(closed);
+        let closed = self.apply_closed_project_tombstones();
+        // Let the verified snapshot admit matching scopes before saving and
+        // offering seeds. Publishing first would seed even an authoritative
+        // empty view and strand its selected default behind that receipt.
+        let reconciled = self.reconcile_workspace_model();
+        if let Some(old_seed_refusals) = old_seed_refusals {
+            // Reconciliation offered unsettled seeds once against the new
+            // registry. Keep the previous notice only where a view still
+            // needs admitting, and keep any newer refusal that already won.
+            for (scope, error) in old_seed_refusals {
+                if !self.shared_views.scope_settled(&scope) {
+                    self.shared_views
+                        .seed_failures
+                        .entry(scope)
+                        .or_insert(error);
+                }
+            }
+        }
+        Task::batch([closed, reconciled])
     }
 
     /// Installs one observed change and projects it once. A publishing window
@@ -3318,9 +3465,12 @@ impl Cagents {
     ///
     /// Nor has this window told that registry which projects it has open: the
     /// next complete reconciliation does (see [`Self::introduce_open_projects`]).
-    fn join_workspace_model(&mut self, identity: uuid::Uuid) {
+    fn join_workspace_model(
+        &mut self,
+        identity: uuid::Uuid,
+    ) -> Option<HashMap<crate::workspace_model::views::Scope, String>> {
         if self.durable.workspace_model_identity == Some(identity) {
-            return;
+            return None;
         }
         self.materialize_replica_snapshot();
         let failed_seeds = std::mem::take(&mut self.shared_views.seed_failures);
@@ -3336,9 +3486,8 @@ impl Cagents {
         for channel in durable.channels.iter_mut() {
             channel.shared = false;
         }
-        self.persist();
-        self.shared_views.seed_failures = failed_seeds;
         self.shared_views.unintroduced_projects = true;
+        Some(failed_seeds)
     }
 
     /// Mirrors the cached shared model into this window's own store.
@@ -3529,12 +3678,16 @@ impl Cagents {
         // that is the only order two windows can agree on without a clock they
         // share.
         // Each project is opened at most once in a pass, before its channels.
-        let mut opened = HashSet::new();
-        if repositories.is_none() && std::mem::take(&mut self.shared_views.unintroduced_projects) {
-            self.introduce_open_projects(&model, &mut opened);
-        }
-        for id in republished {
-            self.publish_shared_channel(id, &model, &mut opened);
+        if !self.workspace_write_held() {
+            let mut opened = HashSet::new();
+            if repositories.is_none()
+                && std::mem::take(&mut self.shared_views.unintroduced_projects)
+            {
+                self.introduce_open_projects(&model, &mut opened);
+            }
+            for id in republished {
+                self.publish_shared_channel(id, &model, &mut opened);
+            }
         }
         phase.mark("reconcile_publish");
         // Admission uses this incoming snapshot, not fences left by a previous
@@ -3566,6 +3719,9 @@ impl Cagents {
                 let card = CardId::from_uuid(agent.id.as_uuid());
                 let unpublished = display.pane.is_none()
                     && !self.durable.cards.iter().any(|entry| entry.id == card);
+                if unpublished && self.workspace_write_held() {
+                    continue;
+                }
                 let scope = display.scope.clone();
                 if let Some(task) = self.adopt_execution_agent_display(agent, display) {
                     adopted_scopes.insert(scope.clone());
@@ -3800,6 +3956,12 @@ impl Cagents {
         display: crate::workspace_model::views::ManagedDisplay,
         session: crate::agent_execution::HostedSession,
     ) -> Option<Task<Message>> {
+        if self.workspace_write_held() {
+            // Read-only selection still reveals an already mounted pane.
+            // Its late metadata and any separate placement are derived from
+            // the writable snapshot, which owns managed adoption.
+            return None;
+        }
         // A pane written before the provider named the thread shows the
         // agent's process without the ID the agent holds; the card takes it.
         let session = match (&session, &agent.session) {
@@ -4227,6 +4389,7 @@ impl Cagents {
     /// saved is one it arranged while it could not see theirs.
     fn seed_project_order(&mut self) {
         if self.shared_views.project_order_offered
+            || self.workspace_write_held()
             || self.workspace_model.identity == NO_REGISTRY
             || !self.workspace_model.project_order.is_empty()
             || crate::device::is_remote()
@@ -4271,6 +4434,9 @@ impl Cagents {
         project: crate::model::ProjectId,
         before: Option<crate::model::ProjectId>,
     ) -> Task<Message> {
+        if self.refuse_workspace_write() {
+            return Task::none();
+        }
         let repository = |id| {
             self.sidebar_model
                 .project(id)
@@ -4685,6 +4851,9 @@ impl Cagents {
     }
 
     fn publish_model_request(&mut self, request: ModelRequest) -> bool {
+        if self.workspace_write_held() {
+            return false;
+        }
         let edit = &request.edit;
         #[cfg(test)]
         super::reconcile_oracle::published();

@@ -20,6 +20,8 @@ use std::sync::{
     atomic::{AtomicBool, AtomicU64, Ordering},
 };
 
+pub(super) const WAITING_FOR_WORKSPACE: &str = "Waiting for the shared workspace";
+
 /// A value the whole application shares, such as an admission queue. Each
 /// libtest thread is its own application, so a concurrent test can neither
 /// take nor release what this test holds. Call it on the UI thread and keep
@@ -467,6 +469,7 @@ pub enum Action {
     RetryRefusedView(Target),
     Switch(CardId),
     Ready(Target, Ready),
+    ReopeningReady(Target, Ready),
     ReadyAfterExitedQueue(Target, TerminalId, Arc<Vec<chat::QueuedMessage>>, Ready),
     AccountCommitted(Target, Ready, Result<(), String>),
     UpgradeCommitted(Target, Ready, Result<(), String>),
@@ -1122,6 +1125,7 @@ impl Action {
             Self::RetryRefusedView(..) => "RetryRefusedView",
             Self::Switch(..) => "Switch",
             Self::Ready(..) => "Ready",
+            Self::ReopeningReady(..) => "ReopeningReady",
             Self::ReadyAfterExitedQueue(..) => "ReadyAfterExitedQueue",
             Self::AccountCommitted(..) => "AccountCommitted",
             Self::UpgradeCommitted(..) => "UpgradeCommitted",
@@ -1327,6 +1331,7 @@ impl Action {
         matches!(
             self,
             Self::Ready(..)
+                | Self::ReopeningReady(..)
                 | Self::ReadyAfterExitedQueue(..)
                 | Self::DraftStartCheckpointed(..)
                 | Self::DraftPermissionResolved(..)
@@ -1423,10 +1428,14 @@ impl Action {
             Self::Reconnect(target)
             | Self::ResumeSaved(target)
             | Self::ResumeAfterSignIn(target)
-            | Self::RetryRefusedView(target) => Some(target.card),
-            Self::Switch(card) | Self::StartFresh(card) | Self::RecoverAccount(card, _) => {
-                Some(*card)
-            }
+            | Self::RetryRefusedView(target)
+            | Self::SendAgain(target)
+            | Self::BranchPicker(target, true)
+            | Self::Command(target, Command::Branch { .. }) => Some(target.card),
+            Self::Switch(card)
+            | Self::StartFresh(card)
+            | Self::RecoverAccount(card, _)
+            | Self::ReopenStopped(card) => Some(*card),
             _ => None,
         }
     }
@@ -1518,6 +1527,8 @@ struct Attempt {
     resume_committed: bool,
     /// Exact authoritative target; only authenticated upgrade resolution may bind its draft.
     upgrade_admission: Option<chat::Session>,
+    /// Scope and observer proof for an attach that does not admit the view.
+    reopening_admission: Option<(crate::workspace_model::views::Scope, HostSessionProof)>,
 }
 
 struct LocalReturn {
@@ -1582,6 +1593,22 @@ struct DraftStartCheckpoint {
     resolved_text: String,
     attachments: Vec<Attachment>,
     model: Option<(String, Option<String>)>,
+}
+
+struct HeldChatTransition {
+    target: Target,
+    registry: uuid::Uuid,
+    source: Option<CardKind>,
+    scope: Option<crate::workspace_model::views::Scope>,
+    action: Action,
+}
+
+struct HeldChatFork {
+    target: Target,
+    registry: uuid::Uuid,
+    source: CardKind,
+    scope: Option<crate::workspace_model::views::Scope>,
+    session: chat::Session,
 }
 
 fn draft_start_backend() -> Option<(String, String, String)> {
@@ -1864,6 +1891,9 @@ pub(super) struct State {
     /// The conversations that lost their connection and are being put back
     /// without being asked.
     reattach: reattach::Reattach,
+    held_workspace_transitions: Vec<HeldChatTransition>,
+    held_workspace_forks: Vec<HeldChatFork>,
+    held_background_reopens: Vec<background_close::HeldBackgroundReopen>,
     /// Expanded diagnostics belong to the exact failed source, never a replacement.
     blocked_details: HashMap<CardId, chat::Session>,
     removed_accounts: HashSet<CardId>,
@@ -1928,6 +1958,9 @@ impl Default for State {
             resuming_on_attach: HashMap::new(),
             update_recovery: update_recovery::Watch::default(),
             reattach: reattach::Reattach::default(),
+            held_workspace_transitions: Vec::new(),
+            held_workspace_forks: Vec::new(),
+            held_background_reopens: Vec::new(),
             blocked_details: HashMap::new(),
             removed_accounts: HashSet::new(),
             restorable_accounts: HashMap::new(),
@@ -3951,6 +3984,7 @@ pub(super) struct Runtime {
     pub(super) target: Target,
     pub(super) session: chat::Session,
     connection: Connection,
+    reopening: Option<(crate::workspace_model::views::Scope, chat::Session)>,
     /// Set only by exact shared-view retirement, independently of transport failure.
     closed_elsewhere: bool,
     /// The usage limit stopping the conversation, as the daemon judges it.
@@ -5674,6 +5708,7 @@ impl Runtime {
             status: Default::default(),
             finished_stamp: None,
             connection,
+            reopening: None,
             closed_elsewhere: false,
             usage_limit: None,
             limit_refresh_pending: false,
@@ -6110,6 +6145,21 @@ impl Runtime {
             && !self.disconnected
             && !self.provider_stopped()
             && self.queued.is_none()
+    }
+
+    fn workspace_holds_submission(&self, waiting_for_workspace: bool) -> bool {
+        if !waiting_for_workspace || !self.is_draft() {
+            return false;
+        }
+        let text = self.composer.text();
+        // These commands only open local controls (or explain why a side
+        // question needs an existing conversation).
+        resume_invocation(&text).is_none()
+            && side_question::invocation(&text).is_none()
+            && !matches!(
+                slash_invocation(&text, &self.snapshot),
+                Some(SlashInvocation::Permissions | SlashInvocation::PermissionsArguments)
+            )
     }
 
     /// The `+` menu's rows in the order it lists them, each with whether it
@@ -10143,6 +10193,16 @@ impl Cagents {
             _ => format!("{name} was restored."),
         };
         self.status = Some(TransientNotice::success(notice).with_key(NoticeKey::ChatAttach(card)));
+        if self.workspace_holds_chat_start(card) {
+            // Restoring account files is independent. A new provider needs a
+            // separate explicit Send or Retry once the writer returns.
+            if let Some(CardRuntime::Chat(runtime)) = self.cards.get_mut(&card)
+                && runtime.is_draft()
+            {
+                runtime.error = None;
+            }
+            return Task::none();
+        }
         // A draft has no conversation to reopen: the refusal answered its
         // first send, whose message is back in the composer. Sending it again
         // finishes what the reader asked for - if it is still what they
@@ -10227,6 +10287,11 @@ impl Cagents {
     }
 
     fn new_chat_on_available_account(&mut self, target: Target) -> Task<Message> {
+        if (self.pane_is_shared(target.card) || self.draft_start_scope(target.card).is_some())
+            && self.refuse_workspace_write()
+        {
+            return Task::none();
+        }
         if !self.chat_provider_available(Provider::Antigravity) {
             return Task::none();
         }
@@ -10372,6 +10437,7 @@ impl Cagents {
                 upgrade_committed: false,
                 resume_committed: false,
                 upgrade_admission: None,
+                reopening_admission: None,
                 recovery: Some(AccountRecovery {
                     source: source.clone(),
                     committed: false,
@@ -10612,9 +10678,12 @@ impl Cagents {
                 .flat_map(|accounts| accounts.choices)
                 .filter(|choice| !choice.selected)
                 .collect::<Vec<_>>();
+            let waiting_for_workspace = self.workspace_holds_chat_start(card);
             content.push(
                 design::caption(if pending {
                     "Checking the saved conversation on the selected account…"
+                } else if waiting_for_workspace && !choices.is_empty() {
+                    WAITING_FOR_WORKSPACE
                 } else if restoring.is_some() {
                     "Or continue on another account. The conversation's identity stays unchanged until the provider confirms it."
                 } else {
@@ -10628,7 +10697,7 @@ impl Cagents {
                         .into(),
                 );
             }
-            for choice in choices {
+            for choice in choices.into_iter().filter(|_| !waiting_for_workspace) {
                 content.push(
                     crate::ui_controls::button::secondary(format!(
                         "{}{}",
@@ -11375,6 +11444,9 @@ impl Cagents {
     /// is still the one shown. Its shared panes, if any, are on the strip by
     /// now, so the pane appears only when the scope proved to be empty.
     pub(super) fn run_deferred_default_pane(&mut self) -> Task<Message> {
+        if self.shared_views.reopening.is_some() {
+            return Task::none();
+        }
         let Some((scope, path)) = self.shared_views.deferred_default.take() else {
             return Task::none();
         };
@@ -11410,11 +11482,12 @@ impl Cagents {
         }
         // A daemon without a shared model never admits the scope, so its
         // windows keep offering the pane at once, as before.
-        if wait_for_shared
-            && let Some(scope) = self.default_pane_scope(&directory)
-            && (self.shared_registry_connecting()
-                || (self.workspace_model.identity != crate::workspace_model::NO_REGISTRY
-                    && !self.shared_views.scope_settled(&scope)))
+        if let Some(scope) = self.default_pane_scope(&directory)
+            && (self.shared_views.reopening.is_some()
+                || wait_for_shared
+                    && (self.shared_registry_connecting()
+                        || (self.workspace_model.identity != crate::workspace_model::NO_REGISTRY
+                            && !self.shared_views.scope_settled(&scope))))
         {
             self.shared_views.deferred_default = Some((scope, directory));
             return Task::none();
@@ -11838,6 +11911,13 @@ impl Cagents {
         let Some(working_directory) = directory.or_else(|| self.terminal_directory()) else {
             return cosmic::task::message(Message::OpenRepository);
         };
+        if !ephemeral
+            && (self.durable.active_channel.is_some()
+                || self.worktree_view_scope(&working_directory).is_some())
+            && self.refuse_workspace_write()
+        {
+            return Task::none();
+        }
         if self.refuse_in_deleting_worktree(&working_directory) {
             return Task::none();
         }
@@ -12736,9 +12816,11 @@ impl Cagents {
         // leaves in the daemon is given up when it answers, as for a close.
         match self.chat_ui.phases.remove(&card) {
             Some(Phase::Starting(attempt)) => {
-                self.chat_ui
-                    .abandoned
-                    .insert(attempt.target, attempt.session);
+                if attempt.reopening_admission.is_none() {
+                    self.chat_ui
+                        .abandoned
+                        .insert(attempt.target, attempt.session);
+                }
             }
             Some(Phase::Closing { target, .. }) => {
                 if let Some(session) = self.chat_return_session(card) {
@@ -13026,6 +13108,9 @@ impl Cagents {
     }
 
     pub(super) fn chat_fork_target(&self, card: CardId) -> Option<Target> {
+        if self.workspace_holds_chat_start(card) {
+            return None;
+        }
         let Some(CardRuntime::Chat(runtime)) = self.cards.get(&card) else {
             return None;
         };
@@ -13100,8 +13185,173 @@ impl Cagents {
     pub(super) fn chat_switch_ready(&self, card: CardId) -> bool {
         self.chat_switch_blocker(card).is_none()
     }
+
+    pub(super) fn workspace_holds_chat_start(&self, card: CardId) -> bool {
+        self.workspace_write_held() || self.chat_has_reopening_attachment(card)
+    }
+
+    fn chat_submit_workspace_hold(&mut self, action: &Action) -> bool {
+        let target = match action {
+            Action::Submit(target, _)
+            | Action::SubmitControl(target, _)
+            | Action::SubmitDraftWithPermission(target, ..) => *target,
+            _ => return false,
+        };
+        let held = self.workspace_holds_chat_start(target.card);
+        if !self
+            .chat_runtime_mut(target)
+            .is_some_and(|runtime| runtime.workspace_holds_submission(held))
+        {
+            return false;
+        }
+        self.status = Some(TransientNotice::warning(WAITING_FOR_WORKSPACE));
+        true
+    }
+
+    fn defer_chat_transition_until_writable(&mut self, target: Target, action: Action) -> bool {
+        if !self.workspace_write_held() {
+            return false;
+        }
+        let source = self.card_state(target.card).map(|card| card.kind.clone());
+        let scope = self.draft_start_scope(target.card);
+        let held = &mut self.chat_ui.held_workspace_transitions;
+        if !held.iter().any(|transition| transition.target == target) {
+            held.push(HeldChatTransition {
+                target,
+                registry: self.workspace_model.identity,
+                source,
+                scope,
+                action,
+            });
+        }
+        true
+    }
+
+    pub(super) fn resume_workspace_chat_transitions(&mut self) -> Task<Message> {
+        if self.workspace_write_held() {
+            return Task::none();
+        }
+        let held = std::mem::take(&mut self.chat_ui.held_workspace_transitions);
+        let mut tasks = Vec::new();
+        for HeldChatTransition {
+            target,
+            registry,
+            source,
+            scope,
+            action,
+        } in held
+        {
+            if self.workspace_model.identity == registry
+                && self.draft_start_scope(target.card) == scope
+                && self.card_state(target.card).is_some_and(|card| {
+                    card.existence.is_open() && source.as_ref() == Some(&card.kind)
+                })
+            {
+                tasks.push(self.handle_chat_ui(action));
+                continue;
+            }
+            if self.workspace_model.identity == registry
+                && self.chat_ui.abandoned.contains_key(&target)
+            {
+                // The person closed this pane while the receipt was held.
+                // Let its existing exact retirement path settle that close.
+                tasks.push(self.handle_chat_ui(action));
+                continue;
+            }
+            self.chat_ui.finish(target, |_| true);
+            self.chat_ui.abandoned.remove(&target);
+            // An obsolete pane or registry cannot authorize retiring a
+            // managed actor. Dropping a handle only detaches this window.
+            if let Action::Ready(_, ready) | Action::ReadyAfterExitedQueue(_, _, _, ready) = action
+                && let Ok(mut result) = ready.0.lock()
+            {
+                result.take();
+            }
+            if self
+                .card_state(target.card)
+                .is_some_and(|card| card.existence.is_open())
+            {
+                self.status = Some(TransientNotice::warning(
+                    "The shared workspace changed. Review the conversation before trying again.",
+                ));
+            }
+        }
+        for HeldChatFork {
+            target,
+            registry,
+            source,
+            scope,
+            session,
+        } in std::mem::take(&mut self.chat_ui.held_workspace_forks)
+        {
+            if registry == self.workspace_model.identity
+                && self.draft_start_scope(target.card) == scope
+                && self
+                    .card_state(target.card)
+                    .is_some_and(|card| card.kind == source)
+            {
+                tasks.push(self.place_chat_fork(target, session));
+            }
+        }
+        tasks.push(self.resume_workspace_background_reopens());
+        tasks.push(self.resume_workspace_resume_actions());
+        tasks.push(self.resume_workspace_reattach());
+        tasks.push(self.replay_workspace_update_recovery());
+        tasks.push(self.resume_workspace_queued_recoveries());
+        tasks.push(self.resume_workspace_pane_layouts());
+        if self.terminal_id_refill_waiting {
+            tasks.push(self.refill_terminal_ids());
+        }
+        Task::batch(tasks)
+    }
+
+    fn place_chat_fork(&mut self, target: Target, session: chat::Session) -> Task<Message> {
+        if self.chat_runtime_mut(target).is_none()
+            || self
+                .card_state(target.card)
+                .is_none_or(|card| !card.existence.is_open())
+        {
+            return Task::none();
+        }
+        if self.workspace_write_held() {
+            let Some(source) = self.card_state(target.card).map(|card| card.kind.clone()) else {
+                return Task::none();
+            };
+            self.chat_ui.held_workspace_forks.push(HeldChatFork {
+                target,
+                registry: self.workspace_model.identity,
+                source,
+                scope: self.draft_start_scope(target.card),
+                session,
+            });
+            return Task::none();
+        }
+        let scope = if let Some(channel) = self
+            .durable
+            .channels
+            .iter()
+            .find(|channel| channel.cards.contains(&target.card))
+            .map(|channel| channel.id)
+        {
+            self.select_channel(channel)
+        } else {
+            self.select_worktree(session.launch.recipe.working_directory.clone(), false)
+        };
+        let insert = self.insert_chat_card(session, Some(target.card), None);
+        Task::batch([scope, insert])
+    }
+
+    fn waiting_workspace_chat_transition(&self, card: CardId) -> bool {
+        self.chat_ui
+            .held_workspace_transitions
+            .iter()
+            .any(|transition| transition.target.card == card)
+    }
     /// The control and its handler share the reason a handoff cannot start.
     pub(super) fn chat_switch_blocker(&self, card: CardId) -> Option<Cow<'static, str>> {
+        if self.workspace_holds_chat_start(card) {
+            return Some(Cow::Borrowed(WAITING_FOR_WORKSPACE));
+        }
         if self.pane_transfer_pending(card) {
             return Some(Cow::Borrowed(
                 "This pane is moving to a channel. Wait for the move to finish before changing views.",
@@ -13405,10 +13655,33 @@ impl Cagents {
             return Task::none();
         }
         if let Some(Phase::Returning {
-            close_requested, ..
+            target,
+            close_requested,
+            ..
         }) = self.chat_ui.phases.get_mut(&card)
         {
             *close_requested = true;
+            let target = *target;
+            if let Some(index) = self
+                .chat_ui
+                .held_workspace_transitions
+                .iter()
+                .position(|held| {
+                    held.target == target && held.registry == self.workspace_model.identity
+                })
+            {
+                let held = self.chat_ui.held_workspace_transitions.remove(index);
+                if self.draft_start_scope(card) == held.scope
+                    && self
+                        .card_state(card)
+                        .is_some_and(|state| held.source.as_ref() == Some(&state.kind))
+                {
+                    return self.handle_chat_ui(held.action);
+                }
+                self.chat_ui
+                    .finish(target, |phase| matches!(phase, Phase::Returning { .. }));
+                return self.begin_chat_close(card);
+            }
             return Task::none();
         }
         // Only a live conversation is ever parked behind its terminal.
@@ -13766,6 +14039,9 @@ impl Cagents {
         upgrade_admission: Option<chat::Session>,
         pane_start: Option<crate::terminal_ipc::PaneChatStart>,
     ) -> Task<Message> {
+        if self.shared_views.reopening.is_some() {
+            return Task::none();
+        }
         // A fenced pane's saved session is unconfirmed: reconnecting or
         // resuming it could act for an agent that is no longer this pane's.
         if self.shared_views.quarantined.contains(&card) {
@@ -13816,6 +14092,7 @@ impl Cagents {
                 upgrade_committed: false,
                 resume_committed: false,
                 upgrade_admission: upgrade_admission.clone(),
+                reopening_admission: None,
             })),
         );
         let sender = self.chat_ui.sender.clone();
@@ -13975,6 +14252,9 @@ impl Cagents {
         title: String,
         source: crate::model::ChannelTitleSource,
     ) {
+        if self.shared_views.reopening.is_some() {
+            return;
+        }
         let proof = self
             .workspace_model
             .views
@@ -14118,6 +14398,9 @@ impl Cagents {
     }
 
     pub(super) fn refresh_channel_title_suggestions(&mut self) -> Task<Message> {
+        if self.workspace_write_held() {
+            return Task::none();
+        }
         for target in self
             .chat_ui
             .channel_names
@@ -14268,7 +14551,8 @@ impl Cagents {
     /// The conversation starts under a new identity, so it never meets
     /// anything an earlier start of this card may have left in the daemon.
     fn start_chat_draft(&mut self, target: Target) -> Task<Message> {
-        if self.chat_start_pending(target.card)
+        if self.shared_views.reopening.is_some()
+            || self.chat_start_pending(target.card)
             || self.antigravity_account_recovery_required(target.card)
             || self
                 .card_state(target.card)
@@ -14700,7 +14984,7 @@ impl Cagents {
             }
             return self.restore_failed_draft_start_focus(target, &source);
         }
-        if !message_matches || self.modal_is_open() {
+        if self.shared_views.reopening.is_some() || !message_matches || self.modal_is_open() {
             self.release_draft_start_capture(target.card);
             if let Some(runtime) = self.chat_card_runtime_mut(target) {
                 runtime.error = Some("The draft or its workspace changed while saving. Nothing was started; review it and send again.".into());
@@ -14807,6 +15091,7 @@ impl Cagents {
         if !self.chat_takes_resume(card) {
             return None;
         }
+        let waiting_for_workspace = self.workspace_holds_chat_start(card);
         let held = HeldUpdateResume { text, point };
         let starting = self.chat_start_pending(card);
         let fresh = self.chat_offers_fresh_conversation(card);
@@ -14827,10 +15112,17 @@ impl Cagents {
                 self.persist();
                 Some(match readiness {
                     stopped::Readiness::Recovers(press) => {
-                        self.chat_ui
-                            .resuming_on_attach
-                            .insert(card, RESUME_RECOVERIES - 1);
-                        self.take_chat_recovery(target, press)
+                        if waiting_for_workspace {
+                            self.chat_ui
+                                .resuming_on_attach
+                                .insert(card, RESUME_RECOVERIES);
+                            Task::none()
+                        } else {
+                            self.chat_ui
+                                .resuming_on_attach
+                                .insert(card, RESUME_RECOVERIES - 1);
+                            self.take_chat_recovery(target, press)
+                        }
                     }
                     _ => self.dispatch_queued(target),
                 })
@@ -14841,13 +15133,36 @@ impl Cagents {
                     .resuming_on_attach
                     .insert(card, RESUME_RECOVERIES);
                 self.persist();
-                Some(if starting {
+                Some(if starting || waiting_for_workspace {
                     Task::none()
                 } else {
                     self.reopen_stopped(card)
                 })
             }
         }
+    }
+
+    fn resume_workspace_queued_recoveries(&mut self) -> Task<Message> {
+        let cards = self
+            .chat_ui
+            .resuming_on_attach
+            .keys()
+            .copied()
+            .collect::<Vec<_>>();
+        Task::batch(
+            cards
+                .into_iter()
+                .map(|card| match self.cards.get(&card) {
+                    Some(CardRuntime::Chat(runtime)) => self.dispatch_queued(runtime.target),
+                    _ if self.chat_ui.held_for_start.contains_key(&card)
+                        && self.chat_takes_resume(card) =>
+                    {
+                        self.reopen_stopped(card)
+                    }
+                    _ => Task::none(),
+                })
+                .collect::<Vec<_>>(),
+        )
     }
 
     /// Whether [`Self::resume_lost_work`] would take a message for `card`.
@@ -14970,6 +15285,9 @@ impl Cagents {
             match readiness {
                 Some(stopped::Readiness::Cannot) => {}
                 Some(stopped::Readiness::Recovers(press)) => {
+                    if self.workspace_holds_chat_start(target.card) {
+                        return Task::none();
+                    }
                     if let Some(left) = self.chat_ui.resuming_on_attach.remove(&target.card)
                         && left > 1
                     {
@@ -15375,7 +15693,9 @@ impl Cagents {
         if runtime.is_draft() {
             runtime.unqueue();
             self.chat_ui.admission_holds.remove(&target.card);
-            if let Some(Phase::Starting(attempt)) = self.chat_ui.phases.remove(&target.card) {
+            if let Some(Phase::Starting(attempt)) = self.chat_ui.phases.remove(&target.card)
+                && attempt.reopening_admission.is_none()
+            {
                 self.chat_ui
                     .abandoned
                     .insert(attempt.target, attempt.session);
@@ -15977,6 +16297,35 @@ impl Cagents {
     }
 
     pub(super) fn handle_chat_ui(&mut self, action: Action) -> Task<Message> {
+        if matches!(action, Action::ReopeningReady(..)) {
+            return self.handle_chat_ui_inner(action);
+        }
+        if self.workspace_write_held() {
+            let completing = match &action {
+                Action::Ready(target, _) | Action::ReadyAfterExitedQueue(target, ..)
+                    if self
+                        .chat_ui
+                        .attempt(target.card)
+                        .is_some_and(|attempt| attempt.target == *target) =>
+                {
+                    Some(*target)
+                }
+                Action::ReturnedLocally(target, _) | Action::HandoffFinished(target, Ok(_))
+                    if matches!(self.chat_ui.phases.get(&target.card),
+                        Some(Phase::Returning { target: pending, close_requested: false, .. }) if pending == target) =>
+                {
+                    Some(*target)
+                }
+                _ => None,
+            };
+            if let Some(target) = completing {
+                self.defer_chat_transition_until_writable(target, action);
+                return Task::none();
+            }
+        }
+        if self.chat_submit_workspace_hold(&action) {
+            return Task::none();
+        }
         // A queued click on a retired child cannot select Main or move focus.
         if let Action::SelectSubagent(target, Some(id)) = &action
             && self.chat_runtime_mut(*target).is_none_or(|runtime| {
@@ -16117,6 +16466,33 @@ impl Cagents {
     }
 
     fn handle_chat_ui_inner(&mut self, action: Action) -> Task<Message> {
+        if let Some(card) = action.starts_session()
+            && self.workspace_holds_chat_start(card)
+        {
+            self.status = Some(TransientNotice::warning(WAITING_FOR_WORKSPACE));
+            return Task::none();
+        }
+        if self.chat_submit_workspace_hold(&action) {
+            return Task::none();
+        }
+        let edits_draft = match &action {
+            Action::DraftModel(target, ..)
+            | Action::ChooseAccount(target, _)
+            | Action::PermissionMode(target, _)
+            | Action::Model(target, _)
+            | Action::Reasoning(target, ..) => Some(*target),
+            _ => None,
+        };
+        if let Some(target) = edits_draft
+            && self.workspace_write_held()
+            && self.pane_is_shared(target.card)
+            && self
+                .chat_runtime_mut(target)
+                .is_some_and(|runtime| runtime.is_draft())
+        {
+            self.refuse_workspace_write();
+            return Task::none();
+        }
         let focus = if let Action::Switch(card) = &action {
             self.workspace
                 .focus(*card)
@@ -16156,6 +16532,9 @@ impl Cagents {
             Action::ReattachDue(due) => return self.reattach_due(due, Instant::now()),
             Action::UpdateRecoveryReady => return self.release_update_recovery(),
             Action::SendAgain(target) => {
+                if self.workspace_holds_chat_start(target.card) {
+                    return Task::none();
+                }
                 let Some(runtime) = self.chat_runtime_mut(target) else {
                     return Task::none();
                 };
@@ -16725,6 +17104,12 @@ impl Cagents {
                     _ => Task::none(),
                 };
                 return Task::batch([cleanup, self.handle_chat_ui(Action::Ready(target, ready))]);
+            }
+            Action::ReopeningReady(target, ready) => {
+                let result = ready.0.lock().ok().and_then(|mut ready| ready.take());
+                return result.map_or_else(Task::none, |result| {
+                    self.finish_reopening_chat(target, result)
+                });
             }
             Action::Ready(target, ready) => {
                 let result = ready.0.lock().ok().and_then(|mut ready| ready.take());
@@ -17735,6 +18120,13 @@ impl Cagents {
                     return Task::none();
                 };
                 let card = target.card;
+                if !self.card_state(card).is_some_and(|state| {
+                    state.existence.is_open()
+                        && matches!(&state.kind, CardKind::Chat(saved)
+                            if saved == &session || background_close::only_confirms(saved, &session))
+                }) {
+                    return Task::none();
+                }
                 // The chat stays whenever its conversation is still running
                 // somewhere a new terminal must not compete with: in the CLI
                 // the daemon keeps, or, for a resume, in an actor that may
@@ -17913,6 +18305,14 @@ impl Cagents {
                 let Some(handle) = runtime.handle().cloned() else {
                     return Task::none();
                 };
+                if runtime.reopening.is_some()
+                    && (matches!(wake, Wake::Disconnected(_))
+                        || handle.session() != runtime.session)
+                {
+                    // Losing an attach-only reader cannot authorize a new actor.
+                    runtime.end_reopening_attachment();
+                    return Task::none();
+                }
                 runtime.refresh_session();
                 let lost = matches!(wake, Wake::Disconnected(_));
                 match wake {
@@ -18029,23 +18429,7 @@ impl Cagents {
                             self.dispatch_queued(target),
                             self.resume_history_navigation(target),
                             fork.map_or_else(Task::none, |session| {
-                                let scope = if let Some(channel) = self
-                                    .durable
-                                    .channels
-                                    .iter()
-                                    .find(|channel| channel.cards.contains(&target.card))
-                                    .map(|channel| channel.id)
-                                {
-                                    self.select_channel(channel)
-                                } else {
-                                    self.select_worktree(
-                                        session.launch.recipe.working_directory.clone(),
-                                        false,
-                                    )
-                                };
-                                let insert =
-                                    self.insert_chat_card(session, Some(target.card), None);
-                                Task::batch([scope, insert])
+                                self.place_chat_fork(target, session)
                             }),
                         ]);
                     }
@@ -18477,11 +18861,14 @@ impl Cagents {
                 if runtime.is_draft() && self.pane_transfer_pending(target.card) {
                     return self.decline_send(target, PANE_MOVING);
                 }
-                if let Some(stored) = self.replaced_draft(target) {
+                let workspace_admitted = self.shared_views.reopening.is_none()
+                    && !self.chat_has_reopening_attachment(target.card);
+                if workspace_admitted && let Some(stored) = self.replaced_draft(target) {
                     return self.resume_replaced_draft(target, stored);
                 }
-                if let Some((account, generation, revision)) =
-                    self.automatic_chat_account(target, mode)
+                if workspace_admitted
+                    && let Some((account, generation, revision)) =
+                        self.automatic_chat_account(target, mode)
                 {
                     if generation.is_none() {
                         let Some(changed) = self.select_chat_draft_account(target, &account, true)
@@ -18930,6 +19317,11 @@ impl Cagents {
                 return self.follow_into_history(target, sought);
             }
             Action::Command(target, command) => {
+                if matches!(command, Command::Branch { .. })
+                    && self.chat_fork_target(target.card) != Some(target)
+                {
+                    return Task::none();
+                }
                 if matches!(command, Command::Compact | Command::Branch { .. })
                     && let Some(runtime) = self.chat_runtime_mut(target)
                 {
@@ -20598,8 +20990,9 @@ impl Cagents {
                     // word has since moved past sends or breaks the line, as
                     // it would have without the list, rather than doing
                     // nothing at all.
-                    return otherwise
-                        .map_or_else(Task::none, |otherwise| self.handle_chat_action(*otherwise));
+                    return otherwise.map_or_else(Task::none, |otherwise| {
+                        self.handle_chat_ui_inner(*otherwise)
+                    });
                 }
                 // A row chosen with the pointer took the keyboard from the
                 // draft, and the reader is mid-sentence.
@@ -20634,9 +21027,6 @@ impl Cagents {
                 }
             }
             Action::HandoffFinished(target, result) => {
-                if self.chat_runtime_mut(target).is_none() {
-                    return Task::none();
-                }
                 let Some(Phase::Returning {
                     local: None,
                     close_requested: close,
@@ -20647,6 +21037,29 @@ impl Cagents {
                 else {
                     return Task::none();
                 };
+                let Some(source) = self
+                    .chat_runtime_mut(target)
+                    .map(|runtime| runtime.return_session())
+                else {
+                    return Task::none();
+                };
+                if !self.card_state(target.card).is_some_and(|card| {
+                    card.existence.is_open()
+                        && match &card.kind {
+                            CardKind::Chat(saved) => {
+                                saved == &source || background_close::only_confirms(saved, &source)
+                            }
+                            CardKind::Terminal(saved) => result.as_ref().is_ok_and(|terminal| {
+                                terminal.id == saved.id
+                                    && terminal.launch == saved.launch
+                                    && terminal.continuity.live_proof()
+                                        == saved.continuity.live_proof()
+                            }),
+                            _ => false,
+                        }
+                }) {
+                    return Task::none();
+                }
                 // A close asked for during the return runs on whatever the
                 // card turned out to be: the terminal it returned to, or the
                 // chat that is still there when the return failed.
@@ -20794,56 +21207,28 @@ impl Cagents {
                 if self.chat_runtime_mut(target).is_none() {
                     return Task::none();
                 }
-                let Some(Phase::Closing { restart, .. }) = self
+                if self
                     .chat_ui
-                    .finish(target, |phase| matches!(phase, Phase::Closing { .. }))
-                else {
+                    .finish(target, |phase| {
+                        matches!(phase, Phase::Closing { restart: None, .. })
+                    })
+                    .is_none()
+                {
                     return Task::none();
-                };
-                if restart.is_none() {
-                    // A chat parked behind its source terminal: the actor is
-                    // closed or unreachable either way, and the card is that
-                    // terminal now, so its own close takes over from here.
-                    self.keep_unsent_on_close(target.card);
-                    self.chat_ui.parked.remove(&target.card);
-                    // The terminal's close can still be refused. The chat
-                    // that just stopped already has its own saved draft.
-                    self.persist();
-                    self.observe_agent_activity_for_card(target.card, None);
-                    if let Err(error) = result {
-                        self.status = Some(TransientNotice::warning(format!(
-                            "The chat could not be confirmed stopped: {error}"
-                        )));
-                    }
-                    return self.continue_card_close(target.card, false);
                 }
+                // A parked chat's actor is closed or unreachable, and its
+                // terminal owns the card. Preserve the unsent chat even if
+                // the terminal's own close is refused.
+                self.keep_unsent_on_close(target.card);
+                self.chat_ui.parked.remove(&target.card);
+                self.persist();
+                self.observe_agent_activity_for_card(target.card, None);
                 if let Err(error) = result {
-                    self.status = Some(TransientNotice::error(error));
-                    self.reread_chat_activity(target);
-                    return Task::none();
+                    self.status = Some(TransientNotice::warning(format!(
+                        "The chat could not be confirmed stopped: {error}"
+                    )));
                 }
-                if self.refuse_for_deleting_card(target.card) {
-                    // The worktree was confirmed for deletion while this
-                    // restart was closing the old conversation; its
-                    // replacement would start in a directory being removed.
-                    // The card keeps the closed conversation instead.
-                    if let Some(runtime) = self.chat_runtime_mut(target) {
-                        runtime.disconnected = true;
-                        runtime.error =
-                            Some("Restart cancelled: the worktree was being deleted.".into());
-                    }
-                    self.observe_agent_activity_for_card(target.card, None);
-                    return Task::none();
-                }
-                if let Some(session) = restart {
-                    // Only the conversation is being given up here; the card
-                    // stays and immediately starts its replacement, so it is
-                    // never left showing a conversation that no longer exists.
-                    self.chat_forget(target.card);
-                    self.cards.insert(target.card, CardRuntime::Loading);
-                    self.replace_chat_conversation(target.card, session.clone());
-                    return self.start_chat(target.card, session, chat::Intent::Start, None, false);
-                }
+                return self.continue_card_close(target.card, false);
             }
             // The viewport observation is already shared with the view.
             Action::HistoryRetryViewportChanged(_) => {}

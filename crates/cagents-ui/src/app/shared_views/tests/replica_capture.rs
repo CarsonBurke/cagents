@@ -534,6 +534,7 @@ fn presentation_replica_capture_actual_registry_join_drains_and_invalidates() {
     let identity = replacement.identity;
     drop(app.update(Message::WorkspaceModelObserved(
         ModelUpdate::ConnectedClosed {
+            proof: None,
             model: replacement,
             closed: vec![],
         },

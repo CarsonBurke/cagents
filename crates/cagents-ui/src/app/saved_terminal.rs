@@ -407,6 +407,9 @@ impl Cagents {
         {
             return Task::none();
         }
+        if relaunch && self.refuse_workspace_write() {
+            return Task::none();
+        }
         let request = uuid::Uuid::new_v4();
         let entry = self.saved_terminals.entries.get_mut(&card).unwrap();
         entry.request = request;
@@ -682,7 +685,9 @@ impl Cagents {
                     iced::clipboard::write(text).map(cosmic::Action::App)
                 }
                 Command::Folder => self.dispatch(Message::OpenRepository),
-                Command::NewTerminal => self.dispatch(Message::NewTerminal),
+                Command::NewTerminal if !self.refuse_workspace_write() => {
+                    self.dispatch(Message::NewTerminal)
+                }
                 Command::Close => self.dispatch(Message::CloseCard(card)),
                 _ => Task::none(),
             };
@@ -764,6 +769,9 @@ impl Cagents {
                     // Explicit consent, after rechecking the exact existing
                     // owner. Retry keeps its normal source/identity fences and
                     // creates its ordinary persistent allocation exactly once.
+                    if self.refuse_workspace_write() {
+                        return finished;
+                    }
                     self.saved_terminals.entries.remove(&card);
                     return Task::batch([finished, self.retry_card(card)]);
                 }
@@ -807,9 +815,11 @@ impl Cagents {
         let entry = self.saved_terminal_current(card)?;
         let pending = matches!(entry.disposition, Disposition::Pending);
         let dormant = matches!(entry.disposition, Disposition::Dormant);
+        let wait_reason = self.workspace_write_hold_reason();
         let relaunch_available = dormant
             && matches!(entry.directory, Directory::Available)
-            && allows_command(&entry.authority, Command::Relaunch);
+            && allows_command(&entry.authority, Command::Relaunch)
+            && wait_reason.is_none();
         let request = entry.request;
         let action = |command| {
             Message::SavedTerminal(Action::User {
@@ -865,7 +875,7 @@ impl Cagents {
                 Ok(super::Relaunch::Picker(_)) => "Choose conversation",
                 Ok(super::Relaunch::Rerun) | Err(_) => "Restart",
             };
-            let mut relaunch = crate::ui_controls::button::secondary(label)
+            let relaunch = crate::ui_controls::button::secondary(label)
                 .id(control_id("relaunch"))
                 .name("Explicitly relaunch the saved terminal")
                 .on_press_maybe(
@@ -873,11 +883,29 @@ impl Cagents {
                         .then(|| action(Command::Relaunch)),
                 );
             // Disabled rather than hidden, so the pane still says why.
-            if let Err(reason) = plan {
-                relaunch = relaunch.description(reason);
-            }
-            controls.push(relaunch.into());
+            controls.push(match (plan, wait_reason) {
+                (Err(reason), _) => relaunch.description(reason).into(),
+                (Ok(_), Some(reason)) if allows_command(&entry.authority, Command::Relaunch) => {
+                    crate::interaction::disabled_tooltip(relaunch.description(reason), reason)
+                }
+                _ => relaunch.into(),
+            });
         }
+        let can_create_terminal = allows_command(&entry.authority, Command::NewTerminal);
+        let new_terminal =
+            crate::ui_controls::button::secondary("New terminal in selected workspace")
+                .id(control_id("new"))
+                .name("Create a separate terminal in the currently selected workspace")
+                .on_press_maybe(
+                    (can_create_terminal && wait_reason.is_none())
+                        .then(|| action(Command::NewTerminal)),
+                );
+        let new_terminal = match wait_reason {
+            Some(reason) if can_create_terminal => {
+                crate::interaction::disabled_tooltip(new_terminal.description(reason), reason)
+            }
+            _ => new_terminal.into(),
+        };
         controls.extend([
             crate::ui_controls::button::secondary("Open another folder…")
                 .id(control_id("folder"))
@@ -887,14 +915,7 @@ impl Cagents {
                         .then(|| action(Command::Folder)),
                 )
                 .into(),
-            crate::ui_controls::button::secondary("New terminal in selected workspace")
-                .id(control_id("new"))
-                .name("Create a separate terminal in the currently selected workspace")
-                .on_press_maybe(
-                    allows_command(&entry.authority, Command::NewTerminal)
-                        .then(|| action(Command::NewTerminal)),
-                )
-                .into(),
+            new_terminal,
             crate::ui_controls::button::secondary("Close")
                 .instead("Checking…", closing)
                 .id(control_id("close"))
@@ -947,6 +968,7 @@ impl Cagents {
                 pending,
                 dormant,
                 relaunch_available,
+                wait_reason.is_some(),
                 entry.authority.token().is_none(),
             ),
             widget::scrollable(widget::container(content).padding(space::L)).height(Length::Fill),

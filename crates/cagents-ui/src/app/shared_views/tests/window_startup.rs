@@ -95,7 +95,7 @@ fn deferred_default_cannot_follow_navigation_to_another_channel_in_the_same_dire
 
 #[test]
 fn joining_the_first_registry_keeps_the_selected_scope_default_intent() {
-    let (mut app, channel, _, _requests) = loading_channel();
+    let (mut app, channel, _, requests) = loading_channel();
     drop(app.ensure_default_pane());
     let identity = uuid::Uuid::new_v4();
     let model = crate::workspace_model::WorkspaceModel {
@@ -119,6 +119,11 @@ fn joining_the_first_registry_keeps_the_selected_scope_default_intent() {
     drop(app.apply_workspace_model_update(test_server::connected(model)));
     // The snapshot's empty view admits the scope without a seed, so the
     // intent survives joining and opens exactly one composer.
+    assert!(
+        !std::iter::from_fn(|| requests.try_recv().ok()).any(|edit| {
+            matches!(edit, ModelEdit::SeedView { scope, .. } if scope == Scope::Channel(channel))
+        })
+    );
     assert!(app.shared_views.deferred_default.is_none());
     let card = app
         .workspace

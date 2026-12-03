@@ -946,7 +946,15 @@ impl ControlClient {
     /// After a refusal, ask whether the same connection can observe reopening.
     /// Only a daemon that confirms the opt-in accepts the second watch as read-only.
     pub fn watch_workspace_with_reopening(&mut self) -> Result<WorkspaceObservation, ControlError> {
-        match self.watch_workspace_state() {
+        self.watch_workspace_with_reopening_before(None)
+    }
+
+    /// Keeps the whole opt-in handshake within the window observer's budget.
+    pub fn watch_workspace_with_reopening_before(
+        &mut self,
+        deadline: Option<Instant>,
+    ) -> Result<WorkspaceObservation, ControlError> {
+        match self.watch_workspace_state_before(deadline) {
             Ok((model, closed)) => Ok(WorkspaceObservation {
                 model,
                 closed,
@@ -960,14 +968,20 @@ impl ControlClient {
             ) => {
                 if !matches!(&error, ControlError::Remote { message, .. }
                     if message == crate::workspace_model::WORKSPACE_WRITER_UNAVAILABLE)
-                    || !matches!(self.workspace_registry_identity(), Err(ControlError::Remote {
-                        code: ProtocolErrorCode::StoreBusy, message, retryable: true,
-                    }) if message == crate::workspace_model::REOPENING_WATCH_AVAILABLE)
                 {
                     return Err(error);
                 }
-                let (model, closed) = self.watch_workspace_state()?;
-                let (identity, labels) = self.read_agent_labels()?;
+                match self.workspace_registry_identity_before(deadline) {
+                    Err(ControlError::Remote {
+                        code: ProtocolErrorCode::StoreBusy,
+                        message,
+                        retryable: true,
+                    }) if message == crate::workspace_model::REOPENING_WATCH_AVAILABLE => {}
+                    Ok(_) | Err(ControlError::Remote { .. }) => return Err(error),
+                    Err(probe_error) => return Err(probe_error),
+                }
+                let (model, closed) = self.watch_workspace_state_before(deadline)?;
+                let (identity, labels) = self.read_agent_labels_before(deadline)?;
                 if identity != model.identity {
                     return Err(ControlError::UnexpectedResponse {
                         expected: "agent labels for the observed workspace",
@@ -1002,9 +1016,19 @@ impl ControlClient {
     }
 
     pub fn workspace_registry_identity(&mut self) -> Result<uuid::Uuid, ControlError> {
-        match self.request_strict(ClientRequest::ReadWorkspaceMetadata {
-            query: crate::workspace_model::metadata::Query::Identity,
-        })? {
+        self.workspace_registry_identity_before(None)
+    }
+
+    fn workspace_registry_identity_before(
+        &mut self,
+        deadline: Option<Instant>,
+    ) -> Result<uuid::Uuid, ControlError> {
+        match self.request_observation(
+            ClientRequest::ReadWorkspaceMetadata {
+                query: crate::workspace_model::metadata::Query::Identity,
+            },
+            deadline,
+        )? {
             ServerResponse::WorkspaceMetadata(
                 crate::workspace_model::metadata::Reply::Identity(identity),
             ) => Ok(identity),

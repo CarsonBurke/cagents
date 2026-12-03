@@ -829,6 +829,47 @@ fn reopening_before_retirement_keeps_the_channel() {
     assert_eq!(named.as_deref(), Some(TITLE));
 }
 
+#[test]
+fn a_settled_empty_channel_waits_for_the_writable_workspace_to_retire() {
+    let mut fixture = fixture();
+    fixture.close_card();
+    let app = &mut fixture.app;
+    Arc::make_mut(&mut app.durable).workspace_model_identity = Some(fixture.home.registry);
+    let (send, requests) = test_model_channel();
+    app.workspace_model_tx = send;
+    let mut writable = app.workspace_model.clone();
+    let view = &mut writable.views[0];
+    view.panes.clear();
+    view.retired.push(fixture.card);
+    view.revision = 8;
+    writable.sequence += 1;
+    app.set_workspace_reopening(Some(
+        crate::app::shared_views::WorkspaceReopening::Unverified,
+    ));
+    app.workspace_model = writable.clone().into();
+    app.retire_settled_empty_channels();
+    assert!(requests.try_recv().is_err());
+    assert!(app.channel_ui.retire_candidates.contains_key(&fixture.home));
+
+    drop(
+        app.apply_workspace_model_update(ModelUpdate::ConnectedClosed {
+            model: writable,
+            closed: Vec::new(),
+            proof: None,
+        }),
+    );
+    let retirements: Vec<_> = std::iter::from_fn(|| requests.try_recv().ok())
+        .filter(|edit| matches!(edit, ModelEdit::RetireEmptyChannel { .. }))
+        .collect();
+    assert_eq!(
+        retirements,
+        vec![ModelEdit::RetireEmptyChannel {
+            home: fixture.home,
+            expected_view_revision: 8,
+        }]
+    );
+}
+
 /// An in-flight close is resolved before reopening publishes a pane. A
 /// successful retirement recreates only after the old identity is gone.
 #[test]
@@ -862,6 +903,161 @@ fn reopening_while_retirement_is_in_flight_waits_then_revives_the_channel() {
     assert_eq!(fixture.app.durable.channels.len(), 1);
     assert_eq!(revived.cards, vec![fixture.resumed().id]);
     assert!(fixture.app.recently_closed.is_empty());
+}
+
+#[test]
+fn a_retirement_receipt_waits_to_revive_its_pane_until_the_workspace_is_writable() {
+    let mut fixture = fixture();
+    Arc::make_mut(&mut fixture.app.durable).workspace_model_identity = Some(fixture.home.registry);
+    fixture.close_card();
+    let published = fixture.send_retirement();
+    fixture.reopen_pane();
+    fixture.app.set_workspace_reopening(Some(
+        crate::app::shared_views::WorkspaceReopening::Unverified,
+    ));
+    fixture.answer_retirement(true);
+    let sent = fixture.app.channel_ui.reopening[&fixture.channel].sent;
+    drop(
+        fixture
+            .app
+            .handle_channel_ui(Action::ReopenTimedOut(fixture.channel, sent)),
+    );
+    assert!(fixture.app.durable.channels.is_empty());
+    assert_eq!(fixture.app.recently_closed.len(), 1);
+    assert!(published.try_recv().is_err());
+
+    let model = fixture.app.workspace_model.clone();
+    drop(
+        fixture
+            .app
+            .apply_workspace_model_update(ModelUpdate::ConnectedClosed {
+                model,
+                closed: Vec::new(),
+                proof: None,
+            }),
+    );
+    let revived = fixture.active_channel().id;
+    assert_ne!(revived, fixture.channel);
+    assert!(fixture.app.recently_closed.is_empty());
+    drop(fixture.app.resume_workspace_channel_writes());
+    assert_eq!(fixture.active_channel().id, revived);
+    assert_eq!(fixture.app.durable.channels.len(), 1);
+    let creates = std::iter::from_fn(|| published.try_recv().ok())
+        .filter(|edit| matches!(edit, ModelEdit::CreateChannel { id, .. } if *id == revived))
+        .count();
+    assert_eq!(creates, 1);
+}
+
+#[test]
+fn late_channel_close_success_keeps_the_delete_for_its_writable_registry() {
+    let mut fixture = fixture();
+    let id = fixture.channel;
+    let app = &mut fixture.app;
+    Arc::make_mut(&mut app.durable).workspace_model_identity = Some(fixture.home.registry);
+    let (send, requests) = test_model_channel();
+    app.workspace_model_tx = send;
+    drop(app.delete_channel(id));
+    let operation = app.channel_ui.closing[&id].operation;
+    app.set_workspace_reopening(Some(
+        crate::app::shared_views::WorkspaceReopening::Unverified,
+    ));
+    for _ in 0..2 {
+        drop(app.handle_channel_ui(Action::SessionsClosed(id, operation, Ok(()))));
+    }
+    assert!(app.durable.channels.iter().any(|channel| channel.id == id));
+    assert_eq!(app.channel_ui.closing[&id].operation, operation);
+    assert!(
+        !std::iter::from_fn(|| requests.try_recv().ok())
+            .any(|edit| matches!(edit, ModelEdit::DeleteChannel { .. }))
+    );
+
+    let model = app.workspace_model.clone();
+    drop(
+        app.apply_workspace_model_update(ModelUpdate::ConnectedClosed {
+            model,
+            closed: Vec::new(),
+            proof: None,
+        }),
+    );
+    assert!(!app.durable.channels.iter().any(|channel| channel.id == id));
+    assert!(!app.channel_ui.closing.contains_key(&id));
+    drop(app.resume_workspace_channel_writes());
+    assert_eq!(
+        std::iter::from_fn(|| requests.try_recv().ok())
+            .filter(
+                |edit| matches!(edit, ModelEdit::DeleteChannel { id: deleted } if *deleted == id)
+            )
+            .count(),
+        1
+    );
+}
+
+#[test]
+fn a_channel_title_report_only_publishes_after_its_scope_is_writable() {
+    let mut fixture = fixture();
+    let id = fixture.channel;
+    let card = fixture.card;
+    let app = &mut fixture.app;
+    let durable = Arc::make_mut(&mut app.durable);
+    durable.workspace_model_identity = Some(fixture.home.registry);
+    durable
+        .channels
+        .iter_mut()
+        .find(|channel| channel.id == id)
+        .unwrap()
+        .title
+        .clear();
+    app.workspace_model
+        .channels
+        .iter_mut()
+        .find(|channel| channel.id == id)
+        .unwrap()
+        .title
+        .clear();
+    let (send, requests) = test_model_channel();
+    app.workspace_model_tx = send;
+    app.set_workspace_reopening(Some(
+        crate::app::shared_views::WorkspaceReopening::Unverified,
+    ));
+    assert!(!app.suggest_channel_title(
+        card,
+        "Earlier title".into(),
+        crate::model::ChannelTitleSource::Prompt
+    ));
+    assert!(!app.suggest_channel_title(
+        card,
+        "Newest title".into(),
+        crate::model::ChannelTitleSource::Prompt
+    ));
+    assert!(
+        app.durable
+            .channels
+            .iter()
+            .find(|channel| channel.id == id)
+            .unwrap()
+            .title
+            .is_empty()
+    );
+    assert!(requests.try_recv().is_err());
+
+    let model = app.workspace_model.clone();
+    drop(
+        app.apply_workspace_model_update(ModelUpdate::ConnectedClosed {
+            model,
+            closed: Vec::new(),
+            proof: None,
+        }),
+    );
+    drop(app.resume_workspace_channel_writes());
+    let titles: Vec<_> = std::iter::from_fn(|| requests.try_recv().ok())
+        .filter_map(|edit| match edit {
+            ModelEdit::SuggestConversationTitle {
+                id: channel, title, ..
+            } if channel == id => Some(title),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(titles, ["Newest title"]);
 }
 
 /// Work/history can keep an empty channel. Reopening before that answer must

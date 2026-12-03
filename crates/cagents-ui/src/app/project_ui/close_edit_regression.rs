@@ -462,6 +462,20 @@ async fn run(case: Case, renderer: cosmic::Renderer) {
                 closed: Vec::new(),
             },
         );
+        let identity: ClientEnvelope = read_frame(&mut watcher).unwrap().unwrap();
+        assert_eq!(
+            identity.request,
+            ClientRequest::ReadWorkspaceMetadata {
+                query: crate::workspace_model::metadata::Query::Identity,
+            }
+        );
+        respond(
+            &mut watcher,
+            identity,
+            ServerResponse::WorkspaceMetadata(crate::workspace_model::metadata::Reply::Identity(
+                registry,
+            )),
+        );
         let watcher = std::thread::spawn(move || {
             for (index, edit) in receive_edits.into_iter().enumerate() {
                 write_frame(

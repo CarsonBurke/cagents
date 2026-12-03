@@ -377,6 +377,114 @@ fn blocked_fresh_keeps_source_and_draft_until_checked_close_and_rejects_stale_me
 }
 
 #[test]
+fn a_fresh_close_receipt_keeps_the_reader_until_writable_and_replays_once() {
+    for runtime in [false, true] {
+        let (mut app, card) = blocked_app(true, true, runtime);
+        drop(app.handle_chat_ui(Action::StartFresh(card)));
+        let closing = fresh_close_request(&app, card);
+        let original = closing.2.clone();
+        let Phase::Closing {
+            restart: Some(replacement),
+            ..
+        } = &app.chat_ui.phases[&card]
+        else {
+            panic!("Fresh must have a replacement staged behind its close");
+        };
+        let replacement = replacement.clone();
+        app.set_workspace_reopening(Some(
+            crate::app::shared_views::WorkspaceReopening::Unverified,
+        ));
+        for _ in 0..2 {
+            drop(app.handle_chat_ui(fresh_close_answer(closing.clone(), Ok(()))));
+            assert_eq!(fresh_close_request(&app, card), closing);
+        }
+        assert!(app.chat_ui.attempt(card).is_none());
+        assert_eq!(app.card_state(card).unwrap().kind, CardKind::Chat(original));
+        if runtime {
+            assert_eq!(
+                chat_runtime(&app, card).composer.text(),
+                "Keep this unsent note."
+            );
+        } else {
+            assert!(matches!(&app.cards[&card], CardRuntime::Failed(_)));
+            assert_eq!(app.chat_ui.drafts[&card], "Keep this unsent note.");
+        }
+
+        app.set_workspace_reopening(None);
+        drop(app.resume_workspace_chat_transitions());
+        let attempt = chat_runtime_attempt(&app, card);
+        assert_eq!(
+            app.card_state(card).unwrap().kind,
+            CardKind::Chat(replacement)
+        );
+        assert_eq!(app.chat_ui.drafts[&card], "Keep this unsent note.");
+        drop(app.resume_workspace_chat_transitions());
+        drop(app.handle_chat_ui(fresh_close_answer(closing, Ok(()))));
+        assert_eq!(chat_runtime_attempt(&app, card), attempt);
+    }
+}
+
+#[test]
+fn a_held_fresh_close_rechecks_the_saved_descriptor_on_writable_resume() {
+    let (mut app, card) = blocked_app(true, true, true);
+    drop(app.handle_chat_ui(Action::StartFresh(card)));
+    let closing = fresh_close_request(&app, card);
+    app.set_workspace_reopening(Some(
+        crate::app::shared_views::WorkspaceReopening::Unverified,
+    ));
+    drop(app.handle_chat_ui(fresh_close_answer(closing.clone(), Ok(()))));
+    assert_eq!(fresh_close_request(&app, card), closing);
+
+    let mut replacement = closing.2;
+    replacement
+        .launch
+        .recipe
+        .environment
+        .insert("CHANGED".into(), "1".into());
+    app.card_state_mut(card).unwrap().kind = CardKind::Chat(replacement.clone());
+    app.set_workspace_reopening(None);
+    drop(app.resume_workspace_chat_transitions());
+
+    assert!(!app.chat_start_pending(card));
+    assert_eq!(
+        app.card_state(card).unwrap().kind,
+        CardKind::Chat(replacement)
+    );
+    assert_eq!(
+        chat_runtime(&app, card).composer.text(),
+        "Keep this unsent note."
+    );
+}
+
+#[test]
+fn a_refused_fresh_close_settles_without_waiting_for_the_writer() {
+    let (mut app, card) = blocked_app(true, true, true);
+    drop(app.handle_chat_ui(Action::StartFresh(card)));
+    let closing = fresh_close_request(&app, card);
+    let original = closing.2.clone();
+    app.set_workspace_reopening(Some(
+        crate::app::shared_views::WorkspaceReopening::Unverified,
+    ));
+    drop(app.handle_chat_ui(fresh_close_answer(
+        closing,
+        Err("checked retirement refused".into()),
+    )));
+    assert!(!app.chat_start_pending(card));
+    assert_eq!(app.chat_return_session(card), Some(original.clone()));
+    assert_eq!(
+        chat_runtime(&app, card).composer.text(),
+        "Keep this unsent note."
+    );
+
+    drop(app.handle_chat_ui(Action::StartFresh(card)));
+    assert!(!app.chat_start_pending(card));
+    app.set_workspace_reopening(None);
+    drop(app.resume_workspace_chat_transitions());
+    assert!(app.chat_ui.attempt(card).is_none());
+    assert_eq!(app.chat_return_session(card), Some(original));
+}
+
+#[test]
 fn blocked_runtime_primary_hides_temporal_and_internal_reasons() {
     for raw in [
         "Daemon proof changed",

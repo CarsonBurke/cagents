@@ -36,6 +36,36 @@ pub(in crate::app) struct Closing {
     reopens: Vec<CardId>,
 }
 
+#[derive(Debug)]
+struct BackgroundCloseReceipt {
+    card: CardId,
+    session: chat::Session,
+    refused: bool,
+    returned: bool,
+    fenced_gives_way: bool,
+}
+
+impl BackgroundCloseReceipt {
+    fn removes(&self, card: CardId) -> bool {
+        card == self.card && ((!self.refused && self.returned) || self.fenced_gives_way)
+    }
+}
+
+/// Only follow-on attachments wait for the writer, after the close itself
+/// has settled. Each waiter is tied to the pane and conversation it held.
+#[derive(Debug)]
+pub(super) struct HeldBackgroundReopen {
+    registry: Uuid,
+    continuation: BackgroundReopen,
+    waiters: Vec<(CardId, chat::Session)>,
+}
+
+#[derive(Debug)]
+enum BackgroundReopen {
+    Receipt(BackgroundCloseReceipt),
+    SavedRefusal(chat::Session),
+}
+
 #[derive(Debug, Clone)]
 pub enum CloseHandoff {
     AlreadyStopped,
@@ -264,14 +294,20 @@ impl Cagents {
             // goes back to it once admitted, as `attach_shared_chat` does.
             if stopping.refused.is_some() {
                 self.chat_ui.close_refused.insert(id);
-                let mut reopened = reopened.into_iter();
-                if let Some(card) = reopened.next() {
-                    tasks.push(self.attach_to_refused_close(card, id));
-                }
-                for card in reopened {
-                    if let Some(session) = self.chat_return_session(card) {
-                        tasks.push(self.open_chat(card, session, chat::Intent::Restore));
-                    }
+                if self.workspace_write_held() {
+                    let waiters = reopened
+                        .into_iter()
+                        .filter_map(|card| {
+                            self.chat_return_session(card)
+                                .map(|session| (card, session))
+                        })
+                        .collect();
+                    self.hold_background_reopens(
+                        BackgroundReopen::SavedRefusal(stopping.session),
+                        waiters,
+                    );
+                } else {
+                    tasks.push(self.resume_saved_refusal(id, reopened));
                 }
                 continue;
             }
@@ -309,9 +345,11 @@ impl Cagents {
                     .find(|saved| saved.session.id == id)
                 {
                     saved.close_receipt = Some(receipt);
+                    self.persist();
+                    Some(receipt)
+                } else {
+                    None
                 }
-                self.persist();
-                Some(receipt)
             } else {
                 stopping.close_receipt
             };
@@ -336,6 +374,36 @@ impl Cagents {
         tasks.push(self.hide_returned_closes());
         tasks.push(self.acknowledge_saved_chat_closes());
         Task::batch(tasks)
+    }
+
+    fn resume_saved_refusal(&mut self, id: TerminalId, reopened: Vec<CardId>) -> Task<Message> {
+        let mut tasks = Vec::new();
+        let mut cards = reopened.into_iter();
+        if let Some(card) = cards.next() {
+            tasks.push(self.attach_to_refused_close(card, id));
+        }
+        for card in cards {
+            if let Some(session) = self.chat_return_session(card) {
+                tasks.push(self.open_chat(card, session, chat::Intent::Restore));
+            }
+        }
+        Task::batch(tasks)
+    }
+
+    fn hold_background_reopens(
+        &mut self,
+        continuation: BackgroundReopen,
+        waiters: Vec<(CardId, chat::Session)>,
+    ) {
+        if !waiters.is_empty() {
+            self.chat_ui
+                .held_background_reopens
+                .push(HeldBackgroundReopen {
+                    registry: self.workspace_model.identity,
+                    continuation,
+                    waiters,
+                });
+        }
     }
 
     pub(super) fn background_close_accepted(
@@ -555,7 +623,7 @@ impl Cagents {
                         .stopping_chats
                         .retain(|stopping| stopping.session.id != id);
                 }
-                None
+                false
             }
             Err(reason) => {
                 tracing::warn!(%reason, "the daemon refused a closed chat's close");
@@ -567,7 +635,7 @@ impl Cagents {
                 {
                     stopping.refused = Some(reason.clone());
                 }
-                Some(reason)
+                true
             }
         };
         if fenced_gives_way {
@@ -581,96 +649,156 @@ impl Cagents {
             // and reported when the window next opens.
             return self.finish_close_handoffs_for_exit();
         }
-        let mut tasks = Vec::new();
         // The closed pane itself first: a refused stop puts it back on what
         // still runs, which a reopen of the conversation then goes to.
         let mut reopens = closing.reopens;
         reopens.sort_by_key(|card| *card != closing.card);
+        let close = BackgroundCloseReceipt {
+            card: closing.card,
+            session: closing.session,
+            refused,
+            returned,
+            fenced_gives_way,
+        };
+        let mut tasks = Vec::new();
+        let mut waiters = Vec::new();
+        for card in reopens {
+            if self.workspace_write_held() && !close.removes(card) {
+                if let Some(session) = self.chat_return_session(card) {
+                    waiters.push((card, session));
+                }
+            } else {
+                tasks.push(self.continue_background_reopen(card, &close));
+            }
+        }
+        if fenced_gives_way {
+            tasks.push(self.take_away_returned_close(close.card, &close.session));
+        }
+        self.hold_background_reopens(BackgroundReopen::Receipt(close), waiters);
+        Task::batch(tasks)
+    }
+
+    pub(in crate::app) fn resume_workspace_background_reopens(&mut self) -> Task<Message> {
+        if self.workspace_write_held() || self.exit.is_some() {
+            return Task::none();
+        }
+        let mut tasks = Vec::new();
+        for held in std::mem::take(&mut self.chat_ui.held_background_reopens) {
+            let mut current = Vec::new();
+            for (card, expected) in held.waiters {
+                if !self
+                    .card_state(card)
+                    .is_some_and(|state| state.existence.is_open())
+                    || self.chat_return_session(card).as_ref() != Some(&expected)
+                {
+                    continue;
+                }
+                if held.registry == self.workspace_model.identity {
+                    current.push(card);
+                } else if self.reopen_awaits_stop(card) {
+                    tasks.push(self.fail_reopening(
+                        card,
+                        "The shared workspace changed. Review this conversation before reopening it.",
+                    ));
+                }
+            }
+            match held.continuation {
+                BackgroundReopen::Receipt(close) => {
+                    tasks.extend(
+                        current
+                            .into_iter()
+                            .map(|card| self.continue_background_reopen(card, &close)),
+                    );
+                }
+                BackgroundReopen::SavedRefusal(source) => {
+                    if !self
+                        .durable
+                        .stopping_chats
+                        .iter()
+                        .any(|stopping| stopping.session == source && stopping.refused.is_some())
+                    {
+                        continue;
+                    }
+                    current.retain(|&card| self.awaits_attachment(card));
+                    tasks.push(self.resume_saved_refusal(source.id, current));
+                }
+            }
+        }
+        Task::batch(tasks)
+    }
+
+    fn continue_background_reopen(
+        &mut self,
+        card: CardId,
+        close: &BackgroundCloseReceipt,
+    ) -> Task<Message> {
         // A closed pane its view fences never attaches, so a refused stop
         // does not bring it back on what still runs: it goes
         // after any reopen of the conversation has gone back to that, taking
         // what the closed pane had not sent while it is still out of sight.
         // Without one, the refusal's notice stays to reopen it.
-        for card in reopens {
-            // A closed pane kept out of sight goes as it is, or comes back
-            // into sight with the conversation it attaches to.
-            let goes =
-                card == closing.card && ((refused.is_none() && returned) || fenced_gives_way);
-            if !goes {
-                tasks.push(self.show_returned_close(card));
-            }
-            if fenced_gives_way && card == closing.card {
-                continue;
-            }
-            // One its view fences is never admitted, so never attaches: the
-            // reopen goes back to what still runs instead.
-            if refused.is_some()
-                && returned
-                && card != closing.card
-                && !self.shared_views.quarantined.contains(&closing.card)
-                && self.reopen_awaits_stop(card)
-                && let Some(session) = self.chat_return_session(closing.card)
-            {
-                tasks.push(self.supersede_reopening(card, closing.card, &session));
-                continue;
-            }
-            if self.reopen_awaits_stop(card) {
-                // A refused stop leaves the conversation running: the reopen
-                // goes back to it, its notice going with that.
-                let still_running = refused.as_ref().map(|_| {
-                    self.take_refusal_to_show(id)
-                        .unwrap_or_else(|| closing.session.clone())
-                });
-                tasks.push(self.reopen_once_stopped(card, still_running));
-                continue;
-            }
-            // The closed pane itself, restored at launch from its view and
-            // showing saved text until the view admits it. Only an admitted
-            // pane's removal reaches the view, so one whose conversation
-            // stopped stays out of sight, its stop saved, until admission
-            // takes it away (see `attach_shared_chat`). Otherwise admission
-            // puts it back on what still runs, as any pane a view shows is.
-            if card == closing.card && self.chat_awaiting_admission(card) {
-                if goes && !self.awaits_admission_to_go(card) {
-                    tasks.push(self.take_away_returned_close(card, &closing.session));
-                }
-                continue;
-            }
-            if !self.awaits_attachment(card) {
-                continue;
-            }
-            // Another window put a different conversation in the pane while
-            // it waited. This stop is nothing to that one, which attaches as
-            // any pane a view shows does.
-            if let Some(session) = self.chat_return_session(card)
-                && !shares_conversation(&session, &closing.session)
-            {
-                tasks.push(self.open_chat(card, session, chat::Intent::Restore));
-                continue;
-            }
-            tasks.push(match &refused {
-                // The closed pane itself, back because a shared view kept it,
-                // holds what that view knows of the conversation now.
-                Some(_) if card == closing.card => self.restore_refused_in_place(card, id),
-                // The conversation is still running, so the pane goes back
-                // to it, and says why it could not be stopped.
-                Some(_) => self.attach_to_refused_close(card, id),
-                // The closed pane itself, back only because a shared view
-                // kept it, goes as it was asked to now that nothing runs. A
-                // pane outside the strip shown now goes once its strip is.
-                None if card == closing.card => {
-                    self.take_away_returned_close(card, &closing.session)
-                }
-                None => match self.chat_return_session(card) {
-                    Some(session) => self.open_chat(card, session, chat::Intent::Restore),
-                    None => Task::none(),
-                },
+        let goes = close.removes(card);
+        let show = if goes {
+            Task::none()
+        } else {
+            self.show_returned_close(card)
+        };
+        if close.fenced_gives_way && card == close.card {
+            return show;
+        }
+        // One its view fences is never admitted, so never attaches: the
+        // reopen goes back to what still runs instead.
+        if close.refused
+            && close.returned
+            && card != close.card
+            && !self.shared_views.quarantined.contains(&close.card)
+            && self.reopen_awaits_stop(card)
+            && let Some(session) = self.chat_return_session(close.card)
+            && shares_conversation(&session, &close.session)
+        {
+            return Task::batch([show, self.supersede_reopening(card, close.card, &session)]);
+        }
+        let id = close.session.id;
+        if self.reopen_awaits_stop(card) {
+            // A refused stop leaves the conversation running: the reopen
+            // goes back to it, its notice going with that.
+            let still_running = close.refused.then(|| {
+                self.take_refusal_to_show(id)
+                    .unwrap_or_else(|| close.session.clone())
             });
+            return Task::batch([show, self.reopen_once_stopped(card, still_running)]);
         }
-        if fenced_gives_way {
-            tasks.push(self.take_away_returned_close(closing.card, &closing.session));
+        // The closed pane itself stays hidden until an admitted view can
+        // remove it, or goes back to what still runs if the stop was refused.
+        if card == close.card && self.chat_awaiting_admission(card) {
+            return if goes && !self.awaits_admission_to_go(card) {
+                Task::batch([show, self.take_away_returned_close(card, &close.session)])
+            } else {
+                show
+            };
         }
-        Task::batch(tasks)
+        if !self.awaits_attachment(card) {
+            return show;
+        }
+        // A different conversation the view put in this pane is unrelated
+        // to the close. Attach the current actor without reusing that receipt.
+        let session = self.chat_return_session(card);
+        if let Some(session) =
+            session.filter(|session| !shares_conversation(session, &close.session))
+        {
+            return Task::batch([show, self.open_chat(card, session, chat::Intent::Restore)]);
+        }
+        let follow_on = match (close.refused, card == close.card) {
+            (true, true) => self.restore_refused_in_place(card, id),
+            (true, false) => self.attach_to_refused_close(card, id),
+            (false, true) => self.take_away_returned_close(card, &close.session),
+            (false, false) => self
+                .chat_return_session(card)
+                .map_or_else(Task::none, |session| {
+                    self.open_chat(card, session, chat::Intent::Restore)
+                }),
+        };
+        Task::batch([show, follow_on])
     }
 
     /// Whether a shared view put the pane `closing` closed back, still
@@ -722,6 +850,14 @@ impl Cagents {
                 .background_closes
                 .values()
                 .any(|closing| closing.reopens.contains(&card))
+            || self.background_reopen_is_held(card)
+    }
+
+    fn background_reopen_is_held(&self, card: CardId) -> bool {
+        self.chat_ui
+            .held_background_reopens
+            .iter()
+            .any(|held| held.waiters.iter().any(|(waiter, _)| *waiter == card))
     }
 
     /// Whether the closed chat pane `card` goes through the stop of a
@@ -773,6 +909,10 @@ impl Cagents {
         for closing in self.chat_ui.background_closes.values_mut() {
             closing.reopens.retain(|held| *held != card);
         }
+        self.chat_ui.held_background_reopens.retain_mut(|held| {
+            held.waiters.retain(|(waiter, _)| *waiter != card);
+            !held.waiters.is_empty()
+        });
     }
 
     /// Whether `session`'s conversation is stopping after its pane closed, or
@@ -1304,6 +1444,9 @@ impl Cagents {
     /// Puts a pane that holds the conversation whose stop was refused back on
     /// it, as the pane now has it, saying why it could not be stopped.
     fn restore_refused_in_place(&mut self, card: CardId, id: TerminalId) -> Task<Message> {
+        if self.workspace_write_held() || self.background_reopen_is_held(card) {
+            return Task::none();
+        }
         let Some(session) = self.chat_return_session(card) else {
             return Task::none();
         };
@@ -1378,30 +1521,48 @@ impl Cagents {
         self.open_chat(card, session, chat::Intent::Restore)
     }
 
+    /// A pane its view holds goes back to the conversation once admitted.
+    /// A pane still due to close cannot take that reopen.
+    fn waiting_refused_close_pane(&self, failure: &StoppingChat) -> Option<CardId> {
+        self.durable
+            .cards
+            .iter()
+            .find(|state| {
+                state.existence.is_open()
+                    && self.chat_awaiting_admission(state.id)
+                    && !self.shared_views.quarantined.contains(&state.id)
+                    && matches!(&state.kind, CardKind::Chat(session)
+                        if returned_pane_source_matches(&failure.session, session)
+                            && !self.pending_pane_removal(state.id, session))
+            })
+            .map(|state| state.id)
+    }
+
+    fn refused_close_focus_while_held(&self, failure: &StoppingChat) -> Option<CardId> {
+        self.waiting_refused_close_pane(failure)
+            .or_else(|| self.resume_existing_while_held(&failure.session))
+    }
+
     /// Reopens a conversation whose stop was refused, attached to the provider
     /// still running it, on a pane that says why it could not be stopped. A
     /// conversation already open is brought into view instead.
     pub(in crate::app) fn reopen_refused_close(&mut self, id: TerminalId) -> Task<Message> {
-        // A pane its view holds goes back to the conversation once admitted,
-        // which takes the record then: Reopen goes to that pane. A pane still
-        // due to close cannot take the reopen, even after its fence lifts.
-        let awaiting = self
+        let Some(failure) = self
             .durable
             .stopping_chats
             .iter()
             .find(|stopping| stopping.session.id == id && stopping.refused.is_some())
-            .and_then(|failure| {
-                self.durable.cards.iter().find(|state| {
-                    state.existence.is_open()
-                        && self.chat_awaiting_admission(state.id)
-                        && !self.shared_views.quarantined.contains(&state.id)
-                        && matches!(&state.kind, CardKind::Chat(session)
-                            if returned_pane_source_matches(&failure.session, session)
-                                && !self.pending_pane_removal(state.id, session))
-                })
-            })
-            .map(|state| state.id);
-        if let Some(card) = awaiting {
+        else {
+            return Task::none();
+        };
+        if self.workspace_write_held() {
+            if let Some(card) = self.refused_close_focus_while_held(failure) {
+                return cosmic::task::message(Message::FocusCard(card));
+            }
+            self.refuse_workspace_write();
+            return Task::none();
+        }
+        if let Some(card) = self.waiting_refused_close_pane(failure) {
             return cosmic::task::message(Message::FocusCard(card));
         }
         let Some((failure, reason)) = self.take_close_failure(id) else {
@@ -1460,13 +1621,21 @@ impl Cagents {
         self.close_failures()
             .map(|(failure, reason)| {
                 let id = failure.session.id;
+                let hold = self
+                    .workspace_write_hold_reason()
+                    .filter(|_| self.refused_close_focus_while_held(failure).is_none());
                 let actions = widget::row::with_children(vec![
-                    notice_surface_action(
-                        severity,
-                        "Reopen",
-                        "Reopen the conversation that couldn't be stopped",
-                        widget::Id::new(format!("chat-close-failure.reopen.{id}")),
-                        Message::ChatUi(Action::ReopenRefusedClose(id)),
+                    hold.map_or_else(
+                        || {
+                            notice_surface_action(
+                                severity,
+                                "Reopen",
+                                "Reopen the conversation that couldn't be stopped",
+                                widget::Id::new(format!("chat-close-failure.reopen.{id}")),
+                                Message::ChatUi(Action::ReopenRefusedClose(id)),
+                            )
+                        },
+                        |reason| notice_surface_detail(severity, reason),
                     ),
                     notice_surface_action(
                         severity,
@@ -1551,5 +1720,98 @@ impl Cagents {
             .keys()
             .copied()
             .find(|target| target.card == card)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::app::shared_views::WorkspaceReopening;
+
+    fn closing_chat(app: &mut Cagents, path: &Path) -> (CardId, Target, chat::Session) {
+        let card = super::super::tests::live_chat_in(
+            app,
+            Provider::Codex,
+            path,
+            Some("7c50b3a3-6f7c-4a41-b4f9-cab5307e692a"),
+        );
+        let session = app.chat_return_session(card).unwrap();
+        drop(app.update(Message::CloseCard(card)));
+        let target = app.background_close_for_test(card).unwrap();
+        (card, target, session)
+    }
+
+    #[test]
+    fn background_close_settles_immediately_and_reopens_once_writable() {
+        for refused in [false, true] {
+            let mut app = crate::app::tests::context_inspector_test_app(false);
+            let directory = tempfile::tempdir().unwrap();
+            let (card, target, source) = closing_chat(&mut app, directory.path());
+            drop(app.reopen_closed_pane(card));
+            let reopened = app.workspace.focused().expect("a waiting pane");
+            assert_ne!(reopened, card);
+            let original = app.chat_return_session(reopened).unwrap();
+            assert!(app.reopen_awaits_stop(reopened));
+
+            app.set_workspace_reopening(Some(WorkspaceReopening::Unverified));
+            let result = if refused {
+                Err("Stop was refused in the fixture.".into())
+            } else {
+                Ok(())
+            };
+            drop(app.update(Message::ChatUi(Action::Retired(target, result))));
+            assert!(app.background_close_for_test(card).is_none());
+            assert_eq!(app.refused_close_of(&source).is_some(), refused);
+            assert_eq!(app.chat_return_session(reopened), Some(original));
+            assert!(app.reopen_awaits_stop(reopened));
+            assert!(app.chat_ui.attempt(reopened).is_none());
+            assert_eq!(app.chat_ui.held_background_reopens.len(), 1);
+            drop(app.resume_workspace_background_reopens());
+            assert_eq!(app.chat_ui.held_background_reopens.len(), 1);
+
+            app.set_workspace_reopening(None);
+            drop(app.resume_workspace_background_reopens());
+            let attempt = app
+                .chat_ui
+                .attempt(reopened)
+                .expect("only the reopen waits");
+            let attempt_target = attempt.target;
+            assert_eq!(
+                attempt.intent,
+                if refused {
+                    chat::Intent::Restore
+                } else {
+                    chat::Intent::Start
+                }
+            );
+            assert!(!app.reopen_awaits_stop(reopened));
+            assert!(app.refused_close_of(&source).is_none());
+            drop(app.resume_workspace_background_reopens());
+            assert_eq!(
+                app.chat_ui.attempt(reopened).unwrap().target,
+                attempt_target
+            );
+        }
+    }
+
+    #[test]
+    fn a_held_refused_close_reopen_keeps_its_failure_record() {
+        let mut app = crate::app::tests::context_inspector_test_app(false);
+        let directory = tempfile::tempdir().unwrap();
+        let (_, target, source) = closing_chat(&mut app, directory.path());
+        let reason = "Stop was refused in the fixture.";
+        drop(app.update(Message::ChatUi(Action::Retired(target, Err(reason.into())))));
+        assert_eq!(app.refused_close_of(&source), Some(source.id));
+        let before = app.workspace.order().count();
+        app.set_workspace_reopening(Some(WorkspaceReopening::Unverified));
+
+        drop(app.reopen_refused_close(source.id));
+        assert_eq!(app.workspace.order().count(), before);
+        assert!(app.has_close_failure_notices());
+        assert_eq!(
+            app.durable.stopping_chats[0].refused.as_deref(),
+            Some(reason)
+        );
+        assert!(app.chat_ui.refusals_to_show.is_empty());
     }
 }

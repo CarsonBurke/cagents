@@ -1074,6 +1074,7 @@ impl Cagents {
     pub(super) fn browser_take_over_on_input(&self, card: CardId) -> Option<Message> {
         let agent = self.card_browser_agent(card)?;
         (agent.control == BrowserControl::Agent
+            && !self.workspace_write_held()
             && !self.browser_agents.requested.contains_key(&agent.browser)
             && !self.browser_agents.refused.contains(&agent.browser))
         .then_some(Message::BrowserAgent(Action::SetControl {
@@ -1081,6 +1082,12 @@ impl Cagents {
             control: BrowserControl::Person,
             pressed: true,
         }))
+    }
+
+    /// Input in an agent-controlled page needs the same hand-over as its button.
+    #[cfg(feature = "integrated-browser")]
+    pub(super) fn browser_input_waits_for_workspace(&self, card: CardId) -> bool {
+        self.workspace_write_held() && self.browser_driven(card)
     }
 
     /// Runs `task`, a toolbar action on agent pane `card` (going back or
@@ -1133,6 +1140,11 @@ impl Cagents {
             };
             return Some(self.show_notice(browser, notice.into()));
         };
+        if self.refuse_workspace_write() {
+            // Keep the popup in its agent's ownership. A held request must
+            // never fall through to opening it in the person's profile.
+            return Some(Task::none());
+        }
         let opener = agent.browser;
         Some(request(
             Request::Popup {
@@ -1158,6 +1170,9 @@ impl Cagents {
                     || agent.control == BrowserControl::Ended
                     || self.browser_agents.requested.get(&browser) == Some(&control)
                 {
+                    return Task::none();
+                }
+                if self.refuse_workspace_write() {
                     return Task::none();
                 }
                 self.browser_agents.requested.insert(browser, control);
@@ -1667,6 +1682,13 @@ impl Cagents {
                 ..Default::default()
             }
         }));
+        let wait_reason = self
+            .workspace_write_hold_reason()
+            .filter(|_| action.is_some());
+        let tip = match wait_reason {
+            Some(reason) => format!("{tip} {reason}."),
+            None => tip,
+        };
         let mut row = vec![crate::interaction::tooltip_above(chip, tip)];
         if let Some(HandOver {
             label,
@@ -1675,19 +1697,21 @@ impl Cagents {
         }) = action
         {
             let pending = self.browser_agents.requested.contains_key(&browser);
-            row.push(
-                crate::ui_controls::button::quiet(label)
-                    .id(card_control_id(card, "browser.agent-control"))
-                    .name(name)
-                    .on_press_maybe((!pending).then_some(Message::BrowserAgent(
-                        Action::SetControl {
-                            browser,
-                            control,
-                            pressed: false,
-                        },
-                    )))
-                    .into(),
-            );
+            let hand_over = crate::ui_controls::button::quiet(label)
+                .id(card_control_id(card, "browser.agent-control"))
+                .name(name)
+                .on_press_maybe((!pending && wait_reason.is_none()).then_some(
+                    Message::BrowserAgent(Action::SetControl {
+                        browser,
+                        control,
+                        pressed: false,
+                    }),
+                ));
+            row.push(if let Some(reason) = wait_reason {
+                crate::interaction::disabled_tooltip(hand_over.description(reason), reason)
+            } else {
+                hand_over.into()
+            });
         }
         Some(
             widget::row::with_children(row)

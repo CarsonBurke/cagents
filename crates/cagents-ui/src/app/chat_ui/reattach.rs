@@ -73,6 +73,9 @@ struct Lost {
     /// Attempts made since the connection last held.
     attempts: usize,
     step: Step,
+    /// A due reconnect may use only the same registry and pane generation
+    /// that waited for the shared writer.
+    waiting_for_workspace: Option<(uuid::Uuid, Target)>,
 }
 
 #[derive(Debug, Default)]
@@ -160,6 +163,7 @@ impl Cagents {
         let lost = self.chat_ui.reattach.chats.entry(card).or_insert(Lost {
             attempts: 0,
             step: Step::Held(now),
+            waiting_for_workspace: None,
         });
         match lost.step {
             // The attempt that is out, or the one to come, answers this loss.
@@ -215,6 +219,7 @@ impl Cagents {
             let lost = self.chat_ui.reattach.chats.entry(card).or_insert(Lost {
                 attempts: 0,
                 step: Step::GaveUp { again: true },
+                waiting_for_workspace: None,
             });
             match lost.step {
                 Step::Waiting(due) => {
@@ -243,6 +248,10 @@ impl Cagents {
         }
         self.chat_ui.reattach.wake = None;
         self.pump_reattach(now)
+    }
+
+    pub(in crate::app) fn resume_workspace_reattach(&mut self) -> Task<Message> {
+        self.pump_reattach(Instant::now())
     }
 
     /// The reader does not wait for `card`'s next attempt: it is made now.
@@ -352,6 +361,32 @@ impl Cagents {
                 lost.step = Step::Waiting(now);
             }
         }
+        let registry = self.workspace_model.identity;
+        let cards = &self.cards;
+        if self.workspace_write_held() {
+            // Reconcile the same waiting entries from the writable snapshot;
+            // another timer cannot make the writer available sooner.
+            self.chat_ui.reattach.wake = None;
+            for (card, lost) in &mut self.chat_ui.reattach.chats {
+                if matches!(lost.step, Step::Waiting(_))
+                    && let Some(CardRuntime::Chat(runtime)) = cards.get(card)
+                {
+                    lost.waiting_for_workspace
+                        .get_or_insert((registry, runtime.target));
+                }
+            }
+            self.show_reattaching();
+            return Task::none();
+        }
+        self.chat_ui.reattach.chats.retain(|card, lost| {
+            lost.waiting_for_workspace
+                .take()
+                .is_none_or(|(held_registry, target)| {
+                    registry == held_registry
+                        && matches!(cards.get(card),
+                    Some(CardRuntime::Chat(runtime)) if runtime.target == target)
+                })
+        });
         let mut attaching = self
             .chat_ui
             .reattach
@@ -519,6 +554,7 @@ impl Cagents {
         if self.chat_start_pending(card)
             || self.chat_awaiting_admission(card)
             || self.holds_reopen(card)
+            || self.chat_has_reopening_attachment(card)
         {
             return Readiness::Awaited;
         }
@@ -693,6 +729,49 @@ mod tests {
         drop(app.pump_reattach(due));
         assert!(attempt(app, card).is_some(), "the attempt started when due");
         due
+    }
+
+    #[test]
+    fn a_due_reattach_keeps_its_attempt_until_the_workspace_is_writable() {
+        let mut app = test_app();
+        let card = live_chat(&mut app, Some("thread"));
+        app.set_workspace_reopening(Some(
+            crate::app::shared_views::WorkspaceReopening::Unverified,
+        ));
+        let lost = Instant::now() - DELAYS[0];
+        lose(&mut app, card, lost);
+        let due = app.chat_ui.reattach.due(card).unwrap();
+        drop(app.pump_reattach(due));
+        assert_eq!(app.chat_ui.reattach.due(card), Some(due));
+        assert_eq!(app.chat_ui.reattach.attempts(card), Some(0));
+        assert!(!app.chat_ui.reattach.gave_up(card));
+        assert!(attempt(&app, card).is_none());
+        assert!(notices(&app).is_empty());
+
+        app.set_workspace_reopening(None);
+        drop(app.resume_workspace_reattach());
+        let started = attempt(&app, card).expect("the held attempt resumes");
+        drop(app.resume_workspace_reattach());
+        assert_eq!(attempt(&app, card), Some(started));
+        assert_eq!(app.chat_ui.reattach.attempts(card), Some(1));
+    }
+
+    #[test]
+    fn a_held_reattach_does_not_follow_a_different_registry() {
+        let mut app = test_app();
+        let card = live_chat(&mut app, Some("thread"));
+        app.set_workspace_reopening(Some(
+            crate::app::shared_views::WorkspaceReopening::Unverified,
+        ));
+        lose(&mut app, card, Instant::now() - DELAYS[0]);
+        assert!(app.chat_ui.reattach.waits(card));
+
+        app.workspace_model.identity = uuid::Uuid::new_v4();
+        app.set_workspace_reopening(None);
+        drop(app.resume_workspace_reattach());
+        assert!(chat_runtime(&app, card).disconnected);
+        assert!(!chat_runtime(&app, card).reattaching);
+        assert!(attempt(&app, card).is_none());
     }
 
     /// Refuses the attempt that is out, and checks the next waits `delay`.

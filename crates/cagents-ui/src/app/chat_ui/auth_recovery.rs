@@ -190,6 +190,7 @@ pub(super) fn view<'a>(
     runtime: &Runtime,
     recovery: Option<Recovery>,
     enabled: bool,
+    waiting_for_workspace: bool,
 ) -> Element<'a, Message> {
     let target = runtime.target;
     let mut controls = Vec::new();
@@ -216,13 +217,17 @@ pub(super) fn view<'a>(
         // conversation again; a second control here would do the same. An
         // agent too old to read a new sign-in can't resume either.
         if !draft && !needs_update && resumes {
-            controls.push(
-                crate::ui_controls::button::secondary("Resume chat")
-                    .on_press_maybe(
-                        resume_enabled.then_some(action(Action::ResumeAfterSignIn(target))),
-                    )
-                    .into(),
-            );
+            if waiting_for_workspace {
+                controls.push(design::caption(WAITING_FOR_WORKSPACE).into());
+            } else {
+                controls.push(
+                    crate::ui_controls::button::secondary("Resume chat")
+                        .on_press_maybe(
+                            resume_enabled.then_some(action(Action::ResumeAfterSignIn(target))),
+                        )
+                        .into(),
+                );
+            }
         }
         controls.push(
             crate::ui_controls::button::secondary("Open accounts")

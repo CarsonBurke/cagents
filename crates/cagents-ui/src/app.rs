@@ -4922,6 +4922,9 @@ pub struct Cagents {
     terminal_save: terminal_save::State,
     reserved_terminal_ids: VecDeque<TerminalId>,
     terminal_id_refill_inflight: bool,
+    terminal_id_refill_waiting: bool,
+    workspace_resize: Option<(CardId, uuid::Uuid, CardKind, f32)>,
+    held_workspace_resizes: HashMap<CardId, (uuid::Uuid, CardKind, f32)>,
     saved_terminals: saved_terminal::State,
     /// Observations held back while a start was outstanding.
     pending_adoptions: Vec<TerminalSession>,
@@ -5769,7 +5772,10 @@ impl Cagents {
         visible: bool,
         explicit_retry: bool,
     ) -> Task<Message> {
-        if self.terminal_start_held(card, explicit_retry) {
+        if self.terminal_start_held(card, explicit_retry)
+            || (self.workspace_write_held()
+                && (explicit_retry || self.terminal_save_reservation(card).is_some()))
+        {
             return Task::none();
         }
         // A restored recipe is presentation until its exact attachment has
@@ -5777,11 +5783,12 @@ impl Cagents {
         if !explicit_retry && self.saved_terminal_current(card).is_some() {
             return Task::none();
         }
-        let existing_only = !explicit_retry
-            && self
-                .startup_gate
-                .initial_panes
-                .existing_only(card, session.id);
+        let existing_only = self.workspace_write_held()
+            || (!explicit_retry
+                && self
+                    .startup_gate
+                    .initial_panes
+                    .existing_only(card, session.id));
         // Recovery can replace the identity this start ends up with, so
         // adoption has to know a start is outstanding before the task runs.
         self.begin_terminal_start(card);
@@ -6375,6 +6382,11 @@ impl Cagents {
         if self.terminal_id_refill_inflight || self.reserved_terminal_ids.len() > 2 {
             return Task::none();
         }
+        if self.workspace_write_held() {
+            self.terminal_id_refill_waiting = true;
+            return Task::none();
+        }
+        self.terminal_id_refill_waiting = false;
         self.terminal_id_refill_inflight = true;
         cosmic::task::future(async {
             let ids = tokio::task::spawn_blocking(|| {
@@ -6398,7 +6410,9 @@ impl Cagents {
     }
 
     fn add_terminal_recipe(&mut self, launch: LaunchRecipe) -> Task<Message> {
-        if self.refuse_in_deleting_worktree(&launch.working_directory) {
+        if self.refuse_workspace_write()
+            || self.refuse_in_deleting_worktree(&launch.working_directory)
+        {
             return Task::none();
         }
         let scope = if self.durable.active_channel.is_none()
@@ -6422,7 +6436,9 @@ impl Cagents {
         session: TerminalSession,
         slot: Option<(usize, usize)>,
     ) -> Task<Message> {
-        if self.refuse_in_deleting_worktree(&session.launch.working_directory) {
+        if (session.continuity.live_proof().is_none() && self.refuse_workspace_write())
+            || self.refuse_in_deleting_worktree(&session.launch.working_directory)
+        {
             return Task::none();
         }
         let working_directory = session.launch.working_directory.clone();
@@ -6535,6 +6551,9 @@ impl Cagents {
         #[cfg(not(feature = "integrated-browser"))]
         if let CardKind::Browser(session) = &source.kind {
             return self.open_external_url(session.current_url.clone());
+        }
+        if self.refuse_workspace_write() {
+            return Task::none();
         }
         let source_id = source.id;
         let user_title = self.chrome_ui.user_titles.get(&source_id).cloned();
@@ -7641,6 +7660,9 @@ impl Cagents {
                 self.recheck_browser(),
             ]);
         }
+        if self.refuse_workspace_write() {
+            return Task::none();
+        }
         let card_id = CardId::new();
         let browser_id = BrowserId::new();
         let session = BrowserSession {
@@ -8080,6 +8102,9 @@ impl Cagents {
     }
 
     fn commit_chat_session(&mut self, card: CardId, session: crate::chat::Session) {
+        if self.chat_has_reopening_attachment(card) {
+            return;
+        }
         match self.install_chat_session(card, session) {
             Some(true) => {
                 let saved = self.shared_window_snapshot();
@@ -8646,9 +8671,10 @@ impl Cagents {
     /// Storing it would blank the card header, the card's accessible name and
     /// the window title all at once, so the card keeps the name it already had.
     fn apply_reported_title(&mut self, id: CardId, title: String) -> bool {
-        if self
-            .card_state(id)
-            .is_some_and(|card| self.managed_agent_title(card).is_some())
+        if self.shared_views.reopening.is_some()
+            || self
+                .card_state(id)
+                .is_some_and(|card| self.managed_agent_title(card).is_some())
         {
             return false;
         }
@@ -9516,6 +9542,14 @@ impl Cagents {
         self.retry_card_as(card, None)
     }
 
+    fn failed_card_retry_waits_for_workspace(&self, card: CardId) -> bool {
+        matches!(self.cards.get(&card), Some(CardRuntime::Failed(_)))
+            && self.workspace_holds_chat_start(card)
+            && (self.card_state(card).is_some_and(|state| {
+                matches!(state.kind, CardKind::Chat(_) | CardKind::Terminal(_))
+            }) || self.completed_terminal_has_native_owner(card))
+    }
+
     /// Retries `card`; a chat starts with `chat_intent` when given, rather
     /// than the intent a retry would choose for it.
     fn retry_card_as(
@@ -9541,6 +9575,20 @@ impl Cagents {
             // no route may reattach or relaunch it.
             || self.shared_views.quarantined.contains(&card)
         {
+            return Task::none();
+        }
+        if chat_intent.is_none()
+            && let Some((source, scope, proof)) = self.reopening_chat_retry(card)
+        {
+            return self.attach_reopening_chat(card, source.clone(), scope.clone(), proof.clone());
+        }
+        if self.failed_card_retry_waits_for_workspace(card)
+            || (self.workspace_write_held()
+                && self
+                    .card_state(card)
+                    .is_some_and(|state| matches!(state.kind, CardKind::Terminal(_))))
+        {
+            self.status = Some(TransientNotice::warning(chat_ui::WAITING_FOR_WORKSPACE));
             return Task::none();
         }
         // Nothing has started in a pane whose reopen failed: it asks the
@@ -10650,6 +10698,9 @@ impl Cagents {
     }
 
     fn reorder_pane(&mut self, card: CardId, before: Option<CardId>) -> Task<Message> {
+        if self.refuse_held_pane_layout(card) {
+            return Task::none();
+        }
         if self.workspace_inputs_blocked() {
             return Task::none();
         }
@@ -12075,6 +12126,7 @@ impl Cagents {
         } else {
             "Retry"
         };
+        let waiting_for_chat_start = self.failed_card_retry_waits_for_workspace(id);
         let content: Element<'a, Message> = if let Some(view) = self.saved_terminal_view(id) {
             view
         } else {
@@ -12251,7 +12303,7 @@ impl Cagents {
                 // A popup drawn above the page as a surface of its own
                 // leaves it in view, but its keys and presses aren't the
                 // page's meanwhile.
-                .inert(self.pane_content_inputs_blocked(id))
+                .inert(self.pane_content_inputs_blocked(id) || self.browser_input_waits_for_workspace(id))
                 .on_shortcut(move |event| browser_shortcut(id, &event))
                 // Typing in the address bar is not typing in the page, but
                 // the pane's shortcuts, such as reload, still answer there.
@@ -12435,7 +12487,8 @@ impl Cagents {
                         },
                         self.account_recovery_controls(id)
                             .unwrap_or_else(|| iced::widget::Space::new().into()),
-                        self.blocked_failure_guidance(id)
+                        waiting_for_chat_start.then(|| chat_ui::WAITING_FOR_WORKSPACE.to_owned())
+                            .or_else(|| self.blocked_failure_guidance(id))
                             .filter(|guidance| !guidance.is_empty())
                             .or_else(|| self.chat_capacity_guidance(id).map(str::to_owned))
                             .or_else(|| message.creation_guidance().map(str::to_owned))
@@ -12444,11 +12497,11 @@ impl Cagents {
                                 .into())
                             .unwrap_or_else(|| iced::widget::Space::new().into()),
                         widget::row::with_children({
-                            let mut controls = if self.chat_retry_blocked(id)
+                            let mut controls = if waiting_for_chat_start || self.chat_retry_blocked(id)
                                 || self.antigravity_recovery_home(id).is_some()
                             {
-                                // A permanent refusal keeps no Retry; the
-                                // recovery guidance above names the next step.
+                                // The recovery guidance above says why the
+                                // pane cannot retry now.
                                 Vec::new()
                             } else if let Some(reason) = browser_session
                                 .and(self.browser_unavailable_reason())
@@ -12532,7 +12585,7 @@ impl Cagents {
                                     crate::ui_controls::button::secondary(label)
                                 }
                             };
-                            if self
+                            if !waiting_for_chat_start && self
                                 .blocked_failure(id)
                                 .is_some_and(|blocked| blocked.reopen.reopens())
                             {
@@ -12547,7 +12600,7 @@ impl Cagents {
                                         .into(),
                                 );
                             }
-                            if self.chat_offers_fresh_conversation(id) {
+                            if !waiting_for_chat_start && self.chat_offers_fresh_conversation(id) {
                                 controls.push(
                                     button(&controls, "Start a new conversation")
                                         .id(card_control_id(id, "chat.fresh"))
@@ -12742,7 +12795,7 @@ impl Cagents {
                     minimum,
                     maximum,
                     SplitterEdge::Trailing,
-                    self.modal_is_open(),
+                    self.modal_is_open() || self.pane_layout_write_held(id),
                     move |width| Message::ResizeCard { card: id, width },
                     move || Message::ResizeCardFinished(id),
                 )
@@ -14710,6 +14763,65 @@ impl Cagents {
 
     fn workspace_inputs_blocked(&self) -> bool {
         self.modal_is_open() || self.chrome_ui.is_open() || self.palette.is_open()
+    }
+
+    fn workspace_write_hold_reason(&self) -> Option<&'static str> {
+        self.shared_views
+            .reopening
+            .as_ref()
+            .map(|_| chat_ui::WAITING_FOR_WORKSPACE)
+    }
+
+    fn workspace_write_held(&self) -> bool {
+        self.workspace_write_hold_reason().is_some()
+    }
+
+    fn refuse_workspace_write(&mut self) -> bool {
+        let Some(reason) = self.workspace_write_hold_reason() else {
+            return false;
+        };
+        self.status = Some(TransientNotice::warning(reason));
+        true
+    }
+
+    fn pane_layout_write_held(&self, card: CardId) -> bool {
+        self.workspace_write_held()
+            && self
+                .card_state(card)
+                .is_some_and(|state| !state.kind.is_utility())
+            && (self.pane_is_shared(card) || self.durable.active_channel.is_some())
+    }
+
+    fn refuse_held_pane_layout(&mut self, card: CardId) -> bool {
+        self.pane_layout_write_held(card) && self.refuse_workspace_write()
+    }
+
+    fn resume_workspace_pane_layouts(&mut self) -> Task<Message> {
+        let mut tasks = Vec::new();
+        let mut changed = false;
+        for (card, (registry, kind, width)) in std::mem::take(&mut self.held_workspace_resizes) {
+            if registry != self.workspace_model.identity {
+                continue;
+            }
+            let Some(state) = self
+                .card_state_mut(card)
+                .filter(|state| state.existence.is_open() && state.kind == kind)
+            else {
+                continue;
+            };
+            state.width_fraction = width;
+            changed = true;
+            if let Ok(update) = self
+                .workspace
+                .set_card_width(card, CardWidth::Fraction(width))
+            {
+                tasks.push(self.apply_viewport(update, true, DurableChange::None));
+            }
+        }
+        if changed {
+            self.persist();
+        }
+        Task::batch(tasks)
     }
 
     /// Chrome popups close when the form returns; these layers keep their
@@ -16709,6 +16821,9 @@ impl Application for Cagents {
             terminal_save: terminal_save::State::default(),
             reserved_terminal_ids: VecDeque::new(),
             terminal_id_refill_inflight: false,
+            terminal_id_refill_waiting: false,
+            workspace_resize: None,
+            held_workspace_resizes: HashMap::new(),
             saved_terminals: saved_terminal::State::default(),
             pending_adoptions: Vec::new(),
             restored_agent_attaches: VecDeque::new(),
@@ -17922,6 +18037,11 @@ impl Cagents {
         let task = (|| {
         let task = match message {
             Message::TerminalFailure(action) => {
+                if matches!(action, terminal_failure::Action::NewTerminal(_))
+                    && self.refuse_workspace_write()
+                {
+                    return Task::none();
+                }
                 if action.only_touches_probes() && !self.update_tail_may_close_or_commit() {
                     projection = Projection::TranscriptProbes;
                 }
@@ -18581,6 +18701,9 @@ impl Cagents {
                 }
             }
             Message::ResizeCard { card, width } => {
+                if self.refuse_held_pane_layout(card) {
+                    return Task::none();
+                }
                 // The settings pane lays itself out against its own width, so
                 // dragging its edge is how the user picks rail or stacked.
                 if !self.card_state(card).is_some_and(|state| {
@@ -18608,6 +18731,10 @@ impl Cagents {
                     .set_card_width(card, CardWidth::Fraction(fraction))
                 {
                     Ok(update) => {
+                        let source = self.pane_is_shared(card)
+                            .then(|| self.card_state(card).map(|state| state.kind.clone()))
+                            .flatten();
+                        self.workspace_resize = source.map(|kind| (card, self.workspace_model.identity, kind, fraction));
                         if let Some(state) = self.card_state_mut(card) {
                             state.width_fraction = fraction;
                         }
@@ -18623,6 +18750,9 @@ impl Cagents {
                 let Some(card) = self.workspace.focused() else {
                     return Task::none();
                 };
+                if self.refuse_held_pane_layout(card) {
+                    return Task::none();
+                }
                 let Some(width) = self.workspace.next_width_preset(card) else {
                     return Task::none();
                 };
@@ -18643,7 +18773,12 @@ impl Cagents {
             }
             Message::ResizeCardFinished(card) => {
                 let update = self.workspace.finish_card_resize(card);
-                if self.card_state(card).is_some() {
+                let receipt = self.workspace_resize.take_if(|(resized, ..)| *resized == card);
+                if self.pane_layout_write_held(card) {
+                    if let Some((_, registry, kind, width)) = receipt {
+                        self.held_workspace_resizes.insert(card, (registry, kind, width));
+                    }
+                } else if self.card_state(card).is_some() {
                     self.persist();
                 }
                 self.apply_viewport(update, true, DurableChange::None)
@@ -19477,12 +19612,18 @@ impl Cagents {
             ),
             #[cfg(feature = "integrated-browser")]
             Message::BrowserBack(card) => {
+                if self.browser_input_waits_for_workspace(card) && self.refuse_workspace_write() {
+                    return Task::none();
+                }
                 let task =
                     browser_command(&self.cards, card, |handle| handle.back(), &mut self.status);
                 self.browser_toolbar_action(card, task)
             }
             #[cfg(feature = "integrated-browser")]
             Message::BrowserForward(card) => {
+                if self.browser_input_waits_for_workspace(card) && self.refuse_workspace_write() {
+                    return Task::none();
+                }
                 let task = browser_command(
                     &self.cards,
                     card,
@@ -19493,6 +19634,9 @@ impl Cagents {
             }
             #[cfg(feature = "integrated-browser")]
             Message::BrowserReload(card) => {
+                if self.browser_input_waits_for_workspace(card) && self.refuse_workspace_write() {
+                    return Task::none();
+                }
                 let task = self.person_load(
                     card,
                     crate::browser::DocumentArrival::Reload,
@@ -19503,6 +19647,9 @@ impl Cagents {
             }
             #[cfg(feature = "integrated-browser")]
             Message::BrowserStop(card) => {
+                if self.browser_input_waits_for_workspace(card) && self.refuse_workspace_write() {
+                    return Task::none();
+                }
                 if let Some(CardRuntime::Browser(browser)) = self.cards.get_mut(&card) {
                     browser.load_state = None;
                 }
@@ -19556,6 +19703,9 @@ impl Cagents {
             }
             #[cfg(feature = "integrated-browser")]
             Message::BrowserNavigate(card) => {
+                if self.browser_input_waits_for_workspace(card) && self.refuse_workspace_write() {
+                    return Task::none();
+                }
                 let url = match self.cards.get_mut(&card) {
                     Some(CardRuntime::Browser(browser)) => {
                         let result = browser
@@ -19765,8 +19915,12 @@ impl Cagents {
                     }
                     // The new row, its channel and that channel's first pane
                     // are projected after this update.
-                    let (_, terminal) =
-                        self.open_checkout(worktree.path, true, DurableChange::Content);
+                    let terminal = if self.workspace_write_held() {
+                        self.notices.record(TransientNotice::warning(chat_ui::WAITING_FOR_WORKSPACE));
+                        Task::none()
+                    } else {
+                        self.open_checkout(worktree.path, true, DurableChange::Content).1
+                    };
                     Task::batch([
                         terminal,
                         self.repository_load_task(repository, Some(project_id), false),

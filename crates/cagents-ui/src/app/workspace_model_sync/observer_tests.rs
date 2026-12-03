@@ -307,6 +307,87 @@ async fn a_workspace_watch_refusal_leaves_terminal_inventory_live() {
 }
 
 #[tokio::test]
+async fn a_reopening_workspace_keeps_terminal_inventory_and_cannot_carry_model_edges() {
+    let (model, updates) = async_channel::unbounded();
+    let (inventory, inventory_updates) = async_channel::unbounded();
+    let (mut host, socket) = Host::pair();
+    let reader = thread::spawn(move || {
+        let mut client = ControlClient::from_stream(socket).unwrap();
+        assert!(matches!(
+            observe_with_client(
+                Some(&model),
+                Some(&inventory),
+                &mut client,
+                RETRY,
+                Some(SHARED_OBSERVATION_BUDGET),
+                None,
+            ),
+            Err(ObserveFailure::Request {
+                error: ControlError::UnexpectedMessage {
+                    actual: "workspace_model_edited",
+                    ..
+                },
+                pending_workspace: None,
+            })
+        ));
+    });
+    host.handshake();
+
+    let watch = host.request(ClientRequest::WatchWorkspaceModel);
+    host.send(
+        Some(watch),
+        ServerMessage::Error(ProtocolError::new(
+            ProtocolErrorCode::Internal,
+            crate::workspace_model::WORKSPACE_WRITER_UNAVAILABLE,
+            false,
+        )),
+    );
+    let opt_in = host.request(ClientRequest::ReadWorkspaceMetadata {
+        query: crate::workspace_model::metadata::Query::Identity,
+    });
+    host.send(
+        Some(opt_in),
+        ServerMessage::Error(ProtocolError::new(
+            ProtocolErrorCode::StoreBusy,
+            crate::workspace_model::REOPENING_WATCH_AVAILABLE,
+            true,
+        )),
+    );
+    let watch = host.request(ClientRequest::WatchWorkspaceModel);
+    host.workspace_snapshot(watch);
+    let labels = host.request(ClientRequest::ReadWorkspaceMetadata {
+        query: crate::workspace_model::metadata::Query::AgentLabels,
+    });
+    let label = (crate::model::AgentId::new(), "Retained task".into());
+    host.agent_labels(labels, vec![label.clone()]);
+
+    let list = host.list_request();
+    let terminal = descriptor();
+    let terminal_id = terminal.session.id;
+    host.terminal_created(terminal);
+    host.list(list, Vec::new());
+
+    assert!(matches!(
+        recv(&updates).await,
+        ModelUpdate::ConnectedReopening { model, proof, .. }
+            if model.identity == host.registry && proof == host.proof
+    ));
+    assert!(matches!(recv(&updates).await, ModelUpdate::AgentLabels(labels) if labels == [label]));
+    assert!(matches!(
+        recv(&inventory_updates).await,
+        InventoryObservation::Snapshot(listed) if listed.is_empty()
+    ));
+    assert!(matches!(
+        recv(&inventory_updates).await,
+        InventoryObservation::Created(created) if created[0].session.id == terminal_id
+    ));
+
+    host.workspace_edge(2);
+    reader.join().unwrap();
+    assert!(updates.try_recv().is_err());
+}
+
+#[tokio::test]
 async fn a_slow_terminal_consumer_keeps_creations_and_does_not_block_workspace_edges() {
     let (model, updates) = async_channel::unbounded();
     let (inventory, inventory_updates) = async_channel::unbounded();
