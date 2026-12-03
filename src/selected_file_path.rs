@@ -97,7 +97,7 @@ impl<'de> Deserialize<'de> for OwnedPath {
     }
 }
 
-#[cfg(test)]
+#[cfg(all(test, not(any(feature = "host", feature = "ui"))))]
 mod tests {
     use super::*;
     #[derive(Debug, Serialize, Deserialize, PartialEq)]
