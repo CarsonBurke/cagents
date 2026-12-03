@@ -90,6 +90,7 @@ mod tests {
         for (device, provider, home) in [
             ("local", "codex", "/private/account home"),
             ("fw16", "Claude", "~/account homes/selected"),
+            ("fixture", "agy", "~/antigravity homes/work"),
         ] {
             let cli = Cli::try_parse_from([
                 "cagents", "--device", device, "account", "link", provider, home,

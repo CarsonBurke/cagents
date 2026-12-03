@@ -183,7 +183,7 @@ if SHAPE == "agy":
 if APP_DATA != "antigravity-cli":
     STATE = os.path.join(STATE, "app-data", APP_DATA.replace("/", "_"))
 AUTH = os.environ.get("FAKE_ACP_AUTH", "")
-LOG = os.environ.get("FAKE_ACP_LOG")
+LOG = os.path.join(MARKS, "frames.log") if AGY_HOME else os.environ.get("FAKE_ACP_LOG")
 WORK = os.environ.get("FAKE_ACP_WORK")
 AGY_DATA = (Path(AGY_HOME) if AGY_HOME else Path.home() / ".gemini") / APP_DATA
 # A probe adds mock session files to the directory it uses for scratch data.

@@ -435,9 +435,7 @@ pub(super) fn list(
             .as_ref()
             .zip(live.chat.as_ref())
             .zip(live.provider)
-            .and_then(|((accounts, chat), provider)| {
-                accounts.of(provider, &chat.execution_environment().0)
-            });
+            .and_then(|((accounts, chat), provider)| accounts.of(provider, chat));
         let limit = live
             .provider
             .filter(|_| standing && !live.exited)

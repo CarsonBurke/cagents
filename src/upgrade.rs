@@ -5024,6 +5024,38 @@ mod tests {
 
     #[test]
     #[cfg(feature = "host")]
+    fn antigravity_upgrade_keeps_the_issued_account_and_refuses_a_different_home() {
+        use crate::account::Account;
+        use crate::agent::Provider;
+
+        let directory = tempfile::tempdir().unwrap();
+        let provider = Provider::Antigravity;
+        let home = directory.path().join("selected account");
+        let account = Account::managed(provider, uuid::Uuid::new_v4(), home.clone());
+        let mut source = crate::chat::fresh_session(
+            provider,
+            TerminalId::new(),
+            directory.path().to_path_buf(),
+            &account,
+        )
+        .unwrap();
+        source.proof = Some(checkpoint(directory.path()).proof);
+        source.launch.session_id = Some(uuid::Uuid::new_v4().to_string());
+        let mut effective = source.launch.clone();
+        effective.recipe = effective.terminal_recipe().unwrap();
+        assert_eq!(handoff::restored_chat(&source, &effective).unwrap(), source);
+        assert_eq!(
+            crate::agent::antigravity::selected_home(&effective.recipe.arguments),
+            Ok(Some(home.as_path())),
+        );
+        Account::system(provider)
+            .bind_home(&mut effective.recipe)
+            .unwrap();
+        assert!(handoff::restored_chat(&source, &effective).is_err());
+    }
+
+    #[test]
+    #[cfg(feature = "host")]
     fn legacy_codex_migration_separates_issued_and_effective_recipes_and_refuses_mutation() {
         let directory = tempfile::tempdir().unwrap();
         let checkpoint = checkpoint(directory.path());

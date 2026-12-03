@@ -4665,6 +4665,11 @@ fn admit_account_recovery(
             "Account recovery must retain the exact provider, conversation and launch options",
         ));
     }
+    if source.launch.provider == Provider::Antigravity {
+        return Err(unavailable(
+            crate::agent::antigravity::ACCOUNT_HISTORY_STAYS_HOME,
+        ));
+    }
     match check_launch_account(&source.launch) {
         Err(failure) if failure.code == ProtocolErrorCode::AccountRemoved => {}
         Err(failure) => return Err(failure),

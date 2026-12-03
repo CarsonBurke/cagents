@@ -867,10 +867,7 @@ fn usage_limit(
     Ok(directory::chat_limit(
         provider,
         &handle,
-        || {
-            account_info::Accounts::load(now)
-                .and_then(|accounts| accounts.of(provider, &handle.execution_environment().0))
-        },
+        || account_info::Accounts::load(now).and_then(|accounts| accounts.of(provider, &handle)),
         now,
     ))
 }
