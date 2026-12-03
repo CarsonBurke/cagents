@@ -76,7 +76,7 @@ struct FakeSource {
     change_after_capture: bool,
     cancel_on_capture: Option<PathBuf>,
     cancel_after_close: Option<PathBuf>,
-    queue_census: Option<super::super::resume_census::Capture>,
+    queue_census: Option<crate::update::resume_census::Capture>,
     final_queue_empty: bool,
     interrupt_polls: usize,
     never_confirm_interrupts: bool,
@@ -268,7 +268,7 @@ impl FloorSource for FakeSource {
         let Some(census) = &mut self.queue_census else {
             return Ok(());
         };
-        *census = super::super::resume_census::Capture::new();
+        *census = crate::update::resume_census::Capture::new();
         for chat in &self.inventory.chats {
             let (work, snapshot) = queued_fixture(chat);
             census.observe(&work, &snapshot);
@@ -498,7 +498,7 @@ impl FloorSource for FakeSource {
         assert!(census.confirm_exit(chat, &exit));
         self.queue_census = Some(census);
     }
-    fn final_queue_census(&self) -> Option<&super::super::resume_census::Capture> {
+    fn final_queue_census(&self) -> Option<&crate::update::resume_census::Capture> {
         if self.queue_census.is_some() {
             self.event("flush the final queue census");
         }
@@ -1072,14 +1072,18 @@ fn zombie_source_metadata_does_not_mask_prepared_failure_or_start_another_daemon
     use std::os::unix::fs::PermissionsExt;
 
     const CHILD: &str = "CAGENTS_TEST_UPDATE_ZOMBIE_CLEANUP";
-    const TEST: &str = "update::floor::tests::zombie_source_metadata_does_not_mask_prepared_failure_or_start_another_daemon";
     let Some(root) = std::env::var_os(CHILD) else {
         let root = tempfile::tempdir().unwrap();
         let runtime = root.path().join("runtime");
         fs::create_dir(&runtime).unwrap();
         fs::set_permissions(&runtime, fs::Permissions::from_mode(0o700)).unwrap();
         let output = Command::new(std::env::current_exe().unwrap())
-            .args(["--exact", TEST, "--nocapture", "--test-threads=1"])
+            .args([
+                "--exact",
+                thread::current().name().unwrap(),
+                "--nocapture",
+                "--test-threads=1",
+            ])
             .env(CHILD, root.path())
             .env("HOME", root.path())
             .env("XDG_RUNTIME_DIR", &runtime)
@@ -1591,7 +1595,7 @@ fn changed_kept_conversation_requires_review(idle: bool, during_capture: bool) {
     source.replace_kept_chat = Some((interrupted, replace.clone()));
     if during_capture {
         source.replace_kept_chat_on_capture = true;
-        source.queue_census = Some(super::super::resume_census::Capture::new());
+        source.queue_census = Some(crate::update::resume_census::Capture::new());
     }
     let blocked = source
         .inventory
@@ -1651,7 +1655,7 @@ fn changed_kept_conversation_requires_review(idle: bool, during_capture: bool) {
     assert!(interrupted_anything(&events));
     if during_capture {
         let mut job = new_stop;
-        job.phase = super::super::UpdatePhase::Complete;
+        job.phase = crate::update::UpdatePhase::Complete;
         job.in_flight.push(Outcome {
             work: queued_fixture(&blocked).0,
             label: String::new(),
@@ -1660,7 +1664,7 @@ fn changed_kept_conversation_requires_review(idle: bool, during_capture: bool) {
             resume_point: None,
             resume_unverified: false,
         });
-        super::super::resume_census::enrich(path, &mut job);
+        crate::update::resume_census::enrich(path, &mut job);
         assert!(
             job.in_flight[0]
                 .resume
@@ -2042,7 +2046,7 @@ fn survivor_report_finds_late_reparented_scope_and_origin_members_without_shared
         background_tasks: 0,
         background_identity: String::new(),
         from_version: "old".into(),
-        items: vec![super::super::floor_display::StopItem {
+        items: vec![crate::update::floor_display::StopItem {
             id,
             kind: impact::SessionKind::Terminal,
             label: "build".into(),
@@ -2708,7 +2712,7 @@ fn floor_closes_happen_only_after_work_finishes_and_the_single_stop_confirmation
 
 fn queued_fixture(
     chat: &crate::chat::Session,
-) -> (super::super::in_flight::InFlight, crate::chat::Snapshot) {
+) -> (crate::update::in_flight::InFlight, crate::chat::Snapshot) {
     let snapshot = crate::chat::Snapshot {
         queued_messages: vec![crate::chat::QueuedMessage::new(
             format!("queued-{}", chat.id),
@@ -2716,7 +2720,8 @@ fn queued_fixture(
         )],
         ..Default::default()
     };
-    let work = super::super::in_flight::InFlight::observe(chat.id, chat.launch.provider, &snapshot);
+    let work =
+        crate::update::in_flight::InFlight::observe(chat.id, chat.launch.provider, &snapshot);
     (work, snapshot)
 }
 
@@ -2731,13 +2736,13 @@ fn a_later_close_failure_replaces_captured_text_with_confirmed_empty_queues() {
 }
 
 fn check_partial_close_queue_census(final_queue_empty: bool) {
-    use super::super::in_flight::{Fate, Outcome};
+    use crate::update::in_flight::{Fate, Outcome};
 
     let directory = tempfile::tempdir().unwrap();
     let mut source = fixture();
     source.prepare_refusals = 0;
     source.fail_close_at = Some(3);
-    source.queue_census = Some(super::super::resume_census::Capture::new());
+    source.queue_census = Some(crate::update::resume_census::Capture::new());
     source.final_queue_empty = final_queue_empty;
     for _ in 0..3 {
         add_chat(&mut source, impact::Disposition::Blocked, true);
@@ -2754,7 +2759,7 @@ fn check_partial_close_queue_census(final_queue_empty: bool) {
             .contains("fake close refused")
     );
     let mut completed = published;
-    completed.phase = super::super::UpdatePhase::Failed;
+    completed.phase = crate::update::UpdatePhase::Failed;
     completed.in_flight = original
         .iter()
         .map(|chat| Outcome {
@@ -2770,7 +2775,7 @@ fn check_partial_close_queue_census(final_queue_empty: bool) {
             },
         })
         .collect();
-    super::super::resume_census::enrich(directory.path(), &mut completed);
+    crate::update::resume_census::enrich(directory.path(), &mut completed);
     for (outcome, chat) in completed.in_flight.iter().zip(&original) {
         let ended = outcome.fate == Fate::Ended;
         if ended && !final_queue_empty {
@@ -3996,9 +4001,9 @@ fn accepted_prepare_reports_interrupted_turns_without_forecasting_recovery() {
     source
         .preview
         .stopped
-        .push(super::super::source_inspection::StoppedPane {
+        .push(crate::update::source_inspection::StoppedPane {
             pane: paused,
-            kind: super::super::source_inspection::StoppedKind::Chat,
+            kind: crate::update::source_inspection::StoppedKind::Chat,
             label: "stale saved label".into(),
             reason: "its conversation could not be confirmed".into(),
             recovery: "Open its tab; if the conversation doesn't reopen, the tab says what to do"
@@ -4105,7 +4110,7 @@ fn census_in_flight(
 
 #[test]
 fn in_flight_work_survives_only_a_provider_that_was_kept_and_reattached() {
-    use super::super::in_flight::{Fate, TaskKind};
+    use crate::update::in_flight::{Fate, TaskKind};
     use crate::upgrade::handoff::{UnattachedDisposition, UnattachedSummary};
     let (mut source, interrupted) = interrupt_fixture();
     source.preview.daemon.as_mut().unwrap().sessions[1].interrupted_subagents =
@@ -4224,7 +4229,7 @@ fn in_flight_work_survives_only_a_provider_that_was_kept_and_reattached() {
 
 #[test]
 fn an_update_that_stopped_the_service_ended_every_conversations_work() {
-    use super::super::in_flight::Fate;
+    use crate::update::in_flight::Fate;
     let mut source = fixture();
     let working = add_chat(&mut source, impact::Disposition::Blocked, true);
     let mut survivors = Survivors::default();
@@ -4238,7 +4243,7 @@ fn an_update_that_stopped_the_service_ended_every_conversations_work() {
 
 #[test]
 fn an_interruption_is_recorded_even_when_the_update_went_no_further() {
-    use super::super::in_flight::Fate;
+    use crate::update::in_flight::Fate;
     let (mut source, interrupted) = interrupt_fixture();
     let retained = add_chat(&mut source, impact::Disposition::Continues, true);
     let daemon = source.preview.daemon.clone().unwrap();
@@ -4271,7 +4276,7 @@ fn an_interruption_is_recorded_even_when_the_update_went_no_further() {
 
 #[test]
 fn an_interruption_is_recorded_when_the_update_failed_before_its_census() {
-    use super::super::in_flight::Fate;
+    use crate::update::in_flight::Fate;
     let (source, interrupted) = interrupt_fixture();
     let daemon = source.preview.daemon.clone().unwrap();
     let mut survivors = Survivors::default();
@@ -4287,7 +4292,7 @@ fn an_interruption_is_recorded_when_the_update_failed_before_its_census() {
 
 #[test]
 fn fates_follow_what_was_prepared_and_restored() {
-    use super::super::in_flight::Fate;
+    use crate::update::in_flight::Fate;
     let mut source = fixture();
     let paused = add_chat(&mut source, impact::Disposition::Continues, true);
     let picker = add_chat(&mut source, impact::Disposition::ResumePicker, true);

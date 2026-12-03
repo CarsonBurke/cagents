@@ -559,6 +559,7 @@ impl DaemonImpact {
 
     /// An idle approval can outlive new warnings about interrupting a turn.
     /// A separate choice to interrupt still has to show those warnings.
+    #[cfg(any(test, feature = "update-worker"))]
     pub(super) fn expands_interruption_warning(&self, observed: &Self) -> bool {
         observed.sessions.iter().any(|current| {
             current.disposition == Disposition::WaitsForIdle
@@ -1830,6 +1831,7 @@ impl Preview {
         finishing_summary(&self.waiting_for_idle())
     }
 
+    #[cfg(any(test, feature = "update-worker"))]
     pub(super) fn with_inspection(
         mut self,
         inspection: &super::source_inspection::SourceInspection,
@@ -1843,6 +1845,7 @@ impl Preview {
 
     /// Stop consent binds the candidate and exact listed owners. Activity is
     /// display-only here; the ordinary review has already settled the wait.
+    #[cfg(any(test, feature = "update-worker"))]
     pub(super) fn preserves_stop_consent(&self, observed: &Self) -> bool {
         self.candidate == observed.candidate
             && self.replaces_daemon == observed.replaces_daemon

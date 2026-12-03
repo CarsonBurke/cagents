@@ -34,6 +34,7 @@ TRANSCRIPT = {"cagents-ui-transcript": "the transcript"}
 DAEMON = {"cagents-host": "the daemon", "cagents-chat-host": "the daemon's native chat",
           "cagents-terminal-host": "the daemon's terminal worker"}
 CLI = {"cagents-cli": "CLI execution"}
+UPDATE_WORKER = "update-worker"
 GIT_WATCH = {"cagents-git-watch": "the repository watcher"}
 # Chromium's runtime links only into the CEF browser host; the application
 # talks to that host over a socket through the same crate without it.
@@ -76,16 +77,23 @@ def check(cargo, root, lane, selection):
     """Returns a description of each forbidden package the lane resolves."""
     # Cargo's own messages pass through: an error, or that it is waiting for
     # the package cache another build holds.
-    result = cargo_tree(cargo, root, selection, "--prefix", "none", "--format", "{p}", stderr=None)
+    result = cargo_tree(cargo, root, selection, "--prefix", "none", "--format", "{p}|{f}", stderr=None)
     if result.returncode:
         return ["cargo tree failed, above"]
     # `name vVERSION`, one line per resolved package.
     resolved = {}
+    worker_enabled = False
     for line in result.stdout.splitlines():
         if line.strip():
-            name, version = line.split()[:2]
+            package, _, features = line.partition("|")
+            name, version = package.split()[:2]
+            worker_enabled |= name == "cagents" and UPDATE_WORKER in features.removesuffix(" (*)").split(",")
             resolved.setdefault(name, set()).add(version.removeprefix("v"))
     problems = []
+    if lane == "cli" and not worker_enabled:
+        problems.append(f"does not resolve the cagents/{UPDATE_WORKER} feature")
+    if lane != "cli" and worker_enabled:
+        problems.append(f"resolves the CLI-only cagents/{UPDATE_WORKER} feature")
     for package, name in sorted(FORBIDDEN[lane].items()):
         for version in sorted(resolved.get(package, ())):
             why = cargo_tree(cargo, root, selection, "--invert", f"{package}@{version}", "--depth", "6")

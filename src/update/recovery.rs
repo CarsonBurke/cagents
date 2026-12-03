@@ -128,6 +128,7 @@ impl Census {
         })
     }
 
+    #[cfg(any(test, feature = "update-worker"))]
     pub(super) fn has_recorded_chat(&self, id: crate::model::TerminalId) -> bool {
         self.chats.iter().any(|chat| {
             chat.id == id
@@ -457,6 +458,7 @@ impl Census {
     /// A release worker may predate the replacement's wire protocol. Ask the
     /// confirmed target CLI for a fresh read-only proof instead of decoding a
     /// new wire through the old worker or treating protocol rejection as death.
+    #[cfg(any(test, feature = "update-worker"))]
     pub(crate) fn verify_with_target(
         &self,
         target: &Path,
@@ -478,6 +480,7 @@ impl Census {
     /// Run the same authenticated verifier without depending on the update
     /// directory that could not record its receipt. The temporary result is
     /// scoped to this census and is never treated as a durable job receipt.
+    #[cfg(any(test, feature = "update-worker"))]
     #[cfg(target_os = "linux")]
     pub(super) fn verify_with_target_transient(
         &self,
@@ -636,6 +639,7 @@ impl Receipt {
             && observed.is_complete()
             && matches!(&self.outcome, Outcome::Usable { serving, .. } if serving == observed)
     }
+    #[cfg(any(test, feature = "update-worker"))]
     pub(crate) fn has_listener(&self) -> bool {
         matches!(
             self.outcome,
@@ -1994,11 +1998,13 @@ impl Census {
     }
 }
 
+#[cfg(any(test, feature = "update-worker"))]
 #[derive(Default)]
 pub(super) struct Context {
     pub shutdown_requested: bool,
     pub census: Option<Census>,
 }
+#[cfg(any(test, feature = "update-worker"))]
 impl Context {
     pub(super) fn retained_source(&self, replaces_daemon: bool) -> Option<HostSessionProof> {
         self.census

@@ -10,14 +10,14 @@ pub(super) const RELEASE_STAGE_PREFIX: &str = ".release-stage-";
 #[cfg(any(target_os = "macos", test))]
 pub(super) const RELEASE_STAGE_RANDOM_BYTES: usize = 6;
 
-#[cfg(any(target_os = "macos", test))]
+#[cfg(any(test, all(target_os = "macos", feature = "update-worker")))]
 pub(super) fn extraction_lease_path(stage: &Path) -> PathBuf {
     stage.with_extension("lock")
 }
 
 /// The installer receives an empty directory. Keep its lease beside the
 /// stage and bind it to that exact directory before any data is extracted.
-#[cfg(any(target_os = "macos", test))]
+#[cfg(any(test, all(target_os = "macos", feature = "update-worker")))]
 pub(super) fn lease_extraction(stage: &Path) -> Result<File, UpdateError> {
     let identity = directory_identity(&fs::symlink_metadata(stage)?);
     let mut lease = lock_file(private_create(&extraction_lease_path(stage))?)?.into_file();

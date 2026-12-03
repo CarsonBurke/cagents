@@ -1,13 +1,12 @@
 //! Transfer one flock open-file description from the updater to its successor.
 use super::*;
+#[cfg(any(test, feature = "test-support", feature = "update-worker"))]
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::{
     os::fd::BorrowedFd,
     os::unix::process::CommandExt,
     process::Command,
-    sync::{
-        Mutex, OnceLock,
-        atomic::{AtomicBool, Ordering},
-    },
+    sync::{Mutex, OnceLock},
 };
 
 pub(crate) const DAEMON_LEASE_ENV: &str = "CAGENTS_DAEMON_LEASE_FD";
@@ -72,6 +71,7 @@ pub(crate) fn read_owner_bytes(lock: &File) -> io::Result<Vec<u8>> {
     Ok(bytes)
 }
 
+#[cfg(any(test, feature = "update-worker"))]
 pub(crate) struct HandoffSource {
     pub(crate) pid: u32,
     pub(crate) proof: HostSessionProof,
@@ -81,6 +81,7 @@ pub(crate) struct HandoffSource {
     pub(crate) locker_pid: Option<i32>,
 }
 
+#[cfg(any(test, feature = "update-worker"))]
 impl HandoffSource {
     pub(crate) fn pin(
         paths: &RuntimePaths,
@@ -144,6 +145,7 @@ impl LeaseHandoff {
 
     /// The caller must join the polling thread before abandoning the handoff.
     /// Cancellation never leaves a kernel flock waiter that could acquire later.
+    #[cfg(any(test, feature = "test-support", feature = "update-worker"))]
     pub(crate) fn wait_cancellable(
         paths: &RuntimePaths,
         expected_pid: u32,
@@ -416,6 +418,7 @@ fn forward(command: &mut Command, lock: File, target: i32, inherited_slot: bool)
 }
 
 /// Kernel lock ownership, including contenders that have not written metadata.
+#[cfg(any(test, feature = "update-worker"))]
 pub(crate) fn holder_pid(paths: &RuntimePaths) -> io::Result<Option<i32>> {
     let metadata = fs::symlink_metadata(&paths.lock)?;
     crate::flock::holder_pid(Path::new("/proc"), &metadata)?

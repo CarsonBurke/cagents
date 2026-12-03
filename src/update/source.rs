@@ -1,10 +1,14 @@
 //! Upgrade-only access to an authenticated source daemon. Ordinary application
 //! clients continue to require a fully matched protocol.
 mod discovery;
+#[cfg(any(test, feature = "update-worker"))]
 mod interrupts;
+#[cfg(any(test, feature = "update-worker"))]
 mod turns;
 
+#[cfg(any(test, feature = "update-worker"))]
 pub(super) use interrupts::Interrupts;
+#[cfg(any(test, feature = "update-worker"))]
 pub(super) use turns::TurnReview;
 
 use super::{UpdateError, impact, invalid};
@@ -36,6 +40,7 @@ pub struct Client {
     attempt_allowance: Duration,
 }
 
+#[cfg(any(test, feature = "update-worker"))]
 #[derive(Debug, thiserror::Error)]
 pub(crate) enum PrepareError {
     #[error("{0}")]
@@ -55,6 +60,7 @@ pub(crate) enum PrepareError {
 /// How long a confirmed preparation keeps retrying a source that is busy with
 /// another operation. Each attempt keeps the full reply allowance, so a slow
 /// acceptance is never misread as an unconfirmed one.
+#[cfg(any(test, feature = "update-worker"))]
 const PREPARE_BUSY_PATIENCE: Duration = Duration::from_secs(60);
 /// How long any source request refused as busy waits before it is asked again.
 /// Each attempt first queues for exclusive admission, holding back other
@@ -130,6 +136,7 @@ fn retrying_busy<T, E>(
     }
 }
 
+#[cfg(any(test, feature = "update-worker"))]
 fn prepare_retrying_busy(
     attempt: impl FnMut() -> Result<(u64, u64), PrepareError>,
     patience: Duration,
@@ -149,6 +156,7 @@ fn prepare_retrying_busy(
 pub(crate) const STILL_BUSY_TO_CHECK: &str = "The daemon was busy finishing other operations, so the inventory check could not finish in time; the check itself changed nothing";
 /// What a service stop's preflight or confirmation still refused as busy when
 /// its patience ended says. Neither changed anything.
+#[cfg(any(test, feature = "update-worker"))]
 pub(crate) const STILL_BUSY_TO_STOP: &str = "The terminal service was busy finishing other operations and refused the stop, so nothing was stopped. Retry the update once it finishes.";
 
 /// One attempt of a request asked again while the source is busy.
@@ -167,12 +175,14 @@ impl Asked {
     }
 }
 
+#[cfg(any(test, feature = "update-worker"))]
 impl From<PrepareError> for UpdateError {
     fn from(error: PrepareError) -> Self {
         invalid(error.to_string())
     }
 }
 
+#[cfg(any(test, feature = "update-worker"))]
 fn prepare_reply(reply: Result<(u64, u64), ControlError>) -> Result<(u64, u64), PrepareError> {
     reply.map_err(|error| {
         if error.is_daemon_busy() {
@@ -472,6 +482,7 @@ impl Client {
         Ok(executable)
     }
 
+    #[cfg(any(test, feature = "update-worker"))]
     pub(crate) fn upgrade_impact(
         &mut self,
         policy: impact::Policy,
@@ -482,6 +493,7 @@ impl Client {
             .map_err(|error| invalid(error.to_string()))
     }
 
+    #[cfg(any(test, feature = "update-worker"))]
     pub(crate) fn prepare_confirmed_upgrade(
         &mut self,
         impact: impact::DaemonImpact,
@@ -526,6 +538,7 @@ impl Client {
     /// The capability a service stop confirms. Preflight only issues an
     /// expiring capability, and a busy source refuses it before issuing
     /// anything, so it is asked again while busy.
+    #[cfg(any(test, feature = "update-worker"))]
     pub(crate) fn shutdown_preflight(
         &mut self,
     ) -> Result<crate::terminal_ipc::ShutdownCapability, UpdateError> {
@@ -535,6 +548,7 @@ impl Client {
         Ok(preflight.capability)
     }
 
+    #[cfg(any(test, feature = "update-worker"))]
     pub(crate) fn confirm_shutdown(
         &mut self,
         capability: crate::terminal_ipc::ShutdownCapability,
@@ -596,6 +610,7 @@ impl Client {
     /// Ends one listed conversation through the source's own authenticated
     /// close: attached, as any client the source did not open must be, and
     /// answered only once the source confirms its provider's teardown.
+    #[cfg(any(test, feature = "update-worker"))]
     pub(crate) fn close_chat(
         &mut self,
         session: crate::chat::Session,
@@ -607,6 +622,7 @@ impl Client {
 
     /// Reads the completed actor's held input through the same authenticated
     /// source. Older daemons may have no way to return an exact receipt.
+    #[cfg(any(test, feature = "update-worker"))]
     pub(crate) fn read_exited_chat_queue(
         &mut self,
         session: crate::chat::Session,
@@ -649,6 +665,7 @@ impl InstalledIdentity {
     /// Check continuity of an already authenticated owner across an inspection.
     /// This grants no new routing authority and does not renew either TTL: the
     /// caller must separately authenticate the fresh observation's executable.
+    #[cfg(any(test, feature = "update-worker"))]
     pub(super) fn verify_same_owner(&self, after: &Self) -> Result<(), UpdateError> {
         match (&self.peer, &after.peer, &self.proof, &after.proof) {
             (Some(before), Some(current), Some(proof), Some(after_proof))

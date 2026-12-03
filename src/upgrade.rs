@@ -2475,6 +2475,7 @@ pub mod handoff {
                 .transpose()
         }
 
+        #[cfg(any(test, feature = "update-worker"))]
         #[cfg(target_os = "macos")]
         pub(crate) fn create_installed_activation(&self, bytes: &[u8]) -> Result<(), String> {
             if bytes.len() as u64 > INSTALLED_ACTIVATION_LIMIT {

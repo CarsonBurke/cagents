@@ -1,9 +1,11 @@
 //! Durable inputs for the installed updater's exact Ready activation.
 use super::*;
 use crate::install_guard::ReadyLaunch;
+#[cfg(any(test, feature = "update-worker"))]
+use crate::upgrade::recovery::Receipt;
 use crate::upgrade::{
     handoff::{INSTALLED_ACTIVATION_LIMIT as LIMIT, Store},
-    recovery::{ReadyPlanEvidence, Receipt},
+    recovery::ReadyPlanEvidence,
 };
 
 #[derive(Serialize, Deserialize)]
@@ -57,6 +59,7 @@ pub(super) struct SourceImage {
 }
 
 impl SourceImage {
+    #[cfg(any(test, feature = "update-worker"))]
     pub(super) fn capture(
         source: &crate::daemon::lease_handoff::HandoffSource,
         layout: &InstallLayout,
@@ -1072,11 +1075,13 @@ impl Abandonment {
     }
 }
 
+#[cfg(any(test, feature = "update-worker"))]
 pub(super) struct Recorded {
     path: PathBuf,
     digest: [u8; 32],
 }
 
+#[cfg(any(test, feature = "update-worker"))]
 impl Recorded {
     pub(super) fn unchanged(&self) -> Result<bool, UpdateError> {
         let bytes = read(&self.path)?
@@ -1085,6 +1090,7 @@ impl Recorded {
     }
 }
 
+#[cfg(any(test, feature = "update-worker"))]
 pub(super) fn record(
     state: &Path,
     job: &UpdateJob,
@@ -1163,6 +1169,7 @@ fn source_process_path(state: &Path, job: &str) -> PathBuf {
     state.join(format!("{job}.ready-source-process.json"))
 }
 
+#[cfg(any(test, feature = "host", feature = "update-worker"))]
 fn parked_support_path(state: &Path, job: &str) -> PathBuf {
     state.join(format!("{job}.ready-parked-support.json"))
 }
@@ -1311,6 +1318,7 @@ impl Plan<'_> {
         Ok(())
     }
 
+    #[cfg(any(test, feature = "update-worker"))]
     fn selection_is_untouched(&self, layout: &InstallLayout) -> Result<bool, UpdateError> {
         Ok(installed::Selection::capture(layout)? == self.selection)
     }
@@ -1318,6 +1326,7 @@ impl Plan<'_> {
 
 /// The old version still resolves through the selector. Finish only the
 /// approved target whose restored inventory was verified before process loss.
+#[cfg(any(test, feature = "update-worker"))]
 pub(super) fn select_completed_restore(
     layout: &InstallLayout,
     state: &Path,
@@ -1371,6 +1380,7 @@ pub(super) fn select_completed_restore(
     Ok(true)
 }
 
+#[cfg(any(test, feature = "update-worker"))]
 pub(super) fn recover_worker(
     installation: &Installation,
     state: &Path,

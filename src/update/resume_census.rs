@@ -3,11 +3,18 @@
 //! Earlier builds reserialize the recovery census to verify the same
 //! rollback proof. Keep these details in a separate job artifact so those
 //! builds can still return to the exact original checkpoint.
+use super::UpdateError;
 #[cfg(any(feature = "ui", test))]
 use super::in_flight::MAX_QUEUED;
-use super::in_flight::{InFlight, QueuedText, ResumeData};
-use super::{UpdateError, retention, write_state_file_through};
-use crate::chat::{ExitedQueue, QueuedMessage, Session, Snapshot};
+use super::in_flight::ResumeData;
+#[cfg(any(feature = "ui", test, feature = "update-worker"))]
+use super::in_flight::{InFlight, QueuedText};
+#[cfg(any(test, feature = "update-worker"))]
+use super::{retention, write_state_file_through};
+#[cfg(any(feature = "ui", test, feature = "update-worker"))]
+use crate::chat::QueuedMessage;
+#[cfg(any(test, feature = "update-worker"))]
+use crate::chat::{ExitedQueue, Session, Snapshot};
 use crate::model::TerminalId;
 use serde::{Deserialize, Serialize};
 use std::{fs, io, path::Path};
@@ -17,6 +24,7 @@ const FILE: &str = "resume-census.json";
 // any private text a killed writer left before the atomic rename.
 const TEMPORARY: &str = "resume-census.tmp";
 const LIMIT: usize = 512 * 1024;
+#[cfg(any(test, feature = "update-worker"))]
 const EXITED_SCOPE_BYTES: usize = r#""exited_source":[],"#.len() + 32 * "255,".len();
 
 #[derive(Serialize, Deserialize)]
@@ -32,11 +40,13 @@ struct Saved<Entries> {
     entries: Entries,
 }
 
+#[cfg(any(test, feature = "update-worker"))]
 pub(super) struct Capture {
     entries: Vec<Entry>,
     remaining: usize,
 }
 
+#[cfg(any(test, feature = "update-worker"))]
 impl Capture {
     pub(super) fn new() -> Self {
         Self {

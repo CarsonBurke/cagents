@@ -36,6 +36,8 @@ workspace = true
 [features]
 default = ["full"]
 development = []
+# The CLI executes persisted update jobs. Other binaries can submit and observe them.
+update-worker = []
 # Opt-in local redraw-scheduling fixture; ordinary builds use a zero-state recorder.
 latency-harness = ["ui"]
 # Product identity only. Keep this separate from the embedded-browser

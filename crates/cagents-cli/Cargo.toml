@@ -24,7 +24,7 @@ test = false
 bench = false
 
 [dependencies]
-cagents = { path = "../..", default-features = false }
+cagents = { path = "../..", default-features = false, features = ["update-worker"] }
 clap = { version = "4.5", features = ["derive"] }
 clap_complete = "=4.5.61"
 crossbeam-channel = "0.5"
