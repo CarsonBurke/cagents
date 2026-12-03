@@ -19,12 +19,11 @@ use crate::{
     github::{GitHubRepoKey, remote_repository_key},
     linear::context::LinkedIssue,
     model::{ProjectId, WorktreeId},
-    repository::{
-        CancellationToken, Divergence, HeadState, RefTip, RepositoryService, StatusSnapshot,
-        WorktreeRecord,
-    },
+    repository::{CancellationToken, HeadState, RepositoryService, StatusSnapshot, WorktreeRecord},
     work::{Comparison, Dirty, Head, branch_identity, branch_name},
 };
+
+use super::census::{Census, Divergence, RefTip};
 
 /// Dirty paths whose modification time is read per scan. A worktree with more
 /// changes than this is being worked on, and the newest of a sample still dates
@@ -147,6 +146,7 @@ fn text(error: impl std::fmt::Display) -> String {
 
 pub(super) fn scan(input: Input<'_>) -> Result<Local, String> {
     let git = RepositoryService::system("git");
+    let census = Census::new(&git);
     let Input {
         id,
         repository,
@@ -223,7 +223,7 @@ pub(super) fn scan(input: Input<'_>) -> Result<Local, String> {
                 patterns.push(base);
             }
             patterns.extend(tracking.values().flatten().map(String::as_str));
-            let tips = git
+            let tips = census
                 .ref_tips(repository, &patterns, cancellation)
                 .map_err(text)?
                 .into();
@@ -283,7 +283,8 @@ pub(super) fn scan(input: Input<'_>) -> Result<Local, String> {
             .as_deref()
             .map(|branch| branch.strip_prefix("refs/heads/").unwrap_or(branch));
         let symbolic_branch = || {
-            git.symbolic_branch(&record.path, cancellation)
+            census
+                .symbolic_branch(&record.path, cancellation)
                 .map(|branch| branch.as_deref().map(branch_identity))
         };
         let listed_branch = if listed && listed_branch.is_some_and(|name| name.contains('\u{fffd}'))
@@ -359,7 +360,7 @@ pub(super) fn scan(input: Input<'_>) -> Result<Local, String> {
                 rescanned.insert(record.id);
             }
             match git_watch::StatusRead::read(&record.path, || {
-                git.activity_status(&record.path, cancellation)
+                census.activity_status(&record.path, cancellation)
             }) {
                 Ok((status, read)) => {
                     worktree.status_read_at = Some(read.completed_at);
@@ -441,7 +442,7 @@ pub(super) fn scan(input: Input<'_>) -> Result<Local, String> {
         missing_times.dedup();
         // A head Git cannot date (a shallow boundary, say) only loses its
         // commit time; the rest of the card stands.
-        let times = git
+        let times = census
             .commit_times(repository, &missing_times, cancellation)
             .unwrap_or_default();
         for head in worktrees
@@ -494,7 +495,7 @@ pub(super) fn scan(input: Input<'_>) -> Result<Local, String> {
         let measured = if unmeasured.is_empty() {
             BTreeMap::new()
         } else {
-            match git.divergence(repository, &base.oid, &unmeasured, cancellation) {
+            match census.divergence(repository, &base.oid, &unmeasured, cancellation) {
                 Ok(measured) => measured,
                 // `%(ahead-behind)` needs Git 2.41 and the documented floor
                 // is 2.36. The candidates are a handful, so each can be
@@ -504,7 +505,7 @@ pub(super) fn scan(input: Input<'_>) -> Result<Local, String> {
                     unmeasured
                         .iter()
                         .filter_map(|refname| {
-                            let counts = git
+                            let counts = census
                                 .revision_divergence(repository, &base.oid, refname, cancellation)
                                 .ok()?;
                             Some((refname.clone(), counts))
@@ -535,7 +536,8 @@ pub(super) fn scan(input: Input<'_>) -> Result<Local, String> {
                     behind: comparison.behind,
                 }),
                 None => cached(&head.oid).or_else(|| {
-                    git.revision_divergence(repository, &base.oid, &head.oid, cancellation)
+                    census
+                        .revision_divergence(repository, &base.oid, &head.oid, cancellation)
                         .ok()
                 }),
             };
@@ -573,7 +575,7 @@ pub(super) fn scan(input: Input<'_>) -> Result<Local, String> {
             unreadable.insert(descendant.to_owned());
             return None;
         }
-        match git.is_ancestor(repository, ancestor, descendant, cancellation) {
+        match census.is_ancestor(repository, ancestor, descendant, cancellation) {
             Ok(contained) => {
                 reachable.insert(key, contained);
                 Some(contained)

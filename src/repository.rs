@@ -36,9 +36,8 @@ use std::{
     time::{Duration, Instant},
 };
 
-mod branch_census;
-pub use branch_census::{Divergence, RefTip};
 mod complete_inventory;
+mod default_branch;
 mod discard_checkout;
 use discard_checkout::DiscardCheckout;
 #[cfg(feature = "host")]
@@ -3572,6 +3571,24 @@ fn increment(value: &mut u32) -> Result<(), GitParseError> {
     Ok(())
 }
 
+/// `for-each-ref` ends every record with a newline that its fields cannot
+/// separate from a newline inside a worktree path, so each format ends in a
+/// NUL and records are split on the NUL-newline pair, which no path contains.
+pub fn nul_terminated_lines(output: &[u8]) -> impl Iterator<Item = &[u8]> {
+    let mut rest = output;
+    std::iter::from_fn(move || {
+        if rest.is_empty() {
+            return None;
+        }
+        let (record, remainder) = match rest.windows(2).position(|pair| pair == b"\0\n") {
+            Some(end) => (&rest[..end], &rest[end + 2..]),
+            None => (rest, &[][..]),
+        };
+        rest = remainder;
+        Some(record)
+    })
+}
+
 fn nul_fields<'a>(output: &'a [u8], format: &'static str) -> Result<Vec<&'a [u8]>, GitParseError> {
     if output.is_empty() {
         return Ok(Vec::new());
@@ -4090,11 +4107,64 @@ impl RepositoryService<SystemProcessExecutor> {
     }
 }
 
+/// A Git read with the same command environment and failure diagnostics as
+/// [`RepositoryService`]. Callers supply the query they own.
+pub struct GitQuery<'a, E> {
+    service: &'a RepositoryService<E>,
+    command: CommandSpec,
+}
+
+impl<E: ProcessExecutor> GitQuery<'_, E> {
+    /// Read only objects already present in a partial clone.
+    pub fn local_objects(mut self) -> Self {
+        self.command = self.command.env("GIT_NO_LAZY_FETCH", "1");
+        self
+    }
+
+    pub fn run(self, cancellation: &CancellationToken) -> Result<ProcessOutput, ProcessFailure> {
+        self.service.run_checked(&self.command, cancellation)
+    }
+
+    /// For Git predicates, exit status 1 means there was no match.
+    pub fn matching(
+        self,
+        cancellation: &CancellationToken,
+    ) -> Result<Option<ProcessOutput>, ProcessFailure> {
+        let output = self.service.run(&self.command, cancellation)?;
+        match output.exit_code {
+            Some(0) => Ok(Some(output)),
+            Some(1) => Ok(None),
+            _ => Err(git_failure(&self.command, output)),
+        }
+    }
+
+    pub fn parse<T>(
+        self,
+        cancellation: &CancellationToken,
+        parser: impl FnOnce(&[u8]) -> Result<T, GitParseError>,
+    ) -> Result<T, RepositoryError> {
+        let output = self.run(cancellation)?;
+        invalid_output(parser(&output.stdout), output)
+    }
+}
+
 impl<E: ProcessExecutor> RepositoryService<E> {
     pub fn new(git: impl Into<PathBuf>, executor: Arc<E>) -> Self {
         Self {
             git: git.into(),
             executor,
+        }
+    }
+
+    /// Construct a read without optional index locks or index refreshes.
+    pub fn query<I, S>(&self, repository: &Path, arguments: I) -> GitQuery<'_, E>
+    where
+        I: IntoIterator<Item = S>,
+        S: Into<OsString>,
+    {
+        GitQuery {
+            service: self,
+            command: self.git_read(repository, arguments),
         }
     }
 
