@@ -474,10 +474,19 @@ fn select_parked_terminals(
 fn activate_parked_terminals(
     host: &SharedHost,
     admission: Option<&crate::upgrade::recovery::ReadyAdmission>,
+    initialization_replay: Option<crate::upgrade::recovery::ParkedInitializationReplay>,
     mut installed: update_recovery::ParkedInstalledReady,
     mut serve_status: impl FnMut(std::time::Instant) -> io::Result<()>,
 ) -> Result<(), String> {
-    if let Some(admission) = admission {
+    if let Some(replay) = initialization_replay {
+        let proof = host
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .proof_handle();
+        replay
+            .begin_restore(&proof)
+            .map_err(|error| error.to_string())?;
+    } else if let Some(admission) = admission {
         admission
             .begin_workspace_restore()
             .map_err(|error| error.to_string())?;
@@ -1626,24 +1635,37 @@ pub fn run(mut admission: DaemonAdmission) -> Result<(), HostError> {
     #[cfg(target_os = "macos")]
     if let Some(parked) = parked_installed {
         let ready = ready_admission.take();
-        let activated = activate_parked_terminals(&host, ready.as_ref(), parked, |deadline| {
-            reap_finished(&mut clients);
-            match accept_client(
-                &listener,
-                &host,
-                &next_client_id,
-                &client_capacity,
-                &mut clients,
-                #[cfg(all(test, target_os = "linux"))]
-                fixture_user.as_ref(),
-            ) {
-                Err(error) if error.kind() == io::ErrorKind::WouldBlock => {
-                    daemon::wait_for_activity_until(&listener, Some(deadline), &[])
+        let initialization_replay = match cutover_checkpoint.as_mut() {
+            Some(crate::update::CutoverStartupCheckpoint::ParkedReady {
+                initialization_replay,
+                ..
+            }) => initialization_replay.take(),
+            _ => None,
+        };
+        let activated = activate_parked_terminals(
+            &host,
+            ready.as_ref(),
+            initialization_replay,
+            parked,
+            |deadline| {
+                reap_finished(&mut clients);
+                match accept_client(
+                    &listener,
+                    &host,
+                    &next_client_id,
+                    &client_capacity,
+                    &mut clients,
+                    #[cfg(all(test, target_os = "linux"))]
+                    fixture_user.as_ref(),
+                ) {
+                    Err(error) if error.kind() == io::ErrorKind::WouldBlock => {
+                        daemon::wait_for_activity_until(&listener, Some(deadline), &[])
+                    }
+                    Err(error) if error.kind() == io::ErrorKind::Interrupted => Ok(()),
+                    result => result,
                 }
-                Err(error) if error.kind() == io::ErrorKind::Interrupted => Ok(()),
-                result => result,
-            }
-        });
+            },
+        );
         let confirmed = activated.is_ok();
         {
             let mut state = host.lock().unwrap_or_else(|p| p.into_inner());
