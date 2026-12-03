@@ -2844,13 +2844,11 @@ impl Runtime {
 
     /// What a child's tab says beyond its name, as its tooltip and its
     /// accessible name: its state, its model and the task it was given.
-    /// `label` is its name as listed.
+    /// `label` is its name as listed, already cut short and numbered by
+    /// [`Self::child_label`], so it is used whole: cutting it again would drop
+    /// the number that tells two tabs of one name apart.
     pub(super) fn child_description(&self, agent: &chat::Subagent, label: &str) -> String {
-        let mut identity = format!(
-            "{} · {}",
-            Self::short_description(label, CHILD_LABEL_CHARS),
-            self.native_child_status(agent),
-        );
+        let mut identity = format!("{label} · {}", self.native_child_status(agent));
         if let Some(model) = Self::child_model(agent) {
             identity.push_str(" · ");
             identity.push_str(&model);

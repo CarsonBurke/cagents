@@ -1542,6 +1542,58 @@ mod tests {
         );
     }
 
+    /// #5351: two unnamed children whose tasks read alike past what a tab's
+    /// name keeps are told apart by number, and that number stays in each
+    /// tab's accessible name, after a bounded preview of the task.
+    #[test]
+    fn namesake_tabs_keep_their_number_in_their_accessible_names() {
+        use chat::ToolStatus::Running;
+        let (mut runtime, _handle) = super::super::view::prepared_runtime_for_test(&[]);
+        let opening = "Audit-the-release-checklist-and-confirm-every-signed-artifact-matches-its-manifest-entry";
+        assert!(opening.chars().count() > super::super::view::CHILD_LABEL_CHARS);
+        let task = |ending: &str| chat::Subagent {
+            description: format!("{opening} then {ending}"),
+            ..named("", "", Running, false)
+        };
+        std::sync::Arc::make_mut(&mut runtime.snapshot).subagents = vec![
+            chat::Subagent {
+                id: "first".into(),
+                ..task("report the mismatches")
+            },
+            chat::Subagent {
+                id: "second".into(),
+                ..task("fix the mismatches")
+            },
+        ];
+        runtime.child_ordinals.observe(&runtime.snapshot.subagents);
+        let tabs = mounted_tabs(&runtime);
+        let [(_, first), (_, second)] = tabs.as_slice() else {
+            panic!("two subagent tabs: {tabs:?}");
+        };
+        assert_ne!(first, second, "namesakes need distinct accessible names");
+        let preview: String = opening
+            .chars()
+            .take(super::super::view::CHILD_LABEL_CHARS)
+            .collect();
+        assert!(
+            second.starts_with(&format!("{preview}… 2 · Working")),
+            "{second}"
+        );
+        assert!(
+            first.starts_with(&format!("{preview}… · Working")),
+            "{first}"
+        );
+        // The preview stays bounded: neither name carries the whole task as
+        // its name.
+        for name in [first, second] {
+            let (shown, _) = name.split_once(" · ").unwrap();
+            assert!(
+                shown.chars().count() <= super::super::view::CHILD_LABEL_CHARS + 3,
+                "{shown}"
+            );
+        }
+    }
+
     /// The chooser, as drawn, sends a letter typed on one of its rows to its
     /// own search (#5618).
     #[test]
