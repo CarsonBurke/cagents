@@ -231,6 +231,20 @@ impl<'buffer> Edit<'buffer> for Editor<'buffer> {
     fn delete_range(&mut self, start: Cursor, end: Cursor) {
         let record = self.change.is_some();
         let change_item = self.with_buffer_mut(|buffer| {
+            let first = &mut buffer.lines[start.line];
+            if start.line == end.line && first.has_uniform_attrs() {
+                let range = start.index..end.index;
+                let change = record.then(|| ChangeItem {
+                    start,
+                    end,
+                    text: first.text()[range.clone()].to_string(),
+                    breaks: Vec::new(),
+                    insert: false,
+                });
+                first.replace_uniform_range(range, "");
+                return change;
+            }
+
             // Delete the selection from the last line, keeping the part after it
             let end_line_opt =
                 (end.line > start.line).then(|| buffer.lines[end.line].split_off(end.index));
@@ -351,6 +365,19 @@ impl<'buffer> Edit<'buffer> for Editor<'buffer> {
 
             let line: &mut BufferLine = &mut buffer.lines[cursor.line];
             let insert_line = cursor.line + 1;
+
+            if attrs_list.is_none() && line.has_uniform_attrs() && !data.contains(['\r', '\n']) {
+                line.replace_uniform_range(cursor.index..cursor.index, data);
+                cursor.index += data.len();
+                let change = record.then(|| ChangeItem {
+                    start,
+                    end: cursor,
+                    text: data.to_string(),
+                    breaks: Vec::new(),
+                    insert: true,
+                });
+                return (cursor, change);
+            }
 
             // Collect text after insertion as a line
             let after: BufferLine = line.split_off(cursor.index);

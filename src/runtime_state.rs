@@ -87,20 +87,4 @@ mod tests {
         assert_eq!(begin_panic_report(), Some(false));
         finish_panic_report();
     }
-
-    #[cfg(feature = "integrated-browser")]
-    #[test]
-    fn browser_self_shutdown_guard_is_owned_by_its_thread() {
-        assert!(!on_browser_engine_thread());
-        enter_browser_engine_thread();
-        assert!(on_browser_engine_thread());
-        std::thread::spawn(|| {
-            assert!(!on_browser_engine_thread());
-            enter_browser_engine_thread();
-            assert!(on_browser_engine_thread());
-        })
-        .join()
-        .unwrap();
-        assert!(on_browser_engine_thread());
-    }
 }

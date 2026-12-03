@@ -1348,6 +1348,7 @@ version = "0.0.0"
 dependencies = [
  "base64 0.22.1",
  "cagents",
+ "cagents-fixture-workspace",
  "crossbeam-channel",
  "jiff",
  "libc",
@@ -1411,6 +1412,20 @@ dependencies = [
 ]
 
 [[package]]
+name = "cagents-fixture-workspace"
+version = "0.0.0"
+dependencies = [
+ "cagents",
+ "libc",
+ "serde",
+ "serde_json",
+ "sha2 0.10.9",
+ "tempfile",
+ "url",
+ "uuid",
+]
+
+[[package]]
 name = "cagents-git-watch"
 version = "0.0.0"
 dependencies = [
@@ -1426,6 +1441,7 @@ dependencies = [
  "ashpd 0.12.3",
  "cagents",
  "cagents-chat-host",
+ "cagents-fixture-workspace",
  "cagents-git-watch",
  "cagents-terminal-host",
  "clap",
@@ -1517,6 +1533,7 @@ dependencies = [
  "cagents-browser",
  "cagents-browser-import",
  "cagents-dictate",
+ "cagents-fixture-workspace",
  "cagents-git-watch",
  "cagents-ui-composer",
  "cagents-ui-kit",

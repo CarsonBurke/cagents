@@ -3,9 +3,11 @@
 //! Use bundled fonts and an empty database so host font installation and
 //! fallback order cannot change the word boundaries under test.
 use cosmic_text::{
-    fontdb, Attrs, AttrsList, Ellipsize, EllipsizeHeightLimit, Family, FontSystem, Hinting,
-    LayoutLine, ShapeBuffer, ShapeLine, Shaping, Wrap,
+    fontdb, Action, Attrs, AttrsList, Buffer, Cursor, Edit, Editor, Ellipsize,
+    EllipsizeHeightLimit, Family, FontSystem, Hinting, LayoutLine, Metrics, ShapeBuffer, ShapeLine,
+    Shaping, Wrap,
 };
+use std::ops::Range;
 
 fn font_system() -> FontSystem {
     let mut db = fontdb::Database::new();
@@ -30,6 +32,190 @@ fn layout(line: &ShapeLine, width: f32, wrap: Wrap, ellipsize: Ellipsize) -> Vec
         Hinting::Disabled,
     );
     lines
+}
+
+fn wrapped_editor(text: &str) -> Editor<'static> {
+    let mut buffer = Buffer::new_empty(Metrics::new(14.0, 20.0));
+    buffer.set_size(Some(660.0), Some(180.0));
+    buffer.set_text(
+        text,
+        &Attrs::new().family(Family::Name("Open Sans")),
+        Shaping::Advanced,
+        None,
+    );
+    Editor::new(buffer)
+}
+
+fn json_draft(records: usize) -> String {
+    use std::fmt::Write as _;
+
+    let mut text = String::from("[");
+    for id in 0..records {
+        if id != 0 {
+            text.push(',');
+        }
+        write!(
+            text,
+            r#"{{"id":{id},"status":"ready","value":"config-abcd1234"}}"#,
+        )
+        .unwrap();
+    }
+    text.push(']');
+    text
+}
+
+/// Headless version of the long wrapped composer edit in cagents #5200.
+#[test]
+#[ignore = "performance measurement; run with --release --ignored --nocapture"]
+fn measure_small_edits_to_a_wrapped_json_draft() {
+    use std::time::{Duration, Instant};
+
+    fn summary(samples: &mut [Duration]) -> (f64, f64, f64) {
+        samples.sort_unstable();
+        let milliseconds = |duration: Duration| duration.as_secs_f64() * 1_000.0;
+        (
+            milliseconds((samples[samples.len() / 2 - 1] + samples[samples.len() / 2]) / 2),
+            milliseconds(samples[0]),
+            milliseconds(samples[samples.len() - 1]),
+        )
+    }
+
+    let text = json_draft(4_000);
+    let mut fonts = font_system();
+    let actions = [
+        Action::Insert('x'),
+        Action::Insert('y'),
+        Action::Insert('z'),
+        Action::Backspace,
+        Action::Backspace,
+        Action::Backspace,
+    ];
+    let cases = [
+        ("long JSON", text.as_str()),
+        (
+            "short ASCII",
+            "Show how to compare the old and new output without truncating either version.",
+        ),
+        (
+            "short Unicode",
+            "Compare café and cafe\u{301} with the sample Hebrew label שָׁלוֹם.",
+        ),
+    ];
+    for (label, text) in cases {
+        for (position, offset) in [("start", 0), ("end", text.len())] {
+            let mut editor = wrapped_editor(text);
+            editor.set_cursor(Cursor::new(0, offset));
+            editor.shape_as_needed(&mut fonts, false);
+
+            let mut total = Vec::with_capacity(actions.len() * 2);
+            let mut shaping = Vec::with_capacity(actions.len() * 2);
+            for action in actions.into_iter().cycle().take(actions.len() * 2) {
+                let start = Instant::now();
+                editor.action(&mut fonts, action);
+                let shape_start = Instant::now();
+                editor.with_buffer_mut(|buffer| {
+                    let line = buffer.line_shape(&mut fonts, 0).unwrap();
+                    std::hint::black_box(line);
+                });
+                shaping.push(shape_start.elapsed());
+                editor.shape_as_needed(&mut fonts, false);
+                total.push(start.elapsed());
+            }
+            editor.with_buffer(|buffer| assert_eq!(buffer.lines[0].text(), text));
+            let (total_p50, total_min, total_max) = summary(&mut total);
+            let (shape_p50, shape_min, shape_max) = summary(&mut shaping);
+            eprintln!(
+                "{label}, {} bytes, {position}: total {total_p50:.3} ms ({total_min:.3}–{total_max:.3}), shape {shape_p50:.3} ms ({shape_min:.3}–{shape_max:.3})",
+                text.len(),
+            );
+        }
+    }
+}
+
+fn replace_editor_text(
+    editor: &mut Editor<'_>,
+    expected: &mut String,
+    range: Range<usize>,
+    replacement: &str,
+) {
+    editor.start_change();
+    editor.delete_range(Cursor::new(0, range.start), Cursor::new(0, range.end));
+    let cursor = editor.insert_at(Cursor::new(0, range.start), replacement, None);
+    assert!(editor.finish_change().is_some());
+    editor.set_cursor(cursor);
+    expected.replace_range(range, replacement);
+}
+
+fn assert_same_editor_layout(
+    fonts: &mut FontSystem,
+    edited: &mut Editor<'_>,
+    text: &str,
+    width: f32,
+) {
+    let cursor = edited.cursor();
+    let mut rebuilt = wrapped_editor(text);
+    rebuilt.set_cursor(cursor);
+    edited.with_buffer_mut(|buffer| buffer.set_size(Some(width), Some(180.0)));
+    rebuilt.with_buffer_mut(|buffer| buffer.set_size(Some(width), Some(180.0)));
+    edited.shape_as_needed(fonts, false);
+    rebuilt.shape_as_needed(fonts, false);
+    edited.with_buffer_mut(|actual| {
+        rebuilt.with_buffer_mut(|expected| {
+            assert_eq!(actual.lines[0].text(), expected.lines[0].text());
+            assert_eq!(actual.lines[0].ending(), expected.lines[0].ending());
+            assert_eq!(
+                actual.layout_cursor(fonts, cursor),
+                expected.layout_cursor(fonts, cursor)
+            );
+            let actual = actual.line_layout(fonts, 0).unwrap();
+            let expected = expected.line_layout(fonts, 0).unwrap();
+            assert_eq!(actual.len(), expected.len());
+            for (a, e) in actual.iter().zip(expected) {
+                assert_eq!(
+                    (a.w, a.max_ascent, a.max_descent, a.line_height_opt),
+                    (e.w, e.max_ascent, e.max_descent, e.line_height_opt)
+                );
+                assert_eq!(a.decorations, e.decorations);
+                assert_eq!(a.glyphs.len(), e.glyphs.len());
+                for (a, e) in a.glyphs.iter().zip(&e.glyphs) {
+                    assert_eq!(
+                        (a.start, a.end, a.font_id, a.glyph_id, a.level),
+                        (e.start, e.end, e.font_id, e.glyph_id, e.level)
+                    );
+                    assert_eq!(
+                        [a.x, a.y, a.w, a.x_offset, a.y_offset, a.font_size],
+                        [e.x, e.y, e.w, e.x_offset, e.y_offset, e.font_size]
+                    );
+                }
+            }
+        });
+    });
+}
+
+#[test]
+fn wrapped_editor_edits_match_reshaping_from_fresh_text() {
+    let mut fonts = font_system();
+    let mut text = format!("ffiAV-{}\r\nAnother line", json_draft(320));
+    let mut editor = wrapped_editor(&text);
+    editor.shape_as_needed(&mut fonts, false);
+
+    replace_editor_text(&mut editor, &mut text, 1..3, "TI");
+    let end = text.find('\r').unwrap();
+    replace_editor_text(&mut editor, &mut text, end..end, "more");
+    assert_same_editor_layout(&mut fonts, &mut editor, &text, 660.0);
+
+    let config = text.find("config").unwrap();
+    replace_editor_text(&mut editor, &mut text, config..config + 3, "ff");
+    assert_same_editor_layout(&mut fonts, &mut editor, &text, 311.0);
+
+    replace_editor_text(&mut editor, &mut text, 0..0, "e\u{301} ד\t");
+    assert_same_editor_layout(&mut fonts, &mut editor, &text, 311.0);
+
+    let mut text = "ffiAAVV".repeat(2_500);
+    let mut editor = wrapped_editor(&text);
+    editor.shape_as_needed(&mut fonts, false);
+    replace_editor_text(&mut editor, &mut text, 4..6, "fi");
+    assert_same_editor_layout(&mut fonts, &mut editor, &text, 660.0);
 }
 
 #[test]

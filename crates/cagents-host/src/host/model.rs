@@ -514,16 +514,7 @@ impl Registry {
             .unchecked_transaction()
             .map_err(|error| error.to_string())?;
         let model = self.model_snapshot()?;
-        let closed = self
-            .db
-            .prepare_cached("SELECT DISTINCT pane FROM retired_panes WHERE pane NOT IN (SELECT id FROM panes) ORDER BY pane")
-            .map_err(|error| error.to_string())?
-            .query_map([], |row| row.get::<_, String>(0))
-            .and_then(Iterator::collect::<rusqlite::Result<Vec<_>>>)
-            .map_err(|error| error.to_string())?
-            .into_iter()
-            .map(|id| id.parse().map_err(|error: uuid::Error| error.to_string()))
-            .collect::<Result<Vec<_>, _>>()?;
+        let closed = views::store::closed_pane_ids(&snapshot)?;
         snapshot.commit().map_err(|error| error.to_string())?;
         Ok((model, closed))
     }

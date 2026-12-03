@@ -30,6 +30,10 @@ use std::{
     sync::{Arc, Mutex},
 };
 
+mod antigravity;
+mod json_lines;
+mod muse;
+
 /// The shortest handle accepted, as for messages.
 const MIN_HANDLE: usize = 4;
 /// Provider history pages read for one reply before it stops with a cursor.
@@ -464,6 +468,7 @@ pub(super) fn source(
     }
     // A terminal's recipe can leave HOME to the environment it inherited.
     if !launch.recipe.environment.contains_key("HOME")
+        && (!launch.provider.speaks_acp() || !launch.recipe.unset_environment.contains("HOME"))
         && let Some(home) = std::env::var_os("HOME").and_then(|home| home.into_string().ok())
     {
         launch.recipe.environment.insert("HOME".into(), home);
@@ -494,16 +499,73 @@ impl Source {
                 crate::agent::codex_archived_rollout(&root, id).map_err(|_| error)
             }),
             Provider::Omp => Err("Reading an Omp conversation is not supported yet".into()),
-            Provider::Antigravity | Provider::Muse => Err(format!(
-                "Reading {} conversations is not supported yet",
-                self.launch.provider.label()
-            )),
+            Provider::Antigravity | Provider::Muse => {
+                Err("This provider's history is read from its event log".into())
+            }
         }
     }
 
     /// When the provider last saved this conversation, in Unix milliseconds.
     pub(super) fn modified(&self) -> Option<u64> {
         modified(&std::fs::metadata(self.path().ok()?).ok()?)
+    }
+
+    fn acp_log(&self) -> Result<std::fs::File, String> {
+        let id = self
+            .launch
+            .session_id
+            .as_deref()
+            .ok_or("The conversation has no saved history yet")?;
+        let provider = self.launch.provider;
+        let recipe = &self.launch.recipe;
+        let directory = provider
+            .session_root(recipe)
+            .or_else(|| {
+                // Muse can save sessions in an explicit data directory
+                // even on a launch with no HOME.
+                if provider != Provider::Muse {
+                    return None;
+                }
+                let data = std::path::Path::new(recipe.environment.get("XDG_DATA_HOME")?);
+                data.is_absolute().then(|| data.join("muse"))
+            })
+            .ok_or("Cannot locate the provider's history")?;
+        let directory = directory
+            .canonicalize()
+            .map_err(|error| error.to_string())?;
+        let root = crate::fs_safety::Root::open(&directory).map_err(|error| error.to_string())?;
+        match provider {
+            Provider::Antigravity => antigravity::open(&root, id),
+            Provider::Muse => muse::open(&root, id),
+            _ => unreachable!("only ACP sessions use an event log here"),
+        }
+    }
+
+    fn acp_page(
+        &self,
+        query: &Query,
+        recognize: impl Fn(&Item) -> Option<Item>,
+    ) -> Result<(Option<u64>, Entries), String> {
+        // Antigravity can rewrite its log during compaction. Retry a read
+        // if that writer changed the file we were reading. Muse appends,
+        // so it can advance past our opening length without a retry.
+        for _ in 0..2 {
+            let file = self.acp_log()?;
+            let metadata = file.metadata().map_err(|error| error.to_string())?;
+            let decoder = match self.launch.provider {
+                Provider::Antigravity => json_lines::Decoder::Antigravity,
+                Provider::Muse => json_lines::Decoder::Muse(muse::Decoder::new(
+                    self.launch.session_id.as_deref().unwrap_or_default(),
+                )),
+                _ => unreachable!("only ACP sessions use an event log here"),
+            };
+            let mut history = json_lines::Log::new(file, &metadata, decoder)?;
+            let entries = page(&mut history, query, &recognize);
+            if self.launch.provider == Provider::Muse || history.has_revision(&metadata) {
+                return Ok((modified(&metadata), entries?));
+            }
+        }
+        Err("Antigravity's saved transcript changed during the read. Try again.".into())
     }
 
     fn page(
@@ -518,6 +580,9 @@ impl Source {
                 at,
                 page(&mut Claude::open(&self.launch)?, query, recognize)?,
             ));
+        }
+        if matches!(self.launch.provider, Provider::Antigravity | Provider::Muse) {
+            return self.acp_page(query, recognize);
         }
         let rollout = Rollout::open(&self.path()?)?;
         let at = modified(rollout.metadata());

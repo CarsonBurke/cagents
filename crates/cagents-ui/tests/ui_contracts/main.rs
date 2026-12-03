@@ -3,6 +3,8 @@
 //! contract.
 
 mod browser_capability_contract;
+#[cfg(feature = "integrated-browser")]
+mod browser_engine_thread;
 mod dropdown_keyboard;
 mod native_accessibility_button_routing;
 mod session_restore_contract;

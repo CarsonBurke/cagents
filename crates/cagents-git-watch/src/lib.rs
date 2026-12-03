@@ -1648,13 +1648,13 @@ impl Monitor {
     }
 
     #[cfg(feature = "test-support")]
-    pub fn pending_coverage_for_test(&self, id: ProjectId) -> Option<bool> {
+    pub fn pending_registration_for_test(&self, id: ProjectId) -> Option<(bool, Option<String>)> {
         self.pending
             .lock()
             .unwrap_or_else(|p| p.into_inner())
             .changes
             .get(&id)
-            .and_then(|change| change.coverage)
+            .and_then(|change| Some((change.coverage?, change.error.clone())))
     }
 
     fn with_watcher<W: Watcher + Send + 'static>(
