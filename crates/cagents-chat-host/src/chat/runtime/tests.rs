@@ -1,3 +1,4 @@
+mod acp_queue_custody;
 mod login_recovery;
 
 #[test]
