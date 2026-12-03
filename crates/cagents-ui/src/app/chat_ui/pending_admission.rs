@@ -15,6 +15,8 @@ pub(in crate::app) fn same_conversation(a: &chat::Session, b: &chat::Session) ->
 struct DraftOffsets {
     caret: usize,
     anchor: Option<usize>,
+    /// Native boundaries a whole-string paste could merge with their neighbors.
+    line_splits: Vec<usize>,
 }
 
 impl DraftOffsets {
@@ -23,16 +25,24 @@ impl DraftOffsets {
         text: &crate::editor_history::Excerpt,
     ) -> Option<Self> {
         let cursor = composer.selection_span();
+        let line_splits = (1..composer.line_count())
+            .filter_map(|line| text.offset(text_editor::Position { line, column: 0 }))
+            .filter(|&offset| needs_split(text.text(), offset))
+            .collect();
         Some(Self {
             caret: text.offset(cursor.position)?,
             anchor: match cursor.selection {
                 Some(anchor) => Some(text.offset(anchor)?),
                 None => None,
             },
+            line_splits,
         })
     }
 
-    fn shift_for_insert(&mut self, at: usize, bytes: usize, old_len: usize) {
+    fn shift_for_insert(&mut self, at: usize, bytes: usize, draft: &str) {
+        if bytes == 0 {
+            return;
+        }
         // A selection's earlier endpoint stays with the following text. Its
         // later endpoint stays with the preceding text.
         let shift = |point, follows| {
@@ -45,9 +55,25 @@ impl DraftOffsets {
         let caret = self.caret;
         self.caret = shift(
             caret,
-            self.anchor.map_or(at < old_len, |anchor| caret < anchor),
+            self.anchor
+                .map_or(at < draft.len() - bytes, |anchor| caret < anchor),
         );
         self.anchor = self.anchor.map(|anchor| shift(anchor, anchor < caret));
+
+        for split in &mut self.line_splits {
+            if *split >= at {
+                *split += bytes;
+            }
+        }
+        // The insertion may also put opposite endings from different chunks
+        // next to each other at either of its joins.
+        self.line_splits
+            .retain(|&offset| needs_split(draft, offset));
+        self.line_splits.extend(
+            [at, at + bytes]
+                .into_iter()
+                .filter(|&offset| needs_split(draft, offset)),
+        );
     }
 
     fn cursor(&self, text: &crate::editor_history::Excerpt) -> Option<text_editor::Cursor> {
@@ -65,44 +91,45 @@ impl DraftOffsets {
         })
     }
 
-    fn restore(&self, composer: &mut text_editor::Content, text: &crate::editor_history::Excerpt) {
-        if let Some(cursor) = self.cursor(text) {
+    fn restore(
+        mut self,
+        composer: &mut text_editor::Content,
+        text: &crate::editor_history::Excerpt,
+    ) {
+        let holds_splits = |text: &crate::editor_history::Excerpt, splits: &[usize]| {
+            splits
+                .iter()
+                .all(|&offset| text.offset(text.position(offset)) == Some(offset))
+        };
+        if let Some(cursor) = self.cursor(text)
+            && holds_splits(text, &self.line_splits)
+        {
             attachment_draft::move_to(composer, cursor);
             return;
         }
-
-        // Whole-string parsing can merge adjacent CR and LF into one ending.
-        // Once either endpoint needs a split, check both: splitting one can
-        // pair different breaks at the other endpoint when parsing the rest.
         let raw = text.text();
-        let mut offsets = [self.caret, self.anchor.unwrap_or(self.caret)];
-        offsets.sort_unstable();
-        let mut cuts = offsets.into_iter().filter(|&offset| {
-            offset > 0
-                && offset < raw.len()
-                && matches!(&raw.as_bytes()[offset - 1..=offset], b"\r\n" | b"\n\r")
-        });
-        let Some(mut start) = cuts.next() else {
+        if self.line_splits.is_empty() {
             return;
-        };
-        let mut rebuilt = text_editor::Content::with_text(&raw[..start]);
-        rebuilt.perform(text_editor::Action::Move(text_editor::Motion::DocumentEnd));
-        for end in cuts.chain(std::iter::once(raw.len())) {
-            if end > start {
-                rebuilt.perform(text_editor::Action::Edit(text_editor::Edit::Paste(
-                    Arc::new(raw[start..end].to_owned()),
-                )));
-            }
-            start = end;
         }
+        self.line_splits.sort_unstable();
+        self.line_splits.dedup();
+        let mut rebuilt = text_editor::Content::new();
+        attachment_draft::paste_chunks(&mut rebuilt, raw, &self.line_splits);
         let rebuilt_text = editor_text(&rebuilt);
         if rebuilt_text.text() == raw
+            && holds_splits(&rebuilt_text, &self.line_splits)
             && let Some(cursor) = self.cursor(&rebuilt_text)
         {
             attachment_draft::move_to(&mut rebuilt, cursor);
             *composer = rebuilt;
         }
     }
+}
+
+fn needs_split(text: &str, offset: usize) -> bool {
+    offset > 0
+        && offset < text.len()
+        && matches!(&text.as_bytes()[offset - 1..=offset], b"\r\n" | b"\n\r")
 }
 
 fn editor_text(composer: &text_editor::Content) -> crate::editor_history::Excerpt {
@@ -127,7 +154,7 @@ pub(super) fn keep_selection_after_insert(
         && after.text().get(at + inserted_bytes..) == Some(suffix)
         && let Some(mut offsets) = DraftOffsets::from_editor(old, &before)
     {
-        offsets.shift_for_insert(at, inserted_bytes, before.text().len());
+        offsets.shift_for_insert(at, inserted_bytes, after.text());
         offsets.restore(new, &after);
     }
 }
@@ -152,7 +179,7 @@ impl RecoveredDraftSelection {
             return None;
         }
         let mut offsets = DraftOffsets::from_editor(composer, &text)?;
-        offsets.shift_for_insert(0, prefix.len(), text.text().len());
+        offsets.shift_for_insert(0, prefix.len(), draft);
         Some(Self {
             terminal: canonical.id,
             provider: canonical.launch.provider,
@@ -191,7 +218,7 @@ impl RecoveredDraftSelection {
         {
             return None;
         }
-        self.offsets.shift_for_insert(0, prefix.len(), before.len());
+        self.offsets.shift_for_insert(0, prefix.len(), after);
         self.text_digest = Self::digest(after);
         Some(self)
     }
@@ -827,6 +854,13 @@ mod tests {
         assert_eq!(rebuilt.cursor(), cursor);
         assert_eq!(rebuilt.selection(), original.selection());
         assert_eq!(editor_text(&rebuilt).text(), original_text.text());
+
+        let queued = format!("returned\n{}", original_text.text());
+        let mut combined = text_editor::Content::with_text(&queued);
+        keep_selection_after_insert(&original, &mut combined, 0);
+        assert_eq!(combined.selection(), original.selection());
+        assert_eq!(combined.cursor().position.line, 3);
+        assert_eq!(editor_text(&combined).text(), queued);
     }
 
     #[test]
@@ -837,6 +871,7 @@ mod tests {
         let offsets = DraftOffsets {
             caret: 3,
             anchor: Some(2),
+            line_splits: vec![2, 3],
         };
         assert!(offsets.cursor(&text).is_none());
         offsets.restore(&mut composer, &text);
