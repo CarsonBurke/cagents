@@ -18,6 +18,7 @@ pub struct ChannelBinding {
     pub checkout: Option<PathBuf>,
     /// A named checkout that is missing opens from the primary directory.
     pub checkout_listed: bool,
+    pub checkout_birth: Option<i64>,
 }
 
 /// The destination seen by a click, keyboard choice, or frozen switcher row.
@@ -408,6 +409,7 @@ mod tests {
                     },
                     checkout: Some("/project/old".into()),
                     checkout_listed: true,
+                    checkout_birth: None,
                 }),
         );
         let mut model = SidebarModel::default();
@@ -427,6 +429,24 @@ mod tests {
             .unwrap()
             .destination();
         assert!(remapped.resolve(&model).is_some());
+        let binding = model.projects[0].channels[0]
+            .navigation_binding
+            .as_mut()
+            .unwrap();
+        binding.checkout_birth = Some(20);
+        let observed = Current::find(&model, SelectionRow::Channel(channel_id))
+            .unwrap()
+            .destination();
+        model.projects[0].channels[0]
+            .navigation_binding
+            .as_mut()
+            .unwrap()
+            .checkout_birth = Some(25);
+        assert!(observed.resolve(&model).is_none());
+        let remapped = Current::find(&model, SelectionRow::Channel(channel_id))
+            .unwrap()
+            .destination();
+
         model.projects[0].channels[0]
             .navigation_binding
             .as_mut()

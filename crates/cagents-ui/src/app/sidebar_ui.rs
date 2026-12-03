@@ -26,6 +26,7 @@ struct LinkedCheckout {
     repository: PathBuf,
     checkout: PathBuf,
     was_listed: bool,
+    birth: Option<i64>,
 }
 
 impl OpenRow {
@@ -48,6 +49,7 @@ impl OpenRow {
                         repository: project.repository.clone(),
                         checkout: binding.checkout.clone()?,
                         was_listed: binding.checkout_listed,
+                        birth: binding.checkout_birth,
                     })
                 }),
             },
@@ -215,6 +217,12 @@ impl Cagents {
         let Some(directory) = self.channel_directory(id) else {
             return false;
         };
+        if expected
+            .birth
+            .is_some_and(|birth| !Self::matches_checkout_birth(&directory, birth))
+        {
+            return false;
+        }
         canonical_repository(&expected.repository)
             .and_then(|repository| canonical_checkout(&repository, &directory))
             .is_ok_and(|checkout| checkout.as_ref() == Some(&expected.checkout))

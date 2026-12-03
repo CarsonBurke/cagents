@@ -126,7 +126,7 @@ impl Cagents {
         };
         if let Some(birth) = expected.as_ref().and_then(|expected| expected.birth)
             && !crate::device::is_remote()
-            && !matches_checkout_birth(&root, birth)
+            && !Self::matches_checkout_birth(&root, birth)
         {
             return (false, Task::none());
         }
@@ -244,6 +244,14 @@ impl Cagents {
             Err(_) => return None,
         };
         Some((project.id, checkout))
+    }
+
+    pub(in crate::app) fn matches_checkout_birth(path: &Path, expected: i64) -> bool {
+        use std::io::ErrorKind;
+        match std::fs::metadata(path) {
+            Ok(metadata) => crate::repository::worktree_birth_time(&metadata) == Some(expected),
+            Err(error) => matches!(error.kind(), ErrorKind::NotFound | ErrorKind::NotADirectory),
+        }
     }
 
     /// Resolves a legacy strip whose worktree row disappeared before startup.
@@ -393,14 +401,6 @@ impl Cagents {
     }
 }
 
-fn matches_checkout_birth(path: &Path, expected: i64) -> bool {
-    use std::io::ErrorKind;
-    match std::fs::metadata(path) {
-        Ok(metadata) => crate::repository::worktree_birth_time(&metadata) == Some(expected),
-        Err(error) => matches!(error.kind(), ErrorKind::NotFound | ErrorKind::NotADirectory),
-    }
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -436,9 +436,9 @@ mod tests {
         assert!(status.success(), "git {arguments:?}");
     }
 
-    fn observed_birth(path: &Path) -> i64 {
+    fn observed_birth(path: &Path) -> Option<i64> {
         let metadata = std::fs::metadata(path).unwrap();
-        crate::repository::worktree_birth_time(&metadata).expect("fixture filesystem birth time")
+        crate::repository::worktree_birth_time(&metadata)
     }
 
     fn record_birth(row: &mut SidebarWorktree, birth: Option<i64>) {
@@ -627,6 +627,10 @@ mod tests {
                 );
             }
             let original_birth = observed_birth(fixture.linked.path());
+            if listed && original_birth.is_none() {
+                eprintln!("skipping positive alias rebind: no filesystem birth time");
+                continue;
+            }
             let project = &mut fixture.app.sidebar_model.projects[0];
             let row = project
                 .worktrees
@@ -634,7 +638,7 @@ mod tests {
                 .find(|row| row.id == fixture.linked_id)
                 .unwrap();
             row.path = posted.clone();
-            record_birth(row, Some(original_birth));
+            record_birth(row, original_birth);
             let registered = if listed {
                 project.worktrees.push(SidebarWorktree::from_durable(
                     other_id,
@@ -673,7 +677,10 @@ mod tests {
 
             if let Some(channel) = registered {
                 let next_birth = observed_birth(&other_path);
-                assert_ne!(original_birth, next_birth);
+                if next_birth.is_none() || next_birth == original_birth {
+                    eprintln!("skipping positive alias rebind: no distinct filesystem birth time");
+                    continue;
+                }
                 let project = &mut fixture.app.sidebar_model.projects[0];
                 project.worktrees.retain(|row| row.id != other_id);
                 let row = project
@@ -690,7 +697,7 @@ mod tests {
                     .find(|row| row.id == fixture.linked_id)
                     .unwrap();
                 row.branch = Some("other".into());
-                record_birth(row, Some(next_birth));
+                record_birth(row, next_birth);
                 drop(fixture.app.update(Message::Sidebar(queued)));
                 assert_eq!(fixture.app.active_workspace, previous);
 
@@ -771,28 +778,34 @@ mod tests {
     }
 
     #[test]
-    fn a_queued_worktree_open_rejects_a_recreated_git_checkout_at_the_same_path() {
-        use crate::sidebar::navigation::{Activation, Current};
+    fn a_queued_checkout_open_rejects_a_recreated_git_checkout_at_the_same_path() {
+        use super::super::super::palette_ui::{Action, MessageBox};
+        use crate::sidebar::{
+            SelectionRow,
+            navigation::{Activation, Current},
+        };
+
         let mut fixture = fixture();
-        let checkout = fixture.linked.path();
-        let original_birth = observed_birth(checkout);
-        let row = fixture.app.sidebar_model.projects[0]
+        let Some(original_birth) = observed_birth(fixture.linked.path()) else {
+            eprintln!("skipping recreated checkout: no filesystem birth time");
+            return;
+        };
+        let checkout = fixture.linked.path().to_owned();
+        let row = SelectionRow::Worktree(fixture.project, fixture.linked_id);
+        let listed = fixture.app.sidebar_model.projects[0]
             .worktrees
             .iter_mut()
-            .find(|row| row.id == fixture.linked_id)
+            .find(|entry| entry.id == fixture.linked_id)
             .unwrap();
-        record_birth(row, Some(original_birth));
-        let click = |app: &Cagents| {
-            let project = app.sidebar_model.project(fixture.project).unwrap();
-            let row = project
-                .worktrees
-                .iter()
-                .find(|row| row.id == fixture.linked_id)
-                .unwrap();
-            SidebarAction::ActivateRow(Activation::open(Current::Worktree(project, row)))
+        record_birth(listed, Some(original_birth));
+        let channel = fixture.channel(1, Some(&checkout));
+        let activate = |app: &Cagents, row| {
+            let current = Current::find(&app.sidebar_model, row).unwrap();
+            Message::Sidebar(SidebarAction::ActivateRow(Activation::open(current)))
         };
-        let queued = click(&fixture.app);
-        let old_workspace = fixture.app.active_workspace.clone();
+        let worktree_click = activate(&fixture.app, row);
+        let channel_click = activate(&fixture.app, SelectionRow::Channel(channel));
+        let before = fixture.app.active_workspace.clone();
 
         git(
             fixture.main.path(),
@@ -809,21 +822,55 @@ mod tests {
                 checkout.to_str().unwrap(),
             ],
         );
-        let new_birth = observed_birth(checkout);
-        assert_ne!(new_birth, original_birth);
-        drop(fixture.app.update(Message::Sidebar(queued)));
-        assert_eq!(fixture.app.active_workspace, old_workspace);
-        assert!(fixture.app.durable.active_channel.is_none());
+        let Some(new_birth) = observed_birth(&checkout).filter(|birth| *birth != original_birth)
+        else {
+            eprintln!("skipping recreated checkout: no distinct filesystem birth time");
+            return;
+        };
+        eprintln!("recreated checkout birth changed from {original_birth} to {new_birth}");
+        for click in [worktree_click, channel_click.clone()] {
+            drop(fixture.app.update(click));
+            assert_eq!(fixture.app.active_workspace, before);
+            assert!(fixture.app.durable.active_channel.is_none());
+        }
+        let query = "#Channel 1";
+        drop(
+            fixture
+                .app
+                .update(Message::Palette(Action::Query(query.into()))),
+        );
+        let recents = fixture.app.settings.palette_recents.clone();
+        for selection in [
+            Action::Run(MessageBox(Box::new(channel_click))),
+            Action::Submit,
+        ] {
+            drop(fixture.app.update(Message::Palette(selection)));
+            assert_eq!(fixture.app.active_workspace, before);
+            assert_eq!(fixture.app.settings.palette_recents, recents);
+            assert!(fixture.app.palette.is_open());
+        }
 
-        let row = fixture.app.sidebar_model.projects[0]
+        let listed = fixture.app.sidebar_model.projects[0]
             .worktrees
             .iter_mut()
-            .find(|row| row.id == fixture.linked_id)
+            .find(|entry| entry.id == fixture.linked_id)
             .unwrap();
-        record_birth(row, Some(new_birth));
-        let new_click = click(&fixture.app);
-        drop(fixture.app.update(Message::Sidebar(new_click)));
-        assert_eq!(fixture.app.active_workspace.as_deref(), Some(checkout));
+        record_birth(listed, Some(new_birth));
+        fixture.app.refresh_sidebar_channels();
+        let new_click = activate(&fixture.app, SelectionRow::Channel(channel));
+        drop(
+            fixture
+                .app
+                .update(Message::Palette(Action::Run(MessageBox(Box::new(
+                    new_click,
+                ))))),
+        );
+        assert_eq!(
+            fixture.app.active_workspace.as_deref(),
+            Some(checkout.as_path())
+        );
+        assert_eq!(fixture.app.durable.active_channel, Some(channel));
+        assert!(!fixture.app.palette.is_open());
     }
 
     #[test]

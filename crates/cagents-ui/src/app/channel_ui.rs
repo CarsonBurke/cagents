@@ -3018,21 +3018,28 @@ impl Cagents {
                 let notification_preview = notification_preview
                     .filter(|_| unread)
                     .map(|preview| &preview.text);
-                let checkout_listed = channel.checkout.as_deref().is_some_and(|checkout| {
+                let linked = channel.checkout.as_deref().and_then(|checkout| {
                     let paths = worktree_paths.get_or_insert_with(|| {
                         project
                             .worktrees
                             .iter()
-                            .map(|row| row.path.as_path())
-                            .collect::<HashSet<_>>()
+                            .enumerate()
+                            .map(|(index, row)| (row.path.as_path(), (index, row)))
+                            .collect::<HashMap<_, _>>()
                     });
-                    paths.contains(checkout)
-                        || self
-                            .known_worktree_roots
-                            .aliases(checkout)
-                            .iter()
-                            .any(|alias| paths.contains(alias.as_path()))
+                    std::iter::once(checkout)
+                        .chain(
+                            self.known_worktree_roots
+                                .aliases(checkout)
+                                .iter()
+                                .map(PathBuf::as_path),
+                        )
+                        .filter_map(|candidate| paths.get(candidate))
+                        .min_by_key(|(index, _)| *index)
+                        .map(|(_, row)| *row)
                 });
+                let checkout_listed = linked.is_some();
+                let checkout_birth = linked.and_then(SidebarWorktree::checkout_birth_time);
                 let incarnation = crate::workspace_model::ChannelIncarnation {
                     registry,
                     channel: channel.id,
@@ -3052,6 +3059,7 @@ impl Cagents {
                             binding.incarnation == incarnation
                                 && binding.checkout == channel.checkout
                                 && binding.checkout_listed == checkout_listed
+                                && binding.checkout_birth == checkout_birth
                         })
                         && row.deletion == deletion
                         && row.notification_preview.as_ref() == notification_preview
@@ -3074,6 +3082,7 @@ impl Cagents {
                             incarnation,
                             checkout: channel.checkout.clone(),
                             checkout_listed,
+                            checkout_birth,
                         },
                     );
                     row.deletion = deletion;
