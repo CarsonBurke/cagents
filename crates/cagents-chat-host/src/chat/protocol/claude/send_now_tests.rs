@@ -768,3 +768,179 @@ mod recorded {
         );
     }
 }
+
+/// The status the step left, busy or not.
+fn shown(step: &Step) -> Option<(bool, &str)> {
+    step.events.iter().rev().find_map(|event| match event {
+        Event::Status { busy, detail } => Some((*busy, detail.as_str())),
+        _ => None,
+    })
+}
+
+fn compacting(chars: u64) -> Value {
+    json!({"type":"system","subtype":"status","status":"compacting",
+        "compact_output_chars":chars})
+}
+
+fn compacted(result: &str) -> Value {
+    json!({"type":"system","subtype":"status","status":null,"compact_result":result})
+}
+
+/// Claude Code 2.1.325 answers `delivering` over a turn compacting the
+/// conversation by itself, and moves the messages only once that ends. All
+/// that while, the status says it is compacting, whatever else the turn
+/// reports, and the request stays answered as delivering.
+#[test]
+fn delivering_during_an_automatic_compaction_holds_until_it_ends() {
+    let mut adapter = working();
+    let requesting = adapter
+        .receive(json!({"type":"system","subtype":"status","status":"requesting"}))
+        .unwrap();
+    assert_eq!(shown(&requesting), Some((true, WORKING)));
+    let id = queue(
+        &mut adapter,
+        "check the retry path",
+        PromptMode::Queue,
+        true,
+    );
+    let started = adapter.receive(compacting(0)).unwrap();
+    assert_eq!(shown(&started), Some((true, COMPACTING)));
+
+    let asked = adapter.command(Command::SendQueuedNow).unwrap();
+    assert_eq!(states(&asked), [Some(chat::SendNow::Requested)]);
+    let answered = answer(
+        &mut adapter,
+        &asked,
+        json!({"still_queued":[id],"send_now":"delivering"}),
+    );
+    assert_eq!(states(&answered), [Some(chat::SendNow::Delivering)]);
+
+    // Claude Code repeats the status while it writes the summary, and the
+    // turn reports other progress meanwhile: neither replaces it.
+    assert!(adapter.receive(compacting(1200)).unwrap().events.is_empty());
+    let more = queue(&mut adapter, "and the timeout", PromptMode::Queue, false);
+    let admitted = adapter
+        .receive(json!({"type":"command_lifecycle","command_uuid":more,"state":"queued"}))
+        .unwrap();
+    assert_eq!(shown(&admitted), Some((true, COMPACTING)));
+    assert_eq!(adapter.send_now, Some(chat::SendNow::Delivering));
+
+    // It ends with the status cleared; the turn goes back to its work, and
+    // the request holds until the messages start.
+    let ended = adapter.receive(compacted("success")).unwrap();
+    assert_eq!(shown(&ended), Some((true, "Claude command queued")));
+    assert!(states(&ended).is_empty());
+    for message in [&id, &more] {
+        adapter
+            .receive(json!({"type":"command_lifecycle","command_uuid":message,"state":"started"}))
+            .unwrap();
+    }
+    assert_eq!(adapter.send_now, None);
+    let request = adapter
+        .receive(json!({"type":"system","subtype":"status","status":"requesting"}))
+        .unwrap();
+    assert_eq!(shown(&request), Some((true, WORKING)));
+}
+
+/// Send now pressed just before Claude Code starts compacting: the request
+/// is answered once the compaction is under way, and the status says what
+/// holds it.
+#[test]
+fn send_now_asked_before_a_compaction_starts_is_answered_during_it() {
+    let mut adapter = working();
+    let id = queue(
+        &mut adapter,
+        "check the retry path",
+        PromptMode::Queue,
+        true,
+    );
+    let asked = adapter.command(Command::SendQueuedNow).unwrap();
+    assert_eq!(states(&asked), [Some(chat::SendNow::Requested)]);
+    let started = adapter.receive(compacting(0)).unwrap();
+    assert_eq!(shown(&started), Some((true, COMPACTING)));
+    assert!(states(&started).is_empty());
+    let answered = answer(
+        &mut adapter,
+        &asked,
+        json!({"still_queued":[id],"send_now":"delivering"}),
+    );
+    assert_eq!(states(&answered), [Some(chat::SendNow::Delivering)]);
+    assert_eq!(adapter.send_now, Some(chat::SendNow::Delivering));
+}
+
+/// A compaction that fails says so until the turn goes on; one the turn
+/// ends with, by a Stop, leaves no status behind it.
+#[test]
+fn a_compaction_that_fails_or_is_stopped_ends_its_status() {
+    let mut adapter = working();
+    adapter.receive(compacting(0)).unwrap();
+    let failed = adapter.receive(compacted("failed")).unwrap();
+    assert_eq!(shown(&failed), Some((true, COMPACTION_FAILED)));
+    let request = adapter
+        .receive(json!({"type":"system","subtype":"status","status":"requesting"}))
+        .unwrap();
+    assert_eq!(shown(&request), Some((true, WORKING)));
+
+    let mut adapter = working();
+    adapter.started_generation = Some(adapter.attention_generation);
+    adapter.receive(compacting(0)).unwrap();
+    let stopping = adapter.command(Command::Interrupt).unwrap();
+    assert_eq!(shown(&stopping), Some((true, chat::TURN_STOPPING)));
+    // Claude Code's status while the stop lands still reads as stopping.
+    let repeat = adapter.receive(compacting(40)).unwrap();
+    assert!(repeat.events.is_empty());
+    let settled = adapter
+        .receive(
+            json!({"type":"result","uuid":"stopped","subtype":"error_during_execution",
+            "is_error":true,"terminal_reason":"aborted_streaming"}),
+        )
+        .unwrap();
+    assert!(!settled.events.iter().any(|event| matches!(
+        event,
+        Event::Status { detail, .. } if detail == COMPACTING
+    )));
+    assert!(!adapter.compacting);
+    // A status cleared after the turn has ended changes nothing.
+    assert!(
+        adapter
+            .receive(compacted("failed"))
+            .unwrap()
+            .events
+            .is_empty()
+    );
+}
+
+/// As in the reported case: a Send now answered `stopped` hands the queue to
+/// a turn that compacts before anything else. That compaction is the new
+/// turn at work, so a Stop pressed during it stops that turn and says so.
+#[test]
+fn a_stop_during_the_compaction_a_send_now_waits_on_reads_as_stopping() {
+    let mut adapter = working();
+    let id = queue(
+        &mut adapter,
+        "check the retry path",
+        PromptMode::Queue,
+        true,
+    );
+    let asked = adapter.command(Command::SendQueuedNow).unwrap();
+    let answered = answer(
+        &mut adapter,
+        &asked,
+        json!({"still_queued":[id],"send_now":"stopped"}),
+    );
+    assert_eq!(states(&answered), [Some(chat::SendNow::Stopped)]);
+    adapter
+        .receive(
+            json!({"type":"result","subtype":"error_during_execution","is_error":true,
+            "terminal_reason":"aborted_streaming"}),
+        )
+        .unwrap();
+    assert!(adapter.busy && adapter.hand_over.is_some());
+
+    let started = adapter.receive(compacting(0)).unwrap();
+    assert!(started.events.contains(&Event::TurnStartConfirmed));
+    assert_eq!(shown(&started), Some((true, COMPACTING)));
+    let stop = adapter.command(Command::Interrupt).unwrap();
+    assert_eq!(shown(&stop), Some((true, chat::TURN_STOPPING)));
+    assert!(adapter.receive(compacting(300)).unwrap().events.is_empty());
+}

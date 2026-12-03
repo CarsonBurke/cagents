@@ -1213,9 +1213,11 @@ struct Claude {
     /// Recent Stops sent while a peer message was waiting for its next turn,
     /// including controls already retired by the other attempt's answer.
     courier_gap_stops: VecDeque<CourierGapStop>,
-    /// What Claude Code last reported of a turn being stopped, which it
-    /// goes back to should Claude Code refuse the Stop.
-    stopped_detail: String,
+    /// What Claude Code last reported of the turn. The status shows it
+    /// unless the turn is being stopped or compacting the conversation, and
+    /// goes back to it should Claude Code refuse the Stop or the compaction
+    /// end; so it never holds either of those.
+    reported: String,
     /// The last turn ended because the reader stopped it, which neither the
     /// idle state Claude reports after its result nor the last decision it
     /// left being answered may turn back into a finished turn. Cleared when
@@ -1455,6 +1457,10 @@ struct Claude {
     /// is the summary standing in for the turns before it.
     compaction_summary_due: bool,
     tracked_compaction: Option<ManualCompaction>,
+    /// Claude Code reported that it is compacting the conversation, by
+    /// itself or for `/compact`, and has not yet said that it is done. The
+    /// status says so meanwhile, whatever else the turn reports.
+    compacting: bool,
     /// The running main turn received content this version cannot show.
     turn_unsupported_content: bool,
     /// The running main turn produced something the transcript can show.
@@ -2021,6 +2027,9 @@ impl Claude {
     fn status(&mut self, busy: bool, detail: impl Into<String>, step: &mut Step) {
         self.busy = busy;
         if !busy {
+            // Claude Code compacts only within a turn, so one that has
+            // ended has stopped compacting, whatever it last said.
+            self.compacting = false;
             step.events.push(Event::Waiting(false));
             // A Stop pressed while no turn ran stops nothing that is left,
             // and must not stop the next turn.
@@ -2041,18 +2050,95 @@ impl Claude {
     /// meanwhile. What it reported is kept for a Stop Claude Code refuses.
     fn progress(&mut self, detail: impl Into<String>) -> Event {
         let detail = detail.into();
-        let detail = if self.stopping() {
-            if detail != chat::TURN_STOPPING {
-                self.stopped_detail = detail;
-            }
+        let stopped = detail == chat::TURN_STOPPING;
+        if !stopped && detail != COMPACTING {
+            self.reported = detail;
+        }
+        // A Stop decides the turn, and a compaction holds it until it ends:
+        // what else the turn reports meanwhile, such as a queued message's
+        // progress, waits beneath them.
+        let detail = if stopped || self.stopping() {
             chat::TURN_STOPPING.into()
+        } else if self.compacting {
+            COMPACTING.into()
         } else {
-            detail
+            self.reported.clone()
         };
         Event::Status {
             busy: self.busy,
             detail,
         }
+    }
+    /// Claude Code's `system/status`: what the running turn is doing, or,
+    /// as `null`, that what it last named is over. A frame that only
+    /// reports a permission mode carries `null` too, and changes nothing.
+    fn provider_status(&mut self, frame: &Value, step: &mut Step) {
+        // A subagent's compaction is its own, as its boundary is.
+        if frame["parent_tool_use_id"]
+            .as_str()
+            .is_some_and(|parent| !parent.is_empty())
+        {
+            return;
+        }
+        match frame["status"].as_str() {
+            Some("compacting") => {
+                if self.compacting {
+                    // Claude Code repeats it while the compaction runs.
+                    return;
+                }
+                // Claude Code compacts only within a turn. One that it
+                // started by itself, such as for a background task's notice,
+                // or the one that takes the messages a Send now made way for,
+                // says nothing else of starting until its first model
+                // request, which waits for the compaction: until then the
+                // conversation would read as idle or as the turn before it,
+                // and a Stop as stopping nothing.
+                if self.started_generation != Some(self.attention_generation) || !self.busy {
+                    self.confirm_turn_start(step);
+                }
+                if !self.busy {
+                    self.status(true, WORKING, step);
+                }
+                self.compacting = true;
+                let event = self.progress(COMPACTING);
+                step.events.push(event);
+            }
+            // Between turns there is nothing to report: the turn's own start
+            // says it is at work.
+            Some(activity) if self.busy => {
+                let event = self.progress(activity_detail(activity));
+                step.events.push(event);
+            }
+            Some(_) => {}
+            None => {
+                let failed = frame["compact_result"] == "failed";
+                if failed {
+                    tracing::warn!(
+                        error = %super::diagnostic_preview(string(frame, "compact_error").as_bytes(), 256),
+                        "Claude could not compact the conversation"
+                    );
+                }
+                self.end_compaction(failed, step);
+            }
+        }
+    }
+    /// The compaction Claude Code reported is over: the status goes back to
+    /// what the turn was doing, or says that it failed until the turn goes
+    /// on to something else.
+    fn end_compaction(&mut self, failed: bool, step: &mut Step) {
+        if !std::mem::take(&mut self.compacting) {
+            return;
+        }
+        let detail = if failed {
+            COMPACTION_FAILED.to_owned()
+        } else if self.reported.is_empty() {
+            // Nothing was reported before it: the turn goes on working.
+            WORKING.to_owned()
+        } else {
+            self.reported.clone()
+        };
+        let event = self.progress(detail);
+        step.events.push(event);
     }
     fn retire(&mut self, id: String, step: &mut Step) {
         self.pending.remove(&id);
@@ -5557,7 +5643,7 @@ impl Adapter for Claude {
                 // Until the turn ends it takes nothing more: what is written
                 // meanwhile waits rather than steer into a turn being stopped.
                 if self.stopping() {
-                    self.stopped_detail = "Claude is working".into();
+                    self.reported = WORKING.into();
                     self.status(true, chat::TURN_STOPPING, &mut step);
                 }
                 Ok(step)
@@ -6029,6 +6115,7 @@ impl Claude {
                 self.send_now = None;
                 self.send_now_request = None;
                 self.hand_over = None;
+                self.compacting = false;
                 self.stream_events.clear();
                 self.carrier_items.clear();
                 self.carrier_order.clear();
@@ -6136,7 +6223,7 @@ impl Claude {
                                 let stopping = self.stopping();
                                 self.interruption = None;
                                 if stopping {
-                                    let detail = std::mem::take(&mut self.stopped_detail);
+                                    let detail = self.reported.clone();
                                     self.status(true, detail, &mut step);
                                 }
                             }
@@ -6317,13 +6404,11 @@ impl Claude {
                         }
                         "set_permission_mode" => {
                             self.permission_mode(string(&request, "mode"), &mut step);
-                            step.events.push(Event::Status {
-                                busy: self.busy,
-                                detail: format!(
-                                    "Claude permission mode: {}",
-                                    string(&request, "mode")
-                                ),
-                            });
+                            let event = self.progress(format!(
+                                "Claude permission mode: {}",
+                                string(&request, "mode")
+                            ));
+                            step.events.push(event);
                         }
                         "interrupt" if request["send_now"] == true => {
                             // The turn's result or the messages starting say
@@ -6677,6 +6762,9 @@ impl Claude {
                 let busy = !self.pending.is_empty() || handing_over || courier_held;
                 self.awaiting_courier = courier_held && !handing_over;
                 self.ended_interrupted = stopped;
+                // A compaction is over with its turn, even one that hands
+                // over to the queued messages.
+                self.compacting = false;
                 // The turn is over: its stop shows now, whatever the answer
                 // to the Stop says later.
                 self.show_held_stop_notice(&mut step);
@@ -6753,10 +6841,8 @@ impl Claude {
             "system" => self.system(&frame, &mut step)?,
             "auth_status" => {
                 let output = content_text(&frame["output"]);
-                step.events.push(Event::Status {
-                    busy: self.busy,
-                    detail: format!("Claude authentication: {output}"),
-                });
+                let event = self.progress(format!("Claude authentication: {output}"));
+                step.events.push(event);
                 if let Some(error) = frame["error"].as_str() {
                     step.events.push(Event::Error {
                         message: error.into(),
@@ -6890,10 +6976,8 @@ impl Claude {
                 }
                 let detail = rate_limit_detail(info);
                 if !detail.is_empty() {
-                    step.events.push(Event::Status {
-                        busy: self.busy,
-                        detail,
-                    });
+                    let event = self.progress(detail);
+                    step.events.push(event);
                 }
             }
             "prompt_suggestion" => {
@@ -7574,6 +7658,27 @@ fn compaction_item(id: String, body: String) -> Item {
 }
 
 const COMPACTED: &str = "Context compacted";
+
+/// The status while Claude Code compacts the conversation, by itself or
+/// for `/compact`.
+const COMPACTING: &str = "Claude is compacting the conversation";
+/// The status once Claude Code says a compaction failed, until the turn
+/// goes on to something else.
+const COMPACTION_FAILED: &str = "Claude couldn't compact the conversation";
+/// The status of a turn at work, with nothing more particular to say.
+const WORKING: &str = "Claude is working";
+
+/// What the status says for an activity Claude Code names, as its `status`
+/// and `session_state_changed` frames do. Claude Code 2.1.325 names
+/// `compacting` and `requesting`, which starts each model request, and the
+/// session state `running`. A value a later version adds is an identifier,
+/// not words, so the turn reads as at work, which any such status is.
+fn activity_detail(activity: &str) -> &'static str {
+    match activity {
+        "compacting" => COMPACTING,
+        _ => WORKING,
+    }
+}
 
 fn notice_item(id: String, summary: &str, body: String) -> Item {
     Item {
@@ -9723,13 +9828,11 @@ impl Claude {
                     }
                     state => {
                         self.start_turn(step);
-                        self.status(true, format!("Claude: {state}"), step);
+                        self.status(true, activity_detail(state), step);
                     }
                 }
             }
-            "status" => step
-                .events
-                .push(self.progress(format!("Claude: {}", string(frame, "status")))),
+            "status" => self.provider_status(frame, step),
             "local_command_output" => step.events.push(Event::Item(text_item(
                 required(frame, "uuid")?.into(),
                 Role::System,
@@ -10147,6 +10250,9 @@ impl Claude {
                     {
                         compaction.boundary = true;
                     }
+                    // The boundary is the compaction's result, should the
+                    // status that ends it not come.
+                    self.end_compaction(false, step);
                 }
             }
             // Auxiliary session frames are not transcript data. Each one used
