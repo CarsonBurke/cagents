@@ -1,5 +1,7 @@
 use super::*;
-use crate::terminal_ipc::{PROTOCOL_VERSION, ServerMessage, decoding_from, encoding_for};
+use crate::terminal_ipc::{
+    ClientRequest, PROTOCOL_VERSION, ServerMessage, ServerResponse, decoding_from, encoding_for,
+};
 
 const RECORD: &str = "CAGENTS_RECORD_WIRE_FORMAT";
 
@@ -493,7 +495,11 @@ fn lifecycle_proof_detects_variant_positions_and_reachable_payload_changes() {
 
     // The newer daemon can evolve unrelated agent operations independently.
     let mut changed = baseline.clone();
-    let Container::Enum(variants) = changed.containers.get_mut(AGENT_REPLY).unwrap() else {
+    let Container::Enum(variants) = changed
+        .containers
+        .get_mut("cagents::agent_execution::Reply")
+        .unwrap()
+    else {
         panic!()
     };
     variants.push(("unrelated_variant".into(), Some(Fields::Unit)));
