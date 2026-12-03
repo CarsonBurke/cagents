@@ -2047,9 +2047,11 @@ impl Runtime {
                     .marked(disclosure::Mark::Stopped)
                     .quiet(),
                 // The person refused it: a settled answer, marked as its
-                // tab marks it, rather than a failure.
+                // tab marks it, rather than a failure. The row says so in
+                // words too, as nothing else in it says why it didn't start.
                 ToolStatus::Denied => RowStatus {
                     detail: Some(failure(reading, output).to_owned()).filter(|why| !why.is_empty()),
+                    quiet: false,
                     ..BackgroundState::Denied.status()
                 },
                 // The verb says it: the agent never started.
@@ -3252,6 +3254,11 @@ mod identity_tests {
             assert_eq!(row.state.text, "Denied");
             assert_eq!(row.state.tone, Tone::Plain, "no error tone");
             assert_eq!(row.state.mark, Some(disclosure::Mark::Denied));
+            assert_eq!(
+                row.state.trailing(None).detail.as_deref(),
+                Some("denied"),
+                "the row says it in words beside its mark"
+            );
             assert!(row.open.is_none(), "there is no agent to open");
             let (tip, accessible) = row.described();
             let tip = tip.plain();
