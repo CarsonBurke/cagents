@@ -22,6 +22,9 @@ mod no_start_tests;
 mod output_hangup;
 pub mod placement;
 pub mod provision;
+#[cfg(all(feature = "test-support", feature = "ui", target_os = "linux"))]
+#[doc(hidden)]
+pub mod test_support;
 pub mod window_retirement;
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
