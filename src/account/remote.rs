@@ -486,6 +486,9 @@ fn change(
             let path = reservation.link_home(provider, key, &chosen)?;
             crate::secure_file::validate_owned_directory(&path)
                 .map_err(|error| LifecycleError::Failed(error.to_string()))?;
+            if provider == Provider::Antigravity {
+                runtime.block_on(probe::require_installed_antigravity_account_home())?;
+            }
             let system = Account::system(provider).resolved_home();
             let (registry, result) = reservation.commit(|| {
                 let _lifecycle = homes.try_lifecycle_lock()?;

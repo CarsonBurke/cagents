@@ -9483,6 +9483,7 @@ impl Cagents {
             || self.pane_close_owned(card)
             || self.chat_start_pending(card)
             || self.chat_retry_blocked(card)
+            || self.antigravity_recovery_home(card).is_some()
             // Its pane says Retry can't start anything, and disables it.
             || self.terminal_retry_unavailable(card)
             // One relaunch at a time: a second would replace the identity the
@@ -12362,7 +12363,9 @@ impl Cagents {
                                 .into())
                             .unwrap_or_else(|| iced::widget::Space::new().into()),
                         widget::row::with_children({
-                            let mut controls = if self.chat_retry_blocked(id) {
+                            let mut controls = if self.chat_retry_blocked(id)
+                                || self.antigravity_recovery_home(id).is_some()
+                            {
                                 // A permanent refusal keeps no Retry; the
                                 // recovery guidance above names the next step.
                                 Vec::new()

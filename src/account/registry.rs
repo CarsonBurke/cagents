@@ -1104,6 +1104,9 @@ pub enum LaunchAccountError {
     Archived {
         provider: Provider,
     },
+    /// An existing Antigravity directory outside the managed namespace is
+    /// no longer listed. Its conversations can reopen once it is linked.
+    UnregisteredAntigravityHome,
     Unreadable(io::Error),
 }
 
@@ -1131,6 +1134,9 @@ impl std::fmt::Display for LaunchAccountError {
                 formatter,
                 "This {} account was archived. Choose another account with this conversation's history.",
                 provider.label()
+            ),
+            Self::UnregisteredAntigravityHome => formatter.write_str(
+                "This Antigravity home isn't linked. Link it again to resume the conversation.",
             ),
             Self::Unreadable(error) => {
                 write!(formatter, "Cannot verify the selected account: {error}")
@@ -1424,7 +1430,7 @@ impl Store {
                     && entry.linked_home.as_deref() == Some(path)
                     && !registry.is_archived(entry.key)
             }) {
-                return Err(unavailable_antigravity_home());
+                return Err(LaunchAccountError::UnregisteredAntigravityHome);
             }
         }
         for (provider, key) in selected {
@@ -2101,8 +2107,31 @@ mod tests {
             })
             .unwrap();
         assert!(authorize(Some(&managed)).is_err());
-        assert!(authorize(Some(&linked)).is_err());
+        assert!(matches!(
+            authorize(Some(&linked)),
+            Err(LaunchAccountError::UnregisteredAntigravityHome)
+        ));
         assert!(managed.is_dir() && linked.is_dir());
+        // Relinking is admission to the exact original history, even after
+        // giving the linked row a different key or releasing the managed one.
+        store
+            .update(|registry| {
+                for home in [&managed, &linked] {
+                    registry
+                        .link(
+                            provider,
+                            Uuid::new_v4(),
+                            home.clone(),
+                            Some(&system),
+                            Some(&homes),
+                            4,
+                        )
+                        .unwrap();
+                }
+            })
+            .unwrap();
+        assert!(authorize(Some(&managed)).unwrap().is_some());
+        assert!(authorize(Some(&linked)).unwrap().is_some());
     }
 
     #[test]

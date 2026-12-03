@@ -960,8 +960,17 @@ fn command_with_path(account: &Account, program: &Path, search_path: Option<&OsS
     command
 }
 
-/// Check the CLI before starting a probe or offering a scoped sign-in. Old
-/// versions can use the system keyring, which cannot attest this account home.
+/// Check the installed CLI before linking an existing Antigravity home.
+pub async fn require_installed_antigravity_account_home() -> Result<(), String> {
+    let search_path = search_path().await;
+    let search_path = search_path.as_deref();
+    let program = find_executable(Provider::Antigravity.executable(), search_path)
+        .ok_or_else(|| "Install the Antigravity CLI (agy) 1.5.22 or later and retry.".to_owned())?;
+    require_antigravity_account_home(&program, search_path).await
+}
+
+/// Check the CLI before using a separate account home. Old versions can use
+/// the system keyring, which cannot attest this account home.
 pub async fn require_antigravity_account_home(
     program: &Path,
     search_path: Option<&OsStr>,

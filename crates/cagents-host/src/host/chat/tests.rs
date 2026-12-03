@@ -1293,6 +1293,15 @@ fn claude_adapter_keeps_receipts_out_of_host_test_data() {
 }
 
 #[test]
+fn unregistered_antigravity_home_offers_account_recovery() {
+    let failure = launch_account_error(
+        crate::account::registry::LaunchAccountError::UnregisteredAntigravityHome,
+    );
+    assert_eq!(failure.code, ProtocolErrorCode::AccountRemoved);
+    assert!(!failure.retryable);
+}
+
+#[test]
 fn removed_claude_account_is_reported_before_missing_resume_history() {
     const CHILD: &str = "CAGENTS_REMOVED_ACCOUNT_HISTORY_TEST";
     if std::env::var_os(CHILD).is_none() {

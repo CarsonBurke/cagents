@@ -2055,6 +2055,7 @@ impl Cagents {
                     ),
                     self.chat_offers_fresh_conversation(card),
                     self.draft_provider_note(card),
+                    self.antigravity_recovery_home(card).is_some(),
                     self.card_state(card)
                         .map(|state| self.card_display_title(state)),
                 );
@@ -3754,6 +3755,7 @@ impl Runtime {
             None,
             fresh_available,
             None,
+            false,
             None,
         )
     }
@@ -3775,6 +3777,7 @@ impl Runtime {
         reset_controls: Option<crate::app::account_ui::resets::Controls>,
         fresh_available: bool,
         provider_note: Option<String>,
+        waiting_for_account_home: bool,
         pane_title: Option<&str>,
     ) -> Element<'a, Message> {
         let transition = transition.into();
@@ -4531,8 +4534,9 @@ impl Runtime {
                     }))
                     .into(),
             );
-        } else if self.start_blocked.is_some()
-            || ((self.disconnected || self.provider_stopped()) && self.auth_error().is_none())
+        } else if !waiting_for_account_home
+            && (self.start_blocked.is_some()
+                || ((self.disconnected || self.provider_stopped()) && self.auth_error().is_none()))
         {
             content.push(self.stopped_controls(
                 transitioning,
@@ -4553,7 +4557,7 @@ impl Runtime {
                 .into(),
             );
         }
-        if !self.closed_elsewhere && self.auth_error().is_some() {
+        if !self.closed_elsewhere && !waiting_for_account_home && self.auth_error().is_some() {
             content.push(auth_recovery::view(self, recovery, !transitioning));
         }
         // A question stays on this surface until the reader resolves it: no
@@ -5092,7 +5096,7 @@ impl Runtime {
                             .chain(self.restored_waiting_notice())
                             .chain(self.dictation_view())
                             .chain(self.side_question_view())
-                            .chain(self.composer_note_view(provider_note))
+                            .chain(self.composer_note_view(provider_note, available))
                             // Above the draft, so the row with Stop keeps
                             // its place for the second press.
                             .chain(self.stop_confirmation())
@@ -6193,7 +6197,9 @@ impl Runtime {
                 ),
                 usage(
                     crate::interaction::RichTip::new(accounts.current.to_owned()).note(
-                        if !accounts.choosable {
+                        if self.session.launch.provider == Provider::Antigravity && !self.is_draft() {
+                            "Antigravity keeps this conversation on its original account. Start a new chat to use another account."
+                        } else if !accounts.choosable {
                             "The only account signed in for this agent."
                         } else if self
                             .session
@@ -7736,43 +7742,58 @@ impl Runtime {
     ///
     /// Without one, a draft whose provider isn't installed says so, before
     /// it is tried. That follows Accounts, so it has nothing to dismiss.
-    fn composer_note_view(&self, provider_note: Option<String>) -> Option<Element<'_, Message>> {
+    fn composer_note_view(
+        &self,
+        provider_note: Option<String>,
+        available: bool,
+    ) -> Option<Element<'_, Message>> {
         let (note, dismiss): (Cow<'_, str>, _) = match self.composer_note.as_deref() {
             Some(note) => (note.into(), true),
             None => (provider_note?.into(), false),
         };
-        Some(
-            widget::container(
-                widget::row::with_children(
-                    [
-                        crate::ui_controls::passive_icon(Icon::Warning, design::COMPACT_ICON_SIZE),
-                        design::caption(note)
-                            .class(cosmic::theme::Text::Custom(design::warning_text))
-                            .wrapping(iced::widget::text::Wrapping::Word)
-                            .width(Length::Fill)
-                            .into(),
-                    ]
-                    .into_iter()
-                    .chain(dismiss.then(|| {
-                        small_icon(
-                            Icon::Close,
-                            "Dismiss",
-                            Action::DismissComposerNote(self.target),
-                        )
-                    }))
-                    .collect::<Vec<_>>(),
+        let copy_draft = (note == ANTIGRAVITY_NEW_CHAT_NOTE).then(|| {
+            crate::ui_controls::button::secondary("Copy draft to new chat")
+                .on_press_maybe(
+                    available.then(|| action(Action::NewChatOnAvailableAccount(self.target))),
                 )
-                .spacing(step::GAP_S)
-                .align_y(Alignment::Center),
-            )
-            .width(Length::Fill)
-            .padding(step::GAP_S)
-            .class(design::surface(
-                Some(design::sunken),
-                [design::RADIUS_M, design::RADIUS_M, 0.0, 0.0],
-                false,
-            ))
-            .into(),
+                .into()
+        });
+        let notice = widget::row::with_children(
+            [
+                crate::ui_controls::passive_icon(Icon::Warning, design::COMPACT_ICON_SIZE),
+                design::caption(note)
+                    .class(cosmic::theme::Text::Custom(design::warning_text))
+                    .wrapping(iced::widget::text::Wrapping::Word)
+                    .width(Length::Fill)
+                    .into(),
+            ]
+            .into_iter()
+            .chain(dismiss.then(|| {
+                small_icon(
+                    Icon::Close,
+                    "Dismiss",
+                    Action::DismissComposerNote(self.target),
+                )
+            })),
+        )
+        .spacing(step::GAP_S)
+        .align_y(Alignment::Center);
+        let content: Element<'_, Message> = match copy_draft {
+            Some(copy_draft) => widget::column::with_children([notice.into(), copy_draft])
+                .spacing(step::GAP_XS)
+                .into(),
+            None => notice.into(),
+        };
+        Some(
+            widget::container(content)
+                .width(Length::Fill)
+                .padding(step::GAP_S)
+                .class(design::surface(
+                    Some(design::sunken),
+                    [design::RADIUS_M, design::RADIUS_M, 0.0, 0.0],
+                    false,
+                ))
+                .into(),
         )
     }
 

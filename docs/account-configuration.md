@@ -154,8 +154,9 @@ Automatic keeps using the current account until the provider reports that its
 allowance is exhausted or its login needs attention, then chooses an account
 with a recent successful quota report. Unknown, stale, reset, conflicting and
 archived accounts are excluded. Of eligible accounts, it chooses the largest
-reported remaining allowance, breaking ties consistently. New native chats,
-shell terminals and unpinned CLI agent launches use the same policy.
+reported remaining allowance, breaking ties consistently. New native chats
+and unpinned CLI agent launches use this policy. Shell terminals apply it
+to Claude and Codex, whose homes are environment variables.
 
 Selecting an account in a chat pins that conversation, even if it was already
 using that account. Selecting a provider default or a project account pins
@@ -163,8 +164,8 @@ new work in that scope. Choose **Automatic** in Settings → Accounts to restore
 automatic provider routing; clear a project choice to inherit it. Existing
 saved conversations retain their previous account.
 
-For an automatic native chat, the next unsent message can switch accounts
-between turns. The daemon fences the exact idle actor, transfers only that
+For an automatic Claude or Codex chat, the next unsent message can switch
+accounts between turns. The daemon fences the exact idle actor, transfers only that
 conversation's transcript to the alternate home, and requires the provider
 to confirm the same conversation before saving the change and sending the
 untouched message. Busy conversations, queued work, approvals and other live
@@ -294,11 +295,11 @@ to the directory that contains `antigravity-cli/`. The system home
 
 In the Accounts pane, **Add account** offers Antigravity, a new sign-in or an
 existing home, as it does for Claude and Codex, and an account's menu offers
-**Forget account**. An Antigravity older than 1.5.22 is refused when you add an
-account, with the reason. Antigravity reports no address, so accounts without a
-name of your own are numbered in the order they were added; rename them to tell
-them apart. Because there is no address, cagents cannot tell that two homes hold
-the same Google account.
+**Forget account**. Both a new sign-in and an existing home require agy
+1.5.22 or later on the device that owns the home. Unnamed accounts are numbered
+in the order they were added. You can rename them to tell them apart.
+Antigravity reports no address, so cagents cannot tell when two homes use the
+same Google account.
 
 Cagents passes the selected directory to `agy` as `--gemini_dir` for chats,
 sign-in terminals, account checks and usage. Google sign-in uses the same
@@ -309,10 +310,14 @@ secrets under `~/.config/antigravity` by default, is shared across its homes.
 A project account choice applies to new Antigravity chats. To set the device's
 default, run `cagents account default agy agy/ACCOUNT-ID`. Saved chats retain
 the home they started with. A saved launch without an account home uses the
-system sign-in. Conversation history lives with its
-home. Use `cagents account remove agy/ACCOUNT-ID --yes` to forget a linked
-or managed Antigravity account and keep its files. Cagents cannot sign the
-account out or transfer its chat history.
+system sign-in. When Automatic finds another available account for a saved
+chat, Send keeps the unsent message in place and offers to copy it into a
+new chat on that account.
+
+Use `cagents account remove agy/ACCOUNT-ID --yes` to forget a linked or managed
+Antigravity account and keep its files. To resume the saved chat, relink the
+original home shown in the chat, then retry. The conversation history stays
+in its original home.
 
 The registry uses a newer format while it contains separate Antigravity
 accounts or pending sign-ins. Use this version of cagents to change those

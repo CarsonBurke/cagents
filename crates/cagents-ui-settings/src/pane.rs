@@ -258,15 +258,23 @@ fn default_account_choice<'a>(
     provider: agent::Provider,
     choices: &[DefaultChoice],
 ) -> Setting<'a, Action> {
-    let (label, detail) = match provider {
-        agent::Provider::Claude => (
-            "Claude",
+    use agent::Provider;
+
+    let label = match provider {
+        Provider::Claude => "Claude",
+        Provider::Codex => "ChatGPT (Codex)",
+        _ => provider.label(),
+    };
+    let (detail, automatic) = if provider == Provider::Antigravity {
+        (
+            "Automatic can choose another signed-in account when the default cannot start a new conversation. Existing conversations stay with their account. Project choices take precedence.",
+            "Automatic — choose an account for new conversations",
+        )
+    } else {
+        (
             "Automatic uses a signed-in plan and switches when its allowance runs out. Choosing an account pins new conversations and terminals; project choices take precedence.",
-        ),
-        _ => (
-            "ChatGPT (Codex)",
-            "Automatic uses a signed-in plan and switches when its allowance runs out. Choosing an account pins new conversations and terminals; project choices take precedence.",
-        ),
+            "Automatic — use another signed-in plan when exhausted",
+        )
     };
     let selected = Some(
         choices
@@ -274,10 +282,9 @@ fn default_account_choice<'a>(
             .position(|choice| choice.selected)
             .map_or(0, |index| index + 1),
     );
-    let labels =
-        std::iter::once("Automatic — use another signed-in plan when exhausted".to_owned())
-            .chain(choices.iter().map(|choice| choice.label.clone()))
-            .collect::<Vec<_>>();
+    let labels = std::iter::once(automatic.to_owned())
+        .chain(choices.iter().map(|choice| choice.label.clone()))
+        .collect::<Vec<_>>();
     let ids = std::iter::once(None)
         .chain(choices.iter().map(|choice| Some(choice.id.clone())))
         .collect::<Vec<_>>();
@@ -2195,6 +2202,34 @@ mod keyboard_table_tests {
 
     fn laid_out_settings(category: SettingsCategory, width: f32) -> Vec<iced::Rectangle> {
         laid_out(category, width).0
+    }
+
+    #[test]
+    fn antigravity_default_setting_describes_fresh_conversation_routing() {
+        use iced::advanced::{Layout, layout, widget::Tree};
+
+        let choice = default_account_choice(agent::Provider::Antigravity, &[]);
+        let mut element = settings_group("Default account", "", vec![choice])
+            .view("Accounts", "")
+            .unwrap();
+        let renderer = ui_controls::accessibility_probe::headless_renderer();
+        let mut tree = Tree::new(element.as_widget());
+        let node = element.as_widget_mut().layout(
+            &mut tree,
+            &renderer,
+            &layout::Limits::new(iced::Size::ZERO, iced::Size::new(700.0, 600.0)),
+        );
+        let mut found = Focusables::default();
+        element
+            .as_widget_mut()
+            .operate(&mut tree, Layout::new(&node), &renderer, &mut found);
+        assert!(found.1.iter().any(|(text, _)| text == "Antigravity"));
+        assert!(
+            found.1.iter().any(|(text, _)| {
+                text.contains("Existing conversations stay with their account.")
+            })
+        );
+        assert!(!found.1.iter().any(|(text, _)| text.contains("terminals")));
     }
 
     /// The focusable controls and the text runs of a settings page laid out

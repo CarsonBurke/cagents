@@ -556,7 +556,7 @@ fn table(app: &Cagents, width: f32) -> Element<'_, Message> {
     if let Some((_, name, _)) = project {
         sections.push(
             design::caption(format!(
-                "Project: {name} · Choose ‘Use for this project’ from an account’s menu to use it for new shells and conversations in every worktree."
+                "Project: {name} · Choose ‘Use for this project’ from an account’s menu to use it for new conversations in every worktree."
             ))
             .into(),
         );
@@ -1820,13 +1820,18 @@ fn menu<'a>(
             question,
         )
     } else {
+        let binds_shells = account::home_variable(account.account.provider).is_some();
         let mut items: Vec<Element<'a, Message>> = Vec::new();
         if state.login_conflict(account).is_none() && !state.registry.is_default(&account.account) {
             items.push(
                 crate::ui_controls::popover_item(
                     Icon::Check,
                     "Set as default",
-                    "New conversations and shell terminals use this account",
+                    if binds_shells {
+                        "New conversations and shell terminals use this account"
+                    } else {
+                        "New conversations use this account"
+                    },
                     action(Action::SetDefault(id.clone())),
                 )
                 .into(),
@@ -1854,7 +1859,11 @@ fn menu<'a>(
                     crate::ui_controls::popover_item(
                         Icon::Folder,
                         "Use for this project",
-                        "New shells and conversations in every worktree of this project use this account",
+                        if binds_shells {
+                            "New shells and conversations in every worktree of this project use this account"
+                        } else {
+                            "New conversations in every worktree of this project use this account"
+                        },
                         action(Action::SetProjectDefault(project, id.clone())),
                     )
                     .into(),
@@ -2787,8 +2796,7 @@ pub(in crate::app) mod tests {
         );
     }
 
-    /// What a row reads, laid out at `width`: each text it draws.
-    fn row_texts(app: &Cagents, id: &AccountId, width: f32) -> Vec<String> {
+    fn rendered_texts(mut element: Element<'_, Message>, width: f32) -> Vec<String> {
         use iced::advanced::{
             Layout as WidgetLayout, layout,
             widget::{Operation, Tree},
@@ -2805,27 +2813,67 @@ pub(in crate::app) mod tests {
             }
         }
         let renderer = crate::app::tests::headless_renderer();
-        let state = &app.account_ui;
-        let account = state.account(id).unwrap();
-        let pools = model_pools(state, account.account.provider);
-        let layout = layout_of(width, &shown_columns(state, &[account.account.provider]));
-        let mut element: Element<'_, Message> = widget::column::with_children(vec![
-            column_titles(&layout, account.account.provider, &pools),
-            row(app, account, &layout, &pools, None),
-        ])
-        .into();
         let mut tree = Tree::new(element.as_widget());
-        let available = width.min(MAX_WIDTH) - 2.0 * GUTTER;
         let node = element.as_widget_mut().layout(
             &mut tree,
             &renderer,
-            &layout::Limits::new(iced::Size::ZERO, iced::Size::new(available, 900.0)),
+            &layout::Limits::new(iced::Size::ZERO, iced::Size::new(width, 900.0)),
         );
         let mut texts = Texts::default();
         element
             .as_widget_mut()
             .operate(&mut tree, WidgetLayout::new(&node), &renderer, &mut texts);
         texts.0
+    }
+
+    /// What a row reads, laid out at `width`: each text it draws.
+    fn row_texts(app: &Cagents, id: &AccountId, width: f32) -> Vec<String> {
+        let state = &app.account_ui;
+        let account = state.account(id).unwrap();
+        let pools = model_pools(state, account.account.provider);
+        let layout = layout_of(width, &shown_columns(state, &[account.account.provider]));
+        let element = widget::column::with_children(vec![
+            column_titles(&layout, account.account.provider, &pools),
+            row(app, account, &layout, &pools, None),
+        ])
+        .into();
+        rendered_texts(element, width.min(MAX_WIDTH) - 2.0 * GUTTER)
+    }
+
+    #[test]
+    fn default_account_menus_describe_shell_binding_only_when_supported() {
+        let project = (
+            crate::model::ProjectId::new(),
+            "Fixture",
+            Path::new("/fixture"),
+        );
+        for (provider, expected) in [
+            (
+                Provider::Claude,
+                [
+                    "New conversations and shell terminals use this account",
+                    "New shells and conversations in every worktree of this project use this account",
+                ],
+            ),
+            (
+                Provider::Antigravity,
+                [
+                    "New conversations use this account",
+                    "New conversations in every worktree of this project use this account",
+                ],
+            ),
+        ] {
+            let mut app = crate::app::tests::context_inspector_test_app(false);
+            let id = app.account_ui.add_managed_fixture(provider, 201);
+            let account = app.account_ui.account(&id).unwrap();
+            let texts = rendered_texts(menu(&app, account, Some(project)), 320.0);
+            assert!(
+                expected
+                    .iter()
+                    .all(|label| texts.iter().any(|text| text == *label)),
+                "{texts:?}"
+            );
+        }
     }
 
     #[test]

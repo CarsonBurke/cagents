@@ -519,6 +519,7 @@ fn launch_account_error(failure: crate::account::registry::LaunchAccountError) -
             failure,
             crate::account::registry::LaunchAccountError::Removed { .. }
                 | crate::account::registry::LaunchAccountError::Archived { .. }
+                | crate::account::registry::LaunchAccountError::UnregisteredAntigravityHome
         ) {
             ProtocolErrorCode::AccountRemoved
         } else {
