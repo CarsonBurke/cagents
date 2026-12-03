@@ -1,8 +1,9 @@
 use super::*;
-use crate::chat::{ItemContent, Phase, Role, ToolStatus};
+use crate::chat::ToolStatus;
 use serde_json::json;
 
-const FIRST_PROMPT: &str = "Check the result";
+const ANTIGRAVITY_VERSION: &str = "1.5.22";
+const MUSE_VERSION: &str = "1.4.24";
 const QUEUED_PROMPT: &str = "Explain the follow-up";
 
 fn reply(request: &Value, result: Value) -> Value {
@@ -35,20 +36,8 @@ fn open(replay: &mut Replay, version: &str, method: &str) -> Value {
     request(&writes, "method", method).clone()
 }
 
-#[test]
-fn antigravity_tracked_turn_and_queued_followup_match_saved_acp_history() {
-    tracked_and_resumed(Provider::Antigravity, "1.5.22", Phase::Commentary);
-}
-
-#[test]
-fn muse_tracked_turn_and_queued_followup_match_saved_acp_history() {
-    tracked_and_resumed(Provider::Muse, "1.4.24", Phase::Final);
-}
-
-fn tracked_and_resumed(provider: Provider, version: &str, thought_phase: Phase) {
-    let directory = tempfile::tempdir().unwrap();
-    let mut live = Replay::new(provider, directory.path(), false);
-    let new = open(&mut live, version, "session/new");
+fn start_first_turn(live: &mut Replay, version: &str) -> (RunId, Value, String) {
+    let new = open(live, version, "session/new");
     assert!(
         live.receive(reply(&new, json!({"sessionId": SESSION})))
             .is_empty()
@@ -57,11 +46,100 @@ fn tracked_and_resumed(provider: Provider, version: &str, thought_phase: Phase) 
 
     let run = RunId::new();
     let writes = live.start_run(run, FIRST_PROMPT);
-    let first_request = request(&writes, "method", "session/prompt");
-    let first_id = first_request["id"].as_u64().unwrap();
-    let first_key = format!("acp-prompt:{SESSION}:{first_id}");
+    let first = request(&writes, "method", "session/prompt").clone();
+    let key = format!("acp-prompt:{SESSION}:{}", first["id"].as_u64().unwrap());
     assert!(live.stored.busy);
+    (run, first, key)
+}
 
+fn answer_updates() -> [Value; 2] {
+    let (start, end) = FIRST_ANSWER.split_at(3);
+    [start, end].map(|delta| text("agent_message_chunk", Some("answer"), delta))
+}
+
+fn deliver_updates(replay: &mut Replay, updates: impl IntoIterator<Item = Value>) {
+    for body in updates {
+        assert!(replay.receive(update(SESSION, body)).is_empty());
+    }
+}
+
+fn replay_history(
+    provider: Provider,
+    directory: &Path,
+    version: &str,
+    updates: impl IntoIterator<Item = Value>,
+) -> Replay {
+    let mut saved = Replay::new(provider, directory, Some(SESSION));
+    let load = open(&mut saved, version, "session/load");
+    assert_eq!(load["params"]["sessionId"], SESSION);
+    deliver_updates(&mut saved, updates);
+    assert!(
+        saved
+            .receive(reply(&load, json!({"sessionId": SESSION})))
+            .is_empty()
+    );
+    assert!(saved.stored.ready);
+    saved
+}
+
+fn assert_first_completion(live: &Replay, key: &str) {
+    assert!(matches!(
+        live.stored.completions.as_slice(),
+        [
+            Event::Execution { .. },
+            Event::TurnFinished { key: Some(finished), outcome: Kind::Succeeded },
+        ] if finished == key
+    ));
+}
+
+#[test]
+fn antigravity_plain_tracked_turn_matches_saved_acp_history() {
+    plain_tracked_and_resumed(Provider::Antigravity, ANTIGRAVITY_VERSION);
+}
+
+#[test]
+fn muse_plain_tracked_turn_matches_saved_acp_history() {
+    plain_tracked_and_resumed(Provider::Muse, MUSE_VERSION);
+}
+
+fn plain_tracked_and_resumed(provider: Provider, version: &str) {
+    let directory = tempfile::tempdir().unwrap();
+    let mut live = Replay::new(provider, directory.path(), None);
+    let (run, first, key) = start_first_turn(&mut live, version);
+    let [start, end] = answer_updates();
+    let updates = [text("user_message_chunk", None, FIRST_PROMPT), start, end];
+    deliver_updates(&mut live, updates.iter().cloned());
+    assert!(live.stored.busy);
+    assert!(live.stored.completions.is_empty());
+
+    let finished = reply(&first, json!({"stopReason": "end_turn"}));
+    assert!(live.receive(finished.clone()).is_empty());
+    assert!(live.receive(finished).is_empty());
+    assert_first_completion(&live, &key);
+
+    let mut saved = replay_history(provider, directory.path(), version, updates);
+    live.assert_plain_success(run, &key, &mut saved);
+}
+
+#[test]
+fn antigravity_tracked_turn_and_queued_followup_match_saved_acp_history() {
+    tracked_and_resumed(
+        Provider::Antigravity,
+        ANTIGRAVITY_VERSION,
+        Phase::Commentary,
+    );
+}
+
+#[test]
+fn muse_tracked_turn_and_queued_followup_match_saved_acp_history() {
+    tracked_and_resumed(Provider::Muse, MUSE_VERSION, Phase::Final);
+}
+
+fn tracked_and_resumed(provider: Provider, version: &str, thought_phase: Phase) {
+    let directory = tempfile::tempdir().unwrap();
+    let mut live = Replay::new(provider, directory.path(), None);
+    let (run, first_request, first_key) = start_first_turn(&mut live, version);
+    let [answer_start, answer_end] = answer_updates();
     let first_updates = [
         text("user_message_chunk", None, FIRST_PROMPT),
         text("agent_thought_chunk", Some("thought"), "I will check."),
@@ -71,8 +149,8 @@ fn tracked_and_resumed(provider: Provider, version: &str, thought_phase: Phase) 
         json!({"sessionUpdate": "tool_call_update", "toolCallId": "check", "status": "completed",
             "rawOutput": {"exitCode": 0}, "content": [{"type": "content",
                 "content": {"type": "text", "text": "hello"}}]}),
-        text("agent_message_chunk", Some("answer"), "Hel"),
-        text("agent_message_chunk", Some("answer"), "lo"),
+        answer_start,
+        answer_end,
     ];
     let foreign = text(
         "agent_message_chunk",
@@ -80,9 +158,7 @@ fn tracked_and_resumed(provider: Provider, version: &str, thought_phase: Phase) 
         "Another conversation",
     );
     assert!(live.receive(update("foreign-session", foreign)).is_empty());
-    for body in &first_updates {
-        assert!(live.receive(update(SESSION, body.clone())).is_empty());
-    }
+    deliver_updates(&mut live, first_updates.iter().cloned());
     let queued = live
         .adapter
         .command(prompt(QUEUED_PROMPT, PromptMode::Queue))
@@ -97,16 +173,10 @@ fn tracked_and_resumed(provider: Provider, version: &str, thought_phase: Phase) 
         &item.content, ItemContent::Text { text, .. } if text == QUEUED_PROMPT
     )));
 
-    let finished = reply(first_request, json!({"stopReason": "end_turn"}));
+    let finished = reply(&first_request, json!({"stopReason": "end_turn"}));
     assert!(live.receive(finished.clone()).is_empty());
     live.assert_execution_finished(run, &first_key);
-    assert!(matches!(
-        live.stored.completions.as_slice(),
-        [
-            Event::Execution { .. },
-            Event::TurnFinished { key: Some(key), outcome: Kind::Succeeded },
-        ] if key == &first_key
-    ));
+    assert_first_completion(&live, &first_key);
     assert!(live.adapter.queued_turn_pending());
     assert!(
         live.stored.busy,
@@ -146,9 +216,7 @@ fn tracked_and_resumed(provider: Provider, version: &str, thought_phase: Phase) 
             "The second turn finished.",
         ),
     ];
-    for body in &next_updates {
-        assert!(live.receive(update(SESSION, body.clone())).is_empty());
-    }
+    deliver_updates(&mut live, next_updates.iter().cloned());
     assert!(
         live.receive(reply(next_request, json!({"stopReason": "end_turn"})))
             .is_empty()
@@ -164,19 +232,13 @@ fn tracked_and_resumed(provider: Provider, version: &str, thought_phase: Phase) 
         .collect();
     assert_eq!(turn_outcomes, [Kind::Succeeded, Kind::Succeeded]);
 
-    let mut saved = Replay::new(provider, directory.path(), true);
-    let load = open(&mut saved, version, "session/load");
-    assert_eq!(load["params"]["sessionId"], SESSION);
-    for body in first_updates.into_iter().chain(next_updates) {
-        assert!(saved.receive(update(SESSION, body)).is_empty());
-    }
-    assert!(
-        saved
-            .receive(reply(&load, json!({"sessionId": SESSION})))
-            .is_empty()
+    let mut saved = replay_history(
+        provider,
+        directory.path(),
+        version,
+        first_updates.into_iter().chain(next_updates),
     );
-    assert!(saved.stored.ready);
-    live.assert_success(run, first_key, &mut saved);
+    live.assert_success(run, &first_key, &mut saved);
     let items = live.stored.items();
     assert_eq!(
         items
