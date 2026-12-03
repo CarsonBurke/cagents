@@ -1036,6 +1036,9 @@ const QUEUE_PREVIEW_BYTES: usize = prompt::QUEUE_PREVIEW_BYTES;
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum QueueTiming {
     NextStep,
+    /// At the turn's next step, which waits for the agent to finish
+    /// compacting the conversation.
+    AfterCompaction,
     NextTurn,
     /// Held by a stop or a refusal until the reader sends it.
     Held,
@@ -1050,19 +1053,23 @@ impl QueueTiming {
     /// When a message the provider holds goes: as it was queued, unless it
     /// is on its way back, held for the reader, or a Send now under way
     /// says otherwise. That one says it as the queue's heading does: the
-    /// message goes at the turn's next step, or is on its way while the
+    /// message goes at the turn's next step, once the agent has finished
+    /// compacting the conversation if it is, or is on its way while the
     /// provider has yet to answer or cut the turn short for it.
     fn of_provider_message(
         delivery: chat::QueueDelivery,
         recalling: bool,
         held: bool,
         send_now: Option<chat::SendNow>,
+        compacting: bool,
     ) -> Self {
         match (delivery, send_now) {
             _ if recalling => Self::Leaving,
+            (_, Some(chat::SendNow::Delivering)) if compacting => Self::AfterCompaction,
             (_, Some(chat::SendNow::Delivering)) => Self::NextStep,
             (_, Some(chat::SendNow::Requested | chat::SendNow::Stopped)) => Self::Leaving,
             _ if held => Self::Held,
+            (chat::QueueDelivery::NextStep, _) if compacting => Self::AfterCompaction,
             (chat::QueueDelivery::NextStep, _) => Self::NextStep,
             (chat::QueueDelivery::NextTurn, _) => Self::NextTurn,
         }
@@ -1074,6 +1081,10 @@ impl QueueTiming {
     fn mark(self) -> Option<(Icon, &'static str)> {
         Some(match self {
             Self::NextStep => (Icon::Send, "Goes in at the agent's next step"),
+            Self::AfterCompaction => (
+                Icon::Send,
+                "Goes in when the agent finishes compacting the conversation",
+            ),
             Self::NextTurn => (Icon::Last, "Sent when this turn ends"),
             Self::Held => (
                 Icon::AgentWaiting,
@@ -3290,6 +3301,13 @@ impl Runtime {
             && self.snapshot.read_only_reason.is_none()
     }
 
+    /// Whether what goes in at the turn's next step waits for the provider
+    /// to finish compacting the conversation. A turn being stopped takes
+    /// nothing more, which is what the queue says instead.
+    fn compaction_holds_queue(&self) -> bool {
+        self.snapshot.compacting && !self.snapshot.stopping()
+    }
+
     /// How a Send now asked for stands, while something is left for it to
     /// send.
     fn send_now_standing(&self) -> Option<chat::SendNow> {
@@ -3313,6 +3331,9 @@ impl Runtime {
             }
             Some(chat::SendNow::Requested) if send_now > 0 => {
                 format!("Queued · {count} · sending now…")
+            }
+            Some(chat::SendNow::Delivering) if send_now > 0 && self.compaction_holds_queue() => {
+                format!("Queued · {count} · goes in when {provider} finishes compacting")
             }
             Some(chat::SendNow::Delivering) if send_now > 0 => {
                 format!("Queued · {count} · goes in at {provider}'s next step")
@@ -3371,6 +3392,11 @@ impl Runtime {
             )
             .into(),
             Some(chat::SendNow::Requested) => format!("Asking {provider} to take {it} now…").into(),
+            Some(chat::SendNow::Delivering) if self.compaction_holds_queue() => format!(
+                "{} in when {provider} finishes compacting the conversation.",
+                if count == 1 { "It goes" } else { "They go" }
+            )
+            .into(),
             Some(chat::SendNow::Delivering) => format!(
                 "{} in at {provider}'s next step, which can wait for work already under way, \
                  such as compacting the conversation.",
@@ -8193,7 +8219,13 @@ impl Runtime {
                 ));
             }
             rows.push(queue_row(
-                QueueTiming::of_provider_message(queued.delivery, recalling, held, send_now),
+                QueueTiming::of_provider_message(
+                    queued.delivery,
+                    recalling,
+                    held,
+                    send_now,
+                    self.compaction_holds_queue(),
+                ),
                 preview.as_ref().map_or_else(
                     || Cow::Borrowed("Message…"),
                     |preview| Cow::Owned(preview.preview.to_string()),
@@ -8237,6 +8269,9 @@ impl Runtime {
             rows.push(queue_row(
                 match outgoing.mode {
                     _ if !taken => QueueTiming::Leaving,
+                    PromptMode::Steer if self.compaction_holds_queue() => {
+                        QueueTiming::AfterCompaction
+                    }
                     PromptMode::Steer => QueueTiming::NextStep,
                     _ => QueueTiming::NextTurn,
                 },
