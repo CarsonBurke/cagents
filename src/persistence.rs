@@ -5713,7 +5713,8 @@ fn save_closed_card(
 
 const SNAPSHOT_ABSENCE_REASON: &str = "absent from a newer workspace snapshot";
 
-fn is_snapshot_absence(existence: &Existence) -> bool {
+/// Whether a window snapshot omitted this card without a close operation.
+pub fn is_snapshot_absence(existence: &Existence) -> bool {
     matches!(
         existence,
         Existence::Closed { tombstone }
