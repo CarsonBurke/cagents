@@ -15274,9 +15274,8 @@ mod row_interaction {
     use cosmic::{Element, Renderer, Theme};
     use std::{cell::Cell, rc::Rc};
 
-    /// Whether `event` is one every widget in the window receives on each
-    /// frame or message: a redraw, the runtime's resize request, or pointer
-    /// motion. None of these moves focus.
+    /// Broadcasts that leave focus alone: redraw, the runtime's resize
+    /// request, pointer motion and wheel scrolling.
     ///
     /// A row scrolled out of the list's view can let these pass it by. It
     /// can't be under the pointer, and either isn't drawn or, as a member
@@ -15288,7 +15287,9 @@ mod row_interaction {
     fn routine(event: &Event) -> bool {
         match event {
             Event::Window(window::Event::RedrawRequested(_))
-            | Event::Mouse(mouse::Event::CursorMoved { .. }) => true,
+            | Event::Mouse(mouse::Event::CursorMoved { .. } | mouse::Event::WheelScrolled { .. }) => {
+                true
+            }
             #[cfg(target_os = "linux")]
             Event::PlatformSpecific(PlatformSpecific::Wayland(
                 wayland::Event::RequestResize | wayland::Event::Frame(..),

@@ -9885,6 +9885,24 @@ fn rows_out_of_view_let_frame_broadcasts_pass() {
         rows(&[50..60], &[80]),
         "a focused row out of view keeps its frames"
     );
+    let _ = Logs::take(&logs.operations);
+    assert_eq!(
+        send(
+            list,
+            tree,
+            Event::Mouse(mouse::Event::WheelScrolled {
+                delta: mouse::ScrollDelta::Lines { x: 0.0, y: -1.0 },
+            }),
+            away,
+            &scrolled,
+        ),
+        rows(&[50..60], &[80]),
+        "wheel input reaches visible and focused rows"
+    );
+    assert!(
+        Logs::take(&logs.operations).is_empty(),
+        "wheel input uses the established focus"
+    );
     focus_on(list, tree, None);
     assert_eq!(
         send(list, tree, redraw(), away, &scrolled),
