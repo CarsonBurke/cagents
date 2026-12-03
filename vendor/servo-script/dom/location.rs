@@ -147,7 +147,7 @@ impl Location {
 
         // Initiate navigation
         // TODO: rethrow exceptions, set exceptions enabled flag.
-        let load_data = LoadData::new(
+        let mut load_data = LoadData::new(
             LoadOrigin::Script(load_origin),
             url,
             source_document.about_base_url(),
@@ -160,6 +160,9 @@ impl Location {
             source_document.creation_sandboxing_flag_set_considering_parent_iframe(),
         )
         .with_site_for_cookies(site_for_cookies);
+        if matches!(navigation_type, NavigationType::ReloadByConstellation) {
+            load_data.allow_cross_site_lax = source_document.allows_cross_site_lax_on_reload();
+        }
         navigate(
             cx,
             &self.window,

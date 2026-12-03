@@ -676,7 +676,7 @@ pub struct SameSiteContext {
     pub same_site: bool,
     /// The request navigates a top-level traversable.
     pub top_level_navigation: bool,
-    /// The request's method is safe: `GET`, `HEAD`, `OPTIONS` or `TRACE`.
+    /// The request's method and any original navigation allow cross-site Lax.
     pub safe_method: bool,
 }
 
@@ -685,7 +685,7 @@ impl SameSiteContext {
         SameSiteContext {
             same_site: request.is_same_site_for_cookies(),
             top_level_navigation: request.is_top_level_navigation(),
-            safe_method: is_safe_method(&request.method),
+            safe_method: request.allow_cross_site_lax && is_safe_method(&request.method),
         }
     }
 

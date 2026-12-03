@@ -1109,20 +1109,24 @@ impl RefetchCookieScope {
 #[derive(Clone, Copy, Debug, Deserialize, MallocSizeOf, Serialize)]
 pub struct NavigationCookieContext {
     pub same_site: bool,
+    pub allow_cross_site_lax: bool,
     pub refetch: RefetchCookieScope,
 }
 
 impl NavigationCookieContext {
     pub fn from_request(request: &Request) -> Self {
         let same_site = request.is_same_site_for_cookies();
+        let allow_cross_site_lax = request.allow_cross_site_lax && request.method.is_safe();
         let refetch = if request.method != http::Method::GET || !request.is_top_level_navigation() {
             RefetchCookieScope::UnrestrictedOnly
         } else if same_site {
             RefetchCookieScope::SameSite
-        } else {
+        } else if allow_cross_site_lax {
             RefetchCookieScope::TopLevelGet
+        } else {
+            RefetchCookieScope::UnrestrictedOnly
         };
-        Self { same_site, refetch }
+        Self { same_site, allow_cross_site_lax, refetch }
     }
 }
 

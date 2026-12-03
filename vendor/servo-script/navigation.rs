@@ -285,6 +285,7 @@ impl InProgressLoad {
         .crash(self.load_data.crash.clone())
         .client(request_client);
         request_builder.url_list = self.url_list.clone();
+        request_builder.allow_cross_site_lax = self.load_data.allow_cross_site_lax;
 
         if !request_builder.headers.contains_key(header::ACCEPT) {
             request_builder

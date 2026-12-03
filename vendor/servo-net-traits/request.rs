@@ -483,6 +483,7 @@ pub struct RequestBuilder {
     /// nothing, so a request whose client does not establish its site for
     /// cookies is treated as cross-site and is not sent restricted cookies.
     pub site_for_cookies: ImmutableOrigin,
+    pub allow_cross_site_lax: bool,
 
     /// <https://fetch.spec.whatwg.org/#concept-request-referrer>
     pub referrer: Referrer,
@@ -540,6 +541,7 @@ impl RequestBuilder {
             insecure_requests_policy: InsecureRequestsPolicy::DoNotUpgrade,
             has_trustworthy_ancestor_origin: false,
             site_for_cookies: ImmutableOrigin::new_opaque(),
+            allow_cross_site_lax: true,
             referrer,
             referrer_policy: ReferrerPolicy::EmptyString,
             pipeline_id: None,
@@ -778,6 +780,7 @@ impl RequestBuilder {
         request.insecure_requests_policy = self.insecure_requests_policy;
         request.has_trustworthy_ancestor_origin = self.has_trustworthy_ancestor_origin;
         request.site_for_cookies = self.site_for_cookies;
+        request.allow_cross_site_lax = self.allow_cross_site_lax;
         request
     }
 
@@ -871,6 +874,7 @@ pub struct Request {
     /// nothing, so a request whose client does not establish its site for
     /// cookies is treated as cross-site and is not sent restricted cookies.
     pub site_for_cookies: ImmutableOrigin,
+    pub allow_cross_site_lax: bool,
     pub https_state: HttpsState,
     /// Servo internal: if crash details are present, trigger a crash error page with these details.
     pub crash: Option<String>,
@@ -922,6 +926,7 @@ impl Request {
             insecure_requests_policy: InsecureRequestsPolicy::DoNotUpgrade,
             has_trustworthy_ancestor_origin: false,
             site_for_cookies: ImmutableOrigin::new_opaque(),
+            allow_cross_site_lax: true,
             https_state,
             crash: None,
         }

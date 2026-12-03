@@ -226,8 +226,7 @@ struct Engine {
     wake_tx: Sender<()>,
     wake_rx: Receiver<()>,
     wake_queued: Arc<AtomicBool>,
-    // Downloads can outlive the card's webview when it hibernates. Query the
-    // shared cookie store while it is still owned by this engine.
+    // Resolve file cookies on the engine that owns the active document.
     cookie_tx: Sender<CookieRequest>,
     cookie_rx: Receiver<CookieRequest>,
 }
@@ -331,10 +330,18 @@ impl Engine {
                     self.tick();
                 }
                 Some(op) if op == cookie_op => {
-                    if let Ok(request) = self.cookie_rx.try_recv()
-                        && let Some(servo) = &self.servo
-                    {
-                        read_document_cookies(servo, request);
+                    if let Ok(request) = self.cookie_rx.try_recv() {
+                        if request.navigation.is_some() {
+                            // A cookie request and the wake for a new document
+                            // can be ready together. Apply pending history first.
+                            if self.wake_rx.try_recv().is_ok() {
+                                self.wake_queued.store(false, Ordering::Release);
+                            }
+                            self.tick();
+                        }
+                        if let Some(servo) = &self.servo {
+                            read_document_cookies(servo, request);
+                        }
                     }
                 }
                 Some(op) => self.dispatch_command(op - (cookie_op + 1)),

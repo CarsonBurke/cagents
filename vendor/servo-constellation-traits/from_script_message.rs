@@ -98,6 +98,8 @@ pub struct LoadData {
     pub load_origin: LoadOrigin,
     /// The initiating document's site for cookies, captured before navigation.
     pub site_for_cookies: Option<ImmutableOrigin>,
+    /// Whether a cross-site top-level safe request may send Lax cookies.
+    pub allow_cross_site_lax: bool,
     /// The URL.
     pub url: ServoUrl,
     /// <https://html.spec.whatwg.org/multipage/#concept-document-about-base-url>
@@ -165,6 +167,7 @@ impl LoadData {
         Self {
             load_origin,
             site_for_cookies: None,
+            allow_cross_site_lax: true,
             url,
             about_base_url,
             creator_pipeline_id,

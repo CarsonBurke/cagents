@@ -890,6 +890,10 @@ impl Document {
         }
     }
 
+    pub(crate) fn allows_cross_site_lax_on_reload(&self) -> bool {
+        self.navigation_cookies.get().is_some_and(|cookies| cookies.allow_cross_site_lax)
+    }
+
     pub(crate) fn report_unrenderable_navigation(&self, content_type: String) {
         if !self.window().is_top_level() {
             return;

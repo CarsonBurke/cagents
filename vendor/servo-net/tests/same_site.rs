@@ -13,7 +13,7 @@ use hyper::body::{Bytes, Incoming};
 use hyper::{Request as HyperRequest, Response as HyperResponse};
 use net::cookie::{SameSiteContext, ServoCookie};
 use net::cookie_storage::CookieStorage;
-use net_traits::CookieSource;
+use net_traits::{CookieSource, NavigationCookieContext, RefetchCookieScope};
 use net_traits::request::{
     CredentialsMode, Destination, InsecureRequestsPolicy, Origin, Referrer, Request,
     RequestBuilder, RequestClient, RequestMode,
@@ -81,6 +81,29 @@ fn restricted_cookies_are_sent_only_where_their_attribute_allows() {
 
     assert!(!subresource.permits_retrieval(Some(SameSite::Strict)));
     assert!(!subresource.permits_retrieval(Some(SameSite::Lax)));
+}
+
+#[test]
+fn a_toolbar_reload_keeps_lax_withheld_after_a_cross_site_post() {
+    let navigation = |method, allow_cross_site_lax| {
+        let mut builder = request("https://example.test/", Some("https://other.test/"))
+            .mode(RequestMode::Navigate)
+            .client(client(false))
+            .method(method);
+        builder.allow_cross_site_lax = allow_cross_site_lax;
+        builder.build()
+    };
+
+    let original = NavigationCookieContext::from_request(&navigation(Method::POST, true));
+    assert!(!original.same_site);
+    assert!(!original.allow_cross_site_lax);
+    let reload = navigation(Method::GET, original.allow_cross_site_lax);
+    let retry_context = SameSiteContext::for_request(&reload);
+    assert!(!retry_context.permits_retrieval(Some(SameSite::Lax)));
+    assert_eq!(
+        NavigationCookieContext::from_request(&reload).refetch,
+        RefetchCookieScope::UnrestrictedOnly,
+    );
 }
 
 #[test]
