@@ -15,7 +15,8 @@ use crate::{
     terminal::ipc::{
         FrameCodec, PROTOCOL_VERSION,
         multiplex::{
-            BULK_WINDOW, CONTROL_RESERVE, Codec, Frame, MAX_RECEIVE_BYTES, driver::LaneEvent,
+            BULK_WINDOW, CONTROL_RESERVE, CONTROL_WINDOW, Codec, Frame, MAX_RECEIVE_BYTES,
+            driver::{DriverError, LaneEvent},
         },
     },
 };
@@ -23,6 +24,7 @@ use crate::{
 const LEGACY: u16 = PROTOCOL_VERSION;
 const OFFERED: u16 = LEGACY + 1;
 const DEADLINE: Duration = Duration::from_secs(5);
+const BULK_WINDOWS: usize = (MAX_RECEIVE_BYTES - CONTROL_RESERVE) / BULK_WINDOW as usize;
 
 fn deadline() -> Instant {
     Instant::now() + DEADLINE
@@ -34,6 +36,25 @@ fn pinned() -> HostSessionProof {
         boot_id: BootId::new("boot"),
         host_incarnation: HostIncarnation::new("private socket"),
     }
+}
+
+fn reserve_bulk(budget: &ReceiveBudget, windows: usize) -> Flow {
+    let mut flow = Flow::with_receive_budget(budget.clone());
+    for id in 1..=windows {
+        flow.register(StreamId::new(id as u32).unwrap(), Traffic::Bulk)
+            .unwrap();
+    }
+    flow
+}
+
+fn reserve_all(budget: &ReceiveBudget) -> Flow {
+    let mut flow = reserve_bulk(budget, BULK_WINDOWS);
+    let control_windows = CONTROL_RESERVE / CONTROL_WINDOW as usize;
+    for id in BULK_WINDOWS + 1..=BULK_WINDOWS + control_windows {
+        flow.register(StreamId::new(id as u32).unwrap(), Traffic::Control)
+            .unwrap();
+    }
+    flow
 }
 
 fn connected_reply(peer: &mut UnixStream, initial: ClientEnvelope, deadline: Instant) {
@@ -57,7 +78,7 @@ fn connected_reply(peer: &mut UnixStream, initial: ClientEnvelope, deadline: Ins
                 resumed: Vec::new(),
             },
         },
-        false,
+        &[],
     )
     .unwrap();
 }
@@ -200,7 +221,7 @@ fn an_old_client_keeps_its_ordinary_first_envelope_on_an_opt_in_server() {
         LEGACY,
         MAX_CLIENT_FRAME_BYTES,
         &first,
-        false,
+        &[],
     )
     .unwrap();
     let ServerEndpoint::Legacy(legacy) = accept::<()>(
@@ -273,7 +294,7 @@ fn legacy_auth_reply(
         &pinned(),
         auth.request_id,
         auth_reply,
-        false,
+        &[],
     )
     .unwrap();
     stream
@@ -312,7 +333,7 @@ fn exact_old_version_refusal_keeps_a_fresh_connection_on_ordinary_ipc() {
                         version: "legacy".into(),
                     },
                 },
-                false,
+                &[],
             )
             .unwrap();
         });
@@ -345,7 +366,7 @@ fn exact_old_version_refusal_keeps_a_fresh_connection_on_ordinary_ipc() {
                 proof: Some(selected.proof),
                 request: ClientRequest::BuildInfo,
             },
-            false,
+            &[],
         )
         .unwrap();
         let (reply, suffix): (ServerEnvelope, _) =
@@ -420,7 +441,7 @@ fn an_ordinary_auth_acceptance_cannot_start_mux_even_at_the_offered_version() {
                 ServerMessage::Response {
                     response: ServerResponse::Accepted,
                 },
-                false,
+                &[],
             )
             .unwrap();
             assert_eq!(
@@ -457,10 +478,12 @@ fn authentication_refusal_cannot_retry_a_legacy_connection() {
     ] {
         let (client, peer) = UnixStream::pair().unwrap();
         let budget = deadline();
+        let host_budget = ReceiveBudget::default();
+        let _held = reserve_all(&host_budget);
         std::thread::scope(|scope| {
             let host = scope.spawn(move || {
                 assert!(matches!(
-                    accept::<()>(peer, Some(OFFERED), LEGACY, &pinned(), ReceiveBudget::default(), budget,
+                    accept::<()>(peer, Some(OFFERED), LEGACY, &pinned(), host_budget, budget,
                         |_, _, _| Err(ProtocolError::new(code, "fixture scope refusal", false))),
                     Err(EndpointError::Refused(error)) if error.code == code
                 ));
@@ -477,17 +500,11 @@ fn authentication_refusal_cannot_retry_a_legacy_connection() {
 }
 
 #[test]
-fn server_reserves_the_complete_layout_before_sending_its_marker() {
+fn server_without_control_capacity_refuses_before_sending_any_selection() {
     let (client, peer) = UnixStream::pair().unwrap();
     let deadline = deadline();
     let budget = ReceiveBudget::default();
-    let mut prior = Flow::with_receive_budget(budget.clone());
-    let bulk_windows = (MAX_RECEIVE_BYTES - CONTROL_RESERVE) / BULK_WINDOW as usize;
-    for id in 1..=bulk_windows {
-        prior
-            .register(StreamId::new(id as u32).unwrap(), Traffic::Bulk)
-            .unwrap();
-    }
+    let prior = reserve_all(&budget);
     std::thread::scope(|scope| {
         let host = scope.spawn(move || {
             assert!(matches!(
@@ -514,45 +531,266 @@ fn server_reserves_the_complete_layout_before_sending_its_marker() {
     drop(prior);
 }
 
+async fn authenticated_pair(
+    client_budget: ReceiveBudget,
+    host_budget: ReceiveBudget,
+) -> (AdmittedSocket, AdmittedSocket) {
+    let (client, host) = UnixStream::pair().unwrap();
+    let budget = deadline();
+    let host = spawn_blocking(move || {
+        accept(
+            host,
+            Some(OFFERED),
+            LEGACY,
+            &pinned(),
+            host_budget,
+            budget,
+            |peer, authority, _| {
+                assert_eq!(peer.credentials.uid, crate::daemon::current_uid());
+                assert_eq!(authority, Authority::session("fixture-scope".into()));
+                Ok(())
+            },
+        )
+    });
+    let client = spawn_blocking(move || {
+        let mut socket = Some(client);
+        connect(
+            OFFERED,
+            LEGACY,
+            &pinned(),
+            Authority::session("fixture-scope".into()),
+            client_budget,
+            budget,
+            |_| Ok(socket.take().expect("one authenticated socket")),
+        )
+    });
+    let ClientEndpoint::Mux(client) = client.await.unwrap().unwrap() else {
+        panic!("expected a provisioned mux client");
+    };
+    let ServerEndpoint::Mux(host) = host.await.unwrap().unwrap() else {
+        panic!("expected a provisioned mux host");
+    };
+    (client, host)
+}
+
+#[tokio::test]
+async fn fresh_control_reconnects_when_either_endpoint_holds_old_bulk_credit() {
+    timeout(DEADLINE * 3, async {
+        for pressure_on_client in [true, false] {
+            let client_budget = ReceiveBudget::default();
+            let host_budget = ReceiveBudget::default();
+            let pressured = if pressure_on_client {
+                &client_budget
+            } else {
+                &host_budget
+            };
+            // Leave room for the first full session. Its retired bulk grant
+            // will prevent another full layout, with capacity for control.
+            let _prior = reserve_bulk(pressured, BULK_WINDOWS - 2);
+            let (client, host) =
+                authenticated_pair(client_budget.clone(), host_budget.clone()).await;
+            let mut client = client.into_session(BufferBudget::default()).unwrap();
+            let mut host = host.into_session(BufferBudget::default()).unwrap();
+            let old_client = tokio::spawn(client.driver.run());
+            let old_host = tokio::spawn(host.driver.run());
+            let (sender, receiver) = if pressure_on_client {
+                (&host.lanes[&BULK], client.lanes.get_mut(&BULK).unwrap())
+            } else {
+                (&client.lanes[&BULK], host.lanes.get_mut(&BULK).unwrap())
+            };
+            sender.queue(b"old bulk").await.unwrap();
+            let Some(LaneEvent::Data(retained)) = receiver.receive().await else {
+                panic!("the original full layout did not carry bulk data");
+            };
+            old_host.abort();
+            assert!(old_host.await.unwrap_err().is_cancelled());
+            let old_result = old_client.await.unwrap();
+            assert!(matches!(
+                old_result,
+                Err(DriverError::Disconnected | DriverError::Io(_))
+            ));
+            drop((client.lanes, host.lanes));
+
+            let retained_bytes = (BULK_WINDOWS - 1) * BULK_WINDOW as usize;
+            assert_eq!(pressured.0.load(Ordering::Relaxed), retained_bytes);
+            assert!(matches!(
+                prepare_flow(pressured.clone(), LanePlan::Full),
+                Err(FlowError::ReceiveLimit)
+            ));
+
+            let (client, host) =
+                authenticated_pair(client_budget.clone(), host_budget.clone()).await;
+            let mut client = client.into_session(BufferBudget::default()).unwrap();
+            let mut host = host.into_session(BufferBudget::default()).unwrap();
+            assert!(client.lanes.keys().copied().eq([CONTROL, UPDATES]));
+            assert!(host.lanes.keys().copied().eq([CONTROL, UPDATES]));
+            for (is_client, budget) in [(true, &client_budget), (false, &host_budget)] {
+                let old = if is_client == pressure_on_client {
+                    retained_bytes
+                } else {
+                    0
+                };
+                assert_eq!(
+                    budget.0.load(Ordering::Relaxed),
+                    old + 2 * CONTROL_WINDOW as usize
+                );
+            }
+
+            let client_driver = tokio::spawn(client.driver.run());
+            let host_driver = tokio::spawn(host.driver.run());
+            let request = client.carrier.call(
+                client.lanes.remove(&CONTROL).unwrap(),
+                NonZeroU64::new(3).unwrap(),
+                ClientRequest::BuildInfo,
+            );
+            let incoming = host.lanes.remove(&CONTROL).unwrap();
+            let serve = async {
+                let accepted = host.carrier.accept(incoming).await.unwrap();
+                assert_eq!(accepted.request(), &ClientRequest::BuildInfo);
+                accepted
+                    .reply(Ok(ServerResponse::BuildInfo {
+                        version: "fresh".into(),
+                    }))
+                    .await
+                    .unwrap();
+            };
+            let (response, ()) = tokio::join!(request, serve);
+            assert_eq!(
+                response.unwrap(),
+                ServerResponse::BuildInfo {
+                    version: "fresh".into()
+                }
+            );
+            drop((client.lanes, host.lanes));
+            let _ = client_driver.await.unwrap();
+            let _ = host_driver.await.unwrap();
+
+            assert_eq!(retained.bytes(), b"old bulk");
+            assert_eq!(pressured.0.load(Ordering::Relaxed), retained_bytes);
+            drop(retained);
+            assert_eq!(
+                pressured.0.load(Ordering::Relaxed),
+                retained_bytes - BULK_WINDOW as usize
+            );
+        }
+    })
+    .await
+    .expect("old bulk credit prevented fresh control on a mutually admitted layout");
+}
+
+#[test]
+fn a_control_only_offer_rejects_a_full_or_inexact_ack() {
+    let receive_budget = ReceiveBudget::default();
+    let _prior = reserve_bulk(&receive_budget, BULK_WINDOWS);
+    for trailer in [
+        FULL_MARKER,
+        FLEXIBLE_MARKER,
+        b"cagents-mux/1/control-only-extra",
+    ] {
+        let (client, mut peer) = UnixStream::pair().unwrap();
+        let deadline = deadline();
+        std::thread::scope(|scope| {
+            let host = scope.spawn(move || {
+                let (first, _): (ClientEnvelope, _) =
+                    receive(&mut peer, deadline, OFFERED, MAX_AUTH_FRAME_BYTES).unwrap();
+                connected_reply(&mut peer, first, deadline);
+                let (auth, offer): (ClientEnvelope, _) =
+                    receive(&mut peer, deadline, OFFERED, MAX_AUTH_FRAME_BYTES).unwrap();
+                assert!(offer == Suffix::Exact(LanePlan::ControlOnly));
+                send_reply(
+                    &mut peer,
+                    deadline,
+                    OFFERED,
+                    &pinned(),
+                    auth.request_id,
+                    ServerMessage::Response {
+                        response: ServerResponse::Accepted,
+                    },
+                    trailer,
+                )
+                .unwrap();
+                assert_eq!(
+                    DeadlineReader::new(&mut peer, deadline)
+                        .read(&mut [0])
+                        .unwrap(),
+                    0
+                );
+            });
+            let mut socket = Some(client);
+            assert!(matches!(
+                connect(
+                    OFFERED,
+                    LEGACY,
+                    &pinned(),
+                    Authority::default(),
+                    receive_budget.clone(),
+                    deadline,
+                    |_| Ok(socket.take().expect("an incompatible ack cannot retry"))
+                ),
+                Err(EndpointError::Capability)
+            ));
+            host.join().unwrap();
+        });
+        assert_eq!(
+            receive_budget.0.load(Ordering::Relaxed),
+            BULK_WINDOWS * BULK_WINDOW as usize
+        );
+    }
+}
+
 #[tokio::test]
 async fn the_first_mux_frame_remains_in_the_socket_after_the_exact_ack_read() {
     timeout(DEADLINE * 2, async {
-        let (mut client, mut server) = UnixStream::pair().unwrap();
+        let (client, mut server) = UnixStream::pair().unwrap();
         let deadline = deadline();
-        send_reply(
-            &mut server,
-            deadline,
-            OFFERED,
-            &pinned(),
-            2,
-            ServerMessage::Response {
-                response: ServerResponse::Accepted,
-            },
-            true,
-        )
-        .unwrap();
-        Codec::default()
-            .write(
+        let host = spawn_blocking(move || {
+            let (first, _): (ClientEnvelope, _) =
+                receive(&mut server, deadline, OFFERED, MAX_AUTH_FRAME_BYTES).unwrap();
+            connected_reply(&mut server, first, deadline);
+            let (auth, offer): (ClientEnvelope, _) =
+                receive(&mut server, deadline, OFFERED, MAX_AUTH_FRAME_BYTES).unwrap();
+            assert!(offer == Suffix::Flexible);
+            send_reply(
                 &mut server,
-                &Frame::Data {
-                    stream: UPDATES,
-                    bytes: b"first mux frame".to_vec(),
+                deadline,
+                OFFERED,
+                &pinned(),
+                auth.request_id,
+                ServerMessage::Response {
+                    response: ServerResponse::Accepted,
                 },
+                CONTROL_MARKER,
             )
             .unwrap();
-        let (ack, suffix): (ServerEnvelope, _) =
-            receive(&mut client, deadline, OFFERED, MAX_AUTH_FRAME_BYTES).unwrap();
-        assert!(suffix == Suffix::Mux);
-        assert_eq!(ack.request_id, Some(2));
-
-        let admitted = AdmittedSocket {
-            stream: client,
-            protocol: OFFERED,
-            proof: pinned(),
-            flow: prepare_flow(ReceiveBudget::default()).unwrap(),
-            scope: (),
+            Codec::default()
+                .write(
+                    &mut server,
+                    &Frame::Data {
+                        stream: UPDATES,
+                        bytes: b"first mux frame".to_vec(),
+                    },
+                )
+                .unwrap();
+            server
+        });
+        let client = spawn_blocking(move || {
+            let mut socket = Some(client);
+            connect(
+                OFFERED,
+                LEGACY,
+                &pinned(),
+                Authority::default(),
+                ReceiveBudget::default(),
+                deadline,
+                |_| Ok(socket.take().expect("one authenticated socket")),
+            )
+        });
+        let server = host.await.unwrap();
+        let ClientEndpoint::Mux(admitted) = client.await.unwrap().unwrap() else {
+            panic!("an exact control acknowledgment must switch to mux");
         };
         let mut session = admitted.into_session(BufferBudget::default()).unwrap();
+        assert!(session.lanes.keys().copied().eq([CONTROL, UPDATES]));
         let handle = tokio::spawn(session.driver.run());
         let Some(LaneEvent::Data(chunk)) = session.lanes.get_mut(&UPDATES).unwrap().receive().await
         else {
