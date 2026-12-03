@@ -70,7 +70,7 @@ pub(super) async fn probe_antigravity(
     };
     let original_sign_in = {
         let home = home.clone();
-        tokio::task::spawn_blocking(move || AntigravitySignIn::read(&home))
+        tokio::task::spawn_blocking(move || private_sign_in_stamp(&home, scoped))
             .await
             .ok()
             .flatten()
@@ -91,21 +91,10 @@ pub(super) async fn probe_antigravity(
     .await;
     // A probe follows every sign-in, so the sign-in it made is private by
     // the time anyone is told it worked.
-    let current_sign_in = tokio::task::spawn_blocking(move || {
-        let _account = if scoped {
-            let Ok(lease) = super::super::registry::authorize_antigravity_probe(&home) else {
-                return None;
-            };
-            lease
-        } else {
-            None
-        };
-        keep_sign_in_private(&home);
-        AntigravitySignIn::read(&home)
-    })
-    .await
-    .ok()
-    .flatten();
+    let current_sign_in = tokio::task::spawn_blocking(move || private_sign_in_stamp(&home, scoped))
+        .await
+        .ok()
+        .flatten();
     probed.map(|mut probed| {
         if let Some(antigravity) = &mut probed.antigravity {
             antigravity.sign_in = current_sign_in.filter(|stamp| Some(*stamp) == original_sign_in);
@@ -117,6 +106,16 @@ pub(super) async fn probe_antigravity(
         }
         probed
     })
+}
+
+fn private_sign_in_stamp(home: &Path, scoped: bool) -> Option<AntigravitySignIn> {
+    let _account = if scoped {
+        super::super::registry::authorize_antigravity_probe(home).ok()?
+    } else {
+        None
+    };
+    keep_sign_in_private(home);
+    AntigravitySignIn::read(home)
 }
 
 /// Keeps the sign-in Antigravity holds in `home`, its `~/.gemini`, for the
@@ -325,7 +324,13 @@ fn probed(opened: Opened, observed_at: u64, quota: Result<Observed<Quota>, ReadE
     // so a quota that could not be read leaves a working account whose
     // detail says why it has no figures.
     let quota_error = quota.as_ref().err().copied();
-    let antigravity_quota_complete = quota.as_ref().is_ok_and(|quota| quota.value.complete);
+    // Older builds may satisfy the ACP session from the keyring while a
+    // token file from another login stays on disk.
+    let antigravity_quota_complete = quota.as_ref().is_ok_and(|quota| quota.value.complete)
+        && opened
+            .version
+            .as_deref()
+            .is_some_and(crate::agent::antigravity::supports_account_home);
     let mut snapshot = match quota {
         Ok(Observed {
             value: quota,

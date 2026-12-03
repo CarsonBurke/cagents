@@ -483,7 +483,7 @@ fn daemon_routes_antigravity_agent_models_to_their_available_pool() {
         let token = cagents::agent::antigravity::oauth_token(&home);
         fs::create_dir_all(token.parent().unwrap()).unwrap();
         fs::write(&token, "{}").unwrap();
-        fs::set_permissions(token, fs::Permissions::from_mode(0o600)).unwrap();
+        fs::set_permissions(token, fs::Permissions::from_mode(0o644)).unwrap();
     }
     let registered = fixture.cli(&["account", "link", "agy", alternate_home.to_str().unwrap()]);
     let alternate = registered["account"].as_str().unwrap();

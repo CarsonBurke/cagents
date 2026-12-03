@@ -94,6 +94,13 @@ impl RoutingEntry {
     ) -> Option<&CompleteAntigravityQuota> {
         let quota = self.antigravity_quota.as_ref()?;
         let home = account.resolved_home()?;
+        if !account.is_system() {
+            crate::secure_file::reject_symlink_components(&crate::agent::antigravity::oauth_token(
+                &home,
+            ))
+            .ok()?;
+            crate::secure_file::validate_owned_directory(&home).ok()?;
+        }
         (AntigravitySignIn::read(&home) == Some(quota.sign_in)).then_some(quota)
     }
 }
@@ -126,21 +133,29 @@ impl AntigravitySignIn {
 pub(super) struct CompleteAntigravityQuota {
     pub(super) observed_at: u64,
     pub(super) sign_in: AntigravitySignIn,
-    pub(super) models: BTreeSet<String>,
+    pub(super) models: BTreeMap<String, Vec<String>>,
 }
 
-pub(super) fn model_ids(catalog: &CatalogObservation) -> BTreeSet<String> {
+impl CompleteAntigravityQuota {
+    pub(super) fn offers(&self, model: &str, effort: Option<&str>) -> bool {
+        // A literal model ID may end with the name of a reasoning level.
+        // The ACP adapter checks the literal ID before trying a combined one.
+        let levels = self.models.get(model).or_else(|| {
+            self.models.iter().find_map(|(base, levels)| {
+                crate::chat::acp_levels::split(model, levels, |name| name == base).map(|_| levels)
+            })
+        });
+        levels.is_some_and(|levels| {
+            effort.is_none_or(|effort| levels.iter().any(|level| level == effort))
+        })
+    }
+}
+
+pub(super) fn model_levels(catalog: &CatalogObservation) -> BTreeMap<String, Vec<String>> {
     catalog
         .models
         .iter()
-        .flat_map(|model| {
-            std::iter::once(model.id.clone()).chain(
-                model
-                    .reasoning
-                    .iter()
-                    .map(|level| format!("{}-{level}", model.id)),
-            )
-        })
+        .map(|model| (model.id.clone(), model.reasoning.clone()))
         .collect()
 }
 

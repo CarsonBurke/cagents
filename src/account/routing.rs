@@ -67,6 +67,7 @@ pub fn select_cached(
     entries: &std::collections::BTreeMap<String, super::cache::RoutingEntry>,
     now: u64,
     model: Option<&str>,
+    reasoning_effort: Option<&str>,
 ) -> super::Account {
     let pool = match (preferred.provider, model) {
         (crate::agent::Provider::Antigravity, Some(model)) => {
@@ -458,6 +459,7 @@ mod tests {
                     &cache.load_for_routing(now),
                     now,
                     None,
+                    None,
                 );
                 assert_eq!(
                     selected,
@@ -557,7 +559,7 @@ mod tests {
             let quota = complete.then(|| cache::CompleteAntigravityQuota {
                 observed_at: entry.snapshot.observed_at,
                 sign_in: cache::AntigravitySignIn::read(&account.resolved_home().unwrap()).unwrap(),
-                models: cache::model_ids(&catalog),
+                models: cache::model_levels(&catalog),
             });
             cache.store_probe(
                 &account.cache_key().unwrap(),
@@ -569,7 +571,7 @@ mod tests {
             );
         };
         let known = ["claude-sonnet", "gpt-oss-120b-medium", "gemini-flash"];
-        let choose = |model| {
+        let choose = |model, effort| {
             select_cached(
                 &registry,
                 None,
@@ -577,6 +579,7 @@ mod tests {
                 &cache.load_for_routing(now),
                 now,
                 model,
+                effort,
             )
         };
         publish(
@@ -598,40 +601,50 @@ mod tests {
         cache
             .store(&alternate.cache_key().unwrap(), alternative.clone())
             .unwrap();
-        assert_eq!(choose(Some("claude-sonnet")), preferred);
+        assert_eq!(choose(Some("claude-sonnet"), None), preferred);
         publish(&alternate, alternative.clone(), true, &["gemini-flash"]);
         assert_eq!(
-            choose(Some("claude-sonnet")),
+            choose(Some("claude-sonnet"), None),
             preferred,
             "quota alone cannot authorize a model missing from that account's list"
         );
         publish(&alternate, alternative.clone(), true, &known);
         // The preferred weekly limit still binds after its five-hour reset.
         // The alternate's unrelated Gemini reset does not block Claude.
-        assert_eq!(choose(Some("claude-sonnet")), alternate);
-        assert_eq!(choose(Some("claude-sonnet-high")), alternate);
-        assert_eq!(choose(Some("gpt-oss-120b-medium")), alternate);
-        assert_eq!(choose(Some("gemini-flash")), preferred);
-        assert_eq!(choose(Some("unknown-model")), preferred);
+        assert_eq!(choose(Some("claude-sonnet"), None), alternate);
+        assert_eq!(choose(Some("claude-sonnet"), Some("high")), alternate);
+        assert_eq!(choose(Some("claude-sonnet"), Some("low")), preferred);
+        assert_eq!(choose(Some("claude-sonnet-high"), None), alternate);
+        assert_eq!(choose(Some("gpt-oss-120b-medium"), None), alternate);
+        assert_eq!(choose(Some("gemini-flash"), None), preferred);
+        assert_eq!(choose(Some("unknown-model"), None), preferred);
 
-        let token = crate::agent::antigravity::oauth_token(&alternate.resolved_home().unwrap());
+        let alternate_home = alternate.resolved_home().unwrap();
+        let token = crate::agent::antigravity::oauth_token(&alternate_home);
+        let data = token.parent().unwrap();
+        let relocated = alternate_home.join("relocated");
+        std::fs::rename(data, &relocated).unwrap();
+        std::os::unix::fs::symlink(&relocated, data).unwrap();
+        assert_eq!(choose(Some("claude-sonnet"), None), preferred);
+        std::fs::remove_file(data).unwrap();
+        std::fs::rename(relocated, data).unwrap();
         std::fs::write(token, "a different fixture sign-in").unwrap();
-        assert_eq!(choose(Some("claude-sonnet")), preferred);
+        assert_eq!(choose(Some("claude-sonnet"), None), preferred);
         publish(&alternate, alternative.clone(), true, &known);
-        assert_eq!(choose(Some("claude-sonnet")), alternate);
+        assert_eq!(choose(Some("claude-sonnet"), None), alternate);
         assert!(cache.retain_antigravity_quota(&alternate.cache_key().unwrap(), now, None, None));
         assert_eq!(
             cache.load(now)[&alternate.cache_key().unwrap()].snapshot,
             alternative.snapshot
         );
-        assert_eq!(choose(Some("claude-sonnet")), preferred);
+        assert_eq!(choose(Some("claude-sonnet"), None), preferred);
 
         let mut newer_incomplete = alternative.clone();
         newer_incomplete.snapshot.observed_at += 1;
         publish(&alternate, newer_incomplete, false, &known);
         publish(&alternate, alternative.clone(), true, &known);
         assert_eq!(
-            choose(Some("claude-sonnet")),
+            choose(Some("claude-sonnet"), None),
             preferred,
             "an old complete probe cannot attest to newer figures"
         );
@@ -644,7 +657,7 @@ mod tests {
             .push(window("group-2", "monthly", 1.0, None));
         publish(&alternate, monthly, true, &known);
         assert_eq!(
-            choose(Some("claude-sonnet")),
+            choose(Some("claude-sonnet"), None),
             preferred,
             "a new period within the same pool can bind it"
         );

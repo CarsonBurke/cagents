@@ -212,6 +212,7 @@ pub(super) fn selected_account(spec: &Spec) -> Result<Account, String> {
                 &entries,
                 now,
                 spec.model.as_deref(),
+                spec.reasoning_effort.as_deref(),
             ))
         }
     }

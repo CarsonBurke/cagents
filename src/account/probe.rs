@@ -357,7 +357,7 @@ async fn run_reading(
                             models: agy
                                 .catalog
                                 .as_ref()
-                                .map(super::cache::model_ids)
+                                .map(super::cache::model_levels)
                                 .unwrap_or_default(),
                         })
                     });

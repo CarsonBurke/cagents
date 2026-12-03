@@ -6,7 +6,7 @@
 //! Each becomes a [`WindowKind::Scoped`] window labelled with its pool, so
 //! running out in one pool leaves the others' models usable.
 
-use std::time::Duration;
+use std::{collections::BTreeSet, time::Duration};
 
 use serde_json::Value;
 use tokio::{process::Command, time::Instant};
@@ -121,6 +121,7 @@ fn quota(report: &Value) -> Result<Quota, ReadError> {
     let mut pools = 0;
     let mut exhausted_pools = 0;
     let mut complete = true;
+    let mut pool_keys = BTreeSet::new();
     for group in groups {
         let Some(pool) = group["name"].as_str().and_then(clean_label) else {
             complete = false;
@@ -132,6 +133,7 @@ fn quota(report: &Value) -> Result<Quota, ReadError> {
         };
         let pool_id = group["id"].as_str().and_then(clean_label);
         let pool_key = pool_id.as_deref().unwrap_or(&pool);
+        complete &= pool_keys.insert(pool_key.to_owned());
         let mut own: Vec<UsageWindow> = Vec::new();
         for bucket in buckets {
             if windows.len() + own.len() == MAX_WINDOWS {
@@ -314,6 +316,17 @@ mod tests {
         assert_eq!(partial.windows.len(), 3);
         first_third_party_bucket(&mut report)["disabled"] = json!(true);
         assert!(quota(&report).unwrap().complete);
+    }
+
+    #[test]
+    fn duplicate_pool_keys_cannot_combine_distinct_windows_for_routing() {
+        let mut report = live_report();
+        let groups = &mut report["command"]["data"]["groups"];
+        groups[0]["id"] = json!("same-provider-id");
+        groups[1]["id"] = json!("same-provider-id");
+        let quota = quota(&report).unwrap();
+        assert!(!quota.complete);
+        assert_eq!(quota.windows.len(), 4);
     }
 
     #[test]
