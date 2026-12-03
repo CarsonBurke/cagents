@@ -179,6 +179,9 @@ if Path('broken-' + lane).exists():
         transcript = self.origin / "crates/cagents-ui-transcript/Cargo.toml"
         transcript.parent.mkdir(parents=True)
         transcript.write_text('[package]\nname = "cagents-ui-transcript"\n')
+        git_watch = self.origin / "crates/cagents-git-watch/Cargo.toml"
+        git_watch.parent.mkdir(parents=True)
+        git_watch.write_text('[package]\nname = "cagents-git-watch"\n')
         self.first = self.commit("baseline")
         self.command("git", "clone", "-q", str(self.origin), str(self.repo))
         gh = self.bin / "gh"
@@ -1271,8 +1274,11 @@ class LaneSelectionTests(unittest.TestCase):
         self.assertEqual(sentinel.present(lane, {"cagents", "cagents-ui", "cagents-ui-kit"}),
                          ["-p", "cagents-ui", "-p", "cagents-ui-kit",
                           "--features", "cagents-ui/browser-protocol-fixture"])
-        self.assertEqual(sentinel.present(lane, {"cagents", "cagents-ui", "cagents-ui-kit", "cagents-ui-transcript"}),
-                         lane)
+        before_watcher = {"cagents", "cagents-ui", "cagents-ui-kit", "cagents-ui-transcript"}
+        self.assertEqual(sentinel.present(lane, before_watcher),
+                         ["-p", "cagents-ui", "-p", "cagents-ui-kit", "-p", "cagents-ui-transcript",
+                          "--features", "cagents-ui/browser-protocol-fixture"])
+        self.assertEqual(sentinel.present(lane, before_watcher | {"cagents-git-watch"}), lane)
         # Members the manifests could not name: Cargo reports what is missing.
         self.assertEqual(sentinel.present(lane, None), lane)
 
