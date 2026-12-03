@@ -1992,9 +1992,18 @@ fn process_admitted_request(
                         },
                     )?
                 }
-                operation => crate::device_service::execute(operation).map_err(|message| {
-                    ProtocolError::new(ProtocolErrorCode::InvalidRequest, message, false)
-                })?,
+                operation => {
+                    use crate::device_service::{self, Operation};
+                    let reply = match operation {
+                        Operation::AccountsRead | Operation::AccountsRefresh => {
+                            device_service::accounts(|| drop(_shared))
+                        }
+                        operation => device_service::execute(operation),
+                    };
+                    reply.map_err(|message| {
+                        ProtocolError::new(ProtocolErrorCode::InvalidRequest, message, false)
+                    })?
+                }
             };
             Ok((ServerResponse::DeviceOperation { reply }, Vec::new(), false))
         }

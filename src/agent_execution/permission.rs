@@ -397,20 +397,11 @@ impl Ceiling {
         recipe: &crate::model::LaunchRecipe,
     ) -> Self {
         let confirmed = Self::confirmed(provider, confirmed);
-        if let Some(mode) = confirmed.mode {
-            // What Muse's switches that withhold writes or the shell leave of
-            // its mode is not established, so a looser one counts as asking.
-            if mode.tier() > Tier::Ask && withholds_tools(provider, &recipe.arguments) {
-                return Self {
-                    mode: None,
-                    reported: Some(format!(
-                        "{} mode with writes or the shell withheld",
-                        mode.name()
-                    )),
-                    ..confirmed
-                };
-            }
-            return confirmed;
+        if confirmed.mode.is_some() {
+            return match tool_restriction(provider, &recipe.arguments) {
+                Some(restriction) => confirmed.with_review_cap(restriction),
+                None => confirmed,
+            };
         }
         let launched = Self {
             provider: Some(provider),
@@ -422,6 +413,17 @@ impl Ceiling {
         } else {
             confirmed
         }
+    }
+
+    /// The provider's reported mode omits an enforced execution restriction.
+    /// Keep any stricter known mode and otherwise cap delegation at Ask.
+    #[cfg(feature = "host")]
+    fn with_review_cap(mut self, restriction: &str) -> Self {
+        if let Some(mode) = self.mode.filter(|mode| mode.tier() > Tier::Ask) {
+            self.mode = None;
+            self.reported = Some(format!("{} mode {restriction}", mode.name()));
+        }
+        self
     }
 
     pub fn tier(&self) -> Tier {
@@ -614,6 +616,30 @@ fn withholds_tools(provider: Provider, arguments: &[String]) -> bool {
             .any(|argument| WITHHOLDING.contains(&argument.split('=').next().unwrap_or(argument)))
 }
 
+/// A provider may confirm the approval mode without reporting restrictions
+/// on what that mode actually authorizes. Never delegate the unrestricted
+/// mode from a conversation with either kind of restriction.
+#[cfg(feature = "host")]
+fn tool_restriction(provider: Provider, arguments: &[String]) -> Option<&'static str> {
+    if withholds_tools(provider, arguments) {
+        Some("with writes or the shell withheld")
+    } else if provider == Provider::Antigravity
+        && crate::agent::antigravity::names_sandbox(arguments)
+    {
+        Some("inside a sandbox")
+    } else if provider == Provider::Antigravity
+        && crate::agent::antigravity::terminal_settings_options(arguments)
+            .last()
+            .is_some_and(|(_, value)| {
+                value == Some(crate::agent::antigravity::TERMINAL_STRICT_SETTINGS)
+            })
+    {
+        Some("with strict review")
+    } else {
+        None
+    }
+}
+
 /// Muse's switches that withhold a tool from every mode.
 #[cfg(feature = "host")]
 const WITHHOLDING: [&str; 2] = ["--disable-write", "--disable-shell"];
@@ -694,13 +720,14 @@ fn launched_mode(
             Mode::parse(provider, &named)
         }
         Provider::Antigravity | Provider::Muse => {
-            // Antigravity's bypass is a switch beside the mode: nothing asks,
-            // whatever the mode says. Its sandbox, which the switch can leave
-            // in place, is not established here, nor what Muse's switches
-            // that withhold writes or the shell leave of a mode.
+            // Antigravity's sandbox and settings can restrict any mode,
+            // including its bypass switch. The terminal worker can strengthen
+            // the generated review switch to strict when it starts the process.
+            let restricted_antigravity =
+                provider == Provider::Antigravity && switch(&["--sandbox", "--settings"]);
             match provider {
                 Provider::Antigravity if switch(&["--dangerously-skip-permissions"]) => {
-                    return (!switch(&["--sandbox"]))
+                    return (!restricted_antigravity)
                         .then_some(Mode::Acp(Claude::BypassPermissions, BYPASS));
                 }
                 Provider::Muse if switch(&WITHHOLDING) => {
@@ -710,10 +737,11 @@ fn launched_mode(
             }
             let acp = provider.acp()?;
             let named = last(&[acp.mode_option]).flatten();
-            Mode::parse(
+            let mode = Mode::parse(
                 provider,
                 acp.mode_meaning(named.unwrap_or(acp.default_mode)),
-            )
+            )?;
+            (!restricted_antigravity || mode.tier() <= Tier::Ask).then_some(mode)
         }
     }
 }
@@ -1977,6 +2005,77 @@ mod tests {
             )
             .tier(),
             Tier::AutoRun
+        );
+    }
+
+    #[cfg(feature = "host")]
+    #[test]
+    fn a_sandboxed_antigravity_conversation_cannot_delegate_unsandboxed_bypass() {
+        let mut recipe = crate::model::LaunchRecipe {
+            program: "agy".into(),
+            arguments: vec!["--sandbox".into()],
+            working_directory: "/".into(),
+            environment: Default::default(),
+            unset_environment: Default::default(),
+        };
+        for mode in [BYPASS, "auto"] {
+            let sandboxed = Ceiling::conversation(Provider::Antigravity, Some(mode), &recipe);
+            assert!(!sandboxed.may_approve());
+            assert_eq!(
+                sandboxed.child(Provider::Antigravity, None).as_deref(),
+                Ok("default")
+            );
+            assert!(
+                sandboxed
+                    .child(Provider::Codex, Some("never/danger-full-access"))
+                    .is_err()
+            );
+        }
+
+        recipe.arguments.clear();
+        let unrestricted = Ceiling::conversation(Provider::Antigravity, Some(BYPASS), &recipe);
+        assert!(!unrestricted.may_approve());
+        assert_eq!(
+            unrestricted.child(Provider::Antigravity, None).as_deref(),
+            Ok("default")
+        );
+    }
+
+    #[cfg(feature = "host")]
+    #[test]
+    fn a_restricted_antigravity_terminal_cannot_delegate_auto() {
+        let recipe = |arguments: &[&str]| crate::model::LaunchRecipe {
+            program: "agy".into(),
+            arguments: arguments
+                .iter()
+                .map(|argument| (*argument).into())
+                .collect(),
+            working_directory: "/".into(),
+            environment: Default::default(),
+            unset_environment: Default::default(),
+        };
+        for restriction in [
+            &["--mode", "auto", "--sandbox"][..],
+            &[
+                "--mode",
+                "auto",
+                "--settings",
+                crate::agent::antigravity::TERMINAL_REVIEW_SETTINGS,
+            ],
+            &[
+                "--mode",
+                "auto",
+                "--settings",
+                crate::agent::antigravity::TERMINAL_STRICT_SETTINGS,
+            ],
+        ] {
+            let ceiling = Ceiling::launched(&recipe(restriction));
+            assert_eq!(ceiling.tier(), Tier::Ask);
+            assert!(ceiling.child(Provider::Antigravity, Some("auto")).is_err());
+        }
+        assert_eq!(
+            Ceiling::launched(&recipe(&["--mode", "plan", "--sandbox"])).tier(),
+            Tier::ReadOnly
         );
     }
 }

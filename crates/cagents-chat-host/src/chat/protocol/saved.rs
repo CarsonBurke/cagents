@@ -52,6 +52,27 @@ fn oversized<T: Fact>() -> io::Error {
 /// Save a fact once. Files are only ever added, so two writers never lose
 /// each other's facts, and saving one already kept changes nothing.
 pub(super) fn save<T: Fact>(root: &Path, session: &str, fact: &T) -> io::Result<()> {
+    write(root, session, fact, false)
+}
+
+/// Atomically update a fact that may change, keeping the old value readable
+/// until the complete replacement is ready.
+pub(super) fn replace<T: Fact>(root: &Path, session: &str, fact: &T) -> io::Result<()> {
+    write(root, session, fact, true)
+}
+
+/// Invalidate a mutable fact when its replacement cannot be written.
+pub(super) fn remove<T: Fact>(root: &Path, session: &str, identity: &str) -> io::Result<()> {
+    let directory = directory::<T>(root, session)?;
+    crate::secure_file::reject_symlink_components(&directory)?;
+    match fs::remove_file(directory.join(file_name(identity))) {
+        Ok(()) => File::open(&directory)?.sync_all(),
+        Err(error) if error.kind() == io::ErrorKind::NotFound => Ok(()),
+        Err(error) => Err(error),
+    }
+}
+
+fn write<T: Fact>(root: &Path, session: &str, fact: &T, replace: bool) -> io::Result<()> {
     let directory = directory::<T>(root, session)?;
     let bytes = serde_json::to_vec(fact)?;
     if bytes.len() as u64 > T::MAX_BYTES {
@@ -61,9 +82,15 @@ pub(super) fn save<T: Fact>(root: &Path, session: &str, fact: &T) -> io::Result<
     let mut file = tempfile::NamedTempFile::new_in(&directory)?;
     file.write_all(&bytes)?;
     file.as_file().sync_all()?;
-    match file.persist_noclobber(directory.join(file_name(&fact.identity()))) {
+    let path = directory.join(file_name(&fact.identity()));
+    let result = if replace {
+        file.persist(path)
+    } else {
+        file.persist_noclobber(path)
+    };
+    match result {
         Ok(_) => File::open(&directory)?.sync_all(),
-        Err(error) if error.error.kind() == io::ErrorKind::AlreadyExists => Ok(()),
+        Err(error) if !replace && error.error.kind() == io::ErrorKind::AlreadyExists => Ok(()),
         Err(error) => Err(error.error),
     }
 }

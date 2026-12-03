@@ -424,15 +424,14 @@ impl HostLease {
                 return Err(io::Error::last_os_error().into());
             }
             lock.set_permissions(fs::Permissions::from_mode(PRIVATE_FILE_MODE))?;
-            // SAFETY: flock receives a live file descriptor and no pointer data.
-            if unsafe { libc::flock(lock.as_raw_fd(), libc::LOCK_EX | libc::LOCK_NB) } == 0 {
-                break (lock, maintenance);
-            }
-            // An inherited description already holds the lease.
-            if shared_handoff || !copies_closing(&lock, false) {
-                return Err(PlatformError::AlreadyRunning {
-                    path: paths.socket.clone(),
-                });
+            match try_inventory_lease(&lock, || !shared_handoff && copies_closing(&lock, false))? {
+                InventoryLeaseAttempt::Acquired => break (lock, maintenance),
+                InventoryLeaseAttempt::WaitForCopies => {}
+                InventoryLeaseAttempt::Held => {
+                    return Err(PlatformError::AlreadyRunning {
+                        path: paths.socket.clone(),
+                    });
+                }
             }
             drop((lock, maintenance));
             std::thread::sleep(PREDECESSOR_COPY_POLL);
@@ -655,6 +654,34 @@ const PREDECESSOR_COPY_GRACE: std::time::Duration = std::time::Duration::from_se
 
 #[cfg(any(feature = "host", feature = "test-support"))]
 const PREDECESSOR_COPY_POLL: std::time::Duration = std::time::Duration::from_millis(5);
+
+#[cfg(any(feature = "host", feature = "test-support"))]
+enum InventoryLeaseAttempt {
+    Acquired,
+    WaitForCopies,
+    Held,
+}
+
+#[cfg(any(feature = "host", feature = "test-support"))]
+fn try_inventory_lease(
+    lock: &File,
+    copies_closing: impl FnOnce() -> bool,
+) -> io::Result<InventoryLeaseAttempt> {
+    match lock.try_lock() {
+        Ok(()) => Ok(InventoryLeaseAttempt::Acquired),
+        Err(fs::TryLockError::WouldBlock) if copies_closing() => {
+            Ok(InventoryLeaseAttempt::WaitForCopies)
+        }
+        // The last copy may have closed between the failed flock and the
+        // owner check. Try the lease again before refusing it.
+        Err(fs::TryLockError::WouldBlock) => match lock.try_lock() {
+            Ok(()) => Ok(InventoryLeaseAttempt::Acquired),
+            Err(fs::TryLockError::WouldBlock) => Ok(InventoryLeaseAttempt::Held),
+            Err(fs::TryLockError::Error(error)) => Err(error),
+        },
+        Err(fs::TryLockError::Error(error)) => Err(error),
+    }
+}
 
 /// Whether every process that took a lock on the lease file has exited, so
 /// whatever still holds it holds only an inherited copy. The kernel lists
@@ -1631,6 +1658,27 @@ mod tests {
             Err(PlatformError::AlreadyRunning { .. })
         ));
         assert!(started.elapsed() < std::time::Duration::from_millis(500));
+    }
+
+    #[cfg(feature = "host")]
+    #[test]
+    fn a_lease_released_during_the_owner_check_can_be_acquired() {
+        let root = tempdir().unwrap();
+        let path = root.path().join("lease");
+        let held = instance::owned_lock(&path, libc::LOCK_EX | libc::LOCK_NB).unwrap();
+        let contender = OpenOptions::new()
+            .read(true)
+            .write(true)
+            .open(path)
+            .unwrap();
+
+        assert!(matches!(
+            try_inventory_lease(&contender, || {
+                drop(held);
+                false
+            }),
+            Ok(InventoryLeaseAttempt::Acquired)
+        ));
     }
 
     #[cfg(all(feature = "host", target_os = "linux"))]

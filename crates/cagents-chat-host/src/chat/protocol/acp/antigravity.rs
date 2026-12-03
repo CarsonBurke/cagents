@@ -4,10 +4,18 @@
 //! its own options; this turns it into `agy acp` with the options that
 //! command also takes, and the session settings `agy` would have started in.
 //! Telemetry is disabled for the ACP server.
-use super::{Profile, Settings, Startup};
+use super::{Profile, Settings, Startup, antigravity_records::Records};
 use crate::agent::Provider;
-use crate::agent::antigravity::{ACP_HOME_ALIAS, HOME_OPTION, selected_home};
+use crate::agent::antigravity::{
+    ACP_HOME_ALIAS, BYPASS_SWITCH, HOME_OPTION, TERMINAL_STRICT_SETTINGS, ToolPermission,
+    read_settings, selected_home, terminal_settings_options,
+};
 use crate::chat::{self, Launch};
+use std::{
+    fs::OpenOptions,
+    os::unix::fs::{OpenOptionsExt, PermissionsExt},
+    path::{Component, Path, PathBuf},
+};
 
 pub static PROFILE: Profile = Profile {
     label: "Antigravity",
@@ -33,12 +41,10 @@ pub static PROFILE: Profile = Profile {
 
 /// What `agy acp` takes as `agy` does, with a value.
 const CARRIED_VALUES: &[&str] = &["--add-dir", "--agent", "--log-file"];
-/// What `agy acp` takes as `agy` does, alone.
-const CARRIED_SWITCHES: &[&str] = &["--dangerously-skip-permissions", "--sandbox"];
-
 fn launch(launch: &Launch) -> Result<Startup, String> {
     let mut settings = Settings::default();
     let mut arguments = vec!["acp".to_owned(), "--disable-telemetry".to_owned()];
+    let mut bypass = false;
     if let Some(home) = selected_home(&launch.recipe.arguments)? {
         arguments.extend([
             HOME_OPTION.into(),
@@ -65,6 +71,17 @@ fn launch(launch: &Launch) -> Result<Startup, String> {
             "--model" => settings.model = Some(value()?),
             "--effort" => settings.reasoning = Some(value()?),
             "--mode" => settings.mode = Some(value()?),
+            "--settings" => {
+                if !crate::agent::antigravity::is_terminal_permission_override(&value()?) {
+                    return Err(
+                        "Antigravity's native chat cannot carry the option \"--settings\" from `agy`; run it in a terminal instead."
+                            .into(),
+                    );
+                }
+                // ACP expresses the exact terminal handoff's Ask policy as
+                // a session mode. An explicit mode still wins.
+                settings.mode.get_or_insert_with(|| "default".into());
+            }
             // The conversation is loaded by the launch's session ID, which
             // the command must name, under any of its documented names, so
             // none can open a different one.
@@ -89,7 +106,8 @@ fn launch(launch: &Launch) -> Result<Startup, String> {
                 let value = value()?;
                 arguments.extend([name.to_owned(), value]);
             }
-            _ if CARRIED_SWITCHES.contains(&name) && inline.is_none() => {
+            BYPASS_SWITCH if inline.is_none() => bypass = true,
+            "--sandbox" if inline.is_none() => {
                 arguments.push(name.to_owned());
             }
             _ => {
@@ -103,7 +121,175 @@ fn launch(launch: &Launch) -> Result<Startup, String> {
         program: launch.recipe.program.clone(),
         arguments,
         settings,
+        bypass,
     })
+}
+
+/// Resolve a missing permission selection for a real start, outside the host
+/// state lock. Validation and environment comparison use `launch` alone.
+pub(super) fn startup_for_chat(
+    launch: &Launch,
+    records: Option<&Records>,
+    restore_confirmed: bool,
+) -> Result<Startup, String> {
+    let mut startup = (PROFILE.launch)(launch)?;
+    let named_mode = startup.settings.mode.is_some() || startup.bypass;
+    if named_mode && !restore_confirmed {
+        return Ok(startup);
+    }
+    // Account settings are a default for a new conversation only. A saved
+    // conversation follows its own last confirmed choice, or asks if none is
+    // available, even on a device that approves everything for new chats.
+    let mode = match launch.session_id.as_deref() {
+        Some(id) => Some(
+            records
+                .and_then(|records| records.permission_mode(id))
+                .unwrap_or_else(|| "default".into()),
+        ),
+        None if !named_mode => chat::antigravity_configured_bypass(&launch.recipe)
+            .then(|| chat::ANTIGRAVITY_BYPASS.to_owned()),
+        None => return Ok(startup),
+    };
+    if let Some(mode) = mode
+        .as_deref()
+        .or_else(|| (!named_mode).then_some("default"))
+        && (!named_mode || within_original_mode(mode, &startup))
+    {
+        startup.bypass = mode == chat::ANTIGRAVITY_BYPASS;
+        startup.settings.mode = (!startup.bypass).then(|| PROFILE.own_mode(mode).into());
+    }
+    Ok(startup)
+}
+
+fn within_original_mode(mode: &str, startup: &Startup) -> bool {
+    use crate::agent_execution::permission::{Ceiling, Tier};
+    let original = if startup.bypass {
+        chat::ANTIGRAVITY_BYPASS
+    } else {
+        PROFILE.mode_meaning(startup.settings.mode.as_deref().unwrap_or("default"))
+    };
+    let tier = |mode| {
+        if mode == chat::ANTIGRAVITY_BYPASS {
+            Tier::Full
+        } else {
+            Ceiling::confirmed(Provider::Antigravity, Some(mode)).tier()
+        }
+    };
+    tier(mode) <= tier(original)
+}
+
+pub(super) struct PermissionSettings {
+    _directory: tempfile::TempDir,
+    pub delegation_restriction: Option<&'static str>,
+}
+
+/// ACP's Default mode can still follow a looser `toolPermission` from the
+/// account. Give the process a private settings document with the permission
+/// policy pinned for its whole lifetime. `--cli_dir_name` changes settings
+/// and logs only. The provider still reads credentials, conversation data
+/// and MCP configuration from the selected account.
+pub(super) fn pin_permission_settings(
+    launch: &Launch,
+    arguments: &mut Vec<String>,
+) -> Result<PermissionSettings, String> {
+    let root = Provider::Antigravity
+        .session_root(&launch.recipe)
+        .filter(|path| path.is_absolute())
+        .ok_or(
+            "Antigravity needs an absolute account directory to keep the chosen permission mode.",
+        )?;
+    let mut settings = read_settings(&root.join("settings.json"))
+        .map_err(|error| {
+            format!("Antigravity's account settings could not be read safely: {error}. The conversation was not started.")
+        })?
+        .unwrap_or_default();
+    let carries_strict = terminal_settings_options(&launch.recipe.arguments)
+        .last()
+        .is_some_and(|(_, value)| value == Some(TERMINAL_STRICT_SETTINGS));
+    let permission = if carries_strict
+        || ToolPermission::from_settings(&settings) == Some(ToolPermission::Strict)
+    {
+        "strict"
+    } else {
+        "request-review"
+    };
+    settings.insert("toolPermission".into(), permission.into());
+    settings.insert("agentMode".into(), "".into());
+    let delegation_restriction = if permission == "strict" {
+        Some("with strict review")
+    } else if crate::agent::antigravity::names_sandbox(arguments)
+        || settings
+            .get("enableTerminalSandbox")
+            .and_then(serde_json::Value::as_bool)
+            == Some(true)
+    {
+        Some("inside a sandbox")
+    } else if let Some(rules) = settings.get("permissions")
+        && ["ask", "deny"].into_iter().any(|kind| {
+            rules
+                .get(kind)
+                .and_then(serde_json::Value::as_array)
+                .is_some_and(|rules| !rules.is_empty())
+        })
+    {
+        Some("with additional permission restrictions")
+    } else {
+        None
+    };
+
+    let create_overlay = || -> std::io::Result<_> {
+        let mut builder = tempfile::Builder::new();
+        builder
+            .prefix("cagents-agy-settings-")
+            .permissions(std::fs::Permissions::from_mode(0o700));
+        let directory = if cfg!(test) || crate::test_binary::is_test_binary() {
+            builder.tempdir()?
+        } else {
+            builder.tempdir_in(crate::instance::runtime_directory()?)?
+        };
+        let file = OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .mode(0o600)
+            .open(directory.path().join("settings.json"))?;
+        serde_json::to_writer(file, &settings)?;
+        let path = settings_directory_argument(&root, &directory.path().canonicalize()?);
+        let name = path
+            .into_os_string()
+            .into_string()
+            .map_err(|_| std::io::Error::other("the private settings path is not text"))?;
+        Ok((directory, name))
+    };
+    let (directory, name) = create_overlay().map_err(|error| {
+        format!("Cannot preserve Antigravity's chosen permission mode: {error}. The conversation was not started.")
+    })?;
+    arguments.extend(["--cli_dir_name".into(), name]);
+    Ok(PermissionSettings {
+        _directory: directory,
+        delegation_restriction,
+    })
+}
+
+fn settings_directory_argument(account_root: &Path, directory: &Path) -> PathBuf {
+    // agy joins and cleans the two paths lexically before opening them. Use
+    // the spelled account path, including any symlinks in the user's HOME.
+    let depth = account_root
+        .components()
+        .fold(0_usize, |depth, component| match component {
+            Component::Normal(_) => depth + 1,
+            Component::ParentDir => depth.saturating_sub(1),
+            _ => depth,
+        });
+    std::iter::repeat_n(Component::ParentDir.as_os_str(), depth)
+        .chain(
+            directory
+                .components()
+                .filter_map(|component| match component {
+                    Component::Normal(name) => Some(name),
+                    _ => None,
+                }),
+        )
+        .collect()
 }
 
 #[cfg(test)]
@@ -120,7 +306,8 @@ mod tests {
                     .map(|argument| (*argument).into())
                     .collect(),
                 working_directory: "/work".into(),
-                environment: Default::default(),
+                // Tests never read the settings of whoever runs them.
+                environment: [("HOME".into(), "/nonexistent-home".into())].into(),
                 unset_environment: Default::default(),
             },
             session_id: session.map(str::to_owned),
@@ -201,6 +388,135 @@ mod tests {
                 .iter()
                 .any(|argument| argument.contains("user_agent")),
             "cagents never disguises itself"
+        );
+    }
+
+    #[test]
+    fn a_protected_terminal_returns_to_native_chat_with_its_explicit_mode() {
+        let id = "98608bab-5eb6-4cf5-8f9b-46019bf29df7";
+        for mode in ["default", "accept-edits", "auto", "plan"] {
+            let native = launch_of(&["--mode", mode], Some(id));
+            let from_terminal = Launch {
+                recipe: native.terminal_recipe_with_permission_mode(None).unwrap(),
+                ..native
+            };
+            let startup = launch(&from_terminal).unwrap();
+            assert_eq!(startup.settings.mode.as_deref(), Some(mode));
+            assert_eq!(startup.arguments, ["acp", "--disable-telemetry"]);
+        }
+    }
+
+    #[test]
+    fn a_new_conversation_follows_the_settings_of_the_home_it_runs_in() {
+        let home = tempfile::tempdir().unwrap();
+        let path = crate::agent::antigravity::settings_path(None, home.path());
+        std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+        std::fs::write(&path, r#"{"toolPermission":"always-proceed"}"#).unwrap();
+        let at = |arguments: &[&str]| {
+            let mut launch = launch_of(arguments, None);
+            launch
+                .recipe
+                .environment
+                .insert("HOME".into(), home.path().to_string_lossy().into_owned());
+            launch
+        };
+        let switches = |arguments: &[&str]| {
+            let startup = startup_for_chat(&at(arguments), None, false).unwrap();
+            (startup.bypass, startup.settings.mode)
+        };
+        assert_eq!(switches(&[]), (true, None));
+        assert_eq!(switches(&["--model", "m"]), (true, None));
+        // The launch's own choice wins, and a switch is carried once.
+        assert_eq!(
+            switches(&["--mode", "default"]),
+            (false, Some("default".into()))
+        );
+        assert_eq!(switches(&["--mode=plan"]), (false, Some("plan".into())));
+        assert_eq!(switches(&[BYPASS_SWITCH]), (true, None));
+        // The recipe's own home is the one read, not the daemon's.
+        assert!(
+            !startup_for_chat(&launch_of(&[], None), None, false)
+                .unwrap()
+                .bypass
+        );
+        std::fs::write(&path, r#"{"toolPermission":"strict"}"#).unwrap();
+        assert_eq!(switches(&[]), (false, Some("default".into())));
+    }
+
+    #[test]
+    fn a_narrower_chat_pins_its_settings_without_changing_the_account() {
+        use serde_json::json;
+        use std::os::unix::fs::symlink;
+
+        let home = tempfile::tempdir().unwrap();
+        let account = home.path().join("other/account");
+        let alias = home.path().join("linked-account");
+        let root = account.join("antigravity-cli");
+        std::fs::create_dir_all(&root).unwrap();
+        symlink(&account, &alias).unwrap();
+        let launch = launch_of(
+            &[HOME_OPTION, alias.to_str().unwrap(), "--mode", "default"],
+            None,
+        );
+        let source = root.join("settings.json");
+        for (ambient, expected) in [("always-proceed", "request-review"), ("strict", "strict")] {
+            let original = json!({"toolPermission": ambient, "permissions":{"deny":["command(example)"]}, "agentMode":"auto", "modelProvider":"gemini"});
+            std::fs::write(&source, original.to_string()).unwrap();
+            let mut arguments = vec!["acp".into()];
+            let PermissionSettings {
+                _directory: keeper,
+                delegation_restriction,
+            } = pin_permission_settings(&launch, &mut arguments).unwrap();
+            assert_eq!(
+                delegation_restriction,
+                Some(if ambient == "strict" {
+                    "with strict review"
+                } else {
+                    "with additional permission restrictions"
+                })
+            );
+            let local = keeper.path().join("settings.json");
+            let mut pinned = original.clone();
+            pinned["toolPermission"] = expected.into();
+            pinned["agentMode"] = "".into();
+            let read = |path: &Path| {
+                serde_json::from_slice::<serde_json::Value>(&std::fs::read(path).unwrap()).unwrap()
+            };
+            assert_eq!(read(&local), pinned);
+            assert_eq!(read(&source), original);
+            assert_eq!(
+                std::fs::metadata(&local).unwrap().permissions().mode() & 0o777,
+                0o600
+            );
+            let logical_root = alias.join("antigravity-cli");
+            assert_eq!(arguments[1], "--cli_dir_name");
+            assert_eq!(
+                Path::new(&arguments[2]),
+                settings_directory_argument(&logical_root, &keeper.path().canonicalize().unwrap())
+            );
+            assert_ne!(
+                arguments[2],
+                settings_directory_argument(&root, &keeper.path().canonicalize().unwrap())
+                    .to_str()
+                    .unwrap()
+            );
+            drop(keeper);
+            assert!(!local.exists());
+        }
+        std::fs::write(source, b"{").unwrap();
+        let mut arguments = vec!["acp".into()];
+        assert!(pin_permission_settings(&launch, &mut arguments).is_err());
+        assert_eq!(arguments, ["acp"]);
+        assert!(super::launch(&launch_of(&["--cli_dir_name", "other"], None)).is_err());
+    }
+
+    #[test]
+    fn a_switch_spelling_used_as_a_log_file_is_not_a_permission_choice() {
+        let setup = launch(&launch_of(&["--log-file", BYPASS_SWITCH], None)).unwrap();
+        assert!(!setup.bypass);
+        assert_eq!(
+            setup.arguments,
+            ["acp", "--disable-telemetry", "--log-file", BYPASS_SWITCH]
         );
     }
 

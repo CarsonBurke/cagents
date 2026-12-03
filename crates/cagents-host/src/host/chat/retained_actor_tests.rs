@@ -2180,6 +2180,9 @@ fn semantic_retirement_precedes_original_parent_wait_after_host_sigkill() {
 fn sigkill_host_fixture(semantic_held: bool) {
     let _helper_executable = retained_helper_executable();
     const ROLE: &str = "CAGENTS_RETAINED_HOST_PROCESS_ROLE";
+    // Installed retained helpers report semantic closure. Exit 73 proves
+    // cleanup only for a helper that never installed.
+    const SEMANTIC_CLOSURE_EXIT: i32 = 74;
     if std::env::var_os(ROLE).is_none() {
         let directory = tempfile::tempdir_in("/var/tmp").unwrap();
         let root = directory.path();
@@ -2362,8 +2365,8 @@ fn sigkill_host_fixture(semantic_held: bool) {
                 assert!(libc::WIFEXITED(status));
                 assert_eq!(
                     libc::WEXITSTATUS(status),
-                    73,
-                    "exact helper must prove its existing teardown contract"
+                    SEMANTIC_CLOSURE_EXIT,
+                    "the installed retained helper must report semantic closure"
                 );
                 helper_collected = true;
                 sigkill_write(

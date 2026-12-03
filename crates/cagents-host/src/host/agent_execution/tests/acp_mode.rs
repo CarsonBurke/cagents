@@ -15,6 +15,7 @@ fn install_fixture_provider(root: &Path, program: &str, shape: &str) -> std::pat
 export FAKE_ACP_SHAPE={shape}
 export FAKE_ACP_STATE="$HOME/../acp/{shape}"
 export FAKE_ACP_LOG="$FAKE_ACP_STATE/frames.log"
+printf '%s\n' "$@" > "$FAKE_ACP_STATE/arguments"
 exec /usr/bin/python3 "$HOME/../fake-acp-agent.py" "$@"
 "#
         ),
@@ -64,23 +65,29 @@ fn delegated_acp_provider_confirms_its_mode_before_receiving_a_prompt() {
     let agy = install_fixture_provider(root, "agy", "agy");
     let muse = install_fixture_provider(root, "muse", "muse");
     std::fs::write(agy.join("initial-mode"), "auto").unwrap();
+    let agy_settings = crate::agent::antigravity::settings_path(None, &root.join("home"));
+    std::fs::create_dir_all(agy_settings.parent().unwrap()).unwrap();
+    std::fs::write(agy_settings, r#"{"toolPermission":"always-proceed"}"#).unwrap();
     let person = Authority::default();
-    let spawn =
-        |authority: &Authority, key: &str, provider, mode: &str, settings: Option<(&str, &str)>| {
-            let mut request = request.clone();
-            let Destination::New(spec) = &mut request.destination else {
-                unreachable!()
-            };
-            spec.provider = provider;
-            spec.permission_mode = Some(mode.into());
-            if let Some((model, effort)) = settings {
-                spec.model = Some(model.into());
-                spec.reasoning_effort = Some(effort.into());
-            }
-            request.idempotency_key = key.into();
-            submit(&host, authority, request).unwrap()
+    let spawn = |authority: &Authority,
+                 key: &str,
+                 provider,
+                 mode: Option<&str>,
+                 settings: Option<(&str, &str)>| {
+        let mut request = request.clone();
+        let Destination::New(spec) = &mut request.destination else {
+            unreachable!()
         };
-    let parent = spawn(&person, "parent", Provider::Claude, "default", None);
+        spec.provider = provider;
+        spec.permission_mode = mode.map(str::to_owned);
+        if let Some((model, effort)) = settings {
+            spec.model = Some(model.into());
+            spec.reasoning_effort = Some(effort.into());
+        }
+        request.idempotency_key = key.into();
+        submit(&host, authority, request).unwrap()
+    };
+    let parent = spawn(&person, "parent", Provider::Claude, Some("default"), None);
     assert_eq!(settled(&host, parent.run.id).state, State::Succeeded);
     let caller = agent_authority(&host, parent.agent.id);
 
@@ -104,9 +111,17 @@ fn delegated_acp_provider_confirms_its_mode_before_receiving_a_prompt() {
             &[("mode", "promptUnmatched")][..],
         ),
     ] {
-        let child = spawn(&caller, mode, provider, mode, settings);
+        let requested = (provider != Provider::Antigravity).then_some(mode);
+        let child = spawn(&caller, mode, provider, requested, settings);
+        assert_eq!(child.agent.spec.permission_mode.as_deref(), Some(mode));
         let run = settled(&host, child.run.id);
         assert_eq!(run.state, State::Succeeded, "{run:?}");
+        assert!(
+            !std::fs::read_to_string(state.join("arguments"))
+                .unwrap()
+                .lines()
+                .any(|argument| argument == crate::agent::antigravity::BYPASS_SWITCH)
+        );
         let frames = frames(state);
         let prompt = frames
             .iter()
@@ -132,7 +147,7 @@ fn delegated_acp_provider_confirms_its_mode_before_receiving_a_prompt() {
         &caller,
         "plan",
         Provider::Antigravity,
-        "plan",
+        Some("plan"),
         Some(("gemini-4-neon", "high")),
     );
     let run = settled(&host, planned.run.id);
@@ -170,7 +185,7 @@ fn delegated_acp_provider_confirms_its_mode_before_receiving_a_prompt() {
     ] {
         std::fs::write(agy.join(marker), contents).unwrap();
         let first = frames(&agy).len();
-        let child = spawn(&caller, marker, Provider::Antigravity, "plan", None);
+        let child = spawn(&caller, marker, Provider::Antigravity, Some("plan"), None);
         let run = settled(&host, child.run.id);
         assert_eq!(run.state, State::Failed, "{run:?}");
         assert!(
@@ -197,6 +212,101 @@ fn delegated_acp_provider_confirms_its_mode_before_receiving_a_prompt() {
         std::fs::remove_file(agy.join(marker)).unwrap();
     }
     assert!(close(&host, &person, parent.agent.id).unwrap().closed);
+}
+
+#[test]
+fn a_strict_antigravity_lead_cannot_delegate_to_another_account() {
+    if isolated("host::agent_execution::tests::acp_mode::a_strict_antigravity_lead_cannot_delegate_to_another_account").is_some() {
+        return;
+    }
+    use crate::agent_execution::permission::Tier;
+
+    let (host, request, path) = fixture();
+    let root = path.parent().unwrap();
+    install_fixture_scripts(root);
+    install_fixture_provider(root, "agy", "agy");
+    let provider = Provider::Antigravity;
+    let system_settings = crate::agent::antigravity::settings_path(None, &root.join("home"));
+    std::fs::create_dir_all(system_settings.parent().unwrap()).unwrap();
+    std::fs::write(&system_settings, r#"{"toolPermission":"strict"}"#).unwrap();
+
+    let key = uuid::Uuid::new_v4();
+    let linked_home = root.join("linked-agy");
+    let token = crate::agent::antigravity::oauth_token(&linked_home);
+    std::fs::create_dir_all(token.parent().unwrap()).unwrap();
+    std::fs::write(token, "fixture sign-in").unwrap();
+    std::fs::create_dir(linked_home.join("fixture")).unwrap();
+    Store::installation()
+        .unwrap()
+        .update(|accounts| {
+            accounts
+                .register(
+                    crate::account::registry::Registered {
+                        key,
+                        provider,
+                        linked_home: Some(linked_home.clone()),
+                        label: Some("Other fixture account".into()),
+                        email: None,
+                        organization: None,
+                        added_at: 0,
+                    },
+                    &[],
+                )
+                .unwrap();
+        })
+        .unwrap();
+    let system = Account::system(provider).id();
+    let linked = Account::linked(provider, key, linked_home).id();
+    let auto = |id, account| {
+        let mut request = request.clone();
+        let Destination::New(spec) = &mut request.destination else {
+            unreachable!()
+        };
+        spec.provider = provider;
+        spec.account = Some(account);
+        spec.permission_mode = Some("auto".into());
+        request.idempotency_key = String::from(id);
+        request
+    };
+    let person = Authority::default();
+    let strict = submit(&host, &person, auto("strict-lead", system.clone())).unwrap();
+    assert_eq!(settled(&host, strict.run.id).state, State::Succeeded);
+    let strict_authority = agent_authority(&host, strict.agent.id);
+
+    // A later account settings edit doesn't change the strict policy this
+    // lead runs with, even though its ACP mode itself is Auto.
+    std::fs::write(&system_settings, r#"{"toolPermission":"request-review"}"#).unwrap();
+    assert!(caller_ceiling(&host, &strict_authority).is_err());
+    for mode in ["auto", "default"] {
+        let mut child = auto(mode, linked.clone());
+        let Destination::New(spec) = &mut child.destination else {
+            unreachable!()
+        };
+        spec.permission_mode = Some(mode.into());
+        let failure = submit(&host, &strict_authority, child).unwrap_err();
+        assert!(String::from(failure).contains("with strict review"));
+    }
+
+    let ordinary = submit(&host, &person, auto("ordinary-lead", system)).unwrap();
+    assert_eq!(settled(&host, ordinary.run.id).state, State::Succeeded);
+    let ordinary_authority = agent_authority(&host, ordinary.agent.id);
+    assert_eq!(
+        caller_ceiling(&host, &ordinary_authority)
+            .unwrap()
+            .unwrap()
+            .tier(),
+        Tier::AutoRun
+    );
+    let child = submit(&host, &ordinary_authority, auto("allowed-child", linked)).unwrap();
+    assert_eq!(settled(&host, child.run.id).state, State::Succeeded);
+
+    assert!(
+        close(&host, &ordinary_authority, child.agent.id)
+            .unwrap()
+            .closed
+    );
+    assert!(close(&host, &person, ordinary.agent.id).unwrap().closed);
+    assert!(close(&host, &person, strict.agent.id).unwrap().closed);
 }
 
 #[test]
