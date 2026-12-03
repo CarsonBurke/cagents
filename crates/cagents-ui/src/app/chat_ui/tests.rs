@@ -27546,27 +27546,39 @@ fn assert_draft_kept_without_copy(f: &mut LiveSharedRecovery, canonical: &chat::
 }
 
 fn retry_selection_in_isolated_child(name: &str) -> bool {
-    use std::os::unix::fs::PermissionsExt;
+    use std::{os::unix::fs::PermissionsExt, process::Stdio, time::Instant};
 
     const CHILD: &str = "CAGENTS_DRAFT_RECOVERY_RETRY_TEST";
+    const CHILD_BUDGET: Duration = Duration::from_secs(40);
     if std::env::var(CHILD).as_deref() == Ok(name) {
         return false;
     }
+    struct OwnedChild(std::process::Child);
+    impl Drop for OwnedChild {
+        fn drop(&mut self) {
+            if !matches!(self.0.try_wait(), Ok(Some(_))) {
+                let _ = self.0.kill();
+                let _ = self.0.wait();
+            }
+        }
+    }
+
     // Retry's real Task discovers the daemon using process-wide paths.
-    let root = tempfile::Builder::new()
-        .prefix("cagents-draft-")
-        .tempdir_in("/var/tmp")
-        .unwrap();
+    let root =
+        cagents::test_fixture::try_tempdir_in(Path::new("/var/tmp"), "cagents-draft-").unwrap();
+    let stdout = root.path().join("stdout");
+    let stderr = root.path().join("stderr");
+    let case = format!("app::chat_ui::tests::{name}");
     let mut command = std::process::Command::new(std::env::current_exe().unwrap());
     command
-        .args([
-            "--exact",
-            &format!("app::chat_ui::tests::{name}"),
-            "--nocapture",
-        ])
+        .args(["--exact", &case, "--nocapture", "--test-threads=1"])
         .env_clear()
         .env(CHILD, name)
-        .env("PATH", "/usr/bin:/bin");
+        .env("PATH", "/usr/bin:/bin")
+        .current_dir(root.path())
+        .stdin(Stdio::null())
+        .stdout(std::fs::File::create(&stdout).unwrap())
+        .stderr(std::fs::File::create(&stderr).unwrap());
     for (variable, leaf) in [
         ("HOME", "home"),
         ("XDG_DATA_HOME", "data"),
@@ -27581,12 +27593,35 @@ fn retry_selection_in_isolated_child(name: &str) -> bool {
         std::fs::set_permissions(&directory, std::fs::Permissions::from_mode(0o700)).unwrap();
         command.env(variable, directory);
     }
-    let output = command.output().unwrap();
+    // Keep the deadline outside the child so a blocked runtime cannot hold
+    // the test harness open. Files preserve output without pipe backpressure.
+    let deadline = Instant::now() + CHILD_BUDGET;
+    let mut child = OwnedChild(command.spawn().unwrap());
+    let status = loop {
+        match child.0.try_wait() {
+            Ok(Some(status)) => break Ok(status),
+            Ok(None) => {}
+            Err(error) => break Err(format!("could not wait for the test child: {error}")),
+        }
+        let remaining = deadline.saturating_duration_since(Instant::now());
+        if remaining.is_zero() {
+            let kill = child.0.kill();
+            let reap = child.0.wait();
+            break Err(format!(
+                "timed out after {CHILD_BUDGET:?} (kill {kill:?}, wait {reap:?})"
+            ));
+        }
+        std::thread::sleep(remaining.min(Duration::from_millis(20)));
+    };
+    drop(child);
+    let stdout = std::fs::read(stdout).unwrap();
+    let stderr = std::fs::read(stderr).unwrap();
+    let stdout = String::from_utf8_lossy(&stdout);
+    let stderr = String::from_utf8_lossy(&stderr);
+    let status = status.unwrap_or_else(|error| panic!("{case}: {error}\n{stdout}\n{stderr}"));
     assert!(
-        output.status.success() && String::from_utf8_lossy(&output.stdout).contains("1 passed"),
-        "isolated draft recovery failed: {}{}",
-        String::from_utf8_lossy(&output.stdout),
-        String::from_utf8_lossy(&output.stderr)
+        status.success() && stdout.contains("test result: ok. 1 passed; 0 failed;"),
+        "{case}: {status}\n{stdout}\n{stderr}"
     );
     true
 }
