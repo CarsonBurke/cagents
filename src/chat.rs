@@ -496,26 +496,54 @@ mod acp_permission_tests {
 
     #[test]
     fn a_conversation_returned_to_its_terminal_in_any_mode_is_recognized() {
+        use crate::agent::antigravity::{
+            TERMINAL_REVIEW_SETTINGS, TERMINAL_STRICT_SETTINGS, terminal_permission_override,
+        };
+
         let launch = Launch {
             provider: Provider::Antigravity,
             recipe: recipe(&["--mode", "plan", "--model", "m"]),
             session_id: Some("98608bab-5eb6-4cf5-8f9b-46019bf29df7".into()),
             draft_model: None,
         };
-        for mode in [None, Some("default"), Some("acceptEdits"), Some("plan")] {
+        for (mode, expected) in [
+            (None, "plan"),
+            (Some("default"), "default"),
+            (Some("acceptEdits"), "acceptEdits"),
+            (Some("plan"), "plan"),
+            (Some("auto"), "auto"),
+        ] {
             let terminal = launch.terminal_recipe_with_permission_mode(mode).unwrap();
             assert_eq!(
                 Provider::Antigravity.resume_id(&terminal.arguments),
                 launch.session_id.as_deref(),
                 "{mode:?}"
             );
+            assert_eq!(
+                acp_permission_mode(&terminal, Provider::Antigravity).as_deref(),
+                Some(expected),
+            );
             assert!(launch.resumes_in_terminal(&terminal), "{mode:?}");
+            let range = terminal_permission_override(&terminal.arguments).unwrap();
+            assert_eq!(
+                terminal.arguments[range.clone()],
+                ["--settings", TERMINAL_REVIEW_SETTINGS]
+            );
+            let mut strict = terminal.clone();
+            strict.arguments[range.end - 1] = TERMINAL_STRICT_SETTINGS.into();
+            assert!(launch.resumes_in_terminal(&strict), "{mode:?}");
+
+            if expected != "default" {
+                let mut legacy = terminal;
+                legacy.arguments.drain(range);
+                assert!(launch.resumes_in_terminal(&legacy), "{mode:?}");
+            }
         }
         assert!(!launch.resumes_in_terminal(&recipe(&["--model", "m"])));
     }
     #[test]
     fn an_antigravity_terminal_resume_keeps_ask_over_the_account_settings() {
-        use crate::agent::antigravity::{TERMINAL_ASK_SETTINGS, TERMINAL_STRICT_SETTINGS};
+        use crate::agent::antigravity::{TERMINAL_REVIEW_SETTINGS, TERMINAL_STRICT_SETTINGS};
 
         let launch = Launch {
             provider: Provider::Antigravity,
@@ -531,7 +559,7 @@ mod acp_permission_tests {
                     "--model",
                     "m",
                     "--settings",
-                    TERMINAL_ASK_SETTINGS,
+                    TERMINAL_REVIEW_SETTINGS,
                     "--conversation",
                     launch.session_id.as_deref().unwrap()
                 ]
@@ -557,9 +585,9 @@ mod acp_permission_tests {
 
     #[test]
     fn changing_a_returned_antigravity_chats_mode_replaces_only_the_ask_override() {
-        use crate::agent::antigravity::TERMINAL_ASK_SETTINGS;
+        use crate::agent::antigravity::TERMINAL_REVIEW_SETTINGS;
 
-        let mut returned = recipe(&["--settings", TERMINAL_ASK_SETTINGS, "--model", "m"]);
+        let mut returned = recipe(&["--settings", TERMINAL_REVIEW_SETTINGS, "--model", "m"]);
         assert!(apply_native_permission_mode(
             &mut returned,
             Provider::Antigravity,
@@ -910,21 +938,34 @@ impl Launch {
         if confirmed.as_ref() == Ok(recipe) {
             return true;
         }
-        if self.provider == Provider::Antigravity
-            && let Some(range) =
+        if self.provider == Provider::Antigravity {
+            if let Some(range) =
                 crate::agent::antigravity::terminal_permission_override(&recipe.arguments)
-        {
-            // The terminal worker keeps a strict home strict. Recognize the
-            // observed process without reading mutable account settings here.
-            let mut observed = recipe.clone();
-            observed.arguments.splice(
-                range,
-                [
-                    "--settings".into(),
-                    crate::agent::antigravity::TERMINAL_ASK_SETTINGS.into(),
-                ],
-            );
-            return confirmed.as_ref() == Ok(&observed);
+            {
+                // The terminal worker keeps a strict home strict. Recognize the
+                // observed process without reading mutable account settings here.
+                let mut observed = recipe.clone();
+                observed.arguments.splice(
+                    range,
+                    [
+                        "--settings".into(),
+                        crate::agent::antigravity::TERMINAL_REVIEW_SETTINGS.into(),
+                    ],
+                );
+                return confirmed.as_ref() == Ok(&observed);
+            }
+            // Older daemons issued exact receipts with only the non-default
+            // mode option. Recognize those relationships in saved workspaces
+            // while preparing the protected recipe for new handoffs.
+            return mode.as_deref().is_some_and(|mode| {
+                mode != "default"
+                    && self.provider.permission_modes().contains(&mode)
+                    && self.terminal_recipe().is_some_and(|mut legacy| {
+                        legacy == *recipe
+                            || (apply_acp_permission_mode(&mut legacy, self.provider, mode)
+                                && legacy == *recipe)
+                    })
+            });
         }
         if self.provider != Provider::Muse {
             return false;
@@ -1057,23 +1098,30 @@ fn apply_antigravity_terminal_permission_mode(
     mode: Option<&str>,
 ) -> Result<(), &'static str> {
     use crate::agent::antigravity::{
-        TERMINAL_ASK_SETTINGS, is_terminal_permission_override, permission_insertion_index,
+        TERMINAL_REVIEW_SETTINGS, is_terminal_permission_override, permission_insertion_index,
         remove_bypass_options, terminal_permission_override, terminal_settings_options,
     };
 
     let provider = Provider::Antigravity;
     let acp = provider.acp().expect("Antigravity has an ACP adapter");
-    let mode = mode.filter(|mode| {
-        *mode == ANTIGRAVITY_BYPASS || acp.modes.iter().any(|(_, meaning)| meaning == mode)
-    });
-    let asks = mode.map_or_else(
-        || !antigravity_bypasses(recipe) && antigravity_mode(recipe) == Some(acp.default_mode),
-        |mode| mode == "default",
-    );
-    if !asks {
-        if let Some(mode) = mode {
-            apply_native_permission_mode(recipe, provider, mode);
+    let chosen = mode
+        .filter(|mode| *mode == ANTIGRAVITY_BYPASS || provider.permission_modes().contains(mode))
+        .map(|mode| acp.own_mode(mode));
+    let recorded = || {
+        if antigravity_bypasses(recipe) {
+            Some(ANTIGRAVITY_BYPASS)
+        } else {
+            let named = antigravity_mode(recipe)?;
+            acp.modes
+                .iter()
+                .find_map(|(own, _)| (*own == named).then_some(*own))
         }
+    };
+    let Some(mode) = chosen.or_else(recorded) else {
+        return Ok(());
+    };
+    if mode == ANTIGRAVITY_BYPASS {
+        apply_native_permission_mode(recipe, provider, ANTIGRAVITY_BYPASS);
         return Ok(());
     }
 
@@ -1084,16 +1132,17 @@ fn apply_antigravity_terminal_permission_mode(
         .any(|(_, value)| !value.is_some_and(is_terminal_permission_override))
     {
         return Err(
-            "Antigravity's custom session settings cannot keep Ask in a terminal. Remove the custom settings before switching.",
+            "Antigravity's custom session settings cannot keep the chat's permission mode in a terminal. Remove the custom settings before switching.",
         );
     }
-    write_acp_permission_mode(recipe, provider, acp, None);
+    let terminal_mode = (mode != acp.default_mode).then_some(mode);
+    write_acp_permission_mode(recipe, provider, acp, terminal_mode);
     remove_bypass_options(&mut recipe.arguments);
     if terminal_permission_override(&recipe.arguments).is_none() {
         let position = permission_insertion_index(&recipe.arguments);
         recipe.arguments.splice(
             position..position,
-            ["--settings".into(), TERMINAL_ASK_SETTINGS.into()],
+            ["--settings".into(), TERMINAL_REVIEW_SETTINGS.into()],
         );
     }
     Ok(())

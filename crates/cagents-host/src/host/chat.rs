@@ -4678,11 +4678,13 @@ fn terminal_handoff_source_closed(provider: Provider) -> ProtocolError {
 /// A handoff uses the native actor's execution environment, with the paired
 /// cagents path prepended by the terminal worker. Check before ending the
 /// actor so an older agy can leave the conversation usable in chat.
-fn check_antigravity_terminal_ask(
+fn check_antigravity_terminal_permissions(
     recipe: &crate::model::LaunchRecipe,
     environment: &crate::terminal_ipc::ChatExecutionEnvironment,
 ) -> Result<bool, &'static str> {
-    use crate::agent::antigravity::{check_terminal_ask_support, terminal_permission_override};
+    use crate::agent::antigravity::{
+        check_terminal_permission_support, terminal_permission_override,
+    };
     if Provider::from_program(&recipe.program) != Some(Provider::Antigravity)
         || terminal_permission_override(&recipe.arguments).is_none()
     {
@@ -4694,10 +4696,12 @@ fn check_antigravity_terminal_ask(
             .flatten()
     };
     let path = crate::agent_execution::bundled::matched_path(value("PATH"));
-    check_terminal_ask_support(
+    check_terminal_permission_support(
         &recipe.program,
         &recipe.working_directory,
-        path.as_deref().or_else(|| value("PATH")).map(std::ffi::OsStr::new),
+        path.as_deref()
+            .or_else(|| value("PATH"))
+            .map(std::ffi::OsStr::new),
         value("HOME").map(std::ffi::OsStr::new),
     )?;
     Ok(true)
@@ -6321,7 +6325,9 @@ fn process_inner(
                                 == ResumeExecution::Stopped(record.execution_instance)
                     })
                 {
-                    return Err(terminal_handoff_source_closed(record.session.launch.provider));
+                    return Err(terminal_handoff_source_closed(
+                        record.session.launch.provider,
+                    ));
                 }
                 let owners = paired_close::Owners::capture(&state, record)?;
                 let closing =
@@ -6340,8 +6346,9 @@ fn process_inner(
                 .terminal_recipe_with_permission_mode(snapshot.permission_mode.as_deref())
                 .map_err(unavailable)?;
             let execution_environment = handle.execution_environment();
-            let ask_checked = check_antigravity_terminal_ask(&recipe, &execution_environment)
-                .map_err(unavailable)?;
+            let permissions_checked =
+                check_antigravity_terminal_permissions(&recipe, &execution_environment)
+                    .map_err(unavailable)?;
             if session.launch.provider == Provider::Codex
                 && (session.terminal.is_some()
                     || session
@@ -6436,12 +6443,11 @@ fn process_inner(
                 .launch
                 .terminal_recipe_with_permission_mode(snapshot.permission_mode.as_deref())
                 .and_then(|recipe| {
-                    if !ask_checked {
-                        check_antigravity_terminal_ask(&recipe, &execution_environment)?;
+                    if !permissions_checked {
+                        check_antigravity_terminal_permissions(&recipe, &execution_environment)?;
                     }
                     Ok(recipe)
-                })
-            {
+                }) {
                 Ok(recipe) => recipe,
                 Err(reason) => {
                     let mut state = host.lock().unwrap_or_else(|p| p.into_inner());
@@ -6452,10 +6458,11 @@ fn process_inner(
                         .permission_mode
                         .as_ref()
                         .filter(|mode| {
-                            (matches!(
-                                (session.launch.provider, mode.as_str()),
-                                (Provider::Muse, "dontAsk") | (Provider::Antigravity, "default")
-                            ))
+                            ((session.launch.provider == Provider::Muse && mode == "dontAsk")
+                                || (session.launch.provider == Provider::Antigravity
+                                    && Provider::Antigravity
+                                        .permission_modes()
+                                        .contains(&mode.as_str())))
                                 && session.launch.session_id.is_some()
                                 && record.handle.is_completed()
                                 && record.handle.actor_identity().is_none()

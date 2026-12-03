@@ -477,7 +477,7 @@ fn an_unsupported_antigravity_terminal_keeps_the_ask_chat_running() {
     if retained_fixture::run_isolated() {
         return;
     }
-    use cagents::agent::antigravity::{TERMINAL_ASK_UNSUPPORTED, settings_path};
+    use cagents::agent::antigravity::{TERMINAL_PERMISSION_UNSUPPORTED, settings_path};
 
     let fixture = Fixture::with_claude();
     let system = fixture.install_antigravity();
@@ -488,8 +488,18 @@ fn an_unsupported_antigravity_terminal_keeps_the_ask_chat_running() {
     let project = project.to_str().unwrap();
     fixture.cli(&["project", "open", project]);
     let accepted = fixture.cli(&[
-        "agent", "spawn", "--provider", "agy", "--repository", project, "--surface", "chat",
-        "--permission-mode", "default", "--prompt", "Initialize the conversation",
+        "agent",
+        "spawn",
+        "--provider",
+        "agy",
+        "--repository",
+        project,
+        "--surface",
+        "chat",
+        "--permission-mode",
+        "default",
+        "--prompt",
+        "Initialize the conversation",
     ]);
     let agent = accepted["agent"]["id"].as_str().unwrap();
     let run = accepted["run"]["id"].as_str().unwrap();
@@ -508,11 +518,22 @@ fn an_unsupported_antigravity_terminal_keeps_the_ask_chat_running() {
     let session = sessions.pop().unwrap();
     let chat_id = session.id;
     client.attach_visible(session);
-    let refusal = client.try_request(ClientRequest::ChatReturnTerminal { chat_id }).unwrap_err();
-    assert!(refusal.message.contains(TERMINAL_ASK_UNSUPPORTED), "{refusal:?}");
+    let refusal = client
+        .try_request(ClientRequest::ChatReturnTerminal { chat_id })
+        .unwrap_err();
+    assert!(
+        refusal.message.contains(TERMINAL_PERMISSION_UNSUPPORTED),
+        "{refusal:?}"
+    );
 
     let sent = fixture.cli(&[
-        "agent", "send", agent, "Continue in Ask", "--wait", "--timeout", "10",
+        "agent",
+        "send",
+        agent,
+        "Continue in Ask",
+        "--wait",
+        "--timeout",
+        "10",
     ]);
     assert_eq!(sent["run"]["state"], "Succeeded", "{sent}");
     fixture.cli(&["agent", "close", agent]);

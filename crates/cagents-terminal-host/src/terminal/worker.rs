@@ -3928,13 +3928,13 @@ impl Worker {
                     command.env("PATH", path);
                 }
                 let agy_home = crate::agent::antigravity::launch_home(&execution)?;
-                let agy_ask = (crate::agent::Provider::from_program(&execution.program)
+                let agy_permissions = (crate::agent::Provider::from_program(&execution.program)
                     == Some(crate::agent::Provider::Antigravity))
                 .then(|| {
                     crate::agent::antigravity::terminal_permission_override(&execution.arguments)
                 })
                 .flatten();
-                if agy_home.is_some() || agy_ask.is_some() {
+                if agy_home.is_some() || agy_permissions.is_some() {
                     crate::agent::antigravity::check_terminal_version(
                         &execution.program,
                         &execution.working_directory,
@@ -3942,14 +3942,14 @@ impl Worker {
                         command.get_env("HOME"),
                     )
                     .map_err(|error| {
-                        if agy_ask.is_some() {
-                            crate::agent::antigravity::TERMINAL_ASK_UNSUPPORTED
+                        if agy_permissions.is_some() {
+                            crate::agent::antigravity::TERMINAL_PERMISSION_UNSUPPORTED
                         } else {
                             error
                         }
                     })?;
                 }
-                if let Some(range) = agy_ask {
+                if let Some(range) = agy_permissions {
                     use crate::agent::antigravity::{self, ToolPermission};
                     let home = command
                         .get_env("HOME")
@@ -3960,12 +3960,15 @@ impl Worker {
                             agy_home, home,
                         )) == Some(ToolPermission::Strict)
                     {
-                        // Keep strict when the launch is already pinned to
-                        // Ask. Use the child environment, including the home
-                        // selected on this device, rather than the UI's.
+                        // Keep strict when the launch is pinned to a native
+                        // permission mode. Read from the child's home on this
+                        // device.
                         command.get_argv_mut().splice(
                             range.start + 1..range.end + 1,
-                            ["--settings".into(), antigravity::TERMINAL_STRICT_SETTINGS.into()],
+                            [
+                                "--settings".into(),
+                                antigravity::TERMINAL_STRICT_SETTINGS.into(),
+                            ],
                         );
                     }
                 }

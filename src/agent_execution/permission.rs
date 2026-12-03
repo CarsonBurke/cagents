@@ -625,6 +625,14 @@ fn tool_restriction(provider: Provider, arguments: &[String]) -> Option<&'static
             .any(|argument| argument == "--sandbox")
     {
         Some("inside a sandbox")
+    } else if provider == Provider::Antigravity
+        && crate::agent::antigravity::terminal_settings_options(arguments)
+            .last()
+            .is_some_and(|(_, value)| {
+                value == Some(crate::agent::antigravity::TERMINAL_STRICT_SETTINGS)
+            })
+    {
+        Some("with strict review")
     } else {
         None
     }
@@ -710,13 +718,17 @@ fn launched_mode(
             Mode::parse(provider, &named)
         }
         Provider::Antigravity | Provider::Muse => {
-            // Antigravity's bypass is a switch beside the mode: nothing asks,
-            // whatever the mode says. Its sandbox, which the switch can leave
-            // in place, is not established here, nor what Muse's switches
-            // that withhold writes or the shell leave of a mode.
+            // Antigravity's sandbox and settings can restrict any mode,
+            // including its bypass switch. Only the generated request-review
+            // override has known semantics here.
+            let restricted_antigravity = provider == Provider::Antigravity
+                && (switch(&["--sandbox"])
+                    || last(&["--settings"]).is_some_and(|value| {
+                        value != Some(crate::agent::antigravity::TERMINAL_REVIEW_SETTINGS)
+                    }));
             match provider {
                 Provider::Antigravity if switch(&["--dangerously-skip-permissions"]) => {
-                    return (!switch(&["--sandbox"]))
+                    return (!restricted_antigravity)
                         .then_some(Mode::Acp(Claude::BypassPermissions, BYPASS));
                 }
                 Provider::Muse if switch(&WITHHOLDING) => {
@@ -726,10 +738,11 @@ fn launched_mode(
             }
             let acp = provider.acp()?;
             let named = last(&[acp.mode_option]).flatten();
-            Mode::parse(
+            let mode = Mode::parse(
                 provider,
                 acp.mode_meaning(named.unwrap_or(acp.default_mode)),
-            )
+            )?;
+            (!restricted_antigravity || mode.tier() <= Tier::Ask).then_some(mode)
         }
     }
 }
@@ -2026,6 +2039,38 @@ mod tests {
         assert_eq!(
             unrestricted.child(Provider::Antigravity, None).as_deref(),
             Ok("default")
+        );
+    }
+
+    #[cfg(feature = "host")]
+    #[test]
+    fn a_restricted_antigravity_terminal_cannot_delegate_auto() {
+        let recipe = |arguments: &[&str]| crate::model::LaunchRecipe {
+            program: "agy".into(),
+            arguments: arguments
+                .iter()
+                .map(|argument| (*argument).into())
+                .collect(),
+            working_directory: "/".into(),
+            environment: Default::default(),
+            unset_environment: Default::default(),
+        };
+        for restriction in [
+            &["--mode", "auto", "--sandbox"][..],
+            &[
+                "--mode",
+                "auto",
+                "--settings",
+                crate::agent::antigravity::TERMINAL_STRICT_SETTINGS,
+            ],
+        ] {
+            let ceiling = Ceiling::launched(&recipe(restriction));
+            assert_eq!(ceiling.tier(), Tier::Ask);
+            assert!(ceiling.child(Provider::Antigravity, Some("auto")).is_err());
+        }
+        assert_eq!(
+            Ceiling::launched(&recipe(&["--mode", "plan", "--sandbox"])).tier(),
+            Tier::ReadOnly
         );
     }
 }

@@ -3,6 +3,7 @@ use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 use std::{
     cell::OnceCell,
+    io,
     os::unix::{ffi::OsStrExt, fs::MetadataExt},
     path::{Path, PathBuf},
 };
@@ -63,6 +64,8 @@ pub(super) struct Records {
     root: PathBuf,
     home: PathBuf,
     fingerprint: OnceCell<Sha256>,
+    #[cfg(test)]
+    pub(super) fail_permission_writes: std::cell::Cell<u8>,
 }
 
 impl Records {
@@ -82,31 +85,32 @@ impl Records {
             root,
             home: Provider::Antigravity.session_root(recipe)?,
             fingerprint: OnceCell::new(),
+            #[cfg(test)]
+            fail_permission_writes: std::cell::Cell::new(0),
         })
     }
 
-    fn fingerprint(home: &Path) -> Option<Sha256> {
-        let home = home.canonicalize().ok()?;
-        let metadata = home.metadata().ok()?;
+    fn fingerprint(home: &Path) -> io::Result<Option<Sha256>> {
+        let home = match home.canonicalize() {
+            Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(None),
+            result => result?,
+        };
+        let metadata = home.metadata()?;
         if !metadata.is_dir() {
-            return None;
+            return Err(io::Error::other(
+                "Antigravity's account state is not a directory",
+            ));
         }
         let mut scope = Sha256::new();
         scope.update(b"cagents:antigravity-question-records:v1");
         // A mount can get a new device number without changing its directory.
         scope.update(metadata.ino().to_be_bytes());
         scope.update(home.as_os_str().as_bytes());
-        Some(scope)
+        Ok(Some(scope))
     }
 
     fn scope(&self, session: &str) -> Option<String> {
-        if self.fingerprint.get().is_none() {
-            let _ = self.fingerprint.set(Self::fingerprint(&self.home)?);
-        }
-        let mut scope = self.fingerprint.get()?.clone();
-        scope.update([0]);
-        scope.update(session.as_bytes());
-        Some(format!("{:x}", scope.finalize()))
+        self.permission_scope(session).ok().flatten()
     }
 
     pub fn permission_mode(&self, session: &str) -> Option<String> {
@@ -121,16 +125,42 @@ impl Records {
         }
     }
 
-    pub fn save_permission_mode(&self, session: &str, mode: &str) {
-        let Some(scope) = self.scope(session) else {
-            return;
+    pub fn save_permission_mode(&self, session: &str, mode: &str) -> io::Result<bool> {
+        let Some(scope) = self.permission_scope(session)? else {
+            return Ok(false);
         };
+        #[cfg(test)]
+        if self.fail_permission_writes.get() > 0 {
+            self.fail_permission_writes
+                .set(self.fail_permission_writes.get() - 1);
+            return Err(io::Error::other("fixture could not write permission mode"));
+        }
         let record = PermissionRecord {
             mode: if known_mode(mode) { mode } else { "default" }.into(),
         };
-        if let Err(error) = saved::replace(&self.root, &scope, &record) {
-            tracing::warn!(%error, "Cannot save Antigravity permission mode");
+        saved::replace(&self.root, &scope, &record)?;
+        Ok(true)
+    }
+
+    pub fn invalidate_permission_mode(&self, session: &str) -> io::Result<()> {
+        if let Some(scope) = self.permission_scope(session)? {
+            saved::remove::<PermissionRecord>(&self.root, &scope, "mode")?;
         }
+        Ok(())
+    }
+
+    fn permission_scope(&self, session: &str) -> io::Result<Option<String>> {
+        if self.fingerprint.get().is_none()
+            && let Some(fingerprint) = Self::fingerprint(&self.home)?
+        {
+            let _ = self.fingerprint.set(fingerprint);
+        }
+        Ok(self.fingerprint.get().map(|fingerprint| {
+            let mut scope = fingerprint.clone();
+            scope.update([0]);
+            scope.update(session.as_bytes());
+            format!("{:x}", scope.finalize())
+        }))
     }
 
     pub fn save(&self, session: &str, call: &str, output: &str) {

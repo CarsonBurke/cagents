@@ -364,6 +364,7 @@ enum Pending {
     Setting {
         setting: Setting,
         setter: config::Setter,
+        prior_mode: Option<String>,
     },
     Prompt,
 }
@@ -751,16 +752,91 @@ impl Acp {
         }
     }
 
-    fn save_antigravity_mode(&mut self, mode: &str) {
-        let Some(records) = &self.antigravity_records else {
+    fn guard_antigravity_mode_change(&mut self, requested: &str) -> std::io::Result<()> {
+        let Some((records, session)) = self.antigravity_records.as_ref().zip(self.session.as_ref())
+        else {
+            return Ok(());
+        };
+        // A crash or failed write after the setter cannot revive a broader
+        // mode. Keep Plan if the request or either known prior choice needs it.
+        let fallback = if requested == "plan"
+            || self.config.current_mode() == Some("plan")
+            || self.last_saved_antigravity_mode.as_deref() == Some("plan")
+        {
+            "plan"
+        } else {
+            "default"
+        };
+        self.last_saved_antigravity_mode = records
+            .save_permission_mode(session, fallback)?
+            .then(|| fallback.into());
+        Ok(())
+    }
+
+    fn save_antigravity_mode(&mut self, mode: &str, step: &mut Step) {
+        let Some((records, session)) = self.antigravity_records.as_ref().zip(self.session.as_ref())
+        else {
             return;
         };
-        let Some(session) = &self.session else {
+        if self.stage != Stage::Ready
+            || self.last_saved_antigravity_mode.as_deref() == Some(mode)
+            || self.setting_in_flight
+                && self.pending.values().any(|pending| {
+                    matches!(
+                        pending,
+                        Pending::Setting {
+                            setting: Setting::Mode(_),
+                            ..
+                        }
+                    )
+                })
+        {
             return;
+        }
+
+        let error = match records.save_permission_mode(session, mode) {
+            Ok(saved) => {
+                self.last_saved_antigravity_mode = saved.then(|| mode.to_owned());
+                return;
+            }
+            Err(error) => error,
         };
-        if self.stage == Stage::Ready && self.last_saved_antigravity_mode.as_deref() != Some(mode) {
-            records.save_permission_mode(session, mode);
-            self.last_saved_antigravity_mode = Some(mode.to_owned());
+        let fallback = if mode == "plan" { "plan" } else { "default" };
+        let previous = self.last_saved_antigravity_mode.take();
+        let protected = match previous.as_deref() {
+            Some("plan") => true,
+            Some("default") => fallback == "default",
+            _ => false,
+        } && records.permission_mode(session) == previous;
+        if protected {
+            self.last_saved_antigravity_mode = previous;
+        } else {
+            // An unsolicited change had no guard. Try to replace or clear the
+            // older receipt before reporting a failure to save the new mode.
+            if records
+                .save_permission_mode(session, fallback)
+                .is_ok_and(|saved| saved)
+            {
+                self.last_saved_antigravity_mode = Some(fallback.into());
+            } else if records.invalidate_permission_mode(session).is_ok() && fallback == "default" {
+                self.last_saved_antigravity_mode = None;
+            } else {
+                self.fail_settings(
+                    format!("Antigravity stopped because its saved permission mode could not be updated safely: {error}. Repair access to cagents' local data before reopening the conversation."),
+                    step,
+                );
+                return;
+            }
+        }
+        step.events.push(Event::Error {
+            message: format!("Antigravity could not save its current permission mode: {error}. The conversation will reopen in a safer mode."),
+            fatal: false,
+        });
+    }
+
+    fn save_current_antigravity_mode(&mut self, step: &mut Step) {
+        if let Some(mode) = self.config.current_mode().map(|own| self.shown_mode(own)) {
+            self.save_antigravity_mode(&mode, step);
         }
     }
 
@@ -770,7 +846,7 @@ impl Acp {
             .any(|command| command.name == "compact")
     }
 
-    fn configuration_changed(&mut self, step: &mut Step, observed_options: bool) {
+    fn configuration_changed(&self, step: &mut Step, observed_options: bool) {
         step.events
             .extend(
                 self.config
@@ -787,9 +863,6 @@ impl Acp {
                     }),
             );
         if self.stage == Stage::Ready {
-            if let Some(mode) = self.config.current_mode().map(|own| self.shown_mode(own)) {
-                self.save_antigravity_mode(&mode);
-            }
             step.events.push(self.capabilities());
         }
     }
@@ -847,6 +920,17 @@ impl Acp {
                 }
                 continue;
             };
+            if let Setting::Mode(requested) = &setting
+                && (self.stage == Stage::Ready || self.resume.is_some())
+                && let Err(error) = self.guard_antigravity_mode_change(requested)
+            {
+                self.setting_failed(
+                    &setting,
+                    format!("Could not protect Antigravity's saved permission mode: {error}. The mode change was not sent."),
+                    step,
+                );
+                continue;
+            }
             let session = self.session_id().to_owned();
             let (method, params) = match &setter {
                 config::Setter::Option(id) => (
@@ -862,7 +946,20 @@ impl Acp {
                     json!({"sessionId": session, "modeId": value}),
                 ),
             };
-            let (_, frame) = self.request(method, params, Pending::Setting { setting, setter });
+            let prior_mode = if self.stage == Stage::Ready && matches!(setting, Setting::Mode(_)) {
+                self.config.current_mode().map(str::to_owned)
+            } else {
+                None
+            };
+            let (_, frame) = self.request(
+                method,
+                params,
+                Pending::Setting {
+                    setting,
+                    setter,
+                    prior_mode,
+                },
+            );
             step.writes.push(frame);
             self.setting_in_flight = true;
         }
@@ -1043,6 +1140,9 @@ impl Acp {
             }
         };
         self.configuration_changed(step, options.is_some());
+        if confirmed || !matches!(setting, Setting::Mode(_)) {
+            self.save_current_antigravity_mode(step);
+        }
         if !confirmed {
             let (what, value) = setting.choice();
             let what = if matches!(setting, Setting::Mode(_)) {
@@ -1057,9 +1157,12 @@ impl Acp {
     fn become_ready(&mut self, step: &mut Step) {
         self.stage = Stage::Ready;
         if self.bypass {
-            self.save_antigravity_mode(BYPASS);
-        } else if let Some(mode) = self.config.current_mode().map(|own| self.shown_mode(own)) {
-            self.save_antigravity_mode(&mode);
+            self.save_antigravity_mode(BYPASS, step);
+        } else {
+            self.save_current_antigravity_mode(step);
+        }
+        if self.stage == Stage::Failed {
+            return;
         }
         step.events.push(self.capabilities());
         step.events.push(Event::Ready(true));
@@ -1500,7 +1603,11 @@ impl Acp {
                 }
             },
             Pending::ListTitle { pages_left } => self.listed_title(outcome, pages_left, step),
-            Pending::Setting { setting, setter } => {
+            Pending::Setting {
+                setting,
+                setter,
+                prior_mode,
+            } => {
                 self.setting_in_flight = false;
                 match outcome {
                     Ok(result) => self.setting_applied(&setting, setter, result, step),
@@ -1517,6 +1624,11 @@ impl Acp {
                                 )
                             };
                         self.setting_failed(&setting, message, step);
+                        if let Some(prior_mode) = prior_mode
+                            && self.config.current_mode() == Some(prior_mode.as_str())
+                        {
+                            self.save_current_antigravity_mode(step);
+                        }
                     }
                 }
                 self.advance_settings(step);
@@ -2231,8 +2343,8 @@ impl Acp {
                 if let Some(mode) = update["currentModeId"].as_str() {
                     self.config.mode_changed(mode);
                     let mode = self.shown_mode(mode);
-                    self.save_antigravity_mode(&mode);
-                    events.push(Event::PermissionMode(Some(mode)));
+                    events.push(Event::PermissionMode(Some(mode.clone())));
+                    self.save_antigravity_mode(&mode, step);
                 }
             }
             "config_option_update" => {
@@ -2241,6 +2353,7 @@ impl Acp {
                     self.config.retain_models(self.profile.offers_model);
                     let mut changed = Step::default();
                     self.configuration_changed(&mut changed, true);
+                    self.save_current_antigravity_mode(&mut changed);
                     events.extend(changed.events);
                 }
             }

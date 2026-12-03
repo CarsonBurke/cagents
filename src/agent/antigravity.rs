@@ -113,7 +113,7 @@ pub fn bind_home(arguments: &mut Vec<String>, home: Option<&Path>) -> Result<(),
 }
 
 pub const ACCOUNT_HOME_UNSUPPORTED: &str = "This Antigravity CLI cannot open a separate account home. Update Antigravity to 1.5.22 or later and retry.";
-pub const TERMINAL_ASK_UNSUPPORTED: &str = "This Antigravity CLI cannot keep Ask in a terminal. Update Antigravity to 1.5.22 or later and try again.";
+pub const TERMINAL_PERMISSION_UNSUPPORTED: &str = "This Antigravity CLI cannot keep the chat's permission mode in a terminal. Update Antigravity to 1.5.22 or later and try again.";
 
 pub const ACCOUNT_HISTORY_STAYS_HOME: &str =
     "Antigravity keeps this conversation in its original account home. Resume it on that account.";
@@ -158,13 +158,14 @@ pub fn check_terminal_version(
 }
 
 #[cfg(feature = "host")]
-pub fn check_terminal_ask_support(
+pub fn check_terminal_permission_support(
     program: &str,
     directory: &Path,
     path: Option<&std::ffi::OsStr>,
     home: Option<&std::ffi::OsStr>,
 ) -> Result<(), &'static str> {
-    check_terminal_version(program, directory, path, home).map_err(|_| TERMINAL_ASK_UNSUPPORTED)
+    check_terminal_version(program, directory, path, home)
+        .map_err(|_| TERMINAL_PERMISSION_UNSUPPORTED)
 }
 
 pub fn oauth_token(home: &Path) -> std::path::PathBuf {
@@ -294,15 +295,15 @@ pub fn permission_insertion_index(argv: &[String]) -> usize {
     }
 }
 
-/// Antigravity's interactive CLI rejects `--mode default`. Its session-only
-/// settings override lets us select both the default execution mode and the
-/// policy that requests review, even when the account sets always-proceed.
-/// The terminal worker may strengthen this to strict for a strict account.
-pub const TERMINAL_ASK_SETTINGS: &str = r#"{"agentMode":"","toolPermission":"request-review"}"#;
+/// The session's review policy takes precedence over the account's own
+/// setting, including always-proceed. Antigravity's terminal rejects
+/// `--mode default`, so the settings also pin the default execution mode.
+/// An explicit `--mode` for Accept Edits, Auto or Plan still wins.
+pub const TERMINAL_REVIEW_SETTINGS: &str = r#"{"agentMode":"","toolPermission":"request-review"}"#;
 pub const TERMINAL_STRICT_SETTINGS: &str = r#"{"agentMode":"","toolPermission":"strict"}"#;
 
 pub fn is_terminal_permission_override(value: &str) -> bool {
-    matches!(value, TERMINAL_ASK_SETTINGS | TERMINAL_STRICT_SETTINGS)
+    matches!(value, TERMINAL_REVIEW_SETTINGS | TERMINAL_STRICT_SETTINGS)
 }
 
 pub fn terminal_settings_options(
@@ -480,9 +481,12 @@ fn read_settings_for_user(
     if bytes.len() as u64 > MAX_SETTINGS_BYTES {
         return Err(oversized());
     }
-    parse_settings(&bytes)
-        .map(Some)
-        .map_err(|error| Error::new(ErrorKind::InvalidData, error))
+    parse_settings(&bytes).map(Some).map_err(|_| {
+        Error::new(
+            ErrorKind::InvalidData,
+            "settings must be a valid JSON object",
+        )
+    })
 }
 
 pub(super) const ADAPTER: ProviderAdapter = ProviderAdapter {
@@ -813,5 +817,15 @@ mod tests {
         settings.push(b' ');
         std::fs::write(&path, &settings).unwrap();
         assert!(!settings_proceed_without_asking(&path));
+    }
+
+    #[test]
+    fn settings_parse_errors_do_not_reveal_file_contents() {
+        let home = tempfile::tempdir().unwrap();
+        let path = home.path().join("settings.json");
+        std::fs::write(&path, br#""private fixture value""#).unwrap();
+        let error = read_settings(&path).unwrap_err();
+        assert_eq!(error.kind(), std::io::ErrorKind::InvalidData);
+        assert_eq!(error.to_string(), "settings must be a valid JSON object");
     }
 }

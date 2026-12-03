@@ -6083,8 +6083,90 @@ fn an_antigravity_resume_restores_the_confirmed_mode_from_its_own_home() {
         (false, Some("default".into()))
     );
 
-    records.save_permission_mode(&session, BYPASS);
+    assert!(records.save_permission_mode(&session, BYPASS).unwrap());
     assert_eq!(resume(&saved, &records, true), (false, Some("auto".into())));
     saved.recipe.arguments.clear();
     assert_eq!(resume(&saved, &records, false), (true, None));
+}
+
+#[test]
+fn a_failed_antigravity_mode_write_cannot_revive_the_broader_receipt() {
+    let data = tempfile::tempdir().unwrap();
+    let home = tempfile::tempdir().unwrap();
+    let fresh = antigravity_launch(home.path(), &[]);
+    let records = antigravity_records(data.path(), home.path());
+    let startup = antigravity::startup_for_chat(&fresh, Some(&records), false).unwrap();
+    let (_, mut acp) =
+        prepare_startup(&antigravity::PROFILE, &fresh, startup, Some(records)).unwrap();
+    let session = ready(&mut acp);
+    let records = antigravity_records(data.path(), home.path());
+    let saved = || records.permission_mode(&session);
+    let mode_update = |mode| {
+        update(
+            &session,
+            json!({"sessionUpdate":"current_mode_update","currentModeId":mode}),
+        )
+    };
+    let set_mode = |mode: &str| Command::SetPermissionMode { mode: mode.into() };
+
+    acp.receive(mode_update("auto")).unwrap();
+    assert_eq!(saved().as_deref(), Some("auto"));
+    // If the guard itself cannot be written, the provider receives nothing.
+    acp.antigravity_records
+        .as_ref()
+        .unwrap()
+        .fail_permission_writes
+        .set(1);
+    let refused = acp.command(set_mode("acceptEdits")).unwrap();
+    assert!(refused.writes.is_empty());
+    assert!(matches!(
+        &refused.events[..],
+        [Event::Error { fatal: false, .. }]
+    ));
+    assert_eq!(saved().as_deref(), Some("auto"));
+
+    let change = acp.command(set_mode("acceptEdits")).unwrap();
+    assert_eq!(saved().as_deref(), Some("default"));
+    acp.receive(mode_update("auto")).unwrap();
+    assert_eq!(saved().as_deref(), Some("default"));
+    let rejected = refusal(only_write(&change), -32602, "Fixture refused the change");
+    acp.receive(rejected).unwrap();
+    assert_eq!(saved().as_deref(), Some("auto"));
+
+    let change = acp.command(set_mode("acceptEdits")).unwrap();
+    let mut options = agy_new()["configOptions"].clone();
+    options[2]["currentValue"] = json!("accept-edits");
+    acp.antigravity_records
+        .as_ref()
+        .unwrap()
+        .fail_permission_writes
+        .set(1);
+    let confirmed = acp
+        .receive(reply(
+            only_write(&change),
+            json!({"configOptions": options}),
+        ))
+        .unwrap();
+    assert!(confirmed.events.iter().any(|event| matches!(event, Event::Error { fatal: false, message } if message.contains("safer mode"))));
+    assert_eq!(saved().as_deref(), Some("default"));
+    acp.receive(mode_update("accept-edits")).unwrap();
+    assert_eq!(saved().as_deref(), Some("acceptEdits"));
+
+    // If the provider changed mode independently and both writes fail,
+    // removing the stale receipt still gives Ask on the saved pane's restart.
+    acp.antigravity_records
+        .as_ref()
+        .unwrap()
+        .fail_permission_writes
+        .set(2);
+    acp.receive(mode_update("default")).unwrap();
+    assert_eq!(saved(), None);
+    assert_eq!(acp.stage, Stage::Ready);
+    let mut named = fresh;
+    named.session_id = Some(session);
+    named.recipe.arguments = vec!["--mode".into(), "auto".into()];
+    let restored = antigravity::startup_for_chat(&named, Some(&records), true).unwrap();
+    assert_eq!(restored.settings.mode.as_deref(), Some("default"));
+    let explicit = antigravity::startup_for_chat(&named, Some(&records), false).unwrap();
+    assert_eq!(explicit.settings.mode.as_deref(), Some("auto"));
 }

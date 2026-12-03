@@ -61,6 +61,17 @@ pub(super) fn replace<T: Fact>(root: &Path, session: &str, fact: &T) -> io::Resu
     write(root, session, fact, true)
 }
 
+/// Invalidate a mutable fact when its replacement cannot be written.
+pub(super) fn remove<T: Fact>(root: &Path, session: &str, identity: &str) -> io::Result<()> {
+    let directory = directory::<T>(root, session)?;
+    crate::secure_file::reject_symlink_components(&directory)?;
+    match fs::remove_file(directory.join(file_name(identity))) {
+        Ok(()) => File::open(&directory)?.sync_all(),
+        Err(error) if error.kind() == io::ErrorKind::NotFound => Ok(()),
+        Err(error) => Err(error),
+    }
+}
+
 fn write<T: Fact>(root: &Path, session: &str, fact: &T, replace: bool) -> io::Result<()> {
     let directory = directory::<T>(root, session)?;
     let bytes = serde_json::to_vec(fact)?;

@@ -41,7 +41,6 @@ pub static PROFILE: Profile = Profile {
 
 /// What `agy acp` takes as `agy` does, with a value.
 const CARRIED_VALUES: &[&str] = &["--add-dir", "--agent", "--log-file"];
-/// What `agy acp` takes as `agy` does, alone.
 fn launch(launch: &Launch) -> Result<Startup, String> {
     let mut settings = Settings::default();
     let mut arguments = vec!["acp".to_owned(), "--disable-telemetry".to_owned()];
@@ -142,7 +141,11 @@ pub(super) fn startup_for_chat(
     // conversation follows its own last confirmed choice, or asks if none is
     // available, even on a device that approves everything for new chats.
     let mode = match launch.session_id.as_deref() {
-        Some(id) => records.and_then(|records| records.permission_mode(id)),
+        Some(id) => Some(
+            records
+                .and_then(|records| records.permission_mode(id))
+                .unwrap_or_else(|| "default".into()),
+        ),
         None if !named_mode => chat::antigravity_configured_bypass(&launch.recipe)
             .then(|| chat::ANTIGRAVITY_BYPASS.to_owned()),
         None => return Ok(startup),
@@ -206,6 +209,7 @@ pub(super) fn pin_permission_settings(
         "request-review"
     };
     settings.insert("toolPermission".into(), permission.into());
+    settings.insert("agentMode".into(), "".into());
 
     let create_overlay = || -> std::io::Result<_> {
         let mut builder = tempfile::Builder::new();
@@ -359,16 +363,18 @@ mod tests {
     }
 
     #[test]
-    fn an_ask_terminal_returns_to_native_chat_with_an_explicit_default() {
+    fn a_protected_terminal_returns_to_native_chat_with_its_explicit_mode() {
         let id = "98608bab-5eb6-4cf5-8f9b-46019bf29df7";
-        let native = launch_of(&["--mode", "default"], Some(id));
-        let from_terminal = Launch {
-            recipe: native.terminal_recipe_with_permission_mode(None).unwrap(),
-            ..native
-        };
-        let startup = launch(&from_terminal).unwrap();
-        assert_eq!(startup.settings.mode.as_deref(), Some("default"));
-        assert_eq!(startup.arguments, ["acp", "--disable-telemetry"]);
+        for mode in ["default", "accept-edits", "auto", "plan"] {
+            let native = launch_of(&["--mode", mode], Some(id));
+            let from_terminal = Launch {
+                recipe: native.terminal_recipe_with_permission_mode(None).unwrap(),
+                ..native
+            };
+            let startup = launch(&from_terminal).unwrap();
+            assert_eq!(startup.settings.mode.as_deref(), Some(mode));
+            assert_eq!(startup.arguments, ["acp", "--disable-telemetry"]);
+        }
     }
 
     #[test]
@@ -432,6 +438,7 @@ mod tests {
             let local = keeper.path().join("settings.json");
             let mut pinned = original.clone();
             pinned["toolPermission"] = expected.into();
+            pinned["agentMode"] = "".into();
             let read = |path: &Path| {
                 serde_json::from_slice::<serde_json::Value>(&std::fs::read(path).unwrap()).unwrap()
             };
