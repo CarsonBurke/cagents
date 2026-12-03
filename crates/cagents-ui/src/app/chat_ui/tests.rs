@@ -15994,7 +15994,7 @@ fn a_chat_close_removes_the_pane_its_view_holds_and_keeps_its_confirmed_identity
         }
         // The channel's view holds the pane as it was last saved.
         let original = show_in_channel_view(&mut app, channel, card);
-        let (tx, published) = async_channel::unbounded();
+        let (tx, published) = crate::app::workspace_model_sync::model_channel();
         app.workspace_model_tx = tx;
         if held {
             refused_once(&mut app, card);
@@ -16274,7 +16274,7 @@ fn retained_shared_chat_close_never_recaptures_a_replacement_after_cleanup() {
     let (mut app, card) = failed_app();
     let saved = app.chat_return_session(card).unwrap();
     let original = share_close_source(&mut app, card);
-    let (tx, published) = async_channel::unbounded();
+    let (tx, published) = crate::app::workspace_model_sync::model_channel();
     app.workspace_model_tx = tx;
     refused_once(&mut app, card);
     drop(app.begin_chat_close(card));

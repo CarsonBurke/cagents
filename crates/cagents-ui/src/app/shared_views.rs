@@ -2723,8 +2723,10 @@ impl Cagents {
     }
 
     pub(super) fn publish_view_changes(&mut self) {
+        let Some(admission) = self.workspace_write_admission() else {
+            return;
+        };
         if self.shared_views.applying
-            || self.workspace_write_held()
             || self.workspace_model.identity == crate::workspace_model::NO_REGISTRY
         {
             return;
@@ -2736,7 +2738,8 @@ impl Cagents {
             return;
         }
         let projected = self.kept_local_views();
-        let settled = self.publish_projected_view_changes(projected, ViewProjection::All);
+        let settled =
+            self.publish_projected_view_changes(&admission, projected, ViewProjection::All);
         self.shared_views.settled_publication =
             settled.then(|| settled_publication::Inputs::capture(self, topology));
     }
@@ -2768,9 +2771,9 @@ impl Cagents {
         projection: ViewProjection<'_>,
         projected_scopes: Vec<Scope>,
     ) -> bool {
-        if self.workspace_write_held() {
+        let Some(admission) = self.workspace_write_admission() else {
             return false;
-        }
+        };
         let mut phase = WorkspaceProjectionTiming::new(matches!(projection, ViewProjection::All));
         for scope in projected_scopes {
             // Its baseline already lists exactly its panes, none of them yet
@@ -2786,16 +2789,16 @@ impl Cagents {
             self.shared_views.baseline.insert(scope, panes);
         }
         phase.mark("save_rebase_baselines");
-        self.publish_projected_view_changes(projected, projection)
+        self.publish_projected_view_changes(&admission, projected, projection)
     }
 
     fn publish_projected_view_changes(
         &mut self,
+        admission: &super::workspace_model_sync::WorkspaceWriteAdmission,
         projected: LocalViews,
         projection: ViewProjection<'_>,
     ) -> bool {
         if self.shared_views.applying
-            || self.workspace_write_held()
             || self.workspace_model.identity == crate::workspace_model::NO_REGISTRY
         {
             return false;
@@ -2940,12 +2943,15 @@ impl Cagents {
                     self.shared_views
                         .pending
                         .push((operation, source.clone(), change.clone()));
-                    self.publish_model_edit(ModelEdit::ChangeView {
-                        scope: source.clone(),
-                        expected_revision,
-                        operation,
-                        change,
-                    });
+                    self.publish_admitted_model_edit(
+                        admission,
+                        ModelEdit::ChangeView {
+                            scope: source.clone(),
+                            expected_revision,
+                            operation,
+                            change,
+                        },
+                    );
                     if let Some(previous) = self.shared_views.baseline.get_mut(&source) {
                         previous.retain(|item| item.id != pane.id);
                     }
@@ -3016,11 +3022,14 @@ impl Cagents {
                         closed = closed.len(),
                         "Migrating a local workspace view"
                     );
-                    self.publish_model_edit(ModelEdit::SeedView {
-                        scope: scope.clone(),
-                        panes: legacy.clone(),
-                        closed,
-                    });
+                    self.publish_admitted_model_edit(
+                        admission,
+                        ModelEdit::SeedView {
+                            scope: scope.clone(),
+                            panes: legacy.clone(),
+                            closed,
+                        },
+                    );
                     self.shared_views.attached.extend(
                         legacy
                             .iter()
@@ -3124,12 +3133,15 @@ impl Cagents {
                 self.shared_views
                     .pending
                     .push((operation, scope.clone(), change.clone()));
-                let queued = self.publish_model_edit(ModelEdit::ChangeView {
-                    scope: scope.clone(),
-                    expected_revision: revision,
-                    operation,
-                    change,
-                });
+                let queued = self.publish_admitted_model_edit(
+                    admission,
+                    ModelEdit::ChangeView {
+                        scope: scope.clone(),
+                        expected_revision: revision,
+                        operation,
+                        change,
+                    },
+                );
                 // A new terminal counts as sent only once its Insert is
                 // queued: until then no view has been asked to hold it, so
                 // none that lacks it closes it, and the next reconciliation
@@ -3171,12 +3183,15 @@ impl Cagents {
                     self.shared_views
                         .pending
                         .push((operation, scope.clone(), change.clone()));
-                    self.publish_model_edit(ModelEdit::ChangeView {
-                        scope: scope.clone(),
-                        expected_revision: revision,
-                        operation,
-                        change,
-                    });
+                    self.publish_admitted_model_edit(
+                        admission,
+                        ModelEdit::ChangeView {
+                            scope: scope.clone(),
+                            expected_revision: revision,
+                            operation,
+                            change,
+                        },
+                    );
                 }
             }
         }
@@ -3208,15 +3223,20 @@ impl Cagents {
             self.shared_views.seed_attempts.remove(&scope);
             self.shared_views.seed_failures.remove(&scope);
             self.shared_views.initialized.insert(scope.clone());
-            if self.workspace_write_held() {
-                self.shared_views.deferred_seed_publications.insert(scope);
+            if let Some(admission) = self.workspace_write_admission() {
+                self.publish_seeded_view_changes(&admission, scope, &HashSet::new());
             } else {
-                self.publish_seeded_view_changes(scope, &HashSet::new());
+                self.shared_views.deferred_seed_publications.insert(scope);
             }
         }
     }
 
-    fn publish_seeded_view_changes(&mut self, scope: Scope, unavailable: &HashSet<CardId>) {
+    fn publish_seeded_view_changes(
+        &mut self,
+        admission: &super::workspace_model_sync::WorkspaceWriteAdmission,
+        scope: Scope,
+        unavailable: &HashSet<CardId>,
+    ) {
         // The receipt admits only this scope. Other scopes retain their own
         // seed/baseline and pending edits until their receipts arrive.
         let mut cards = self.local_view_cards(&scope);
@@ -3230,6 +3250,7 @@ impl Cagents {
         }
         self.rebase_seeded_panes(&scope, &panes);
         self.publish_projected_view_changes(
+            admission,
             LocalViews {
                 scopes: vec![scope.clone()],
                 cards: HashMap::from([(scope.clone(), cards)]),
@@ -3240,7 +3261,11 @@ impl Cagents {
         );
     }
 
-    fn publish_deferred_seed_changes(&mut self, scope: Scope) {
+    fn publish_deferred_seed_changes(
+        &mut self,
+        admission: &super::workspace_model_sync::WorkspaceWriteAdmission,
+        scope: Scope,
+    ) {
         let Some(view) = self
             .workspace_model
             .views
@@ -3264,7 +3289,7 @@ impl Cagents {
                     .flat_map(|other| other.panes.iter().map(|pane| pane.id)),
             )
             .collect();
-        self.publish_seeded_view_changes(scope, &unavailable);
+        self.publish_seeded_view_changes(admission, scope, &unavailable);
     }
 
     /// A seed's baseline is what this window saved, but the registry keeps the
@@ -3784,8 +3809,8 @@ impl Cagents {
         &mut self,
         repository: Option<(&[&Path], &HashSet<Scope>)>,
     ) -> Task<Message> {
-        if !self.workspace_write_held() {
-            self.resume_deferred_view_publications();
+        if let Some(admission) = self.workspace_write_admission() {
+            self.resume_deferred_view_publications(&admission);
             self.publish_unpublished_local_chats();
         }
         #[cfg(test)]
@@ -3811,7 +3836,10 @@ impl Cagents {
         )
     }
 
-    fn resume_deferred_view_publications(&mut self) {
+    fn resume_deferred_view_publications(
+        &mut self,
+        admission: &super::workspace_model_sync::WorkspaceWriteAdmission,
+    ) {
         let conflicts = std::mem::take(&mut self.shared_views.deferred_view_conflicts);
         let settle = |app: &mut Self, follows_transfer| {
             for conflict in conflicts
@@ -3841,7 +3869,7 @@ impl Cagents {
                 .retain(|id, _| !receipts.contains(id));
         }
         for scope in std::mem::take(&mut self.shared_views.deferred_seed_publications) {
-            self.publish_deferred_seed_changes(scope);
+            self.publish_deferred_seed_changes(admission, scope);
         }
     }
 

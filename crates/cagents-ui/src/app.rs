@@ -4942,7 +4942,7 @@ pub struct Cagents {
     /// model's behalf. Asking twice would mint a second project on one checkout.
     workspace_model_opens: HashSet<PathBuf>,
     workspace_model_rx: async_channel::Receiver<workspace_model_sync::ModelUpdate>,
-    workspace_model_tx: async_channel::Sender<workspace_model_sync::ModelRequest>,
+    workspace_model_tx: workspace_model_sync::ModelPublisher,
     activation_rx: async_channel::Receiver<instance::UiActivation>,
     notification_ui: notification_ui::State,
     attention_focus_epoch: u64,
@@ -16749,7 +16749,7 @@ impl Application for Cagents {
         // for the window's lifetime, independently of any attached panes.
         let (hosted_terminals_tx, hosted_terminals_rx) = async_channel::unbounded();
         let (workspace_model_updates, workspace_model_rx) = async_channel::unbounded();
-        let (workspace_model_tx, workspace_model_requests) = async_channel::unbounded();
+        let (workspace_model_tx, workspace_model_requests) = workspace_model_sync::model_channel();
         if !startup.first_frame_probe {
             workspace_model_sync::observe_workspace_model(
                 workspace_model_updates.clone(),

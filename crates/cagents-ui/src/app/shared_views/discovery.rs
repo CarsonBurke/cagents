@@ -1644,7 +1644,11 @@ mod tests {
                     let copy = app.shared_views.publication_copy();
                     let original = std::mem::replace(&mut app.shared_views, copy);
                     let complete = app.local_views();
-                    app.publish_projected_view_changes(complete, ViewProjection::All);
+                    app.publish_projected_view_changes(
+                        &app.workspace_write_admission().unwrap(),
+                        complete,
+                        ViewProjection::All,
+                    );
                     let expected = published(&requests);
                     let complete = std::mem::replace(&mut app.shared_views, original);
                     let before = app.shared_views.settled_publications;
@@ -1739,7 +1743,11 @@ mod tests {
                         panes.retain(|pane| !app.unpublished_pane(pane.id));
                         app.shared_views.baseline.insert(scope.clone(), panes);
                     }
-                    app.publish_projected_view_changes(complete, ViewProjection::All);
+                    app.publish_projected_view_changes(
+                        &app.workspace_write_admission().unwrap(),
+                        complete,
+                        ViewProjection::All,
+                    );
                     let expected = published(&requests);
                     let complete = std::mem::replace(&mut app.shared_views, original);
                     let before = app.shared_views.settled_publications;

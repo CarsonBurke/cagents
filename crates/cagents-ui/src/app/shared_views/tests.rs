@@ -3300,7 +3300,7 @@ fn measure_desktop_startup_reconciliation() {
                 ));
         }
     }
-    let (tx, _rx) = async_channel::unbounded();
+    let (tx, _rx) = crate::app::workspace_model_sync::model_channel();
     app.workspace_model_tx = tx;
     let wall = Instant::now();
     let cpu = cpu_ns();
@@ -4257,6 +4257,7 @@ fn presentation_selected_publication_finds_an_unprojected_transfer_source() {
     app.shared_views.publisher_index_entries = 0;
     app.shared_views.publisher_scope_comparisons = 0;
     app.publish_projected_view_changes(
+        &app.workspace_write_admission().unwrap(),
         project(),
         ViewProjection::Selected(std::slice::from_ref(&destination)),
     );
@@ -4281,7 +4282,11 @@ fn presentation_selected_publication_finds_an_unprojected_transfer_source() {
     let scoped_baseline = app.shared_views.baseline.clone();
     app.shared_views.baseline = baseline.clone();
     app.shared_views.pending.clear();
-    app.publish_projected_view_changes(project(), ViewProjection::All);
+    app.publish_projected_view_changes(
+        &app.workspace_write_admission().unwrap(),
+        project(),
+        ViewProjection::All,
+    );
     let full = std::iter::from_fn(|| rx.try_recv().ok()).collect::<Vec<_>>();
     assert_eq!(full.len(), scoped.len());
     let ModelEdit::ChangeView {
@@ -4304,6 +4309,7 @@ fn presentation_selected_publication_finds_an_unprojected_transfer_source() {
     app.shared_views.publisher_index_entries = 0;
     let builds = app.shared_views.view_index.builds;
     app.publish_projected_view_changes(
+        &app.workspace_write_admission().unwrap(),
         project(),
         ViewProjection::Structural(&HashSet::from([destination.clone()])),
     );
@@ -8669,13 +8675,14 @@ fn seed_receipt_during_reopening_publishes_its_difference_once_writable() {
         Some("Pinned")
     );
 
-    // A direct projection cannot enqueue the difference either.
-    let mut projected = app.local_views_for(ViewProjection::Selected(std::slice::from_ref(&scope)));
-    projected.panes.get_mut(&scope).unwrap()[0].user_title = Some("Unpublished name".into());
-    app.publish_projected_view_changes(
-        projected,
-        ViewProjection::Selected(std::slice::from_ref(&scope)),
-    );
+    // Neither projection nor a direct edit can acquire write admission.
+    assert!(app.workspace_write_admission().is_none());
+    assert!(!app.publish_model_edit(ModelEdit::ChangeView {
+        scope: scope.clone(),
+        expected_revision: 0,
+        operation: uuid::Uuid::new_v4(),
+        change: Change::Remove { id: pane.id },
+    }));
     assert!(requests.try_recv().is_err());
 
     for _ in 0..2 {

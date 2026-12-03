@@ -12122,7 +12122,7 @@ pub(super) fn context_inspector_test_app(with_focused_card: bool) -> Cagents {
         workspace_model_rx: async_channel::unbounded().1,
         // Unbounded and unread: a fixture publishes into a queue nobody
         // drains, which is what keeps a test off the daemon entirely.
-        workspace_model_tx: async_channel::unbounded().0,
+        workspace_model_tx: workspace_model_sync::model_channel().0,
         activation_rx: async_channel::unbounded().1,
         notification_ui: notification_ui::State::default(),
         attention_focus_epoch: 0,

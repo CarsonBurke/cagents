@@ -961,8 +961,10 @@ fn emitted_seed_replies_are_additive_and_apply_closed_before_panes() {
         panes: vec![stale, closed.clone(), added.clone()],
         closed: vec![closed.id],
     };
+    let mut app = context_inspector_test_app(false);
     let (publisher, requests) = test_model_channel();
-    publisher.try_send(edit.clone().into()).unwrap();
+    app.workspace_model_tx = publisher;
+    assert!(app.publish_model_edit(edit.clone()));
     let mut seeds = emitted_seeds(&requests);
     let (_, reply) = apply_emitted_seed(&mut model, &mut seeds, scope.clone());
     assert!(seeds.is_empty());
@@ -972,7 +974,7 @@ fn emitted_seed_replies_are_additive_and_apply_closed_before_panes() {
     assert_eq!(model.views[0].revision, 2);
     assert_eq!(model.sequence, 2);
 
-    publisher.try_send(edit.into()).unwrap();
+    assert!(app.publish_model_edit(edit));
     let mut duplicate = emitted_seeds(&requests);
     assert_eq!(
         apply_emitted_seed(&mut model, &mut duplicate, scope).1,

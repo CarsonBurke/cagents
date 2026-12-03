@@ -130,7 +130,7 @@ fn home_admits_retained_worktree_and_channel_views_without_navigation() {
     assert_eq!(app.durable.active_channel, None);
     assert_eq!(app.workspace.focused(), None);
     assert!(app.workspace.cards().is_empty());
-    let (publisher, requests) = async_channel::unbounded();
+    let (publisher, requests) = crate::app::workspace_model_sync::model_channel();
     app.workspace_model_tx = publisher;
     drop(app.apply_workspace_model_update(connected(model)));
 

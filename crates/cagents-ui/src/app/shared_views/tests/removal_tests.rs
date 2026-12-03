@@ -61,7 +61,7 @@ fn refused_shared_close_readmits_only_its_obsolete_surface_without_retargeting_i
             current.set_worker_receipt_for_test(&owner, replacement_worker);
             app.cards.insert(pane.id, CardRuntime::Terminal(current));
         }
-        let (tx, published) = async_channel::unbounded();
+        let (tx, published) = crate::app::workspace_model_sync::model_channel();
         app.workspace_model_tx = tx;
         drop(app.readmit_shared_terminal_after_source_refusal(pane.id));
         assert_eq!(
@@ -198,7 +198,7 @@ fn queued_close_continuation_keeps_the_original_shared_source() {
 #[test]
 fn shared_close_keeps_its_captured_source_through_focus_handoff() {
     let (mut app, channel, _, original) = channel_move_fixture();
-    let (tx, published) = async_channel::unbounded();
+    let (tx, published) = crate::app::workspace_model_sync::model_channel();
     app.workspace_model_tx = tx;
     assert!(app.capture_shared_removal(original.id));
     assert!(app.prepare_shared_removal(original.id));
@@ -260,7 +260,7 @@ fn canonical_retirement_before_cleanup_reply_needs_no_new_removal() {
 #[test]
 fn shared_close_publication_contains_the_original_source_and_registry() {
     let (mut app, channel, _, original) = channel_move_fixture();
-    let (tx, published) = async_channel::unbounded();
+    let (tx, published) = crate::app::workspace_model_sync::model_channel();
     app.workspace_model_tx = tx;
     assert!(app.capture_shared_removal(original.id));
     app.workspace.request_close(original.id).unwrap();
@@ -431,7 +431,7 @@ fn a_refused_close_readmits_an_ended_successor_as_retained_output_only() {
 /// This window changed the pane's source and the registry has not answered:
 /// the window shows the new source, and its update is published ahead of Close.
 fn with_own_source_update_pending(app: &mut Cagents, original: &Pane) -> Pane {
-    let (tx, _published) = async_channel::unbounded();
+    let (tx, _published) = crate::app::workspace_model_sync::model_channel();
     app.workspace_model_tx = tx;
     let mut shown = original.clone();
     if let CardKind::Browser(browser) = &mut shown.kind {
@@ -524,7 +524,7 @@ fn a_refused_own_update_leaves_close_to_the_registrys_pane() {
 
 /// Closes `original` in this window and returns the Close it published.
 fn published_close(app: &mut Cagents, name: &str, original: &Pane) -> (uuid::Uuid, Scope, Change) {
-    let (tx, _published) = async_channel::unbounded();
+    let (tx, _published) = crate::app::workspace_model_sync::model_channel();
     app.workspace_model_tx = tx;
     assert!(
         app.capture_shared_removal(original.id),
@@ -1213,7 +1213,7 @@ fn a_terminal_whose_close_was_refused_stays_closed() {
     let directory = tempfile::tempdir_in("/var/tmp").unwrap();
     let (mut app, original) = close_fixture(directory.path(), true, false);
     let card = original.id;
-    let (tx, _published) = async_channel::unbounded();
+    let (tx, _published) = crate::app::workspace_model_sync::model_channel();
     app.workspace_model_tx = tx;
     drop(app.update(Message::CloseCard(card)));
     let intent = app

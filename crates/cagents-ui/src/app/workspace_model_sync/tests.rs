@@ -302,7 +302,7 @@ fn seed_delta_receipts_fence_stale_attempts_and_only_current_receipts_admit() {
     app.workspace_model =
         registry(vec![shared(channel, &repository, "Release planning", 1)]).into();
     Arc::make_mut(&mut app.durable).workspace_model_identity = Some(app.workspace_model.identity);
-    let (queued, requests) = async_channel::unbounded();
+    let (queued, requests) = crate::app::workspace_model_sync::model_channel();
     app.workspace_model_tx = queued;
     app.publish_view_changes();
     let first = std::iter::from_fn(|| requests.try_recv().ok())
