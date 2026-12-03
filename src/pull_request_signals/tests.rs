@@ -438,6 +438,21 @@ fn a_bare_number_in_prose_carries_the_repositories_its_message_names() {
 }
 
 #[test]
+fn a_count_of_the_messages_own_points_names_no_pull_request() {
+    let text = "Root cause #1 (offline coverage): see #40.\n\
+        Root cause #2 (calibration), then **#3**; acme/tools#1 is upstream.";
+    assert_eq!(
+        of(&prose(text)),
+        vec![
+            (key("acme", "tools", 1), Relation::Mentioned),
+            (bare(40, &[("acme", "tools")]), Relation::Mentioned),
+        ]
+    );
+    // Without a `#1`, `#2` and `#3` name pull requests.
+    assert_eq!(prose("Fixed by #2 and #3.").len(), 2);
+}
+
+#[test]
 fn a_hash_number_after_a_multibyte_character_is_read_without_panicking() {
     // A dash, accent or ideograph right before `#` is outside any token.
     let text = "Four PRs are finished (#1084–#1090).\n\

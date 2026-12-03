@@ -42,6 +42,10 @@ pub struct Scope {
     /// Each pull request or issue named, as an index into `repositories`
     /// and its number, without repeats.
     pub numbered: Vec<(usize, u64)>,
+    /// How far the message counts with bare numbers: `#1`, `#2` … up to
+    /// this one each appear, so they number its own points, as in "Root
+    /// cause #1", rather than name pull requests. See [`Scope::counts`].
+    pub counted: u64,
 }
 
 impl Scope {
@@ -55,13 +59,23 @@ impl Scope {
             return scope;
         }
         let settled = |end: usize| !growing || end < text.len();
+        // Bit `n - 1` for each bare `#n` up to the most a count reaches. A
+        // number still growing counts already: should `#1` become `#12`, a
+        // moment of `#1` as written is better than one as a pull request.
+        let mut bare = 0u64;
         for (range, reference) in references_within(text, 0..text.len(), &['*', '_', '~']) {
-            if let Some(repository) = reference.repository
-                && settled(range.end)
-            {
-                scope.add(repository, Some(reference.number));
+            match reference.repository {
+                Some(repository) if settled(range.end) => {
+                    scope.add(repository, Some(reference.number));
+                }
+                Some(_) => {}
+                None if (1..=u64::from(u64::BITS)).contains(&reference.number) => {
+                    bare |= 1 << (reference.number - 1);
+                }
+                None => {}
             }
         }
+        scope.counted = bare.trailing_ones().into();
         for (at, _) in text.match_indices("github.com/") {
             let host_start = text[..at]
                 .char_indices()
@@ -142,6 +156,18 @@ impl Scope {
         {
             self.numbered.push((index, number));
         }
+    }
+
+    /// Whether a bare `#number` counts the message's own points rather than
+    /// naming a pull request: it is `#1`, or one of the `#2`, `#3` … that
+    /// follow it without a gap. Writers number points, causes, options and
+    /// steps from `#1`, and "the #1 problem" is a rank, while a pull request
+    /// that low is in a repository's first days, so a bare `#1` is read as
+    /// a count; `owner/repo#1` or the pull request's address still names it.
+    /// The whole message is read, so a list's later numbers count even in a
+    /// paragraph before its `#1`.
+    pub fn counts(&self, number: u64) -> bool {
+        (1..=self.counted).contains(&number)
     }
 
     /// Each repository the message names pull request or issue `number` in.

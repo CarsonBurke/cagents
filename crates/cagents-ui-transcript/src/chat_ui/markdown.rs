@@ -1717,7 +1717,7 @@ fn labelled(
                 }
                 let end = echoed(range.end, &key, run.attributes).unwrap_or(range.end);
                 let copy = Uri::from(&text[range.start..end]);
-                let label = labels.reference_label(&key, &text[end..]);
+                let label = labels.reference_label(&key);
                 shown.label(&label, address, run.attributes, copy);
                 from = end;
             }
