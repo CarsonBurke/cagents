@@ -3741,11 +3741,15 @@ impl Cagents {
             || self.shared_views.seed_failures.contains_key(&view.scope)
             || matches!(&view.scope, Scope::Channel(id)
                 if self.channel_ui.is_deleting(*id) || self.channel_ui.was_deleted(*id))
-            || self.local_scopes_listing(card).as_slice() != std::slice::from_ref(&view.scope)
         {
             return None;
         }
-        Some(&view.scope)
+        let topology = self.borrowed_view_scope_topology();
+        (self
+            .local_scopes_listing_with_topology(card, &topology)
+            .as_slice()
+            == std::slice::from_ref(&view.scope))
+        .then_some(&view.scope)
     }
 
     fn attach_reopening_chats(&mut self) -> Task<Message> {
