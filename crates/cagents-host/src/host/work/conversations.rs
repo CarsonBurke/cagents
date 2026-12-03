@@ -1396,12 +1396,13 @@ impl Handle {
         };
         let more = due.len() > MEASURES_PER_PASS;
         let git = crate::repository::RepositoryService::system("git");
+        let census = super::census::Census::new(&git);
         for (path, fingerprint) in due.into_iter().take(MEASURES_PER_PASS) {
             let diff = match &fingerprint.dirty {
                 // Until its status is read there is nothing to say.
                 None => None,
                 Some(dirty) if dirty.paths == 0 => Some(DiffStat::default()),
-                Some(_) => git
+                Some(_) => census
                     .uncommitted_line_totals(&path, &self.0.cancellation)
                     .ok()
                     .map(|(additions, deletions)| DiffStat {

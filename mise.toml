@@ -18,11 +18,11 @@ zig = "0.17.1"
 # package's targets in that graph.
 [vars]
 cli = "--locked --no-default-features --package cagents --package cagents-cli"
-host = "--locked --no-default-features --package cagents --package cagents-chat-host --package cagents-terminal-host --package cagents-git-watch --package cagents-host --package ghostty-vt --package cagents-window-store --features cagents/host"
-ui = "--locked --no-default-features --package cagents --package cagents-ui --package cagents-ui-kit --package cagents-ui-settings --package cagents-ui-transcript --package cagents-git-watch --package cagents-window-store --features cagents/ui"
+host = "--locked --no-default-features --package cagents --package cagents-chat-host --package cagents-terminal-host --package cagents-git-watch --package cagents-fixture-workspace --package cagents-window-store --package cagents-host --package ghostty-vt --features cagents/host"
+ui = "--locked --no-default-features --package cagents --package cagents-ui --package cagents-ui-kit --package cagents-ui-settings --package cagents-ui-transcript --package cagents-git-watch --package cagents-fixture-workspace --package cagents-window-store --features cagents/ui"
 # The integrated browser with its Wayland registry test server, which the
 # browser tests use, as main's build check selects it.
-browser = "--locked --no-default-features --package cagents-ui --package cagents-ui-kit --package cagents-ui-settings --package cagents-ui-transcript --package cagents-git-watch --features cagents-ui/browser-protocol-fixture"
+browser = "--locked --no-default-features --package cagents-ui --package cagents-ui-kit --package cagents-ui-settings --package cagents-ui-transcript --package cagents-git-watch --package cagents-fixture-workspace --features cagents-ui/browser-protocol-fixture"
 editor = "--locked --package ceditor"
 settings = "--locked --no-default-features --package cagents-ui-settings"
 # The chat pane's rendering leaves alone, without the application above them,

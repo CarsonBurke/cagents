@@ -129,6 +129,9 @@ pub struct FontSystem {
     /// The underlying font database.
     db: fontdb::Database,
 
+    /// Identity of the font database settings used by reusable line shaping.
+    pub(crate) shape_revision: Arc<()>,
+
     /// Cache for loaded fonts from the database.
     font_cache: HashMap<(fontdb::ID, fontdb::Weight), Option<Arc<Font>>>,
 
@@ -254,6 +257,7 @@ impl FontSystem {
         Self {
             locale,
             db,
+            shape_revision: Arc::new(()),
             monospace_font_ids,
             per_script_monospace_font_ids,
             font_cache: HashMap::default(),
@@ -286,6 +290,7 @@ impl FontSystem {
 
     /// Get a mutable reference to the database.
     pub fn db_mut(&mut self) -> &mut fontdb::Database {
+        self.shape_revision = Arc::new(());
         self.font_matches_cache.clear();
         self.weight_axes.clear();
         &mut self.db

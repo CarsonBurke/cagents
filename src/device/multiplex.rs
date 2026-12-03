@@ -767,8 +767,9 @@ fn remote_command(transport: &Transport) -> String {
     };
     // This session has no private control socket to report a successful login.
     // Send a receipt before executable lookup, leaving stdout for frames.
+    // Some /bin/sh implementations do not accept options on exec.
     let script = format!(
-        "printf '\\n%s\\n' {} >&2; exec -- \"$@\"",
+        "printf '\\n%s\\n' {} >&2; case \"$1\" in -*) command -- \"$@\" ;; *) exec \"$@\" ;; esac",
         quote(BRIDGE_LOGIN_MARKER)
     );
     let command = remote_cli_command(&transport.device.executable, arguments);
@@ -1169,6 +1170,7 @@ fn unsupported(
         && exit.is_some_and(|exit| exit.code() == Some(2))
         && detail.text.lines().chain(detail.tail.lines()).any(|line| {
             let line = line.trim_start();
+            let line = line.strip_prefix("cagents: ").unwrap_or(line);
             line.starts_with("error: unexpected argument '--multiplex'")
                 || line.starts_with("error: unexpected argument '--no-start'")
         })

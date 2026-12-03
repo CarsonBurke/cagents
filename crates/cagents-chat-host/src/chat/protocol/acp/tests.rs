@@ -1,6 +1,8 @@
 use super::*;
 use crate::chat::{ChangeKind, CommandAction, Phase, ToolStatus};
 
+mod detached_children;
+
 /// Antigravity 1.5.12's `initialize` reply, as captured.
 fn agy_initialize() -> Value {
     json!({"protocolVersion": 1, "agentCapabilities": {"loadSession": true, "load_session": true,
@@ -2475,6 +2477,7 @@ fn a_resumed_conversation_replays_into_one_bounded_history() {
             has_earlier,
             unfetched,
         },
+        Event::HistoryLoading(false),
         ..,
     ] = step.events.as_slice()
     else {
@@ -3959,7 +3962,8 @@ fn subagents_started_together_are_told_apart_only_on_evidence() {
             child_command(OTHER_CHILD, "call_1168", "echo hasty-done", "pending"),
         ))
         .unwrap();
-    assert_eq!(request(&step).title, "Hasty Echo: echo hasty-done");
+    let hasty_request = request(&step);
+    assert_eq!(hasty_request.title, "Hasty Echo: echo hasty-done");
     // `sleep 6` says too little to name a prompt, but one call is left.
     let step = acp
         .receive(update(
@@ -3970,6 +3974,12 @@ fn subagents_started_together_are_told_apart_only_on_evidence() {
     assert_eq!(child_steps(&step)[0].0, format!("tool:{patient}"));
     acp.receive(reply(&turn, json!({"stopReason": "end_turn"})))
         .unwrap();
+    acp.command(Command::Answer {
+        request_id: hasty_request.id,
+        action: "deny".into(),
+        answers: Vec::new(),
+    })
+    .unwrap();
 
     // Two prompts that name nothing the child asks for leave it unmatched:
     // listed apart, under its own session, rather than under either role.
@@ -4000,15 +4010,15 @@ fn subagents_started_together_are_told_apart_only_on_evidence() {
     let step = acp
         .receive(reply(&turn, json!({"stopReason": "end_turn"})))
         .unwrap();
-    let mut ended: Vec<_> = listed(&step)
+    let mut states: Vec<_> = listed(&step)
         .into_iter()
         .filter_map(|(id, _, status, _)| status.map(|status| (id, status)))
         .collect();
-    ended.sort_by_key(|(id, _)| *id);
+    states.sort_by_key(|(id, _)| *id);
     assert_eq!(
-        ended,
+        states,
         [
-            (unmatched, ToolStatus::Succeeded),
+            (unmatched, ToolStatus::Running),
             ("tool:call_1", ToolStatus::Succeeded),
             ("tool:call_2", ToolStatus::Succeeded),
         ]
@@ -4049,12 +4059,24 @@ fn subagents_reconcile_the_last_pair_after_an_ambiguous_child_asks_first() {
         panic!("expected two subagents, got {:?}", snapshot.subagents);
     };
     assert_eq!((&*review.id, &*review.kind), ("tool:review", "Reviewer"));
-    assert_eq!(review.status, ToolStatus::Succeeded);
-    assert!(!review.waiting);
+    assert_eq!(review.status, ToolStatus::Running);
+    assert!(review.waiting && review.background);
     assert_eq!(review.items[0].id, format!("tool:{CHILD}:review-step"));
     assert_eq!((&*test.id, &*test.kind), ("tool:test", "Tester"));
     assert_eq!(test.items[0].id, format!("tool:{OTHER_CHILD}:test-step"));
 
+    let step = acp
+        .command(Command::Answer {
+            request_id: snapshot.requests[0].id.clone(),
+            action: "allow".into(),
+            answers: Vec::new(),
+        })
+        .unwrap();
+    assert_eq!(only_write(&step)["id"], "1");
+    assert_eq!(
+        listed(&step),
+        [("tool:review", "", Some(ToolStatus::Ended), Some(false))]
+    );
     let mut later = command;
     later["status"] = json!("completed");
     let step = acp.receive(update(&session, later)).unwrap();
@@ -4758,10 +4780,10 @@ fn a_subagent_that_never_started_ends_as_its_call_did() {
     );
 }
 
-/// A subagent's request still open when the turn ends no longer holds it
-/// waiting.
+/// A successful parent reply leaves the child's pending approval with the
+/// child. It does not answer the approval or cancel it with the parent's.
 #[test]
-fn a_turn_that_ends_with_a_subagent_asking_releases_it() {
+fn a_parent_reply_keeps_its_childs_approval_without_answering_it() {
     let mut acp = adapter(&[], None);
     let session = ready(&mut acp);
     let turn = prompt(&mut acp, "Have a subagent build it.");
@@ -4778,14 +4800,36 @@ fn a_turn_that_ends_with_a_subagent_asking_releases_it() {
         ))
         .unwrap();
     assert_eq!(listed(&step), [("tool:call_1", "", None, Some(true))]);
+    let approval = request(&step);
+    acp.receive(asks(
+        &session,
+        "parent",
+        json!({"toolCallId": "parent-tool", "status": "pending"}),
+    ))
+    .unwrap();
     let step = acp
         .receive(reply(&turn, json!({"stopReason": "end_turn"})))
         .unwrap();
-    assert!(
-        listed(&step)
-            .iter()
-            .all(|(_, _, _, waiting)| *waiting == Some(false))
+    assert_eq!(
+        listed(&step),
+        [("tool:call_1", "", Some(ToolStatus::Running), Some(true))]
     );
+    assert!(!step.writes.iter().any(|write| write["id"] == "1"));
+    let cancelled = step
+        .writes
+        .iter()
+        .find(|write| write["id"] == "parent")
+        .unwrap();
+    assert_eq!(cancelled["result"]["outcome"]["outcome"], "cancelled");
+    let step = acp
+        .command(Command::Answer {
+            request_id: approval.id,
+            action: "allow".into(),
+            answers: Vec::new(),
+        })
+        .unwrap();
+    assert_eq!(only_write(&step)["id"], "1");
+    assert_eq!(only_write(&step)["result"]["outcome"]["optionId"], "allow");
     assert!(step.events.contains(&Event::Waiting(false)));
 }
 
@@ -5232,14 +5276,14 @@ fn subagents_beyond_the_bounds_forget_the_oldest() {
     for n in 0..=MAX_CHILDREN {
         acp.receive(update(
             &session,
-            child_command(&child(n), "step", "make all", "in_progress"),
+            child_command(&child(n), "step", "make all", "completed"),
         ))
         .unwrap();
     }
     let step = acp
         .receive(update(
             &session,
-            child_command(&child(0), "again", "make again", "in_progress"),
+            child_command(&child(0), "again", "make again", "completed"),
         ))
         .unwrap();
     assert!(listed(&step).is_empty());

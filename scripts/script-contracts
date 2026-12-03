@@ -181,7 +181,7 @@ JOBS = (
         Suite("validation checkout", "tests/prepare_validation_checkout.py",
               sources=("scripts/prepare-validation-checkout",)),
         Suite("fixture workspace generator", "tests/fixture_workspace.py",
-              sources=("scripts/fixture-workspace", "src/fixture_workspace.rs",
+              sources=("scripts/fixture-workspace", "crates/cagents-fixture-workspace/src/lib.rs",
                        *(f"scripts/fixture_workspace/{module}.py" for module in (
                            "__init__", "apply", "claude", "cli", "codex", "codex_check", "content",
                            "determinism", "generate", "profiles", "repositories", "workspace")))),
@@ -222,7 +222,7 @@ JOBS = (
                       ("bash", "scripts/build-release-linux"))),
         Suite("release signatures", "tests/publish_release_signatures.py",
               sources=("scripts/publish-release", "scripts/release-github-tags.sh", "scripts/release-metadata",
-                       "scripts/package-android"),
+                       "scripts/package-android", "scripts/check-update-sources", "scripts/protocol_contract_source.py"),
               syntax=(("bash", "scripts/release-github-tags.sh"),)),
         Suite("release archive layouts", "tests/release_editor_archive.py",
               sources=("scripts/publish-release",)),

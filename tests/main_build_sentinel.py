@@ -185,6 +185,9 @@ if Path('broken-' + lane).exists():
         git_watch = self.origin / "crates/cagents-git-watch/Cargo.toml"
         git_watch.parent.mkdir(parents=True)
         git_watch.write_text('[package]\nname = "cagents-git-watch"\n')
+        fixture_workspace = self.origin / "crates/cagents-fixture-workspace/Cargo.toml"
+        fixture_workspace.parent.mkdir(parents=True)
+        fixture_workspace.write_text('[package]\nname = "cagents-fixture-workspace"\n')
         window_store = self.origin / "crates/cagents-window-store/Cargo.toml"
         window_store.parent.mkdir(parents=True)
         window_store.write_text('[package]\nname = "cagents-window-store"\n')
@@ -696,7 +699,7 @@ if Path('warning-' + lane).exists():
         self.assertTrue(state["tests_failing"])
 
 
-    def tested(self):
+    def recorded_tests(self):
         path = self.root / "tests"
         return [json.loads(line)[:2] for line in path.read_text().splitlines()] if path.exists() else []
 
@@ -708,7 +711,7 @@ if Path('warning-' + lane).exists():
         self.tick()
         self.now += 120
         self.tick()
-        self.assertEqual(self.tested(), [[sha, lane] for sha in (self.first, tip) for lane in sentinel.TEST_LANES])
+        self.assertEqual(self.recorded_tests(), [[sha, lane] for sha in (self.first, tip) for lane in sentinel.TEST_LANES])
         verdict = json.loads((self.state / "verdicts" / f"{tip}.json").read_text())
         self.assertTrue(verdict["passed"])
         self.assertEqual(list(verdict["lanes"]), list(sentinel.TEST_LANES))
@@ -722,7 +725,7 @@ if Path('warning-' + lane).exists():
         calls = [json.loads(line) for line in (self.root / "systemctl").read_text().splitlines()]
         start = ["--user", "start", "--no-block", sentinel.PREBUILD_SERVICE]
         # Before the first lane's tests, after them, and on a tick with nothing to do.
-        self.assertEqual(calls, [[start, 0], [start, len(self.tested())], [start, len(self.tested())]])
+        self.assertEqual(calls, [[start, 0], [start, len(self.recorded_tests())], [start, len(self.recorded_tests())]])
 
     def prunes_started(self):
         return [json.loads(line) for line in self.prunes.read_text().splitlines()] \
@@ -739,7 +742,7 @@ if Path('warning-' + lane).exists():
         self.assertEqual(arguments[arguments.index("--lock") + 1], str(self.state / "build-trim.lock"))
         # After the commit's lanes, which a trim at their start would find
         # holding every lock.
-        self.assertTrue(self.tested())
+        self.assertTrue(self.recorded_tests())
         self.now += sentinel.BUILD_TRIM_SECONDS - 1
         self.tick()
         self.assertEqual(len(self.prunes_started()), 1)
@@ -757,7 +760,7 @@ if Path('warning-' + lane).exists():
         broken = self.commit("incompatible merge", broken="host")
         self.now += 120
         self.tick()
-        self.assertNotIn(broken, [sha for sha, _ in self.tested()])
+        self.assertNotIn(broken, [sha for sha, _ in self.recorded_tests()])
         self.assertFalse((self.state / "verdicts" / f"{broken}.json").exists())
 
     def test_failing_tests_are_reported_and_recovery_comments(self):
@@ -799,10 +802,10 @@ if Path('warning-' + lane).exists():
         state = json.loads((self.state / "state.json").read_text())
         self.assertNotIn("bisect", state)
         self.assertEqual(state["tests_pending"], tip)
-        before = self.tested()
+        before = self.recorded_tests()
         self.now += 120
         self.tick()
-        self.assertEqual(self.tested(), before)
+        self.assertEqual(self.recorded_tests(), before)
         self.assertTrue(any(entry[:4] == ["issue", "create", "--title", sentinel.TEST_TITLE]
                             for entry in self.recorded()))
         self.assertNotIn("tests_pending", json.loads((self.state / "state.json").read_text()))
@@ -834,9 +837,9 @@ if Path('warning-' + lane).exists():
         self.command("git", "-C", str(self.repo), "fetch", "-q", "origin", "main")
         verdict = sentinel.require_tests(self.repo, self.state, untested)
         self.assertTrue(verdict["passed"])
-        before = self.tested()
+        before = self.recorded_tests()
         self.assertEqual(sentinel.require_tests(self.repo, self.state, untested), verdict)
-        self.assertEqual(self.tested(), before)
+        self.assertEqual(self.recorded_tests(), before)
         (self.origin / "failing-ui").touch()
         failing = self.commit("break a test")
         self.command("git", "-C", str(self.repo), "fetch", "-q", "origin", "main")
@@ -844,7 +847,7 @@ if Path('warning-' + lane).exists():
         # The watcher then reports the tip without testing it again.
         self.now += 120
         self.tick()
-        self.assertEqual(sum(sha == failing for sha, _ in self.tested()), len(sentinel.TEST_LANES))
+        self.assertEqual(sum(sha == failing for sha, _ in self.recorded_tests()), len(sentinel.TEST_LANES))
 
     def test_the_issue_shows_each_failure_and_the_lane_command_without_passing_tests(self):
         self.tick()
@@ -869,6 +872,18 @@ if Path('warning-' + lane).exists():
         for lane, (remote, count, fixture) in threads.items():
             self.assertEqual((remote, count, fixture), ("fw16", sentinel.TEST_THREADS.get(lane), None), lane)
 
+    def test_a_browser_failure_reports_the_command_that_ran(self):
+        command = ["scripts/cargo-gate", "test", "--locked", "--all-targets", "--no-fail-fast",
+                   "--no-default-features", "-p", "cagents-ui", "--features",
+                   "cagents-ui/browser-protocol-fixture"]
+        self.state.mkdir(exist_ok=True)
+        verdict = {"sha": self.first, "passed": False,
+                   "lanes": {"browser": {"status": 101, "seconds": 1, "command": command}}}
+        with patch.object(sentinel, "github"):
+            sentinel.report_tests(self.state, {"test_issue": 1}, verdict)
+        body = (self.state / "test-issue.md").read_text()
+        self.assertIn(f"`RUST_TEST_THREADS=2 {' '.join(command)}`", body)
+
     def test_a_lane_stopped_outside_the_code_keeps_no_verdict_and_is_tested_again_later(self):
         self.tick()
         (self.origin / "refused-host").touch()
@@ -879,13 +894,13 @@ if Path('warning-' + lane).exists():
         self.assertFalse(any(entry[:2] == ["issue", "create"] for entry in self.recorded()))
         state = json.loads((self.state / "state.json").read_text())
         self.assertNotEqual(state.get("tested"), refused)
-        before = self.tested()
+        before = self.recorded_tests()
         self.now += 120
         self.tick()
-        self.assertEqual(self.tested(), before)
+        self.assertEqual(self.recorded_tests(), before)
         self.now += 1800
         self.tick()
-        self.assertGreater(len(self.tested()), len(before))
+        self.assertGreater(len(self.recorded_tests()), len(before))
         # Required directly, it reports the stop as neither pass nor failure.
         verdict = sentinel.require_tests(self.repo, self.state, refused)
         self.assertEqual(verdict["outside_code"], ["host"])
@@ -958,7 +973,7 @@ if Path('warning-' + lane).exists():
             for attempt in range(3):
                 deferred = self.commit(f"merge during stray marker deferral {attempt + 1}")
                 self.tick()
-                self.assertIn([deferred, "host"], self.tested())
+                self.assertIn([deferred, "host"], self.recorded_tests())
                 self.assertFalse((verdicts / f"{deferred}.json").exists())
                 self.assertFalse(any(entry[:2] == ["issue", "create"] for entry in self.recorded()))
                 self.now += 1800
@@ -968,7 +983,7 @@ if Path('warning-' + lane).exists():
             stop.touch()
             refused = self.commit("merge while the build host is full")
             self.tick()
-            self.assertIn([refused, "host"], self.tested())
+            self.assertIn([refused, "host"], self.recorded_tests())
             self.assertFalse((verdicts / f"{refused}.json").exists())
             self.assertFalse(any(entry[:2] == ["issue", "create"] for entry in self.recorded()))
             self.now += 1800
@@ -1013,7 +1028,7 @@ if Path('warning-' + lane).exists():
                 self.now += 1800
                 self.tick()
                 self.assertFalse((verdicts / f"{recovered}.json").exists())
-            self.assertEqual(self.tested().count([recovered, "host"]), 3)
+            self.assertEqual(self.recorded_tests().count([recovered, "host"]), 3)
 
     def test_replacing_a_marker_at_the_same_path_restarts_deferrals(self):
         root, marker = self.stray_fixture_root()
@@ -1032,11 +1047,11 @@ if Path('warning-' + lane).exists():
     def test_a_removed_verdict_is_tested_again_by_the_watcher(self):
         self.tick()
         tip = json.loads((self.state / "state.json").read_text())["tested"]
-        before = len(self.tested())
+        before = len(self.recorded_tests())
         (self.state / "verdicts" / f"{tip}.json").unlink()
         self.now += 120
         self.tick()
-        self.assertEqual(len(self.tested()), 2 * before)
+        self.assertEqual(len(self.recorded_tests()), 2 * before)
         self.assertTrue((self.state / "verdicts" / f"{tip}.json").exists())
 
     def test_files_a_test_leaves_in_the_checkout_do_not_stop_later_checks(self):
@@ -1137,7 +1152,7 @@ print('check-lane-isolation: 6 lanes resolve only their own graphs')
         self.assertIn("- isolation: exit 1", body)
         self.assertIn("the ui lane resolves Ghostty", body)
         # It compiled, so its tests still run.
-        self.assertIn([leaky, "cli"], self.tested())
+        self.assertIn([leaky, "cli"], self.recorded_tests())
         (self.origin / "leaky").unlink()
         fixed = self.commit("ghostty back in the host")
         self.now += 120
@@ -1286,7 +1301,7 @@ class LaneSelectionTests(unittest.TestCase):
                           "--features", "cagents-ui/browser-protocol-fixture"])
         self.assertNotIn("cagents-ui-settings",
                          sentinel.present(lane, before_splits | {"cagents-git-watch"}))
-        self.assertEqual(sentinel.present(lane, before_splits | {"cagents-git-watch", "cagents-ui-settings"}),
+        self.assertEqual(sentinel.present(lane, before_splits | {"cagents-git-watch", "cagents-ui-settings", "cagents-fixture-workspace"}),
                          lane)
         # Members the manifests could not name: Cargo reports what is missing.
         self.assertEqual(sentinel.present(lane, None), lane)
@@ -1297,6 +1312,25 @@ class LaneSelectionTests(unittest.TestCase):
         self.assertEqual(command[command.index("--no-fail-fast") + 1:],
                          ["--no-default-features", "-p", "cagents", "-p", "cagents-ui", "--features", "cagents/ui"])
         self.assertIn("cagents-ui-kit", sentinel.test_command("ui", {"cagents", "cagents-ui", "cagents-ui-kit"}))
+
+    def test_browser_avoids_repeat_targets_once_the_thread_contract_moves(self):
+        packages = (sentinel.BROWSER_REPEAT_PACKAGES |
+                    {"cagents-ui", "cagents-ui-kit", "cagents-ui-settings"})
+        with tempfile.TemporaryDirectory() as directory:
+            checkout = Path(directory)
+            before = sentinel.test_command("browser", packages, checkout)
+            contract = checkout / sentinel.BROWSER_ENGINE_CONTRACT
+            contract.parent.mkdir(parents=True)
+            contract.touch()
+            after = sentinel.test_command("browser", packages, checkout)
+            browserless = sentinel.test_command("ui", packages, checkout)
+        self.assertEqual(after[after.index("--no-default-features") + 1:],
+                         ["-p", "cagents-ui", "-p", "cagents-ui-kit", "-p", "cagents-ui-settings",
+                          "--features", "cagents-ui/browser-protocol-fixture"])
+        for package in sentinel.BROWSER_REPEAT_PACKAGES:
+            self.assertIn(package, before)
+            self.assertIn(package, browserless)
+            self.assertNotIn(package, after)
 
     def test_a_commit_from_before_the_daemon_was_split_out_builds_it_from_the_library(self):
         # The host feature alone, as that commit's own lane selected it.
