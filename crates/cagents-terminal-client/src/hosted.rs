@@ -384,6 +384,7 @@ impl HostedPublishedState {
             }
             Err(error) => {
                 tracing::debug!(
+                    target: "cagents::terminal::hosted",
                     ?error,
                     "could not apply an incremental terminal snapshot; requesting a full repaint"
                 );
@@ -1852,6 +1853,7 @@ fn serve_connection(
                 // unexpected. Without this the client retries forever against a
                 // mismatched daemon with nothing in the log to explain it.
                 tracing::warn!(
+                    target: "cagents::terminal::hosted",
                     %error,
                     expected_version = PROTOCOL_VERSION,
                     "could not decode a daemon frame; the daemon may speak another protocol version"
@@ -1882,6 +1884,7 @@ fn serve_connection(
                 cagents::daemon_health::incompatible(socket, actual, health_request);
                 cagents::diagnostics::record(cagents::diagnostics::Event::ProtocolMismatch);
                 tracing::warn!(
+                    target: "cagents::terminal::hosted",
                     actual,
                     expected = PROTOCOL_VERSION,
                     "the daemon speaks an unsupported protocol version"
@@ -2605,7 +2608,7 @@ fn serve_connection(
                 if matches!(request, Some(PendingRequest::ConversationRead))
                     && error.code != ProtocolErrorCode::ProofMismatch
                 {
-                    tracing::debug!(%terminal_id, message = %error.message, "terminal conversation read was refused");
+                    tracing::debug!(target: "cagents::terminal::hosted",%terminal_id, message = %error.message, "terminal conversation read was refused");
                     continue;
                 }
                 if let Some(PendingRequest::Input(operation)) = &request {

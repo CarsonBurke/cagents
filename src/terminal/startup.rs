@@ -224,7 +224,7 @@ fn ensure_daemon_ready_at(
     // manager, one that never became ready.
     .or_else(|error| {
         refuse_state_served_elsewhere(socket).inspect_err(|_| {
-            tracing::warn!(%error, "the daemon did not start; another one serves this data");
+            tracing::warn!(target: "cagents::terminal::hosted",%error, "the daemon did not start; another one serves this data");
         })?;
         Err(error)
     })
@@ -239,7 +239,7 @@ fn refuse_state_served_elsewhere(socket: &Path) -> Result<(), HostedTerminalStar
         // The daemon decides for itself; a claim this cannot read only loses
         // the explanation.
         Err(error) => {
-            tracing::warn!(%error, "could not read which daemon serves this instance's data");
+            tracing::warn!(target: "cagents::terminal::hosted",%error, "could not read which daemon serves this instance's data");
             Ok(())
         }
     }
@@ -534,7 +534,7 @@ fn start_daemon_at(
     let mut child = match launch(scoped) {
         Ok(child) => child,
         Err(source) if scoped => {
-            tracing::warn!(%source, "could not launch daemon user scope; using process-group fallback");
+            tracing::warn!(target: "cagents::terminal::hosted",%source, "could not launch daemon user scope; using process-group fallback");
             scoped = false;
             launch(false).map_err(launch_error)?
         }
@@ -558,7 +558,7 @@ fn start_daemon_at(
             Err(HostedTerminalStartError::HostExited { status, .. })
                 if scoped && started.elapsed() < timeout =>
             {
-                tracing::warn!(%status, "daemon user scope exited before readiness; using process-group fallback");
+                tracing::warn!(target: "cagents::terminal::hosted",%status, "daemon user scope exited before readiness; using process-group fallback");
                 scoped = false;
                 let _ = child.wait();
                 child = match launch(false) {
