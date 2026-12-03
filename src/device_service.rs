@@ -339,10 +339,9 @@ pub fn execute(operation: Operation) -> Result<Reply, String> {
         Operation::AccountLogin { account } => account_login(account),
         Operation::AccountProbe { account, force } => probe_account(account, force, false),
         Operation::AccountProbeAfterLogin { account } => probe_account(account, true, true),
-        Operation::Repository(request) => serde_json::from_str(&request)
-            .map_err(|error| format!("The device could not read this request: {error}"))
-            .and_then(repository)
-            .map(Reply::Repository),
+        Operation::Repository(_) => {
+            Err("Repository operations require the daemon's Git service".into())
+        }
         Operation::Home => {
             let path = std::env::var_os("HOME")
                 .map(PathBuf::from)
@@ -636,122 +635,6 @@ fn read(root: &crate::fs_safety::Root, path: &std::path::Path) -> Result<String,
     }
     String::from_utf8(bytes).map_err(|_| "file is not UTF-8 text".into())
 }
-/// The largest diff side a device sends. Two of them, escaped as JSON, stay
-/// well inside one IPC frame; a larger side is reported as too large to show,
-/// as one past the service's own limit is.
-#[cfg(feature = "host")]
-const MAX_REMOTE_DIFF_SIDE_BYTES: u64 = 2 * 1024 * 1024;
-
-#[cfg(feature = "host")]
-fn select_repository_worktree(
-    request: &mut crate::repository::RepositoryRequest,
-) -> Result<PathBuf, String> {
-    let requested = request.worktree();
-    let worktree = std::fs::canonicalize(requested).map_err(|error| {
-        if matches!(
-            error.kind(),
-            std::io::ErrorKind::NotFound | std::io::ErrorKind::NotADirectory
-        ) {
-            format!(
-                "The device checkout could not be found at {}. Open an existing checkout to see its changes.",
-                requested.display()
-            )
-        } else {
-            format!("Couldn't read the device checkout at {}: {error}", requested.display())
-        }
-    })?;
-    request.use_selected_worktree(&worktree);
-    Ok(worktree)
-}
-
-/// Answers a device window's source-control request, as JSON text.
-#[cfg(feature = "host")]
-fn repository(mut request: crate::repository::RepositoryRequest) -> Result<String, String> {
-    use crate::repository::{CancellationToken, RepositoryService};
-    let worktree = select_repository_worktree(&mut request)?;
-    // A change waits for any other change to the same worktree, from this
-    // window or another, as Device files' Git operations do.
-    let too_large = match &request {
-        crate::repository::RepositoryRequest::Snapshot { .. } => {
-            "There are too many changes to send from the device. Collapse Untracked, or run git status in a terminal on the device."
-        }
-        crate::repository::RepositoryRequest::Diff(_) => {
-            "This comparison is too large to send from the device. Open the file on the device instead."
-        }
-        _ => {
-            "The device's answer is too large to send. Run git in a terminal on the device instead."
-        }
-    };
-    let selected = request
-        .mutates()
-        .then(|| crate::fs_safety::Root::open(&worktree))
-        .transpose()
-        .map_err(|error| error.to_string())?;
-    let lock = selected.as_ref().map(|_| mutation_lock(worktree));
-    let _guard = lock
-        .as_ref()
-        .map(|lock| lock.lock().unwrap_or_else(|poison| poison.into_inner()));
-    if let Some(selected) = &selected {
-        crate::repository::check_checkout_location(selected).map_err(|error| error.to_string())?;
-    }
-    let cancellation = CancellationToken::new();
-    let reply = if matches!(&request, crate::repository::RepositoryRequest::Push(_)) {
-        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(45);
-        let service =
-            RepositoryService::new("git", std::sync::Arc::new(DevicePushExecutor { deadline }));
-        request.run(&service, &cancellation)
-    } else if let crate::repository::RepositoryRequest::Discard(discard) = &request {
-        RepositoryService::system("git")
-            .discard_in(discard, selected.as_ref(), &cancellation)
-            .map(crate::repository::RepositoryReply::Mutation)
-    } else {
-        request.run(&RepositoryService::system("git"), &cancellation)
-    }
-    .map_err(|error| error.to_string())?
-    .bounded(MAX_REMOTE_DIFF_SIDE_BYTES);
-    let encoded = serde_json::to_string(&reply).map_err(|error| error.to_string())?;
-    if encoded.len() > MAX_DEVICE_IMAGE_BYTES {
-        return Err(too_large.into());
-    }
-    Ok(encoded)
-}
-
-/// Bound the device's mutation lock across the push and every reconciliation
-/// command, even those that deliberately use a fresh cancellation token.
-#[cfg(feature = "host")]
-struct DevicePushExecutor {
-    deadline: std::time::Instant,
-}
-
-#[cfg(feature = "host")]
-impl crate::process::ProcessExecutor for DevicePushExecutor {
-    fn execute(
-        &self,
-        command: &crate::process::CommandSpec,
-        cancellation: &crate::process::CancellationToken,
-    ) -> Result<crate::process::ProcessOutput, crate::process::ProcessFailure> {
-        use crate::process::{ProcessFailureKind, SystemProcessExecutor, process_failure};
-        let remaining = self
-            .deadline
-            .saturating_duration_since(std::time::Instant::now());
-        if remaining.is_zero() {
-            return Err(process_failure(
-                command,
-                ProcessFailureKind::TimedOut,
-                "the device push exceeded its time limit",
-                false,
-            ));
-        }
-        // Cap each command at 30 seconds to leave room for a follow-up
-        // check within the overall budget if the push times out.
-        let limit = remaining.min(std::time::Duration::from_secs(30));
-        let command = command
-            .clone()
-            .timeout(command.timeout.map_or(limit, |timeout| timeout.min(limit)));
-        SystemProcessExecutor.execute(&command, cancellation)
-    }
-}
-
 #[cfg(feature = "host")]
 fn git(root: PathBuf, operation: GitOperation) -> Result<Reply, String> {
     use crate::process::{CancellationToken, ProcessExecutor, SystemProcessExecutor};
@@ -1945,183 +1828,6 @@ mod tests {
     }
 
     #[test]
-    fn a_missing_device_checkout_names_its_path() {
-        use crate::repository::{RepositoryRequest, SnapshotOptions};
-
-        let directory = tempfile::tempdir().unwrap();
-        let checkout = directory.path().join("removed-worktree");
-        let error = repository(RepositoryRequest::Snapshot {
-            worktree: checkout.clone(),
-            options: SnapshotOptions::default(),
-            previous: None,
-            files: false,
-        })
-        .unwrap_err();
-        assert!(error.contains("The device checkout could not be found"));
-        assert!(error.contains(checkout.to_string_lossy().as_ref()));
-    }
-
-    #[test]
-    fn device_discard_keeps_the_checkout_selected_for_the_mutation_lock() {
-        use crate::repository::{DiscardRequest, MutationOutcome, RepoPath, RepositoryRequest};
-        use std::{fs, os::unix::fs::symlink};
-
-        let directory = tempfile::tempdir().unwrap();
-        let original = directory.path().join("original");
-        let replacement = directory.path().join("replacement");
-        for checkout in [&original, &replacement] {
-            fs::create_dir(checkout).unwrap();
-            git_output(checkout, &["init", "-q"]);
-            fs::write(checkout.join("draft.txt"), b"draft\n").unwrap();
-        }
-        let alias = directory.path().join("checkout");
-        symlink("original", &alias).unwrap();
-        let path = RepoPath::parse("draft.txt").unwrap();
-        let mut request = RepositoryRequest::Discard(DiscardRequest {
-            worktree: alias.clone(),
-            tracked: Vec::new(),
-            untracked: vec![path.clone()],
-            confirmed: true,
-        });
-        let selected = select_repository_worktree(&mut request).unwrap();
-        assert_eq!(selected, original.canonicalize().unwrap());
-        fs::remove_file(&alias).unwrap();
-        symlink("replacement", &alias).unwrap();
-
-        let outcome = request
-            .run(
-                &crate::repository::RepositoryService::system("git"),
-                &crate::repository::CancellationToken::new(),
-            )
-            .unwrap()
-            .into_mutation()
-            .unwrap();
-        assert_eq!(outcome, MutationOutcome::Applied { paths: vec![path] });
-        assert!(!original.join("draft.txt").exists());
-        assert_eq!(fs::read(replacement.join("draft.txt")).unwrap(), b"draft\n");
-    }
-
-    #[test]
-    fn device_stage_keeps_the_checkout_selected_for_the_mutation_lock() {
-        use crate::repository::{PathSelection, RepoPath, RepositoryRequest, StageRequest};
-        use std::{fs, os::unix::fs::symlink};
-
-        let directory = tempfile::tempdir().unwrap();
-        let original = directory.path().join("original");
-        let replacement = directory.path().join("replacement");
-        for checkout in [&original, &replacement] {
-            fs::create_dir(checkout).unwrap();
-            git_output(checkout, &["init", "-q"]);
-            fs::write(checkout.join("draft.txt"), b"draft\n").unwrap();
-        }
-        let alias = directory.path().join("checkout");
-        symlink("original", &alias).unwrap();
-        let mut request = RepositoryRequest::Stage(StageRequest {
-            worktree: alias.clone(),
-            selection: vec![PathSelection::new(RepoPath::parse("draft.txt").unwrap())],
-        });
-        let selected = select_repository_worktree(&mut request).unwrap();
-        assert_eq!(selected, original.canonicalize().unwrap());
-        fs::remove_file(&alias).unwrap();
-        symlink("replacement", &alias).unwrap();
-
-        request
-            .run(
-                &crate::repository::RepositoryService::system("git"),
-                &crate::repository::CancellationToken::new(),
-            )
-            .unwrap()
-            .into_mutation()
-            .unwrap();
-        assert_eq!(git_output(&original, &["ls-files"]), b"draft.txt\n");
-        assert!(git_output(&replacement, &["ls-files"]).is_empty());
-    }
-
-    #[test]
-    fn source_control_requests_are_answered_by_the_devices_git() {
-        use crate::repository::{
-            ChangeArea, DiffBasis, DiffContent, DiffRequest, DiffSide, MutationOutcome,
-            PathSelection, RepoPath, RepositoryReply, RepositoryRequest, SnapshotOptions,
-            SnapshotRead, StageRequest,
-        };
-        let directory = tempfile::tempdir().unwrap();
-        let root = std::fs::canonicalize(directory.path()).unwrap();
-        for arguments in [
-            &["init", "-q"][..],
-            &["config", "user.name", "Test"],
-            &["config", "user.email", "test@example.invalid"],
-        ] {
-            git_output(&root, arguments);
-        }
-        std::fs::write(root.join("notes.txt"), "one\n").unwrap();
-        git_output(&root, &["add", "notes.txt"]);
-        git_output(&root, &["commit", "-qm", "first"]);
-        std::fs::write(root.join("notes.txt"), "one\ntwo\n").unwrap();
-        // Each request crosses the wire as a window sends it.
-        let answer = |request: RepositoryRequest| -> RepositoryReply {
-            let operation = Operation::Repository(serde_json::to_string(&request).unwrap());
-            let operation: Operation =
-                postcard::from_bytes(&postcard::to_allocvec(&operation).unwrap()).unwrap();
-            let reply = execute(operation).unwrap();
-            let reply: Reply =
-                postcard::from_bytes(&postcard::to_allocvec(&reply).unwrap()).unwrap();
-            let Reply::Repository(encoded) = reply else {
-                panic!("a repository request has a repository reply");
-            };
-            serde_json::from_str(&encoded).unwrap()
-        };
-        let snapshot = |answer: &dyn Fn(RepositoryRequest) -> RepositoryReply| {
-            let read = answer(RepositoryRequest::Snapshot {
-                worktree: root.clone(),
-                options: SnapshotOptions::default(),
-                previous: None,
-                files: false,
-            })
-            .into_snapshot()
-            .unwrap();
-            let SnapshotRead::Changed { snapshot, .. } = read else {
-                panic!("a read with no previous digest is a change");
-            };
-            snapshot
-        };
-        let before = snapshot(&answer);
-        assert!(
-            before.files.paths.is_empty(),
-            "the listing stays on the device"
-        );
-        assert_eq!(before.files.tracked_count, 1);
-        let [entry] = before.status.entries.as_slice() else {
-            panic!("one changed file: {:?}", before.status.entries);
-        };
-        assert_eq!(entry.area, ChangeArea::Unstaged);
-        let path = RepoPath::parse(std::path::Path::new("notes.txt")).unwrap();
-        let diff = answer(RepositoryRequest::Diff(DiffRequest {
-            worktree: root.clone(),
-            basis: DiffBasis::IndexToWorktree,
-            path: path.clone(),
-            old_path: None,
-        }))
-        .into_diff()
-        .unwrap();
-        assert!(matches!(
-            diff,
-            DiffContent::Comparison { new: DiffSide::Text { ref text, .. }, .. } if text == "one\ntwo\n"
-        ));
-        let staged = answer(RepositoryRequest::Stage(StageRequest {
-            worktree: root.clone(),
-            selection: vec![PathSelection::new(path)],
-        }))
-        .into_mutation()
-        .unwrap();
-        assert!(
-            matches!(staged, MutationOutcome::Applied { .. }),
-            "{staged:?}"
-        );
-        let after = snapshot(&answer);
-        assert_eq!(after.status.entries[0].area, ChangeArea::Staged);
-    }
-
-    #[test]
     fn worktree_creation_uses_the_exact_device_branch_tip() {
         let Some(_git_fixture) = crate::repository::isolated_git_test(concat!(
             module_path!(),
@@ -2948,30 +2654,6 @@ pub fn request(operation: Operation) -> Result<Reply, String> {
     )
 }
 
-/// Answers a source-control request where the window's worktrees are: on
-/// this computer with its own Git, or in a device window by the device's.
-/// `cancellation` stops a local answer; a device's runs to its end.
-#[cfg(feature = "ui")]
-pub fn answer_repository(
-    request: crate::repository::RepositoryRequest,
-    cancellation: &crate::repository::CancellationToken,
-) -> Result<crate::repository::RepositoryReply, String> {
-    if !crate::device::is_remote() {
-        return request
-            .run(
-                &crate::repository::RepositoryService::system("git"),
-                cancellation,
-            )
-            .map_err(|error| error.to_string());
-    }
-    let request = serde_json::to_string(&request).map_err(|error| error.to_string())?;
-    match request_for_reader(Operation::Repository(request))? {
-        Reply::Repository(encoded) => serde_json::from_str(&encoded)
-            .map_err(|error| format!("The device's answer could not be read: {error}")),
-        _ => Err("Unexpected device response".into()),
-    }
-}
-
 /// [`request`] for an operation whose refusal is shown to the person who
 /// asked for it in place of its result. The daemon words its own refusals for
 /// them; the protocol code it attaches is for programs, so only a transport
@@ -3589,7 +3271,8 @@ fn account_login(account: crate::account::Account) -> Result<Reply, String> {
 }
 
 #[cfg(feature = "host")]
-fn mutation_lock(path: PathBuf) -> std::sync::Arc<std::sync::Mutex<()>> {
+#[doc(hidden)]
+pub fn mutation_lock(path: PathBuf) -> std::sync::Arc<std::sync::Mutex<()>> {
     static LOCKS: std::sync::OnceLock<
         std::sync::Mutex<
             std::collections::BTreeMap<PathBuf, std::sync::Weak<std::sync::Mutex<()>>>,

@@ -2186,7 +2186,7 @@ mod tests {
             hunks: model.hunk_patch(index, target).unwrap(),
             worktree_text: staging.then(|| model.after.to_string()),
         };
-        let outcome = RepositoryService::system("git")
+        let outcome = cagents_source_control::Index::new(&RepositoryService::system("git"))
             .apply_index_patch(&request, &CancellationToken::new())
             .unwrap();
         assert!(

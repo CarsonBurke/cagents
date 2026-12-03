@@ -15,6 +15,7 @@ use cagents::repository::{
     ProcessExecutor, ProcessFailure, ProcessOutput, RepoPath, RepositoryService, StageRequest,
     SystemProcessExecutor, UnstageRequest, selection_pathspecs,
 };
+use cagents_source_control::Index;
 use std::{
     fs,
     path::Path,
@@ -193,7 +194,7 @@ fn large_literal_pathspec_mutations_roundtrip_without_argv_limits() {
             drop(current);
             let current = phase("literal baseline stage");
             assert!(matches!(
-                service
+                Index::new(&service)
                     .stage(
                         &StageRequest {
                             worktree: root.into(),
@@ -215,7 +216,7 @@ fn large_literal_pathspec_mutations_roundtrip_without_argv_limits() {
             drop(current);
             let current = phase("literal modified stage");
             assert!(matches!(
-                service
+                Index::new(&service)
                     .stage(
                         &StageRequest {
                             worktree: root.into(),
@@ -229,7 +230,7 @@ fn large_literal_pathspec_mutations_roundtrip_without_argv_limits() {
             drop(current);
             let current = phase("literal unstage");
             assert!(matches!(
-                service
+                Index::new(&service)
                     .unstage(
                         &UnstageRequest {
                             worktree: root.into(),
@@ -243,7 +244,7 @@ fn large_literal_pathspec_mutations_roundtrip_without_argv_limits() {
             drop(current);
             let current = phase("literal discard");
             assert!(matches!(
-                service
+                Index::new(&service)
                     .discard(
                         &DiscardRequest {
                             worktree: root.into(),
@@ -288,7 +289,7 @@ fn large_literal_pathspec_mutations_roundtrip_without_argv_limits() {
             drop(current);
             let current = phase("40k initial stage");
             assert!(matches!(
-                service
+                Index::new(&service)
                     .stage(
                         &StageRequest {
                             worktree: root.into(),
@@ -302,7 +303,7 @@ fn large_literal_pathspec_mutations_roundtrip_without_argv_limits() {
             drop(current);
             let current = phase("40k initial unstage");
             assert!(matches!(
-                service
+                Index::new(&service)
                     .unstage(
                         &UnstageRequest {
                             worktree: root.into(),
@@ -316,7 +317,7 @@ fn large_literal_pathspec_mutations_roundtrip_without_argv_limits() {
             drop(current);
             let current = phase("40k untracked discard");
             assert!(matches!(
-                service
+                Index::new(&service)
                     .discard(
                         &DiscardRequest {
                             worktree: root.into(),
@@ -346,7 +347,7 @@ fn large_literal_pathspec_mutations_roundtrip_without_argv_limits() {
             drop(current);
             let current = phase("40k baseline stage");
             assert!(matches!(
-                service
+                Index::new(&service)
                     .stage(
                         &StageRequest {
                             worktree: root.into(),
@@ -368,7 +369,7 @@ fn large_literal_pathspec_mutations_roundtrip_without_argv_limits() {
             drop(current);
             let current = phase("40k modified stage");
             assert!(matches!(
-                service
+                Index::new(&service)
                     .stage(
                         &StageRequest {
                             worktree: root.into(),
@@ -382,7 +383,7 @@ fn large_literal_pathspec_mutations_roundtrip_without_argv_limits() {
             drop(current);
             let current = phase("40k tracked unstage");
             assert!(matches!(
-                service
+                Index::new(&service)
                     .unstage(
                         &UnstageRequest {
                             worktree: root.into(),
@@ -396,7 +397,7 @@ fn large_literal_pathspec_mutations_roundtrip_without_argv_limits() {
             drop(current);
             let current = phase("40k tracked discard");
             assert!(matches!(
-                service
+                Index::new(&service)
                     .discard(
                         &DiscardRequest {
                             worktree: root.into(),

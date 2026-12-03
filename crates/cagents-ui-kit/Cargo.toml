@@ -89,6 +89,7 @@ libcosmic = { git = "https://github.com/pop-os/libcosmic.git", rev = "caec74c255
 ashpd = { version = "0.12.3", default-features = false, features = ["tokio", "wayland"] }
 
 [dev-dependencies]
+cagents-source-control = { path = "../cagents-source-control", features = ["ui"] }
 # The shared library's test fixtures, which these tests also use.
 cagents = { path = "../..", default-features = false, features = ["ui", "test-support"] }
 tokio = { version = "1.47", features = ["test-util"] }

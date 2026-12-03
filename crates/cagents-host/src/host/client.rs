@@ -1998,6 +1998,9 @@ fn process_admitted_request(
                         Operation::AccountsRead | Operation::AccountsRefresh => {
                             device_service::accounts(|| drop(_shared))
                         }
+                        Operation::Repository(request) => {
+                            cagents_source_control::device::execute(request)
+                        }
                         operation => device_service::execute(operation),
                     };
                     reply.map_err(|message| {

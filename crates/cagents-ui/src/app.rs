@@ -14074,7 +14074,7 @@ impl Cagents {
         let key_for_read = key.clone();
         cosmic::task::future(async move {
             let result = tokio::task::spawn_blocking(move || {
-                let read = crate::device_service::answer_repository(
+                let read = cagents_source_control::answer_repository(
                     RepositoryRequest::Snapshot {
                         worktree: worktree.clone(),
                         options,
@@ -14144,7 +14144,7 @@ impl Cagents {
         };
         cosmic::task::future(async move {
             let result = tokio::task::spawn_blocking(move || {
-                crate::device_service::answer_repository(
+                cagents_source_control::answer_repository(
                     RepositoryRequest::History(request),
                     &CancellationToken::default(),
                 )?
@@ -14224,7 +14224,7 @@ impl Cagents {
             };
             let joined = tokio::task::spawn_blocking(move || {
                 let selection = request.selection.clone();
-                let outcome = crate::device_service::answer_repository(
+                let outcome = cagents_source_control::answer_repository(
                     RepositoryRequest::Stage(request),
                     &CancellationToken::default(),
                 )
@@ -14270,7 +14270,7 @@ impl Cagents {
     ) -> Task<Message> {
         cosmic::task::future(async move {
             let joined = tokio::task::spawn_blocking(move || {
-                report(crate::device_service::answer_repository(
+                report(cagents_source_control::answer_repository(
                     request,
                     &CancellationToken::default(),
                 ))

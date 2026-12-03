@@ -7,7 +7,7 @@ use std::os::unix::{
 #[cfg(target_os = "macos")]
 mod darwin;
 
-pub(crate) fn check_checkout_location(root: &fs_safety::Root) -> Result<(), ValidationError> {
+pub fn check_checkout_location(root: &fs_safety::Root) -> Result<(), ValidationError> {
     let held = root.metadata().map_err(discard_io)?;
     if fs::symlink_metadata(root.path())
         .is_ok_and(|named| (named.dev(), named.ino()) == (held.dev(), held.ino()))
@@ -154,7 +154,7 @@ fn index_link_target(admin: &fs_safety::Root) -> Result<PathBuf, ValidationError
 
 /// Keep Git's worktree, its per-worktree administrative directory, and the
 /// common repository separate. A linked checkout shares only the last one.
-pub(super) struct DiscardCheckout {
+pub struct DiscardCheckout {
     pub(super) root: fs_safety::Root,
     admin: fs_safety::Root,
     common: fs_safety::Root,
@@ -164,10 +164,28 @@ pub(super) struct DiscardCheckout {
 }
 
 impl DiscardCheckout {
-    pub(super) fn open(
-        path: &Path,
-        selected: Option<&fs_safety::Root>,
-    ) -> Result<Self, ValidationError> {
+    pub fn root(&self) -> &fs_safety::Root {
+        &self.root
+    }
+
+    /// Protects the retained checkout until the caller has finished the
+    /// discard. The named and retained checkout must still agree.
+    pub fn protect(&self) -> Result<Option<crate::worktree_cleanup::Protection>, ValidationError> {
+        let protection = crate::worktree_cleanup::protect(self.root.path())
+            .map_err(|error| ValidationError::Io(error.to_string()))?;
+        if let Some(protection) = &protection
+            && !protection
+                .protects_root(&self.root)
+                .map_err(|error| ValidationError::Io(error.to_string()))?
+        {
+            return Err(ValidationError::Io(
+                "the checkout changed during discard".into(),
+            ));
+        }
+        Ok(protection)
+    }
+
+    pub fn open(path: &Path, selected: Option<&fs_safety::Root>) -> Result<Self, ValidationError> {
         let root = match selected {
             Some(root) => root.try_clone(),
             None => path
@@ -242,7 +260,7 @@ impl DiscardCheckout {
     /// Implicit discovery enforces Git's ownership check and safe.directory
     /// exceptions. Explicit GIT_DIR commands skip that check. Validate after
     /// opening the directories, then recheck the locators before using them.
-    pub(super) fn validate_repository<E: ProcessExecutor>(
+    pub fn validate_repository<E: ProcessExecutor>(
         &self,
         service: &RepositoryService<E>,
         cancellation: &CancellationToken,
@@ -262,13 +280,13 @@ impl DiscardCheckout {
         Ok(())
     }
 
-    pub(super) fn check_locations(&self) -> Result<(), ValidationError> {
+    pub fn check_locations(&self) -> Result<(), ValidationError> {
         check_checkout_location(&self.root)?;
         self.check_admin_locations()?;
         self.check_locators()
     }
 
-    pub(super) fn check_locators(&self) -> Result<(), ValidationError> {
+    pub fn check_locators(&self) -> Result<(), ValidationError> {
         let git = Path::new(".git");
         let gitfile_matches = if let Some(locator) = &self.gitfile {
             locator.matches(&self.root, git, &self.admin)?
@@ -322,7 +340,7 @@ impl DiscardCheckout {
     }
 
     #[cfg(target_os = "linux")]
-    pub(super) fn git<E: ProcessExecutor>(
+    pub fn git<E: ProcessExecutor>(
         &self,
         service: &RepositoryService<E>,
         index: &Path,
@@ -352,7 +370,7 @@ impl DiscardCheckout {
     /// The process runner waits for that open and checks the child's actual cwd
     /// before writing the selection. A canonical path that was replaced
     /// between Git's own realpath and chdir therefore receives no selection.
-    pub(super) fn restore(
+    pub fn restore(
         &self,
         command: CommandSpec,
         scratch: &Path,
@@ -391,7 +409,7 @@ impl DiscardCheckout {
             .checkout_input(input, pathspec_input(paths)))
     }
 
-    pub(super) fn lock_index(&self) -> Result<GitFileLock, String> {
+    pub fn lock_index(&self) -> Result<GitFileLock, String> {
         self.check_locations().map_err(|error| error.to_string())?;
         if let Some(link) = &self.index_link {
             return GitFileLock::acquire_beneath(&link.parent, &link.name);
@@ -404,7 +422,7 @@ impl DiscardCheckout {
     /// and let Git refresh a private copy, including on Darwin where it cannot
     /// name a retained directory. A checkout without staged entries can have
     /// no index yet.
-    pub(super) fn copy_index(&self, destination: &Path) -> Result<(), ValidationError> {
+    pub fn copy_index(&self, destination: &Path) -> Result<(), ValidationError> {
         let (directory, name) = self
             .index_link
             .as_ref()

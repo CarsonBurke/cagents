@@ -185,6 +185,9 @@ if Path('broken-' + lane).exists():
         git_watch = self.origin / "crates/cagents-git-watch/Cargo.toml"
         git_watch.parent.mkdir(parents=True)
         git_watch.write_text('[package]\nname = "cagents-git-watch"\n')
+        source_control = self.origin / "crates/cagents-source-control/Cargo.toml"
+        source_control.parent.mkdir(parents=True)
+        source_control.write_text('[package]\nname = "cagents-source-control"\n')
         fixture_workspace = self.origin / "crates/cagents-fixture-workspace/Cargo.toml"
         fixture_workspace.parent.mkdir(parents=True)
         fixture_workspace.write_text('[package]\nname = "cagents-fixture-workspace"\n')
@@ -1298,7 +1301,7 @@ class LaneSelectionTests(unittest.TestCase):
                           "--features", "cagents-ui/browser-protocol-fixture"])
         self.assertNotIn("cagents-ui-settings",
                          sentinel.present(lane, before_splits | {"cagents-git-watch"}))
-        self.assertEqual(sentinel.present(lane, before_splits | {"cagents-git-watch", "cagents-ui-settings", "cagents-fixture-workspace"}),
+        self.assertEqual(sentinel.present(lane, before_splits | {"cagents-git-watch", "cagents-source-control", "cagents-ui-settings", "cagents-fixture-workspace"}),
                          lane)
         # Members the manifests could not name: Cargo reports what is missing.
         self.assertEqual(sentinel.present(lane, None), lane)
