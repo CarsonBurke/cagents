@@ -2615,8 +2615,13 @@ fn missing_install_commit_cannot_advertise_durable_continuity() {
 }
 
 #[test]
-fn an_unanswered_fresh_installation_requires_proof_from_the_same_attachment() {
-    for (committed, superseded) in [(true, false), (false, false), (true, true)] {
+fn a_failed_fresh_installation_retains_the_exact_reaper_and_allows_cancellation() {
+    for (committed, superseded, refused) in [
+        (true, false, false),
+        (false, false, false),
+        (true, true, false),
+        (false, false, true),
+    ] {
         let mut fixture = resident_fixture();
         fixture.server.installed = false;
         let mut actor = RemoteActor::fixture_at(fixture.server.socket.clone());
@@ -2630,11 +2635,16 @@ fn an_unanswered_fresh_installation_requires_proof_from_the_same_attachment() {
         let owner = Arc::new(StartupOwner {
             control: Mutex::new(None),
             cancelled: AtomicBool::new(false),
-            outcome: Mutex::new(chat::protocol::LaunchOutcome::Uncertain),
+            progress: Mutex::new(StartupProgress {
+                outcome: chat::protocol::LaunchOutcome::Uncertain,
+                ..Default::default()
+            }),
             finished: std::sync::Condvar::new(),
+            #[cfg(target_os = "linux")]
+            observed: None,
         });
         *remote.startup.get_mut().unwrap() = Some(StartupConnection {
-            control,
+            control: Some(control),
             owner: owner.clone(),
             committing: false,
         });
@@ -2645,6 +2655,17 @@ fn an_unanswered_fresh_installation_requires_proof_from_the_same_attachment() {
                 let (control, _) = crate::descriptor::accept(&server.listener).unwrap();
                 let request: Invocation = receive(&control, TIMEOUT).unwrap();
                 assert_eq!(request.method, "commit");
+                chat::protocol::LaunchCleanup::request_startup_cancel(&actor);
+                assert!(!disconnected(&startup_peer).unwrap());
+                if refused {
+                    send(
+                        &control,
+                        &Err::<Value, _>("Fixture refused installation"),
+                        TIMEOUT,
+                    )
+                    .unwrap();
+                    return;
+                }
                 if committed {
                     server.invoke(request).unwrap();
                 }
@@ -2672,16 +2693,51 @@ fn an_unanswered_fresh_installation_requires_proof_from_the_same_attachment() {
             helper.join().unwrap();
             result
         });
-        chat::protocol::LaunchCleanup::request_startup_cancel(&actor);
-        assert!(!owner.cancelled.load(Ordering::Acquire));
-        if result.is_err() {
-            assert!(!disconnected(&startup_peer).unwrap());
-        }
+        assert!(owner.cancelled.load(Ordering::Acquire));
+        assert!(disconnected(&startup_peer).unwrap());
         let proved = committed && !superseded;
         assert_eq!(result.is_ok(), proved, "{result:?}");
         assert_eq!(actor.state().installed, proved);
-        assert_eq!(actor.0.startup.lock().unwrap().is_none(), proved);
+        owner.progress.lock().unwrap().outcome = chat::protocol::LaunchOutcome::TeardownProved;
+        assert_eq!(
+            chat::protocol::LaunchCleanup::startup_cleanup_proof(&actor),
+            Some(chat::protocol::LaunchOutcome::TeardownProved),
+        );
     }
+}
+
+#[test]
+fn ordinary_exit_releases_an_already_waiting_startup_cleanup_caller() {
+    use chat::protocol::{LaunchCleanup, LaunchOutcome};
+    let (control, peer) = UnixStream::pair().unwrap();
+    let owner = StartupOwner {
+        control: Mutex::new(Some(control)),
+        cancelled: AtomicBool::new(false),
+        progress: Mutex::new(StartupProgress {
+            outcome: LaunchOutcome::Uncertain,
+            ..Default::default()
+        }),
+        finished: std::sync::Condvar::new(),
+        #[cfg(target_os = "linux")]
+        observed: None,
+    };
+    thread::scope(|scope| {
+        let cleanup = scope.spawn(|| owner.cleanup());
+        peer.set_read_timeout(Some(TIMEOUT)).unwrap();
+        assert_eq!(std::io::Read::read(&mut &peer, &mut [0]).unwrap(), 0);
+        owner.request_startup_cancel();
+        assert!(
+            cleanup
+                .join()
+                .unwrap()
+                .unwrap_err()
+                .contains("Daemon shutdown")
+        );
+    });
+    assert_eq!(
+        owner.startup_cleanup_proof(),
+        Some(LaunchOutcome::Uncertain)
+    );
 }
 
 #[test]

@@ -1066,18 +1066,26 @@ const WITHDRAWN: &str = "Withdrawn by an interrupt before it was sent";
 
 /// Waits, without the agent's gate, until a bound provider can take its
 /// first prompt.
+#[cfg(test)]
 pub(in crate::host) fn await_provider_ready(
     handle: &chat::runtime::Handle,
 ) -> Result<(), (State, String)> {
-    await_provider_ready_until(handle, Instant::now() + Duration::from_secs(30))
+    await_provider_ready_until(handle, Instant::now() + Duration::from_secs(30), || false)
 }
 
 fn await_provider_ready_until(
     handle: &chat::runtime::Handle,
     deadline: Instant,
+    stopping: impl Fn() -> bool,
 ) -> Result<(), (State, String)> {
     let before = |message| (State::Failed, message);
     loop {
+        if stopping() {
+            return Err((
+                State::Interrupted,
+                "Daemon shutdown cancelled the first prompt".into(),
+            ));
+        }
         // A retained snapshot is a helper RPC, and one call can miss its
         // deadline on a busy host while the helper stays healthy. Reading a
         // snapshot sends no prompt, so keep polling within the launch budget.
@@ -1310,14 +1318,19 @@ fn dispatch(
         let intent = HostedSession::Chat(session.clone());
         let response = super::chat::start_execution(host, EXECUTION_CLIENT, session, context.clone())
             .map_err(|error| {
+                let cleanup = (!context.startup_cancel_requested())
+                    .then(|| super::chat::retained_actor::reconcile_startup_cleanup(host, &context));
                 if context.startup_cancel_requested() {
-                    // Ordinary exit owns the exact cleanup wait. This reader
-                    // can leave admission without clearing the durable intent.
+                    // Ordinary exit owns the exact cleanup wait and commits
+                    // the launch-intent update once the helper settles.
+                    host.lock().unwrap_or_else(|p| p.into_inner()).execution_startups
+                        .insert(accepted.agent.id, (intent.clone(), context.clone()));
+                    finish_failure(host, accepted.run.id, State::Interrupted, error.message.clone());
                     return (State::Interrupted, error.message);
                 }
                 // The retained owner joins startup or receives an explicit
                 // helper teardown receipt. A timed-out caller is not proof.
-                let cleanup = context.reconcile_cleanup();
+                let cleanup = cleanup.expect("a start without shutdown cancellation checks custody");
                 if matches!(cleanup, Ok(chat::protocol::LaunchOutcome::NoProvider | chat::protocol::LaunchOutcome::TeardownProved)) {
                     let cleared = registry.lock().unwrap_or_else(|p| p.into_inner())
                         .clear_quiescent_agent_launch(accepted.agent.id, &intent);
@@ -1417,7 +1430,9 @@ fn dispatch(
             gate: &gate,
             run: accepted.run.id,
         };
-        await_provider_ready(&handle)
+        await_provider_ready_until(&handle, Instant::now() + Duration::from_secs(30), || {
+            host.lock().unwrap_or_else(|p| p.into_inner()).shutting_down
+        })
     };
     let mut dispatch = gate.lock().unwrap_or_else(|p| p.into_inner());
     let claim = dispatch.take_if(|claim| claim.run == accepted.run.id);
@@ -1490,6 +1505,8 @@ fn dispatch(
     // Only the adapter's exact correlated result may declare success.
     #[cfg(test)]
     tests::before_dispatch_input();
+    super::client::ensure_control_open(host)
+        .map_err(|error| (State::Interrupted, error.message))?;
     let run = accepted.run.id;
     // A run carrying on the turn an update stopped asks its conversation to
     // go on: the provider already has its prompt, or its message.
@@ -2462,7 +2479,9 @@ fn close_with_condition(
                                     .into(),
                             );
                         }
-                        match context.reconcile_cleanup()? {
+                        match super::chat::retained_actor::reconcile_startup_cleanup(
+                            host, &context,
+                        )? {
                             chat::protocol::LaunchOutcome::NoProvider
                             | chat::protocol::LaunchOutcome::TeardownProved => {
                                 registry

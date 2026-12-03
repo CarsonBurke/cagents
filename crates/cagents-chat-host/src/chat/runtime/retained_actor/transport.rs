@@ -45,6 +45,7 @@ pub mod startup_observation;
 const ARGUMENT: &str = "--cagents-native-actor";
 pub(super) const PROTOCOL: u32 = 2;
 const CAPABILITY: &str = registry::RETAINED_CLAUDE_CAPABILITY;
+const STARTUP_EXIT_CAPABILITY: &str = "retained-actor-startup-exit";
 #[cfg(target_os = "macos")]
 const SCOPED_CLOSE: &str = "retained-close-scope-1";
 const TIMEOUT: Duration = Duration::from_secs(5);
@@ -483,14 +484,46 @@ struct Remote {
 struct StartupOwner {
     control: Mutex<Option<UnixStream>>,
     cancelled: AtomicBool,
-    outcome: Mutex<chat::protocol::LaunchOutcome>,
+    progress: Mutex<StartupProgress>,
     finished: std::sync::Condvar,
+    #[cfg(all(target_os = "linux", any(test, feature = "test-support")))]
+    observed: Option<startup_observation::Signals>,
+}
+
+#[derive(Default)]
+struct StartupProgress {
+    outcome: chat::protocol::LaunchOutcome,
+    ordinary_exit: bool,
+    exit: Option<HelperExit>,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+#[repr(u8)]
+enum HelperExit {
+    PrivateStartup = 73,
+    SemanticClosure = 74,
+}
+
+impl HelperExit {
+    fn from_status(status: std::process::ExitStatus) -> Option<Self> {
+        [Self::PrivateStartup, Self::SemanticClosure]
+            .into_iter()
+            .find(|exit| status.code() == Some(i32::from(*exit as u8)))
+    }
 }
 
 struct StartupConnection {
-    control: UnixStream,
+    control: Option<UnixStream>,
     owner: Arc<StartupOwner>,
     committing: bool,
+}
+
+impl StartupConnection {
+    fn release_control(&mut self) {
+        if let Some(control) = self.control.take() {
+            let _ = control.shutdown(std::net::Shutdown::Both);
+        }
+    }
 }
 
 impl StartupOwner {
@@ -520,28 +553,43 @@ impl Drop for StartupAttempt {
 impl chat::protocol::LaunchCleanup for StartupOwner {
     fn request_startup_cancel(&self) {
         self.cancel();
+        self.progress
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .ordinary_exit = true;
+        self.finished.notify_all();
     }
 
     fn startup_cleanup_proof(&self) -> Option<chat::protocol::LaunchOutcome> {
-        self.outcome.try_lock().ok().map(|outcome| *outcome)
+        self.progress
+            .try_lock()
+            .ok()
+            .map(|progress| progress.outcome)
     }
 
     fn cleanup(&self) -> Result<chat::protocol::LaunchOutcome, String> {
         self.cancel();
         let deadline = Instant::now() + Duration::from_secs(40);
-        let mut outcome = self.outcome.lock().unwrap_or_else(|p| p.into_inner());
-        while *outcome == chat::protocol::LaunchOutcome::Uncertain {
+        let mut progress = self.progress.lock().unwrap_or_else(|p| p.into_inner());
+        while progress.outcome == chat::protocol::LaunchOutcome::Uncertain {
+            if progress.ordinary_exit {
+                return Err("Daemon shutdown is waiting for the original retained helper".into());
+            }
             let remaining = deadline.saturating_duration_since(Instant::now());
             if remaining.is_zero() {
                 return Err("Retained actor startup cleanup remains unconfirmed; its exact owner is retained".into());
             }
-            outcome = self
+            #[cfg(all(target_os = "linux", any(test, feature = "test-support")))]
+            if let Some(observed) = &self.observed {
+                let _ = observed.waiting_for_cleanup.try_send(());
+            }
+            progress = self
                 .finished
-                .wait_timeout(outcome, remaining)
+                .wait_timeout(progress, remaining)
                 .unwrap_or_else(|p| p.into_inner())
                 .0;
         }
-        Ok(*outcome)
+        Ok(progress.outcome)
     }
 }
 #[cfg(all(test, target_os = "linux"))]
@@ -1352,8 +1400,10 @@ impl RemoteActor {
                 control.try_clone().map_err(|error| error.to_string())?,
             )),
             cancelled: AtomicBool::new(false),
-            outcome: Mutex::new(chat::protocol::LaunchOutcome::NoProvider),
+            progress: Mutex::new(StartupProgress::default()),
             finished: std::sync::Condvar::new(),
+            #[cfg(all(target_os = "linux", any(test, feature = "test-support")))]
+            observed: startup_observation::matching(&source, spec.execution.as_ref()),
         });
         let mut attempt = StartupAttempt {
             owner: owner.clone(),
@@ -1368,7 +1418,10 @@ impl RemoteActor {
         let (publish, incoming) = std::sync::mpsc::sync_channel::<std::process::Child>(1);
         let watcher = owner.clone();
         #[cfg(all(target_os = "linux", any(test, feature = "test-support")))]
-        let observed = startup_observation::matching(&source, spec.execution.as_ref());
+        let observed = owner
+            .observed
+            .as_ref()
+            .map(|signals| signals.events.clone());
         #[cfg(all(target_os = "linux", any(test, feature = "test-support")))]
         let reaped = observed.clone();
         thread::Builder::new()
@@ -1381,31 +1434,46 @@ impl RemoteActor {
                         let waited = status.as_ref().copied().map_err(ToString::to_string);
                         let _ = observed.try_send(startup_observation::Event::Reaped(waited));
                     }
-                    let proved = status.is_ok_and(|status| status.code() == Some(73));
-                    if proved {
-                        *watcher.outcome.lock().unwrap_or_else(|p| p.into_inner()) =
-                            chat::protocol::LaunchOutcome::TeardownProved;
-                    }
-                    watcher.finished.notify_all();
-                    if proved {
+                    if let Some(exit) = status.ok().and_then(HelperExit::from_status) {
+                        let mut progress =
+                            watcher.progress.lock().unwrap_or_else(|p| p.into_inner());
+                        progress.exit = Some(exit);
+                        progress.outcome = chat::protocol::LaunchOutcome::TeardownProved;
+                        drop(progress);
                         crate::daemon::wake();
                     }
+                    watcher.finished.notify_all();
                 }
             })
             .map_err(|error| error.to_string())?;
         {
-            let mut outcome = owner.outcome.lock().unwrap_or_else(|p| p.into_inner());
-            if owner.cancelled.load(Ordering::Acquire) {
-                return Err("Retained actor launch was cancelled before process creation".into());
+            {
+                let mut progress = owner.progress.lock().unwrap_or_else(|p| p.into_inner());
+                if owner.cancelled.load(Ordering::Acquire) {
+                    return Err(
+                        "Retained actor launch was cancelled before process creation".into(),
+                    );
+                }
+                progress.outcome = chat::protocol::LaunchOutcome::Uncertain;
             }
-            let child = command.spawn().map_err(|error| error.to_string())?;
+            let child = match command.spawn() {
+                Ok(child) => child,
+                Err(error) => {
+                    owner
+                        .progress
+                        .lock()
+                        .unwrap_or_else(|p| p.into_inner())
+                        .outcome = chat::protocol::LaunchOutcome::NoProvider;
+                    owner.finished.notify_all();
+                    return Err(error.to_string());
+                }
+            };
             #[cfg(all(target_os = "linux", any(test, feature = "test-support")))]
             if let Some(observed) = observed {
                 let _ = observed.try_send(startup_observation::Event::Spawned(
                     startup_observation::capture(&child),
                 ));
             }
-            *outcome = chat::protocol::LaunchOutcome::Uncertain;
             publish
                 .send(child)
                 .map_err(|_| "Retained actor startup lost its exact child reaper")?;
@@ -1413,15 +1481,22 @@ impl RemoteActor {
         drop(remote);
         // Keep this channel through installation. EOF before commit asks the
         // helper to clean its still-private actor and every descendant.
-        let startup_deadline = Instant::now() + Duration::from_secs(30);
+        let timeout = Duration::from_secs(30);
+        #[cfg(all(target_os = "linux", any(test, feature = "test-support")))]
+        let timeout = owner
+            .observed
+            .as_ref()
+            .and_then(|signals| signals.timeout)
+            .unwrap_or(timeout);
+        let startup_deadline = Instant::now() + timeout;
         deadline_io::send_until(&control, &request, startup_deadline)?;
         for records in replay.records.chunks(EVIDENCE_PER_BATCH) {
             deadline_io::send_until(&control, &records, startup_deadline)?;
         }
-        let attached: Result<Attached, String> = receive(&control, Duration::from_secs(30))?;
+        let attached: Result<Attached, String> = receive(&control, timeout)?;
         let attached = attached?;
         let startup = StartupConnection {
-            control,
+            control: Some(control),
             owner: owner.clone(),
             committing: false,
         };
@@ -2977,25 +3052,23 @@ impl RemoteActor {
         let starting = {
             let mut startup = self.0.startup.lock().unwrap_or_else(|p| p.into_inner());
             if let Some(startup) = startup.as_mut() {
-                if startup.owner.cancelled.load(Ordering::Acquire) {
+                if startup.owner.cancelled.load(Ordering::Acquire) && !self.state().installed {
                     return Err("Retained actor startup was cancelled before installation".into());
                 }
-                // Once a commit can reach the helper, even a lost reply must
-                // allow authenticated installation to settle.
-                startup.committing = true;
+                if startup.committing {
+                    return Err("Retained actor installation is still in progress".into());
+                }
+                startup.committing = startup.control.is_some();
+                startup.committing
+            } else {
+                false
             }
-            startup.is_some()
         };
-        match self.answer::<()>("commit", Value::Null) {
-            Ok(answer) => answer?,
-            Err(error) => {
-                // A fresh helper can commit after its caller's socket deadline.
-                // Its startup stream stays open until this attachment proves
-                // installation. An already installed helper could report that
-                // state without applying this attachment's commit.
-                if !starting
-                    || chat::failure::actor_transport::timed_out(&error).is_none()
-                    || !self
+        let result = match self.answer::<()>("commit", Value::Null) {
+            Ok(answer) => answer,
+            Err(_)
+                if starting
+                    && self
                         .call::<Option<Resident>>("state", json!([0]))
                         .ok()
                         .flatten()
@@ -3003,12 +3076,29 @@ impl RemoteActor {
                             state.installed
                                 && state.close.actor_id == self.0.identity.instance
                                 && state.native_continuity == continuity
-                        })
-                {
-                    return Err(error);
-                }
+                        }) =>
+            {
+                Ok(())
+            }
+            Err(error) => Err(error),
+        };
+        if starting
+            && let Some(startup) = self
+                .0
+                .startup
+                .lock()
+                .unwrap_or_else(|p| p.into_inner())
+                .as_mut()
+        {
+            startup.committing = false;
+            if result.is_ok() || startup.owner.cancelled.load(Ordering::Acquire) {
+                // The helper checks EOF and installation together before
+                // handling queued requests. EOF aborts a still-private actor
+                // and leaves a committed actor for exact semantic retirement.
+                startup.release_control();
             }
         }
+        result?;
         // Use the same publication fence as the observer. No local revision
         // is invented: the next authentic helper publication owns its clocks.
         {
@@ -3019,11 +3109,6 @@ impl RemoteActor {
             state.installed = true;
             state.native_continuity = continuity;
         }
-        self.0
-            .startup
-            .lock()
-            .unwrap_or_else(|p| p.into_inner())
-            .take();
         Ok(())
     }
     pub fn preserve(&self) -> Result<(), String> {
@@ -3180,14 +3265,34 @@ impl RemoteActor {
         self.close_method("close", json!([spare]), !spare)
     }
 }
+impl RemoteActor {
+    fn cancel_startup(&self) -> Option<Arc<StartupOwner>> {
+        let mut startup = self.0.startup.lock().unwrap_or_else(|p| p.into_inner());
+        let startup = startup.as_mut()?;
+        startup.owner.cancel();
+        if !startup.committing {
+            startup.release_control();
+        }
+        Some(startup.owner.clone())
+    }
+
+    fn original_startup_exit(&self) -> Option<HelperExit> {
+        self.0
+            .startup
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .as_ref()?
+            .owner
+            .progress
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .exit
+    }
+}
 impl chat::protocol::LaunchCleanup for RemoteActor {
     fn request_startup_cancel(&self) {
-        let startup = self.0.startup.lock().unwrap_or_else(|p| p.into_inner());
-        if let Some(startup) = startup.as_ref()
-            && !startup.committing
-        {
-            startup.owner.cancel();
-            let _ = startup.control.shutdown(std::net::Shutdown::Both);
+        if let Some(owner) = self.cancel_startup() {
+            owner.request_startup_cancel();
         }
     }
 
@@ -3201,13 +3306,31 @@ impl chat::protocol::LaunchCleanup for RemoteActor {
             .startup_cleanup_proof()
     }
 
+    fn retained_startup_identity(&self) -> Option<ActorIdentity> {
+        Some(self.identity())
+    }
+
+    fn startup_needs_semantic_cleanup(&self) -> bool {
+        self.state().installed || self.original_startup_exit() == Some(HelperExit::SemanticClosure)
+    }
+
+    fn startup_ended_uninstalled(&self) -> bool {
+        has_frame_capability(&self.0.identity.record, STARTUP_EXIT_CAPABILITY)
+            && self.original_startup_exit() == Some(HelperExit::PrivateStartup)
+    }
+
     fn cleanup(&self) -> Result<chat::protocol::LaunchOutcome, String> {
-        #[cfg(target_os = "linux")]
-        self.close()?;
-        #[cfg(target_os = "macos")]
-        self.close_method("close", json!([false]), true)?;
-        self.finish_close()?;
-        Ok(chat::protocol::LaunchOutcome::TeardownProved)
+        let owner = self
+            .cancel_startup()
+            .ok_or("Retained actor lacks its original startup waiter")?;
+        if self.startup_needs_semantic_cleanup() {
+            return Err("Installed retained actor requires semantic retirement".into());
+        }
+        let outcome = owner.cleanup()?;
+        if self.startup_needs_semantic_cleanup() {
+            return Err("Installed retained actor requires semantic retirement".into());
+        }
+        Ok(outcome)
     }
 }
 impl Drop for Remote {
@@ -3614,6 +3737,7 @@ impl Server {
                 .map_err(|error| error.to_string())?;
             let mut build = registry::BuildIdentity::current(Kind::Native);
             build.capabilities.push(CAPABILITY.into());
+            build.capabilities.push(STARTUP_EXIT_CAPABILITY.into());
             build
                 .capabilities
                 .push(crate::agent_execution::mailbox::INTERNAL_PROMPTS_CAPABILITY.into());
@@ -5346,7 +5470,7 @@ fn reap_orphans(detached: DetachedWork, cleanup_proved: bool) -> Result<(), Stri
 }
 /// The daemon dispatches this after Rust runtime initialization. Ordinary
 /// invocations do not inspect descriptors or alter process lifecycle state.
-pub(crate) fn run_helper_if_requested() -> Option<Result<(), String>> {
+pub(crate) fn run_helper_if_requested() -> Option<Result<std::process::ExitCode, String>> {
     let arguments: Vec<_> = std::env::args_os().skip(1).collect();
     if arguments
         .first()
@@ -5373,7 +5497,11 @@ pub(crate) fn run_helper_if_requested() -> Option<Result<(), String>> {
         let startup: Startup = match receive(&control, Duration::from_secs(30)) {
             // The socket closed before any startup frame was admitted, so
             // this helper has no provider or descendants to reap.
-            Err(_) if disconnected(&control).unwrap_or(false) => return Ok(()),
+            Err(_) if disconnected(&control).unwrap_or(false) => {
+                return Ok(std::process::ExitCode::from(
+                    HelperExit::PrivateStartup as u8,
+                ));
+            }
             result => result?,
         };
         authorize(
@@ -5403,6 +5531,7 @@ pub(crate) fn run_helper_if_requested() -> Option<Result<(), String>> {
         let mut detached = DetachedWork::Stop;
         let mut launch_attempted = false;
         let mut cleanup_proved = false;
+        let mut exit = HelperExit::PrivateStartup;
         let result = (|| {
             crate::daemon::seal_inherited_descriptors().map_err(|error| error.to_string())?;
             let mut server = Server::start(
@@ -5423,18 +5552,22 @@ pub(crate) fn run_helper_if_requested() -> Option<Result<(), String>> {
             }
             detached = server.detached;
             cleanup_proved = server.actor.detached_cleanup_proved();
+            if server.installed || server.closed_snapshot.is_some() {
+                exit = HelperExit::SemanticClosure;
+            }
             served
         })();
         if let Err(error) = result {
             let _ = send(&control, &Err::<Attached, _>(error), TIMEOUT);
         }
-        // Exit status 73 means cleanup is proved, even when startup itself was
-        // refused. Failure to reap cannot be reported as successful teardown.
+        // Only a helper that never installed can clear its private startup
+        // intent on actual reaping. An installed actor also needs a separate
+        // semantic retirement receipt.
         // What the provider left running when a close let it quit as its CLI
         // does is the user's, not the provider's.
         #[cfg(target_os = "macos")]
         if !launch_attempted {
-            return Ok(());
+            return Ok(std::process::ExitCode::from(exit as u8));
         }
         #[cfg(target_os = "linux")]
         let _ = launch_attempted;
@@ -5444,7 +5577,8 @@ pub(crate) fn run_helper_if_requested() -> Option<Result<(), String>> {
             // Never use a raw wait when that custody remains uncertain.
             return Err("Retained actor has no complete descendant cleanup receipt".into());
         }
-        reap_orphans(detached, cleanup_proved)
+        reap_orphans(detached, cleanup_proved)?;
+        Ok(std::process::ExitCode::from(exit as u8))
     })())
 }
 /// The executable a retained helper runs: this daemon itself, except in tests.

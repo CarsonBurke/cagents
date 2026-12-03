@@ -155,6 +155,18 @@ pub trait LaunchCleanup: Send + Sync {
     fn startup_cleanup_proof(&self) -> Option<LaunchOutcome> {
         None
     }
+
+    fn retained_startup_identity(&self) -> Option<super::runtime::ActorIdentity> {
+        None
+    }
+
+    fn startup_needs_semantic_cleanup(&self) -> bool {
+        false
+    }
+
+    fn startup_ended_uninstalled(&self) -> bool {
+        false
+    }
 }
 
 #[derive(Default)]
@@ -163,6 +175,7 @@ struct LaunchOwnership {
     owner: Option<std::sync::Arc<dyn LaunchCleanup>>,
     startup_cancelled: bool,
     installed: bool,
+    census_source: Option<super::Session>,
 }
 
 #[derive(Default)]
@@ -294,6 +307,7 @@ impl ExecutionContext {
         }
         state.outcome = LaunchOutcome::Uncertain;
         state.installed = false;
+        state.census_source = None;
         state.owner = Some(owner);
     }
 
@@ -314,11 +328,63 @@ impl ExecutionContext {
             .startup_cancelled
     }
 
+    pub fn retained_startup_identity(&self) -> Option<super::runtime::ActorIdentity> {
+        self.ownership
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .owner
+            .as_ref()?
+            .retained_startup_identity()
+    }
+
+    pub fn startup_needs_semantic_cleanup(&self) -> bool {
+        let state = self.ownership.lock().unwrap_or_else(|p| p.into_inner());
+        state.installed
+            || state
+                .owner
+                .as_ref()
+                .is_some_and(|owner| owner.startup_needs_semantic_cleanup())
+    }
+
+    pub fn startup_ended_uninstalled(&self) -> bool {
+        self.ownership
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .owner
+            .as_ref()
+            .is_some_and(|owner| owner.startup_ended_uninstalled())
+    }
+
+    pub fn remember_startup_census(
+        &self,
+        identity: &super::runtime::ActorIdentity,
+        source: super::Session,
+    ) {
+        let mut state = self.ownership.lock().unwrap_or_else(|p| p.into_inner());
+        if state
+            .owner
+            .as_ref()
+            .and_then(|owner| owner.retained_startup_identity())
+            .as_ref()
+            == Some(identity)
+        {
+            state.census_source = Some(source);
+        }
+    }
+
+    pub fn startup_census_source(&self) -> Option<super::Session> {
+        self.ownership
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .census_source
+            .clone()
+    }
+
     /// An unclaimed launch may still be preparing. Wait for the exact holder
     /// to prove teardown or for the host to record a transfer into its care.
     pub fn settle_cancelled_startup(&self, preparing: bool) -> bool {
         let mut state = self.ownership.lock().unwrap_or_else(|p| p.into_inner());
-        if state.installed {
+        if state.installed && state.owner.is_none() {
             return true;
         }
         if preparing {
@@ -330,7 +396,13 @@ impl ExecutionContext {
         };
         if let Some(proof @ (LaunchOutcome::NoProvider | LaunchOutcome::TeardownProved)) = proof {
             state.outcome = proof;
-            state.owner = None;
+            if state
+                .owner
+                .as_ref()
+                .is_none_or(|owner| owner.retained_startup_identity().is_none())
+            {
+                state.owner = None;
+            }
             true
         } else {
             false
@@ -343,16 +415,26 @@ impl ExecutionContext {
             .unwrap_or_else(|p| p.into_inner())
             .outcome
     }
-    /// The host's exact actor record now owns cleanup; do not retain a second
-    /// strong Handle through the actor's own execution context.
+    /// Local actors hold their context, so drop that ownership cycle after
+    /// publication. A retained proxy has no such cycle and its original sole
+    /// waiter is still needed until named startup confirmation finishes.
     pub fn installed(&self) {
         let mut state = self.ownership.lock().unwrap_or_else(|p| p.into_inner());
-        state.owner = None;
+        if state
+            .owner
+            .as_ref()
+            .is_none_or(|owner| owner.retained_startup_identity().is_none())
+        {
+            state.owner = None;
+        }
         state.installed = true;
     }
     pub fn reconcile_cleanup(&self) -> Result<LaunchOutcome, String> {
         let owner = {
             let state = self.ownership.lock().unwrap_or_else(|p| p.into_inner());
+            if state.outcome != LaunchOutcome::Uncertain {
+                return Ok(state.outcome);
+            }
             match &state.owner {
                 Some(owner) => owner.clone(),
                 None => return Ok(state.outcome),
@@ -369,7 +451,9 @@ impl ExecutionContext {
             && outcome != LaunchOutcome::Uncertain
         {
             state.outcome = outcome;
-            state.owner = None;
+            if owner.retained_startup_identity().is_none() {
+                state.owner = None;
+            }
         }
         Ok(state.outcome)
     }

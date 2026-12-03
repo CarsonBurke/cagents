@@ -367,6 +367,56 @@ fn validate_actor_source(
 }
 
 impl Registry {
+    /// Remove only the private census entry of a helper that the original
+    /// waiter proved reaped without installation. Any installed, journaled,
+    /// or semantically retired entry must retain its own authority.
+    pub(in crate::host) fn forget_uninstalled_native_actor(
+        &mut self,
+        identity: &chat::runtime::ActorIdentity,
+        source: Option<&chat::Session>,
+    ) -> Result<(), String> {
+        let actor = identity.instance.to_string();
+        let tx = self
+            .db
+            .transaction_with_behavior(TransactionBehavior::Immediate)
+            .map_err(|error| error.to_string())?;
+        let encoded: Option<String> = tx
+            .query_row(
+                "SELECT ownership FROM native_actor_ownerships WHERE actor=?1",
+                [&actor],
+                |row| row.get(0),
+            )
+            .optional()
+            .map_err(|error| error.to_string())?;
+        if let Some(encoded) = encoded {
+            if encoded.len() > MAX_RECEIPT_BYTES {
+                return Err("Stored actor census exceeds its metadata bound".into());
+            }
+            let entry: NativeActorOwnership =
+                serde_json::from_str(&encoded).map_err(|error| error.to_string())?;
+            if entry.actor != identity.instance
+                || entry.owner != identity.record
+                || Some(&entry.source) != source
+                || !entry.is_pending()
+            {
+                return Err("A different or installed actor holds this census entry".into());
+            }
+            let removed = tx
+                .execute(
+                    "DELETE FROM native_actor_ownerships WHERE actor=?1
+                 AND NOT EXISTS(SELECT 1 FROM native_actor_cursors WHERE actor=?1)
+                 AND NOT EXISTS(SELECT 1 FROM native_actor_retirements WHERE actor=?1)
+                 AND NOT EXISTS(SELECT 1 FROM console_relaunches WHERE actor=?1)",
+                    [&actor],
+                )
+                .map_err(|error| error.to_string())?;
+            if removed != 1 {
+                return Err("A durable outcome still needs its exact actor census entry".into());
+            }
+        }
+        tx.commit().map_err(|error| error.to_string())
+    }
+
     /// Publish after authenticating installation/adoption and before exposing
     /// a handle that accepts input. This is a known-owner census, not launch
     /// authority; only that exact helper's authenticated route may refresh it.

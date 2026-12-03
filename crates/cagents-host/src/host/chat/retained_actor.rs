@@ -61,6 +61,15 @@ impl Startup {
     ) -> bool {
         &self.source == source && Arc::ptr_eq(&self.context, context)
     }
+
+    fn owns_exit(&self, state: &HostState) -> bool {
+        !self.local
+            && state.ordinary_exit_cleanup_pending()
+            && state
+                .native_actor_startups
+                .get(&self.source.id)
+                .is_some_and(|current| current.matches_owner(&self.source, &self.context))
+    }
 }
 
 pub(super) fn local_startup_conflicts(
@@ -86,27 +95,220 @@ pub(in crate::host) fn cancel_startups_for_exit(state: &HostState) {
     }
 }
 
+#[cfg(all(test, target_os = "linux"))]
+pub(in crate::host) mod startup_install_fixture {
+    use super::TerminalId;
+    use std::sync::{Mutex, mpsc};
+
+    type Gate = (TerminalId, mpsc::SyncSender<()>, mpsc::Receiver<()>);
+    static PAUSE: Mutex<Option<Gate>> = Mutex::new(None);
+
+    pub(in crate::host) fn arm(id: TerminalId) -> (mpsc::Receiver<()>, mpsc::SyncSender<()>) {
+        let (arrived, waiting) = mpsc::sync_channel(1);
+        let (release, resumed) = mpsc::sync_channel(1);
+        let mut pause = PAUSE.lock().unwrap();
+        assert!(pause.is_none());
+        *pause = Some((id, arrived, resumed));
+        (waiting, release)
+    }
+
+    pub(super) fn pause_before_commit(id: TerminalId) {
+        let mut pause = PAUSE.lock().unwrap();
+        if pause
+            .as_ref()
+            .is_some_and(|(expected, _, _)| *expected == id)
+        {
+            let (_, arrived, resumed) = pause.take().unwrap();
+            drop(pause);
+            arrived.send(()).unwrap();
+            resumed
+                .recv_timeout(crate::test_timing::EVENTUALLY)
+                .unwrap();
+        }
+    }
+}
+
 /// A retained helper has its own sole waiter rather than an exit-drain
 /// ticket. Leave its exact registration in place until that waiter proves
 /// teardown or the installed host record takes custody.
-pub(in crate::host) fn startups_settled_for_exit(state: &mut HostState) -> bool {
-    let mut settled = true;
-    let count = state.native_actor_startups.len();
-    state.native_actor_startups.retain(|_, pending| {
-        if pending.local {
-            return true;
+pub(in crate::host) fn startups_settled_for_exit(state: &HostState) -> bool {
+    state
+        .native_actor_startups
+        .values()
+        .all(|pending| pending.local)
+}
+
+/// Runs outside the accept loop after the admitted readers have returned.
+/// Keep an installed actor on the semantic path across retries, including
+/// when its helper reaps before the last Registry write succeeds.
+pub(in crate::host) fn settle_startups_for_exit(host: &SharedHost) {
+    let mut pending = {
+        let state = host.lock().unwrap_or_else(|p| p.into_inner());
+        state
+            .native_actor_startups
+            .values()
+            .filter(|startup| !startup.local)
+            .cloned()
+            .map(|startup| (startup, ExitStartup::Waiting))
+            .collect::<Vec<_>>()
+    };
+    let mut wait = Duration::from_millis(25);
+    while !pending.is_empty() {
+        pending.retain_mut(|(startup, phase)| {
+            match settle_startup_for_exit(host, startup, phase) {
+                Ok(settled) => !settled,
+                Err(error) => {
+                    tracing::warn!(%error, "Retaining original native startup during daemon exit");
+                    true
+                }
+            }
+        });
+        if !pending.is_empty() {
+            thread::sleep(wait);
+            wait = (wait * 2).min(Duration::from_secs(2));
         }
-        pending.context.request_startup_cancel();
-        let preparing = state.chat_spawning.contains_key(&pending.requested.id)
-            || state.chat_spawning.contains_key(&pending.source.id);
-        let keep = !pending.context.settle_cancelled_startup(preparing);
-        settled &= !keep;
-        keep
-    });
-    if state.native_actor_startups.len() != count {
+    }
+}
+
+enum ExitStartup {
+    Waiting,
+    Semantic(Box<(chat::runtime::ActorIdentity, Session)>),
+    Retired,
+}
+
+fn settle_startup_for_exit(
+    host: &SharedHost,
+    startup: &Startup,
+    phase: &mut ExitStartup,
+) -> Result<bool, String> {
+    let (proof, managed) = {
+        let state = host.lock().unwrap_or_else(|p| p.into_inner());
+        if !startup.owns_exit(&state) {
+            return Ok(true);
+        }
+        if state.chat_spawning.contains_key(&startup.requested.id)
+            || state.chat_spawning.contains_key(&startup.source.id)
+        {
+            return Ok(false);
+        }
+        let managed = state
+            .execution_startups
+            .iter()
+            .find_map(|(agent, (source, context))| {
+                (Arc::ptr_eq(context, &startup.context) && source.id() == startup.requested.id)
+                    .then(|| (*agent, source.clone()))
+            });
+        (state.proof().clone(), managed)
+    };
+
+    startup.context.request_startup_cancel();
+    if matches!(phase, ExitStartup::Waiting)
+        && let Some(identity) = startup.context.retained_startup_identity()
+        && !clear_uninstalled_startup(host, &startup.context)?
+    {
+        let committed = startup.context.startup_needs_semantic_cleanup();
+        let Some(source) = installed_source_for_exit(host, startup, &identity, &proof, committed)?
+        else {
+            return Ok(false);
+        };
+        *phase = ExitStartup::Semantic(Box::new((identity, source)));
+    }
+    if let ExitStartup::Semantic(target) = phase {
+        let (identity, source) = target.as_ref();
+        close_with_target_inner(
+            host,
+            source,
+            Some(identity.record.clone()),
+            CloseAuthority::Shutdown(startup, identity),
+            None,
+            Ending::Stopped,
+            super::super::agent_execution::detached_work_on_close(host, source.id),
+        )?;
+        *phase = ExitStartup::Retired;
+    }
+    if !startup.context.settle_cancelled_startup(false) {
+        return Ok(false);
+    }
+    if let Some((agent, source)) = &managed {
+        super::super::agent_execution::registry(host)?
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .clear_quiescent_agent_launch(*agent, source)?;
+    }
+    let mut state = host.lock().unwrap_or_else(|p| p.into_inner());
+    if startup.owns_exit(&state) {
+        if let Some((agent, _)) = managed {
+            state.execution_startups.remove(&agent);
+        }
+        state.native_actor_startups.remove(&startup.source.id);
         state.inventory_changed();
     }
-    settled
+    Ok(true)
+}
+
+fn clear_uninstalled_startup(
+    host: &SharedHost,
+    context: &chat::protocol::ExecutionContext,
+) -> Result<bool, String> {
+    if !context.startup_ended_uninstalled() {
+        return Ok(false);
+    }
+    let identity = context
+        .retained_startup_identity()
+        .ok_or("Retained startup exit lost its exact helper identity")?;
+    super::super::agent_execution::registry(host)?
+        .lock()
+        .unwrap_or_else(|p| p.into_inner())
+        .forget_uninstalled_native_actor(&identity, context.startup_census_source().as_ref())?;
+    Ok(true)
+}
+
+pub(in crate::host) fn reconcile_startup_cleanup(
+    host: &SharedHost,
+    context: &chat::protocol::ExecutionContext,
+) -> Result<chat::protocol::LaunchOutcome, String> {
+    let outcome = context.reconcile_cleanup()?;
+    clear_uninstalled_startup(host, context)?;
+    Ok(outcome)
+}
+
+fn installed_source_for_exit(
+    host: &SharedHost,
+    startup: &Startup,
+    identity: &chat::runtime::ActorIdentity,
+    proof: &HostSessionProof,
+    committed: bool,
+) -> Result<Option<Session>, String> {
+    let (source, lineage) = match Handle::inspect_remote(&identity.record, proof.clone()) {
+        Ok(observation) if &observation.identity == identity && observation.state.installed => {
+            (observation.source, observation.previous_sources)
+        }
+        Ok(observation) if &observation.identity == identity && !committed => return Ok(None),
+        Ok(_) => return Err("Native shutdown cleanup lost its original retained actor".into()),
+        Err(_) if !committed => {
+            // A still-private helper can leave on EOF while we inspect it.
+            return Ok(None);
+        }
+        Err(error) => match Handle::inspect_retained_retirement(&identity.record, proof)? {
+            RetirementInspection::Verified(retired) if &retired.receipt().identity == identity => (
+                retired.receipt().source.clone(),
+                retired.receipt().previous_sources.clone(),
+            ),
+            _ => return Err(error),
+        },
+    };
+    if source != startup.source && !lineage.contains(&startup.source) {
+        return Err("Native shutdown cleanup lost its original retained source".into());
+    }
+    let state = host.lock().unwrap_or_else(|p| p.into_inner());
+    // A named start may have published its record before confirmation. Its
+    // record is already authenticated for the semantic cleanup path.
+    let source = state
+        .chats
+        .get(&source.id)
+        .filter(|record| record.handle.actor_identity().as_ref() == Some(identity))
+        .map_or(source, |record| record.session.clone());
+    Ok(Some(source))
 }
 
 /// Unit-only HostState fixtures intentionally exercise local transports without
@@ -1295,7 +1497,7 @@ pub(super) fn reconcile_startup_for_start(
             .map_err(|error| SetupError::Unavailable(error.message))?;
         (pending, cleanup)
     };
-    let outcome = prove_startup_cleanup(&pending.context).map_err(SetupError::Unavailable)?;
+    let outcome = prove_startup_cleanup(host, &pending.context).map_err(SetupError::Unavailable)?;
     if pending.owned_codex.is_some() && outcome == chat::protocol::LaunchOutcome::TeardownProved {
         // The original receipt may already be consumed. Leave its proof
         // available to Close until Retry actually publishes a replacement.
@@ -1331,7 +1533,7 @@ pub(super) fn prove_local_startup_closed(
         if !pending.matches(source) && !pending.matches(named) {
             return Err("The retained startup belongs to another exact descriptor".into());
         }
-        let outcome = prove_startup_cleanup(&pending.context)?;
+        let outcome = prove_startup_cleanup(host, &pending.context)?;
         return Ok(Some(ClosedStartup {
             startup: pending,
             outcome,
@@ -1341,9 +1543,10 @@ pub(super) fn prove_local_startup_closed(
 }
 
 fn prove_startup_cleanup(
+    host: &SharedHost,
     context: &chat::protocol::ExecutionContext,
 ) -> Result<chat::protocol::LaunchOutcome, String> {
-    match context.reconcile_cleanup()? {
+    match reconcile_startup_cleanup(host, context)? {
         outcome @ (chat::protocol::LaunchOutcome::NoProvider
         | chat::protocol::LaunchOutcome::TeardownProved) => Ok(outcome),
         chat::protocol::LaunchOutcome::Uncertain => Err(
@@ -1852,7 +2055,7 @@ fn enroll_pending_for_start(
     aliases: &[Session],
     scope: Result<&crate::account::scope::LaunchAccountScope, &str>,
     installed: bool,
-) -> Result<(), chat::protocol::SetupError> {
+) -> Result<Session, chat::protocol::SetupError> {
     use chat::protocol::SetupError;
     let registry =
         super::super::agent_execution::registry(host).map_err(SetupError::Unavailable)?;
@@ -1876,7 +2079,8 @@ fn enroll_pending_for_start(
     };
     registry
         .register_pending_native_actor_ownership(identity.instance, &identity.record, source, scope)
-        .map_err(SetupError::Unavailable)
+        .map_err(SetupError::Unavailable)?;
+    Ok(source.clone())
 }
 
 #[derive(Clone, Copy)]
@@ -1959,7 +2163,7 @@ pub(super) fn publish_authenticated_source_for_start(
         if inspection.identity != identity {
             return Err("Pending publication changed its exact authenticated actor".into());
         }
-        enroll_pending_for_start(
+        let census_source = enroll_pending_for_start(
             host,
             &inspection.identity,
             &inspection.source,
@@ -1970,6 +2174,18 @@ pub(super) fn publish_authenticated_source_for_start(
                 .map_err(String::as_str),
             inspection.state.installed,
         )?;
+        if let Some(pending) = host
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .native_actor_startups
+            .get(&source.id)
+        {
+            pending
+                .context
+                .remember_startup_census(&identity, census_source);
+        }
+        #[cfg(all(test, target_os = "linux"))]
+        startup_install_fixture::pause_before_commit(source.id);
         handle
             .commit_native_installation()
             .map_err(SetupError::Unavailable)?;
@@ -2434,7 +2650,7 @@ fn restore_actor_for_start(
         proof,
         owner.clone(),
         publish_snapshot,
-        replacing,
+        replacing.map_or(CloseAuthority::Source, CloseAuthority::Attachment),
     );
     if let Err(error) = &result {
         let console = publish_snapshot
@@ -2471,16 +2687,17 @@ fn restore_actor_inner(
     proof: &HostSessionProof,
     owner: crate::daemon::holder_registry::Record,
     publish_snapshot: bool,
-    replacing: Option<&super::CloseTarget>,
+    authority: CloseAuthority<'_>,
 ) -> Result<ServerResponse, chat::protocol::SetupError> {
     use chat::protocol::SetupError;
+    let replacing = authority.attachment();
     if owner.terminal != requested.id
         || requested.launch.provider != Provider::Claude
         || !Handle::is_remote_record(&owner)
     {
         return Err("The retained Claude actor identity changed during inspection".into());
     }
-    if host.lock().unwrap_or_else(|p| p.into_inner()).shutting_down {
+    if !authority.permits(&host.lock().unwrap_or_else(|p| p.into_inner())) {
         return Err(SetupError::Unavailable(
             "Daemon ownership changed before retained Claude registration; the provider remains owned by its holder".into(),
         ));
@@ -2493,6 +2710,7 @@ fn restore_actor_inner(
     if inspection.identity.record != owner
         || inspection.source.id != requested.id
         || inspection.source.launch.provider != Provider::Claude
+        || !authority.matches_actor(&inspection.identity)
     {
         return Err("The retained Claude actor identity changed during inspection".into());
     }
@@ -2739,7 +2957,7 @@ fn restore_actor_inner(
         }
         _ => false,
     };
-    if state.shutting_down || state.proof() != proof {
+    if !authority.permits(&state) || state.proof() != proof {
         return Err(SetupError::Unavailable("Daemon ownership changed before retained Claude registration; the provider remains owned by its holder".into()));
     }
     if replacing.is_none()
@@ -2940,6 +3158,99 @@ fn close_with_target(
     ending: Ending,
     detached: DetachedWork,
 ) -> Result<(), String> {
+    close_with_target_inner(
+        host,
+        requested,
+        discovered,
+        expected.map_or(CloseAuthority::Source, CloseAuthority::Attachment),
+        closing,
+        ending,
+        detached,
+    )
+}
+
+#[derive(Clone, Copy)]
+enum CloseAuthority<'a> {
+    Source,
+    Attachment(&'a super::CloseTarget),
+    Shutdown(&'a Startup, &'a chat::runtime::ActorIdentity),
+}
+
+impl<'a> CloseAuthority<'a> {
+    fn permits(self, state: &HostState) -> bool {
+        match self {
+            Self::Shutdown(startup, _) => startup.owns_exit(state),
+            _ => !state.shutting_down,
+        }
+    }
+
+    fn attachment(self) -> Option<&'a super::CloseTarget> {
+        match self {
+            Self::Attachment(target) => Some(target),
+            _ => None,
+        }
+    }
+
+    fn matches_actor(self, actual: &chat::runtime::ActorIdentity) -> bool {
+        match self {
+            Self::Shutdown(_, expected) => actual == expected,
+            _ => true,
+        }
+    }
+
+    fn stopped_predecessor(
+        self,
+        registry: &super::super::model::Registry,
+        terminal: &crate::model::TerminalSession,
+        source: &Session,
+    ) -> Result<bool, String> {
+        let Self::Shutdown(startup, _) = self else {
+            return Ok(false);
+        };
+        if startup
+            .source
+            .terminal
+            .as_deref()
+            .is_none_or(|source| !crate::agent_execution::same_terminal_process(source, terminal))
+            || !super::super::model::Registry::terminal_resumes_chat(terminal, source)
+        {
+            return Ok(false);
+        }
+        let Some(agent) = registry.agent_for_session(terminal.id)? else {
+            return Ok(false);
+        };
+        registry.agent_process_ended(agent.id)
+    }
+
+    fn require_current(self, host: &SharedHost, target: &super::CloseTarget) -> Result<(), String> {
+        if !matches!(self, Self::Shutdown(..)) {
+            return target.require_current(host).map_err(|error| error.message);
+        }
+        let state = host.lock().unwrap_or_else(|p| p.into_inner());
+        if self.permits(&state)
+            && !state.chat_handoffs.contains_key(&target.source.id)
+            && state
+                .chats
+                .get(&target.source.id)
+                .is_some_and(|record| target.matches(record))
+        {
+            Ok(())
+        } else {
+            Err("The exact shutdown attachment changed during retained cleanup".into())
+        }
+    }
+}
+
+fn close_with_target_inner(
+    host: &SharedHost,
+    requested: &Session,
+    discovered: Option<crate::daemon::holder_registry::Record>,
+    authority: CloseAuthority<'_>,
+    closing: Option<&super::capacity::Reservation>,
+    ending: Ending,
+    detached: DetachedWork,
+) -> Result<(), String> {
+    let expected = authority.attachment();
     struct Reservation {
         host: SharedHost,
         source: Session,
@@ -2953,9 +3264,9 @@ fn close_with_target(
             }
         }
     }
-    let proof = {
+    let (proof, predecessor) = {
         let mut state = host.lock().unwrap_or_else(|p| p.into_inner());
-        if state.shutting_down
+        if !authority.permits(&state)
             || closing.map_or_else(
                 || state.chat_spawning.contains_key(&requested.id),
                 |closing| !closing.holds(&state, requested.id),
@@ -2977,8 +3288,30 @@ fn close_with_target(
             state.chat_spawning.insert(requested.id, requested.clone());
             state.inventory_changed();
         }
-        state.proof().clone()
+        let passive_predecessor = if let CloseAuthority::Shutdown(startup, _) = authority {
+            state.chats.get(&requested.id).is_some_and(|record| {
+                !record.returning_terminal
+                    && !record.handle.owns_work()
+                    && record.handle.actor_identity().is_none()
+                    && (record.handle.is_completed() || record.handle.is_read_only_history())
+                    && record.session.proof.as_ref() == Some(state.proof())
+                    && record.session.terminal.is_none()
+                    && record.paired_terminal.is_none()
+                    && record.session.launch.provider == startup.requested.launch.provider
+                    && record.session.launch.recipe == startup.requested.launch.recipe
+                    && record.handle.session_id() == startup.requested.launch.session_id
+            })
+        } else {
+            false
+        };
+        let predecessor = if passive_predecessor {
+            state.remove_chat(requested.id)
+        } else {
+            None
+        };
+        (state.proof().clone(), predecessor)
     };
+    drop(predecessor);
     let _reservation = closing.is_none().then(|| Reservation {
         host: host.clone(),
         source: requested.clone(),
@@ -2992,7 +3325,9 @@ fn close_with_target(
         let exited = match cleanup_retirement(host, requested, &proof, discovered.as_ref())? {
             CleanupRetirement::Verified(verified) => {
                 require_retirement_scope(&verified, detached)?;
-                return close_verified_unattached(host, requested, &proof, verified, ending);
+                return close_verified_unattached(
+                    host, requested, &proof, verified, ending, authority,
+                );
             }
             CleanupRetirement::None => None,
             CleanupRetirement::ExitedUnproved => {
@@ -3032,7 +3367,12 @@ fn close_with_target(
                     .into(),
             );
         }
-        restore_actor(host, 0, requested, &proof, owner.clone(), false, None)?;
+        if matches!(authority, CloseAuthority::Shutdown(..)) {
+            restore_actor_inner(host, 0, requested, &proof, owner.clone(), false, authority)
+                .map_err(|error| error.to_string())?;
+        } else {
+            restore_actor(host, 0, requested, &proof, owner.clone(), false, None)?;
+        }
     }
     let (handle, source, paired, target) = {
         let state = host.lock().unwrap_or_else(|p| p.into_inner());
@@ -3049,9 +3389,10 @@ fn close_with_target(
             .handle
             .actor_identity()
             .ok_or("This descriptor belongs to another native runtime")?;
-        if discovered
-            .as_ref()
-            .is_some_and(|owner| *owner != identity.record)
+        if !authority.matches_actor(&identity)
+            || discovered
+                .as_ref()
+                .is_some_and(|owner| *owner != identity.record)
         {
             return Err(
                 "The discovered retained actor differs from the current exact owner".into(),
@@ -3177,7 +3518,9 @@ fn close_with_target(
                 }
                 super::settle_lost_execution(host, &actor, &proof)?;
                 let paired = paired.as_ref();
-                return remove_closed_resident(host, &proof, &source, &target, paired, ending);
+                return remove_closed_resident(
+                    host, &proof, &source, &target, paired, ending, authority,
+                );
             }
         };
     verify_close_ownership(
@@ -3195,9 +3538,22 @@ fn close_with_target(
             "The retained Claude pair has no exact close proof; no pair was released".into(),
         );
     }
+    let mut failed_handoff = false;
     for retained in &sources {
-        let crate::agent_execution::HostedSession::Chat(current) = retained else {
-            return Err("Retained execution ownership changed to another surface".into());
+        use crate::agent_execution::HostedSession;
+        let current = match retained {
+            HostedSession::Chat(current) => current,
+            HostedSession::Terminal(terminal)
+                if authority.stopped_predecessor(
+                    &registry.lock().unwrap_or_else(|p| p.into_inner()),
+                    terminal,
+                    &issued,
+                )? =>
+            {
+                failed_handoff = true;
+                continue;
+            }
+            _ => return Err("Retained execution ownership changed to another surface".into()),
         };
         if issued != *current && !lineage.contains(current) {
             return Err(
@@ -3212,34 +3568,37 @@ fn close_with_target(
                 .preflight_agent_retirement(retained)?;
         }
     }
-    target
-        .require_current(host)
-        .map_err(|error| error.message)?;
+    authority.require_current(host, &target)?;
     if retired.is_none() {
-        #[cfg(target_os = "macos")]
-        handle.decide_detached_work(detached);
+        if cfg!(target_os = "macos") || matches!(authority, CloseAuthority::Shutdown(..)) {
+            handle.decide_detached_work(detached);
+        }
         handle.close()?;
     }
-    target
-        .require_current(host)
-        .map_err(|error| error.message)?;
+    authority.require_current(host, &target)?;
     if let Some((terminal, worker)) = &paired {
         close_paired_worker(host, terminal, worker, &proof)?;
     }
-    target
-        .require_current(host)
-        .map_err(|error| error.message)?;
+    authority.require_current(host, &target)?;
     if let Some(verified) = retired {
         publish_verified_retirement(host, &handle, &source, verified)?;
+    } else if failed_handoff {
+        finish_failed_upgrade_restart(host, &handle, &source)?;
     } else {
         finish_close(host, &handle, &source)?;
     }
-    target
-        .require_current(host)
-        .map_err(|error| error.message)?;
+    authority.require_current(host, &target)?;
     // Keep the closed record retryable until durable process retirement succeeds.
     ending.end(host, &source)?;
-    remove_closed_resident(host, &proof, &source, &target, paired.as_ref(), ending)
+    remove_closed_resident(
+        host,
+        &proof,
+        &source,
+        &target,
+        paired.as_ref(),
+        ending,
+        authority,
+    )
 }
 
 /// Closes a retained actor's paired console through its own worker, unless
@@ -3302,6 +3661,7 @@ fn remove_closed_resident(
         crate::terminal::TerminalHandle,
     )>,
     ending: Ending,
+    authority: CloseAuthority<'_>,
 ) -> Result<(), String> {
     let removed = {
         let mut state = host.lock().unwrap_or_else(|p| p.into_inner());
@@ -3329,17 +3689,19 @@ fn remove_closed_resident(
         // Ordinary Close may finish a previously failed initialization too.
         // Clear only the startup captured by this fully retired attachment;
         // a replacement owner or an unproved teardown retains its reservation.
-        if removed.as_ref().is_some_and(|record| {
-            state
-                .native_actor_startups
-                .get(&source.id)
-                .is_some_and(|pending| {
-                    pending
-                        .failed_close
-                        .as_ref()
-                        .is_some_and(|failed| failed.matches(record))
-                })
-        }) {
+        if !matches!(authority, CloseAuthority::Shutdown(..))
+            && removed.as_ref().is_some_and(|record| {
+                state
+                    .native_actor_startups
+                    .get(&source.id)
+                    .is_some_and(|pending| {
+                        pending
+                            .failed_close
+                            .as_ref()
+                            .is_some_and(|failed| failed.matches(record))
+                    })
+            })
+        {
             state.native_actor_startups.remove(&source.id);
         }
         state.native_adoption_failures.clear(source.id);
@@ -3445,8 +3807,12 @@ fn close_verified_unattached(
     proof: &HostSessionProof,
     verified: VerifiedRetirement,
     ending: Ending,
+    authority: CloseAuthority<'_>,
 ) -> Result<(), String> {
     let receipt = verified.receipt();
+    if !authority.matches_actor(&receipt.identity) {
+        return Err("Retired cleanup changed its exact owner".into());
+    }
     verify_close_ownership(
         host,
         &receipt.identity,
@@ -3482,7 +3848,7 @@ fn close_verified_unattached(
     let pair =
         {
             let state = host.lock().unwrap_or_else(|p| p.into_inner());
-            if state.shutting_down
+            if !authority.permits(&state)
                 || state.proof() != proof
                 || state.chats.contains_key(&requested.id)
                 || state.chat_spawning.get(&requested.id) != Some(requested)
@@ -3509,8 +3875,19 @@ fn close_verified_unattached(
         .unwrap_or_else(|p| p.into_inner())
         .retained_agent_sources(requested.id)?;
     for retained in &aliases {
-        let crate::agent_execution::HostedSession::Chat(source) = retained else {
-            return Err("Retained cleanup execution changed to another surface".into());
+        use crate::agent_execution::HostedSession;
+        let source = match retained {
+            HostedSession::Chat(source) => source,
+            HostedSession::Terminal(terminal)
+                if authority.stopped_predecessor(
+                    &registry.lock().unwrap_or_else(|p| p.into_inner()),
+                    terminal,
+                    &receipt.source,
+                )? =>
+            {
+                continue;
+            }
+            _ => return Err("Retained cleanup execution changed to another surface".into()),
         };
         if source != &receipt.source && !receipt.previous_sources.contains(source) {
             return Err("Retained cleanup execution is outside the exact issued lineage".into());
@@ -3542,7 +3919,7 @@ fn close_verified_unattached(
     }
     {
         let mut state = host.lock().unwrap_or_else(|p| p.into_inner());
-        if state.shutting_down
+        if !authority.permits(&state)
             || state.proof() != proof
             || state.chats.contains_key(&requested.id)
             || state.chat_spawning.get(&requested.id) != Some(requested)

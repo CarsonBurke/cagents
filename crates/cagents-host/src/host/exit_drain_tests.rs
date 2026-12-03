@@ -205,8 +205,14 @@ pub(super) fn private_runtime_case(name: &str, case: Option<&str>) -> Option<Pat
         assert!(std::env::var_os(super::fixture_test::MATCHED_HELPER).is_some());
         fs::create_dir(root.join("home/.claude")).unwrap();
         fs::create_dir(root.join("project")).unwrap();
+        fs::create_dir(root.join("bin")).unwrap();
+        super::agent_execution::tests::install_claude(&root.join("bin/claude"));
         command
             .env("CAGENTS_RETAINED_ACTOR_FIXTURE", "1")
+            .env(
+                "PATH",
+                format!("{}:/usr/bin:/bin", root.join("bin").display()),
+            )
             .env("CLAUDE_CONFIG_DIR", root.join("home/.claude"));
     }
     let mut child = TestChild(command.spawn().unwrap());

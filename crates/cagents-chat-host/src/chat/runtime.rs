@@ -6688,6 +6688,6 @@ pub(crate) fn notification_frames_with_probe_for_test<R>(
 mod tests;
 
 /// Explicit retained-helper dispatch after Rust runtime initialization.
-pub fn run_retained_helper_if_requested() -> Option<Result<(), String>> {
+pub fn run_retained_helper_if_requested() -> Option<Result<std::process::ExitCode, String>> {
     retained_actor::transport::run_helper_if_requested()
 }

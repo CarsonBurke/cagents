@@ -301,22 +301,7 @@ enum StartupPath {
     WireReader,
 }
 
-fn pre_discovery_shutdown(path: StartupPath) {
-    if crate::retained_fixture::run_isolated() {
-        return;
-    }
-    let test_thread = thread::current();
-    let name = test_thread.name().unwrap();
-    let Some(root) = private_runtime_case(name, Some("retained-startup")) else {
-        return;
-    };
-    let paths = RuntimePaths::discover().unwrap();
-    assert_ne!(
-        std::env::temp_dir().canonicalize().unwrap(),
-        paths.directory
-    );
-    let (host, completed, running) = run_host();
-    let mut user = Rpc::connect(&paths.socket);
+fn transcript_gate(paths: &RuntimePaths) -> File {
     let gate_path = paths.directory.join("transcript-cache.lock");
     let gate = fs::OpenOptions::new()
         .read(true)
@@ -335,6 +320,457 @@ fn pre_discovery_shutdown(path: StartupPath) {
         unsafe { libc::flock(gate.as_raw_fd(), libc::LOCK_EX | libc::LOCK_NB) },
         0
     );
+    gate
+}
+
+#[test]
+fn ordinary_exit_reconciles_the_managed_dispatch_launch_after_reaping() {
+    managed_dispatch_shutdown(false);
+}
+
+#[test]
+fn ordinary_exit_releases_a_dispatch_already_waiting_for_startup_teardown() {
+    managed_dispatch_shutdown(true);
+}
+
+fn managed_dispatch_shutdown(already_waiting_for_cleanup: bool) {
+    use crate::agent_execution::{
+        Authority, Destination, Operation, Reply, Spec, State, Submit, Surface, Target,
+    };
+    use crate::{model::ProjectKind, workspace_model::ModelEdit};
+    if crate::retained_fixture::run_isolated() {
+        return;
+    }
+    let thread = thread::current();
+    let Some(root) = private_runtime_case(thread.name().unwrap(), Some("retained-startup")) else {
+        return;
+    };
+    let paths = RuntimePaths::discover().unwrap();
+    let (host, completion, running) = run_host();
+    let project = root.join("project");
+    let observation = Observation::install_for_directory(
+        project.clone(),
+        already_waiting_for_cleanup.then_some(Duration::from_millis(500)),
+    );
+    let gate = transcript_gate(&paths);
+    let registry = super::super::agent_execution::registry(&host).unwrap();
+    let store = {
+        let mut registry = registry.lock().unwrap();
+        registry
+            .apply(&ModelEdit::OpenProject {
+                repository: project.clone(),
+                name: "Fixture project".into(),
+                kind: ProjectKind::Folder,
+            })
+            .unwrap();
+        registry.path().to_owned()
+    };
+    let mut client = Rpc::connect(&paths.socket);
+    let ServerResponse::Agent(Reply::Accepted(accepted)) = client
+        .request(ClientRequest::Agent {
+            authority: Authority::default(),
+            operation: Operation::Submit(Submit {
+                name: None,
+                destination: Destination::New(Spec {
+                    provider: Provider::Claude,
+                    account: None,
+                    target: Target {
+                        repository: project.clone(),
+                        directory: project,
+                        placement: None,
+                    },
+                    surface: Surface::Chat,
+                    model: None,
+                    permission_mode: None,
+                    reasoning_effort: None,
+                }),
+                prompt: "Fixture prompt".into(),
+                idempotency_key: "fixture-launch".into(),
+            }),
+        })
+        .unwrap()
+    else {
+        panic!("managed dispatch was not accepted");
+    };
+    let Event::Spawned(helper) = observation.events.recv_timeout(EVENTUALLY).unwrap() else {
+        panic!("expected the actual retained startup helper");
+    };
+    let helper = helper.unwrap();
+    wait_for(|| blocked_at_gate(&helper, &gate).is_ok_and(|evidence| evidence.is_some()));
+    if already_waiting_for_cleanup {
+        observation
+            .waiting_for_cleanup
+            .recv_timeout(EVENTUALLY)
+            .unwrap();
+    }
+    assert!(
+        registry
+            .lock()
+            .unwrap()
+            .pending_agent_launch(accepted.agent.id)
+            .unwrap()
+            .is_some()
+    );
+    host.lock().unwrap().request_shutdown();
+    crate::daemon::wake();
+    wait_for(|| {
+        registry
+            .lock()
+            .unwrap()
+            .agent_run(accepted.run.id)
+            .unwrap()
+            .state
+            == State::Interrupted
+    });
+    assert!(HostLease::is_held(&paths).unwrap());
+    assert!(
+        registry
+            .lock()
+            .unwrap()
+            .pending_agent_launch(accepted.agent.id)
+            .unwrap()
+            .is_some()
+    );
+    assert!(matches!(
+        Rpc::connect(&paths.socket)
+            .request(ClientRequest::List)
+            .unwrap(),
+        ServerResponse::Listed { .. },
+    ));
+    drop(gate);
+    let Event::Reaped(status) = observation.events.recv_timeout(EVENTUALLY).unwrap() else {
+        panic!("expected the original helper's sole reaper");
+    };
+    assert_eq!(status.unwrap().code(), Some(73));
+    completion.recv_timeout(EVENTUALLY).unwrap().unwrap();
+    running.join().unwrap();
+    assert!(!HostLease::is_held(&paths).unwrap());
+    assert!(!root.join("spawns").exists());
+    let mut restart_proof = client.proof.clone();
+    restart_proof.host_incarnation = HostIncarnation::new("fixture-restart");
+    let mut restarted = HostState::new(restart_proof);
+    let store = model::Registry::at(&store).unwrap();
+    assert!(
+        store
+            .pending_agent_launch(accepted.agent.id)
+            .unwrap()
+            .is_none()
+    );
+    assert_eq!(
+        store.agent_run(accepted.run.id).unwrap().state,
+        State::Interrupted
+    );
+    restarted.install_model(store);
+    let restarted = Arc::new(state::HostLock::new(restarted));
+    assert!(
+        super::super::agent_execution::process(
+            &restarted,
+            Authority::default(),
+            Operation::Close(accepted.agent.id),
+        )
+        .is_ok()
+    );
+}
+
+#[test]
+fn ordinary_exit_retires_a_committed_actor_when_host_publication_failed() {
+    committed_startup_shutdown(StartupCut::Publication);
+}
+
+#[test]
+fn ordinary_exit_clears_the_native_census_after_private_install_is_cancelled() {
+    if crate::retained_fixture::run_isolated() {
+        return;
+    }
+    let thread = thread::current();
+    let Some(root) = private_runtime_case(thread.name().unwrap(), Some("retained-startup")) else {
+        return;
+    };
+    let paths = RuntimePaths::discover().unwrap();
+    let (host, completion, running) = run_host();
+    let mut client = Rpc::connect(&paths.socket);
+    let mut source = provider_chat::fresh_session(
+        Provider::Claude,
+        TerminalId::new(),
+        root.join("project"),
+        &crate::account::Account::system(Provider::Claude),
+    )
+    .unwrap();
+    source.proof = Some(client.proof.clone());
+    let observation = Observation::install(source.clone(), None);
+    let (arrived, release) =
+        super::super::chat::retained_actor::startup_install_fixture::arm(source.id);
+    let starting = thread::spawn(move || {
+        client.request(ClientRequest::ChatStart {
+            session: source,
+            source: None,
+            terminate_source: false,
+            execution_environment: Default::default(),
+        })
+    });
+    arrived.recv_timeout(EVENTUALLY).unwrap();
+    let context = observation.context.get().unwrap();
+    let identity = context.retained_startup_identity().unwrap();
+    let registry = super::super::agent_execution::registry(&host).unwrap();
+    assert!(
+        registry
+            .lock()
+            .unwrap()
+            .native_actor_ownership(identity.instance)
+            .unwrap()
+            .unwrap()
+            .is_pending()
+    );
+    host.lock().unwrap().request_shutdown();
+    crate::daemon::wake();
+    wait_for(|| context.startup_cancel_requested());
+    release.send(()).unwrap();
+    assert!(starting.join().unwrap().unwrap_err().retryable);
+    let Event::Spawned(helper) = observation.events.recv_timeout(EVENTUALLY).unwrap() else {
+        panic!("expected the exact private helper before commit");
+    };
+    let Event::Reaped(status) = observation.events.recv_timeout(EVENTUALLY).unwrap() else {
+        panic!("expected the original private helper's reaper");
+    };
+    assert_eq!(status.unwrap().code(), Some(73));
+    assert!(helper_exited(&helper.unwrap()));
+    completion.recv_timeout(EVENTUALLY).unwrap().unwrap();
+    running.join().unwrap();
+    assert!(
+        registry
+            .lock()
+            .unwrap()
+            .native_actor_ownership(identity.instance)
+            .unwrap()
+            .is_none()
+    );
+    assert!(!root.join("prompts").exists());
+}
+
+#[test]
+fn ordinary_exit_retires_a_committed_replacement_of_a_history_reader() {
+    committed_startup_shutdown(StartupCut::ReplacingHistory);
+}
+
+#[test]
+fn ordinary_exit_keeps_the_pending_named_actor_through_failed_retirement_writes() {
+    committed_startup_shutdown(StartupCut::AwaitingConfirmation);
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum StartupCut {
+    Publication,
+    ReplacingHistory,
+    AwaitingConfirmation,
+}
+
+fn committed_startup_shutdown(cut: StartupCut) {
+    use crate::chat::runtime::Handle;
+    if crate::retained_fixture::run_isolated() {
+        return;
+    }
+    let thread = thread::current();
+    let Some(root) = private_runtime_case(thread.name().unwrap(), Some("retained-startup")) else {
+        return;
+    };
+    let paths = RuntimePaths::discover().unwrap();
+    let (host, completion, running) = run_host();
+    let registry = super::super::agent_execution::registry(&host).unwrap();
+    let fault = rusqlite::Connection::open(registry.lock().unwrap().path()).unwrap();
+    fault
+        .execute_batch(
+            "CREATE TRIGGER reject_retirement BEFORE INSERT ON native_actor_retirements
+         BEGIN SELECT RAISE(ABORT, 'fixture retirement write refused'); END;",
+        )
+        .unwrap();
+    if cut != StartupCut::AwaitingConfirmation {
+        fault
+            .execute_batch(
+                "CREATE TRIGGER reject_publication BEFORE UPDATE ON native_actor_ownerships
+             BEGIN SELECT RAISE(ABORT, 'fixture post-commit publication refused'); END;",
+            )
+            .unwrap();
+    }
+    let proof = host.lock().unwrap().proof().clone();
+    let context = Arc::new(ExecutionContext::capture(&root.join("project")).unwrap());
+    let mut source = provider_chat::fresh_session(
+        Provider::Claude,
+        TerminalId::new(),
+        root.join("project"),
+        &crate::account::Account::system(Provider::Claude),
+    )
+    .unwrap();
+    source.proof = Some(proof.clone());
+    if cut != StartupCut::Publication {
+        let saved = "a65410e0-303d-4d4e-b446-6e943dd8ceaf";
+        source.launch.session_id = Some(saved.into());
+        let key: String = root
+            .join("project")
+            .to_str()
+            .unwrap()
+            .chars()
+            .map(|value| {
+                if value.is_ascii_alphanumeric() {
+                    value
+                } else {
+                    '-'
+                }
+            })
+            .collect();
+        let directory = root.join("home/.claude/projects").join(key);
+        fs::create_dir_all(&directory).unwrap();
+        fs::write(
+            directory.join(format!("{saved}.jsonl")),
+            format!(
+                "{}\n",
+                serde_json::json!({
+                    "type": "user",
+                    "uuid": "fixture-saved-message",
+                    "parentUuid": null,
+                    "sessionId": saved,
+                    "message": {"role": "user", "content": "Saved fixture message"},
+                })
+            ),
+        )
+        .unwrap();
+    }
+    if cut == StartupCut::ReplacingHistory {
+        assert!(matches!(
+            Rpc::connect(&paths.socket)
+                .request(ClientRequest::ChatAttach {
+                    session: source.clone()
+                })
+                .unwrap(),
+            ServerResponse::ChatAttached { .. },
+        ));
+        assert!(
+            host.lock().unwrap().chats[&source.id]
+                .handle
+                .is_read_only_history()
+        );
+    }
+    let observation = if cut == StartupCut::AwaitingConfirmation {
+        Observation::install_for_directory(root.join("project"), None)
+    } else {
+        Observation::install(source.clone(), Some(context.clone()))
+    };
+    let identity = if cut == StartupCut::AwaitingConfirmation {
+        let mut client = Rpc::connect(&paths.socket);
+        let requested = source.clone();
+        let starting = thread::spawn(move || {
+            client.request(ClientRequest::ChatStart {
+                session: requested,
+                source: None,
+                terminate_source: false,
+                execution_environment: Default::default(),
+            })
+        });
+        wait_for(|| {
+            let state = host.lock().unwrap();
+            state.chats.contains_key(&source.id)
+                && state.native_actor_startups.contains_key(&source.id)
+        });
+        let identity = observation
+            .context
+            .get()
+            .unwrap()
+            .retained_startup_identity()
+            .unwrap();
+        host.lock().unwrap().request_shutdown();
+        crate::daemon::wake();
+        assert!(starting.join().unwrap().unwrap_err().retryable);
+        identity
+    } else {
+        let refusal =
+            super::super::chat::start_execution(&host, 0, source.clone(), context.clone())
+                .unwrap_err();
+        assert!(
+            refusal
+                .message
+                .contains("fixture post-commit publication refused"),
+            "{}",
+            refusal.message
+        );
+        let identity = context.retained_startup_identity().unwrap();
+        assert!(
+            Handle::inspect_remote(&identity.record, proof)
+                .unwrap()
+                .state
+                .installed
+        );
+        assert_eq!(
+            host.lock().unwrap().chats.contains_key(&source.id),
+            cut == StartupCut::ReplacingHistory
+        );
+        host.lock().unwrap().request_shutdown();
+        crate::daemon::wake();
+        identity
+    };
+    let context = observation.context.get().unwrap();
+    let Event::Spawned(helper) = observation.events.recv_timeout(EVENTUALLY).unwrap() else {
+        panic!("expected the originally committed helper");
+    };
+    let helper = helper.unwrap();
+    let Event::Reaped(status) = observation.events.recv_timeout(EVENTUALLY).unwrap() else {
+        panic!("expected semantic close to retire that helper");
+    };
+    assert_eq!(status.unwrap().code(), Some(74));
+    assert!(helper_exited(&helper));
+    assert!(!identity.record.root.is_current());
+    assert!(HostLease::is_held(&paths).unwrap());
+    assert!(matches!(
+        completion.try_recv(),
+        Err(mpsc::TryRecvError::Empty)
+    ));
+    assert!(host.lock().unwrap().native_actor_startups[&source.id].matches_owner(&source, context));
+    assert!(matches!(
+        Rpc::connect(&paths.socket)
+            .request(ClientRequest::List)
+            .unwrap(),
+        ServerResponse::Listed { .. },
+    ));
+    assert!(
+        registry
+            .lock()
+            .unwrap()
+            .native_actor_retirement(identity.instance)
+            .unwrap()
+            .is_none()
+    );
+    fault
+        .execute_batch("DROP TRIGGER reject_retirement;")
+        .unwrap();
+    completion.recv_timeout(EVENTUALLY).unwrap().unwrap();
+    running.join().unwrap();
+    assert!(!HostLease::is_held(&paths).unwrap());
+    assert!(
+        registry
+            .lock()
+            .unwrap()
+            .native_actor_retirement(identity.instance)
+            .unwrap()
+            .is_some()
+    );
+    assert!(!root.join("prompts").exists());
+}
+
+fn pre_discovery_shutdown(path: StartupPath) {
+    if crate::retained_fixture::run_isolated() {
+        return;
+    }
+    let test_thread = thread::current();
+    let name = test_thread.name().unwrap();
+    let Some(root) = private_runtime_case(name, Some("retained-startup")) else {
+        return;
+    };
+    let paths = RuntimePaths::discover().unwrap();
+    assert_ne!(
+        std::env::temp_dir().canonicalize().unwrap(),
+        paths.directory
+    );
+    let (host, completed, running) = run_host();
+    let mut user = Rpc::connect(&paths.socket);
+    let gate = transcript_gate(&paths);
 
     let mut source = provider_chat::fresh_session(
         Provider::Claude,
@@ -533,7 +969,13 @@ fn pre_discovery_shutdown(path: StartupPath) {
                 "Observed BEFORE failure-only cleanup, while original gate held: {snapshot:?}"
             );
         }
-        startup.begin_failure_cleanup().unwrap();
+        if !startup
+            .context
+            .get()
+            .is_some_and(|context| context.startup_cancel_requested())
+        {
+            startup.begin_failure_cleanup().unwrap();
+        }
     }
     // Even a failing baseline MUST cancel and observe the ORIGINAL caller's
     // Err while the helper is still blocked, before allowing it past preflight.
