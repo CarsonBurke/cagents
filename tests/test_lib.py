@@ -354,7 +354,9 @@ class TestLib(unittest.TestCase):
                            "ui-settings": "cagents-ui-settings", "ui-transcript": "cagents-ui-transcript", "browser": "cagents-ui"}.get(lane, "cagents")
                 options = ["--locked", "--no-default-features", "--manifest-path",
                            str(self.root / "Cargo.toml"), "--package", package, "--lib"]
-                options += {"shared-host": ["--features", "host"],
+                options += {"ui-kit": ["--features", "default,test-support,tokio/signal,cagents-window-store/test-support"],
+                            "ui-transcript": ["--features", "default,test-support"],
+                            "shared-host": ["--features", "host"],
                             "shared-ui": ["--features", "ui"],
                             "storage-host": ["--features", "host"],
                             "storage-ui": ["--features", "ui"],

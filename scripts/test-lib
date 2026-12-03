@@ -50,9 +50,12 @@ LANES = {
     "ui": ("cagents-ui", ROOT / "crates/cagents-ui/Cargo.toml", ()),
     "ui-accounts": ("cagents-ui-accounts", ROOT / "crates/cagents-ui-accounts/Cargo.toml", ()),
     "ui-composer": ("cagents-ui-composer", ROOT / "crates/cagents-ui-composer/Cargo.toml", ()),
-    "ui-kit": ("cagents-ui-kit", ROOT / "crates/cagents-ui-kit/Cargo.toml", ()),
+    # Match the full UI lane's test graph for the kit and transcript harnesses.
+    "ui-kit": ("cagents-ui-kit", ROOT / "crates/cagents-ui-kit/Cargo.toml",
+               ("--features", "default,test-support,tokio/signal,cagents-window-store/test-support")),
     "ui-settings": ("cagents-ui-settings", ROOT / "crates/cagents-ui-settings/Cargo.toml", ()),
-    "ui-transcript": ("cagents-ui-transcript", ROOT / "crates/cagents-ui-transcript/Cargo.toml", ()),
+    "ui-transcript": ("cagents-ui-transcript", ROOT / "crates/cagents-ui-transcript/Cargo.toml",
+                      ("--features", "default,test-support")),
     "browser": ("cagents-ui", ROOT / "crates/cagents-ui/Cargo.toml",
                 ("--features", "browser-protocol-fixture")),
 }
