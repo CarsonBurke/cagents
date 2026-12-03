@@ -825,10 +825,10 @@ fn only_a_canonical_top_level_is_inspected() {
 
 #[test]
 fn git_before_2_40_is_unsupported() {
-    assert!(analysis::supported("git version 2.40.0"));
-    assert!(analysis::supported("git version 3.0.1.windows.1"));
-    assert!(!analysis::supported("git version 2.39.5 (Apple Git-154)"));
-    assert!(!analysis::supported("not git"));
+    assert!(super::supported("git version 2.40.0"));
+    assert!(super::supported("git version 3.0.1.windows.1"));
+    assert!(!super::supported("git version 2.39.5 (Apple Git-154)"));
+    assert!(!super::supported("not git"));
 }
 
 #[test]
@@ -1119,7 +1119,7 @@ fn a_mount_inside_the_worktree_blocks() {
 
     // A bind mount of the same file system has the same device; only its
     // mount, which kernels report since 5.8, tells it apart.
-    if analysis::filesystem(&fixture.worktree)
+    if super::filesystem(&fixture.worktree)
         .unwrap()
         .is_none_or(|(_, _, mount)| mount.is_none())
     {
@@ -1335,7 +1335,7 @@ fn non_utf8_branch_inspection_refuses_lossy_fences() {
 fn darwin_mount_identity_separates_volumes() {
     let fixture = Fixture::new();
     let mount = |path: &Path| {
-        analysis::filesystem(path)
+        super::filesystem(path)
             .unwrap()
             .and_then(|(_, _, mount)| mount)
             .expect("Darwin reports every file system's identity")
@@ -1344,7 +1344,7 @@ fn darwin_mount_identity_separates_volumes() {
     assert_eq!(worktree, mount(&fixture.repository));
     assert_ne!(worktree, mount(Path::new("/dev")));
     assert!(
-        analysis::filesystem(&fixture.worktree.join("absent"))
+        super::filesystem(&fixture.worktree.join("absent"))
             .unwrap()
             .is_none()
     );
