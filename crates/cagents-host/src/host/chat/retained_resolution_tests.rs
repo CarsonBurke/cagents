@@ -1,7 +1,9 @@
 //! Actual registered-client Resolve -> Attach over an execed retained helper.
 //! Source-only until admitted with a matched CAGENTS_TEST_RETAINED_ACTOR_HELPER.
 use super::*;
-use crate::daemon::holder_registry::Record as HolderRecord;
+use crate::{
+    daemon::holder_registry::Record as HolderRecord, host::fixture_test, process::CommandSpec,
+};
 use std::{
     fs,
     path::{Path, PathBuf},
@@ -69,75 +71,31 @@ pub(super) fn isolated() -> Option<PathBuf> {
             std::env::var_os("CAGENTS_HOLDER_ROOT").unwrap(),
         ));
     }
-    let root = tempfile::tempdir_in("/var/tmp").unwrap();
-    let path = root.path().canonicalize().unwrap();
-    for child in [
-        "home/.claude",
-        "run",
-        "data",
-        "config",
-        "cache",
-        "bin",
-        "project",
-    ] {
-        fs::create_dir_all(path.join(child)).unwrap();
+    let directory = fixture_test::root(".tmp", Path::new("/var/tmp"));
+    let root = directory.path();
+    for child in ["home/.claude", "bin", "project"] {
+        fs::create_dir_all(root.join(child)).unwrap();
     }
-    let stdout = path.join("test.stdout");
-    let stderr = path.join("test.stderr");
-    let mut child = std::process::Command::new(std::env::current_exe().unwrap())
-        .args(["--exact", &test, "--nocapture"])
-        .env_clear()
-        .envs(crate::retained_fixture::owner_env())
-        .envs(
-            std::env::var_os(crate::agent_execution::AUTHORITY_ENV)
-                .map(|authority| (crate::agent_execution::AUTHORITY_ENV, authority)),
-        )
+    let command = fixture_test::exact(CommandSpec::new(std::env::current_exe().unwrap()), &test);
+    let command = fixture_test::retain_env(command, fixture_test::RETAINED_ENV);
+    let command = fixture_test::private_paths(command, root, &root.join("run"))
         .env(MODE, &test)
         .env(
-            "CAGENTS_TEST_RETAINED_ACTOR_HELPER",
+            fixture_test::MATCHED_HELPER,
             retained_actor_tests::retained_helper_executable(),
         )
         .env("CAGENTS_RETAINED_ACTOR_FIXTURE", "1")
-        .env("CAGENTS_HOLDER_ROOT", &path)
-        .env("HOME", path.join("home"))
-        .env("CLAUDE_CONFIG_DIR", path.join("home/.claude"))
-        .env("XDG_RUNTIME_DIR", path.join("run"))
-        .env("XDG_DATA_HOME", path.join("data"))
-        .env("XDG_CONFIG_HOME", path.join("config"))
-        .env("XDG_CACHE_HOME", path.join("cache"))
+        .env("CAGENTS_HOLDER_ROOT", root)
+        .env("CLAUDE_CONFIG_DIR", root.join("home/.claude"))
         .env(
             "PATH",
-            format!("{}:/usr/bin:/bin", path.join("bin").display()),
+            format!("{}:/usr/bin:/bin", root.join("bin").display()),
         )
-        .stdout(fs::File::create(&stdout).unwrap())
-        .stderr(fs::File::create(&stderr).unwrap())
-        .spawn()
-        .unwrap();
-    let deadline = Instant::now() + Duration::from_secs(90);
-    let status = loop {
-        if let Some(status) = child.try_wait().unwrap() {
-            break Some(status);
-        }
-        if Instant::now() >= deadline {
-            child.kill().unwrap();
-            child.wait().unwrap();
-            break None;
-        }
-        thread::sleep(Duration::from_millis(10));
-    };
-    cleanup_discoveries(&path.join("run"));
-    let output = fs::read_to_string(stdout).unwrap();
-    let outcome = match status {
-        Some(status) if status.success() && output.contains("test result: ok. 1 passed") => {
-            return None;
-        }
-        Some(status) => format!("did not pass its selected test ({status})"),
-        None => "was killed at its 90-second deadline".to_owned(),
-    };
-    panic!(
-        "retained Claude fixture {test} {outcome}\n--- its stdout ---\n{output}\n--- its stderr ---\n{}",
-        fs::read_to_string(stderr).unwrap()
-    );
+        .timeout(Duration::from_secs(90));
+    let output = fixture_test::run_logged(&command, root, "test.stdout", "test.stderr");
+    cleanup_discoveries(&root.join("run"));
+    output.assert_passed(&command);
+    None
 }
 
 struct Fixture {
@@ -838,6 +796,71 @@ fn real_retained_update_readiness_settles_once_the_actor_applies_recorded_output
         "the actor did not apply the completed third frame",
     );
     assert_eq!(readiness(), Ok(chat::runtime::UpdateReadiness::Busy));
+    fs::write(fixture.root.join("lease-third-frame-release"), b"finish").unwrap();
+    wait(
+        || fixture.root.join("provider-done").exists(),
+        "the held turn did not finish",
+    );
+}
+
+/// A provider still taking in output it accepted, as the last output of a
+/// turn an update just interrupted, makes the confirmed preparation busy
+/// rather than refused: nothing is prepared, and the update asks again once
+/// it settles (#5767).
+#[test]
+#[cfg_attr(
+    target_os = "macos",
+    ignore = "the retained fixture adopts escaped descendants as a subreaper, which Darwin lacks (#4045)"
+)]
+fn a_confirmed_preparation_is_busy_while_a_provider_settles_accepted_output() {
+    if crate::retained_fixture::run_isolated() {
+        return;
+    }
+    let Some(root) = isolated() else { return };
+    let fixture = Fixture::with_provider(root, Some(SPLIT_THIRD_FRAME));
+    let reviewed = super::super::state::update::inspect(
+        &fixture.host,
+        crate::update::impact::Policy::WhenIdle,
+        false,
+    )
+    .unwrap();
+    assert!(reviewed.ready(), "{reviewed:?}");
+    fixture.prompt_held_turn();
+    wait(
+        || {
+            fixture.provider_recorded_third_frame()
+                && fixture.handle().check_update_readiness()
+                    == Ok(chat::runtime::UpdateReadiness::Unready)
+        },
+        "the actor never held the provider's partial third frame",
+    );
+    let confirmed = super::super::state::update::inspect(
+        &fixture.host,
+        crate::update::impact::Policy::WhenIdle,
+        false,
+    )
+    .unwrap();
+    let prepare = |impact| {
+        super::super::client::process_request(
+            &fixture.host,
+            0,
+            ClientRequest::PrepareConfirmedUpgrade {
+                impact,
+                relaunch_agents: false,
+            },
+        )
+        .unwrap_err()
+    };
+    // Settling does not cover a change the person did not confirm.
+    let mut changed = confirmed.clone();
+    changed.sessions[0].identity.push_str(" replaced");
+    assert_eq!(prepare(changed).code, ProtocolErrorCode::InvalidRequest);
+    assert_eq!(
+        prepare(confirmed),
+        ProtocolError::daemon_busy(),
+        "a settling provider refused the preparation"
+    );
+    fs::write(fixture.root.join("third-frame-rest"), b"rest").unwrap();
     fs::write(fixture.root.join("lease-third-frame-release"), b"finish").unwrap();
     wait(
         || fixture.root.join("provider-done").exists(),

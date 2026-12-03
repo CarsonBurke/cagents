@@ -72,7 +72,9 @@ fi
 mkdir -p "$out"
 printf 'archive\n' > "$out/cagents-0.2.4-x86_64-unknown-linux-gnu.tar.gz"
 if [[ -e $PREBUILD_FIXTURE/other-commit ]]; then ref=0000000000000000000000000000000000000000; fi
-printf '{"version": "0.2.4", "source_commit": "%s", "protocol": 9}\n' "$ref" > "$out/release-metadata.json"
+printf '{"version":"0.2.4","source_commit":"%s","protocol":9,"assets":{"cagents-0.2.4-x86_64-unknown-linux-gnu.tar.gz":{"size":8}}}\n' "$ref" > "$out/release-metadata.json"
+if [[ -e $PREBUILD_FIXTURE/missing-asset ]]; then rm "$out/cagents-0.2.4-x86_64-unknown-linux-gnu.tar.gz"; fi
+exit 0
 """
 
 
@@ -271,7 +273,7 @@ class Prebuild(unittest.TestCase):
         for sha in speculative:
             self.compiled(sha)
             self.assertEqual(self.run_once(keep=2), 0)
-        self.assertEqual([entry.name for entry in self.store.kept()], [speculative[-1], passing])
+        self.assertEqual([path.name for path, _ in self.store.kept()], [speculative[-1], passing])
         self.verdict(speculative[-1], False)
         self.assertEqual(self.run_once(keep=2), 0)
         self.assertEqual([build[0] for build in self.builds()], [passing, *speculative])
@@ -361,6 +363,62 @@ class Prebuild(unittest.TestCase):
         # The second failure is final.
         self.assertEqual(len(self.builds()), 2)
 
+    def test_idle_maintenance_trims_only_owned_failure_logs(self):
+        self.store.prepare()
+        self.verdict(self.first, True)
+        verdict = self.sentinel / "verdicts" / f"{self.first}.json"
+        now = time.time()
+
+        def failed_log(digit, size, age):
+            log = self.store.failures / f"{digit * 40}.log"
+            log.write_bytes(b"x" * size)
+            os.utime(log, (now - age, now - age))
+            return log
+
+        expired = failed_log("0", 1, prebuild.FAILURE_LOG_SECONDS + 1)
+        failure_record = expired.with_suffix(".json")
+        failure_record.write_text('{"attempts": 2, "log_tail": "details"}\n')
+        over_count = failed_log("1", 0, 40)
+        over_budget = failed_log("2", 5, 15)
+        recent = failed_log("3", 3, 20)
+        newest = failed_log("4", 3, 10)
+        outside = self.root / "outside.log"
+        outside.write_text("outside log")
+        symlink = self.store.failures / ("5" * 40 + ".log")
+        symlink.symlink_to(outside)
+        hardlink = self.store.failures / ("6" * 40 + ".log")
+        hardlink.hardlink_to(outside)
+        unrelated = self.store.failures / "notes.log"
+        unrelated.write_text("operator notes")
+
+        with patch.multiple(prebuild, FAILURE_LOG_BYTES=7, FAILURE_LOG_COUNT=2):
+            self.assertEqual(self.run_once(), 0)
+        self.assertEqual(self.builds(), [])
+        self.assertFalse(expired.exists())
+        self.assertFalse(over_budget.exists())
+        self.assertFalse(over_count.exists())
+        self.assertEqual(recent.read_bytes(), b"xxx")
+        self.assertEqual(newest.read_bytes(), b"xxx")
+        self.assertEqual(json.loads(failure_record.read_text()), {"attempts": 2, "log_tail": "details"})
+        self.assertEqual(json.loads(verdict.read_text()), {"sha": self.first, "passed": True})
+        self.assertEqual(symlink.readlink(), outside)
+        self.assertEqual(hardlink.stat().st_ino, outside.stat().st_ino)
+        self.assertEqual(outside.read_text(), "outside log")
+        self.assertEqual(unrelated.read_text(), "operator notes")
+
+    def test_a_failure_over_the_budget_keeps_a_bounded_unicode_tail_and_retry_state(self):
+        self.store.prepare()
+        build_log = self.root / "build.log"
+        tail = "\U0001f642" * prebuild.FAILURE_TAIL_CHARACTERS
+        build_log.write_bytes(b"older output\n" + tail.encode())
+        with patch.object(prebuild, "FAILURE_LOG_BYTES", 128):
+            self.store.fail(self.first, "build failed", build_log)
+        failure = self.store.failure(self.first)
+        self.assertEqual(failure["log_tail"], tail)
+        self.assertEqual(failure["attempts"], 1)
+        self.assertEqual(self.store.final_failure(self.first), failure)
+        self.assertFalse((self.store.failures / f"{self.first}.log").exists())
+
     def test_a_bundle_naming_another_commit_is_a_failure_not_a_bundle(self):
         self.compiled(self.first)
         (self.root / "other-commit").touch()
@@ -369,15 +427,117 @@ class Prebuild(unittest.TestCase):
         self.assertFalse(self.store.bundle(self.first).exists())
         self.assertEqual(list(self.store.bundles.glob(".*.partial")), [])
 
+    def test_successful_builder_without_a_listed_asset_does_not_publish_a_bundle(self):
+        self.compiled(self.first)
+        (self.root / "missing-asset").touch()
+        self.assertEqual(self.run_once(), 0)
+        self.assertFalse(self.store.bundle(self.first).exists())
+        self.assertIn("missing release assets", self.store.failure(self.first)["status"])
+
+    def test_incomplete_cached_bundles_are_hidden_and_can_be_requested_again(self):
+        self.compiled(self.first)
+        self.assertEqual(self.run_once(), 0)
+        bundle = self.store.bundle(self.first)
+        archive = bundle / "dist/cagents-0.2.4-x86_64-unknown-linux-gnu.tar.gz"
+        receipt = bundle / "bundle.json"
+        arguments = [PROGRAM_PATH, "--repository", str(self.repository), "--store", str(self.store.root),
+                     "--sentinel-state", str(self.sentinel)]
+        for damage in ("missing", "truncated", "unreadable receipt"):
+            with self.subTest(damage=damage):
+                if damage == "missing":
+                    archive.unlink()
+                elif damage == "truncated":
+                    archive.write_bytes(b"short")
+                else:
+                    receipt.write_text("[")
+                with patch.object(sys, "argv", [*arguments, "status", "--json"]), \
+                        contextlib.redirect_stdout(io.StringIO()) as output:
+                    self.assertEqual(prebuild.main(), 0)
+                self.assertEqual(json.loads(output.getvalue())["bundles"], [])
+                with patch.object(sys, "argv", [*arguments, "pin", self.first]):
+                    self.assertEqual(prebuild.main(), 1)
+                with patch.object(sys, "argv", [*arguments, "wait", self.first, "--timeout", "0"]):
+                    self.assertEqual(prebuild.main(), 124)
+                with patch.object(sys, "argv", [*arguments, "request", self.first]):
+                    self.assertEqual(prebuild.main(), 0)
+                self.assertEqual(self.store.requested(), [self.first])
+                self.assertEqual(self.run_once(), 0)
+                with patch.object(sys, "argv", [*arguments, "wait", self.first, "--timeout", "0"]):
+                    self.assertEqual(prebuild.main(), 0)
+                self.assertEqual(archive.read_bytes(), b"archive\n")
+        self.assertEqual([build[2] for build in self.builds()], ["1", "normal", "normal", "normal"])
+
+    def test_an_existing_pin_defers_repair_without_blocking_other_requests(self):
+        self.compiled(self.first)
+        self.assertEqual(self.run_once(), 0)
+        second = self.commit("another request")
+        bundle = self.store.bundle(self.first)
+        arguments = [PROGRAM_PATH, "--repository", str(self.repository), "--store", str(self.store.root),
+                     "--sentinel-state", str(self.sentinel)]
+        with patch.object(sys, "argv", [*arguments, "pin", self.first]):
+            self.assertEqual(prebuild.main(), 0)
+        (bundle / "dist/release-metadata.json").unlink()
+        for sha in (self.first, second):
+            with patch.object(sys, "argv", [*arguments, "request", sha]):
+                self.assertEqual(prebuild.main(), 0)
+        self.assertEqual(self.run_once(), 0)
+        self.assertTrue((bundle / "pinned").exists())
+        self.assertEqual(self.store.requested(), [self.first])
+        self.assertEqual([build[1] for build in self.builds()], [self.first, second])
+        with patch.object(sys, "argv", [*arguments, "unpin", self.first]):
+            self.assertEqual(prebuild.main(), 0)
+        self.assertEqual(self.run_once(), 0)
+        self.assertTrue(self.store.built(self.first))
+        self.assertEqual([build[1] for build in self.builds()], [self.first, second, self.first])
+
     def test_an_incomplete_bundle_a_crash_left_is_replaced_and_stale_cache_runs_cleared(self):
         self.compiled(self.first)
         self.store.prepare()
         (self.store.bundle(self.first) / "dist").mkdir(parents=True)
-        (self.cache / "run.left").mkdir(parents=True)
-        (self.cache / ".lock").touch()
+        self.cache.mkdir(mode=0o700)
+        (self.cache / ".cagents-release-cache").write_text(
+            "cagents-local-release-v1 ubuntu-22.04.5 amd64 rust-1.93.0 zig-0.17.1 "
+            "242cd8898b33ea806ef5f13b1076ed7c76f9f989d18384452f7166692438ff1a\n"
+        )
+        stale = self.cache / "run.ABC123"
+        stale.mkdir(mode=0o700)
+        (stale / "dist").mkdir()
+        unrelated = self.cache / "run.left"
+        unrelated.mkdir()
         self.assertEqual(self.run_once(), 0)
         self.assertTrue(self.store.built(self.first))
-        self.assertFalse((self.cache / "run.left").exists())
+        self.assertFalse(stale.exists())
+        self.assertTrue(unrelated.is_dir())
+
+    def test_historical_builder_recovers_pending_cache_identities(self):
+        # This checkout has the earlier build-cache helper. Its builder and
+        # smoke preparation require a published identity for a nonempty cache.
+        (self.repository / "scripts/release-build-cache").write_text("# Historical helper\n")
+        require_published = """\
+[[ -s $CAGENTS_RELEASE_CACHE/.cagents-release-cache ]]
+[[ ! -e $CAGENTS_RELEASE_CACHE/.cagents-release-cache.pending ]]
+[[ -s $CAGENTS_RELEASE_SMOKE_CACHE/.cagents-release-smoke-cache ]]
+[[ ! -e $CAGENTS_RELEASE_SMOKE_CACHE/.cagents-release-smoke-cache.pending ]]
+"""
+        (self.repository / "scripts/build-release-linux").write_text(
+            BUILDER.replace("set -euo pipefail\n", "set -euo pipefail\n" + require_published, 1))
+        historical = self.commit("historical builder and smoke preparation")
+
+        self.cache = Path(f"cache-{historical[:12]}")
+        checkout = prebuild.prepare_checkout(self.repository, historical)
+        build_marker = checkout / self.cache / ".cagents-release-cache"
+        smoke_marker = prebuild.SMOKE_CACHE / ".cagents-release-smoke-cache"
+        for marker, prefix in ((build_marker, "cagents-local-release-v1"),
+                               (smoke_marker, "cagents-release-smoke-v5")):
+            marker.parent.mkdir(mode=0o700)
+            (marker.parent / ".lock").touch(mode=0o600)
+            pending = marker.with_name(f"{marker.name}.pending")
+            pending.touch(mode=0o600)
+            pending.write_text(prefix)
+
+        self.compiled(historical)
+        self.assertEqual(self.run_once(), 0)
+        self.assertTrue(self.store.built(historical))
 
     def test_it_does_not_start_while_memory_is_short_or_under_pressure_or_a_build_waits(self):
         self.compiled(self.first)
@@ -552,12 +712,11 @@ class Prebuild(unittest.TestCase):
     def test_only_a_bundle_of_the_targets_history_holds_off_starvation(self):
         old = self.old_commit("old", 3)
         side = self.commit("side")
+        self.compiled(side)
+        self.assertEqual(self.run_once(), 0)
+        self.assertTrue(self.store.built(side))
         self.git("reset", "-q", "--hard", old)
         self.compiled(old)
-        self.store.prepare()
-        (self.store.bundle(side)).mkdir()
-        (self.store.bundle(side) / "bundle.json").write_text(json.dumps(
-            {"sha": side, "version": "0.2.4", "protocol": 9, "built_at": time.time(), "bytes": 1}))
         self.assertEqual(self.run_once(), 0)
         self.assertEqual(self.builds()[-1][2:4], ["normal", "unbounded"])
 
@@ -663,13 +822,13 @@ class Prebuild(unittest.TestCase):
         pinned.touch()
         self.compiled(commits[-1])
         self.assertEqual(self.run_once(keep=2), 0)
-        self.assertEqual(sorted(path.name for path in self.store.kept()),
+        self.assertEqual(sorted(path.name for path, _ in self.store.kept()),
                          sorted([commits[0], commits[3], commits[4]]))
         # A pin lapses after a day.
         old = time.time() - prebuild.PIN_SECONDS - 1
         os.utime(pinned, (old, old))
         self.assertEqual(self.run_once(keep=2), 0)
-        self.assertEqual(sorted(path.name for path in self.store.kept()), sorted(commits[3:]))
+        self.assertEqual(sorted(path.name for path, _ in self.store.kept()), sorted(commits[3:]))
 
     def test_requests_build_in_order_and_one_already_bundled_is_not_requested(self):
         second = self.commit("second")
@@ -761,9 +920,13 @@ class Prebuild(unittest.TestCase):
     def test_another_run_holding_the_store_leaves_it_alone(self):
         self.compiled(self.first)
         self.store.prepare()
+        log = self.store.failures / f"{self.first}.log"
+        log.write_text("complete log")
+        os.utime(log, (0, 0))
         with (self.store.root / "lock").open("a") as lock:
             fcntl.flock(lock, fcntl.LOCK_EX)
             self.assertEqual(self.run_once(), 0)
+        self.assertEqual(log.read_text(), "complete log")
         self.assertEqual(self.builds(), [])
 
     def test_wait_reports_a_bundle_or_a_failure(self):
@@ -771,8 +934,18 @@ class Prebuild(unittest.TestCase):
         (self.root / "fail").touch()
         self.run_once()
         arguments = [PROGRAM_PATH, "--repository", str(self.repository), "--store", str(self.store.root)]
-        with patch.object(sys, "argv", [*arguments, "wait", self.first]):
-            self.assertEqual(prebuild.main(), 1)
+        log = self.store.failures / f"{self.first}.log"
+        for full_log_available in (True, False):
+            if not full_log_available:
+                os.utime(log, (0, 0))
+                self.assertEqual(self.run_once(), 0)
+                self.assertFalse(log.exists())
+            with patch.object(sys, "argv", [*arguments, "wait", self.first]), \
+                    contextlib.redirect_stdout(io.StringIO()) as output:
+                self.assertEqual(prebuild.main(), 1)
+            self.assertIn(str(log.with_suffix(".json")), output.getvalue())
+            self.assertEqual(str(log) in output.getvalue(), full_log_available)
+            self.assertIn("the build broke", self.store.failure(self.first)["log_tail"])
         # A request clears the failure, to build it again.
         (self.root / "fail").unlink()
         with patch.object(sys, "argv", [*arguments, "request", self.first]):

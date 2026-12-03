@@ -7,9 +7,11 @@
     "dev": "vite",
     "build": "npm test && vite build",
     "test": "node --test",
-    "preview": "vite preview"
+    "preview": "vite preview",
+    "og-images": "node scripts/og-images.mjs"
   },
   "devDependencies": {
+    "playwright-core": "^1.65.1",
     "vite": "^8.2.2"
   }
 }

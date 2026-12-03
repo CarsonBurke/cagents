@@ -639,7 +639,7 @@ fn watching_before_snapshot_cannot_lose_a_concurrent_execution_writer_edge() {
     let applied = applied.unwrap();
     delivery.close_after_drain();
     let edges = std::iter::from_fn(|| delivery.pop())
-        .filter_map(|envelope| match envelope.message {
+        .filter_map(|envelope| match envelope.into_message() {
             ServerMessage::WorkspaceModelEdited { sequence, edit, .. } => Some((sequence, edit)),
             _ => None,
         })
@@ -763,7 +763,7 @@ fn a_confirmed_project_close_cannot_take_a_channel_created_after_confirmation() 
     assert!(after.channel(late).is_none());
     delivery.close_after_drain();
     let last = std::iter::from_fn(|| delivery.pop())
-        .filter_map(|envelope| match envelope.message {
+        .filter_map(|envelope| match envelope.into_message() {
             ServerMessage::WorkspaceModelEdited { edit, effects, .. } => Some((edit, effects)),
             _ => None,
         })
@@ -771,4 +771,141 @@ fn a_confirmed_project_close_cannot_take_a_channel_created_after_confirmation() 
         .expect("the watching window is told of the close");
     assert_eq!(last.0, ModelEdit::CloseProject { repository });
     assert_eq!(last.1.removed_channels, [late]);
+}
+
+#[test]
+fn project_close_distinguishes_late_publication_from_replayed_creation() {
+    let (directory, host, _) = fixture();
+    let repository = directory.path().canonicalize().unwrap().join("project");
+    let open = open_project(&repository);
+    let apply =
+        |client, edit| process_request(&host, client, ClientRequest::ApplyWorkspaceEdit { edit });
+    apply(1, open.clone()).unwrap();
+    let registered = crate::model::ChannelId::new();
+    let unpublished = crate::model::ChannelId::new();
+    let create = |id| ModelEdit::CreateChannel {
+        id,
+        repository: repository.clone(),
+        title: "Work".into(),
+        title_source: Default::default(),
+        checkout: None,
+    };
+    apply(2, create(registered)).unwrap();
+    let held_publication = create(unpublished);
+
+    apply(
+        1,
+        ModelEdit::CloseConfirmedProject {
+            repository: repository.clone(),
+            channels: [registered].into(),
+        },
+    )
+    .unwrap();
+    assert!(apply(2, held_publication.clone()).is_err());
+    apply(2, open).unwrap();
+    let closed = snapshot(&host, None).unwrap();
+    assert!(closed.project(&repository).is_none());
+    assert!(closed.channels.is_empty());
+    assert!(closed.closed_projects.contains(&repository));
+
+    apply(
+        1,
+        ModelEdit::ReopenProject {
+            repository: repository.clone(),
+            name: "Reopened".into(),
+            kind: crate::model::ProjectKind::Git,
+        },
+    )
+    .unwrap();
+    apply(2, create(registered)).unwrap();
+    apply(2, held_publication).unwrap();
+    let reopened = snapshot(&host, None).unwrap();
+    assert!(reopened.channel(registered).is_none());
+    assert!(reopened.channel(unpublished).is_some());
+}
+
+#[test]
+fn an_edit_rebases_only_a_typed_precondition_refusal() {
+    let (directory, host, _) = fixture();
+    let writer = writer(&host).unwrap();
+    let mut registry = writer.lock().unwrap();
+    let edit = open_project(directory.path());
+
+    for (failure, code, retryable) in [
+        (
+            EditError::SourceConflict,
+            ProtocolErrorCode::ViewConflict,
+            true,
+        ),
+        (
+            EditError::Store(Registry::VIEW_SOURCE_CONFLICT.to_owned()),
+            ProtocolErrorCode::Internal,
+            false,
+        ),
+    ] {
+        let result =
+            apply_delta_guarded::<()>(&mut registry, &edit, None, None, |_, _| Err(failure));
+        let refusal = result.expect_err("the edit was refused");
+        assert_eq!(refusal.code, code);
+        assert_eq!(refusal.message, Registry::VIEW_SOURCE_CONFLICT);
+        assert_eq!(refusal.retryable, retryable);
+        assert!(registry.model().unwrap().projects.is_empty());
+    }
+}
+
+#[test]
+fn a_confirmed_project_close_uses_the_key_even_if_it_now_resolves_elsewhere() {
+    let (directory, host, _) = fixture();
+    let stored = directory.path().join("missing-project");
+    let other = directory
+        .path()
+        .canonicalize()
+        .unwrap()
+        .join("other-project");
+    std::fs::create_dir(&other).unwrap();
+    let mut channels = Vec::new();
+    for repository in [&stored, &other] {
+        process_request(
+            &host,
+            1,
+            ClientRequest::EditWorkspaceModel {
+                edit: open_project(repository),
+            },
+        )
+        .unwrap();
+        let id = crate::model::ChannelId::new();
+        process_request(
+            &host,
+            1,
+            ClientRequest::EditWorkspaceModel {
+                edit: ModelEdit::CreateChannel {
+                    id,
+                    repository: repository.clone(),
+                    title: "Kept until confirmed".into(),
+                    title_source: Default::default(),
+                    checkout: None,
+                },
+            },
+        )
+        .unwrap();
+        channels.push(id);
+    }
+    std::os::unix::fs::symlink(&other, &stored).unwrap();
+    let request = |channel| ClientRequest::ApplyWorkspaceEdit {
+        edit: ModelEdit::CloseConfirmedProject {
+            repository: stored.clone(),
+            channels: [channel].into_iter().collect(),
+        },
+    };
+    let before = snapshot(&host, None).unwrap();
+    let error = process_request(&host, 1, request(channels[1])).unwrap_err();
+    assert_eq!(error.code, ProtocolErrorCode::ViewConflict);
+    assert_eq!(snapshot(&host, None).unwrap(), before);
+
+    process_request(&host, 1, request(channels[0])).unwrap();
+    let after = snapshot(&host, None).unwrap();
+    assert!(after.project(&stored).is_none());
+    assert!(after.channel(channels[0]).is_none());
+    assert!(after.project(&other).is_some());
+    assert!(after.channel(channels[1]).is_some());
 }

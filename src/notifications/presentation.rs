@@ -26,6 +26,7 @@ pub fn message(event: &super::Event, previews: bool) -> Message {
             Some(RequestType::Approval) => "Approval needed",
             Some(RequestType::Question) => "Question for you",
             Some(RequestType::Consent) => "Consent requested",
+            Some(RequestType::Plan) => "Plan to review",
             None => "Needs your input",
         },
         Kind::ReviewRequested => "Review requested",
@@ -290,6 +291,12 @@ mod tests {
                 Some(RequestType::Question),
                 "Updated B: preserve config_file.rs?",
                 "Question for you: Updated B: preserve config_file.rs?",
+            ),
+            (
+                Kind::Waiting,
+                Some(RequestType::Plan),
+                "Retry failed uploads",
+                "Plan to review: Retry failed uploads",
             ),
             (
                 Kind::Cancelled,

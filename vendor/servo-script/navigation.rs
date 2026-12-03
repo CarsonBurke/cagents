@@ -213,29 +213,32 @@ impl InProgressLoad {
 
     /// The site for cookies of this load's navigation request.
     ///
-    /// A top-level navigation starts from its initiator's site, and from its own
-    /// URL's site when the user or the embedder started it, so that only a
-    /// navigation from another site is cross-site. A nested navigation uses its
-    /// parent's site for cookies, and is cross-site when a document on another
-    /// site started it.
+    /// A script navigation uses the initiating document's recorded site for
+    /// cookies. For a nested navigation the parent's ancestry must also agree.
+    /// Browser-initiated top-level navigations use the initial URL's site.
     /// <https://httpwg.org/http-extensions/draft-ietf-httpbis-rfc6265bis.html#name-document-based-requests>
     fn site_for_cookies(&self) -> ImmutableOrigin {
         let initiator = match self.load_data.load_origin {
-            LoadOrigin::Script(ref initiator) => Some(initiator.immutable().clone()),
+            LoadOrigin::Script(_) => Some(
+                self.load_data
+                    .site_for_cookies
+                    .clone()
+                    .unwrap_or_else(ImmutableOrigin::new_opaque),
+            ),
             LoadOrigin::Constellation | LoadOrigin::WebDriver => None,
         };
         let Some(parent) = self.parent_info else {
-            return initiator.unwrap_or_else(|| self.load_data.url.origin());
+            return initiator.unwrap_or_else(|| self.url_list[0].origin());
         };
         // A parent that is not in this event loop is on another site.
         let Some(parent) = ScriptThread::find_document(parent) else {
             return ImmutableOrigin::new_opaque();
         };
-        match initiator {
-            Some(initiator) if !is_same_site(&initiator, &self.load_data.url.origin()) => {
-                ImmutableOrigin::new_opaque()
-            },
-            _ => parent.site_for_cookies(),
+        let parent_site = parent.site_for_cookies();
+        if initiator.is_some_and(|initiator| !is_same_site(&initiator, &parent_site)) {
+            ImmutableOrigin::new_opaque()
+        } else {
+            parent_site
         }
     }
 

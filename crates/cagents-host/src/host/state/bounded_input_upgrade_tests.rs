@@ -3,25 +3,17 @@
 use super::*;
 use crate::{
     daemon::holder_registry::Record,
+    host::fixture_test,
     model::{HostIncarnation, HostSessionId},
+    process::CommandSpec,
     terminal::PasteOrigin,
     terminal_ipc::{ClientRequest, ServerResponse, TerminalCloseResult},
     upgrade::handoff::{Phase, Store},
 };
-use std::{fs::File, os::unix::fs::PermissionsExt};
 
 const FIXTURE: &str = "CAGENTS_INPUT_UPGRADE_FIXTURE";
 const FIXTURE_TEST: &str = "CAGENTS_INPUT_UPGRADE_TEST";
 const FIXTURE_SCOPE: &str = "CAGENTS_INPUT_UPGRADE_SCOPE";
-struct PrivateChild(std::process::Child);
-impl Drop for PrivateChild {
-    fn drop(&mut self) {
-        if self.0.try_wait().ok().flatten().is_none() {
-            let _ = self.0.kill();
-            let _ = self.0.wait();
-        }
-    }
-}
 struct EvidenceDirectory(Option<tempfile::TempDir>);
 impl Drop for EvidenceDirectory {
     fn drop(&mut self) {
@@ -49,26 +41,18 @@ fn isolated(name: &str) -> bool {
         );
         return false;
     }
-    let directory = tempfile::Builder::new().prefix("ic-").tempdir().unwrap();
-    let root = directory.path().canonicalize().unwrap();
+    let directory = fixture_test::root("ic-", &std::env::temp_dir());
+    let root = directory.path().to_owned();
     let _evidence = EvidenceDirectory(Some(directory));
-    fs::set_permissions(&root, fs::Permissions::from_mode(0o700)).unwrap();
-    for name in ["home", "run", "data", "config", "cache", "tmp"] {
-        fs::create_dir(root.join(name)).unwrap();
-        fs::set_permissions(root.join(name), fs::Permissions::from_mode(0o700)).unwrap();
-    }
+    crate::secure_file::prepare_private_directory(&root.join("tmp")).unwrap();
     let selector = format!("host::state::bounded_input_upgrade_tests::{name}");
-    let mut command = std::process::Command::new(std::env::current_exe().unwrap());
-    for (key, _) in std::env::vars_os() {
-        if key != std::ffi::OsStr::new(crate::agent_execution::AUTHORITY_ENV)
-            && key != std::ffi::OsStr::new("CAGENTS_TEST_RETAINED_ACTOR_HELPER")
-        {
-            command.env_remove(key);
-        }
-    }
-    command
-        .args(["--exact", &selector, "--nocapture", "--test-threads=1"])
-        .current_dir(&root)
+    let command = fixture_test::exact(
+        CommandSpec::new(std::env::current_exe().unwrap()),
+        &selector,
+    );
+    let command = fixture_test::retain_env(command, fixture_test::DELEGATED_ENV);
+    let command = fixture_test::private_paths(command, &root, &root.join("run"))
+        .cwd(&root)
         .env(FIXTURE, &root)
         .env(FIXTURE_TEST, name)
         .env(
@@ -81,47 +65,14 @@ fn isolated(name: &str) -> bool {
                 "absent"
             },
         )
-        .env("HOME", root.join("home"))
-        .env("XDG_RUNTIME_DIR", root.join("run"))
-        .env("XDG_DATA_HOME", root.join("data"))
-        .env("XDG_CONFIG_HOME", root.join("config"))
-        .env("XDG_CACHE_HOME", root.join("cache"))
         .env("TMPDIR", root.join("tmp"))
         .env("PATH", "/usr/bin:/bin")
-        .stdin(std::process::Stdio::null())
-        .stdout(std::process::Stdio::from(
-            File::create(root.join("test.stdout")).unwrap(),
-        ))
-        .stderr(std::process::Stdio::from(
-            File::create(root.join("test.stderr")).unwrap(),
-        ));
-    let mut child = PrivateChild(command.spawn().unwrap());
-    let deadline = Instant::now() + Duration::from_secs(120);
-    let status = loop {
-        if let Some(status) = child.0.try_wait().unwrap() {
-            break status;
-        }
-        assert!(
-            Instant::now() < deadline,
-            "private HOST input child timeout: {}",
-            root.display()
-        );
-        thread::sleep(Duration::from_millis(10));
-    };
-    let output = fs::read_to_string(root.join("test.stdout")).unwrap();
-    let error = fs::read_to_string(root.join("test.stderr")).unwrap();
-    assert!(
-        status.success(),
-        "private HOST input child failed: {output}\n{error}"
-    );
-    assert!(
-        output.contains(&format!("test {selector} ... ok")),
-        "{output}"
-    );
-    assert!(
-        output.contains("test result: ok. 1 passed; 0 failed; 0 ignored;"),
-        "{output}"
-    );
+        .timeout(Duration::from_secs(120));
+    let output = fixture_test::run_logged(&command, &root, "test.stdout", "test.stderr");
+    if !output.passed() {
+        eprintln!("private HOST input child evidence: {}", root.display());
+    }
+    output.assert_passed(&command);
     true
 }
 
@@ -155,6 +106,14 @@ impl OriginalProcesses {
         crate::test_timing::eventually("the original root and holder's exit", || {
             self.pins.iter().all(|pin| pin.exited().unwrap())
         });
+        self.armed = false;
+    }
+
+    fn confirm_closed(&mut self) {
+        assert!(
+            self.pins.iter().all(|pin| pin.exited().unwrap()),
+            "a successful public Close proves exit of the original root and holder"
+        );
         self.armed = false;
     }
 }
@@ -778,7 +737,7 @@ fn restore_keeps_partial_originals_and_raw_prefix_reachable_after_commit_or_stor
             ] {
                 let error =
                     super::super::client::process_request(&successor, 0, request).unwrap_err();
-                assert_eq!(error.code, ProtocolErrorCode::TerminalUnavailable);
+                assert_eq!(error.code, ProtocolErrorCode::StartupRecoveryHeld);
                 assert!(error.message.contains("Startup recovery"));
             }
             successor.lock().unwrap().request_shutdown();
@@ -803,7 +762,7 @@ fn restore_keeps_partial_originals_and_raw_prefix_reachable_after_commit_or_stor
         }
         // Existing public checked Close, not ordinary Stop or a new recovery
         // wire operation, deliberately authorizes each original destruction.
-        for ((source, _), handle) in sources.iter().zip(handles.iter()) {
+        for (((source, _), handle), original) in sources.iter().zip(&handles).zip(&mut roots) {
             // Successful lineage restoration detaches execution client zero.
             // Reattach through the real public route before its checked Close;
             // the unresolved original is already attached and stays parked.
@@ -844,9 +803,7 @@ fn restore_keeps_partial_originals_and_raw_prefix_reachable_after_commit_or_stor
                 }
             ));
             assert!(handle.worker_joined_for_test());
-        }
-        for root in &mut roots {
-            root.settle();
+            original.confirm_closed();
         }
         for owner in &owners {
             assert!(
@@ -1009,7 +966,7 @@ fn orphan_registry_failure_keeps_the_committed_original_in_recovery_until_explic
             ] {
                 let error =
                     super::super::client::process_request(&successor, 0, request).unwrap_err();
-                assert_eq!(error.code, ProtocolErrorCode::TerminalUnavailable);
+                assert_eq!(error.code, ProtocolErrorCode::StartupRecoveryHeld);
             }
             successor.lock().unwrap().request_shutdown();
             assert!(!successor.lock().unwrap().is_shutting_down());
@@ -1128,7 +1085,7 @@ fn orphan_registry_failure_keeps_the_committed_original_in_recovery_until_explic
             }
         ));
         assert!(adopted.worker_joined_for_test());
-        processes.settle();
+        processes.confirm_closed();
         assert!(!crate::daemon::holder_registry::retirement_pending(&owner).unwrap());
         assert!(!successor.lock().unwrap().recovery_owns_work());
         successor.lock().unwrap().request_shutdown();
@@ -1138,4 +1095,290 @@ fn orphan_registry_failure_keeps_the_committed_original_in_recovery_until_explic
         drop(handle);
         drop(lease.take());
     }
+}
+
+// Streams paced output while counting any stop/continue or resize it is
+// sent, from when the test starts reviewing an update until it stops.
+const STREAM_CHILD: &str = r#"
+import fcntl, os, pathlib, signal, time, tty
+tty.setraw(0)
+fcntl.fcntl(0, fcntl.F_SETFL, fcntl.fcntl(0, fcntl.F_GETFL) | os.O_NONBLOCK)
+received = open('received', 'wb', buffering=0)
+def take():
+    try: received.write(os.read(0, 65536))
+    except BlockingIOError: pass
+seen = {'cont': 0, 'winch': 0}
+def counter(name):
+    def count(sig, frame): seen[name] += 1
+    return count
+signal.signal(signal.SIGCONT, counter('cont'))
+signal.signal(signal.SIGWINCH, counter('winch'))
+os.write(1, b'STREAM_READY\r\n')
+line = 0
+while not pathlib.Path('reviewing').exists():
+    os.write(1, b'line %06d\r\n' % line); line += 1; time.sleep(.002)
+base = dict(seen)
+first = line
+worst = 0.0
+last = time.monotonic()
+# Each line drawn as a synchronized update, so reads of the screen wait on
+# the terminal for its end, as a handoff would find them.
+while not pathlib.Path('reviewed').exists():
+    os.write(1, b'\x1b[?2026hline %06d\r\n' % line); line += 1; take(); time.sleep(.002)
+    os.write(1, b'\x1b[?2026l')
+    now = time.monotonic(); worst = max(worst, now - last); last = now
+time.sleep(.05); take()
+pathlib.Path('report.tmp').write_text('%d %d %d %d %f' % (
+    first, line, seen['cont'] - base['cont'], seen['winch'] - base['winch'], worst))
+os.replace('report.tmp', 'report')
+os.write(1, b'STREAM_DONE\r\n')
+while True: time.sleep(1)
+"#;
+
+/// Reviewing an update asks each terminal whether its input has settled.
+/// Asking must leave the terminal exactly as it was: its program never
+/// stopped, continued or resized, its output recorded byte for byte, the
+/// input sent to it meanwhile read byte for byte, every read of its screen
+/// answered, and neither held up.
+#[test]
+fn reviewing_an_update_leaves_a_streaming_terminal_untouched() {
+    if isolated("reviewing_an_update_leaves_a_streaming_terminal_untouched") {
+        return;
+    }
+    let root = std::env::current_dir().unwrap();
+    let paths = crate::daemon::RuntimePaths::discover().unwrap();
+    let proof = proof("input-settling-review");
+    let _lease = crate::daemon::HostLease::acquire(&paths, &proof).unwrap();
+    let host = host(proof);
+    let mut source = source(&root, STREAM_CHILD);
+    source.transcript_path = Some(root.join("stream.log"));
+    let handle = spawn(&host, &source);
+    let owner = handle.holder_identity().unwrap().clone();
+    let mut roots = OriginalProcesses::pin(&owner);
+    // Shown in a window, so its screen is drawn and read as frames.
+    let (response, _, _) = super::super::client::process_request(
+        &host,
+        0,
+        ClientRequest::SetVisibility {
+            terminal_id: source.id,
+            visibility: crate::terminal_ipc::TerminalVisibility::Visible,
+        },
+    )
+    .unwrap();
+    assert!(matches!(response, ServerResponse::Accepted));
+    wait_text(&handle, "STREAM_READY");
+    wait_text(&handle, "line 000010");
+    fs::write(root.join("reviewing"), b"").unwrap();
+    let reviewing = Arc::new(std::sync::atomic::AtomicBool::new(true));
+    // The longest the terminal went without taking output from its program
+    // while the review looked.
+    let watcher = {
+        let handle = handle.clone();
+        let reviewing = reviewing.clone();
+        thread::spawn(move || {
+            let mut worst = Duration::ZERO;
+            let mut last = (handle.activity().map(|fact| fact.sequence), Instant::now());
+            while reviewing.load(Ordering::Acquire) {
+                thread::sleep(Duration::from_millis(2));
+                let sequence = handle.activity().map(|fact| fact.sequence);
+                let now = Instant::now();
+                if sequence != last.0 {
+                    worst = worst.max(now - last.1);
+                    last = (sequence, now);
+                }
+            }
+            worst.max(last.1.elapsed())
+        })
+    };
+    // Reads of its screen the whole time, as a window scrolled back would
+    // make. A handoff fails pending ones; a review must fail none.
+    let reader = {
+        let handle = handle.clone();
+        let reviewing = reviewing.clone();
+        thread::spawn(move || {
+            let mut reads = 0;
+            while reviewing.load(Ordering::Acquire) {
+                if let Err(error) = handle.viewport_snapshot(Some(0), Some(4), true) {
+                    return Err(format!("screen read {reads} failed: {error}"));
+                }
+                reads += 1;
+            }
+            Ok(reads)
+        })
+    };
+    let until = Instant::now() + Duration::from_millis(1500);
+    let mut reviews = 0;
+    let mut sent = Vec::new();
+    while Instant::now() < until {
+        let input = format!("typed {reviews:04};").into_bytes();
+        let (reply, _, _) = super::super::client::process_request(
+            &host,
+            0,
+            ClientRequest::Input {
+                terminal_id: source.id,
+                bytes: input.clone(),
+            },
+        )
+        .unwrap();
+        assert!(matches!(reply, ServerResponse::Accepted));
+        sent.extend(input);
+        let impact =
+            super::update::inspect(&host, crate::update::impact::Policy::WhenIdle, false).unwrap();
+        let row = impact
+            .sessions
+            .iter()
+            .find(|session| session.id == source.id)
+            .expect("the review lists the terminal");
+        assert_eq!(
+            row.disposition,
+            crate::update::impact::Disposition::Continues,
+            "a terminal whose program reads its input is carried, not waited for: {row:?}"
+        );
+        reviews += 1;
+        thread::sleep(Duration::from_millis(20));
+    }
+    assert!(reviews >= 10, "the review looked only {reviews} times");
+    reviewing.store(false, Ordering::Release);
+    let taken = watcher.join().unwrap();
+    let reads = reader.join().unwrap().unwrap();
+    assert!(reads >= 10, "the screen was read only {reads} times");
+    fs::write(root.join("reviewed"), b"").unwrap();
+    wait_file(&root.join("report"));
+    let report = fs::read_to_string(root.join("report")).unwrap();
+    let [first, lines, continued, resized, gap] = report.split(' ').collect::<Vec<_>>()[..] else {
+        panic!("unexpected child report {report:?}");
+    };
+    // A process family frozen for preparation is continued afterwards, and
+    // its program sees that continuation.
+    assert_eq!(continued, "0", "the review stopped the terminal's program");
+    assert_eq!(resized, "0", "the review resized the terminal");
+    let gap: f64 = gap.parse().unwrap();
+    assert!(
+        gap < 0.5,
+        "the program was held up for {gap}s during the review"
+    );
+    wait_text(&handle, "STREAM_DONE");
+    assert!(
+        fs::read(root.join("received")).unwrap() == sent,
+        "the program read different input than it was sent during the review"
+    );
+    assert!(
+        taken < Duration::from_millis(500),
+        "the terminal took no output for {taken:?} during the review"
+    );
+    let mut expected = b"STREAM_READY\r\n".to_vec();
+    let first: u32 = first.parse().unwrap();
+    for line in 0..lines.parse::<u32>().unwrap() {
+        if line < first {
+            expected.extend_from_slice(format!("line {line:06}\r\n").as_bytes());
+        } else {
+            expected
+                .extend_from_slice(format!("\x1b[?2026hline {line:06}\r\n\x1b[?2026l").as_bytes());
+        }
+    }
+    expected.extend_from_slice(b"STREAM_DONE\r\n");
+    crate::test_timing::eventually("the transcript to record the whole stream", || {
+        fs::read(root.join("stream.log"))
+            .unwrap()
+            .ends_with(b"STREAM_DONE\r\n")
+    });
+    assert!(
+        fs::read(root.join("stream.log")).unwrap() == expected,
+        "the terminal's recorded output differs from what its program wrote"
+    );
+    assert_eq!(handle.close_checked(true), TerminalCloseResult::Closed);
+    roots.settle();
+}
+
+/// A terminal whose program has not read the input it was sent cannot be
+/// checkpointed. The review says the update waits for it, a confirmed
+/// update's preparation asks to be tried again rather than refuse, and both
+/// go on once the program has read it, with nothing about the terminal
+/// changed meanwhile.
+#[test]
+fn an_update_waits_for_a_terminal_program_to_read_its_input() {
+    if isolated("an_update_waits_for_a_terminal_program_to_read_its_input") {
+        return;
+    }
+    use crate::update::impact::{Disposition, Policy, SessionCause};
+    let root = std::env::current_dir().unwrap();
+    let paths = crate::daemon::RuntimePaths::discover().unwrap();
+    let proof = proof("input-settling-wait");
+    let _lease = crate::daemon::HostLease::acquire(&paths, &proof).unwrap();
+    let host = host(proof);
+    let source = source(
+        &root,
+        r#"
+import os, pathlib, time, tty
+tty.setraw(0)
+os.write(1, b'SETTLE_READY\r\n')
+while not pathlib.Path('read-gate').exists(): time.sleep(.01)
+total = 0
+while total < 1048576: total += len(os.read(0, 65536))
+os.write(1, b'INPUT_READ %d\r\n' % total)
+while True: time.sleep(1)
+"#,
+    );
+    let handle = spawn(&host, &source);
+    let owner = handle.holder_identity().unwrap().clone();
+    let mut roots = OriginalProcesses::pin(&owner);
+    wait_text(&handle, "SETTLE_READY");
+    let row = |impact: &crate::update::impact::DaemonImpact| {
+        impact
+            .sessions
+            .iter()
+            .find(|session| session.id == source.id)
+            .cloned()
+            .expect("the review lists the terminal")
+    };
+    let confirmed = super::update::inspect(&host, Policy::Interrupt, false).unwrap();
+    assert_eq!(row(&confirmed).disposition, Disposition::Continues);
+    let (reply, _, _) = super::super::client::process_request(
+        &host,
+        0,
+        ClientRequest::Paste {
+            terminal_id: source.id,
+            text: "x".repeat(1024 * 1024),
+            origin: PasteOrigin::Clipboard,
+        },
+    )
+    .unwrap();
+    assert!(matches!(reply, ServerResponse::Accepted));
+    // Accepted input reaches the terminal through the daemon's input
+    // dispatcher, a moment after the reply.
+    let waiting = crate::test_timing::wait_for("the review to wait for the pasted input", || {
+        let current = super::update::inspect(&host, Policy::Interrupt, false).unwrap();
+        (row(&current).disposition == Disposition::WaitsForIdle).then_some(current)
+    });
+    assert_eq!(row(&waiting).reason, SessionCause::TerminalInputSettling);
+    assert!(confirmed.preserves_consent(&waiting) && confirmed.covers(&waiting));
+    assert!(waiting.settling_terminal_input() && !waiting.ready());
+    let refused = super::super::client::process_request(
+        &host,
+        0,
+        ClientRequest::PrepareConfirmedUpgrade {
+            impact: confirmed.clone(),
+            relaunch_agents: false,
+        },
+    )
+    .unwrap_err();
+    assert!(refused.is_daemon_busy(), "{refused:?}");
+    // Input that arrives after that check reaches the terminal's own cut,
+    // which refuses it the same way: busy, with the cut rolled back.
+    let refused =
+        super::prepare_preserving_upgrade(&host, confirmed.capability.clone(), false).unwrap_err();
+    assert!(refused.is_daemon_busy(), "{refused:?}");
+    // Nothing was prepared: the terminal still takes input and output.
+    assert!(!handle.is_completed());
+    fs::write(root.join("read-gate"), b"").unwrap();
+    wait_text(&handle, "INPUT_READ 1048576");
+    crate::test_timing::eventually("the review to stop waiting for the terminal", || {
+        let current = super::update::inspect(&host, Policy::Interrupt, false).unwrap();
+        row(&current).disposition == Disposition::Continues
+            && waiting.covers(&current)
+            && confirmed.preserves_consent(&current)
+            && current.ready()
+    });
+    assert_eq!(handle.close_checked(true), TerminalCloseResult::Closed);
+    roots.settle();
 }

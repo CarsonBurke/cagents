@@ -1,11 +1,11 @@
+use super::tests::chat_runtime as runtime;
 use super::*;
-
-fn runtime(app: &Cagents, card: CardId) -> &Runtime {
-    match app.cards.get(&card).unwrap() {
-        CardRuntime::Chat(runtime) => runtime,
-        _ => panic!("expected a chat draft"),
-    }
-}
+use crate::app::workspace_model_sync::{ModelRequest, test_server};
+use crate::workspace_model::{
+    ModelEdit,
+    delta::{EditEffects, EditReceipt, ViewRevision},
+    views::View,
+};
 
 fn fixture() -> (Cagents, tempfile::TempDir, CardId, Target) {
     fixture_for_provider(Provider::Codex)
@@ -118,27 +118,41 @@ fn shared_channel(
     channel: crate::model::ChannelId,
     card: CardId,
 ) -> crate::app::workspace_model_sync::TestModelRequests {
-    use crate::workspace_model::views::{Pane, Scope, View};
+    use crate::workspace_model::views::{Pane, Scope};
     let scope = Scope::Channel(channel);
     let (published, requests) = test_model_channel();
     app.workspace_model_tx = published;
     app.persist();
-    let attempt = app.shared_views.seed_attempts[&scope];
-    let mut model = app.workspace_model.clone();
-    model.sequence += 1;
+    let seed = requests.try_recv().expect("the save publishes its seed");
+    assert!(matches!(&seed, ModelEdit::SeedView { scope: published, .. } if *published == scope));
     let mut view = View::empty(channel);
     view.revision = 1;
     view.panes
         .push(Pane::from_card(app.card_state(card).unwrap(), None).unwrap());
-    model.views.push(view);
-    drop(app.apply_workspace_model_update(
-        crate::app::workspace_model_sync::ModelUpdate::SeedApplied {
-            scope,
-            attempt,
-            model,
-        },
-    ));
+    acknowledge_seed(app, seed, view);
     requests
+}
+
+fn acknowledge_seed(app: &mut Cagents, edit: ModelEdit, view: View) {
+    let mut request = ModelRequest::from(edit);
+    request.seed_attempt = Some(app.shared_views.seed_attempts[&view.scope]);
+    let receipt = test_server::published(
+        request,
+        EditReceipt {
+            identity: app.workspace_model.identity,
+            sequence: app.workspace_model.sequence + 1,
+            effects: EditEffects {
+                views: vec![ViewRevision {
+                    scope: view.scope.clone(),
+                    before: None,
+                    after: Some(view.revision),
+                }],
+                ..EditEffects::default()
+            },
+        },
+        vec![view],
+    );
+    drop(app.apply_workspace_model_update(receipt));
 }
 
 fn no_starter(app: &Cagents, card: CardId) {
@@ -197,8 +211,8 @@ fn first_start_waits_for_real_identity_and_prompt_checkpoint_before_publishing_o
     let publication = requests
         .try_recv()
         .expect("ordinary persist emits its real SeedView");
-    let seeded = match publication {
-        crate::workspace_model::ModelEdit::SeedView { panes, .. } => {
+    let seeded = match &publication {
+        ModelEdit::SeedView { panes, .. } => {
             let pane = panes
                 .iter()
                 .find(|pane| pane.id == card)
@@ -207,7 +221,7 @@ fn first_start_waits_for_real_identity_and_prompt_checkpoint_before_publishing_o
             assert!(!panes.iter().any(
                 |pane| matches!(&pane.kind, CardKind::Chat(session) if session.id == candidate.id)
             ));
-            panes
+            panes.clone()
         }
         other => panic!("expected real A seed, got {other:?}"),
     };
@@ -271,21 +285,10 @@ fn first_start_waits_for_real_identity_and_prompt_checkpoint_before_publishing_o
     drop(start);
     // The registry acknowledges the seed it was sent, which admits the
     // channel and starts the candidate that waited for it.
-    let scope = crate::workspace_model::views::Scope::Channel(channel);
-    let mut model = app.workspace_model.clone();
-    model.sequence += 1;
-    let mut view = crate::workspace_model::views::View::empty(channel);
+    let mut view = View::empty(channel);
     view.revision = 1;
     view.panes = seeded;
-    model.views.push(view);
-    let seed = app.shared_views.seed_attempts[&scope];
-    drop(app.apply_workspace_model_update(
-        crate::app::workspace_model_sync::ModelUpdate::SeedApplied {
-            scope,
-            attempt: seed,
-            model,
-        },
-    ));
+    acknowledge_seed(&mut app, publication, view);
     assert!(!app.first_send_held(card));
     assert!(
         matches!(app.chat_ui.phases.get(&card), Some(Phase::Starting(a)) if a.session.id == candidate.id)
@@ -1423,8 +1426,8 @@ fn accepted_first_prompt_keeps_default_channel_pane_across_empty_reads() {
     ] {
         use crate::app::workspace_model_sync::ModelUpdate;
         use crate::workspace_model::{
-            ModelChannel, ModelEdit,
-            views::{Change, Pane, Scope, View},
+            ModelChannel,
+            views::{Change, Scope},
         };
         let mut app = crate::app::tests::context_inspector_test_app(false);
         // Model the mounted foreground strip; a zero-width fixture intentionally
@@ -1701,11 +1704,7 @@ fn accepted_first_prompt_keeps_default_channel_pane_across_empty_reads() {
         edits.extend(std::iter::from_fn(|| published.try_recv().ok()));
         assert_eq!(edits.iter().filter(|edit| matches!(edit, ModelEdit::ChangeView { change: Change::Insert { pane, .. }, .. } if pane.id == card)).count(), 1);
         assert!(!edits.iter().any(|edit| matches!(edit, ModelEdit::ChangeView { change: Change::Remove { id }, .. } if *id == card)));
-        let pane = Pane::from_card(app.card_state(card).unwrap(), None).unwrap();
         let mut accepted = app.workspace_model.clone();
-        accepted.sequence += 1;
-        accepted.views[0].panes = vec![pane];
-        accepted.views[0].revision += 1;
         if refuse_creation {
             // UI-only reconstruction carries the exact saved local source;
             // it may neither republish the refusal nor lose the live reader.
@@ -1723,13 +1722,37 @@ fn accepted_first_prompt_keeps_default_channel_pane_across_empty_reads() {
                 assert_eq!(app.workspace.focused(), Some(card));
             }
         }
-        for edit in edits {
-            if !refuse_creation && let ModelEdit::ChangeView { operation, .. } = edit {
-                drop(app.apply_workspace_model_update(ModelUpdate::ViewApplied {
-                    scope: scope.clone(),
-                    operation: Some(operation),
-                    model: accepted.clone(),
-                }));
+        if !refuse_creation {
+            for edit in edits {
+                let ModelEdit::ChangeView { scope, change, .. } = &edit else {
+                    continue;
+                };
+                let view = accepted
+                    .views
+                    .iter_mut()
+                    .find(|view| view.scope == *scope)
+                    .unwrap();
+                let before = view.revision;
+                let mut effects = EditEffects::default();
+                if view.apply(change).unwrap() {
+                    accepted.sequence += 1;
+                    view.revision += 1;
+                    effects.views.push(ViewRevision {
+                        scope: scope.clone(),
+                        before: Some(before),
+                        after: Some(view.revision),
+                    });
+                }
+                let receipt = test_server::published(
+                    edit.into(),
+                    EditReceipt {
+                        identity: accepted.identity,
+                        sequence: accepted.sequence,
+                        effects,
+                    },
+                    vec![view.clone()],
+                );
+                drop(app.apply_workspace_model_update(receipt));
             }
         }
         app.session
@@ -1809,7 +1832,7 @@ fn accepted_first_prompt_keeps_default_channel_pane_across_empty_reads() {
             reopened.durable = Arc::new(loaded);
             reopened.sidebar_model.projects = app.sidebar_model.projects.clone();
             reopened.active_workspace = app.active_workspace.clone();
-            reopened.workspace_model = app.workspace_model.clone();
+            reopened.workspace_model = app.workspace_model.clone().into();
             reopened.shared_views =
                 crate::app::shared_views::State::for_workspace(&reopened.durable);
             reopened.acknowledge_view_edit(scope.clone(), None);

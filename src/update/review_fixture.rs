@@ -41,8 +41,17 @@ pub(super) fn release(root: &Path) -> Result<Option<Release>, UpdateError> {
         .transpose()
 }
 
-pub(super) fn offers_release(root: &Path) -> bool {
-    root.join(RELEASE).exists()
+pub(super) fn current_version(root: &Path) -> Result<Option<String>, UpdateError> {
+    let Some(bytes) = read_fixture(&root.join(CURRENT))? else {
+        return Ok(None);
+    };
+    let version: String = serde_json::from_slice(&bytes)?;
+    installed_version(&version)?;
+    Ok(Some(version))
+}
+
+pub(super) fn has_check_result(root: &Path) -> bool {
+    root.join(RELEASE).exists() || root.join(CURRENT).exists()
 }
 
 /// Whether the fixture's release is offered as macOS offers one: through
@@ -52,6 +61,7 @@ pub(super) fn offers_installer(root: &Path) -> bool {
 }
 
 const RELEASE: &str = "home/.config/fixture-update-release.json";
+const CURRENT: &str = "home/.config/fixture-update-current.json";
 
 fn read_fixture(path: &Path) -> Result<Option<Vec<u8>>, UpdateError> {
     match read_private(path, JOB_STATE_LIMIT) {
@@ -159,6 +169,68 @@ mod tests {
             3
         );
         refuses_decisions(&loaded);
+        // One that also waits for a terminal's input names it as such.
+        let terminal: UpdateJob = serde_json::from_str(include_str!(
+            "../../tests/fixtures/update-waiting-terminal.json"
+        ))
+        .unwrap();
+        publish(&terminal);
+        let loaded = read(root.path()).unwrap().unwrap();
+        let preview = &loaded.active_confirmation().unwrap().preview;
+        assert_eq!(
+            preview
+                .waiting_for_idle()
+                .iter()
+                .map(|item| item.terminal)
+                .collect::<Vec<_>>(),
+            [true, false]
+        );
+        assert_eq!(
+            preview.finishing_summary().as_deref(),
+            Some(terminal.message.as_str())
+        );
+        refuses_decisions(&loaded);
+        // A review that interrupts a conversation names its background
+        // tasks, and waits for those its provider cannot stop.
+        let background: UpdateJob = serde_json::from_str(include_str!(
+            "../../tests/fixtures/update-review-background.json"
+        ))
+        .unwrap();
+        publish(&background);
+        let loaded = read(root.path()).unwrap().unwrap();
+        let preview = &loaded.active_confirmation().unwrap().preview;
+        let daemon = preview.daemon.as_ref().unwrap();
+        assert!(!daemon.blocked());
+        let interrupted = preview.session_review(&daemon.sessions[0]);
+        assert!(
+            interrupted
+                .reason
+                .contains("\u{201c}Run the dev server\u{201d}"),
+            "{}",
+            interrupted.reason
+        );
+        assert_eq!(
+            daemon.sessions[1].reason,
+            crate::update::impact::SessionCause::BackgroundUnstoppable
+        );
+        refuses_decisions(&loaded);
+    }
+
+    #[test]
+    fn the_current_fixture_can_report_the_restored_version() {
+        let root = tempfile::tempdir().unwrap();
+        let path = root.path().join(CURRENT);
+        fs::create_dir_all(path.parent().unwrap()).unwrap();
+        assert!(!has_check_result(root.path()));
+        assert!(current_version(root.path()).unwrap().is_none());
+
+        serde_json::to_writer(private_create(&path).unwrap(), "1.2.3").unwrap();
+
+        assert!(has_check_result(root.path()));
+        assert_eq!(
+            current_version(root.path()).unwrap().as_deref(),
+            Some("1.2.3")
+        );
     }
 
     #[test]
@@ -166,7 +238,7 @@ mod tests {
         let root = tempfile::tempdir().unwrap();
         let directory = root.path().join("home/.config");
         fs::create_dir_all(&directory).unwrap();
-        assert!(!offers_release(root.path()));
+        assert!(!has_check_result(root.path()));
         assert!(release(root.path()).unwrap().is_none());
         let mut file = OpenOptions::new()
             .write(true)
@@ -176,7 +248,7 @@ mod tests {
             .unwrap();
         file.write_all(include_bytes!("../../tests/fixtures/update-release.json"))
             .unwrap();
-        assert!(offers_release(root.path()));
+        assert!(has_check_result(root.path()));
         let offered = release(root.path()).unwrap().unwrap();
         assert_eq!(offered.version, "9.8.7");
     }

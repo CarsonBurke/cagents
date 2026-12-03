@@ -2,7 +2,7 @@
 //! revision and refusal messages are covered beside the view tests in
 //! `views.rs`; these cover a reused identity and the agents a channel holds.
 use super::super::*;
-use crate::workspace_model::ChannelIncarnation;
+use crate::workspace_model::{ChannelIncarnation, views::Scope};
 
 fn fixture() -> (Registry, tempfile::TempDir, ChannelIncarnation, PathBuf) {
     let parent = std::env::temp_dir().canonicalize().unwrap();
@@ -39,9 +39,11 @@ fn fixture() -> (Registry, tempfile::TempDir, ChannelIncarnation, PathBuf) {
 #[test]
 fn retirement_rejects_a_reused_channel_identity_and_another_registry() {
     let (mut registry, _directory, home, repository) = fixture();
+    let scope = Scope::Channel(home.channel);
+    let revision = registry.view_revision(&scope).unwrap();
     let retire = ModelEdit::RetireEmptyChannel {
         home,
-        expected_view_revision: 0,
+        expected_view_revision: revision,
     };
     let retired = registry.apply(&retire).unwrap();
     assert!(retired.changed);
@@ -62,13 +64,15 @@ fn retirement_rejects_a_reused_channel_identity_and_another_registry() {
         home.creation_ordinal
     );
     assert!(registry.apply(&retire).is_err());
+    let replacement_revision = registry.view_revision(&scope).unwrap();
+    assert!(replacement_revision > revision);
     let foreign = ModelEdit::RetireEmptyChannel {
         home: ChannelIncarnation {
             registry: Uuid::new_v4(),
             creation_ordinal: current.channel(home.channel).unwrap().ordinal,
             ..home
         },
-        expected_view_revision: 0,
+        expected_view_revision: replacement_revision,
     };
     assert!(registry.apply(&foreign).is_err());
     assert_eq!(registry.model().unwrap(), current);
@@ -91,7 +95,9 @@ fn retirement_keeps_a_channel_holding_a_detached_agent() {
         .unwrap();
     let retire = ModelEdit::RetireEmptyChannel {
         home,
-        expected_view_revision: 0,
+        expected_view_revision: registry
+            .view_revision(&Scope::Channel(home.channel))
+            .unwrap(),
     };
     let kept = registry.apply(&retire).unwrap();
     assert!(!kept.changed);

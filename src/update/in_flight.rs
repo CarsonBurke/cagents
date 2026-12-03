@@ -20,6 +20,8 @@ use crate::{
 };
 use serde::{Deserialize, Serialize};
 
+pub use super::resume_point::ResumePoint;
+
 /// Tasks kept for one conversation; the rest are only counted.
 pub(crate) const MAX_TASKS: usize = 32;
 /// Queued messages kept for one conversation; the rest are only counted.
@@ -46,6 +48,62 @@ pub struct InFlight {
     /// Tasks and queued messages beyond those listed.
     #[serde(default, skip_serializing_if = "is_zero")]
     pub unlisted: u32,
+}
+
+/// Extra details that only the resume offer reads. These never enter the
+/// legacy census, its rollback binding, or the update status report.
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ResumeData {
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub queued_text: Vec<QueuedText>,
+    /// The retired actor's account and provider conversation, when its
+    /// exact final held input confirmed the captured text.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub exited_source: Option<[u8; 32]>,
+}
+
+impl ResumeData {
+    pub(super) fn exited_source_for(
+        provider: Provider,
+        conversation: &str,
+        account: [u8; 32],
+    ) -> [u8; 32] {
+        use sha2::{Digest, Sha256};
+
+        let mut hash = Sha256::new();
+        hash.update(account);
+        hash.update(provider.executable());
+        hash.update([0]);
+        hash.update(conversation);
+        hash.finalize().into()
+    }
+
+    /// The recipient must independently prove this launch account.
+    pub fn matches_exited_source(&self, launch: &crate::chat::Launch, account: [u8; 32]) -> bool {
+        launch.session_id.as_ref().is_some_and(|conversation| {
+            self.exited_source
+                == Some(Self::exited_source_for(
+                    launch.provider,
+                    conversation,
+                    account,
+                ))
+        })
+    }
+}
+
+#[derive(Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct QueuedText {
+    pub id: String,
+    pub text: String,
+}
+
+impl std::fmt::Debug for QueuedText {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        formatter
+            .debug_struct("QueuedText")
+            .field("id", &self.id)
+            .finish_non_exhaustive()
+    }
 }
 
 fn is_zero(count: &u32) -> bool {
@@ -141,13 +199,11 @@ impl InFlight {
             }
         }
         for message in &snapshot.queued_messages {
-            if message.id.len() > MAX_ID_BYTES {
+            if message.id.len() > MAX_ID_BYTES || work.queued.len() >= MAX_QUEUED {
                 work.unlisted = work.unlisted.saturating_add(1);
-            } else if work.queued.len() < MAX_QUEUED {
-                work.queued.push(message.id.clone());
-            } else {
-                work.unlisted = work.unlisted.saturating_add(1);
+                continue;
             }
+            work.queued.push(message.id.clone());
         }
         work
     }
@@ -191,6 +247,16 @@ impl InFlight {
 pub struct Outcome {
     #[serde(flatten)]
     pub work: InFlight,
+    #[serde(skip)]
+    pub resume: ResumeData,
+    /// The newest provider turn seen before the update stopped work. Stored
+    /// only in the terminal job so the legacy rollback census keeps its bytes.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub resume_point: Option<ResumePoint>,
+    /// The outcome is known, but the source conversation has no verified
+    /// provider identity to which a resume offer could be addressed.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub resume_unverified: bool,
     /// What the update review called the conversation.
     #[serde(default)]
     pub label: String,
@@ -202,6 +268,10 @@ impl Outcome {
     /// Whether its work is gone and the person may want to resume it.
     pub fn lost(&self) -> bool {
         self.fate.lost()
+    }
+
+    pub fn resumable(&self) -> bool {
+        self.lost() && !self.resume_unverified
     }
 }
 
@@ -460,6 +530,9 @@ mod tests {
         assert!(older.work.is_empty());
         assert_eq!(older.fate, Fate::Unknown);
         assert!(!older.lost());
+        let old_queue = serde_json::json!({ "id": id, "queued": ["q"] });
+        let queue: InFlight = serde_json::from_value(old_queue.clone()).unwrap();
+        assert_eq!(serde_json::to_value(queue).unwrap(), old_queue);
         let newer: Outcome = serde_json::from_value(serde_json::json!({
             "id": id,
             "turn": true,
@@ -483,6 +556,9 @@ mod tests {
             serde_json::json!({ "id": id })
         );
         let round_trip = Outcome {
+            resume: ResumeData::default(),
+            resume_point: None,
+            resume_unverified: false,
             work: InFlight {
                 id,
                 turn: true,

@@ -6,11 +6,21 @@
 //! straightforward to test with a fake executor.
 
 mod ignored_worktree_files;
+#[cfg(any(test, feature = "test-support"))]
+#[path = "../tests/support/isolated_git.rs"]
+mod isolated_git;
 mod managed_worktrees;
 pub use ignored_worktree_files::default_disposable_ignored_directories;
 #[cfg(any(test, feature = "test-support"))]
 #[doc(hidden)]
+pub use isolated_git::IsolatedGitChild;
+#[cfg(any(test, feature = "test-support"))]
+#[doc(hidden)]
 pub use managed_worktrees::{isolated_git_test, retained_managed_fixture_directory};
+mod operation_store;
+pub use operation_store::{
+    PendingOperation, PendingOperationStatus, WorktreeJournalViolation, WorktreeOperationStore,
+};
 mod worktree_setup_intent;
 pub use worktree_setup_intent::{WorktreeSetupIntent, WorktreeSetupPlan};
 
@@ -27,9 +37,12 @@ use std::{
     time::{Duration, Instant},
 };
 
-mod branch_census;
-pub use branch_census::{Divergence, RefTip};
 mod complete_inventory;
+mod default_branch;
+mod discard_checkout;
+pub use discard_checkout::DiscardCheckout;
+#[cfg(feature = "host")]
+pub use discard_checkout::check_checkout_location;
 mod request;
 #[cfg(target_os = "macos")]
 pub(crate) use complete_inventory::resolved_git_executable;
@@ -38,7 +51,10 @@ mod pr_checkout;
 mod pr_creation;
 #[cfg(any(test, feature = "test-support"))]
 #[doc(hidden)]
-pub mod test_fixture;
+pub mod test_fixture {
+    pub mod git;
+    pub use crate::test_fixture::isolated_case::isolated_fixture_case;
+}
 pub use pr_checkout::{
     ExistingPrCheckoutPlan, ExistingPrCheckoutRequest, PrCheckoutDisposition, PrCheckoutFailure,
     PrCheckoutFailureKind, PrCheckoutTracking, VerifiedPrCheckout,
@@ -47,7 +63,8 @@ pub use pr_creation::PrWorktreeCreationConsent;
 
 use crate::fs_safety;
 use crate::model::{OperationId, WorktreeId};
-use crate::persistence::{PendingOperation, PendingOperationStatus, StateStore, StoreError};
+#[cfg(test)]
+use crate::persistence::StateStore;
 use serde::{Deserialize, Serialize};
 use thiserror::Error;
 use uuid::Uuid;
@@ -149,6 +166,41 @@ pub struct WorktreeRecord {
     pub bare: bool,
     pub lock: WorktreeLock,
     pub prunable_reason: Option<String>,
+}
+
+/// Keep worktrees that Git would remove along with their registered parent.
+/// A prunable registration can still have files on disk, so only confirmed
+/// absence makes it safe to ignore.
+pub fn refuse_nested_worktrees(path: &Path, records: &[WorktreeRecord]) -> Result<(), String> {
+    let canonical_parent = path.canonicalize().ok();
+    let nested = records
+        .iter()
+        .filter(|record| record.path != path)
+        .any(|record| {
+            if record.path.starts_with(path) {
+                return record.prunable_reason.is_none()
+                    || !record.path.symlink_metadata().is_err_and(|error| {
+                        matches!(
+                            error.kind(),
+                            std::io::ErrorKind::NotFound | std::io::ErrorKind::NotADirectory
+                        )
+                    });
+            }
+            // Git can still list a checkout through an alias outside the parent
+            // if the checkout directory was moved by hand.
+            canonical_parent.as_ref().is_some_and(|parent| {
+                record
+                    .path
+                    .canonicalize()
+                    .is_ok_and(|checkout| checkout != *parent && checkout.starts_with(parent))
+            })
+        });
+    if nested {
+        return Err(
+            "This worktree contains another registered worktree. Move or remove it first.".into(),
+        );
+    }
+    Ok(())
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Default, Serialize, Deserialize)]
@@ -1488,7 +1540,7 @@ pub struct UnstageRequest {
     pub selection: Vec<PathSelection>,
 }
 
-/// Hunks of one file's diff, for [`RepositoryService::apply_index_patch`].
+/// Hunks of one file's diff to apply to the index.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct IndexPatchRequest {
     pub worktree: PathBuf,
@@ -1694,9 +1746,8 @@ pub enum MutationFailure {
         reason: String,
     },
     /// Staging would mark these conflicted paths resolved while their files
-    /// still hold conflict markers. Nothing was staged;
-    /// [`RepositoryService::stage_with_conflict_markers`] stages them once
-    /// the user confirms.
+    /// still hold conflict markers. Nothing was staged. A confirmed staging
+    /// request can stage these paths.
     ConflictMarkers {
         paths: Vec<RepoPath>,
     },
@@ -1768,7 +1819,8 @@ pub enum MutationOutcome {
 /// What a Git command's own non-zero exit says about how much of a multi-path
 /// request it applied.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-enum MutationScope {
+#[doc(hidden)]
+pub enum MutationScope {
     /// The command works through its pathspecs and reports the ones it could
     /// not handle at the end: `git add -A -- good outside-sparse` exits 1
     /// *having staged* `good`, so a non-zero exit leaves the split between
@@ -1980,6 +2032,8 @@ pub enum GitParseError {
     },
     #[error("counter overflow while parsing {format}")]
     CounterOverflow { format: &'static str },
+    #[error("Git reported diagnostics while listing the index")]
+    IndexListingDiagnostics,
 }
 
 pub fn parse_worktree_list(output: &[u8]) -> Result<Vec<WorktreeRecord>, GitParseError> {
@@ -3040,7 +3094,8 @@ fn remote_records(
 
 /// Parses `git ls-files -t -z` index records into each path and whether its
 /// entry is skip-worktree (`S`). Conflict stages repeat a path.
-fn parse_tagged_index_paths(output: &[u8]) -> Result<Vec<(RepoPath, bool)>, GitParseError> {
+#[doc(hidden)]
+pub fn parse_tagged_index_paths(output: &[u8]) -> Result<Vec<(RepoPath, bool)>, GitParseError> {
     const FORMAT: &str = "git ls-files -t";
     let mut paths = Vec::new();
     for (record, field) in nul_fields(output, FORMAT)?.into_iter().enumerate() {
@@ -3059,21 +3114,24 @@ fn parse_tagged_index_paths(output: &[u8]) -> Result<Vec<(RepoPath, bool)>, GitP
 }
 
 /// Git's file mode for a gitlink, i.e. a submodule's recorded commit.
-const GITLINK_MODE: u32 = 0o160_000;
+#[doc(hidden)]
+pub const GITLINK_MODE: u32 = 0o160_000;
 /// Git's file mode for a symbolic link blob.
 const SYMLINK_MODE: u32 = 0o120_000;
 
 /// One index entry from `git ls-files -s -z`.
 #[derive(Debug, Clone, PartialEq, Eq)]
-struct IndexEntry {
-    mode: u32,
+#[doc(hidden)]
+pub struct IndexEntry {
+    pub mode: u32,
     oid: Oid,
     /// 0 for a merged path, 1/2/3 for base/ours/theirs of a conflict.
     stage: u8,
-    path: RepoPath,
+    pub path: RepoPath,
 }
 
-fn parse_index_entries(output: &[u8]) -> Result<Vec<IndexEntry>, GitParseError> {
+#[doc(hidden)]
+pub fn parse_index_entries(output: &[u8]) -> Result<Vec<IndexEntry>, GitParseError> {
     const FORMAT: &str = "git ls-files -s";
     let mut entries = Vec::new();
     for (record, field) in nul_fields(output, FORMAT)?.into_iter().enumerate() {
@@ -3124,13 +3182,15 @@ fn parse_index_paths(output: &[u8]) -> Result<IndexPaths, GitParseError> {
 
 /// One tree entry from `git ls-tree -z`.
 #[derive(Debug, Clone, PartialEq, Eq)]
-struct TreeEntry {
-    mode: u32,
-    oid: Oid,
-    path: RepoPath,
+#[doc(hidden)]
+pub struct TreeEntry {
+    pub mode: u32,
+    pub oid: Oid,
+    pub path: RepoPath,
 }
 
-fn parse_tree_entries(output: &[u8]) -> Result<Vec<TreeEntry>, GitParseError> {
+#[doc(hidden)]
+pub fn parse_tree_entries(output: &[u8]) -> Result<Vec<TreeEntry>, GitParseError> {
     const FORMAT: &str = "git ls-tree";
     let mut entries = Vec::new();
     for (record, field) in nul_fields(output, FORMAT)?.into_iter().enumerate() {
@@ -3263,77 +3323,6 @@ fn classify_bytes(bytes: Vec<u8>) -> DiffSide {
     }
 }
 
-/// Checks that `body` is only `@@` sections whose lines match the counts in
-/// their headers, as [`RepositoryService::apply_index_patch`] needs: nothing
-/// after them may reach `git apply` as a further file's patch.
-fn validate_hunks(body: &str) -> Result<(), &'static str> {
-    fn counts(header: &str) -> Option<(u64, u64)> {
-        let (ranges, _) = header.strip_prefix("@@ -")?.split_once(" @@")?;
-        let (old, new) = ranges.split_once(" +")?;
-        let number = |digits: &str| {
-            digits
-                .bytes()
-                .all(|byte| byte.is_ascii_digit())
-                .then(|| digits.parse::<u64>().ok())
-                .flatten()
-        };
-        let count = |range: &str| {
-            let (start, count) = range.split_once(',').unwrap_or((range, "1"));
-            number(start).and(number(count))
-        };
-        Some((count(old)?, count(new)?))
-    }
-    let mut lines = body.split_inclusive('\n').peekable();
-    if lines.peek().is_none() {
-        return Err("the patch has no hunks");
-    }
-    while let Some(header) = lines.next() {
-        let (mut old, mut new) = counts(header).ok_or("the patch has a malformed hunk header")?;
-        if old == 0 && new == 0 {
-            return Err("the patch has an empty hunk");
-        }
-        while old > 0 || new > 0 {
-            let line = lines
-                .next()
-                .filter(|line| line.ends_with('\n'))
-                .ok_or("a hunk is shorter than its header says")?;
-            match line.as_bytes()[0] {
-                b' ' if old > 0 && new > 0 => (old, new) = (old - 1, new - 1),
-                b'-' if old > 0 => old -= 1,
-                b'+' if new > 0 => new -= 1,
-                _ => return Err("a hunk line does not match its header"),
-            }
-            // The line before it has no final newline.
-            lines.next_if(|line| line.starts_with("\\ ") && line.ends_with('\n'));
-        }
-    }
-    Ok(())
-}
-
-/// A patch file name as Git writes one: bare when it is plain printable
-/// ASCII, otherwise C-quoted, which `git apply` reads back exactly.
-fn quote_patch_name(name: &[u8]) -> Vec<u8> {
-    if name
-        .iter()
-        .all(|byte| byte.is_ascii_graphic() && !matches!(byte, b'"' | b'\\'))
-    {
-        return name.to_vec();
-    }
-    let mut quoted = vec![b'"'];
-    for &byte in name {
-        match byte {
-            b'"' | b'\\' => quoted.extend_from_slice(&[b'\\', byte]),
-            b'\t' => quoted.extend_from_slice(b"\\t"),
-            b'\n' => quoted.extend_from_slice(b"\\n"),
-            b' ' => quoted.push(b' '),
-            byte if byte.is_ascii_graphic() => quoted.push(byte),
-            byte => quoted.extend_from_slice(format!("\\{byte:03o}").as_bytes()),
-        }
-    }
-    quoted.push(b'"');
-    quoted
-}
-
 /// Reads one comparison side from the worktree.
 ///
 /// Every step here is anchored to a descriptor rather than to a name, because a
@@ -3426,6 +3415,16 @@ fn measure_untracked(
     }
 }
 
+/// Resolve the checkout locator once for operations that mix Git and direct
+/// file access. If resolution fails, let Git report its usual path error.
+#[doc(hidden)]
+pub fn physical_worktree(worktree: &Path) -> Cow<'_, Path> {
+    match worktree.canonicalize() {
+        Ok(path) => Cow::Owned(path),
+        Err(_) => Cow::Borrowed(worktree),
+    }
+}
+
 fn untracked_line_count(
     root: &fs_safety::Root,
     path: &RepoPath,
@@ -3511,6 +3510,24 @@ fn increment(value: &mut u32) -> Result<(), GitParseError> {
     Ok(())
 }
 
+/// `for-each-ref` ends every record with a newline that its fields cannot
+/// separate from a newline inside a worktree path, so each format ends in a
+/// NUL and records are split on the NUL-newline pair, which no path contains.
+pub fn nul_terminated_lines(output: &[u8]) -> impl Iterator<Item = &[u8]> {
+    let mut rest = output;
+    std::iter::from_fn(move || {
+        if rest.is_empty() {
+            return None;
+        }
+        let (record, remainder) = match rest.windows(2).position(|pair| pair == b"\0\n") {
+            Some(end) => (&rest[..end], &rest[end + 2..]),
+            None => (rest, &[][..]),
+        };
+        rest = remainder;
+        Some(record)
+    })
+}
+
 fn nul_fields<'a>(output: &'a [u8], format: &'static str) -> Result<Vec<&'a [u8]>, GitParseError> {
     if output.is_empty() {
         return Ok(Vec::new());
@@ -3576,6 +3593,8 @@ fn malformed(format: &'static str, record: usize, reason: impl Into<String>) -> 
         reason: reason.into(),
     }
 }
+
+pub(crate) const REMOVED_WORKTREE_HEADS: &str = "refs/cagents/removed-worktree-heads/";
 
 fn is_hex_oid(value: &str) -> bool {
     matches!(value.len(), 40 | 64) && value.bytes().all(|byte| byte.is_ascii_hexdigit())
@@ -4027,11 +4046,64 @@ impl RepositoryService<SystemProcessExecutor> {
     }
 }
 
+/// A Git read with the same command environment and failure diagnostics as
+/// [`RepositoryService`]. Callers supply the query they own.
+pub struct GitQuery<'a, E> {
+    service: &'a RepositoryService<E>,
+    command: CommandSpec,
+}
+
+impl<E: ProcessExecutor> GitQuery<'_, E> {
+    /// Read only objects already present in a partial clone.
+    pub fn local_objects(mut self) -> Self {
+        self.command = self.command.env("GIT_NO_LAZY_FETCH", "1");
+        self
+    }
+
+    pub fn run(self, cancellation: &CancellationToken) -> Result<ProcessOutput, ProcessFailure> {
+        self.service.run_checked(&self.command, cancellation)
+    }
+
+    /// For Git predicates, exit status 1 means there was no match.
+    pub fn matching(
+        self,
+        cancellation: &CancellationToken,
+    ) -> Result<Option<ProcessOutput>, ProcessFailure> {
+        let output = self.service.run(&self.command, cancellation)?;
+        match output.exit_code {
+            Some(0) => Ok(Some(output)),
+            Some(1) => Ok(None),
+            _ => Err(git_failure(&self.command, output)),
+        }
+    }
+
+    pub fn parse<T>(
+        self,
+        cancellation: &CancellationToken,
+        parser: impl FnOnce(&[u8]) -> Result<T, GitParseError>,
+    ) -> Result<T, RepositoryError> {
+        let output = self.run(cancellation)?;
+        invalid_output(parser(&output.stdout), output)
+    }
+}
+
 impl<E: ProcessExecutor> RepositoryService<E> {
     pub fn new(git: impl Into<PathBuf>, executor: Arc<E>) -> Self {
         Self {
             git: git.into(),
             executor,
+        }
+    }
+
+    /// Construct a read without optional index locks or index refreshes.
+    pub fn query<I, S>(&self, repository: &Path, arguments: I) -> GitQuery<'_, E>
+    where
+        I: IntoIterator<Item = S>,
+        S: Into<OsString>,
+    {
+        GitQuery {
+            service: self,
+            command: self.git_read(repository, arguments),
         }
     }
 
@@ -4359,6 +4431,59 @@ impl<E: ProcessExecutor> RepositoryService<E> {
         }
     }
 
+    /// Hold the checkout's HEAD writer lock through the final removal check.
+    pub fn lock_worktree_head(
+        &self,
+        worktree: &Path,
+        admin: &fs_safety::Root,
+        cancellation: &CancellationToken,
+    ) -> Result<WorktreeHeadLock, String> {
+        let lock = if self
+            .uses_files_ref_storage(worktree, cancellation)
+            .map_err(|error| error.to_string())?
+        {
+            GitFileLock::acquire_beneath(admin, OsStr::new("HEAD"))?
+        } else {
+            // The linked worktree's reftable stack owns its HEAD. Git locks
+            // the stack list, while the HEAD file is only a placeholder.
+            let stack = fs_safety::open_directory_beneath(admin, Path::new("reftable"))
+                .map_err(|error| error.to_string())?;
+            GitFileLock::acquire_beneath(&stack, OsStr::new("tables.list"))?
+        };
+        Ok(WorktreeHeadLock(lock))
+    }
+
+    /// The last branch or tag can disappear after the removal preflight.
+    /// Keep the approved detached tip outside the checkout's administration.
+    pub fn preserve_detached_removal_head(
+        &self,
+        repository: &Path,
+        head: &str,
+        timeout: Duration,
+        cancellation: &CancellationToken,
+    ) -> Result<(), String> {
+        if !is_hex_oid(head) {
+            return Err("Git reported an invalid detached worktree HEAD.".into());
+        }
+        let reference = format!("{REMOVED_WORKTREE_HEADS}{head}");
+        let command = self
+            .git_mutation(
+                repository,
+                [
+                    "update-ref",
+                    "--no-deref",
+                    "-m",
+                    "cagents: retain detached worktree HEAD before removal",
+                    &reference,
+                    head,
+                ],
+            )
+            .timeout(timeout);
+        self.run_checked(&command, cancellation)
+            .map(|_| ())
+            .map_err(|error| error.reported_detail())
+    }
+
     /// Line counts for one uncommitted area. The staged form compares HEAD to
     /// the index and also works on an unborn branch, where Git compares against
     /// the empty tree.
@@ -4639,6 +4764,8 @@ impl<E: ProcessExecutor> RepositoryService<E> {
         options: SnapshotOptions,
         cancellation: &CancellationToken,
     ) -> Result<RepositorySnapshot, RepositoryError> {
+        let worktree = physical_worktree(worktree);
+        let worktree = worktree.as_ref();
         let listing = self.snapshot_listing(worktree, options, cancellation)?;
         self.complete_snapshot(worktree, listing, cancellation)
     }
@@ -4683,6 +4810,8 @@ impl<E: ProcessExecutor> RepositoryService<E> {
         racy_after: std::time::SystemTime,
         cancellation: &CancellationToken,
     ) -> Result<SnapshotRead, RepositoryError> {
+        let worktree = physical_worktree(worktree);
+        let worktree = worktree.as_ref();
         let listing = self.snapshot_listing(worktree, options, cancellation)?;
         let digest = snapshot_digest(worktree, options, &listing, racy_after);
         if digest.is_some() && digest.as_ref() == previous {
@@ -5311,6 +5440,8 @@ impl<E: ProcessExecutor> RepositoryService<E> {
         let old_path = request.old_path.as_ref().unwrap_or(&request.path);
         match &request.basis {
             DiffBasis::IndexToWorktree => {
+                let worktree = physical_worktree(worktree);
+                let worktree = worktree.as_ref();
                 // Keep the filesystem side on the root observed before Git's
                 // index read, even if that pathname is replaced afterward.
                 let root = fs_safety::Root::open(worktree);
@@ -5534,17 +5665,6 @@ impl<E: ProcessExecutor> RepositoryService<E> {
         Ok(classify_bytes(bytes))
     }
 
-    fn git_pathspec_mutation<'a>(
-        &self,
-        worktree: &Path,
-        leading: impl IntoIterator<Item = &'a str>,
-        paths: &[RepoPath],
-    ) -> CommandSpec {
-        self.git_literal_mutation(worktree, leading)
-            .args(["--pathspec-from-file=-", "--pathspec-file-nul"])
-            .stdin(pathspec_input(paths))
-    }
-
     /// Stages exactly these paths with one index write.
     ///
     /// `git add` matches every pathspec against every index entry, which
@@ -5577,721 +5697,6 @@ impl<E: ProcessExecutor> RepositoryService<E> {
                 ],
             )
             .stdin(pathspec_input(paths)))
-    }
-
-    /// Stages the selected paths, including the deletion half of a rename the
-    /// index still has.
-    ///
-    /// A conflicted path whose file still holds conflict markers is refused
-    /// with [`MutationFailure::ConflictMarkers`], and nothing is staged:
-    /// staging it is how Git is told the conflict is resolved, and the
-    /// markers would then be committed. See
-    /// [`Self::stage_with_conflict_markers`].
-    pub fn stage(
-        &self,
-        request: &StageRequest,
-        cancellation: &CancellationToken,
-    ) -> Result<MutationOutcome, RepositoryError> {
-        self.stage_checked(request, true, cancellation)
-    }
-
-    /// [`Self::stage`] for a selection the user confirmed should be marked
-    /// resolved although its files still hold conflict markers.
-    pub fn stage_with_conflict_markers(
-        &self,
-        request: &StageRequest,
-        cancellation: &CancellationToken,
-    ) -> Result<MutationOutcome, RepositoryError> {
-        self.stage_checked(request, false, cancellation)
-    }
-
-    fn stage_checked(
-        &self,
-        request: &StageRequest,
-        refuse_markers: bool,
-        cancellation: &CancellationToken,
-    ) -> Result<MutationOutcome, RepositoryError> {
-        // Keep the actual mutation protected even if its UI task is dropped.
-        let _protection = crate::worktree_cleanup::protect(&request.worktree)
-            .map_err(|error| ValidationError::Io(error.to_string()))?;
-        let worktree = &request.worktree;
-        if refuse_markers {
-            let paths = self.conflict_marker_paths(worktree, &request.selection, cancellation)?;
-            if !paths.is_empty() {
-                return Ok(MutationOutcome::NotApplied {
-                    failure: MutationFailure::ConflictMarkers { paths },
-                });
-            }
-        }
-        let paths = self.matchable_pathspecs(worktree, &request.selection, cancellation)?;
-        if paths.is_empty() {
-            return Err(ValidationError::EmptySelection.into());
-        }
-        // `git add` matches every path against every index entry, so the
-        // checks below avoid it except where only Git itself can decide.
-        let add_all = |paths: Vec<RepoPath>| -> Result<MutationOutcome, RepositoryError> {
-            let command = self.git_pathspec_mutation(worktree, ["add", "-A"], &paths);
-            Ok(self.run_mutation(&command, paths, MutationScope::Incremental, cancellation))
-        };
-        if self.sparse_checkout(worktree, cancellation)? {
-            // `git add` refuses paths outside the sparse checkout, which
-            // update-index would stage, along with present files whose
-            // skip-worktree Git clears on reading the index.
-            return add_all(paths);
-        }
-        let indexed: HashSet<_> = self
-            .indexed_paths(worktree, &paths, cancellation)?
-            .into_iter()
-            .collect();
-        let untracked: Vec<_> = paths
-            .iter()
-            .filter(|path| !indexed.contains(*path))
-            .cloned()
-            .collect();
-        if !untracked.is_empty() {
-            let gitlinks = if untracked.iter().any(|path| path.as_bytes().contains(&b'/')) {
-                match self.index_gitlinks(worktree, cancellation)? {
-                    Some(gitlinks) => gitlinks,
-                    // The index is too large to list within the output bound.
-                    None => return add_all(paths),
-                }
-            } else {
-                HashSet::new()
-            };
-            if let Some(reason) =
-                self.untracked_refusal(worktree, &untracked, &gitlinks, cancellation)?
-            {
-                return Ok(MutationOutcome::NotApplied {
-                    failure: MutationFailure::Rejected { reason },
-                });
-            }
-        }
-        // update-index only removes a tracked file that has become a nested
-        // repository; naming it again adds the repository's gitlink.
-        let mut input = paths.clone();
-        input.extend(
-            paths
-                .iter()
-                .filter(|path| {
-                    indexed.contains(*path)
-                        && crate::git_marker::present(&worktree.join(path.as_os_str()).join(".git"))
-                            .unwrap_or(false)
-                })
-                .cloned(),
-        );
-        let command = self.stage_command(worktree, &input)?;
-        Ok(self.run_mutation(&command, paths, MutationScope::AllOrNothing, cancellation))
-    }
-
-    /// Why `git add` would refuse one of these untracked paths, which
-    /// `update-index` would add or report staged regardless: it no longer
-    /// exists, it is ignored, perhaps only since status listed it, or it lies
-    /// inside a submodule, one of `gitlinks`, which `--replace` would
-    /// overwrite.
-    fn untracked_refusal(
-        &self,
-        worktree: &Path,
-        untracked: &[RepoPath],
-        gitlinks: &HashSet<Vec<u8>>,
-        cancellation: &CancellationToken,
-    ) -> Result<Option<String>, RepositoryError> {
-        // `git add` refuses the whole request for a path that matches
-        // nothing; update-index would report it staged.
-        if let Some(ghost) = untracked.iter().find(|path| {
-            fs::symlink_metadata(worktree.join(path.as_os_str()))
-                .is_err_and(|error| error.kind() == io::ErrorKind::NotFound)
-        }) {
-            return Ok(Some(format!(
-                "{ghost}: path does not match anything known to git"
-            )));
-        }
-        // check-ignore rejects --literal-pathspecs. Git reads magic only at
-        // the start of a pathspec, so a "./" prefix keeps ":(top)x" literal.
-        // --no-index skips matching each path against the whole index, which
-        // these paths are not in; a path beyond a symlink still fails here.
-        let mut input = Vec::new();
-        for path in untracked {
-            input.extend_from_slice(b"./");
-            input.extend_from_slice(path.as_bytes());
-            input.push(0);
-        }
-        let command = self
-            .git_read(worktree, ["check-ignore", "--no-index", "-z", "--stdin"])
-            .stdin(input);
-        let output = self.run(&command, cancellation)?;
-        match output.exit_code {
-            // No path is ignored.
-            Some(1) => {}
-            Some(0) => {
-                let first = output.stdout.split(|byte| *byte == 0).next();
-                let ignored = first
-                    .and_then(|name| name.strip_prefix(b"./"))
-                    .and_then(|name| RepoPath::from_bytes(name).ok());
-                return match ignored {
-                    Some(path) => Ok(Some(format!("{path}: path is ignored"))),
-                    None => Err(RepositoryError::InvalidOutput {
-                        field: "check_ignore",
-                        reason: "an ignored path was not one this sent".into(),
-                    }),
-                };
-            }
-            _ => return Err(git_failure(&command, output).into()),
-        }
-
-        // A file at an enclosing directory is a legitimate replacement; a
-        // gitlink there, whether or not its commit is present, is a submodule.
-        for path in untracked {
-            let bytes = path.as_bytes();
-            let submodule = bytes
-                .iter()
-                .enumerate()
-                .filter(|(_, byte)| **byte == b'/')
-                .map(|(end, _)| &bytes[..end])
-                .find(|directory| gitlinks.contains(*directory));
-            if let Some(directory) = submodule {
-                let directory = String::from_utf8_lossy(directory);
-                return Ok(Some(format!("{path}: path is in submodule '{directory}'")));
-            }
-        }
-        Ok(None)
-    }
-
-    /// The index's gitlinks, from one listing of the whole index, or `None`
-    /// when that listing exceeds the normal output bound. Git before 2.51
-    /// cannot report a single entry's mode through `cat-file`, and a
-    /// path-limited `ls-files` would list every entry under each directory.
-    fn index_gitlinks(
-        &self,
-        worktree: &Path,
-        cancellation: &CancellationToken,
-    ) -> Result<Option<HashSet<Vec<u8>>>, RepositoryError> {
-        let command = self.git_literal_read(worktree, ["ls-files", "-s", "-z"]);
-        Ok(self
-            .membership_census(&command, parse_index_entries, cancellation)?
-            .map(|entries| {
-                entries
-                    .into_iter()
-                    .filter(|entry| entry.mode == GITLINK_MODE)
-                    .map(|entry| entry.path.as_bytes().to_vec())
-                    .collect()
-            }))
-    }
-
-    /// The pathspecs a worktree-side mutation can actually match.
-    ///
-    /// `git restore --worktree` resolves a pathspec against the index and the
-    /// working tree, never against HEAD. The source half of a *staged* rename
-    /// is in neither — only HEAD still has that name — so listing it makes
-    /// `restore` exit 1 having restored nothing, for the whole selection, and
-    /// staging it would do nothing while reporting it staged. Whether the source
-    /// is matchable is a property of the index at this moment rather than of
-    /// the selection, which is why it is asked here and not at the point the
-    /// selection was built: the same [`PathSelection`] names an unmatchable
-    /// source while the rename is staged and a matchable one once it is not,
-    /// and the unstaged rename genuinely has to be staged as a pair.
-    fn matchable_pathspecs(
-        &self,
-        worktree: &Path,
-        selection: &[PathSelection],
-        cancellation: &CancellationToken,
-    ) -> Result<Vec<RepoPath>, RepositoryError> {
-        let sources: Vec<RepoPath> = selection
-            .iter()
-            .filter_map(|entry| entry.old_path.clone())
-            .collect();
-        let indexed = if sources.is_empty() {
-            Vec::new()
-        } else {
-            self.indexed_paths(worktree, &sources, cancellation)?
-        };
-        let indexed: HashSet<_> = indexed.into_iter().collect();
-        let mut paths = Vec::with_capacity(selection.len() + indexed.len());
-        let mut seen = HashSet::new();
-        for entry in selection {
-            let source = entry
-                .old_path
-                .as_ref()
-                .filter(|source| indexed.contains(*source));
-            for path in [source, Some(&entry.path)].into_iter().flatten() {
-                if seen.insert(path.clone()) {
-                    paths.push(path.clone());
-                }
-            }
-        }
-        Ok(paths)
-    }
-
-    pub fn unstage(
-        &self,
-        request: &UnstageRequest,
-        cancellation: &CancellationToken,
-    ) -> Result<MutationOutcome, RepositoryError> {
-        // Keep the actual mutation protected even if its UI task is dropped.
-        let _protection = crate::worktree_cleanup::protect(&request.worktree)
-            .map_err(|error| ValidationError::Io(error.to_string()))?;
-        let paths = selection_pathspecs(&request.selection);
-        if paths.is_empty() {
-            return Err(ValidationError::EmptySelection.into());
-        }
-        if let Some(head) = self.resolve_head(&request.worktree, cancellation)? {
-            // Refuse the whole request up front when any selected path
-            // matches nothing git knows — the index, or the HEAD tree for
-            // renamed-away sources — rather than reporting a ghost as applied.
-            let membership = self.index_membership(&request.worktree, &paths, cancellation)?;
-            let skip_worktree = membership.iter().any(|(_, skip)| *skip);
-            let indexed: HashSet<_> = membership.into_iter().map(|(path, _)| path).collect();
-            let in_head: HashMap<_, _> = self
-                .head_tree_entries(&request.worktree, &head, &paths, cancellation)?
-                .into_iter()
-                .map(|entry| (entry.path.clone(), entry))
-                .collect();
-            if let Some(ghost) = paths
-                .iter()
-                .find(|path| !indexed.contains(*path) && !in_head.contains_key(*path))
-            {
-                return Ok(MutationOutcome::NotApplied {
-                    failure: MutationFailure::Rejected {
-                        reason: format!("{ghost}: path does not match anything known to git"),
-                    },
-                });
-            }
-            let command = if skip_worktree
-                || self.sparse_checkout(&request.worktree, cancellation)?
-            {
-                // `reset` keeps skip-worktree on an entry and sets it on one
-                // it restores outside the sparse checkout. Without it the
-                // next stage would record that absent file as deleted. This
-                // path costs selected paths times index entries.
-                self.git_pathspec_mutation(
-                    &request.worktree,
-                    ["reset", "--no-refresh", "--quiet", head.as_str()],
-                    &paths,
-                )
-            } else {
-                // Put back each path's HEAD entry, or drop one HEAD lacks, in
-                // one index write, looking each path up directly. Like
-                // `reset --no-refresh`, this leaves stat data for the next
-                // status to refresh.
-                let absent = "0".repeat(head.as_str().len());
-                let mut input = Vec::new();
-                for path in &paths {
-                    let entry = match in_head.get(path) {
-                        Some(entry) => format!("{:o} {}\t", entry.mode, entry.oid.as_str()),
-                        None => format!("0 {absent}\t"),
-                    };
-                    input.extend_from_slice(entry.as_bytes());
-                    input.extend_from_slice(path.as_bytes());
-                    input.push(0);
-                }
-                self.git_literal_mutation(&request.worktree, ["update-index", "-z", "--index-info"])
-                    .stdin(input)
-            };
-            return Ok(self.run_mutation(
-                &command,
-                paths,
-                MutationScope::AllOrNothing,
-                cancellation,
-            ));
-        }
-        // An unborn branch has no HEAD to restore from. Remove only selected
-        // indexed paths without inspecting working files (`rm --cached` would
-        // refresh their stat data and refuse a file edited since staging).
-        let indexed = self.indexed_paths(&request.worktree, &paths, cancellation)?;
-        if indexed.is_empty() {
-            return Ok(MutationOutcome::Applied { paths: Vec::new() });
-        }
-        let command = self
-            .git_literal_mutation(
-                &request.worktree,
-                ["update-index", "--force-remove", "-z", "--stdin"],
-            )
-            .stdin(pathspec_input(&indexed));
-        Ok(self.run_mutation(&command, indexed, MutationScope::AllOrNothing, cancellation))
-    }
-
-    /// Applies hunks of one file's diff to its index entry, leaving the
-    /// working tree alone: staging or unstaging part of a file.
-    ///
-    /// The request carries only the `@@` sections; the header naming the
-    /// file is written here, from the validated path, so a patch can never
-    /// reach another one. `git apply` checks every context line against the
-    /// index and writes it once or not at all, so a hunk built from a
-    /// comparison the index has since moved past is refused, not misapplied.
-    pub fn apply_index_patch(
-        &self,
-        request: &IndexPatchRequest,
-        cancellation: &CancellationToken,
-    ) -> Result<MutationOutcome, RepositoryError> {
-        // Keep the actual mutation protected even if its UI task is dropped.
-        let _protection = crate::worktree_cleanup::protect(&request.worktree)
-            .map_err(|error| ValidationError::Io(error.to_string()))?;
-        let worktree = request.worktree.as_path();
-        let path = &request.path;
-        let rejected = |reason: String| {
-            Ok(MutationOutcome::NotApplied {
-                failure: MutationFailure::Rejected { reason },
-            })
-        };
-        if let Err(problem) = validate_hunks(&request.hunks) {
-            return rejected(format!("{path}: {problem}"));
-        }
-        if let Some(text) = &request.worktree_text {
-            // The new lines are the working file's bytes, as shown. Where
-            // Git's clean filters would change those bytes on staging, as
-            // autocrlf, an eol attribute or LFS do, they are not what
-            // staging the file would record.
-            let hash = |filter: OsString| {
-                let arguments = [OsString::from("hash-object"), filter, "--stdin".into()];
-                self.run_checked(
-                    &self
-                        .git_literal_read(worktree, arguments)
-                        .stdin(text.as_bytes()),
-                    cancellation,
-                )
-                .map(|output| output.stdout)
-            };
-            let mut filtered = OsString::from("--path=");
-            filtered.push(path.as_os_str());
-            if hash(filtered)? != hash("--no-filters".into())? {
-                return rejected(format!(
-                    "{path}: Git converts this file when staging it, so stage the whole file"
-                ));
-            }
-        }
-        let mut entry = OsString::from(":0:");
-        entry.push(path.as_os_str());
-        let index = self.run(
-            &self.git_literal_read(worktree, [OsString::from("cat-file"), "blob".into(), entry]),
-            cancellation,
-        )?;
-        if !index.success || index.stdout != request.index.as_bytes() {
-            return rejected(format!(
-                "{path} changed in the index since this diff was read; try again once it refreshes"
-            ));
-        }
-        let name = |side: &[u8]| {
-            let mut name = side.to_vec();
-            name.extend_from_slice(path.as_bytes());
-            quote_patch_name(&name)
-        };
-        let (old, new) = (name(b"a/"), name(b"b/"));
-        let mut patch = b"diff --git ".to_vec();
-        for (part, separator) in [(&old, &b" "[..]), (&new, b"\n--- "), (&old, b"\n+++ ")] {
-            patch.extend_from_slice(part);
-            patch.extend_from_slice(separator);
-        }
-        patch.extend_from_slice(&new);
-        patch.push(b'\n');
-        patch.extend_from_slice(request.hunks.as_bytes());
-        let command = self
-            .git_mutation(worktree, ["apply", "--cached", "--whitespace=nowarn", "-"])
-            .stdin(patch);
-        Ok(self.run_mutation(
-            &command,
-            vec![path.clone()],
-            MutationScope::AllOrNothing,
-            cancellation,
-        ))
-    }
-
-    /// Whether `core.sparseCheckout` is on for this worktree.
-    fn sparse_checkout(
-        &self,
-        worktree: &Path,
-        cancellation: &CancellationToken,
-    ) -> Result<bool, RepositoryError> {
-        let command = self.git_read(
-            worktree,
-            ["config", "--type=bool", "--get", "core.sparseCheckout"],
-        );
-        let output = self.run(&command, cancellation)?;
-        match output.exit_code {
-            // Unset.
-            Some(1) => Ok(false),
-            Some(0) => Ok(output.stdout.trim_ascii() == b"true"),
-            _ => Err(git_failure(&command, output).into()),
-        }
-    }
-
-    /// Filters a selection down to the paths the index actually contains,
-    /// preserving the caller's order.
-    fn indexed_paths(
-        &self,
-        worktree: &Path,
-        paths: &[RepoPath],
-        cancellation: &CancellationToken,
-    ) -> Result<Vec<RepoPath>, RepositoryError> {
-        Ok(self
-            .index_membership(worktree, paths, cancellation)?
-            .into_iter()
-            .map(|(path, _)| path)
-            .collect())
-    }
-
-    /// The selected paths the index contains, in the caller's order, each
-    /// with whether its entry is skip-worktree.
-    fn index_membership(
-        &self,
-        worktree: &Path,
-        paths: &[RepoPath],
-        cancellation: &CancellationToken,
-    ) -> Result<Vec<(RepoPath, bool)>, RepositoryError> {
-        let mut listed = HashMap::new();
-        let mut census = None;
-        if bounded_pathspec_batches(paths).nth(1).is_some() {
-            // Matching many literal pathspecs makes Git compare every index
-            // entry against the selection, once again for each argv batch.
-            // A single bounded census avoids that quadratic matching cost.
-            let command = self.git_literal_read(worktree, ["ls-files", "-t", "-z"]);
-            census = self.membership_census(&command, parse_tagged_index_paths, cancellation)?;
-        }
-        if let Some(entries) = census {
-            listed.extend(entries);
-        } else {
-            // ls-files has no stdin pathspec support. Bound both argv and
-            // stdout by querying selected literal paths in small batches; a
-            // one-file operation must not enumerate a large repository index.
-            for batch in bounded_pathspec_batches(paths) {
-                let mut arguments = vec![
-                    OsString::from("ls-files"),
-                    OsString::from("-t"),
-                    OsString::from("-z"),
-                    OsString::from("--"),
-                ];
-                arguments.extend(batch.iter().map(|path| path.as_os_str().to_owned()));
-                let command = self.git_literal_read(worktree, arguments);
-                let output = self.run_checked(&command, cancellation)?;
-                let parsed = parse_tagged_index_paths(&output.stdout);
-                listed.extend(invalid_output(parsed, output)?);
-            }
-        }
-        Ok(paths
-            .iter()
-            .filter_map(|path| Some((path.clone(), *listed.get(path)?)))
-            .collect())
-    }
-
-    /// The selected paths' entries in a commit's tree, in the caller's order.
-    /// Renamed-away sources live here even after leaving the index, so this
-    /// is the second half of "matches something git knows".
-    fn head_tree_entries(
-        &self,
-        worktree: &Path,
-        revision: &Oid,
-        paths: &[RepoPath],
-        cancellation: &CancellationToken,
-    ) -> Result<Vec<TreeEntry>, RepositoryError> {
-        let mut listed = HashMap::new();
-        let mut census = None;
-        if bounded_pathspec_batches(paths).nth(1).is_some() {
-            let command =
-                self.git_literal_read(worktree, ["ls-tree", "-r", "-z", revision.as_str()]);
-            census = self.membership_census(&command, parse_tree_entries, cancellation)?;
-        }
-        if let Some(entries) = census {
-            listed.extend(entries.into_iter().map(|entry| (entry.path.clone(), entry)));
-        } else {
-            for batch in bounded_pathspec_batches(paths) {
-                let mut arguments = vec![
-                    OsString::from("ls-tree"),
-                    OsString::from("-r"),
-                    OsString::from("-z"),
-                    OsString::from(revision.as_str()),
-                    OsString::from("--"),
-                ];
-                arguments.extend(batch.iter().map(|path| path.as_os_str().to_owned()));
-                let command = self.git_literal_read(worktree, arguments);
-                let output = self.run_checked(&command, cancellation)?;
-                let parsed = parse_tree_entries(&output.stdout);
-                let entries = invalid_output(parsed, output)?;
-                listed.extend(entries.into_iter().map(|entry| (entry.path.clone(), entry)));
-            }
-        }
-        Ok(paths
-            .iter()
-            .filter_map(|path| listed.get(path).cloned())
-            .collect())
-    }
-
-    /// A large selection can use one name census while it fits the normal
-    /// process-output bound. Never use a truncated census to decide absence:
-    /// an oversized repository falls back to selected-path queries instead.
-    /// Membership of a small selection skips the census, so selecting one
-    /// file does not enumerate hundreds of thousands of unrelated names.
-    fn membership_census<T>(
-        &self,
-        command: &CommandSpec,
-        parse: impl FnOnce(&[u8]) -> Result<Vec<T>, GitParseError>,
-        cancellation: &CancellationToken,
-    ) -> Result<Option<Vec<T>>, RepositoryError> {
-        let output = match self.executor.execute(command, cancellation) {
-            Ok(output) if output.success => output,
-            Ok(output) => return Err(git_failure(command, output).into()),
-            Err(failure)
-                if failure.kind == ProcessFailureKind::OutputLimit
-                    && !cancellation.is_cancelled() =>
-            {
-                return Ok(None);
-            }
-            Err(failure) => {
-                log_git_failure(command, &failure);
-                return Err(failure.into());
-            }
-        };
-        let parsed = parse(&output.stdout);
-        Ok(Some(invalid_output(parsed, output)?))
-    }
-
-    /// Restores tracked paths from the index and deletes untracked files.
-    ///
-    /// This destroys work that exists nowhere else, so it refuses to run
-    /// without the caller's confirmation and never removes a directory.
-    pub fn discard(
-        &self,
-        request: &DiscardRequest,
-        cancellation: &CancellationToken,
-    ) -> Result<MutationOutcome, RepositoryError> {
-        // Keep the actual mutation protected even if its UI task is dropped.
-        let _protection = crate::worktree_cleanup::protect(&request.worktree)
-            .map_err(|error| ValidationError::Io(error.to_string()))?;
-        if !request.confirmed {
-            return Err(ValidationError::ConfirmationRequired.into());
-        }
-        if !request.worktree.is_absolute() {
-            return Err(
-                ValidationError::InvalidWorktree(request.worktree.display().to_string()).into(),
-            );
-        }
-        let tracked =
-            self.matchable_pathspecs(&request.worktree, &request.tracked, cancellation)?;
-        let mut untracked: Vec<RepoPath> = Vec::with_capacity(request.untracked.len());
-        let mut seen = HashSet::new();
-        for path in &request.untracked {
-            if seen.insert(path.clone()) {
-                untracked.push(path.clone());
-            }
-        }
-        if tracked.is_empty() && untracked.is_empty() {
-            return Err(ValidationError::EmptySelection.into());
-        }
-
-        let mut applied = Vec::new();
-        if !tracked.is_empty() {
-            let command =
-                self.git_pathspec_mutation(&request.worktree, ["restore", "--worktree"], &tracked);
-            // A `restore` that reports a refusal changed nothing, and one that
-            // failed inside its write loop changed an amount only the user can
-            // establish. Neither leaves a half of the request that this may
-            // finish on its own: unlinking the untracked half afterwards would
-            // destroy files as part of an operation the caller is being told
-            // did not happen, or is being told to go and check.
-            match self.run_mutation(
-                &command,
-                tracked,
-                MutationScope::AtomicRefusal,
-                cancellation,
-            ) {
-                MutationOutcome::Applied { mut paths } => applied.append(&mut paths),
-                outcome => return Ok(outcome),
-            }
-        }
-        if untracked.is_empty() {
-            return Ok(MutationOutcome::Applied { paths: applied });
-        }
-
-        // This is Git's actual worktree index, including linked worktrees.
-        // Hold its standard lock while classifying and unlinking: otherwise a
-        // terminal's `git add` can make a selected path tracked after the read.
-        let mut index_lock = match self.discard_index_lock(&request.worktree, cancellation) {
-            Ok(lock) => lock,
-            Err(error) => {
-                return Ok(report_discard(
-                    applied,
-                    discard_failures(&untracked, format!("cannot protect the index: {error}")),
-                ));
-            }
-        };
-        let mut failures = (|| {
-            // The confirmation may have outlived the snapshot. Re-establish
-            // tracking under the lock, before deleting any untracked file.
-            let tracked_now = match self.indexed_paths(&request.worktree, &untracked, cancellation)
-            {
-                Ok(paths) => paths.into_iter().collect::<HashSet<_>>(),
-                Err(error) => {
-                    return discard_failures(
-                        &untracked,
-                        format!("could not verify that the path is still untracked: {error}"),
-                    );
-                }
-            };
-            let root = match fs_safety::Root::open(&request.worktree) {
-                Ok(root) => root,
-                Err(error) => {
-                    return discard_failures(
-                        &untracked,
-                        format!("{}: {error}", request.worktree.display()),
-                    );
-                }
-            };
-            // A refused directory does not prevent independent selected files
-            // being attempted. Cancellation or loss of the index lock ends the
-            // remaining batch, whose paths are still known untouched.
-            let mut failures = Vec::new();
-            for (position, path) in untracked.iter().enumerate() {
-                let protected = if cancellation.is_cancelled() {
-                    Err("discard cancelled before deletion".to_owned())
-                } else {
-                    index_lock.check()
-                };
-                if let Err(reason) = protected {
-                    failures.extend(discard_failures(&untracked[position..], reason));
-                    break;
-                }
-                if tracked_now.contains(path) {
-                    failures.push(MutationFailure::Path {
-                        path: path.clone(),
-                        reason: "the path is tracked now but was untracked when it was selected"
-                            .into(),
-                    });
-                    continue;
-                }
-                match delete_untracked(&root, path) {
-                    Ok(()) => applied.push(path.clone()),
-                    Err(failure) => failures.push(failure),
-                }
-            }
-            failures
-        })();
-        if let Err(reason) = index_lock.release() {
-            let cleanup = format!("could not release the discard index lock: {reason}");
-            if applied.is_empty()
-                && let Some(MutationFailure::Path { reason, .. }) = failures.first_mut()
-            {
-                // A wholly refused discard presents its first path failure.
-                // Keep lock cleanup diagnostics visible there as well.
-                reason.push_str("; ");
-                reason.push_str(&cleanup);
-            } else {
-                failures.push(MutationFailure::Rejected { reason: cleanup });
-            }
-        }
-        Ok(report_discard(applied, failures))
-    }
-
-    fn discard_index_lock(
-        &self,
-        worktree: &Path,
-        cancellation: &CancellationToken,
-    ) -> Result<GitFileLock, RepositoryError> {
-        let output = self.run_checked(
-            &self.git_read(
-                worktree,
-                ["rev-parse", "--path-format=absolute", "--git-path", "index"],
-            ),
-            cancellation,
-        )?;
-        let index = parse_path_line(&output.stdout, "index_path")?;
-        GitFileLock::acquire(&index).map_err(|reason| ValidationError::Io(reason).into())
     }
 
     pub fn commit_command(&self, request: &CommitRequest) -> Result<CommandSpec, ValidationError> {
@@ -6561,6 +5966,17 @@ impl<E: ProcessExecutor> RepositoryService<E> {
     /// is scanned for markers of the width its `conflict-marker-size`
     /// attribute gives, which is the width Git wrote.
     pub fn conflict_marker_paths(
+        &self,
+        worktree: &Path,
+        selection: &[PathSelection],
+        cancellation: &CancellationToken,
+    ) -> Result<Vec<RepoPath>, RepositoryError> {
+        let worktree = physical_worktree(worktree);
+        self.scan_worktree_conflict_markers(&worktree, selection, cancellation)
+    }
+
+    #[doc(hidden)]
+    pub fn scan_worktree_conflict_markers(
         &self,
         worktree: &Path,
         selection: &[PathSelection],
@@ -7507,7 +6923,8 @@ impl<E: ProcessExecutor> RepositoryService<E> {
     /// the command, which is what `scope` carries; a command that died after
     /// launch is `OutcomeUnknown` either way, because a killed `restore` can
     /// have written some of the files it had already validated.
-    fn run_mutation(
+    #[doc(hidden)]
+    pub fn run_mutation(
         &self,
         command: &CommandSpec,
         paths: Vec<RepoPath>,
@@ -7988,10 +7405,17 @@ impl<E: ProcessExecutor> RepositoryService<E> {
         })
     }
 
+    /// The executor configured for this repository's Git commands.
+    #[doc(hidden)]
+    pub fn executor(&self) -> &E {
+        &self.executor
+    }
+
     /// Runs one Git command, recording a failure to *launch* it. The exit code
     /// is left to the caller, because several Git commands answer a question
     /// with a non-zero exit rather than by failing.
-    fn run(
+    #[doc(hidden)]
+    pub fn run(
         &self,
         command: &CommandSpec,
         cancellation: &CancellationToken,
@@ -8001,7 +7425,8 @@ impl<E: ProcessExecutor> RepositoryService<E> {
             .inspect_err(|failure| log_git_failure(command, failure))
     }
 
-    fn run_checked(
+    #[doc(hidden)]
+    pub fn run_checked(
         &self,
         command: &CommandSpec,
         cancellation: &CancellationToken,
@@ -8014,7 +7439,8 @@ impl<E: ProcessExecutor> RepositoryService<E> {
         }
     }
 
-    fn git_read<I, S>(&self, repository: &Path, arguments: I) -> CommandSpec
+    #[doc(hidden)]
+    pub fn git_read<I, S>(&self, repository: &Path, arguments: I) -> CommandSpec
     where
         I: IntoIterator<Item = S>,
         S: Into<OsString>,
@@ -8023,7 +7449,8 @@ impl<E: ProcessExecutor> RepositoryService<E> {
     }
 
     /// A read that receives a [`RepoPath`].
-    fn git_literal_read<I, S>(&self, repository: &Path, arguments: I) -> CommandSpec
+    #[doc(hidden)]
+    pub fn git_literal_read<I, S>(&self, repository: &Path, arguments: I) -> CommandSpec
     where
         I: IntoIterator<Item = S>,
         S: Into<OsString>,
@@ -8031,7 +7458,8 @@ impl<E: ProcessExecutor> RepositoryService<E> {
         read_options(self.git_base(repository, true)).args(arguments)
     }
 
-    fn git_mutation<I, S>(&self, repository: &Path, arguments: I) -> CommandSpec
+    #[doc(hidden)]
+    pub fn git_mutation<I, S>(&self, repository: &Path, arguments: I) -> CommandSpec
     where
         I: IntoIterator<Item = S>,
         S: Into<OsString>,
@@ -8040,7 +7468,8 @@ impl<E: ProcessExecutor> RepositoryService<E> {
     }
 
     /// A mutation that receives a [`RepoPath`].
-    fn git_literal_mutation<I, S>(&self, repository: &Path, arguments: I) -> CommandSpec
+    #[doc(hidden)]
+    pub fn git_literal_mutation<I, S>(&self, repository: &Path, arguments: I) -> CommandSpec
     where
         I: IntoIterator<Item = S>,
         S: Into<OsString>,
@@ -8062,13 +7491,19 @@ impl<E: ProcessExecutor> RepositoryService<E> {
     /// `rm --cached` and `commit` all refresh the index. A repository that
     /// arrived as an archive carries its own `.git/config`, so without this a
     /// single click on Stage would run code the repository chose.
-    pub(crate) fn git_base(&self, repository: &Path, literal_pathspecs: bool) -> CommandSpec {
+    pub fn git_base(&self, repository: &Path, literal_pathspecs: bool) -> CommandSpec {
+        self.git_options(Some(repository), literal_pathspecs)
+    }
+
+    fn git_options(&self, repository: Option<&Path>, literal_pathspecs: bool) -> CommandSpec {
         let mut command = CommandSpec::new(&self.git);
         if literal_pathspecs {
             command = command.arg("--literal-pathspecs");
         }
+        if let Some(repository) = repository {
+            command = command.args([OsStr::new("-C"), repository.as_os_str()]);
+        }
         command
-            .args([OsString::from("-C"), repository.as_os_str().to_owned()])
             .args(["-c", "core.fsmonitor=false"])
             .env("GIT_TERMINAL_PROMPT", "0")
             .env("GIT_PAGER", "cat")
@@ -8098,7 +7533,8 @@ const LOG_STDERR_EXCERPT: usize = 512;
 /// `git: process exited with status 128` on a banner is unattributable:
 /// identifying which command of a repository load returned it needed a shim on
 /// `PATH`.
-fn git_failure(command: &CommandSpec, output: ProcessOutput) -> ProcessFailure {
+#[doc(hidden)]
+pub fn git_failure(command: &CommandSpec, output: ProcessOutput) -> ProcessFailure {
     let failure = output
         .require_success(&command.program)
         .expect_err("a command that did not succeed is a failure");
@@ -8111,7 +7547,8 @@ fn git_failure(command: &CommandSpec, output: ProcessOutput) -> ProcessFailure {
 /// A cancellation is not a failure: superseding an in-flight request is how
 /// this application refreshes, and logging every superseded read would bury
 /// the failures that matter.
-fn log_git_failure(command: &CommandSpec, failure: &ProcessFailure) {
+#[doc(hidden)]
+pub fn log_git_failure(command: &CommandSpec, failure: &ProcessFailure) {
     if failure.kind == ProcessFailureKind::Cancelled {
         return;
     }
@@ -8159,7 +7596,8 @@ fn argv_summary(command: &CommandSpec) -> String {
 /// window is open.
 /// The comparison itself is unaffected, because a diff reads content rather
 /// than trusting the stat cache.
-fn read_options(command: CommandSpec) -> CommandSpec {
+#[doc(hidden)]
+pub fn read_options(command: CommandSpec) -> CommandSpec {
     command
         .args(["--no-optional-locks", "-c", "diff.autoRefreshIndex=false"])
         .env("GIT_OPTIONAL_LOCKS", "0")
@@ -8167,7 +7605,8 @@ fn read_options(command: CommandSpec) -> CommandSpec {
 
 /// Git read commands lack stdin pathspec support. Keep each argv far below
 /// ARG_MAX including argument-pointer overhead; preserve order between batches.
-fn bounded_pathspec_batches(paths: &[RepoPath]) -> impl Iterator<Item = &[RepoPath]> {
+#[doc(hidden)]
+pub fn bounded_pathspec_batches(paths: &[RepoPath]) -> impl Iterator<Item = &[RepoPath]> {
     use std::os::unix::ffi::OsStrExt;
     const BUDGET: usize = 32 * 1024;
     let mut remaining = paths;
@@ -8194,7 +7633,8 @@ fn bounded_pathspec_batches(paths: &[RepoPath]) -> impl Iterator<Item = &[RepoPa
 }
 
 /// NUL-delimited literal paths preserve arbitrary Unix names without argv limits.
-fn pathspec_input(paths: &[RepoPath]) -> Vec<u8> {
+#[doc(hidden)]
+pub fn pathspec_input(paths: &[RepoPath]) -> Vec<u8> {
     use std::os::unix::ffi::OsStrExt;
     let mut input = Vec::new();
     for path in paths {
@@ -8216,11 +7656,25 @@ fn pathspec_arguments<'a>(
     arguments
 }
 
-/// A cooperative Git index guard. Git writers respect `index.lock`; clients
+/// A cooperative lock for the linked checkout's HEAD.
+pub struct WorktreeHeadLock(GitFileLock);
+
+impl WorktreeHeadLock {
+    pub fn check(&self) -> Result<(), String> {
+        self.0.check()
+    }
+
+    /// Successful removal already took the containing directory.
+    pub fn retired_with_directory(&mut self) {
+        self.0.retired_with_directory();
+    }
+}
+
+/// A cooperative Git file guard. Git writers respect lock files; clients
 /// that deliberately replace another writer's lock violate that protocol.
-/// Never publish index bytes or remove a foreign/stale lock. A crash leaves
+/// Never publish file bytes or remove a foreign/stale lock. A crash leaves
 /// the same stale-lock evidence Git itself leaves, requiring explicit recovery.
-pub(crate) struct GitFileLock {
+pub struct GitFileLock {
     parent: fs_safety::Root,
     name: OsString,
     file: fs::File,
@@ -8230,11 +7684,11 @@ pub(crate) struct GitFileLock {
 
 impl GitFileLock {
     /// Git removed the containing administrative directory itself.
-    #[cfg(feature = "host")]
     pub(crate) fn retired_with_directory(&mut self) {
         self.active = false;
     }
 
+    #[cfg(any(test, feature = "host"))]
     pub(crate) fn acquire(index: &Path) -> Result<Self, String> {
         if !index.is_absolute() {
             return Err("Git reported a relative index path".into());
@@ -8247,7 +7701,7 @@ impl GitFileLock {
 
     /// Lock an actual registered administrative directory already retained by
     /// its common namespace, without reopening a mutable checkout locator.
-    pub(crate) fn acquire_beneath(parent: &fs_safety::Root, name: &OsStr) -> Result<Self, String> {
+    pub fn acquire_beneath(parent: &fs_safety::Root, name: &OsStr) -> Result<Self, String> {
         if !matches!(
             (
                 Path::new(name).components().next(),
@@ -8303,7 +7757,9 @@ impl GitFileLock {
         })
     }
 
-    pub(crate) fn retained_identity(&self) -> Result<(u64, u64), String> {
+    /// Returns the retained lock's device and inode while its name still
+    /// resolves to it.
+    pub fn retained_identity(&self) -> Result<(u64, u64), String> {
         use std::os::unix::fs::MetadataExt;
         self.owns_lock()?;
         let metadata = self.file.metadata().map_err(|error| error.to_string())?;
@@ -8335,7 +7791,8 @@ impl GitFileLock {
         Ok(())
     }
 
-    pub(crate) fn check(&self) -> Result<(), String> {
+    /// Verifies that the lock and its parent directory still name the retained files.
+    pub fn check(&self) -> Result<(), String> {
         use std::os::unix::fs::MetadataExt;
         let opened = self.parent.metadata().map_err(|error| error.to_string())?;
         let named = fs::metadata(self.parent.path()).map_err(|error| error.to_string())?;
@@ -8345,7 +7802,7 @@ impl GitFileLock {
         self.owns_lock()
     }
 
-    fn release(&mut self) -> Result<(), String> {
+    pub fn release(&mut self) -> Result<(), String> {
         if !std::mem::take(&mut self.active) {
             return Ok(());
         }
@@ -8362,31 +7819,6 @@ impl Drop for GitFileLock {
             tracing::warn!(path = %self.parent.path().join(&self.name).display(), %reason, "discard index lock cleanup failed");
         }
     }
-}
-
-fn discard_failures(paths: &[RepoPath], reason: String) -> Vec<MutationFailure> {
-    paths
-        .iter()
-        .map(|path| MutationFailure::Path {
-            path: path.clone(),
-            reason: reason.clone(),
-        })
-        .collect()
-}
-
-/// Names exactly what a discard deleted and what it refused.
-fn report_discard(paths: Vec<RepoPath>, mut failures: Vec<MutationFailure>) -> MutationOutcome {
-    if failures.is_empty() {
-        return MutationOutcome::Applied { paths };
-    }
-    if paths.is_empty() {
-        // Nothing was deleted, so the request is retried whole and the first
-        // reason is the one the caller acts on.
-        return MutationOutcome::NotApplied {
-            failure: failures.swap_remove(0),
-        };
-    }
-    MutationOutcome::PartiallyApplied { paths, failures }
 }
 
 /// Applies Git's `--cleanup=whitespace` to a commit message.
@@ -8518,24 +7950,6 @@ fn validate_remote_name(name: &str) -> Result<(), ValidationError> {
 /// A directory is never removed, and by construction rather than by inspection:
 /// [`fs_safety::unlink_within`] unlinks without `AT_REMOVEDIR`, which the
 /// kernel refuses for a directory.
-fn delete_untracked(root: &fs_safety::Root, path: &RepoPath) -> Result<(), MutationFailure> {
-    let reject = |reason: String| MutationFailure::Path {
-        path: path.clone(),
-        reason,
-    };
-    let (parent, name) = fs_safety::open_parent_beneath(root, path.as_path())
-        .map_err(|error| reject(error.to_string()))?;
-    match fs_safety::metadata_beneath(&parent, Path::new(&name)) {
-        Ok(metadata) if metadata.file_type().is_symlink() || metadata.is_file() => {
-            fs_safety::unlink_within(&parent, &name).map_err(|error| reject(error.to_string()))
-        }
-        Ok(_) => Err(reject("only regular files and symlinks are deleted".into())),
-        // Already gone: the requested end state is the current state.
-        Err(error) if error.is_not_found() => Ok(()),
-        Err(error) => Err(reject(error.to_string())),
-    }
-}
-
 /// The object size from a `cat-file --batch` header, even when the content that
 /// followed it was truncated.
 fn batch_header_size(output: &[u8]) -> Option<u64> {
@@ -8550,7 +7964,8 @@ fn batch_header_size(output: &[u8]) -> Option<u64> {
 
 /// Attaches the raw process output to a parse failure, so a report always
 /// carries the bytes that could not be understood.
-fn invalid_output<T>(
+#[doc(hidden)]
+pub fn invalid_output<T>(
     result: Result<T, GitParseError>,
     process: ProcessOutput,
 ) -> Result<T, RepositoryError> {
@@ -8701,6 +8116,9 @@ fn repository_warning(program: &Path, error: RepositoryError) -> ProcessFailure 
 
 #[cfg(test)]
 mod tests {
+    use super::test_fixture::git::{
+        FakeExecutor, exit, fake_service, launched_failure, oid, path, success, unstarted_failure,
+    };
     use super::*;
     use std::{ffi::OsStr, sync::Mutex};
 
@@ -8772,48 +8190,6 @@ mod tests {
             )
             .is_err()
         );
-    }
-
-    #[derive(Default)]
-    struct FakeExecutor {
-        commands: Mutex<Vec<CommandSpec>>,
-        outputs: Mutex<Vec<Result<ProcessOutput, ProcessFailure>>>,
-    }
-
-    impl FakeExecutor {
-        fn with_outputs(outputs: Vec<Result<ProcessOutput, ProcessFailure>>) -> Self {
-            Self {
-                commands: Mutex::new(Vec::new()),
-                outputs: Mutex::new(outputs.into_iter().rev().collect()),
-            }
-        }
-    }
-
-    impl ProcessExecutor for FakeExecutor {
-        fn execute(
-            &self,
-            command: &CommandSpec,
-            _cancellation: &CancellationToken,
-        ) -> Result<ProcessOutput, ProcessFailure> {
-            self.commands.lock().unwrap().push(command.clone());
-            self.outputs.lock().unwrap().pop().unwrap()
-        }
-    }
-
-    fn success(stdout: &[u8]) -> Result<ProcessOutput, ProcessFailure> {
-        Ok(ProcessOutput {
-            exit_code: Some(0),
-            signal: None,
-            success: true,
-            stdout: stdout.to_vec(),
-            stderr: Vec::new(),
-        })
-    }
-
-    /// `ls-files --unmerged` in a worktree with nothing unmerged, which
-    /// [`RepositoryService::stage`] reads before it stages anything.
-    fn no_conflicts() -> Result<ProcessOutput, ProcessFailure> {
-        success(b"")
     }
 
     /// The `rev-parse --git-path` locating operation state that a snapshot
@@ -9305,183 +8681,8 @@ mod tests {
     }
 
     mod git_contracts {
+        use super::test_fixture::git::{IsolatedExecutor, git, git_output, service};
         use super::*;
-
-        struct IsolatedExecutor;
-
-        impl ProcessExecutor for IsolatedExecutor {
-            fn execute(
-                &self,
-                command: &CommandSpec,
-                cancellation: &CancellationToken,
-            ) -> Result<ProcessOutput, ProcessFailure> {
-                SystemProcessExecutor.execute(
-                    &command
-                        .clone()
-                        .env("GIT_CONFIG_GLOBAL", "/dev/null")
-                        .env("GIT_CONFIG_SYSTEM", "/dev/null")
-                        .env("GIT_CONFIG_NOSYSTEM", "1")
-                        .env("GIT_AUTHOR_NAME", "Cagents Contract")
-                        .env("GIT_AUTHOR_EMAIL", "contract@example.invalid")
-                        .env("GIT_COMMITTER_NAME", "Cagents Contract")
-                        .env("GIT_COMMITTER_EMAIL", "contract@example.invalid"),
-                    cancellation,
-                )
-            }
-        }
-
-        fn service() -> RepositoryService<IsolatedExecutor> {
-            RepositoryService::new("git", Arc::new(IsolatedExecutor))
-        }
-
-        #[cfg(target_os = "linux")] // Beneath a private subreaper, which only Linux has.
-        mod scale_support {
-            include!("../tests/support/repository_scale.rs");
-        }
-        #[cfg(target_os = "linux")]
-        use scale_support::isolated_large_pathspec_test;
-
-        #[cfg(target_os = "linux")] // Beneath a private subreaper, which only Linux has.
-        #[test]
-        fn small_membership_queries_do_not_enumerate_large_index_or_head_tree() {
-            isolated_large_pathspec_test(
-                concat!(
-                    module_path!(),
-                    "::small_membership_queries_do_not_enumerate_large_index_or_head_tree"
-                ),
-                |root| {
-                    git(root, &["init", "-b", "main"]);
-                    fs::write(root.join("selected.txt"), "base").unwrap();
-                    git(root, &["add", "selected.txt"]);
-                    let blob = String::from_utf8(git_output(root, &["rev-parse", ":selected.txt"]))
-                        .unwrap();
-                    let mut input = Vec::new();
-                    // Over 17 MB of index names, plus substantially larger ls-tree
-                    // records, reproduced the default 16 MiB process-output failure.
-                    for index in 0..250_000 {
-                        input.extend_from_slice(format!("100644 {}\tgenerated_component_file_with_an_extraordinarily_long_name_{index:06}.txt\0", blob.trim()).as_bytes());
-                    }
-                    let service = service();
-                    let cancel = CancellationToken::new();
-                    let command = service
-                        .git_mutation(root, ["update-index", "-z", "--index-info"])
-                        .stdin(input);
-                    service.run_checked(&command, &cancel).unwrap();
-                    git(root, &["commit", "--quiet", "-m", "large sparse fixture"]);
-                    fs::write(root.join("selected.txt"), "modified").unwrap();
-                    assert!(matches!(
-                        service
-                            .stage(
-                                &StageRequest {
-                                    worktree: root.into(),
-                                    selection: vec![PathSelection {
-                                        path: path("selected.txt"),
-                                        old_path: None
-                                    }]
-                                },
-                                &cancel
-                            )
-                            .unwrap(),
-                        MutationOutcome::Applied { .. }
-                    ));
-                    assert!(matches!(
-                        service
-                            .unstage(
-                                &UnstageRequest {
-                                    worktree: root.into(),
-                                    selection: vec![PathSelection {
-                                        path: path("selected.txt"),
-                                        old_path: None
-                                    }]
-                                },
-                                &cancel
-                            )
-                            .unwrap(),
-                        MutationOutcome::Applied { .. }
-                    ));
-                    let head = service.resolve_head(root, &cancel).unwrap().unwrap();
-                    assert_eq!(
-                        tree_paths(
-                            service
-                                .head_tree_entries(root, &head, &[path("selected.txt")], &cancel)
-                                .unwrap()
-                        ),
-                        vec![path("selected.txt")]
-                    );
-                },
-            );
-        }
-
-        #[cfg(unix)]
-        #[test]
-        fn large_membership_census_preserves_real_git_entry_kinds_and_byte_paths() {
-            let directory = tempfile::tempdir().unwrap();
-            let root = directory.path();
-            git(root, &["init", "-b", "main"]);
-            fs::write(root.join("seed"), b"binary\0content\n").unwrap();
-            git(root, &["add", "seed"]);
-            let blob = String::from_utf8(git_output(root, &["rev-parse", ":seed"])).unwrap();
-            let mut expected: Vec<_> = large_membership_paths().into_iter().take(600).collect();
-            expected.extend([
-                RepoPath::from_bytes(b":(glob)*\n\xff").unwrap(),
-                path("vendor/gitlink"),
-                path("symlink"),
-            ]);
-            let mut input = Vec::new();
-            for name in expected
-                .iter()
-                .chain(std::iter::once(&path("directory/child")))
-            {
-                let (mode, object) = match name.as_bytes() {
-                    b"vendor/gitlink" => ("160000", oid(7).to_string()),
-                    b"symlink" => ("120000", blob.trim().to_owned()),
-                    _ => ("100644", blob.trim().to_owned()),
-                };
-                input.extend_from_slice(format!("{mode} {object}\t").as_bytes());
-                input.extend_from_slice(name.as_bytes());
-                input.push(0);
-            }
-            let service = service();
-            let cancel = CancellationToken::new();
-            let command = service.git_mutation(root, ["update-index", "-z", "--index-info"]);
-            service
-                .run_checked(&command.clone().stdin(input), &cancel)
-                .unwrap();
-            git(root, &["commit", "--quiet", "-m", "entry kinds"]);
-            let head = service.resolve_head(root, &cancel).unwrap().unwrap();
-
-            // Membership describes the index entry, even if its object is
-            // unavailable locally; conflict stages likewise all name one path.
-            let mut input = format!("100644 {}\tmissing-blob\0", oid(8)).into_bytes();
-            for stage in 1..=3 {
-                input.extend_from_slice(
-                    format!("100644 {} {stage}\tconflict\0", blob.trim()).as_bytes(),
-                );
-            }
-            service.run_checked(&command.stdin(input), &cancel).unwrap();
-            let mut paths = expected.clone();
-            paths.extend([
-                path("directory"),
-                path("missing-blob"),
-                path("conflict"),
-                path("ghost"),
-            ]);
-            assert_eq!(bounded_pathspec_batches(&paths).count(), 2);
-            let mut indexed = expected.clone();
-            indexed.extend([path("missing-blob"), path("conflict")]);
-            assert_eq!(
-                service.indexed_paths(root, &paths, &cancel).unwrap(),
-                indexed
-            );
-            assert_eq!(
-                tree_paths(
-                    service
-                        .head_tree_entries(root, &head, &paths, &cancel)
-                        .unwrap()
-                ),
-                expected
-            );
-        }
 
         #[test]
         fn ignored_file_listing_preserves_collapsed_folders_and_git_rules() {
@@ -9819,158 +9020,6 @@ mod tests {
             ));
         }
 
-        fn git(directory: &Path, arguments: &[&str]) {
-            let service = service();
-            service
-                .run_checked(
-                    &service.git_read(directory, arguments.iter().copied()),
-                    &CancellationToken::new(),
-                )
-                .expect("Git fixture command succeeds");
-        }
-
-        fn git_output(directory: &Path, arguments: &[&str]) -> Vec<u8> {
-            let service = service();
-            service
-                .run_checked(
-                    &service.git_read(directory, arguments.iter().copied()),
-                    &CancellationToken::new(),
-                )
-                .expect("Git fixture read succeeds")
-                .stdout
-        }
-
-        #[cfg(unix)]
-        #[test]
-        fn unstage_preserves_worktree_head_and_unselected_index_entries() {
-            use std::os::unix::fs::PermissionsExt;
-
-            let directory = tempfile::tempdir().unwrap();
-            let root = directory.path();
-            git(root, &["init", "-b", "feature"]);
-            #[cfg(target_os = "linux")]
-            let unusual = RepoPath::from_bytes(b":(glob)*\n\xff").unwrap();
-            #[cfg(target_os = "macos")] // APFS requires valid UTF-8.
-            let unusual = RepoPath::from_bytes(":(glob)*\n雪".as_bytes()).unwrap();
-            for name in ["old.txt", "deleted.txt", "unselected.txt"] {
-                fs::write(root.join(name), b"base\n").unwrap();
-            }
-            fs::write(root.join(unusual.as_os_str()), b"base\n").unwrap();
-            git(root, &["add", "-A"]);
-            git(root, &["commit", "-m", "base"]);
-            let original_head = git_output(root, &["rev-parse", "HEAD"]);
-            fs::rename(root.join("old.txt"), root.join("new.txt")).unwrap();
-            fs::remove_file(root.join("deleted.txt")).unwrap();
-            fs::write(root.join(unusual.as_os_str()), b"staged\n").unwrap();
-            fs::write(root.join("unselected.txt"), b"keep staged\n").unwrap();
-            git(root, &["add", "-A"]);
-            fs::write(root.join("new.txt"), b"working rename\n").unwrap();
-            fs::write(root.join(unusual.as_os_str()), b"working unusual\n").unwrap();
-            fs::create_dir_all(root.join(".git/hooks")).unwrap();
-            let hook = root.join(".git/hooks/post-checkout");
-            fs::write(&hook, b"#!/bin/sh\nprintf invoked > hook-ran\nexit 1\n").unwrap();
-            fs::set_permissions(&hook, fs::Permissions::from_mode(0o755)).unwrap();
-
-            let outcome = service()
-                .unstage(
-                    &UnstageRequest {
-                        worktree: root.into(),
-                        selection: vec![
-                            PathSelection {
-                                path: path("new.txt"),
-                                old_path: Some(path("old.txt")),
-                            },
-                            PathSelection::new(path("deleted.txt")),
-                            PathSelection::new(unusual.clone()),
-                        ],
-                    },
-                    &CancellationToken::new(),
-                )
-                .unwrap();
-
-            assert!(matches!(outcome, MutationOutcome::Applied { .. }));
-            assert_eq!(git_output(root, &["rev-parse", "HEAD"]), original_head);
-            assert_eq!(
-                git_output(root, &["diff", "--cached", "--name-only", "-z"]),
-                b"unselected.txt\0"
-            );
-            assert_eq!(fs::read(root.join("new.txt")).unwrap(), b"working rename\n");
-            assert_eq!(
-                fs::read(root.join(unusual.as_os_str())).unwrap(),
-                b"working unusual\n"
-            );
-            assert!(!root.join("old.txt").exists());
-            assert!(!root.join("deleted.txt").exists());
-            assert!(!root.join("hook-ran").exists());
-        }
-
-        #[test]
-        fn unborn_unstage_does_not_require_worktree_to_match_staged_content() {
-            let directory = tempfile::tempdir().unwrap();
-            let root = directory.path();
-            git(root, &["init", "-b", "feature"]);
-            fs::write(root.join("selected.txt"), b"staged\n").unwrap();
-            fs::write(root.join("unselected.txt"), b"keep\n").unwrap();
-            git(root, &["add", "-A"]);
-            fs::write(root.join("selected.txt"), b"working\n").unwrap();
-
-            let outcome = service()
-                .unstage(
-                    &UnstageRequest {
-                        worktree: root.into(),
-                        selection: vec![
-                            PathSelection::new(path("selected.txt")),
-                            PathSelection::new(path("absent.txt")),
-                        ],
-                    },
-                    &CancellationToken::new(),
-                )
-                .unwrap();
-
-            assert_eq!(
-                outcome,
-                MutationOutcome::Applied {
-                    paths: vec![path("selected.txt")]
-                }
-            );
-            assert_eq!(git_output(root, &["ls-files", "-z"]), b"unselected.txt\0");
-            assert_eq!(fs::read(root.join("selected.txt")).unwrap(), b"working\n");
-            assert_eq!(
-                service()
-                    .resolve_head(root, &CancellationToken::new())
-                    .unwrap(),
-                None
-            );
-        }
-
-        #[test]
-        fn unstage_index_lock_refusal_preserves_staged_content() {
-            let directory = tempfile::tempdir().unwrap();
-            let root = directory.path();
-            git(root, &["init", "-b", "feature"]);
-            fs::write(root.join("file.txt"), b"base\n").unwrap();
-            git(root, &["add", "-A"]);
-            git(root, &["commit", "-m", "base"]);
-            fs::write(root.join("file.txt"), b"staged\n").unwrap();
-            git(root, &["add", "-A"]);
-            let index = fs::read(root.join(".git/index")).unwrap();
-            fs::write(root.join(".git/index.lock"), b"another writer").unwrap();
-
-            let outcome = service()
-                .unstage(
-                    &UnstageRequest {
-                        worktree: root.into(),
-                        selection: vec![PathSelection::new(path("file.txt"))],
-                    },
-                    &CancellationToken::new(),
-                )
-                .unwrap();
-
-            assert!(matches!(outcome, MutationOutcome::NotApplied { .. }));
-            assert_eq!(fs::read(root.join(".git/index")).unwrap(), index);
-            assert_eq!(fs::read(root.join("file.txt")).unwrap(), b"staged\n");
-        }
-
         #[test]
         fn index_to_worktree_diff_keeps_original_root_after_index_read() {
             struct ReplaceAfterIndex {
@@ -10252,16 +9301,16 @@ mod tests {
 
         #[test]
         fn explicit_local_worktree_base_never_falls_back_to_a_tag_or_remote() {
-            if isolated_git_test(concat!(
+            let Some(_git_fixture) = isolated_git_test(concat!(
                 module_path!(),
                 "::explicit_local_worktree_base_never_falls_back_to_a_tag_or_remote"
-            )) {
+            )) else {
                 return;
-            }
+            };
 
             let mut unexpected_fallbacks = Vec::new();
             for decoy in ["tag", "remote"] {
-                let directory = tempfile::tempdir().unwrap();
+                let directory = retained_managed_fixture_directory();
                 let root = directory.path();
                 git(root, &["init", "-b", "main"]);
                 git(root, &["commit", "--allow-empty", "-m", "initial"]);
@@ -10643,56 +9692,6 @@ mod tests {
         assert_eq!(tracking.arguments.last(), Some(&OsString::from("feature")));
     }
 
-    fn exit(code: i32, stdout: &[u8]) -> Result<ProcessOutput, ProcessFailure> {
-        Ok(ProcessOutput {
-            exit_code: Some(code),
-            signal: None,
-            success: code == 0,
-            stdout: stdout.to_vec(),
-            stderr: Vec::new(),
-        })
-    }
-
-    fn launched_failure(stdout: &[u8]) -> ProcessFailure {
-        ProcessFailure {
-            kind: ProcessFailureKind::Cancelled,
-            program: "git".into(),
-            exit_code: None,
-            signal: None,
-            stdout: stdout.to_vec(),
-            stderr: b"cancelled".to_vec(),
-            message: "cancelled".into(),
-            started: true,
-        }
-    }
-
-    fn unstarted_failure() -> ProcessFailure {
-        ProcessFailure {
-            kind: ProcessFailureKind::Spawn,
-            program: "git".into(),
-            exit_code: None,
-            signal: None,
-            stdout: Vec::new(),
-            stderr: Vec::new(),
-            message: "no such file".into(),
-            started: false,
-        }
-    }
-
-    fn oid(seed: u8) -> Oid {
-        Oid::parse(format!("{:02x}", seed).repeat(20)).unwrap()
-    }
-
-    fn path(value: &str) -> RepoPath {
-        RepoPath::parse(value).unwrap()
-    }
-
-    fn fake_service(
-        outputs: Vec<Result<ProcessOutput, ProcessFailure>>,
-    ) -> RepositoryService<FakeExecutor> {
-        RepositoryService::new("git", Arc::new(FakeExecutor::with_outputs(outputs)))
-    }
-
     fn status_headers() -> Vec<u8> {
         let mut input = b"# branch.oid ".to_vec();
         input.extend_from_slice(oid(1).as_str().as_bytes());
@@ -11051,7 +10050,7 @@ mod tests {
     /// commit objects imported from CVS and Subversion — and a rendered
     /// timestamp has to agree with `git log` on them rather than merely
     /// survive them. The commit objects themselves are pinned against real
-    /// Git in `tests/repository_git_contract.rs`.
+    /// Git in `tests/shared_contracts/repository_git_contract.rs`.
     #[test]
     fn a_commit_offset_is_read_exactly_as_git_reads_it() {
         assert_eq!(parse_timezone_offset("+0230"), Some(150));
@@ -11430,405 +10429,6 @@ mod tests {
         assert!(matches!(empty, Err(ValidationError::EmptySelection)));
     }
 
-    /// NUL-terminated names as `git ls-files -t -z` lists cached entries.
-    fn tagged(names: &[u8]) -> Vec<u8> {
-        names
-            .split_inclusive(|byte| *byte == 0)
-            .flat_map(|name| [b"H ".as_slice(), name].concat())
-            .collect()
-    }
-
-    fn tree_paths(entries: Vec<TreeEntry>) -> Vec<RepoPath> {
-        entries.into_iter().map(|entry| entry.path).collect()
-    }
-
-    fn large_membership_paths() -> Vec<RepoPath> {
-        (0..40_000)
-            .map(|index| {
-                path(&format!(
-                    "generated_component_file_with_an_extraordinarily_long_name_{index:05}.txt"
-                ))
-            })
-            .collect()
-    }
-
-    #[test]
-    fn large_membership_queries_use_one_census_and_keep_exact_selected_paths() {
-        let mut paths = large_membership_paths();
-        assert_eq!(bounded_pathspec_batches(&paths).count(), 95);
-        let mut expected = vec![paths[0].clone(), paths[39_999].clone()];
-        let special = [
-            path(":(glob)magic"),
-            path("line\nname"),
-            RepoPath::from_bytes(b"non-utf8-\xff").unwrap(),
-            path("conflict"),
-            path("vendor/gitlink"),
-        ];
-        paths.extend(special.iter().cloned());
-        paths.push(path("directory"));
-        expected.extend(special);
-        let mut census = pathspec_input(&expected);
-        // An unmerged index lists one name per stage. Directory descendants
-        // and unrelated names must never validate the directory itself.
-        census.extend_from_slice(b"conflict\0conflict\0directory/child\0unselected\0");
-        let mut tree = Vec::new();
-        for name in census.split_inclusive(|byte| *byte == 0) {
-            tree.extend_from_slice(format!("100644 blob {}\t", oid(1)).as_bytes());
-            tree.extend_from_slice(name);
-        }
-        let service = fake_service(vec![success(&tagged(&census)), success(&tree)]);
-        let cancel = CancellationToken::new();
-        assert_eq!(
-            service
-                .indexed_paths(Path::new("/repo"), &paths, &cancel)
-                .unwrap(),
-            expected
-        );
-        assert_eq!(
-            tree_paths(
-                service
-                    .head_tree_entries(Path::new("/repo"), &oid(1), &paths, &cancel)
-                    .unwrap()
-            ),
-            expected
-        );
-        let commands = service.executor.commands.lock().unwrap();
-        assert_eq!(commands.len(), 2, "one census per membership query");
-        for command in commands.iter() {
-            assert_eq!(command.stdout_limit, 16 * 1024 * 1024);
-            assert!(!command.arguments.contains(&paths[0].as_os_str().to_owned()));
-        }
-    }
-
-    #[test]
-    fn large_membership_census_output_limit_retries_every_selected_batch() {
-        let expected = large_membership_paths();
-        let mut paths = expected.clone();
-        paths.push(path("ghost"));
-        let mut capped = launched_failure(b"ghost\0");
-        capped.kind = ProcessFailureKind::OutputLimit;
-        for tree in [false, true] {
-            let mut outputs = vec![Err(capped.clone())];
-            for batch in bounded_pathspec_batches(&paths) {
-                let mut output = Vec::new();
-                for path in batch.iter().filter(|path| path.as_bytes() != b"ghost") {
-                    if tree {
-                        output.extend_from_slice(format!("100644 blob {}\t", oid(1)).as_bytes());
-                    } else {
-                        output.extend_from_slice(b"H ");
-                    }
-                    output.extend_from_slice(path.as_bytes());
-                    output.push(0);
-                }
-                outputs.push(success(&output));
-            }
-            let service = fake_service(outputs);
-            let cancel = CancellationToken::new();
-            let listed = if tree {
-                service
-                    .head_tree_entries(Path::new("/repo"), &oid(1), &paths, &cancel)
-                    .map(tree_paths)
-            } else {
-                service.indexed_paths(Path::new("/repo"), &paths, &cancel)
-            };
-            assert_eq!(
-                listed.unwrap(),
-                expected,
-                "discard the entire capped census"
-            );
-            let commands = service.executor.commands.lock().unwrap();
-            assert_eq!(
-                commands.len(),
-                96,
-                "one capped census plus 95 bounded reads"
-            );
-            for command in commands.iter() {
-                assert_eq!(command.stdout_limit, 16 * 1024 * 1024);
-            }
-        }
-    }
-
-    #[test]
-    fn large_membership_census_errors_never_fall_back_or_start_a_mutation() {
-        let paths = large_membership_paths();
-        for response in [
-            Err(launched_failure(b"partial\0")),
-            Err(unstarted_failure()),
-            exit(128, b""),
-            success(b"truncated"),
-            success(b"../outside\0"),
-        ] {
-            let service = fake_service(vec![success(oid(1).as_str().as_bytes()), response]);
-            assert!(
-                service
-                    .unstage(
-                        &UnstageRequest {
-                            worktree: PathBuf::from("/repo"),
-                            selection: paths.iter().cloned().map(PathSelection::new).collect(),
-                        },
-                        &CancellationToken::new(),
-                    )
-                    .is_err()
-            );
-            assert_eq!(service.executor.commands.lock().unwrap().len(), 2);
-        }
-        let cancellation = CancellationToken::new();
-        cancellation.cancel();
-        let mut capped = launched_failure(b"partial\0");
-        capped.kind = ProcessFailureKind::OutputLimit;
-        let service = fake_service(vec![Err(capped)]);
-        assert!(
-            service
-                .indexed_paths(Path::new("/repo"), &paths, &cancellation)
-                .is_err()
-        );
-        assert_eq!(service.executor.commands.lock().unwrap().len(), 1);
-    }
-
-    #[test]
-    fn large_unstage_with_a_ghost_refuses_the_whole_selection() {
-        let indexed = large_membership_paths();
-        let mut selection: Vec<_> = indexed.iter().cloned().map(PathSelection::new).collect();
-        selection.push(PathSelection::new(path("ghost")));
-        let service = fake_service(vec![
-            success(oid(1).as_str().as_bytes()),
-            success(&tagged(&pathspec_input(&indexed))),
-            success(b""),
-        ]);
-        assert!(matches!(
-            service
-                .unstage(
-                    &UnstageRequest {
-                        worktree: PathBuf::from("/repo"),
-                        selection
-                    },
-                    &CancellationToken::new(),
-                )
-                .unwrap(),
-            MutationOutcome::NotApplied {
-                failure: MutationFailure::Rejected { .. }
-            }
-        ));
-        assert_eq!(service.executor.commands.lock().unwrap().len(), 3);
-    }
-
-    /// `git add` and `git restore --worktree` match a pathspec against the
-    /// index and the working tree. The source half of a staged rename is in
-    /// neither, so listing it made the whole invocation fatal — exit 128,
-    /// nothing staged — and reported as maybe-partial.
-    #[test]
-    fn a_rename_source_the_index_has_lost_is_not_sent_as_a_pathspec() {
-        let selection = vec![PathSelection {
-            path: path("new name.txt"),
-            old_path: Some(path("old name.txt")),
-        }];
-        let worktree = tempfile::tempdir().unwrap();
-        fs::write(worktree.path().join("new name.txt"), b"renamed").unwrap();
-        // Sources, sparse checkout, index, ignore rules, then update-index.
-        let unset = exit(1, b"");
-
-        // The index no longer has the source: only HEAD does.
-        let service = fake_service(vec![
-            no_conflicts(),
-            success(b""),
-            unset.clone(),
-            success(b""),
-            exit(1, b""),
-            success(b""),
-        ]);
-        let outcome = service
-            .stage(
-                &StageRequest {
-                    worktree: worktree.path().into(),
-                    selection: selection.clone(),
-                },
-                &CancellationToken::new(),
-            )
-            .unwrap();
-        assert_eq!(
-            outcome,
-            MutationOutcome::Applied {
-                paths: vec![path("new name.txt")]
-            }
-        );
-        let commands = service.executor.commands.lock().unwrap();
-        assert_eq!(
-            commands[5].stdin.as_deref(),
-            Some(b"new name.txt\0".as_slice())
-        );
-        drop(commands);
-
-        // The index still has it, which is the unstaged rename this
-        // application also has to stage as a pair.
-        let service = fake_service(vec![
-            no_conflicts(),
-            success(b"H old name.txt\0"),
-            unset,
-            success(b"H old name.txt\0"),
-            exit(1, b""),
-            success(b""),
-        ]);
-        let outcome = service
-            .stage(
-                &StageRequest {
-                    worktree: worktree.path().into(),
-                    selection,
-                },
-                &CancellationToken::new(),
-            )
-            .unwrap();
-        assert_eq!(
-            outcome,
-            MutationOutcome::Applied {
-                paths: vec![path("old name.txt"), path("new name.txt")]
-            }
-        );
-    }
-
-    /// Matching paths against the whole index is what made `git add` and
-    /// `git check-ignore` cost selected paths times index entries, so
-    /// tracked paths skip the untracked checks entirely.
-    #[test]
-    fn stage_checks_only_untracked_paths_and_refuses_a_path_inside_a_gitlink() {
-        let worktree = tempfile::tempdir().unwrap();
-        let root = worktree.path();
-        // `b` was a tracked file and is now a nested repository.
-        fs::create_dir_all(root.join("b/.git")).unwrap();
-        fs::write(root.join("b/.git/HEAD"), "ref: refs/heads/main\n").unwrap();
-        fs::create_dir_all(root.join("dir/sub")).unwrap();
-        fs::write(root.join("dir/new"), b"new").unwrap();
-        fs::write(root.join("dir/sub/new"), b"new").unwrap();
-        let request = |names: &[&str]| StageRequest {
-            worktree: root.into(),
-            selection: names
-                .iter()
-                .map(|name| PathSelection::new(path(name)))
-                .collect(),
-        };
-        let selected = request(&["a", "b", "dir/new", "dir/sub/new"]);
-        let cancel = CancellationToken::new();
-        let unset = exit(1, b"");
-        let index = success(b"H a\0H b\0");
-        let listing = |entries: &[(&str, &str)]| {
-            let mut listing = Vec::new();
-            for (mode, name) in entries {
-                listing.extend_from_slice(format!("{mode} {} 0\t{name}\0", oid(1)).as_bytes());
-            }
-            success(&listing)
-        };
-        let files = listing(&[("100644", "a"), ("100644", "b"), ("100644", "dir")]);
-        let service = fake_service(vec![
-            no_conflicts(),
-            unset.clone(),
-            index.clone(),
-            files,
-            exit(1, b""),
-            success(b""),
-        ]);
-        assert!(matches!(
-            service.stage(&selected, &cancel).unwrap(),
-            MutationOutcome::Applied { .. }
-        ));
-        let commands = service.executor.commands.lock().unwrap();
-        assert!(commands[3].arguments.contains(&OsString::from("-s")));
-        assert!(
-            commands[4]
-                .arguments
-                .contains(&OsString::from("--no-index"))
-        );
-        assert_eq!(
-            commands[4].stdin.as_deref(),
-            Some(b"./dir/new\0./dir/sub/new\0".as_slice())
-        );
-        // Naming `b` again adds the gitlink after its file entry is removed.
-        assert_eq!(
-            commands[5].stdin.as_deref(),
-            Some(b"a\0b\0dir/new\0dir/sub/new\0b\0".as_slice())
-        );
-        drop(commands);
-
-        // A gitlink at an enclosing directory is a submodule.
-        let gitlink = listing(&[("100644", "a"), ("100644", "b"), ("160000", "dir/sub")]);
-        let service = fake_service(vec![
-            no_conflicts(),
-            unset.clone(),
-            index.clone(),
-            gitlink,
-            exit(1, b""),
-        ]);
-        let MutationOutcome::NotApplied {
-            failure: MutationFailure::Rejected { reason },
-        } = service.stage(&selected, &cancel).unwrap()
-        else {
-            panic!("a path inside a submodule must not be staged");
-        };
-        assert_eq!(reason, "dir/sub/new: path is in submodule 'dir/sub'");
-        assert_eq!(service.executor.commands.lock().unwrap().len(), 5);
-
-        // An index too large to list leaves the checks to `git add`.
-        let mut capped = launched_failure(b"");
-        capped.kind = ProcessFailureKind::OutputLimit;
-        let service = fake_service(vec![
-            no_conflicts(),
-            unset.clone(),
-            index.clone(),
-            Err(capped),
-            success(b""),
-        ]);
-        assert!(matches!(
-            service.stage(&selected, &cancel).unwrap(),
-            MutationOutcome::Applied { .. }
-        ));
-        let commands = service.executor.commands.lock().unwrap();
-        assert_eq!(commands.len(), 5);
-        assert!(commands[4].arguments.contains(&OsString::from("add")));
-        drop(commands);
-
-        // Only an untracked path inside a directory needs the index listing.
-        let service = fake_service(vec![
-            no_conflicts(),
-            unset.clone(),
-            success(b""),
-            exit(1, b""),
-            success(b""),
-        ]);
-        fs::write(root.join("top"), b"new").unwrap();
-        assert!(matches!(
-            service.stage(&request(&["top"]), &cancel).unwrap(),
-            MutationOutcome::Applied { .. }
-        ));
-        assert_eq!(service.executor.commands.lock().unwrap().len(), 5);
-
-        // An untracked path that no longer exists is refused before Git
-        // checks ignores or writes anything.
-        let service = fake_service(vec![
-            no_conflicts(),
-            unset.clone(),
-            success(b""),
-            listing(&[]),
-        ]);
-        let MutationOutcome::NotApplied {
-            failure: MutationFailure::Rejected { reason },
-        } = service
-            .stage(&request(&["dir/new", "gone"]), &cancel)
-            .unwrap()
-        else {
-            panic!("a ghost must not be reported staged");
-        };
-        assert_eq!(reason, "gone: path does not match anything known to git");
-        assert_eq!(service.executor.commands.lock().unwrap().len(), 4);
-
-        // A sparse checkout keeps `git add`, which refuses paths outside it.
-        let service = fake_service(vec![no_conflicts(), success(b"true\n"), success(b"")]);
-        assert!(matches!(
-            service.stage(&selected, &cancel).unwrap(),
-            MutationOutcome::Applied { .. }
-        ));
-        let commands = service.executor.commands.lock().unwrap();
-        assert_eq!(commands.len(), 3);
-        assert!(commands[2].arguments.contains(&OsString::from("add")));
-    }
-
     /// `core.fsmonitor` set to a non-boolean value names a program Git runs
     /// whenever it refreshes the index, and `add`, `restore`, `rm --cached` and
     /// `commit` all refresh the index. Disabling it on reads alone would let a
@@ -11946,60 +10546,6 @@ mod tests {
     }
 
     #[test]
-    fn unstage_on_an_unborn_head_with_no_indexed_paths_runs_no_mutation() {
-        let service = fake_service(vec![exit(1, b""), success(b"")]);
-        let outcome = service
-            .unstage(
-                &UnstageRequest {
-                    worktree: PathBuf::from("/repo"),
-                    selection: vec![PathSelection::new(path("absent.txt"))],
-                },
-                &CancellationToken::new(),
-            )
-            .unwrap();
-
-        assert_eq!(outcome, MutationOutcome::Applied { paths: Vec::new() });
-        assert_eq!(service.executor.commands.lock().unwrap().len(), 2);
-    }
-
-    #[test]
-    fn stage_that_never_started_is_definitively_not_applied() {
-        let service = fake_service(vec![
-            no_conflicts(),
-            exit(1, b""),
-            success(b"H a.txt\0"),
-            Err(unstarted_failure()),
-        ]);
-        let outcome = service
-            .stage(
-                &StageRequest {
-                    worktree: PathBuf::from("/repo"),
-                    selection: vec![PathSelection::new(path("a.txt"))],
-                },
-                &CancellationToken::new(),
-            )
-            .unwrap();
-        assert!(matches!(outcome, MutationOutcome::NotApplied { .. }));
-
-        let service = fake_service(vec![
-            no_conflicts(),
-            exit(1, b""),
-            success(b"H a.txt\0"),
-            Err(launched_failure(b"")),
-        ]);
-        let outcome = service
-            .stage(
-                &StageRequest {
-                    worktree: PathBuf::from("/repo"),
-                    selection: vec![PathSelection::new(path("a.txt"))],
-                },
-                &CancellationToken::new(),
-            )
-            .unwrap();
-        assert!(matches!(outcome, MutationOutcome::OutcomeUnknown { .. }));
-    }
-
-    #[test]
     fn discard_index_guard_preserves_foreign_or_modified_evidence() {
         for replace in [false, true] {
             let directory = tempfile::tempdir().unwrap();
@@ -12046,200 +10592,6 @@ mod tests {
         });
         assert!(result.is_err());
         assert_eq!(fs::read_dir(directory.path()).unwrap().count(), 0);
-    }
-
-    fn fake_discard_service(
-        worktree: &Path,
-        classifications: Vec<Result<ProcessOutput, ProcessFailure>>,
-    ) -> RepositoryService<FakeExecutor> {
-        let git_directory = worktree.join(".git");
-        fs::create_dir_all(&git_directory).unwrap();
-        let mut index_path = git_directory
-            .join("index")
-            .as_os_str()
-            .as_encoded_bytes()
-            .to_vec();
-        index_path.push(b'\n');
-        fake_service(
-            classifications
-                .into_iter()
-                .flat_map(|classification| [success(&index_path), classification])
-                .collect(),
-        )
-    }
-
-    #[test]
-    fn discard_requires_confirmation_and_never_removes_a_directory() {
-        let worktree = tempfile::tempdir().unwrap();
-        fs::create_dir(worktree.path().join("keep")).unwrap();
-        fs::write(worktree.path().join("keep/file.txt"), b"data").unwrap();
-
-        // Resolve the index and classify the selection once per request,
-        // while holding the index lock against external Git writers.
-        let service = fake_discard_service(worktree.path(), vec![success(b""), success(b"")]);
-        let unconfirmed = service.discard(
-            &DiscardRequest {
-                worktree: worktree.path().to_path_buf(),
-                tracked: Vec::new(),
-                untracked: vec![path("keep/file.txt")],
-                confirmed: false,
-            },
-            &CancellationToken::new(),
-        );
-        assert!(matches!(
-            unconfirmed,
-            Err(RepositoryError::Validation(
-                ValidationError::ConfirmationRequired
-            ))
-        ));
-        assert!(worktree.path().join("keep/file.txt").exists());
-
-        let directory = service
-            .discard(
-                &DiscardRequest {
-                    worktree: worktree.path().to_path_buf(),
-                    tracked: Vec::new(),
-                    untracked: vec![path("keep")],
-                    confirmed: true,
-                },
-                &CancellationToken::new(),
-            )
-            .unwrap();
-        assert!(matches!(directory, MutationOutcome::NotApplied { .. }));
-        assert!(worktree.path().join("keep/file.txt").exists());
-
-        let removed = service
-            .discard(
-                &DiscardRequest {
-                    worktree: worktree.path().to_path_buf(),
-                    tracked: Vec::new(),
-                    untracked: vec![path("keep/file.txt"), path("keep/file.txt")],
-                    confirmed: true,
-                },
-                &CancellationToken::new(),
-            )
-            .unwrap();
-        assert_eq!(
-            removed,
-            MutationOutcome::Applied {
-                paths: vec![path("keep/file.txt")]
-            }
-        );
-        assert!(!worktree.path().join("keep/file.txt").exists());
-        assert!(worktree.path().join("keep").is_dir());
-    }
-
-    #[cfg(unix)]
-    #[test]
-    fn discard_refuses_to_follow_a_symlinked_directory_out_of_the_worktree() {
-        let worktree = tempfile::tempdir().unwrap();
-        let outside = tempfile::tempdir().unwrap();
-        fs::write(outside.path().join("secret.txt"), b"secret").unwrap();
-        std::os::unix::fs::symlink(outside.path(), worktree.path().join("link")).unwrap();
-
-        let service = fake_discard_service(worktree.path(), vec![success(b"")]);
-        let outcome = service
-            .discard(
-                &DiscardRequest {
-                    worktree: worktree.path().to_path_buf(),
-                    tracked: Vec::new(),
-                    untracked: vec![path("link/secret.txt")],
-                    confirmed: true,
-                },
-                &CancellationToken::new(),
-            )
-            .unwrap();
-
-        assert!(matches!(
-            outcome,
-            MutationOutcome::NotApplied {
-                failure: MutationFailure::Path { .. }
-            }
-        ));
-        assert!(outside.path().join("secret.txt").exists());
-    }
-
-    /// The ancestor check and the unlink used to be two independent path
-    /// resolutions, so a directory that was a real directory when it was
-    /// checked could be a symlink by the time `remove_file` followed it. The
-    /// unlink is now relative to the descriptor the check verified, which makes
-    /// the window unexploitable rather than merely narrow.
-    ///
-    /// The swap runs concurrently because that is the only way to exercise an
-    /// atomicity defect at all; the assertion is one-sided, so this can fail
-    /// only when a path outside the worktree really was deleted.
-    #[cfg(unix)]
-    #[test]
-    fn discard_never_unlinks_outside_the_worktree_while_an_ancestor_is_swapped() {
-        const ROUNDS: usize = 400;
-
-        let worktree = tempfile::tempdir().unwrap();
-        let outside = tempfile::tempdir().unwrap();
-        let hostage = outside.path().join("victim.txt");
-        fs::write(&hostage, b"outside").unwrap();
-
-        let parked_directory = worktree.path().join("parked-directory");
-        let parked_link = worktree.path().join("parked-link");
-        let active = worktree.path().join("sub");
-        fs::create_dir(&parked_directory).unwrap();
-        std::os::unix::fs::symlink(outside.path(), &parked_link).unwrap();
-
-        let stop = Arc::new(AtomicBool::new(false));
-        let swapper = {
-            let stop = Arc::clone(&stop);
-            let parked_directory = parked_directory.clone();
-            let parked_link = parked_link.clone();
-            let active = active.clone();
-            thread::spawn(move || {
-                while !stop.load(Ordering::Relaxed) {
-                    for parked in [&parked_directory, &parked_link] {
-                        let _ = fs::rename(parked, &active);
-                        let _ = fs::rename(&active, parked);
-                    }
-                }
-            })
-        };
-
-        let request = DiscardRequest {
-            worktree: worktree.path().to_path_buf(),
-            tracked: Vec::new(),
-            untracked: vec![path("sub/victim.txt")],
-            confirmed: true,
-        };
-        let service = fake_discard_service(
-            worktree.path(),
-            (0..=ROUNDS).map(|_| success(b"")).collect(),
-        );
-        for _ in 0..ROUNDS {
-            let _ = fs::write(parked_directory.join("victim.txt"), b"inside");
-            let _ = fs::write(active.join("victim.txt"), b"inside");
-            let _ = service.discard(&request, &CancellationToken::new());
-            assert!(
-                hostage.exists(),
-                "discard followed a swapped ancestor out of the worktree"
-            );
-        }
-
-        stop.store(true, Ordering::Relaxed);
-        swapper.join().unwrap();
-
-        // Each swap is balanced, so the swapper leaves `active` absent and both
-        // prepared entries where they started. This quiescent round proves the
-        // deletion the loop above was racing really happens, rather than being
-        // refused every time.
-        fs::rename(&parked_directory, &active).unwrap();
-        fs::write(active.join("victim.txt"), b"inside").unwrap();
-        let outcome = service
-            .discard(&request, &CancellationToken::new())
-            .unwrap();
-        assert_eq!(
-            outcome,
-            MutationOutcome::Applied {
-                paths: vec![path("sub/victim.txt")]
-            }
-        );
-        assert!(!active.join("victim.txt").exists());
-        assert!(hostage.exists());
     }
 
     /// `symlink_metadata` refuses to follow only the *final* component, so
@@ -14368,24 +12720,14 @@ fn missing_registration_at(common_dir: &Path, destination: &Path) -> Option<Remo
 /// ask for that.
 ///
 /// Every matching creation is attempted; the failures are returned.
-pub fn release_deleted_worktree_creations(
-    store: &StateStore,
+pub fn release_deleted_worktree_creations<S: WorktreeOperationStore>(
+    store: &S,
     removed: &RemovedWorktree,
-) -> Result<(), Vec<StoreError>> {
+) -> Result<(), Vec<S::Error>> {
     let mut failures = Vec::new();
-    let operations = store
-        .journaled_worktree_operations()
-        .map_err(|error| vec![error])?;
-    for operation in operations {
-        if operation.status != PendingOperationStatus::Applied {
-            continue;
-        }
-        let Ok(journal) = serde_json::from_value::<WorktreeJournal>(operation.payload) else {
-            continue;
-        };
-        if journal.created(removed)
-            && let Err(error) = store.release_worktree_creation(operation.id)
-        {
+    let creations = applied_worktree_creations(store, removed).map_err(|error| vec![error])?;
+    for operation in creations {
+        if let Err(error) = store.release_worktree_creation(operation.id) {
             failures.push(error);
         }
     }
@@ -14394,6 +12736,21 @@ pub fn release_deleted_worktree_creations(
     } else {
         Err(failures)
     }
+}
+
+fn applied_worktree_creations<S: WorktreeOperationStore>(
+    store: &S,
+    removed: &RemovedWorktree,
+) -> Result<Vec<PendingOperation>, S::Error> {
+    Ok(store
+        .journaled_worktree_operations()?
+        .into_iter()
+        .filter(|operation| {
+            operation.status == PendingOperationStatus::Applied
+                && WorktreeJournal::deserialize(&operation.payload)
+                    .is_ok_and(|journal| journal.created(removed))
+        })
+        .collect())
 }
 
 // Configured roots may intentionally be siblings (../worktrees). Resolve
@@ -14583,11 +12940,11 @@ impl WorktreeJournal {
         }
     }
 
-    fn persist(
+    fn persist<S: WorktreeOperationStore>(
         &self,
-        store: &StateStore,
+        store: &S,
         prior: &serde_json::Value,
-    ) -> Result<serde_json::Value, StoreError> {
+    ) -> Result<serde_json::Value, S::Error> {
         let payload = serde_json::to_value(self)?;
         let status = match self.state {
             WorktreeOperationState::Prepared | WorktreeOperationState::Running => {
@@ -14605,7 +12962,7 @@ impl WorktreeJournal {
 impl<E: ProcessExecutor> RepositoryService<E> {
     /// Resolve only the currently authorized invocation's checkout. Callers
     /// still bind its physical marker to retained metadata before using it.
-    pub(crate) fn invocation_worktree(
+    pub fn invocation_worktree(
         &self,
         repository: &Path,
         cancellation: &CancellationToken,
@@ -14619,7 +12976,7 @@ impl<E: ProcessExecutor> RepositoryService<E> {
     /// Read its explicit common-local worktree setting through this service's
     /// existing executor; a linked-worktree invocation must not rediscover or
     /// grant command authority to a foreign checkout just to resolve it.
-    pub(crate) fn configured_primary_worktree(
+    pub fn configured_primary_worktree(
         &self,
         repository: &Path,
         cancellation: &CancellationToken,
@@ -14632,7 +12989,8 @@ impl<E: ProcessExecutor> RepositoryService<E> {
         attach_repository_process(parse_path_line(&output.stdout, "primary_worktree"), &output)
     }
 
-    pub(crate) fn uses_files_ref_storage(
+    /// Checks that the repository uses Git's loose and packed files backend.
+    pub fn uses_files_ref_storage(
         &self,
         repository: &Path,
         cancellation: &CancellationToken,
@@ -14697,7 +13055,7 @@ impl<E: ProcessExecutor> RepositoryService<E> {
     #[cfg(feature = "ui")]
     pub fn create_worktree_journaled(
         &self,
-        store: &StateStore,
+        store: &impl WorktreeOperationStore,
         request: &CreateWorktreeRequest,
         generation: u64,
         cancellation: &CancellationToken,
@@ -14718,7 +13076,7 @@ impl<E: ProcessExecutor> RepositoryService<E> {
     #[cfg(feature = "ui")]
     pub fn create_worktree_journaled_for_pr(
         &self,
-        store: &StateStore,
+        store: &impl WorktreeOperationStore,
         request: &CreateWorktreeRequest,
         consent: &PrWorktreeCreationConsent,
         generation: u64,
@@ -14738,7 +13096,7 @@ impl<E: ProcessExecutor> RepositoryService<E> {
     #[cfg(feature = "ui")]
     fn create_worktree_journaled_with_pr_consent(
         &self,
-        store: &StateStore,
+        store: &impl WorktreeOperationStore,
         request: &CreateWorktreeRequest,
         consent: Option<&PrWorktreeCreationConsent>,
         generation: u64,
@@ -14818,20 +13176,19 @@ impl<E: ProcessExecutor> RepositoryService<E> {
             created_at_unix_ms: created_at,
             updated_at_unix_ms: created_at,
         };
-        // Recreating a worktree deleted without Git, where it was, is the user
-        // asking to replace it, so the creation that made it no longer holds
-        // its identity, as it would not had the app deleted it.
-        if request.replaces_missing
+        // Recreating a missing worktree takes over its identity only once
+        // the replacement operation can be recorded.
+        let admission = if journal.request.replaces_missing
             && let Some(removed) =
-                missing_registration_at(&journal.common_dir, &request.destination)
-            && let Err(failures) = release_deleted_worktree_creations(store, &removed)
+                missing_registration_at(&journal.common_dir, &journal.request.destination)
         {
-            tracing::warn!(
-                ?failures,
-                "a missing worktree's creation could not be released"
-            );
-        }
-        if let Err(error) = store.begin_operation(&operation) {
+            applied_worktree_creations(store, &removed).and_then(|creations| {
+                store.begin_operation_replacing_worktree_creations(&operation, &creations)
+            })
+        } else {
+            store.begin_operation(&operation)
+        };
+        if let Err(error) = admission {
             emit(WorktreeProgressStage::Finished);
             let state = if error.to_string().contains("lease is occupied") {
                 WorktreeOperationState::LeaseConflict
@@ -15564,10 +13921,10 @@ impl<E: ProcessExecutor> RepositoryService<E> {
 
     /// Rehydrates all journaled rows, including durable terminal results. Only
     /// unresolved well-formed rows are inspected; nothing is ever replayed.
-    pub fn rehydrate_worktree_operations(
+    pub fn rehydrate_worktree_operations<S: WorktreeOperationStore>(
         &self,
-        store: &StateStore,
-    ) -> Result<Vec<WorktreeOperationReport>, StoreError> {
+        store: &S,
+    ) -> Result<Vec<WorktreeOperationReport>, S::Error> {
         let mut reports = Vec::new();
         for operation in store.journaled_worktree_operations()? {
             let parsed = serde_json::from_value::<WorktreeJournal>(operation.payload.clone());
@@ -15680,7 +14037,7 @@ impl<E: ProcessExecutor> RepositoryService<E> {
 }
 
 fn finish_worktree_journal(
-    store: &StateStore,
+    store: &impl WorktreeOperationStore,
     journal: &WorktreeJournal,
     prior: &serde_json::Value,
     created: i64,
@@ -15959,6 +14316,62 @@ mod worktree_journal_tests {
         assert!(fixture.request.replaces_missing);
         let report = fixture.run(&CancellationToken::new());
         assert_eq!(report.state, WorktreeOperationState::Created, "{report:?}");
+        assert!(destination.join("tracked.txt").is_file());
+    }
+
+    #[test]
+    fn a_rejected_worktree_recreation_preserves_the_original_journal() {
+        let mut fixture = Fixture::new();
+        fixture.resolve(fixture.input("foo"));
+        let original = fixture.run(&CancellationToken::new());
+        assert_eq!(
+            original.state,
+            WorktreeOperationState::Created,
+            "{original:?}"
+        );
+        let destination = fixture.request.destination.clone();
+        fs::remove_dir_all(&destination).unwrap();
+
+        fixture.resolve(fixture.input("bar"));
+        fixture.prepare();
+        let another_operation = fixture.request.operation_id;
+
+        let mut recreate = fixture.input("foo");
+        recreate.destination = destination.display().to_string();
+        fixture.resolve(recreate);
+        assert!(fixture.request.replaces_missing);
+        let replacement_id = fixture.request.operation_id;
+
+        fixture.request.operation_id = another_operation;
+        let rejected = fixture.run(&CancellationToken::new());
+        assert_eq!(
+            rejected.state,
+            WorktreeOperationState::JournalWriteFailed,
+            "{rejected:?}"
+        );
+        assert!(fixture.holds(original.operation_id));
+        assert!(fixture.holds(another_operation));
+        assert!(!destination.exists());
+
+        fixture.request.operation_id = original.operation_id;
+        let replay = fixture.run(&CancellationToken::new());
+        assert_eq!(
+            replay.state,
+            WorktreeOperationState::LeaseConflict,
+            "{replay:?}"
+        );
+        assert!(fixture.holds(original.operation_id));
+        assert!(!destination.exists());
+
+        fixture.request.operation_id = replacement_id;
+        let recreated = fixture.run(&CancellationToken::new());
+        assert_eq!(
+            recreated.state,
+            WorktreeOperationState::Created,
+            "{recreated:?}"
+        );
+        assert!(!fixture.holds(original.operation_id));
+        assert!(fixture.holds(another_operation));
         assert!(destination.join("tracked.txt").is_file());
     }
 

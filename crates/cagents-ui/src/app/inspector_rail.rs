@@ -24,16 +24,37 @@ pub(super) struct Summary {
 }
 
 impl Summary {
-    /// The rail's tooltip and accessible name.
-    pub(super) fn label(&self) -> String {
+    /// What the rail's marks say, such as "Working · 3 in Work", if any.
+    fn marks(&self) -> Option<String> {
         let mut parts: Vec<String> = self.status.iter().cloned().collect();
         if let Some(work) = self.work {
             parts.push(format!("{work} in Work"));
         }
-        if parts.is_empty() {
-            "Show inspector".to_owned()
-        } else {
-            format!("{}\nShow inspector", parts.join(" · "))
+        (!parts.is_empty()).then(|| parts.join(" · "))
+    }
+
+    /// The rail's accessible name: what its marks say, then what it does.
+    pub(super) fn label(&self) -> String {
+        match self.marks() {
+            Some(marks) => format!("{marks}. Show inspector"),
+            None => "Show inspector".to_owned(),
+        }
+    }
+
+    /// The rail's tooltip: what it does, with the shortcut that does it,
+    /// and what its marks say beneath.
+    pub(super) fn tip(
+        &self,
+        shortcuts: &crate::settings::KeyboardShortcuts,
+    ) -> crate::interaction::RichTip<'static> {
+        let tip = workspace_widget::shortcut_tooltip_named(
+            workspace_widget::GlobalShortcut::ToggleInspector,
+            shortcuts,
+            "Show inspector",
+        );
+        match self.marks() {
+            Some(marks) => tip.note(marks),
+            None => tip,
         }
     }
 }
@@ -69,6 +90,7 @@ impl Cagents {
     pub(super) fn inspector_rail(&self, card: CardId) -> Element<'_, Message> {
         let summary = self.inspector_rail_summary(card);
         let label = summary.label();
+        let tip = summary.tip(&self.settings.keyboard_shortcuts);
         let mut marks: Vec<Element<'_, Message>> = vec![
             widget::container(inspector_activity::status_mark(summary.glyph))
                 .center_x(Length::Fill)
@@ -96,7 +118,7 @@ impl Cagents {
             .height(Length::Fill);
         let expand = (!self.modal_is_open()).then_some(Message::ExpandPaneInspector(card));
         let button = widget::button::custom(content)
-            .name(label.replace('\n', ". "))
+            .name(label)
             .id(self.pane_inspector_rail_id(card))
             .class(crate::ui_controls::control_style(false, None))
             .padding([space::XXS, 0.0])
@@ -111,7 +133,7 @@ impl Cagents {
         });
         // As tall as the pane, it shows its tooltip beside it, level with the
         // pointer, rather than above it at the window's top edge.
-        let button = crate::interaction::tooltip_beside(crate::interaction::hover(button), label);
+        let button = crate::interaction::tooltip_beside(crate::interaction::hover(button), tip);
         widget::container(
             widget::row::with_children(vec![
                 design::vertical_rule(),

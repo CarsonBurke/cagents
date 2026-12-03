@@ -2,11 +2,12 @@
 //! resident sources without making the displaying computer attach to them.
 use super::{ClientRequest, ProtocolError, ProtocolErrorCode, ServerResponse, SharedHost};
 use crate::{
-    device_service::{Reply, SessionCloseScope},
-    host::{chat, state::ClientId, workspace},
+    device_service::{PreparedWorktreeRemoval, Reply, SessionCloseScope},
+    host::{chat, state::ClientId, workspace, worktree_removal::Reservation},
     model::{ProjectKind, TerminalContinuity},
+    persistence::add_saved_owners,
     project_sessions::{
-        ProjectSessionClosure, ProjectSessionOwnership, ProjectSessionScope, add_saved_owners,
+        ProjectSessionClosure, ProjectSessionOwnership, ProjectSessionScope,
         shared_project_session_scope,
     },
     repository::{CancellationToken, RepositoryService},
@@ -21,6 +22,42 @@ enum ChatTarget {
     Hosted(Result<Box<chat::CloseTarget>, ProtocolError>),
     CleanupAttachment(uuid::Uuid),
     Starting,
+}
+
+pub(super) fn remove_worktree(
+    host: &SharedHost,
+    client_id: ClientId,
+    root: PathBuf,
+    name: &str,
+    close_sessions: bool,
+) -> Result<Reply, ProtocolError> {
+    let deadline =
+        Instant::now() + crate::control::DEVICE_OPERATION_DEADLINE - Duration::from_secs(5);
+    let removal = PreparedWorktreeRemoval::prepare(root, name).map_err(refusal)?;
+    let reservation = Reservation::install(host, removal.checkout().path())?;
+    if !reservation.protects(removal.checkout()) {
+        return Err(refusal(
+            "The worktree changed before it could be removed. Refresh and retry.",
+        ));
+    }
+    if close_sessions {
+        removal.ensure_removable().map_err(refusal)?;
+        let scope = ProjectSessionScope::new(vec![reservation.path().to_owned()], Vec::new());
+        // Launch ownership authorizes the close. A reported working
+        // directory can be stale or supplied by terminal output, so it only
+        // contributes to the refusal checks below.
+        close_owned(host, client_id, None, &scope, || {
+            check_close_open(host, deadline)?;
+            removal.ensure_directories_current().map_err(refusal)
+        })?;
+    }
+    reservation.ensure_unoccupied(host).map_err(refusal)?;
+    removal
+        .remove(deadline, || {
+            reservation.ensure_no_device_processes()?;
+            check_close_open(host, deadline).map_err(|error| error.message)
+        })
+        .map_err(refusal)
 }
 
 pub(super) fn close(
@@ -111,7 +148,13 @@ fn project_closure(
     }
     let scope =
         shared_project_session_scope(&roots, repository, &projects, worktrees).map_err(refusal)?;
-    add_saved_owners(&mut ownership, repository, saved_windows()).map_err(refusal)?;
+    add_saved_owners(&mut ownership, repository, saved_windows(), |id| {
+        registry
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .channel_was_deleted(id)
+    })
+    .map_err(refusal)?;
     Ok(ProjectSessionClosure { scope, ownership })
 }
 
@@ -250,7 +293,8 @@ fn close_owned(
             session: session.clone(),
             basis,
         };
-        let result = super::process_admitted_request(host, client_id, request, Some(shared), true);
+        let result =
+            super::process_admitted_request(host, client_id, request, Some(shared), true, None);
         let error = match result {
             Ok((
                 ServerResponse::TerminalCloseChecked {

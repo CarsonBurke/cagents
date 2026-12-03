@@ -4,29 +4,11 @@ use crate::{
         Command, Event,
         protocol::{Adapter, ProcessSpec, Step},
     },
+    host::fixture_test,
     model::{BootId, HostIncarnation, HostSessionId, LaunchRecipe},
+    process::CommandSpec,
 };
 use serde_json::{Value, json};
-
-#[test]
-fn upgrade_restore_queue_budget_is_shared_across_conversations() {
-    let mut budget = UpgradeRestoreQueueBudget::default();
-    budget.charge(Duration::from_secs(40));
-    assert!(budget.permits(Duration::from_secs(19)));
-    assert!(!budget.permits(Duration::from_secs(20)));
-    budget.charge(Duration::from_secs(15));
-    assert!(budget.permits(Duration::from_secs(4)));
-    assert!(!budget.permits(Duration::from_secs(5)));
-}
-
-#[test]
-fn upgrade_restore_queue_budget_exhaustion_still_permits_unqueued_startup() {
-    let mut budget = UpgradeRestoreQueueBudget::default();
-    // A sample can cross the remaining budget; charging it must saturate.
-    budget.charge(Duration::from_secs(61));
-    assert!(budget.permits(Duration::ZERO));
-    assert!(!budget.permits(Duration::from_millis(1)));
-}
 
 // Each case owns the process-global daemon wake pipe in an exact child;
 // unrelated tests cannot supply the wake this regression is waiting for.
@@ -41,12 +23,12 @@ fn isolated_completion_wake_case(marker: &str) -> bool {
         );
         return false;
     }
-    let directory = tempfile::Builder::new().prefix("cw-").tempdir().unwrap();
-    let stdout_path = directory.path().join("stdout.log");
-    let stderr_path = directory.path().join("stderr.log");
-    let name = thread::current().name().unwrap().to_owned();
-    let mut child = std::process::Command::new(std::env::current_exe().unwrap())
-        .args(["--exact", &name, "--nocapture", "--test-threads=1"])
+    let directory = fixture_test::root("cw-", &std::env::temp_dir());
+    let root = directory.path();
+    let thread = thread::current();
+    let name = thread.name().unwrap();
+    let command = fixture_test::exact(CommandSpec::new(std::env::current_exe().unwrap()), name);
+    let command = fixture_test::private_paths(command, root, root)
         .env(marker, "1")
         .env(
             AUTH_PRESENT,
@@ -54,38 +36,17 @@ fn isolated_completion_wake_case(marker: &str) -> bool {
                 .is_some()
                 .to_string(),
         )
-        .env("XDG_RUNTIME_DIR", directory.path())
-        .env("XDG_DATA_HOME", directory.path().join("data"))
-        .env("XDG_CONFIG_HOME", directory.path().join("config"))
-        .env("XDG_CACHE_HOME", directory.path().join("cache"))
-        .env("HOME", directory.path().join("home"))
-        .stdin(std::process::Stdio::null())
-        .stdout(std::fs::File::create(&stdout_path).unwrap())
-        .stderr(std::fs::File::create(&stderr_path).unwrap())
-        .spawn()
-        .unwrap();
-    let deadline = Instant::now() + Duration::from_secs(60);
-    let status = loop {
-        if let Some(status) = child.try_wait().unwrap() {
-            break status;
-        }
-        if Instant::now() >= deadline {
-            child.kill().unwrap();
-            break child.wait().unwrap();
-        }
-        thread::sleep(Duration::from_millis(10));
-    };
-    let stdout = std::fs::read_to_string(&stdout_path).unwrap();
-    let stderr = std::fs::read_to_string(&stderr_path).unwrap();
-    print!("{stdout}");
-    eprint!("{stderr}");
-    if !status.success() {
+        .timeout(Duration::from_secs(60));
+    let output = fixture_test::run_logged(&command, root, "stdout.log", "stderr.log");
+    if !output.passed() {
         eprintln!(
             "saved completion-wake child logs: {}",
             directory.keep().display()
         );
     }
-    assert!(status.success(), "completion wake child failed");
+    output.assert_passed(&command);
+    print!("{}", String::from_utf8_lossy(&output.stdout));
+    eprint!("{}", String::from_utf8_lossy(&output.stderr));
     true
 }
 
@@ -179,7 +140,9 @@ fn a_keyed_send_is_refused_when_its_ledger_or_registry_is_unavailable() {
             .unwrap()
             .subscribers
             .insert(client, false);
-        state.idle_adoptions.insert(chat);
+        let instance = state.chats[&chat].execution_instance;
+        let work = state.chat_work(chat, instance);
+        state.idle_adoptions.insert(chat, work);
         state.execution_registry = Some(Arc::new(Mutex::new(registry)));
     }
 
@@ -193,7 +156,7 @@ fn a_keyed_send_is_refused_when_its_ledger_or_registry_is_unavailable() {
         )
     };
     assert_eq!(send().unwrap_err(), unavailable(DELIVERY_NOT_SENT));
-    assert!(host.lock().unwrap().idle_adoptions.contains(&chat));
+    assert!(host.lock().unwrap().idle_adoptions[&chat].is_idle());
 
     {
         let mut state = host.lock().unwrap();
@@ -201,7 +164,7 @@ fn a_keyed_send_is_refused_when_its_ledger_or_registry_is_unavailable() {
         state.execution_registry = None;
     }
     assert_eq!(send().unwrap_err(), unavailable(DELIVERY_NOT_SENT));
-    assert!(host.lock().unwrap().idle_adoptions.contains(&chat));
+    assert!(host.lock().unwrap().idle_adoptions[&chat].is_idle());
     handle.close().unwrap();
 }
 
@@ -407,7 +370,7 @@ fn mobile_inventory_and_conversation_watches_see_provider_completion() {
     ] {
         queue.close_after_drain();
         assert!(std::iter::from_fn(|| queue.pop()).any(|frame|
-            matches!(frame.message, ServerMessage::MobileChanged { topic: actual } if actual == topic)));
+            matches!(frame.into_message(), ServerMessage::MobileChanged { topic: actual } if actual == topic)));
     }
 }
 
@@ -902,6 +865,66 @@ fn chat_read_reports_remote_endpoint_failure_without_retiring_owned_chat() {
 }
 
 #[test]
+fn a_conversation_takes_the_graphical_session_current_as_it_starts() {
+    let pairs = |entries: &[(&str, &str)]| {
+        entries
+            .iter()
+            .map(|(name, value)| ((*name).to_owned(), (*value).to_owned()))
+            .collect::<Vec<_>>()
+    };
+    let recipe = LaunchRecipe {
+        program: "/bin/agent".into(),
+        arguments: Vec::new(),
+        working_directory: "/".into(),
+        environment: [("DISPLAY".to_owned(), ":5".to_owned())].into(),
+        unset_environment: ["SSH_AUTH_SOCK".to_owned()].into(),
+    };
+    // A resumed conversation's recorded environment, from an earlier login.
+    let mut process = recipe.clone();
+    process.environment.extend(pairs(&[
+        ("WAYLAND_DISPLAY", "wayland-old"),
+        ("NIRI_SOCKET", "/run/old.sock"),
+        ("XDG_SESSION_TYPE", "x11"),
+        ("PATH", "/recorded/bin"),
+    ]));
+    let selected = pairs(&[
+        ("WAYLAND_DISPLAY", "wayland-client"),
+        ("PATH", "/client/bin"),
+    ])
+    .into_iter()
+    .collect();
+    take_current_session(
+        &mut process,
+        &recipe,
+        &selected,
+        pairs(&[
+            ("WAYLAND_DISPLAY", "wayland-manager"),
+            ("NIRI_SOCKET", "/run/now.sock"),
+            ("DISPLAY", ":0"),
+            ("SSH_AUTH_SOCK", "/run/agent"),
+        ]),
+        &pairs(&[
+            ("XDG_CURRENT_DESKTOP", "niri"),
+            ("NIRI_SOCKET", "/run/daemon.sock"),
+        ])
+        .into_iter()
+        .collect(),
+    );
+    let get = |name: &str| process.environment.get(name).map(String::as_str);
+    // The client's own first, then the user manager's.
+    assert_eq!(get("WAYLAND_DISPLAY"), Some("wayland-client"));
+    assert_eq!(get("NIRI_SOCKET"), Some("/run/now.sock"));
+    // What the recipe sets or unsets is the recipe's.
+    assert_eq!(get("DISPLAY"), Some(":5"));
+    assert_eq!(get("SSH_AUTH_SOCK"), None);
+    // Then the daemon's own; one none has is not handed on from the
+    // recorded login. Other variables stay as recorded.
+    assert_eq!(get("XDG_CURRENT_DESKTOP"), Some("niri"));
+    assert_eq!(get("XDG_SESSION_TYPE"), None);
+    assert_eq!(get("PATH"), Some("/recorded/bin"));
+}
+
+#[test]
 fn native_constructor_environment_is_private_once_and_preserves_precedence_and_removals() {
     let root = tempfile::tempdir().unwrap();
     for provider in [Provider::Claude, Provider::Codex, Provider::Omp] {
@@ -1143,7 +1166,7 @@ fn native_constructor_history_uses_effective_source_selected_and_unset_home_with
 #[test]
 fn upgrade_history_validation_keeps_recorded_home_after_live_working_directory_disappears() {
     use std::{
-        io::Read,
+        io::{self, Read},
         os::fd::{AsRawFd, FromRawFd},
     };
     const ID: &str = "12345678-1234-4234-8234-123456789abc";
@@ -1157,29 +1180,44 @@ fn upgrade_history_validation_keeps_recorded_home_after_live_working_directory_d
         .collect();
     let home_a = root.path().join("recorded-home");
     let home_b = root.path().join("daemon-home");
-    let mut watches = Vec::new();
-    for (home, body) in [(&home_a, "recorded-A"), (&home_b, "unrelated-B")] {
+    // SAFETY: inotify_init1 accepts only flags.
+    let fd = unsafe { libc::inotify_init1(libc::IN_NONBLOCK | libc::IN_CLOEXEC) };
+    assert!(fd >= 0, "opening inotify: {}", io::Error::last_os_error());
+    // SAFETY: inotify_init1 returned an owned descriptor.
+    let mut watcher = unsafe { std::fs::File::from_raw_fd(fd) };
+    let watch_history = |home: &std::path::Path, body: &str| {
         let file = home
             .join(".claude/projects")
             .join(&project)
             .join(format!("{ID}.jsonl"));
         std::fs::create_dir_all(file.parent().unwrap()).unwrap();
-        std::fs::write(&file, json!({"type":"user","uuid":"private-prompt","parentUuid":null,"sessionId":ID,"message":{"role":"user","content":body}}).to_string()+"\n").unwrap();
-        let fd = unsafe { libc::inotify_init1(libc::IN_NONBLOCK | libc::IN_CLOEXEC) };
-        assert!(fd >= 0);
-        let watcher = unsafe { std::fs::File::from_raw_fd(fd) };
+        let prompt = json!({
+            "type": "user",
+            "uuid": "private-prompt",
+            "parentUuid": null,
+            "sessionId": ID,
+            "message": {"role": "user", "content": body},
+        });
+        std::fs::write(&file, format!("{prompt}\n")).unwrap();
         let path = std::ffi::CString::new(file.as_os_str().as_encoded_bytes()).unwrap();
+        // SAFETY: the descriptor is live and the path is a valid C string.
+        let watch = unsafe {
+            libc::inotify_add_watch(
+                watcher.as_raw_fd(),
+                path.as_ptr(),
+                libc::IN_OPEN | libc::IN_ACCESS,
+            )
+        };
         assert!(
-            unsafe {
-                libc::inotify_add_watch(
-                    watcher.as_raw_fd(),
-                    path.as_ptr(),
-                    libc::IN_OPEN | libc::IN_ACCESS,
-                )
-            } >= 0
+            watch >= 0,
+            "watching {}: {}",
+            file.display(),
+            io::Error::last_os_error()
         );
-        watches.push(watcher);
-    }
+        watch
+    };
+    let recorded_watch = watch_history(&home_a, "recorded-A");
+    let daemon_watch = watch_history(&home_b, "unrelated-B");
     let launch = chat::Launch {
         provider: Provider::Claude,
         session_id: Some(ID.into()),
@@ -1211,17 +1249,95 @@ fn upgrade_history_validation_keeps_recorded_home_after_live_working_directory_d
     )
     .unwrap();
     assert_eq!(restored, launch.recipe.environment);
-    let mut bytes = [0_u8; 256];
+    let mut accessed_recorded_home = false;
+    let mut bytes = [0_u8; 4096];
+    loop {
+        let len = match watcher.read(&mut bytes) {
+            Ok(0) => break,
+            Ok(len) => len,
+            Err(error) if error.kind() == io::ErrorKind::WouldBlock => break,
+            Err(error) if error.kind() == io::ErrorKind::Interrupted => continue,
+            Err(error) => panic!("reading inotify: {error}"),
+        };
+        // Watches on individual files have no names in the event records.
+        let (events, remainder) = bytes[..len].as_chunks::<{ size_of::<libc::inotify_event>() }>();
+        assert!(remainder.is_empty());
+        for header in events {
+            // SAFETY: the header contains a complete event of integer fields.
+            let event = unsafe {
+                header
+                    .as_ptr()
+                    .cast::<libc::inotify_event>()
+                    .read_unaligned()
+            };
+            assert_eq!(event.len, 0);
+            assert_eq!(event.mask & libc::IN_Q_OVERFLOW, 0, "inotify lost events");
+            assert_ne!(
+                event.wd, daemon_watch,
+                "upgrade validation must not read daemon B"
+            );
+            accessed_recorded_home |= event.wd == recorded_watch;
+        }
+    }
     assert!(
-        watches[0].read(&mut bytes).unwrap() > 0,
+        accessed_recorded_home,
         "actual upgrade factory must read recorded A"
     );
-    assert_eq!(
-        watches[1].read(&mut bytes).unwrap_err().kind(),
-        std::io::ErrorKind::WouldBlock,
-        "upgrade validation must not read daemon B"
-    );
     assert_eq!(launch, issued);
+}
+
+#[test]
+fn claude_adapter_keeps_receipts_out_of_host_test_data() {
+    const CHILD: &str = "CAGENTS_CLAUDE_RECEIPT_ISOLATION_TEST";
+    let Some(root) = std::env::var_os(CHILD).map(std::path::PathBuf::from) else {
+        let directory = fixture_test::root("claude-receipts-", &std::env::temp_dir());
+        let root = directory.path();
+        let command = fixture_test::exact(
+            CommandSpec::new(std::env::current_exe().unwrap()),
+            "host::chat::tests::claude_adapter_keeps_receipts_out_of_host_test_data",
+        );
+        fixture_test::run(
+            &fixture_test::private_paths(command, root, root)
+                .env(CHILD, root)
+                .env("CLAUDE_CONFIG_DIR", root.join("home/.claude"))
+                .timeout(Duration::from_secs(30)),
+        );
+        return;
+    };
+    let data = crate::instance::project_dirs().unwrap();
+    assert!(data.data_local_dir().starts_with(&root));
+    let launch = chat::Launch {
+        provider: Provider::Claude,
+        recipe: LaunchRecipe {
+            program: "/bin/false".into(),
+            arguments: Vec::new(),
+            working_directory: root,
+            environment: Default::default(),
+            unset_environment: Default::default(),
+        },
+        session_id: None,
+        draft_model: None,
+    };
+    let (_, mut adapter) = chat::protocol::create(&launch).unwrap();
+    let step = adapter
+        .receive(json!({"type":"system","subtype":"permission_denied",
+            "tool_use_id":"tool-1","tool_name":"Bash","decision_reason":"Approval required"}))
+        .unwrap();
+    assert!(
+        step.events
+            .iter()
+            .any(|event| matches!(event, Event::PermissionDenied(_)))
+    );
+    assert!(!data.data_local_dir().join("claude-blocked-calls").exists());
+}
+
+#[test]
+fn unregistered_antigravity_home_offers_account_recovery() {
+    let failure = launch_account_error(
+        crate::account::registry::LaunchAccountError::UnregisteredAntigravityHome,
+    );
+    assert_eq!(failure.code, ProtocolErrorCode::AccountRemoved);
+    assert!(!failure.retryable);
 }
 
 #[test]
@@ -1701,9 +1817,14 @@ print(json.dumps({"type": "ready"}), flush=True)
 for line in sys.stdin:
     request = json.loads(line)
     command = request["type"]
-    if command not in ("negotiate_protocol", "get_state", "get_available_models", "get_available_commands", "get_session_stats", "get_messages_page", "get_subagents", "set_subagent_subscription"):
+    if command == "branch":
+        assert request["entryId"] == "fixture-entry"
+        identity = "87654321-1234-4234-8234-123456789abc"
+        data = {"text": "Selected prompt"}
+    elif command in ("negotiate_protocol", "get_state", "get_available_models", "get_available_commands", "get_session_stats", "get_messages_page", "get_subagents", "set_subagent_subscription"):
+        data = {"sessionId": os.environ.get("REPORTED_SESSION", identity), "messages": []}
+    else:
         sys.exit(7)
-    data = {"sessionId": os.environ.get("REPORTED_SESSION", identity), "messages": []}
     print(json.dumps({"type": "response", "id": request["id"], "command": command, "success": True, "data": data}), flush=True)
 "#).unwrap();
     std::fs::set_permissions(&executable, std::fs::Permissions::from_mode(0o700)).unwrap();
@@ -1926,6 +2047,357 @@ fn durable_terminal_commit_retires_evidence_after_terminal_retirement() {
             .chat_handoffs
             .contains_key(&source_id)
     );
+}
+
+#[test]
+fn muse_return_refuses_an_unrepresentable_live_mode_before_closing() {
+    let (host, chat_id, handle) = muse_return_actor(false);
+    let failure = process(&host, 1, ClientRequest::ChatReturnTerminal { chat_id }).unwrap_err();
+    assert!(
+        failure
+            .message
+            .contains("no equivalent for Deny unmatched actions"),
+        "{failure:?}"
+    );
+    assert!(!handle.is_completed());
+    {
+        let state = host.lock().unwrap();
+        assert!(!state.chats[&chat_id].returning_terminal);
+        assert!(state.terminals.is_empty());
+    }
+    handle.close().unwrap();
+}
+
+#[test]
+fn muse_return_leaves_a_reopenable_chat_if_its_mode_changes_during_close() {
+    muse_return_during_close(false);
+}
+
+#[test]
+fn muse_return_reopens_a_chat_with_its_stopped_original_terminal() {
+    muse_return_during_close(true);
+}
+
+fn muse_return_during_close(converted: bool) {
+    use crate::chat::client::ClientHandle;
+    use std::os::unix::{fs::PermissionsExt, net::UnixStream};
+
+    if isolated_completion_wake_case("CAGENTS_MUSE_HANDOFF_FIXTURE") {
+        return;
+    }
+    let home = std::path::PathBuf::from(std::env::var_os("HOME").unwrap());
+    let root = home.parent().unwrap();
+    let install = |path: &str, content: &str| {
+        let path = root.join(path);
+        std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+        std::fs::write(&path, content).unwrap();
+        path
+    };
+    install(".cagents-fixture-root", "");
+    install(
+        "scripts/fixture_home.py",
+        include_str!("../../../../../scripts/fixture_home.py"),
+    );
+    install(
+        "fake-acp-agent.py",
+        include_str!("../../../../../tests/fixtures/fake-acp-agent.py"),
+    );
+    install("acp/deny-unmatched-on-cancel", "");
+    std::fs::create_dir_all(root.join("config/muse")).unwrap();
+    let provider = install(
+        "muse",
+        r#"#!/bin/sh
+set -eu
+root=$(dirname "$0")
+if [ "$1" = resume ]; then
+    touch "$root/terminal-started"
+    exit 1
+fi
+export FAKE_ACP_STATE="$root/acp"
+export FAKE_ACP_LOG="$root/acp/frames.log"
+export FAKE_ACP_SHAPE=muse
+exec /usr/bin/python3 "$root/fake-acp-agent.py" "$@"
+"#,
+    );
+    std::fs::set_permissions(&provider, std::fs::Permissions::from_mode(0o700)).unwrap();
+    let host = completion_wake_host();
+    let connect = |session, intent, client| {
+        let (stream, peer) = UnixStream::pair().unwrap();
+        let host = host.clone();
+        let serving =
+            thread::spawn(move || super::super::client::serve_fixture_user(peer, client, host));
+        (
+            ClientHandle::fixture_connect(stream, session, intent, None),
+            serving,
+        )
+    };
+    let mut session = chat::fresh_session(
+        Provider::Muse,
+        TerminalId::new(),
+        root.to_owned(),
+        &crate::account::Account::system(Provider::Muse),
+    )
+    .unwrap();
+    session.launch.recipe.program = provider.to_str().unwrap().into();
+    let chat_id = session.id;
+    let former_terminal = converted.then(|| {
+        // Construct the old completed worker and descriptor a conversion
+        // retains while its native chat runs.
+        host.lock().unwrap().register_client(9);
+        let launch = LaunchRecipe {
+            program: "/bin/sh".into(),
+            arguments: vec!["-c".into(), "exit 0".into()],
+            working_directory: root.to_owned(),
+            environment: BTreeMap::new(),
+            unset_environment: Default::default(),
+        };
+        let terminal = crate::model::TerminalSession {
+            id: chat_id,
+            owned_codex_listener: None,
+            recovery_origin: None,
+            predecessor: None,
+            launch: launch.clone(),
+            continuity: crate::model::TerminalContinuity::RelaunchAvailable {
+                recipe: launch,
+                last_exit: None,
+            },
+            resume_hint: None,
+            transcript_path: None,
+        };
+        let descriptor =
+            super::super::state::spawn_terminal(&host, 9, terminal, Default::default()).unwrap();
+        let worker = host.lock().unwrap().terminals[&chat_id].handle.clone();
+        completion_wait_until(|| worker.is_completed());
+        let record = host.lock().unwrap().terminals.remove(&chat_id).unwrap();
+        (descriptor.session, record)
+    });
+    let (client, serving) = connect(session, chat::Intent::Start, 1);
+    let client = client.unwrap();
+    let handle = host.lock().unwrap().chats[&chat_id].handle.clone();
+    completion_wait_until(|| handle.snapshot(None).is_some_and(|snapshot| snapshot.ready));
+    let original_worker = former_terminal
+        .as_ref()
+        .map(|(_, terminal)| terminal.handle.clone());
+    let (client, serving) = if let Some((terminal, worker)) = former_terminal {
+        {
+            let mut state = host.lock().unwrap();
+            let record = state.chats.get_mut(&chat_id).unwrap();
+            record.session.terminal = Some(Box::new(terminal));
+            record.paired_terminal = Some(worker.handle.clone());
+            state.terminals.insert(chat_id, worker);
+        }
+        drop(client);
+        serving.join().unwrap();
+        let source = host.lock().unwrap().chats[&chat_id].current_session();
+        let (client, serving) = connect(source, chat::Intent::RestoreExisting, 1);
+        (client.unwrap(), serving)
+    } else {
+        (client, serving)
+    };
+    let source = host.lock().unwrap().chats[&chat_id].current_session();
+    let session_id = source.launch.session_id.clone().unwrap();
+    let (unadmitted, unadmitted_server) = connect(source.clone(), chat::Intent::Resume, 2);
+    assert!(
+        unadmitted.is_err(),
+        "ordinary running Muse chats do not have a resume receipt"
+    );
+    unadmitted_server.join().unwrap();
+    client
+        .send(Command::Prompt {
+            text: "hold".into(),
+            attachments: Vec::new(),
+            mode: chat::PromptMode::Send,
+        })
+        .unwrap();
+    let frames = || {
+        std::fs::read_to_string(root.join("acp/frames.log"))
+            .unwrap()
+            .lines()
+            .map(|line| serde_json::from_str::<Value>(line).unwrap())
+            .collect::<Vec<_>>()
+    };
+    completion_wait_until(|| {
+        frames()
+            .iter()
+            .any(|frame| frame["method"] == "session/prompt")
+    });
+    let failure = client.return_terminal().unwrap_err();
+    assert_eq!(
+        failure.recovery,
+        chat::Recovery::TerminalHandoffSourceClosed,
+        "{failure:?}"
+    );
+    assert_eq!(client.return_terminal().unwrap_err(), failure);
+    assert!(handle.is_completed());
+    {
+        let state = host.lock().unwrap();
+        assert!(!state.chats[&chat_id].returning_terminal);
+        assert_eq!(state.terminals.len(), usize::from(converted));
+        assert!(state.handoff_terminals.is_empty());
+    }
+    assert!(
+        frames()
+            .iter()
+            .all(|frame| frame["method"] != "session/load")
+    );
+    let mut wrong = source.clone();
+    wrong.launch.session_id = Some(uuid::Uuid::new_v4().to_string());
+    let (refused, refused_server) = connect(wrong, chat::Intent::Resume, 3);
+    assert!(refused.is_err());
+    refused_server.join().unwrap();
+    let (reopened, reopened_server) = connect(source.clone(), chat::Intent::Resume, 4);
+    let reopened = reopened.unwrap();
+    assert_eq!(reopened.session(), source);
+    if let Some(original) = original_worker {
+        let state = host.lock().unwrap();
+        assert!(state.terminals[&chat_id].handle.same_worker(&original));
+        assert!(original.is_completed());
+    }
+    assert!(reopened.snapshot().ready);
+    assert_eq!(
+        reopened.snapshot().permission_mode.as_deref(),
+        Some("dontAsk")
+    );
+    let (retry, retry_server) = connect(source, chat::Intent::Resume, 5);
+    let retry = retry.unwrap();
+    let frames = frames();
+    assert_eq!(
+        frames
+            .iter()
+            .filter(|frame| frame["method"] == "session/new")
+            .count(),
+        1
+    );
+    let loads: Vec<_> = frames
+        .iter()
+        .filter(|frame| frame["method"] == "session/load")
+        .collect();
+    assert_eq!(loads.len(), 1, "a repeated resume must attach");
+    assert_eq!(loads[0]["params"]["sessionId"], session_id);
+    assert_eq!(
+        frames
+            .iter()
+            .filter(|frame| frame["method"] == "session/prompt")
+            .count(),
+        1
+    );
+    assert!(!root.join("terminal-started").exists());
+    drop(retry);
+    reopened.close().unwrap();
+    drop(reopened);
+    drop(client);
+    for server in [serving, reopened_server, retry_server] {
+        server.join().unwrap();
+    }
+}
+
+fn muse_return_actor(changes_during_close: bool) -> (SharedHost, TerminalId, Handle) {
+    const SESSION_ID: &str = "12345678-1234-4234-8234-123456789abc";
+
+    struct ModeOnInterrupt {
+        mode: &'static str,
+        busy: bool,
+    }
+    impl Adapter for ModeOnInterrupt {
+        fn initialize(&mut self) -> Result<Step, String> {
+            Ok(Step::default())
+        }
+        fn command(&mut self, command: Command) -> Result<Step, String> {
+            assert_eq!(command, Command::Interrupt);
+            Ok(Step {
+                events: vec![
+                    Event::PermissionMode(Some("dontAsk".into())),
+                    Event::Status {
+                        busy: false,
+                        detail: "Interrupted".into(),
+                    },
+                ],
+                ..Step::default()
+            })
+        }
+        fn receive(&mut self, _: Value) -> Result<Step, String> {
+            Ok(Step {
+                events: vec![
+                    Event::Session {
+                        id: SESSION_ID.into(),
+                        title: None,
+                    },
+                    Event::Ready(true),
+                    Event::PermissionMode(Some(self.mode.into())),
+                    Event::Status {
+                        busy: self.busy,
+                        detail: "Muse".into(),
+                    },
+                ],
+                ..Step::default()
+            })
+        }
+    }
+
+    let host = completion_wake_host();
+    let chat_id = TerminalId::new();
+    let recipe = LaunchRecipe {
+        program: "/bin/cat".into(),
+        arguments: Vec::new(),
+        working_directory: std::env::temp_dir(),
+        environment: BTreeMap::new(),
+        unset_environment: Default::default(),
+    };
+    let spec = ProcessSpec::from(&recipe);
+    let mode = if changes_during_close {
+        "auto"
+    } else {
+        "dontAsk"
+    };
+    // A provider frame confirms the ID. The initial projection alone carries
+    // no authority to start an exact terminal handoff.
+    let mut initial = Step {
+        writes: vec![json!({"ready": true})],
+        ..Step::default()
+    };
+    let store = chat::runtime::preflight(&spec, &mut initial).unwrap();
+    let handle = Handle::start(
+        spec,
+        Box::new(ModeOnInterrupt {
+            mode,
+            busy: changes_during_close,
+        }),
+        initial,
+        store,
+        None,
+        |_| {},
+    )
+    .unwrap();
+    completion_wait_until(|| {
+        handle.confirmed_session_id().as_deref() == Some(SESSION_ID)
+            && handle
+                .snapshot(None)
+                .is_some_and(|snapshot| snapshot.permission_mode.as_deref() == Some(mode))
+    });
+    completion_wake_record(
+        &host,
+        chat_id,
+        uuid::Uuid::new_v4(),
+        handle.clone(),
+        chat::Launch {
+            provider: Provider::Muse,
+            recipe: LaunchRecipe {
+                program: "muse".into(),
+                arguments: vec!["--approval-mode".into(), "never".into()],
+                ..recipe
+            },
+            session_id: Some(SESSION_ID.into()),
+            draft_model: None,
+        },
+    );
+    host.lock()
+        .unwrap()
+        .chats
+        .get_mut(&chat_id)
+        .unwrap()
+        .subscribers
+        .insert(1, true);
+    (host, chat_id, handle)
 }
 
 #[test]
@@ -2343,6 +2815,95 @@ fn native_upgrade_restores_exact_provider_session_and_only_resolves_proven_sourc
 }
 
 #[test]
+fn a_restored_omp_actor_can_branch_and_upgrade_again() {
+    use crate::upgrade::handoff::{Chat, Checkpoint, RecoveredChat, Store, restored_chat};
+
+    let (directory, host, saved) = upgrade_fixture();
+    let store = Store::open(directory.path()).unwrap();
+    restore_upgrade(&host, &saved).unwrap();
+    let first = resolve_upgrade(&host, &saved.source).unwrap();
+    store
+        .record_recovered(&[RecoveredChat {
+            evidence: saved.clone(),
+            replacement: first.clone(),
+            aliases: Vec::new(),
+        }])
+        .unwrap();
+
+    let handle = host.lock().unwrap().chats[&first.id].handle.clone();
+    // The restored actor confirms its conversation before OMP finishes
+    // loading history over its structured connection, and refuses commands
+    // until then. A loaded host stretches that gap.
+    completion_wait_until(|| handle.is_ready());
+    handle
+        .command(chat::Command::Branch {
+            id: Some("fixture-entry".into()),
+        })
+        .unwrap();
+    let branch_id = "87654321-1234-4234-8234-123456789abc";
+    let deadline = Instant::now() + Duration::from_secs(5);
+    while handle.confirmed_session_id().as_deref() != Some(branch_id) {
+        assert!(Instant::now() < deadline, "OMP did not confirm the branch");
+        thread::sleep(Duration::from_millis(10));
+    }
+    assert!(resolve_upgrade(&host, &saved.source).is_err());
+    let mut branch = {
+        let state = host.lock().unwrap();
+        let record = &state.chats[&first.id];
+        Chat {
+            source: record.session.clone(),
+            launch: record.current_session().launch,
+            previous_sources: state.upgrade_chats[&first.id].clone(),
+        }
+    };
+    assert_eq!(branch.source, first);
+    assert_eq!(branch.launch.session_id.as_deref(), Some(branch_id));
+    store
+        .preflight_recovered(std::slice::from_mut(&mut branch))
+        .unwrap();
+    assert_eq!(branch.source, first);
+    let proof = first.proof.clone().unwrap();
+    store
+        .save(&Checkpoint::new(
+            proof.clone(),
+            vec![],
+            vec![],
+            vec![branch.clone()],
+        ))
+        .unwrap();
+    handle.close().unwrap();
+
+    let mut next_proof = proof;
+    next_proof.host_incarnation = HostIncarnation::new("branch-successor");
+    let next = Arc::new(crate::host::state::HostLock::new(HostState::new(
+        next_proof.clone(),
+    )));
+    restore_upgrade(&next, &branch).unwrap();
+    let confirmed = restored_chat(&branch.source, &branch.launch).unwrap();
+    let replacement = resolve_upgrade(&next, &confirmed).unwrap();
+    assert_eq!(replacement.launch.session_id.as_deref(), Some(branch_id));
+    assert_eq!(replacement.proof.as_ref(), Some(&next_proof));
+    assert!(resolve_upgrade(&next, &first).is_err());
+    assert!(resolve_upgrade(&next, &saved.source).is_err());
+
+    store
+        .record_recovered(&[RecoveredChat {
+            evidence: branch,
+            replacement: replacement.clone(),
+            aliases: Vec::new(),
+        }])
+        .unwrap();
+    let recovered = store.recovered_chats().unwrap();
+    assert!(recovered.proves(&confirmed, &replacement, &next_proof));
+    assert!(!recovered.proves(&first, &replacement, &next_proof));
+    let mut unrelated = confirmed;
+    unrelated.launch.recipe.working_directory = "/another-project".into();
+    assert!(!recovered.proves(&unrelated, &replacement, &next_proof));
+    let handle = next.lock().unwrap().chats[&first.id].handle.clone();
+    handle.close().unwrap();
+}
+
+#[test]
 fn native_upgrade_rejects_provider_substituting_another_conversation() {
     let (_directory, host, mut saved) = upgrade_fixture();
     saved.launch.recipe.environment.insert(
@@ -2424,16 +2985,28 @@ fn upgrade_resolution_checks_durable_older_aliases_when_ram_has_only_newer_sourc
     restore_upgrade(&host, &saved).unwrap();
     let restored = resolve_upgrade(&host, &saved.source).unwrap();
     let evidence = Arc::new(crate::upgrade::handoff::Store::open(directory.path()).unwrap());
+    let mut intermediate = restored.clone();
+    intermediate.proof.as_mut().unwrap().host_incarnation =
+        HostIncarnation::new("intermediate-daemon");
     evidence
         .record_recovered(&[crate::upgrade::handoff::RecoveredChat {
             evidence: saved.clone(),
+            replacement: intermediate.clone(),
+            aliases: Vec::new(),
+        }])
+        .unwrap();
+    let newer = crate::upgrade::handoff::Chat {
+        source: intermediate,
+        launch: saved.launch.clone(),
+        previous_sources: Vec::new(),
+    };
+    evidence
+        .record_recovered(&[crate::upgrade::handoff::RecoveredChat {
+            evidence: newer.clone(),
             replacement: restored.clone(),
             aliases: Vec::new(),
         }])
         .unwrap();
-    let mut newer = saved.clone();
-    newer.source.proof.as_mut().unwrap().host_incarnation =
-        HostIncarnation::new("intermediate-daemon");
     {
         let mut state = host.lock().unwrap();
         state.upgrade_evidence = Some(evidence);
@@ -2683,8 +3256,34 @@ fn native_restart_cannot_change_the_issued_account_environment() {
 struct Echo(bool);
 #[test]
 fn automatic_handoff_fences_idle_state_and_confirms_the_same_conversation() {
+    automatic_handoff(false);
+}
+
+#[test]
+fn automatic_handoff_keeps_the_original_history_after_a_late_publication_failure() {
+    automatic_handoff(true);
+}
+
+fn automatic_handoff(fail_publication: bool) {
     use std::os::unix::fs::PermissionsExt;
-    struct Idle;
+    struct Idle(Option<(std::path::PathBuf, std::path::PathBuf)>);
+
+    impl Drop for Idle {
+        fn drop(&mut self) {
+            if let Some((transcript, destination)) = &self.0 {
+                use std::io::Write;
+                writeln!(
+                    std::fs::OpenOptions::new()
+                        .append(true)
+                        .open(transcript)
+                        .unwrap(),
+                    "{{\"shutdown\":true}}"
+                )
+                .unwrap();
+                std::fs::write(destination, "{\"conflict\":true}\n").unwrap();
+            }
+        }
+    }
     impl Adapter for Idle {
         fn initialize(&mut self) -> Result<Step, String> {
             Ok(Step::default())
@@ -2696,6 +3295,8 @@ fn automatic_handoff_fences_idle_state_and_confirms_the_same_conversation() {
             Ok(Step {
                 suppress_current_notification: false,
                 notification_preview: None,
+                compaction: None,
+                history_append: None,
                 writes: Vec::new(),
                 events: vec![
                     Event::Ready(true),
@@ -2742,6 +3343,10 @@ done
         .join(format!("{conversation}.jsonl"));
     std::fs::create_dir_all(transcript.parent().unwrap()).unwrap();
     std::fs::write(&transcript, "{}\n").unwrap();
+    let divergent = alternate_home
+        .join("projects")
+        .join(&project)
+        .join(format!("{conversation}.jsonl"));
     let proof = HostSessionProof {
         host_session_id: "account-handoff".into(),
         boot_id: "boot".into(),
@@ -2782,6 +3387,8 @@ done
     let mut initial = Step {
         suppress_current_notification: false,
         notification_preview: None,
+        compaction: None,
+        history_append: None,
         writes: vec![json!({"ready": true})],
         events: vec![
             Event::Ready(true),
@@ -2792,12 +3399,16 @@ done
         ],
     };
     let store = chat::runtime::preflight(&spec, &mut initial).unwrap();
-    let handle = Handle::start(
+    let handle = Handle::start_owned(
         spec,
-        Box::new(Idle),
+        Box::new(Idle(
+            fail_publication.then(|| (transcript.clone(), divergent.clone())),
+        )),
         initial,
         store,
-        Some(conversation.into()),
+        source.clone(),
+        Default::default(),
+        None,
         |_| {},
     )
     .unwrap();
@@ -2833,6 +3444,11 @@ done
         thread::sleep(Duration::from_millis(10));
     }
     let generation = handle.snapshot(None).unwrap().generation;
+    let resume = ClientRequest::ChatResumeDirect {
+        source: source.clone(),
+        execution_environment: Default::default(),
+    };
+    assert!(process(&host, 1, resume.clone()).is_err());
     let mut pinned = source.clone();
     pinned
         .launch
@@ -2883,10 +3499,6 @@ done
     host.lock().unwrap().chat_spawning.remove(&source.id);
     // The other account already holds a different copy of this
     // conversation, so its history can't be prepared there.
-    let divergent = alternate_home
-        .join("projects")
-        .join(&project)
-        .join(format!("{conversation}.jsonl"));
     std::fs::create_dir_all(divergent.parent().unwrap()).unwrap();
     std::fs::write(&divergent, "{\"other\":true}\n").unwrap();
     let diverged = recover_account(
@@ -2960,8 +3572,127 @@ done
         replacement.clone(),
         Some(generation),
         Default::default(),
-    )
-    .unwrap();
+    );
+    if fail_publication {
+        let failure = response.unwrap_err();
+        assert_eq!(failure.code, ProtocolErrorCode::AccountSwitchSourceClosed);
+        assert!(failure.retryable);
+        assert!(handle.is_completed());
+        {
+            let state = host.lock().unwrap();
+            assert!(state.chat_spawning.is_empty());
+            assert!(state.chats[&source.id].handle.same_actor(&handle));
+            assert!(!state.chats.contains_key(&replacement.id));
+        }
+        assert_eq!(
+            std::fs::read_to_string(&divergent).unwrap(),
+            "{\"conflict\":true}\n"
+        );
+        assert_eq!(
+            std::fs::read_dir(divergent.parent().unwrap())
+                .unwrap()
+                .count(),
+            1
+        );
+        assert_eq!(
+            std::fs::read_to_string(&transcript).unwrap(),
+            "{}\n{\"shutdown\":true}\n"
+        );
+        let parked = original_home.with_extension("parked");
+        std::fs::rename(&original_home, &parked).unwrap();
+        std::fs::create_dir_all(transcript.parent().unwrap()).unwrap();
+        std::fs::copy(
+            parked.join(transcript.strip_prefix(&original_home).unwrap()),
+            &transcript,
+        )
+        .unwrap();
+        let refused = process(&host, 1, resume.clone()).unwrap_err();
+        assert!(
+            refused.message.contains("original account home changed"),
+            "{refused:?}"
+        );
+        assert!(
+            host.lock().unwrap().chats[&source.id]
+                .handle
+                .same_actor(&handle)
+        );
+        std::fs::remove_dir_all(&original_home).unwrap();
+        std::fs::rename(&parked, &original_home).unwrap();
+        let response = process(&host, 1, resume.clone()).unwrap();
+        let ServerResponse::ChatAttached { session, snapshot } = response else {
+            panic!("Expected the original conversation to reopen");
+        };
+        assert_eq!(session.id, source.id);
+        assert_eq!(session.launch, source.launch);
+        assert!(snapshot.ready);
+        let state = host.lock().unwrap();
+        let reopened = &state.chats[&source.id].handle;
+        assert!(!reopened.same_actor(&handle));
+        assert_eq!(
+            reopened.confirmed_session_id().as_deref(),
+            Some(conversation)
+        );
+        assert!(!state.chats.contains_key(&replacement.id));
+        let reopened = reopened.clone();
+        drop(state);
+        assert!(matches!(
+            process(&host, 1, resume.clone()).unwrap(),
+            ServerResponse::ChatAttached { session: retry, .. } if retry == session
+        ));
+        assert!(
+            host.lock().unwrap().chats[&source.id]
+                .handle
+                .same_actor(&reopened)
+        );
+        // A normal start can replace the ended actor with the same saved
+        // descriptor. That new execution is not a reply to this recovery.
+        reopened.close_for_resume().unwrap();
+        assert!(process(&host, 1, resume.clone()).is_err());
+        assert!(
+            host.lock().unwrap().chats[&source.id]
+                .handle
+                .same_actor(&reopened)
+        );
+        std::fs::rename(&original_home, &parked).unwrap();
+        std::fs::create_dir_all(transcript.parent().unwrap()).unwrap();
+        std::fs::copy(
+            parked.join(transcript.strip_prefix(&original_home).unwrap()),
+            &transcript,
+        )
+        .unwrap();
+        start(
+            &host,
+            2,
+            source.clone(),
+            None,
+            false,
+            None,
+            Default::default(),
+        )
+        .unwrap();
+        let different = host.lock().unwrap().chats[&source.id].handle.clone();
+        confirm_saved_conversation(
+            &different,
+            conversation,
+            true,
+            Instant::now() + Duration::from_secs(5),
+            || false,
+        )
+        .unwrap();
+        let refused = process(&host, 1, resume).unwrap_err();
+        assert!(
+            refused.message.contains("original conversation changed"),
+            "{refused:?}"
+        );
+        assert!(
+            host.lock().unwrap().chats[&source.id]
+                .handle
+                .same_actor(&different)
+        );
+        process(&host, 2, ClientRequest::ChatClose { chat_id: source.id }).unwrap();
+        return;
+    }
+    let response = response.unwrap();
     let ServerResponse::ChatAttached { session, snapshot } = response else {
         panic!("Expected confirmed account attachment")
     };
@@ -3000,6 +3731,8 @@ fn account_recovery_requires_provider_confirmation_not_the_resume_hint() {
             Ok(Step {
                 suppress_current_notification: false,
                 notification_preview: None,
+                compaction: None,
+                history_append: None,
                 writes: vec![json!({"id":"saved-conversation"})],
                 events: Vec::new(),
             })
@@ -3008,6 +3741,8 @@ fn account_recovery_requires_provider_confirmation_not_the_resume_hint() {
             Ok(Step {
                 suppress_current_notification: false,
                 notification_preview: None,
+                compaction: None,
+                history_append: None,
                 writes: Vec::new(),
                 events: vec![Event::Session {
                     id: value["id"].as_str().unwrap().to_owned(),
@@ -3090,6 +3825,8 @@ impl Adapter for ActiveFixture {
         Ok(Step {
             suppress_current_notification: false,
             notification_preview: None,
+            compaction: None,
+            history_append: None,
             writes: Vec::new(),
             events: if matches!(command, Command::Interrupt) {
                 vec![Event::Status {
@@ -3196,6 +3933,8 @@ fn managed_cli_keeps_the_active_actor_and_close_retires_both_views() {
     let mut initial = Step {
         suppress_current_notification: false,
         notification_preview: None,
+        compaction: None,
+        history_append: None,
         writes: Vec::new(),
         events: vec![Event::Status {
             busy: true,
@@ -3268,7 +4007,7 @@ fn managed_cli_keeps_the_active_actor_and_close_retires_both_views() {
             let closing = capacity::Reservation::closing(&host, &mut state, &owners.target.source)?;
             (owners, closing)
         };
-        codex_terminal_view(&host, client, chat_id, owners, &closing, session, recipe)
+        codex_terminal_view(&host, client, owners, &closing, session, recipe, true)
     };
     let first = view(1, session.clone(), recipe.clone()).unwrap();
     let ServerResponse::ChatTerminal {
@@ -3390,6 +4129,8 @@ impl Adapter for Echo {
         Ok(Step {
             suppress_current_notification: false,
             notification_preview: None,
+            compaction: None,
+            history_append: None,
             writes: vec![json!({"tick": true})],
             events: Vec::new(),
         })
@@ -3399,6 +4140,8 @@ impl Adapter for Echo {
         Ok(Step {
             suppress_current_notification: false,
             notification_preview: None,
+            compaction: None,
+            history_append: None,
             writes: Vec::new(),
             events: vec![Event::Waiting(self.0)],
         })
@@ -3440,7 +4183,7 @@ fn a_codex_chat_on_a_known_conversation_returns_to_its_terminal() {
 fn terminal_frames(delivery: &crate::host::delivery::DeliveryQueue) -> Vec<ServerMessage> {
     delivery.close_after_drain();
     std::iter::from_fn(|| delivery.pop())
-        .map(|outbound| outbound.message)
+        .map(|outbound| outbound.into_message())
         .filter(|message| {
             matches!(
                 message,
@@ -3474,6 +4217,8 @@ fn control_client_closes_chat_as(slow: bool, return_terminal: bool, provider: Pr
             Ok(Step {
                 suppress_current_notification: false,
                 notification_preview: None,
+                compaction: None,
+                history_append: None,
                 writes: vec![json!({"interrupt": true})],
                 events: Vec::new(),
             })
@@ -3482,6 +4227,8 @@ fn control_client_closes_chat_as(slow: bool, return_terminal: bool, provider: Pr
             Ok(Step {
                 suppress_current_notification: false,
                 notification_preview: None,
+                compaction: None,
+                history_append: None,
                 writes: Vec::new(),
                 events: vec![if value.get("ready").is_some() {
                     Event::Session {
@@ -3692,6 +4439,8 @@ fn agent_addresses_reach_every_subscriber_and_each_new_one() {
             Ok(Step {
                 suppress_current_notification: false,
                 notification_preview: None,
+                compaction: None,
+                history_append: None,
                 writes: vec![json!({"tick": true})],
                 events: Vec::new(),
             })
@@ -3700,6 +4449,8 @@ fn agent_addresses_reach_every_subscriber_and_each_new_one() {
             Ok(Step {
                 suppress_current_notification: false,
                 notification_preview: None,
+                compaction: None,
+                history_append: None,
                 writes: Vec::new(),
                 events: vec![Event::AgentAddress(chat::AgentAddress {
                     address: "a1892b93e88999a7d".into(),
@@ -3779,7 +4530,9 @@ fn agent_addresses_reach_every_subscriber_and_each_new_one() {
         let queue = queue.clone();
         move || {
             while let Some(outbound) = queue.pop() {
-                if let ServerMessage::ChatAgentAddresses { chat_id, addresses } = outbound.message {
+                if let ServerMessage::ChatAgentAddresses { chat_id, addresses } =
+                    outbound.into_message()
+                {
                     let _ = heard.send((chat_id, addresses));
                 }
             }
@@ -3939,7 +4692,7 @@ fn acknowledgement_race(before_rearm: bool) {
     let drain = |queue: &super::super::delivery::DeliveryQueue| {
         let mut epochs = Vec::new();
         while let Some(envelope) = queue.pop() {
-            match envelope.message {
+            match envelope.into_message() {
                 ServerMessage::ChatObserved { epoch, .. } => epochs.push(epoch),
                 ServerMessage::ChatActivity { .. } => {}
                 other => panic!("hidden acknowledgement requested presentation: {other:?}"),
@@ -4003,7 +4756,107 @@ fn fresh_launch_preserves_path_order_and_adds_missing_login_search_directories()
 
 #[cfg(target_os = "linux")]
 #[test]
-fn linux_provider_path_uses_current_shell_order_and_keeps_caller_tools() {
+fn linux_native_chat_uses_the_local_windows_shell_profile() {
+    use crate::repository::{
+        CancellationToken, CommandSpec, ProcessExecutor, SystemProcessExecutor,
+    };
+
+    const FIXTURE: &str = "CAGENTS_CHAT_SHELL_PROFILE_FIXTURE";
+    const BASE_PATH: &str = "/usr/bin:/bin";
+    let current = thread::current();
+    let name = current.name().unwrap();
+    if std::env::var(FIXTURE).as_deref() != Ok(name) {
+        // Fish uses XDG_CONFIG_HOME to select its interactive startup file.
+        // The shared shell resolver tests also cover this with a portable
+        // fixture when a developer uses another login shell.
+        let shell = LaunchRecipe::shell("/".into()).unwrap().program;
+        if std::path::Path::new(&shell).file_name() != Some(std::ffi::OsStr::new("fish")) {
+            eprintln!("Native profile fixture requires fish as the login shell");
+            return;
+        }
+        let root = tempfile::tempdir().unwrap();
+        for child in ["home", "daemon-config", "data", "state", "cache", "run"] {
+            crate::secure_file::prepare_private_directory(&root.path().join(child)).unwrap();
+        }
+        let command = CommandSpec::new(std::env::current_exe().unwrap())
+            .args(["--exact", name, "--nocapture"])
+            .env(FIXTURE, name)
+            .env("HOME", root.path().join("home"))
+            .env("XDG_CONFIG_HOME", root.path().join("daemon-config"))
+            .env("XDG_DATA_HOME", root.path().join("data"))
+            .env("XDG_STATE_HOME", root.path().join("state"))
+            .env("XDG_CACHE_HOME", root.path().join("cache"))
+            .env("XDG_RUNTIME_DIR", root.path().join("run"))
+            .env("PATH", BASE_PATH)
+            .timeout(Duration::from_secs(60));
+        let result = SystemProcessExecutor
+            .execute(&command, &CancellationToken::new())
+            .unwrap();
+        result.require_success(&command.program).unwrap();
+        return;
+    }
+
+    let (directory, host, saved) = upgrade_fixture();
+    let window_profile = directory.path().join("window-config");
+    let tools = window_profile.join("tools");
+    std::fs::create_dir_all(window_profile.join("fish")).unwrap();
+    std::fs::create_dir(&tools).unwrap();
+    std::fs::write(
+        window_profile.join("fish/config.fish"),
+        "if status is-interactive
+    set -gx PATH $XDG_CONFIG_HOME/tools $PATH
+end
+",
+    )
+    .unwrap();
+    std::fs::rename(directory.path().join("omp"), tools.join("omp")).unwrap();
+    let daemon_path = daemon_shell_search_path(None, false).unwrap();
+    assert!(!std::env::split_paths(&daemon_path).any(|path| path == tools));
+
+    let mut session = saved.source;
+    session.proof = None;
+    session.launch.recipe.program = "omp".into();
+    session.launch.recipe.environment.insert(
+        "XDG_CONFIG_HOME".into(),
+        directory
+            .path()
+            .join("recorded-profile")
+            .to_str()
+            .unwrap()
+            .into(),
+    );
+    let response = process(
+        &host,
+        1,
+        ClientRequest::ChatStart {
+            session: session.clone(),
+            source: None,
+            terminate_source: false,
+            execution_environment: crate::terminal_ipc::ChatExecutionEnvironment(BTreeMap::from([
+                ("PATH".into(), BASE_PATH.into()),
+                (
+                    "XDG_CONFIG_HOME".into(),
+                    window_profile.to_str().unwrap().into(),
+                ),
+            ])),
+        },
+    )
+    .unwrap();
+    assert!(matches!(response, ServerResponse::ChatAttached { .. }));
+    let handle = host.lock().unwrap().chats[&session.id].handle.clone();
+    let environment = handle.execution_environment();
+    let path = &environment.0["PATH"];
+    assert_eq!(
+        crate::account::probe::find_executable("omp", Some(std::ffi::OsStr::new(path))),
+        Some(tools.join("omp")),
+    );
+    handle.close().unwrap();
+    assert_eq!(daemon_shell_search_path(None, false), Some(daemon_path));
+}
+
+#[cfg(target_os = "linux")]
+#[test]
+fn linux_provider_path_preserves_recorded_and_relative_order() {
     let mut recipe = crate::model::LaunchRecipe {
         program: "codex".into(),
         arguments: Vec::new(),
@@ -4023,8 +4876,13 @@ fn linux_provider_path_uses_current_shell_order_and_keeps_caller_tools() {
     );
     assert_eq!(
         recipe.environment["PATH"],
-        "./tools:/ui-only:/node:/usr/bin"
+        "./tools:/ui-only:/usr/bin:/node"
     );
+
+    for launcher in ["/usr/bin:./tools", "/usr/bin:./tools:/node"] {
+        resolve_provider_path(&mut recipe, Some(launcher), Some(launcher), shell_path);
+        assert_eq!(recipe.environment["PATH"], "/node:/usr/bin:./tools");
+    }
 
     let old = Some("./tools:/old-node:/usr/bin");
     resolve_provider_path(&mut recipe, old, old, shell_path).unwrap();

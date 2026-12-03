@@ -108,6 +108,8 @@ pub struct ChangeItem {
     pub end: Cursor,
     /// Text to be inserted or deleted
     pub text: String,
+    /// Byte offsets immediately after native line endings in the changed text.
+    pub breaks: Vec<usize>,
     /// Insert if true, delete if false
     pub insert: bool,
 }

@@ -1,6 +1,7 @@
 #!/usr/bin/env python3
 """Offline app-server lifecycle contracts; no provider or daemon is started."""
-from contextlib import contextmanager
+from contextlib import contextmanager, redirect_stderr
+import io
 from pathlib import Path
 import os
 import runpy
@@ -99,7 +100,8 @@ class CodexToolRowsFixture(unittest.TestCase):
         return sent
 
     def test_private_diagnostics_scene_preserves_original_failed_turn_without_child(self):
-        with tempfile.TemporaryDirectory(prefix="codex-row-diagnostics-") as directory:
+        with tempfile.TemporaryDirectory(prefix="codex-row-diagnostics-", dir="/var/tmp") as directory:
+            Path(directory, ".cagents-fixture-root").touch()
             home = Path(directory)
             (home / "fixture-row-diagnostics").touch()
             # This marker takes precedence even after the web scene ran.
@@ -126,7 +128,8 @@ class CodexToolRowsFixture(unittest.TestCase):
             self.assertEqual(resumed["initialTurnsPage"]["data"], [scenario.latest])
 
     def test_private_web_scene_publishes_results_without_child_or_diff(self):
-        with tempfile.TemporaryDirectory(prefix="codex-web-rows-") as directory:
+        with tempfile.TemporaryDirectory(prefix="codex-web-rows-", dir="/var/tmp") as directory:
+            Path(directory, ".cagents-fixture-root").touch()
             home = Path(directory)
             (home / "fixture-web-rows").touch()
             scenario = PEER["Scenario"]()
@@ -156,7 +159,8 @@ class CodexToolRowsFixture(unittest.TestCase):
             self.assertEqual(resumed[0]["result"]["initialTurnsPage"]["data"], [scenario.latest])
 
     def test_private_plan_has_a_step_in_progress_while_the_turn_works(self):
-        with tempfile.TemporaryDirectory(prefix="codex-plan-") as directory:
+        with tempfile.TemporaryDirectory(prefix="codex-plan-", dir="/var/tmp") as directory:
+            Path(directory, ".cagents-fixture-root").touch()
             home = Path(directory)
             (home / "fixture-plan").write_text("30\n")
             scenario = PEER["Scenario"]()
@@ -176,7 +180,8 @@ class CodexToolRowsFixture(unittest.TestCase):
             self.assertEqual(replies[-1]["method"], "turn/completed")
 
     def test_unnamed_child_is_named_only_by_its_own_thread_read(self):
-        with tempfile.TemporaryDirectory(prefix="codex-unnamed-child-") as directory:
+        with tempfile.TemporaryDirectory(prefix="codex-unnamed-child-", dir="/var/tmp") as directory:
+            Path(directory, ".cagents-fixture-root").touch()
             home = Path(directory)
             (home / "fixture-unnamed-child").touch()
             scenario = PEER["Scenario"]()
@@ -268,8 +273,33 @@ class CodexToolRowsFixture(unittest.TestCase):
                     "threadId": thread}}, str(home))[0]["result"]
                 self.assertEqual(read["thread"]["status"]["type"], "idle")
 
+    def test_many_settled_children_are_listed_unloaded_in_pages(self):
+        with tempfile.TemporaryDirectory(prefix="codex-settled-", dir="/var/tmp") as home:
+            Path(home, ".cagents-fixture-root").touch()
+            Path(home, "fixture-many-settled-children").touch()
+            scenario = PEER["Scenario"]()
+            call = lambda method, **params: scenario.request(
+                {"id": 1, "method": method, "params": params}, home)[0]["result"]
+            opened = call("thread/start")
+            turn, = opened["initialTurnsPage"]["data"]
+            started = [item["agentThreadId"] for item in turn["items"]]
+            listed, cursor = [], None
+            while True:
+                page = call("thread/list", ancestorThreadId=scenario.thread, limit=32,
+                            **({"cursor": cursor} if cursor else {}))
+                listed += page["data"]
+                cursor = page["nextCursor"]
+                if cursor is None:
+                    break
+            self.assertEqual([child["id"] for child in listed], started[::-1])
+            self.assertEqual({child["status"]["type"] for child in listed}, {"notLoaded"})
+            cut_off = call("thread/resume", threadId=started[3])
+            self.assertEqual(cut_off["thread"]["status"], {"type": "idle"})
+            self.assertEqual(cut_off["initialTurnsPage"]["data"][0]["status"], "interrupted")
+
     def test_interrupt_private_web_scene_fences_delayed_results(self):
-        with tempfile.TemporaryDirectory(prefix="codex-web-rows-") as directory:
+        with tempfile.TemporaryDirectory(prefix="codex-web-rows-", dir="/var/tmp") as directory:
+            Path(directory, ".cagents-fixture-root").touch()
             home = Path(directory)
             (home / "fixture-web-rows").touch()
             scenario = PEER["Scenario"]()
@@ -289,7 +319,8 @@ class CodexToolRowsFixture(unittest.TestCase):
         import tempfile
         scenario = PEER["Scenario"]()
         request = {"id": 3, "method": "account/rateLimits/read"}
-        with tempfile.TemporaryDirectory() as home:
+        with tempfile.TemporaryDirectory(dir="/var/tmp") as home:
+            Path(home, ".cagents-fixture-root").touch()
             [missing] = scenario.request(request, home)
             self.assertEqual(missing["error"]["code"], -32601)
             limits = {"rateLimits": {"credits": {"hasCredits": True, "balance": "12.5"}}}
@@ -299,6 +330,7 @@ class CodexToolRowsFixture(unittest.TestCase):
     def test_each_account_home_has_its_own_login_and_takes_over_a_switched_thread(self):
         import json
         with tempfile.TemporaryDirectory(dir="/var/tmp") as directory:
+            Path(directory, ".cagents-fixture-root").touch()
             first, second = Path(directory, "first"), Path(directory, "second")
             for home in (first, second):
                 home.mkdir()
@@ -334,6 +366,7 @@ class CodexToolRowsFixture(unittest.TestCase):
 
     def test_a_server_that_resumes_a_thread_in_its_home_replays_the_last_finished_turn(self):
         with tempfile.TemporaryDirectory(dir="/var/tmp") as directory:
+            Path(directory, ".cagents-fixture-root").touch()
             home = Path(directory, "home")
             home.mkdir()
             Path(home, "fixture-rollouts").touch()
@@ -375,6 +408,36 @@ class CodexToolRowsFixture(unittest.TestCase):
                 [f"turn-{earlier.thread}.json",
                  next(name for name in kept if name.startswith("rollout-"))]))
 
+    def test_rollout_and_sidecar_refuse_a_redirected_file(self):
+        with tempfile.TemporaryDirectory(dir="/var/tmp") as directory:
+            home = Path(directory, "fixture")
+            home.mkdir()
+            Path(home, ".cagents-fixture-root").touch()
+            Path(home, "fixture-rollouts").touch()
+            destination = Path(directory, "outside.json")
+            destination.write_text("original state\n")
+            for filename, writer in (("rollout-test-thread.jsonl", "write_rollout"),
+                                     ("turn-thread.json", "save_state")):
+                with self.subTest(filename=filename):
+                    date = home / "sessions/2024/01/01"
+                    date.mkdir(parents=True, exist_ok=True)
+                    rollout = date / "rollout-test-thread.jsonl"
+                    target = date / filename
+                    if writer == "save_state":
+                        rollout.touch()
+                    target.symlink_to(destination)
+                    stderr = io.StringIO()
+                    with redirect_stderr(stderr), self.assertRaises(SystemExit):
+                        if writer == "write_rollout":
+                            PEER[writer](home, "thread", None)
+                        else:
+                            PEER[writer](home, {"thread": "thread"})
+                    self.assertIn(f"CODEX_HOME={destination}", stderr.getvalue())
+                    self.assertEqual(target.readlink(), destination)
+                    self.assertEqual(destination.read_text(), "original state\n")
+                    self.assertCountEqual(date.iterdir(), {rollout, target})
+                    target.unlink()
+
     def test_model_catalog_and_resolved_selection_come_from_the_fixture_home(self):
         import json
         import tempfile
@@ -386,6 +449,7 @@ class CodexToolRowsFixture(unittest.TestCase):
                                                            for effort in ("low", "medium", "high")]}],
                    "nextCursor": None}
         with tempfile.TemporaryDirectory(dir="/var/tmp") as home:
+            Path(home, ".cagents-fixture-root").touch()
             Path(home, "fixture-models.json").write_text(json.dumps(catalog))
             self.assertEqual(scenario.request({"id": 1, "method": "model/list"}, home),
                              [{"id": 1, "result": catalog}])
@@ -424,6 +488,7 @@ class CodexToolRowsFixture(unittest.TestCase):
 
     def test_unconfirmed_model_preserves_busy_turn_and_reports_when_resumed_after_marker_removal(self):
         with tempfile.TemporaryDirectory(dir="/var/tmp") as home:
+            Path(home, ".cagents-fixture-root").touch()
             marker = Path(home, "fixture-unconfirmed-model")
             marker.touch()
             scenario = PEER["Scenario"]()
@@ -446,6 +511,7 @@ class CodexToolRowsFixture(unittest.TestCase):
     def test_an_empty_fixture_model_catalog_reports_its_cause(self):
         import tempfile
         with tempfile.TemporaryDirectory(dir="/var/tmp") as home:
+            Path(home, ".cagents-fixture-root").touch()
             Path(home, "fixture-models.json").write_text('{"data": []}')
             with self.assertRaisesRegex(ValueError, "nonempty model/list result"):
                 PEER["Scenario"]().request({"id": 1, "method": "model/list"}, home)
@@ -453,6 +519,7 @@ class CodexToolRowsFixture(unittest.TestCase):
     def test_opt_in_turn_audit_is_bounded_and_excludes_prompt_input(self):
         import json
         with tempfile.TemporaryDirectory(dir="/var/tmp") as home:
+            Path(home, ".cagents-fixture-root").touch()
             audit = Path(home, "fixture-turn-audit.json")
             scenario = PEER["Scenario"]()
             request = {"id": 1, "method": "turn/start", "params": {
@@ -473,7 +540,7 @@ class CodexToolRowsFixture(unittest.TestCase):
                 "turnId": replies[0]["result"]["turn"]["id"],
                 "model": "offline-mini", "effort": "high"})
             self.assertNotIn("private fixture prompt", audit.read_text())
-            self.assertEqual(list(Path(home).glob(".fixture-turn-audit-*")), [])
+            self.assertEqual(list(Path(home).glob(".fixture-turn-audit.json-*")), [])
             scenario = PEER["Scenario"]()
             scenario.request({"id": 2, "method": "turn/start", "params": {
                 "threadId": scenario.thread, "effort": None}}, home)
@@ -485,6 +552,7 @@ class CodexToolRowsFixture(unittest.TestCase):
         import multiprocessing
         context = multiprocessing.get_context("fork")
         with tempfile.TemporaryDirectory(dir="/var/tmp") as home:
+            Path(home, ".cagents-fixture-root").touch()
             audit = Path(home, "fixture-turn-audit.json")
             audit.write_text("[]")
             barrier = context.Barrier(8)
@@ -515,6 +583,7 @@ class CodexToolRowsFixture(unittest.TestCase):
 
     def test_malformed_turn_audit_does_not_mutate_the_selection_or_turn(self):
         with tempfile.TemporaryDirectory(dir="/var/tmp") as home:
+            Path(home, ".cagents-fixture-root").touch()
             Path(home, "fixture-turn-audit.json").write_text("{}")
             scenario = PEER["Scenario"]()
             scenario.model, scenario.reasoning = "offline-original", "low"
@@ -528,6 +597,7 @@ class CodexToolRowsFixture(unittest.TestCase):
     def test_native_evidence_can_hold_a_turn_without_environment_forwarding(self):
         import tempfile
         with tempfile.TemporaryDirectory(dir="/var/tmp") as home:
+            Path(home, ".cagents-fixture-root").touch()
             Path(home, "fixture-turn-pause").write_text("20\n")
             scenario = PEER["Scenario"]()
             responses = scenario.request({"id": 1, "method": "turn/start", "params": {
@@ -542,6 +612,7 @@ class CodexToolRowsFixture(unittest.TestCase):
 
     def test_a_held_turn_start_answers_after_its_delay_and_accepts_a_steer_once_known(self):
         with tempfile.TemporaryDirectory(dir="/var/tmp") as home:
+            Path(home, ".cagents-fixture-root").touch()
             Path(home, "fixture-turn-start-delay").write_text("5\n")
             scenario = PEER["Scenario"]()
             replies = scenario.request({"id": 1, "method": "turn/start", "params": {
@@ -567,6 +638,7 @@ class CodexToolRowsFixture(unittest.TestCase):
 
     def test_a_home_that_echoes_reports_the_prompt_and_steer_in_the_turn(self):
         with tempfile.TemporaryDirectory(dir="/var/tmp") as home:
+            Path(home, ".cagents-fixture-root").touch()
             Path(home, "fixture-user-items").touch()
             Path(home, "fixture-turn-pause").write_text("0\n")
             scenario = PEER["Scenario"]()

@@ -1,9 +1,10 @@
-//! Transfer only the exact idle conversation's transcript between CLI homes.
-//! Login stores, configuration and unrelated conversations never move.
-use crate::{agent::Provider, chat::Session};
+//! Copy provider transcripts between CLI homes, preserving their relative paths.
+use crate::{agent::Provider, chat::Session, fs_safety};
 use std::{
+    ffi::OsStr,
     fs,
-    io::{self, Read, Write},
+    io::{self, Read, Seek, Write},
+    os::unix::fs::{DirBuilderExt, MetadataExt, OpenOptionsExt},
     path::{Path, PathBuf},
 };
 
@@ -13,44 +14,117 @@ const STAGED_PREFIX: &str = ".cagents-handoff-";
 /// How old a staged copy is before it counts as abandoned.
 const ABANDONED: std::time::Duration = std::time::Duration::from_secs(24 * 60 * 60);
 
+type TranscriptReader = fn(&Path) -> io::Result<Vec<u8>>;
+
 /// A conversation's history copied beside its place on the alternate account
-/// while the original conversation still runs. Staging is what can fail for
-/// lack of space or permission, so it happens before the original closes;
-/// [`Staged::commit`] then adds only what the conversation wrote since and
-/// renames the copy into place. Dropping it uncommitted removes the copy.
+/// while the original conversation still runs. Committing publishes the final
+/// history, adding anything written after staging. Dropping an unpublished
+/// stage removes its copy.
 #[must_use = "a staged transcript is removed unless it is committed"]
 pub struct Staged {
     source: PathBuf,
+    verification_reader: Option<TranscriptReader>,
     destination: PathBuf,
+    accept_extension: bool,
     /// The copy, until it is renamed into place or removed.
-    temporary: Option<PathBuf>,
+    temporary: Option<Temporary>,
 }
 
 /// Stages `source`'s history for `replacement`'s account. It refuses an
 /// alternate account whose copy of the conversation has diverged.
 pub fn stage(source: &Session, replacement: &Session) -> Result<Staged, String> {
     let (source, destination) = locate(source, replacement)?;
-    stage_transcript(source, destination).map_err(|error| {
+    stage_transcript(source, destination, Staging::Active).map_err(|error| {
         format!("The conversation history could not be prepared on the alternate account: {error}")
     })
 }
 
+enum Publication {
+    Synced,
+    Visible(io::Error),
+}
+
 impl Staged {
-    /// Publishes the history once the original conversation has closed,
-    /// including anything it wrote after staging.
-    pub fn commit(mut self) -> Result<(), String> {
-        commit_transcript(&mut self).map_err(|error| {
-            format!("The conversation history could not be moved to the alternate account: {error}")
+    /// Publish and sync before an account removal can proceed.
+    pub(crate) fn commit(self, home: &fs_safety::Root) -> Result<(), String> {
+        self.commit_with(home, fs_safety::sync_directory)
+    }
+
+    fn commit_with(
+        mut self,
+        home: &fs_safety::Root,
+        sync_directory: impl FnMut(&fs_safety::Root) -> io::Result<()>,
+    ) -> Result<(), String> {
+        require_named_home(home).map_err(commit_error)?;
+        let publication = commit_transcript(&mut self, |parent| {
+            sync_archive_directories(home, parent, sync_directory)
         })
+        .map_err(commit_error)?;
+        match publication {
+            Publication::Synced => Ok(()),
+            Publication::Visible(error) => Err(commit_error(error)),
+        }
+    }
+
+    /// Publish the final history after the original provider has closed.
+    pub fn commit_after_close(mut self) -> Result<(), String> {
+        if let Publication::Visible(error) =
+            commit_transcript(&mut self, fs_safety::sync_directory).map_err(commit_error)?
+        {
+            // The exact history is already visible. A sync error affects
+            // crash durability; the live switch can continue.
+            tracing::warn!(%error, "Published account history could not be synced");
+        }
+        Ok(())
     }
 }
 
-impl Drop for Staged {
-    fn drop(&mut self) {
-        if let Some(temporary) = self.temporary.take() {
-            let _ = fs::remove_file(temporary);
+fn commit_error(error: io::Error) -> String {
+    format!("The conversation history could not be moved to the alternate account: {error}")
+}
+
+struct Temporary {
+    path: PathBuf,
+    identity: (u64, u64),
+}
+
+impl Temporary {
+    fn parent(&self) -> io::Result<fs_safety::Root> {
+        open_parent(&self.path)
+    }
+
+    fn name(&self) -> &OsStr {
+        self.path.file_name().expect("stage has a file name")
+    }
+
+    fn require_link(&self, parent: &fs_safety::Root) -> io::Result<()> {
+        if still_named(parent, self.name(), self.identity) {
+            Ok(())
+        } else {
+            Err(io::Error::other(
+                "The staged history was replaced or removed",
+            ))
         }
     }
+}
+
+impl Drop for Temporary {
+    fn drop(&mut self) {
+        if let Ok(parent) = self.parent()
+            && self.require_link(&parent).is_ok()
+        {
+            let _ = fs_safety::unlink_within(&parent, self.name());
+        }
+    }
+}
+
+fn identity(metadata: &fs::Metadata) -> (u64, u64) {
+    (metadata.dev(), metadata.ino())
+}
+
+fn still_named(parent: &fs_safety::Root, name: &OsStr, expected: (u64, u64)) -> bool {
+    fs_safety::metadata_beneath(parent, Path::new(name))
+        .is_ok_and(|named| named.is_file() && identity(&named) == expected)
 }
 
 /// The source transcript and its place under the alternate account's home.
@@ -81,8 +155,9 @@ fn locate(source: &Session, replacement: &Session) -> Result<(PathBuf, PathBuf),
         Provider::Codex => crate::agent::codex_rollout(&original, id)
             .map_err(|error| format!("{error}; the conversation stays on its original account"))?,
         Provider::Omp => return Err("Omp manages its own account rotation".into()),
-        Provider::Antigravity | Provider::Muse => {
-            return Err(format!("{} manages its own logins", provider.label()));
+        Provider::Muse => return Err("Muse uses its system sign-in".into()),
+        Provider::Antigravity => {
+            return Err(crate::agent::antigravity::ACCOUNT_HISTORY_STAYS_HOME.into());
         }
     };
     let relative = path
@@ -93,21 +168,24 @@ fn locate(source: &Session, replacement: &Session) -> Result<(PathBuf, PathBuf),
 }
 
 fn open_transcript(path: &Path) -> io::Result<fs::File> {
-    use std::os::unix::fs::OpenOptionsExt;
     crate::secure_file::reject_symlink_components(path)?;
-    let file = fs::OpenOptions::new()
+    fs::OpenOptions::new()
         .read(true)
         .custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK)
-        .open(path)?;
+        .open(path)
+}
+
+fn bounded_transcript(file: &fs::File) -> io::Result<()> {
     let metadata = file.metadata()?;
     if !metadata.is_file() || metadata.len() > MAX_TRANSCRIPT {
         return Err(io::Error::other("Transcript is not a bounded regular file"));
     }
-    Ok(file)
+    Ok(())
 }
 
 fn read_transcript(path: &Path) -> io::Result<Vec<u8>> {
     let file = open_transcript(path)?;
+    bounded_transcript(&file)?;
     let mut bytes = Vec::new();
     file.take(MAX_TRANSCRIPT + 1).read_to_end(&mut bytes)?;
     if bytes.len() as u64 > MAX_TRANSCRIPT {
@@ -118,149 +196,397 @@ fn read_transcript(path: &Path) -> io::Result<Vec<u8>> {
     Ok(bytes)
 }
 
-// Compare the destination in fixed-size chunks instead of retaining a second
-// transcript-sized buffer.
-fn matches_existing_transcript(path: &Path, bytes: &[u8]) -> io::Result<bool> {
-    Ok(existing_prefix(path, bytes)? == bytes.len())
-}
-
-/// How much of `bytes` the file at `path` already holds, refusing a file that
-/// is not a prefix of them.
-fn existing_prefix(path: &Path, bytes: &[u8]) -> io::Result<usize> {
-    let mut previous = open_transcript(path)?.take(MAX_TRANSCRIPT + 1);
+/// How much of `bytes` the open file already holds, or None if it diverges.
+/// A pending archive may accept an exact copy that the target has extended.
+fn existing_prefix(
+    file: &mut fs::File,
+    bytes: &[u8],
+    accept_extension: bool,
+) -> io::Result<Option<usize>> {
+    let mut previous = file.take(MAX_TRANSCRIPT + 1);
     let mut buffer = [0; 16 * 1024];
     let mut length = 0;
-    let mut matches = true;
     loop {
         let count = match previous.read(&mut buffer) {
             Err(error) if error.kind() == io::ErrorKind::Interrupted => continue,
             result => result?,
         };
         if count == 0 {
-            break;
+            return Ok(Some(length));
         }
-        let end = length + count;
-        if end as u64 > MAX_TRANSCRIPT {
-            return Err(io::Error::other(
-                "Transcript grew beyond the account-switch limit",
-            ));
+        let matched = count.min(bytes.len() - length);
+        let end = length + matched;
+        if bytes[length..end] != buffer[..matched] {
+            return Ok(None);
         }
-        matches &= bytes.get(length..end) == Some(&buffer[..count]);
+        if matched < count {
+            return Ok(accept_extension.then_some(end));
+        }
         length = end;
     }
-    if !matches {
-        return Err(io::Error::other(
-            "Alternate account has divergent conversation history; refusing to overwrite it",
-        ));
-    }
-    Ok(length)
 }
 
-fn transcript_directory(destination: &Path) -> io::Result<&Path> {
+enum Destination {
+    Missing,
+    Prefix,
+    Complete(fs::File),
+}
+
+fn destination_status(
+    file: io::Result<fs::File>,
+    bytes: &[u8],
+    accept_extension: bool,
+) -> io::Result<Destination> {
+    match file.and_then(|file| {
+        bounded_transcript(&file)?;
+        Ok(file)
+    }) {
+        Ok(mut file) => match existing_prefix(&mut file, bytes, accept_extension)? {
+            Some(length) if length == bytes.len() => Ok(Destination::Complete(file)),
+            Some(_) => Ok(Destination::Prefix),
+            None => Err(io::Error::other(
+                "Alternate account has divergent conversation history; refusing to overwrite it",
+            )),
+        },
+        Err(error) if error.kind() == io::ErrorKind::NotFound => Ok(Destination::Missing),
+        Err(error) => Err(error),
+    }
+}
+
+enum Staging {
+    Active,
+    Idle { clean: bool, accept_extension: bool },
+}
+
+fn stage_transcript(source: PathBuf, destination: PathBuf, staging: Staging) -> io::Result<Staged> {
+    let bytes = read_transcript(&source)?;
+    let accept_extension = matches!(
+        staging,
+        Staging::Idle {
+            accept_extension: true,
+            ..
+        }
+    );
+    let complete = matches!(
+        destination_status(open_transcript(&destination), &bytes, accept_extension)?,
+        Destination::Complete(_)
+    );
+    let temporary = match (complete, staging) {
+        (true, Staging::Idle { .. }) => None,
+        // A live provider can write during shutdown. Stage a copy when
+        // possible so a final append does not need space for the full history.
+        // Matching history already works on a read-only destination.
+        (true, Staging::Active) => write_stage(&destination, &bytes, false).ok(),
+        (false, staging) => {
+            let clean = matches!(staging, Staging::Active | Staging::Idle { clean: true, .. });
+            Some(write_stage(&destination, &bytes, clean)?)
+        }
+    };
+    Ok(Staged {
+        source,
+        // A complete destination on a pending retry may hold newer work.
+        // If it changes format before commit, never recreate an older copy.
+        verification_reader: (complete && accept_extension)
+            .then_some(read_transcript as TranscriptReader),
+        destination,
+        accept_extension,
+        temporary,
+    })
+}
+
+/// Reuse an already complete target that uses a different encoding.
+fn verify_existing_transcript(
+    source: PathBuf,
+    destination: PathBuf,
+    read_source: TranscriptReader,
+) -> io::Result<Staged> {
+    let bytes = read_source(&source)?;
+    if !matches!(
+        destination_status(open_transcript(&destination), &bytes, true)?,
+        Destination::Complete(_)
+    ) {
+        return Err(changed_verification_target());
+    }
+    Ok(Staged {
+        source,
+        verification_reader: Some(read_source),
+        destination,
+        accept_extension: true,
+        temporary: None,
+    })
+}
+
+fn changed_verification_target() -> io::Error {
+    io::Error::other("The target transcript changed before it could be verified")
+}
+
+fn write_stage(destination: &Path, bytes: &[u8], clean: bool) -> io::Result<Temporary> {
+    let (temporary, _, mut file) = prepare_copy(destination, clean)?;
+    file.write_all(bytes)?;
+    file.sync_all()?;
+    Ok(temporary)
+}
+
+fn parent_path(destination: &Path) -> io::Result<&Path> {
     destination
         .parent()
         .ok_or_else(|| io::Error::other("Missing transcript directory"))
 }
 
-/// Whether the destination already holds exactly `bytes`. A destination that
-/// diverges from them, or is longer, is refused rather than overwritten.
-fn destination_current(destination: &Path, bytes: &[u8]) -> io::Result<bool> {
-    crate::secure_file::reject_symlink_components(destination)?;
-    Ok(destination.exists() && matches_existing_transcript(destination, bytes)?)
+fn open_read_parent(destination: &Path) -> io::Result<fs_safety::Root> {
+    open_directory(parent_path(destination)?)
 }
 
-/// Stages a copy even when the destination already holds the history, so the
-/// commit after the original closes only renames into a directory this
-/// account has already written.
-fn stage_transcript(source: PathBuf, destination: PathBuf) -> io::Result<Staged> {
-    let bytes = read_transcript(&source)?;
-    let mut staged = Staged {
-        source,
-        destination,
-        temporary: None,
-    };
-    destination_current(&staged.destination, &bytes)?;
-    let parent = transcript_directory(&staged.destination)?;
-    crate::secure_file::prepare_private_directory(parent)?;
-    remove_abandoned_copies(parent);
-    let temporary = parent.join(format!("{STAGED_PREFIX}{}", uuid::Uuid::new_v4()));
-    use std::os::unix::fs::OpenOptionsExt;
-    let mut file = fs::OpenOptions::new()
-        .write(true)
-        .create_new(true)
-        .mode(0o600)
-        .custom_flags(libc::O_NOFOLLOW)
-        .open(&temporary)?;
-    staged.temporary = Some(temporary);
-    file.write_all(&bytes)?;
-    file.sync_all()?;
-    Ok(staged)
+fn open_directory(path: &Path) -> io::Result<fs_safety::Root> {
+    crate::secure_file::reject_symlink_components(path)?;
+    fs_safety::Root::open_local(path)
 }
 
-/// Removes staged copies a daemon left when it stopped between staging and
-/// commit. A copy younger than [`ABANDONED`] may belong to a switch still in
-/// progress, so it stays.
-fn remove_abandoned_copies(directory: &Path) {
-    let Ok(entries) = fs::read_dir(directory) else {
-        return;
-    };
-    for entry in entries.flatten() {
-        let abandoned = entry
-            .file_name()
-            .to_str()
-            .is_some_and(|name| name.starts_with(STAGED_PREFIX))
-            && entry.file_type().is_ok_and(|kind| kind.is_file())
-            && entry
-                .metadata()
-                .and_then(|metadata| metadata.modified())
-                .ok()
-                .and_then(|modified| modified.elapsed().ok())
-                .is_some_and(|age| age >= ABANDONED);
-        if abandoned {
-            let _ = fs::remove_file(entry.path());
+fn require_named_home(home: &fs_safety::Root) -> io::Result<()> {
+    if identity(&open_directory(home.path())?.metadata()?) != identity(&home.metadata()?) {
+        return Err(io::Error::other("The alternate account home changed"));
+    }
+    Ok(())
+}
+
+fn sync_archive_directories(
+    home: &fs_safety::Root,
+    parent: &fs_safety::Root,
+    mut sync: impl FnMut(&fs_safety::Root) -> io::Result<()>,
+) -> io::Result<()> {
+    let relative = parent
+        .path()
+        .strip_prefix(home.path())
+        .map_err(|_| io::Error::other("The transcript escapes the alternate account home"))?;
+    let mut directories = vec![home.try_clone()?];
+    for component in relative.components() {
+        let child = fs_safety::open_directory_beneath(
+            directories.last().unwrap(),
+            Path::new(component.as_os_str()),
+        )
+        .map_err(io::Error::other)?;
+        directories.push(child);
+    }
+    let changed = || io::Error::other("The alternate account history directory changed");
+    if identity(&directories.last().unwrap().metadata()?) != identity(&parent.metadata()?) {
+        return Err(changed());
+    }
+    // A directory left by an interrupted archive can already exist without
+    // its entry being durable. Sync every link up to the inventoried home.
+    for directory in directories.iter().rev() {
+        sync(directory).map_err(|error| {
+            io::Error::other(format!(
+                "Could not sync {}: {error}",
+                directory.path().display()
+            ))
+        })?;
+    }
+    // An open directory can still sync successfully after it has been moved.
+    for (directory, child) in directories.iter().zip(directories.iter().skip(1)) {
+        let name = child.path().file_name().expect("child has a name");
+        let named =
+            fs_safety::metadata_beneath(directory, Path::new(name)).map_err(io::Error::other)?;
+        if !named.is_dir() || identity(&named) != identity(&child.metadata()?) {
+            return Err(changed());
         }
     }
+    require_named_home(home)
 }
 
-fn commit_transcript(staged: &mut Staged) -> io::Result<()> {
-    let bytes = read_transcript(&staged.source)?;
-    if destination_current(&staged.destination, &bytes)? {
-        return Ok(());
+fn open_parent(destination: &Path) -> io::Result<fs_safety::Root> {
+    let parent = open_read_parent(destination)?;
+    sweep::require_owned(&parent)?;
+    Ok(parent)
+}
+
+fn prepare_copy(
+    destination: &Path,
+    clean: bool,
+) -> io::Result<(Temporary, fs_safety::Root, fs::File)> {
+    let path = parent_path(destination)?;
+    crate::secure_file::reject_symlink_components(path)?;
+    fs::DirBuilder::new()
+        .recursive(true)
+        .mode(0o700)
+        .create(path)?;
+    let parent = open_parent(destination)?;
+    if clean {
+        let _ = sweep::copies_in(&parent, 0);
     }
-    let parent = transcript_directory(&staged.destination)?.to_owned();
-    let temporary = staged
-        .temporary
-        .clone()
-        .ok_or_else(|| io::Error::other("The staged history was already committed"))?;
-    use std::os::unix::fs::OpenOptionsExt;
-    let mut options = fs::OpenOptions::new();
-    options.mode(0o600).custom_flags(libc::O_NOFOLLOW);
-    // The staged copy is normally all or nearly all of the history. Only a
-    // source that changed what it had already written is copied again.
-    let (mut file, written) = match existing_prefix(&temporary, &bytes) {
-        Ok(written) => (options.append(true).open(&temporary)?, written),
-        Err(error) if error.kind() == io::ErrorKind::Other => {
-            (options.write(true).truncate(true).open(&temporary)?, 0)
+    let name = sweep::stage_name()?;
+    let raw = std::ffi::CString::new(name.as_bytes()).expect("stage name contains no NUL bytes");
+    let file = fs::File::from(crate::descriptor::openat(
+        parent.descriptor(),
+        &raw,
+        libc::O_RDWR | libc::O_CREAT | libc::O_EXCL | libc::O_NOFOLLOW | libc::O_CLOEXEC,
+        0o600,
+    )?);
+    let temporary = Temporary {
+        path: parent.path().join(name),
+        identity: identity(&file.metadata()?),
+    };
+    Ok((temporary, parent, file))
+}
+
+fn commit_transcript(
+    staged: &mut Staged,
+    sync_directory: impl FnOnce(&fs_safety::Root) -> io::Result<()>,
+) -> io::Result<Publication> {
+    let bytes = staged.verification_reader.unwrap_or(read_transcript)(&staged.source)?;
+    if let Destination::Complete(file) = destination_status(
+        open_transcript(&staged.destination),
+        &bytes,
+        staged.accept_extension,
+    )? {
+        let parent = open_read_parent(&staged.destination)?;
+        return sync_existing(file, &parent, &staged.destination, sync_directory);
+    }
+    if staged.verification_reader.is_some() {
+        return Err(changed_verification_target());
+    }
+    // If identical history could not be staged, a final append needs a
+    // fresh copy. An unchanged identical destination returned above.
+    let (parent, mut file) = match &staged.temporary {
+        Some(temporary) => {
+            let parent = temporary.parent()?;
+            temporary.require_link(&parent)?;
+            let file = fs_safety::open_beneath_writable(&parent, Path::new(temporary.name()))
+                .map_err(io::Error::other)?
+                .ok_or_else(|| io::Error::other("The staged history is no longer writable"))?;
+            let metadata = file.metadata()?;
+            if !metadata.is_file()
+                || identity(&metadata) != temporary.identity
+                || metadata.nlink() != 1
+                || metadata.len() > MAX_TRANSCRIPT
+            {
+                return Err(io::Error::other(
+                    "The staged history is no longer a bounded regular file",
+                ));
+            }
+            (parent, file)
         }
-        Err(error) => return Err(error),
+        None => {
+            let (temporary, parent, file) = prepare_copy(&staged.destination, false)?;
+            staged.temporary = Some(temporary);
+            (parent, file)
+        }
+    };
+    // Reuse a matching prefix on the held descriptor. A shortened or rewritten
+    // source replaces the staged bytes on that same descriptor.
+    let written = match existing_prefix(&mut file, &bytes, false)? {
+        Some(written) => written,
+        None => {
+            file.set_len(0)?;
+            file.rewind()?;
+            0
+        }
     };
     file.write_all(&bytes[written..])?;
     file.sync_all()?;
-    fs::rename(&temporary, &staged.destination)?;
+    let publication = publish(
+        staged.temporary.as_ref().unwrap(),
+        &parent,
+        &staged.destination,
+        &bytes,
+        staged.accept_extension,
+        sync_directory,
+    )?;
     staged.temporary = None;
-    fs::File::open(&parent)?.sync_all()
+    Ok(publication)
 }
+
+fn publish(
+    temporary: &Temporary,
+    parent: &fs_safety::Root,
+    destination: &Path,
+    bytes: &[u8],
+    accept_extension: bool,
+    sync_directory: impl FnOnce(&fs_safety::Root) -> io::Result<()>,
+) -> io::Result<Publication> {
+    let name = destination
+        .file_name()
+        .ok_or_else(|| io::Error::other("Missing transcript name"))?;
+    // Check the destination through the same directory as the rename. A
+    // concurrent writer may have changed it while the staged copy was synced.
+    let existing = fs_safety::open_beneath(parent, Path::new(name)).map_err(|error| {
+        if error.is_not_found() {
+            io::Error::new(io::ErrorKind::NotFound, error)
+        } else {
+            io::Error::other(error)
+        }
+    });
+    let rename = match destination_status(existing, bytes, accept_extension)? {
+        Destination::Complete(file) => {
+            return sync_existing(file, parent, destination, sync_directory);
+        }
+        Destination::Missing => fs_safety::rename_new_within,
+        Destination::Prefix => fs_safety::rename_within,
+    };
+    if identity(&parent.metadata()?) != identity(&open_parent(destination)?.metadata()?) {
+        return Err(io::Error::other(
+            "The alternate account history directory changed",
+        ));
+    }
+    temporary.require_link(parent)?;
+    rename(parent, temporary.name(), name).map_err(io::Error::other)?;
+    let result = sync_directory(parent);
+    verify_publication(parent, destination, temporary.identity, result)
+}
+
+fn sync_existing(
+    file: fs::File,
+    parent: &fs_safety::Root,
+    destination: &Path,
+    sync_directory: impl FnOnce(&fs_safety::Root) -> io::Result<()>,
+) -> io::Result<Publication> {
+    // A previous attempt may have published these bytes just before its
+    // directory sync failed. Sync the file we compared and its link.
+    let matched = identity(&file.metadata()?);
+    let result = file.sync_all().and_then(|()| sync_directory(parent));
+    verify_publication(parent, destination, matched, result)
+}
+
+fn verify_publication(
+    parent: &fs_safety::Root,
+    destination: &Path,
+    matched: (u64, u64),
+    sync_result: io::Result<()>,
+) -> io::Result<Publication> {
+    if !destination
+        .file_name()
+        .is_some_and(|name| still_named(parent, name, matched))
+        || identity(&parent.metadata()?) != identity(&open_read_parent(destination)?.metadata()?)
+    {
+        return Err(io::Error::other(
+            "The alternate account history changed while syncing",
+        ));
+    }
+    Ok(match sync_result {
+        Ok(()) => Publication::Synced,
+        Err(error) => Publication::Visible(error),
+    })
+}
+
+mod sweep;
+pub use sweep::sweep_codex;
+
+#[cfg(feature = "host")]
+mod inventory;
+#[cfg(feature = "host")]
+pub(crate) use inventory::Inventory;
 
 #[cfg(test)]
 mod tests {
     use super::*;
 
     fn stage_at(source: &Path, destination: &Path) -> io::Result<Staged> {
-        stage_transcript(source.to_owned(), destination.to_owned())
+        stage_transcript(source.to_owned(), destination.to_owned(), Staging::Active)
     }
 
     fn copy_transcript(source: &Path, destination: &Path) -> io::Result<()> {
-        commit_transcript(&mut stage_at(source, destination)?)
+        stage_at(source, destination)?
+            .commit(&open_read_parent(source)?)
+            .map_err(io::Error::other)
     }
     #[test]
     fn copies_only_history_and_refuses_divergence_and_symlinks() {
@@ -308,13 +634,23 @@ mod tests {
         assert_eq!(fs::metadata(&target).unwrap().mode() & 0o777, 0o600);
 
         fs::set_permissions(&target, fs::Permissions::from_mode(0o400)).unwrap();
+        let parent = target.parent().unwrap();
+        fs::set_permissions(parent, fs::Permissions::from_mode(0o550)).unwrap();
         let before = fs::metadata(&target).unwrap();
-        copy_transcript(&source, &target).unwrap();
+        let staged = stage_at(&source, &target).unwrap();
+        if unsafe { libc::geteuid() } != 0 {
+            assert!(staged.temporary.is_none());
+        }
+        staged
+            .commit(&open_directory(directory.path()).unwrap())
+            .unwrap();
         let after = fs::metadata(&target).unwrap();
         assert_eq!((after.dev(), after.ino()), (before.dev(), before.ino()));
-        assert_eq!(after.mode(), before.mode(), "identical history is a no-op");
+        assert_eq!(after.mode(), before.mode());
         assert_eq!(fs::read(&target).unwrap(), bytes);
-        assert_eq!(fs::read_dir(target.parent().unwrap()).unwrap().count(), 1);
+        assert_eq!(fs::read_dir(parent).unwrap().count(), 1);
+        assert_eq!(fs::metadata(parent).unwrap().mode() & 0o777, 0o550);
+        fs::set_permissions(parent, fs::Permissions::from_mode(0o700)).unwrap();
     }
 
     #[test]
@@ -407,7 +743,7 @@ mod tests {
         let mut staged = stage_at(&source, &target).unwrap();
         assert!(!target.exists(), "staging publishes nothing");
         fs::write(&source, b"one\ntwo\n").unwrap();
-        commit_transcript(&mut staged).unwrap();
+        commit_transcript(&mut staged, fs_safety::sync_directory).unwrap();
         drop(staged);
         assert_eq!(fs::read(&target).unwrap(), b"one\ntwo\n");
         assert_eq!(fs::read_dir(target.parent().unwrap()).unwrap().count(), 1);
@@ -416,47 +752,285 @@ mod tests {
         let rewritten = directory.path().join("account/sessions/rewritten.jsonl");
         let mut staged = stage_at(&source, &rewritten).unwrap();
         fs::write(&source, b"other\n").unwrap();
-        commit_transcript(&mut staged).unwrap();
+        commit_transcript(&mut staged, fs_safety::sync_directory).unwrap();
         assert_eq!(fs::read(&rewritten).unwrap(), b"other\n");
 
-        // A destination that already held the history when staged still
-        // gets a staged copy, which takes what was written since.
+        // A writable identical destination is pre-staged in case shutdown
+        // appends to the source history.
         let mut staged = stage_at(&source, &rewritten).unwrap();
-        assert!(staged.temporary.as_ref().is_some_and(|copy| copy.exists()));
+        assert!(staged.temporary.is_some());
         fs::write(&source, b"other\nmore\n").unwrap();
-        commit_transcript(&mut staged).unwrap();
+        commit_transcript(&mut staged, fs_safety::sync_directory).unwrap();
         drop(staged);
         assert_eq!(fs::read(&rewritten).unwrap(), b"other\nmore\n");
         assert_eq!(fs::read_dir(target.parent().unwrap()).unwrap().count(), 2);
-
-        // A copy a stopped daemon abandoned is swept by the next stage; a
-        // recent one may belong to a switch in progress.
-        let sessions = target.parent().unwrap();
-        let abandoned = sessions.join(format!("{STAGED_PREFIX}abandoned"));
-        let recent = sessions.join(format!("{STAGED_PREFIX}recent"));
-        fs::write(&abandoned, b"old").unwrap();
-        fs::write(&recent, b"new").unwrap();
-        fs::File::options()
-            .write(true)
-            .open(&abandoned)
-            .unwrap()
-            .set_modified(std::time::SystemTime::now() - ABANDONED)
-            .unwrap();
-        fs::write(&source, b"fresh\n").unwrap();
-        drop(stage_at(&source, &sessions.join("fresh.jsonl")).unwrap());
-        assert!(!abandoned.exists());
-        assert!(recent.exists());
-        fs::remove_file(&recent).unwrap();
-        fs::write(&source, b"one\ntwo\n").unwrap();
 
         // History that diverged on the alternate account since staging stays.
         fs::write(&source, b"one\ntwo\nthree\n").unwrap();
         let mut staged = stage_at(&source, &target).unwrap();
         fs::write(&target, b"elsewhere\n").unwrap();
-        let error = commit_transcript(&mut staged).unwrap_err();
+        let Err(error) = commit_transcript(&mut staged, fs_safety::sync_directory) else {
+            panic!("Divergent destination was accepted");
+        };
         assert!(error.to_string().contains("divergent conversation history"));
         drop(staged);
         assert_eq!(fs::read(&target).unwrap(), b"elsewhere\n");
         assert_eq!(fs::read_dir(target.parent().unwrap()).unwrap().count(), 2);
+    }
+
+    #[test]
+    fn commit_truncates_a_staged_copy_to_the_shortened_source() {
+        let directory = tempfile::tempdir().unwrap();
+        let source = directory.path().join("source.jsonl");
+        let target = directory.path().join("target.jsonl");
+        fs::write(&source, b"one\ntwo\n").unwrap();
+        let staged = stage_at(&source, &target).unwrap();
+        fs::write(&source, b"one\n").unwrap();
+
+        staged
+            .commit(&open_directory(directory.path()).unwrap())
+            .unwrap();
+        assert_eq!(fs::read(&target).unwrap(), b"one\n");
+        assert_eq!(fs::read_dir(directory.path()).unwrap().count(), 2);
+    }
+
+    #[test]
+    fn source_growth_beyond_limit_leaves_previous_history_and_removes_stage() {
+        let directory = tempfile::tempdir().unwrap();
+        let source = directory.path().join("source.jsonl");
+        let target = directory.path().join("target.jsonl");
+        fs::write(&source, b"one\ntwo\n").unwrap();
+        fs::write(&target, b"one\n").unwrap();
+        let staged = stage_at(&source, &target).unwrap();
+        let temporary = staged.temporary.as_ref().unwrap().path.clone();
+        fs::File::options()
+            .write(true)
+            .open(&source)
+            .unwrap()
+            .set_len(MAX_TRANSCRIPT + 1)
+            .unwrap();
+
+        assert!(
+            staged
+                .commit(&open_directory(directory.path()).unwrap())
+                .unwrap_err()
+                .contains("bounded regular file")
+        );
+        assert_eq!(fs::metadata(&source).unwrap().len(), MAX_TRANSCRIPT + 1);
+        assert_eq!(fs::read(&target).unwrap(), b"one\n");
+        assert!(!temporary.exists());
+    }
+
+    #[test]
+    fn commit_refuses_a_fifo_substituted_for_the_staged_copy() {
+        use std::os::unix::ffi::OsStrExt;
+
+        let directory = tempfile::tempdir().unwrap();
+        let source = directory.path().join("source.jsonl");
+        let target = directory.path().join("target.jsonl");
+        fs::write(&source, b"history\n").unwrap();
+        let staged = stage_at(&source, &target).unwrap();
+        let temporary = staged.temporary.as_ref().unwrap().path.clone();
+        let original = temporary.with_extension("saved");
+        // Keep the original inode allocated to rule out immediate inode reuse.
+        fs::rename(&temporary, &original).unwrap();
+        let name = std::ffi::CString::new(temporary.as_os_str().as_bytes()).unwrap();
+        // SAFETY: the NUL-terminated pathname outlives this call.
+        assert_eq!(unsafe { libc::mkfifo(name.as_ptr(), 0o600) }, 0);
+
+        assert!(
+            staged
+                .commit(&open_directory(directory.path()).unwrap())
+                .unwrap_err()
+                .contains("replaced or removed")
+        );
+        assert!(!target.exists());
+        assert_eq!(fs::read(original).unwrap(), b"history\n");
+        assert!(temporary.exists());
+    }
+
+    #[test]
+    fn publication_rechecks_the_destination_after_the_copy_is_written() {
+        let directory = tempfile::tempdir().unwrap();
+        let target = directory.path().join("target.jsonl");
+        let bytes = b"original history\n";
+        assert!(matches!(
+            destination_status(open_transcript(&target), bytes, false).unwrap(),
+            Destination::Missing
+        ));
+        let temporary = write_stage(&target, bytes, false).unwrap();
+        let parent = temporary.parent().unwrap();
+
+        fs::write(&target, b"another writer\n").unwrap();
+        let Err(error) = publish(
+            &temporary,
+            &parent,
+            &target,
+            bytes,
+            true,
+            fs_safety::sync_directory,
+        ) else {
+            panic!("Divergent destination was published");
+        };
+        assert!(error.to_string().contains("divergent conversation history"));
+        assert_eq!(fs::read(&target).unwrap(), b"another writer\n");
+
+        let extension = b"original history\na later event\n";
+        fs::write(&target, extension).unwrap();
+        let unchanged = identity(&fs::metadata(&target).unwrap());
+        assert!(matches!(
+            publish(
+                &temporary,
+                &parent,
+                &target,
+                bytes,
+                true,
+                fs_safety::sync_directory,
+            )
+            .unwrap(),
+            Publication::Synced
+        ));
+        assert_eq!(identity(&fs::metadata(&target).unwrap()), unchanged);
+        assert_eq!(fs::read(target).unwrap(), extension);
+    }
+
+    #[test]
+    fn strict_retry_must_sync_a_previously_published_history() {
+        let directory = tempfile::tempdir().unwrap();
+        let source = directory.path().join("source.jsonl");
+        let account = directory.path().join("account");
+        let target = account.join("sessions/2026/11/27/target.jsonl");
+        let bytes = b"history\n";
+        fs::write(&source, bytes).unwrap();
+        fs::create_dir_all(account.join("sessions/2026")).unwrap();
+        let home = open_directory(&account).unwrap();
+        let expected = [
+            account.join("sessions/2026/11/27"),
+            account.join("sessions/2026/11"),
+            account.join("sessions/2026"),
+            account.join("sessions"),
+            account.clone(),
+        ];
+        let stage_for_archive = || {
+            stage_transcript(
+                source.clone(),
+                target.clone(),
+                Staging::Idle {
+                    clean: true,
+                    accept_extension: false,
+                },
+            )
+            .unwrap()
+        };
+        let fail_at_year = |staged: Staged| {
+            let mut synced = Vec::new();
+            let error = staged
+                .commit_with(&home, |directory| {
+                    assert_eq!(fs::read(&target).unwrap(), bytes);
+                    synced.push(directory.path().to_owned());
+                    if directory.path() == expected[2] {
+                        return Err(io::Error::other("injected directory sync failure"));
+                    }
+                    fs_safety::sync_directory(directory)
+                })
+                .unwrap_err();
+            assert!(error.contains("injected directory sync failure"));
+            assert_eq!(synced, expected[..3]);
+        };
+
+        let first = stage_for_archive();
+        assert!(first.temporary.is_some());
+        fail_at_year(first);
+        let published = identity(&fs::metadata(&target).unwrap());
+        let retry = stage_for_archive();
+        assert!(retry.temporary.is_none());
+        fail_at_year(retry);
+
+        let mut synced = Vec::new();
+        stage_for_archive()
+            .commit_with(&home, |directory| {
+                synced.push(directory.path().to_owned());
+                fs_safety::sync_directory(directory)
+            })
+            .unwrap();
+        assert_eq!(synced, expected);
+        assert_eq!(identity(&fs::metadata(&target).unwrap()), published);
+        assert_eq!(fs::read(&source).unwrap(), bytes);
+        assert_eq!(fs::read_dir(target.parent().unwrap()).unwrap().count(), 1);
+    }
+
+    #[test]
+    fn strict_commit_refuses_an_ancestor_replaced_during_sync() {
+        let directory = tempfile::tempdir().unwrap();
+        let home = open_directory(directory.path()).unwrap();
+        let source = home.path().join("source.jsonl");
+        let sessions = home.path().join("sessions");
+        let leaf = sessions.join("day");
+        let target = leaf.join("target.jsonl");
+        fs::write(&source, b"history\n").unwrap();
+
+        let error = stage_at(&source, &target)
+            .unwrap()
+            .commit_with(&home, |directory| {
+                fs_safety::sync_directory(directory)?;
+                if directory.path() == home.path() {
+                    let old = sessions.with_extension("old");
+                    fs::rename(&sessions, &old)?;
+                    fs::create_dir(&sessions)?;
+                    fs::rename(old.join("day"), &leaf)?;
+                }
+                Ok(())
+            })
+            .unwrap_err();
+        assert!(error.contains("history directory changed"));
+        assert_eq!(fs::read(&target).unwrap(), b"history\n");
+        assert_eq!(fs::read(&source).unwrap(), b"history\n");
+    }
+
+    #[test]
+    fn strict_commit_refuses_a_new_transcript_removed_during_ancestor_sync() {
+        let directory = tempfile::tempdir().unwrap();
+        let home = open_directory(directory.path()).unwrap();
+        let source = home.path().join("source.jsonl");
+        let target = home.path().join("sessions/target.jsonl");
+        fs::write(&source, b"history\n").unwrap();
+
+        let error = stage_at(&source, &target)
+            .unwrap()
+            .commit_with(&home, |directory| {
+                fs_safety::sync_directory(directory)?;
+                if directory.path() == home.path() {
+                    fs::remove_file(&target)?;
+                }
+                Ok(())
+            })
+            .unwrap_err();
+        assert!(error.contains("history changed while syncing"));
+        assert!(!target.exists());
+        assert_eq!(fs::read(&source).unwrap(), b"history\n");
+    }
+
+    #[test]
+    fn publication_syncs_an_identical_destination_that_appeared_after_staging() {
+        let directory = tempfile::tempdir().unwrap();
+        let target = directory.path().join("target.jsonl");
+        let bytes = b"history\n";
+        let temporary = write_stage(&target, bytes, false).unwrap();
+        let parent = temporary.parent().unwrap();
+        fs::write(&target, bytes).unwrap();
+        let published = identity(&fs::metadata(&target).unwrap());
+
+        let outcome = publish(&temporary, &parent, &target, bytes, false, |_| {
+            Err(io::Error::other("injected directory sync failure"))
+        })
+        .unwrap();
+        let Publication::Visible(error) = outcome else {
+            panic!("An identical destination still needs a successful sync");
+        };
+        assert_eq!(error.to_string(), "injected directory sync failure");
+        assert_eq!(identity(&fs::metadata(&target).unwrap()), published);
+        assert_eq!(fs::read(&target).unwrap(), bytes);
+        drop(temporary);
+        assert_eq!(fs::read_dir(directory.path()).unwrap().count(), 1);
     }
 }

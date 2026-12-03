@@ -133,7 +133,7 @@ pub fn peer_credentials(stream: &UnixStream) -> io::Result<PeerCredentials> {
 /// Returns the underlying error when the socket cannot be queried, and
 /// `InvalidData` when the kernel's answer is not the expected record.
 #[cfg(target_os = "macos")]
-pub(crate) fn peer_uid(stream: &UnixStream) -> io::Result<u32> {
+pub fn peer_uid(stream: &UnixStream) -> io::Result<u32> {
     /// `XUCRED_VERSION` from `<sys/ucred.h>`.
     const XUCRED_VERSION: libc::c_uint = 0;
     // SAFETY: all-zero bytes are a valid `xucred`, which getsockopt overwrites.
@@ -170,7 +170,7 @@ pub(crate) fn peer_uid(stream: &UnixStream) -> io::Result<u32> {
 ///
 /// As [`peer_credentials`].
 #[cfg(all(target_os = "linux", feature = "host"))]
-pub(crate) fn peer_uid(stream: &UnixStream) -> io::Result<u32> {
+pub fn peer_uid(stream: &UnixStream) -> io::Result<u32> {
     peer_credentials(stream).map(|credentials| credentials.uid)
 }
 
@@ -180,7 +180,7 @@ pub(crate) fn peer_uid(stream: &UnixStream) -> io::Result<u32> {
 /// changes it; Darwin names the last process to use the end, which is then
 /// `recipient`.
 #[cfg(feature = "host")]
-pub(crate) fn handed_end_peer<T>(creator: T, recipient: T) -> T {
+pub fn handed_end_peer<T>(creator: T, recipient: T) -> T {
     #[cfg(target_os = "linux")]
     {
         let _ = recipient;
@@ -205,7 +205,7 @@ impl PinnedProcess {
     /// The caller has already read the peer credentials from this socket.
     /// Older Linux and Darwin resolve the peer's numeric PID instead.
     #[cfg(feature = "host")]
-    pub(crate) fn socket_peer(stream: &UnixStream, pid: u32) -> io::Result<Self> {
+    pub fn socket_peer(stream: &UnixStream, pid: u32) -> io::Result<Self> {
         #[cfg(target_os = "linux")]
         {
             let mut fd: libc::c_int = -1;
@@ -262,7 +262,7 @@ impl PinnedProcess {
     /// # Errors
     ///
     /// As [`open`](Self::open), except that an unreaped zombie is pinned.
-    pub(crate) fn open_unreaped(pid: u32) -> io::Result<Self> {
+    pub fn open_unreaped(pid: u32) -> io::Result<Self> {
         if pid <= 1 || libc::pid_t::try_from(pid).is_err() {
             return Err(io::Error::new(io::ErrorKind::InvalidInput, "invalid pid"));
         }
@@ -277,7 +277,7 @@ impl PinnedProcess {
     /// `SO_PEERPIDFD`. Its process is whichever one the descriptor names.
     #[cfg(target_os = "linux")]
     #[cfg(feature = "host")]
-    pub(crate) fn from_pidfd(pid: u32, pidfd: OwnedFd) -> Self {
+    pub fn from_pidfd(pid: u32, pidfd: OwnedFd) -> Self {
         Self {
             pid,
             pin: imp::Pin { pidfd },
@@ -295,7 +295,7 @@ impl PinnedProcess {
     /// the pin cannot be made.
     #[cfg(target_os = "macos")]
     #[cfg(feature = "host")]
-    pub(crate) fn open_started(pid: u32, started: u64) -> io::Result<Self> {
+    pub fn open_started(pid: u32, started: u64) -> io::Result<Self> {
         let pin = match Self::open_unreaped(pid) {
             Ok(process) if process.started_ticks() == started => return Ok(process),
             Ok(_) => imp::Pin::gone(started)?,
@@ -308,7 +308,7 @@ impl PinnedProcess {
     /// Pins a live process at the given start epoch without waiting for XNU
     /// to publish an exiting process's zombie record.
     #[cfg(all(target_os = "macos", feature = "host"))]
-    pub(crate) fn open_live_started(pid: u32, started: u64) -> io::Result<Self> {
+    pub fn open_live_started(pid: u32, started: u64) -> io::Result<Self> {
         if pid <= 1 || libc::pid_t::try_from(pid).is_err() {
             return Err(io::Error::new(io::ErrorKind::InvalidInput, "invalid pid"));
         }
@@ -326,7 +326,7 @@ impl PinnedProcess {
     ///
     /// Returns the underlying error when the pin cannot be duplicated.
     #[cfg(feature = "host")]
-    pub(crate) fn try_clone(&self) -> io::Result<Self> {
+    pub fn try_clone(&self) -> io::Result<Self> {
         Ok(Self {
             pid: self.pid,
             pin: self.pin.try_clone()?,
@@ -337,7 +337,7 @@ impl PinnedProcess {
     /// exited, and from then on for as long as the pin lives, whether or not
     /// anything has looked at it. It is only ever polled: reading it, or
     /// anything else, would consume what it reports.
-    pub(crate) fn exit_readiness(&self) -> BorrowedFd<'_> {
+    pub fn exit_readiness(&self) -> BorrowedFd<'_> {
         self.pin.descriptor().as_fd()
     }
 
@@ -348,12 +348,12 @@ impl PinnedProcess {
     ///
     /// Returns the underlying error when the pin cannot be queried.
     #[cfg(feature = "host")]
-    pub(crate) fn reaped(&self) -> io::Result<bool> {
+    pub fn reaped(&self) -> io::Result<bool> {
         self.pin.reaped(self.pid)
     }
 
     /// The number the process held when it was pinned.
-    pub(crate) fn pid(&self) -> u32 {
+    pub fn pid(&self) -> u32 {
         self.pid
     }
 
@@ -372,8 +372,11 @@ impl PinnedProcess {
     /// # Errors
     ///
     /// Returns the underlying error when the pin cannot be waited on.
-    pub(crate) fn wait_for_exit(&self, timeout: Duration) -> io::Result<bool> {
-        let deadline = std::time::Instant::now() + timeout;
+    pub fn wait_for_exit(&self, timeout: Duration) -> io::Result<bool> {
+        self.wait_for_exit_until(std::time::Instant::now() + timeout)
+    }
+
+    pub fn wait_for_exit_until(&self, deadline: std::time::Instant) -> io::Result<bool> {
         loop {
             let remaining = deadline.saturating_duration_since(std::time::Instant::now());
             match ready(self.exit_readiness(), remaining) {
@@ -413,7 +416,7 @@ impl PinnedProcess {
     ///
     /// Returns `NotFound` when the process has exited, so the answer can never
     /// describe a successor.
-    pub(crate) fn executable(&self) -> io::Result<PathBuf> {
+    pub fn executable(&self) -> io::Result<PathBuf> {
         self.while_running(self.pin.executable(self.pid))
     }
 
@@ -448,7 +451,7 @@ impl PinnedProcess {
     }
 
     #[cfg(all(target_os = "macos", feature = "host"))]
-    pub(crate) fn parent_pid(&self) -> io::Result<u32> {
+    pub fn parent_pid(&self) -> io::Result<u32> {
         self.while_running(imp::bsd_info(self.pid).map(|info| info.pbi_ppid))
     }
 
@@ -475,7 +478,7 @@ impl PinnedProcess {
 
     /// Foreground group of the expected controlling terminal of this root.
     #[cfg(all(target_os = "macos", feature = "host"))]
-    pub(crate) fn terminal_foreground_group(&self, device: u64) -> Option<libc::pid_t> {
+    pub fn terminal_foreground_group(&self, device: u64) -> Option<libc::pid_t> {
         let info = self.while_running(imp::bsd_info(self.pid)).ok()?;
         let group = libc::pid_t::try_from(info.e_tpgid).ok()?;
         (u64::from(info.e_tdev) == device && group > 0).then_some(group)
@@ -506,7 +509,7 @@ impl PinnedProcess {
     /// When the pinned process started, in `mach_absolute_time` ticks since
     /// boot: with the pid, an identity no later process can share.
     #[cfg(target_os = "macos")]
-    pub(crate) fn started_ticks(&self) -> u64 {
+    pub fn started_ticks(&self) -> u64 {
         self.pin.started_ticks()
     }
 
@@ -566,7 +569,7 @@ impl PinnedChild {
     ///
     /// Returns `ECHILD` when `pid` names no unreaped child of this process,
     /// and the underlying error for every other failure.
-    pub(crate) fn of_pid(pid: u32) -> io::Result<Self> {
+    pub fn of_pid(pid: u32) -> io::Result<Self> {
         let process = PinnedProcess::open_unreaped(pid)?;
         if !process.pin.is_unreaped_child(pid)? {
             return Err(io::Error::from_raw_os_error(libc::ECHILD));
@@ -581,18 +584,18 @@ impl PinnedChild {
 
     /// The pin as a process pin, for what does not depend on the child being
     /// this process's own.
-    pub(crate) fn process(&self) -> &PinnedProcess {
+    pub fn process(&self) -> &PinnedProcess {
         &self.process
     }
 
     /// The pin as a process pin, for a holder of pins of either kind.
-    #[cfg(test)]
-    pub(crate) fn into_process(self) -> PinnedProcess {
+    #[cfg(any(test, feature = "test-support"))]
+    pub fn into_process(self) -> PinnedProcess {
         self.process
     }
 
     /// See [`PinnedProcess::exit_readiness`].
-    pub(crate) fn exit_readiness(&self) -> BorrowedFd<'_> {
+    pub fn exit_readiness(&self) -> BorrowedFd<'_> {
         self.process.exit_readiness()
     }
 
@@ -601,7 +604,7 @@ impl PinnedChild {
     /// # Errors
     ///
     /// Returns the underlying error when the pin cannot be queried.
-    pub(crate) fn exited(&self) -> io::Result<bool> {
+    pub fn exited(&self) -> io::Result<bool> {
         self.process.exited()
     }
 
@@ -611,7 +614,7 @@ impl PinnedChild {
     ///
     /// Returns the underlying error for any failure other than the child
     /// being gone.
-    pub(crate) fn signal(&self, signal: libc::c_int) -> io::Result<bool> {
+    pub fn signal(&self, signal: libc::c_int) -> io::Result<bool> {
         self.process.signal(signal)
     }
 
@@ -622,7 +625,7 @@ impl PinnedChild {
     /// # Errors
     ///
     /// Returns the underlying error when the status cannot be read.
-    pub(crate) fn exit_status(&self, flags: libc::c_int) -> io::Result<Option<ExitStatus>> {
+    pub fn exit_status(&self, flags: libc::c_int) -> io::Result<Option<ExitStatus>> {
         crate::process::identity::child_exit_status(
             self.process.pin.descriptor(),
             self.pid(),
@@ -667,6 +670,48 @@ fn ready(descriptor: BorrowedFd<'_>, timeout: Duration) -> io::Result<bool> {
     Ok(poll.revents & (libc::POLLIN | libc::POLLHUP) != 0)
 }
 
+/// A Darwin ancestry observation for a process outside the account. It is
+/// pinned to an exit event and can read public process metadata. It cannot
+/// authorize acting on a process or replace a pin for a same-account ancestor.
+#[cfg(all(target_os = "macos", feature = "host"))]
+pub(crate) struct ForeignAncestor {
+    pid: u32,
+    account: u32,
+    watch: OwnedFd,
+}
+
+#[cfg(all(target_os = "macos", feature = "host"))]
+impl ForeignAncestor {
+    pub(crate) fn open(pid: u32, account: u32) -> io::Result<Self> {
+        let ancestor = Self {
+            pid,
+            account,
+            watch: imp::watch_exit(pid)?,
+        };
+        ancestor.parent_pid()?;
+        Ok(ancestor)
+    }
+
+    pub(crate) fn parent_pid(&self) -> io::Result<u32> {
+        let info = imp::short_bsd_info(self.pid)?;
+        // A setuid process belonging to this account still needs the ordinary
+        // ancestry inspection. A different UID is proved by the kernel.
+        if info.pbsi_uid == self.account
+            || info.pbsi_ruid == self.account
+            || info.pbsi_svuid == self.account
+        {
+            return Err(io::ErrorKind::PermissionDenied.into());
+        }
+        if info.pbsi_pid != self.pid
+            || info.pbsi_status == libc::SZOMB
+            || ready(self.watch.as_fd(), Duration::ZERO)?
+        {
+            return Err(io::ErrorKind::NotFound.into());
+        }
+        Ok(info.pbsi_ppid)
+    }
+}
+
 /// The pids of `pid`'s children, zombies included.
 ///
 /// # Errors
@@ -687,7 +732,7 @@ pub(crate) fn children_of(pid: u32) -> io::Result<Vec<u32>> {
 /// Returns `NotFound` when no process holds `pid`, and the underlying error
 /// for every other failure.
 #[cfg(target_os = "macos")]
-pub(crate) fn started_ticks_of(pid: u32) -> io::Result<u64> {
+pub fn started_ticks_of(pid: u32) -> io::Result<u64> {
     imp::start_of(pid).map(imp::Start::ticks)
 }
 
@@ -724,7 +769,7 @@ pub(crate) fn wall_clock_start_of(pid: u32, ticks: u64) -> io::Result<std::time:
 ///
 /// Returns the underlying error when the process cannot be inspected.
 #[cfg(target_os = "macos")]
-pub(crate) fn exited_since(pid: u32, ticks: u64) -> io::Result<bool> {
+pub fn exited_since(pid: u32, ticks: u64) -> io::Result<bool> {
     let still_started = || match imp::start_of(pid) {
         Ok(start) => Ok(start.ticks() == ticks),
         Err(error) if error.kind() == io::ErrorKind::NotFound => Ok(false),
@@ -963,6 +1008,39 @@ mod imp {
         Ok(info)
     }
 
+    #[cfg(feature = "host")]
+    pub(super) fn short_bsd_info(pid: u32) -> io::Result<libc::proc_bsdshortinfo> {
+        // SAFETY: the output record contains only scalar fields and bytes.
+        let mut info: libc::proc_bsdshortinfo = unsafe { std::mem::zeroed() };
+        let size = std::mem::size_of_val(&info) as libc::c_int;
+        // SAFETY: this flavor writes at most size bytes to the exact record.
+        let written = unsafe {
+            *libc::__error() = 0;
+            libc::proc_pidinfo(
+                pid as libc::c_int,
+                libc::PROC_PIDT_SHORTBSDINFO,
+                0,
+                (&raw mut info).cast(),
+                size,
+            )
+        };
+        if written == size {
+            return Ok(info);
+        }
+        if written <= 0 {
+            let error = io::Error::last_os_error();
+            return Err(if error.raw_os_error() == Some(0) {
+                io::ErrorKind::NotFound.into()
+            } else {
+                vanished(error)
+            });
+        }
+        Err(io::Error::new(
+            io::ErrorKind::InvalidData,
+            "the kernel returned a short process record",
+        ))
+    }
+
     pub(super) fn start_of(pid: u32) -> io::Result<Start> {
         let pid =
             libc::c_int::try_from(pid).map_err(|_| io::Error::from(io::ErrorKind::NotFound))?;
@@ -1113,6 +1191,19 @@ mod imp {
         // kqueue descriptors are not inherited across fork, but mark it
         // close-on-exec as well so no exec'd child sees it.
         crate::descriptor::set_close_on_exec(watch.as_fd())?;
+        Ok(watch)
+    }
+
+    #[cfg(feature = "host")]
+    pub(super) fn watch_exit(pid: u32) -> io::Result<OwnedFd> {
+        let watch = queue()?;
+        register(
+            &watch,
+            pid as libc::uintptr_t,
+            libc::EVFILT_PROC,
+            libc::NOTE_EXIT,
+        )
+        .map_err(vanished)?;
         Ok(watch)
     }
 

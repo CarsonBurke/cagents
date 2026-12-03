@@ -37,6 +37,8 @@ fn holders(state: &HostState) -> usize {
 /// Distinct slots in use: residents that can hold provider work, plus each
 /// start, close or startup custody not already counted through its resident.
 /// A start that replaces a history reader counts, since it will run.
+/// Closing, releasing or installing a history reader briefly counts too:
+/// those fences share the same `chat_spawning` accounting as writer starts.
 pub(in crate::host) fn usage(state: &HostState) -> usize {
     holders(state)
         + state
@@ -337,7 +339,7 @@ impl Reservation {
 
     #[cfg(test)]
     pub(super) fn new(host: &SharedHost, source: &Session) -> Result<Option<Self>, ProtocolError> {
-        Self::new_with_source(host, source, None)
+        Self::new_with_source(host, source, None, None)
     }
 
     /// A full daemon first makes room by stopping a finished chat nobody is
@@ -346,10 +348,11 @@ impl Reservation {
         host: &SharedHost,
         source: &Session,
         terminal_proof: Option<&HostSessionProof>,
+        retrying: Option<&retained_actor::Startup>,
     ) -> Result<Option<Self>, ProtocolError> {
-        match Self::admit(host, source, terminal_proof, true) {
+        match Self::admit(host, source, terminal_proof, true, retrying) {
             Err(refused) if refused.code == ProtocolErrorCode::ChatCapacity && make_room(host) => {
-                Self::admit(host, source, terminal_proof, true)
+                Self::admit(host, source, terminal_proof, true, retrying)
             }
             admitted => admitted,
         }
@@ -362,7 +365,7 @@ impl Reservation {
         host: &SharedHost,
         source: &Session,
     ) -> Result<Option<Self>, ProtocolError> {
-        Self::admit(host, source, None, false)
+        Self::admit(host, source, None, false, None)
     }
 
     fn admit(
@@ -370,6 +373,7 @@ impl Reservation {
         source: &Session,
         terminal_proof: Option<&HostSessionProof>,
         needs_slot: bool,
+        retrying: Option<&retained_actor::Startup>,
     ) -> Result<Option<Self>, ProtocolError> {
         let mut state = host.lock().unwrap_or_else(|p| p.into_inner());
         if state.shutting_down {
@@ -383,6 +387,21 @@ impl Reservation {
         }
         if state.native_closing.contains_key(&source.id) {
             return Err(retryable_unavailable("Chat is already starting or closing"));
+        }
+        if let Some(retrying) = retrying
+            && !state
+                .native_actor_startups
+                .get(&source.id)
+                .is_some_and(|pending| pending.same_launch(retrying))
+        {
+            return Err(retryable_unavailable(
+                "The failed startup changed before retry could reserve it",
+            ));
+        }
+        if retained_actor::local_startup_conflicts(&state, source, retrying) {
+            return Err(retryable_unavailable(
+                "The provider's startup cleanup is still unconfirmed",
+            ));
         }
         if let Some(record) = state.chats.get(&source.id) {
             // An exact live Codex terminal pair is an attachment, not admission.
@@ -468,7 +487,7 @@ impl Reservation {
         }
         // A resident that already holds a slot keeps it for its own
         // recovery; replacing a history reader with a writer needs one.
-        if needs_slot && !holding(&state, &source.id) {
+        if needs_slot && retrying.is_none() && !holding(&state, &source.id) {
             require_available(&state)?;
         }
         state.chat_spawning.insert(source.id, source.clone());
@@ -523,8 +542,7 @@ impl Drop for Reservation {
         {
             state.chat_close_reservations.remove(&self.source.id);
         }
-        if state.chat_spawning.get(&self.source.id) == Some(&self.source) {
-            state.chat_spawning.remove(&self.source.id);
+        if state.clear_chat_reservation(&self.source) {
             state.inventory_changed();
             crate::daemon::wake();
         }
@@ -613,6 +631,7 @@ fn inspected_record(
         Some("Daemon is shutting down")
     } else if state.chat_spawning.contains_key(&id)
         || state.native_closing.contains_key(&id)
+        || state.native_actor_startups.contains_key(&id)
         || state.chat_handoffs.contains_key(&id)
         || record.returning_terminal
     {
@@ -623,6 +642,8 @@ fn inspected_record(
         )
     } else if !record.subscribers.is_empty() {
         Some("A client is attached; detach its view before releasing the resident actor")
+    } else if history_resolution_pending(state, record) {
+        Some("A client is resolving this history for attachment")
     } else if record.paired_terminal.is_some() || session.terminal.is_some() {
         Some("The actor retains a paired terminal")
     } else if !matches!(
@@ -645,7 +666,7 @@ fn inspected_record(
         || (record.handle.is_read_only_history() && snapshot.read_only_reason.is_none())
     {
         Some("The history reader or completed writer has not settled")
-    } else if session.launch.session_id.is_none() {
+    } else if session.launch.session_id.is_none() && !record.handle.is_read_only_history() {
         Some("The provider conversation identity is unconfirmed")
     } else {
         None
@@ -662,6 +683,15 @@ fn inspected_record(
         record.handle.clone(),
         record.session.clone(),
     ))
+}
+
+pub(super) fn history_resolution_pending(state: &HostState, record: &Record) -> bool {
+    let now = Instant::now();
+    record.handle.is_read_only_history()
+        && state
+            .chat_resolutions
+            .values()
+            .any(|attempt| attempt.pins_history(record.session.id, record.execution_instance, now))
 }
 
 fn release_kind(handle: &Handle) -> super::super::model::ResidentRelease {
@@ -697,7 +727,7 @@ pub(in crate::host) fn inspect(
         return Ok(inspection);
     }
     if inspection.release_blocked.is_none() {
-        let reload = reload_history(&inspection.proof.session)
+        let reload = reload_history(host, &inspection.proof.session, &handle)
             .and_then(|reloaded| if handle.history_is_covered_by(&reloaded)? {
                 Ok(())
             } else {
@@ -711,8 +741,21 @@ pub(in crate::host) fn inspect(
     Ok(inspection)
 }
 
-fn reload_history(session: &Session) -> Result<chat::runtime::Store, String> {
-    let (spec, _, mut initial) = load_history(session)?;
+fn reload_history(
+    host: &SharedHost,
+    session: &Session,
+    handle: &Handle,
+) -> Result<chat::runtime::Store, String> {
+    if handle.is_read_only_history()
+        && let Some(store) = super::floor_history::reload(host, session)?
+    {
+        return Ok(store);
+    }
+    if session.launch.session_id.is_none() {
+        return Err("The provider conversation identity is unconfirmed".into());
+    }
+    let (mut spec, _, mut initial) = load_history(session)?;
+    spec.messages = crate::host::agent_execution::mailbox::recognizer(host, session.id);
     chat::runtime::preflight(&spec, &mut initial)
 }
 
@@ -821,12 +864,7 @@ pub(super) fn restore_saved_history(
     super::super::account_lifecycle::ensure_idle(host)?;
     require_unmanaged_for_start(host, session.id).map_err(setup_error)?;
     let (mut spec, adapter, mut initial) = load_history_for_start(&session).map_err(setup_error)?;
-    spec.messages = host
-        .lock()
-        .unwrap_or_else(|p| p.into_inner())
-        .mailbox_seal
-        .as_ref()
-        .map(|seal| Arc::new(seal.recognizer()));
+    spec.messages = crate::host::agent_execution::mailbox::recognizer(host, session.id);
     let store = chat::runtime::preflight_for_start(&spec, &mut initial).map_err(setup_error)?;
     let environment = spec.environment.clone();
     let weak = Arc::downgrade(host);
@@ -838,6 +876,7 @@ pub(super) fn restore_saved_history(
         store,
         session.clone(),
         environment,
+        None,
         move |update| changed(&weak, id, update),
     )
     .map_err(retryable_unavailable)?;
@@ -1005,108 +1044,165 @@ pub(in crate::host) fn release(
             "The exact native actor or its generation changed; inspect it again",
         ));
     }
+    if dry_run {
+        checked_release(&host.lock().unwrap_or_else(|p| p.into_inner()), &inspection)?;
+    } else {
+        let release = PendingRelease::reserve(host, &inspection)?;
+        drop(release.close_worker(host)?.finish(host)?);
+    }
+    Ok(inspection)
+}
+
+fn checked_release(
+    state: &HostState,
+    inspection: &crate::terminal_ipc::ChatReleaseInspection,
+) -> Result<(Handle, Session), ProtocolError> {
     if let Some(reason) = &inspection.release_blocked {
         return Err(unavailable(reason.clone()));
     }
-    let mut reservation = None;
-    let (handle, source) = {
+    let proof = &inspection.proof;
+    validate_proof(proof.session.proof.as_ref(), state.proof())?;
+    let (current, handle, source) = inspected_record(state, proof.session.id)?;
+    if current.proof != *proof || current.release_blocked.is_some() {
+        return Err(error(
+            "The exact native actor or its release eligibility changed; inspect it again",
+        ));
+    }
+    Ok((handle, source))
+}
+
+pub(super) struct PendingRelease {
+    proof: crate::terminal_ipc::ChatReleaseProof,
+    source: Session,
+    handle: Handle,
+    reservation: Reservation,
+}
+
+impl PendingRelease {
+    /// The caller holds exclusive admission while checking the references and
+    /// fencing this exact allocation. Later attaches may retry from durable
+    /// history once the fence is released.
+    pub(super) fn reserve(
+        host: &SharedHost,
+        inspection: &crate::terminal_ipc::ChatReleaseInspection,
+    ) -> Result<Self, ProtocolError> {
         let mut state = host.lock().unwrap_or_else(|p| p.into_inner());
-        validate_proof(proof.session.proof.as_ref(), state.proof())?;
-        let (current, handle, source) = inspected_record(&state, proof.session.id)?;
-        if current.proof != *proof || current.release_blocked.is_some() {
-            return Err(error(
-                "The exact native actor or its release eligibility changed; inspect it again",
+        let (handle, source) = checked_release(&state, inspection)?;
+        let reservation = Reservation::closing(host, &mut state, &inspection.proof.session)?;
+        state.chat_releases.insert(inspection.proof.session.id);
+        Ok(Self {
+            proof: inspection.proof.clone(),
+            source,
+            handle,
+            reservation,
+        })
+    }
+
+    /// Repeat full coverage with the allocation fenced. Shared control
+    /// admission suffices for a read-only worker and allows unrelated I/O
+    /// while transcript loading, comparison and shutdown finish.
+    pub(super) fn close_worker(self, host: &SharedHost) -> Result<ClosedRelease, ProtocolError> {
+        super::super::account_lifecycle::ensure_idle(host)?;
+        self.require_current(host)?;
+        let reloaded =
+            reload_history(host, &self.proof.session, &self.handle).map_err(unavailable)?;
+        if !self
+            .handle
+            .history_is_covered_by(&reloaded)
+            .map_err(unavailable)?
+        {
+            return Err(unavailable(
+                "Reloaded provider history does not cover all resident data",
             ));
         }
-        if dry_run {
-            return Ok(inspection);
+        if self.handle.resident_generation() != self.proof.generation {
+            return Err(error(
+                "The native history generation changed; inspect it again",
+            ));
         }
-        Reservation::install(&mut reservation, host, &mut state, &proof.session)?;
-        (handle, source)
-    };
-    // Repeat complete coverage with the ownership reservation held. Paging
-    // admitted before the last detach may still have settled since inspection.
-    super::super::account_lifecycle::ensure_idle(host)?;
-    let reloaded = reload_history(&proof.session).map_err(unavailable)?;
-    if !handle
-        .history_is_covered_by(&reloaded)
-        .map_err(unavailable)?
-    {
-        return Err(unavailable(
-            "Reloaded provider history does not cover all resident data",
-        ));
-    }
-    if handle
-        .snapshot(None)
-        .expect("unconditional history snapshot")
-        .generation
-        != proof.generation
-    {
-        return Err(error(
-            "The native history generation changed; inspect it again",
-        ));
-    }
-    // A history reader only stops paging. A completed writer has already
-    // confirmed teardown and owns no provider work; close joins its worker.
-    // Neither path may stop a running provider to make it eligible.
-    handle.close().map_err(unavailable)?;
-    // The worker is now immutable. A previously queued page must also be
-    // recoverable before its cache can be dropped.
-    if !handle
-        .history_is_covered_by(&reloaded)
-        .map_err(unavailable)?
-    {
-        return Err(unavailable(
-            "History changed while its reader closed; resident data was preserved",
-        ));
-    }
-    // Provider history proves the transcript, not the input it never saw.
-    super::archive_completed_queue(
-        host,
-        &source,
-        proof.session.clone(),
-        proof.execution_instance,
-        &handle,
-    )?;
-    // The exclusive request gate remains held through exact capability
-    // retirement and resident removal. No cached-origin submission may cross
-    // this boundary; the reservation also fences actor recovery and attach.
-    super::super::agent_execution::registry(host)
-        .map_err(unavailable)?
-        .lock()
-        .unwrap_or_else(|p| p.into_inner())
-        .retire_resident_release(
-            &crate::agent_execution::HostedSession::Chat(source),
-            release_kind(&handle),
-        )
-        .map_err(unavailable)?;
-    let retired = {
-        let mut state = host.lock().unwrap_or_else(|p| p.into_inner());
-        let record = state
-            .chats
-            .get(&proof.session.id)
-            .ok_or_else(|| error("Native history reader changed while closing"))?;
-        if !record.handle.same_actor(&handle)
-            || record.execution_instance != proof.execution_instance
-            || !record.subscribers.is_empty()
-            || record.handle.owns_work()
-            || state.chat_spawning.get(&proof.session.id) != Some(&proof.session)
+        // A reader only stops paging. A completed writer confirmed teardown
+        // before it was reserved. Neither path stops a running provider.
+        self.handle.close().map_err(unavailable)?;
+        // The worker is now immutable. A page queued before the last detach
+        // must also be recoverable before its cache can be dropped.
+        if !self
+            .handle
+            .history_is_covered_by(&reloaded)
+            .map_err(unavailable)?
         {
+            return Err(unavailable(
+                "History changed while its reader closed; resident data was preserved",
+            ));
+        }
+        // Provider history proves the transcript, not the input it never saw.
+        super::archive_completed_queue(
+            host,
+            &self.source,
+            self.proof.session.clone(),
+            self.proof.execution_instance,
+            &self.handle,
+        )?;
+        Ok(ClosedRelease(self))
+    }
+
+    fn require_current(&self, host: &SharedHost) -> Result<(), ProtocolError> {
+        let state = host.lock().unwrap_or_else(|p| p.into_inner());
+        if state.shutting_down || !self.matches(&state) {
+            return Err(error(
+                "The exact native history reader changed; its successor was preserved",
+            ));
+        }
+        Ok(())
+    }
+
+    fn matches(&self, state: &HostState) -> bool {
+        let id = self.proof.session.id;
+        self.reservation.holds(state, id)
+            && state.chats.get(&id).is_some_and(|record| {
+                record.handle.same_actor(&self.handle)
+                    && record.execution_instance == self.proof.execution_instance
+                    && record.subscribers.is_empty()
+                    && !record.handle.owns_work()
+                    && !history_resolution_pending(state, record)
+            })
+    }
+}
+
+pub(super) struct ClosedRelease(PendingRelease);
+
+impl ClosedRelease {
+    /// Hold exclusive admission through capability retirement and resident
+    /// removal so cached-origin submissions cannot cross this boundary.
+    pub(super) fn finish(self, host: &SharedHost) -> Result<Option<Record>, ProtocolError> {
+        let Self(release) = self;
+        release.require_current(host)?;
+        super::super::agent_execution::registry(host)
+            .map_err(unavailable)?
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .retire_resident_release(
+                &crate::agent_execution::HostedSession::Chat(release.source.clone()),
+                release_kind(&release.handle),
+            )
+            .map_err(unavailable)?;
+        let mut state = host.lock().unwrap_or_else(|p| p.into_inner());
+        let id = release.proof.session.id;
+        if !release.matches(&state) {
             return Err(error(
                 "The exact native history reader changed; its successor was preserved",
             ));
         }
         state.inventory_changed();
-        let retired = state.remove_chat(proof.session.id);
-        if let Some(notifications) = &state.notifications {
-            notifications.retire(proof.session.id);
+        let retired = state.remove_chat(id);
+        if release.handle.is_read_only_history() {
+            state.upgrade_chats.remove(&id);
         }
-        retired
-    };
-    // Store cleanup and final worker joining must never hold the host mutex.
-    drop(retired);
-    drop(reservation);
-    Ok(inspection)
+        if let Some(notifications) = &state.notifications {
+            notifications.retire(id);
+        }
+        // The caller drops the joined worker and its store outside HostState.
+        Ok(retired)
+    }
 }
 
 #[cfg(test)]
@@ -1142,6 +1238,52 @@ mod tests {
             owned_codex_listener: None,
             native_continuity: Default::default(),
         }
+    }
+
+    #[test]
+    fn the_resident_census_names_transcripts_held_by_close_and_handoff() {
+        use crate::host::client::tests::{terminal_with_transcript, with_resident_census_client};
+        use std::path::PathBuf;
+
+        let host = host();
+        let mut source = session();
+        let original_path = PathBuf::from("/transcripts/original.log");
+        let current_path = PathBuf::from("/transcripts/current.log");
+        let replacement_path = PathBuf::from("/transcripts/replacement.log");
+        let recipe = source.launch.recipe.clone();
+        let mut paired = terminal_with_transcript(recipe.clone(), original_path.clone());
+        paired.id = source.id;
+        source.terminal = Some(Box::new(paired));
+        let mut current = source.clone();
+        current.terminal.as_mut().unwrap().transcript_path = Some(current_path.clone());
+        let close =
+            Reservation::removing(&host, &mut host.lock().unwrap(), &source, current).unwrap();
+
+        with_resident_census_client(&host, |client| {
+            let resident = client.resident_terminals().unwrap();
+            assert_eq!(resident.terminals, [source.id]);
+            assert_eq!(resident.transcripts, [current_path, original_path.clone()]);
+
+            drop(close);
+            let resident = client.resident_terminals().unwrap();
+            assert!(resident.terminals.is_empty());
+            assert!(resident.transcripts.is_empty());
+
+            let replacement = terminal_with_transcript(recipe, replacement_path.clone());
+            host.lock().unwrap().chat_handoffs.insert(
+                source.id,
+                TerminalHandoff::new(
+                    source.clone(),
+                    replacement,
+                    0,
+                    Default::default(),
+                    Instant::now() + ACKNOWLEDGEMENT_GRACE,
+                ),
+            );
+            let resident = client.resident_terminals().unwrap();
+            assert_eq!(resident.terminals, [source.id]);
+            assert_eq!(resident.transcripts, [original_path, replacement_path]);
+        });
     }
 
     #[test]
@@ -1584,6 +1726,8 @@ mod tests {
             state.native_actor_startups.insert(
                 source.id,
                 retained_actor::Startup {
+                    local: false,
+                    owned_codex: None,
                     source: source.clone(),
                     requested: source.clone(),
                     context,
@@ -1646,6 +1790,29 @@ mod tests {
         let admitted = Reservation::new(&host, &source).unwrap();
         assert!(admitted.is_some());
         assert_eq!(usage(&host.lock().unwrap()), 1);
+    }
+
+    #[test]
+    fn a_full_daemon_refuses_unreserved_native_adoption_over_a_history_reader() {
+        let host = host();
+        let (_directory, source, reader) = closed_history(&host);
+        let mut retained = source.clone();
+        retained.native_continuity = chat::NativeContinuity::RetainedClaudeActor { protocol: 2 };
+        let occupied = session();
+        {
+            let mut state = host.lock().unwrap();
+            state.native_chat_capacity = 1;
+            state.chat_spawning.insert(occupied.id, occupied);
+        }
+        let refusal = super::super::native_recovery::restore_with_admission_for_start(
+            &host, 1, &retained, None,
+        )
+        .unwrap_err();
+        assert_eq!(refusal.code, ProtocolErrorCode::ChatCapacity);
+        let state = host.lock().unwrap();
+        assert!(state.chats[&source.id].handle.same_actor(&reader));
+        assert!(!state.chat_spawning.contains_key(&source.id));
+        assert_eq!(usage(&state), 1);
     }
 
     #[test]
@@ -1889,10 +2056,6 @@ read -r initialization
 id=${initialization#*\"request_id\":\"}
 id=${id%%\"*}
 printf '{"type":"control_response","response":{"subtype":"success","request_id":"%s","response":{}}}\n' "$id"
-# Connected, the adapter asks where Claude Code compacts; take the request
-# rather than leave it a closed pipe.
-IFS= read -r frame || :
-exit 0
 "#,
         )
         .unwrap();
@@ -2188,10 +2351,14 @@ exit 0
     fn history_release_reservation_prevents_a_new_attached_view() {
         let host = host();
         let (_directory, source, _) = closed_history(&host);
-        host.lock()
-            .unwrap()
-            .chat_spawning
-            .insert(source.id, source.clone());
+        let inspection = inspect(&host, source.id).unwrap();
+        let gate = host.lock().unwrap().control_gate.clone();
+        let release = {
+            let _exclusive = gate.try_exclusive().unwrap();
+            PendingRelease::reserve(&host, &inspection).unwrap()
+        };
+        let _io = gate.terminal_io();
+        assert!(super::super::chat_list_inventory(&host.lock().unwrap()).is_empty());
         assert!(
             process_inner(
                 &host,
@@ -2207,7 +2374,7 @@ exit 0
                 .subscribers
                 .is_empty()
         );
-        host.lock().unwrap().chat_spawning.clear();
+        drop(release);
         assert!(matches!(
             process_inner(
                 &host,
@@ -2223,6 +2390,36 @@ exit 0
             host.lock().unwrap().chats[&source.id]
                 .subscribers
                 .contains_key(&9)
+        );
+    }
+
+    #[test]
+    fn settling_a_transition_rechecks_an_unsubscribed_reader() {
+        let host = host();
+        let (_directory, source, _) = closed_history(&host);
+        let (signal, pending) = std::sync::mpsc::sync_channel(1);
+        {
+            let mut state = host.lock().unwrap();
+            state.history_retirement = Some(signal);
+            state
+                .chats
+                .get_mut(&source.id)
+                .unwrap()
+                .subscribers
+                .insert(2, false);
+        }
+        let transition = Reservation::for_history(&host, &source).unwrap().unwrap();
+        process_inner(&host, 2, ClientRequest::ChatDetach { chat_id: source.id }).unwrap();
+        pending.try_recv().unwrap();
+        assert!(inspect(&host, source.id).unwrap().release_blocked.is_some());
+        drop(transition);
+        pending.try_recv().unwrap();
+        let inspection = inspect(&host, source.id).unwrap();
+        let release = PendingRelease::reserve(&host, &inspection).unwrap();
+        drop(release);
+        assert_eq!(
+            pending.try_recv(),
+            Err(std::sync::mpsc::TryRecvError::Empty)
         );
     }
     #[test]
@@ -2270,7 +2467,7 @@ exit 0
         let (client, server) = std::os::unix::net::UnixStream::pair().unwrap();
         let server_host = host.clone();
         let server = thread::spawn(move || {
-            super::super::super::client::serve(server, client_id, server_host);
+            super::super::super::client::serve_fixture_user(server, client_id, server_host);
         });
         (
             chat::client::ClientHandle::fixture_restore(client, source),
@@ -2280,12 +2477,26 @@ exit 0
 
     #[test]
     fn pending_terminal_handoff_can_reattach_and_complete_without_starting_a_writer() {
+        use crate::{
+            control::ControlClient,
+            host::model::Registry,
+            model::{CardId, CardKind},
+            terminal::RenderStreamFixture,
+            workspace_model::{
+                ModelEdit,
+                views::{Change, Pane, Scope},
+            },
+        };
+
+        let directory = crate::fixture_tempdir().unwrap();
         let host = host();
         let mut source = session();
+        source.launch.recipe.working_directory = directory.path().into();
         source.launch.session_id = Some("12345678-1234-4234-8234-123456789abc".into());
         let proof = host.lock().unwrap().proof().clone();
         source.proof = Some(proof.clone());
-        let recipe = source.launch.recipe.clone();
+        source.launch.recipe.program = "claude".into();
+        let recipe = source.launch.terminal_recipe().unwrap();
         // A committed handoff retains the descriptor published by the daemon,
         // including its ownership proof, even after the replacement retires.
         let terminal = crate::model::TerminalSession {
@@ -2300,22 +2511,62 @@ exit 0
             recovery_origin: None,
             predecessor: None,
             resume_hint: None,
-            transcript_path: None,
+            transcript_path: Some("/private/transcript".into()),
         };
-        host.lock().unwrap().chat_handoffs.insert(
-            source.id,
-            TerminalHandoff::new(
+        source.terminal = Some(Box::new(crate::model::TerminalSession {
+            id: source.id,
+            launch: source.launch.recipe.clone(),
+            ..terminal.clone()
+        }));
+        let mut registry = Registry::at(&directory.path().join("workspace.sqlite3")).unwrap();
+        registry
+            .apply(&ModelEdit::OpenProject {
+                repository: directory.path().into(),
+                name: "Fixture".into(),
+                kind: Default::default(),
+            })
+            .unwrap();
+        let scope = Scope::Worktree {
+            repository: directory.path().into(),
+            path: directory.path().into(),
+        };
+        let pane = Pane {
+            id: CardId::new(),
+            title: "Original chat".into(),
+            user_title: None,
+            pending_terminal_start: false,
+            width_fraction: 1.0,
+            scope: None,
+            kind: CardKind::Chat(source.clone()),
+        };
+        registry
+            .apply(&ModelEdit::SeedView {
+                scope: scope.clone(),
+                panes: vec![pane.clone()],
+                closed: vec![],
+            })
+            .unwrap();
+        let receipt = TerminalHandoff {
+            pane: registry.chat_handoff_pane(source.id).unwrap(),
+            ..TerminalHandoff::new(
                 source.clone(),
                 terminal.clone(),
                 1,
                 BTreeMap::new(),
                 Instant::now() + Duration::from_secs(30),
-            ),
-        );
+            )
+        };
+        assert_eq!(receipt.pane, Some(pane.id));
+        let registry = Arc::new(std::sync::Mutex::new(registry));
+        {
+            let mut state = host.lock().unwrap();
+            state.execution_registry = Some(registry.clone());
+            state.chat_handoffs.insert(source.id, receipt);
+        }
         let (client, server) = std::os::unix::net::UnixStream::pair().unwrap();
         let server_host = host.clone();
         let server = thread::spawn(move || {
-            super::super::super::client::serve(server, 63, server_host);
+            super::super::super::client::serve_fixture_user(server, 63, server_host);
         });
         let refused =
             match chat::client::ClientHandle::fixture_start_on(client, source.clone(), |_| {}) {
@@ -2342,12 +2593,86 @@ exit 0
         assert_eq!(restored.return_terminal().unwrap(), terminal);
         drop(restored);
         server.join().unwrap();
-        let state = host.lock().unwrap();
-        assert!(state.chats.is_empty());
-        assert!(state.chat_spawning.is_empty());
-        assert!(state.native_actor_startups.is_empty());
-        assert!(state.terminals.is_empty());
-        assert_eq!(state.chat_handoffs[&source.id].source, source);
+        // The persist worker uses a fresh, unattached connection after restart.
+        let (client, server) = std::os::unix::net::UnixStream::pair().unwrap();
+        let server_host = host.clone();
+        let server = thread::spawn(move || {
+            super::super::super::client::serve_fixture_user(server, 65, server_host);
+        });
+        let mut client = ControlClient::from_stream(client).unwrap();
+        let verify = |client: &mut ControlClient, card, source, terminal| {
+            client.request_strict(ClientRequest::VerifyChatTerminalHandoff {
+                card,
+                source,
+                terminal,
+            })
+        };
+        let mut projected = terminal.clone();
+        projected.continuity = crate::model::TerminalContinuity::RelaunchAvailable {
+            recipe: projected.launch.clone(),
+            last_exit: None,
+        };
+        assert!(matches!(
+            verify(&mut client, pane.id, source.id, projected.clone()).unwrap(),
+            ServerResponse::Accepted
+        ));
+        assert!(verify(&mut client, CardId::new(), source.id, projected.clone()).is_err());
+        assert!(verify(&mut client, pane.id, TerminalId::new(), projected.clone()).is_err());
+        let mut unrelated = projected.clone();
+        unrelated.id = TerminalId::new();
+        assert!(verify(&mut client, pane.id, source.id, unrelated).is_err());
+        let mut wrong_recipe = projected.clone();
+        wrong_recipe.launch.arguments.push("--other-recipe".into());
+        assert!(verify(&mut client, pane.id, source.id, wrong_recipe).is_err());
+        let mut wrong_path = projected.clone();
+        wrong_path.transcript_path = Some("/unrelated/transcript".into());
+        assert!(verify(&mut client, pane.id, source.id, wrong_path).is_err());
+
+        let stream = RenderStreamFixture::new(|_| {});
+        {
+            let mut state = host.lock().unwrap();
+            assert!(state.chats.is_empty());
+            assert!(state.chat_spawning.is_empty());
+            assert!(state.native_actor_startups.is_empty());
+            assert!(state.terminals.is_empty());
+            assert_eq!(state.chat_handoffs[&source.id].source, source);
+            let origin = state.chat_handoffs[&source.id].terminal_origin();
+            state.reserve_spawn(terminal.id).unwrap();
+            state
+                .finish_spawn(65, terminal.clone(), stream.handle.clone(), false)
+                .unwrap();
+            state.terminals.get_mut(&terminal.id).unwrap().chat_handoff = origin;
+        }
+        let published = Pane {
+            kind: CardKind::Terminal(terminal.clone()),
+            ..pane.clone()
+        };
+        let edit = |change| {
+            let mut registry = registry.lock().unwrap();
+            let expected_revision = registry.view_revision(&scope).unwrap();
+            registry
+                .apply(&ModelEdit::ChangeView {
+                    scope: scope.clone(),
+                    expected_revision,
+                    operation: uuid::Uuid::new_v4(),
+                    change,
+                })
+                .unwrap();
+        };
+        edit(Change::Update {
+            before: pane.clone(),
+            pane: published,
+        });
+        client.commit_terminal_handoff(terminal.id).unwrap();
+        assert!(!host.lock().unwrap().chat_handoffs.contains_key(&source.id));
+        assert!(matches!(
+            verify(&mut client, pane.id, source.id, projected.clone()).unwrap(),
+            ServerResponse::Accepted
+        ));
+        edit(Change::Remove { id: pane.id });
+        assert!(verify(&mut client, pane.id, source.id, projected).is_err());
+        drop(client);
+        server.join().unwrap();
     }
 
     #[test]
@@ -2597,6 +2922,8 @@ exit 0
                         state.native_actor_startups.insert(
                             source.id,
                             retained_actor::Startup {
+                                local: false,
+                                owned_codex: None,
                                 source: source.clone(),
                                 requested: source.clone(),
                                 failed_close: None,

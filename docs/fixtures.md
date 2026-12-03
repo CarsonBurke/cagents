@@ -16,9 +16,13 @@ person.
 | A chat that answers offline, with tools, subagents, errors or crashes | The synthetic Claude provider, [`tests/fixtures/chat-composer-claude.sh`](chat-composer-fixture.md) |
 | GitHub availability, project avatars or a worktree's pull request in the sidebar, offline | The fixture's forge, [`tests/fixtures/fixture-gh.sh`](#an-offline-github), switched on by `home/.config/fixture-forge` |
 | A saved Claude conversation damaged by a crash and a huge tool output, to resume | [`tests/fixtures/claude-damaged-history.py`](../tests/fixtures/claude-damaged-history.py)` PROJECT`, run in a session's fixture with `scripts/native-evidence env python3 ...`; it writes the transcript under the fixture HOME's `.claude` |
+| A chat whose agent writes a bare `#339` meaning another repository's pull request, while the chat's repository has a #339 of its own | [`tests/fixtures/pull-request-reference-scope.py`](../tests/fixtures/pull-request-reference-scope.py), run through `scripts/native-evidence env python3 ...` before starting a Claude chat in the project; its header says what the turn replays |
 | A chat whose inspector lists the pull requests and worktrees it worked on | [`tests/fixtures/conversation-work.py`](#conversation-work), run through `scripts/native-evidence env python3 ...` before starting a Claude chat, or an Antigravity or Muse chat prompted with `work` |
+| The website's screenshots, in both themes from one state | [The website scene](#the-website-scene) |
 | A Work board of fourteen GitHub projects, optionally with the account's GraphQL quota spent | [`tests/fixtures/work-board-projects.py`](#many-projects-on-the-work-board), run through `scripts/native-evidence env python3 ...` |
 | A pull request review read from cache while GitHub is unavailable, with a restored draft line comment | [`tests/fixtures/offline-review-cache.py`](#an-offline-cached-review), run through `scripts/native-evidence env python3 ...` once the app has started |
+| A fresh pull request review, with different casing in the Git remote and the forge | [The live review fixture](#a-fresh-review-from-the-offline-forge) |
+| A manual automation run whose acknowledgement never reaches the UI | [The one-shot daemon reply marker](#an-accepted-automation-run-whose-reply-was-lost) |
 | The inert draft copy older windows kept beside a pane whose conversation came back with a new proof (#4115) | [`tests/fixtures/stale-chat-copy.py`](../tests/fixtures/stale-chat-copy.py)` TITLE [DRAFT]`, run through `scripts/native-evidence env python3 ...` with the app window closed; it copies the first chat of the channel titled TITLE |
 | A long saved chat for paging backward and forward | [`tests/fixtures/claude-long-history.py`](../tests/fixtures/claude-long-history.py)` PROJECT`, run through `scripts/native-evidence env python3 ...`; 260 numbered exchanges exceed the retained history window |
 | A Codex chat that answers offline, with tool rows, subagent errors or terminal escapes | A [Codex peer](#an-offline-codex), installed by `native-evidence start SIDE --codex PEER` |
@@ -26,8 +30,11 @@ person.
 | The status bar's phone popover: paired phones, a connected phone, Tailscale up or down, no SSH server | [The phone host marker](#phone-connection-states), `home/.cagents-fixture-mobile-host`, and the fixture HOME's own `.ssh/authorized_keys` |
 | A daemon still restoring after an update, or holding its restore for recovery | [The startup recovery marker](#an-update-restore-in-progress-or-held), `home/.cagents-fixture-startup-recovery` |
 | A conversation whose restart the update stopped | [The stopped-restart marker](#a-conversation-the-update-stopped), `home/.cagents-fixture-update-stopped` |
+| An Oh My Pi chat whose subagents failed with oversized diagnostics, one retained in full and one only as a preview | [The offline OMP peer](#an-offline-oh-my-pi), installed by `native-evidence start SIDE --omp` |
 | An offline ACP agent shaped like Antigravity or Muse, with tools, approvals, stops, saved sessions and sign-in failures | [`tests/fixtures/fake-acp-agent.py`](#an-offline-acp-agent) |
 | The offer, after an update, to resume conversations whose work it stopped | [`tests/fixtures/update-resume-scene.sh`](#an-update-that-stopped-work-in-progress), which records an ended update over four offline agents and reopens the window |
+| An agent's browser pane: a terminal agent in a channel runs `cagents browser open` with its own authority, against pages that show which profile's cookies they were sent, and drives one over CDP with its own endpoint | [`tests/fixtures/agent-browser-scene.sh`](../tests/fixtures/agent-browser-scene.sh), with the app built `--cef`; its header lists its commands |
+| A device window, connected to a second daemon on the same computer | [The fixture device](#a-device), `fixture-device`, reached through the fixture's offline `ssh` |
 | Test a script's contract without a compositor or Cargo | The stubbed Python suites in `tests/*.py`, such as `tests/native_evidence.py` |
 
 From a terminal or chat that cagents hosts, your shell carries
@@ -49,7 +56,7 @@ directories, so nothing reaches the real desktop, daemon or provider config:
 2. **Fixture** (`TASK/fixture`): the app's HOME and XDG directories, a
    project repository, and `bin/` with the synthetic `claude`, a `gh` that
    fails until [switched on](#an-offline-github), a `curl` that always
-   fails, an `xdg-open` that records each link the app opens in
+   fails, an `ssh` that reaches only the [fixture device](#a-device), an `xdg-open` that records each link the app opens in
    `state/opened-urls` rather than starting a browser and, for a session
    started with `--codex`, an [offline `codex`](#an-offline-codex), or an
    explicitly selected
@@ -85,9 +92,15 @@ checkpoints**. Its 260 numbered exchanges include a 4 MiB Bash result every 32
 turns, numbered line by line. Each is one command row whose expanded output
 shows its first and last lines, with a line between them saying how much is
 left out, and whose Copy takes the whole result. Page backward past several of
-them, then wheel downward to check that newer history loads without clicking
-its fallback button. Check that the visible checkpoint stays anchored when the
-next page arrives. No provider command is executed.
+them, then wheel downward to check that newer history loads as you reach it.
+Check that the visible checkpoint stays anchored when the next page arrives.
+No provider command is executed.
+
+`--final-bytes N` makes the last answer N bytes of numbered lines, such as
+`4194304`, longer than the transcript keeps loaded at once. Opening the
+conversation shows that answer's end; scroll up within it and back down to
+check that the end stays loaded and the conversation's newest lines are still
+there.
 
 Omit `--tool-bytes` for ordinary completed prose. `--scale 64` increases the
 paragraph count enough to exercise provider history paging with prose alone.
@@ -151,8 +164,8 @@ the chat's work from cagents' own record of the chat, not from a transcript
 file. `host::work::items::tests` and `chat::runtime::store::unread::tests`
 check that reading.
 
-Mentioned pull requests are listed only once **Show mentioned pull requests**
-is on in Settings; it is off by default.
+Mentioned pull requests are listed only once the **Mentioned pull
+requests** setting is on; it is off by default.
 
 To see the list arrive late, set a [forge delay](#an-offline-github) of
 3 seconds right after preparing the fixture, before the project is opened, so
@@ -176,8 +189,8 @@ field = min((r for r in runs if "earch" in r["text"] or r["text"].strip() == "se
 print("{},{}".format(round(field["x"] + field["width"] / 2), round(field["y"] + field["height"] / 2)))')
 evidence drive click "$search" >/dev/null
 evidence drive type Mentioned >/dev/null
-evidence drive wait 'Show mentioned pull requests' --timeout 10 >/dev/null
-evidence drive click 'Show mentioned pull requests' >/dev/null
+evidence drive wait 'Mentioned pull requests' --timeout 10 >/dev/null
+evidence drive click 'Mentioned pull requests' >/dev/null
 # Settings are saved in the background.
 evidence env sh -c 'for _ in $(seq 10); do grep -qsx "show_mentioned_pull_requests = true" "$XDG_CONFIG_HOME"/cagents-development*/settings.toml && exit 0; sleep 1; done; exit 1'
 
@@ -199,10 +212,10 @@ evidence drive wait 'Locale' --timeout 30 >/dev/null
 evidence drive click 'Locale' >/dev/null
 evidence drive wait 'Picking' --timeout 30 >/dev/null
 evidence drive hover 1,1 >/dev/null
-# Open the pane's inspector (Ctrl+Shift+I) unless it already is.
+# Open the pane's inspector (Alt+I) unless it already is.
 observed=$(evidence drive observe)
 if ! grep -Eq 'Source control|Work [0-9]' <<<"$observed"; then
-    evidence drive key ctrl+shift+i >/dev/null
+    evidence drive key alt+i >/dev/null
 fi
 evidence shot work-loading
 grep -q 'Bound the retry budget' <<<"$(evidence drive observe)" &&
@@ -243,6 +256,106 @@ rejected synthetic caller, not the permissions of a valid hosted session.
 It uses the same offline providers and isolated provider homes as other
 native-evidence scenes.
 
+## The website scene
+
+The screenshots on the website come from
+[`tests/fixtures/website-scene.sh`](../tests/fixtures/website-scene.sh), which
+builds on the sidebar seed. It gives acme-api a channel, **Fix the token
+refresh race**, where a Claude Code chat fixes the race and a Codex chat adds
+its regression test. It also adds a chat on a second Claude Code account in the
+feat-webhook-retries worktree, whose uncommitted `src/api.rs` and `notes.md`
+are the review's and the editor's subject. Every Claude Code and Codex login
+is invented, and their usage and reset times are in
+[`tests/fixtures/website-scene.py`](../tests/fixtures/website-scene.py). Its
+`board` step dates the other worktrees and seeds their pull requests on the
+[offline forge](#an-offline-github), so the Work board has cards in Active,
+In progress, In review and Stale.
+
+```sh
+export CAGENTS_EVIDENCE_TASK=~/.local/state/cev/website
+scripts/native-evidence build after .
+tests/fixtures/website-scene.sh prepare
+scripts/native-evidence start after --width 3200 --height 2000 --acp --codex tool-rows
+scripts/native-evidence nested niri msg output winit scale 2
+tests/fixtures/website-scene.sh live
+```
+
+Each image is a crop of the 3200×2000 window, given below as
+width×height+left+top in its pixels:
+
+| Image | What the window shows | Crop |
+| --- | --- | --- |
+| `workspace` | The channel, both chats side by side | 3196x1860+2+88 |
+| `workspace-mobile` | The channel, after `scripts/native-evidence nested niri msg action set-column-width 534` narrows the window | 1068x1100+0+100 |
+| `accounts` | The Accounts page in the right half | 1328x1610+1858+100 |
+| `agents` | The channel's Claude Code chat, with its tool group and the `cargo test` row expanded | 1250x1060+528+100 |
+| `agents-terminal` | The same chat switched to its terminal | 1240x800+528+140 |
+| `review` | feat-webhook-retries' working-tree diff of `src/api.rs` filling the workspace, with source control beside it | 3092x1858+104+90 |
+| `editor` | The same file open in the editor, with source control beside it | 3092x1858+104+90 |
+| `worktrees` | The Work board filling the window | 2668x1404+528+88 |
+| `compare-claude-chat` | The channel's Claude Code chat, with its tool group and the `cargo test` row expanded | 1330x1856+522+90 |
+| `compare-claude-terminal` | The same chat switched to its terminal, cropped like the chat so the frame keeps its height | 1330x1856+522+90 |
+| `compare-claude-chat-mobile` | The chat, scrolled to its prompt, with the sidebar collapsed to its rail and the window narrowed by `scripts/native-evidence nested niri msg action set-column-width 534` | 840x1850+100+90 |
+| `compare-claude-terminal-mobile` | Its terminal in the same narrowed window | 840x1850+100+90 |
+| `worktrees-pane` | The Worktrees pane (<kbd>Ctrl</kbd>+<kbd>Shift</kbd>+<kbd>E</kbd>) beside feat-webhook-retries' chat: acme-api's checkouts, from the pane's left edge | 1330x1320+1852+90 |
+| `cli` | After `tests/fixtures/website-scene.sh cli`, a terminal in acme-api after `cagents ls` and `cagents agent spawn --provider claude --worktree . --wait "Fix the token refresh race, then run the auth tests"`, run in `env PS1='$ ' bash --norc` | 2310x1420+104+142 |
+| `devices` | The status bar's device menu open, listing the scene's build-server | 780x390+2420+1610 |
+| `account-picker` | A new chat in feat-webhook-retries with its account picker open (<kbd>Ctrl</kbd>+<kbd>A</kbd>) | 1248x460+1852+1480 |
+| `sidebar-attention` | The Projects sidebar with its attention filter (the bell) on | 520x1320+0+90 |
+| `terminals` | After `terminals` and `terminal-agents` (below), the billing-service channel's two agent terminals | 3200x1944+0+0 |
+| `pr-review` | In a task of its own, [the fresh review](#a-fresh-review-from-the-offline-forge) run with `--live --website`: #57 with the Worktrees tab and source control closed, `src/cache.rs` selected and a comment typed on new line 23 | 2668x1855+522+90 |
+
+Take both themes of a scene in the same session, one shot straight after the
+other, and move the pointer off every control first, so neither frame has a
+hover the other lacks. Park it with `evidence drive hover 1,1`. A pointer left
+over a pane body focuses that pane, because focus follows the mouse, and the
+tab highlight then marks it rather than the pane you clicked. To change theme, close the window, set `app_theme` in
+the fixture's `config/cagents-development/settings.toml`, and run
+`scripts/native-evidence relaunch`: the window comes back with the same panes.
+Check that it did, since a relaunch can also open the selected sidebar item
+beside them. A few things only settle after a step of their own:
+
+- The accounts linked by `live` appear after the first relaunch.
+- For `terminals`, run `tests/fixtures/website-scene.sh terminals` instead of
+  `live`, open the **Cut the invoice export's memory** channel in
+  billing-service, open a terminal in it with
+  <kbd>Ctrl</kbd>+<kbd>Shift</kbd>+<kbd>T</kbd> and run
+  `tests/fixtures/website-scene.sh terminal-agents`, which starts Claude Code
+  in it, then open a second and run `terminal-agents` again, which starts
+  Codex. One terminal at a time keeps Claude Code on the left. A terminal
+  started from the CLI is a pane of no channel, so the agents are typed into
+  shells the channel already holds.
+  Switch **App theme** in Settings between the frames: a relaunch would end
+  the agents' turns.
+- Reset times count down, so press each account's refresh button just before
+  each accounts shot.
+- Take the Work board in a session of its own, running
+  `tests/fixtures/website-scene.sh board` instead of `live`. Without the chats,
+  no card's age is counted in minutes, so it reads the same in both frames.
+  Capture within about 20 minutes: acme-api's feat-webhook-retries then turns
+  three hours old and leaves Active. Open the board from the title bar's Work
+  button, wait for the pull requests to load, focus the board and press
+  <kbd>Alt</kbd>+<kbd>W</kbd> until it fills the window, so all five lanes
+  show.
+
+To verify that a Claude Code pane keeps its conversation when switched to
+the terminal and back, compare the two revisions with the
+[`chat-terminal-roundtrip.sh`](../tests/fixtures/chat-terminal-roundtrip.sh)
+steps. Use a fresh native-evidence task at the default 1500×900 size.
+
+```sh
+scripts/native-evidence --remote fw16 --task /var/tmp/cev/chat-roundtrip pair \
+    --before BEFORE_REVISION --after . --steps tests/fixtures/chat-terminal-roundtrip.sh
+```
+
+For Codex, the [round-trip steps](../tests/fixtures/codex-terminal-roundtrip.sh)
+show the same fixture thread and transcript in the terminal and the restored chat.
+
+```sh
+scripts/native-evidence --remote fw16 --task /var/tmp/cev/codex-roundtrip pair \
+    --before BEFORE_REVISION --after . --steps tests/fixtures/codex-terminal-roundtrip.sh --codex tool-rows
+```
+
 ## Many projects on the Work board
 
 A long-lived installation has many projects open, most of them on GitHub
@@ -278,6 +391,54 @@ evidence cli work --all --fresh >/dev/null
 sleep 5
 evidence shot work-board-rate-limited
 ```
+
+## A device
+
+The fixture's `ssh` is [`tests/fixtures/fixture-ssh.sh`](../tests/fixtures/fixture-ssh.sh).
+Each directory under `$CAGENTS_EVIDENCE_FIXTURE/devices/` is a host it
+resolves; the fixture creates `fixture-device`. Any other host fails as an
+unknown name would. It runs the command as a noninteractive SSH login does:
+from an empty environment, with the device's own `home/`, XDG directories and
+a private runtime directory under the session's, and with the matched
+`cagents` of the window that ran it first on `PATH`. A device window therefore
+starts and reaches a second daemon, with its own state and image store, over
+the same `cagents daemon bridge` a real device uses. OpenSSH multiplexing
+options are accepted and every SSH stream runs on its own; a window carries
+its daemon connections over one such stream, as it does with a real device.
+
+Save a profile whose host is `fixture-device` and whose command is the default
+`cagents`, through **Connect to a device…** or in the fixture's
+`devices.json`, then choose it from the window's device menu:
+
+```sh
+evidence env sh -c 'printf %s "{\"devices\":[{\"name\":\"fixture-device\",\"host\":\"fixture-device\"}]}" \
+    >"$CAGENTS_EVIDENCE_FIXTURE/config/cagents-development/devices.json"'
+```
+
+To see a transfer's progress, slow the link: a positive whole number in
+`devices/fixture-device/link-bytes-per-second` paces what this computer sends
+the device from the next connection on, so `400000` takes about eight seconds
+over a 3 MiB image. Remove the file for full speed.
+
+The status bar shows the build host's real processor, memory and disk load
+unless `$CAGENTS_EVIDENCE_FIXTURE/device-stats` names fixed figures, such as
+`cpu=18,memory=42,disk=57` (each a whole percent, every part once); the
+website scene writes that file. The session passes it to the daemon, and to the fixture
+device's daemon, as `CAGENTS_DEVELOPMENT_DEVICE_STATS`, which only development
+builds read; a daemon given a malformed value refuses to start and says why in
+its log.
+
+To lose the device, create `devices/fixture-device/unreachable`: from the next
+connection on, `ssh` refuses it as it would a computer gone off the network,
+while connections already open keep working. Remove the file to bring it back.
+A window keeps its connection to the device open, so to lose a device the
+window is using, also create `drop`: it ends every open connection at once, as
+a cut link does once SSH notices, and refuses new ones while it exists.
+`freeze` instead stops open connections carrying anything either way until it
+is removed, as a link that silently drops packets would.
+
+Processes the device starts carry `CAGENTS_FIXTURE_DEVICE_OF`, so `stop`
+reaps its daemon with the session's.
 
 ## An offline GitHub
 
@@ -326,6 +487,15 @@ the reset in its headers and a `RATE_LIMITED` error in its body, and
 `gh repo view` and `gh pr`, which read GraphQL, with gh's rate-limit message
 and those headers on stderr. REST, a quota of its own, still answers, as does
 `gh auth status`. Remove the file, or let the time pass, to give it back.
+
+To fail only the Work board's authored listing, write what gh should say to
+`home/.config/fixture-forge-listing-error`. Every other read still answers;
+remove the file for the listing to recover.
+
+To leave the daemon behind its windows, write what gh should say to
+`home/.config/fixture-forge-daemon-error`. Every read the daemon makes then
+fails, so the Work board and conversation lists keep what they last read, while
+the windows' polls still answer; remove the file for the daemon to recover.
 
 For polling evidence, create `home/.config/fixture-forge-trace`. The forge then
 appends epoch time, parent PID and operation label to
@@ -432,6 +602,45 @@ sleep 12
 evidence shot sidebar-avatar
 ```
 
+## A fresh review from the offline forge
+
+Run the review fixture with `--live` in a fresh native-evidence task. It gives
+the project the remote `https://github.com/Octo-Org/Fixture-App` while the
+forge reports `octo-org/fixture-app` as the canonical name. The forge answers
+review context, files and discussion reads for #57, and Git fetches the
+base and head from the fixture's local repository.
+
+```sh
+scripts/native-evidence env python3 -I "$PWD/tests/fixtures/offline-review-cache.py" --live
+scripts/native-evidence cli project open '{fixture}/project'
+```
+
+Open **Pull requests in project** from the Worktrees pane and select
+**Key the response cache by locale**. The review should load its two changed
+files from a fresh fetch and show the review controls. Use the regular
+cached fixture below for a read-only review with a draft. The forge enables
+fresh review reads per pull request through its `fixtureReviewFiles` array.
+To supply canonical casing for another repository, put its `OWNER/NAME` in
+`home/.config/fixture-forge-canonical-repository` inside the fixture.
+
+## An accepted automation run whose reply was lost
+
+Start a native-evidence session with a saved automation that can run against
+an offline provider. Before clicking **Run now** and confirming, arm one
+reply drop:
+
+```sh
+scripts/native-evidence env sh -c 'touch "$CAGENTS_EVIDENCE_FIXTURE/drop-automation-run-now-reply"'
+```
+
+The development daemon records the run as usual, consumes the marker and
+closes the UI's request connection before sending the acknowledgement.
+Wait for the accepted run to finish in **Run history**. Return to the
+automation and choose **Retry run…** to check that history still has one
+row for that run. The marker
+applies to the next successful **Run now** from the native UI. Failed
+requests, CLI commands and subsequent retries keep their normal replies.
+
 ## An offline cached review
 
 A pull request review the app has read before reopens from its local cache
@@ -486,7 +695,7 @@ evidence shot offline-review
 
 The button appears once the app has read the project's GitHub remote.
 `tests/offline_review_cache_fixture.py` checks the rows the
-script writes against the tables `src/persistence.rs` creates, and that the
+script writes against the tables `crates/cagents-window-store` creates, and that the
 forge lists #57 at the cached head; the native review is what shows the app
 reads them.
 
@@ -554,6 +763,28 @@ scripts/native-evidence env touch '{fixture}/home/.config/fixture-text-copy-unav
 scripts/native-evidence env rm '{fixture}/home/.config/fixture-text-copy-unavailable'
 ```
 
+## An offline Oh My Pi
+
+`native-evidence start SIDE --omp` (or `pair ... --omp`) installs
+[`tests/fixtures/omp-child-errors.py`](../tests/fixtures/omp-child-errors.py)
+as the fixture's `omp`, through
+[`tests/fixtures/fixture-omp.sh`](../tests/fixtures/fixture-omp.sh). It answers
+the app's `omp --mode rpc-ui` requests offline, for one conversation named
+"OMP diagnostic fixture" whose two subagents failed. Retained worker's
+diagnostic is larger than a child transcript keeps but within what the daemon
+retains, so Details shows a shortened preview and Copy details copies the
+original. Refused worker's is larger than the daemon retains, so only the
+preview remains. Each diagnostic's last line states its byte count, which the
+preview leaves out. Send `retry-cannot-start` to add Retry worker, whose
+automatic retry fails before another `agent_end`. Its transcript shows the
+provider's original failure reason. Without `--omp`, the app sees Oh My Pi
+as not installed.
+
+```sh
+evidence cli --json agent spawn --provider omp --surface chat \
+    --repository '{fixture}/project' --prompt 'Run the offline check.'
+```
+
 ## An offline Codex
 
 A session started with `--codex PEER`, or a `pair` given it, has a `codex` on
@@ -575,6 +806,15 @@ as `bin/codex`. That passes the fixture as the peer's private root and
 `$HOME/.codex` as `CODEX_HOME` unless the app names another, and every peer
 checks that both are private to you. Each start installs the peer afresh, so a
 seed doesn't carry one into a session that didn't ask for it.
+
+In a terminal pane the same `codex`, run without a subcommand, hands over to
+[`tests/fixtures/codex-terminal.js`](../tests/fixtures/codex-terminal.js)
+under `node`, as an npm installation of Codex runs, so cagents recognizes the
+terminal as Codex. `codex PROMPT` starts on that prompt: a turn for it in
+`home/.codex/fixture-terminal-turns.json` draws its steps and stays working,
+with its rollout held open and the turn unfinished, which is what cagents
+reads a Codex terminal's activity from, and it names the terminal after the
+turn's `title`; any other prompt gets an invented reply and finishes.
 
 ```sh
 scripts/native-evidence --remote fw16 --task ~/.local/state/cev/pr1234-rows \
@@ -611,6 +851,11 @@ The thread listing names each child, with its agent path, once its turn has
 started, so a chat opened before the prompt lists none. Create the marker
 before the prompt, as with `evidence env touch
 '{fixture}/home/.codex/fixture-multi-agent-v2'` in a steps file.
+
+With `home/.codex/fixture-elicitation.json` present, each prompt to the
+`tool-rows` peer instead asks the app an MCP form, as Codex relays an MCP
+server's elicitation: the file's `"message"` and `"requestedSchema"`. The turn
+stays working until the form is answered, then says what came back.
 
 The `tool-rows` peer also reads an optional `model/list` result from
 `home/.codex/fixture-models.json`. Its nonempty `data` array needs a `model`
@@ -694,7 +939,11 @@ even the switch's connection waits. Remove the file to
 free the daemon. Release builds and any other home ignore it.
 [`tests/fixtures/account-switch-busy-scene.sh`](../tests/fixtures/account-switch-busy-scene.sh)
 prepares both accounts and plays the refused switch, sending again once the
-daemon is free; see the script for its seed and the exit variant.
+daemon is free; see the script for its seed and the exit variant. With
+`CANCEL=1` the scene cancels the waiting send instead, checks that the message
+is still in the composer with nothing reported, frees the daemon and sends it
+again. With the `exclusive` marker that cancel lands before the switch reached
+the daemon; otherwise the daemon withdraws the switch it was holding.
 
 A switch the daemon refuses for a reason of its own needs no hold. Its
 `diverged` variant writes a different copy of each rollout under the second
@@ -932,7 +1181,10 @@ Seed a fresh private fixture with a parent-linked conversation before its first
 native start:
 
 ```sh
-python3 tests/fixtures/claude-resume-history.py /path/to/private/fixture --turns 50
+fixture=/path/to/new/private/fixture
+mkdir -p "$fixture"
+touch "$fixture/.cagents-fixture-root"
+python3 tests/fixtures/claude-resume-history.py "$fixture" --turns 50
 python3 tests/fixtures/check-claude-resume-history.py
 ```
 
@@ -1193,6 +1445,19 @@ it in `narration_block_indexes`, and the second is known only by its
 signature. The scene captures the finished turn, where the prose should read
 as the agent's commentary rather than as thinking rows.
 
+`settled-notices` replays
+[`settled-notices.jsonl`](../tests/fixtures/reasoning-row-scene/settled-notices.jsonl):
+a command, a second one left running in the background, then four more while
+it ends. Its ending arrives as Claude Code sends one that lands mid-turn:
+a `task_notification` frame as it ends, then the queued notification replayed
+as a user frame once it reaches the model. The scene captures the finished
+turn with its work closed, then open; that work should read as one group,
+with no notice row between its commands.
+
+```sh
+CAGENTS_EVIDENCE_TASK=$task "$tool/tests/fixtures/reasoning-row-scene.sh" settled-notices
+```
+
 `agents` has the lead start a background command and three background
 subagents, one of which finishes before the lead answers, so two subagents
 and the command are still working after the lead has finished. `plan` needs a session started with
@@ -1264,7 +1529,7 @@ scripts/native-evidence stop
 `wide` captures empty active, expanded and updated live reasoning, followed by
 expanded mixed tools and failed/running commands. `narrow` reuses that
 conversation, adds an unsent blank thread with Ctrl+T, focuses its native tabs,
-and uses Alt+Shift+R to select one-third width preferences (three cycles on the
+and uses Alt+W to select one-third width preferences (three cycles on the
 hosted chat, one on the draft). The panes share the docked workspace at roughly
 270px each. It captures reasoning and the expanded mixed tools at that width.
 The blank draft sends no prompt and starts no provider.
@@ -1394,7 +1659,15 @@ arguments, so a launch recipe written for the real agent runs it unchanged,
 except Antigravity's `--app-data-dir DIR`: like `agy`, a process started
 with it keeps its conversations apart from the ones it lists otherwise, so
 the account check's own sessions are not listed as the reader's.
-It contacts no model, account or network.
+Standalone runs set `HOME` and `FAKE_ACP_STATE` to paths under a marked
+fixture root. It contacts no model, account or network.
+
+In the Antigravity shape, `agy --print /usage --output-format json`, with
+slash commands enabled as the account check enables them, prints quota the way
+Antigravity 1.5.20 does: two model pools, Gemini Models and Claude and GPT
+models, each with a weekly and a 5-hour allowance partly used and resetting
+from now. It refuses the command without those options, so a check that would
+send `/usage` to a model as a prompt fails here.
 
 In the Muse shape, three account commands answer the way `muse` does, so the
 fixture can stand in for `muse-upstream` on a fixture `PATH`:
@@ -1428,13 +1701,15 @@ The first of these words a prompt contains chooses what it does:
 
 | Word | The agent |
 | --- | --- |
+| `thoughts` | streams several short thoughts, one of three paragraphs, between three commands, as Antigravity reports its progress, then answers. In the Antigravity shape these are narration; Muse's stay reasoning rows |
 | `tools` | updates a plan, runs `ls -1` and edits `notes.md` with a diff |
 | `work` | replays the [conversation work](#conversation-work) turn: its messages, shell commands with their output, and edits with their diffs |
 | `edits` | edits three files in one step (a two-hunk change to `src/config.rs`, a new `src/error.rs` and a deleted `docs/legacy-config.md`), then rewrites `src/handlers.rs` with a long patch |
 | `permission` | asks to edit `config.toml` with allow once, allow always and reject options, then acts on the answer |
 | `hold` | runs a long step and thinks until stopped |
 | `background` | starts a build in the background, says it is waiting, and stays silent until the build ends after `FAKE_ACP_BACKGROUND_SECONDS` (default 20); Stop fails the build |
-| `subagent` | starts a Release Checker subagent as Antigravity 1.5.17 does, whose `make check` asks for approval under its own session ID; once allowed, it runs for two seconds and reports. Deny leaves the checks unrun; Stop fails them. A loaded conversation replays only the call that started it |
+| `subagent` | starts a Release Checker subagent as Antigravity 1.5.17 does, whose `make check` asks for approval under its own session ID. Once allowed, it runs for two seconds and reports. Deny leaves the checks unrun. Stop fails them. A loaded conversation replays only the call that started it. Add `parallel` to start two roles and have the one whose prompt gives no command ask first. Add `late` to start two roles and have only Release Checker stream steps, with its command first appearing in the approval request. Add `recorded` to give the two roles no matching command in their prompts, with Release Checker identifiable by its saved invocation result. Add `idle approval` or `idle question` for a Release Checker request after the parent prompt has replied |
+| `long` | runs `FAKE_ACP_LONG_STEPS` rounds (default 160) as Antigravity's long turns do, each a streamed thought and two commands, so the transcript grows past its window while the reader scrolls; Stop ends it, and a steer is answered between rounds |
 | `garbage` | writes a line that is not JSON between two parts of its answer |
 | `files` | asks the client to read a file and reports the error it got |
 | `mode` | moves to the next mode and reports it |
@@ -1463,6 +1738,7 @@ These variables add failures:
 | `FAKE_ACP_REPLAY=N` | loading a session first replays `N` invented exchanges |
 | `FAKE_ACP_LOG=PATH` | every frame the agent receives is appended to `PATH` |
 | `FAKE_ACP_BACKGROUND_SECONDS=N` | how long the `background` turn's build runs |
+| `FAKE_ACP_LONG_STEPS=N` | how many rounds the `long` turn runs |
 | `FAKE_ACP_WORK=PATH` | the Claude Code transcript a `work` prompt replays. The installed `agy` and `muse-upstream` read the fixture's `home/.claude/fixture-frames.jsonl`, which `conversation-work.py` writes |
 | `FAKE_ACP_AUTH_FILE=PATH` | the sign-in record Muse's `login` writes and `logout` removes; only ever a fixture's own file |
 | `FAKE_ACP_VERSION=V` | the version `initialize` reports; the default, `fixture`, stands for a current one |
@@ -1477,7 +1753,10 @@ These files under `FAKE_ACP_STATE` switch states that last across processes:
 | `keyring-locked` | Antigravity's sign-in is in a desktop keyring left locked by a boot with no graphical login: every new or loaded session and every prompt answers that sign-in is required, unless `AGY_CLI_FORCE_FILE_TOKEN_STORAGE` is set and the reported version is 1.5.18 or later |
 | `keyring-only` | Antigravity's sign-in is in the desktop keyring alone, as it was before cagents kept it in a file: an `agy` that keeps it in a file (the variable set, 1.5.18 or later) answers that sign-in is required until `agy acp --login` with the variable set removes the marker |
 | `version` | the version Antigravity's `initialize` reports, such as `1.5.15`, in place of `FAKE_ACP_VERSION` |
+| `quota-unavailable` | Antigravity's `/usage` answers that no quota summary is available for the account |
+| `quota-hangs` | Antigravity's `/usage` stalls for 30 seconds, past the account check's deadline |
 | `background-seconds` | in the native-evidence fixture only, how long a `background` prompt's build runs, where `FAKE_ACP_BACKGROUND_SECONDS` cannot reach the app's agent |
+| `long-steps` | in the native-evidence fixture only, how many rounds a `long` prompt runs, in place of `FAKE_ACP_LONG_STEPS` |
 
 Run with `--app-data-dir DIR`, as the Antigravity account probe runs
 `agy acp`, it saves each new session's files under `~/.gemini/DIR` the way
@@ -1497,6 +1776,7 @@ app's sign-in, `agy acp --login`, removes it:
 
 ```sh
 evidence env touch '{fixture}/acp/agy/signed-out'
+evidence env touch '{fixture}/acp/agy/quota-unavailable'
 evidence env touch '{fixture}/acp/muse/no-allowance'
 ```
 
@@ -1522,7 +1802,7 @@ empty file loads it with no history.
 
 A plain start installs neither, so Antigravity and Muse are not installed.
 
-The ACP adapter's runtime test in `src/chat/runtime/tests.rs` drives it
+The ACP adapter's runtime test in `crates/cagents-chat-host/src/chat/runtime/tests.rs` drives it
 through a real pipe.
 
 ## Saved Codex history
@@ -1530,10 +1810,18 @@ through a real pipe.
 For saved Codex turns in the Resume conversation picker, use
 [`tests/fixtures/codex-resume-history.py`](../tests/fixtures/codex-resume-history.py).
 
-`/usr/bin/python3 tests/fixtures/codex-resume-history.py ROOT --turns 3`
-creates one invented conversation under `ROOT/home/.codex` and prints its
-thread ID, rollout path and working directory as JSON. Run it once in a new
-fixture before saving the seed; it refuses an existing Codex home. For native
+Create a fresh marked root before saving the seed:
+
+```sh
+fixture=/path/to/new/private/fixture
+mkdir -p "$fixture"
+touch "$fixture/.cagents-fixture-root"
+/usr/bin/python3 tests/fixtures/codex-resume-history.py "$fixture" --turns 3
+```
+
+The generator creates one invented conversation under `$fixture/home/.codex`
+and prints its thread ID, rollout path and working directory as JSON. It
+requires a fresh Codex home. For native
 evidence, use that home with a real Codex executable and the ordinary development
 runner. The generator does not install or launch Codex, sign in, or call a model.
 
@@ -1687,8 +1975,11 @@ that recovery window too.
 
 Development UI builds under `native-evidence` read
 `home/.config/fixture-update-review.json` in `CAGENTS_EVIDENCE_FIXTURE`.
-Copy `tests/fixtures/update-review.json` there with mode 0600, then start the
-session (or wait for the active review's next status poll). The example includes
+A session's start clears the fixture, so a window only finds the file it
+starts with in a seed: in a running session, copy
+`tests/fixtures/update-review.json` there with mode 0600 (`evidence env` gives
+the path), then `stop`, `save-seed`, and start each side. A window that already
+shows a fixture review picks up a replaced file at its next status poll. The example includes
 running work, a blocked conversation, a daemon notice and a paused terminal.
 The file must contain a job named `fixture-update-review`: either awaiting
 confirmation with a daemon preview, waiting for idle after confirmation
@@ -1696,7 +1987,10 @@ confirmation with a daemon preview, waiting for idle after confirmation
 update with its popover), or ended (`Failed` or `Cancelled`) with no
 confirmation, to show how a review ended. Replace the waiting job with one
 whose sessions resume instead of waiting to show the list shrinking at the
-next status poll. Decisions fail before looking up an
+next status poll. `tests/fixtures/update-waiting-terminal.json` waits for a
+conversation and for a terminal whose program has not read its input yet. `tests/fixtures/update-review-background.json` is a review that
+interrupts a conversation with named background tasks and waits for one whose
+provider cannot stop its own. Decisions fail before looking up an
 installation. While the session runs, replace the blocked review with one whose
 blockers are empty and whose sessions continue to show the update becoming
 available at the next status poll, or with an ended one to show the window that
@@ -1739,6 +2033,11 @@ which is why the update is recorded inside the session that shows it. The
 offer is made once per update: what was resumed or dismissed is kept in the
 record every window shares, `update-resume.sqlite3` in the data directory,
 until the next `start` restores the seed.
+
+Use `rewritten-shots` to check how the offer handles Claude rewriting saved
+prompts. The CI conversation continues before Claude rewrites its stopped
+prompt. The Settings conversation only rewrites an older prompt. The offer
+should include Settings and omit CI.
 
 ## A refused shared-view seed
 

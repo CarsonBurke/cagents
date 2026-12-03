@@ -1,4 +1,4 @@
-use super::{ControlGate, Counts};
+use super::{ControlGate, Counts, WaitFailure};
 use std::{
     sync::{
         Arc,
@@ -214,6 +214,22 @@ fn a_queued_exclusive_request_takes_the_first_empty_gate() {
         ..Counts::default()
     };
     assert!(!held.admits_terminal_io() && !held.admits_ordinary());
+}
+
+#[test]
+fn an_ordinary_exit_leaves_the_empty_gate_for_cleanup() {
+    let gate = ControlGate::default();
+    let admitted = gate.shared();
+    assert!(gate.exit_exclusive(true).is_none());
+    assert!(gate.try_shared().is_none());
+    assert!(gate.shared_or_exit().is_none());
+    drop(admitted);
+    assert!(gate.try_shared().is_none());
+    assert!(gate.try_exclusive().is_none());
+    let exit = gate.exit_exclusive(true).unwrap();
+    assert!(gate.try_shared().is_none());
+    drop(exit);
+    assert!(gate.try_shared().is_some());
 }
 
 #[test]
@@ -433,4 +449,16 @@ fn queued_and_unqueued_writers_competing_are_each_admitted_alone() {
         ),
         (0, false, 0, 0)
     );
+}
+
+#[test]
+fn an_abandoned_request_cannot_enter_an_empty_gate() {
+    let gate = ControlGate::default();
+    assert_eq!(
+        gate.exclusive_until_while_connected(Instant::now() + Duration::from_secs(30), || true)
+            .unwrap_err(),
+        WaitFailure::Abandoned,
+    );
+    assert!(gate.try_shared().is_some());
+    assert!(gate.try_exclusive().is_some());
 }

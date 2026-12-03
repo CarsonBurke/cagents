@@ -71,10 +71,12 @@ When you later log in to a desktop that exports its environment to the systemd
 user manager, as GNOME, KDE Plasma and most Wayland compositors do, each
 terminal the daemon launches takes `DISPLAY`, `WAYLAND_DISPLAY`, `XAUTHORITY`,
 `SSH_AUTH_SOCK`, `XDG_CURRENT_DESKTOP`, `XDG_SESSION_TYPE`,
-`XDG_SESSION_DESKTOP` and `DESKTOP_SESSION` from the user manager as they are
-at that moment. A variable the user manager doesn't have keeps the daemon's
-own value, and one a session's launch sets itself is never replaced. Terminals
-already running keep the environment they started with. Every daemon that
+`XDG_SESSION_DESKTOP`, `DESKTOP_SESSION` and the compositor's IPC socket
+(`NIRI_SOCKET`, `SWAYSOCK`, `I3SOCK` or `HYPRLAND_INSTANCE_SIGNATURE`) from
+the user manager as they are at that moment. A variable the user manager
+doesn't have keeps the daemon's own value, and one a session's launch sets
+itself is never replaced. Terminals already running keep the environment they
+started with. Every daemon that
 replaces it does the same, such as one an update starts, even when
 `cagents daemon stop` and a new `daemon start` come between, until the user
 manager stops: the next boot with lingering, or your last logout without it.
@@ -84,6 +86,13 @@ unit takes effect from the next boot. A desktop that does not export these
 variables leaves terminals without them;
 `systemctl --user import-environment DISPLAY WAYLAND_DISPLAY SSH_AUTH_SOCK` in
 its startup exports them.
+
+Native agents receive the same variables, first from the app that starts or
+resumes one, then, for a daemon started at boot, from the user manager as
+terminals do, then from the daemon's own environment. A variable the conversation's launch sets or
+unsets itself is never replaced, and one started from a terminal keeps that
+terminal's. A conversation never saves them: resumed, it takes the session
+current then, so a socket from an earlier login is not handed on.
 
 The unit runs the installation's stable `cagents`: an `install.sh`
 installation's `current/bin/cagents`, whatever its `--prefix`, which every
@@ -129,14 +138,17 @@ What a later protocol only added detail to is sent as the CLI knew it: on
 protocols before 166, a subagent waiting on its own background work reads as
 running, on protocols before 199, an agent waiting for approval or for
 an answer reads as waiting, and on protocols before 201, a conversation's
-usage leaves out where it auto-compacts.
+usage leaves out where it auto-compacts. On protocols before 258, a plan an agent proposes is sent as an approval with the same actions. On protocols before 261, a sent message's receipt leaves out how the live conversation it was handed to took it, which that CLI tells by the message's state and the recipient's: it is sent a steer as delivered to a working recipient, a prompt as delivered to an idle one, and a hand-over the conversation has yet to confirm as still waiting. On protocols before 262, an agent waiting for its plan to be reviewed reads as waiting for approval, and so does its notification. On protocols before 263, a pull request leaves out when and as whom GitHub was read. A snapshot sent before protocol 225 also
+leaves out its count of the history outside the loaded window.
 An admitted CLI from before protocol 179 receives store contention as a
 retryable `Internal` error so it can decode the reply. One from before protocol 188
 receives a refusal that came before anything changed (`not_admitted`) as
 `invalid_request`, with the same message. It keeps the response
 timeouts of its original executable.
-Each protocol's postcard wire format is recorded under
-`tests/fixtures/wire-formats/`. A test checks that every listed older protocol
+The postcard recordings in `tests/fixtures/wire-formats/` cover the current
+protocol, qualified live-update sources, and older-client proofs. When bumping
+the protocol, record the new format and remove the previous recording if no
+proof still reads it. A test checks that every listed older protocol
 encodes the same way, except for what is refused, withheld or restated. It checks
 encoding, not meaning, and not JSON carried as text inside a message.
 
@@ -161,7 +173,8 @@ holds the outgoing daemon's lease, and the successor inherits it. A daemon that
 can't take the claim for any other reason, such as a read-only data directory,
 starts without it and logs a warning. A window
 claims its own saved window the same way, so a window in another session cannot
-open it twice; a new window there takes the next free one.
+open it twice; a new window there takes the next free one. Closed fresh device
+windows can be [archived during offline maintenance](persistence.md#retiring-closed-device-windows).
 
 Each window holds an exclusive slot lease and its own session database, and a
 shared compatibility fence excludes older single-window UIs. Startup rejects an
@@ -201,7 +214,7 @@ cagents daemon stop --confirm
 | `daemon start` | Start the daemon if it is not already running |
 | `daemon status` | Report whether the daemon runs, with `cli_version` and `daemon_version` |
 | `daemon boot enable [--resume-sessions \| --no-resume-sessions]`, `disable`, `status` | Start the daemon at boot through a systemd user unit, and optionally resume stopped sessions when this computer starts (Linux; see [Starting at boot](#starting-at-boot)) |
-| `daemon upgrade [--yes] [--interrupt]` | Review a staged installation, save windows, replace the service when needed, and wait for completion |
+| `daemon upgrade [--yes] [--wait-for-idle]` | Review a staged installation, save windows, replace the service when needed, and wait for completion |
 | `daemon stop` | Stop the daemon and wait for exit (see below) |
 | `daemon preflight` | Print a short-lived shutdown capability for `daemon stop --confirm` |
 | `daemon prepare-upgrade --yes` | Checkpoint resumable sessions and stop for a full upgrade |
@@ -332,26 +345,67 @@ set of executables.
 
 Before replacing a daemon, the confirmation names each affected session and
 whether it continues, resumes, waits for idle, or is blocked. Supported held
-Codex servers keep their process, active turn, and approvals. Other native
-providers wait for idle by default; choosing interruption explicitly authorizes
-ending their active turn before resuming the saved conversation. Accepted agent
-launches and automation prechecks must settle first. While anything blocks the
+Codex servers keep their process, active turn, and approvals. By default the
+update interrupts other native providers' active turns and resumes their saved
+conversations on the new daemon. The update first records the exact agent run
+it stops, then interrupts it without withdrawing anything queued behind it.
+Whichever daemon serves next carries that run on as the same run once the
+update ends: it asks the conversation to check what it had done and continue
+from where the update stopped it, and the run's result is the continuation's.
+This needs no acknowledgment, even when the old daemon exits before the
+provider reports the stop. The daemon then sends the agent's queued prompts and
+messages in order, once each. A run whose process the update stops carries on
+the same way. A run of an automation, or of an agent a person took over, ends
+as stopped for the update instead, as does one whose conversation cannot be
+reopened; the run says why, and the queue behind it still goes. A run whose
+turn goes on through the update without a way to record its end is settled as
+the update's, and its queue goes too. A prompt or message the daemon had begun
+to send when the update stopped the agent's turns, but which its provider had
+not started, goes back to its place in the queue when the daemon is lost before
+the provider says whether it got it, and is sent after the update as the same
+run. An interrupt from the agent's owner, from a person at its console, or from a prompt sent with `--interrupt` still stops
+the turn for good, whether it comes as the update stops the turn or while the
+run waits to carry it on: the run ends as stopped by the update, and an owner's
+interrupt withdraws the prompts they queued, as it always does. An
+interruption the update did not record still needs acknowledgment. Updating
+from a daemon before protocol 257 instead interrupts the run as its owner
+would; where the provider's interrupt also stops its background agents, as
+Claude's does, that withdraws the prompts the owner queued behind it, unsent,
+and the review says so for each such run. Messages from other agents are still
+delivered after the update. Choosing to wait instead lets each turn finish
+first. From confirmation, new turns are held rather
+than started: prompts sent to a conversation the update replaces wait in its
+queue, and agent follow-ups wait in their agent's queue; new agent launches are
+refused until the update ends. Once the update starts saving windows and
+installing, the daemon accepts no new agent prompts, and `agent send` says to
+try again when the update finishes. Automations finish the firings they have
+already claimed, since the update waits for their prechecks and runs, but start
+no new firing, scheduled or manual, until the update ends; a firing waiting for
+an agent slot keeps waiting. A prompt sent to an agent an automation created
+is not held.
+Held work starts once, in order, on whichever daemon serves next, including the
+current one when the update fails or is cancelled. Accepted agent launches and
+automation prechecks must settle first. While anything blocks the
 update, the application offers no way to confirm it: the update becomes
 available once the blockers clear. Only `daemon upgrade` in a terminal can
 confirm stopping blocked work, and the application's review names the exact
-command for that. Changed ownership or impact requires a fresh
+command for that. Its stop list names what ends and, when the terminal service
+keeps running, which kept conversations have their current turn interrupted.
+Nothing is interrupted before that list is confirmed, so cancelling it leaves
+every turn running. A service stop ends the listed turns with the service
+rather than interrupting them first. Changed ownership or impact requires a fresh
 confirmation. The final check also waits behind previously
 accepted provider commands, so a queued prompt cannot masquerade as idle.
 
 `daemon upgrade` uses the served candidate's worker and this same confirmation.
-The candidate drives qualified source daemons through a frozen lifecycle subset:
-the installed builds pinned in `RELEASED_SOURCES` (`src/update/source.rs`),
-protocol 156 (the `991daa43e` desktop build), 173 (`43678f2fb`), 175
-(`c73002744`), 177 (`374370965`), 178 (`3b1e81a4d`, also served by
-`f016f047b`), 179 (`43f253ef8`), 187 (`ccd4134c6`), 191 (`e8bbb84f2`) and 198
-(the signed 0.2.0 to 0.2.3), and the matched current protocol. A protocol
-bump never drops a pinned build; retiring one is a deliberate change that
-`scripts/check-update-sources` enforces.
+The candidate uses a frozen set of lifecycle requests to update from the
+matched current protocol and from the builds pinned in `RELEASED_SOURCES`
+(`src/update/source.rs`). Record the protocol and reason for a retired build in
+`RETIRED_SOURCES`. `scripts/check-update-sources` requires a decision for each
+historical protocol recorded since live-update qualification began. Publication
+checks the tagged source against earlier published releases that can read signed
+updates and refuses a release that drops one of their daemon protocols.
+`OLDER_CLIENTS` records the separate set of older CLIs the daemon can serve.
 Every other source protocol, including 160, 165, 174, 176, the candidate
 line's 128, and the intermediate protocols 180 to 186 (superseded without
 qualified installed update sources), is refused before preparation, shutdown or checkpoint changes. Use a cold installation instead: finish and close
@@ -361,7 +415,8 @@ to run `cagents --no-start daemon stop --require-empty`. Confirm that its
 without `--restart-daemon`, and reopen the application. For a newer service,
 choose a newer release. The update is never handed to an older build's worker.
 `--yes` skips the
-interactive prompt; `--interrupt` additionally permits native turn interruption.
+interactive prompt and accepts the default, which interrupts active native
+turns and resumes them; `--wait-for-idle` waits for them to finish instead.
 Saved panes that cannot reconnect reopen stopped, with a reason and a recovery
 action in the review. A changed inventory requires another review.
 Unsaved window work blocks replacement, and failures remain visible in the
@@ -526,6 +581,14 @@ keeping every view, pane, retired id and applied pane change. Both commands
 run the matched `cagentsd --stored-schema` or `--downgrade-store`, and both
 refuse while a daemon runs.
 
+`daemon downgrade-store` also protects captured chat pages from older daemons
+that prune history for closed conversations. It saves the pages before
+converting the store. A newer daemon restores them on startup so a closed
+conversation can still show its captured history after you upgrade again.
+
+It also restores this boot's native close receipts in the flat format older
+daemons use to verify an exact predecessor before resuming its saved pane.
+
 The installer only asks through the replacement's command line, and only when
 its `--help` shows these commands. It never gives a daemon an option it may
 not know: released daemons through v0.1.3 ignore their arguments and would start
@@ -616,8 +679,9 @@ still running.
 Durable continuity is enabled only after the actual server confirms its exact
 thread, account directory, process identity, and a tested version. The
 allowlist is `VERIFIED_CODEX_VERSIONS` in `chat/native_holder.rs`, currently
-Codex **0.157.1**, **0.160.1**, **0.161.0** and **0.162.0**. It names exact versions, so every Codex
-update leaves it behind until that version is qualified.
+Codex **0.157.1**, **0.160.1**, **0.161.0**, **0.162.0**, and **0.172.0**.
+It names exact versions, so every Codex update leaves it behind until that
+version is qualified.
 
 A Codex conversation on any other version does not acquire this claim, and its
 server does not outlive the daemon. When the daemon crashes, is killed, or
@@ -634,9 +698,12 @@ qualification against the native Codex executable:
 
 ```sh
 CAGENTS_QUALIFY_CODEX=/path/to/native/codex cargo test --locked \
-    --no-default-features -p cagents-host \
-    --test codex_continuity_qualification -- --ignored --test-threads=1
+    --no-default-features -p cagents-host --features qualification \
+    --test codex_continuity_qualification -- --include-ignored --test-threads=1
 ```
+
+Ordinary test runs leave this target out; only the `qualification` feature
+builds it.
 
 It hosts that executable in an isolated daemon, with a local stand-in for the
 Responses API, and kills the daemon with `SIGKILL` during a long-running

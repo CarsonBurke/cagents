@@ -517,9 +517,13 @@ fn forward_fence(
     Ok(())
 }
 
-pub(crate) fn inherit_daemon_fence(command: &mut process::Command) -> io::Result<()> {
+pub fn inherit_daemon_fence(command: &mut process::Command) -> io::Result<()> {
     if let Some((file, descriptor)) = inherited_fence()? {
         forward_fence(command, file, Some(descriptor))?;
+        #[cfg(target_os = "linux")]
+        if let Some(target) = env::var_os(crate::install_guard::INSTALL_CANDIDATE_DAEMON_ENV) {
+            command.env(crate::install_guard::INSTALL_CANDIDATE_DAEMON_ENV, target);
+        }
     }
     Ok(())
 }
@@ -546,6 +550,11 @@ enum DaemonLaunch {
 
 #[cfg(any(feature = "host", test))]
 impl DaemonAdmissionGuard {
+    #[cfg(all(feature = "host", target_os = "linux"))]
+    pub fn inherited_launch_fence(&self) -> bool {
+        matches!(self._launch, DaemonLaunch::Inherited { .. })
+    }
+
     pub fn acquire() -> io::Result<Self> {
         Self::acquire_with_publication(
             #[cfg(target_os = "macos")]

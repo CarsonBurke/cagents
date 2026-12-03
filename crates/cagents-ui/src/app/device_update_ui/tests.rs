@@ -61,6 +61,10 @@ fn an_update_check_names_what_the_device_lacks() {
     assert_eq!(check("update", "208"), Some(Some(Need::Update(Some(208)))));
     // A device whose daemon did not answer still needs the update.
     assert_eq!(check("update", "null"), Some(Some(Need::Update(None))));
+    assert_eq!(
+        check("update_when_stopped", "263"),
+        Some(Some(Need::UpdateWhenStopped(263)))
+    );
     assert_eq!(check("newer", "212"), Some(Some(Need::Newer(212))));
     assert_eq!(check("compatible", "null"), Some(None));
     // A check that refused, as a development build or a device not installed
@@ -72,6 +76,17 @@ fn an_update_check_names_what_the_device_lacks() {
     .unwrap()
     .note;
     assert_eq!(note.as_deref(), Some("Set it to ~/.local/bin/cagents."));
+}
+
+#[test]
+fn a_device_on_a_retired_protocol_does_not_offer_live_update() {
+    let mut app = app();
+    let need = Need::of_protocol(263);
+    assert_eq!(need, Need::UpdateWhenStopped(263));
+    assert!(!need.sendable());
+    offer(&mut app, "fixture", need);
+    let _ = app.update_device_update(Action::Start("fixture".into()));
+    assert!(app.device_update_ui.run.is_none());
 }
 
 #[test]

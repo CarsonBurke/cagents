@@ -1,4 +1,121 @@
 use super::*;
+use crate::app::chat_ui::selection::tests::{ClipboardText, command};
+use crate::app::chat_ui::test_support::{
+    PlacedProse, PlacedTexts, Prose, Texts, TextsAndProse, a11y_nodes, button_bounds, centre,
+    coded_key, laid_out, mount_focused, mounted_chat, operated, said, texts,
+};
+use crate::app::chat_ui::tests::chat_runtime;
+use crate::app::dialog_ui::tests::key_press;
+
+/// `runtime` drawn `width` wide with `shortcuts`: settled, with no branch,
+/// account choice or offers, accepting drops and able to start fresh.
+pub(super) fn view_with<'a>(
+    runtime: &'a Runtime,
+    shortcuts: &crate::settings::KeyboardShortcuts,
+    width: f32,
+) -> Element<'a, Message> {
+    runtime.view(
+        None,
+        false,
+        true,
+        shortcuts,
+        width,
+        0.0,
+        Place { branch: None },
+        true,
+        None,
+        vec![],
+        true,
+    )
+}
+
+/// Presses at `start`, drags to `end`, releases and copies with Ctrl+C over
+/// `element`, which must capture each event, laying it out within `limits`
+/// again whenever an event asks. Returns what was copied.
+fn drag_copy(
+    element: &mut Element<'_, Message>,
+    tree: &mut iced::advanced::widget::Tree,
+    node: &mut iced::advanced::layout::Node,
+    renderer: &cosmic::Renderer,
+    limits: &iced::advanced::layout::Limits,
+    (start, end): (iced::Point, iced::Point),
+) -> String {
+    use iced::mouse::{Button, Event as Mouse};
+    let viewport = iced::Rectangle::with_size(limits.max());
+    let mut clipboard = ClipboardText::default();
+    for (event, pointer) in [
+        (
+            iced::Event::Mouse(Mouse::ButtonPressed(Button::Left)),
+            start,
+        ),
+        (
+            iced::Event::Mouse(Mouse::CursorMoved { position: end }),
+            end,
+        ),
+        (iced::Event::Mouse(Mouse::ButtonReleased(Button::Left)), end),
+        (command("c"), end),
+    ] {
+        let mut messages = Vec::new();
+        let mut shell = iced::advanced::Shell::new(&mut messages);
+        element.as_widget_mut().update(
+            tree,
+            &event,
+            iced::advanced::Layout::new(node),
+            iced::mouse::Cursor::Available(pointer),
+            renderer,
+            &mut clipboard,
+            &mut shell,
+            &viewport,
+        );
+        assert!(shell.is_event_captured());
+        if shell.is_layout_invalid() {
+            *node = element.as_widget_mut().layout(tree, renderer, limits);
+        }
+    }
+    clipboard.0
+}
+
+/// Presses and releases the left button at `cursor` over `element`, laid
+/// out at `layout`, adding what it publishes to `messages`.
+fn click(
+    element: &mut Element<'_, Message>,
+    tree: &mut iced::advanced::widget::Tree,
+    layout: iced::advanced::Layout<'_>,
+    renderer: &cosmic::Renderer,
+    cursor: iced::mouse::Cursor,
+    viewport: &iced::Rectangle,
+    messages: &mut Vec<Message>,
+) {
+    for event in [
+        iced::mouse::Event::ButtonPressed(iced::mouse::Button::Left),
+        iced::mouse::Event::ButtonReleased(iced::mouse::Button::Left),
+    ] {
+        element.as_widget_mut().update(
+            tree,
+            &iced::Event::Mouse(event),
+            layout,
+            cursor,
+            renderer,
+            &mut iced::advanced::clipboard::Null,
+            &mut iced::advanced::Shell::new(messages),
+            viewport,
+        );
+    }
+}
+
+/// [`view_with`] the default shortcuts.
+pub(super) fn view_at(runtime: &Runtime, width: f32) -> Element<'_, Message> {
+    view_with(runtime, &Default::default(), width)
+}
+
+/// [`view_with`] the chat mounted in `target`'s card, with `app`'s shortcuts.
+pub(super) fn card_view(app: &Cagents, target: Target, width: f32) -> Element<'_, Message> {
+    view_with(
+        chat_runtime(app, target.card),
+        &app.settings.keyboard_shortcuts,
+        width,
+    )
+}
 
 /// The composer's scrolled draft, its fade, caret and selection stop on
 /// the first whole device row inside its border, at the composer's own
@@ -43,20 +160,7 @@ fn composer_text_reach_stops_inside_its_border() {
 
 #[test]
 fn attachment_refusal_is_an_inline_composer_notice_with_only_dismiss() {
-    use iced::advanced::{
-        Layout, Shell, clipboard, layout, mouse,
-        widget::{Operation, Tree},
-    };
-    #[derive(Default)]
-    struct Texts(Vec<(String, iced::Rectangle)>);
-    impl Operation for Texts {
-        fn traverse(&mut self, visit: &mut dyn FnMut(&mut dyn Operation)) {
-            visit(self);
-        }
-        fn text(&mut self, _: Option<&widget::Id>, bounds: iced::Rectangle, text: &str) {
-            self.0.push((text.to_owned(), bounds));
-        }
-    }
+    use iced::advanced::{Layout, layout, mouse, widget::Tree};
     let (mut runtime, _handle) = frame_cost::live_runtime(&[]);
     let notice = "Codex can attach only images";
     runtime.composer_note = Some(notice.into());
@@ -64,20 +168,7 @@ fn attachment_refusal_is_an_inline_composer_notice_with_only_dismiss() {
     assert!(runtime.error.is_none());
     let target = runtime.target;
     let renderer = crate::app::tests::headless_renderer();
-    let shortcuts = crate::settings::KeyboardShortcuts::default();
-    let mut element = runtime.view(
-        None,
-        false,
-        true,
-        &shortcuts,
-        600.0,
-        0.0,
-        Place { branch: None },
-        true,
-        None,
-        vec![],
-        true,
-    );
+    let mut element = view_at(&runtime, 600.0);
     let mut tree = Tree::new(element.as_widget());
     let viewport = iced::Rectangle::with_size(iced::Size::new(600.0, 800.0));
     let node = element.as_widget_mut().layout(
@@ -85,10 +176,13 @@ fn attachment_refusal_is_an_inline_composer_notice_with_only_dismiss() {
         &renderer,
         &layout::Limits::new(iced::Size::ZERO, viewport.size()),
     );
-    let mut texts = Texts::default();
-    element
-        .as_widget_mut()
-        .operate(&mut tree, Layout::new(&node), &renderer, &mut texts);
+    let texts = operated(
+        &mut element,
+        &mut tree,
+        &node,
+        &renderer,
+        PlacedTexts::default(),
+    );
     let notices: Vec<_> = texts.0.iter().filter(|(text, _)| text == notice).collect();
     assert_eq!(
         notices.len(),
@@ -96,20 +190,14 @@ fn attachment_refusal_is_an_inline_composer_notice_with_only_dismiss() {
         "notice renders with no staged attachments"
     );
     assert!(
-        !texts
-            .0
-            .iter()
-            .any(|(text, _)| text == "Review the details before trying again."),
-        "attachment refusal does not render the general failure card"
+        runtime.failure_ui.incidents.is_empty(),
+        "attachment refusal does not render a failure notice"
     );
     let accessible =
         element
             .as_widget()
             .a11y_nodes(Layout::new(&node), &tree, mouse::Cursor::Unavailable);
-    let buttons: Vec<_> = accessible
-        .root()
-        .iter()
-        .chain(accessible.children())
+    let buttons: Vec<_> = a11y_nodes(&accessible)
         .filter(|node| node.node().role() == iced_accessibility::accesskit::Role::Button)
         .collect();
     assert!(
@@ -128,49 +216,25 @@ fn attachment_refusal_is_an_inline_composer_notice_with_only_dismiss() {
     drop(element);
     // The full pane also publishes the editor's focus action on a click.
     // Mount the notice itself to pin its button's exact dispatch contract.
-    let mut element = runtime.composer_note_view(None).unwrap();
-    let mut tree = Tree::new(element.as_widget());
-    let node = element.as_widget_mut().layout(
-        &mut tree,
-        &renderer,
-        &layout::Limits::new(iced::Size::ZERO, viewport.size()),
-    );
+    let mut element = runtime.composer_note_view(None, true).unwrap();
+    let (mut tree, node) = laid_out(&mut element, &renderer, viewport.size());
     let accessible =
         element
             .as_widget()
             .a11y_nodes(Layout::new(&node), &tree, mouse::Cursor::Unavailable);
-    let dismiss = accessible
-        .root()
-        .iter()
-        .chain(accessible.children())
-        .find(|node| {
-            node.node().role() == iced_accessibility::accesskit::Role::Button
-                && node.node().label() == Some("Dismiss")
-        })
-        .expect("the mounted notice has its native dismiss button")
-        .node()
-        .bounds()
-        .unwrap();
-    let cursor = mouse::Cursor::Available(iced::Point::new(
-        ((dismiss.x0 + dismiss.x1) / 2.0) as f32,
-        ((dismiss.y0 + dismiss.y1) / 2.0) as f32,
-    ));
+    let dismiss = button_bounds(&accessible, "Dismiss")
+        .expect("the mounted notice has its native dismiss button");
+    let cursor = mouse::Cursor::Available(centre(dismiss));
     let mut messages = vec![];
-    for event in [
-        mouse::Event::ButtonPressed(mouse::Button::Left),
-        mouse::Event::ButtonReleased(mouse::Button::Left),
-    ] {
-        element.as_widget_mut().update(
-            &mut tree,
-            &iced::Event::Mouse(event),
-            Layout::new(&node),
-            cursor,
-            &renderer,
-            &mut clipboard::Null,
-            &mut Shell::new(&mut messages),
-            &viewport,
-        );
-    }
+    click(
+        &mut element,
+        &mut tree,
+        Layout::new(&node),
+        &renderer,
+        cursor,
+        &viewport,
+        &mut messages,
+    );
     assert!(
         matches!(messages.as_slice(), [Message::ChatUi(Action::DismissComposerNote(found))]
             if *found == target),
@@ -179,34 +243,73 @@ fn attachment_refusal_is_an_inline_composer_notice_with_only_dismiss() {
 }
 
 #[test]
+fn the_antigravity_composer_note_offers_to_copy_the_draft_to_a_new_chat() {
+    use iced::advanced::{Layout, mouse};
+
+    let (mut runtime, _handle) = frame_cost::live_runtime(&[]);
+    runtime.composer_note = Some(ANTIGRAVITY_NEW_CHAT_NOTE.into());
+    let renderer = crate::app::tests::headless_renderer();
+    let viewport = iced::Rectangle::with_size(iced::Size::new(360.0, 800.0));
+    let mut element = runtime.composer_note_view(None, true).unwrap();
+    let (mut tree, node) = laid_out(&mut element, &renderer, viewport.size());
+    let accessible =
+        element
+            .as_widget()
+            .a11y_nodes(Layout::new(&node), &tree, mouse::Cursor::Unavailable);
+    let copy = button_bounds(&accessible, "Copy draft to new chat")
+        .expect("copying to a new chat is the available action");
+    let mut messages = vec![];
+    click(
+        &mut element,
+        &mut tree,
+        Layout::new(&node),
+        &renderer,
+        mouse::Cursor::Available(centre(copy)),
+        &viewport,
+        &mut messages,
+    );
+    assert!(
+        matches!(messages.as_slice(), [Message::ChatUi(Action::NewChatOnAvailableAccount(target))]
+        if *target == runtime.target)
+    );
+
+    let mut element = runtime.composer_note_view(None, false).unwrap();
+    let (tree, node) = laid_out(&mut element, &renderer, viewport.size());
+    let accessible =
+        element
+            .as_widget()
+            .a11y_nodes(Layout::new(&node), &tree, mouse::Cursor::Unavailable);
+    assert!(button_bounds(&accessible, "Copy draft to new chat").is_none());
+}
+
+type TextState = iced::advanced::widget::text::State<
+    <cosmic::Renderer as iced::advanced::text::Renderer>::Paragraph,
+>;
+
+/// The first text widget's state in `tree`, depth first.
+fn text_paragraph(tree: &iced::advanced::widget::Tree) -> Option<&TextState> {
+    if tree.tag == iced::advanced::widget::tree::Tag::of::<TextState>() {
+        return Some(tree.state.downcast_ref::<TextState>());
+    }
+    tree.children.iter().find_map(text_paragraph)
+}
+
+#[test]
 fn the_full_attachment_refusal_wraps_clear_of_dismiss_in_a_narrow_row() {
-    use iced::advanced::{Layout, layout, mouse, widget::Tree};
-    type Paragraph = <cosmic::Renderer as iced::advanced::text::Renderer>::Paragraph;
-    type TextState = iced::advanced::widget::text::State<Paragraph>;
+    use iced::advanced::{Layout, mouse};
 
     let (mut runtime, _handle) = frame_cost::live_runtime(&[]);
     let notice = "This chat can attach only images (PNG, JPEG, GIF or WebP). Paste the contents of other files into your message instead.";
     runtime.composer_note = Some(notice.into());
     let renderer = crate::app::tests::headless_renderer();
-    let mut element = runtime.composer_note_view(None).unwrap();
-    let mut tree = Tree::new(element.as_widget());
-    let node = element.as_widget_mut().layout(
-        &mut tree,
-        &renderer,
-        &layout::Limits::new(iced::Size::ZERO, iced::Size::new(360.0, 800.0)),
-    );
+    let mut element = runtime.composer_note_view(None, true).unwrap();
+    let (tree, node) = laid_out(&mut element, &renderer, iced::Size::new(360.0, 800.0));
     // The note is a surface around a row of its icon, text and Dismiss.
     let surface = Layout::new(&node);
     let row = surface.children().next().unwrap();
     let row_bounds = row.bounds();
     let text = row.children().nth(1).unwrap().bounds();
-    fn paragraph(tree: &Tree) -> Option<&TextState> {
-        if tree.tag == iced::advanced::widget::tree::Tag::of::<TextState>() {
-            return Some(tree.state.downcast_ref::<TextState>());
-        }
-        tree.children.iter().find_map(paragraph)
-    }
-    let paragraph = paragraph(&tree).expect("the note's text");
+    let paragraph = text_paragraph(&tree).expect("the note's text");
     assert_eq!(paragraph.content(), notice);
     // The text widget's allocated width is clamped even without wrapping;
     // check the shaped content as well to catch text drawn past that width.
@@ -214,18 +317,8 @@ fn the_full_attachment_refusal_wraps_clear_of_dismiss_in_a_narrow_row() {
     let accessible = element
         .as_widget()
         .a11y_nodes(surface, &tree, mouse::Cursor::Unavailable);
-    let dismiss = accessible
-        .root()
-        .iter()
-        .chain(accessible.children())
-        .find(|node| {
-            node.node().role() == iced_accessibility::accesskit::Role::Button
-                && node.node().label() == Some("Dismiss")
-        })
-        .expect("the notice retains its dismiss button at narrow widths")
-        .node()
-        .bounds()
-        .unwrap();
+    let dismiss = button_bounds(&accessible, "Dismiss")
+        .expect("the notice retains its dismiss button at narrow widths");
     assert!((surface.bounds().width - 360.0).abs() < 0.1);
     assert!(
         text_bounds.x >= row_bounds.x
@@ -254,14 +347,6 @@ fn the_full_attachment_refusal_wraps_clear_of_dismiss_in_a_narrow_row() {
 #[test]
 fn a_copy_refusal_keeps_to_one_line_beside_its_control() {
     use iced::advanced::{Layout, layout, widget::Tree};
-    type Paragraph = <cosmic::Renderer as iced::advanced::text::Renderer>::Paragraph;
-    type TextState = iced::advanced::widget::text::State<Paragraph>;
-    fn paragraph(tree: &Tree) -> Option<&TextState> {
-        if tree.tag == iced::advanced::widget::tree::Tag::of::<TextState>() {
-            return Some(tree.state.downcast_ref::<TextState>());
-        }
-        tree.children.iter().find_map(paragraph)
-    }
 
     let (runtime, _handle) = frame_cost::live_runtime(&[]);
     let refusal = super::text_copy::CopyState::Refused(chat::TEXT_COPY_UNAVAILABLE.into());
@@ -289,7 +374,9 @@ fn a_copy_refusal_keeps_to_one_line_beside_its_control() {
         .nth(1)
         .expect("the refusal's slot")
         .bounds();
-    let shaped = paragraph(&tree).expect("the refusal's text").min_bounds();
+    let shaped = text_paragraph(&tree)
+        .expect("the refusal's text")
+        .min_bounds();
     assert!(
         row.height <= super::MESSAGE_ACTION_HEIGHT,
         "the refusal fits the action row: {row:?}, text {shaped:?}"
@@ -329,18 +416,7 @@ fn a_blocks_copy_refusal_leaves_its_copy_and_caption_room() {
         element
             .as_widget()
             .a11y_nodes(Layout::new(&node), &tree, mouse::Cursor::Unavailable);
-    let copy = accessible
-        .root()
-        .iter()
-        .chain(accessible.children())
-        .find(|node| {
-            node.node().role() == iced_accessibility::accesskit::Role::Button
-                && node.node().label() == Some("Copy again")
-        })
-        .expect("the block keeps its Copy")
-        .node()
-        .bounds()
-        .unwrap();
+    let copy = button_bounds(&accessible, "Copy again").expect("the block keeps its Copy");
     assert!(
         copy.x1 - copy.x0 >= 16.0 && copy.x1 <= f64::from(width) + 0.1,
         "the Copy keeps its size inside the block: {copy:?}"
@@ -481,8 +557,8 @@ fn saved_history_composer_offers_attachment_in_its_actions_without_enabling_send
 
 #[test]
 fn review_artifact_button_retains_exact_uri_and_rendered_origin_without_answering() {
-    use iced::advanced::{Layout, Shell, clipboard, layout, mouse, widget::Tree};
-    use iced::{Event, Point, Rectangle, Size};
+    use iced::advanced::{Layout, layout, mouse, widget::Tree};
+    use iced::{Point, Rectangle, Size};
     for (question, button_label, expected_uri) in [
         (
             "Compare tree-real-*.png and [Expanded](docs/tree%20expanded.png).",
@@ -519,6 +595,12 @@ fn review_artifact_button_retains_exact_uri_and_rendered_origin_without_answerin
             "Open artifact: Literal source",
             "file:///producing/worktree/literal%2A%3F%5Bone%5D.rs?revision=7:3#L12:3",
         ),
+        (
+            // Only the button label is shortened; the URI is unchanged.
+            "Compare tree-real-*.png and [Screenshot of the expanded tree after the collapsed rows were restored from the saved layout file](docs/tree.png).",
+            "Open artifact: Screenshot of the expanded tree after the collapsed rows were restored from the…",
+            "docs/tree.png",
+        ),
     ] {
         let request = chat::Request {
             kind: chat::RequestKind::Question,
@@ -533,6 +615,7 @@ fn review_artifact_button_retains_exact_uri_and_rendered_origin_without_answerin
                 multiple: false,
                 secret: false,
                 initial: String::new(),
+                choices_only: false,
             }],
             actions: vec![],
         };
@@ -542,9 +625,15 @@ fn review_artifact_button_retains_exact_uri_and_rendered_origin_without_answerin
             generation: 17,
         };
         let document = Some(PathBuf::from("/producing/worktree/.chat"));
-        let mut element =
-            request_view(target, &request, &answers, true, RequestSurface::Transcript)
-                .map(move |message| capture_document_link(message, target, &document));
+        let mut element = request_view(
+            target,
+            &request,
+            &answers,
+            None,
+            true,
+            RequestSurface::Transcript,
+        )
+        .map(move |message| capture_document_link(message, target, &document));
         let renderer = crate::app::tests::headless_renderer();
         let mut tree = Tree::new(element.as_widget());
         let viewport = Rectangle::with_size(Size::new(520.0, 1000.0));
@@ -557,10 +646,7 @@ fn review_artifact_button_retains_exact_uri_and_rendered_origin_without_answerin
             element
                 .as_widget()
                 .a11y_nodes(Layout::new(&node), &tree, mouse::Cursor::Unavailable);
-        let buttons: Vec<_> = accessible
-            .root()
-            .iter()
-            .chain(accessible.children())
+        let buttons: Vec<_> = a11y_nodes(&accessible)
             .filter(|node| {
                 node.node().role() == iced_accessibility::accesskit::Role::Button
                     && node
@@ -581,21 +667,15 @@ fn review_artifact_button_retains_exact_uri_and_rendered_origin_without_answerin
             ((bounds.y0 + bounds.y1) / 2.0) as f32,
         ));
         let mut messages = Vec::new();
-        for event in [
-            mouse::Event::ButtonPressed(mouse::Button::Left),
-            mouse::Event::ButtonReleased(mouse::Button::Left),
-        ] {
-            element.as_widget_mut().update(
-                &mut tree,
-                &Event::Mouse(event),
-                Layout::new(&node),
-                cursor,
-                &renderer,
-                &mut clipboard::Null,
-                &mut Shell::new(&mut messages),
-                &viewport,
-            );
-        }
+        click(
+            &mut element,
+            &mut tree,
+            Layout::new(&node),
+            &renderer,
+            cursor,
+            &viewport,
+            &mut messages,
+        );
         assert!(
             matches!(messages.as_slice(), [Message::ChatUi(Action::OpenDocumentFrom(found, Some(origin), uri))]
             if *found == target && origin == Path::new("/producing/worktree/.chat") && uri == expected_uri)
@@ -637,21 +717,82 @@ fn recorded_message_timestamp_format_uses_message_metadata() {
 }
 
 #[test]
-fn recorded_timestamp_changes_refresh_retained_footer_without_heartbeat_churn() {
-    use iced::advanced::{
-        Layout, layout,
-        widget::{Operation, Tree},
-    };
+fn a_question_offers_a_box_to_type_in_only_where_the_agent_takes_typed_text() {
+    use iced::advanced::widget::{Operation, operation::TextInput};
     #[derive(Default)]
-    struct Texts(Vec<String>);
-    impl Operation for Texts {
+    struct Inputs(Vec<String>);
+    impl Operation for Inputs {
         fn traverse(&mut self, visit: &mut dyn FnMut(&mut dyn Operation)) {
             visit(self);
         }
-        fn text(&mut self, _: Option<&widget::Id>, _: iced::Rectangle, text: &str) {
-            self.0.push(text.to_owned());
+        fn text_input(
+            &mut self,
+            id: Option<&widget::Id>,
+            _: iced::Rectangle,
+            _: &mut dyn TextInput,
+        ) {
+            self.0.push(format!("{id:?}"));
         }
     }
+    let choice = |id: &str| chat::Choice {
+        id: id.into(),
+        label: id.into(),
+        description: String::new(),
+    };
+    let field = |id: &str, choices: Vec<chat::Choice>, choices_only: bool| chat::Field {
+        id: id.into(),
+        label: id.into(),
+        description: String::new(),
+        choices,
+        multiple: false,
+        secret: false,
+        initial: String::new(),
+        choices_only,
+    };
+    let request = chat::Request {
+        kind: chat::RequestKind::Question,
+        id: "ask".into(),
+        title: "Questions".into(),
+        description: String::new(),
+        fields: vec![
+            field("closed", vec![choice("warm"), choice("dry")], true),
+            field("open", vec![choice("green"), choice("red")], false),
+            // A field with nothing to choose takes text whatever it says.
+            field("plain", vec![], true),
+        ],
+        actions: vec![choice("accept")],
+    };
+    let answers = Answers::new();
+    let target = Target {
+        card: CardId::new(),
+        generation: 1,
+    };
+    let mut element = request_view(
+        target,
+        &request,
+        &answers,
+        None,
+        true,
+        RequestSurface::Transcript,
+    );
+    let renderer = crate::app::tests::headless_renderer();
+    let (mut tree, node) = laid_out(&mut element, &renderer, iced::Size::new(520.0, 1000.0));
+    let inputs = operated(&mut element, &mut tree, &node, &renderer, Inputs::default());
+    let typed_into: Vec<&str> = ["closed", "open", "plain"]
+        .into_iter()
+        .filter(|field| {
+            inputs
+                .0
+                .iter()
+                .any(|id| id.contains(&format!(".ask.{field}")))
+        })
+        .collect();
+    assert_eq!(typed_into, ["open", "plain"], "{:?}", inputs.0);
+}
+
+#[test]
+fn recorded_timestamp_changes_refresh_retained_footer_without_heartbeat_churn() {
+    use iced::advanced::{layout, widget::Tree};
     let at = 1_700_000_000_000;
     let item = chat::Item {
         id: "dated-retained-answer".into(),
@@ -665,6 +806,7 @@ fn recorded_timestamp_changes_refresh_retained_footer_without_heartbeat_churn() 
         },
     };
     let (mut runtime, handle) = frame_cost::live_runtime(&[item]);
+    let copy = runtime.row_target(&runtime.snapshot.items[0]);
     let mut before = runtime.turn_fingerprint(&runtime.turns[0], false);
     let revision = runtime.cache["dated-retained-answer"].revision;
     let renderer = crate::app::tests::headless_renderer();
@@ -677,10 +819,7 @@ fn recorded_timestamp_changes_refresh_retained_footer_without_heartbeat_churn() 
             &renderer,
             &layout::Limits::new(iced::Size::ZERO, iced::Size::new(600.0, 1000.0)),
         );
-        let mut texts = Texts::default();
-        element
-            .as_widget_mut()
-            .operate(tree, Layout::new(&node), &renderer, &mut texts);
+        let texts = operated(&mut element, tree, &node, &renderer, Texts::default());
         texts.0
     };
     let initial = runtime.cache["dated-retained-answer"]
@@ -702,6 +841,14 @@ fn recorded_timestamp_changes_refresh_retained_footer_without_heartbeat_churn() 
         handle.publish_delta_snapshot_for_test(snapshot);
         runtime.refresh();
         preparation::drain_fixture(&mut runtime);
+        assert!(Arc::ptr_eq(
+            runtime.action_item(&copy).expect("retained Copy owner"),
+            &runtime.snapshot.items[0],
+        ));
+        assert_eq!(
+            runtime.inline_copy_text(&copy, CopyPart::Text).as_deref(),
+            Some("Finished answer"),
+        );
         assert_eq!(
             runtime.cache["dated-retained-answer"].revision, revision,
             "unchanged message body keeps prepared cache"
@@ -738,20 +885,7 @@ fn recorded_timestamp_changes_refresh_retained_footer_without_heartbeat_churn() 
 
 #[test]
 fn recorded_timestamps_reach_parent_child_and_rebuilt_message_copy_footers() {
-    use iced::advanced::{
-        Layout, Shell, clipboard, layout,
-        widget::{Operation, Tree},
-    };
-    #[derive(Default)]
-    struct Texts(Vec<(String, iced::Rectangle)>);
-    impl Operation for Texts {
-        fn traverse(&mut self, visit: &mut dyn FnMut(&mut dyn Operation)) {
-            visit(self);
-        }
-        fn text(&mut self, _: Option<&widget::Id>, bounds: iced::Rectangle, text: &str) {
-            self.0.push((text.to_owned(), bounds));
-        }
-    }
+    use iced::advanced::{Layout, layout};
     let at = 1_700_000_000_000;
     let parent = chat::Item {
         id: "dated-prompt".into(),
@@ -811,7 +945,7 @@ fn recorded_timestamps_reach_parent_child_and_rebuilt_message_copy_footers() {
         let before = runtime.snapshot.clone();
         // Actual disclosure actions rebuild the cache without any new
         // provider publication. The recorded label stays available.
-        drop(app.handle_chat_ui(Action::Toggle(target, item.id.clone())));
+        drop(app.handle_chat_ui(Action::Toggle(target, item.id.clone().into())));
         let runtime = app.chat_runtime_mut(target).unwrap();
         assert!(Arc::ptr_eq(&before, &runtime.snapshot));
         assert_eq!(
@@ -819,16 +953,14 @@ fn recorded_timestamps_reach_parent_child_and_rebuilt_message_copy_footers() {
             Some(&expected)
         );
         let mut footer = runtime.message_copy(item);
-        let mut tree = Tree::new(footer.as_widget());
-        let node = footer.as_widget_mut().layout(
+        let (mut tree, node) = laid_out(&mut footer, &renderer, iced::Size::new(600.0, 100.0));
+        let texts = operated(
+            &mut footer,
             &mut tree,
+            &node,
             &renderer,
-            &layout::Limits::new(iced::Size::ZERO, iced::Size::new(600.0, 100.0)),
+            PlacedTexts::default(),
         );
-        let mut texts = Texts::default();
-        footer
-            .as_widget_mut()
-            .operate(&mut tree, Layout::new(&node), &renderer, &mut texts);
         let (_, stamp_bounds) = texts
             .0
             .iter()
@@ -839,10 +971,7 @@ fn recorded_timestamps_reach_parent_child_and_rebuilt_message_copy_footers() {
             &tree,
             iced::mouse::Cursor::Unavailable,
         );
-        let copy = accessible
-            .root()
-            .iter()
-            .chain(accessible.children())
+        let copy = a11y_nodes(&accessible)
             .find(|node| {
                 node.node().role() == iced_accessibility::accesskit::Role::Button
                     && node.node().label() == Some("Copy this message")
@@ -853,31 +982,26 @@ fn recorded_timestamps_reach_parent_child_and_rebuilt_message_copy_footers() {
             stamp_bounds.x >= bounds.x1 as f32,
             "timestamp follows Copy in the same footer"
         );
-        let cursor = iced::Point::new(
-            ((bounds.x0 + bounds.x1) / 2.0) as f32,
-            ((bounds.y0 + bounds.y1) / 2.0) as f32,
-        );
+        let cursor = centre(bounds);
         let viewport = iced::Rectangle::with_size(iced::Size::new(600.0, 100.0));
         let mut messages = Vec::new();
-        for button in [
-            iced::mouse::Event::ButtonPressed(iced::mouse::Button::Left),
-            iced::mouse::Event::ButtonReleased(iced::mouse::Button::Left),
-        ] {
-            footer.as_widget_mut().update(
-                &mut tree,
-                &iced::Event::Mouse(button),
-                Layout::new(&node),
-                iced::mouse::Cursor::Available(cursor),
-                &renderer,
-                &mut clipboard::Null,
-                &mut Shell::new(&mut messages),
-                &viewport,
-            );
-        }
-        assert_eq!(messages.len(), 1);
-        assert!(
-            matches!(&messages[0], Message::ChatUi(Action::Copy(target, id, CopyPart::Text) | Action::CopyMessage(target, id, _)) if *target == runtime.target && id == &item.id)
+        click(
+            &mut footer,
+            &mut tree,
+            Layout::new(&node),
+            &renderer,
+            iced::mouse::Cursor::Available(cursor),
+            &viewport,
+            &mut messages,
         );
+        assert_eq!(messages.len(), 1);
+        assert!(match &messages[0] {
+            Message::ChatUi(Action::Copy(target, row, CopyPart::Text)) =>
+                *target == runtime.target && row.id == item.id,
+            Message::ChatUi(Action::CopyMessage(target, row, _)) =>
+                *target == runtime.target && row.id == item.id,
+            _ => false,
+        });
         drop(footer);
         if child_selected {
             let revision = app.chat_runtime_mut(target).unwrap().child_cache[&item.id].revision;
@@ -911,12 +1035,12 @@ fn recorded_timestamps_reach_parent_child_and_rebuilt_message_copy_footers() {
                     &renderer,
                     &layout::Limits::new(iced::Size::ZERO, iced::Size::new(600.0, 100.0)),
                 );
-                let mut texts = Texts::default();
-                footer.as_widget_mut().operate(
+                let texts = operated(
+                    &mut footer,
                     &mut tree,
-                    Layout::new(&node),
+                    &node,
                     &renderer,
-                    &mut texts,
+                    PlacedTexts::default(),
                 );
                 if let Some(label) = &label {
                     assert!(
@@ -948,30 +1072,6 @@ fn recorded_timestamps_reach_parent_child_and_rebuilt_message_copy_footers() {
 
 #[test]
 fn recorded_selected_child_actions_preserve_disclosure_of_colliding_parent() {
-    use iced::advanced::{
-        Layout, layout,
-        widget::{Operation, Tree},
-    };
-    #[derive(Default)]
-    struct Texts(Vec<String>);
-    impl Operation for Texts {
-        fn traverse(&mut self, visit: &mut dyn FnMut(&mut dyn Operation)) {
-            visit(self);
-        }
-        fn text(&mut self, _: Option<&widget::Id>, _: iced::Rectangle, text: &str) {
-            self.0.push(text.to_owned());
-        }
-        fn custom(
-            &mut self,
-            _: Option<&widget::Id>,
-            _: iced::Rectangle,
-            state: &mut dyn std::any::Any,
-        ) {
-            if let Some(prose) = state.downcast_mut::<selectable_prose::State>() {
-                self.0.push(prose.plain.to_string());
-            }
-        }
-    }
     let parent = chat::Item {
         id: "shared-thought".into(),
         role: chat::Role::Assistant,
@@ -1020,16 +1120,14 @@ fn recorded_selected_child_actions_preserve_disclosure_of_colliding_parent() {
             turn::Slot::Thinking,
             settings,
         );
-        let mut tree = Tree::new(element.as_widget());
-        let node = element.as_widget_mut().layout(
+        let (mut tree, node) = laid_out(&mut element, &renderer, iced::Size::new(600.0, 1000.0));
+        let texts = operated(
+            &mut element,
             &mut tree,
+            &node,
             &renderer,
-            &layout::Limits::new(iced::Size::ZERO, iced::Size::new(600.0, 1000.0)),
+            TextsAndProse::default(),
         );
-        let mut texts = Texts::default();
-        element
-            .as_widget_mut()
-            .operate(&mut tree, Layout::new(&node), &renderer, &mut texts);
         texts.0.join(" ")
     };
     assert!(!inspect(app.chat_runtime_mut(target).unwrap()).contains("Distinct parent reasoning"));
@@ -1038,7 +1136,11 @@ fn recorded_selected_child_actions_preserve_disclosure_of_colliding_parent() {
     drop(app.handle_chat_ui(Action::SelectSubagent(target, Some("native-child".into()))));
     preparation::drain_fixture(app.chat_runtime_mut(target).unwrap());
     drop(app.handle_chat_ui(Action::Toggle(target, "shared-thought".into())));
-    drop(app.handle_chat_ui(Action::Unfold(target, "shared-thought#output".into())));
+    drop(app.handle_chat_ui(Action::Unfold(
+        target,
+        "shared-thought".into(),
+        "output".into(),
+    )));
     assert!(inspect(app.chat_runtime_mut(target).unwrap()).contains("Distinct child reasoning"));
     drop(app.handle_chat_ui(Action::SelectSubagent(target, None)));
     preparation::drain_fixture(app.chat_runtime_mut(target).unwrap());
@@ -1048,7 +1150,11 @@ fn recorded_selected_child_actions_preserve_disclosure_of_colliding_parent() {
     assert!(!runtime.part_unfolded("shared-thought#output"));
     assert!(!inspect(runtime).contains("Distinct parent reasoning"));
     drop(app.handle_chat_ui(Action::Toggle(target, "shared-thought".into())));
-    drop(app.handle_chat_ui(Action::Unfold(target, "shared-thought#output".into())));
+    drop(app.handle_chat_ui(Action::Unfold(
+        target,
+        "shared-thought".into(),
+        "output".into(),
+    )));
     assert!(inspect(app.chat_runtime_mut(target).unwrap()).contains("Distinct parent reasoning"));
     drop(app.handle_chat_ui(Action::SelectSubagent(target, Some("native-child".into()))));
     preparation::drain_fixture(app.chat_runtime_mut(target).unwrap());
@@ -1057,7 +1163,11 @@ fn recorded_selected_child_actions_preserve_disclosure_of_colliding_parent() {
     assert!(runtime.part_unfolded("shared-thought#output"));
     assert!(inspect(runtime).contains("Distinct child reasoning"));
     drop(app.handle_chat_ui(Action::Toggle(target, "shared-thought".into())));
-    drop(app.handle_chat_ui(Action::Unfold(target, "shared-thought#output".into())));
+    drop(app.handle_chat_ui(Action::Unfold(
+        target,
+        "shared-thought".into(),
+        "output".into(),
+    )));
     drop(app.handle_chat_ui(Action::SelectSubagent(target, None)));
     preparation::drain_fixture(app.chat_runtime_mut(target).unwrap());
     let runtime = app.chat_runtime_mut(target).unwrap();
@@ -1068,20 +1178,7 @@ fn recorded_selected_child_actions_preserve_disclosure_of_colliding_parent() {
 
 #[test]
 fn recorded_tool_timestamp_reserves_footer_space_at_narrow_and_wide_widths() {
-    use iced::advanced::{
-        Layout, Shell, clipboard, layout,
-        widget::{Operation, Tree},
-    };
-    #[derive(Default)]
-    struct Texts(Vec<(String, iced::Rectangle)>);
-    impl Operation for Texts {
-        fn traverse(&mut self, visit: &mut dyn FnMut(&mut dyn Operation)) {
-            visit(self);
-        }
-        fn text(&mut self, _: Option<&widget::Id>, bounds: iced::Rectangle, text: &str) {
-            self.0.push((text.to_owned(), bounds));
-        }
-    }
+    use iced::advanced::{Layout, Shell, clipboard, layout, widget::Tree};
     let item = chat::Item {
         id: "dated-tool-command".into(),
         role: chat::Role::Assistant,
@@ -1121,7 +1218,7 @@ fn recorded_tool_timestamp_reserves_footer_space_at_narrow_and_wide_widths() {
             .layout(&mut tree, &renderer, &limits);
         let layout = Layout::new(&node);
         let header = layout.children().next().unwrap().bounds();
-        let mut texts = Texts::default();
+        let mut texts = PlacedTexts::default();
         element
             .as_widget_mut()
             .operate(&mut tree, layout, &renderer, &mut texts);
@@ -1135,10 +1232,7 @@ fn recorded_tool_timestamp_reserves_footer_space_at_narrow_and_wide_widths() {
             element
                 .as_widget()
                 .a11y_nodes(layout, &tree, iced::mouse::Cursor::Unavailable);
-        let copy = accessible
-            .root()
-            .iter()
-            .chain(accessible.children())
+        let copy = a11y_nodes(&accessible)
             .find(|node| {
                 node.node().role() == iced_accessibility::accesskit::Role::Button
                     && node.node().label() == Some("Copy this message")
@@ -1159,10 +1253,7 @@ fn recorded_tool_timestamp_reserves_footer_space_at_narrow_and_wide_widths() {
         assert!(stamp_bounds.x + stamp_bounds.width <= width + 0.1);
         assert!(copy.x0 >= 0.0 && copy.x1 <= f64::from(width) + 0.1);
         assert!(stamp_bounds.y + stamp_bounds.height <= node.size().height + 0.1);
-        let cursor = iced::Point::new(
-            ((copy.x0 + copy.x1) / 2.0) as f32,
-            ((copy.y0 + copy.y1) / 2.0) as f32,
-        );
+        let cursor = centre(copy);
         let viewport = iced::Rectangle::with_size(iced::Size::new(width, 1000.0));
         let mut messages = Vec::new();
         element.as_widget_mut().update(
@@ -1175,25 +1266,23 @@ fn recorded_tool_timestamp_reserves_footer_space_at_narrow_and_wide_widths() {
             &mut Shell::new(&mut messages),
             &viewport,
         );
-        for button in [
-            iced::mouse::Event::ButtonPressed(iced::mouse::Button::Left),
-            iced::mouse::Event::ButtonReleased(iced::mouse::Button::Left),
-        ] {
-            element.as_widget_mut().update(
-                &mut tree,
-                &iced::Event::Mouse(button),
-                layout,
-                iced::mouse::Cursor::Available(cursor),
-                &renderer,
-                &mut clipboard::Null,
-                &mut Shell::new(&mut messages),
-                &viewport,
-            );
-        }
-        assert_eq!(messages.len(), 1);
-        assert!(
-            matches!(&messages[0], Message::ChatUi(Action::Copy(target, id, CopyPart::Text) | Action::CopyMessage(target, id, _)) if *target == runtime.target && id == &item.id)
+        click(
+            &mut element,
+            &mut tree,
+            layout,
+            &renderer,
+            iced::mouse::Cursor::Available(cursor),
+            &viewport,
+            &mut messages,
         );
+        assert_eq!(messages.len(), 1);
+        assert!(match &messages[0] {
+            Message::ChatUi(Action::Copy(target, row, CopyPart::Text)) =>
+                *target == runtime.target && row.id == item.id,
+            Message::ChatUi(Action::CopyMessage(target, row, _)) =>
+                *target == runtime.target && row.id == item.id,
+            _ => false,
+        });
         let after = element
             .as_widget_mut()
             .layout(&mut tree, &renderer, &limits);
@@ -1342,31 +1431,22 @@ fn assistant_activity_uses_action_footer_as_separation_without_hover_reflow() {
             .unwrap()
             .summary
             .clone();
-        let mut element = runtime.view(
-            None,
-            false,
-            true,
-            &shortcuts,
-            width,
-            0.0,
-            Place { branch: None },
-            true,
-            None,
-            Vec::new(),
-            true,
-        );
+        let mut element = view_with(&runtime, &shortcuts, width);
         let mut tree = Tree::new(&element);
         let limits = layout::Limits::new(iced::Size::ZERO, iced::Size::new(width, 1000.0));
         let node = element
             .as_widget_mut()
             .layout(&mut tree, &renderer, &limits);
-        let mut probe = Probe {
-            summary: summary.clone(),
-            bounds: Default::default(),
-        };
-        element
-            .as_widget_mut()
-            .operate(&mut tree, Layout::new(&node), &renderer, &mut probe);
+        let probe = operated(
+            &mut element,
+            &mut tree,
+            &node,
+            &renderer,
+            Probe {
+                summary: summary.clone(),
+                bounds: Default::default(),
+            },
+        );
         let before = probe.bounds["Before activity."];
         let activity = probe.bounds["activity"];
         let after = probe.bounds["After activity."];
@@ -1402,13 +1482,16 @@ fn assistant_activity_uses_action_footer_as_separation_without_hover_reflow() {
         let node = element
             .as_widget_mut()
             .layout(&mut tree, &renderer, &limits);
-        let mut hovered = Probe {
-            summary,
-            bounds: Default::default(),
-        };
-        element
-            .as_widget_mut()
-            .operate(&mut tree, Layout::new(&node), &renderer, &mut hovered);
+        let hovered = operated(
+            &mut element,
+            &mut tree,
+            &node,
+            &renderer,
+            Probe {
+                summary,
+                bounds: Default::default(),
+            },
+        );
         assert_eq!(
             hovered.bounds, probe.bounds,
             "hover controls must not move neighboring messages"
@@ -1518,7 +1601,10 @@ fn conversation_footer_requires_completion_evidence_and_tracks_delegated_waiting
         Some(Icon::AgentWorking)
     );
     Arc::make_mut(&mut runtime.snapshot).waiting = true;
-    assert_eq!(runtime.conversation_status(false).1, "Waiting for you");
+    assert_eq!(
+        runtime.conversation_status(false).1,
+        "Waiting for your input"
+    );
     let snapshot = Arc::make_mut(&mut runtime.snapshot);
     snapshot.waiting = false;
     snapshot.busy = false;
@@ -1641,10 +1727,7 @@ fn status_failure_button_opens_the_exact_transcript_and_multiple_failures_open_a
         &mut renderer,
     );
     let nodes = ui.a11y_nodes(iced::mouse::Cursor::Unavailable);
-    let bounds = nodes
-        .root()
-        .iter()
-        .chain(nodes.children())
+    let bounds = a11y_nodes(&nodes)
         .find(|node| node.node().label() == Some("Open failed subagent: Check restart safety"))
         .and_then(|node| node.node().bounds())
         .expect("an actionable named failure");
@@ -1703,19 +1786,13 @@ fn status_failure_button_opens_the_exact_transcript_and_multiple_failures_open_a
 
 #[test]
 fn long_activity_remains_one_line_in_a_narrow_pane() {
-    use iced::advanced::{layout, widget::Tree};
     let renderer = crate::app::tests::headless_renderer();
     let mut row = activity_row(
         Some(Icon::AgentWorking),
         "7 subagents working\n1 waiting on background work · ".repeat(20),
         None,
     );
-    let mut tree = Tree::new(row.as_widget());
-    let node = row.as_widget_mut().layout(
-        &mut tree,
-        &renderer,
-        &layout::Limits::new(iced::Size::ZERO, iced::Size::new(240.0, 200.0)),
-    );
+    let (_, node) = laid_out(&mut row, &renderer, iced::Size::new(240.0, 200.0));
     assert_eq!(node.size().width, 240.0);
     assert!(
         node.size().height < 30.0,
@@ -1912,24 +1989,13 @@ fn a_working_turn_shows_one_activity_indicator_on_its_newest_live_row() {
         use iced::advanced::Layout;
         let renderer = crate::app::tests::headless_renderer();
         let mut element = runtime.closing_row(Icon::AgentWorking, "Thinking".into(), None, None);
-        let mut tree = Tree::new(element.as_widget());
-        let node = element.as_widget_mut().layout(
-            &mut tree,
-            &renderer,
-            &layout::Limits::new(iced::Size::ZERO, iced::Size::new(400.0, 200.0)),
-        );
+        let (tree, node) = laid_out(&mut element, &renderer, iced::Size::new(400.0, 200.0));
         let accessible = element.as_widget().a11y_nodes(
             Layout::new(&node),
             &tree,
             iced::mouse::Cursor::Unavailable,
         );
-        assert!(
-            accessible
-                .root()
-                .iter()
-                .chain(accessible.children())
-                .any(|node| node.node().label() == Some("Thinking"))
-        );
+        assert!(a11y_nodes(&accessible).any(|node| node.node().label() == Some("Thinking")));
     }
 
     // A closing line that says more than the row keeps its words.
@@ -2347,33 +2413,39 @@ fn an_agent_on_its_background_work_is_reported_without_asking_for_the_user() {
 }
 
 #[test]
-fn native_child_identity_uses_its_reported_model_and_waiting_state() {
+fn a_child_tab_describes_its_reported_model_and_waiting_state() {
     let (mut runtime, _handle) = frame_cost::live_runtime(&[]);
     Arc::make_mut(&mut runtime.snapshot).selected_model = Some("parent-model".into());
     let mut child = native_child_fixture();
-    let unknown = runtime.native_child_identity(&child);
-    // An unreported model is left out, not said to be missing.
-    assert!(unknown.contains(" · Claude subagent · Task: "), "{unknown}");
+    let describe = |runtime: &Runtime, child: &chat::Subagent| {
+        runtime.child_description(child, &runtime.child_label(child, 80))
+    };
+    let unknown = describe(&runtime, &child);
+    // An unreported model is left out, not said to be missing, and every
+    // subagent of a Claude chat is Claude's, so that goes unsaid.
+    assert!(!unknown.contains("Model"), "{unknown}");
+    assert!(!unknown.contains("Claude"), "{unknown}");
+    assert!(unknown.contains(" · Task: "), "{unknown}");
     assert!(!unknown.contains("native"), "{unknown}");
     assert!(!unknown.contains("parent-model"));
     child.model = Some("child-model".into());
     child.waiting = true;
-    child.detail = "Waiting for your approval".into();
-    let known = runtime.native_child_identity(&child);
-    assert!(known.contains("child-model"));
+    child.detail = "Waiting for your permission".into();
+    let known = describe(&runtime, &child);
+    assert!(known.contains(" · Model: child-model"), "{known}");
     assert!(known.contains("Waiting for you"));
-    assert!(known.contains("Waiting for your approval"));
+    assert!(known.contains("Waiting for your permission"));
     // A provider's raw error payload is summarized, not quoted.
     child.detail =
         r#"{"message":"You've hit your limit · resets 1:30pm","type":"rate_limit_error"}"#.into();
-    let limited = runtime.native_child_identity(&child);
+    let limited = describe(&runtime, &child);
     assert!(limited.contains("Claude usage limit reached · resets 1:30pm"));
     assert!(!limited.contains("rate_limit_error"));
     // A finished child's own report is quoted, never read as a failure.
     child.waiting = false;
     child.status = chat::ToolStatus::Succeeded;
     child.detail = "psql gave connection refused until postgres started".into();
-    let report = runtime.native_child_identity(&child);
+    let report = describe(&runtime, &child);
     assert!(report.contains("psql gave connection refused"));
     assert!(!report.contains("connection was interrupted"));
     child.status = chat::ToolStatus::Succeeded;
@@ -2386,17 +2458,7 @@ fn native_child_identity_uses_its_reported_model_and_waiting_state() {
 fn a_child_on_a_usage_limit_says_so_without_the_conversation_waiting_on_the_reader() {
     let (mut runtime, _handle) = frame_cost::live_runtime(&[]);
     let limit = "Claude: rate_limit\nYou've hit your weekly limit · resets Nov 23, 9am";
-    let mut error = chat::Item {
-        id: "claude-limit:0".into(),
-        role: chat::Role::Assistant,
-        at: None,
-        started_at: None,
-        content: ItemContent::Text {
-            text: limit.into(),
-            thinking: false,
-            phase: chat::Phase::Final,
-        },
-    };
+    let mut error = said("claude-limit:0", chat::Role::Assistant, limit);
     assert!(chat::failure::mark_provider_error(
         runtime.session.launch.provider,
         &mut error
@@ -2413,7 +2475,11 @@ fn a_child_on_a_usage_limit_says_so_without_the_conversation_waiting_on_the_read
         runtime.timeline_activity(false, Some(&child)),
         Some((Icon::AgentWorking, summary.clone()))
     );
-    assert!(runtime.native_child_identity(&child).contains(&summary));
+    assert!(
+        runtime
+            .child_description(&child, &runtime.child_label(&child, 80))
+            .contains(&summary)
+    );
     assert_eq!(
         runtime.snapshot.activity(),
         crate::agent::ActivityState::Working
@@ -2427,19 +2493,7 @@ fn a_child_on_a_usage_limit_says_so_without_the_conversation_waiting_on_the_read
 fn cold_child_find_acceptance_changes_retained_revision_without_another_query_edit() {
     use iced::advanced::{layout, widget::Tree};
     use iced::futures::StreamExt;
-    let item = |id: &str, text: String| {
-        Arc::new(chat::Item {
-            id: id.into(),
-            role: chat::Role::Assistant,
-            content: ItemContent::Text {
-                text,
-                thinking: false,
-                phase: chat::Phase::Final,
-            },
-            at: None,
-            started_at: None,
-        })
-    };
+    let item = |id: &str, text: String| Arc::new(said(id, chat::Role::Assistant, text));
     let (runtime, handle) = frame_cost::live_runtime(&[]);
     let target = runtime.target;
     let mut app = crate::app::tests::context_inspector_test_app(false);
@@ -2483,23 +2537,10 @@ fn cold_child_find_acceptance_changes_retained_revision_without_another_query_ed
         "raw worker has not published the shared Pattern"
     );
     let renderer = crate::app::tests::headless_renderer();
-    let shortcuts = crate::settings::KeyboardShortcuts::default();
     let mut tree = Tree::empty();
     let render = |app: &mut Cagents, tree: &mut Tree| {
         let runtime = app.chat_runtime_mut(target).unwrap();
-        let mut element = runtime.view(
-            None,
-            false,
-            true,
-            &shortcuts,
-            600.0,
-            0.0,
-            Place { branch: None },
-            true,
-            None,
-            vec![],
-            true,
-        );
+        let mut element = view_at(runtime, 600.0);
         tree.diff(&mut element);
         element.as_widget_mut().layout(
             tree,
@@ -2648,21 +2689,11 @@ fn cold_child_find_acceptance_changes_retained_revision_without_another_query_ed
 #[test]
 fn selected_child_find_navigation_resolves_real_scoped_widget_anchors() {
     use iced::advanced::{
-        Layout, layout,
-        widget::{Operation, Tree, operation::Outcome},
+        Layout,
+        widget::{Operation, operation::Outcome},
     };
     use iced::futures::StreamExt;
-    let item = |id: &str, text: &str| chat::Item {
-        id: id.into(),
-        role: chat::Role::Assistant,
-        content: ItemContent::Text {
-            text: text.into(),
-            thinking: false,
-            phase: chat::Phase::Final,
-        },
-        at: None,
-        started_at: None,
-    };
+    let item = |id: &str, text: &str| said(id, chat::Role::Assistant, text);
     let (runtime, handle) = frame_cost::live_runtime(&[item("bc", "parent needle")]);
     let target = runtime.target;
     let mut app = crate::app::tests::context_inspector_test_app(false);
@@ -2685,7 +2716,6 @@ fn selected_child_find_navigation_resolves_real_scoped_widget_anchors() {
         .enable_all()
         .build()
         .unwrap();
-    let shortcuts = crate::settings::KeyboardShortcuts::default();
     let mut previous_anchor = None;
     for (child, item, framed) in [("a", "bc", "1:abc"), ("ab", "c", "2:abc")] {
         drop(app.handle_chat_ui(Action::SelectSubagent(target, Some(child.into()))));
@@ -2701,25 +2731,8 @@ fn selected_child_find_navigation_resolves_real_scoped_widget_anchors() {
             "opaque child/item boundaries must be unambiguous"
         );
         previous_anchor = Some(expected.clone());
-        let mut element = runtime.view(
-            None,
-            false,
-            true,
-            &shortcuts,
-            600.0,
-            0.0,
-            Place { branch: None },
-            true,
-            None,
-            vec![],
-            true,
-        );
-        let mut tree = Tree::new(element.as_widget());
-        let node = element.as_widget_mut().layout(
-            &mut tree,
-            &renderer,
-            &layout::Limits::new(iced::Size::ZERO, iced::Size::new(600.0, 800.0)),
-        );
+        let mut element = view_at(runtime, 600.0);
+        let (mut tree, node) = laid_out(&mut element, &renderer, iced::Size::new(600.0, 800.0));
         struct Anchors {
             expected: iced::advanced::widget::Id,
             count: usize,
@@ -2742,10 +2755,13 @@ fn selected_child_find_navigation_resolves_real_scoped_widget_anchors() {
                 self.count += usize::from(id == Some(&self.expected));
             }
         }
-        let mut anchors = Anchors { expected, count: 0 };
-        element
-            .as_widget_mut()
-            .operate(&mut tree, Layout::new(&node), &renderer, &mut anchors);
+        let anchors = operated(
+            &mut element,
+            &mut tree,
+            &node,
+            &renderer,
+            Anchors { expected, count: 0 },
+        );
         assert_eq!(
             anchors.count, 1,
             "actual selected child widget owns its Find anchor"
@@ -2912,19 +2928,7 @@ fn drive_deep_find(append_target: bool) {
         runtime: &'a Runtime,
         shortcuts: &'a crate::settings::KeyboardShortcuts,
     ) -> Element<'a, Message> {
-        runtime.view(
-            None,
-            false,
-            true,
-            shortcuts,
-            600.0,
-            0.0,
-            Place { branch: None },
-            true,
-            None,
-            vec![],
-            true,
-        )
+        view_with(runtime, shortcuts, 600.0)
     }
     fn push(streams: &mut Vec<BoxStream<'static, Effect>>, task: Task<Message>) {
         if let Some(stream) = iced::runtime::task::into_stream(task) {
@@ -3190,18 +3194,21 @@ fn drive_deep_find(append_target: bool) {
                 &mut Shell::new(&mut messages),
                 &viewport,
             );
-            let mut visible = Visible {
-                identity,
-                byte,
-                translation: iced::Vector::ZERO,
-                pending: None,
-                clips: Vec::new(),
-                found: false,
-                sample: None,
-            };
-            element
-                .as_widget_mut()
-                .operate(&mut tree, Layout::new(&node), &renderer, &mut visible);
+            let visible = operated(
+                &mut element,
+                &mut tree,
+                &node,
+                &renderer,
+                Visible {
+                    identity,
+                    byte,
+                    translation: iced::Vector::ZERO,
+                    pending: None,
+                    clips: Vec::new(),
+                    found: false,
+                    sample: None,
+                },
+            );
             let pending = runtime.find_navigation.pending();
             if visible.sample.is_some() {
                 last_geometry = visible.sample;
@@ -3413,20 +3420,13 @@ fn drive_deep_find(append_target: bool) {
 
 #[test]
 fn find_reveals_long_prompts_and_restores_disclosures_in_each_transcript() {
-    use iced::advanced::{
-        Layout, layout,
-        widget::{Operation, Tree},
-    };
-    let prompt = |suffix: &str| chat::Item {
-        id: "same#opaque-id".into(),
-        role: chat::Role::User,
-        content: ItemContent::Text {
-            text: format!("{}{suffix}", "A long prompt line.\n".repeat(128)),
-            thinking: false,
-            phase: chat::Phase::Final,
-        },
-        at: None,
-        started_at: None,
+    use iced::advanced::layout;
+    let prompt = |suffix: &str| {
+        said(
+            "same#opaque-id",
+            chat::Role::User,
+            format!("{}{suffix}", "A long prompt line.\n".repeat(128)),
+        )
     };
     let (runtime, handle) = frame_cost::live_runtime(&[prompt("parent-only-suffix")]);
     let target = runtime.target;
@@ -3447,12 +3447,7 @@ fn find_reveals_long_prompts_and_restores_disclosures_in_each_transcript() {
         // completing Flow cannot manufacture a missing prompt DTO.
         preparation::drain_fixture(runtime);
         let mut element = runtime.prompt_view(runtime.active_item("same#opaque-id").unwrap());
-        let mut tree = Tree::new(element.as_widget());
-        let _ = element.as_widget_mut().layout(
-            &mut tree,
-            &renderer,
-            &layout::Limits::new(iced::Size::ZERO, iced::Size::new(600.0, 8000.0)),
-        );
+        let (mut tree, _) = laid_out(&mut element, &renderer, iced::Size::new(600.0, 8000.0));
         for cached in runtime.cache.values().chain(runtime.child_cache.values()) {
             cached.flow_cache.complete_fixture();
         }
@@ -3461,27 +3456,7 @@ fn find_reveals_long_prompts_and_restores_disclosures_in_each_transcript() {
             &renderer,
             &layout::Limits::new(iced::Size::ZERO, iced::Size::new(600.0, 8000.0)),
         );
-        #[derive(Default)]
-        struct Text(Vec<String>);
-        impl Operation for Text {
-            fn traverse(&mut self, visit: &mut dyn FnMut(&mut dyn Operation)) {
-                visit(self);
-            }
-            fn custom(
-                &mut self,
-                _: Option<&iced::advanced::widget::Id>,
-                _: iced::Rectangle,
-                state: &mut dyn std::any::Any,
-            ) {
-                if let Some(prose) = state.downcast_mut::<selectable_prose::State>() {
-                    self.0.push(prose.plain.to_string());
-                }
-            }
-        }
-        let mut text = Text::default();
-        element
-            .as_widget_mut()
-            .operate(&mut tree, Layout::new(&node), &renderer, &mut text);
+        let text = operated(&mut element, &mut tree, &node, &renderer, Prose::default());
         text.0.join("\n")
     };
     assert!(!rendered(app.chat_runtime_mut(target).unwrap()).contains("parent-only-suffix"));
@@ -3571,49 +3546,28 @@ fn find_reveals_long_prompts_and_restores_disclosures_in_each_transcript() {
 
 #[test]
 fn selected_native_child_renders_identity_and_bounded_selector() {
-    use iced::advanced::{Layout, layout, widget::Tree};
+    use iced::advanced::Layout;
     let (mut runtime, _handle) = frame_cost::live_runtime(&[]);
     let mut child = native_child_fixture();
     child.model = Some("child-model".into());
     child.waiting = true;
-    child.detail = "Waiting for your approval".into();
+    child.detail = "Waiting for your permission".into();
     runtime.selected_subagent = Some(child.id.clone());
     Arc::make_mut(&mut runtime.snapshot).subagents.push(child);
-    let shortcuts = crate::settings::KeyboardShortcuts::default();
-    let mut element = runtime.view(
-        None,
-        false,
-        true,
-        &shortcuts,
-        600.0,
-        0.0,
-        Place { branch: None },
-        true,
-        None,
-        vec![],
-        true,
-    );
+    let mut element = view_at(&runtime, 600.0);
     let renderer = crate::app::tests::headless_renderer();
-    let mut tree = Tree::new(element.as_widget());
-    let node = element.as_widget_mut().layout(
-        &mut tree,
-        &renderer,
-        &layout::Limits::new(iced::Size::ZERO, iced::Size::new(600.0, 800.0)),
-    );
+    let (tree, node) = laid_out(&mut element, &renderer, iced::Size::new(600.0, 800.0));
     let accessible =
         element
             .as_widget()
             .a11y_nodes(Layout::new(&node), &tree, iced::mouse::Cursor::Unavailable);
-    let labels: Vec<_> = accessible
-        .root()
-        .iter()
-        .chain(accessible.children())
+    let labels: Vec<_> = a11y_nodes(&accessible)
         .filter_map(|node| node.node().label().map(str::to_owned))
         .collect();
     assert!(
-        labels.iter().any(|label| label.contains("Claude subagent")
-            && label.contains("child-model")
-            && label.contains("Waiting for you")),
+        labels
+            .iter()
+            .any(|label| label.contains("Model: child-model") && label.contains("Waiting for you")),
         "{labels:?}"
     );
     assert!(
@@ -3624,66 +3578,75 @@ fn selected_native_child_renders_identity_and_bounded_selector() {
         "{labels:?}"
     );
     assert!(
-        labels.iter().any(|label| label.contains("Conversation")),
+        labels
+            .iter()
+            .any(|label| label.starts_with("Main conversation")),
         "{labels:?}"
     );
 }
 
-#[test]
-fn native_app_reader_survives_cold_source_placeholder_until_actual_preparation_completes() {
-    use iced::advanced::{
-        Layout, layout,
-        widget::{Operation, Tree, operation},
-    };
-    struct Reader {
-        id: widget::Id,
-        move_bottom: Option<f32>,
-        top: Option<f32>,
+/// Marks the end of the newest source in the native reader tests.
+const LATEST_END: &str = "LATEST_END_NATIVE_ATTESTATION";
+
+/// The transcript scroller as one native read finds it.
+#[derive(Clone, Copy, Debug, PartialEq)]
+struct Reading {
+    top: f32,
+    travel: f32,
+    viewport: iced::Rectangle,
+    /// Whether the transcript's selectable prose holds [`LATEST_END`].
+    latest_end: bool,
+}
+
+/// Reads the scroller `id`, then scrolls it to `bottom` when one is given.
+struct ReaderProbe {
+    id: widget::Id,
+    bottom: Option<f32>,
+    reading: Option<Reading>,
+    latest_end: bool,
+}
+
+impl iced::advanced::widget::Operation for ReaderProbe {
+    fn traverse(&mut self, visit: &mut dyn FnMut(&mut dyn iced::advanced::widget::Operation)) {
+        visit(self);
     }
-    impl Operation for Reader {
-        fn traverse(&mut self, visit: &mut dyn FnMut(&mut dyn Operation)) {
-            visit(self);
+    fn custom(
+        &mut self,
+        _: Option<&widget::Id>,
+        _: iced::Rectangle,
+        state: &mut dyn std::any::Any,
+    ) {
+        if let Some(prose) = state.downcast_ref::<selectable_prose::State>() {
+            self.latest_end |= prose.plain.contains(LATEST_END);
         }
-        fn scrollable(
-            &mut self,
-            id: Option<&widget::Id>,
-            _: iced::Rectangle,
-            _: iced::Rectangle,
-            translation: iced::Vector,
-            state: &mut dyn operation::Scrollable,
-        ) {
-            if id == Some(&self.id) {
-                self.top = Some(translation.y);
-                if let Some(bottom) = self.move_bottom.take() {
-                    state.scroll_to(iced::widget::scrollable::AbsoluteOffset {
-                        x: None,
-                        y: Some(bottom),
-                    });
-                }
+    }
+    fn scrollable(
+        &mut self,
+        id: Option<&widget::Id>,
+        viewport: iced::Rectangle,
+        content: iced::Rectangle,
+        translation: iced::Vector,
+        state: &mut dyn iced::advanced::widget::operation::Scrollable,
+    ) {
+        if id == Some(&self.id) {
+            self.reading = Some(Reading {
+                top: translation.y,
+                travel: (content.height - viewport.height).max(0.0),
+                viewport,
+                latest_end: false,
+            });
+            if let Some(bottom) = self.bottom.take() {
+                state.scroll_to(iced::widget::scrollable::AbsoluteOffset {
+                    x: None,
+                    y: Some(bottom),
+                });
             }
         }
     }
-    fn runtime(app: &Cagents, target: Target) -> &Runtime {
-        match &app.cards[&target.card] {
-            CardRuntime::Chat(runtime) => runtime,
-            _ => panic!("fixture chat"),
-        }
-    }
-    fn view(app: &Cagents, target: Target) -> Element<'_, Message> {
-        runtime(app, target).view(
-            None,
-            false,
-            true,
-            &app.settings.keyboard_shortcuts,
-            620.0,
-            0.0,
-            Place { branch: None },
-            true,
-            None,
-            vec![],
-            true,
-        )
-    }
+}
+
+/// An 80-section answer, `cold-rich`, long enough to scroll well past 500.
+fn cold_rich() -> chat::Item {
     let source = (0..80)
         .map(|index| {
             format!(
@@ -3692,95 +3655,204 @@ fn native_app_reader_survives_cold_source_placeholder_until_actual_preparation_c
             )
         })
         .collect::<String>();
-    let item = chat::Item {
-        id: "cold-rich".into(),
-        role: chat::Role::Assistant,
-        content: ItemContent::Text {
-            text: source,
-            thinking: false,
-            phase: chat::Phase::Final,
-        },
-        at: None,
-        started_at: None,
-    };
-    let (mut live, handle) = frame_cost::live_runtime(&[item]);
-    let mut app = crate::app::tests::context_inspector_test_app(true);
-    let mut target = live.target;
-    target.card = app.workspace.focused().unwrap();
-    live.target = target;
-    app.card_state_mut(target.card).unwrap().kind = CardKind::Chat(live.session.clone());
-    app.cards
-        .insert(target.card, CardRuntime::Chat(Box::new(live)));
-    let renderer = crate::app::tests::headless_renderer();
-    let limits = layout::Limits::new(iced::Size::ZERO, iced::Size::new(620.0, 720.0));
-    let scroll = card_control_id(target.card, "chat-transcript");
-    let read = |element: &mut Element<'_, Message>, tree: &mut Tree, node: &layout::Node| {
-        let mut reader = Reader {
-            id: scroll.clone(),
-            move_bottom: None,
-            top: None,
-        };
-        element
-            .as_widget_mut()
-            .operate(tree, Layout::new(node), &renderer, &mut reader);
-        reader.top.expect("actual native transcript")
-    };
-    let expected;
-    {
-        let mut element = view(&app, target);
-        let mut tree = Tree::new(&element);
+    said("cold-rich", chat::Role::Assistant, source)
+}
+
+/// Adds the finished child agent `subagent`, whose one item copies the
+/// snapshot's first item under the id `item`.
+fn with_child(snapshot: &mut Snapshot, item: &str, subagent: &str) {
+    let mut child = (*snapshot.items[0]).clone();
+    child.id = item.into();
+    snapshot.subagents.push(chat::Subagent {
+        id: subagent.into(),
+        kind: "fixture".into(),
+        description: "Child".into(),
+        status: chat::ToolStatus::Succeeded,
+        model: None,
+        waiting: false,
+        detail: String::new(),
+        background: false,
+        items: vec![Arc::new(child)],
+    });
+}
+
+/// A chat mounted in the test app's focused card and drawn 620 by 720, with
+/// one native tree kept across frames as the app keeps it.
+struct NativeReader {
+    app: Cagents,
+    target: Target,
+    handle: Arc<ClientHandle>,
+    renderer: cosmic::Renderer,
+    tree: iced::advanced::widget::Tree,
+}
+
+/// One laid-out frame of a [`NativeReader`].
+struct ReaderFrame<'a> {
+    element: Element<'a, Message>,
+    tree: &'a mut iced::advanced::widget::Tree,
+    node: iced::advanced::layout::Node,
+    renderer: &'a cosmic::Renderer,
+    scroll: widget::Id,
+}
+
+impl NativeReader {
+    fn new(items: &[chat::Item]) -> Self {
+        let (app, target, handle) = mounted_chat(items);
+        Self {
+            app,
+            target,
+            handle,
+            renderer: crate::app::tests::headless_renderer(),
+            tree: iced::advanced::widget::Tree::empty(),
+        }
+    }
+
+    fn runtime(&self) -> &Runtime {
+        chat_runtime(&self.app, self.target.card)
+    }
+
+    fn runtime_mut(&mut self) -> &mut Runtime {
+        self.app.chat_runtime_mut(self.target).unwrap()
+    }
+
+    /// Finishes the chat's pending preparation.
+    fn drain(&mut self) {
+        preparation::drain_fixture(self.runtime_mut());
+    }
+
+    /// Publishes the client's snapshot as `edit` changes it, and refreshes.
+    fn publish(&mut self, edit: impl FnOnce(&mut Snapshot)) {
+        let mut snapshot = (*self.handle.snapshot()).clone();
+        edit(&mut snapshot);
+        self.handle.replace_snapshot_for_test(snapshot);
+        self.runtime_mut().refresh();
+    }
+
+    /// The next frame, diffed against the kept tree.
+    fn frame(&mut self) -> ReaderFrame<'_> {
+        self.draw(false)
+    }
+
+    /// A frame on a new tree, as a pane mounted afresh draws.
+    fn fresh_frame(&mut self) -> ReaderFrame<'_> {
+        self.draw(true)
+    }
+
+    fn draw(&mut self, fresh: bool) -> ReaderFrame<'_> {
+        let mut element = card_view(&self.app, self.target, 620.0);
+        if fresh {
+            self.tree = iced::advanced::widget::Tree::new(&element);
+        } else {
+            self.tree.diff(element.as_widget_mut());
+        }
+        let limits =
+            iced::advanced::layout::Limits::new(iced::Size::ZERO, iced::Size::new(620.0, 720.0));
         let node = element
             .as_widget_mut()
-            .layout(&mut tree, &renderer, &limits);
-        let mut movement = Reader {
-            id: scroll.clone(),
-            move_bottom: Some(700.0),
-            top: None,
+            .layout(&mut self.tree, &self.renderer, &limits);
+        ReaderFrame {
+            element,
+            tree: &mut self.tree,
+            node,
+            renderer: &self.renderer,
+            scroll: card_control_id(self.target.card, "chat-transcript"),
+        }
+    }
+
+    /// Lays out one frame and draws nothing from it.
+    fn lay_out(&mut self) {
+        drop(self.frame());
+    }
+
+    /// Scrolls the main transcript to 700, hides and cools the pane until
+    /// its cache is empty, and reopens it on a cold placeholder for the same
+    /// source. Returns where the reader was.
+    fn cool_and_reopen(&mut self) -> f32 {
+        let expected = {
+            let mut frame = self.fresh_frame();
+            frame.scroll_to(700.0);
+            frame.read().top
+            // No subsequent layout: hide immediately after actual navigation.
         };
-        element
-            .as_widget_mut()
-            .operate(&mut tree, Layout::new(&node), &renderer, &mut movement);
-        expected = read(&mut element, &mut tree, &node);
         assert!(expected > 500.0);
-        // No subsequent layout: hide immediately after actual navigation.
+        let snapshot = (*self.runtime().snapshot).clone();
+        self.runtime_mut().set_visible(false).unwrap();
+        self.runtime_mut().cool();
+        preparation::retirement_barrier();
+        assert!(self.runtime().cache.is_empty());
+        self.runtime_mut().set_visible(true).unwrap();
+        // The reopened pane first draws while it waits for its source.
+        drop(self.fresh_frame());
+        self.handle.replace_snapshot_for_test(snapshot);
+        self.runtime_mut().refresh();
+        assert!(self.runtime().cache["cold-rich"].placeholder);
+        assert!(self.runtime().preparation.contains("cold-rich"));
+        expected
     }
-    let snapshot = (*runtime(&app, target).snapshot).clone();
-    app.chat_runtime_mut(target)
-        .unwrap()
-        .set_visible(false)
-        .unwrap();
-    app.chat_runtime_mut(target).unwrap().cool();
-    preparation::retirement_barrier();
-    assert!(runtime(&app, target).cache.is_empty());
-    app.chat_runtime_mut(target)
-        .unwrap()
-        .set_visible(true)
-        .unwrap();
-    let mut tree;
-    {
-        let mut empty_wait = view(&app, target);
-        tree = Tree::new(&empty_wait);
-        empty_wait
-            .as_widget_mut()
-            .layout(&mut tree, &renderer, &limits);
+}
+
+impl ReaderFrame<'_> {
+    fn operate(&mut self, operation: &mut dyn iced::advanced::widget::Operation) {
+        self.element.as_widget_mut().operate(
+            self.tree,
+            iced::advanced::Layout::new(&self.node),
+            self.renderer,
+            operation,
+        );
     }
-    handle.replace_snapshot_for_test(snapshot);
-    app.chat_runtime_mut(target).unwrap().refresh();
-    assert!(runtime(&app, target).cache["cold-rich"].placeholder);
-    assert!(runtime(&app, target).preparation.contains("cold-rich"));
-    {
-        let mut placeholder = view(&app, target);
-        tree.diff(placeholder.as_widget_mut());
-        placeholder
-            .as_widget_mut()
-            .layout(&mut tree, &renderer, &limits);
+
+    fn probe(&mut self, bottom: Option<f32>) -> Reading {
+        let mut probe = ReaderProbe {
+            id: self.scroll.clone(),
+            bottom,
+            reading: None,
+            latest_end: false,
+        };
+        self.operate(&mut probe);
+        Reading {
+            latest_end: probe.latest_end,
+            ..probe.reading.expect("actual native transcript")
+        }
     }
-    preparation::drain_fixture(app.chat_runtime_mut(target).unwrap());
-    assert!(!runtime(&app, target).cache["cold-rich"].placeholder);
-    let mut ready = view(&app, target);
-    tree.diff(ready.as_widget_mut());
-    let node = ready.as_widget_mut().layout(&mut tree, &renderer, &limits);
-    let actual = read(&mut ready, &mut tree, &node);
+
+    fn read(&mut self) -> Reading {
+        self.probe(None)
+    }
+
+    fn scroll_to(&mut self, bottom: f32) {
+        self.probe(Some(bottom));
+    }
+
+    /// Applies `task`'s first effect, which must be a widget operation.
+    fn apply(&mut self, task: Task<Message>) {
+        use iced::futures::StreamExt;
+        let executor = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .unwrap();
+        executor.block_on(async {
+            let mut stream = iced::runtime::task::into_stream(task).expect("a native task");
+            let effect = tokio::time::timeout(Duration::from_millis(250), stream.next())
+                .await
+                .unwrap()
+                .expect("a native effect");
+            let iced::runtime::Action::Widget(mut operation) = effect else {
+                panic!("expected actual widget operation");
+            };
+            self.operate(operation.as_mut());
+        });
+        executor.shutdown_background();
+    }
+}
+
+#[test]
+fn native_app_reader_survives_cold_source_placeholder_until_actual_preparation_completes() {
+    let mut reader = NativeReader::new(&[cold_rich()]);
+    let expected = reader.cool_and_reopen();
+    reader.lay_out();
+    reader.drain();
+    assert!(!reader.runtime().cache["cold-rich"].placeholder);
+    let actual = reader.frame().read().top;
     assert!(
         (actual - expected).abs() <= 1.0,
         "actual App/native Tree restored {actual} instead of {expected}"
@@ -3811,228 +3883,39 @@ fn native_task_emits_nothing(task: Task<Message>) -> bool {
 #[test]
 fn native_paginated_latest_waits_for_newest_source_after_ack_and_preserves_child_and_failure_readers()
  {
-    use iced::advanced::{
-        Layout, layout,
-        widget::{Operation, Tree, operation},
-    };
     use iced::futures::StreamExt;
     for case in ["success-main", "failure-main", "success-child"] {
-        struct Reader {
-            id: widget::Id,
-            move_bottom: Option<f32>,
-            top: Option<f32>,
-            travel: Option<f32>,
-            tail: bool,
-        }
-        impl Operation for Reader {
-            fn traverse(&mut self, visit: &mut dyn FnMut(&mut dyn Operation)) {
-                visit(self);
-            }
-            fn custom(
-                &mut self,
-                _: Option<&widget::Id>,
-                _: iced::Rectangle,
-                state: &mut dyn std::any::Any,
-            ) {
-                if let Some(prose) = state.downcast_ref::<selectable_prose::State>() {
-                    self.tail |= prose.plain.contains("LATEST_END_NATIVE_ATTESTATION");
-                }
-            }
-            fn scrollable(
-                &mut self,
-                id: Option<&widget::Id>,
-                viewport: iced::Rectangle,
-                content: iced::Rectangle,
-                translation: iced::Vector,
-                state: &mut dyn operation::Scrollable,
-            ) {
-                if id == Some(&self.id) {
-                    self.top = Some(translation.y);
-                    self.travel = Some((content.height - viewport.height).max(0.0));
-                    if let Some(bottom) = self.move_bottom.take() {
-                        state.scroll_to(iced::widget::scrollable::AbsoluteOffset {
-                            x: None,
-                            y: Some(bottom),
-                        });
-                    }
-                }
-            }
-        }
-        fn runtime(app: &Cagents, target: Target) -> &Runtime {
-            match &app.cards[&target.card] {
-                CardRuntime::Chat(runtime) => runtime,
-                _ => panic!("fixture chat"),
-            }
-        }
-        fn view(app: &Cagents, target: Target) -> Element<'_, Message> {
-            runtime(app, target).view(
-                None,
-                false,
-                true,
-                &app.settings.keyboard_shortcuts,
-                620.0,
-                0.0,
-                Place { branch: None },
-                true,
-                None,
-                vec![],
-                true,
-            )
-        }
-        let source = (0..80)
-            .map(|index| {
-                format!(
-                    "## Section {index:04}\n\nReading paragraph {index:04}: {}\n\n",
-                    "ordinary text ".repeat(12)
-                )
-            })
-            .collect::<String>();
-        let item = chat::Item {
-            id: "cold-rich".into(),
-            role: chat::Role::Assistant,
-            content: ItemContent::Text {
-                text: source,
-                thinking: false,
-                phase: chat::Phase::Final,
-            },
-            at: None,
-            started_at: None,
-        };
-        let (mut live, handle) = frame_cost::live_runtime(&[item]);
-        let mut app = crate::app::tests::context_inspector_test_app(true);
-        let mut target = live.target;
-        target.card = app.workspace.focused().unwrap();
-        live.target = target;
-        app.card_state_mut(target.card).unwrap().kind = CardKind::Chat(live.session.clone());
-        app.cards
-            .insert(target.card, CardRuntime::Chat(Box::new(live)));
-        let mut initial = (*handle.snapshot()).clone();
-        initial.generation = 10;
-        initial.has_later = true;
-        let mut child = (*initial.items[0]).clone();
-        child.id = "child-rich".into();
-        initial.subagents.push(chat::Subagent {
-            id: "selected-child".into(),
-            kind: "fixture".into(),
-            description: "Child".into(),
-            status: chat::ToolStatus::Succeeded,
-            model: None,
-            waiting: false,
-            detail: String::new(),
-            background: false,
-            items: vec![Arc::new(child)],
+        let mut reader = NativeReader::new(&[cold_rich()]);
+        let target = reader.target;
+        reader.publish(|initial| {
+            initial.generation = 10;
+            initial.has_later = true;
+            with_child(initial, "child-rich", "selected-child");
         });
-        handle.replace_snapshot_for_test(initial);
-        app.chat_runtime_mut(target).unwrap().refresh();
-        preparation::drain_fixture(app.chat_runtime_mut(target).unwrap());
-        let renderer = crate::app::tests::headless_renderer();
-        let limits = layout::Limits::new(iced::Size::ZERO, iced::Size::new(620.0, 720.0));
-        let scroll = card_control_id(target.card, "chat-transcript");
-        let read = |element: &mut Element<'_, Message>, tree: &mut Tree, node: &layout::Node| {
-            let mut reader = Reader {
-                id: scroll.clone(),
-                move_bottom: None,
-                top: None,
-                travel: None,
-                tail: false,
-            };
-            element
-                .as_widget_mut()
-                .operate(tree, Layout::new(node), &renderer, &mut reader);
-            (
-                reader.top.expect("actual native transcript"),
-                reader.travel.unwrap(),
-                reader.tail,
-            )
-        };
-        let expected;
-        {
-            let mut element = view(&app, target);
-            let mut tree = Tree::new(&element);
-            let node = element
-                .as_widget_mut()
-                .layout(&mut tree, &renderer, &limits);
-            let mut movement = Reader {
-                id: scroll.clone(),
-                move_bottom: Some(700.0),
-                top: None,
-                travel: None,
-                tail: false,
-            };
-            element.as_widget_mut().operate(
-                &mut tree,
-                Layout::new(&node),
-                &renderer,
-                &mut movement,
-            );
-            expected = read(&mut element, &mut tree, &node).0;
-            assert!(expected > 500.0);
-            // No subsequent layout: hide immediately after actual navigation.
-        }
-        let snapshot = (*runtime(&app, target).snapshot).clone();
-        app.chat_runtime_mut(target)
-            .unwrap()
-            .set_visible(false)
-            .unwrap();
-        app.chat_runtime_mut(target).unwrap().cool();
-        preparation::retirement_barrier();
-        assert!(runtime(&app, target).cache.is_empty());
-        app.chat_runtime_mut(target)
-            .unwrap()
-            .set_visible(true)
-            .unwrap();
-        let mut tree;
-        {
-            let mut empty_wait = view(&app, target);
-            tree = Tree::new(&empty_wait);
-            empty_wait
-                .as_widget_mut()
-                .layout(&mut tree, &renderer, &limits);
-        }
-        handle.replace_snapshot_for_test(snapshot);
-        app.chat_runtime_mut(target).unwrap().refresh();
-        assert!(runtime(&app, target).cache["cold-rich"].placeholder);
-        assert!(runtime(&app, target).preparation.contains("cold-rich"));
-        drop(app.handle_chat_ui(Action::Latest(target)));
-        let pending = runtime(&app, target)
+        reader.drain();
+        let expected = reader.cool_and_reopen();
+        drop(reader.app.handle_chat_ui(Action::Latest(target)));
+        let pending = reader
+            .runtime()
             .commands
             .in_flight()
             .expect("actual Latest dispatch");
         assert_eq!(pending.page, Some(Page::Latest));
         let pending_id = pending.id;
         assert_eq!(
-            runtime(&app, target).scroll_memory.edge(None),
+            reader.runtime().scroll_memory.edge(None),
             Some(scroll::Edge::Latest)
         );
         if case == "success-child" {
-            drop(app.handle_chat_ui(Action::SelectSubagent(
+            drop(reader.app.handle_chat_ui(Action::SelectSubagent(
                 target,
                 Some("selected-child".into()),
             )));
-            preparation::drain_fixture(app.chat_runtime_mut(target).unwrap());
-            let mut child = view(&app, target);
-            tree.diff(child.as_widget_mut());
-            let node = child.as_widget_mut().layout(&mut tree, &renderer, &limits);
-            let mut movement = Reader {
-                id: scroll.clone(),
-                move_bottom: Some(300.0),
-                top: None,
-                travel: None,
-                tail: false,
-            };
-            child
-                .as_widget_mut()
-                .operate(&mut tree, Layout::new(&node), &renderer, &mut movement);
+            reader.drain();
+            reader.frame().scroll_to(300.0);
         }
-        let child_before = if case == "success-child" {
-            let mut child = view(&app, target);
-            tree.diff(child.as_widget_mut());
-            let node = child.as_widget_mut().layout(&mut tree, &renderer, &limits);
-            Some(read(&mut child, &mut tree, &node))
-        } else {
-            None
-        };
-        let completion = app.handle_chat_ui(Action::CommandFinished(
+        let child_before = (case == "success-child").then(|| reader.frame().read());
+        let completion = reader.app.handle_chat_ui(Action::CommandFinished(
             target,
             pending_id,
             if case == "failure-main" {
@@ -4043,19 +3926,15 @@ fn native_paginated_latest_waits_for_newest_source_after_ack_and_preserves_child
         ));
         if case == "success-main" {
             assert_eq!(
-                runtime(&app, target).snapshot.generation,
+                reader.runtime().snapshot.generation,
                 10,
                 "ACK is not newer history arrival"
             );
-            assert!(runtime(&app, target).snapshot.has_later);
-            assert_eq!(runtime(&app, target).page_request, Some((Page::Latest, 10)));
-            let mut placeholder = view(&app, target);
-            tree.diff(placeholder.as_widget_mut());
-            let node = placeholder
-                .as_widget_mut()
-                .layout(&mut tree, &renderer, &limits);
-            let before = read(&mut placeholder, &mut tree, &node);
-            assert_eq!((before.0, before.1), (0.0, 0.0));
+            assert!(reader.runtime().snapshot.has_later);
+            assert_eq!(reader.runtime().page_request, Some((Page::Latest, 10)));
+            let mut placeholder = reader.frame();
+            let before = placeholder.read();
+            assert_eq!((before.top, before.travel), (0.0, 0.0));
             let executor = tokio::runtime::Builder::new_current_thread()
                 .enable_all()
                 .build()
@@ -4068,12 +3947,7 @@ fn native_paginated_latest_waits_for_newest_source_after_ack_and_preserves_child
                     tokio::time::timeout(Duration::from_millis(250), stream.next()).await
                 {
                     if let iced::runtime::Action::Widget(mut operation) = effect {
-                        placeholder.as_widget_mut().operate(
-                            &mut tree,
-                            Layout::new(&node),
-                            &renderer,
-                            operation.as_mut(),
-                        );
+                        placeholder.operate(operation.as_mut());
                         native_snap = true;
                     }
                 }
@@ -4084,7 +3958,7 @@ fn native_paginated_latest_waits_for_newest_source_after_ack_and_preserves_child
             });
             executor.shutdown_background();
             assert_eq!(
-                read(&mut placeholder, &mut tree, &node),
+                placeholder.read(),
                 before,
                 "fitting ACK operation cannot establish source arrival"
             );
@@ -4095,159 +3969,105 @@ fn native_paginated_latest_waits_for_newest_source_after_ack_and_preserves_child
             );
         }
         if case == "failure-main" {
-            assert_eq!(runtime(&app, target).scroll_memory.edge(None), None);
-            assert!(runtime(&app, target).page_request.is_none());
-            preparation::drain_fixture(app.chat_runtime_mut(target).unwrap());
-            let mut ready = view(&app, target);
-            tree.diff(ready.as_widget_mut());
-            let node = ready.as_widget_mut().layout(&mut tree, &renderer, &limits);
-            let actual = read(&mut ready, &mut tree, &node);
+            assert_eq!(reader.runtime().scroll_memory.edge(None), None);
+            assert!(reader.runtime().page_request.is_none());
+            reader.drain();
+            let actual = reader.frame().read();
             assert!(
-                (actual.0 - expected).abs() <= 1.0,
+                (actual.top - expected).abs() <= 1.0,
                 "failed Latest preserves old native reading anchor"
             );
-            assert!(!actual.2);
+            assert!(!actual.latest_end);
             continue;
         }
-        preparation::drain_fixture(app.chat_runtime_mut(target).unwrap());
-        {
-            let mut old_ready = view(&app, target);
-            tree.diff(old_ready.as_widget_mut());
-            let node = old_ready
-                .as_widget_mut()
-                .layout(&mut tree, &renderer, &limits);
-            let old = read(&mut old_ready, &mut tree, &node);
-            assert!(
-                old.1 > 500.0 && !old.2,
-                "actual old-generation Ready is large and has no newest end marker"
+        reader.drain();
+        let old = reader.frame().read();
+        assert!(
+            old.travel > 500.0 && !old.latest_end,
+            "actual old-generation Ready is large and has no newest end marker"
+        );
+        if let Some(before) = child_before {
+            assert_eq!(
+                old, before,
+                "old parent ACK/Ready cannot move selected child"
             );
-            if let Some(before) = child_before {
-                assert_eq!(
-                    old, before,
-                    "old parent ACK/Ready cannot move selected child"
-                );
-            }
         }
         assert_eq!(
-            runtime(&app, target).scroll_memory.edge(None),
+            reader.runtime().scroll_memory.edge(None),
             Some(scroll::Edge::Latest),
             "old source Ready cannot fulfill explicit Latest"
         );
         if case == "success-main" {
-            let home = app
-                .chat_scroll_key(&keyboard::Event::KeyPressed {
-                    key: keyboard::Key::Named(keyboard::key::Named::Home),
-                    modified_key: keyboard::Key::Named(keyboard::key::Named::Home),
-                    physical_key: keyboard::key::Physical::Unidentified(
-                        keyboard::key::NativeCode::Unidentified,
-                    ),
-                    location: keyboard::Location::Standard,
-                    modifiers: keyboard::Modifiers::empty(),
-                    text: None,
-                    repeat: false,
-                })
+            let home = reader
+                .app
+                .chat_scroll_key(&key_press(keyboard::key::Named::Home))
                 .expect("actual Home dispatch after ACK");
             assert_eq!(
-                runtime(&app, target).scroll_memory.edge(None),
+                reader.runtime().scroll_memory.edge(None),
                 Some(scroll::Edge::Start)
             );
             {
-                let mut at_home = view(&app, target);
-                tree.diff(at_home.as_widget_mut());
-                let node = at_home
-                    .as_widget_mut()
-                    .layout(&mut tree, &renderer, &limits);
-                let executor = tokio::runtime::Builder::new_current_thread()
-                    .enable_all()
-                    .build()
-                    .unwrap();
-                executor.block_on(async {
-                    let mut stream = iced::runtime::task::into_stream(home)
-                        .expect("actual Home widget operation");
-                    let effect = tokio::time::timeout(Duration::from_millis(250), stream.next())
-                        .await
-                        .unwrap()
-                        .expect("Home effect");
-                    let iced::runtime::Action::Widget(mut operation) = effect else {
-                        panic!("Home widget operation");
-                    };
-                    at_home.as_widget_mut().operate(
-                        &mut tree,
-                        Layout::new(&node),
-                        &renderer,
-                        operation.as_mut(),
-                    );
-                });
-                executor.shutdown_background();
-                assert_eq!(read(&mut at_home, &mut tree, &node).0, 0.0);
+                let mut at_home = reader.frame();
+                at_home.apply(home);
+                assert_eq!(at_home.read().top, 0.0);
             }
-            let dispatched = runtime(&app, target).next_command;
-            drop(app.handle_chat_ui(Action::Latest(target)));
+            let dispatched = reader.runtime().next_command;
+            drop(reader.app.handle_chat_ui(Action::Latest(target)));
             assert_eq!(
-                runtime(&app, target).next_command,
+                reader.runtime().next_command,
                 dispatched,
                 "post-ACK repeated Latest coalesces the existing request"
             );
-            assert!(runtime(&app, target).commands.is_idle());
-            assert_eq!(runtime(&app, target).page_request, Some((Page::Latest, 10)));
+            assert!(reader.runtime().commands.is_idle());
+            assert_eq!(reader.runtime().page_request, Some((Page::Latest, 10)));
             assert_eq!(
-                runtime(&app, target).scroll_memory.edge(None),
+                reader.runtime().scroll_memory.edge(None),
                 Some(scroll::Edge::Latest),
                 "post-ACK explicit Latest supersedes actual Home even while provider request coalesces"
             );
         }
 
-        let mut latest = (*handle.snapshot()).clone();
-        latest.generation = 11;
-        latest.has_later = false;
-        latest.history_loading = false;
-        let ItemContent::Text { text, .. } = &mut Arc::make_mut(&mut latest.items[0]).content
-        else {
-            panic!("text fixture");
-        };
-        for index in 80..120 {
-            text.push_str(&format!(
-                "\n\n## Newest section {index:04}\n\n{}\n\n",
-                "new authoritative source ".repeat(12)
-            ));
-        }
-        text.push_str("\n\nLATEST_END_NATIVE_ATTESTATION\n");
-        handle.replace_snapshot_for_test(latest);
-        app.chat_runtime_mut(target).unwrap().refresh();
-        assert_eq!(runtime(&app, target).snapshot.generation, 11);
-        assert!(!runtime(&app, target).snapshot.has_later);
-        assert!(runtime(&app, target).page_request.is_none());
-        if case == "success-child" {
-            let mut child = view(&app, target);
-            tree.diff(child.as_widget_mut());
-            let node = child.as_widget_mut().layout(&mut tree, &renderer, &limits);
+        reader.publish(|latest| {
+            latest.generation = 11;
+            latest.has_later = false;
+            latest.history_loading = false;
+            let ItemContent::Text { text, .. } = &mut Arc::make_mut(&mut latest.items[0]).content
+            else {
+                panic!("text fixture");
+            };
+            for index in 80..120 {
+                text.push_str(&format!(
+                    "\n\n## Newest section {index:04}\n\n{}\n\n",
+                    "new authoritative source ".repeat(12)
+                ));
+            }
+            text.push_str(&format!("\n\n{LATEST_END}\n"));
+        });
+        assert_eq!(reader.runtime().snapshot.generation, 11);
+        assert!(!reader.runtime().snapshot.has_later);
+        assert!(reader.runtime().page_request.is_none());
+        if let Some(before) = child_before {
             assert_eq!(
-                read(&mut child, &mut tree, &node),
-                child_before.unwrap(),
+                reader.frame().read(),
+                before,
                 "parent ACK/newest source cannot move selected child"
             );
-            drop(child);
-            drop(app.handle_chat_ui(Action::SelectSubagent(target, None)));
+            drop(
+                reader
+                    .app
+                    .handle_chat_ui(Action::SelectSubagent(target, None)),
+            );
         }
         assert!(
-            runtime(&app, target).cache["cold-rich"].placeholder,
+            reader.runtime().cache["cold-rich"].placeholder,
             "newest source uses real cold preparation"
         );
-        {
-            let mut pending = view(&app, target);
-            tree.diff(pending.as_widget_mut());
-            pending
-                .as_widget_mut()
-                .layout(&mut tree, &renderer, &limits);
-        }
-        preparation::drain_fixture(app.chat_runtime_mut(target).unwrap());
-        assert!(!runtime(&app, target).cache["cold-rich"].placeholder);
-        let mut ready = view(&app, target);
-        tree.diff(ready.as_widget_mut());
-        let node = ready.as_widget_mut().layout(&mut tree, &renderer, &limits);
-        let actual = read(&mut ready, &mut tree, &node);
+        reader.lay_out();
+        reader.drain();
+        assert!(!reader.runtime().cache["cold-rich"].placeholder);
+        let actual = reader.frame().read();
         assert!(
-            actual.1 > 500.0 && (actual.0 - actual.1).abs() <= 1.0 && actual.2,
+            actual.travel > 500.0 && (actual.top - actual.travel).abs() <= 1.0 && actual.latest_end,
             "actual newest-generation Ready must mount its end marker at native end, got {actual:?}, old reading top {expected}"
         );
     }
@@ -4255,64 +4075,7 @@ fn native_paginated_latest_waits_for_newest_source_after_ack_and_preserves_child
 
 #[test]
 fn native_deferred_latest_fetch_preserves_later_home_and_wheel_across_replacement_source() {
-    use iced::advanced::{
-        Layout, layout,
-        widget::{Operation, Tree, operation},
-    };
     use iced::futures::StreamExt;
-    struct Reader {
-        id: widget::Id,
-        bottom: Option<f32>,
-        top: f32,
-        travel: f32,
-        bounds: iced::Rectangle,
-    }
-    impl Operation for Reader {
-        fn traverse(&mut self, visit: &mut dyn FnMut(&mut dyn Operation)) {
-            visit(self);
-        }
-        fn scrollable(
-            &mut self,
-            id: Option<&widget::Id>,
-            viewport: iced::Rectangle,
-            content: iced::Rectangle,
-            translation: iced::Vector,
-            state: &mut dyn operation::Scrollable,
-        ) {
-            if id == Some(&self.id) {
-                self.top = translation.y;
-                self.travel = (content.height - viewport.height).max(0.0);
-                self.bounds = viewport;
-                if let Some(bottom) = self.bottom.take() {
-                    state.scroll_to(iced::widget::scrollable::AbsoluteOffset {
-                        x: None,
-                        y: Some(bottom),
-                    });
-                }
-            }
-        }
-    }
-    fn runtime(app: &Cagents, target: Target) -> &Runtime {
-        match &app.cards[&target.card] {
-            CardRuntime::Chat(runtime) => runtime,
-            _ => panic!("fixture chat"),
-        }
-    }
-    fn view(app: &Cagents, target: Target) -> Element<'_, Message> {
-        runtime(app, target).view(
-            None,
-            false,
-            true,
-            &app.settings.keyboard_shortcuts,
-            620.0,
-            0.0,
-            Place { branch: None },
-            true,
-            None,
-            vec![],
-            true,
-        )
-    }
     for case in [
         "home",
         "wheel",
@@ -4324,93 +4087,43 @@ fn native_deferred_latest_fetch_preserves_later_home_and_wheel_across_replacemen
         "intermediate",
         "find",
     ] {
-        let item = chat::Item {
-            id: "old-window-only".into(),
-            role: chat::Role::Assistant,
-            content: ItemContent::Text {
-                text: (0..100)
-                    .map(|index| format!("## Old {index}\n\n{}\n\n", "reader source ".repeat(12)))
-                    .collect(),
-                thinking: false,
-                phase: chat::Phase::Final,
-            },
-            at: None,
-            started_at: None,
-        };
-        let (mut live, handle) = frame_cost::live_runtime(&[item]);
-        let mut app = crate::app::tests::context_inspector_test_app(true);
-        let mut target = live.target;
-        target.card = app.workspace.focused().unwrap();
-        live.target = target;
-        app.card_state_mut(target.card).unwrap().kind = CardKind::Chat(live.session.clone());
-        app.cards
-            .insert(target.card, CardRuntime::Chat(Box::new(live)));
-        let mut initial = (*handle.snapshot()).clone();
-        initial.generation = 10;
-        initial.has_later = true;
-        let mut child = (*initial.items[0]).clone();
-        child.id = "unrelated-child".into();
-        initial.subagents.push(chat::Subagent {
-            id: "child".into(),
-            kind: "fixture".into(),
-            description: "Child".into(),
-            status: chat::ToolStatus::Succeeded,
-            model: None,
-            waiting: false,
-            detail: String::new(),
-            background: false,
-            items: vec![Arc::new(child)],
+        let old = (0..100)
+            .map(|index| format!("## Old {index}\n\n{}\n\n", "reader source ".repeat(12)))
+            .collect::<String>();
+        let mut reader = NativeReader::new(&[said("old-window-only", chat::Role::Assistant, old)]);
+        let target = reader.target;
+        reader.publish(|initial| {
+            initial.generation = 10;
+            initial.has_later = true;
+            with_child(initial, "unrelated-child", "child");
         });
-        handle.replace_snapshot_for_test(initial);
-        app.chat_runtime_mut(target).unwrap().refresh();
-        preparation::drain_fixture(app.chat_runtime_mut(target).unwrap());
-        let renderer = crate::app::tests::headless_renderer();
-        let limits = layout::Limits::new(iced::Size::ZERO, iced::Size::new(620.0, 720.0));
-        let read =
-            |element: &mut Element<'_, Message>, tree: &mut Tree, node: &layout::Node, bottom| {
-                let mut reader = Reader {
-                    id: card_control_id(target.card, "chat-transcript"),
-                    bottom,
-                    top: -1.0,
-                    travel: -1.0,
-                    bounds: iced::Rectangle::default(),
-                };
-                element
-                    .as_widget_mut()
-                    .operate(tree, Layout::new(node), &renderer, &mut reader);
-                reader
-            };
-        let mut tree;
+        reader.drain();
         {
-            let mut element = view(&app, target);
-            tree = Tree::new(&element);
-            let node = element
-                .as_widget_mut()
-                .layout(&mut tree, &renderer, &limits);
-            read(&mut element, &mut tree, &node, Some(700.0));
-            assert!(read(&mut element, &mut tree, &node, None).top > 500.0);
+            let mut frame = reader.fresh_frame();
+            frame.scroll_to(700.0);
+            assert!(frame.read().top > 500.0);
         }
         let unrelated = if matches!(case, "ordinary" | "coalesced") {
             None
         } else {
-            drop(app.chat_send(
+            drop(reader.app.chat_send(
                 target,
                 Command::SetPermissionMode {
                     mode: "manual".into(),
                 },
                 false,
             ));
-            Some(runtime(&app, target).commands.in_flight().unwrap().id)
+            Some(reader.runtime().commands.in_flight().unwrap().id)
         };
-        drop(app.handle_chat_ui(Action::Latest(target)));
+        drop(reader.app.handle_chat_ui(Action::Latest(target)));
         if unrelated.is_some() {
             assert_eq!(
-                runtime(&app, target).deferred_page,
+                reader.runtime().deferred_page,
                 Some(HistoryNavigation::Latest)
             );
         }
         assert_eq!(
-            runtime(&app, target).scroll_memory.edge(None),
+            reader.runtime().scroll_memory.edge(None),
             Some(scroll::Edge::Latest)
         );
         let mut find_guard = None;
@@ -4419,23 +4132,19 @@ fn native_deferred_latest_fetch_preserves_later_home_and_wheel_across_replacemen
             // Accept a real Find query before certifying its navigation
             // guard; refresh correctly cancels navigation without a query.
             drop(find_navigation::find_for_test(
-                &mut app,
+                &mut reader.app,
                 target,
                 "Old 50".into(),
             ));
-            let (catalog, _) = runtime(&app, target).selection_document();
+            let (catalog, _) = reader.runtime().selection_document();
             let (_, identity, _) = catalog
                 .owned_search_blocks(&HashSet::from(["old-window-only".into()]))
                 .into_iter()
                 .find(|(_, _, text)| text.as_ref() == "Old 50")
                 .expect("actual prepared Find heading");
-            let intent = runtime(&app, target).find_navigation.guard();
-            let epoch = runtime(&app, target).find_navigation.document_epoch();
-            let mut element = view(&app, target);
-            tree.diff(element.as_widget_mut());
-            let node = element
-                .as_widget_mut()
-                .layout(&mut tree, &renderer, &limits);
+            let intent = reader.runtime().find_navigation.guard();
+            let epoch = reader.runtime().find_navigation.document_epoch();
+            let mut frame = reader.frame();
             let executor = tokio::runtime::Builder::new_current_thread()
                 .enable_all()
                 .build()
@@ -4452,12 +4161,7 @@ fn native_deferred_latest_fetch_preserves_later_home_and_wheel_across_replacemen
                     while let Some(effect) = stream.next().await {
                         match effect {
                             iced::runtime::Action::Widget(mut operation) => {
-                                element.as_widget_mut().operate(
-                                    &mut tree,
-                                    Layout::new(&node),
-                                    &renderer,
-                                    operation.as_mut(),
-                                );
+                                frame.operate(operation.as_mut());
                                 let _ = operation.finish();
                             }
                             iced::runtime::Action::Output(location) => {
@@ -4482,16 +4186,11 @@ fn native_deferred_latest_fetch_preserves_later_home_and_wheel_across_replacemen
                 let iced::runtime::Action::Widget(mut operation) = effect else {
                     panic!("actual Find widget operation")
                 };
-                element.as_widget_mut().operate(
-                    &mut tree,
-                    Layout::new(&node),
-                    &renderer,
-                    operation.as_mut(),
-                );
+                frame.operate(operation.as_mut());
                 let _ = operation.finish();
             });
             executor.shutdown_background();
-            let after = read(&mut element, &mut tree, &node, None);
+            let after = frame.read();
             assert!(
                 after.top > 500.0 && after.top < after.travel,
                 "actual accepted Find owns an interior reader"
@@ -4502,26 +4201,22 @@ fn native_deferred_latest_fetch_preserves_later_home_and_wheel_across_replacemen
         } else if case == "follow" {
             expected = None;
         } else if case == "wheel" {
-            let mut element = view(&app, target);
-            tree.diff(element.as_widget_mut());
-            let node = element
-                .as_widget_mut()
-                .layout(&mut tree, &renderer, &limits);
-            let before = read(&mut element, &mut tree, &node, None);
+            let mut frame = reader.frame();
+            let before = frame.read();
             let mut messages = vec![];
-            element.as_widget_mut().update(
-                &mut tree,
+            frame.element.as_widget_mut().update(
+                frame.tree,
                 &iced::Event::Mouse(iced::mouse::Event::WheelScrolled {
                     delta: iced::mouse::ScrollDelta::Lines { x: 0.0, y: 3.0 },
                 }),
-                Layout::new(&node),
-                iced::mouse::Cursor::Available(before.bounds.center()),
-                &renderer,
+                iced::advanced::Layout::new(&frame.node),
+                iced::mouse::Cursor::Available(before.viewport.center()),
+                frame.renderer,
                 &mut iced::advanced::clipboard::Null,
                 &mut iced::advanced::Shell::new(&mut messages),
-                &before.bounds,
+                &before.viewport,
             );
-            let after = read(&mut element, &mut tree, &node, None);
+            let after = frame.read();
             assert!(
                 after.top > 0.0 && after.top < before.top,
                 "actual wheel moved native reader"
@@ -4530,68 +4225,39 @@ fn native_deferred_latest_fetch_preserves_later_home_and_wheel_across_replacemen
         } else {
             for repetition in 0..if case == "coalesced" { 2 } else { 1 } {
                 if repetition == 1 {
-                    let count = runtime(&app, target).next_command;
-                    drop(app.handle_chat_ui(Action::Latest(target)));
+                    let count = reader.runtime().next_command;
+                    drop(reader.app.handle_chat_ui(Action::Latest(target)));
                     assert_eq!(
-                        runtime(&app, target).next_command,
+                        reader.runtime().next_command,
                         count,
                         "explicit Latest coalesces accepted fetch"
                     );
                     assert_eq!(
-                        runtime(&app, target).scroll_memory.edge(None),
+                        reader.runtime().scroll_memory.edge(None),
                         Some(scroll::Edge::Latest)
                     );
                 }
-                let home = app
-                    .chat_scroll_key(&keyboard::Event::KeyPressed {
-                        key: keyboard::Key::Named(keyboard::key::Named::Home),
-                        modified_key: keyboard::Key::Named(keyboard::key::Named::Home),
-                        physical_key: keyboard::key::Physical::Unidentified(
-                            keyboard::key::NativeCode::Unidentified,
-                        ),
-                        location: keyboard::Location::Standard,
-                        modifiers: keyboard::Modifiers::empty(),
-                        text: None,
-                        repeat: false,
-                    })
+                let home = reader
+                    .app
+                    .chat_scroll_key(&key_press(keyboard::key::Named::Home))
                     .expect("actual later Home dispatch");
-                let mut element = view(&app, target);
-                tree.diff(element.as_widget_mut());
-                let node = element
-                    .as_widget_mut()
-                    .layout(&mut tree, &renderer, &limits);
-                let executor = tokio::runtime::Builder::new_current_thread()
-                    .enable_all()
-                    .build()
-                    .unwrap();
-                executor.block_on(async {
-                    let mut stream = iced::runtime::task::into_stream(home).unwrap();
-                    let effect = tokio::time::timeout(Duration::from_millis(250), stream.next())
-                        .await
-                        .unwrap()
-                        .unwrap();
-                    let iced::runtime::Action::Widget(mut operation) = effect else {
-                        panic!("Home widget operation")
-                    };
-                    element.as_widget_mut().operate(
-                        &mut tree,
-                        Layout::new(&node),
-                        &renderer,
-                        operation.as_mut(),
-                    );
-                });
-                executor.shutdown_background();
-                assert_eq!(read(&mut element, &mut tree, &node, None).top, 0.0);
+                let mut frame = reader.frame();
+                frame.apply(home);
+                assert_eq!(frame.read().top, 0.0);
             }
             expected = Some(0.0);
         }
         if let Some(unrelated) = unrelated {
             assert_eq!(
-                runtime(&app, target).deferred_page,
+                reader.runtime().deferred_page,
                 Some(HistoryNavigation::Latest),
                 "reader intent cannot cancel the fetch"
             );
-            drop(app.handle_chat_ui(Action::CommandFinished(target, unrelated, Ok(()))));
+            drop(
+                reader
+                    .app
+                    .handle_chat_ui(Action::CommandFinished(target, unrelated, Ok(()))),
+            );
         }
         if let Some((intent, epoch)) = &find_guard {
             assert!(
@@ -4599,42 +4265,43 @@ fn native_deferred_latest_fetch_preserves_later_home_and_wheel_across_replacemen
                 "resuming the deferred FETCH cannot cancel current Find intent/document"
             );
         }
-        let fetch = runtime(&app, target)
+        let fetch = reader
+            .runtime()
             .commands
             .in_flight()
             .expect("deferred FETCH resumed despite later reader intent");
         assert_eq!(fetch.page, Some(Page::Latest));
         let fetch_id = fetch.id;
-        assert_eq!(runtime(&app, target).page_request, Some((Page::Latest, 10)));
+        assert_eq!(reader.runtime().page_request, Some((Page::Latest, 10)));
         if expected.is_some() {
             assert_ne!(
-                runtime(&app, target).scroll_memory.edge(None),
+                reader.runtime().scroll_memory.edge(None),
                 Some(scroll::Edge::Latest)
             );
         }
         let mut child_before = None;
         if case == "child" {
-            drop(app.handle_chat_ui(Action::SelectSubagent(target, Some("child".into()))));
-            preparation::drain_fixture(app.chat_runtime_mut(target).unwrap());
-            let mut element = view(&app, target);
-            tree.diff(element.as_widget_mut());
-            let node = element
-                .as_widget_mut()
-                .layout(&mut tree, &renderer, &limits);
-            read(&mut element, &mut tree, &node, Some(300.0));
-            child_before = Some(read(&mut element, &mut tree, &node, None).top);
+            drop(
+                reader
+                    .app
+                    .handle_chat_ui(Action::SelectSubagent(target, Some("child".into()))),
+            );
+            reader.drain();
+            let mut frame = reader.frame();
+            frame.scroll_to(300.0);
+            child_before = Some(frame.read().top);
         }
-        drop(app.handle_chat_ui(Action::CommandFinished(
+        drop(reader.app.handle_chat_ui(Action::CommandFinished(
             target,
             fetch_id.wrapping_add(1),
             Ok(()),
         )));
         assert_eq!(
-            runtime(&app, target).commands.in_flight().unwrap().id,
+            reader.runtime().commands.in_flight().unwrap().id,
             fetch_id,
             "stale ACK cannot consume the actual fetch"
         );
-        let ack = app.handle_chat_ui(Action::CommandFinished(
+        let ack = reader.app.handle_chat_ui(Action::CommandFinished(
             target,
             fetch_id,
             if case == "failure" {
@@ -4656,88 +4323,58 @@ fn native_deferred_latest_fetch_preserves_later_home_and_wheel_across_replacemen
             );
         }
         if case == "failure" {
-            let mut element = view(&app, target);
-            tree.diff(element.as_widget_mut());
-            let node = element
-                .as_widget_mut()
-                .layout(&mut tree, &renderer, &limits);
-            assert_eq!(
-                read(&mut element, &mut tree, &node, None).top,
-                expected.unwrap()
-            );
+            assert_eq!(reader.frame().read().top, expected.unwrap());
             continue;
         }
         if case == "intermediate" {
-            let mut intermediate = (*handle.snapshot()).clone();
-            intermediate.generation = 11;
-            intermediate.has_later = true;
-            intermediate.history_loading = false;
-            Arc::make_mut(&mut intermediate.items[0]).id = "intermediate-no-old-ids".into();
-            handle.replace_snapshot_for_test(intermediate);
-            app.chat_runtime_mut(target).unwrap().refresh();
+            reader.publish(|intermediate| {
+                intermediate.generation = 11;
+                intermediate.has_later = true;
+                intermediate.history_loading = false;
+                Arc::make_mut(&mut intermediate.items[0]).id = "intermediate-no-old-ids".into();
+            });
             assert!(
-                runtime(&app, target).page_request.is_none(),
+                reader.runtime().page_request.is_none(),
                 "existing Runtime clears page metadata on intermediate source"
             );
-            {
-                let mut pending = view(&app, target);
-                tree.diff(pending.as_widget_mut());
-                pending
-                    .as_widget_mut()
-                    .layout(&mut tree, &renderer, &limits);
-            }
-            preparation::drain_fixture(app.chat_runtime_mut(target).unwrap());
-            let mut ready = view(&app, target);
-            tree.diff(ready.as_widget_mut());
-            let node = ready.as_widget_mut().layout(&mut tree, &renderer, &limits);
+            reader.lay_out();
+            reader.drain();
             assert_eq!(
-                read(&mut ready, &mut tree, &node, None).top,
+                reader.frame().read().top,
                 expected.unwrap(),
                 "intermediate replacement also preserves Home"
             );
         }
-        let mut latest = (*handle.snapshot()).clone();
-        latest.generation = if case == "intermediate" { 12 } else { 11 };
-        latest.has_later = false;
-        latest.history_loading = false;
-        let replacement = Arc::make_mut(&mut latest.items[0]);
-        replacement.id = "replacement-with-no-old-ids".into();
-        let ItemContent::Text { text, .. } = &mut replacement.content else {
-            panic!("text fixture")
-        };
-        *text = (0..120)
-            .map(|index| format!("## New {index}\n\n{}\n\n", "replacement source ".repeat(12)))
-            .collect();
-        handle.replace_snapshot_for_test(latest);
-        app.chat_runtime_mut(target).unwrap().refresh();
-        assert!(runtime(&app, target).page_request.is_none());
+        reader.publish(|latest| {
+            latest.generation = if case == "intermediate" { 12 } else { 11 };
+            latest.has_later = false;
+            latest.history_loading = false;
+            let replacement = Arc::make_mut(&mut latest.items[0]);
+            replacement.id = "replacement-with-no-old-ids".into();
+            let ItemContent::Text { text, .. } = &mut replacement.content else {
+                panic!("text fixture")
+            };
+            *text = (0..120)
+                .map(|index| format!("## New {index}\n\n{}\n\n", "replacement source ".repeat(12)))
+                .collect();
+        });
+        assert!(reader.runtime().page_request.is_none());
         if let Some(before) = child_before {
-            let mut element = view(&app, target);
-            tree.diff(element.as_widget_mut());
-            let node = element
-                .as_widget_mut()
-                .layout(&mut tree, &renderer, &limits);
             assert_eq!(
-                read(&mut element, &mut tree, &node, None).top,
+                reader.frame().read().top,
                 before,
                 "main replacement token cannot move selected child"
             );
-            drop(element);
-            drop(app.handle_chat_ui(Action::SelectSubagent(target, None)));
+            drop(
+                reader
+                    .app
+                    .handle_chat_ui(Action::SelectSubagent(target, None)),
+            );
         }
-        assert!(runtime(&app, target).cache["replacement-with-no-old-ids"].placeholder);
-        {
-            let mut pending = view(&app, target);
-            tree.diff(pending.as_widget_mut());
-            pending
-                .as_widget_mut()
-                .layout(&mut tree, &renderer, &limits);
-        }
-        preparation::drain_fixture(app.chat_runtime_mut(target).unwrap());
-        let mut ready = view(&app, target);
-        tree.diff(ready.as_widget_mut());
-        let node = ready.as_widget_mut().layout(&mut tree, &renderer, &limits);
-        let actual = read(&mut ready, &mut tree, &node, None);
+        assert!(reader.runtime().cache["replacement-with-no-old-ids"].placeholder);
+        reader.lay_out();
+        reader.drain();
+        let actual = reader.frame().read();
         assert!(actual.travel > 500.0);
         if let Some(expected) = expected {
             assert!(
@@ -4756,63 +4393,7 @@ fn native_deferred_latest_fetch_preserves_later_home_and_wheel_across_replacemen
 
 #[test]
 fn native_app_dispatches_home_end_and_latest_while_cold_placeholder_fits() {
-    use iced::advanced::{
-        Layout, layout,
-        widget::{Operation, Tree, operation},
-    };
-    use iced::futures::StreamExt;
     for command in ["Home", "End", "Latest"] {
-        struct Reader {
-            id: widget::Id,
-            move_bottom: Option<f32>,
-            top: Option<f32>,
-            travel: Option<f32>,
-        }
-        impl Operation for Reader {
-            fn traverse(&mut self, visit: &mut dyn FnMut(&mut dyn Operation)) {
-                visit(self);
-            }
-            fn scrollable(
-                &mut self,
-                id: Option<&widget::Id>,
-                viewport: iced::Rectangle,
-                content: iced::Rectangle,
-                translation: iced::Vector,
-                state: &mut dyn operation::Scrollable,
-            ) {
-                if id == Some(&self.id) {
-                    self.top = Some(translation.y);
-                    self.travel = Some((content.height - viewport.height).max(0.0));
-                    if let Some(bottom) = self.move_bottom.take() {
-                        state.scroll_to(iced::widget::scrollable::AbsoluteOffset {
-                            x: None,
-                            y: Some(bottom),
-                        });
-                    }
-                }
-            }
-        }
-        fn runtime(app: &Cagents, target: Target) -> &Runtime {
-            match &app.cards[&target.card] {
-                CardRuntime::Chat(runtime) => runtime,
-                _ => panic!("fixture chat"),
-            }
-        }
-        fn view(app: &Cagents, target: Target) -> Element<'_, Message> {
-            runtime(app, target).view(
-                None,
-                false,
-                true,
-                &app.settings.keyboard_shortcuts,
-                620.0,
-                0.0,
-                Place { branch: None },
-                true,
-                None,
-                vec![],
-                true,
-            )
-        }
         fn dispatch(app: &mut Cagents, target: Target, command: &str) -> Task<Message> {
             if command == "Latest" {
                 app.handle_chat_ui(Action::Latest(target))
@@ -4822,247 +4403,82 @@ fn native_app_dispatches_home_end_and_latest_while_cold_placeholder_fits() {
                 } else {
                     keyboard::key::Named::End
                 };
-                app.chat_scroll_key(&keyboard::Event::KeyPressed {
-                    key: keyboard::Key::Named(key),
-                    modified_key: keyboard::Key::Named(key),
-                    physical_key: keyboard::key::Physical::Unidentified(
-                        keyboard::key::NativeCode::Unidentified,
-                    ),
-                    location: keyboard::Location::Standard,
-                    modifiers: keyboard::Modifiers::empty(),
-                    text: None,
-                    repeat: false,
-                })
-                .expect("actual chat keyboard dispatch")
+                app.chat_scroll_key(&key_press(key))
+                    .expect("actual chat keyboard dispatch")
             }
         }
-        let source = (0..80)
-            .map(|index| {
-                format!(
-                    "## Section {index:04}\n\nReading paragraph {index:04}: {}\n\n",
-                    "ordinary text ".repeat(12)
-                )
-            })
-            .collect::<String>();
-        let item = chat::Item {
-            id: "cold-rich".into(),
-            role: chat::Role::Assistant,
-            content: ItemContent::Text {
-                text: source,
-                thinking: false,
-                phase: chat::Phase::Final,
-            },
-            at: None,
-            started_at: None,
-        };
-        let (mut live, handle) = frame_cost::live_runtime(&[item]);
-        let mut app = crate::app::tests::context_inspector_test_app(true);
-        let mut target = live.target;
-        target.card = app.workspace.focused().unwrap();
-        live.target = target;
-        app.card_state_mut(target.card).unwrap().kind = CardKind::Chat(live.session.clone());
-        app.cards
-            .insert(target.card, CardRuntime::Chat(Box::new(live)));
-        let mut seeded = (*handle.snapshot()).clone();
-        let mut child_item = (*seeded.items[0]).clone();
-        child_item.id = "child-rich".into();
-        seeded.subagents.push(chat::Subagent {
-            id: "selected-child".into(),
-            kind: "fixture".into(),
-            description: "Child".into(),
-            status: chat::ToolStatus::Succeeded,
-            model: None,
-            waiting: false,
-            detail: String::new(),
-            background: false,
-            items: vec![Arc::new(child_item)],
-        });
-        handle.replace_snapshot_for_test(seeded);
-        app.chat_runtime_mut(target).unwrap().refresh();
-        preparation::drain_fixture(app.chat_runtime_mut(target).unwrap());
-        let renderer = crate::app::tests::headless_renderer();
-        let limits = layout::Limits::new(iced::Size::ZERO, iced::Size::new(620.0, 720.0));
-        let scroll = card_control_id(target.card, "chat-transcript");
-        let read = |element: &mut Element<'_, Message>, tree: &mut Tree, node: &layout::Node| {
-            let mut reader = Reader {
-                id: scroll.clone(),
-                move_bottom: None,
-                top: None,
-                travel: None,
-            };
-            element
-                .as_widget_mut()
-                .operate(tree, Layout::new(node), &renderer, &mut reader);
-            (
-                reader.top.expect("actual native transcript"),
-                reader.travel.unwrap(),
-            )
-        };
-        let expected;
-        {
-            let mut element = view(&app, target);
-            let mut tree = Tree::new(&element);
-            let node = element
-                .as_widget_mut()
-                .layout(&mut tree, &renderer, &limits);
-            let mut movement = Reader {
-                id: scroll.clone(),
-                move_bottom: Some(700.0),
-                top: None,
-                travel: None,
-            };
-            element.as_widget_mut().operate(
-                &mut tree,
-                Layout::new(&node),
-                &renderer,
-                &mut movement,
-            );
-            expected = read(&mut element, &mut tree, &node).0;
-            assert!(expected > 500.0);
-            // No subsequent layout: hide immediately after actual navigation.
-        }
-        let snapshot = (*runtime(&app, target).snapshot).clone();
-        app.chat_runtime_mut(target)
-            .unwrap()
-            .set_visible(false)
-            .unwrap();
-        app.chat_runtime_mut(target).unwrap().cool();
-        preparation::retirement_barrier();
-        assert!(runtime(&app, target).cache.is_empty());
-        app.chat_runtime_mut(target)
-            .unwrap()
-            .set_visible(true)
-            .unwrap();
-        let mut tree;
-        {
-            let mut empty_wait = view(&app, target);
-            tree = Tree::new(&empty_wait);
-            empty_wait
-                .as_widget_mut()
-                .layout(&mut tree, &renderer, &limits);
-        }
-        handle.replace_snapshot_for_test(snapshot);
-        app.chat_runtime_mut(target).unwrap().refresh();
-        assert!(runtime(&app, target).cache["cold-rich"].placeholder);
-        assert!(runtime(&app, target).preparation.contains("cold-rich"));
+        let mut reader = NativeReader::new(&[cold_rich()]);
+        let target = reader.target;
+        reader.publish(|seeded| with_child(seeded, "child-rich", "selected-child"));
+        reader.drain();
+        let expected = reader.cool_and_reopen();
         let stale = Target {
             generation: target.generation + 1,
             ..target
         };
         assert!(
-            native_task_emits_nothing(app.handle_chat_ui(Action::Latest(stale))),
+            native_task_emits_nothing(reader.app.handle_chat_ui(Action::Latest(stale))),
             "stale generation cannot emit a card-ID-only scroll operation"
         );
-        assert_eq!(runtime(&app, target).scroll_memory.edge(None), None);
-        let task = dispatch(&mut app, target, command);
+        assert_eq!(reader.runtime().scroll_memory.edge(None), None);
+        let task = dispatch(&mut reader.app, target, command);
         {
-            let mut placeholder = view(&app, target);
-            tree.diff(placeholder.as_widget_mut());
-            let node = placeholder
-                .as_widget_mut()
-                .layout(&mut tree, &renderer, &limits);
-            let before = read(&mut placeholder, &mut tree, &node);
-            assert_eq!(before, (0.0, 0.0), "actual cold App placeholder fits");
-            let executor = tokio::runtime::Builder::new_current_thread()
-                .enable_all()
-                .build()
-                .unwrap();
-            executor.block_on(async {
-                let mut stream = iced::runtime::task::into_stream(task)
-                    .expect("actual keyboard/Latest native operation");
-                let action = tokio::time::timeout(Duration::from_millis(250), stream.next())
-                    .await
-                    .unwrap()
-                    .expect("native operation effect");
-                let iced::runtime::Action::Widget(mut operation) = action else {
-                    panic!("expected actual widget operation");
-                };
-                placeholder.as_widget_mut().operate(
-                    &mut tree,
-                    Layout::new(&node),
-                    &renderer,
-                    operation.as_mut(),
-                );
-            });
-            executor.shutdown_background();
+            let mut placeholder = reader.frame();
+            let before = placeholder.read();
             assert_eq!(
-                read(&mut placeholder, &mut tree, &node),
+                (before.top, before.travel),
+                (0.0, 0.0),
+                "actual cold App placeholder fits"
+            );
+            placeholder.apply(task);
+            assert_eq!(
+                placeholder.read(),
                 before,
                 "actual fitting snap has unchanged native translation"
             );
         }
-        preparation::drain_fixture(app.chat_runtime_mut(target).unwrap());
-        assert!(!runtime(&app, target).cache["cold-rich"].placeholder);
-        let mut ready = view(&app, target);
-        tree.diff(ready.as_widget_mut());
-        let node = ready.as_widget_mut().layout(&mut tree, &renderer, &limits);
-        let actual = read(&mut ready, &mut tree, &node);
+        reader.drain();
+        assert!(!reader.runtime().cache["cold-rich"].placeholder);
+        let actual = reader.frame().read();
         assert!(
-            actual.1 > 500.0,
+            actual.travel > 500.0,
             "actual authoritative Ready remains the large transcript"
         );
         assert!(
-            (actual.0 - if command == "Home" { 0.0 } else { actual.1 }).abs() <= 1.0,
+            (actual.top
+                - if command == "Home" {
+                    0.0
+                } else {
+                    actual.travel
+                })
+            .abs()
+                <= 1.0,
             "actual App/native Tree {command} produced {actual:?} instead of the explicit edge (old reading top {expected})"
         );
-        drop(ready);
-        let held = dispatch(&mut app, target, command);
-        drop(app.handle_chat_ui(Action::SelectSubagent(
+        let held = dispatch(&mut reader.app, target, command);
+        drop(reader.app.handle_chat_ui(Action::SelectSubagent(
             target,
             Some("selected-child".into()),
         )));
-        preparation::drain_fixture(app.chat_runtime_mut(target).unwrap());
+        reader.drain();
         {
-            let mut child = view(&app, target);
-            tree.diff(child.as_widget_mut());
-            let node = child.as_widget_mut().layout(&mut tree, &renderer, &limits);
-            let mut movement = Reader {
-                id: scroll.clone(),
-                move_bottom: Some(300.0),
-                top: None,
-                travel: None,
-            };
-            child
-                .as_widget_mut()
-                .operate(&mut tree, Layout::new(&node), &renderer, &mut movement);
-            let before = read(&mut child, &mut tree, &node);
-            assert!(before.0 > 500.0 && before.0 < before.1);
-            let executor = tokio::runtime::Builder::new_current_thread()
-                .enable_all()
-                .build()
-                .unwrap();
-            executor.block_on(async {
-                let mut stream =
-                    iced::runtime::task::into_stream(held).expect("held actual App edge dispatch");
-                let action = tokio::time::timeout(Duration::from_millis(250), stream.next())
-                    .await
-                    .unwrap()
-                    .expect("held widget effect");
-                let iced::runtime::Action::Widget(mut operation) = action else {
-                    panic!("widget operation");
-                };
-                child.as_widget_mut().operate(
-                    &mut tree,
-                    Layout::new(&node),
-                    &renderer,
-                    operation.as_mut(),
-                );
-            });
-            executor.shutdown_background();
+            let mut child = reader.frame();
+            child.scroll_to(300.0);
+            let before = child.read();
+            assert!(before.top > 500.0 && before.top < before.travel);
+            child.apply(held);
             assert_eq!(
-                read(&mut child, &mut tree, &node),
+                child.read(),
                 before,
                 "held parent Home/End/Latest cannot affect selected child"
             );
         }
         assert_eq!(
-            runtime(&app, target)
-                .scroll_memory
-                .edge(Some("selected-child")),
+            reader.runtime().scroll_memory.edge(Some("selected-child")),
             None
         );
         assert_eq!(
-            runtime(&app, target).scroll_memory.edge(None),
+            reader.runtime().scroll_memory.edge(None),
             Some(if command == "Home" {
                 scroll::Edge::Start
             } else if command == "Latest" {
@@ -5071,15 +4487,23 @@ fn native_app_dispatches_home_end_and_latest_while_cold_placeholder_fits() {
                 scroll::Edge::End
             })
         );
-        drop(app.handle_chat_ui(Action::SelectSubagent(target, None)));
-        preparation::drain_fixture(app.chat_runtime_mut(target).unwrap());
-        let mut parent = view(&app, target);
-        tree.diff(parent.as_widget_mut());
-        let node = parent.as_widget_mut().layout(&mut tree, &renderer, &limits);
-        let actual = read(&mut parent, &mut tree, &node);
-        assert!(actual.1 > 500.0);
+        drop(
+            reader
+                .app
+                .handle_chat_ui(Action::SelectSubagent(target, None)),
+        );
+        reader.drain();
+        let actual = reader.frame().read();
+        assert!(actual.travel > 500.0);
         assert!(
-            (actual.0 - if command == "Home" { 0.0 } else { actual.1 }).abs() <= 1.0,
+            (actual.top
+                - if command == "Home" {
+                    0.0
+                } else {
+                    actual.travel
+                })
+            .abs()
+                <= 1.0,
             "original selected context retains its own explicit edge"
         );
     }
@@ -5090,27 +4514,6 @@ fn native_child_picker_selects_both_transcripts_through_real_narrow_chooser_rebu
 {
     use iced::advanced::clipboard;
     use iced::runtime::user_interface::{Cache, UserInterface};
-    fn runtime(app: &Cagents, target: Target) -> &Runtime {
-        match app.cards.get(&target.card) {
-            Some(CardRuntime::Chat(runtime)) => runtime,
-            _ => panic!("the fixture chat remains mounted"),
-        }
-    }
-    fn view(app: &Cagents, target: Target) -> Element<'_, Message> {
-        runtime(app, target).view(
-            None,
-            false,
-            true,
-            &app.settings.keyboard_shortcuts,
-            360.0,
-            0.0,
-            Place { branch: None },
-            true,
-            None,
-            Vec::new(),
-            true,
-        )
-    }
     let thought = chat::Item {
         id: "live-thought".into(),
         role: chat::Role::Assistant,
@@ -5132,7 +4535,7 @@ fn native_child_picker_selects_both_transcripts_through_real_narrow_chooser_rebu
     let mut child = native_child_fixture();
     child.waiting = true;
     child.model = Some("gpt-fixture-mini".into());
-    child.detail = "Waiting for your approval".into();
+    child.detail = "Waiting for your permission".into();
     let snapshot = Arc::make_mut(&mut live.snapshot);
     snapshot.busy = true;
     snapshot.subagents.push(child);
@@ -5162,12 +4565,10 @@ fn native_child_picker_selects_both_transcripts_through_real_narrow_chooser_rebu
     let size = iced::Size::new(360.0, 720.0);
     let mut cache = Cache::new();
     for step in 0..3 {
-        let mut ui = UserInterface::build(view(&app, target), size, cache, &mut renderer);
+        let mut ui =
+            UserInterface::build(card_view(&app, target, 360.0), size, cache, &mut renderer);
         let accessible = ui.a11y_nodes(iced::mouse::Cursor::Unavailable);
-        let bounds = accessible
-            .root()
-            .iter()
-            .chain(accessible.children())
+        let bounds = a11y_nodes(&accessible)
             .find(|node| {
                 node.node().role() == iced_accessibility::accesskit::Role::Button
                     && node.node().label().is_some_and(|label| match step {
@@ -5186,10 +4587,7 @@ fn native_child_picker_selects_both_transcripts_through_real_narrow_chooser_rebu
             .unwrap_or_else(|| {
                 panic!(
                     "chooser step {step}: {:?}",
-                    accessible
-                        .root()
-                        .iter()
-                        .chain(accessible.children())
+                    a11y_nodes(&accessible)
                         .filter_map(|node| node.node().label())
                         .collect::<Vec<_>>()
                 )
@@ -5223,7 +4621,8 @@ fn native_child_picker_selects_both_transcripts_through_real_narrow_chooser_rebu
         cache = ui.into_cache();
         // This is the actual UserInterface cache extraction/rebuild path
         // used after the press requests a native redraw.
-        let mut ui = UserInterface::build(view(&app, target), size, cache, &mut renderer);
+        let mut ui =
+            UserInterface::build(card_view(&app, target, 360.0), size, cache, &mut renderer);
         ui.update(
             &[iced::Event::Mouse(iced::mouse::Event::ButtonReleased(
                 iced::mouse::Button::Left,
@@ -5245,51 +4644,25 @@ fn native_child_picker_selects_both_transcripts_through_real_narrow_chooser_rebu
             .expect("native selector and chooser publish actions through the full chat hierarchy");
         drop(app.handle_chat_ui(selection));
         if step == 0 {
-            assert!(runtime(&app, target).child_picker.is_some());
-            assert!(runtime(&app, target).selected_subagent.is_none());
+            assert!(chat_runtime(&app, target.card).child_picker.is_some());
+            assert!(chat_runtime(&app, target.card).selected_subagent.is_none());
         } else {
             assert_eq!(
-                runtime(&app, target).selected_subagent.as_deref(),
+                chat_runtime(&app, target.card).selected_subagent.as_deref(),
                 if step == 1 {
                     Some("native-child")
                 } else {
                     None
                 }
             );
-            assert!(runtime(&app, target).child_picker.is_none());
+            assert!(chat_runtime(&app, target.card).child_picker.is_none());
         }
     }
 }
 
 #[test]
 fn live_reasoning_disclosure_toggles_through_actions_and_retains_streaming_choice() {
-    use iced::advanced::{
-        Layout, Shell, clipboard, layout,
-        widget::{Operation, Tree},
-    };
-    #[derive(Default)]
-    struct ReadText(Vec<(String, iced::Rectangle)>);
-    impl Operation for ReadText {
-        fn traverse(&mut self, visit: &mut dyn FnMut(&mut dyn Operation)) {
-            visit(self);
-        }
-        fn custom(
-            &mut self,
-            _: Option<&widget::Id>,
-            bounds: iced::Rectangle,
-            state: &mut dyn std::any::Any,
-        ) {
-            if let Some(prose) = state.downcast_ref::<selectable_prose::State>() {
-                self.0.push((prose.plain.to_string(), bounds));
-            }
-        }
-    }
-    fn runtime(app: &Cagents, target: Target) -> &Runtime {
-        match app.cards.get(&target.card) {
-            Some(CardRuntime::Chat(runtime)) => runtime,
-            _ => panic!("the fixture chat remains mounted"),
-        }
-    }
+    use iced::advanced::{Layout, layout, widget::Tree};
     let item = chat::Item {
         id: "live-thought".into(),
         role: chat::Role::Assistant,
@@ -5304,15 +4677,10 @@ fn live_reasoning_disclosure_toggles_through_actions_and_retains_streaming_choic
     let (mut live, handle) = frame_cost::live_runtime(std::slice::from_ref(&item));
     Arc::make_mut(&mut live.snapshot).busy = true;
     let mut app = crate::app::tests::context_inspector_test_app(true);
-    let mut target = live.target;
-    target.card = app.workspace.focused().unwrap();
-    live.target = target;
-    app.card_state_mut(target.card).unwrap().kind = CardKind::Chat(live.session.clone());
-    app.cards
-        .insert(target.card, CardRuntime::Chat(Box::new(live)));
+    let target = mount_focused(&mut app, live);
     let renderer = crate::app::tests::headless_renderer();
     let view = |app: &Cagents| {
-        let runtime = runtime(app, target);
+        let runtime = chat_runtime(app, target.card);
         let item = &runtime.snapshot.items[0];
         runtime.text_view(
             0,
@@ -5325,7 +4693,9 @@ fn live_reasoning_disclosure_toggles_through_actions_and_retains_streaming_choic
     let mut tree = Tree::new(view(&app).as_widget());
     for (step_index, expanded) in [false, true, true, false].into_iter().enumerate() {
         assert_eq!(
-            runtime(&app, target).expanded.contains("live-thought"),
+            chat_runtime(&app, target.card)
+                .expanded
+                .contains("live-thought"),
             expanded,
             "the actual Toggle action controls the disclosure state"
         );
@@ -5337,10 +4707,13 @@ fn live_reasoning_disclosure_toggles_through_actions_and_retains_streaming_choic
             &renderer,
             &layout::Limits::new(iced::Size::ZERO, viewport.size()),
         );
-        let mut rendered = ReadText::default();
-        element
-            .as_widget_mut()
-            .operate(&mut tree, Layout::new(&node), &renderer, &mut rendered);
+        let rendered = operated(
+            &mut element,
+            &mut tree,
+            &node,
+            &renderer,
+            PlacedProse::default(),
+        );
         let values: Vec<_> = rendered
             .0
             .into_iter()
@@ -5358,7 +4731,7 @@ fn live_reasoning_disclosure_toggles_through_actions_and_retains_streaming_choic
                 .any(|value| value.contains("Secret reasoning body")),
             expanded,
             "step={step_index} expanded={expanded} markdown_items={} rendered={values:?}",
-            runtime(&app, target).cache["live-thought"]
+            chat_runtime(&app, target.card).cache["live-thought"]
                 .markdown
                 .items()
                 .len()
@@ -5384,23 +4757,15 @@ fn live_reasoning_disclosure_toggles_through_actions_and_retains_streaming_choic
         }
         let pointer = iced::Point::new(36.0, 16.0);
         let mut messages = Vec::new();
-        for event in [
-            iced::Event::Mouse(iced::mouse::Event::ButtonPressed(iced::mouse::Button::Left)),
-            iced::Event::Mouse(iced::mouse::Event::ButtonReleased(
-                iced::mouse::Button::Left,
-            )),
-        ] {
-            element.as_widget_mut().update(
-                &mut tree,
-                &event,
-                Layout::new(&node),
-                iced::mouse::Cursor::Available(pointer),
-                &renderer,
-                &mut clipboard::Null,
-                &mut Shell::new(&mut messages),
-                &viewport,
-            );
-        }
+        click(
+            &mut element,
+            &mut tree,
+            Layout::new(&node),
+            &renderer,
+            iced::mouse::Cursor::Available(pointer),
+            &viewport,
+            &mut messages,
+        );
         let toggle = messages
             .into_iter()
             .find_map(|message| match message {
@@ -5410,7 +4775,9 @@ fn live_reasoning_disclosure_toggles_through_actions_and_retains_streaming_choic
             .expect("the native reasoning button emits a disclosure action");
         drop(app.handle_chat_ui(Action::Toggle(target, toggle)));
         assert_eq!(
-            runtime(&app, target).expanded.contains("live-thought"),
+            chat_runtime(&app, target.card)
+                .expanded
+                .contains("live-thought"),
             !expanded,
             "published Toggle must update the mounted runtime"
         );
@@ -5474,12 +4841,6 @@ fn reasoning_disclosure_preserves_keyboard_focus_across_retained_toggles() {
             }
         }
     }
-    fn runtime(app: &Cagents, target: Target) -> &Runtime {
-        match app.cards.get(&target.card) {
-            Some(CardRuntime::Chat(runtime)) => runtime,
-            _ => panic!("the fixture chat remains mounted"),
-        }
-    }
     let item = chat::Item {
         id: "keyboard-thought".into(),
         role: chat::Role::Assistant,
@@ -5494,15 +4855,10 @@ fn reasoning_disclosure_preserves_keyboard_focus_across_retained_toggles() {
     let (mut live, _handle) = frame_cost::live_runtime(std::slice::from_ref(&item));
     Arc::make_mut(&mut live.snapshot).busy = true;
     let mut app = crate::app::tests::context_inspector_test_app(true);
-    let mut target = live.target;
-    target.card = app.workspace.focused().unwrap();
-    live.target = target;
-    app.card_state_mut(target.card).unwrap().kind = CardKind::Chat(live.session.clone());
-    app.cards
-        .insert(target.card, CardRuntime::Chat(Box::new(live)));
+    let target = mount_focused(&mut app, live);
     let renderer = crate::app::tests::headless_renderer();
     let view = |app: &Cagents| {
-        let runtime = runtime(app, target);
+        let runtime = chat_runtime(app, target.card);
         let item = &runtime.snapshot.items[0];
         runtime.text_view(
             0,
@@ -5525,16 +4881,16 @@ fn reasoning_disclosure_preserves_keyboard_focus_across_retained_toggles() {
         if index == 0 {
             // Native keyboard focus is assigned once. The second Enter
             // must work through the same retained tree without refocusing.
-            let mut focus = FocusDisclosure::default();
-            element
-                .as_widget_mut()
-                .operate(&mut tree, Layout::new(&node), &renderer, &mut focus);
+            let focus = operated(
+                &mut element,
+                &mut tree,
+                &node,
+                &renderer,
+                FocusDisclosure::default(),
+            );
             assert!(focus.0, "the mounted disclosure is focusable");
         }
-        let mut probe = Probe::default();
-        element
-            .as_widget_mut()
-            .operate(&mut tree, Layout::new(&node), &renderer, &mut probe);
+        let probe = operated(&mut element, &mut tree, &node, &renderer, Probe::default());
         assert_eq!(
             probe.focused,
             Some(true),
@@ -5548,21 +4904,18 @@ fn reasoning_disclosure_preserves_keyboard_focus_across_retained_toggles() {
             expanded
         );
         assert_eq!(
-            runtime(&app, target).expanded.contains("keyboard-thought"),
+            chat_runtime(&app, target.card)
+                .expanded
+                .contains("keyboard-thought"),
             expanded
         );
         if index == 2 {
             break;
         }
-        let enter = iced::Event::Keyboard(iced::keyboard::Event::KeyPressed {
-            key: iced::keyboard::Key::Named(iced::keyboard::key::Named::Enter),
-            modified_key: iced::keyboard::Key::Named(iced::keyboard::key::Named::Enter),
-            physical_key: iced::keyboard::key::Physical::Code(iced::keyboard::key::Code::Enter),
-            location: iced::keyboard::Location::Standard,
-            modifiers: iced::keyboard::Modifiers::empty(),
-            text: None,
-            repeat: false,
-        });
+        let enter = iced::Event::Keyboard(coded_key(
+            keyboard::key::Named::Enter,
+            keyboard::key::Code::Enter,
+        ));
         let mut messages = Vec::new();
         element.as_widget_mut().update(
             &mut tree,
@@ -5581,11 +4934,13 @@ fn reasoning_disclosure_preserves_keyboard_focus_across_retained_toggles() {
         let id = toggles
             .next()
             .expect("Enter toggles the focused disclosure");
-        assert_eq!(id, "keyboard-thought");
+        assert_eq!(id.id, "keyboard-thought");
         assert!(toggles.next().is_none(), "one key emits one toggle");
         drop(app.handle_chat_ui(Action::Toggle(target, id)));
         assert_eq!(
-            runtime(&app, target).expanded.contains("keyboard-thought"),
+            chat_runtime(&app, target.card)
+                .expanded
+                .contains("keyboard-thought"),
             !expanded
         );
     }
@@ -5597,7 +4952,7 @@ fn reasoning_disclosure_preserves_keyboard_focus_across_retained_toggles() {
 /// nothing per frame and still names its file.
 #[test]
 fn drawing_and_regrouping_a_tool_row_do_not_read_its_input_again() {
-    use iced::advanced::{Layout, layout, widget::Tree};
+    use iced::advanced::Layout;
     use iced_accessibility::accesskit::Role;
     let item = chat::Item {
         id: "write".into(),
@@ -5631,22 +4986,14 @@ fn drawing_and_regrouping_a_tool_row_do_not_read_its_input_again() {
         }
         let mut element = runtime.step_header(&item, &runtime.cache[&item.id], open);
         let renderer = crate::app::tests::headless_renderer();
-        let mut tree = Tree::new(element.as_widget());
-        let node = element.as_widget_mut().layout(
-            &mut tree,
-            &renderer,
-            &layout::Limits::new(iced::Size::ZERO, iced::Size::new(520.0, 1000.0)),
-        );
+        let (tree, node) = laid_out(&mut element, &renderer, iced::Size::new(520.0, 1000.0));
         let accessible = element.as_widget().a11y_nodes(
             Layout::new(&node),
             &tree,
             iced::mouse::Cursor::Unavailable,
         );
         assert!(
-            accessible
-                .root()
-                .iter()
-                .chain(accessible.children())
+            a11y_nodes(&accessible)
                 .any(|node| node.node().role() == Role::Button
                     && node.node().label() == Some(name)),
             "the row names the file it tried to write ({name})"
@@ -5731,12 +5078,7 @@ fn a_one_command_strip_stays_on_one_line_with_its_duration_in_view() {
     };
     for width in [200.0, 320.0, 960.0] {
         let mut element = runtime.step_strip(turn, Vec::new);
-        let mut tree = Tree::new(element.as_widget());
-        let node = element.as_widget_mut().layout(
-            &mut tree,
-            &renderer,
-            &layout::Limits::new(iced::Size::ZERO, iced::Size::new(width, 1000.0)),
-        );
+        let (_, node) = laid_out(&mut element, &renderer, iced::Size::new(width, 1000.0));
         assert_eq!(node.size().height, one_line, "one row at width {width}");
         assert_eq!(node.size().width, width, "the whole row is clickable");
         let line = Layout::new(&node)
@@ -5764,7 +5106,7 @@ fn a_one_command_strip_stays_on_one_line_with_its_duration_in_view() {
 
 #[test]
 fn rendered_exact_tool_targets_keep_verb_prefixed_names() {
-    use iced::advanced::{Layout, layout, widget::Tree};
+    use iced::advanced::Layout;
     use iced_accessibility::accesskit::Role;
     for (operation, target, name) in [
         (
@@ -5810,22 +5152,14 @@ fn rendered_exact_tool_targets_keep_verb_prefixed_names() {
                 design::markdown_settings(&cosmic::theme::active(), design::TEXT_TRANSCRIPT),
             );
             let renderer = crate::app::tests::headless_renderer();
-            let mut tree = Tree::new(element.as_widget());
-            let node = element.as_widget_mut().layout(
-                &mut tree,
-                &renderer,
-                &layout::Limits::new(iced::Size::ZERO, iced::Size::new(520.0, 1000.0)),
-            );
+            let (mut tree, node) =
+                laid_out(&mut element, &renderer, iced::Size::new(520.0, 1000.0));
             let accessible = element.as_widget().a11y_nodes(
                 Layout::new(&node),
                 &tree,
                 iced::mouse::Cursor::Unavailable,
             );
-            let nodes: Vec<_> = accessible
-                .root()
-                .iter()
-                .chain(accessible.children())
-                .collect();
+            let nodes: Vec<_> = a11y_nodes(&accessible).collect();
             // Then what its trailing mark says.
             let named = format!("{name} · finished");
             assert!(
@@ -5902,31 +5236,29 @@ fn rendered_exact_tool_targets_keep_verb_prefixed_names() {
             let toggled = dispatch(event(row.clone(), A11yAction::Click));
             assert_eq!(toggled.len(), 1);
             assert!(
-                matches!(&toggled[0], Message::ChatUi(Action::Toggle(actual, id))
-                if *actual == runtime.target && id == &item.id)
+                matches!(&toggled[0], Message::ChatUi(Action::Toggle(actual, row))
+                if *actual == runtime.target && row.id == item.id)
             );
             let Some(copy) = copy else {
                 continue;
             };
             let copied = dispatch(event(copy.clone(), A11yAction::Click));
             assert_eq!(copied.len(), 1);
-            assert!(
-                matches!(&copied[0], Message::ChatUi(Action::Copy(actual, id, CopyPart::Text) | Action::CopyMessage(actual, id, _))
-                if *actual == runtime.target && id == &item.id)
-            );
+            assert!(match &copied[0] {
+                Message::ChatUi(Action::Copy(actual, row, CopyPart::Text)) =>
+                    *actual == runtime.target && row.id == item.id,
+                Message::ChatUi(Action::CopyMessage(actual, row, _)) =>
+                    *actual == runtime.target && row.id == item.id,
+                _ => false,
+            });
             assert!(dispatch(event(copy.clone(), A11yAction::Focus)).is_empty());
             // Keep the actual widget state mounted through diff. AT focus
             // makes the hover control keyboard-visible without a pointer.
             tree.diff(element.as_widget_mut());
-            let enter = iced::Event::Keyboard(iced::keyboard::Event::KeyPressed {
-                key: iced::keyboard::Key::Named(iced::keyboard::key::Named::Enter),
-                modified_key: iced::keyboard::Key::Named(iced::keyboard::key::Named::Enter),
-                physical_key: iced::keyboard::key::Physical::Code(iced::keyboard::key::Code::Enter),
-                location: iced::keyboard::Location::Standard,
-                modifiers: iced::keyboard::Modifiers::empty(),
-                text: None,
-                repeat: false,
-            });
+            let enter = iced::Event::Keyboard(coded_key(
+                keyboard::key::Named::Enter,
+                keyboard::key::Code::Enter,
+            ));
             let mut dispatch = |event: iced::Event| {
                 let mut messages = Vec::new();
                 element.as_widget_mut().update(
@@ -5944,10 +5276,13 @@ fn rendered_exact_tool_targets_keep_verb_prefixed_names() {
             assert!(dispatch(event(row, A11yAction::Blur)).is_empty());
             let copied = dispatch(enter.clone());
             assert_eq!(copied.len(), 1);
-            assert!(
-                matches!(&copied[0], Message::ChatUi(Action::Copy(actual, id, CopyPart::Text) | Action::CopyMessage(actual, id, _))
-                if *actual == runtime.target && id == &item.id)
-            );
+            assert!(match &copied[0] {
+                Message::ChatUi(Action::Copy(actual, row, CopyPart::Text)) =>
+                    *actual == runtime.target && row.id == item.id,
+                Message::ChatUi(Action::CopyMessage(actual, row, _)) =>
+                    *actual == runtime.target && row.id == item.id,
+                _ => false,
+            });
             assert!(dispatch(event(copy, A11yAction::Blur)).is_empty());
             assert!(
                 dispatch(enter).is_empty(),
@@ -5959,7 +5294,7 @@ fn rendered_exact_tool_targets_keep_verb_prefixed_names() {
 
 #[test]
 fn a_stop_marker_is_one_quiet_row_with_nothing_to_open() {
-    use iced::advanced::{Layout, layout, widget::Tree};
+    use iced::advanced::Layout;
     use iced_accessibility::accesskit::Role;
     let item = chat::Item {
         at: Some(10),
@@ -5972,20 +5307,12 @@ fn a_stop_marker_is_one_quiet_row_with_nothing_to_open() {
         design::markdown_settings(&cosmic::theme::active(), design::TEXT_PROSE),
     );
     let renderer = crate::app::tests::headless_renderer();
-    let mut tree = Tree::new(element.as_widget());
-    let node = element.as_widget_mut().layout(
-        &mut tree,
-        &renderer,
-        &layout::Limits::new(iced::Size::ZERO, iced::Size::new(520.0, 1000.0)),
-    );
+    let (tree, node) = laid_out(&mut element, &renderer, iced::Size::new(520.0, 1000.0));
     let accessible =
         element
             .as_widget()
             .a11y_nodes(Layout::new(&node), &tree, iced::mouse::Cursor::Unavailable);
-    let labels: Vec<_> = accessible
-        .root()
-        .iter()
-        .chain(accessible.children())
+    let labels: Vec<_> = a11y_nodes(&accessible)
         .filter_map(|node| node.node().label().map(|label| (node.node().role(), label)))
         .collect();
     assert!(
@@ -6004,10 +5331,7 @@ fn a_stop_marker_is_one_quiet_row_with_nothing_to_open() {
 
 #[test]
 fn transcript_viewport_reaches_pane_edges_with_inset_inside_content() {
-    use iced::advanced::{
-        Layout, layout,
-        widget::{Operation, Tree, operation},
-    };
+    use iced::advanced::widget::{Operation, operation};
     struct Probe {
         id: widget::Id,
         find: widget::Id,
@@ -6055,39 +5379,24 @@ fn transcript_viewport_reaches_pane_edges_with_inset_inside_content() {
     let (mut runtime, _handle) = frame_cost::live_runtime(&items);
     // Controls around the transcript keep the reading column.
     runtime.find = Some("answer".into());
-    let shortcuts = crate::settings::KeyboardShortcuts::default();
     let renderer = crate::app::tests::headless_renderer();
     // Narrower and wider than the reading column, as a split or a
     // maximized pane.
     for width in [600.0_f32, 1440.0] {
-        let mut element = runtime.view(
-            None,
-            false,
-            true,
-            &shortcuts,
-            width.min(super::super::layout::READING_COLUMN),
-            0.0,
-            Place { branch: None },
-            true,
-            None,
-            vec![],
-            true,
-        );
-        let mut tree = Tree::new(element.as_widget());
-        let node = element.as_widget_mut().layout(
+        let mut element = view_at(&runtime, width.min(super::super::layout::READING_COLUMN));
+        let (mut tree, node) = laid_out(&mut element, &renderer, iced::Size::new(width, 700.0));
+        let probe = operated(
+            &mut element,
             &mut tree,
+            &node,
             &renderer,
-            &layout::Limits::new(iced::Size::ZERO, iced::Size::new(width, 700.0)),
+            Probe {
+                id: card_control_id(runtime.target.card, "chat-transcript"),
+                find: card_control_id(runtime.target.card, "chat-find"),
+                viewport: None,
+                field: None,
+            },
         );
-        let mut probe = Probe {
-            id: card_control_id(runtime.target.card, "chat-transcript"),
-            find: card_control_id(runtime.target.card, "chat-find"),
-            viewport: None,
-            field: None,
-        };
-        element
-            .as_widget_mut()
-            .operate(&mut tree, Layout::new(&node), &renderer, &mut probe);
         let bounds = probe.viewport.expect("transcript viewport");
         assert_eq!(bounds.x, 0.0, "width {width}");
         assert_eq!(bounds.width, width, "width {width}");
@@ -6107,7 +5416,7 @@ fn transcript_viewport_reaches_pane_edges_with_inset_inside_content() {
 
 #[test]
 fn footer_picker_rows_center_single_lines_and_subtitled_blocks() {
-    use iced::advanced::{layout, widget::Tree};
+    use iced::advanced::layout;
 
     fn leaves(node: &layout::Node, origin: iced::Point, out: &mut Vec<iced::Rectangle>) {
         let bounds = node.bounds() + iced::Vector::new(origin.x, origin.y);
@@ -6127,17 +5436,13 @@ fn footer_picker_rows_center_single_lines_and_subtitled_blocks() {
         let mut row = picker_choice_row(
             "High".into(),
             detail.map(Cow::Borrowed),
+            false,
             "High".into(),
             widget::Id::unique(),
             true,
             Message::RunCommand(crate::workspace_widget::GlobalShortcut::ChatModel),
         );
-        let mut tree = Tree::new(row.as_widget());
-        let node = row.as_widget_mut().layout(
-            &mut tree,
-            &renderer,
-            &layout::Limits::new(iced::Size::ZERO, iced::Size::new(280.0, 200.0)),
-        );
+        let (_, node) = laid_out(&mut row, &renderer, iced::Size::new(280.0, 200.0));
         assert_eq!(node.size().height, height);
         let mut parts = Vec::new();
         leaves(&node, iced::Point::ORIGIN, &mut parts);
@@ -6166,10 +5471,7 @@ fn footer_picker_rows_center_single_lines_and_subtitled_blocks() {
 
 #[test]
 fn footer_model_picker_bounds_reasoning_with_and_without_fast_mode() {
-    use iced::advanced::{
-        Layout, layout,
-        widget::{Operation, Tree, operation::Focusable},
-    };
+    use iced::advanced::widget::{Operation, operation::Focusable};
     struct Choices {
         ids: Vec<widget::Id>,
         bounds: Vec<(widget::Id, iced::Rectangle)>,
@@ -6223,12 +5525,7 @@ fn footer_model_picker_bounds_reasoning_with_and_without_fast_mode() {
                 "chat-model-choice-Claude-named-Plain model",
             );
             let mut menu = runtime.model_search(Vec::new()).expect("open model picker");
-            let mut tree = Tree::new(menu.as_widget());
-            let node = menu.as_widget_mut().layout(
-                &mut tree,
-                &renderer,
-                &layout::Limits::new(iced::Size::ZERO, iced::Size::new(width, 900.0)),
-            );
+            let (mut tree, node) = laid_out(&mut menu, &renderer, iced::Size::new(width, 900.0));
             // The rail, its rule, and the list beside it at the list's own
             // width, whatever room the window leaves.
             assert_eq!(
@@ -6240,16 +5537,20 @@ fn footer_model_picker_bounds_reasoning_with_and_without_fast_mode() {
                     + design::BORDER_WIDTH
                     + design::MODEL_POPUP_WIDTH
             );
-            let mut choices = Choices {
-                ids: efforts
-                    .iter()
-                    .cloned()
-                    .chain([selected.clone(), plain.clone()])
-                    .collect(),
-                bounds: Vec::new(),
-            };
-            menu.as_widget_mut()
-                .operate(&mut tree, Layout::new(&node), &renderer, &mut choices);
+            let choices = operated(
+                &mut menu,
+                &mut tree,
+                &node,
+                &renderer,
+                Choices {
+                    ids: efforts
+                        .iter()
+                        .cloned()
+                        .chain([selected.clone(), plain.clone()])
+                        .collect(),
+                    bounds: Vec::new(),
+                },
+            );
             assert_eq!(
                 choices.bounds.len(),
                 6,
@@ -6315,19 +5616,7 @@ fn narrow_footer_model_picker_contains_model_and_reasoning_choices() {
         let Some(CardRuntime::Chat(runtime)) = app.cards.get(&target.card) else {
             panic!("chat");
         };
-        let view = runtime.view(
-            None,
-            false,
-            true,
-            &app.settings.keyboard_shortcuts,
-            450.0,
-            0.0,
-            Place { branch: None },
-            true,
-            None,
-            Vec::new(),
-            true,
-        );
+        let view = view_with(runtime, &app.settings.keyboard_shortcuts, 450.0);
         let mut ui = UserInterface::build(view, iced::Size::new(450.0, 700.0), cache, renderer);
         struct Bounds {
             id: widget::Id,
@@ -6394,15 +5683,10 @@ fn narrow_footer_model_picker_contains_model_and_reasoning_choices() {
                 bounds.focused,
                 "reasoning must be reachable from the model search with Tab"
             );
-            vec![iced::Event::Keyboard(iced::keyboard::Event::KeyPressed {
-                key: iced::keyboard::Key::Named(iced::keyboard::key::Named::Enter),
-                modified_key: iced::keyboard::Key::Named(iced::keyboard::key::Named::Enter),
-                physical_key: iced::keyboard::key::Physical::Code(iced::keyboard::key::Code::Enter),
-                location: iced::keyboard::Location::Standard,
-                modifiers: iced::keyboard::Modifiers::empty(),
-                text: None,
-                repeat: false,
-            })]
+            vec![iced::Event::Keyboard(coded_key(
+                keyboard::key::Named::Enter,
+                keyboard::key::Code::Enter,
+            ))]
         } else {
             vec![
                 iced::Event::Mouse(iced::mouse::Event::CursorMoved { position: pointer }),
@@ -6548,8 +5832,8 @@ fn lay_out_on(
     branch: Option<&str>,
 ) -> Laid {
     use iced::advanced::{
-        Layout, layout,
-        widget::{Operation, Tree, operation::Focusable},
+        Layout,
+        widget::{Operation, operation::Focusable},
     };
     struct Probe {
         footer_id: widget::Id,
@@ -6598,39 +5882,34 @@ fn lay_out_on(
         vec![],
         true,
     );
-    let mut tree = Tree::new(element.as_widget());
-    let node = element.as_widget_mut().layout(
+    let (mut tree, node) = laid_out(&mut element, &renderer, iced::Size::new(width, 700.0));
+    let probe = operated(
+        &mut element,
         &mut tree,
+        &node,
         &renderer,
-        &layout::Limits::new(iced::Size::ZERO, iced::Size::new(width, 700.0)),
+        Probe {
+            footer_id: card_control_id(runtime.target.card, "chat-footer"),
+            footer: None,
+            ids: roles
+                .iter()
+                .map(|role| {
+                    (
+                        (*role).to_owned(),
+                        card_control_id(runtime.target.card, role),
+                    )
+                })
+                .collect(),
+            controls: HashMap::new(),
+            text: Vec::new(),
+        },
     );
-    let mut probe = Probe {
-        footer_id: card_control_id(runtime.target.card, "chat-footer"),
-        footer: None,
-        ids: roles
-            .iter()
-            .map(|role| {
-                (
-                    (*role).to_owned(),
-                    card_control_id(runtime.target.card, role),
-                )
-            })
-            .collect(),
-        controls: HashMap::new(),
-        text: Vec::new(),
-    };
-    element
-        .as_widget_mut()
-        .operate(&mut tree, Layout::new(&node), &renderer, &mut probe);
     let footer = probe.footer.expect("footer mounted");
     let accessible =
         element
             .as_widget()
             .a11y_nodes(Layout::new(&node), &tree, iced::mouse::Cursor::Unavailable);
-    let named: Vec<(iced::Rectangle, String)> = accessible
-        .root()
-        .iter()
-        .chain(accessible.children())
+    let named: Vec<(iced::Rectangle, String)> = a11y_nodes(&accessible)
         .filter_map(|node| {
             let node = node.node();
             let bounds = node.bounds()?;
@@ -6708,10 +5987,10 @@ fn fixture_accounts() -> ChatAccounts<'static> {
 }
 
 #[test]
-fn composer_offers_send_only_for_a_draft_and_keeps_stop_last() {
+fn composer_offers_one_submit_for_a_draft_and_stop_only_without_one() {
     let send = Trailing::Submit {
         mode: PromptMode::Send,
-        slot: 0,
+        alternate: None,
     };
     assert_eq!(
         composer_trailing(&[PromptMode::Send], false, false, false),
@@ -6728,24 +6007,17 @@ fn composer_offers_send_only_for_a_draft_and_keeps_stop_last() {
     );
     assert_eq!(
         composer_trailing(&working, true, true, false),
-        [
-            Trailing::Submit {
-                mode: PromptMode::Steer,
-                slot: 0
-            },
-            Trailing::Submit {
-                mode: PromptMode::Queue,
-                slot: 1
-            },
-            Trailing::Stop,
-        ]
+        [Trailing::Submit {
+            mode: PromptMode::Steer,
+            alternate: Some(PromptMode::Queue),
+        }]
     );
 }
 
 /// Dictation writes into the draft while it listens, so Send can appear
-/// mid-session. The microphone stays at the trailing edge, and Stop just
-/// before it, whatever the draft and the turn, so neither moves under a
-/// pointer about to press it.
+/// mid-session. The microphone stays at the trailing edge whatever the draft
+/// and the turn, so it never moves under a pointer about to press it; Stop,
+/// shown only for an empty draft, sits just before it.
 #[test]
 fn composer_keeps_the_microphone_at_the_trailing_edge() {
     for modes in [
@@ -6761,8 +6033,8 @@ fn composer_keeps_the_microphone_at_the_trailing_edge() {
                     .rposition(|control| *control == Trailing::Stop);
                 assert_eq!(
                     stop,
-                    busy.then(|| controls.len() - 2),
-                    "Stop keeps its place beside the microphone: {controls:?}"
+                    (busy && !has_draft).then(|| controls.len() - 2),
+                    "Stop sits beside the microphone: {controls:?}"
                 );
                 let without = composer_trailing(modes, busy, has_draft, false);
                 assert_eq!(controls[..controls.len() - 1], without[..]);
@@ -6773,8 +6045,9 @@ fn composer_keeps_the_microphone_at_the_trailing_edge() {
 
 /// A cancel that also stops background subagents waits for a second
 /// press. Stop and the draft keep their place while it waits, so the
-/// second press lands where the first did, and the line above the draft
-/// says what that press stops.
+/// second press lands where the first did, and the line above the
+/// composer says what that press stops. (A draft takes Stop's place with
+/// Send; Escape still confirms then.)
 #[test]
 fn a_stop_waiting_for_confirmation_keeps_its_place_and_says_what_it_stops() {
     let roles = ["chat-stop", "chat-composer"];
@@ -6795,7 +6068,6 @@ fn a_stop_waiting_for_confirmation_keeps_its_place_and_says_what_it_stops() {
             items: Vec::new(),
         });
     }
-    runtime.composer = text_editor::Content::with_text("Run the tests again");
     for width in [470.0_f32, 900.0] {
         let waiting = |runtime: &mut Runtime, armed: bool| {
             runtime.interrupt_armed = armed.then(Instant::now);
@@ -6819,11 +6091,24 @@ fn a_stop_waiting_for_confirmation_keeps_its_place_and_says_what_it_stops() {
         assert!(!says(&first));
         assert!(says(&second), "{:?}", second.text);
     }
+    // With a draft, Send stands where Stop was, so only Escape confirms.
+    runtime.composer = text_editor::Content::with_text("Run the tests again");
+    runtime.interrupt_armed = Some(Instant::now());
+    let laid = lay_out(&runtime, 900.0, None, &roles);
+    assert!(!laid.controls.contains_key("chat-stop"));
+    assert!(
+        laid.text.iter().any(|text| {
+            text == "Press Esc again to cancel the turn and stop 2 background subagents"
+        }),
+        "{:?}",
+        laid.text
+    );
 }
 
 /// While a message is only on its way, there is no turn in view: the
 /// composer invites a message rather than steering. Stop is offered while
-/// the conversation reports working, whether or not its turn has begun.
+/// the conversation reports working with nothing drafted, whether or not
+/// its turn has begun.
 #[test]
 fn a_message_on_its_way_offers_no_turn_to_steer_and_stop_only_while_working() {
     let roles = ["chat-submit-0", "chat-stop", "chat-composer"];
@@ -6861,11 +6146,17 @@ fn a_message_on_its_way_offers_no_turn_to_steer_and_stop_only_while_working() {
     );
     Arc::make_mut(&mut runtime.snapshot).busy = true;
     let laid = lay_out(&runtime, 900.0, None, &roles);
+    assert!(
+        !laid.controls.contains_key("chat-stop"),
+        "the draft's Send stands in for Stop"
+    );
+    runtime.composer = text_editor::Content::new();
+    let laid = lay_out(&runtime, 900.0, None, &roles);
     assert!(laid.controls.contains_key("chat-stop"));
 }
 
 #[test]
-fn send_appears_with_a_draft_left_of_a_stop_that_stays_put() {
+fn a_draft_shows_one_send_in_place_of_stop() {
     let roles = [
         "chat-submit-0",
         "chat-submit-1",
@@ -6887,17 +6178,14 @@ fn send_appears_with_a_draft_left_of_a_stop_that_stays_put() {
             let send = typed.controls["chat-submit-0"];
             let editor = typed.controls["chat-composer"];
             assert!(send.x >= editor.x + editor.width, "Send follows the draft");
-            if busy {
-                let stop = typed.controls["chat-stop"];
-                let queue = typed.controls["chat-submit-1"];
-                assert!(send.x < queue.x && queue.x < stop.x, "Send leads the group");
-                assert_eq!(
-                    stop, empty.controls["chat-stop"],
-                    "Stop keeps its place as a draft appears at {width}"
-                );
-            } else {
-                assert!(!typed.controls.contains_key("chat-stop"));
-            }
+            assert!(
+                !typed.controls.contains_key("chat-submit-1"),
+                "a draft has one submit control at {width} (busy {busy})"
+            );
+            assert!(
+                !typed.controls.contains_key("chat-stop"),
+                "Stop gives way to Send once something is written at {width}"
+            );
         }
     }
     // Attachments are something to send without any text.
@@ -7096,10 +6384,7 @@ fn footer_starts_and_ends_beneath_the_composer_glyphs() {
 
 #[test]
 fn composer_stays_inset_with_and_without_a_conversation_title() {
-    use iced::advanced::{
-        Layout, layout,
-        widget::{Operation, Tree},
-    };
+    use iced::advanced::widget::Operation;
     struct Probe {
         id: widget::Id,
         bounds: Option<iced::Rectangle>,
@@ -7116,37 +6401,22 @@ fn composer_stays_inset_with_and_without_a_conversation_title() {
     }
     let items = frame_cost::transcript(1);
     let renderer = crate::app::tests::headless_renderer();
-    let shortcuts = crate::settings::KeyboardShortcuts::default();
     for title in [None, Some("Conversation".to_owned())] {
         for width in [280.0, 600.0] {
             let (mut runtime, _handle) = frame_cost::live_runtime(&items);
             Arc::make_mut(&mut runtime.snapshot).title = title.clone();
-            let mut element = runtime.view(
-                None,
-                false,
-                true,
-                &shortcuts,
-                width,
-                0.0,
-                Place { branch: None },
-                true,
-                None,
-                vec![],
-                true,
-            );
-            let mut tree = Tree::new(element.as_widget());
-            let node = element.as_widget_mut().layout(
+            let mut element = view_at(&runtime, width);
+            let (mut tree, node) = laid_out(&mut element, &renderer, iced::Size::new(width, 700.0));
+            let probe = operated(
+                &mut element,
                 &mut tree,
+                &node,
                 &renderer,
-                &layout::Limits::new(iced::Size::ZERO, iced::Size::new(width, 700.0)),
+                Probe {
+                    id: card_control_id(runtime.target.card, "chat-composer-surface"),
+                    bounds: None,
+                },
             );
-            let mut probe = Probe {
-                id: card_control_id(runtime.target.card, "chat-composer-surface"),
-                bounds: None,
-            };
-            element
-                .as_widget_mut()
-                .operate(&mut tree, Layout::new(&node), &renderer, &mut probe);
             let bounds = probe.bounds.expect("composer surface");
             assert_eq!(bounds.x, step::GAP_M);
             assert_eq!(bounds.width, width - 2.0 * step::GAP_M);
@@ -7174,10 +6444,7 @@ fn inspector_chat_fixture(width: f32) -> (Cagents, CardId) {
 
 #[test]
 fn inspector_toggle_clearance_keeps_transcript_rows_out_of_its_footprint() {
-    use iced::advanced::{
-        Layout, layout,
-        widget::{Operation, Tree, operation::Focusable},
-    };
+    use iced::advanced::widget::{Operation, operation::Focusable};
     struct Bounds {
         toggle: widget::Id,
         row: Option<iced::Rectangle>,
@@ -7188,6 +6455,16 @@ fn inspector_toggle_clearance_keeps_transcript_rows_out_of_its_footprint() {
     impl Operation for Bounds {
         fn traverse(&mut self, visit: &mut dyn FnMut(&mut dyn Operation)) {
             visit(self);
+        }
+        fn custom(
+            &mut self,
+            _: Option<&widget::Id>,
+            _: iced::Rectangle,
+            state: &mut dyn std::any::Any,
+        ) {
+            if let Some(policy) = state.downcast_mut::<virtualized::PlaceholderPolicy>() {
+                policy.wanted = Some(scroll::item_id("0-prompt"));
+            }
         }
         fn container(&mut self, id: Option<&widget::Id>, bounds: iced::Rectangle) {
             if id == Some(&scroll::item_id("0-prompt")) {
@@ -7212,22 +6489,20 @@ fn inspector_toggle_clearance_keeps_transcript_rows_out_of_its_footprint() {
     for width in [420.0, 720.0, 1440.0] {
         let (app, card) = inspector_chat_fixture(width);
         let mut element = app.card_view(card, true, false);
-        let mut tree = Tree::new(&element);
-        let node = element.as_widget_mut().layout(
+        let (mut tree, node) = laid_out(&mut element, &renderer, iced::Size::new(width, 800.0));
+        let bounds = operated(
+            &mut element,
             &mut tree,
+            &node,
             &renderer,
-            &layout::Limits::new(iced::Size::ZERO, iced::Size::new(width, 800.0)),
+            Bounds {
+                toggle: card_control_id(card, "inspector.toggle"),
+                composer_id: card_control_id(card, "chat-composer-surface"),
+                row: None,
+                composer: None,
+                button: None,
+            },
         );
-        let mut bounds = Bounds {
-            toggle: card_control_id(card, "inspector.toggle"),
-            composer_id: card_control_id(card, "chat-composer-surface"),
-            row: None,
-            composer: None,
-            button: None,
-        };
-        element
-            .as_widget_mut()
-            .operate(&mut tree, Layout::new(&node), &renderer, &mut bounds);
         let row = bounds.row.expect("rendered first user row");
         let button = bounds.button.expect("floating toggle");
         assert!(
@@ -7245,10 +6520,7 @@ fn inspector_toggle_clearance_keeps_transcript_rows_out_of_its_footprint() {
 /// a toggle it no longer floats: its rows run to the rail's edge.
 #[test]
 fn a_railed_chat_reserves_no_toggle_clearance() {
-    use iced::advanced::{
-        Layout, layout,
-        widget::{Operation, Tree, operation::Focusable},
-    };
+    use iced::advanced::widget::{Operation, operation::Focusable};
     struct Bounds {
         rail_id: widget::Id,
         row: Option<iced::Rectangle>,
@@ -7257,6 +6529,16 @@ fn a_railed_chat_reserves_no_toggle_clearance() {
     impl Operation for Bounds {
         fn traverse(&mut self, visit: &mut dyn FnMut(&mut dyn Operation)) {
             visit(self);
+        }
+        fn custom(
+            &mut self,
+            _: Option<&widget::Id>,
+            _: iced::Rectangle,
+            state: &mut dyn std::any::Any,
+        ) {
+            if let Some(policy) = state.downcast_mut::<virtualized::PlaceholderPolicy>() {
+                policy.wanted = Some(scroll::item_id("0-prompt"));
+            }
         }
         fn container(&mut self, id: Option<&widget::Id>, bounds: iced::Rectangle) {
             if id == Some(&scroll::item_id("0-prompt")) {
@@ -7283,20 +6565,18 @@ fn a_railed_chat_reserves_no_toggle_clearance() {
     assert!(app.pane_inspectors.is_railed(card));
     assert!(!app.pane_shows_inspector_toggle(card));
     let mut element = app.card_view(card, true, false);
-    let mut tree = Tree::new(&element);
-    let node = element.as_widget_mut().layout(
+    let (mut tree, node) = laid_out(&mut element, &renderer, iced::Size::new(width, 800.0));
+    let bounds = operated(
+        &mut element,
         &mut tree,
+        &node,
         &renderer,
-        &layout::Limits::new(iced::Size::ZERO, iced::Size::new(width, 800.0)),
+        Bounds {
+            rail_id: app.pane_inspector_rail_id(card),
+            row: None,
+            rail: None,
+        },
     );
-    let mut bounds = Bounds {
-        rail_id: app.pane_inspector_rail_id(card),
-        row: None,
-        rail: None,
-    };
-    element
-        .as_widget_mut()
-        .operate(&mut tree, Layout::new(&node), &renderer, &mut bounds);
     let row = bounds.row.expect("rendered first user row");
     let rail = bounds.rail.expect("the rail");
     let gap = rail.x - (row.x + row.width);
@@ -7308,10 +6588,7 @@ fn a_railed_chat_reserves_no_toggle_clearance() {
 
 #[test]
 fn inspector_open_header_reserves_a_standard_gap_before_its_toggle() {
-    use iced::advanced::{
-        Layout, layout,
-        widget::{Operation, Tree, operation::Focusable},
-    };
+    use iced::advanced::widget::{Operation, operation::Focusable};
     #[derive(Default)]
     struct HeaderBounds {
         panel: Option<iced::Rectangle>,
@@ -7350,20 +6627,18 @@ fn inspector_open_header_reserves_a_standard_gap_before_its_toggle() {
     app.open_pane_inspector_now(card);
     let renderer = crate::app::tests::headless_renderer();
     let mut element = app.card_view(card, true, false);
-    let mut tree = Tree::new(&element);
-    let node = element.as_widget_mut().layout(
+    let (mut tree, node) = laid_out(&mut element, &renderer, iced::Size::new(1440.0, 800.0));
+    let bounds = operated(
+        &mut element,
         &mut tree,
+        &node,
         &renderer,
-        &layout::Limits::new(iced::Size::ZERO, iced::Size::new(1440.0, 800.0)),
+        HeaderBounds {
+            panel_id: Some(card_control_id(card, "inspector.panel")),
+            toggle_id: Some(card_control_id(card, "inspector.toggle")),
+            ..Default::default()
+        },
     );
-    let mut bounds = HeaderBounds {
-        panel_id: Some(card_control_id(card, "inspector.panel")),
-        toggle_id: Some(card_control_id(card, "inspector.toggle")),
-        ..Default::default()
-    };
-    element
-        .as_widget_mut()
-        .operate(&mut tree, Layout::new(&node), &renderer, &mut bounds);
     let panel = bounds.panel.expect("mounted inspector");
     let toggle = bounds.toggle.expect("header toggle");
     let adjacent = bounds
@@ -7400,11 +6675,7 @@ fn inspector_saved_admission_actions_clear_the_floating_toggle() {
             &mut renderer,
         );
         let nodes = ui.a11y_nodes(iced::mouse::Cursor::Unavailable);
-        let all = nodes
-            .root()
-            .iter()
-            .chain(nodes.children())
-            .collect::<Vec<_>>();
+        let all = a11y_nodes(&nodes).collect::<Vec<_>>();
         let copy = all
             .iter()
             .find(|node| node.node().label() == Some("Copy saved draft"))
@@ -7542,15 +6813,7 @@ fn inspector_overlay_fills_its_pane_and_escape_restores_the_retained_toggle_focu
             "overlay fills the pane"
         );
         let closed = app.update(Message::KeyEvent {
-            event: keyboard::Event::KeyPressed {
-                key: keyboard::Key::Named(keyboard::key::Named::Escape),
-                modified_key: keyboard::Key::Named(keyboard::key::Named::Escape),
-                physical_key: keyboard::key::Physical::Code(keyboard::key::Code::Escape),
-                location: keyboard::Location::Standard,
-                modifiers: keyboard::Modifiers::empty(),
-                text: None,
-                repeat: false,
-            },
+            event: coded_key(keyboard::key::Named::Escape, keyboard::key::Code::Escape),
             captured: false,
         });
         assert!(!app.pane_inspectors.is_open(card));
@@ -7604,15 +6867,7 @@ fn inspector_overlay_fills_its_pane_and_escape_restores_the_retained_toggle_focu
             None,
         );
         assert_eq!(focused, Some(card_control_id(left, "inspector.toggle")));
-        let escape = keyboard::Event::KeyPressed {
-            key: keyboard::Key::Named(keyboard::key::Named::Escape),
-            modified_key: keyboard::Key::Named(keyboard::key::Named::Escape),
-            physical_key: keyboard::key::Physical::Code(keyboard::key::Code::Escape),
-            location: keyboard::Location::Standard,
-            modifiers: keyboard::Modifiers::empty(),
-            text: None,
-            repeat: false,
-        };
+        let escape = coded_key(keyboard::key::Named::Escape, keyboard::key::Code::Escape);
         let (cache, _, _, messages) = frame(
             &app,
             left,
@@ -7659,10 +6914,7 @@ fn inspector_overlay_fills_its_pane_and_escape_restores_the_retained_toggle_focu
 
 #[test]
 fn reading_column_is_stable_across_transcript_states() {
-    use iced::advanced::{
-        Layout, layout,
-        widget::{Operation, Tree, operation},
-    };
+    use iced::advanced::widget::{Operation, operation};
     struct Probe {
         composer: widget::Id,
         transcript: widget::Id,
@@ -7673,6 +6925,16 @@ fn reading_column_is_stable_across_transcript_states() {
     impl Operation for Probe {
         fn traverse(&mut self, visit: &mut dyn FnMut(&mut dyn Operation)) {
             visit(self);
+        }
+        fn custom(
+            &mut self,
+            _: Option<&widget::Id>,
+            _: iced::Rectangle,
+            state: &mut dyn std::any::Any,
+        ) {
+            if let Some(policy) = state.downcast_mut::<virtualized::PlaceholderPolicy>() {
+                policy.wanted = Some(scroll::item_id("0-answer"));
+            }
         }
         fn container(&mut self, id: Option<&widget::Id>, bounds: iced::Rectangle) {
             if id == Some(&self.composer) {
@@ -7696,7 +6958,6 @@ fn reading_column_is_stable_across_transcript_states() {
         }
     }
     let renderer = crate::app::tests::headless_renderer();
-    let shortcuts = crate::settings::KeyboardShortcuts::default();
     for width in [280.0_f32, 600.0, 956.0, 1440.0] {
         let mut baseline = None;
         for state in 0..7 {
@@ -7736,35 +6997,21 @@ fn reading_column_is_stable_across_transcript_states() {
             if state == 4 {
                 Arc::make_mut(&mut runtime.snapshot).ready = false;
             }
-            let mut element = runtime.view(
-                None,
-                false,
-                true,
-                &shortcuts,
-                width.min(super::super::layout::READING_COLUMN),
-                0.0,
-                Place { branch: None },
-                true,
-                None,
-                vec![],
-                true,
-            );
-            let mut tree = Tree::new(&element);
-            let node = element.as_widget_mut().layout(
+            let mut element = view_at(&runtime, width.min(super::super::layout::READING_COLUMN));
+            let (mut tree, node) = laid_out(&mut element, &renderer, iced::Size::new(width, 700.0));
+            let probe = operated(
+                &mut element,
                 &mut tree,
+                &node,
                 &renderer,
-                &layout::Limits::new(iced::Size::ZERO, iced::Size::new(width, 700.0)),
+                Probe {
+                    composer: card_control_id(runtime.target.card, "chat-composer-surface"),
+                    transcript: card_control_id(runtime.target.card, "chat-transcript"),
+                    editor: None,
+                    viewport: None,
+                    answer: None,
+                },
             );
-            let mut probe = Probe {
-                composer: card_control_id(runtime.target.card, "chat-composer-surface"),
-                transcript: card_control_id(runtime.target.card, "chat-transcript"),
-                editor: None,
-                viewport: None,
-                answer: None,
-            };
-            element
-                .as_widget_mut()
-                .operate(&mut tree, Layout::new(&node), &renderer, &mut probe);
             let editor = probe.editor.expect("composer");
             let viewport = probe.viewport.expect("transcript");
             if state != 0 {
@@ -7807,10 +7054,7 @@ fn reading_column_is_stable_across_transcript_states() {
 
 #[test]
 fn prompt_notice_and_raw_output_share_transcript_selection() {
-    use iced::advanced::{
-        layout,
-        widget::{Operation, Tree},
-    };
+    use iced::advanced::{layout, widget::Tree};
     let items = frame_cost::transcript(1);
     let (runtime, _handle) = frame_cost::live_runtime(&items);
     let prompt = runtime
@@ -7846,29 +7090,12 @@ fn prompt_notice_and_raw_output_share_transcript_selection() {
     let mut node = element
         .as_widget_mut()
         .layout(&mut tree, &renderer, &limits);
-    #[derive(Default)]
-    struct ReadText(Vec<(String, iced::Rectangle)>);
-    impl Operation for ReadText {
-        fn traverse(&mut self, operate: &mut dyn FnMut(&mut dyn Operation)) {
-            operate(self);
-        }
-        fn custom(
-            &mut self,
-            _: Option<&iced::advanced::widget::Id>,
-            bounds: iced::Rectangle,
-            state: &mut dyn std::any::Any,
-        ) {
-            if let Some(prose) = state.downcast_mut::<selectable_prose::State>() {
-                self.0.push((prose.plain.to_string(), bounds));
-            }
-        }
-    }
-    let mut text = ReadText::default();
-    element.as_widget_mut().operate(
+    let text = operated(
+        &mut element,
         &mut tree,
-        iced::advanced::Layout::new(&node),
+        &node,
         &renderer,
-        &mut text,
+        PlacedProse::default(),
     );
     assert_eq!(
         text.0
@@ -7882,73 +7109,20 @@ fn prompt_notice_and_raw_output_share_transcript_selection() {
             "tool output\n".into()
         ]
     );
-    #[derive(Default)]
-    struct ClipboardText(String);
-    impl iced::advanced::Clipboard for ClipboardText {
-        fn read(&self, _: iced::advanced::clipboard::Kind) -> Option<String> {
-            Some(self.0.clone())
-        }
-        fn write(&mut self, _: iced::advanced::clipboard::Kind, contents: String) {
-            self.0 = contents;
-        }
-    }
     let first = text.0.first().unwrap().1;
     let last = text.0.last().unwrap().1;
     let start = iced::Point::new(first.x, first.y + 3.0);
     let end = iced::Point::new(last.x + last.width + 5.0, last.y + last.height + 1.0);
-    let mut clipboard = ClipboardText::default();
-    let viewport = iced::Rectangle::with_size(iced::Size::new(600.0, 1200.0));
-    for (event, pointer) in [
-        (
-            iced::Event::Mouse(iced::mouse::Event::ButtonPressed(iced::mouse::Button::Left)),
-            start,
-        ),
-        (
-            iced::Event::Mouse(iced::mouse::Event::CursorMoved { position: end }),
-            end,
-        ),
-        (
-            iced::Event::Mouse(iced::mouse::Event::ButtonReleased(
-                iced::mouse::Button::Left,
-            )),
-            end,
-        ),
-        (
-            iced::Event::Keyboard(keyboard::Event::KeyPressed {
-                key: keyboard::Key::Character("c".into()),
-                modified_key: keyboard::Key::Character("c".into()),
-                physical_key: keyboard::key::Physical::Unidentified(
-                    keyboard::key::NativeCode::Unidentified,
-                ),
-                location: keyboard::Location::Standard,
-                modifiers: keyboard::Modifiers::COMMAND,
-                text: None,
-                repeat: false,
-            }),
-            end,
-        ),
-    ] {
-        let mut messages = Vec::new();
-        let mut shell = iced::advanced::Shell::new(&mut messages);
-        element.as_widget_mut().update(
-            &mut tree,
-            &event,
-            iced::advanced::Layout::new(&node),
-            iced::mouse::Cursor::Available(pointer),
-            &renderer,
-            &mut clipboard,
-            &mut shell,
-            &viewport,
-        );
-        assert!(shell.is_event_captured());
-        if shell.is_layout_invalid() {
-            node = element
-                .as_widget_mut()
-                .layout(&mut tree, &renderer, &limits);
-        }
-    }
+    let copied = drag_copy(
+        &mut element,
+        &mut tree,
+        &mut node,
+        &renderer,
+        &limits,
+        (start, end),
+    );
     assert_eq!(
-        clipboard.0,
+        copied,
         format!("{expected}\n\nQueued message\n\nProvider warning\n\ntool output\n")
     );
 }
@@ -8117,16 +7291,13 @@ fn web_search_selection_fixture() -> (Runtime, Arc<ClientHandle>, chat::Item, St
 }
 
 fn copy_web_search_native(select_all: bool) {
-    use iced::advanced::{
-        layout,
-        widget::{Operation, Tree},
-    };
+    use iced::advanced::{layout, widget::Tree};
     let (runtime, _handle, item, expected) = web_search_selection_fixture();
     let target = runtime.target;
     let mut app = crate::app::tests::context_inspector_test_app(false);
     app.cards
         .insert(target.card, CardRuntime::Chat(Box::new(runtime)));
-    drop(app.handle_chat_ui(Action::Toggle(target, item.id.clone())));
+    drop(app.handle_chat_ui(Action::Toggle(target, item.id.clone().into())));
     preparation::drain_fixture(app.chat_runtime_mut(target).unwrap());
     let runtime = app.chat_runtime_mut(target).unwrap();
     let key = runtime.turns[0].key.clone();
@@ -8154,31 +7325,14 @@ fn copy_web_search_native(select_all: bool) {
     let node = element
         .as_widget_mut()
         .layout(&mut tree, &renderer, &limits);
-    #[derive(Default)]
-    struct TextBounds(Vec<(Arc<str>, iced::Rectangle)>);
-    impl Operation for TextBounds {
-        fn traverse(&mut self, visit: &mut dyn FnMut(&mut dyn Operation)) {
-            visit(self);
-        }
-        fn custom(
-            &mut self,
-            _: Option<&iced::advanced::widget::Id>,
-            bounds: iced::Rectangle,
-            state: &mut dyn std::any::Any,
-        ) {
-            if let Some(prose) = state.downcast_ref::<selectable_prose::State>() {
-                self.0.push((prose.plain.clone(), bounds));
-            }
-        }
-    }
-    let mut bounds = TextBounds::default();
-    element.as_widget_mut().operate(
+    let bounds = operated(
+        &mut element,
         &mut tree,
-        iced::advanced::Layout::new(&node),
+        &node,
         &renderer,
-        &mut bounds,
+        PlacedProse::default(),
     );
-    assert_eq!(bounds.0.first().unwrap().0.as_ref(), "search query");
+    assert_eq!(bounds.0.first().unwrap().0, "search query");
     assert!(
         bounds
             .0
@@ -8187,16 +7341,6 @@ fn copy_web_search_native(select_all: bool) {
             .0
             .ends_with("WEB_SEARCH_FIND_NEEDLE")
     );
-    #[derive(Default)]
-    struct ClipboardText(String);
-    impl iced::advanced::Clipboard for ClipboardText {
-        fn read(&self, _: iced::advanced::clipboard::Kind) -> Option<String> {
-            Some(self.0.clone())
-        }
-        fn write(&mut self, _: iced::advanced::clipboard::Kind, text: String) {
-            self.0 = text;
-        }
-    }
     let first = bounds.0.first().unwrap().1;
     let last = bounds.0.last().unwrap().1;
     let start = iced::Point::new(first.x, first.y + 3.0);
@@ -8226,20 +7370,7 @@ fn copy_web_search_native(select_all: bool) {
     } else {
         vec!["c"]
     } {
-        events.push((
-            iced::Event::Keyboard(keyboard::Event::KeyPressed {
-                key: keyboard::Key::Character(key.into()),
-                modified_key: keyboard::Key::Character(key.into()),
-                physical_key: keyboard::key::Physical::Unidentified(
-                    keyboard::key::NativeCode::Unidentified,
-                ),
-                location: keyboard::Location::Standard,
-                modifiers: keyboard::Modifiers::COMMAND,
-                text: None,
-                repeat: false,
-            }),
-            end,
-        ));
+        events.push((command(key), end));
     }
     let viewport = iced::Rectangle::with_size(iced::Size::new(600.0, 100_000.0));
     let mut clipboard = ClipboardText::default();
@@ -8280,7 +7411,7 @@ fn actual_web_search_find_indexes_visible_result_snippet() {
     let mut app = crate::app::tests::context_inspector_test_app(false);
     app.cards
         .insert(target.card, CardRuntime::Chat(Box::new(runtime)));
-    drop(app.handle_chat_ui(Action::Toggle(target, item.id.clone())));
+    drop(app.handle_chat_ui(Action::Toggle(target, item.id.clone().into())));
     preparation::drain_fixture(app.chat_runtime_mut(target).unwrap());
     drop(find_navigation::find_for_test(
         &mut app,
@@ -8390,10 +7521,7 @@ fn cli_spawn_step_stays_one_row_and_discloses_its_launch_at_narrow_width() {
             &tree,
             iced::mouse::Cursor::Unavailable,
         );
-        let buttons: Vec<_> = accessible
-            .root()
-            .iter()
-            .chain(accessible.children())
+        let buttons: Vec<_> = a11y_nodes(&accessible)
             .filter(|node| {
                 node.node().role() == iced_accessibility::accesskit::Role::Button
                     && node
@@ -8855,10 +7983,7 @@ fn monitor_event_output_remains_visible_and_selectable_without_expanding() {
 
 #[test]
 fn queued_and_notice_widgets_copy_through_logical_catalog() {
-    use iced::advanced::{
-        layout,
-        widget::{Operation, Tree},
-    };
+    use iced::advanced::{layout, widget::Tree};
     let items = frame_cost::transcript(1);
     let mut delivery = items[0].clone();
     delivery.id = "delivery-notice".into();
@@ -8922,29 +8047,12 @@ fn queued_and_notice_widgets_copy_through_logical_catalog() {
     let mut node = element
         .as_widget_mut()
         .layout(&mut tree, &renderer, &limits);
-    #[derive(Default)]
-    struct ReadText(Vec<(String, iced::Rectangle)>);
-    impl Operation for ReadText {
-        fn traverse(&mut self, operate: &mut dyn FnMut(&mut dyn Operation)) {
-            operate(self);
-        }
-        fn custom(
-            &mut self,
-            _: Option<&iced::advanced::widget::Id>,
-            bounds: iced::Rectangle,
-            state: &mut dyn std::any::Any,
-        ) {
-            if let Some(prose) = state.downcast_mut::<selectable_prose::State>() {
-                self.0.push((prose.plain.to_string(), bounds));
-            }
-        }
-    }
-    let mut text = ReadText::default();
-    element.as_widget_mut().operate(
+    let text = operated(
+        &mut element,
         &mut tree,
-        iced::advanced::Layout::new(&node),
+        &node,
         &renderer,
-        &mut text,
+        PlacedProse::default(),
     );
     assert_eq!(
         text.0
@@ -8958,73 +8066,20 @@ fn queued_and_notice_widgets_copy_through_logical_catalog() {
             "Repeated failure"
         ]
     );
-    #[derive(Default)]
-    struct ClipboardText(String);
-    impl iced::advanced::Clipboard for ClipboardText {
-        fn read(&self, _: iced::advanced::clipboard::Kind) -> Option<String> {
-            Some(self.0.clone())
-        }
-        fn write(&mut self, _: iced::advanced::clipboard::Kind, contents: String) {
-            self.0 = contents;
-        }
-    }
     let first = text.0.first().unwrap().1;
     let last = text.0.last().unwrap().1;
     let start = iced::Point::new(first.x, first.y + 3.0);
     let end = iced::Point::new(last.x + last.width + 5.0, last.y + last.height + 1.0);
-    let mut clipboard = ClipboardText::default();
-    let viewport = iced::Rectangle::with_size(iced::Size::new(600.0, 1200.0));
-    for (event, pointer) in [
-        (
-            iced::Event::Mouse(iced::mouse::Event::ButtonPressed(iced::mouse::Button::Left)),
-            start,
-        ),
-        (
-            iced::Event::Mouse(iced::mouse::Event::CursorMoved { position: end }),
-            end,
-        ),
-        (
-            iced::Event::Mouse(iced::mouse::Event::ButtonReleased(
-                iced::mouse::Button::Left,
-            )),
-            end,
-        ),
-        (
-            iced::Event::Keyboard(keyboard::Event::KeyPressed {
-                key: keyboard::Key::Character("c".into()),
-                modified_key: keyboard::Key::Character("c".into()),
-                physical_key: keyboard::key::Physical::Unidentified(
-                    keyboard::key::NativeCode::Unidentified,
-                ),
-                location: keyboard::Location::Standard,
-                modifiers: keyboard::Modifiers::COMMAND,
-                text: None,
-                repeat: false,
-            }),
-            end,
-        ),
-    ] {
-        let mut messages = Vec::new();
-        let mut shell = iced::advanced::Shell::new(&mut messages);
-        element.as_widget_mut().update(
-            &mut tree,
-            &event,
-            iced::advanced::Layout::new(&node),
-            iced::mouse::Cursor::Available(pointer),
-            &renderer,
-            &mut clipboard,
-            &mut shell,
-            &viewport,
-        );
-        assert!(shell.is_event_captured());
-        if shell.is_layout_invalid() {
-            node = element
-                .as_widget_mut()
-                .layout(&mut tree, &renderer, &limits);
-        }
-    }
+    let copied = drag_copy(
+        &mut element,
+        &mut tree,
+        &mut node,
+        &renderer,
+        &limits,
+        (start, end),
+    );
     assert_eq!(
-        clipboard.0,
+        copied,
         "Repeated failure\n\nQueued message\n\nDelivered warning\n\nRepeated failure"
     );
 }
@@ -9228,12 +8283,12 @@ fn pointer_copy_across_visual_paragraph_and_code_chunks_adds_no_separators() {
                 }
             }
         }
-        let mut text = ReadText::default();
-        element.as_widget_mut().operate(
+        let text = operated(
+            &mut element,
             &mut tree,
-            iced::advanced::Layout::new(&node),
+            &node,
             &renderer,
-            &mut text,
+            ReadText::default(),
         );
         assert!(
             !text.0.is_empty(),
@@ -9288,16 +8343,6 @@ fn pointer_copy_across_visual_paragraph_and_code_chunks_adds_no_separators() {
             );
             assert_eq!(text.0[0].0, expected);
         }
-        #[derive(Default)]
-        struct ClipboardText(String);
-        impl iced::advanced::Clipboard for ClipboardText {
-            fn read(&self, _: iced::advanced::clipboard::Kind) -> Option<String> {
-                Some(self.0.clone())
-            }
-            fn write(&mut self, _: iced::advanced::clipboard::Kind, contents: String) {
-                self.0 = contents;
-            }
-        }
         let first = text.0.first().unwrap().1;
         let last = text.0.last().unwrap().1;
         let start = iced::Point::new(first.x, first.y + 3.0);
@@ -9318,61 +8363,17 @@ fn pointer_copy_across_visual_paragraph_and_code_chunks_adds_no_separators() {
                 &source[blank.2..next.2],
             ));
         }
-        let mut clipboard = ClipboardText::default();
         for (start, end, expected_selection) in selections {
-            for (event, pointer) in [
-                (
-                    iced::Event::Mouse(iced::mouse::Event::ButtonPressed(
-                        iced::mouse::Button::Left,
-                    )),
-                    start,
-                ),
-                (
-                    iced::Event::Mouse(iced::mouse::Event::CursorMoved { position: end }),
-                    end,
-                ),
-                (
-                    iced::Event::Mouse(iced::mouse::Event::ButtonReleased(
-                        iced::mouse::Button::Left,
-                    )),
-                    end,
-                ),
-                (
-                    iced::Event::Keyboard(keyboard::Event::KeyPressed {
-                        key: keyboard::Key::Character("c".into()),
-                        modified_key: keyboard::Key::Character("c".into()),
-                        physical_key: keyboard::key::Physical::Unidentified(
-                            keyboard::key::NativeCode::Unidentified,
-                        ),
-                        location: keyboard::Location::Standard,
-                        modifiers: keyboard::Modifiers::COMMAND,
-                        text: None,
-                        repeat: false,
-                    }),
-                    end,
-                ),
-            ] {
-                let mut messages = Vec::new();
-                let mut shell = iced::advanced::Shell::new(&mut messages);
-                element.as_widget_mut().update(
-                    &mut tree,
-                    &event,
-                    iced::advanced::Layout::new(&node),
-                    iced::mouse::Cursor::Available(pointer),
-                    &renderer,
-                    &mut clipboard,
-                    &mut shell,
-                    &viewport,
-                );
-                assert!(shell.is_event_captured());
-                if shell.is_layout_invalid() {
-                    node = element
-                        .as_widget_mut()
-                        .layout(&mut tree, &renderer, &limits);
-                }
-            }
+            let copied = drag_copy(
+                &mut element,
+                &mut tree,
+                &mut node,
+                &renderer,
+                &limits,
+                (start, end),
+            );
             assert_eq!(
-                clipboard.0, expected_selection,
+                copied, expected_selection,
                 "pointer copy preserves exact logical bytes, including empty physical rows"
             );
         }
@@ -9404,12 +8405,12 @@ fn waiting_queue_is_bounded_and_independent_of_transcript_scroll() {
         crate::settings::EditorSyntaxTheme::default(),
     );
     assert!(runtime.queue_view().is_none());
-    runtime.followups.push(super::super::Followup {
-        id: 0,
-        text: "Local follow-up".into(),
-        preview: "Local follow-up".into(),
-        attachments: Vec::new(),
-    });
+    runtime.followups.push(super::super::Followup::new(
+        0,
+        "Local follow-up".into(),
+        Vec::new(),
+        None,
+    ));
     assert!(runtime.queue_view().is_some());
     runtime.selected_subagent = Some("child".into());
     let snapshot = Arc::make_mut(&mut runtime.snapshot);
@@ -9665,22 +8666,9 @@ fn reasoning_own_end_changes_invalidate_parent_and_mounted_child_rows() {
     preparation::drain_fixture(&mut runtime);
     assert!(runtime.child_cache.contains_key(&thought.id));
     let renderer = crate::app::tests::headless_renderer();
-    let shortcuts = crate::settings::KeyboardShortcuts::default();
     let mut tree = Tree::empty();
     let render = |runtime: &Runtime, tree: &mut Tree| {
-        let mut element = runtime.view(
-            None,
-            false,
-            true,
-            &shortcuts,
-            600.0,
-            0.0,
-            Place { branch: None },
-            true,
-            None,
-            vec![],
-            true,
-        );
+        let mut element = view_at(runtime, 600.0);
         tree.diff(&mut element);
         let node = element.as_widget_mut().layout(
             tree,
@@ -9692,10 +8680,7 @@ fn reasoning_own_end_changes_invalidate_parent_and_mounted_child_rows() {
             tree,
             iced::mouse::Cursor::Unavailable,
         );
-        accessible
-            .root()
-            .iter()
-            .chain(accessible.children())
+        a11y_nodes(&accessible)
             .filter_map(|node| node.node().label().map(str::to_owned))
             .collect::<Vec<_>>()
     };
@@ -9726,7 +8711,7 @@ fn reasoning_own_end_changes_invalidate_parent_and_mounted_child_rows() {
 
 #[test]
 fn reasoning_rows_use_the_selected_subagents_completion_and_duration() {
-    use iced::advanced::{Layout, layout, widget::Tree};
+    use iced::advanced::Layout;
     use iced_accessibility::accesskit::Role;
     let thought = chat::Item {
         id: "shared-thought".into(),
@@ -9769,21 +8754,13 @@ fn reasoning_rows_use_the_selected_subagents_completion_and_duration() {
             turn::Slot::Thinking,
             design::markdown_settings(&cosmic::theme::active(), design::TEXT_TRANSCRIPT),
         );
-        let mut tree = Tree::new(element.as_widget());
-        let node = element.as_widget_mut().layout(
-            &mut tree,
-            &renderer,
-            &layout::Limits::new(iced::Size::ZERO, iced::Size::new(320.0, 800.0)),
-        );
+        let (tree, node) = laid_out(&mut element, &renderer, iced::Size::new(320.0, 800.0));
         let accessible = element.as_widget().a11y_nodes(
             Layout::new(&node),
             &tree,
             iced::mouse::Cursor::Unavailable,
         );
-        accessible
-            .root()
-            .iter()
-            .chain(accessible.children())
+        a11y_nodes(&accessible)
             .find(|node| node.node().role() == Role::Button)
             .unwrap()
             .node()
@@ -9816,7 +8793,7 @@ fn reasoning_rows_use_the_selected_subagents_completion_and_duration() {
 
 #[test]
 fn historical_reasoning_pages_do_not_show_live_status_or_borrow_the_latest_turns_end() {
-    use iced::advanced::{Layout, layout, widget::Tree};
+    use iced::advanced::Layout;
     let renderer = crate::app::tests::headless_renderer();
     for body in ["**Earlier thought**\nLater line", ""] {
         let thought = chat::Item {
@@ -9843,21 +8820,13 @@ fn historical_reasoning_pages_do_not_show_live_status_or_borrow_the_latest_turns
                 turn::Slot::Thinking,
                 design::markdown_settings(&cosmic::theme::active(), design::TEXT_TRANSCRIPT),
             );
-            let mut tree = Tree::new(element.as_widget());
-            let node = element.as_widget_mut().layout(
-                &mut tree,
-                &renderer,
-                &layout::Limits::new(iced::Size::ZERO, iced::Size::new(320.0, 800.0)),
-            );
+            let (tree, node) = laid_out(&mut element, &renderer, iced::Size::new(320.0, 800.0));
             let accessible = element.as_widget().a11y_nodes(
                 Layout::new(&node),
                 &tree,
                 iced::mouse::Cursor::Unavailable,
             );
-            let labels = accessible
-                .root()
-                .iter()
-                .chain(accessible.children())
+            let labels = a11y_nodes(&accessible)
                 .filter_map(|node| node.node().label())
                 .collect::<Vec<_>>();
             let expected = if body.is_empty() {
@@ -9882,9 +8851,69 @@ fn historical_reasoning_pages_do_not_show_live_status_or_borrow_the_latest_turns
     }
 }
 
+/// A closed reasoning row names the thought by its first line; an open one
+/// shows the text once, beneath a header naming it by its time.
+#[test]
+fn an_open_reasoning_row_shows_its_text_once() {
+    let thought = chat::Item {
+        id: "summary-thought".into(),
+        role: chat::Role::Assistant,
+        content: ItemContent::Text {
+            text: "**Checking the cache**\n\nThe key changed with the toolchain.".into(),
+            thinking: true,
+            phase: chat::Phase::Final,
+        },
+        started_at: Some(1_000),
+        at: Some(13_000),
+    };
+    let (mut runtime, _handle) = frame_cost::live_runtime(std::slice::from_ref(&thought));
+    // The row is the transcript's own item, which a disclosure names.
+    let thought = runtime.snapshot.items[0].clone();
+    let renderer = crate::app::tests::headless_renderer();
+    let texts = |runtime: &Runtime| {
+        let mut element = runtime.text_view(
+            0,
+            &thought,
+            &runtime.cache[&thought.id],
+            turn::Slot::Thinking,
+            design::markdown_settings(&cosmic::theme::active(), design::TEXT_TRANSCRIPT),
+        );
+        let (mut tree, node) = laid_out(&mut element, &renderer, iced::Size::new(600.0, 800.0));
+        let texts = operated(
+            &mut element,
+            &mut tree,
+            &node,
+            &renderer,
+            TextsAndProse::default(),
+        );
+        texts.0
+    };
+    let title = |texts: &[String]| {
+        texts
+            .iter()
+            .filter(|text| text.contains("Checking the cache"))
+            .count()
+    };
+    let closed = texts(&runtime);
+    assert_eq!(title(&closed), 1, "{closed:?}");
+    assert!(!closed.iter().any(|text| text.contains("toolchain")));
+    let row = runtime.row_target(&thought);
+    runtime.row_expansions.push((row, true));
+    let open = texts(&runtime);
+    assert_eq!(title(&open), 1, "the open row repeats its title: {open:?}");
+    assert!(
+        open.iter().any(|text| text == "Thought for 12s"),
+        "{open:?}"
+    );
+    assert!(
+        open.iter().any(|text| text.contains("toolchain")),
+        "{open:?}"
+    );
+}
+
 #[test]
 fn reasoning_preview_rows_keep_duration_disclosure_and_full_width_at_narrow_sizes() {
-    use iced::advanced::{Layout, layout, widget::Tree};
+    use iced::advanced::Layout;
     use iced_accessibility::accesskit::Role;
     let thought = chat::Item {
         id: "thought".into(),
@@ -9933,12 +8962,7 @@ fn reasoning_preview_rows_keep_duration_disclosure_and_full_width_at_narrow_size
                 turn::Slot::Thinking,
                 design::markdown_settings(&cosmic::theme::active(), design::TEXT_TRANSCRIPT),
             );
-            let mut tree = Tree::new(element.as_widget());
-            let node = element.as_widget_mut().layout(
-                &mut tree,
-                &renderer,
-                &layout::Limits::new(iced::Size::ZERO, iced::Size::new(width, 800.0)),
-            );
+            let (tree, node) = laid_out(&mut element, &renderer, iced::Size::new(width, 800.0));
             assert_eq!(node.size().width, width);
             assert!(
                 node.size().height < 40.0,
@@ -9949,10 +8973,7 @@ fn reasoning_preview_rows_keep_duration_disclosure_and_full_width_at_narrow_size
                 &tree,
                 iced::mouse::Cursor::Unavailable,
             );
-            let buttons = accessible
-                .root()
-                .iter()
-                .chain(accessible.children())
+            let buttons = a11y_nodes(&accessible)
                 .filter(|node| node.node().role() == Role::Button)
                 .collect::<Vec<_>>();
             if source.starts_with("**") {
@@ -9966,10 +8987,7 @@ fn reasoning_preview_rows_keep_duration_disclosure_and_full_width_at_narrow_size
                     buttons.is_empty(),
                     "empty/redacted reasoning has nothing to expand"
                 );
-                let labels = accessible
-                    .root()
-                    .iter()
-                    .chain(accessible.children())
+                let labels = a11y_nodes(&accessible)
                     .filter_map(|node| node.node().label())
                     .collect::<Vec<_>>();
                 assert!(
@@ -9992,23 +9010,14 @@ fn reasoning_preview_rows_keep_duration_disclosure_and_full_width_at_narrow_size
         turn::Slot::Thinking,
         design::markdown_settings(&cosmic::theme::active(), design::TEXT_TRANSCRIPT),
     );
-    let mut tree = Tree::new(element.as_widget());
-    let node = element.as_widget_mut().layout(
-        &mut tree,
-        &renderer,
-        &layout::Limits::new(iced::Size::ZERO, iced::Size::new(320.0, 800.0)),
-    );
+    let (tree, node) = laid_out(&mut element, &renderer, iced::Size::new(320.0, 800.0));
     let accessible =
         element
             .as_widget()
             .a11y_nodes(Layout::new(&node), &tree, iced::mouse::Cursor::Unavailable);
     assert!(
-        accessible
-            .root()
-            .iter()
-            .chain(accessible.children())
-            .any(|node| node.node().role() == Role::Button
-                && node.node().label() == Some("Reasoning: Latest line · working"))
+        a11y_nodes(&accessible).any(|node| node.node().role() == Role::Button
+            && node.node().label() == Some("Reasoning: Latest line · working"))
     );
 }
 
@@ -10150,20 +9159,7 @@ fn publish_working(
 /// arrives, while the prompt above it keeps its own.
 #[test]
 fn a_kept_thought_finishes_when_the_answer_after_it_arrives() {
-    use iced::advanced::{
-        Layout, layout,
-        widget::{Operation, Tree},
-    };
-    #[derive(Default)]
-    struct Texts(Vec<String>);
-    impl Operation for Texts {
-        fn traverse(&mut self, visit: &mut dyn FnMut(&mut dyn Operation)) {
-            visit(self);
-        }
-        fn text(&mut self, _: Option<&widget::Id>, _: iced::Rectangle, text: &str) {
-            self.0.push(text.to_owned());
-        }
-    }
+    use iced::advanced::{layout, widget::Tree};
     let (mut runtime, handle) = frame_cost::live_runtime(&[
         message("prompt", chat::Role::User, "Why does it fail?", false, 0),
         message(
@@ -10190,10 +9186,7 @@ fn a_kept_thought_finishes_when_the_answer_after_it_arrives() {
             &renderer,
             &layout::Limits::new(iced::Size::ZERO, iced::Size::new(640.0, 2000.0)),
         );
-        let mut texts = Texts::default();
-        element
-            .as_widget_mut()
-            .operate(tree, Layout::new(&node), &renderer, &mut texts);
+        let texts = operated(&mut element, tree, &node, &renderer, Texts::default());
         texts.0
     };
     let working = texts(&runtime, &mut tree);
@@ -10283,13 +9276,23 @@ fn a_kept_strip_stops_spinning_when_a_message_follows_its_step() {
 #[test]
 fn an_exchange_is_found_through_its_first_row_mounted_or_not() {
     use iced::advanced::{
-        Layout, layout,
+        layout,
         widget::{Operation, Tree},
     };
     struct Anchors(widget::Id, Vec<iced::Rectangle>);
     impl Operation for Anchors {
         fn traverse(&mut self, visit: &mut dyn FnMut(&mut dyn Operation)) {
             visit(self);
+        }
+        fn custom(
+            &mut self,
+            _: Option<&widget::Id>,
+            _: iced::Rectangle,
+            state: &mut dyn std::any::Any,
+        ) {
+            if let Some(policy) = state.downcast_mut::<virtualized::PlaceholderPolicy>() {
+                policy.wanted = Some(self.0.clone());
+            }
         }
         fn container(&mut self, id: Option<&widget::Id>, bounds: iced::Rectangle) {
             if id == Some(&self.0) {
@@ -10338,10 +9341,13 @@ fn an_exchange_is_found_through_its_first_row_mounted_or_not() {
         let node = element
             .as_widget_mut()
             .layout(&mut tree, &renderer, &limits);
-        let mut anchors = Anchors(runtime.find_anchor(&turn.key), Vec::new());
-        element
-            .as_widget_mut()
-            .operate(&mut tree, Layout::new(&node), &renderer, &mut anchors);
+        let anchors = operated(
+            &mut element,
+            &mut tree,
+            &node,
+            &renderer,
+            Anchors(runtime.find_anchor(&turn.key), Vec::new()),
+        );
         assert_eq!(anchors.1.len(), 1, "read from {top}: {:?}", anchors.1);
         assert_eq!(anchors.1[0].y, 0.0, "read from {top}");
     }
@@ -10594,7 +9600,7 @@ fn publish(runtime: &mut Runtime, handle: &ClientHandle, items: &[chat::Item], g
 fn prose_only_refresh_keeps_prompt_strings_and_turn_group_allocations() {
     let mut items = frame_cost::transcript(1);
     let (mut runtime, handle) = frame_cost::live_runtime(&items);
-    let prompt = runtime.history[0].as_ptr();
+    let prompt = runtime.history.entries()[0].text.as_ptr();
     let turns = runtime.turns.as_ptr();
     let prose = runtime.turns.last().unwrap().prose.as_ptr();
     let ItemContent::Text { text, .. } = &mut items.last_mut().unwrap().content else {
@@ -10603,7 +9609,7 @@ fn prose_only_refresh_keeps_prompt_strings_and_turn_group_allocations() {
     text.push_str(" More streamed text.");
     publish(&mut runtime, &handle, &items, 20);
     assert_eq!(
-        runtime.history[0].as_ptr(),
+        runtime.history.entries()[0].text.as_ptr(),
         prompt,
         "unchanged history strings are not cloned"
     );
@@ -10618,17 +9624,7 @@ fn prose_only_refresh_keeps_prompt_strings_and_turn_group_allocations() {
 #[test]
 fn refresh_reparses_tail_colliding_rewrites_and_invalidates_retained_turns() {
     let body = |prefix: &str| format!("```text\n{}{}\n```\n", prefix.repeat(80), "z".repeat(80));
-    let mut items = vec![chat::Item {
-        id: "answer".into(),
-        role: chat::Role::Assistant,
-        content: ItemContent::Text {
-            text: body("a"),
-            thinking: false,
-            phase: chat::Phase::Final,
-        },
-        started_at: None,
-        at: None,
-    }];
+    let mut items = vec![said("answer", chat::Role::Assistant, body("a"))];
     let (mut runtime, handle) = frame_cost::live_runtime(&items);
     let before = fingerprints(&runtime, true);
     let token = runtime.cache["answer"].token;
@@ -10748,9 +9744,16 @@ fn tool_heartbeats_do_not_rebuild_the_turn_within_an_elapsed_second() {
         at: Some(1500),
     }];
     let (mut runtime, handle) = frame_cost::live_runtime(&items);
+    let action = runtime.row_target(&runtime.snapshot.items[0]);
     let fingerprint = runtime.turn_fingerprint_at(&runtime.turns[0], true, Some(2500));
     items[0].at = Some(1800);
     publish(&mut runtime, &handle, &items, 1);
+    items[0].at = Some(1850);
+    publish(&mut runtime, &handle, &items, 2);
+    assert!(Arc::ptr_eq(
+        runtime.action_item(&action).expect("retained step owner"),
+        &runtime.snapshot.items[0],
+    ));
     assert_eq!(
         fingerprint,
         runtime.turn_fingerprint_at(&runtime.turns[0], true, Some(2900))
@@ -10763,7 +9766,11 @@ fn tool_heartbeats_do_not_rebuild_the_turn_within_an_elapsed_second() {
         *status = chat::ToolStatus::Succeeded;
     }
     items[0].at = Some(3500);
-    publish(&mut runtime, &handle, &items, 2);
+    publish(&mut runtime, &handle, &items, 3);
+    assert!(
+        runtime.action_item(&action).is_none(),
+        "changed tool status invalidates the old action"
+    );
     assert_ne!(
         fingerprint,
         runtime.turn_fingerprint_at(&runtime.turns[0], true, Some(4000)),
@@ -10774,6 +9781,112 @@ fn tool_heartbeats_do_not_rebuild_the_turn_within_an_elapsed_second() {
         runtime.turn_fingerprint_at(&runtime.turns[0], true, Some(60000)),
         "completed durations stay fixed",
     );
+}
+
+#[test]
+fn retained_timestamp_action_is_scoped_to_its_unique_transcript_row() {
+    let item = chat::Item {
+        id: "shared".into(),
+        role: chat::Role::Assistant,
+        content: ItemContent::Text {
+            text: "Original answer".into(),
+            thinking: false,
+            phase: chat::Phase::Final,
+        },
+        started_at: Some(1_000),
+        at: Some(1_100),
+    };
+    let (mut runtime, handle) = frame_cost::live_runtime(&[item]);
+    let mut snapshot = (*handle.snapshot()).clone();
+    snapshot.generation += 1;
+    let child = native_child_fixture();
+    let child_id = child.id.clone();
+    snapshot.subagents.push(child);
+    handle.publish_delta_snapshot_for_test(snapshot);
+    runtime.refresh();
+    let action = runtime.row_target(&runtime.snapshot.items[0]);
+
+    let mut snapshot = (*handle.snapshot()).clone();
+    snapshot.generation += 1;
+    Arc::make_mut(&mut snapshot.items[0]).at = Some(1_200);
+    snapshot.subagents[0].items = vec![snapshot.items[0].clone()];
+    handle.publish_delta_snapshot_for_test(snapshot);
+    runtime.refresh();
+    assert!(runtime.action_item(&action).is_some());
+    let target = runtime.target;
+    let mut app = crate::app::tests::context_inspector_test_app(false);
+    app.cards
+        .insert(target.card, CardRuntime::Chat(Box::new(runtime)));
+    drop(app.handle_chat_ui(Action::SelectSubagent(target, Some(child_id))));
+    assert!(
+        app.chat_runtime_mut(target)
+            .unwrap()
+            .action_item(&action)
+            .is_none()
+    );
+    drop(app.handle_chat_ui(Action::SelectSubagent(target, None)));
+
+    let runtime = app.chat_runtime_mut(target).unwrap();
+    let second_action = runtime.row_target(&runtime.snapshot.items[0]);
+    let mut snapshot = (*handle.snapshot()).clone();
+    snapshot.generation += 1;
+    Arc::make_mut(&mut snapshot.items[0]).at = Some(1_300);
+    handle.publish_delta_snapshot_for_test(snapshot);
+    runtime.refresh();
+    assert!(runtime.action_item(&second_action).is_some());
+
+    let mut snapshot = (*handle.snapshot()).clone();
+    snapshot.generation += 1;
+    snapshot
+        .items
+        .push(Arc::new(snapshot.items[0].as_ref().clone()));
+    handle.publish_snapshot_for_test(snapshot);
+    runtime.refresh();
+    assert!(runtime.action_item(&second_action).is_none());
+}
+
+#[test]
+fn retained_timestamp_action_refuses_a_coalesced_copy_source_change() {
+    let item = chat::Item {
+        id: "source-change".into(),
+        role: chat::Role::Assistant,
+        content: ItemContent::Text {
+            text: "One excerpt".into(),
+            thinking: false,
+            phase: chat::Phase::Final,
+        },
+        started_at: Some(1_000),
+        at: Some(1_100),
+    };
+    let (mut runtime, handle) = frame_cost::live_runtime(&[item]);
+    let mut snapshot = (*handle.snapshot()).clone();
+    snapshot.generation += 1;
+    snapshot.text_copy_sources.conversation = vec![Some(chat::TextCopySource {
+        cache: uuid::Uuid::new_v4(),
+        scope: chat::TextCopyScope::Conversation,
+        token: 1,
+        revision: 1,
+        bytes: 11,
+    })];
+    handle.publish_delta_snapshot_for_test(snapshot);
+    runtime.refresh();
+    let action = runtime.row_target(&runtime.snapshot.items[0]);
+
+    let mut snapshot = (*handle.snapshot()).clone();
+    snapshot.generation += 1;
+    snapshot.text_copy_sources.conversation[0]
+        .as_mut()
+        .unwrap()
+        .token = 2;
+    handle.publish_delta_snapshot_for_test(snapshot);
+
+    let mut snapshot = (*handle.snapshot()).clone();
+    snapshot.generation += 1;
+    Arc::make_mut(&mut snapshot.items[0]).at = Some(1_200);
+    handle.publish_delta_snapshot_for_test(snapshot);
+    assert!(handle.known_timestamp_update(&runtime.snapshot.items[0], &handle.snapshot().items[0]));
+    runtime.refresh();
+    assert!(runtime.action_item(&action).is_none());
 }
 
 #[test]
@@ -10978,19 +10091,11 @@ fn up_reaches_the_queue_from_an_empty_draft_and_alt_up_from_anywhere() {
 }
 
 fn press(modifiers: keyboard::Modifiers, focused: bool) -> text_editor::KeyPress {
-    let key = keyboard::Key::Named(keyboard::key::Named::Enter);
-    text_editor::KeyPress {
-        key: key.clone(),
-        modified_key: key,
-        physical_key: keyboard::key::Physical::Code(keyboard::key::Code::Enter),
-        modifiers,
-        text: None,
-        status: if focused {
-            text_editor::Status::Focused { is_hovered: false }
-        } else {
-            text_editor::Status::Active
-        },
+    let mut press = key(keyboard::key::Named::Enter, modifiers);
+    if !focused {
+        press.status = text_editor::Status::Active;
     }
+    press
 }
 
 /// A press of `named`, which is what routing reads; the physical key
@@ -11025,7 +10130,7 @@ fn an_open_list_takes_only_the_keys_it_answers_to() {
     let send = Some(PromptMode::Send);
     let route = |named, modifiers, open: &OpenList| {
         let press = key(named, modifiers);
-        let send = submit_chord(&press, send, None, true);
+        let send = submit_chord(&press, send, None, true).map(|mode| Action::Submit(target, mode));
         completion_action(target, &press, open, send)
     };
 
@@ -11213,29 +10318,53 @@ fn a_bare_enter_submits_only_when_the_preference_asks() {
     );
 }
 
-/// Every submit control's tooltip has to name the chord bound to it, or the
-/// keyboard path stays invisible.
+/// The submit control's tooltip names the chord bound to it and, while a
+/// turn runs, the Shift chord for the other way of sending, which has no
+/// button of its own; otherwise that keyboard path stays invisible.
 #[test]
 fn submit_tooltips_name_the_chord_the_preference_bound() {
     let primary = crate::settings::ModifierNames::CURRENT.primary;
-    for (mode, slot, enter_sends, chord) in [
-        (PromptMode::Send, 0, true, "Enter".to_owned()),
-        (PromptMode::Send, 0, false, format!("{primary}+Enter")),
-        (PromptMode::Steer, 0, true, "Enter".to_owned()),
-        (PromptMode::Queue, 0, false, format!("{primary}+Enter")),
-        (PromptMode::Steer, 1, true, format!("{primary}+Shift+Enter")),
+    let shifted = format!("{primary}+Shift+Enter");
+    for (mode, alternate, enter_sends, chord, instead) in [
+        (PromptMode::Send, None, true, "Enter".to_owned(), None),
+        (
+            PromptMode::Send,
+            None,
+            false,
+            format!("{primary}+Enter"),
+            None,
+        ),
+        (
+            PromptMode::Steer,
+            Some(PromptMode::Queue),
+            true,
+            "Enter".to_owned(),
+            Some("Queue for the next turn"),
+        ),
         (
             PromptMode::Queue,
-            1,
+            Some(PromptMode::Steer),
             false,
-            format!("{primary}+Shift+Enter"),
+            format!("{primary}+Enter"),
+            Some("Steer the active turn"),
         ),
+        (PromptMode::Queue, None, true, "Enter".to_owned(), None),
     ] {
-        let (_, label) = submit_control(mode, slot, enter_sends, None);
-        assert!(
-            label.ends_with(&chord),
-            "{mode:?} in slot {slot} is bound to {chord} but reads {label:?}"
+        let (_, tip) = submit_control(mode, alternate, enter_sends, None);
+        assert_eq!(
+            tip.shortcut_chord(),
+            Some(&crate::interaction::KeyChord::new(chord.as_str())),
+            "{mode:?} is bound to {chord} but reads {:?}",
+            tip.plain()
         );
+        let plain = tip.plain();
+        match instead {
+            Some(label) => assert!(
+                plain.contains(label) && plain.contains(&shifted),
+                "{mode:?} names {label} on {shifted}: {plain:?}"
+            ),
+            None => assert!(!plain.contains(&shifted), "{plain:?}"),
+        }
     }
 }
 
@@ -11453,6 +10582,7 @@ fn the_safe_answer_comes_first_and_enter_never_grants() {
             multiple: false,
             secret: false,
             initial: String::new(),
+            choices_only: false,
         }],
         actions: vec![choice("submit"), choice("cancel")],
         ..permission
@@ -11509,6 +10639,121 @@ fn the_safe_answer_comes_first_and_enter_never_grants() {
     assert_eq!(ordered_answers(&claude)[0].id, "allow");
 }
 
+/// A plan is approved by its primary answer, in the provider's order, with
+/// keeping it planning last. Once the reader says what should change, only
+/// keeping it planning sends that: it becomes primary, Enter sends it, and
+/// approving, which would drop it, is unavailable.
+#[test]
+fn a_plan_is_approved_first_and_what_should_change_keeps_it_planning() {
+    let plan = chat::Request {
+        kind: chat::RequestKind::Plan,
+        id: "plan".into(),
+        title: "Claude proposed a plan".into(),
+        description: "# Plan".into(),
+        fields: vec![chat::Field {
+            id: "feedback".into(),
+            label: "What should change?".into(),
+            description: String::new(),
+            choices: vec![],
+            multiple: false,
+            secret: false,
+            initial: String::new(),
+            choices_only: false,
+        }],
+        actions: vec![
+            choice("approve:acceptEdits"),
+            choice("approve:manual"),
+            choice("deny"),
+        ],
+    };
+    assert_eq!(
+        ordered_answers(&plan)
+            .iter()
+            .map(|choice| choice.id.as_str())
+            .collect::<Vec<_>>(),
+        ["approve:acceptEdits", "approve:manual", "deny"]
+    );
+    assert_eq!(
+        primary_answer(&plan).map(|choice| choice.id.as_str()),
+        Some("approve:acceptEdits")
+    );
+    assert_eq!(
+        submit_answer(&plan).map(|choice| choice.id.as_str()),
+        Some("deny"),
+        "Enter never approves a plan"
+    );
+    let mut answers = Answers::new();
+    assert!(!plan_revised(&plan, &answers));
+    answers.insert(("plan".into(), "feedback".into()), vec!["  ".into()]);
+    assert!(!plan_revised(&plan, &answers), "blank says nothing");
+    answers.insert(("plan".into(), "feedback".into()), vec!["Smaller".into()]);
+    assert!(plan_revised(&plan, &answers));
+    assert_eq!(
+        keep_planning(&plan).map(|choice| choice.id.as_str()),
+        Some("deny")
+    );
+}
+
+/// The plan's room is a share of the pane, so a tall pane shows more of it
+/// and a short one keeps the answers in reach, and the conversation says it
+/// waits on a plan rather than a permission.
+#[test]
+fn a_plan_takes_a_share_of_the_pane_and_is_named_as_what_waits() {
+    let (short, tall) = (plan_ceilings(560.0), plan_ceilings(1360.0));
+    assert!(tall.0 > short.0 && tall.1 > short.1, "{short:?} {tall:?}");
+    assert!(tall.0 < 1360.0 * 0.75, "the conversation keeps some of it");
+    assert!(short.1 >= 120.0 && short.0 >= 320.0, "{short:?}");
+    assert!(tall.1 < tall.0);
+
+    let (mut runtime, _handle) = furnished_runtime();
+    let plan = chat::Request {
+        kind: chat::RequestKind::Plan,
+        id: "plan".into(),
+        title: "Claude proposed a plan".into(),
+        description: "# Plan".into(),
+        fields: vec![],
+        actions: vec![choice("approve:acceptEdits"), choice("deny")],
+    };
+    Arc::make_mut(&mut runtime.snapshot).requests = vec![plan.clone()];
+    assert_eq!(
+        runtime.conversation_status_base(false).1,
+        "Waiting for you to review a plan"
+    );
+    let permission = chat::Request {
+        kind: chat::RequestKind::Approval,
+        id: "bash".into(),
+        ..plan.clone()
+    };
+    Arc::make_mut(&mut runtime.snapshot).requests = vec![plan, permission];
+    assert_eq!(
+        runtime.conversation_status_base(false).1,
+        "Waiting for your permission",
+        "a permission alongside it is the one to name"
+    );
+}
+
+/// What should change about a plan goes as a message from the composer
+/// does: Ctrl+Enter always, Enter alone under that preference, and
+/// Shift+Enter is a new line under either.
+#[test]
+fn plan_feedback_is_sent_as_the_composer_sends() {
+    let press = |modifiers| press(modifiers, true);
+    for enter_sends in [false, true] {
+        assert!(feedback_sends(
+            &press(keyboard::Modifiers::COMMAND),
+            enter_sends
+        ));
+        assert!(!feedback_sends(
+            &press(keyboard::Modifiers::SHIFT),
+            enter_sends
+        ));
+        assert_eq!(
+            feedback_sends(&press(keyboard::Modifiers::empty()), enter_sends),
+            enter_sends
+        );
+    }
+}
+
 fn model(id: &str, label: &str) -> chat::Model {
     chat::Model {
         id: id.into(),
@@ -11551,7 +10796,7 @@ fn model_search_matches_the_visible_default_alias_label() {
 
 #[test]
 fn footer_cached_implicit_default_mounts_checked_model_and_effort_choices() {
-    use iced::advanced::{Layout, layout, widget::Tree};
+    use iced::advanced::Layout;
     let (mut runtime, _handle) = furnished_runtime();
     runtime.model_picker = Some(ModelPicker::default());
     let snapshot = Arc::make_mut(&mut runtime.snapshot);
@@ -11565,19 +10810,11 @@ fn footer_cached_implicit_default_mounts_checked_model_and_effort_choices() {
     snapshot.active_model = None;
     let renderer = crate::app::tests::headless_renderer();
     let mut menu = runtime.model_search(Vec::new()).unwrap();
-    let mut tree = Tree::new(menu.as_widget());
-    let node = menu.as_widget_mut().layout(
-        &mut tree,
-        &renderer,
-        &layout::Limits::new(iced::Size::ZERO, iced::Size::new(900.0, 900.0)),
-    );
+    let (tree, node) = laid_out(&mut menu, &renderer, iced::Size::new(900.0, 900.0));
     let accessible =
         menu.as_widget()
             .a11y_nodes(Layout::new(&node), &tree, iced::mouse::Cursor::Unavailable);
-    let choices: Vec<_> = accessible
-        .root()
-        .iter()
-        .chain(accessible.children())
+    let choices: Vec<_> = a11y_nodes(&accessible)
         .filter_map(|node| {
             node.node().label().map(|name| {
                 (
@@ -11889,19 +11126,6 @@ fn footer_model_label_names_active_model_and_keeps_draft_alias() {
 
 #[test]
 fn draft_default_effort_stays_hidden_while_attachment_choice_is_pending() {
-    use iced::advanced::{
-        Layout, layout,
-        widget::{Operation, Tree},
-    };
-    struct Texts(Vec<String>);
-    impl Operation for Texts {
-        fn traverse(&mut self, visit: &mut dyn FnMut(&mut dyn Operation)) {
-            visit(self);
-        }
-        fn text(&mut self, _: Option<&widget::Id>, _: iced::Rectangle, value: &str) {
-            self.0.push(value.to_owned());
-        }
-    }
     let mut app = crate::app::tests::context_inspector_test_app(false);
     let models = vec![chat::Model {
         id: "offline-mini".into(),
@@ -11924,29 +11148,19 @@ fn draft_default_effort_stays_hidden_while_attachment_choice_is_pending() {
     snapshot.models = models;
     snapshot.selected_model = Some("offline-mini".into());
     snapshot.reasoning = Some("medium".into());
-    runtime.attachment_chooser_pending = Some(uuid::Uuid::new_v4());
+    let _chooser = runtime.begin_attachment_choice().unwrap();
     assert!(runtime.is_draft());
     assert!(!runtime.choosing());
-    let renderer = crate::app::tests::headless_renderer();
-    let mut view = app.chat_view(card);
-    let mut tree = Tree::new(view.as_widget());
-    let node = view.as_widget_mut().layout(
-        &mut tree,
-        &renderer,
-        &layout::Limits::new(iced::Size::ZERO, iced::Size::new(900.0, 900.0)),
-    );
-    let mut texts = Texts(Vec::new());
-    view.as_widget_mut()
-        .operate(&mut tree, Layout::new(&node), &renderer, &mut texts);
+    let texts = texts(&mut app.chat_view(card), iced::Size::new(900.0, 900.0));
     assert!(
-        texts.0.iter().any(|text| text == "Offline Mini"),
+        texts.iter().any(|text| text == "Offline Mini"),
         "{:?}",
-        texts.0
+        texts
     );
     assert!(
-        !texts.0.iter().any(|text| text.contains("Medium")),
+        !texts.iter().any(|text| text.contains("Medium")),
         "{:?}",
-        texts.0
+        texts
     );
 }
 
@@ -12135,19 +11349,6 @@ fn a_draft_offers_each_providers_default_ahead_of_its_models() {
 /// do. Where it hasn't said, the row says what the default is instead.
 #[test]
 fn every_providers_default_names_the_model_it_resolves_to() {
-    use iced::advanced::{
-        Layout, layout,
-        widget::{Operation, Tree},
-    };
-    struct Texts(Vec<String>);
-    impl Operation for Texts {
-        fn traverse(&mut self, visit: &mut dyn FnMut(&mut dyn Operation)) {
-            visit(self);
-        }
-        fn text(&mut self, _: Option<&widget::Id>, _: iced::Rectangle, value: &str) {
-            self.0.push(value.to_owned());
-        }
-    }
     let catalog = |models: &[chat::Model], default: Option<&str>| crate::account::cache::Catalog {
         models: models.to_vec(),
         observed_at: 1,
@@ -12207,15 +11408,8 @@ fn every_providers_default_names_the_model_it_resolves_to() {
             "",
             browsing,
         );
-        let mut tree = Tree::new(list.as_widget());
-        let node = list.as_widget_mut().layout(
-            &mut tree,
-            &renderer,
-            &layout::Limits::new(iced::Size::ZERO, iced::Size::new(900.0, 4000.0)),
-        );
-        let mut texts = Texts(Vec::new());
-        list.as_widget_mut()
-            .operate(&mut tree, Layout::new(&node), &renderer, &mut texts);
+        let (mut tree, node) = laid_out(&mut list, &renderer, iced::Size::new(900.0, 4000.0));
+        let texts = operated(&mut list, &mut tree, &node, &renderer, Texts(Vec::new()));
         texts.0
     };
     let texts: Vec<String> = offers
@@ -12443,7 +11637,7 @@ fn the_model_search_matches_any_part_of_an_identifier() {
 }
 #[test]
 fn file_change_review_fits_narrow_and_wide_panes_and_names_delegated_proposals() {
-    use iced::advanced::{Layout, layout, widget::Tree};
+    use iced::advanced::Layout;
     let (mut runtime, _handle) = frame_cost::live_runtime(&[]);
     let key = chat::FileChangeKey {
         source: chat::FileChangeSource::Subagent { id: "child".into() },
@@ -12481,12 +11675,7 @@ fn file_change_review_fits_narrow_and_wide_panes_and_names_delegated_proposals()
     for width in [360.0, 670.0, 960.0] {
         runtime.changes.back();
         let mut element = runtime.changes_view(width);
-        let mut tree = Tree::new(element.as_widget());
-        let node = element.as_widget_mut().layout(
-            &mut tree,
-            &renderer,
-            &layout::Limits::new(iced::Size::ZERO, iced::Size::new(width, 600.0)),
-        );
+        let (tree, node) = laid_out(&mut element, &renderer, iced::Size::new(width, 600.0));
         assert!(
             node.size().width <= width,
             "review must fit a narrow split pane"
@@ -12496,10 +11685,7 @@ fn file_change_review_fits_narrow_and_wide_panes_and_names_delegated_proposals()
             &tree,
             iced::mouse::Cursor::Unavailable,
         );
-        let labels: Vec<_> = accessible
-            .root()
-            .iter()
-            .chain(accessible.children())
+        let labels: Vec<_> = a11y_nodes(&accessible)
             .filter_map(|node| node.node().label().map(str::to_owned))
             .collect();
         for expected in [
@@ -12528,22 +11714,14 @@ fn file_change_review_fits_narrow_and_wide_panes_and_names_delegated_proposals()
         drop(element);
         runtime.changes.select(key.clone());
         let mut selected = runtime.changes_view(width);
-        let mut selected_tree = Tree::new(selected.as_widget());
-        let selected_node = selected.as_widget_mut().layout(
-            &mut selected_tree,
-            &renderer,
-            &layout::Limits::new(iced::Size::ZERO, iced::Size::new(width, 600.0)),
-        );
+        let (selected_tree, selected_node) =
+            laid_out(&mut selected, &renderer, iced::Size::new(width, 600.0));
         let selected_accessible = selected.as_widget().a11y_nodes(
             Layout::new(&selected_node),
             &selected_tree,
             iced::mouse::Cursor::Unavailable,
         );
-        let nodes: Vec<_> = selected_accessible
-            .root()
-            .iter()
-            .chain(selected_accessible.children())
-            .collect();
+        let nodes: Vec<_> = a11y_nodes(&selected_accessible).collect();
         if width < 560.0 {
             assert!(
                 nodes
@@ -12579,49 +11757,24 @@ fn file_change_review_fits_narrow_and_wide_panes_and_names_delegated_proposals()
             );
         }
         drop(selected);
-        let shortcuts = crate::settings::KeyboardShortcuts::default();
-        let mut full = runtime.view(
-            None,
-            false,
-            true,
-            &shortcuts,
-            width,
-            0.0,
-            Place { branch: None },
-            true,
-            None,
-            Vec::new(),
-            true,
-        );
-        let mut full_tree = Tree::new(full.as_widget());
-        let full_node = full.as_widget_mut().layout(
-            &mut full_tree,
-            &renderer,
-            &layout::Limits::new(iced::Size::ZERO, iced::Size::new(width, 600.0)),
-        );
+        let mut full = view_at(&runtime, width);
+        let (full_tree, full_node) = laid_out(&mut full, &renderer, iced::Size::new(width, 600.0));
         let accessible = full.as_widget().a11y_nodes(
             Layout::new(&full_node),
             &full_tree,
             iced::mouse::Cursor::Unavailable,
         );
         assert!(
-            !accessible
-                .root()
-                .iter()
-                .chain(accessible.children())
-                .any(|node| node
-                    .node()
-                    .label()
-                    .is_some_and(|name| name.starts_with("Reported edits 1"))),
+            !a11y_nodes(&accessible).any(|node| node
+                .node()
+                .label()
+                .is_some_and(|name| name.starts_with("Reported edits 1"))),
             "file review must not add a permanent footer action"
         );
         // The draft field stands for the composer: an empty draft
         // offers no Send to look for.
         for label in ["Message", "Close"] {
-            let bounds = accessible
-                .root()
-                .iter()
-                .chain(accessible.children())
+            let bounds = a11y_nodes(&accessible)
                 .find(|node| {
                     node.node().label().is_some_and(|name| {
                         if label == "Message" {
@@ -12643,7 +11796,7 @@ fn file_change_review_fits_narrow_and_wide_panes_and_names_delegated_proposals()
 
 #[test]
 fn a_reported_patch_is_drawn_as_rows_that_fit_and_name_their_controls() {
-    use iced::advanced::{Layout, layout, widget::Tree};
+    use iced::advanced::Layout;
     let (mut runtime, _handle) = frame_cost::live_runtime(&[]);
     let key = chat::FileChangeKey {
         source: chat::FileChangeSource::Conversation,
@@ -12680,22 +11833,14 @@ fn a_reported_patch_is_drawn_as_rows_that_fit_and_name_their_controls() {
     let renderer = crate::app::tests::headless_renderer();
     let labels = |runtime: &Runtime, width: f32| {
         let mut element = runtime.changes_view(width);
-        let mut tree = Tree::new(element.as_widget());
-        let node = element.as_widget_mut().layout(
-            &mut tree,
-            &renderer,
-            &layout::Limits::new(iced::Size::ZERO, iced::Size::new(width, 600.0)),
-        );
+        let (tree, node) = laid_out(&mut element, &renderer, iced::Size::new(width, 600.0));
         assert!(node.size().width <= width, "{width}: the patch must fit");
         let accessible = element.as_widget().a11y_nodes(
             Layout::new(&node),
             &tree,
             iced::mouse::Cursor::Unavailable,
         );
-        accessible
-            .root()
-            .iter()
-            .chain(accessible.children())
+        a11y_nodes(&accessible)
             .filter_map(|node| node.node().label().map(str::to_owned))
             .collect::<Vec<_>>()
     };
@@ -12723,7 +11868,7 @@ fn a_reported_patch_is_drawn_as_rows_that_fit_and_name_their_controls() {
 #[test]
 fn narrow_file_review_restores_actual_scroll_on_back_after_the_old_ui_operation_misses() {
     use iced::advanced::{
-        Layout, layout,
+        layout,
         widget::{Id, Operation, Tree},
     };
     struct Offset {
@@ -12789,13 +11934,16 @@ fn narrow_file_review_restores_actual_scroll_on_back_after_the_old_ui_operation_
     let mut files = runtime.changes_view(360.0);
     let mut tree = Tree::new(files.as_widget());
     let node = files.as_widget_mut().layout(&mut tree, &renderer, &limits);
-    let mut offset = Offset {
-        id: id.clone(),
-        y: None,
-    };
-    files
-        .as_widget_mut()
-        .operate(&mut tree, Layout::new(&node), &renderer, &mut offset);
+    let offset = operated(
+        &mut files,
+        &mut tree,
+        &node,
+        &renderer,
+        Offset {
+            id: id.clone(),
+            y: None,
+        },
+    );
     assert_eq!(offset.y, Some(1000.0));
     drop(files);
     runtime.changes.select(key);
@@ -12809,23 +11957,29 @@ fn narrow_file_review_restores_actual_scroll_on_back_after_the_old_ui_operation_
     let mut detail = runtime.changes_view(360.0);
     tree.diff(detail.as_widget_mut());
     let node = detail.as_widget_mut().layout(&mut tree, &renderer, &limits);
-    let mut early = iced::advanced::widget::operation::scrollable::scroll_to::<()>(
-        id.clone(),
-        iced::widget::scrollable::AbsoluteOffset {
-            x: None,
-            y: Some(1000.0),
+    operated(
+        &mut detail,
+        &mut tree,
+        &node,
+        &renderer,
+        iced::advanced::widget::operation::scrollable::scroll_to::<()>(
+            id.clone(),
+            iced::widget::scrollable::AbsoluteOffset {
+                x: None,
+                y: Some(1000.0),
+            },
+        ),
+    );
+    let absent = operated(
+        &mut detail,
+        &mut tree,
+        &node,
+        &renderer,
+        Offset {
+            id: id.clone(),
+            y: None,
         },
     );
-    detail
-        .as_widget_mut()
-        .operate(&mut tree, Layout::new(&node), &renderer, &mut early);
-    let mut absent = Offset {
-        id: id.clone(),
-        y: None,
-    };
-    detail
-        .as_widget_mut()
-        .operate(&mut tree, Layout::new(&node), &renderer, &mut absent);
     assert_eq!(
         absent.y, None,
         "an operation before list remount cannot restore it"
@@ -12842,33 +11996,42 @@ fn narrow_file_review_restores_actual_scroll_on_back_after_the_old_ui_operation_
     let mut files = runtime.changes_view(360.0);
     tree.diff(files.as_widget_mut());
     let node = files.as_widget_mut().layout(&mut tree, &renderer, &limits);
-    let mut restored = Offset {
-        id: id.clone(),
-        y: None,
-    };
-    files
-        .as_widget_mut()
-        .operate(&mut tree, Layout::new(&node), &renderer, &mut restored);
+    let restored = operated(
+        &mut files,
+        &mut tree,
+        &node,
+        &renderer,
+        Offset {
+            id: id.clone(),
+            y: None,
+        },
+    );
     assert_eq!(
         restored.y,
         Some(1000.0),
         "first remount layout restores the real widget offset without any follow-up task"
     );
-    let mut moved = iced::advanced::widget::operation::scrollable::scroll_to::<()>(
-        id.clone(),
-        iced::widget::scrollable::AbsoluteOffset {
-            x: None,
-            y: Some(1100.0),
-        },
+    operated(
+        &mut files,
+        &mut tree,
+        &node,
+        &renderer,
+        iced::advanced::widget::operation::scrollable::scroll_to::<()>(
+            id.clone(),
+            iced::widget::scrollable::AbsoluteOffset {
+                x: None,
+                y: Some(1100.0),
+            },
+        ),
     );
-    files
-        .as_widget_mut()
-        .operate(&mut tree, Layout::new(&node), &renderer, &mut moved);
     let node = files.as_widget_mut().layout(&mut tree, &renderer, &limits);
-    let mut unchanged = Offset { id, y: None };
-    files
-        .as_widget_mut()
-        .operate(&mut tree, Layout::new(&node), &renderer, &mut unchanged);
+    let unchanged = operated(
+        &mut files,
+        &mut tree,
+        &node,
+        &renderer,
+        Offset { id, y: None },
+    );
     assert_eq!(
         unchanged.y,
         Some(1100.0),
@@ -12877,7 +12040,7 @@ fn narrow_file_review_restores_actual_scroll_on_back_after_the_old_ui_operation_
 }
 #[test]
 fn busy_composer_escape_dismisses_actions_before_interrupting() {
-    use iced::advanced::{Layout, Shell, clipboard, layout, widget::Tree};
+    use iced::advanced::{Layout, Shell, clipboard};
 
     let renderer = crate::app::tests::headless_renderer();
     let viewport = iced::Rectangle::with_size(iced::Size::new(620.0, 720.0));
@@ -12892,44 +12055,22 @@ fn busy_composer_escape_dismisses_actions_before_interrupting() {
         // An already-open fork picker can remain visible as a turn starts.
         runtime.branch_picker = fork_open;
         let target = runtime.target;
-        let shortcuts = crate::settings::KeyboardShortcuts::default();
-        let mut element = runtime.view(
-            None,
-            false,
-            true,
-            &shortcuts,
-            viewport.width,
-            0.0,
-            Place { branch: None },
-            true,
-            None,
-            Vec::new(),
-            true,
-        );
-        let mut tree = Tree::new(&element);
-        let node = element.as_widget_mut().layout(
+        let mut element = view_at(&runtime, viewport.width);
+        let (mut tree, node) = laid_out(&mut element, &renderer, viewport.size());
+        operated(
+            &mut element,
             &mut tree,
+            &node,
             &renderer,
-            &layout::Limits::new(iced::Size::ZERO, viewport.size()),
-        );
-        element.as_widget_mut().operate(
-            &mut tree,
-            Layout::new(&node),
-            &renderer,
-            &mut iced::advanced::widget::operation::focusable::focus::<()>(card_control_id(
+            iced::advanced::widget::operation::focusable::focus::<()>(card_control_id(
                 target.card,
                 "chat-composer",
             )),
         );
-        let escape = iced::Event::Keyboard(keyboard::Event::KeyPressed {
-            key: keyboard::Key::Named(keyboard::key::Named::Escape),
-            modified_key: keyboard::Key::Named(keyboard::key::Named::Escape),
-            physical_key: keyboard::key::Physical::Code(keyboard::key::Code::Escape),
-            location: keyboard::Location::Standard,
-            modifiers: keyboard::Modifiers::empty(),
-            text: None,
-            repeat: false,
-        });
+        let escape = iced::Event::Keyboard(coded_key(
+            keyboard::key::Named::Escape,
+            keyboard::key::Code::Escape,
+        ));
         let mut messages = Vec::new();
         element.as_widget_mut().update(
             &mut tree,
@@ -12965,7 +12106,7 @@ fn busy_composer_escape_dismisses_actions_before_interrupting() {
 
 #[test]
 fn switching_review_and_fork_popover_keeps_the_composer_visible_at_600px() {
-    use iced::advanced::{Layout, layout, widget::Tree};
+    use iced::advanced::Layout;
     let (mut live, _handle) = frame_cost::live_runtime(&[]);
     let mut app = crate::app::tests::context_inspector_test_app(true);
     let card = app.workspace.focused().unwrap();
@@ -12992,34 +12133,14 @@ fn switching_review_and_fork_popover_keeps_the_composer_visible_at_600px() {
             "only the selected inline panel is open"
         );
         for width in [360.0, 670.0] {
-            let mut element = runtime.view(
-                None,
-                false,
-                true,
-                &app.settings.keyboard_shortcuts,
-                width,
-                0.0,
-                Place { branch: None },
-                true,
-                None,
-                Vec::new(),
-                true,
-            );
-            let mut tree = Tree::new(element.as_widget());
-            let node = element.as_widget_mut().layout(
-                &mut tree,
-                &renderer,
-                &layout::Limits::new(iced::Size::ZERO, iced::Size::new(width, 600.0)),
-            );
+            let mut element = view_with(runtime, &app.settings.keyboard_shortcuts, width);
+            let (tree, node) = laid_out(&mut element, &renderer, iced::Size::new(width, 600.0));
             let accessible = element.as_widget().a11y_nodes(
                 Layout::new(&node),
                 &tree,
                 iced::mouse::Cursor::Unavailable,
             );
-            let bounds = accessible
-                .root()
-                .iter()
-                .chain(accessible.children())
+            let bounds = a11y_nodes(&accessible)
                 .find(|node| node.node().label() == Some("Message"))
                 .and_then(|node| node.node().bounds())
                 .expect("composer draft field remains mounted");
@@ -13036,9 +12157,8 @@ fn switching_review_and_fork_popover_keeps_the_composer_visible_at_600px() {
 /// offers Stop after it.
 #[test]
 fn composer_is_one_row_and_offers_stop_while_busy_with_an_empty_draft() {
-    use iced::advanced::{Layout, layout, widget::Tree};
+    use iced::advanced::Layout;
     let renderer = crate::app::tests::headless_renderer();
-    let shortcuts = crate::settings::KeyboardShortcuts::default();
     for width in [280.0_f32, 670.0] {
         for busy in [false, true] {
             for draft in ["", "Fix the test", "first line\nsecond line"] {
@@ -13048,34 +12168,14 @@ fn composer_is_one_row_and_offers_stop_while_busy_with_an_empty_draft() {
                 snapshot.capabilities.attachments = true;
                 snapshot.capabilities.compact = true;
                 runtime.replace_draft(text_editor::Content::with_text(draft));
-                let mut element = runtime.view(
-                    None,
-                    false,
-                    true,
-                    &shortcuts,
-                    width,
-                    0.0,
-                    Place { branch: None },
-                    true,
-                    None,
-                    vec![],
-                    true,
-                );
-                let mut tree = Tree::new(element.as_widget());
-                let node = element.as_widget_mut().layout(
-                    &mut tree,
-                    &renderer,
-                    &layout::Limits::new(iced::Size::ZERO, iced::Size::new(width, 700.0)),
-                );
+                let mut element = view_at(&runtime, width);
+                let (tree, node) = laid_out(&mut element, &renderer, iced::Size::new(width, 700.0));
                 let accessible = element.as_widget().a11y_nodes(
                     Layout::new(&node),
                     &tree,
                     iced::mouse::Cursor::Unavailable,
                 );
-                let controls: Vec<_> = accessible
-                    .root()
-                    .iter()
-                    .chain(accessible.children())
+                let controls: Vec<_> = a11y_nodes(&accessible)
                     .filter_map(|node| {
                         let label = node.node().label()?;
                         [
@@ -13130,14 +12230,13 @@ fn composer_is_one_row_and_offers_stop_while_busy_with_an_empty_draft() {
                         Some(stop.unwrap_or_else(|| panic!("{state}: Stop: {controls:?}")))
                     }
                     (true, false) => {
-                        let stop = stop.unwrap_or_else(|| {
-                            panic!("{state}: Stop stays beside a follow-up: {controls:?}")
-                        });
-                        let send = send.unwrap_or_else(|| {
+                        assert!(
+                            stop.is_none(),
+                            "{state}: the follow-up's send takes Stop's place: {controls:?}"
+                        );
+                        Some(send.unwrap_or_else(|| {
                             panic!("{state}: the follow-up can be sent: {controls:?}")
-                        });
-                        assert!(send.x1 <= stop.x0, "{state}: send precedes Stop");
-                        Some(send)
+                        }))
                     }
                 };
                 // One row: `+` before the draft, the trailing controls
@@ -13177,9 +12276,8 @@ fn composer_is_one_row_and_offers_stop_while_busy_with_an_empty_draft() {
 /// started, Send now cancels nothing.
 #[test]
 fn stop_and_send_now_each_say_what_the_other_does() {
-    use iced::advanced::{Layout, layout, widget::Tree};
+    use iced::advanced::Layout;
     let renderer = crate::app::tests::headless_renderer();
-    let shortcuts = crate::settings::KeyboardShortcuts::default();
     let (mut runtime, _handle) = frame_cost::live_runtime(&[]);
     let snapshot = Arc::make_mut(&mut runtime.snapshot);
     snapshot.busy = true;
@@ -13187,33 +12285,13 @@ fn stop_and_send_now_each_say_what_the_other_does() {
     snapshot.capabilities.send_queued_now = true;
     snapshot.capabilities.interrupt_stops_background = true;
     snapshot.queued_messages = vec![chat::QueuedMessage::new("a".into(), "First".into())];
-    let mut element = runtime.view(
-        None,
-        false,
-        true,
-        &shortcuts,
-        960.0,
-        0.0,
-        Place { branch: None },
-        true,
-        None,
-        vec![],
-        true,
-    );
-    let mut tree = Tree::new(element.as_widget());
-    let node = element.as_widget_mut().layout(
-        &mut tree,
-        &renderer,
-        &layout::Limits::new(iced::Size::ZERO, iced::Size::new(960.0, 900.0)),
-    );
+    let mut element = view_at(&runtime, 960.0);
+    let (tree, node) = laid_out(&mut element, &renderer, iced::Size::new(960.0, 900.0));
     let accessible =
         element
             .as_widget()
             .a11y_nodes(Layout::new(&node), &tree, iced::mouse::Cursor::Unavailable);
-    let nodes: Vec<_> = accessible
-        .root()
-        .iter()
-        .chain(accessible.children())
+    let nodes: Vec<_> = a11y_nodes(&accessible)
         .map(|node| {
             (
                 node.node().label().unwrap_or_default().to_owned(),
@@ -13226,7 +12304,7 @@ fn stop_and_send_now_each_say_what_the_other_does() {
         .find(|(label, _)| label.starts_with("Cancel active turn"))
         .unwrap_or_else(|| panic!("Stop: {nodes:?}"));
     assert!(
-        stop.0
+        stop.1
             .ends_with("Send now delivers queued messages without cancelling the turn."),
         "{stop:?}"
     );
@@ -13314,7 +12392,7 @@ fn every_timeline_row_is_a_line_by_the_one_rhythm_rule() {
 )]
 fn a_timeline_keeps_one_pitch_and_one_size_down_to_the_reply() {
     use iced::advanced::{
-        Layout, layout,
+        layout,
         widget::{Operation, Tree},
     };
     #[derive(Default)]
@@ -13501,7 +12579,6 @@ fn a_timeline_keeps_one_pitch_and_one_size_down_to_the_reply() {
         ),
     ];
     let renderer = crate::app::tests::headless_renderer();
-    let shortcuts = crate::settings::KeyboardShortcuts::default();
     let width_at = |mut element: Element<'static, Message>| {
         let mut tree = Tree::new(element.as_widget());
         element
@@ -13530,29 +12607,9 @@ fn a_timeline_keeps_one_pitch_and_one_size_down_to_the_reply() {
             .iter()
             .find(|turn| !turn.steps.is_empty())
             .map(|turn| turn.summary.clone());
-        let mut element = runtime.view(
-            None,
-            false,
-            true,
-            &shortcuts,
-            width,
-            0.0,
-            Place { branch: None },
-            true,
-            None,
-            Vec::new(),
-            true,
-        );
-        let mut tree = Tree::new(&element);
-        let node = element.as_widget_mut().layout(
-            &mut tree,
-            &renderer,
-            &layout::Limits::new(iced::Size::ZERO, iced::Size::new(width, 1400.0)),
-        );
-        let mut probe = Probe::default();
-        element
-            .as_widget_mut()
-            .operate(&mut tree, Layout::new(&node), &renderer, &mut probe);
+        let mut element = view_at(&runtime, width);
+        let (mut tree, node) = laid_out(&mut element, &renderer, iced::Size::new(width, 1400.0));
+        let probe = operated(&mut element, &mut tree, &node, &renderer, Probe::default());
         // Each row of the timeline, by the words that start it.
         let rows: Vec<&(String, iced::Rectangle)> = probe
             .texts
@@ -13656,33 +12713,10 @@ fn a_timeline_keeps_one_pitch_and_one_size_down_to_the_reply() {
 
 /// The text an exchange's rows draw, every row mounted.
 fn turn_texts(runtime: &Runtime) -> Vec<String> {
-    use iced::advanced::{
-        Layout, layout,
-        widget::{Operation, Tree},
-    };
-    #[derive(Default)]
-    struct Texts(Vec<String>);
-    impl Operation for Texts {
-        fn traverse(&mut self, visit: &mut dyn FnMut(&mut dyn Operation)) {
-            visit(self);
-        }
-        fn text(&mut self, _: Option<&widget::Id>, _: iced::Rectangle, text: &str) {
-            self.0.push(text.to_owned());
-        }
-    }
-    let renderer = crate::app::tests::headless_renderer();
-    let mut element = runtime.find_turn_view_for_test();
-    let mut tree = Tree::new(element.as_widget());
-    let node = element.as_widget_mut().layout(
-        &mut tree,
-        &renderer,
-        &layout::Limits::new(iced::Size::ZERO, iced::Size::new(900.0, 2000.0)),
-    );
-    let mut texts = Texts::default();
-    element
-        .as_widget_mut()
-        .operate(&mut tree, Layout::new(&node), &renderer, &mut texts);
-    texts.0
+    texts(
+        &mut runtime.find_turn_view_for_test(),
+        iced::Size::new(900.0, 2000.0),
+    )
 }
 
 /// A Claude `Bash` call as the adapter stores one.
@@ -14273,6 +13307,57 @@ fn send_now_is_offered_only_while_the_running_turn_can_take_the_queue() {
     }
 }
 
+#[test]
+fn overscan_skips_warm_parent_and_child_transcript_descriptors_until_reveal() {
+    let items = frame_cost::transcript(64);
+    let (runtime, handle) = frame_cost::live_runtime(&items);
+    let target = runtime.target;
+    let mut app = crate::app::tests::context_inspector_test_app(false);
+    app.cards
+        .insert(target.card, CardRuntime::Chat(Box::new(runtime)));
+    let mut snapshot = (*handle.snapshot()).clone();
+    snapshot.generation += 1;
+    let child = native_child_fixture();
+    let child_id = child.id.clone();
+    snapshot.subagents = vec![chat::Subagent {
+        items: items
+            .into_iter()
+            .map(|mut item| {
+                item.id = format!("child-{}", item.id);
+                Arc::new(item)
+            })
+            .collect(),
+        ..child
+    }];
+    handle.publish_snapshot_for_test(snapshot);
+    app.chat_runtime_mut(target).unwrap().refresh();
+
+    let describe = |runtime: &Runtime| {
+        let before = TRANSCRIPT_ROWS.with(std::cell::Cell::get);
+        drop(view_at(runtime, 720.0));
+        TRANSCRIPT_ROWS.with(std::cell::Cell::get) - before
+    };
+    for selected in [None, Some(child_id)] {
+        drop(app.handle_chat_ui(Action::SelectSubagent(target, selected.clone())));
+        let runtime = app.chat_runtime_mut(target).unwrap();
+        assert_eq!(runtime.selected_subagent, selected);
+        preparation::drain_fixture(runtime);
+        let visible = describe(runtime);
+        assert!(visible >= 64, "the shown transcript has prepared rows");
+
+        runtime.set_visible(false).unwrap();
+        assert!(
+            runtime.warm.is_some(),
+            "the pane still owns the prepared rows"
+        );
+        assert_eq!(describe(runtime), 0, "overscan skips the hidden body");
+
+        runtime.set_visible(true).unwrap();
+        preparation::drain_fixture(runtime);
+        assert_eq!(describe(runtime), visible, "reveal restores all rows");
+    }
+}
+
 /// A transcript row is kept for as long as its fingerprint holds, and it is
 /// built with the accent its links are drawn in. An accent change keeps the
 /// theme's darkness, so it has to change the fingerprint itself (#3583).
@@ -14334,10 +13419,10 @@ impl PickerLayout {
     /// what the click published.
     fn with_messages(
         element: &mut Element<'_, Message>,
-        click: Option<&widget::Id>,
+        clicked: Option<&widget::Id>,
     ) -> (Self, Vec<Message>) {
         use iced::advanced::{
-            Layout, Shell, clipboard, layout,
+            Layout, layout,
             widget::{Operation, Tree, operation::Focusable},
         };
         #[derive(Default)]
@@ -14368,17 +13453,14 @@ impl PickerLayout {
             &renderer,
             &layout::Limits::new(iced::Size::ZERO, viewport.size()),
         );
-        let mut controls = Controls::default();
-        element
-            .as_widget_mut()
-            .operate(&mut tree, Layout::new(&node), &renderer, &mut controls);
+        let controls = operated(element, &mut tree, &node, &renderer, Controls::default());
         let accessible = element.as_widget().a11y_nodes(
             Layout::new(&node),
             &tree,
             iced::mouse::Cursor::Unavailable,
         );
         fn walk(tree: &iced_accessibility::A11yTree, names: &mut Vec<(String, Option<String>)>) {
-            for node in tree.root().iter().chain(tree.children()) {
+            for node in a11y_nodes(tree) {
                 if let Some(name) = node.node().label() {
                     names.push((
                         name.to_owned(),
@@ -14390,7 +13472,7 @@ impl PickerLayout {
         let mut names = Vec::new();
         walk(&accessible, &mut names);
         let mut messages = Vec::new();
-        if let Some(id) = click {
+        if let Some(id) = clicked {
             let point = controls
                 .0
                 .iter()
@@ -14398,21 +13480,15 @@ impl PickerLayout {
                 .unwrap_or_else(|| panic!("{id:?} is mounted"))
                 .1
                 .center();
-            for event in [
-                iced::mouse::Event::ButtonPressed(iced::mouse::Button::Left),
-                iced::mouse::Event::ButtonReleased(iced::mouse::Button::Left),
-            ] {
-                element.as_widget_mut().update(
-                    &mut tree,
-                    &iced::Event::Mouse(event),
-                    Layout::new(&node),
-                    iced::mouse::Cursor::Available(point),
-                    &renderer,
-                    &mut clipboard::Null,
-                    &mut Shell::new(&mut messages),
-                    &viewport,
-                );
-            }
+            click(
+                element,
+                &mut tree,
+                Layout::new(&node),
+                &renderer,
+                iced::mouse::Cursor::Available(point),
+                &viewport,
+                &mut messages,
+            );
         }
         (
             Self {
@@ -14531,14 +13607,7 @@ fn the_model_rail_lists_only_the_provider_it_shows() {
 /// from a search; reopening the picker starts on the conversation's own.
 #[test]
 fn picking_a_rail_provider_is_transient_picker_state() {
-    let (mut live, _handle) = frame_cost::live_runtime(&frame_cost::transcript(1));
-    let mut app = crate::app::tests::context_inspector_test_app(true);
-    let mut target = live.target;
-    target.card = app.workspace.focused().unwrap();
-    live.target = target;
-    app.card_state_mut(target.card).unwrap().kind = CardKind::Chat(live.session.clone());
-    app.cards
-        .insert(target.card, CardRuntime::Chat(Box::new(live)));
+    let (mut app, target, _handle) = mounted_chat(&frame_cost::transcript(1));
     let picker = |app: &Cagents| {
         let Some(CardRuntime::Chat(runtime)) = app.cards.get(&target.card) else {
             panic!("chat");
@@ -14767,4 +13836,432 @@ fn browsing_another_provider_hides_the_conversations_settings() {
         assert_eq!(laid.mounts(&effort), shown, "{browsing:?} {query:?}");
         assert_eq!(laid.mounts(&fast), shown, "{browsing:?} {query:?}");
     }
+}
+
+/// The pane as it lays out at 600 by 800: each control's bounds by its
+/// native accessible name, and the text it shows, in order.
+fn strip_scene(runtime: &Runtime) -> (Vec<(String, iced::Rectangle)>, Vec<String>) {
+    use iced::advanced::Layout;
+    let mut element = view_at(runtime, 600.0);
+    let renderer = crate::app::tests::headless_renderer();
+    let (mut tree, node) = laid_out(&mut element, &renderer, iced::Size::new(600.0, 800.0));
+    let accessible =
+        element
+            .as_widget()
+            .a11y_nodes(Layout::new(&node), &tree, iced::mouse::Cursor::Unavailable);
+    let controls = a11y_nodes(&accessible)
+        .filter_map(|node| {
+            let label = node.node().label()?.to_owned();
+            let bounds = node.node().bounds()?;
+            Some((
+                label,
+                iced::Rectangle::new(
+                    iced::Point::new(bounds.x0 as f32, bounds.y0 as f32),
+                    iced::Size::new(bounds.width() as f32, bounds.height() as f32),
+                ),
+            ))
+        })
+        .collect();
+    let texts = operated(&mut element, &mut tree, &node, &renderer, Texts(Vec::new()));
+    (controls, texts.0)
+}
+
+fn control(controls: &[(String, iced::Rectangle)], name: &str) -> Option<iced::Rectangle> {
+    controls
+        .iter()
+        .find(|(label, _)| label.starts_with(name))
+        .map(|(_, bounds)| *bounds)
+}
+
+#[test]
+fn the_new_activity_jump_floats_over_the_transcript_without_taking_a_row() {
+    let (mut runtime, _handle) = frame_cost::live_runtime(&frame_cost::transcript(12));
+    Arc::make_mut(&mut runtime.snapshot)
+        .subagents
+        .push(native_child_fixture());
+    // Well above the end of a long transcript.
+    runtime.scroll = Scroll::new(0.0, 5_000.0, 400.0);
+    let (quiet, _) = strip_scene(&runtime);
+    assert_eq!(control(&quiet, "New activity"), None);
+    runtime.unseen_activity = true;
+    let (shown, texts) = strip_scene(&runtime);
+    assert!(
+        texts.iter().any(|text| text == "↓ New activity"),
+        "{texts:?}"
+    );
+    let jump = control(&shown, "New activity").expect("the jump shows");
+    let main = control(&shown, "Main conversation").expect("the Main tab");
+    // Nothing below the transcript moved for it.
+    assert_eq!(control(&quiet, "Main conversation"), Some(main));
+    // It floats over the transcript's foot, centred, above the strip.
+    assert!(jump.y + jump.height <= main.y, "{jump:?} over {main:?}");
+    assert!(main.y - (jump.y + jump.height) < 2.0 * LATEST_JUMP_BAND);
+    let centre = jump.x + jump.width / 2.0;
+    assert!((centre - 300.0).abs() < 1.0, "{jump:?}");
+    // Disconnected, it stays, unable to act.
+    runtime.disconnected = true;
+    let (disconnected, _) = strip_scene(&runtime);
+    assert!(control(&disconnected, "New activity").is_some());
+}
+
+#[test]
+fn the_jump_never_covers_the_end_it_points_to() {
+    let window = 400.0;
+    let content = 2_000.0;
+    let end = content - window;
+    // At the end, and within the band the jump covers, the end is in view.
+    for below in [0.0, PAGE_REACH, LATEST_JUMP_BAND] {
+        assert!(
+            !Scroll::new(end - below, content, window).leaves_room_for_jump(),
+            "{below}px from the end"
+        );
+    }
+    assert!(Scroll::new(end - LATEST_JUMP_BAND - 1.0, content, window).leaves_room_for_jump());
+    // A transcript that fits has nowhere to jump to.
+    assert!(!Scroll::new(0.0, 300.0, window).leaves_room_for_jump());
+}
+
+/// #3592, #5712: the tab is a selected subagent's whole heading. It names
+/// the agent and marks how it stands, the line closing its transcript says
+/// what it is doing, and its Stop control sits at the tab's end. Nothing
+/// below the tabs repeats them, and nothing waits above a spinning
+/// "Working".
+#[test]
+fn a_selected_subagent_is_headed_by_its_tab_alone() {
+    let (mut runtime, _handle) = frame_cost::live_runtime(&[]);
+    Arc::make_mut(&mut runtime.snapshot)
+        .capabilities
+        .stop_subagent = true;
+    let mut child = native_child_fixture();
+    child.model = Some("child-model".into());
+    runtime.selected_subagent = Some(child.id.clone());
+    Arc::make_mut(&mut runtime.snapshot).subagents.push(child);
+    let (controls, texts) = strip_scene(&runtime);
+    assert_eq!(
+        texts.iter().filter(|text| text.contains("Working")).count(),
+        1,
+        "{texts:?}"
+    );
+    assert!(
+        !texts
+            .iter()
+            .any(|text| text.contains("Waiting for subagent activity")),
+        "{texts:?}"
+    );
+    // The task and the model are the tab's tooltip, not a row of their own,
+    // and no row says the subagent is Claude's in a Claude chat.
+    assert!(
+        !texts.iter().any(|text| text.contains("Inspect repository")
+            || text.contains("child-model")
+            || text.contains("Claude")),
+        "{texts:?}"
+    );
+    let tab = control(
+        &controls,
+        "Scout · Working · Model: child-model · Task: Inspect repository",
+    )
+    .unwrap_or_else(|| panic!("the tab says the rest: {controls:?}"));
+    assert!(texts.iter().any(|text| text == "Scout"), "{texts:?}");
+    assert!(texts.iter().any(|text| text == "Main"), "{texts:?}");
+    // Stop is the tab's own, named for what it stops, at the tab's end and
+    // no taller than it.
+    let stop =
+        control(&controls, "Stop Scout").unwrap_or_else(|| panic!("the tab's Stop: {controls:?}"));
+    assert!(
+        stop.y >= tab.y && stop.y + stop.height <= tab.y + tab.height + 2.0,
+        "{stop:?} in {tab:?}"
+    );
+    assert!(
+        (stop.x - (tab.x + tab.width)).abs() < 1.0,
+        "{stop:?} after {tab:?}"
+    );
+    // The composer follows the strip directly.
+    let composer = control(&controls, "Message")
+        .or_else(|| {
+            controls
+                .iter()
+                .filter(|(_, bounds)| bounds.y > tab.y + tab.height)
+                .map(|(_, bounds)| *bounds)
+                .min_by(|a, b| a.y.total_cmp(&b.y))
+        })
+        .expect("something follows the strip");
+    assert!(
+        composer.y - (tab.y + tab.height) < design::COMPACT_CONTROL_SIZE,
+        "{composer:?} below {tab:?}"
+    );
+
+    // Settled, no line closes its transcript, so it closes with how the
+    // subagent ended, once, in words rather than only by the tab's mark, and
+    // there is nothing left to stop.
+    for status in [chat::ToolStatus::Succeeded, chat::ToolStatus::Stopped] {
+        Arc::make_mut(&mut runtime.snapshot).subagents[0].status = status;
+        let child = runtime.snapshot.subagents[0].clone();
+        let state = runtime.native_child_status(&child).to_owned();
+        let (controls, texts) = strip_scene(&runtime);
+        assert_eq!(
+            texts.iter().filter(|text| **text == state).count(),
+            1,
+            "{status:?}: {texts:?}"
+        );
+        assert_eq!(control(&controls, "Stop Scout"), None, "{status:?}");
+    }
+    // With the times of its work, the stamp says how long it took.
+    let mut step = said("scout-step", chat::Role::Assistant, "Looked around");
+    step.started_at = Some(1_000);
+    step.at = Some(1_000);
+    let mut last = said("scout-last", chat::Role::Assistant, "Done");
+    last.at = Some(193_000);
+    let agent = &mut Arc::make_mut(&mut runtime.snapshot).subagents[0];
+    agent.status = chat::ToolStatus::Succeeded;
+    agent.items = vec![Arc::new(step), Arc::new(last)];
+    let child = runtime.snapshot.subagents[0].clone();
+    assert_eq!(runtime.child_outcome(&child), "Finished after 3m 12s");
+    // Stopped, its last step is not when it ended, so no time is guessed
+    // from it.
+    Arc::make_mut(&mut runtime.snapshot).subagents[0].status = chat::ToolStatus::Stopped;
+    let child = runtime.snapshot.subagents[0].clone();
+    assert_eq!(
+        runtime.child_outcome(&child),
+        runtime.native_child_status(&child)
+    );
+}
+
+/// Unloaded history is space the scrollbar spans. Pages are fetched ahead of
+/// the reader relative to the loaded window inside it, and a reader in the
+/// space itself is somewhere the window has to move to (#3102).
+#[test]
+fn unloaded_history_space_places_the_reader_in_the_whole_conversation() {
+    let unloaded = Unloaded {
+        before: 10_000.0,
+        after: 4_000.0,
+    };
+    // 6000 px of loaded window between the spaces, an 800 px viewport, its
+    // halves meeting halfway down it.
+    let kept = Kept {
+        older_end: 13_000.0,
+        newer_start: 13_000.0,
+    };
+    let at = |top: f32| {
+        Scroll::new(top, 20_000.0, 800.0)
+            .with_unloaded(unloaded)
+            .with_kept(Some(kept))
+    };
+    assert_eq!(at(10_000.0).unseen(), None);
+    assert!(at(10_000.0).prefetch_earlier());
+    // Without the halves, as while the thumb is dragged, the window's edge
+    // asks for nothing: the reader moves on into the space instead.
+    assert!(!at(10_000.0).with_kept(None).prefetch_earlier());
+    assert!(!at(10_000.0).prefetch_later());
+    // Deep in the loaded window, nothing is fetched.
+    assert!(!at(12_600.0).prefetch_earlier());
+    assert!(!at(12_600.0).prefetch_later());
+    assert!(at(15_200.0).prefetch_later());
+    // Not at the scrollbar's ends, the reader is still at the window's.
+    assert!(!at(10_000.0).at_top());
+    assert_eq!(at(4_600.0).unseen(), Some(Unseen::Before(0.5)));
+    assert_eq!(at(17_600.0).unseen(), Some(Unseen::After(0.5)));
+    assert_eq!(at(0.0).unseen(), Some(Unseen::Before(0.04)));
+}
+
+/// The height given to unloaded items is what the loaded ones measured, and
+/// it holds while the reader stays in one window.
+#[test]
+fn history_estimate_follows_the_measured_window_only_when_it_changes() {
+    let first = HistoryEstimate::default().update((272, 128), 0.0);
+    assert_eq!(first.per_item(), HistoryEstimate::DEFAULT);
+    // Once the window is laid out, its measured height replaces the default.
+    let measured = first.update((272, 128), 128.0 * 300.0);
+    assert_eq!(measured.per_item(), 300.0);
+    // Further layout of the same window does not move the estimate.
+    assert_eq!(measured.update((272, 128), 128.0 * 500.0).per_item(), 300.0);
+    // A new window is estimated from what the previous one measured.
+    let slid = measured.update((208, 128), 128.0 * 250.0);
+    assert_eq!(slid.per_item(), 250.0);
+    let slid = slid.update((208, 128), 1.0);
+    assert_eq!(
+        slid.per_item(),
+        250.0,
+        "a measured window keeps its estimate"
+    );
+    // Each window measured is averaged in, so the space for history far
+    // from the reader moves less with each window they read.
+    let again = slid.update((144, 128), 128.0 * 350.0);
+    assert_eq!(again.per_item(), 300.0);
+    assert_eq!(again.update((80, 128), 128.0 * 300.0).per_item(), 300.0);
+}
+
+/// History counts items, where the window has a row for each part of a long
+/// message. The window's items, the history after it, and where a reader
+/// asked to land are all counted in items, not rows.
+#[test]
+fn history_counts_a_long_messages_parts_as_one_item() {
+    let (mut runtime, _) = furnished_runtime();
+    let part = |item: &str, index| {
+        chat::TranscriptPart {
+            item,
+            index,
+            layout: "text",
+            fields: [(index * 10, index * 10 + 10), (0, 0)],
+        }
+        .id()
+    };
+    let rows = [
+        // The window starts partway through a message.
+        part("a", 2),
+        part("a", 3),
+        "b".to_owned(),
+        "c".to_owned(),
+        part("c", 1),
+        part("c", 2),
+        // A provider ID that happens to look like another item's part.
+        part("z", 1),
+        "d".to_owned(),
+    ];
+    let snapshot = Arc::make_mut(&mut runtime.snapshot);
+    snapshot.items = rows
+        .iter()
+        .map(|id| Arc::new(message(id, chat::Role::Assistant, "text", false, 0)))
+        .collect();
+    snapshot.has_later = true;
+    snapshot.history = chat::HistoryExtent {
+        before: 10,
+        after: 20,
+        unfetched: Some(0),
+    };
+    assert_eq!(runtime.window_items().collect::<Vec<_>>(), [0, 2, 3, 6, 7]);
+
+    runtime.scroll_memory.land(13, 0.0);
+    assert_eq!(runtime.landing_item(), Some(rows[6].as_str()));
+    runtime.scroll_memory.land(14, 0.0);
+    assert_eq!(runtime.landing_item(), Some("d"));
+    runtime.scroll_memory.land(15, 0.0);
+    assert_eq!(runtime.landing_item(), None, "past the window");
+
+    let unloaded = runtime.unloaded_history();
+    let window = 800.0;
+    let content = unloaded.before + 6_000.0 + unloaded.after;
+    // Just short of the end, the item beside the middle of the viewport, in
+    // the last of the space after the window.
+    let short = window / 2.0 + PAGE_REACH + 1.0;
+    let Some(Sought::Cached { index, .. }) = runtime.history_index(
+        Scroll::new(content - window - PAGE_REACH - 1.0, content, window).with_unloaded(unloaded),
+    ) else {
+        panic!("the end of the space after the window is cached");
+    };
+    let offset = ((1.0 - short / unloaded.after) * 20.0).floor() as u64;
+    assert_eq!(index, 10 + 5 + offset, "counted after the window's items");
+}
+
+/// The ends of the space standing for unloaded history are the ends of the
+/// conversation: a reader who drags the thumb to the top lands on its first
+/// item at the top, rather than on the item an estimate puts beside the
+/// middle of the viewport, and one who drags it to the bottom is at its
+/// newest history.
+#[test]
+fn the_ends_of_unloaded_history_are_the_conversations_ends() {
+    let (mut runtime, _) = furnished_runtime();
+    let snapshot = Arc::make_mut(&mut runtime.snapshot);
+    snapshot.has_earlier = true;
+    snapshot.has_later = true;
+    snapshot.history = chat::HistoryExtent {
+        before: 100,
+        after: 100,
+        unfetched: Some(0),
+    };
+    let unloaded = runtime.unloaded_history();
+    let window = 800.0;
+    let content = unloaded.before + 6_000.0 + unloaded.after;
+    let at = |from_top: f32| {
+        runtime.history_index(Scroll::new(from_top, content, window).with_unloaded(unloaded))
+    };
+    assert_eq!(at(0.0), Some(Sought::Start));
+    // A fling that settles a few points short has arrived too.
+    assert_eq!(at(PAGE_REACH), Some(Sought::Start));
+    assert_eq!(
+        runtime.history_start(),
+        Sought::Cached { index: 0, at: 0.0 }
+    );
+    let Some(Sought::Cached { index, .. }) = at(PAGE_REACH + 1.0) else {
+        panic!("short of the top, the reader is among the cached history");
+    };
+    assert!(index > 0, "the item beside the middle of the viewport");
+    assert_eq!(at(content - window), Some(Sought::Latest));
+    assert!(matches!(
+        at(content - window - PAGE_REACH - 1.0),
+        Some(Sought::Cached { .. })
+    ));
+
+    // History the provider still holds is where the conversation starts.
+    Arc::make_mut(&mut runtime.snapshot).history.unfetched = Some(300);
+    let unloaded = runtime.unloaded_history();
+    let content = unloaded.before + 6_000.0 + unloaded.after;
+    assert_eq!(
+        runtime.history_index(Scroll::new(0.0, content, window).with_unloaded(unloaded)),
+        Some(Sought::Start)
+    );
+    assert_eq!(runtime.history_start(), Sought::Unfetched);
+
+    // An item or so either side stands for less space than half the
+    // viewport, so at either end its middle is among the loaded rows; the
+    // reader there has still reached the conversation's end.
+    Arc::make_mut(&mut runtime.snapshot).history = chat::HistoryExtent {
+        before: 1,
+        after: 1,
+        unfetched: Some(0),
+    };
+    let unloaded = runtime.unloaded_history();
+    assert!(unloaded.before < window / 2.0 && unloaded.after < window / 2.0);
+    let content = unloaded.before + 6_000.0 + unloaded.after;
+    let at = |from_top: f32| {
+        runtime.history_index(Scroll::new(from_top, content, window).with_unloaded(unloaded))
+    };
+    assert_eq!(at(0.0), Some(Sought::Start));
+    assert_eq!(at(content - window), Some(Sought::Latest));
+    assert_eq!(at(content / 2.0), None, "among the loaded rows");
+}
+
+/// The space before the window stands for the history the provider has not
+/// handed over too, so the scrollbar spans the conversation from when it is
+/// opened. A reader in that part of it is waiting for the provider; one in
+/// the cached part is somewhere the window can move to straight away.
+#[test]
+fn unloaded_history_space_includes_what_the_provider_still_holds() {
+    let (mut runtime, _) = furnished_runtime();
+    let snapshot = Arc::make_mut(&mut runtime.snapshot);
+    snapshot.has_earlier = true;
+    snapshot.history = chat::HistoryExtent {
+        before: 100,
+        after: 0,
+        unfetched: Some(300),
+    };
+    let unloaded = runtime.unloaded_history();
+    let per_item = HistoryEstimate::DEFAULT;
+    assert!(
+        (unloaded.before - 400.0 * per_item).abs() <= super::super::unloaded::height(1, per_item),
+        "400 items' worth of space: {}",
+        unloaded.before
+    );
+    assert_eq!(unloaded.after, 0.0);
+    let window = 800.0;
+    let content = unloaded.before + 6_000.0;
+    let at = |middle: f32| {
+        Scroll::new(middle * unloaded.before - window / 2.0, content, window)
+            .with_unloaded(unloaded)
+    };
+    assert_eq!(runtime.history_index(at(0.5)), Some(Sought::Unfetched));
+    let Some(Sought::Cached { index, .. }) = runtime.history_index(at(0.9)) else {
+        panic!("the newest tenth of the space is cached");
+    };
+    assert!((58..=62).contains(&index), "{index}");
+    assert_eq!(runtime.history_index(at(1.1)), None);
+
+    // A provider that cannot tell how much it holds is shown by a control
+    // to load it at the window's start, rather than by space of no size.
+    let snapshot = Arc::make_mut(&mut runtime.snapshot);
+    snapshot.history = chat::HistoryExtent {
+        before: 0,
+        after: 0,
+        unfetched: None,
+    };
+    assert_eq!(runtime.unloaded_history(), Unloaded::default());
 }

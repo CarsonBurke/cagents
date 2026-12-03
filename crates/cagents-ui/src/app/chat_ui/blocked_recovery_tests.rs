@@ -3,6 +3,7 @@ use super::tests::{
     fresh_close_request, live_chat,
 };
 use super::*;
+use crate::app::chat_ui::test_support::{a11y_nodes, operated};
 use iced_accessibility::{
     A11yTree,
     accesskit::{Action as A11yAction, ActionRequest, NodeId, Role, TreeId},
@@ -44,10 +45,7 @@ fn frame(
     );
     let tree = ui.a11y_nodes(mouse::Cursor::Unavailable);
     if let Some(label) = click {
-        let matches = tree
-            .root()
-            .iter()
-            .chain(tree.children())
+        let matches = a11y_nodes(&tree)
             .filter(|node| {
                 node.node().role() == Role::Button
                     && node.node().label() == Some(label)
@@ -59,9 +57,7 @@ fn frame(
             matches.len(),
             1,
             "one enabled recovery action: {label}; nodes: {:?}",
-            tree.root()
-                .iter()
-                .chain(tree.children())
+            a11y_nodes(&tree)
                 .filter(|node| node.node().role() == Role::Button)
                 .map(|node| (
                     node.node().label(),
@@ -95,9 +91,7 @@ fn frame(
 }
 
 fn labels(tree: &A11yTree) -> Vec<&str> {
-    tree.root()
-        .iter()
-        .chain(tree.children())
+    a11y_nodes(tree)
         .filter_map(|node| node.node().label())
         .collect()
 }
@@ -220,10 +214,7 @@ fn blocked_recovery_actions_are_enabled_and_dispatch_for_every_settled_surface()
 #[test]
 fn blocked_failed_card_leads_with_fresh_and_disables_it_while_closing() {
     let buttons = |tree: &A11yTree| {
-        let mut buttons = tree
-            .root()
-            .iter()
-            .chain(tree.children())
+        let mut buttons = a11y_nodes(tree)
             .filter(|node| node.node().role() == Role::Button && !node.node().is_hidden())
             .filter_map(|node| {
                 let label = node.node().label()?;
@@ -487,10 +478,7 @@ fn blocked_first_message_disables_unchanged_send_and_close_requires_discard() {
     let (tree, mut close) = frame(app.card_view(card, true, false), 900.0, Some("Close"));
     assert!(labels(&tree).contains(&blocked_recovery::DRAFT_HEADLINE));
     assert!(labels(&tree).contains(&blocked_recovery::DRAFT_GUIDANCE));
-    let send = tree
-        .root()
-        .iter()
-        .chain(tree.children())
+    let send = a11y_nodes(&tree)
         .filter(|node| {
             node.node().role() == Role::Button
                 && node
@@ -517,11 +505,12 @@ fn blocked_first_message_disables_unchanged_send_and_close_requires_discard() {
             &renderer,
             &layout::Limits::new(iced::Size::ZERO, viewport.size()),
         );
-        element.as_widget_mut().operate(
+        operated(
+            &mut element,
             &mut tree,
-            Layout::new(&node),
+            &node,
             &renderer,
-            &mut iced::advanced::widget::operation::focusable::focus::<()>(card_control_id(
+            iced::advanced::widget::operation::focusable::focus::<()>(card_control_id(
                 card,
                 "chat-composer",
             )),
@@ -617,7 +606,7 @@ fn typed_remediable_first_message_keeps_send_enabled() {
         );
         assert!(chat_runtime(&app, card).start_blocked.is_none());
         let (tree, _) = frame(app.card_view(card, true, false), 900.0, None);
-        assert!(tree.root().iter().chain(tree.children()).any(|node| {
+        assert!(a11y_nodes(&tree).any(|node| {
             node.node().role() == Role::Button
                 && node
                     .node()
@@ -728,7 +717,7 @@ fn blocked_saved_source_cannot_retry_through_auth_text_or_stale_account_recovery
             matches!(messages.as_slice(), [Message::ChatUi(Action::ResumeAfterSignIn(actual))] if *actual == target)
         );
         assert!(
-            tree.root().iter().chain(tree.children()).any(|node| {
+            a11y_nodes(&tree).any(|node| {
                 node.node().role() == Role::Button
                     && node.node().label() == Some("Sign in")
                     && !node.node().is_disabled()
@@ -1085,10 +1074,7 @@ fn a_blocked_agent_pane_offers_close_but_not_fresh() {
                 "runtime {runtime}, by card {by_card}"
             );
             let (tree, _) = frame(app.card_view(card, true, false), 1200.0, None);
-            let labels = tree
-                .root()
-                .iter()
-                .chain(tree.children())
+            let labels = a11y_nodes(&tree)
                 .filter(|node| node.node().role() == Role::Button && !node.node().is_hidden())
                 .filter_map(|node| node.node().label().map(str::to_owned))
                 .collect::<Vec<_>>();
@@ -1214,7 +1200,10 @@ fn a_restart_blocked_draft_is_saved_and_returns_with_the_restore() {
 fn a_pending_paste_disables_fresh_in_place() {
     let (mut app, card) = blocked_app(true, true, true);
     let target = chat_runtime(&app, card).target;
-    app.chat_runtime_mut(target).unwrap().pastes_pending = 1;
+    let _ticket = app
+        .chat_runtime_mut(target)
+        .unwrap()
+        .begin_attachment_insert();
     assert!(app.chat_offers_fresh_conversation(card));
     let stopped = chat_runtime(&app, card).stopped(false, false);
     assert!(matches!(
@@ -1250,9 +1239,7 @@ fn a_closing_chat_keeps_its_draft_in_the_read_only_composer() {
         .unwrap()
         .replace_draft(text_editor::Content::with_text(&draft));
     let composer = |tree: &A11yTree| {
-        tree.root()
-            .iter()
-            .chain(tree.children())
+        a11y_nodes(tree)
             .filter(|node| {
                 node.node().role() == Role::MultilineTextInput
                     && node.node().label() == Some("Message")
@@ -1289,9 +1276,21 @@ fn a_closing_chat_keeps_its_draft_in_the_read_only_composer() {
         target,
         text_editor::Action::Edit(text_editor::Edit::Delete),
     )));
-    let composer = &chat_runtime(&app, card).composer;
-    assert_eq!(composer.text(), draft);
-    assert_eq!(composer.selection().as_deref(), Some(draft.as_str()));
+    let composer_text = &chat_runtime(&app, card).composer;
+    assert_eq!(composer_text.text(), draft);
+    assert_eq!(composer_text.selection().as_deref(), Some(draft.as_str()));
+
+    // An empty one has nothing to select or copy, so it takes no focus and
+    // shows no caret that would invite typing (#3478).
+    app.chat_runtime_mut(target)
+        .unwrap()
+        .replace_draft(text_editor::Content::new());
+    let (tree, _) = frame(app.card_view(card, true, false), 1200.0, None);
+    assert!(
+        composer(&tree).iter().all(|&(_, disabled)| disabled),
+        "{:?}",
+        composer(&tree)
+    );
 }
 
 fn startup(state: &str) -> Result<crate::terminal::ipc::StartupState, String> {
@@ -1340,9 +1339,7 @@ fn pane_labels(app: &mut Cagents, card: CardId) -> Vec<String> {
 
 pub(super) fn buttons(app: &Cagents, card: CardId) -> Vec<(String, bool)> {
     let (tree, _) = frame(app.card_view(card, true, false), 1200.0, None);
-    tree.root()
-        .iter()
-        .chain(tree.children())
+    a11y_nodes(&tree)
         .filter(|node| node.node().role() == Role::Button && !node.node().is_hidden())
         .filter_map(|node| Some((node.node().label()?.to_owned(), !node.node().is_disabled())))
         .collect()
@@ -1366,14 +1363,42 @@ fn a_conversation_refused_by_the_update_restore_says_which_and_reopens_after_it(
             assert!(app.chat_retry_blocked(card), "{case}");
             assert!(!app.chat_offers_fresh_conversation(card), "{case}");
             let labels = pane_labels(&mut app, card);
-            assert!(
-                labels.iter().any(|l| l == UPDATE_HEADLINE),
-                "{case}: {labels:?}"
-            );
-            assert!(
-                labels.iter().any(|l| l == wait.guidance(false)),
-                "{case}: {labels:?}"
-            );
+            if wait == UpdateWait::Restoring {
+                // A restore under way is no failure, and says so once: the
+                // line above the box, which says why it takes no message.
+                assert!(
+                    labels.iter().any(|l| l == update_recovery::RESTORING_TITLE),
+                    "{case}: {labels:?}"
+                );
+                assert!(
+                    !labels.iter().any(|l| l == UPDATE_HEADLINE),
+                    "{case}: {labels:?}"
+                );
+                assert!(
+                    !labels.iter().any(|l| l.contains("still reopening")),
+                    "{case}: {labels:?}"
+                );
+                // Its status says the same, not that it lost its connection.
+                if runtime {
+                    assert_eq!(
+                        chat_runtime(&app, card).conversation_status(false),
+                        (
+                            Some(Icon::AgentWorking),
+                            update_recovery::RESTORING_TITLE.to_owned()
+                        ),
+                        "{case}"
+                    );
+                }
+            } else {
+                assert!(
+                    labels.iter().any(|l| l == UPDATE_HEADLINE),
+                    "{case}: {labels:?}"
+                );
+                assert!(
+                    labels.iter().any(|l| l == wait.guidance(false)),
+                    "{case}: {labels:?}"
+                );
+            }
             let buttons = buttons(&app, card);
             assert!(
                 buttons.iter().all(|(label, _)| !label.starts_with("Retry")
@@ -1472,10 +1497,12 @@ fn a_first_message_refused_by_the_update_restore_waits_for_it() {
     ] {
         drop(app.update_recovery_answered(startup(state)));
         let labels = pane_labels(&mut app, card);
-        assert!(
-            labels.iter().any(|l| l == UPDATE_DRAFT_HEADLINE),
-            "{state}: {labels:?}"
-        );
+        let headline = if wait == UpdateWait::Restoring {
+            update_recovery::RESTORING_TITLE
+        } else {
+            UPDATE_DRAFT_HEADLINE
+        };
+        assert!(labels.iter().any(|l| l == headline), "{state}: {labels:?}");
         assert!(
             labels.iter().any(|l| l == wait.guidance(true)),
             "{state}: {labels:?}"
@@ -1540,6 +1567,86 @@ fn a_first_message_gets_its_send_back_once_the_update_restore_finishes() {
     );
 }
 
+#[test]
+fn update_recovery_rearms_and_releases_waiting_panes_under_a_dialog_or_menu() {
+    use iced::futures::{Stream, StreamExt};
+    use iced::runtime::{Action as RuntimeAction, task::into_stream};
+
+    async fn recovery_message(
+        mut stream: impl Stream<Item = RuntimeAction<cosmic::Action<Message>>> + Unpin,
+    ) -> Message {
+        tokio::time::timeout(Duration::from_secs(15), async {
+            while let Some(message) = stream.next().await {
+                if let RuntimeAction::Output(cosmic::Action::App(
+                    message @ Message::ChatUi(
+                        Action::UpdateRecoveryDue | Action::UpdateRecoveryReady,
+                    ),
+                )) = message
+                {
+                    return message;
+                }
+            }
+            panic!("the watch finished without a recovery message");
+        })
+        .await
+        .expect("the watch must produce a recovery message")
+    }
+
+    let executor = tokio::runtime::Builder::new_current_thread()
+        .enable_time()
+        .start_paused(true)
+        .build()
+        .unwrap();
+    for dialog in [true, false] {
+        let (mut app, card) =
+            blocked_app_with(true, true, true, blocked_recovery::Reopen::UpdateRecovery);
+        let focus = app.workspace.focused();
+        drop(app.watch_update_recovery());
+        if dialog {
+            app.device_ui.open = true;
+            assert!(app.modal_is_open());
+        } else {
+            drop(app.update(Message::ChromeUi(chrome_ui::Action::ToggleNewTab)));
+            assert!(app.chrome_ui.is_open());
+            assert!(!app.modal_is_open());
+        }
+
+        let mut watch = into_stream(app.update(Message::ChatUi(Action::UpdateRecoveryAnswered(
+            startup("restoring"),
+        ))))
+        .expect("restoring schedules another question");
+        let ready = || Message::ChatUi(Action::UpdateRecoveryAnswered(startup("ready")));
+
+        // Keep the timer and reply path running even while the window is
+        // preparing for an update. Reopen only once that preparation ends.
+        for prepared in [true, false] {
+            app.update_prepared = prepared;
+            let due = executor.block_on(recovery_message(&mut watch));
+            assert!(matches!(&due, Message::ChatUi(Action::UpdateRecoveryDue)));
+            assert!(into_stream(app.update(due)).is_some(), "ask the daemon");
+            assert!(
+                into_stream(app.watch_update_recovery()).is_none(),
+                "a question is already in flight"
+            );
+            // Supply the reply without running the socket request. It also
+            // schedules the next poll while the pane is still waiting.
+            watch = into_stream(app.update(ready())).expect("ready queues a release");
+            let release = executor.block_on(recovery_message(&mut watch));
+            assert!(matches!(
+                &release,
+                Message::ChatUi(Action::UpdateRecoveryReady)
+            ));
+            drop(app.update(release));
+            assert_eq!(app.waits_on_update_recovery(), prepared);
+            assert_eq!(app.chat_ui.attempt(card).is_none(), prepared);
+        }
+
+        assert_eq!(app.workspace.focused(), focus);
+        assert_eq!(app.modal_is_open(), dialog);
+        assert_eq!(app.chrome_ui.is_open(), !dialog);
+    }
+}
+
 /// A saved conversation the update refused takes no typing it has nowhere to
 /// send (#2905), but keeps its unsent message readable. One whose pane can
 /// start a new conversation in its place, which carries the message, and a
@@ -1548,9 +1655,7 @@ fn a_first_message_gets_its_send_back_once_the_update_restore_finishes() {
 fn a_refused_saved_conversation_keeps_its_message_read_only() {
     let composer = |app: &Cagents, card| {
         let (tree, _) = frame(app.card_view(card, true, false), 1200.0, None);
-        tree.root()
-            .iter()
-            .chain(tree.children())
+        a11y_nodes(&tree)
             .filter(|node| {
                 node.node().role() == Role::MultilineTextInput
                     && node.node().label() == Some("Message")
@@ -1743,10 +1848,7 @@ fn blocked_send_says_why_it_cannot_send() {
             "{reopen:?}"
         );
         let (tree, _) = frame(app.card_view(card, true, false), 1200.0, None);
-        let send = tree
-            .root()
-            .iter()
-            .chain(tree.children())
+        let send = a11y_nodes(&tree)
             .filter(|node| {
                 node.node().role() == Role::Button
                     && node
@@ -1757,9 +1859,15 @@ fn blocked_send_says_why_it_cannot_send() {
             .collect::<Vec<_>>();
         assert_eq!(send.len(), 1, "{reopen:?}");
         assert!(send[0].node().is_disabled());
-        assert_eq!(
-            send[0].node().label(),
-            Some(format!("Send message — {}", expected.reason).as_str())
+        assert_eq!(send[0].node().label(), Some("Send message"));
+        // The reason it can't send is read with it, and no chord is offered.
+        assert!(
+            send[0]
+                .node()
+                .description()
+                .is_some_and(|description| description.to_lowercase().contains(expected.reason)),
+            "{:?}",
+            send[0].node().description()
         );
     }
 }

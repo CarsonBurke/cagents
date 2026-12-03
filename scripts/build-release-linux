@@ -1,5 +1,6 @@
 #!/bin/bash
 set -euo pipefail
+set +m  # Keep the async launcher in our group until setsid moves it.
 
 PROGRAM=build-release-linux
 ROOT_DIR=$(CDPATH= cd -- "$(dirname -- "$0")/.." && pwd)
@@ -7,9 +8,9 @@ CACHE=${CAGENTS_RELEASE_CACHE:-"$HOME/.cache/cagents-release/ubuntu-22.04-amd64"
 OUTPUT=${CAGENTS_DIST_DIR:-"$ROOT_DIR/dist"}
 REF=
 NOTES=
+TIMINGS=false
 BASE_URL=https://cdimage.ubuntu.com/ubuntu-base/releases/22.04/release/ubuntu-base-22.04.5-base-amd64.tar.gz
-BASE_SHA256=242cd8898b33ea806ef5f13b1076ed7c76f9f989d18384452f7166692438ff1a
-CACHE_ID="cagents-local-release-v1 ubuntu-22.04.5 amd64 rust-1.93.0 zig-0.15.2 $BASE_SHA256"
+source "$ROOT_DIR/scripts/release-build-cache"
 
 fail() {
     printf '%s: %s\n' "$PROGRAM" "$*" >&2
@@ -23,17 +24,19 @@ while (($#)); do
             case $1 in --ref) REF=$2 ;; --output) OUTPUT=$2 ;; --notes) NOTES=$2 ;; esac
             shift 2
             ;;
+        --timings) TIMINGS=true; shift ;;
         --help)
             printf '%s\n' \
-                'Usage: scripts/build-release-linux [--ref REF] [--output DIR] [--notes FILE]' \
+                'Usage: scripts/build-release-linux [--ref REF] [--output DIR] [--notes FILE] [--timings]' \
                 'Build and verify Linux releases locally in rootless Ubuntu 22.04.' \
                 'REF defaults to v<Cargo.toml version>; only committed source is exported.' \
                 'DIR defaults to CAGENTS_DIST_DIR or dist and must be empty.' \
                 'FILE holds the release notes in Markdown; by default they are the features,' \
                 'fixes and speedups committed since the previous release tag.' \
+                '--timings retains one Cargo unit report per product and variant in the private build cache.' \
                 'DIR also receives release-metadata.json, which must be signed before publishing.' \
                 'Requires Linux x86_64, unprivileged user namespaces, bubblewrap, Bash,' \
-                'Git, curl, GNU tar/coreutils, flock, network access, and ample disk space.' \
+                'Git, curl, GNU tar/coreutils, flock, setsid, network access, and ample disk space.' \
                 'CAGENTS_RELEASE_CACHE selects a private, marked cache (default:' \
                 '~/.cache/cagents-release/ubuntu-22.04-amd64). CARGO_BUILD_JOBS defaults to one per CPU and 2 GiB available memory.' \
                 'No root, Docker, host toolchain, credentials, or publication is used.'
@@ -47,7 +50,7 @@ done
 CALLER_UID=$(id -u)
 CALLER_GID=$(id -g)
 [[ $CALLER_UID != 0 ]] || fail 'run as your ordinary nonroot user, not root'
-for command in bwrap git curl tar sha256sum flock realpath stat mktemp install; do
+for command in bwrap git curl tar sha256sum flock setsid realpath stat mktemp install; do
     command -v "$command" >/dev/null || fail "required command not found: $command"
 done
 # scripts/release-metadata runs on the system Python.
@@ -76,10 +79,12 @@ manifests=(Cargo.toml crates/cagents-ui/Cargo.toml crates/ceditor/Cargo.toml)
 if git -C "$ROOT_DIR" cat-file -e "$SOURCE_COMMIT:crates/cagents-dictate/Cargo.toml" 2>/dev/null; then
     manifests+=(crates/cagents-dictate/Cargo.toml)
 fi
-# Nor, from before the daemon became its own package, one for it.
-if git -C "$ROOT_DIR" cat-file -e "$SOURCE_COMMIT:crates/cagents-host/Cargo.toml" 2>/dev/null; then
-    manifests+=(crates/cagents-host/Cargo.toml)
-fi
+# The daemon and CLI carry the product version once split into packages.
+for manifest in crates/cagents-host/Cargo.toml crates/cagents-cli/Cargo.toml; do
+    if git -C "$ROOT_DIR" cat-file -e "$SOURCE_COMMIT:$manifest" 2>/dev/null; then
+        manifests+=("$manifest")
+    fi
+done
 for manifest in "${manifests[@]}"; do
     source_version=$(git -C "$ROOT_DIR" show "$SOURCE_COMMIT:$manifest" \
         | sed -n '/^\[package\]/,/^\[/{s/^version = "\([^"]*\)"/\1/p;}')
@@ -102,39 +107,22 @@ PROTOCOL=$(sed -n 's/^pub const PROTOCOL_VERSION: u16 = \([0-9]*\);$/\1/p' <<< "
 if [[ -n $NOTES ]]; then
     [[ -f $NOTES ]] || fail "release notes not found: $NOTES"
     NOTES=$(realpath -- "$NOTES")
+elif [[ $(git -C "$ROOT_DIR" rev-parse --is-shallow-repository) != false ]]; then
+    fail 'automatic release notes need full history; fetch it or pass --notes FILE'
 fi
 for file in scripts/package-linux.sh scripts/package-ceditor-linux.sh install.sh; do
     git -C "$ROOT_DIR" cat-file -e "$SOURCE_COMMIT:$file" || fail "missing source file: $file"
 done
+if [[ $TIMINGS == true ]] && ! git -C "$ROOT_DIR" grep -Fq CAGENTS_RELEASE_CARGO_TIMINGS_DIR \
+    "$SOURCE_COMMIT" -- scripts/package-linux.sh; then
+    fail 'the selected source does not support Cargo unit timings'
+fi
 # A source-only export must not silently omit submodule contents.
 while read -r mode type object path; do
     [[ $mode != 160000 ]] || fail 'source ref contains submodules; source-only export is unsupported'
 done < <(git -C "$ROOT_DIR" ls-tree -r "$SOURCE_COMMIT")
 
-umask 077
-[[ ! -L $CACHE ]] || fail 'cache root must not be a symlink'
-mkdir -p -- "$CACHE"
-CACHE=$(realpath -- "$CACHE")
-[[ $(stat -c %u "$CACHE") == "$CALLER_UID" && $(stat -c %a "$CACHE") == 700 ]] \
-    || fail 'cache root must be owned by the caller with mode 0700'
-[[ ! -L $CACHE/.lock && ( ! -e $CACHE/.lock || -f $CACHE/.lock ) ]] \
-    || fail 'cache lock must be a regular file'
-if [[ -e $CACHE/.cagents-release-cache ]]; then
-    [[ ! -L $CACHE/.cagents-release-cache && $(cat "$CACHE/.cagents-release-cache") == "$CACHE_ID" ]] \
-        || fail 'cache marker does not match this builder; use a different cache directory'
-else
-    shopt -s nullglob dotglob
-    contents=("$CACHE"/*)
-    ((${#contents[@]} == 0)) \
-        || fail 'refusing to adopt an unmarked nonempty cache'
-    # Never create even a lock file in an unmarked, nonempty directory.
-    shopt -u nullglob dotglob
-fi
-exec 9>"$CACHE/.lock"
-flock -n 9 || fail 'another release build is using this cache'
-if [[ ! -e $CACHE/.cagents-release-cache ]]; then
-    printf '%s\n' "$CACHE_ID" > "$CACHE/.cagents-release-cache"
-fi
+open_release_cache
 [[ ! -L $OUTPUT ]] || fail 'output directory must not be a symlink'
 mkdir -p -- "$OUTPUT"
 OUTPUT=$(realpath -- "$OUTPUT")
@@ -143,6 +131,7 @@ shopt -s nullglob dotglob
 assets=("$OUTPUT"/*)
 ((${#assets[@]} == 0)) || fail 'output directory must be empty; existing assets are never overwritten'
 shopt -u nullglob dotglob
+reclaim_release_runs "$NOTES"
 
 # Validate or provision the smoke runtime before starting the build. Runtime
 # preparation can use the network; artifact execution below runs offline.
@@ -152,14 +141,37 @@ printf '%s: smoke runtime ready in %ss\n' "$PROGRAM" "$((SECONDS - stage_started
 
 stage_started=$SECONDS
 WORK=$(mktemp -d "$CACHE/run.XXXXXX")
-mkdir "$WORK/provision-tmp" "$WORK/build-tmp" "$WORK/build-var-tmp"
+phase_running=
 cleanup() {
-    rm -rf -- "$WORK"
+    # On interruption during a phase, its supervisor still owns the lock.
+    # Leave scratch for the next build to reclaim once teardown has finished.
+    if [[ -z $phase_running ]]; then
+        rm -rf --one-file-system -- "$WORK"
+    fi
 }
 trap cleanup EXIT
 trap 'exit 1' HUP INT TERM
+
+run_release_phase() {
+    # Bubblewrap can report the command's exit before its PID namespace is
+    # empty. Hold the cache lock in a subreaper outside the sandbox until it
+    # has drained the entire phase. Its own session lets it drain after the
+    # builder's foreground process group is killed.
+    local status=0
+    phase_running=1
+    setsid /usr/bin/python3 -I "$ROOT_DIR/scripts/cargo-gate-command.py" \
+        --wrapper "$PROGRAM" --parent "$$" --drain-on-exit --hold-fd 9 /dev/null "$@" &
+    wait "$!" || status=$?
+    # SIGKILL of the supervisor itself does not certify teardown.
+    if ((status != 128 + 9)); then
+        phase_running=
+    fi
+    return "$status"
+}
+mkdir "$WORK/provision-tmp" "$WORK/build-tmp" "$WORK/build-var-tmp"
 # Freeze the entrypoint for this run, including its provisioning phase.
 cp -- "$ROOT_DIR/packaging/release-build" "$WORK/release-build"
+cp -- "$ROOT_DIR/packaging/appimage/prepare-runtime" "$WORK/prepare-appimage-runtime"
 # Copy only DNS configuration, never host HOME, Git configuration or credentials.
 cat /etc/resolv.conf > "$WORK/resolv.conf"
 if [[ ! -f $CACHE/ubuntu-base.tar.gz ]]; then
@@ -179,12 +191,13 @@ fi
 # This namespace maps the host caller to root, not a subordinate UID range.
 # Ubuntu fakeroot handles package ownership for otherwise unmapped system users.
 # A separate namespace below maps that same caller to their ordinary nonzero UID.
-if [[ ! -f $CACHE/rootfs/opt/.cagents-release-provisioned-v5 ]]; then
-    bwrap --unshare-user --uid 0 --gid 0 --unshare-pid --unshare-ipc --unshare-uts \
+if [[ ! -f $CACHE/rootfs/opt/.cagents-release-provisioned-v7 ]]; then
+    run_release_phase bwrap --unshare-user --uid 0 --gid 0 --unshare-pid --unshare-ipc --unshare-uts \
         --die-with-parent --new-session --clearenv \
         --bind "$CACHE/rootfs" / --proc /proc --dev /dev --bind "$WORK/provision-tmp" /tmp --tmpfs /run \
         --ro-bind "$WORK/resolv.conf" /etc/resolv.conf \
         --ro-bind "$WORK/release-build" /release-build \
+        --ro-bind "$WORK/prepare-appimage-runtime" /prepare-appimage-runtime \
         --setenv PATH /usr/sbin:/usr/bin:/sbin:/bin --setenv HOME /root \
         --setenv LANG C.UTF-8 --chdir / -- /bin/bash /release-build --provision
 fi
@@ -195,31 +208,16 @@ for directory in cargo target source source.git; do
     [[ ! -L $CACHE/$directory ]] || fail "cache $directory must not be a symlink"
     mkdir -p -- "$CACHE/$directory"
 done
+timing_environment=()
+if [[ $TIMINGS == true ]]; then
+    [[ ! -L $CACHE/timings && ! -L $CACHE/rootfs/timings ]] || fail 'unsafe timing reports directory'
+    mkdir -p -- "$CACHE/timings" "$CACHE/rootfs/timings"
+    timing_directory=$(mktemp -d "$CACHE/timings/qualification.${SOURCE_COMMIT:0:12}.XXXXXX")
+    timing_environment=(--bind "$timing_directory" /timings --setenv CAGENTS_RELEASE_CARGO_TIMINGS_DIR /timings)
+    printf 'Cargo unit timings: %s\n' "$timing_directory"
+fi
 mkdir "$WORK/dist"
-# Keep one checkout of the source in the cache. Git rewrites only the files that
-# differ from the previous build, and Cargo sees those files as newer than its
-# artifacts, so it rebuilds exactly what changed, for an older ref too.
-# Unchanged path crates stay fresh. The repository stays outside the tree, so
-# /source has no .git, just as an archive export had none.
-source_git() {
-    GIT_CONFIG_GLOBAL=/dev/null GIT_CONFIG_NOSYSTEM=1 \
-        git -c core.hooksPath=/dev/null -c core.autocrlf=false -c gc.autoDetach=false \
-        --git-dir="$CACHE/source.git" --work-tree="$CACHE/source" "$@"
-}
-# A shallow repository cannot supply the complete history the cache keeps.
-[[ $(git -C "$ROOT_DIR" rev-parse --is-shallow-repository) == false ]] ||
-    fail 'the source repository is shallow; fetch its full history first'
-# Match the source's object format; nothing from the caller's Git
-# configuration may choose another.
-[[ -f $CACHE/source.git/HEAD ]] ||
-    GIT_CONFIG_GLOBAL=/dev/null GIT_CONFIG_NOSYSTEM=1 git init -q --bare \
-        --object-format="$(git -C "$ROOT_DIR" rev-parse --show-object-format)" "$CACHE/source.git"
-# The cache lock is held, so any Git lock left here is from a killed build.
-find "$CACHE/source.git" -name '*.lock' -type f -delete
-# A full fetch from the local repository is incremental after the first.
-source_git fetch -q --no-tags "$ROOT_DIR" "$SOURCE_COMMIT"
-source_git checkout -q -f --detach "$SOURCE_COMMIT"
-source_git clean -q -ffdx
+checkout_release_source "$ROOT_DIR" "$SOURCE_COMMIT"
 # User lookup must work without importing the host's account database.
 printf 'root:x:0:0:root:/root:/bin/bash\nbuilder:x:%s:%s:Release builder:/home/builder:/bin/bash\n' \
     "$CALLER_UID" "$CALLER_GID" > "$WORK/passwd"
@@ -227,7 +225,7 @@ printf 'root:x:0:\nbuilder:x:%s:\n' "$CALLER_GID" > "$WORK/group"
 printf '%s: build environment and source ready in %ss\n' "$PROGRAM" "$((SECONDS - stage_started))"
 printf 'Building %s (%s) locally in Ubuntu 22.04; assets: %s\n' "$REF" "$SOURCE_COMMIT" "$OUTPUT"
 stage_started=$SECONDS
-bwrap --unshare-user --uid "$CALLER_UID" --gid "$CALLER_GID" \
+run_release_phase bwrap --unshare-user --uid "$CALLER_UID" --gid "$CALLER_GID" \
     --unshare-pid --unshare-ipc --unshare-uts --die-with-parent --new-session --clearenv \
     --ro-bind "$CACHE/rootfs" / --proc /proc --dev /dev --bind "$WORK/build-tmp" /tmp --bind "$WORK/build-var-tmp" /var/tmp --tmpfs /run \
     --tmpfs /home --dir /home/builder \
@@ -245,6 +243,7 @@ bwrap --unshare-user --uid "$CALLER_UID" --gid "$CALLER_GID" \
     --setenv CARGO_HOME /cargo --setenv CARGO_TARGET_DIR /target \
     --setenv CARGO_BUILD_JOBS "$JOBS" --setenv CAGENTS_DIST_DIR /dist \
     --setenv CAGENTS_RELEASE_TARGET x86_64-unknown-linux-gnu \
+    "${timing_environment[@]}" \
     --setenv SOURCE_COMMIT "$SOURCE_COMMIT" --setenv SOURCE_REF "$REF" \
     --setenv SOURCE_DATE_EPOCH "$SOURCE_DATE_EPOCH" \
     --setenv CC /usr/bin/clang --setenv CXX /usr/bin/clang++ --setenv LIBCLANG_PATH /usr/lib/llvm-14/lib \
@@ -252,14 +251,21 @@ bwrap --unshare-user --uid "$CALLER_UID" --gid "$CALLER_GID" \
 printf '%s: artifacts built and checked in %ss\n' "$PROGRAM" "$((SECONDS - stage_started))"
 stage_started=$SECONDS
 VERSION=$version
-"$ROOT_DIR/scripts/smoke-release-artifacts" --dist "$WORK/dist" --version "$VERSION" --rootfs "$SMOKE_ROOTFS"
+smoke_args=(--dist "$WORK/dist" --version "$VERSION" --rootfs "$SMOKE_ROOTFS")
+# Ceditor's version stamp was introduced with the bundled editor layout.
+if ! git -C "$ROOT_DIR" cat-file -e "$SOURCE_COMMIT:crates/ceditor/build.rs" 2>/dev/null; then
+    smoke_args+=(--legacy-editor-layout)
+fi
+if git -C "$ROOT_DIR" cat-file -e "$SOURCE_COMMIT:scripts/package-appimage" 2>/dev/null; then
+    smoke_args+=(--appimage)
+fi
+run_release_phase "$ROOT_DIR/scripts/smoke-release-artifacts" "${smoke_args[@]}"
 printf '%s: artifact smoke completed in %ss\n' "$PROGRAM" "$((SECONDS - stage_started))"
 # The signed metadata names every asset with its size and digest, so an
 # installed cagents trusts the release through one signature.
 if [[ -z $NOTES ]]; then
     NOTES=$WORK/notes.md
-    previous=$(git -C "$ROOT_DIR" describe --tags --abbrev=0 --match 'v[0-9]*.[0-9]*.[0-9]*' "$SOURCE_COMMIT^" 2>/dev/null) || previous=
-    "$ROOT_DIR/scripts/release-metadata" notes --repository "$ROOT_DIR" ${previous:+--from "$previous"} \
+    "$ROOT_DIR/scripts/release-metadata" notes --repository "$ROOT_DIR" --version "$VERSION" \
         --to "$SOURCE_COMMIT" > "$NOTES"
 fi
 "$ROOT_DIR/scripts/release-metadata" write --dir "$WORK/dist" --version "$VERSION" \

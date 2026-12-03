@@ -34,6 +34,7 @@ pub const MAX_PARENT_DEPTH: usize = 8;
 /// The identity shown for a delegated agent, before or after its conversation
 /// loads. The accepted task supplies a stable preview, independent of provider
 /// titles; individual surfaces truncate this shared label to their own width.
+/// An agent spawned without a name goes by its task alone.
 pub fn agent_label(name: &str, task: Option<&str>) -> String {
     let (name, task) = agent_label_parts(name, task);
     match task {
@@ -42,7 +43,9 @@ pub fn agent_label(name: &str, task: Option<&str>) -> String {
     }
 }
 
-/// The name and first task line shared by pane titles and coordination rows.
+/// The name and task line shared by pane titles and coordination rows.
+/// An agent without a name is named by its task line ([`task_line`]), with no task
+/// after it; "an agent" names only an agent with neither.
 pub fn agent_label_parts(name: &str, task: Option<&str>) -> (String, Option<String>) {
     fn preview(text: &str, limit: usize) -> Option<String> {
         let text = crate::names::normalize_card_name(text)?;
@@ -54,12 +57,49 @@ pub fn agent_label_parts(name: &str, task: Option<&str>) -> (String, Option<Stri
         Some(preview)
     }
 
-    let name = preview(name, 60).unwrap_or_else(|| "an agent".into());
-    let task = task
-        .and_then(|task| task.trim().lines().next())
-        .and_then(|task| preview(task, 160));
-    (name, task)
+    // A conversation title, already normalized and bounded.
+    let task = task.and_then(task_line);
+    match (preview(name, 60), task) {
+        (Some(name), task) => (name, task),
+        (None, Some(task)) => (task, None),
+        (None, None) => ("an agent".into(), None),
+    }
 }
+
+/// The line of a task that names it: its first line that could title a
+/// conversation, shaped as that title would be. It passes over headings of one
+/// word such as "# Task", fences, greetings and commands. A task with no such
+/// line, such as a single word or a title in a script written without spaces,
+/// is named by its first line with words, less any heading marker.
+pub fn task_line(task: &str) -> Option<String> {
+    crate::workspace_model::first_title_line(task).or_else(|| {
+        task.lines().take(32).find_map(|line| {
+            let line = line.trim();
+            if line.starts_with("```") || line.starts_with("~~~") {
+                return None;
+            }
+            let unmarked = line.trim_start_matches('#');
+            let line = if line.len() - unmarked.len() <= 6
+                && (unmarked.is_empty() || unmarked.starts_with(char::is_whitespace))
+            {
+                unmarked.trim()
+            } else {
+                line
+            };
+            let line = ["**", "__"]
+                .iter()
+                .find_map(|marker| line.strip_prefix(marker)?.strip_suffix(marker))
+                .unwrap_or(line)
+                .trim_end_matches(':')
+                .trim();
+            line.chars()
+                .any(char::is_alphanumeric)
+                .then(|| crate::workspace_model::channel_title(line))
+                .flatten()
+        })
+    })
+}
+
 /// How the daemon begins refusing a follow-up run for an agent that a usage
 /// limit stops until a known reset; the CLI reports it as `agent_limited`.
 pub const LIMITED_REFUSAL: &str = "This agent is stopped by a usage limit";
@@ -80,7 +120,7 @@ pub const ENDED: &str = "Ended: ";
 pub const AUTHORITY_ENV: &str = "CAGENTS_AGENT_AUTHORITY";
 /// Ephemeral launcher proof for a console waiting for daemon startup. It is
 /// never a capability, durable launch recipe, or permission to send a prompt.
-pub(crate) const CONSOLE_STARTUP_OWNER_ENV: &str = "CAGENTS_CONSOLE_STARTUP_OWNER";
+pub const CONSOLE_STARTUP_OWNER_ENV: &str = "CAGENTS_CONSOLE_STARTUP_OWNER";
 
 /// Presentation routing only. Daemon ownership additionally requires its
 /// private exact console recipe and the issued paired session descriptor.
@@ -138,6 +178,8 @@ pub enum AcceptanceError {
     MailboxFull(String),
     #[error("{0}")]
     StoreBusy(String),
+    #[error("An update is in progress. Try sending the prompt again when it finishes.")]
+    UpdateInProgress,
     /// Nothing was accepted; the same request succeeds once a slot frees.
     #[error("{0}")]
     LimitReached(concurrency::LimitReached),
@@ -728,13 +770,41 @@ pub enum Operation {
     /// Reopen the conversation of a session whose provider stopped, named by
     /// session, lineage or agent ID or a prefix of one, as its pane would.
     Resume(String),
+    /// Compact a live conversation when it can take the command.
+    Compact(String),
+    CompactTracked(String),
+    CompactionStatus(uuid::Uuid),
+    SessionsWithPlacement(directory::Scope),
+    /// Submit a new prompt after inspecting this exact interrupted run.
+    ContinueInterrupted {
+        request: Submit,
+        interrupted: RunId,
+    },
+    /// Close an agent if this interruption still blocks it.
+    CloseInterrupted {
+        agent: AgentId,
+        interrupted: RunId,
+    },
+    /// Stop the turn under way in conversation `chat` for a confirmed
+    /// update, whoever owns it. The provider refuses if a background
+    /// subagent is still running, which the update stops first on its own.
+    /// When an agent's run is under way there, unlike `Control::Interrupt`
+    /// every prompt queued behind it stays queued for after the update, and
+    /// the run is recorded as the update's before its turn stops, so the
+    /// agent goes on to its queue even if the daemon stops before the
+    /// provider confirms the turn's end. Only the person's own update may
+    /// ask, while it holds new turns. Since protocol
+    /// [`crate::terminal_ipc::UPDATE_SUSPENSION_PROTOCOL`].
+    SuspendForUpdate {
+        chat: TerminalId,
+    },
 }
 
 /// What became of a prompt accepted for an existing agent.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub enum Start {
-    /// It went to the agent's provider now. `resumed` when the agent's
-    /// process had ended, so its conversation was reopened to take it.
+    /// Dispatch began immediately. `resumed` when the agent's process had
+    /// ended, so its conversation was reopened to take the prompt.
     Sent { resumed: bool },
     /// It waits, unsent, until the agent's current work ends: the named run,
     /// or a turn no run started, such as one a background task woke.
@@ -779,13 +849,14 @@ pub struct ConsoleView {
     pub run: Run,
 }
 
-/// An open agent and the run that says where it stands: its interrupted run
-/// when it has one, which holds its slot until the agent is closed, and
-/// otherwise its latest.
+/// An open agent and its standing run: its unacknowledged interruption,
+/// when one blocks work and holds a slot, or its latest run.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct Summary {
     pub agent: Agent,
     pub run: RunId,
+    /// The live parent turn's state while it works or waits. Otherwise this
+    /// is the standing run's state. A blocking interruption takes precedence.
     pub state: State,
 }
 
@@ -818,6 +889,51 @@ pub enum Reply {
     Context(directory::Context),
     Stopped(resume::StoppedSessions),
     Resumed(resume::Resumed),
+    Compact(Compaction),
+    TrackedCompaction(TrackedCompaction),
+    SessionsWithPlacement(directory::SessionsWithPlacement),
+}
+
+/// The state of a compaction request for the selected session.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Compaction {
+    pub session: TerminalId,
+    pub state: CompactionState,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub enum CompactionState {
+    Submitted,
+    Queued,
+    Unsupported,
+    Unconfirmed(String),
+    Completed,
+    Failed(String),
+}
+
+/// The receipt identifies one command on the conversation that accepted it.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct TrackedCompaction {
+    pub request: Option<uuid::Uuid>,
+    pub compaction: Compaction,
+}
+
+/// Terminal evidence from the actor that dispatched the provider command.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub enum CompactionOutcome {
+    Completed,
+    Failed(String),
+    Unconfirmed(String),
+}
+
+impl From<CompactionOutcome> for CompactionState {
+    fn from(outcome: CompactionOutcome) -> Self {
+        match outcome {
+            CompactionOutcome::Completed => Self::Completed,
+            CompactionOutcome::Failed(reason) => Self::Failed(reason),
+            CompactionOutcome::Unconfirmed(reason) => Self::Unconfirmed(reason),
+        }
+    }
 }
 
 /// Already correlated to one accepted RunId by the provider adapter. A late
@@ -868,9 +984,83 @@ mod tests {
         );
         assert_eq!(agent_label("reviewer", None), "reviewer");
         assert_eq!(agent_label("", Some("\u{202e}")), "an agent");
+        // An unnamed agent, as `cagents agent spawn` without `--name` makes
+        // one, goes by its task rather than "an agent · task".
+        assert_eq!(
+            agent_label(
+                "",
+                Some("Add a regression test for the refresh race.\nThen run it")
+            ),
+            "Add a regression test for the refresh race"
+        );
+        assert_eq!(
+            agent_label_parts("\u{202e}", Some("Review the cards")),
+            ("Review the cards".into(), None)
+        );
+        // A task that opens on a heading is named by what follows it.
+        assert_eq!(
+            agent_label(
+                "",
+                Some("# Task\n\nFix the token refresh race.\nThen run it")
+            ),
+            "Fix the token refresh race"
+        );
         let label = agent_label(&"界".repeat(100), Some(&"界".repeat(300)));
-        assert_eq!(label.chars().count(), 60 + 1 + 3 + 160 + 1);
+        assert_eq!(label.chars().count(), 60 + 1 + 3 + 80);
         assert!(!label.chars().any(char::is_control));
+    }
+
+    #[test]
+    fn a_task_is_named_by_the_line_a_conversation_title_would_take() {
+        for (task, line) in [
+            ("Fix the race\nThen test", Some("Fix the race")),
+            (
+                "## Fix the refresh race\nDetails",
+                Some("Fix the refresh race"),
+            ),
+            (
+                "# Task\n\nFix the token refresh race.",
+                Some("Fix the token refresh race"),
+            ),
+            (
+                "**Instructions:**\n- **Fix the race**",
+                Some("Fix the race"),
+            ),
+            ("Steps:\n1. Fix the race\n2. Test it", Some("Fix the race")),
+            ("Task: fix the race", Some("fix the race")),
+            ("**Task:**", Some("Task")),
+            ("```rust\n```", None),
+            ("Instructions:", Some("Instructions")),
+            ("```\nlet x = 1;\n```\nFix the race", Some("Fix the race")),
+            (
+                "---\n# Context\n## Goal\nShip it today",
+                Some("Ship it today"),
+            ),
+            ("# Port the parser to C#", Some("Port the parser to C#")),
+            // With no line a title would take, the first line with words.
+            ("# Task\n", Some("Task")),
+            ("Refactor", Some("Refactor")),
+            (
+                "# 修复登录刷新竞态问题\n请运行测试",
+                Some("修复登录刷新竞态问题"),
+            ),
+            ("#5838", Some("#5838")),
+            ("", None),
+            ("#\n\n```\n**\n", None),
+        ] {
+            assert_eq!(task_line(task).as_deref(), line, "{task:?}");
+        }
+        // The first line that could title the task, not the best one.
+        assert_eq!(
+            task_line("Review the one-row cards\nCheck the narrow layout too").as_deref(),
+            Some("Review the one-row cards")
+        );
+        // Shaped as a conversation title, so one named for it matches.
+        let task = "# Task\n\nPlease fix the token refresh race.";
+        assert_eq!(
+            task_line(task),
+            crate::workspace_model::channel_title_from_prompt(task)
+        );
     }
 
     #[test]
@@ -1136,6 +1326,3 @@ mod tests {
         assert!(submit(&"x".repeat(65)).validate().is_err());
     }
 }
-
-#[cfg(all(test, unix))]
-mod authority_environment_tests;

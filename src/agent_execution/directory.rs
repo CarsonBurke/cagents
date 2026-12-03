@@ -172,6 +172,31 @@ pub struct Member {
     /// The daemon's estimate of the conversation's prompt cache, when it
     /// hosts the conversation and has seen it make a request.
     pub cache: Option<PromptCache>,
+    /// Latest provider context reading, independent of prompt cache warmth.
+    #[serde(default)]
+    pub context: Option<ContextUsage>,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ContextUsage {
+    pub tokens: u64,
+    /// The auto-compaction budget, or the context window when no earlier
+    /// compaction threshold is known.
+    pub budget: Option<u64>,
+}
+
+impl ContextUsage {
+    pub fn from_usage(usage: &crate::chat::Usage) -> Option<Self> {
+        let budget = usage.context_budget();
+        (usage.context_tokens > 0).then_some(Self {
+            tokens: usage.context_tokens,
+            budget: (budget > 0).then_some(budget),
+        })
+    }
+
+    pub fn used_fraction(self) -> Option<f64> {
+        self.budget.map(|budget| self.tokens as f64 / budget as f64)
+    }
 }
 
 /// When a conversation's prompt cache likely expires. A provider keeps a
@@ -224,14 +249,18 @@ impl PromptCache {
 
 impl Member {
     /// What the session is doing, as a listing names it: a usage limit or an
-    /// exit outranks the activity the provider last reported.
-    pub fn state_label(&self) -> &'static str {
+    /// exit outranks the activity the provider last reported. A live
+    /// terminal with no observed agent has none to name.
+    pub fn state_label(&self) -> Option<&'static str> {
         if self.exited {
-            "exited"
+            Some("exited")
         } else if self.limit.is_some() {
-            "limited"
+            Some("limited")
         } else {
-            self.session.state.label()
+            self.session
+                .state
+                .observed(self.session.provider)
+                .map(ActivityState::label)
         }
     }
 
@@ -339,6 +368,22 @@ pub struct Sessions {
     pub sessions: Vec<Member>,
 }
 
+/// What `channel move` needs to place a chat whose saved pane is unknown or
+/// ambiguous from its directory entry alone.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub enum PanePlacement {
+    Unshown,
+    Ambiguous,
+}
+
+/// A general session listing and its placement annotations from the same
+/// registry read. Older CLIs continue to request `Context` or `Sessions`.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct SessionsWithPlacement {
+    pub context: Context,
+    pub placement: std::collections::BTreeMap<TerminalId, PanePlacement>,
+}
+
 /// The sessions placed in one channel, including chats whose provider exited.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct Members {
@@ -347,48 +392,4 @@ pub struct Members {
     pub caller: Option<Member>,
     /// Every other member, most recently active first.
     pub sessions: Vec<Member>,
-}
-
-impl Entry {
-    /// One line for people and agents scanning a list. IDs are printed whole
-    /// because they are what every other command takes.
-    pub fn line(&self) -> String {
-        let provider = self
-            .provider
-            .map_or("shell", |provider| provider.executable());
-        let state = self.state.label();
-        let relation = match (self.relation, self.delegation.as_ref().map(|d| &d.owner)) {
-            (Relation::Myself, _) => " (me)",
-            (Relation::Parent, _) => " (my parent)",
-            // A caller outside cagents controls every agent another such
-            // caller started; they are shared, not personal.
-            (Relation::Child, Some(Owner::User)) => " (user agent)",
-            (Relation::Child, _) => " (my agent)",
-            (Relation::Peer, _) => "",
-        };
-        let mut line = format!("{}  {provider:<6} {state:<8}", self.id);
-        if let Some(name) = &self.project_name {
-            line.push_str(&format!(" [{name}]"));
-        }
-        if let Some(directory) = &self.directory {
-            line.push_str(&format!(" {}", directory.display()));
-        }
-        if let Some(title) = self.title.as_deref().filter(|title| !title.is_empty()) {
-            line.push_str(&format!("  \"{title}\""));
-        }
-        if let Some(super::Placement::Worktree { path, .. }) = &self.view_scope {
-            line.push_str(&format!(" [worktree view: {}]", path.display()));
-        }
-        line.push_str(relation);
-        if self.lineage.0 != self.id {
-            line.push_str(&format!("\n    lineage {}", self.lineage));
-        }
-        if let Some(delegation) = &self.delegation {
-            line.push_str(&format!("\n    agent {}", delegation.agent));
-            if let Some(state) = delegation.run_state {
-                line.push_str(&format!(", latest run {state:?}"));
-            }
-        }
-        line
-    }
 }

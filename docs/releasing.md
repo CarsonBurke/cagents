@@ -3,6 +3,7 @@
 - [Building a release](#building-a-release)
 - [Artifacts](#artifacts)
 - [macOS](#macos)
+- [Android](#android)
 - [Native platform roadmap](#native-platform-roadmap)
 - [Publishing](#publishing)
 - [Signing](#signing)
@@ -15,7 +16,7 @@ the recovery key are built and signed on the local release path.
 ## Building a release
 
 `scripts/build-release-linux` builds an exact Git tag in a private, rootless
-Ubuntu 22.04 environment with Rust 1.93, Zig 0.15.2, and Git 2.55. This
+Ubuntu 22.04 environment with Rust 1.93, Zig 0.17.1, and Git 2.55. This
 keeps the glibc 2.35 baseline instead of inheriting a newer workstation's libc.
 It runs no tests itself: every lane's tests (CLI, host, browserless UI,
 integrated UI, dictation helper and editor) gate a release earlier, when main's
@@ -23,17 +24,20 @@ build sentinel on fw16 runs them on each commit it checks, in the ordinary test
 profile ([Watching main after merges](development.md#watching-main-after-merges)).
 `mise run release -- build` requires the tagged commit's passing verdict. The
 builder packages the shipped binaries with `release` and checks them and the
-desktop metadata. Both cagents packages ship the dictation helper `cagents-dictate`,
-linked against the sherpa-onnx libraries `scripts/sherpa-onnx-libs` verifies,
-with its third-party notices; the builder and the publisher refuse a package
-from a source with the helper that lacks either.
+desktop metadata. The full archive and Debian package ship Ceditor beside
+the matched Cagents binaries. Both cagents packages ship the dictation helper
+`cagents-dictate` and its third-party notices. The helper links against the
+sherpa-onnx libraries that `scripts/sherpa-onnx-libs` verifies. The builder and
+the publisher require the helper and its notices for sources that include it.
 
-The build stages one copy of the dictation helper for both cagents variants.
-The standalone editor ships the same CLI and daemon as the browserless
-package. Each cagents variant builds its own CLI, daemon and UI for its
-product identity. Cargo runs one build at a time while a single-CPU worker
-packages the previous variant. The package size reports count the shared
-helper's build time under the full variant.
+The full package and standalone archive share one Ceditor build. Release
+qualification builds Ceditor with the browserless UI's Tokio features so Cargo
+can reuse their common libraries. The standalone archive uses private copies
+of the staged browserless CLI and daemon. Each Cagents variant builds its own
+CLI, daemon and UI for its product identity, and both use one staged dictation
+helper. The size reports count the shared helper's build time under the full
+variant. Cargo builds one variant at a time while a single-CPU worker packages
+the previous one.
 
 Before exposing the bundle, the builder installs and removes each Debian
 package and extracts each portable archive in a disposable Ubuntu 24.04 runtime
@@ -43,29 +47,53 @@ binaries were built without debug assertions or the development feature, the
 setting their whole production identity follows) and safe shutdown, live-daemon removal guards, and
 preservation of unrelated files and saved app data. The compiler environment
 remains Ubuntu 22.04; runtime smoke does not replace the glibc baseline checks.
+The smoke also checks Ceditor's version and verifies that the full archive,
+Debian package, and editor-only archive carry identical Ceditor executables.
 Before compiling, the builder validates the runtime cache or provisions it with
 network access using `scripts/prepare-release-smoke-rootfs`. Every artifact
 execution uses a separate networkless namespace with private user state. The
 runtime cache defaults to
-`$XDG_CACHE_HOME/cagents-release-smoke/ubuntu-24.04-amd64` (or under `~/.cache`),
+`$XDG_CACHE_HOME/cagents-release-smoke/ubuntu-24.04-amd64-v5` (or under `~/.cache`),
 and `CAGENTS_RELEASE_SMOKE_CACHE` overrides it. Each cache keeps one pinned base
 archive and one provisioned runtime image. The next preparation reclaims scratch
 directories left by interrupted preparations while it holds the cache lock.
 
-Install `bubblewrap`, `curl`, `git`, and the standard archive tools locally,
-then build:
+The versioned Linux AppImage embeds the full portable archive, installer
+and a static type-2 runtime executable.
+The build extracts the runtime from the checksum-pinned appimagetool 1.9.1
+distribution and includes its license notice. To relink with a different
+libfuse, follow `BUILD.md` in the [pinned runtime source tree](https://github.com/AppImage/type2-runtime/tree/caf24f9f712084686bfc24a70b75e50df0aefb9c).
+The image's `--appimage-offset` prints the size of the original runtime prefix.
+Copy the bytes after that offset and append them to the rebuilt runtime to use
+the same filesystem payload.
+
+The AppImage smoke uses the extraction fallback and opens the app
+twice in an offline, nonroot headless Wayland session before uninstalling it.
+
+Install `bubblewrap`, `curl`, `git`, and the standard archive tools locally.
+The build and verification tools use the selected source revision to determine
+which artifact layout to expect. For example, to rebuild an older tag:
 
 ```sh
-mise run release:build -- --ref v0.1.2 --output /var/tmp/cagents-v0.1.2
+mise run release:build -- --ref v0.2.3 --output /var/tmp/cagents-v0.2.3
 ```
 
 `release:build` runs `scripts/build-release-linux`; its `--help` gives the cache
 location and other details. `CARGO_BUILD_JOBS` defaults to one job per CPU,
 limited to one per 2 GiB of available memory; set it lower on a shared host.
 Download and build temporary files stay in its private
-disk cache rather than a RAM-backed `/tmp`. The cache also keeps one checkout of
-the source, and each build rewrites only the files that changed, so Cargo
-recompiles only the crates they belong to.
+disk cache. The next build reclaims recognized scratch left by interrupted
+runs after taking the cache lock. A supervisor keeps that lock through
+sandbox teardown. The cache keeps a source-only checkout of the selected
+commit. Each build rewrites only changed files so Cargo can reuse unaffected
+crates. Use a full checkout for automatic release notes, or pass
+`--notes FILE` to build from a shallow checkout.
+
+Add `--timings` to `release:build` to retain Cargo's unit reports for each
+product and variant. The builder prints their directory inside its private
+build cache. The build log also gives the archive packaging and offline smoke
+times. Keep the Cargo job count and toolchain the same when comparing an
+empty target directory with a build after switching commits.
 
 ## Native integrated browser capability smoke
 
@@ -77,6 +105,7 @@ Before publishing integrated artifacts, follow [the Wayland capability qualifica
 - `cagents_${VERSION}_amd64.deb`
 - `cagents-${VERSION}-sizes.txt`
 - `cagents-${VERSION}-artifact-comparison.txt`
+- `cagents-${VERSION}-x86_64.AppImage` and its identical `cagents-x86_64.AppImage` alias
 - `SHA256SUMS`
 - `install.sh`
 - `cagents-browserless-${VERSION}-x86_64-unknown-linux-gnu.tar.gz`
@@ -85,8 +114,15 @@ Before publishing integrated artifacts, follow [the Wayland capability qualifica
 - `SHA256SUMS-browserless`
 - `ceditor-${VERSION}-x86_64-unknown-linux-gnu.tar.gz`
 - `SHA256SUMS-ceditor`
+- with a Linux AppImage build, `cagents-${VERSION}-x86_64.AppImage` and its
+  byte-identical `cagents-x86_64.AppImage` alias. Both are covered by
+  `SHA256SUMS` and the signed metadata. The alias provides the
+  [latest download](https://github.com/CarsonBurke/cagents/releases/latest/download/cagents-x86_64.AppImage).
 - with a macOS build ([macOS](#macos)): `cagents-${VERSION}-aarch64-apple-darwin.tar.gz`,
-  `install-macos.sh`, and `SHA256SUMS-macos`, which covers those two
+  `install-macos.sh`, `Cagents-${VERSION}-arm64.dmg`, and its byte-identical
+  `Cagents-arm64.dmg` alias. `SHA256SUMS-macos` covers all four.
+- with an [Android build](#android), `cagents-android-${VERSION}.apk`,
+  `cagents-android.apk`, and `SHA256SUMS-android`, which covers both names
 - `release-metadata-2.json`: the version, source commit, daemon protocol,
   release notes, and every other asset's size and SHA-256 (schema 2)
 - `release-metadata-2.json.sig`: its signature (see [Signing](#signing))
@@ -117,6 +153,27 @@ the production identity `dev.cagents.Cagents` and without the integrated
 browser, and the dictation helper, linked against the pinned sherpa-onnx static
 libraries. The UI and the helper carry an embedded `Info.plist` section, so the
 microphone permission prompt names cagents and its purpose.
+
+Pass `--dmg` to build the drag-to-Applications installer alongside the
+archive. The release build enables that flag for sources that support it.
+The disk image bundles the archive and terminal installer, so first launch
+can install offline. Both disk image names go in the signed release metadata,
+and the stable name is available when
+[the latest release includes macOS](https://github.com/CarsonBurke/cagents/releases/latest/download/Cagents-arm64.dmg).
+
+1. Open the disk image and drag Cagents to `/Applications` or
+   `~/Applications`.
+2. Open the copy in Applications. If Gatekeeper blocks it, open **System
+   Settings → Privacy & Security**, then select **Open Anyway** for Cagents
+   and confirm. On macOS 11 and 12, open **System Preferences → Security &
+   Privacy → General**.
+3. Open Cagents normally from then on. The first launch installs the CLI and
+   the LaunchAgent. The UI starts the daemon and uses the managed
+   installation for future updates.
+
+The disk image, app and bundled executables use ad hoc signatures. The daemon
+uses the per-user LaunchAgent installed by the terminal installer. To remove
+Cagents completely, remove the dragged copy when uninstalling.
 
 The archive holds one version tree laid out as on Linux, so the install guard
 reads it the same way, as companion lookup and the updater will once they
@@ -177,9 +234,9 @@ Every executable and the bundle are signed ad hoc (`codesign --sign -`), which
 Apple Silicon requires to run anything. Files that `curl`, `tar` or
 `install-macos.sh` download carry no quarantine attribute, so Gatekeeper does
 not assess them. A browser download is quarantined, and the installer clears
-the attribute on the tree it installs. Gatekeeper blocks an ad hoc signed app
-opened from a quarantined download, as from a disk image, which is why the
-release installs from a terminal.
+the attribute on the tree it installs. Gatekeeper can block the first launch
+of the ad hoc signed app copied from the disk image. Use Open Anyway to
+approve that launch.
 
 Notarization, which would let people open a downloaded app without a warning,
 needs an Apple Developer ID Application certificate and an App Store Connect
@@ -200,12 +257,13 @@ To cut a release with the macOS build, give `cut` or `build` the Mac with
 commit to a private staging directory on the Mac and runs that commit's
 `scripts/package-macos`. The packager builds, signs and installs the package in
 a private home and prefix to check the commands, bundle and login item. Cut
-brings the three files into the bundle before writing and signing the metadata.
+brings the macOS assets into the bundle before writing and signing the metadata.
 The Mac removes the staged source and keeps the shared Cargo target in
 `~/Library/Caches/cagents-release/target` for later builds. The publisher
-then requires all three files, checks `SHA256SUMS-macos` and the archive's
-members, and adds a macOS section to the release notes. GitHub Actions builds
-no macOS release yet.
+then checks the asset set, `SHA256SUMS-macos`, and the archive's members. It
+adds a macOS section to the release notes. Releases signed in
+Actions build their Apple Silicon packages on a hosted runner. See
+[Signing in GitHub Actions](#signing-in-github-actions).
 
 To build and smoke-test macOS while fw16 prepares Linux, run
 `scripts/release prepare-macos --commit SHA --macos-host macbook`. Use the
@@ -217,6 +275,105 @@ and smoke-tests macOS on the selected host. Cut still requires the passing
 fw16 verdict and Linux bundle for that same commit. When cut waits for main's
 tip and the exact tip already has a passing test verdict, it prepares macOS
 while waiting for the Linux bundle.
+
+## Android
+
+The Android companion ships with local releases that include `--android-assets`.
+Once the public download is enabled, include the APKs in every new latest release
+so the [stable download link](https://github.com/CarsonBurke/cagents/releases/latest/download/cagents-android.apk)
+keeps working. Use the local release path for Android.
+
+### Set up Android signing on fw16
+
+The release operator provisions the Android signing key for `dev.cagents.mobile`
+once. Use a private directory outside Git, owned by the build user with mode
+`0700`. The packager reads a PKCS#12 keystore named `release.p12` with the key
+alias `cagents-android`, a one-line password in `store.pass`, and the pinned
+certificate fingerprint in `signer.sha256`. Give all three files mode `0600`.
+Android uses this key for in-place app upgrades. Release metadata uses its
+own signing key.
+
+Run this once from a private Bash shell on fw16 with JDK 21. It prompts for a
+new keystore password and refuses to overwrite an existing signing directory.
+
+```sh
+(
+  set -euo pipefail
+  umask 077
+  signing_dir="$HOME/.config/cagents/android-signing"
+  mkdir -p -- "$(dirname -- "$signing_dir")"
+  mkdir -m 700 -- "$signing_dir"
+  cd -- "$signing_dir"
+  read -r -s -p 'Android keystore password: ' android_password
+  printf '\n'
+  printf '%s\n' "$android_password" > store.pass
+  unset android_password
+  keytool -genkeypair -storetype PKCS12 -keystore release.p12 \
+    -storepass:file store.pass -alias cagents-android -keyalg RSA \
+    -keysize 3072 -validity 10000 -dname 'CN=Cagents Android Release'
+  keytool -exportcert -storetype PKCS12 -keystore release.p12 \
+    -storepass:file store.pass -alias cagents-android |
+    sha256sum | cut -d ' ' -f 1 > signer.sha256
+)
+```
+
+Keep an encrypted backup of the keystore and retain its password separately.
+Keep a trusted copy of the public fingerprint on the release workstation.
+Recover the same key and certificate when moving build hosts or changing
+keystore protection. A change of signing key requires an [Android signing
+lineage](https://developer.android.com/tools/apksigner) created while the old
+key is still available. Qualify that migration on the supported Android
+versions and update the packager and verifier together before changing the
+pin. Losing the key without a lineage leaves existing users with a reinstall
+and fresh pairing.
+
+### Build and attach the APKs
+
+Choose the exact trusted commit whose Linux bundle you will cut. On fw16,
+run from a checkout containing that commit with Python 3.11+, JDK 21, and the
+Android SDK configured as for `mobile:build`. Packaging and offline
+verification use Build Tools 36.0.0 under `ANDROID_HOME` (by default
+`~/Android/Sdk`). Set `CAGENTS_ANDROID_BUILD_TOOLS` to an absolute Build Tools
+directory to select another installation.
+
+```sh
+mise run mobile:release -- --ref "$sha" \
+  --signing-dir "$HOME/.config/cagents/android-signing" \
+  --output "/var/tmp/cagents-android-$sha"
+```
+
+Gradle creates the unsigned release APK from the exported commit. The
+packager checks the keystore against the pinned certificate, signs with
+`apksigner`, then verifies the signature and the APK's production package
+ID and version. The APK gets `versionName` from the Cargo release version and
+`versionCode` from `MAJOR * 1000000 + MINOR * 1000 + PATCH`. Minor and patch
+must be below 1000 and the result must be in Android's supported range.
+
+Copy the output directory, including its build receipt, from fw16 to the
+release workstation over SSH. The release workstation needs Python 3.11+,
+Java and the SDK Build Tools for offline APK verification. When you set it
+up, copy only the public fingerprint from the signing directory over an
+authenticated SSH connection and keep that trusted copy for future releases.
+
+```sh
+mkdir -p "$HOME/.config/cagents"
+scp fw16:.config/cagents/android-signing/signer.sha256 "$HOME/.config/cagents/android-signer.sha256"
+```
+
+For each cut, use that fingerprint to verify the supplied APKs.
+
+```sh
+scp -r "fw16:/var/tmp/cagents-android-$sha" /var/tmp/
+export CAGENTS_ANDROID_SIGNER_SHA256="$(cat "$HOME/.config/cagents/android-signer.sha256")"
+mise run release -- cut --commit "$sha" --android-assets "/var/tmp/cagents-android-$sha"
+```
+
+`release build VERSION` also takes `--android-assets`. Both commands
+require the build receipt to match the selected source commit, verify the
+APK and both checksums, then add the three assets to release metadata.
+`release:verify` checks the APKs offline using the same public fingerprint.
+See [Install on Android](../mobile/README.md#install-on-android) for sideloading
+and moving from the debug-key preview.
 
 ## Native platform roadmap
 
@@ -283,6 +440,29 @@ steps, each through `mise run release` (`scripts/release --help`). From 0.2.5
 on, GitHub Actions builds and signs it instead, and it is published once its
 draft is rehearsed; see [Signing in GitHub Actions](#signing-in-github-actions).
 
+Before publishing, land the release's summary for the website's
+[release notes](https://cagents.carsonburke.com/releases/) by adding it to
+`website/releases.json` on main: the tag, the expected date, a one-sentence
+headline, up to five New and up to four Fixed items, and any Install notes
+(new packages or platforms). Write each item as one short sentence about what
+a person can now do or what no longer goes wrong; leave out internal, test and
+release-tooling changes. The site shows a summary only once its release is
+published, dated as GitHub published it, and publishing rebuilds the site from
+main, so the summary appears with the release. A release without one is
+listed with its date and a link to its GitHub notes.
+
+The GitHub release body leads with the same summary, so the release page and
+the site say the same thing. `scripts/release-metadata summary` renders it in
+Markdown, checking it as the site does; the commit notes follow under "Every
+change", then the install instructions. The release workflow's draft takes
+the summary from the tagged commit, and `scripts/release publish` sets the body
+again from main's `website/releases.json` as it publishes, so a summary that
+lands after the tag still reaches the release; main without a summary gives
+none, whatever your checkout holds. Without a summary, the body starts with
+the commit notes. A list the check refuses leaves the summary out of the
+draft, with a warning, and stops publication until main is fixed. A published
+release's body is never rewritten.
+
 1. `mise run release -- cut --key KEY` picks the newest bundle of main whose
    tests passed in main's sentinel. It shows how many commits that bundle is
    behind main and offers to wait for a prebuild of the tip instead; `--wait`
@@ -293,9 +473,11 @@ draft is rehearsed; see [Signing in GitHub Actions](#signing-in-github-actions).
      VERSION is the one the commit declares;
    - checks every file against the size and digest recorded when it was built
      and smoke-tested;
-   - writes the release notes an installed cagents shows before it updates. By
-     default these are the `feat`, `fix` and `perf` commit subjects since the
-     previous tag; `--notes FILE` supplies them instead (at most 64 KiB);
+   - writes the release notes an installed cagents shows before it updates.
+     The default includes `feat`, `fix` and `perf` commits since the highest
+     earlier stable release tag on origin. If that tag is on a maintenance
+     branch, the notes start where the two histories diverged. Pass
+     `--notes FILE` to supply your own notes (at most 64 KiB);
    - tags the commit `vVERSION` locally;
    - signs the metadata with KEY (or `CAGENTS_RELEASE_SIGNING_KEY`); touch the
      security key when it asks. Without a key, it prints the signing command
@@ -314,21 +496,33 @@ draft is rehearsed; see [Signing in GitHub Actions](#signing-in-github-actions).
    - a private user with its own headless desktop installs the published
      release;
    - it opens three windows, one holding nothing, and seeds chats, agents, a
-     channel, terminals with a long-lived child and a chat whose provider has
-     already stopped;
+     channel and terminals with a long-lived child;
+   - it also seeds a chat whose provider has already stopped when the
+     **published source tag** lists `ended-provider` in
+     `scripts/release-rehearsal-capabilities.txt`. That capability requires
+     both the stopped-provider lifecycle fix (#4832) and the checkpoint
+     verification fix (#3860). Before declaring the capability, verify
+     that the source reports the chat as exited or omits it from its live
+     inventory before the update begins, including when the provider
+     outlives the worker. Published 0.2.3 and 0.2.4 run the standard matrix
+     without that seed;
    - the published build's own updater finds the cut in a file feed made
      from the cut bundle, checks its signature against the release keys, and
      updates;
    - it requires every pane, chat, agent and terminal to survive, NEW to
      serve, the windows to reopen on NEW, and no reopened window to show
      "Update failed" or "Update not installed";
-   - then, as after a reboot, it closes the windows, stops NEW's daemon and
-     reopens them, and requires the same again.
+   - then, as after a reboot, it closes the windows, deliberately stops
+     NEW's daemon and reopens the windows. The update must still read
+     `Complete` with NEW serving. A note that saved panes could not
+     reconnect is expected for the seeded terminal and console panes after
+     this stop. The harness verifies that they survived the update before
+     it stops their daemon.
 
    It takes about 12 minutes, plus the published release's download the
    first time. Interrupting it stops the run on the host too. The options
-   it passes come from this checkout and the harness from the cut commit, so
-   a cut older than the harness options (#3919, #3938) is refused by them.
+   it passes come from this checkout and the harness defaults to the cut
+   commit. A draft can select a later harness when testing a harness fix.
 
    Either way the update must end `Complete` with no refusal. A reopened
    window reports anything else as "Update failed" or "Update not installed",
@@ -341,9 +535,9 @@ draft is rehearsed; see [Signing in GitHub Actions](#signing-in-github-actions).
    host. If `/var/tmp` has a `.git` above it, such as the empty mountpoints
    a sandbox masking `.git` leaves behind, it goes in `/dev/shm/cr` instead.
    It takes about 700 MB and is removed once the rehearsal passes; the
-   report is kept in `~/.cache/cagents-release-rehearsal/passed-VERSION.txt`,
-   headed, for the in-app update, by the SHA-256 of the metadata the update
-   read and the release it updated from; a staged pass has no such header.
+   report in `~/.cache/cagents-release-rehearsal/passed-VERSION.txt` records
+   the harness commit. An in-app pass also records the SHA-256 of the
+   metadata the update read and the release it updated from.
    A later rehearsal of the version removes it as soon as it starts on the
    host, so only the latest outcome stands. If a
    `.git` appears above the root while the rehearsal runs, a failure says
@@ -378,7 +572,7 @@ through `scripts/cargo-gate` beside other builds, and requires the commit's
 passing test verdict from main's sentinel. It brings the verified bundle back
 to the same place, ready for signing.
 
-`mise run release:verify -- --version 0.2.0 --dist DIR` runs the same checks
+`mise run release:verify -- --version VERSION --dist DIR` runs the same checks
 without publishing. Both modes repeat the offline artifact smoke against a
 private snapshot of the bundle. To verify a bundle built elsewhere, prepare the
 runtime image first, or supply an existing Ubuntu 24.04 amd64 runtime image
@@ -388,6 +582,11 @@ installed on the host.
 
 ### Rehearsing
 
+When the target release bundles Ceditor, `release rehearse` opens the installed
+editor after the upgrade. It checks that the window comes from the selected
+release and that the matching daemon stays running. This includes rehearsals of
+an Actions draft.
+
 `mise run release -- feed 0.2.0 --feed DIR` adds the signed bundle to a file
 feed with GitHub's layout: `DIR/download/v0.2.0/` holds every asset and,
 while 0.2.0 is the newest there, `DIR/latest/download/` holds its signed
@@ -395,6 +594,17 @@ metadata. Add the previous release the same way to rehearse an update from it.
 An installed build reads that feed only when it is a development build or was
 built with `CAGENTS_UPDATE_REHEARSAL_KEYS`, and `CAGENTS_UPDATE_FEED` is
 `file:///DIR`; see [Rehearsing an update](development.md#rehearsing-an-update).
+
+### Abandoned tags
+
+The `Release tags` ruleset forbids deleting or moving a `v*` tag, so a pushed
+tag whose release must not be published stays where it is. Release the fix
+under the next patch version and add the tag to `ABANDONED_TAGS` in
+`scripts/release-metadata`, so the next release's notes start at the last
+published release. Publication already reads earlier releases from GitHub, so
+an abandoned tag is no one's build and no bridge. `v0.2.5` is abandoned: its
+Linux build crashed with SIGILL on CPUs that lacked its build host's
+instructions, so 0.2.6 is the first release after 0.2.4.
 
 ## Signing
 
@@ -439,15 +649,19 @@ signed with a key the build taking it already trusts. 0.2.4 begins generation
 2: every later release carries 0.2.4's metadata as `release-metadata.json`.
 Never delete a release that began a generation.
 
-`publish-release` refuses a release that would strand anyone. It counts the
-releases published on GitHub, read from their tags in the checkout;
-`--verify-only` counts every release tag in the tagged history.
+`publish-release` refuses a release that would strand anyone. For each earlier
+published release, it checks that the local tag resolves to the same commit as
+GitHub's tag before reading its keys and trust generation. Offline
+`--verify-only` uses the earlier release tags in the checkout. Builds cut from
+a maintenance branch, as 0.2.3 was, also read the new release.
 
 - Its signature must verify with the keys of its tagged source, and with those
   of every earlier release tag of its generation.
 - A release that begins a generation must verify with the keys of every
   release of the generation before. When that generation is 1, it must hold
   exactly one signature.
+- If the preceding generation shipped Apple Silicon builds, the bridge must
+  carry an Apple Silicon build. Publication checks the published release assets.
 - A generation follows the one before it, never skipping one or going back.
 - The metadata it carries for older generations must be the one their
   generation's successor published, signed as those builds read it. For
@@ -480,10 +694,24 @@ From 0.2.5 on, releases are built and signed by the Release workflow
 GitHub holds, so releasing needs no touch. The workflow leaves the signed
 release as a draft, which is published only once its update has been
 rehearsed. The security key stays listed in `release-keys.pub` as the
-recovery key, and signs locally whatever Actions may not:
+recovery key. Local signing is required for maintenance-branch releases
+because the workflow only admits commits in main's history.
 
-1. `mise run release -- cut --actions` picks the commit as above and tags it
-   `vVERSION` locally. It copies and signs nothing.
+1. To qualify Linux before pushing a release tag, run
+   `gh workflow run release.yml --ref main -R CarsonBurke/cagents` while
+   fw16 tests the candidate. The run builds and smoke-tests
+   the commit at dispatch and keeps its bundle for seven days. Once it
+   succeeds, take the run's commit SHA and use
+   `mise run release -- cut --actions --commit SHA` to tag that commit
+   `vVERSION` locally, even if main has moved. The cut requires the exact
+   passing fw16 verdict and asks the sentinel to test that SHA if no verdict
+   exists. From 0.2.5, the source must include the workflow that builds both
+   desktop packages. A cut without `--commit` selects the commit as above.
+   The cut copies and signs nothing.
+
+   Add `-f verify_macos=true` to the workflow command to also build the
+   Apple Silicon archive and mount and verify its disk image before cutting
+   the tag.
 2. `mise run release -- publish VERSION --actions` checks the tag as the
    workflow's admission will. If eligible, it requires the tagged commit's
    passing test verdict on fw16 and records it as the `cagents/fw16-tests`
@@ -500,12 +728,19 @@ recovery key, and signs locally whatever Actions may not:
    repository's drafts (push access). It serves the draft in a file feed under
    its published names, so the published build reads the same metadata names,
    signatures and bridges it will read from GitHub. A pass records the
-   SHA-256 of the draft's own metadata, which names every file's digest, and
-   the release it updated from.
+   SHA-256 of the draft's own metadata, which names every file's digest, the
+   release it updated from, and the harness commit.
+
+   For a rehearsal fix made after cutting the draft, append
+   `--harness SHA`, using the full SHA of a commit on `origin/main`
+   descended from the draft's tag. The test serves
+   the signed files from the original draft and validates their source
+   against its tag.
 4. `mise run release -- publish VERSION --actions` again reads that record
-   from the build host and, after you type the version (or with `--yes`),
-   runs `scripts/publish-release --promote SHA256`. It refuses if the newest
-   published release is no longer the one the rehearsal updated from. It
+   from the build host. It requires the tag's harness or a descendant on
+   current `origin/main`, shows the harness commit, and after you type the
+   version (or with `--yes`) runs `scripts/publish-release --promote SHA256`.
+   It refuses if the newest published release has changed since rehearsal. It
    downloads the draft, repeats every check on it except the smoke install,
    which the workflow ran, and compares what it serves under the older
    generations' names with what the bridge release publishes. It refuses unless the draft's metadata
@@ -528,20 +763,33 @@ The workflow's jobs:
 
   The release is cut, signed and published locally for 0.2.4, for any change
   of trusted keys or generation, and when no Actions key is configured.
-- **build** has no secrets. It builds, packages and smoke-tests the tagged
-  source with `scripts/build-release-linux`, as fw16 does.
-- **sign** is the only job that can read the key: the environment secret
-  `RELEASE_SIGNING_KEY` of the `release` environment, which deploys only from
-  `v*` tags. It checks this run's bundle against its metadata, version and
-  commit, signs the metadata in memory-backed storage, and checks the signature
-  against `RELEASE_SIGNING_PUBLIC_KEY`.
-- **publish** runs `scripts/publish-release --draft` with the workflow's
-  token. It repeats every check, including the keys of every build that reads
-  the release and the bridges it carries, uploads the release as a draft,
-  compares the bytes GitHub serves, and publishes nothing.
+- **build** has no signing secrets. It uses the qualified bundle of a
+  successful manual Release run from this repository's `main` branch at the
+  exact tagged commit. It selects the unexpired artifact of that run attempt
+  by ID, checks all Linux assets and checksums, including both AppImage names,
+  and generates notes from the current tags. When the prepared artifact is
+  missing or fails verification, it builds, packages and smoke-tests the
+  admitted commit with `scripts/build-release-linux`. A cold build and smoke
+  took 96 minutes in a workflow rehearsal. Prepare Linux before pushing the
+  tag to move that time off the signing path.
+  [November 24 rehearsal](https://github.com/CarsonBurke/cagents/actions/runs/45322015183)
+- **build-macos** exports the same admitted commit on an Apple Silicon runner,
+  builds and smoke-tests the archive and verifies the disk image. Its artifact
+  contains the archive, installer, checksums, and both disk image names. The app
+  bundle uses macOS ad hoc code signing.
+- **sign** takes both artifacts by ID and verifies them as one inventory before
+  signing its metadata. The `release` environment exposes `RELEASE_SIGNING_KEY`
+  to this job's signing step on `v*` tags. The step uses memory-backed storage
+  and checks the result against `RELEASE_SIGNING_PUBLIC_KEY`. The job uploads
+  the combined bundle with its signature in one artifact.
+- **publish** downloads that signed artifact by ID and pins its metadata digest
+  to the signing job's output. It checks the files, trust history and bridges,
+  then creates a draft and compares what GitHub serves against the verified
+  bytes. Draft verification and promotion require that same desktop inventory
+  from 0.2.5 onward. Earlier drafts retain their original asset contract.
 
-Run by hand (`gh workflow run release.yml --ref main`), the workflow only
-builds that commit, to rehearse a release build; nothing is signed.
+Manual Release runs qualify unsigned packages. A run on `refs/heads/main`
+can supply its Linux bundle for a later release tag.
 
 One-time setup, by the repository owner. First make a fine-grained personal
 access token at <https://github.com/settings/personal-access-tokens/new>:

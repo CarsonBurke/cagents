@@ -252,6 +252,13 @@ fn change_view(change: &FileChange) -> Element<'static, Message> {
         .into()
 }
 
+/// Claude's call that starts planning, which Claude Code allows unasked.
+const ENTER_PLAN_MODE: &str = "EnterPlanMode";
+/// What entering plan mode means for the person, in place of the model's
+/// instructions its call returns.
+pub(super) const ENTERED_PLAN_MODE: &str =
+    "Claude explores and designs without changing files, then asks you to review its plan.";
+
 impl Runtime {
     /// Group indices refer to the selected transcript, including child streams.
     pub(super) fn step_items(&self) -> &[Arc<chat::Item>] {
@@ -280,14 +287,13 @@ impl Runtime {
             return design::caption("No content.").into();
         };
         let target = self.target;
-        let id = item.id.clone();
         // A long output's row holds only its start and end; Copy reads the
         // whole of it.
         let copy = match (&part, self.excerpted_output_source(item)) {
             (CopyPart::Output, Some(source)) => {
-                Action::CopyStep(target, id.clone(), CopyPart::Output, source)
+                Action::CopyStep(target, self.row_target(item), CopyPart::Output, source)
             }
-            _ => Action::Copy(target, id.clone(), part.clone()),
+            _ => Action::Copy(target, self.row_target(item), part.clone()),
         };
         // What a command or a tool printed is followed from its end. A patch,
         // an input, and what a read or a search returned are read from the
@@ -332,26 +338,31 @@ impl Runtime {
         // What a call was given wraps, and so does a result read as lines;
         // what a call printed and a patch keep their columns and scroll
         // sideways.
-        let view = if matches!(part, CopyPart::Input) || raw.is_some() {
+        let asks = matches!(&item.content, ItemContent::Tool { name, .. }
+            if super::tool_title::asks_the_reader(name));
+        let view = if matches!(part, CopyPart::Input) || raw.is_some() || asks {
             tool_text::ToolText::view_wrapped_with_reader
         } else {
             tool_text::ToolText::view_logical_with_reader
         };
         let raw = raw.map(|(_, part, description)| {
-            let state = self.copy_state(&item.id, Some(&part));
+            let state = self.row_copy_state(item, Some(&part));
+            let row = self.row_target(item);
             (
-                crate::ui_controls::button::quiet("Copy JSON")
-                    .instead(
-                        "Copied",
-                        matches!(state, super::text_copy::CopyState::Copied),
-                    )
-                    .instead(
-                        "Copy again",
-                        matches!(state, super::text_copy::CopyState::Refused(_)),
-                    )
-                    .description(description)
-                    .on_press(action(Action::Copy(target, id.clone(), part)))
-                    .into(),
+                crate::ui_controls::owned(
+                    (row.clone(), part.clone()),
+                    crate::ui_controls::button::quiet("Copy JSON")
+                        .instead(
+                            "Copied",
+                            matches!(state, super::text_copy::CopyState::Copied),
+                        )
+                        .instead(
+                            "Copy again",
+                            matches!(state, super::text_copy::CopyState::Refused(_)),
+                        )
+                        .description(description)
+                        .on_press(action(Action::Copy(target, row, part))),
+                ),
                 state.is_telling(),
             )
         });
@@ -368,7 +379,7 @@ impl Runtime {
             ),
             Some(caption.to_owned()),
             Some(copy),
-            self.copy_state(&item.id, Some(&part)),
+            self.row_copy_state(item, Some(&part)),
             raw,
         )
     }
@@ -391,7 +402,7 @@ impl Runtime {
         let Some(item) = self.step_items().get(only.index) else {
             return disclosure::Headline::Text(turn.summary.clone());
         };
-        let cached = self.presentation_cache().get(&item.id);
+        let cached = self.presentation_cache().get(self.cache_key(item));
         if let Some(coordinated) = cached.and_then(|cached| cached.coordination.as_deref()) {
             let line = coordinated.summary_naming(&|id| self.listed_agent_name(id));
             return disclosure::Headline::Text(format!(
@@ -456,9 +467,22 @@ impl Runtime {
         let open = || {
             self.step_items()
                 .get(only.index)
-                .is_some_and(|item| self.item_expanded(&item.id))
+                .is_some_and(|item| self.row_expanded(item))
         };
         (!turn.thinking || open()).then_some(only)
+    }
+
+    /// The thinking with nothing to read that follows a group drawn as its
+    /// only step's row, each drawn as a line under that row. Thinking before
+    /// the step is left out, as a closed strip leaves it.
+    pub(super) fn thoughts_after_lone_step<'t>(
+        &self,
+        turn: &'t turn::Turn,
+    ) -> impl Iterator<Item = &'t turn::Pause> + 't {
+        let lone = self.lone_step(turn).is_some();
+        turn.pauses
+            .iter()
+            .filter(move |pause| lone && pause.after > 0)
     }
 
     /// Whether a group's strip stands for its only step, as it does while
@@ -488,7 +512,7 @@ impl Runtime {
     pub(super) fn step_strip<'a>(
         &self,
         turn: &turn::Turn,
-        steps: impl FnOnce() -> Vec<virtualized::Row<'a>>,
+        steps: impl FnOnce() -> Vec<virtualized::Row<'a, Message>>,
     ) -> Element<'a, Message> {
         let target = self.target;
         let key = turn.key.as_str();
@@ -514,7 +538,7 @@ impl Runtime {
                 let mut kinds = turn.steps.iter().filter_map(|step| {
                     self.step_items().get(step.index).map(|item| {
                         self.presentation_cache()
-                            .get(&item.id)
+                            .get(self.cache_key(item))
                             .and_then(|cached| cached.coordination.as_deref())
                             .and_then(Coordinated::glyph)
                             .unwrap_or_else(|| kind_glyph(&item.content))
@@ -631,7 +655,7 @@ impl Runtime {
                 None,
             );
         }
-        let open = self.item_expanded(&item.id);
+        let open = self.row_expanded(item);
         let mut rows = vec![self.step_button(item, cached, open, status)];
         if open {
             rows.push(
@@ -639,7 +663,7 @@ impl Runtime {
                     self.step_detail(item, cached, settings),
                     self.message_copy(item),
                     Alignment::Start,
-                    self.copy_note_shown(&item.id),
+                    self.row_copy_note_shown(item),
                 ))
                 .padding(iced::Padding::from([0.0, GAP_S]).bottom(GAP_S))
                 .width(Length::Fill)
@@ -757,7 +781,7 @@ impl Runtime {
             status,
             elapsed,
             Some(open),
-            Some(Action::Toggle(target, item.id.clone())),
+            Some(Action::Toggle(target, self.row_target(item))),
         )
     }
 
@@ -853,11 +877,10 @@ impl Runtime {
                     item,
                     cached,
                     CopyPart::Input,
-                    if working_directory.is_empty() {
-                        "Command"
-                    } else {
-                        working_directory
-                    },
+                    &turn::command_caption(
+                        working_directory,
+                        &self.session.launch.recipe.working_directory,
+                    ),
                     Some(Self::OUTPUT_HEIGHT),
                 ));
                 if output.is_empty() {
@@ -900,8 +923,47 @@ impl Runtime {
             ItemContent::WebSearch { .. } => {
                 rows.push(literal_content::search_view(self, item, cached, settings))
             }
-            ItemContent::Tool { input, output, .. } => {
-                if !chat::readable::is_empty(input) {
+            ItemContent::Tool {
+                name,
+                input,
+                output,
+                ..
+            } => {
+                // A question's record already says what it asked; a status
+                // alone, as a skipped one may have, leaves that to the input.
+                let repeated = super::tool_title::asks_the_reader(name)
+                    && super::tool_title::output_repeats_questions(input, output);
+                // A plan's detail is the plan and how it was answered; its
+                // call carries the same plan as JSON, and its result, until
+                // answered, only Claude's words for a failure.
+                let plan =
+                    cached.coordination.as_deref().and_then(|coordinated| {
+                        match &coordinated.reading.kind {
+                            chat::coordination::Kind::Plan(plan) => Some(plan),
+                            _ => None,
+                        }
+                    });
+                // Entering plan mode is said by the row; its result is the
+                // model's instructions for planning, which say nothing the
+                // person needs beyond what plan mode is.
+                let entered =
+                    name == ENTER_PLAN_MODE && item.content.status() == Some(ToolStatus::Succeeded);
+                if entered {
+                    rows.push(design::body(ENTERED_PLAN_MODE).into());
+                } else if let Some(plan) = plan {
+                    if plan.answer.is_none()
+                        && item.content.status() != Some(ToolStatus::Succeeded)
+                        && !output.is_empty()
+                    {
+                        rows.push(self.tool_code_surface(
+                            item,
+                            cached,
+                            CopyPart::Output,
+                            "Output",
+                            Some(Self::OUTPUT_HEIGHT),
+                        ));
+                    }
+                } else if !chat::readable::is_empty(input) && !repeated {
                     rows.push(self.tool_code_surface(
                         item,
                         cached,
@@ -911,10 +973,12 @@ impl Runtime {
                     ));
                     rows.extend(self.excerpt_note(item, CopyPart::Input));
                 }
-                if cached
-                    .coordination
-                    .as_deref()
-                    .is_some_and(|coordinated| coordinated.reading.output_is_agent_states())
+                if entered
+                    || plan.is_some()
+                    || cached
+                        .coordination
+                        .as_deref()
+                        .is_some_and(|coordinated| coordinated.reading.output_is_agent_states())
                 {
                     // The agents' own rows say how each one is; the provider's
                     // map of their states is not for a reader.
@@ -1106,7 +1170,7 @@ mod tests {
                     }
                     Message::ChatUi(Action::Toggle(target, id)) if !group => {
                         assert_eq!(*target, runtime.target);
-                        assert_eq!(id, &item.id);
+                        assert_eq!(id.id, item.id);
                     }
                     _ => panic!("the focused header must emit its own disclosure action"),
                 }

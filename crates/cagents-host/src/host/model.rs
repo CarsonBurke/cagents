@@ -10,10 +10,14 @@
 //! the runtime directory is deliberately swept when the session ends.
 
 use std::{
-    collections::BTreeSet,
+    collections::{BTreeSet, HashMap},
     fs, io,
     os::unix::fs::DirBuilderExt,
     path::{Path, PathBuf},
+    sync::{
+        Arc, Weak,
+        atomic::{AtomicBool, Ordering},
+    },
     time::Duration,
 };
 
@@ -33,6 +37,7 @@ pub(super) use automation_attention::AutomationAttentionReceipt;
 pub(super) mod automation_notifications;
 mod automation_proposals;
 mod automations;
+pub(super) mod browser_owners;
 #[cfg(test)]
 mod channel_replay_tests;
 mod channel_retirement;
@@ -43,19 +48,21 @@ mod execution_deltas;
 #[cfg(any(debug_assertions, feature = "development"))]
 pub(crate) mod fixture_seed;
 pub(super) mod floor;
-pub(super) use execution::{AuthorityError, ResidentRelease, confirmed_identity_update};
+pub(super) use execution::{AuthorityError, ResidentRelease, Retained};
 mod lineage;
 mod mailbox;
 pub(super) use execution::{
-    AgentRunUpdateRisk, EARLIER_MESSAGES, UNVERIFIED_BEHIND, UNVERIFIED_REFUSAL,
+    AgentRunUpdateRisk, EARLIER_MESSAGES, UNVERIFIED_BEHIND, UpdateSuspension,
 };
+pub(crate) use mailbox::DeliveredFrames;
 pub(super) use mailbox::{MESSAGE_RUN_KEY, MessageHandoff};
 mod native_actor;
 mod native_actor_retirement;
 mod pane_chat_starts;
 pub(super) use native_actor::NativeActorEvent;
 pub(super) use native_actor_retirement::{NativeActorOwnership, NativeActorRetirement};
-pub(super) use pane_chat_starts::Binding as PaneChatBinding;
+pub(crate) use pane_chat_starts::Succession;
+pub(super) use pane_chat_starts::{Binding as PaneChatBinding, in_succession};
 mod navigation;
 mod project_order;
 #[cfg(test)]
@@ -72,7 +79,7 @@ mod views;
 mod workspace_snapshot_tests;
 mod worktree_repair;
 
-const SCHEMA_VERSION: u32 = 34;
+const SCHEMA_VERSION: u32 = 41;
 
 /// Wait for another connection's writer rather than failing at admission.
 /// Read-then-write transactions must start immediate so SQLite can use this
@@ -143,9 +150,45 @@ pub(crate) struct DeltaApplied {
 pub(crate) struct Registry {
     db: Connection,
     path: PathBuf,
+    reserved_terminal_ids: std::collections::VecDeque<crate::model::TerminalId>,
+    provisional_channels: HashMap<ChannelId, Weak<AtomicBool>>,
     /// The agent concurrency limits, shared by every connection opened from
     /// this one.
     concurrency: std::sync::Arc<crate::agent_execution::concurrency::Setting>,
+}
+
+/// An edit's precondition refusal survives the transaction boundary, while
+/// unrelated storage diagnostics carry no authority to rebase the edit.
+#[derive(Debug, thiserror::Error)]
+pub(super) enum EditError {
+    #[error("{}", Registry::VIEW_REMOVAL_CONFLICT)]
+    RemovalConflict,
+    #[error("{}", Registry::VIEW_FOREIGN_CHAT_PROOF)]
+    ForeignChatProof,
+    #[error("{}", Registry::CHAT_PANE_ALREADY_SAVED)]
+    ChatPaneAlreadySaved,
+    #[error("{}", Registry::VIEW_SOURCE_CONFLICT)]
+    SourceConflict,
+    #[error("{}", Registry::VIEW_REVISION_CONFLICT)]
+    RevisionConflict,
+    #[error("{}", Registry::PROJECT_CHANNELS_CONFLICT)]
+    ProjectChannelsConflict,
+    #[error("{0}")]
+    ChangeRefused(String),
+    #[error("{0}")]
+    Store(String),
+}
+
+impl From<String> for EditError {
+    fn from(message: String) -> Self {
+        Self::Store(message)
+    }
+}
+
+impl From<EditError> for String {
+    fn from(error: EditError) -> Self {
+        error.to_string()
+    }
 }
 
 impl Registry {
@@ -159,6 +202,49 @@ impl Registry {
     pub(crate) const PROJECT_CHANNELS_CONFLICT: &'static str =
         "The project's channels changed since they were confirmed; nothing was closed";
 
+    pub(super) fn open_account_panes(&self) -> Result<Vec<crate::model::CardKind>, String> {
+        Ok(views::occupied(&self.db)?
+            .into_iter()
+            .flat_map(|view| view.panes)
+            .map(|pane| pane.kind)
+            .filter(|kind| {
+                matches!(
+                    kind,
+                    crate::model::CardKind::Chat(_) | crate::model::CardKind::Terminal(_)
+                )
+            })
+            .collect())
+    }
+
+    /// Commits a WAL write whose effects need to survive only on this boot.
+    /// Callers must establish any power-loss invariant with a FULL write.
+    fn commit_without_sync<T>(
+        &mut self,
+        write: impl FnOnce(&rusqlite::Transaction<'_>) -> Result<T, String>,
+    ) -> Result<T, String> {
+        let synchronous: i64 = self
+            .db
+            .pragma_query_value(None, "synchronous", |row| row.get(0))
+            .map_err(|error| error.to_string())?;
+        self.db
+            .pragma_update(None, "synchronous", "NORMAL")
+            .map_err(|error| error.to_string())?;
+        let committed = (|| {
+            let tx = self
+                .db
+                .transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)
+                .map_err(|error| error.to_string())?;
+            let result = write(&tx)?;
+            tx.commit().map_err(|error| error.to_string())?;
+            Ok(result)
+        })();
+        let restored = self
+            .db
+            .pragma_update(None, "synchronous", synchronous)
+            .map_err(|error| error.to_string());
+        committed.and_then(|result| restored.map(|()| result))
+    }
+
     /// Opens the registry in this installation's data directory.
     pub(crate) fn open() -> Result<Self, String> {
         let dirs = crate::instance::project_dirs()
@@ -170,13 +256,47 @@ impl Registry {
     pub(crate) fn at(path: &Path) -> Result<Self, String> {
         let db = schema::open(path)?;
         execution_deltas::install(&db)?;
-        Ok(Self {
+        Ok(Self::with_connection(path, db))
+    }
+
+    fn with_connection(path: &Path, db: Connection) -> Self {
+        Self {
             db,
             path: path.to_owned(),
+            reserved_terminal_ids: Default::default(),
+            provisional_channels: Default::default(),
             concurrency: std::sync::Arc::new(crate::agent_execution::concurrency::Setting::fixed(
                 Default::default(),
             )),
-        })
+        }
+    }
+
+    /// Read the predecessor's committed rows while the selected daemon is
+    /// reopening its writers. This connection never migrates or publishes.
+    #[cfg(target_os = "linux")]
+    pub(in crate::host) fn read_reopening_workspace<T>(
+        read: impl FnOnce(&Self) -> Result<T, String>,
+    ) -> Result<T, String> {
+        let dirs = crate::instance::project_dirs()
+            .ok_or_else(|| "the data directory is unavailable".to_owned())?;
+        let path = dirs.data_dir().join("workspace-model.sqlite3");
+        let registry = Self::with_connection(&path, schema::open_readonly(&path)?);
+        registry
+            .db
+            .busy_timeout(Duration::from_millis(250))
+            .map_err(|error| error.to_string())?;
+        let snapshot = registry
+            .db
+            .unchecked_transaction()
+            .map_err(|e| e.to_string())?;
+        schema::require_published_snapshot(&snapshot)?;
+        let value = read(&registry)?;
+        snapshot.commit().map_err(|e| e.to_string())?;
+        Ok(value)
+    }
+
+    pub(super) fn path(&self) -> &Path {
+        &self.path
     }
 
     /// Applies `setting`'s agent concurrency limits here and in every
@@ -243,14 +363,29 @@ impl Registry {
             .map_err(|error| error.to_string())
     }
 
+    pub(super) fn channel_was_deleted(&self, channel: ChannelId) -> Result<bool, String> {
+        self.db
+            .prepare_cached("SELECT 1 FROM deleted_channels WHERE id = ?1")
+            .and_then(|mut statement| statement.exists(params![channel.to_string()]))
+            .map_err(|error| error.to_string())
+    }
+
     /// The whole model, ordered by the ranks the registry assigned.
     pub(crate) fn model(&self) -> Result<WorkspaceModel, String> {
         // Independent execution and workspace writers can commit between SQL
         // statements. Pin one WAL snapshot for metadata and every model table.
+        self.with_model_snapshot(Ok)
+    }
+
+    /// Read the model and related registry rows in the same WAL snapshot.
+    pub(super) fn with_model_snapshot<T>(
+        &self,
+        read: impl FnOnce(WorkspaceModel) -> Result<T, String>,
+    ) -> Result<T, String> {
         let snapshot = self.db.unchecked_transaction().map_err(|e| e.to_string())?;
-        let model = self.model_snapshot()?;
+        let result = read(self.model_snapshot()?)?;
         snapshot.commit().map_err(|e| e.to_string())?;
-        Ok(model)
+        Ok(result)
     }
 
     /// The authoritative owner of one pane, without inspecting unrelated descriptors.
@@ -265,6 +400,39 @@ impl Registry {
         let view = self.pane_view_in_snapshot(pane)?;
         snapshot.commit().map_err(|error| error.to_string())?;
         Ok(view)
+    }
+
+    /// The canonical pane that supplied the source of a terminal handoff.
+    pub(super) fn chat_handoff_pane(
+        &self,
+        source: crate::model::TerminalId,
+    ) -> Result<Option<crate::model::CardId>, String> {
+        views::store::chat_pane(&self.db, source)
+    }
+
+    /// A window can save the return before or after its shared edit arrives.
+    pub(super) fn pane_still_matches_chat_handoff(
+        &self,
+        card: crate::model::CardId,
+        source: crate::model::TerminalId,
+        replacement: crate::model::TerminalId,
+    ) -> Result<bool, String> {
+        self.db
+            .prepare_cached(
+                "SELECT EXISTS(SELECT 1 FROM panes WHERE id = ?1 AND
+                  ((kind = 'chat' AND resource = ?2) OR (kind = 'terminal' AND resource = ?3)))",
+            )
+            .and_then(|mut statement| {
+                statement.query_row(
+                    rusqlite::params![
+                        card.to_string(),
+                        source.to_string(),
+                        replacement.to_string()
+                    ],
+                    |row| row.get(0),
+                )
+            })
+            .map_err(|error| error.to_string())
     }
 
     pub(crate) fn title_channel_for_chat(
@@ -282,6 +450,35 @@ impl Registry {
 
     pub(crate) fn channel(&self, id: ChannelId) -> Result<Option<ModelChannel>, String> {
         channel_row(&self.db, id)
+    }
+
+    /// Called by the workspace writer immediately after it creates a move's
+    /// provisional channel. The move owns the watch until it returns.
+    pub(super) fn watch_provisional_channel(&mut self, id: ChannelId) -> Arc<AtomicBool> {
+        self.provisional_channels
+            .retain(|_, watch| watch.strong_count() > 0);
+        let edited = Arc::new(AtomicBool::new(false));
+        self.provisional_channels
+            .insert(id, Arc::downgrade(&edited));
+        edited
+    }
+
+    /// A provisional channel cannot be rolled back after a committed edit,
+    /// even if another edit restores the original row. Check under the same
+    /// workspace writer and SQL writer admission as retirement.
+    pub(super) fn guard_unchanged_channel(
+        db: &Connection,
+        expected: &ModelChannel,
+        edited: &AtomicBool,
+    ) -> Result<(), EditError> {
+        if edited.load(Ordering::Relaxed)
+            || channel_row(db, expected.id)?.as_ref() != Some(expected)
+        {
+            return Err(EditError::ChangeRefused(
+                "The channel metadata changed before retirement".into(),
+            ));
+        }
+        Ok(())
     }
 
     fn pane_view_in_snapshot(
@@ -311,13 +508,22 @@ impl Registry {
         &self,
         query: crate::workspace_model::metadata::Query,
     ) -> Result<crate::workspace_model::metadata::Reply, String> {
-        use crate::workspace_model::metadata::{Query, Reply};
         let snapshot = self
             .db
             .unchecked_transaction()
             .map_err(|error| error.to_string())?;
+        let reply = self.metadata_in_snapshot(query)?;
+        snapshot.commit().map_err(|error| error.to_string())?;
+        Ok(reply)
+    }
+
+    pub(super) fn metadata_in_snapshot(
+        &self,
+        query: crate::workspace_model::metadata::Query,
+    ) -> Result<crate::workspace_model::metadata::Reply, String> {
+        use crate::workspace_model::metadata::{Query, Reply};
         let identity = self.identity()?;
-        let reply = match query {
+        Ok(match query {
             Query::Identity => Reply::Identity(identity),
             Query::Projects => Reply::Projects {
                 identity,
@@ -331,9 +537,7 @@ impl Registry {
                 identity,
                 labels: self.agent_labels()?,
             },
-        };
-        snapshot.commit().map_err(|error| error.to_string())?;
-        Ok(reply)
+        })
     }
 
     /// One coherent initial subscriber snapshot, including retained closed identities.
@@ -344,18 +548,16 @@ impl Registry {
             .db
             .unchecked_transaction()
             .map_err(|error| error.to_string())?;
-        let model = self.model_snapshot()?;
-        let closed = self
-            .db
-            .prepare_cached("SELECT DISTINCT pane FROM retired_panes WHERE pane NOT IN (SELECT id FROM panes) ORDER BY pane")
-            .map_err(|error| error.to_string())?
-            .query_map([], |row| row.get::<_, String>(0))
-            .and_then(Iterator::collect::<rusqlite::Result<Vec<_>>>)
-            .map_err(|error| error.to_string())?
-            .into_iter()
-            .map(|id| id.parse().map_err(|error: uuid::Error| error.to_string()))
-            .collect::<Result<Vec<_>, _>>()?;
+        let result = self.subscriber_snapshot_in_snapshot()?;
         snapshot.commit().map_err(|error| error.to_string())?;
+        Ok(result)
+    }
+
+    pub(super) fn subscriber_snapshot_in_snapshot(
+        &self,
+    ) -> Result<(WorkspaceModel, Vec<crate::model::CardId>), String> {
+        let model = self.model_snapshot()?;
+        let closed = views::store::closed_pane_ids(&self.db)?;
         Ok((model, closed))
     }
 
@@ -416,7 +618,8 @@ impl Registry {
         Ok(WorkspaceModel {
             navigation_orders,
             project_order: project_order::read(&self.db)?,
-            views: views::all(&self.db)?,
+            browser_agents: browser_owners::list(&self.db)?,
+            views: views::store::all_with_chat_successions(&self.db)?,
             agents: self.agents(None)?,
             identity,
             sequence: sequence as u64,
@@ -461,20 +664,23 @@ impl Registry {
         {
             Self::pending_terminal_save_fixture_error()?;
         }
-        self.apply_delta_guarded(edit, None, |_, _| Ok(()))
+        self.apply_delta_guarded(edit, None, None, |_, _| Ok(()))
+            .map_err(String::from)
     }
 
     /// Acquire SQL writer admission before retaining resident serialization.
     /// The guard outlives commit, but never waits for BEGIN IMMEDIATE.
-    pub(crate) fn apply_delta_guarded<G>(
+    pub(super) fn apply_delta_guarded<G>(
         &mut self,
         edit: &ModelEdit,
         serving: Option<&crate::model::HostSessionProof>,
-        guard: impl FnOnce(bool, &rusqlite::Connection) -> Result<G, String>,
-    ) -> Result<DeltaApplied, String> {
+        resumed: Option<&crate::chat::Session>,
+        guard: impl FnOnce(bool, &rusqlite::Connection) -> Result<G, EditError>,
+    ) -> Result<DeltaApplied, EditError> {
         self.commit_delta(
             edit,
             serving,
+            resumed,
             |seen, sql| guard(seen, sql).map(|guard| (guard, false)),
             true,
         )
@@ -483,15 +689,15 @@ impl Registry {
     /// Like [`Registry::apply_delta_guarded`], but preserves a caller's
     /// structured resident-admission refusal. The chat guard can authorize a
     /// fallback when the provider explicitly cleared its title.
-    pub(crate) fn apply_title_delta<G, E>(
+    pub(super) fn apply_title_delta<G, E>(
         &mut self,
         edit: &ModelEdit,
         guard: impl FnOnce(&rusqlite::Connection) -> Result<(G, bool), E>,
     ) -> Result<DeltaApplied, E>
     where
-        E: From<String>,
+        E: From<String> + From<EditError>,
     {
-        self.commit_delta(edit, None, |_, sql| guard(sql), true)
+        self.commit_delta(edit, None, None, |_, sql| guard(sql), true)
     }
 
     #[cfg(test)]
@@ -510,11 +716,12 @@ impl Registry {
         &mut self,
         edit: &ModelEdit,
         serving: Option<&crate::model::HostSessionProof>,
+        resumed: Option<&crate::chat::Session>,
         guard: impl FnOnce(bool, &rusqlite::Connection) -> Result<(G, bool), E>,
         check_schema: bool,
     ) -> Result<DeltaApplied, E>
     where
-        E: From<String>,
+        E: From<String> + From<EditError>,
     {
         let transaction = self
             .db
@@ -533,7 +740,7 @@ impl Registry {
         let mut recorder = views::Recorder::default();
         let mut removed_channels = Vec::new();
         let changed = match edit {
-            ModelEdit::SeedView { .. } | ModelEdit::ChangeView { .. } => views::apply_recorded(&transaction, edit, &mut recorder, serving)?,
+            ModelEdit::SeedView { .. } | ModelEdit::ChangeView { .. } => views::apply_with_resumed_chat(&transaction, edit, &mut recorder, serving, resumed)?,
             ModelEdit::ResetNavigation { .. } | ModelEdit::ReorderNavigation { .. } => navigation::apply(&transaction, edit)?,
             ModelEdit::ReorderProjects { .. } | ModelEdit::SeedProjectOrder { .. } => project_order::apply(&transaction, edit)?,
             ModelEdit::AgentsChanged => {
@@ -681,6 +888,20 @@ impl Registry {
                             ],
                         )
                         .map_err(|error| error.to_string())?;
+                    // A named channel survives an unattended empty view. Seed
+                    // it here so opening its first pane needs one fewer write.
+                    if *title_source == ChannelTitleSource::Manual && !title.is_empty() {
+                        views::apply_recorded(
+                            &transaction,
+                            &ModelEdit::SeedView {
+                                scope: crate::workspace_model::views::Scope::Channel(*id),
+                                panes: Vec::new(),
+                                closed: Vec::new(),
+                            },
+                            &mut recorder,
+                            serving,
+                        )?;
+                    }
                     true
                 }
             }
@@ -776,6 +997,11 @@ impl Registry {
         let mut effects = recorder.finish(&transaction)?;
         public_effects(&transaction, edit, &mut effects)?;
         effects.removed_channels.extend(removed_channels);
+        // Opening a pane records its owner; closing one, or its channel or
+        // project, forgets it through the foreign key.
+        if execution_deltas::browser_owners_changed(&transaction)? {
+            effects.browser_agents = Some(browser_owners::list(&transaction)?);
+        }
         let identity: String = transaction
             .query_row("SELECT identity FROM metadata WHERE key = 0", [], |row| {
                 row.get(0)
@@ -791,6 +1017,22 @@ impl Registry {
         pause(Pause::BeforeCommit);
         transaction.commit().map_err(|error| error.to_string())?;
         drop(resident_guard);
+        if changed && !self.provisional_channels.is_empty() {
+            for channel in effects
+                .channels
+                .iter()
+                .map(|channel| channel.id)
+                .chain(effects.removed_channels.iter().copied())
+            {
+                if let Some(edited) = self
+                    .provisional_channels
+                    .remove(&channel)
+                    .and_then(|watch| watch.upgrade())
+                {
+                    edited.store(true, Ordering::Relaxed);
+                }
+            }
+        }
         #[cfg(test)]
         pause(Pause::AfterCommit);
         Ok(DeltaApplied {
@@ -816,7 +1058,7 @@ fn close_project(
     confirmed: Option<&BTreeSet<ChannelId>>,
     recorder: &mut views::Recorder,
     removed_channels: &mut Vec<ChannelId>,
-) -> Result<bool, String> {
+) -> Result<bool, EditError> {
     let key = repository_key(repository)?;
     let channels = transaction
         .prepare("SELECT id FROM channels WHERE repository = ?1")
@@ -830,9 +1072,17 @@ fn close_project(
         .map(|id| parse_channel_id(id))
         .collect::<Result<BTreeSet<_>, _>>()?;
     if confirmed.is_some_and(|confirmed| *confirmed != channels) {
-        return Err(Registry::PROJECT_CHANNELS_CONFLICT.into());
+        return Err(EditError::ProjectChannelsConflict);
     }
     views::record_project_removal(transaction, repository, recorder)?;
+    // A publisher can retry a creation whose receipt it missed after a
+    // project close and reopen. Fence those IDs as for an explicit deletion.
+    transaction
+        .execute(
+            "INSERT OR IGNORE INTO deleted_channels(id) SELECT id FROM channels WHERE repository = ?1",
+            [key],
+        )
+        .map_err(|error| error.to_string())?;
     removed_channels.extend(channels);
     let removed = transaction
         .execute("DELETE FROM projects WHERE repository = ?1", params![key])
@@ -1283,6 +1533,35 @@ fn migrate_through(
     if version < 34 && target >= 34 {
         project_order::migrate(tx)?;
         schema::migration_checkpoint(34)?;
+    }
+    if version < 35 && target >= 35 {
+        views::migrate_chat_pane_successions(tx)?;
+        schema::migration_checkpoint(35)?;
+    }
+    if version < 36 && target >= 36 {
+        tx.execute_batch(views::store::RETIRED_PANES_BY_ID)
+            .map_err(|error| error.to_string())?;
+        schema::migration_checkpoint(36)?;
+    }
+    if version < 37 && target >= 37 {
+        execution::migrate_agent_continuations(tx)?;
+        schema::migration_checkpoint(37)?;
+    }
+    if version < 38 && target >= 38 {
+        execution::migrate_console_provider_aliases(tx)?;
+        schema::migration_checkpoint(38)?;
+    }
+    if version < 39 && target >= 39 {
+        browser_owners::migrate(tx)?;
+        schema::migration_checkpoint(39)?;
+    }
+    if version < 40 && target >= 40 {
+        execution::migrate_update_suspensions(tx)?;
+        schema::migration_checkpoint(40)?;
+    }
+    if version < 41 && target >= 41 {
+        execution::migrate_update_resumptions(tx)?;
+        schema::migration_checkpoint(41)?;
     }
     Ok(())
 }

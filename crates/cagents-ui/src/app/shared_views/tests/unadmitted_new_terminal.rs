@@ -47,23 +47,20 @@ fn new_terminal(window: &mut Window) -> CardId {
 
 fn seed_applied(window: &mut Window, panes: Vec<Pane>) {
     let scope = window.scope.clone();
-    let mut model = window.app.workspace_model.clone();
-    model.sequence += 1;
+    let before = window.app.workspace_model.clone();
+    let mut model = before.clone();
     let mut view = View::empty(scope.clone());
-    view.revision = 1;
     view.panes = panes;
     model.views.retain(|view| view.scope != scope);
     model.views.push(view);
-    let attempt = window.app.shared_views.seed_attempts[&scope];
-    drop(
-        window
-            .app
-            .apply_workspace_model_update(ModelUpdate::SeedApplied {
-                scope,
-                attempt,
-                model,
-            }),
+    advance_views(&mut model, std::slice::from_ref(&scope));
+    let request = seed_request(
+        &window.app,
+        &scope,
+        window.app.shared_views.seed_attempts[&scope],
     );
+    let receipt = seeded_view(request, &before, &model);
+    drop(window.app.apply_workspace_model_update(receipt));
 }
 
 fn assert_open(window: &Window, card: CardId) {
@@ -124,7 +121,7 @@ fn a_terminal_opened_while_connecting_survives_joining_the_registry() {
     drop(
         window
             .app
-            .apply_workspace_model_update(ModelUpdate::Connected(model)),
+            .apply_workspace_model_update(test_server::connected(model)),
     );
     assert_open(&window, card);
     let mut early_inserts = 0;
@@ -383,40 +380,47 @@ fn admit_insert_with(
     also: impl FnOnce(&mut crate::workspace_model::WorkspaceModel, &Pane),
 ) {
     let scope = window.scope.clone();
-    let (operation, pane) = std::iter::from_fn(|| window.rx.try_recv().ok())
-        .find_map(|edit| match edit {
-            ModelEdit::ChangeView {
-                operation,
-                change: Change::Insert { pane, .. },
-                ..
-            } if pane.id == card => Some((operation, pane)),
-            _ => None,
+    let request = std::iter::from_fn(|| window.rx.try_recv_request().ok())
+        .find(|request| {
+            matches!(&request.edit, ModelEdit::ChangeView {
+            change: Change::Insert { pane, .. }, ..
+        } if pane.id == card)
         })
         .expect("the new terminal was published");
+    let ModelEdit::ChangeView {
+        change: Change::Insert { pane, .. },
+        ..
+    } = &request.edit
+    else {
+        unreachable!()
+    };
     assert!(pane.pending_terminal_start);
-    let mut model = window.app.workspace_model.clone();
-    model.sequence += 1;
-    let view = model
+    let before = window.app.workspace_model.clone();
+    let mut model = before.clone();
+    model
         .views
         .iter_mut()
         .find(|view| view.scope == scope)
-        .unwrap();
-    view.revision += 1;
-    view.panes.push(pane.clone());
-    also(&mut model, &pane);
-    drop(
-        window
-            .app
-            .apply_workspace_model_update(ModelUpdate::ViewApplied {
-                scope,
-                operation: Some(operation),
-                model,
-            }),
-    );
+        .unwrap()
+        .panes
+        .push(pane.clone());
+    also(&mut model, pane);
+    let effects = EditEffects {
+        agents: model
+            .agents
+            .iter()
+            .filter(|agent| !before.agents.contains(agent))
+            .cloned()
+            .collect(),
+        ..Default::default()
+    };
+    advance_views(&mut model, std::slice::from_ref(&scope));
+    let receipt = commit_view_edit(&before, &model, request, effects);
+    drop(window.app.apply_workspace_model_update(receipt));
 }
 
 /// A terminal whose start failed once its view held it has no source to
-/// close, so its Close removes it by identity instead of being kept with
+/// close, so its Close removes the pending reservation instead of being kept with
 /// "couldn't be removed right now".
 #[test]
 fn an_admitted_new_terminal_that_failed_to_start_closes_when_asked() {
@@ -466,16 +470,18 @@ fn an_admitted_new_terminal_that_failed_to_start_closes_when_asked() {
     );
     let removals = std::iter::from_fn(|| window.rx.try_recv().ok())
         .filter(|edit| {
-            matches!(edit, ModelEdit::ChangeView { change: Change::Remove { id }, .. } if *id == card)
+            matches!(edit, ModelEdit::ChangeView {
+                change: Change::RemoveSource { before, terminal: None, capture: Some(capture), .. }, ..
+            } if before.id == card && before.pending_terminal_start && capture.before.as_ref() == before)
         })
         .count();
     assert_eq!(removals, 1);
 }
 
 /// A peer can complete the start between this window's Close and its
-/// commit. The pane then has a source, so nothing removes it by identity.
+/// commit. The queued Close must keep the pending source captured at the gesture.
 #[test]
-fn a_failed_new_terminal_a_peer_started_is_not_removed_by_identity() {
+fn a_failed_terminal_close_keeps_the_original_pending_start_through_handoff() {
     let mut window = window();
     drain(&window.rx);
     let card = new_terminal(&mut window);
@@ -507,15 +513,20 @@ fn a_failed_new_terminal_a_peer_started_is_not_removed_by_identity() {
         .find(|pane| pane.id == card)
         .unwrap()
         .pending_terminal_start = false;
-    window.app.workspace_model = model;
+    window.app.workspace_model = model.into();
     drop(window.app.update(Message::CommitClose(card)));
     drop(window.app.reconcile_shared_views());
-    assert!(
-        std::iter::from_fn(|| window.rx.try_recv().ok()).all(|edit| !matches!(
-            edit,
-            ModelEdit::ChangeView { change: Change::Remove { id }, .. } if id == card
-        ))
-    );
+    let removal = std::iter::from_fn(|| window.rx.try_recv().ok())
+        .find_map(|edit| match edit {
+            ModelEdit::ChangeView {
+                change: Change::RemoveSource { before, .. },
+                ..
+            } if before.id == card => Some(before),
+            _ => None,
+        })
+        .expect("Close publishes its captured reservation");
+    assert!(removal.pending_terminal_start);
+    assert!(!window.app.card_state(card).unwrap().existence.is_open());
 }
 
 /// An Insert that never reached the publisher's queue was never sent: a view
@@ -544,25 +555,27 @@ fn a_new_terminal_whose_insert_was_not_queued_is_sent_again() {
             })
     );
 
-    // Another edit to the view, which doesn't list it.
+    // A peer closes another pane. This view still doesn't list our Insert.
     let scope = window.scope.clone();
-    let mut model = window.app.workspace_model.clone();
-    model.sequence += 1;
-    model
+    let before = window.app.workspace_model.clone();
+    let mut model = before.clone();
+    let view = model
         .views
         .iter_mut()
         .find(|view| view.scope == scope)
-        .unwrap()
-        .revision += 1;
-    drop(
-        window
-            .app
-            .apply_workspace_model_update(ModelUpdate::ViewApplied {
-                scope,
-                operation: None,
-                model,
-            }),
+        .unwrap();
+    let change = Change::Remove { id: CardId::new() };
+    let edit = change_view(
+        scope.clone(),
+        view.revision,
+        uuid::Uuid::new_v4(),
+        change.clone(),
     );
+    assert!(view.apply(&change).unwrap());
+    let scopes = std::slice::from_ref(&scope);
+    advance_views(&mut model, scopes);
+    let update = observe_views(&before, &model, edit, view_effects(&before, &model, scopes));
+    drop(window.app.apply_workspace_model_update(update));
     assert_open(&window, card);
 
     window.app.workspace_model_tx = open;
@@ -586,7 +599,7 @@ fn an_unqueued_new_terminal_is_owed_reconciliation() {
     drop(window.app.reconcile_shared_views());
     assert!(window.app.holds_unqueued_creation());
     window.app.workspace_model_tx = open;
-    window.app.shared_views.reconciled_roots = window.app.worktree_roots_digest();
+    window.app.shared_views.reconciled_topology = window.app.view_topology_revision();
     assert!(!window.app.holds_unpublished_local_chat());
     let identity = window.app.workspace_model.identity;
     let sequence = window.app.workspace_model.sequence;
@@ -698,27 +711,16 @@ fn a_new_terminal_starts_once_its_fence_lifts() {
     );
 
     // The registry no longer runs another session for it.
-    let scope = window.scope.clone();
-    let mut model = window.app.workspace_model.clone();
-    model.sequence += 1;
-    model
-        .agents
-        .retain(|agent| agent.id.as_uuid() != card.as_uuid());
-    model
-        .views
-        .iter_mut()
-        .find(|view| view.scope == scope)
-        .unwrap()
-        .revision += 1;
-    drop(
-        window
-            .app
-            .apply_workspace_model_update(ModelUpdate::ViewApplied {
-                scope,
-                operation: None,
-                model,
-            }),
+    let update = test_server::observed(
+        &window.app.workspace_model,
+        window.app.workspace_model.sequence + 1,
+        ModelEdit::AgentsChanged,
+        EditEffects {
+            removed_agents: vec![crate::model::AgentId::from_uuid(card.as_uuid())],
+            ..Default::default()
+        },
     );
+    drop(window.app.apply_workspace_model_update(update));
     assert!(!window.app.shared_views.quarantined.contains(&card));
     assert_open(&window, card);
     // Admitted, its creation is settled and its start under way.

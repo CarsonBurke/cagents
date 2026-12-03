@@ -54,9 +54,12 @@ async fn show_item(uri: Url) -> Result<(), String> {
     let mut open = tokio::process::Command::new(MACOS_OPEN);
     // `--` keeps a name starting with a dash from reading as an option.
     open.args(["-R", "--"]).arg(path);
-    run_opener(open)
-        .await
-        .map_err(|status| format!("Finder could not reveal the item: {status}"))
+    run_opener(open).await.map_err(|failure| {
+        format!(
+            "Finder could not reveal the item: open {}",
+            failure.into_message()
+        )
+    })
 }
 
 /// macOS's opener, by absolute path so a `PATH` entry cannot stand in for it.
@@ -111,10 +114,18 @@ pub enum SystemUrlOpener {
 
 impl SystemUrlOpener {
     pub fn open(&self, url: Url) -> impl Future<Output = Result<(), String>> + Send + 'static {
+        let opened = self.open_tracked(url);
+        async move { opened.await.map_err(OpenFailure::into_message) }
+    }
+
+    pub fn open_tracked(
+        &self,
+        url: Url,
+    ) -> impl Future<Output = Result<(), OpenFailure>> + Send + 'static {
         let opener = self.clone();
         async move {
             match opener {
-                Self::Desktop => open_system_url(url).await,
+                Self::Desktop => open_system_url_tracked(url).await,
                 #[cfg(all(any(test, feature = "test-support"), feature = "integrated-browser"))]
                 Self::Recording(opened) => {
                     opened.lock().unwrap().push(url);
@@ -123,6 +134,28 @@ impl SystemUrlOpener {
             }
         }
     }
+}
+
+#[derive(Debug)]
+pub struct OpenFailure {
+    message: String,
+    may_have_opened: bool,
+}
+
+impl OpenFailure {
+    pub fn may_have_opened(&self) -> bool {
+        self.may_have_opened
+    }
+
+    pub fn into_message(self) -> String {
+        self.message
+    }
+}
+
+pub async fn open_system_url(url: Url) -> Result<(), String> {
+    open_system_url_tracked(url)
+        .await
+        .map_err(OpenFailure::into_message)
 }
 
 /// Opens `url` through `open(1)` without running anything the person did
@@ -143,19 +176,26 @@ impl SystemUrlOpener {
 /// folder with an application bundle in between would have Finder open
 /// the bundle.
 #[cfg(target_os = "macos")]
-pub async fn open_system_url(url: Url) -> Result<(), String> {
+async fn open_system_url_tracked(url: Url) -> Result<(), OpenFailure> {
     let presented = SanitizedLocation::from(&url);
     let mut open = tokio::process::Command::new(MACOS_OPEN);
-    match macos_open(&url).await? {
+    match macos_open(&url).await.map_err(|message| OpenFailure {
+        message,
+        may_have_opened: false,
+    })? {
         // A URL begins with its scheme, so it cannot read as an option.
         MacosOpen::Url => open.arg("-u").arg(url.as_str()),
         MacosOpen::Document(path) => open.arg("--").arg(path),
         MacosOpen::Folder(path) => open.args(["-a", "Finder", "--"]).arg(path),
         MacosOpen::Reveal(path) => open.args(["-R", "--"]).arg(path),
     };
-    run_opener(open)
-        .await
-        .map_err(|outcome| format!("could not open {presented}; system opener {outcome}"))
+    run_opener(open).await.map_err(|failure| OpenFailure {
+        message: format!(
+            "could not open {presented}; system opener {}",
+            failure.message
+        ),
+        ..failure
+    })
 }
 
 /// How [`open_system_url`] has `open(1)` handle a URL.
@@ -220,27 +260,84 @@ async fn macos_open(url: &Url) -> Result<MacosOpen, String> {
 }
 
 #[cfg(target_os = "linux")]
-pub async fn open_system_url(url: Url) -> Result<(), String> {
+async fn open_system_url_tracked(url: Url) -> Result<(), OpenFailure> {
     let portal_result = async {
         let request = ashpd::desktop::open_uri::OpenFileRequest::default()
             .send_uri(&url)
-            .await
-            .map_err(|error| error.to_string())?;
-        request.response().map_err(|error| error.to_string())
+            .await?;
+        request.response()
     }
     .await;
     match portal_result {
         Ok(()) => Ok(()),
         // Portal diagnostics are also intentionally omitted: they are an
         // external error boundary and may include the URI supplied above.
-        Err(_) => open_system_url_with_opener(&url, tokio::process::Command::new("xdg-open")).await,
+        Err(error) => {
+            fallback_from_portal(&url, error, tokio::process::Command::new("xdg-open")).await
+        }
     }
+}
+
+#[cfg(target_os = "linux")]
+async fn fallback_from_portal(
+    url: &Url,
+    error: ashpd::Error,
+    opener: tokio::process::Command,
+) -> Result<(), OpenFailure> {
+    use ashpd::zbus::{Error as BusError, fdo};
+
+    // A refusal or an unavailable service cannot hand off the path. A lost
+    // or malformed reply after dispatch might have reached an application.
+    let may_have_opened = match error {
+        ashpd::Error::Response(_)
+        | ashpd::Error::PortalNotFound(_)
+        | ashpd::Error::RequiresVersion(..) => false,
+        ashpd::Error::Zbus(error) | ashpd::Error::Portal(ashpd::PortalError::ZBus(error)) => {
+            match error {
+                BusError::Address(_) | BusError::Connection(..) | BusError::Handshake(_) => false,
+                BusError::MethodError(name, _, _) => !matches!(
+                    name.as_str(),
+                    "org.freedesktop.DBus.Error.ServiceUnknown"
+                        | "org.freedesktop.DBus.Error.NameHasNoOwner"
+                        | "org.freedesktop.DBus.Error.UnknownMethod"
+                        | "org.freedesktop.DBus.Error.UnknownInterface"
+                        | "org.freedesktop.DBus.Error.UnknownObject"
+                ),
+                BusError::FDO(error) => !matches!(
+                    *error,
+                    fdo::Error::ServiceUnknown(_)
+                        | fdo::Error::NameHasNoOwner(_)
+                        | fdo::Error::UnknownMethod(_)
+                        | fdo::Error::UnknownInterface(_)
+                        | fdo::Error::UnknownObject(_)
+                ),
+                _ => true,
+            }
+        }
+        ashpd::Error::Portal(_) => false,
+        _ => true,
+    };
+    open_system_url_with_opener_tracked(url, opener)
+        .await
+        .map_err(|failure| OpenFailure {
+            may_have_opened: may_have_opened || failure.may_have_opened,
+            ..failure
+        })
 }
 
 pub async fn open_system_url_with_opener(
     url: &Url,
-    mut opener: tokio::process::Command,
+    opener: tokio::process::Command,
 ) -> Result<(), String> {
+    open_system_url_with_opener_tracked(url, opener)
+        .await
+        .map_err(OpenFailure::into_message)
+}
+
+async fn open_system_url_with_opener_tracked(
+    url: &Url,
+    mut opener: tokio::process::Command,
+) -> Result<(), OpenFailure> {
     let presented = SanitizedLocation::from(url);
     // Linux reaches the opener only after the portal failed.
     let failed = if cfg!(target_os = "linux") {
@@ -249,32 +346,67 @@ pub async fn open_system_url_with_opener(
         "could not open"
     };
     opener.arg(url.as_str());
-    run_opener(opener)
-        .await
-        .map_err(|outcome| format!("{failed} {presented}; system opener {outcome}"))
+    run_opener(opener).await.map_err(|failure| OpenFailure {
+        message: format!("{failed} {presented}; system opener {}", failure.message),
+        ..failure
+    })
 }
 
 /// Runs an opener to completion, or says how it failed.
-async fn run_opener(mut opener: tokio::process::Command) -> Result<(), String> {
-    let result = opener
+async fn run_opener(mut opener: tokio::process::Command) -> Result<(), OpenFailure> {
+    let mut child = opener
         .stdin(Stdio::null())
         // An opener can echo its argument in diagnostics. The authoritative
         // URL may contain credentials, query data, or a fragment, so neither
         // child stream may inherit cagents' presentation or logging streams.
         .stdout(Stdio::null())
         .stderr(Stdio::null())
-        .status()
-        .await;
-    match result {
+        .spawn()
+        .map_err(|error| OpenFailure {
+            message: format!("could not be started: {error}"),
+            may_have_opened: false,
+        })?;
+    match child.wait().await {
         Ok(status) if status.success() => Ok(()),
-        Ok(status) => Err(format!("exited with {status}")),
-        Err(error) => Err(format!("could not be started: {error}")),
+        Ok(status) => Err(OpenFailure {
+            message: format!("exited with {status}"),
+            may_have_opened: status.code().is_none(),
+        }),
+        Err(error) => Err(OpenFailure {
+            message: format!("could not be started: {error}"),
+            may_have_opened: true,
+        }),
     }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[cfg(target_os = "linux")]
+    #[tokio::test]
+    async fn a_missing_portal_and_fallback_are_a_definite_failure() {
+        use ashpd::zbus::Message;
+
+        let root = tempfile::tempdir().unwrap();
+        let url = Url::from_file_path(root.path().join("cached.pdf")).unwrap();
+        let call = Message::method_call("/org/freedesktop/portal/desktop", "OpenURI")
+            .unwrap()
+            .build(&())
+            .unwrap();
+        let reply = Message::error(&call.header(), "org.freedesktop.DBus.Error.ServiceUnknown")
+            .unwrap()
+            .build(&("no portal",))
+            .unwrap();
+        let unavailable = ashpd::Error::Portal(ashpd::PortalError::ZBus(reply.into()));
+        for (portal, may_have_opened) in [(unavailable, false), (ashpd::Error::NoResponse, true)] {
+            let opener = tokio::process::Command::new(root.path().join("missing-opener"));
+            let failure = fallback_from_portal(&url, portal, opener)
+                .await
+                .unwrap_err();
+            assert_eq!(failure.may_have_opened(), may_have_opened);
+        }
+    }
 
     #[tokio::test]
     async fn selecting_an_item_preserves_its_path_and_does_not_open_a_second_window() {

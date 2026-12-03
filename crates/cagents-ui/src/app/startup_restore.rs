@@ -2,6 +2,7 @@
 //! Finishing the window's startup must not change an already-issued request.
 use super::*;
 use crate::chat;
+use crate::workspace_model::views::{Scope, View};
 
 #[derive(Default)]
 pub(super) struct InitialPanes {
@@ -10,7 +11,7 @@ pub(super) struct InitialPanes {
     views_captured: bool,
     original_cards: HashSet<CardId>,
     retired: HashSet<CardId>,
-    pending_views: HashSet<crate::workspace_model::views::Scope>,
+    pending_views: HashSet<Scope>,
     panes: HashMap<CardId, InitialPane>,
 }
 
@@ -51,29 +52,38 @@ impl InitialPanes {
         }
     }
 
-    pub(super) fn capture_views(&mut self, scopes: Vec<crate::workspace_model::views::Scope>) {
+    pub(super) fn capture_views(&mut self, scopes: Vec<Scope>) {
         if std::mem::replace(&mut self.views_captured, true) || !self.recovery {
             return;
         }
         self.pending_views.extend(scopes);
     }
 
-    pub(super) fn observe_initial_view<'a>(
+    pub(super) fn observe_initial_views<'a>(
         &mut self,
-        view: &crate::workspace_model::views::View,
+        views: impl IntoIterator<Item = &'a View>,
         local: impl IntoIterator<Item = &'a CardState>,
     ) {
-        if !self.pending_views.remove(&view.scope) {
+        if self.pending_views.is_empty() {
+            return;
+        }
+        let pending_views = &mut self.pending_views;
+        let mut first_views = views
+            .into_iter()
+            .filter(|view| pending_views.remove(&view.scope) && !view.panes.is_empty())
+            .peekable();
+        if first_views.peek().is_none() {
             return;
         }
         // A local pane created after launch is a user action even if its
-        // first registry echo arrives in this scope's initial snapshot.
+        // first registry echo arrives in a scope's initial snapshot. Every
+        // view in this batch sees the same local inventory.
         let new_local: HashSet<_> = local
             .into_iter()
             .filter(|card| !self.original_cards.contains(&card.id))
             .map(|card| card.id)
             .collect();
-        for pane in &view.panes {
+        for pane in first_views.flat_map(|view| &view.panes) {
             if new_local.contains(&pane.id) || self.retired.contains(&pane.id) {
                 continue;
             }
@@ -144,6 +154,61 @@ impl InitialPanes {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn initial_view_batches_share_one_read_of_the_current_card_inventory() {
+        let original = crate::app::tests::terminal_card_state();
+        let CardKind::Terminal(session) = &original.kind else {
+            unreachable!();
+        };
+        let terminal = session.id;
+        let distinct_card = || CardState {
+            id: CardId::new(),
+            ..original.clone()
+        };
+        let scope = || Scope::Channel(crate::model::ChannelId::new());
+        let make_view = |scope, cards: &[&CardState]| {
+            let mut view = View::empty(scope);
+            view.panes = cards
+                .iter()
+                .map(|card| crate::workspace_model::views::Pane::from_card(card, None).unwrap())
+                .collect();
+            view
+        };
+        let created = distinct_card();
+        let remote = distinct_card();
+        let created_later = distinct_card();
+        let ignored_echo = distinct_card();
+        let empty = make_view(scope(), &[]);
+        let first = make_view(scope(), &[&original, &created]);
+        let second = make_view(scope(), &[&remote]);
+        let delayed = make_view(scope(), &[&created_later]);
+        let mut tracker = InitialPanes::default();
+        tracker.capture(instance::WindowRestorePolicy::ExistingOnly, [&original]);
+        tracker.capture_views(
+            [&empty, &first, &second, &delayed]
+                .map(|view| view.scope.clone())
+                .into(),
+        );
+        let visits = std::cell::Cell::new(0);
+        tracker.observe_initial_views(
+            [&empty, &first, &second],
+            [&original, &created]
+                .into_iter()
+                .inspect(|_| visits.set(visits.get() + 1)),
+        );
+
+        assert_eq!(visits.get(), 2);
+        assert!(tracker.existing_only(original.id, terminal));
+        assert!(tracker.existing_only(remote.id, terminal));
+        assert!(!tracker.existing_only(created.id, terminal));
+
+        let echo = make_view(empty.scope, &[&ignored_echo]);
+        tracker.observe_initial_views([&echo, &delayed], [&original, &created, &created_later]);
+        assert!(!tracker.existing_only(ignored_echo.id, terminal));
+        assert!(!tracker.existing_only(created_later.id, terminal));
+        assert!(tracker.pending_views.is_empty());
+    }
 
     #[test]
     fn startup_verdict_ends_global_admission_without_releasing_delayed_initial_panes() {
@@ -236,7 +301,7 @@ mod tests {
             user_created.id = CardId::new();
             view.panes
                 .push(crate::workspace_model::views::Pane::from_card(&user_created, None).unwrap());
-            tracker.observe_initial_view(&view, &[user_created.clone()]);
+            tracker.observe_initial_views([&view], &[user_created.clone()]);
             assert!(tracker.existing_only(late.id, terminal));
             assert!(
                 !tracker.existing_only(user_created.id, terminal),
@@ -253,7 +318,7 @@ mod tests {
             let mut replaced = InitialPanes::default();
             replaced.capture(instance::window_launch_restore_policy(), [&cached]);
             replaced.capture_views(vec![scope.clone()]);
-            replaced.observe_initial_view(&view, [&cached]);
+            replaced.observe_initial_views([&view], [&cached]);
             assert!(replaced.existing_only(late.id, terminal));
             assert!(!replaced.existing_only(late.id, cached_terminal));
             replaced.settled(late.id, cached_terminal);
@@ -263,7 +328,7 @@ mod tests {
             );
             tracker.settled(late.id, terminal);
             tracker.capture_views(vec![scope]);
-            tracker.observe_initial_view(&view, &[]);
+            tracker.observe_initial_views([&view], &[]);
             assert!(
                 !tracker.existing_only(late.id, terminal),
                 "later model echoes cannot rearm startup"

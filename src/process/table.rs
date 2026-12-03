@@ -31,7 +31,7 @@ pub fn list(uid: u32) -> io::Result<Vec<u32>> {
 /// The full census, including other users' processes. A foreign process may
 /// occupy a session or group and must be visible even when we cannot signal it.
 #[cfg(feature = "host")]
-pub(crate) fn list_all() -> io::Result<Vec<u32>> {
+pub fn list_all() -> io::Result<Vec<u32>> {
     list_pids(PROC_ALL_PIDS, 0, true)
 }
 
@@ -79,14 +79,14 @@ fn list_pids(selector: u32, argument: u32, includes_self: bool) -> io::Result<Ve
 /// its process group, but `getsid` can no longer read its session. A missing
 /// start time means the row can block an operation but cannot authorize a signal.
 #[cfg(any(feature = "host", feature = "ui"))]
-pub(crate) struct Record {
-    pub(crate) bsd: libc::proc_bsdshortinfo,
-    pub(crate) session: Option<libc::pid_t>,
-    pub(crate) start: Option<u64>,
+pub struct Record {
+    pub bsd: libc::proc_bsdshortinfo,
+    pub session: Option<libc::pid_t>,
+    pub start: Option<u64>,
 }
 
 #[cfg(any(feature = "host", feature = "ui"))]
-pub(crate) fn record(pid: libc::pid_t) -> io::Result<Record> {
+pub fn record(pid: libc::pid_t) -> io::Result<Record> {
     if pid <= 0 {
         return Err(io::Error::from(io::ErrorKind::InvalidInput));
     }
@@ -106,7 +106,7 @@ pub(crate) fn record(pid: libc::pid_t) -> io::Result<Record> {
 /// session, and start observations disagreed. Pending rows receive fresh
 /// evidence. Unresolved rows and all other errors still refuse the census.
 #[cfg(feature = "host")]
-pub(crate) fn settled_rows<T>(
+pub fn settled_rows<T>(
     pids: impl IntoIterator<Item = libc::pid_t>,
     deadline: Option<std::time::Instant>,
     mut read: impl FnMut(libc::pid_t) -> io::Result<Option<T>>,
@@ -245,7 +245,7 @@ fn check_record_size(written: libc::c_int, expected: libc::c_int) -> io::Result<
 /// and reports some suspended threads as waiting, so neither BSD status
 /// nor a thread's run state alone proves the stop.
 #[cfg(feature = "host")]
-pub(crate) fn task_stopped(pid: libc::pid_t) -> io::Result<bool> {
+pub fn task_stopped(pid: libc::pid_t) -> io::Result<bool> {
     unsafe extern "C" {
         static mach_task_self_: libc::mach_port_t;
         fn task_name_for_pid(

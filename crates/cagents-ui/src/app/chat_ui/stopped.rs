@@ -68,13 +68,13 @@ impl Runtime {
     /// the action on its primary button, when that can be pressed now and
     /// leads back to a conversation.
     pub(super) fn readiness(&self, transitioning: bool, fresh_available: bool) -> Readiness {
-        if self.closed_elsewhere || self.is_draft() {
+        if self.closed_elsewhere || self.is_draft() || self.terminal_handoff_stopped {
             return Readiness::Cannot;
         }
         let idle = !transitioning
             && self.commands.is_idle()
-            && self.attachment_chooser_pending.is_none()
-            && self.pastes_pending == 0;
+            && !self.choosing_attachments()
+            && self.attachment_inserts.count() == 0;
         if self.capacity_refused() {
             return if idle {
                 Readiness::Recovers(Press::Reconnect)
@@ -82,7 +82,7 @@ impl Runtime {
                 Readiness::Cannot
             };
         }
-        let stopped = self.disconnected || self.snapshot.exited;
+        let stopped = self.disconnected || self.provider_stopped();
         if self.start_blocked.is_some() || (stopped && self.auth_error().is_none()) {
             return match self
                 .stopped_with_offer(transitioning, false, fresh_available)
@@ -121,8 +121,8 @@ impl Runtime {
         let saved_history = self.has_connected_saved_history(snapshot);
         let enabled = !transitioning
             && self.commands.is_idle()
-            && self.attachment_chooser_pending.is_none()
-            && self.pastes_pending == 0
+            && !self.choosing_attachments()
+            && self.attachment_inserts.count() == 0
             && (!saved_history || !snapshot.history_loading);
         if let Some(reopen) = self.start_blocked {
             let guidance = reopen.guidance(unresumable, self.is_draft(), self.update_wait);

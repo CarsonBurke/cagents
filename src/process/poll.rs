@@ -1,7 +1,7 @@
 //! Run a child on its caller's thread, with one readiness wait for all I/O.
 
 use super::*;
-use std::process::{Child, ChildStdin};
+use std::{fs::File, process::Child};
 
 const IO_TURN_BYTES: usize = 256 * 1024;
 
@@ -153,11 +153,7 @@ impl<R: Read + AsFd> PipeCapture<R> {
     }
 }
 
-fn write_ready(
-    stdin: &mut Option<ChildStdin>,
-    bytes: &[u8],
-    written: &mut usize,
-) -> Option<io::Error> {
+fn write_ready(stdin: &mut Option<File>, bytes: &[u8], written: &mut usize) -> Option<io::Error> {
     let pipe = stdin.as_mut()?;
     let end = bytes.len().min(written.saturating_add(IO_TURN_BYTES));
     while *written < end {
@@ -238,7 +234,7 @@ pub(super) fn execute(
             .take()
             .ok_or_else(|| io::Error::other("stderr pipe was unavailable"))?;
         let stdin = child.stdin.take();
-        if spec.stdin.is_some() && stdin.is_none() {
+        if spec.pipes_stdin() && stdin.is_none() {
             return Err(io::Error::other("stdin pipe was unavailable"));
         }
         set_nonblocking(stdout.as_fd())?;
@@ -246,7 +242,12 @@ pub(super) fn execute(
         if let Some(stdin) = &stdin {
             set_nonblocking(stdin.as_fd())?;
         }
-        Ok::<_, io::Error>((stdout, stderr, stdin, crate::descriptor::wake()?))
+        Ok::<_, io::Error>((
+            stdout,
+            stderr,
+            stdin.map(|pipe| File::from(OwnedFd::from(pipe))),
+            crate::descriptor::wake()?,
+        ))
     })();
     let (stdout, stderr, mut stdin, wake) = match setup {
         Ok(pipes) => pipes,
@@ -279,6 +280,8 @@ pub(super) fn execute(
     let mut stdout = PipeCapture::new(stdout, spec.stdout_limit);
     let mut stderr = PipeCapture::new(stderr, spec.stderr_limit);
     let input = spec.stdin.as_deref().unwrap_or_default();
+    #[cfg(any(feature = "host", feature = "ui"))]
+    let mut checkout_input = spec.checkout_input.as_ref();
     let mut written = 0;
     if input.is_empty() {
         stdin.take();
@@ -303,6 +306,23 @@ pub(super) fn execute(
             } else {
                 None
             };
+        }
+        #[cfg(any(feature = "host", feature = "ui"))]
+        if terminal_kind.is_none()
+            && status.is_none()
+            && let Some(input) = checkout_input
+        {
+            match input.open_writer(child.group) {
+                Ok(Some(writer)) => {
+                    stdin = Some(writer);
+                    checkout_input = None;
+                }
+                Ok(None) => {}
+                Err(error) => {
+                    wait_error = Some(error.to_string());
+                    terminal_kind = Some(ProcessFailureKind::Io);
+                }
+            }
         }
         if terminal_kind.is_some() && !termination_started {
             termination_started = true;
@@ -361,6 +381,16 @@ pub(super) fn execute(
             term_deadline.or(cleanup_deadline)
         } else {
             deadline
+        };
+        #[cfg(any(feature = "host", feature = "ui"))]
+        let next_deadline = if checkout_input.is_some() && !termination_started && status.is_none()
+        {
+            // A FIFO reports no event before its writer opens. Retry only the
+            // startup handshake, with normal exit and cancellation wakeups.
+            let retry = now + Duration::from_millis(10);
+            Some(next_deadline.map_or(retry, |deadline| deadline.min(retry)))
+        } else {
+            next_deadline
         };
         // SAFETY: all five descriptors are owned throughout this call. -1
         // disables completed streams; readiness uses no timer when unbounded.
@@ -451,6 +481,17 @@ pub(super) fn execute(
             true,
         )
     })?;
+    #[cfg(any(feature = "host", feature = "ui"))]
+    if spec.checkout_input.is_some() && status.success() && written != input.len() {
+        return Err(started_failure(
+            spec,
+            ProcessFailureKind::Io,
+            Some(&status),
+            stdout_read.output,
+            stderr_read.output,
+            "Git did not consume the complete checkout selection".into(),
+        ));
+    }
     // A command may exit without reading all its input; its exit status, not the
     // broken pipe, says whether it succeeded.
     let stdin_error = stdin_error

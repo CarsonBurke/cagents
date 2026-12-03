@@ -3,7 +3,10 @@
 //! session, the terminals it started and the sessions of the agents it
 //! delegated to. Launching or sending input to a terminal grants access to
 //! execution outside the caller's provider controls, so it requires Full.
-//! Hosted peers must authenticate before doing anything that needs a caller.
+//! Opening or closing a browser pane requires Full too, and a lineage acts
+//! only on the browser panes it or an agent it delegated to opened: see
+//! [`crate::browser_agent`]. Hosted peers must authenticate before doing
+//! anything that needs a caller.
 use super::registry;
 use crate::{
     agent_execution::{Authority, Lineage, Origin},
@@ -24,6 +27,9 @@ enum Access<'a> {
     /// Moves a pane to another channel. The handler authorizes the pane it
     /// reads, at the view revision it moves it at, with [`authorize_move`].
     Place,
+    /// About agent browser panes. The handler authorizes the pane it reads
+    /// against the lineages the caller controls.
+    Browser(&'a crate::browser_agent::Request),
     AccountReset,
     /// The service handler authenticates this request's own credential.
     Scoped(&'a Authority),
@@ -35,6 +41,9 @@ enum Access<'a> {
 fn access(request: &ClientRequest) -> Access<'_> {
     use ClientRequest as R;
     match request {
+        R::WatchMobile { topic: crate::terminal_ipc::MobileWatch::BridgePresence }
+        | R::ReadMobileBridges { .. }
+        | R::RegisterMobileBridge(_) => Access::Refused,
         R::Connect { .. }
         | R::Authenticate { .. }
         | R::BuildInfo
@@ -42,6 +51,7 @@ fn access(request: &ClientRequest) -> Access<'_> {
         | R::ProviderStatus
         | R::List
         | R::ListPage { .. }
+        | R::ReadTerminalLineage { .. }
         | R::ListResidentTerminals
         | R::WatchTerminals
         | R::WatchMobile { .. }
@@ -95,16 +105,21 @@ fn access(request: &ClientRequest) -> Access<'_> {
         }
         R::Spawn { session, .. } => Access::Spawn(session),
         R::MovePane { .. } => Access::Place,
+        R::Browser(request) => Access::Browser(request),
         R::DeviceOperation {
             operation: crate::device_service::Operation::AccountReset { .. },
         } => Access::AccountReset,
         R::Agent { authority, .. }
         | R::Automation { authority, .. }
         | R::SignDeviceChallenge { authority, .. } => Access::Scoped(authority),
-        R::CompletePendingTerminal { .. }
+        R::ReserveTerminalIds
+        | R::CompletePendingTerminal { .. }
+        | R::SpawnTerminalRetry { .. }
         | R::RetryPendingTerminalSave { .. }
         | R::DeviceOperation { .. }
         | R::DeviceTrust { .. }
+        | R::ProviderUpdate { .. }
+        | R::ProviderManage { .. }
         | R::Shutdown
         | R::ShutdownV1 { .. }
         | R::PrepareUpgrade { .. }
@@ -122,8 +137,10 @@ fn access(request: &ClientRequest) -> Access<'_> {
         | R::NotificationPreferencesChanged { .. }
         | R::AcknowledgeNotification { .. }
         | R::SendTestNotification
+        | R::SendTestMobileNotification
         | R::ChatStart { .. }
         | R::ChatStartInPane { .. }
+        | R::ChatResumeDirect { .. }
         | R::ChatRecoverAccount { .. }
         | R::ChatAttach { .. }
         | R::ChatDetach { .. }
@@ -134,29 +151,35 @@ fn access(request: &ClientRequest) -> Access<'_> {
         | R::ChatRead { .. }
         | R::ChatClose { .. }
         | R::ChatCloseRetained { .. }
+        | R::BeginChatClose { .. }
+        | R::ReadChatClose { .. }
+        | R::AcknowledgeChatClose { .. }
         | R::ChatLostProcesses { .. }
         | R::ChatCapacityInspect
         | R::ChatCapacitySet { .. }
         | R::ChatReleaseInspect { .. }
         | R::ChatRelease { .. }
         | R::ChatList
+        | R::ChatListPage { .. }
         | R::ChatAcknowledge { .. }
         | R::ChatPreview { .. }
         | R::ChatCandidates { .. }
         | R::ChatStartSelected { .. }
         | R::ChatReturnTerminal { .. }
         | R::ChatCommitTerminal { .. }
+        | R::VerifyChatTerminalHandoff { .. }
         | R::ChatPrepareResume { .. }
         | R::ChatPrepareResumeWithQueue { .. }
         | R::ChatQueueRecipientScope { .. }
         | R::ChatReadExitedQueuePage { .. }
         | R::ChatReadExitedQueue { .. }
+        | R::ChatReadRetiredQueueAttestation { .. }
         | R::ChatCommitExitedQueue { .. }
         | R::WatchConversationPullRequests { .. }
         // A window's status bar; a session keeping the sampler running would
         // be a cost nobody sees.
         | R::WatchDeviceStats
-        | R::Work(crate::work::Request::Pin { .. } | crate::work::Request::Remove(_)) => {
+        | R::Work(crate::work::Request::Pin { .. } | crate::work::Request::PinCard { .. } | crate::work::Request::Remove(_)) => {
             Access::Refused
         }
     }
@@ -265,6 +288,29 @@ pub(in crate::host) fn admit(
             })
         }
         Access::Place | Access::AccountReset => Ok(()),
+        Access::Browser(request) => {
+            use crate::browser_agent::Request;
+            match request {
+                Request::List => Ok(()),
+                Request::Open { .. } | Request::Close { .. } => {
+                    require_full_terminal_access(host, client_id, || {
+                        "This agent can't open or close browser panes because its approvals are limited: a browser reaches the network and this computer's files from outside its sandbox. Ask the person to open the page".into()
+                    })
+                }
+                Request::Endpoint => require_full_terminal_access(host, client_id, || {
+                    "This agent can't drive browser panes because its approvals are limited: a browser reaches the network and this computer's files from outside its sandbox".into()
+                }),
+                Request::Relay => Err(denied(
+                    "Only the person's window relays its browser to the daemon",
+                )),
+                Request::Popup { .. } => Err(denied(
+                    "Only the person's window opens a page's popup as a browser pane",
+                )),
+                Request::SetControl { .. } => Err(denied(
+                    "Only the person takes over a browser pane or returns it, from the app",
+                )),
+            }
+        }
         Access::Control(terminal) | Access::Input(terminal) => {
             let control = controls(host, lineage, terminal).map_err(internal)?;
             let Some(control) = control else {
@@ -319,15 +365,22 @@ fn require_full_terminal_access(
         .get(&client_id)
         .cloned()
         .ok_or_else(|| denied("This connection's agent authority is no longer recorded"))?;
-    super::caller(host, &authority).map_err(denied)?;
-    if super::caller_ceiling(host, &authority)
-        .map_err(denied)?
-        .is_some_and(|ceiling| ceiling.may_approve())
-    {
+    if full_access(host, &authority).map_err(denied)? {
         Ok(())
     } else {
         Err(denied(refusal()))
     }
+}
+
+/// Whether `authority`'s session still has the Full approvals driving a
+/// browser pane needs, as minting its endpoint required.
+pub(in crate::host) fn may_drive_browsers(host: &SharedHost, authority: &Authority) -> bool {
+    full_access(host, authority).unwrap_or(false)
+}
+
+fn full_access(host: &SharedHost, authority: &Authority) -> Result<bool, String> {
+    super::caller(host, authority)?;
+    Ok(super::caller_ceiling(host, authority)?.is_some_and(|ceiling| ceiling.may_approve()))
 }
 
 fn typing_into(
@@ -369,24 +422,6 @@ fn typing_into(
     })
 }
 
-/// Records that the agent session a connection acts for starts `terminal`,
-/// before it exists, so the agent controls it from its first output.
-pub(in crate::host) fn adopt(
-    host: &SharedHost,
-    client_id: ClientId,
-    terminal: TerminalId,
-) -> Result<(), ProtocolError> {
-    let Some(owner) = acting_for(host, client_id) else {
-        return Ok(());
-    };
-    registry(host)
-        .map_err(internal)?
-        .lock()
-        .unwrap_or_else(|p| p.into_inner())
-        .own_terminal(Lineage(terminal), owner)
-        .map_err(internal)
-}
-
 /// What an agent's request to move a pane is about.
 pub(in crate::host) enum Mover {
     /// A person's connection, which may move any pane.
@@ -405,8 +440,24 @@ pub(in crate::host) fn mover(
     host: &SharedHost,
     client_id: ClientId,
 ) -> Result<Mover, ProtocolError> {
+    match agent_session(host, client_id)? {
+        None => Ok(Mover::Person),
+        Some((lineage, Some(session))) => Ok(Mover::Agent { lineage, session }),
+        Some((_, None)) => Err(denied(
+            "Only a live agent session can move its pane; ask the person to move it",
+        )),
+    }
+}
+
+/// The lineage an agent connection acts for and the live session its
+/// authority was issued to, if it still runs; `None` for a person's
+/// connection.
+pub(in crate::host) fn agent_session(
+    host: &SharedHost,
+    client_id: ClientId,
+) -> Result<Option<(Lineage, Option<TerminalId>)>, ProtocolError> {
     let Some(lineage) = acting_for(host, client_id) else {
-        return Ok(Mover::Person);
+        return Ok(None);
     };
     let authority = host
         .lock()
@@ -415,18 +466,46 @@ pub(in crate::host) fn mover(
         .get(&client_id)
         .cloned()
         .ok_or_else(|| denied("This connection's agent authority is no longer recorded"))?;
-    match super::caller(host, &authority).map_err(denied)? {
-        (_, Some(session)) => Ok(Mover::Agent { lineage, session }),
-        (_, None) => Err(denied(
-            "Only a live agent session can move its pane; ask the person to move it",
-        )),
+    let (_, session) = super::caller(host, &authority).map_err(denied)?;
+    Ok(Some((lineage, session)))
+}
+
+/// Whether `lineage` controls the browser panes of `owner`, as it would
+/// control a terminal of that lineage: its own, those of the terminals it
+/// started and those of the agents it delegated to directly. It does not
+/// control those of the sessions they started in turn, nor its parent's.
+pub(in crate::host) fn controls_lineage(
+    registry: &super::super::model::Registry,
+    lineage: Lineage,
+    owner: Lineage,
+) -> Result<bool, String> {
+    Ok(lineage_control(registry, lineage, owner, None)?.is_some())
+}
+
+/// Which of `owners` the lineage `lineage` controls the browser panes of,
+/// as [`controls_lineage`] decides each.
+pub(in crate::host) fn controlled_lineages(
+    host: &SharedHost,
+    lineage: Lineage,
+    owners: &std::collections::HashSet<Lineage>,
+) -> Result<std::collections::HashSet<Lineage>, String> {
+    let registry = registry(host)?;
+    let registry = registry.lock().unwrap_or_else(|p| p.into_inner());
+    let mut controlled = std::collections::HashSet::new();
+    for owner in owners {
+        if controls_lineage(&registry, lineage, *owner)? {
+            controlled.insert(*owner);
+        }
     }
+    Ok(controlled)
 }
 
 /// Refuses moving `pane` for an agent that does not control its session: its
 /// own session, a terminal it started, or the session or console of an
-/// agent it delegated to, as for terminal control. A pane that shows no
-/// session, such as a browser or editor, is never an agent's to move.
+/// agent it delegated to, as for terminal control. A browser pane is the
+/// agent's to move while it controls it, as `cagents browser close` would
+/// close it. Any other pane that shows no session, such as an editor, is
+/// never an agent's to move.
 pub(in crate::host) fn authorize_move(
     host: &SharedHost,
     mover: &Mover,
@@ -440,11 +519,39 @@ pub(in crate::host) fn authorize_move(
         crate::model::CardKind::Terminal(session) => Some(session.id),
         _ => None,
     };
-    let controlled = match session {
-        Some(terminal) => controls(host, *lineage, terminal)
+    let controlled = match (session, &pane.kind) {
+        (Some(terminal), _) => controls(host, *lineage, terminal)
             .map_err(internal)?
             .is_some(),
-        None => false,
+        (None, crate::model::CardKind::Browser(browser)) => {
+            let registry = registry(host).map_err(internal)?;
+            let registry = registry.lock().unwrap_or_else(|p| p.into_inner());
+            match registry.browser_owner(browser.id).map_err(internal)? {
+                Some(owner)
+                    if owner.pane == pane.id
+                        && controls_lineage(&registry, *lineage, owner.agent.lineage)
+                            .map_err(internal)? =>
+                {
+                    match owner.agent.control {
+                        crate::browser_agent::BrowserControl::Agent => true,
+                        crate::browser_agent::BrowserControl::Person => {
+                            return Err(denied(format!(
+                                "The person took over browser pane {}; leave it to them until they return it",
+                                browser.id
+                            )));
+                        }
+                        crate::browser_agent::BrowserControl::Ended => {
+                            return Err(denied(format!(
+                                "Browser pane {} is the person's now that the session that opened it closed",
+                                browser.id
+                            )));
+                        }
+                    }
+                }
+                _ => false,
+            }
+        }
+        (None, _) => false,
     };
     if controlled {
         return Ok(());
@@ -490,7 +597,7 @@ fn carries_foreign_peer_capability(
         && !own_peer_request(host, client_id, request)
 }
 
-fn acting_for(host: &SharedHost, client_id: ClientId) -> Option<Lineage> {
+pub(in crate::host) fn acting_for(host: &SharedHost, client_id: ClientId) -> Option<Lineage> {
     host.lock()
         .unwrap_or_else(|p| p.into_inner())
         .agent_clients
@@ -510,19 +617,26 @@ fn fresh(host: &SharedHost, session: &TerminalSession) -> Result<(), ProtocolErr
         ));
     }
     let registry = registry(host).map_err(internal)?;
-    if registry
-        .lock()
-        .unwrap_or_else(|p| p.into_inner())
-        .lineage_recorded(session.id)
-        .map_err(internal)?
-    {
-        return Err(ProtocolError::new(
-            ProtocolErrorCode::TerminalAlreadyExists,
-            format!("terminal {} was already used", session.id),
-            false,
-        ));
+    let registry = registry.lock().unwrap_or_else(|p| p.into_inner());
+    require_unused_id(&registry, session.id)
+}
+
+fn require_unused_id(
+    registry: &super::super::model::Registry,
+    terminal: TerminalId,
+) -> Result<(), ProtocolError> {
+    if registry.lineage_recorded(terminal).map_err(internal)? {
+        return Err(used_terminal_id(terminal));
     }
     Ok(())
+}
+
+pub(in crate::host) fn used_terminal_id(terminal: TerminalId) -> ProtocolError {
+    ProtocolError::new(
+        ProtocolErrorCode::TerminalAlreadyExists,
+        format!("terminal {terminal} was already used"),
+        false,
+    )
 }
 
 /// Why a lineage may change a terminal.
@@ -549,6 +663,18 @@ fn controls(
     let target = registry
         .session_lineage(terminal)?
         .unwrap_or(Lineage(terminal));
+    lineage_control(&registry, lineage, target, Some(terminal))
+}
+
+/// Whether `lineage` controls the sessions of `target`, and why, as for
+/// [`controls`]; `terminal`, when given, is the session asked about, which
+/// matches a delegated agent's session or console by ID too.
+fn lineage_control(
+    registry: &super::super::model::Registry,
+    lineage: Lineage,
+    target: Lineage,
+    terminal: Option<TerminalId>,
+) -> Result<Option<Control>, String> {
     if target == lineage || registry.terminal_owner(target)? == Some(lineage) {
         return Ok(Some(Control::Own));
     }
@@ -560,7 +686,7 @@ fn controls(
             .into_iter()
             .chain(agent.console.as_ref().map(|console| (console.id, true)));
         for (session, console) in sessions.collect::<Vec<_>>() {
-            if session == terminal
+            if Some(session) == terminal
                 || registry
                     .session_lineage(session)?
                     .unwrap_or(Lineage(session))

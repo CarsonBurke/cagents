@@ -2,6 +2,7 @@
 """Exercise the real smoke wrapper at its sandbox boundary; no host installs."""
 import json
 import fcntl
+import importlib.util
 import os
 from pathlib import Path
 import select
@@ -18,13 +19,21 @@ import unittest
 
 ROOT = Path(__file__).resolve().parents[1]
 BUILD = ROOT / "scripts/build-release-linux"
+BUILD_CACHE = ROOT / "scripts/release-build-cache"
 SMOKE = ROOT / "scripts/smoke-release-artifacts"
 PREPARE = ROOT / "scripts/prepare-release-smoke-rootfs"
 ENTRYPOINT = ROOT / "packaging/smoke-release-artifact"
+_custody_spec = importlib.util.spec_from_file_location("fixture_custody", ROOT / "tests/fixture_custody.py")
+fixture_custody = importlib.util.module_from_spec(_custody_spec)
+_custody_spec.loader.exec_module(fixture_custody)
 TMP_DIR = os.environ.get("TMPDIR", "/var/tmp")
 VERSION = "1.2.3"
+BUILD_CACHE_ID = (
+    "cagents-local-release-v1 ubuntu-22.04.5 amd64 rust-1.93.0 zig-0.17.1 "
+    "242cd8898b33ea806ef5f13b1076ed7c76f9f989d18384452f7166692438ff1a\n"
+)
 SMOKE_CACHE_ID = (
-    "cagents-release-smoke-v4 ubuntu-24.04.3 amd64 "
+    "cagents-release-smoke-v5 ubuntu-24.04.3 amd64 "
     "6bc2cde3930ad088b3bb46fa45279e96d25bc3810f209850ecbe4722711874f9\n"
 )
 # Bounds only a hang; a passing wait returns as soon as its event arrives.
@@ -36,6 +45,10 @@ ARTIFACTS = (
     f"cagents-browserless-{VERSION}-x86_64-unknown-linux-gnu.tar.gz",
     f"ceditor-{VERSION}-x86_64-unknown-linux-gnu.tar.gz",
 )
+APPIMAGE = f"cagents-{VERSION}-x86_64.AppImage"
+APPIMAGE_ALIAS = "cagents-x86_64.AppImage"
+EDITOR_ARTIFACTS = (ARTIFACTS[0], ARTIFACTS[2], ARTIFACTS[4], APPIMAGE)
+PAYLOAD_ARTIFACTS = (*ARTIFACTS[:4], APPIMAGE)
 
 
 class SmokeBoundary(unittest.TestCase):
@@ -56,7 +69,25 @@ class SmokeBoundary(unittest.TestCase):
             "if os.environ.get('SMOKE_CONTRACT_HANG'):\n"
             "    pathlib.Path(os.environ['SMOKE_CONTRACT_HANG'], str(os.getpid())).touch()\n"
             "    import time; time.sleep(600)\n"
-            "sys.exit(17 if sys.argv[-2]==os.environ.get('SMOKE_CONTRACT_FAIL_ARTIFACT') else 0)\n"
+            "artifact=sys.argv[-2]\n"
+            "bundled=sys.argv[sys.argv.index('CAGENTS_SMOKE_BUNDLED_EDITOR')+1]=='1'\n"
+            "scratch=next(sys.argv[i + 1] for i, arg in enumerate(sys.argv)\n"
+            "             if arg=='--bind' and sys.argv[i + 2]=='/tmp')\n"
+            f"has_editor=artifact=={ARTIFACTS[4]!r} or bundled and artifact in {EDITOR_ARTIFACTS!r}\n"
+            "if has_editor and artifact!=os.environ.get('SMOKE_CONTRACT_NO_DIGEST'):\n"
+            "    letter='b' if artifact==os.environ.get('SMOKE_CONTRACT_OTHER_EDITOR') else 'a'\n"
+            "    pathlib.Path(scratch, 'ceditor.sha256').write_text(letter*64+'\\n')\n"
+            f"if artifact in {PAYLOAD_ARTIFACTS!r} and artifact!=os.environ.get('SMOKE_CONTRACT_NO_PAYLOAD'):\n"
+            "    letter='b' if artifact.startswith('cagents-browserless') else 'a'\n"
+            "    daemon='c' if artifact==os.environ.get('SMOKE_CONTRACT_OTHER_DAEMON') else letter\n"
+            "    report=f'{letter * 64}  cagents\\n{letter * 64}  cagents-ui\\n{daemon * 64}  cagentsd\\n'\n"
+            "    if os.environ.get('SMOKE_CONTRACT_NO_DICTATE') not in ('all', artifact):\n"
+            "        helper='d' if artifact==os.environ.get('SMOKE_CONTRACT_OTHER_DICTATE') else letter\n"
+            "        report+=f'{helper * 64}  cagents-dictate\\n'\n"
+            "    if artifact==os.environ.get('SMOKE_CONTRACT_BAD_PAYLOAD'):\n"
+            "        report=report.replace('cagentsd\\n', 'cagents-ui\\n')\n"
+            "    pathlib.Path(scratch, 'payload.sha256').write_text(report)\n"
+            "sys.exit(17 if artifact==os.environ.get('SMOKE_CONTRACT_FAIL_ARTIFACT') else 0)\n"
         )
         boundary.chmod(0o755)
         downloader = self.bin / "curl"
@@ -77,6 +108,8 @@ class SmokeBoundary(unittest.TestCase):
             (self.dist / artifact).write_text("boundary fixture only\n")
         self.work = self.directory / "work"
         self.work.mkdir()
+        self.notes = self.directory / "notes.md"
+        self.notes.write_text("Fixture release notes\n")
         self.environment = os.environ.copy()
         self.environment.update(
             PATH=f"{self.bin}:{os.environ['PATH']}",
@@ -105,6 +138,46 @@ class SmokeBoundary(unittest.TestCase):
         self.assertEqual((self.base / "base-sentinel").read_text(), "untouched\n")
         self.assertFalse(self.network_calls.exists())
 
+    def test_appimage_requires_both_names_and_uses_private_nonroot_runtime(self):
+        command = ["--dist", str(self.dist), "--version", VERSION, "--rootfs", str(self.base), "--appimage"]
+        missing = self.invoke(arguments=command)
+        self.assertNotEqual(missing.returncode, 0)
+        self.assertIn(APPIMAGE, missing.stderr)
+        self.assertEqual(self.recorded(), [])
+        (self.dist / APPIMAGE).write_text("boundary fixture only\n")
+        missing_alias = self.invoke(arguments=command)
+        self.assertNotEqual(missing_alias.returncode, 0)
+        self.assertIn(APPIMAGE_ALIAS, missing_alias.stderr)
+        self.assertEqual(self.recorded(), [])
+        (self.dist / APPIMAGE_ALIAS).hardlink_to(self.dist / APPIMAGE)
+        result = self.invoke(arguments=command)
+        self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+        self.assertIn(f"Artifact smoke passed: {APPIMAGE}", result.stdout)
+        by_name = {arguments[-2]: arguments for arguments in self.recorded()}
+        self.assertEqual(set(by_name), {*ARTIFACTS, APPIMAGE})
+        arguments = by_name[APPIMAGE]
+        self.assertEqual(arguments[arguments.index("--uid") + 1], str(os.getuid()))
+        self.assertEqual(arguments[arguments.index("--gid") + 1], str(os.getgid()))
+        self.assertIn("/home/smoke", arguments)
+        self.assertIn("/run/fixture", arguments)
+        self.assertIn("/etc/passwd", arguments)
+        self.assertIn("/etc/group", arguments)
+        self.assertIn("--unshare-all", arguments)
+        self.assertIn("--clearenv", arguments)
+        self.assert_clean()
+
+    def test_appimage_alias_triggers_validation_even_without_appimage_flag(self):
+        (self.dist / APPIMAGE_ALIAS).write_text("stable fixture\n")
+        missing_image = self.invoke()
+        self.assertNotEqual(missing_image.returncode, 0)
+        self.assertIn(APPIMAGE, missing_image.stderr)
+        (self.dist / APPIMAGE).write_text("different versioned fixture\n")
+        mismatch = self.invoke()
+        self.assertNotEqual(mismatch.returncode, 0)
+        self.assertIn("AppImage alias differs", mismatch.stderr)
+        self.assertEqual(self.recorded(), [])
+        self.assert_clean()
+
     def test_an_interrupted_smoke_stops_every_run_before_removing_their_roots(self):
         running = self.directory / "running"
         running.mkdir()
@@ -117,7 +190,8 @@ class SmokeBoundary(unittest.TestCase):
             self.assertLess(time.monotonic(), deadline, "the smokes did not all start")
             time.sleep(0.05)
         smoke.send_signal(signal.SIGTERM)
-        self.assertNotEqual(smoke.wait(timeout=HANG_GUARD), 0)
+        _, stderr = smoke.communicate(timeout=HANG_GUARD)
+        self.assertNotEqual(smoke.returncode, 0, stderr)
         for pid in (int(path.name) for path in running.iterdir()):
             try:
                 os.kill(pid, 0)
@@ -162,6 +236,7 @@ class SmokeBoundary(unittest.TestCase):
             self.assertNotIn("SSH_AUTH_SOCK", forwarded)
             self.assertNotIn("CAGENTS_AGENT_CAPABILITY", forwarded)
             self.assertEqual(forwarded["XDG_RUNTIME_DIR"], "/run/fixture")
+            self.assertEqual(forwarded["CAGENTS_SMOKE_BUNDLED_EDITOR"], "1")
             self.assertEqual(arguments[-4:], ["/bin/bash", "/smoke", artifact, VERSION])
         self.assert_clean()
 
@@ -185,6 +260,74 @@ class SmokeBoundary(unittest.TestCase):
         self.assertNotEqual(result.returncode, 0)
         self.assertEqual(self.recorded(), [])
         self.assert_clean()
+
+    def test_missing_editor_digest_fails_the_release_smoke(self):
+        result = self.invoke(SMOKE_CONTRACT_NO_DIGEST=ARTIFACTS[2])
+        self.assertNotEqual(result.returncode, 0)
+        self.assertIn(f"{ARTIFACTS[2]} produced no valid editor digest", result.stderr)
+        self.assertNotIn(f"Artifact smoke passed: {ARTIFACTS[2]}\n", result.stdout)
+        self.assert_clean()
+
+    def test_missing_or_malformed_payload_digests_fail_the_release_smoke(self):
+        artifact = ARTIFACTS[0]
+        for fault in ("SMOKE_CONTRACT_NO_PAYLOAD", "SMOKE_CONTRACT_BAD_PAYLOAD"):
+            with self.subTest(fault=fault):
+                result = self.invoke(**{fault: artifact})
+                self.assertNotEqual(result.returncode, 0)
+                self.assertIn(f"{artifact} produced no valid payload digests", result.stderr)
+                self.assertNotIn(f"Artifact smoke passed: {artifact}\n", result.stdout)
+                self.assert_clean()
+
+    def test_portable_and_debian_packages_must_ship_the_same_daemon(self):
+        for debian, portable in zip(ARTIFACTS[:2], ARTIFACTS[2:4]):
+            with self.subTest(portable=portable):
+                result = self.invoke(SMOKE_CONTRACT_OTHER_DAEMON=portable)
+                self.assertNotEqual(result.returncode, 0)
+                self.assertIn(f"{portable} ships different executable bytes from {debian}", result.stderr)
+                self.assertNotIn(f"Artifact smoke passed: {portable}\n", result.stdout)
+                self.assert_clean()
+
+    def test_portable_and_debian_packages_must_agree_on_the_optional_dictation_helper(self):
+        debian, portable = ARTIFACTS[1], ARTIFACTS[3]
+        for fault in ("SMOKE_CONTRACT_OTHER_DICTATE", "SMOKE_CONTRACT_NO_DICTATE"):
+            with self.subTest(fault=fault):
+                result = self.invoke(**{fault: portable})
+                self.assertNotEqual(result.returncode, 0)
+                self.assertIn(f"{portable} ships different executable bytes from {debian}", result.stderr)
+                self.assert_clean()
+
+    def test_appimage_must_match_the_full_debian_payload(self):
+        (self.dist / APPIMAGE).write_text("boundary fixture only\n")
+        (self.dist / APPIMAGE_ALIAS).hardlink_to(self.dist / APPIMAGE)
+        for fault in ("SMOKE_CONTRACT_OTHER_DAEMON", "SMOKE_CONTRACT_NO_DICTATE"):
+            with self.subTest(fault=fault):
+                result = self.invoke(**{fault: APPIMAGE})
+                self.assertNotEqual(result.returncode, 0)
+                self.assertIn(f"{APPIMAGE} ships different executable bytes from {ARTIFACTS[0]}", result.stderr)
+                self.assertNotIn(f"Artifact smoke passed: {APPIMAGE}\n", result.stdout)
+                self.assert_clean()
+
+    def test_legacy_layout_smokes_all_artifacts_without_full_package_editor_digests(self):
+        result = self.invoke(arguments=["--dist", str(self.dist), "--version", VERSION,
+                                        "--rootfs", str(self.base), "--legacy-editor-layout"],
+                             SMOKE_CONTRACT_NO_DICTATE="all")
+        self.assertEqual(result.returncode, 0, result.stderr)
+        for artifact in ARTIFACTS:
+            self.assertIn(f"Artifact smoke passed: {artifact}\n", result.stdout)
+        for arguments in self.recorded():
+            self.assertEqual(arguments[arguments.index("CAGENTS_SMOKE_BUNDLED_EDITOR") + 1], "0")
+        self.assert_clean()
+
+    def test_same_version_editor_with_different_bytes_fails_the_release_smoke(self):
+        (self.dist / APPIMAGE).write_text("boundary fixture only\n")
+        (self.dist / APPIMAGE_ALIAS).hardlink_to(self.dist / APPIMAGE)
+        for artifact in EDITOR_ARTIFACTS[1:]:
+            with self.subTest(artifact=artifact):
+                result = self.invoke(SMOKE_CONTRACT_OTHER_EDITOR=artifact)
+                self.assertNotEqual(result.returncode, 0)
+                self.assertIn(f"{artifact} ships different editor bytes from {ARTIFACTS[0]}", result.stderr)
+                self.assertNotIn(f"Artifact smoke passed: {artifact}\n", result.stdout)
+                self.assert_clean()
 
     def test_wrong_distribution_rootfs_rejects_before_execution(self):
         for release in ('ID=debian\nVERSION_ID="24.04"\n', 'ID=ubuntu\nVERSION_ID="22.04"\n'):
@@ -222,7 +365,35 @@ class SmokeBoundary(unittest.TestCase):
         self.assertEqual(unexpected.read_text(), "preserve me\n")
         self.assertEqual(self.recorded(), [])
         unexpected.unlink()
-        for entry in (".lock", ".cagents-release-smoke-cache", "ubuntu-base.tar.gz"):
+        unrelated_lock = cache / ".lock"
+        unrelated_lock.write_text("unrelated lock data\n")
+        refused = self.invoke(PREPARE, ["--cache", str(cache)])
+        self.assertNotEqual(refused.returncode, 0)
+        self.assertIn("unmarked nonempty", refused.stderr)
+        self.assertEqual(unrelated_lock.read_text(), "unrelated lock data\n")
+        unrelated_lock.unlink()
+        unrelated_lock.touch(mode=0o600)
+        marker = cache / ".cagents-release-smoke-cache"
+        marker.touch(mode=0o600)
+        for name, contents in (("unrelated", b"keep"), (marker.name + ".pending", b"wrong identity")):
+            with self.subTest(name=name):
+                extra = cache / name
+                extra.touch(mode=0o600)
+                extra.write_bytes(contents)
+                if name.endswith(".pending"):
+                    with unrelated_lock.open("r+") as stream:
+                        fcntl.flock(stream, fcntl.LOCK_EX)
+                        blocked = self.invoke(PREPARE, ["--cache", str(cache)])
+                        self.assertIn("another preparation owns this cache", blocked.stderr)
+                refused = self.invoke(PREPARE, ["--cache", str(cache)])
+                self.assertNotEqual(refused.returncode, 0)
+                self.assertIn("unmarked nonempty", refused.stderr)
+                self.assertEqual(extra.read_bytes(), contents)
+                self.assertEqual(marker.read_bytes(), b"")
+                extra.unlink()
+        marker.unlink()
+        unrelated_lock.unlink()
+        for entry in (".lock", marker.name, marker.name + ".pending", "ubuntu-base.tar.gz"):
             with self.subTest(entry=entry):
                 link = cache / entry
                 link.symlink_to(self.base / "base-sentinel")
@@ -233,6 +404,70 @@ class SmokeBoundary(unittest.TestCase):
         self.assertNotEqual(self.invoke(PREPARE, ["--cache", str(cache)]).returncode, 0)
         self.assertEqual(self.recorded(), [])
         self.assertFalse(self.network_calls.exists())
+
+    def test_preparation_recovers_interrupted_first_cache_publication(self):
+        for leftover, contents in (
+            (None, b""),
+            (".cagents-release-smoke-cache", b""),
+            (".cagents-release-smoke-cache.pending", SMOKE_CACHE_ID[:18].encode()),
+        ):
+            with self.subTest(leftover=leftover):
+                cache = self.directory / (leftover or "lock-only")
+                cache.mkdir(mode=0o700)
+                lock = cache / ".lock"
+                lock.touch(mode=0o600)
+                marker = cache / ".cagents-release-smoke-cache"
+                if leftover is not None:
+                    pending = cache / leftover
+                    pending.touch(mode=0o600)
+                    pending.write_bytes(contents)
+                self.network_calls.unlink(missing_ok=True)
+                arguments = ["--cache", str(cache)]
+
+                with lock.open("r+") as stream:
+                    fcntl.flock(stream, fcntl.LOCK_EX)
+                    blocked = self.invoke(PREPARE, arguments)
+                    self.assertNotEqual(blocked.returncode, 0)
+                    self.assertIn("another preparation owns this cache", blocked.stderr)
+                    self.assertEqual(marker.exists(), leftover == marker.name)
+                    self.assertFalse(self.network_calls.exists())
+
+                resumed = self.invoke(PREPARE, arguments)
+                # The offline downloader records entry to the next stage and stops.
+                self.assertEqual(resumed.returncode, 99, resumed.stderr)
+                self.assertEqual(marker.read_text(), SMOKE_CACHE_ID)
+                self.assertFalse((cache / (marker.name + ".pending")).exists())
+                self.assertEqual(self.network_calls.read_text(), "unexpected network\n")
+                self.assertEqual(self.recorded(), [])
+
+    def test_preparation_observes_a_writer_publishing_during_the_prelock_scan(self):
+        cache = self.directory / "parallel-smoke-cache"
+        cache.mkdir(mode=0o700)
+        marker = cache / ".cagents-release-smoke-cache"
+        hook = self.directory / "publish-before-cache-glob.bash"
+        # Complete the existing writer at the deterministic pre-lock glob boundary.
+        hook.write_text(
+            'shopt() {\n'
+            '  if [[ $* == "-s nullglob dotglob" && ! -e $FIXTURE_MARKER ]]; then\n'
+            '    printf "%s\\n" "$FIXTURE_CACHE_ID" > "$FIXTURE_MARKER.pending"\n'
+            '    mv -- "$FIXTURE_MARKER.pending" "$FIXTURE_MARKER"\n'
+            '    mkdir -- "${FIXTURE_MARKER%/*}/rootfs"\n'
+            '  fi\n'
+            '  builtin shopt "$@"\n'
+            '}\n'
+        )
+        with (cache / ".lock").open("w") as lock:
+            os.fchmod(lock.fileno(), 0o600)
+            fcntl.flock(lock, fcntl.LOCK_EX)
+            blocked = self.invoke(
+                PREPARE, ["--cache", str(cache)], BASH_ENV=str(hook),
+                FIXTURE_MARKER=str(marker), FIXTURE_CACHE_ID=SMOKE_CACHE_ID.rstrip("\n"),
+            )
+        self.assertNotEqual(blocked.returncode, 0)
+        self.assertIn("another preparation owns this cache", blocked.stderr)
+        self.assertEqual(marker.read_text(), SMOKE_CACHE_ID)
+        self.assertFalse(self.network_calls.exists())
+        self.assertEqual(self.recorded(), [])
 
     def test_previous_runtime_cache_is_rejected_before_fetch_or_execution(self):
         cache = self.directory / "old-runtime-cache"
@@ -251,6 +486,7 @@ class SmokeBoundary(unittest.TestCase):
         result = self.invoke(PREPARE, ["--cache", str(cache)])
         self.assertNotEqual(result.returncode, 0)
         self.assertIn("cache marker does not match", result.stderr)
+        self.assertFalse((cache / ".lock").exists())
         self.assertEqual(marker.read_text(), old)
         self.assertEqual(provision_marker.read_text(), old)
         self.assertEqual(sentinel.read_text(), "preserve\n")
@@ -261,12 +497,12 @@ class SmokeBoundary(unittest.TestCase):
         smoke_cache = self.directory / "old-runtime-cache"
         smoke_cache.mkdir(mode=0o700)
         marker = smoke_cache / ".cagents-release-smoke-cache"
-        marker.write_text(SMOKE_CACHE_ID.replace("v4", "v3", 1))
+        marker.write_text(SMOKE_CACHE_ID.replace("v5", "v4", 1))
         build_cache = self.directory / "build-cache"
         output = self.directory / "release-output"
 
         result = self.invoke(
-            BUILD, ["--ref", "HEAD", "--output", str(output)],
+            BUILD, ["--ref", "HEAD", "--notes", str(self.notes), "--output", str(output)],
             CARGO_BUILD_JOBS="1",
             CAGENTS_RELEASE_CACHE=str(build_cache),
             CAGENTS_RELEASE_SMOKE_CACHE=str(smoke_cache),
@@ -277,6 +513,285 @@ class SmokeBoundary(unittest.TestCase):
         self.assertFalse(self.network_calls.exists())
         self.assertEqual(self.recorded(), [])
         self.assertEqual(list(output.iterdir()), [])
+
+    def build_cache(self):
+        cache = self.directory / "build-cache"
+        cache.mkdir(mode=0o700)
+        (cache / ".cagents-release-cache").write_text(BUILD_CACHE_ID)
+        self.environment.update(CAGENTS_RELEASE_CACHE=str(cache), CARGO_BUILD_JOBS="1")
+        return cache
+
+    def initialize_builder_cache(self, cache):
+        return subprocess.run(
+            ["bash", "-c", r"""
+                set -euo pipefail
+                fail() { printf '%s\n' "$*" >&2; exit 1; }
+                CACHE=$1
+                CALLER_UID=$(id -u)
+                source "$2"
+                open_release_cache
+                if flock -n "$CACHE/.lock" true; then
+                    fail 'builder cache lock was released during initialization'
+                fi
+            """, "builder-cache-fixture", str(cache), str(BUILD_CACHE)],
+            env=self.environment, capture_output=True, text=True, timeout=HANG_GUARD,
+        )
+
+    def test_builder_cache_recovers_interrupted_identity_publication(self):
+        for leftover, contents in (
+            (None, b""),
+            (".cagents-release-cache", b""),
+            (".cagents-release-cache.pending", BUILD_CACHE_ID[:18].encode()),
+        ):
+            with self.subTest(leftover=leftover):
+                cache = self.directory / (leftover or "builder-lock-only")
+                cache.mkdir(mode=0o700)
+                (cache / ".lock").touch(mode=0o600)
+                if leftover is not None:
+                    partial = cache / leftover
+                    partial.touch(mode=0o600)
+                    partial.write_bytes(contents)
+                result = self.initialize_builder_cache(cache)
+                self.assertEqual(result.returncode, 0, result.stderr)
+                self.assertEqual((cache / ".cagents-release-cache").read_text(), BUILD_CACHE_ID)
+                self.assertFalse((cache / ".cagents-release-cache.pending").exists())
+
+    def test_builder_cache_leaves_a_foreign_identity_untouched(self):
+        cache = self.directory / "foreign-builder-cache"
+        cache.mkdir(mode=0o700)
+        marker = cache / ".cagents-release-cache"
+        marker.write_bytes(b"unrecognized builder identity\n")
+        result = self.initialize_builder_cache(cache)
+        self.assertNotEqual(result.returncode, 0)
+        self.assertIn("cache marker does not match this builder", result.stderr)
+        self.assertEqual(list(cache.iterdir()), [marker])
+        self.assertEqual(marker.read_bytes(), b"unrecognized builder identity\n")
+
+    def test_historical_builder_cache_recovery_finishes_a_pending_identity(self):
+        cache = self.directory / "historical-builder-cache"
+        cache.mkdir(mode=0o700)
+        (cache / ".lock").touch(mode=0o600)
+        pending = cache / ".cagents-release-cache.pending"
+        pending.touch(mode=0o600)
+        pending.write_text(BUILD_CACHE_ID[:18])
+        result = self.invoke(BUILD_CACHE, [str(cache)])
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertEqual((cache / ".cagents-release-cache").read_text(), BUILD_CACHE_ID)
+        self.assertFalse(pending.exists())
+
+    def test_release_source_cache_checks_out_only_the_requested_tree(self):
+        cache = self.build_cache()
+        source = self.directory / "repository"
+        checkout = cache / "source"
+        checkout.mkdir()
+        source.mkdir()
+
+        def git(*args):
+            return subprocess.check_output(
+                ["git", "-C", str(source), "-c", "user.name=fixture",
+                 "-c", "user.email=fixture@example.invalid", *args],
+                text=True, timeout=HANG_GUARD,
+            ).strip()
+
+        def materialize(repository, destination, commit, **environment):
+            subprocess.run(
+                ["bash", "-ec", 'source "$1"; CACHE=$2 checkout_release_source "$3" "$4"',
+                 "checkout", str(ROOT / "scripts/release-build-cache"),
+                 str(destination), str(repository), commit],
+                env=os.environ | environment, check=True, timeout=HANG_GUARD,
+            )
+
+        git("init", "-q")
+        (source / "unchanged").write_text("shared file\n")
+        (source / "changed").write_text("before\n")
+        git("add", ".")
+        git("commit", "-qm", "first tree")
+        before = git("rev-parse", "HEAD")
+        (source / "changed").write_text("after\n")
+        git("commit", "-qam", "second tree")
+        after = git("rev-parse", "HEAD")
+
+        materialize(source, cache, after)
+        self.assertEqual((checkout / "changed").read_text(), "after\n")
+        self.assertFalse((checkout / ".git").exists())
+        exported_history = subprocess.check_output(
+            ["git", "--git-dir", str(cache / "source.git"), "rev-list", "--count", "HEAD"],
+            text=True, timeout=HANG_GUARD,
+        )
+        self.assertEqual(exported_history.strip(), "1")
+        unchanged = checkout / "unchanged"
+        unchanged_mtime = unchanged.stat().st_mtime_ns
+        (checkout / "untracked").write_text("left by the build\n")
+
+        # Git hooks can supply a temporary index with caller-owned staging.
+        caller_index = self.directory / "caller-index"
+        shutil.copyfile(source / ".git/index", caller_index)
+        staged = caller_index.read_bytes()
+        materialize(source, cache, before, GIT_INDEX_FILE=str(caller_index))
+        self.assertEqual(caller_index.read_bytes(), staged, "export overwrote the caller's index")
+        self.assertEqual((checkout / "changed").read_text(), "before\n")
+        self.assertEqual(unchanged.stat().st_mtime_ns, unchanged_mtime)
+        self.assertFalse((checkout / "untracked").exists())
+
+        shallow = self.directory / "shallow"
+        subprocess.run(
+            ["git", "clone", "-q", "--depth=1", source.as_uri(), str(shallow)],
+            check=True, timeout=HANG_GUARD,
+        )
+        shallow_cache = self.directory / "shallow-cache"
+        (shallow_cache / "source").mkdir(parents=True)
+        materialize(shallow, shallow_cache, after)
+        self.assertEqual((shallow_cache / "source/changed").read_text(), "after\n")
+
+    def test_release_rejects_shallow_history_for_automatic_notes(self):
+        self.build_cache()
+        git = self.bin / "git"
+        system_git = shlex.quote(shutil.which("git"))
+        git.write_text(
+            '#!/bin/sh\n'
+            'if [ "$3" = rev-parse ] && [ "$4" = --is-shallow-repository ]; then\n'
+            '    printf "true\\n"\n'
+            '    exit 0\n'
+            'fi\n'
+            f'exec {system_git} "$@"\n'
+        )
+        git.chmod(0o755)
+        output = self.directory / "out"
+        result = self.invoke(BUILD, ["--ref", "HEAD", "--output", str(output)])
+        self.assertNotEqual(result.returncode, 0)
+        self.assertIn("automatic release notes need full history", result.stderr)
+        self.assertFalse(output.exists())
+        self.assertFalse(self.network_calls.exists())
+        self.assertEqual(self.recorded(), [])
+
+    def test_release_builder_reclaims_only_recognized_scratch_in_its_marked_cache(self):
+        cache = self.build_cache()
+        abandoned = cache / "run.ABC123"
+        (abandoned / "build-tmp").mkdir(parents=True, mode=0o700)
+        abandoned.chmod(0o700)
+        (abandoned / "build-tmp/link").symlink_to(self.base, target_is_directory=True)
+        (cache / "run.DEF456").mkdir(mode=0o700)  # Interrupted just after mktemp.
+        unrelated = cache / "run.GHI789"
+        unrelated.mkdir(mode=0o700)
+        (unrelated / ".unknown").write_text("unrelated")
+        link = cache / "run.JKL012"
+        link.symlink_to(self.base, target_is_directory=True)
+        other = cache / "run.manual"
+        other.write_text("user data")
+        pinned = cache / "ubuntu-base.tar.gz"
+        pinned.write_text("pinned archive")
+        for directory in ("rootfs", "cargo", "target", "source", "source.git"):
+            (cache / directory).mkdir()
+        smoke_cache = self.directory / "wrong-smoke-cache"
+        smoke_cache.mkdir(mode=0o700)
+        (smoke_cache / ".cagents-release-smoke-cache").write_text("unexpected marker")
+        self.environment["CAGENTS_RELEASE_SMOKE_CACHE"] = str(smoke_cache)
+        published = self.directory / "published"
+        published.mkdir()
+        (published / "archive").write_text("verified asset")
+        command = ["--ref", "HEAD", "--notes", str(self.notes), "--output", str(self.directory / "out")]
+
+        with (cache / ".lock").open("w") as lock:
+            fcntl.flock(lock, fcntl.LOCK_EX)
+            result = self.invoke(BUILD, command)
+            self.assertIn("another release build", result.stderr)
+            self.assertTrue(abandoned.is_dir())
+        marker = cache / ".cagents-release-cache"
+        marker.write_text("other cache format")
+        self.assertIn("cache marker does not match this builder", self.invoke(BUILD, command).stderr)
+        self.assertTrue(abandoned.is_dir())
+        marker.write_text(BUILD_CACHE_ID)
+
+        result = self.invoke(BUILD, command)
+
+        self.assertIn("cache marker does not match this runtime", result.stderr)
+        self.assertFalse(abandoned.exists())
+        self.assertFalse((cache / "run.DEF456").exists())
+        self.assertEqual((unrelated / ".unknown").read_text(), "unrelated")
+        self.assertEqual(other.read_text(), "user data")
+        self.assertTrue(link.is_symlink())
+        self.assertEqual((self.base / "base-sentinel").read_text(), "untouched\n")
+        self.assertEqual(pinned.read_text(), "pinned archive")
+        for directory in ("rootfs", "cargo", "target", "source", "source.git"):
+            self.assertTrue((cache / directory).is_dir())
+        self.assertEqual((published / "archive").read_text(), "verified asset")
+        self.assertFalse(self.network_calls.exists())
+
+    def test_killed_build_group_keeps_cache_locked_while_sandbox_descendant_drains(self):
+        self.addCleanup(fixture_custody.settle)
+        cache = self.build_cache()
+        (cache / "ubuntu-base.tar.gz").touch()
+        (cache / "rootfs").mkdir()
+        smoke_cache = self.directory / "smoke-cache"
+        smoke_cache.mkdir(mode=0o700)
+        marker = smoke_cache / ".cagents-release-smoke-cache"
+        marker.write_text(SMOKE_CACHE_ID)
+        (smoke_cache / "ubuntu-base.tar.gz").touch()
+        (smoke_cache / "rootfs/opt").mkdir(parents=True)
+        (smoke_cache / "rootfs/opt/.cagents-release-smoke-provisioned-v5").write_text(SMOKE_CACHE_ID)
+        checksum = self.bin / "sha256sum"
+        checksum.write_text("#!/bin/sh\ncat >/dev/null\n")
+        checksum.chmod(0o755)
+        # Simulate a sandbox child that leaves the launcher's session and
+        # keeps using scratch after the launcher receives TERM. Neither
+        # process inherits the cache lock from the supervisor.
+        boundary = self.bin / "bwrap"
+        boundary.write_text(f"#!{sys.executable}\n" + r"""
+import fcntl
+import os
+from pathlib import Path
+import signal
+import sys
+
+scratch = Path(next(sys.argv[i - 1] for i, arg in enumerate(sys.argv) if arg == "/tmp"))
+if os.fork():
+    signal.pause()
+    sys.exit(1)
+os.setsid()
+assert not Path("/proc/self/fd/9").exists()
+lock = open(scratch.parent.parent / ".lock", "rb")
+
+def draining(*_):
+    try:
+        fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+    except BlockingIOError:
+        assert (scratch / "live").is_file()
+        print("locked through sandbox teardown", flush=True)
+        sys.exit(0)
+    print("cache unlocked before sandbox teardown", flush=True)
+    sys.exit(1)
+
+signal.signal(signal.SIGTERM, draining)
+(scratch / "live").touch()
+print("sandbox ready", flush=True)
+signal.pause()
+""")
+        self.environment["CAGENTS_RELEASE_SMOKE_CACHE"] = str(smoke_cache)
+        command = [str(BUILD), "--ref", "HEAD", "--notes", str(self.notes), "--output", str(self.directory / "out")]
+        with subprocess.Popen(command, env=self.environment, stdout=subprocess.PIPE,
+                              stderr=subprocess.STDOUT, text=True, start_new_session=True) as builder:
+            try:
+                deadline = time.monotonic() + HANG_GUARD
+                while not tuple(cache.glob("run.*/provision-tmp/live")):
+                    self.assertIsNone(builder.poll(), "builder exited before the sandbox started")
+                    self.assertLess(time.monotonic(), deadline, "sandbox did not start")
+                    time.sleep(0.05)
+                (scratch,) = cache.glob("run.*")
+                os.killpg(builder.pid, signal.SIGKILL)
+                output, _ = builder.communicate(timeout=HANG_GUARD)
+            finally:
+                if builder.poll() is None:
+                    os.killpg(builder.pid, signal.SIGKILL)
+        self.assertEqual(builder.returncode, -signal.SIGKILL, output)
+        self.assertIn("locked through sandbox teardown", output)
+        self.assertTrue(scratch.is_dir())
+        marker.write_text("wrong smoke cache marker")
+
+        result = self.invoke(BUILD, command[1:])
+
+        self.assertIn("cache marker does not match this runtime", result.stderr)
+        self.assertFalse(scratch.exists())
+        self.assertEqual(list((self.directory / "out").iterdir()), [])
 
     def test_preparation_respects_existing_cache_lock_before_fetching(self):
         cache = self.directory / "locked-cache"
@@ -401,12 +916,13 @@ class ShutdownOrdering(unittest.TestCase):
                 )
                 cli.chmod(0o755)
                 environment = os.environ | dict(
-                    PATH=f"{tools}:{os.environ['PATH']}", SMOKE_PID=str(daemon.pid), SMOKE_EPOCH=epoch,
+                    SMOKE_BIN=str(tools), SMOKE_PID=str(daemon.pid), SMOKE_EPOCH=epoch,
                     SMOKE_EXECUTABLE=executable, SMOKE_CLI=str(cli), SMOKE_SOCKET=str(endpoint),
                     SMOKE_OBSERVED=str(observed), SMOKE_PREMATURE=str(premature), SMOKE_MODE=mode,
                 )
+                # Prepend the probe after Bash startup, which can reorder PATH.
                 script = (
-                    'set -euo pipefail\npid=$SMOKE_PID\nstart=$SMOKE_EPOCH\n'
+                    'set -euo pipefail\nexport PATH="$SMOKE_BIN:$PATH"\npid=$SMOKE_PID\nstart=$SMOKE_EPOCH\n'
                     'daemon_executable=$SMOKE_EXECUTABLE\ndaemon_cli=$SMOKE_CLI\n'
                     'fail() { printf "%s\\n" "$*" >&2; exit 1; }\n'
                     + guard + shutdown.replace("/tmp/status", shlex.quote(str(directory / "status")))

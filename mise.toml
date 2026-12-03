@@ -5,25 +5,36 @@
 # compilation. See docs/development.md#tasks.
 
 [tools]
-zig = "0.15.2"
+zig = "0.17.1"
 
 # Each implementation graph is its own Cargo invocation. Cargo features are
 # package-wide, so no task combines `host` with `ui`. The host lane selects the
-# shared library and cagents-host, the daemon built on it. The UI lanes select
-# the cagents-ui package, which holds the application, and cagents-ui-kit, its
-# widgets and views; `ui` also selects the shared library, so one invocation
-# covers every package's targets in that graph.
+# shared library, cagents-chat-host, the daemon's native conversations,
+# cagents-terminal-host, its terminal worker, and
+# cagents-host, the daemon built on both. The UI lanes select
+# the cagents-ui package, which holds the application, cagents-ui-kit, its
+# widgets and views, cagents-ui-settings, the Settings pane, and
+# cagents-ui-transcript, the chat pane's rendering leaves; `ui` also selects the shared library, so one invocation covers every
+# package's targets in that graph.
 [vars]
-cli = "--locked --no-default-features"
-host = "--locked --no-default-features --package cagents --package cagents-host --features cagents/host"
-ui = "--locked --no-default-features --package cagents --package cagents-ui --package cagents-ui-kit --features cagents/ui"
+cli = "--locked --no-default-features --package cagents --package cagents-cli"
+host = "--locked --no-default-features --package cagents --package cagents-chat-host --package cagents-terminal-host --package cagents-git-watch --package cagents-source-control --package cagents-fixture-workspace --package cagents-window-store --package cagents-host --package ghostty-vt --features cagents/host"
+ui = "--locked --no-default-features --package cagents --package cagents-ui --package cagents-ui-accounts --package cagents-ui-composer --package cagents-ui-kit --package cagents-ui-settings --package cagents-ui-transcript --package cagents-git-watch --package cagents-source-control --package cagents-fixture-workspace --package cagents-window-store --features cagents/ui"
 # The integrated browser with its Wayland registry test server, which the
 # browser tests use, as main's build check selects it.
-browser = "--locked --no-default-features --package cagents-ui --package cagents-ui-kit --features cagents-ui/browser-protocol-fixture"
+browser = "--locked --no-default-features --package cagents-ui --package cagents-ui-accounts --package cagents-ui-composer --package cagents-ui-kit --package cagents-ui-settings --package cagents-ui-transcript --package cagents-git-watch --package cagents-source-control --package cagents-fixture-workspace --features cagents-ui/browser-protocol-fixture"
+accounts = "--locked --no-default-features --package cagents-ui-accounts"
+composer = "--locked --no-default-features --package cagents-ui-composer"
 editor = "--locked --package ceditor"
+settings = "--locked --no-default-features --package cagents-ui-settings"
+# The chat pane's rendering leaves alone, without the application above them,
+# as `scripts/test-lib ui-transcript --clippy` checks them once their tests pass.
+transcript = "--locked --no-default-features --package cagents-ui-transcript"
 # The dictation helper with its speech engine: onnxruntime, audio capture and
 # model downloads, which no other lane resolves.
 dictate = "--locked --no-default-features --package cagents-dictate --features engine"
+# The CEF browser host with Chromium's runtime, which no other lane resolves.
+cef = "--locked --no-default-features --package cagents-browser --features engine"
 
 # Usage specs. A lane task forwards Cargo arguments; naming any replaces the
 # default target selection, so `-- --lib terminal::` narrows a lane instead of
@@ -81,15 +92,34 @@ description = "Type-check and lint the control CLI lane"
 usage = 'arg "[cargo_args]..." var=#true double_dash="required" default="--all-targets" help="Cargo arguments, after --; they replace the default --all-targets"'
 run = 'eval "set -- $usage_cargo_args"; exec scripts/cargo-lane clippy {{vars.cli}} "$@"'
 
+# The default check also enables the opt-in test code that ordinary builds
+# leave out, so it keeps compiling: the Codex qualification here, behind the
+# host's `qualification` feature, and the UI's timing workloads, behind its
+# `measurements` feature.
 [tasks."check:host"]
 description = "Type-check and lint the terminal daemon lane: the daemon and the shared library it builds on"
 usage = 'arg "[cargo_args]..." var=#true double_dash="required" default="--all-targets" help="Cargo arguments, after --; they replace the default --all-targets"'
-run = 'eval "set -- $usage_cargo_args"; exec scripts/cargo-lane clippy {{vars.host}} "$@"'
+run = 'eval "set -- $usage_cargo_args"; case " $* " in *" --all-targets "*) set -- "$@" --features cagents-host/qualification ;; esac; exec scripts/cargo-lane clippy {{vars.host}} "$@"'
 
 [tasks."check:ui"]
 description = "Type-check and lint the browserless UI lane"
 usage = 'arg "[cargo_args]..." var=#true double_dash="required" default="--all-targets" help="Cargo arguments, after --; they replace the default --all-targets"'
-run = 'eval "set -- $usage_cargo_args"; exec scripts/cargo-lane clippy {{vars.ui}} "$@"'
+run = 'eval "set -- $usage_cargo_args"; case " $* " in *" --all-targets "*) set -- "$@" --features cagents-ui/measurements ;; esac; exec scripts/cargo-lane clippy {{vars.ui}} "$@"'
+
+[tasks."check:settings"]
+description = "Type-check and lint the Settings pane without building the application"
+usage = 'arg "[cargo_args]..." var=#true double_dash="required" default="--all-targets" help="Cargo arguments, after --; they replace the default --all-targets"'
+run = 'eval "set -- $usage_cargo_args"; exec scripts/cargo-lane clippy {{vars.settings}} "$@"'
+
+[tasks."check:accounts"]
+description = "Type-check and lint account usage and scheduling without the UI renderer"
+usage = 'arg "[cargo_args]..." var=#true double_dash="required" default="--all-targets" help="Cargo arguments, after --; they replace the default --all-targets"'
+run = 'eval "set -- $usage_cargo_args"; exec scripts/cargo-lane clippy {{vars.accounts}} "$@"'
+
+[tasks."check:composer"]
+description = "Type-check and lint the chat composer without building the application"
+usage = 'arg "[cargo_args]..." var=#true double_dash="required" default="--all-targets" help="Cargo arguments, after --; they replace the default --all-targets"'
+run = 'eval "set -- $usage_cargo_args"; exec scripts/cargo-lane clippy {{vars.composer}} "$@"'
 
 [tasks."check:browser"]
 description = "Type-check and lint the integrated-browser UI lane"
@@ -105,6 +135,11 @@ run = 'eval "set -- $usage_cargo_args"; exec scripts/cargo-lane clippy {{vars.ed
 description = "Type-check and lint the dictation helper lane"
 usage = 'arg "[cargo_args]..." var=#true double_dash="required" default="--all-targets" help="Cargo arguments, after --; they replace the default --all-targets"'
 run = 'eval "set -- $usage_cargo_args"; exec scripts/cargo-lane clippy {{vars.dictate}} "$@"'
+
+[tasks."check:cef"]
+description = "Type-check and lint the CEF browser host lane"
+usage = 'arg "[cargo_args]..." var=#true double_dash="required" default="--all-targets" help="Cargo arguments, after --; they replace the default --all-targets"'
+run = 'eval "set -- $usage_cargo_args"; exec scripts/cargo-lane clippy {{vars.cef}} "$@"'
 
 [tasks."check:macos:cli"]
 description = "Type-check and lint the control CLI lane for Apple Silicon macOS on the build host, without a Mac"
@@ -146,6 +181,10 @@ run = [
   "scripts/check-update-sources",
 ]
 
+[tasks."check:bundled"]
+description = "Check every bundled asset's current hash is the last its append-only list records"
+run = "scripts/check-bundled-assets"
+
 # Tests ----------------------------------------------------------------------
 # The gate builds each lane's tests in a slot and runs them afterwards under a
 # memory limit. HOST tests get their matched daemon helper automatically.
@@ -178,6 +217,14 @@ run = [
   'eval "set -- $usage_cargo_args"; case " $* " in *" --all-targets "*) ;; *) exec scripts/cargo-lane clippy {{vars.dictate}} --lib --bins --examples ;; esac',
 ]
 
+[tasks."test:cef"]
+description = "Test the CEF browser host lane"
+usage = 'arg "[cargo_args]..." var=#true double_dash="required" default="--all-targets" help="Cargo arguments, after --; they replace the default --all-targets"'
+run = [
+  'eval "set -- $usage_cargo_args"; exec scripts/cargo-lane test {{vars.cef}} "$@"',
+  'eval "set -- $usage_cargo_args"; case " $* " in *" --all-targets "*) ;; *) exec scripts/cargo-lane clippy {{vars.cef}} --lib --bins --examples ;; esac',
+]
+
 [tasks."test:ui"]
 description = "Test the browserless UI lane"
 usage = 'arg "[cargo_args]..." var=#true double_dash="required" default="--all-targets" help="Cargo arguments, after --; they replace the default --all-targets"'
@@ -203,15 +250,15 @@ description = "Build one lane's library tests once and run the named ones (see s
 run = "scripts/test-lib"
 
 [tasks."test:scripts"]
-description = "Verify and run the script contract suites CI runs (optionally one JOB [SHARD])"
+description = "Verify and run the script contract suites CI runs (optionally one GROUP, or a CI job's --units)"
 usage = '''
 flag "--verbose" help="Print every test and each tested file's digest, as CI's log does"
-arg "[job]" help="One job, such as tooling; default: every job unsharded, then the source job's suites"
-arg "[shard]" help="I/N shard of a sharded job"
+flag "--units <units>" help="A CI job's JSON list of [SUITE, \"I/N\"] units, as its log shows"
+arg "[group]" help="One group of suites, such as tooling; default: every group, then the source job's suites"
 '''
 run = [
   "/usr/bin/python3 -I -B scripts/script-contracts verify",
-  '/usr/bin/python3 -I -B scripts/script-contracts run ${usage_verbose:+--verbose} ${usage_job:+"$usage_job"} ${usage_shard:+"$usage_shard"}',
+  '/usr/bin/python3 -I -B scripts/script-contracts run ${usage_verbose:+--verbose} ${usage_units:+--units "$usage_units"} ${usage_group:+"$usage_group"}',
 ]
 
 # Formatting -----------------------------------------------------------------
@@ -226,9 +273,9 @@ run = "scripts/check-format"
 
 # What GitHub CI runs; none of it compiles Rust.
 [tasks.ci]
-description = "Run the checks GitHub CI runs: formatting, protocol contracts and script suites"
+description = "Run the checks GitHub CI runs: formatting, protocol contracts, bundled asset hashes and script suites"
 usage = 'arg "[unexpected]..." var=#true hide=#true'
-run = ['if [ -n "${usage_unexpected-}" ]; then echo "this task takes no arguments; pass them to one of the tasks it runs" >&2; exit 2; fi', { tasks = ["fmt:check", "check:protocol", "test:scripts"] }]
+run = ['if [ -n "${usage_unexpected-}" ]; then echo "this task takes no arguments; pass them to one of the tasks it runs" >&2; exit 2; fi', { tasks = ["fmt:check", "check:protocol", "check:bundled", "test:scripts"] }]
 
 # Mobile ---------------------------------------------------------------------
 # The Android app in mobile/ builds with Gradle on the build host, as Rust
@@ -244,6 +291,10 @@ run = 'exec scripts/gradle-remote -- :shared:jvmTest :androidApp:testDebugUnitTe
 [tasks."mobile:build"]
 description = "Build the Android app's debug APK on the build host (mobile/androidApp/build/outputs/apk/debug)"
 run = 'exec scripts/gradle-remote --fetch androidApp/build/outputs/apk/debug -- :androidApp:assembleDebug'
+
+[tasks."mobile:release"]
+description = "Package the Android APK on the build host from a Git ref with user-provisioned signing material"
+run = 'exec scripts/package-android build'
 
 [tasks."mobile:install"]
 description = "Build the minified preview APK on the build host and install it on the connected phone, over the debug build (set ANDROID_SERIAL to choose one)"

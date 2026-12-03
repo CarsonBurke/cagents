@@ -36,7 +36,7 @@ fn command() -> clap::Command {
         .arg(
             // Development fixtures only; see docs/fixture-workspace.md.
             clap::Arg::new("development-seed-workspace")
-                .long(cagents::fixture_workspace::SEED_FLAG.trim_start_matches("--"))
+                .long(cagents_fixture_workspace::SEED_FLAG.trim_start_matches("--"))
                 .value_name("PLAN")
                 .value_parser(clap::value_parser!(std::path::PathBuf))
                 .hide(true),
@@ -46,10 +46,12 @@ fn command() -> clap::Command {
 cagents::stamp_version!();
 
 fn main() -> std::process::ExitCode {
+    if let Some(code) = cagents::file_read::hook() {
+        return code;
+    }
     if let Some(result) = cagents_host::host::run_retained_actor_helper() {
         return match result {
-            // The startup owner treats this private status as proved teardown.
-            Ok(()) => std::process::ExitCode::from(73),
+            Ok(code) => code,
             Err(error) => {
                 eprintln!("cagents retained actor: {error}");
                 std::process::ExitCode::FAILURE
@@ -146,6 +148,12 @@ fn main() -> std::process::ExitCode {
     // whose answers and refusals belong on the caller's stderr, and before
     // admission, so a refused start is in the development log too.
     unsafe { cagents::instance::redirect_development_daemon_log() };
+    // A fixture's fixed device load must be well formed, or the daemon would
+    // have to show nothing, or this computer's own load, in its place.
+    if let Err(error) = cagents::device_stats::development_reading() {
+        eprintln!("cagentsd: {error}");
+        return std::process::ExitCode::FAILURE;
+    }
     // SAFETY: entry is still single-threaded; helper-only mode returned above.
     let admission = match unsafe {
         cagents_host::host::prepare_daemon_admission(
@@ -167,7 +175,8 @@ fn main() -> std::process::ExitCode {
     // on /dev/null, so without a durable sink a panic in the process that owns
     // every user PTY leaves nothing to diagnose, and `RUST_LOG` is inert.
     cagents::instance::install_panic_hook("cagentsd");
-    cagents::instance::install_tracing("cagentsd", "cagentsd=info,cagents=info,warn");
+    let _trace_writer =
+        cagents::diagnostics::install_daemon_tracing("cagentsd=info,cagents=info,warn");
     tracing::info!(version = cagents::version(), "starting cagentsd");
     match cagents_host::host::run(admission) {
         Ok(()) => {

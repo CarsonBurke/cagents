@@ -24,6 +24,11 @@ import time
 import tomllib
 import uuid
 
+sys.dont_write_bytecode = True
+from fixture_home import atomic_fixture_write, require_fixture_home
+import rehearse_update_carried as carried
+import rehearse_update_queued as queued
+
 
 def wait_native_lock(root, descriptors, parent_pid, queue=None):
     """Take one native slot on the caller's descriptors; see native_slots.py.
@@ -47,6 +52,7 @@ def wait_native_lock(root, descriptors, parent_pid, queue=None):
     try:
         for signum in (signal.SIGTERM,signal.SIGINT,signal.SIGHUP):
             previous[signum]=signal.signal(signum,interrupted)
+        started = time.monotonic()
         try:
             index=native_slots.acquire(queue,descriptors,None,cancelled)
         except native_slots.Cancelled:
@@ -54,6 +60,7 @@ def wait_native_lock(root, descriptors, parent_pid, queue=None):
         if stop.exists():
             return 75
         if queue is not None:
+            (root/'desktop/slot-wait-seconds').write_text(f'{time.monotonic()-started:.3f}\n')
             print(index)
         return 0
     finally:
@@ -61,6 +68,7 @@ def wait_native_lock(root, descriptors, parent_pid, queue=None):
             signal.signal(signum,handler)
 
 import native_slots
+from rehearse_update_driver import UNSUPPORTED, frame_key
 import rehearse_update_records as records
 
 
@@ -267,6 +275,54 @@ def process_identity(pid):
     except (OSError, IndexError):
         return None
     return None if fields[0] in ('Z','X') else (int(pid), int(fields[19]))
+
+
+REVIEW_START = re.compile(r'^Update cagents \S+ -> \S+$')
+REVIEW_INTERRUPTS = re.compile(r'^  Interrupted and resumed \(\d+\)')
+REVIEW_CHANGED = 'Update review changed:'
+# What a changed review says of an agent it will interrupt (src/update/review.rs).
+INTERRUPT_DETAIL = re.compile(r'^its current turn (?:will be interrupted|is interrupted|stops'
+                              r'|and (?:its )?(?:\d+ )?background tasks?\b.*\bstop)')
+# The ordinary review's question. Enter confirms it, as y and yes do
+# (review_answer in src/update.rs); the stop list's [y/N] is another question.
+REVIEW_YES = re.compile(r"^\[rehearsal prompt='[^']*\[Y/n\]' answer='(?:|[yY]|[yY][eE][sS])'\]$")
+
+
+def approved_in_advance(args):
+    return args.yes or any(flag == '--yes' or flag.startswith('--yes=') for flag in args.upgrade_arg)
+
+
+def interruptions_consented(transcript, *, approved=False):
+    """The agents an update's review said it would interrupt, when the review
+    was then confirmed (or approved in advance with APPROVED).
+
+    A review that changes while it is open is shown again as only its
+    changes, which revise what the next answer confirms. An agent is named by
+    the first part of its review label: for the seeded chats, its name.
+    """
+    # A yes the daemon refuses, because the review changed meanwhile, is
+    # followed by the changes and asked again: only the last yes to a review
+    # stands.
+    pending, listing, changes, confirmed = set(), False, False, None
+    for line in transcript.replace('\r', '').splitlines():
+        if REVIEW_START.match(line):
+            yield from confirmed or ()
+            pending, listing, changes, confirmed = set(), False, False, None
+        elif line == REVIEW_CHANGED:
+            listing, changes = False, True
+        elif REVIEW_INTERRUPTS.match(line):
+            listing = True
+        elif listing and line.startswith('    '):
+            pending.add(line.strip().split(' · ', 1)[0])
+        elif changes and line.startswith('  ') and not line.startswith('   ') and ': ' in line:
+            label, detail = line[2:].split(': ', 1)
+            name = label.split(' · ', 1)[0]
+            (pending.add if INTERRUPT_DETAIL.match(detail) else pending.discard)(name)
+        else:
+            listing = False
+            if REVIEW_YES.match(line.strip()):
+                confirmed, changes = sorted(pending), False
+    yield from confirmed if confirmed is not None else sorted(pending) if approved else ()
 
 
 def daemon_owner(root):
@@ -726,10 +782,41 @@ def visible_phrase(text, phrase):
     return False
 
 
-def selected_chat(root, slot, card_id, channel_id, expected, required_thread=None):
-    """Read the exact saved selection; visible labels grant no identity."""
+def window_store(root, slot):
     data = Path(root)/'home/.local/share/cagents'
-    database = data/'sessions.sqlite3' if slot == 'main' else data/'windows'/slot/'sessions.sqlite3'
+    return data/'sessions.sqlite3' if slot == 'main' else data/'windows'/slot/'sessions.sqlite3'
+
+
+def focused_card_in_channel(root, slot, card_id, channel_id):
+    with closing(sqlite3.connect(window_store(root, slot).as_uri()+'?mode=ro', uri=True, timeout=1)) as db:
+        active = db.execute(
+            'SELECT m.value FROM cards c JOIN workspaces w ON c.workspace_id=w.workspace_id '
+            "JOIN metadata m ON m.key='workspace:'||w.workspace_id||':navigation:active_thread' "
+            'WHERE c.card_id=? AND c.card_id=w.focused_card_id AND c.existence_json=?',
+            (card_id, '"open"')).fetchone()
+    return active is not None and json.loads(active[0])==channel_id
+
+
+def shared_chat_descriptor(root, card_id, channel_id):
+    database = Path(root)/'home/.local/share/cagents/workspace-model.sqlite3'
+    try:
+        with closing(sqlite3.connect(database.as_uri()+'?mode=ro', uri=True, timeout=1)) as db:
+            row = db.execute(
+                'SELECT p.descriptor FROM panes p JOIN view_scopes s ON s.id=p.scope '
+                "WHERE p.id=? AND s.channel=? AND p.kind='chat' AND p.descriptor_format=1",
+                (card_id,channel_id)).fetchone()
+    except sqlite3.Error:
+        return None
+    if row:
+        descriptor = json.loads(row[0])
+        if isinstance(descriptor,dict) and descriptor.pop('kind',None)=='chat':
+            return descriptor
+    return None
+
+
+def selected_chat(root, slot, card_id, channel_id, expected, required_thread=None, *, source_version=None):
+    """Read the exact saved selection; visible labels grant no identity."""
+    database = window_store(root, slot)
     with closing(sqlite3.connect(database.as_uri()+'?mode=ro', uri=True, timeout=1)) as connection:
         connection.execute('PRAGMA query_only=ON')
         connection.execute('BEGIN')
@@ -742,9 +829,27 @@ def selected_chat(root, slot, card_id, channel_id, expected, required_thread=Non
         descriptor = json.loads(row[2])
         active = connection.execute('SELECT value FROM metadata WHERE key=?',
             [f'workspace:{row[0]}:navigation:active_thread']).fetchone()
+        if not active or json.loads(active[0]) != channel_id:
+            return None
         launch = descriptor.get('launch', {})
         proof = expected.get('proof')
         thread = launch.get('session_id')
+        thread_source = database.name
+        # The 0.2.4 and 0.2.7 source builds, local builds of 0.2.7 included
+        # (main at 9b007edb25 still does it), can save a window copy before
+        # Codex names the thread. The shared pane must independently match
+        # daemon status for that exact card and channel before we fill the
+        # missing ID.
+        expected_thread = expected['launch'].get('session_id')
+        codex = expected['launch'].get('provider') == 'Codex'
+        if required_thread is not None and codex and expected_thread != required_thread:
+            return None
+        release = source_version.split('+',1)[0] if source_version else None
+        if release in ('0.2.4', '0.2.7') and thread is None and codex and expected_thread:
+            shared = shared_chat_descriptor(root,card_id,channel_id)
+            if shared and records.as_printed(shared,expected)==expected:
+                thread = launch['session_id'] = expected_thread
+                thread_source = 'workspace-model.sqlite3'
         # The store keeps the launch environment a newer CLI leaves out.
         bound = copy.deepcopy(records.as_printed(descriptor, expected))
         if expected.get('launch',{}).get('session_id') is None:
@@ -759,11 +864,33 @@ def selected_chat(root, slot, card_id, channel_id, expected, required_thread=Non
                 or (expected['launch'].get('session_id') is not None
                     and thread != expected['launch']['session_id'])
                 or (required_thread is not None and thread != required_thread)
-                or bound != expected
-                or not active or json.loads(active[0]) != channel_id):
+                or bound != expected):
             return None
         return {'database':str(database), 'workspace':row[0], 'card':card_id,
-                'channel':channel_id, 'session':descriptor}
+                'channel':channel_id, 'session':descriptor, 'thread_source':thread_source}
+
+
+def verify_codex_resume(before, after, source, restored):
+    """Require provider acknowledgement of the exact thread after the update starts."""
+    thread = source['launch']['session_id']
+    socket = restored['owned_codex_listener']['socket']
+    fixture = str(Path(after['root'])/'libexec/codex/rehearsal-codex.py')
+    listeners = [row['pid'] for row in after['processes'] if fixture in row['argv']
+                 and f'unix://{socket}' in row['argv'] and row['state'] not in ('Z','X')]
+    if len(listeners) != 1:
+        raise RuntimeError('the restored Codex chat has no uniquely identified provider listener')
+    previous = before['fixture_events']
+    observed = after['fixture_events']
+    if observed[:len(previous)] != previous:
+        raise RuntimeError('Codex provider evidence was replaced or truncated')
+    started = after['target']['started']
+    requests = [row for row in observed[len(previous):] if row.get('event') == 'request'
+                and row.get('pid') == listeners[0] and row.get('socket') == socket and row['time'] >= started]
+    if any(row['method'] == 'thread/start' for row in requests):
+        raise RuntimeError('the update started a new Codex thread for the seeded chat')
+    if not any(row['method'] == 'thread/resume' and row.get('thread_id') == thread
+               and row.get('parent') is True and row.get('errors') == [] for row in requests):
+        raise RuntimeError(f'the provider did not confirm resuming the original Codex thread {thread}')
 
 
 def refusal_preserved_processes(records):
@@ -791,28 +918,32 @@ def expected_refusal(root, kind, old_version):
                      for side in ('before','after')]
     errors = refusal_preserved_processes(root/'records')
     status = json.loads((root/'home/.local/share/cagents-install/.update/status.json').read_text())
-    phase = 'Failed' if kind=='interrupt' else 'Cancelled'
+    phase = 'Cancelled' if kind=='cancel' else 'Failed'
     if status.get('phase') != phase:
         errors.append(f'expected {phase}, saw {status.get("phase")}')
     target = after.get('target',{})
     if status.get('version') != target.get('version'):
         errors.append('refusal did not belong to the requested target')
-    if kind=='interrupt' and 'did not stop in time; nothing was changed' not in status.get('message',''):
+    message = status.get('message','')
+    if kind=='interrupt' and 'did not stop in time; nothing was changed' not in message:
         errors.append('update did not report the interruption settlement bound')
+    if kind=='window-startup' and 'could not present its first window frame' not in message:
+        errors.append('update did not report the candidate first-frame failure')
     current = root/'home/.local/share/cagents-install/current'
     staged = root/'staged-candidate.json'
     if staged.exists():
-        # The installer's --stage-only already selected the candidate as current
-        # and recorded the running owner; a refusal must leave both as staged.
+        # Some installers record a deferred owner on the selected stage.
+        # Others leave the previous build selected until the worker commits.
         binding = json.loads(staged.read_text())
         if str(current.resolve()) != binding['current']:
             errors.append('refusal changed the installed current version')
-        try:
-            owner = json.loads((current.resolve()/'.deferred-owner.json').read_text())
-        except (OSError, ValueError):
-            owner = {}
-        if owner.get('owner_version') != old_version:
-            errors.append('refusal lost the deferred owner of the running service')
+        elif current.resolve().name != old_version:
+            try:
+                owner = json.loads((current.resolve()/'.deferred-owner.json').read_text())
+            except (OSError, ValueError):
+                owner = {}
+            if owner.get('owner_version') != old_version:
+                errors.append('refusal lost the deferred owner of the running service')
     elif current.resolve().name != old_version:
         errors.append('refusal changed the installed current version')
     executable = str(root/'home/.local/share/cagents-install/versions'/old_version/'bin/cagentsd')
@@ -832,9 +963,9 @@ def expected_refusal(root, kind, old_version):
     started, finished = target.get('started',0), target.get('finished',0)
     events = [row for row in after.get('fixture_events',[]) if row.get('time',0)>=started]
     interrupts = [row for row in events if row.get('event')=='request' and row.get('method')=='turn/interrupt']
-    if kind=='cancel':
+    if kind in ('cancel','window-startup'):
         if interrupts:
-            errors.append('review cancellation sent an interrupt request')
+            errors.append(f'{kind} refusal sent an interrupt request')
     else:
         parents = [row for row in interrupts if row.get('parent') is True and row.get('errors')==[]]
         if not parents or not 25 <= finished-min(row['time'] for row in parents) <= 40:
@@ -853,8 +984,52 @@ class Rehearsal:
         self.errors = []
         self.notes = []
         self.shown_updated = []
+        self.fast_native = True
+
+    def require_fixture_state(self):
+        require_fixture_home('HOME', self.root/'home')
+        require_fixture_home('CLAUDE_CONFIG_DIR', self.root/'home/.claude')
+        require_fixture_home('CODEX_HOME', self.root/'home/.codex')
 
     def call(self, *args, timeout=90, check=True):
+        if self.fast_native and args == ('drive', '--json', 'observe'):
+            result = self.try_native_observation('observe', timeout=timeout)
+            if result is not None:
+                return 0, result[0]
+        if self.fast_native and args[:2] == ('drive', 'hover') and args[3:] == ('--settle', '0'):
+            result = self.try_native_observation('move', args[2], timeout=timeout)
+            if result is not None:
+                return 0, result[0]
+        return self.run_step(*args, timeout=timeout, check=check)
+
+    def try_native_observation(self, command, *arguments, timeout=30):
+        code, output = self.run_step('__native-observe', command, *arguments,
+                                     timeout=timeout, check=False)
+        if code == 0:
+            try:
+                payload = json.loads(output)
+                if command == 'observe':
+                    window = payload['window']
+                    if (isinstance(window, dict) and isinstance(window['id'], int)
+                            and isinstance(window['focused'], bool) and isinstance(payload['runs'], list)):
+                        return output, payload
+                elif command == 'move' and payload is True:
+                    return output, payload
+                elif command == 'header-hover':
+                    if payload is None:
+                        return output, payload
+                    key = payload['frame_key']
+                    if isinstance(key, str) and (isinstance(payload.get('runs'), list)
+                            or ('runs' not in payload and key in arguments[3:])):
+                        return output, payload
+            except (KeyError, TypeError, ValueError):
+                pass
+        self.fast_native = False
+        if code != UNSUPPORTED:
+            self.notes.append('the native observation helper failed; resumed command-line observations')
+        return None
+
+    def run_step(self, *args, timeout, check):
         start = time.monotonic()
         try:
             result = subprocess.run([self.shell, '--root', str(self.root), *map(str, args)],
@@ -870,12 +1045,12 @@ class Rehearsal:
             raise RuntimeError(f'{args}: exit {code}: {output[-1500:]}')
         return code, output
 
-    def cli(self, *args, project=None, check=True):
+    def cli(self, *args, project=None, check=True, timeout=90):
         command = ['env', 'cagents', '--json', *args]
         if project:
             command = ['env', 'sh', '-c', 'cd "$1"; shift; exec cagents --json "$@"', 'sh',
                        str(self.root/'home/src'/project), *args]
-        code, output = self.call(*command, check=check)
+        code, output = self.call(*command, check=check, timeout=timeout)
         try:
             data = json.loads(output)
         except ValueError:
@@ -895,7 +1070,35 @@ class Rehearsal:
             raise ValueError(f'agent {agent_id} is closed')
         return record
 
-    def end_provider(self, name):
+    def session_rows(self):
+        """Return valid inventory, keeping a failed lookup distinct from an empty list."""
+        code, listing = self.cli('--no-start','sessions','--all',check=False)
+        data = listing.get('data') if isinstance(listing,dict) and listing.get('ok') is not False else None
+        rows = data.get('sessions') if isinstance(data,dict) else None
+        if code or not isinstance(rows,list) or not all(
+                isinstance(row,dict) and isinstance(row.get('id'),str) and row['id'] for row in rows):
+            return None
+        if len({row['id'] for row in rows})!=len(rows):
+            return None
+        return rows
+
+    def verify_seeded_chat(self, entry, channel_id):
+        # The first prompt can already supply the channel's displayed title.
+        # Seed evidence binds the agent, session and channel independently.
+        agent_id = entry['response'].get('data',{}).get('agent',{}).get('id')
+        deadline = time.monotonic()+30
+        while agent_id and channel_id and time.monotonic()<deadline:
+            matches = [row for row in self.session_rows() or [] if row.get('agent')==agent_id]
+            if matches:
+                if len(matches)==1 and matches[0].get('channel')==channel_id:
+                    entry['seeded_chat'] = matches[0]
+                    return
+                entry['seed_observed'] = matches
+                break
+            time.sleep(.1)
+        self.errors.append(f'{entry["state"]}: did not verify the seeded conversation in its channel')
+
+    def end_provider(self, name, agent_id):
         """Kill the named Codex chat's provider after its first turn, as a crash would.
 
         The daemon then holds a conversation whose provider already stopped with
@@ -904,54 +1107,71 @@ class Rehearsal:
         """
         import signal
         entry = {'state':'ended-provider','name':name,'exit':1}
+        if not agent_id:
+            self.errors.append(f'{name}: the seeded agent was not identified')
+            return entry
         fixture = self.root/'codex-fixture.json'
         pause = json.loads(fixture.read_text()).get('pause',0) if fixture.exists() else 0
         deadline = time.monotonic()+pause+60
-        def row():
-            _, listing = self.cli('sessions','--all',check=False)
-            agents = [a for a in self.listed_agents(start=True) if a['name']==name]
-            rows = [r for r in listing.get('data',{}).get('sessions',[])
-                    if len(agents)==1 and r.get('agent')==agents[0]['id']]
-            return rows[0] if len(rows)==1 else None
         while True:
-            chat = row()
+            rows = [row for row in self.session_rows() or [] if row.get('agent')==agent_id]
+            chat = rows[0] if len(rows)==1 else None
             # Its first turn is done and its provider sits idle on a recorded thread.
-            if chat and chat.get('state')=='idle' and chat.get('run_state')=='succeeded':
+            if (chat and chat.get('id') and chat.get('run')
+                    and str(chat.get('state')).lower()=='idle' and str(chat.get('run_state')).lower()=='succeeded'):
                 break
             if time.monotonic() >= deadline:
                 self.errors.append(f'{name}: its first turn never finished, so its provider was not ended')
                 entry['chat'] = chat
                 return entry
             time.sleep(.5)
-        entry['agent_id'], entry['chat_id'], entry['before'] = chat['agent'], chat['id'], chat
+        entry['agent_id'], entry['chat_id'], entry['before'] = agent_id, chat['id'], chat
         try:
             record = json.loads((self.root/'rt/cagents/native-holders'/f'{chat["id"]}.json').read_text())
+            if record['terminal']!=chat['id']:
+                raise ValueError('native holder belongs to a different chat')
+            identities = [(record[role]['pid'],record[role]['start']) for role in ('holder','root')]
             for role in ('holder','root'):
                 process = record[role]
                 proc = Path(f'/proc/{process["pid"]}')
                 env = proc.joinpath('environ').read_bytes().split(b'\0')
-                stat = proc.joinpath('stat').read_text().rsplit(')',1)[1].split()
-                if f'HOME={self.root}/home'.encode() not in env or int(stat[19]) != process['start']:
+                if f'HOME={self.root}/home'.encode() not in env or process_identity(process['pid'])!=(process['pid'],process['start']):
                     raise ValueError(f'{role} {process["pid"]} is not this chat\'s provider process')
+            if os.getpgid(record['root']['pid'])!=record['root']['pid']:
+                raise ValueError('provider does not lead its own process group')
             # The provider's whole process group, then its holder, as a crash leaves them.
-            os.killpg(os.getpgid(record['root']['pid']), signal.SIGKILL)
+            os.killpg(record['root']['pid'], signal.SIGKILL)
             os.kill(record['holder']['pid'], signal.SIGKILL)
             entry['killed_pids'] = [record['root']['pid'], record['holder']['pid']]
-        except (OSError,ValueError,KeyError) as error:
+            entry['killed_identities'] = identities
+        except (OSError,ValueError,KeyError,TypeError) as error:
             self.errors.append(f'{name}: could not end its provider: {error}')
             return entry
         deadline = time.monotonic()+30
         while time.monotonic() < deadline:
-            chat = row()
-            if chat and chat.get('state')!='idle':
-                break
+            rows = self.session_rows()
+            if rows is not None:
+                matched = [row for row in rows if row.get('id')==chat['id'] or row.get('agent')==agent_id]
+                entry['after'] = matched[0] if len(matched)==1 else None
+                exited = (len(matched)==1 and matched[0].get('id')==chat['id']
+                          and matched[0].get('agent')==agent_id and str(matched[0].get('state')).lower()=='exited')
+                if (not matched or exited) and all(process_identity(pid)!=(pid,start) for pid,start in identities):
+                    code, status = self.cli('--no-start','agent','status',agent_id,check=False)
+                    entry['verified_status'] = status
+                    try:
+                        agent = records.agent_record(status)
+                    except ValueError:
+                        agent = {}
+                    owner = agent.get('agent',{})
+                    session = owner.get('session')
+                    bound = session.get('Chat') if isinstance(session,dict) else None
+                    if (code==0 and owner.get('id')==agent_id and owner.get('name')==name and not owner.get('closed')
+                            and isinstance(bound,dict) and bound.get('id')==chat['id'] and agent.get('run')==chat['run']
+                            and str(agent.get('state')).lower()=='succeeded'):
+                        entry['exit'] = 0
+                        return entry
             time.sleep(.5)
-        entry['after'] = chat
-        _, entry['verified_status'] = self.cli('agent','status',entry['agent_id'],check=False)
-        if not chat or chat.get('state')=='idle':
-            self.errors.append(f'{name}: the daemon never reported its provider stopped')
-        else:
-            entry['exit'] = 0
+        self.errors.append(f'{name}: could not verify the original provider stopped and its agent was preserved')
         return entry
 
     def listed_agents(self, *, start=False):
@@ -974,6 +1194,169 @@ class Rehearsal:
                     result[0]==2 or 'rehearse-update: case-invalid:' in result[1]):
                 raise RuntimeError('case-invalid: required review failed; this is not an expected refusal')
             return result
+
+    def open_handoff_terminal(self):
+        window = self.mapped()['main']
+        self.call('wm', 'action', 'focus-window', '--id', window['id'])
+        known = {entry['card'] for entry in terminal_cards(self.root)}
+        self.call('drive', 'key', terminal_shortcut(self.root)['chord'], timeout=30)
+        deadline = time.monotonic()+30
+        while time.monotonic()<deadline:
+            try:
+                selected = [row for row in terminal_cards(self.root)
+                            if row['focused'] and row['card'] not in known]
+            except sqlite3.Error:
+                selected = []
+            if len(selected)==1:
+                return selected[0]
+            time.sleep(.2)
+        raise RuntimeError('handoff fixture did not open a focused native terminal')
+
+    def probe_handoff_terminal(self, window, original, label):
+        deadline = time.monotonic()+20
+        while True:
+            try:
+                current = next((row for row in terminal_cards(self.root)
+                                if row['focused'] and row['card']==original['card']
+                                and row['terminal_id']==original['terminal_id']),None)
+            except sqlite3.Error:
+                current = None
+            if current is not None:
+                code, status = self.cli('--no-start','terminal','show',original['terminal_id'],
+                                        check=False,timeout=10)
+                data = status.get('data',{})
+                session = data.get('terminal',{}).get('session',{})
+                proof = data.get('proof')
+                if (not code and isinstance(proof,dict)
+                        and terminal_live_proof(session.get('continuity'))==proof):
+                    break
+            if time.monotonic()>=deadline:
+                raise RuntimeError(f'the {label} terminal pane did not attach to the original live terminal')
+            time.sleep(.2)
+        self.call('wm','action','focus-window','--id',window['id'])
+        if label!='before':
+            # The daemon can answer terminal show while the window is still
+            # attaching. Wait for the window to render the original shell.
+            deadline = time.monotonic()+25
+            while True:
+                observation = self.observe_focused_window(window)
+                words = ' '.join(run.get('text','') for run in observation['runs']) if observation else ''
+                if visible_phrase(words,'Workspace before terminal response'):
+                    break
+                if time.monotonic()>=deadline:
+                    self.call('shot',f'{label}-terminal-input-unavailable',timeout=30,check=False)
+                    raise RuntimeError(f'the {label} native terminal did not render its original output')
+                time.sleep(.2)
+        token = f'Workspace {label} terminal response'
+        receipt = self.root/'logs'/f'{label}-terminal.txt'
+        probe = terminal_probe_command(session, token, receipt)
+        self.call('drive','type',probe['command'],timeout=30)
+        self.call('drive','key','Return',timeout=30)
+        deadline = time.monotonic()+20
+        while time.monotonic()<deadline:
+            if receipt.exists():
+                line = receipt.read_text().strip()
+                result = re.fullmatch(re.escape(token)+r' pid=([1-9][0-9]*)',line)
+                if result:
+                    self.cli('--no-start','terminal','wait',original['terminal_id'],
+                             '--text',line,'--timeout','10')
+                    self.call('shot',f'{label}-terminal',timeout=30)
+                    return int(result[1])
+            time.sleep(.2)
+        self.call('shot',f'{label}-terminal-input-unavailable',timeout=30,check=False)
+        raise RuntimeError(f'the {label} native terminal did not execute its input')
+
+    def probe_handoff_chat(self, window, original, label):
+        if not focused_card_in_channel(self.root,'second',original['card'],original['channel']):
+            raise RuntimeError('native Claude pane selection changed during handoff')
+        prompt = f'Workspace {label} prompt {uuid.uuid4().hex}'
+        reply = f'Workspace {label} Claude response'
+        with atomic_fixture_write('CLAUDE_CONFIG_DIR',self.root/'home/.claude/fixture-reply.md') as stream:
+            stream.write(reply+'\n')
+        deadline = time.monotonic()+12
+        while True:
+            observation = self.observe_window(window)
+            runs = observation['runs'] if observation else ()
+            candidates = [run['ref'] for run in runs if run.get('enabled',True)
+                          and re.match(r'^(?:message|send a message)\b',run.get('text','').casefold())]
+            if len(candidates)==1:
+                break
+            if time.monotonic()>=deadline:
+                if observation:
+                    self.save_observed_shot(f'{label}-chat-input-unavailable',observation)
+                raise RuntimeError(f'expected one visible Claude composer {label}, found {len(candidates)}')
+            time.sleep(.2)
+        self.call('drive','click','--stale-ok',candidates[0],timeout=30)
+        self.call('drive','type',prompt,timeout=30)
+        self.call('drive','key','ctrl+Return',timeout=30)
+        deadline = time.monotonic()+25
+        while time.monotonic()<deadline:
+            starts = queued.starts(queued.turn_log(self.root),prompt)
+            observation = self.observe_focused_window(window)
+            text = ' '.join(run.get('text','') for run in observation['runs']) if observation else ''
+            if len(starts)==1 and visible_phrase(text,reply):
+                self.save_observed_shot(f'{label}-chat',observation)
+                return starts[0]
+        raise RuntimeError(f'no matching native Claude reply appeared {label}')
+
+    def verify_locked_handoff(self, fault, version, code, census, chat, terminal, shell_pid, holder):
+        fault.wait_for_sqlite_lock(10)
+        status, _ = update_status(self.root)
+        if not code or code==124 or (status or {}).get('phase')!='Failed':
+            raise RuntimeError('locked update did not leave its readiness unresolved')
+        bin_dir = self.root/'home/.local/share/cagents-install/versions'/version/'bin'
+        outcome = self.root/'logs/workspace-recovery.json'
+        def verify():
+            exit_code,_ = self.call('env',bin_dir/'cagents','--no-start','daemon',
+                                    'verify-update-census','--census',census,'--outcome',outcome,
+                                    timeout=30,check=False)
+            return exit_code,json.loads(outcome.read_text())
+        locked_code, locked = verify()
+        detail = locked['outcome'].get('detail','')
+        if not locked_code or 'reopening the shared workspace' not in detail:
+            raise RuntimeError(f'the locked candidate did not report its unavailable workspace: {detail}')
+        owner = daemon_owner(self.root)
+        if owner != (fault.evidence['successor_pid'],fault.evidence['successor_start_ticks']):
+            raise RuntimeError('the locked workspace is not serving on the activated standby')
+        windows = self.wait_windows(['main','second'],version=version)
+        errors = []
+        def probe_windows(label):
+            try:
+                if self.probe_handoff_terminal(windows['main'],terminal,label)!=shell_pid:
+                    raise RuntimeError(f'{label} workspace input ran in a different shell')
+            except Exception as error:
+                errors.append(str(error))
+            try:
+                return self.probe_handoff_chat(windows['second'],chat,label)
+            except Exception as error:
+                errors.append(str(error))
+                return None
+        locked_turn = probe_windows('locked')
+        still_locked_code, _ = verify()
+        if not still_locked_code:
+            raise RuntimeError('workspace unexpectedly reopened before its lock was released')
+        fault.release_sqlite_lock()
+        deadline = time.monotonic()+30
+        while True:
+            resumed_code, resumed = verify()
+            if not resumed_code and resumed['outcome']['state']=='usable':
+                break
+            if time.monotonic()>=deadline:
+                raise RuntimeError('the selected daemon did not reopen the workspace after unlock')
+            time.sleep(.25)
+        if owner!=daemon_owner(self.root):
+            raise RuntimeError('the daemon changed while reopening the workspace')
+        unlocked_turn = probe_windows('unlocked')
+        holder_path = self.root/'rt/cagents/native-holders'/f'{chat["session"]["id"]}.json'
+        if json.loads(holder_path.read_text())!=holder:
+            raise RuntimeError('workspace reopen changed the retained Claude holder')
+        (self.root/'logs/workspace-handoff.json').write_text(json.dumps({
+            'locked':locked,'unlocked':resumed,'shell_pid':shell_pid,'chat_holder':holder,
+            'locked_turn':locked_turn,'unlocked_turn':unlocked_turn,'daemon':owner,'errors':errors,
+        },indent=2)+'\n')
+        if errors:
+            raise RuntimeError('\n'.join(errors))
+        self.notes.append('The original terminal and retained Claude returned native input and output during and after the workspace lock.')
 
     def wait_natural_idle(self, pause):
         """Observe normal completion of the original private parent without interrupting it."""
@@ -1133,18 +1516,161 @@ class Rehearsal:
                 raise RuntimeError(f'observe selected the wrong window for {slot}')
             observed[slot] = evidence
             if shots:
-                self.call('shot', f'{shots}-{slot}', timeout=45)
+                self.save_observed_shot(f'{shots}-{slot}', evidence)
         Path(output).write_text(json.dumps(observed, indent=2, sort_keys=True)+'\n')
         return observed
+
+    def save_observed_shot(self, name, observation):
+        self.call('shot', name, '--frame', observation['frame'], timeout=45)
+
+    def park_pointer(self, *, check=True):
+        # The following observation has its own settle check. There is no
+        # tooltip to read at this position.
+        self.call('drive', 'hover', '850,750', '--settle', '0', timeout=30, check=check)
 
     def observe_window(self, window):
         """Focuses WINDOW and observes its text, or None if another was observed."""
         self.call('wm', 'action', 'focus-window', '--id', window['id'])
-        _, text = self.call('drive', '--json', 'observe', timeout=30)
+        return self.observe_focused_window(window)
+
+    def observe_focused_window(self, window, *, with_text=True):
+        args = () if with_text else ('--no-text',)
+        _, text = self.call('drive', '--json', 'observe', *args, timeout=30)
         observation = json.loads(text)
-        return observation if observation['window']['id'] == window['id'] else None
+        observed = observation['window']
+        return observation if observed['id'] == window['id'] and observed.get('focused') else None
+
+    def verify_bundled_ceditor(self, version):
+        """Launch through the installed command and check the window and matched service."""
+        root, prefix, selected = private_candidate(self.root, version)
+        if (prefix/'current').resolve(strict=True) != selected:
+            raise RuntimeError(f'Ceditor rehearsal requires {version} to be the selected installation')
+        bin_dir = selected/'bin'
+        public = root/'home/.local/bin'
+        cli = (public/'cagents').resolve(strict=True)
+        if cli != bin_dir/'cagents':
+            raise RuntimeError('the public Cagents command does not select the matched CLI')
+        for name in ('cagents', 'ceditor'):
+            _, reported = self.call('env', public/name, '--version', timeout=20)
+            if reported.splitlines() != [f'{name} {version}']:
+                raise RuntimeError(f'the public {name} command does not report {version}')
+        owner = daemon_owner(root)
+        if owner is None:
+            raise RuntimeError('no serving daemon before launching bundled Ceditor')
+
+        self.call('ceditor', 'start-installed', timeout=90)
+        window = self.mapped().get('ceditor')
+        observation = self.observe_window(window) if window else None
+        if not observation or observation.get('painted') is not True:
+            raise RuntimeError('the bundled Ceditor window was not observed on the desktop')
+        editor = Path(f'/proc/{window["pid"]}/exe').readlink()
+        if editor != bin_dir/'ceditor':
+            raise RuntimeError(f'the public Ceditor launcher opened {editor}, outside the selected build')
+        _, serving = self.cli('--no-start', 'daemon', 'status')
+        data = serving.get('data', {})
+        daemon = Path(f'/proc/{owner[0]}/exe').readlink()
+        if (daemon_owner(root) != owner or daemon != bin_dir/'cagentsd'
+                or data.get('running') is not True or data.get('daemon_version') != version):
+            raise RuntimeError(f'bundled Ceditor did not leave the matched {version} daemon serving')
+
+        self.save_observed_shot('after-ceditor', observation)
+        evidence = {'version': version, 'cli_executable': str(cli), 'ceditor_executable': str(editor),
+                    'daemon_executable': str(daemon), 'daemon_identity': owner, 'window': observation}
+        output = root/'records/after/bundled-ceditor.json'
+        output.write_text(json.dumps(evidence, indent=2, sort_keys=True)+'\n')
+        self.notes.append(f'bundled Ceditor {version} opened with its matched CLI and serving daemon: {output}')
 
     HEADER = {'row': 21, 'step': 24, 'span': 420, 'right': 120}
+
+    @staticmethod
+    def image_key(path):
+        if not isinstance(path, str) or not path:
+            return None
+        try:
+            from PIL import Image
+            with Image.open(path) as image:
+                return frame_key(image)
+        except (ImportError, OSError, TypeError):
+            return None
+
+    def ocr_frame_key(self, observation):
+        # An accessibility observation can change even when pixels don't.
+        if observation.get('source') == 'ocr':
+            return observation.get('frame_key') or self.image_key(observation.get('frame'))
+        return None
+
+    def header_positions(self, observation, step, span, right):
+        width = observation['window']['size'][0]
+        return range(width-right, max(width-right-span, 0), -step)
+
+    @staticmethod
+    def blank_header_positions(observation, row, positions):
+        """Find positions with no painted control in a full-size Cagents header."""
+        window, output = observation['window'], observation.get('output', {})
+        if (window.get('app_id') != 'dev.cagents.Cagents' or observation.get('painted') is not True
+                or output.get('scale') != 1 or window.get('size') != [output.get('width'), output.get('height')]):
+            return set()
+        try:
+            from PIL import Image
+            with Image.open(observation['frame']) as image:
+                if image.mode != 'RGB' or image.size != tuple(window['size']):
+                    return set()
+                # The settled update and notices controls always paint a
+                # centered icon in a 30 px target (ui_controls::IconButton).
+                # A uniform rectangle covering that target and its neighbors
+                # cannot contain either control. Other layouts use the scan.
+                return {x for x in positions if 32 <= x < image.width-32
+                        and 15 <= row < image.height-15
+                        and all(low == high for low, high in
+                                image.crop((x-32, row-15, x+33, row+16)).getextrema())}
+        except (ImportError, KeyError, OSError, TypeError):
+            return set()
+
+    def header_observations(self, window, observation, row, positions):
+        """Move over every header position, reusing OCR for identical frames."""
+        key = self.ocr_frame_key(observation) if self.fast_native else None
+        known = {key: observation} if key is not None else {}
+        for x in positions:
+            result = (self.try_native_observation('header-hover', window['id'], x, row, *known)
+                      if known and self.fast_native else None)
+            if result is None:
+                self.call('drive', 'hover', f'{x},{row}', timeout=30)
+                observation = self.observe_focused_window(window)
+            else:
+                _, observation = result
+                if observation is not None and 'runs' not in observation:
+                    yield x, known[observation['frame_key']]
+                    continue
+            if observation is None:
+                yield x, None
+                return
+            # Opening a notices popover can overwrite the driver's frame
+            # before the caller requests the next header position.
+            if self.fast_native and (key := self.ocr_frame_key(observation)) is not None:
+                known[key] = observation
+            else:
+                known.clear()
+            yield x, observation
+
+    def settled_header_observations(self, window, observation, row, positions):
+        # A missing accessibility tree is normal for older installed builds.
+        # Where one answers, keep observing it at every position.
+        deferred = (self.blank_header_positions(observation, row, positions)
+                    if observation.get('source') == 'ocr' else set())
+        if len(deferred) == len(positions):
+            # A real header also paints its other toolbar controls.
+            deferred.clear()
+        yield from self.header_observations(window, observation, row, (x for x in positions if x not in deferred))
+        if not deferred:
+            return
+        self.park_pointer()
+        final = self.observe_focused_window(window)
+        if final is None:
+            yield None, None
+        elif final.get('source') != 'ocr' or self.blank_header_positions(final, row, deferred) != deferred:
+            # Revisit the skipped positions when controls change or the
+            # accessibility tree supplies current labels.
+            yield from self.header_observations(window, final, row, (x for x in positions if x in deferred))
 
     def header_offers_update(self, version):
         """Before an in-app update, finds the main window's update control by
@@ -1153,22 +1679,22 @@ class Rehearsal:
         window = self.mapped()['main']
         observation = self.observe_window(window)
         if observation is not None:
-            width = observation['window']['size'][0]
-            first = width-self.HEADER['right']
-            for x in range(first, max(first-self.HEADER['span'], 0), -self.HEADER['step']):
-                self.call('drive', 'hover', f'{x},{self.HEADER["row"]}', timeout=30)
-                observation = self.observe_window(window)
-                words = ' '.join(run.get('text','') for run in (observation or {}).get('runs',[]))
+            row = self.HEADER['row']
+            positions = self.header_positions(observation, self.HEADER['step'], self.HEADER['span'], self.HEADER['right'])
+            for _, observation in self.header_observations(window, observation, row, positions):
+                if observation is None:
+                    break
+                words = ' '.join(run.get('text','') for run in observation.get('runs',[]))
                 if visible_phrase(words, 'Update to') and version in words:
-                    self.call('drive', 'hover', '850,750', timeout=30, check=False)
+                    self.park_pointer(check=False)
                     return words
-        self.call('drive', 'hover', '850,750', timeout=30, check=False)
+        self.park_pointer(check=False)
         self.errors.append(f'the header scan found no control offering {version} before the update, '
                            'so finding no failure there afterwards would prove nothing')
         return None
 
     def inspect_header(self, slot, window, *, row=HEADER['row'], step=HEADER['step'], span=HEADER['span'],
-                       right=HEADER['right'], shot='after-update-header', any_error=True):
+                       right=HEADER['right'], shot='after-update-header', any_error=True, painted_icons=False):
         """Hovers each place a control can sit in WINDOW's header, right to
         left from just before the window controls, and reads what it says.
 
@@ -1181,11 +1707,10 @@ class Rehearsal:
         if observation is None:
             return evidence
         evidence['observed'] = True
-        width = observation['window']['size'][0]
         seen = set()
-        for x in range(width-right, max(width-right-span, 0), -step):
-            self.call('drive', 'hover', f'{x},{row}', timeout=30)
-            observation = self.observe_window(window)
+        positions = self.header_positions(observation, step, span, right)
+        scan = self.settled_header_observations if painted_icons else self.header_observations
+        for x, observation in scan(window, observation, row, positions):
             if observation is None:
                 evidence['observed'] = False
                 break
@@ -1196,14 +1721,14 @@ class Rehearsal:
             seen.add(problem)
             control = {'x': x, 'problem': problem, 'words': words}
             if problem.startswith('Application'):
-                self.call('drive', 'click', f'{x},{row}', timeout=30)
+                self.call('drive', 'click', f'{x},{row}', '--settle', '0', timeout=30)
                 # Away from the control, its tooltip goes and only an open
                 # popover still shows the heading; it must open and then close.
-                self.call('drive', 'hover', '850,750', timeout=30)
+                self.park_pointer()
                 opened = self.observe_window(window)
                 popover = ' '.join(run.get('text','') for run in (opened or {}).get('runs',[]))
                 control['popover'] = popover
-                self.call('drive', 'key', 'Escape', timeout=30)
+                self.call('drive', 'key', 'Escape', '--settle', '0', timeout=30)
                 closed = self.observe_window(window)
                 after = ' '.join(run.get('text','') for run in (closed or {}).get('runs',[]))
                 if (opened is None or closed is None or not visible_phrase(popover, 'Application notices')
@@ -1214,7 +1739,7 @@ class Rehearsal:
                 evidence['updated'] = evidence['updated'] or bool(shown_update_outcome(
                     {slot: {'runs': [{'text': popover}]}}, self.update_version)[1])
             evidence['controls'].append(control)
-        self.call('drive', 'hover', '850,750', timeout=30, check=False)
+        self.park_pointer(check=False)
         self.call('shot', f'{shot}-{slot}', timeout=45, check=False)
         return evidence
 
@@ -1242,6 +1767,14 @@ class Rehearsal:
         stays until dismissed; the success confirmation lasts six seconds,
         so it is recorded when seen but not required. Watching goes on until
         the worker's job is terminal and SETTLE seconds have passed.
+
+        This watch cannot be expected to see that confirmation, so its absence
+        is no evidence. A reopened window records it as the job turns
+        Complete, as a notice whose text is painted only in the notices
+        popover or tooltip. Its six seconds count down while the window is
+        focused, and every round here focuses each window in turn to read it.
+        The popovers are opened only once the job has settled, by which time
+        the rounds have spent each window's six seconds.
         """
         self.update_version = version
         output = self.root/f'records/after/{name}.json'
@@ -1285,10 +1818,16 @@ class Rehearsal:
         if not failed:
             # Neither the update control's label nor the notices are on the
             # screen until hovered or opened, so read each header control.
+            # These released builds bundle both centered glyphs. Leave older
+            # theme-dependent icons and incomplete updates to the full scan.
+            version_match = re.fullmatch(r'0\.2\.(\d+)(?:[+-][\w.+-]+)?', version)
+            painted_icons = (version_match is not None and int(version_match[1]) >= 3
+                             and not update_completed(self.root, version))
             for slot, window in sorted(self.mapped().items()):
                 if slot == 'ceditor':
                     continue
-                headers[slot] = self.inspect_header(slot, window, shot=f'after-{name}-header', any_error=any_error)
+                headers[slot] = self.inspect_header(slot, window, shot=f'after-{name}-header', any_error=any_error,
+                                                    painted_icons=painted_icons)
                 problem = next((row for row in headers[slot]['controls'] if row['problem']), None)
                 if problem:
                     failed[slot] = problem['problem']
@@ -1367,7 +1906,36 @@ class Rehearsal:
                            'output':json.dumps({'phases':phases,'failed':failed,'updated':updated,
                                                 'daemon':[owner,successor],'windows':closed})})
 
-    def capture_chats(self, side, *, baseline='before'):
+    def focus_seeded_card(self, slot, window, title, card_id, channel_id):
+        self.call('wm','action','focus-window','--id',window['id'])
+        # The published app debounces navigation saves for one second.
+        for persistence_wait in (3,3,15):
+            observation = self.observe_focused_window(window)
+            if observation is None:
+                raise RuntimeError(f'channel navigation selected the wrong window for {slot}')
+            reference = sidebar_channel_ref(observation,title)
+            code, output = self.call('drive','click','--stale-ok',reference,'--settle','0',timeout=30,check=False)
+            if code:
+                if 'no such reference' in output:
+                    continue
+                raise RuntimeError(f'channel click for {slot} failed: {output[-1500:]}')
+            self.park_pointer()
+            # A row can move between OCR and the click. Give persistence time
+            # to record the selected card before locating the row again.
+            settle = time.monotonic()+persistence_wait
+            while True:
+                try:
+                    if focused_card_in_channel(self.root,slot,card_id,channel_id):
+                        return True
+                except (sqlite3.Error, OSError):
+                    pass
+                if time.monotonic()>=settle:
+                    break
+                if self.observe_focused_window(window,with_text=False) is None:
+                    raise RuntimeError(f'channel navigation lost focus for {slot}')
+        return False
+
+    def capture_chats(self, side, *, baseline='before', source_version=None):
         """Exercise the seeded chats themselves, preserving UUID-bound evidence."""
         seeds = json.loads((self.root/'seeds.json').read_text())['items']
         targets = [item for item in seeds if item['state'] in ('named-chat','codex-chat')]
@@ -1401,25 +1969,22 @@ class Rehearsal:
             for slot, window in sorted(windows.items()):
                 if slot not in ('main','second'):
                     continue
-                self.call('wm','action','focus-window','--id',window['id'])
-                _, navigation = self.call('drive','--json','observe',timeout=30)
-                navigation = json.loads(navigation)
-                if navigation['window']['id'] != window['id']:
-                    raise RuntimeError(f'chat navigation selected the wrong window for {slot}')
-                reference = sidebar_channel_ref(navigation,title)
-                self.call('drive','click','--stale-ok',reference,timeout=30)
-                # Keep hover labels away from subsequent navigation and shots.
-                self.call('drive','hover','850,750',timeout=30)
-                required_thread = None
+                if not self.focus_seeded_card(slot,window,title,original['id'],channel_id):
+                    self.call('shot',f'{side}-{provider}-{slot}-selection-failed',timeout=45,check=False)
+                    raise RuntimeError(f'{slot} did not focus exact seeded {provider} card {original["id"]}')
+                previous = None
                 if side != 'before':
                     previous = next(view for view in originals
                                     if view['agent']==original['id'] and view['slot']==slot)
-                    required_thread = previous['selection']['session']['launch']['session_id']
+                original_session = previous['selection']['session'] if previous else None
+                required_thread = original_session['launch']['session_id'] if original_session else None
                 _, status = self.cli('--no-start','agent','status',original['id'])
                 actual_agent = status['data']['agent']
                 actual = status['data']['agent']['session']['Chat']
                 if actual['id'] != chat['id'] or actual['launch']['provider'] != chat['launch']['provider']:
                     raise RuntimeError('opening a seeded chat allocated a different session')
+                if original_session and actual['id'] != original_session['id']:
+                    raise RuntimeError('the restored card changed its original chat session')
                 expected = actual
                 projection = None
                 if snapshots:
@@ -1431,7 +1996,8 @@ class Rehearsal:
                 selected = None
                 while time.monotonic()<deadline:
                     try:
-                        selected = selected_chat(self.root,slot,original['id'],channel_id,expected,required_thread)
+                        selected = selected_chat(self.root,slot,original['id'],channel_id,expected,required_thread,
+                                                 source_version=source_version)
                     except (sqlite3.Error, OSError):
                         selected = None
                     if selected:
@@ -1447,16 +2013,21 @@ class Rehearsal:
                 _, status = self.cli('--no-start','agent','status',original['id'])
                 settled = status['data']['agent']['session']['Chat']
                 if (settled['id'] != actual['id'] or settled.get('proof') != actual.get('proof')
+                        or (provider == 'codex' and required_thread is not None and projection is None
+                            and settled['launch'].get('session_id') != required_thread)
                         or (projection is not None and status['data']['agent'] != actual_agent)
-                        or selected_chat(self.root,slot,original['id'],channel_id,expected,required_thread) is None):
+                        or selected_chat(self.root,slot,original['id'],channel_id,expected,required_thread,
+                                         source_version=source_version) is None):
                     raise RuntimeError('seeded chat ownership or thread changed during native capture')
-                _, observed = self.call('drive','--json','observe',timeout=30)
+                # The store proves the exact selection. Retain the painted
+                # window itself as evidence without recognizing its text again.
+                _, observed = self.call('drive','--json','observe','--no-text',timeout=30)
                 observation = json.loads(observed)
                 if (observation['window']['id'] != window['id'] or not observation.get('painted')
                         or observation['window'].get('focused') is False):
                     raise RuntimeError(f'chat observation selected the wrong window for {slot}')
                 shot = f'{side}-{provider}-{slot}'
-                self.call('shot',shot,timeout=45)
+                self.save_observed_shot(shot, observation)
                 evidence.append({'provider':provider,'slot':slot,'agent':original['id'],
                                  'selection':selected,'navigation_label':title,
                                  'observation':observation,'shot':f'shots/{shot}.webp'})
@@ -1510,15 +2081,9 @@ class Rehearsal:
         for slot, window in sorted(self.mapped().items()):
             if slot not in ('main','second'):
                 continue
-            self.call('wm','action','focus-window','--id',window['id'])
-            _, text = self.call('drive','--json','observe',timeout=30)
-            observation = json.loads(text)
-            if observation['window']['id'] != window['id']:
-                raise RuntimeError('console navigation selected another window')
-            self.call('drive','click','--stale-ok',sidebar_channel_ref(observation,title),timeout=30)
-            self.call('drive','hover','850,750',timeout=30)
-            data = self.root/'home/.local/share/cagents'
-            database = data/'sessions.sqlite3' if slot=='main' else data/'windows'/slot/'sessions.sqlite3'
+            if not self.focus_seeded_card(slot,window,title,agent['id'],channel_id):
+                raise RuntimeError(f'{slot} did not select the original console pane')
+            database = window_store(self.root, slot)
             deadline = time.monotonic()+15
             selected = None
             while time.monotonic()<deadline:
@@ -1541,13 +2106,13 @@ class Rehearsal:
                 time.sleep(.1)
             if not selected:
                 raise RuntimeError(f'{slot} did not select the original console pane')
-            _, text = self.call('drive','--json','observe',timeout=30)
+            _, text = self.call('drive','--json','observe','--no-text',timeout=30)
             observed = json.loads(text)
             if (observed['window']['id'] != window['id'] or not observed.get('painted')
                     or observed['window'].get('focused') is False):
                 raise RuntimeError('console capture did not show the focused native window')
             shot = f'{side}-console-{slot}'
-            self.call('shot',shot,timeout=45)
+            self.save_observed_shot(shot, observed)
             views.append({'slot':slot,'selection':selected,'observation':observed,
                           'shot':f'shots/{shot}.webp'})
         if len(views)!=2:
@@ -1555,15 +2120,54 @@ class Rehearsal:
         result = {'agent':agent['id'],'terminal':console['id'],'run':status['run'],'state':status['state'],'views':views}
         (self.root/f'ui-console-{side}.json').write_text(json.dumps(result,indent=2,sort_keys=True)+'\n')
 
-    def watch_checkpoint(self):
+    def watch_checkpoint(self, on_drain=None):
+        """Record the checkpoint's and the update's phases as they change.
+
+        ON_DRAIN runs, in its own thread, the first time the update is seen
+        waiting for turns to finish. Who holds the daemon lock is recorded
+        too, so queued work can be placed before or after the handover.
+        """
         import hashlib
         import threading
         self.checkpoint_stop = threading.Event()
         self.checkpoint_observations = []
+        self.update_phases = []
+        self.daemon_owners = []
+        self.drain_threads = []
+        def watch_owner():
+            now = time.time()
+            identity = daemon_owner(self.root)
+            pid = identity[0] if identity else None
+            current = self.daemon_owners[-1] if self.daemon_owners else None
+            if current and (current['pid'],current['start_ticks']) == (pid,identity[1] if identity else None):
+                current['last_seen'] = now
+                return
+            try:
+                executable = os.readlink(f'/proc/{pid}/exe') if pid else None
+            except OSError:
+                executable = None
+            self.daemon_owners.append({'pid':pid,'start_ticks':identity[1] if identity else None,
+                                       'executable':executable,'first_seen':now,'last_seen':now})
+        def watch_status():
+            status = self.root/'home/.local/share/cagents-install/.update/status.json'
+            try:
+                phase = json.loads(status.read_bytes())['phase']
+            except FileNotFoundError:
+                phase = 'absent'
+            except (OSError,ValueError,KeyError,TypeError):
+                return
+            if not self.update_phases or self.update_phases[-1]['phase']!=phase:
+                self.update_phases.append({'time':time.time(),'phase':phase})
+                if phase=='WaitingForIdle' and on_drain and not self.drain_threads:
+                    thread = threading.Thread(target=on_drain,daemon=True)
+                    self.drain_threads.append(thread)
+                    thread.start()
         def watch():
             path = self.root/'home/.local/share/cagents/daemon-upgrade/daemon-upgrade.json'
             previous = None
             while not self.checkpoint_stop.is_set():
+                watch_status()
+                watch_owner()
                 try:
                     raw = path.read_bytes()
                     phase = json.loads(raw)['phase']
@@ -1589,7 +2193,14 @@ class Rehearsal:
             return
         self.checkpoint_stop.set()
         self.checkpoint_thread.join(2)
+        for thread in self.drain_threads:
+            thread.join(queued.HELD_SEND_SECONDS+15)
+            if thread.is_alive():
+                self.errors.append('queued work: the prompt sent during the drain was still being sent when '
+                                   'the update ended')
         (self.root/'logs/checkpoint-observations.json').write_text(json.dumps(self.checkpoint_observations,indent=2)+'\n')
+        (self.root/'logs/update-phases.json').write_text(json.dumps(self.update_phases,indent=2)+'\n')
+        (self.root/'logs/daemon-owners.json').write_text(json.dumps(self.daemon_owners,indent=2)+'\n')
 
     def reopen_existing_only(self, version):
         self.call('record','existing-only-before',timeout=150)
@@ -1690,6 +2301,77 @@ class Rehearsal:
             evidence['input_failure']=repr(error)
             capture('input-failed')
             raise
+
+    def verify_carried(self, args):
+        """What the update carried on from busy work (rehearse_update_carried)."""
+        evidence = {}
+        logs = sorted((self.root/'logs').glob('update-*.log'))
+        if args.expect_continued_run:
+            confirmed, _ = queued.phase_times(self.update_phases)
+            evidence['continued_run'], errors = carried.verify_continued_run(self, confirmed)
+            self.errors += errors
+        if args.background_agents:
+            evidence['background_agents'], errors = carried.verify_background_agents(self, logs)
+            self.errors += errors
+        if args.held_tui:
+            # The screen shows vi's tilde lines only while vi runs: it clears
+            # them when it exits. Reading it attaches briefly, which marks the
+            # terminal viewed; the hold is in the window's view, not here.
+            held = json.loads((self.root/'held-modifier.json').read_text())['opened'][0]['terminal_id']
+            code, screen = self.cli('--no-start','terminal','snapshot',held,check=False)
+            running = not code and carried.held_tui_running(carried.strings(screen))
+            evidence['held_tui'] = {'terminal': held, 'exit': code, 'running': running}
+            if not running:
+                self.errors.append(f'the idle terminal {held} holding a modifier is not running vi after the update')
+        if evidence:
+            (self.root/'records/after/carried.json').write_text(json.dumps(evidence,indent=2,sort_keys=True)+'\n')
+            self.notes.append('carried work: '+json.dumps(evidence,sort_keys=True)[:1500])
+
+    def hold_modifier(self, *, tui=False):
+        """Leave an idle terminal holding modifiers its view never released (#5564).
+
+        The New terminal shortcut opens a terminal and focuses it. Pressed
+        again there, the first terminal sees the shortcut's modifiers go down,
+        then loses focus to the second before they come up, so its view never
+        sends their release. Whether the hold took is not observable from
+        the CLI; an OLD without the fix refuses the update for it.
+        """
+        windows = {slot:window['id'] for slot,window in self.mapped().items()}
+        shortcut = terminal_shortcut(self.root)
+        evidence = {'shortcut':shortcut,'opened':[]}
+        self.call('wm','action','focus-window','--id',windows['main'])
+        for _ in range(2):
+            known = {card['card'] for card in terminal_cards(self.root)}
+            self.call('drive','key',shortcut['chord'],timeout=30)
+            deadline = time.monotonic()+45
+            while True:
+                try:
+                    opened = [card for card in terminal_cards(self.root) if card['focused'] and card['card'] not in known]
+                except (sqlite3.Error,OSError):
+                    opened = []
+                if len(opened)==1:
+                    break
+                if time.monotonic()>=deadline:
+                    raise RuntimeError('the New terminal shortcut did not open a focused terminal')
+                time.sleep(.2)
+            evidence['opened'].append(opened[0])
+        held = evidence['opened'][0]['terminal_id']
+        if tui:
+            # Written by the daemon, not typed in a view, so the hold stays.
+            self.cli('--no-start','terminal','write',held,carried.HELD_TUI)
+            deadline = time.monotonic()+30
+            while True:
+                _, screen = self.cli('--no-start','terminal','snapshot',held,check=False)
+                if carried.held_tui_running(carried.strings(screen)):
+                    break
+                if time.monotonic()>=deadline:
+                    raise RuntimeError('vi did not start in the terminal holding a modifier')
+                time.sleep(.5)
+            evidence['tui'] = carried.HELD_TUI.strip()
+        _, evidence['held_terminal'] = self.cli('--no-start','terminal','show',held,check=False)
+        self.call('shot','held-modifier',timeout=45,check=False)
+        (self.root/'held-modifier.json').write_text(json.dumps(evidence,indent=2,sort_keys=True)+'\n')
+        self.notes.append(f'terminal {held} saw {shortcut["chord"]} pressed and lost focus before its release')
 
     def new_terminal_after_restore(self, version, expect_failure=False):
         """Exercise a normal native action after the completed restore boundary."""
@@ -1848,8 +2530,15 @@ class Rehearsal:
         save()
 
     def seed(self, args):
+        self.require_fixture_state()
         evidence = []
-        def seed(name, argv, project=None, provider=None):
+        turns = self.root/queued.TURNS
+        turns.parent.mkdir(parents=True, exist_ok=True)
+        if getattr(args,'turn_seconds',0):
+            (self.root/queued.TURN_SECONDS).write_text(f'{args.turn_seconds}\n')
+        # Providers look for the turn log when they start.
+        turns.touch()
+        def seed(name, argv, project=None, provider=None, *, wait=True):
             if provider:
                 (self.root/'home/.claude'/(Path(provider).stem+'.started')).unlink(missing_ok=True)
                 source = Path(__file__).resolve().parents[1]/'tests/fixtures'/provider
@@ -1869,7 +2558,7 @@ class Rehearsal:
                     entry['fixture_started'] = marker.read_text() if marker.exists() else None
                     if not marker.exists():
                         self.errors.append(f'{name}: fixture launch was not observed')
-                else:
+                elif wait:
                     time.sleep(.2)
             finally:
                 if provider:
@@ -1885,8 +2574,31 @@ class Rehearsal:
         details_id = details['response'].get('data',{}).get('channel',{}).get('id')
         placement = ['--channel',details_id] if details_id else []
         seed('named-chat', ['agent','spawn','--provider','claude','--surface','chat','--name','chat-alpha',*placement,'Seeded alpha chat'], 'alpha')
+        if getattr(args,'turn_seconds',0):
+            # Only chat-alpha's turns last: its provider read the knob when it
+            # started, and the other seeded chats and console keep their usual
+            # turns, which the rest of the rehearsal expects.
+            deadline = time.monotonic()+30
+            while not queued.starts(queued.turn_log(self.root),'Seeded alpha chat') and time.monotonic()<deadline:
+                time.sleep(.1)
+            if not queued.starts(queued.turn_log(self.root),'Seeded alpha chat'):
+                self.errors.append('chat-alpha never started its first turn, so its turn length is unconfirmed')
+            (self.root/queued.TURN_SECONDS).unlink(missing_ok=True)
+        if getattr(args,'background_agents',False):
+            # Only chat-subagents starts background agents: its provider read
+            # the switch when it started. Its first turn stays busy.
+            (self.root/carried.SUBAGENTS).write_text('')
+            seed('subagents-chat', ['agent','spawn','--provider','claude','--surface','chat','--name',carried.SUBAGENT_CHAT,
+                                    carried.SUBAGENT_PROMPT], 'beta')
+            deadline = time.monotonic()+30
+            while not queued.starts(queued.turn_log(self.root),carried.SUBAGENT_PROMPT) and time.monotonic()<deadline:
+                time.sleep(.1)
+            if not queued.starts(queued.turn_log(self.root),carried.SUBAGENT_PROMPT):
+                self.errors.append(f'{carried.SUBAGENT_CHAT} never started its first turn, so its background agents are unconfirmed')
+            (self.root/carried.SUBAGENTS).unlink(missing_ok=True)
         if not args.no_console:
             seed('console', ['agent','spawn','--provider','claude','--surface','terminal','--name','console-alpha','Seeded console'], 'alpha')
+        ended_chat = None
         if not args.no_codex:
             codex_channel = seed('codex-channel', ['channel','spawn','--repository',alpha,'--title','Codex rehearsal'])
             codex_channel_id = codex_channel['response']['data']['channel']['id']
@@ -1894,15 +2606,15 @@ class Rehearsal:
                                '--channel',codex_channel_id,'Offline Codex rehearsal'], 'alpha')
             if args.ended_provider:
                 ended_channel = seed('ended-provider-channel', ['channel','spawn','--repository',alpha,'--title','Ended provider'])
-                seed('ended-provider-chat', ['agent','spawn','--provider','codex','--surface','chat','--name','codex-ended',
-                                            '--channel',ended_channel['response']['data']['channel']['id'],
-                                            'Provider ends after this turn'], 'alpha')
+                ended_chat = seed('ended-provider-chat', ['agent','spawn','--provider','codex','--surface','chat','--name','codex-ended',
+                                                         '--channel',ended_channel['response']['data']['channel']['id'],
+                                                         'Provider ends after this turn'], 'alpha')
         for index in range(args.untitled):
-            # Empty channel title is the product's actual untitled state.
             channel = seed(f'untitled-channel-{index+1}', ['channel','spawn','--repository',beta])
             channel_id = channel['response'].get('data',{}).get('channel',{}).get('id')
             placement = ['--channel',channel_id] if channel_id else []
-            seed(f'untitled-chat-{index+1}', ['agent','spawn','--provider','claude','--surface','chat',*placement,f'Untitled conversation {index+1}'], 'beta')
+            chat = seed(f'untitled-chat-{index+1}', ['agent','spawn','--provider','claude','--surface','chat',*placement,f'Untitled conversation {index+1}'], 'beta', wait=False)
+            self.verify_seeded_chat(chat,channel_id)
         seed('shell', ['terminal','spawn','--cwd',alpha])
         if not args.no_child:
             seed('long-lived-child', ['terminal','spawn','--cwd',alpha,'--','bash','-c',
@@ -1951,18 +2663,16 @@ class Rehearsal:
             while True:
                 matching = [a for a in self.listed_agents(start=True) if a['name'] == 'codex-alpha']
                 states = [a['state'] for a in matching]
-                if states and all(state in ('running','idle') for state in states):
+                if states and all(state in ('running','idle','succeeded') for state in states):
                     break
                 if time.monotonic() >= deadline or any(state in ('failed','interrupted') for state in states):
-                    self.errors.append('Codex did not reach Running/Idle; see verified agent status and logs/codex-provider.jsonl')
+                    self.errors.append('Codex neither became ready nor finished its first turn; see verified agent status and logs/codex-provider.jsonl')
                     break
                 time.sleep(.5)
             for entry in evidence:
                 if entry['state'] == 'codex-chat' and matching:
                     _, status = self.cli('agent','status',matching[0]['id'],check=False)
                     entry['verified_status'] = status
-        if args.ended_provider:
-            evidence.append(self.end_provider('codex-ended'))
         # After the Codex startup check: seeding takes minutes, longer than its turn.
         if args.scale_chats:
             self.seed_scale(args, seed)
@@ -1988,8 +2698,12 @@ class Rehearsal:
                 entry['verified_chats'] = [row for row in sessions if row['id']==chat_id]
                 if not entry['verified_agents']:
                     self.errors.append(f'{entry["state"]}: agent absent from OLD inventory')
-                if entry['state'].startswith('untitled-chat') and (not entry['verified_chats'] or any(row.get('title') for row in entry['verified_chats'])):
-                    self.errors.append(f'{entry["state"]}: did not verify an untitled conversation')
+                if (seeded := entry.get('seeded_chat')) and not any(
+                        row['id']==seeded['id'] and row.get('agent')==agent_id
+                        and row.get('channel')==seeded['channel'] and row.get('state')!='exited'
+                        and row.get('run_state') in ('accepted','running','waiting','succeeded')
+                        for row in entry['verified_chats']):
+                    self.errors.append(f'{entry["state"]}: exact conversation was absent from the final live inventory')
                 if entry['state'] in ('no-provider-init','provider-exits-mid-turn'):
                     _, entry['verified_status'] = self.cli('agent','status',agent_id,check=False)
             if terminal_id:
@@ -1998,6 +2712,9 @@ class Rehearsal:
                     self.errors.append(f'{entry["state"]}: terminal absent from OLD inventory')
             if channel_id:
                 entry['verified_channels'] = [c for c in channel_list.get('data',{}).get('channels',[]) if c['id']==channel_id]
+        if ended_chat is not None:
+            agent_id = ended_chat['response'].get('data',{}).get('agent',{}).get('id')
+            evidence.append(self.end_provider('codex-ended',agent_id))
         if args.uncarryable:
             # Local jobs normally carry even through legacy preparation. Make
             # its preservation directory unavailable, reversibly, to exercise
@@ -2021,6 +2738,10 @@ class Rehearsal:
             if not unreachable_matches:
                 self.errors.append('could not identify the unreachable terminal holder')
         evidence.append({'state':'verified-sessions-list','exit':0,'response':session_list})
+        if getattr(args,'queue_behind',0):
+            work = queued.queue_behind(self, args.queue_behind, turn_seconds=args.turn_seconds or None)
+            evidence.append({'state':'queued-behind-running-turn','exit':int(any(item['exit'] for item in work['items'])),
+                             'response':work})
         (self.root/'seeds.json').write_text(json.dumps({'items':evidence,'errors':self.errors},indent=2,sort_keys=True)+'\n')
         for entry in evidence:
             print(f'{entry["state"]}: exit={entry.get("exit")}')
@@ -2053,6 +2774,7 @@ class Rehearsal:
         than working agents. The fixture switches apply only to conversations
         started here: they are removed once every scale chat is idle.
         """
+        self.require_fixture_state()
         claude = self.root/'home/.claude'
         switches = {claude/'fixture-long-history': f'{args.scale_entries} {args.scale_bytes}\n',
                     claude/'fixture-first-turn-seconds': '1\n'}
@@ -2121,6 +2843,7 @@ class Rehearsal:
         failure = None
         try:
             self.call('init')
+            self.require_fixture_state()
             if args.feed:
                 self.call('feed', args.feed)
             settings = {'pause': args.codex_pause,
@@ -2182,7 +2905,22 @@ class Rehearsal:
                 # the update's status while OLD's worker is still verifying.
                 self.call('launch','empty')
                 self.wait_windows(['main','second','empty'])
-            self.capture_chats('before')
+            if args.hold_modifier:
+                self.hold_modifier(tui=args.held_tui)
+            baseline_chats = self.capture_chats('before',source_version=args.old_version)
+            if args.successor_fault:
+                chat = next(view['selection'] for view in baseline_chats
+                            if view['slot']=='second' and view['provider']=='claude')
+                chat_id = chat['session']['id']
+                holder_path = self.root/'rt/cagents/native-holders'/f'{chat_id}.json'
+                holder = json.loads(holder_path.read_text())
+                if 'RetainedClaudeActor' not in chat['session']['native_continuity']:
+                    raise RuntimeError('successor fault requires an original retained Claude actor')
+            if args.successor_fault=='sqlite':
+                terminal = self.open_handoff_terminal()
+                shell_pid = self.probe_handoff_terminal(self.mapped()['main'],terminal,'before')
+                census = self.root/'logs/workspace-before.json'
+                self.cli('--no-start','daemon','capture-update-census','--output',census)
             self.capture_console('before')
             code, _ = self.call('record','before',timeout=150,check=False)
             if code:
@@ -2207,12 +2945,35 @@ class Rehearsal:
                 'version':args.new_version,'working':args.working,'started':time.time()})+'\n')
             if args.feed:
                 self.header_offers_update(args.new_version)
-            self.watch_checkpoint()
+            transcripts = queued.snapshot_transcripts(self.root,self.root/'records/before/transcripts.json')
+            self.watch_checkpoint(on_drain=(lambda: queued.send_while_draining(self)) if args.send_while_draining else None)
             self.stall_window_after_flush = args.stall_window_after_flush
             self.stall_suppress_flush = args.stall_suppress_flush
             self.stall_resume_after = args.stall_resume_after
             self.stall_under_lock = args.stall_under_lock
-            code, _ = self.observed_update(args.new_dir,args.new_version,args.new_installer,*update_args)
+            if args.successor_fault:
+                from rehearse_update_standby_fault import StandbyFault
+                fault = StandbyFault(self.root,args.old_version,args.new_version,args.successor_fault)
+                fault.start()
+                try:
+                    code, _ = self.observed_update(args.new_dir,args.new_version,args.new_installer,*update_args)
+                    fault.check()
+                    if args.successor_fault=='sqlite':
+                        self.verify_locked_handoff(fault,args.new_version,code,census,chat,terminal,shell_pid,holder)
+                    else:
+                        if not fault.evidence.get('fence_held_at_overdue'):
+                            raise RuntimeError('no inherited launch fence was observed past the first startup wait')
+                        self.wait_windows(['main','second'],version=args.new_version)
+                        if daemon_owner(self.root) != (fault.evidence['successor_pid'],fault.evidence['successor_start_ticks']):
+                            raise RuntimeError('the delayed standby is not the serving daemon')
+                        if json.loads(holder_path.read_text())!=holder:
+                            raise RuntimeError('overdue startup changed the original retained Claude holder')
+                        self.notes.append('Both saved windows reopened from the target after it held the launch fence through the first startup wait.')
+                finally:
+                    fault.close()
+                    (self.root/'logs/successor-fault.json').write_text(json.dumps(fault.evidence,indent=2)+'\n')
+            else:
+                code, _ = self.observed_update(args.new_dir,args.new_version,args.new_installer,*update_args)
             self.finish_checkpoint_watch()
             if args.natural_idle:
                 idle=json.loads((self.root/'natural-idle.json').read_text())
@@ -2227,6 +2988,9 @@ class Rehearsal:
                     self.errors.append('this fresh job did not produce the required source-bound Prepared checkpoint')
             target = json.loads((self.root/'rehearsal-target.json').read_text())
             target['finished'] = time.time()
+            target['interrupt_consented'] = sorted({name for path in sorted((self.root/'logs').glob('update-*.log'))
+                                                    for name in interruptions_consented(path.read_text(errors='replace'),
+                                                                                        approved=approved_in_advance(args))})
             (self.root/'rehearsal-target.json').write_text(json.dumps(target)+'\n')
             if args.fail_new_daemon:
                 if not code:
@@ -2258,7 +3022,7 @@ class Rehearsal:
             elif args.expect_refusal:
                 if not code or code==124:
                     self.errors.append('expected refusal did not return a normal nonzero result')
-            elif code and not args.feed:
+            elif code and not args.feed and args.successor_fault!='sqlite':
                 self.errors.append(f'update exited {code}')
             if args.feed and not args.fail_new_daemon and not args.expect_refusal:
                 # On the in-app path OLD's CLI follows OLD's worker, whose
@@ -2289,16 +3053,43 @@ class Rehearsal:
                          and (status or {}).get('version') == args.new_version]
                 self.notes += [f'OLD\'s worker recorded (#3877): {reason}' for reason in known]
                 self.errors += [reason for reason in incomplete if reason not in known]
-                self.notes.append('a window confirmed "Updated to cagents '+args.new_version+'": '
-                                  +(', '.join(self.shown_updated) or 'none seen'))
+                # Seen only by chance (see watch_shown_update), so only a
+                # sighting is worth a note.
+                if self.shown_updated:
+                    self.notes.append('a window confirmed "Updated to cagents '+args.new_version+'": '
+                                      +', '.join(self.shown_updated))
+            if args.queue_behind:
+                result = queued.verify(self,new_version=args.new_version,phases=self.update_phases,
+                                       owners=self.daemon_owners,held_expected=args.send_while_draining,
+                                       wait_for_idle='--wait-for-idle' in args.upgrade_arg,
+                                       update_logs=sorted((self.root/'logs').glob('update-*.log')))
+                self.queued_summary = queued.summary(result)
+            self.verify_carried(args)
+            _, transcript_errors = queued.verify_transcripts(self.root,transcripts,self.root/'records/after/transcripts.json')
+            self.errors += transcript_errors
+            self.notes.append(f'{len(transcripts)} Claude transcripts saved before the update; '
+                              f'{len(transcripts)-len(transcript_errors)} unchanged prefixes after it')
             # The shared recovery verifier qualifies paused presentations before
             # inspecting them. Capture again afterwards to retain the final UI.
             self.call('record','after',timeout=150)
-            self.capture_chats('after')
+            source_version = args.old_version if args.fail_new_daemon or args.expect_refusal else None
+            restored_chats = self.capture_chats('after',source_version=source_version)
             self.capture_console('after')
             code, _ = self.call('record','after',timeout=150,check=False)
             if code:
                 self.errors.append('after record has evidence gaps')
+            if args.feed and args.old_version == '0.2.4' and source_version is None:
+                codex = next((view['selection']['session'] for view in baseline_chats
+                              if view['provider'] == 'codex'), None)
+                if codex is not None:
+                    before, after = (records.read_json(self.root/'records'/name/'snapshot.json')
+                                     for name in ('before','after'))
+                    paused, _ = records.verified_pauses(before, after)
+                    if codex['id'] not in paused:
+                        restored = next(view['selection']['session'] for view in restored_chats
+                                        if view['provider'] == 'codex')
+                        verify_codex_resume(before, after, codex, restored)
+                        self.notes.append(f'Codex provider resumed original thread {codex["launch"]["session_id"]}')
             if args.expect_console_refusal:
                 self.errors.extend(refusal_preserved_processes(self.root/'records'))
             if args.expect_refusal:
@@ -2325,6 +3116,8 @@ class Rehearsal:
                 self.reopen_existing_only(args.new_version)
             if args.new_terminal_after_restore and not self.errors:
                 self.new_terminal_after_restore(args.new_version,args.expect_terminal_restart_failure)
+            if args.bundled_ceditor and not self.errors:
+                self.verify_bundled_ceditor(args.new_version)
         except Exception as exc:
             failure = str(exc)
             self.errors.append(failure)
@@ -2345,14 +3138,24 @@ class Rehearsal:
             code, _ = self.call('stop',timeout=150,check=False)
             if code:
                 self.errors.append('cleanup failed; inspect private processes and native lock')
+            elapsed = time.monotonic()-start
+            admission = self.root/'desktop/slot-wait-seconds'
+            timings = [f'Total duration: {elapsed:.3f}s']
+            if admission.is_file():
+                waited = float(admission.read_text())
+                timings += [f'Native desktop admission: {waited:.3f}s',
+                            f'Duration excluding native desktop admission: {elapsed-waited:.3f}s']
             report = [f'Rehearsal: {self.root}',f'OLD: {args.old_version}',f'NEW: {args.new_version}',
-                      f'Ceditor: {args.ceditor or "disabled"}',f'Total duration: {time.monotonic()-start:.3f}s',
+                      f'Ceditor: {"bundled" if args.bundled_ceditor else args.ceditor or "disabled"}',
+                      *timings,
                       f'Outcome: {"FAIL" if self.errors else "PASS"}', '', 'Regressions / evidence gaps:',
                       *self.errors, '', 'Notes:', *self.notes, '', 'Steps (seconds, exit):']
             for step in self.steps:
                 report += [f'{step["seconds"]:.3f}s exit={step["exit"]}: {" ".join(step["command"])}']
                 if step['command'][0] in ('compare','install') or (step['exit'] and step['command'][0] not in ('seed','update')):
                     report.append(step['output'])
+            if getattr(self,'queued_summary',None):
+                report += ['', f'Queued work (records/after/queued-work.json):', *self.queued_summary]
             report += ['', 'Update transcript (includes every prompt and refusal):']
             for path in sorted((self.root/'logs').glob('update-*.log')):
                 report += [str(path),path.read_text(errors='replace')]
@@ -2418,14 +3221,25 @@ def seed_options(parser):
                         help='earlier messages each scale chat replays (default 400)')
     parser.add_argument('--scale-bytes',type=int,default=1536,metavar='BYTES',
                         help='approximate size of each replayed message (default 1536)')
+    parser.add_argument('--queue-behind',type=int,default=0,metavar='N',
+                        help=f'queue N prompts, and one message after the first, behind {queued.AGENT}\'s running turn; after the update each must run once, in order, on NEW')
+    parser.add_argument('--background-agents',action='store_true',
+                        help=f'also open {carried.SUBAGENT_CHAT}, a Claude chat whose busy first turn starts two background agents (#5571)')
+    parser.add_argument('--turn-seconds',type=int,default=0,metavar='SECONDS',
+                        help=f'each turn {queued.AGENT} starts, the first included, ends by itself after SECONDS unless interrupted')
 
 
 def seed_flags(args):
     flags = ['--untitled',str(args.untitled)]
+    if args.queue_behind:
+        flags += ['--queue-behind',str(args.queue_behind)]
+    if args.turn_seconds:
+        flags += ['--turn-seconds',str(args.turn_seconds)]
     if args.scale_chats:
         flags += ['--scale-chats',str(args.scale_chats),'--scale-entries',str(args.scale_entries),
                   '--scale-bytes',str(args.scale_bytes)]
-    for flag in ('no_codex','no_console','no_child','ignore_term','no_init','exit_mid_turn','uncarryable','unreachable','ended_provider'):
+    for flag in ('no_codex','no_console','no_child','ignore_term','no_init','exit_mid_turn','uncarryable','unreachable','ended_provider',
+                 'background_agents'):
         if getattr(args,flag):
             flags.append('--'+flag.replace('_','-'))
     return flags
@@ -2440,7 +3254,10 @@ def main():
     for prefix in ('old','new'):
         for field in ('dir','version','installer'):
             run.add_argument('--'+prefix+'-'+field,required=True)
-    run.add_argument('--ceditor',metavar='BIN_DIR')
+    editor = run.add_mutually_exclusive_group()
+    editor.add_argument('--ceditor',metavar='BIN_DIR')
+    editor.add_argument('--bundled-ceditor',action='store_true',
+                        help='after a successful update, launch the installed ceditor and verify the mapped editor and running daemon belong to NEW')
     run.add_argument('--feed',metavar='DIR',help="update in the app, as a person does, instead of through NEW's staged CLI: OLD's own `daemon upgrade --version NEW` finds NEW in this file feed (scripts/release feed), and OLD's update worker runs the update. The feed must serve the archive in --new-dir")
     run.add_argument('--empty-window',action='store_true',help="also open a window holding nothing, after seeding: reopened, it reports ready at once, so its first read of the update's status races OLD's worker still verifying NEW")
     run.add_argument('--restart-after-update',action='store_true',help="with --feed, after the update close every window, stop NEW's daemon and reopen the windows, as after a reboot: they must still show no failure, and a Complete update must stay Complete")
@@ -2453,11 +3270,13 @@ def main():
     run.add_argument('--upgrade-arg',action='append',default=[],help='use --upgrade-arg=--interrupt, for example')
     run.add_argument('--expect-console-refusal', action='store_true', help='with --fail-new-daemon, require console refusal before startup and preserve all work')
     run.add_argument('--fail-new-daemon', action='store_true', help='fail private candidate startup; require old current, serving daemon and preserved work')
+    run.add_argument('--successor-fault',choices=('sqlite','fence'),
+                     help='lock the shared workspace across activation, or retain the standby launch fence past the first startup wait')
     run.add_argument('--reopen-existing-only',action='store_true',help='after a healthy update reopen both UI windows with --restore-existing-only; require unchanged daemon, providers and work')
     run.add_argument('--new-terminal-after-restore',action='store_true',help='after verified existing-only reopening deliberately stop the private daemon, then open and use a new terminal through the same native UI')
     run.add_argument('--expect-terminal-restart-failure',action='store_true',help='before example only: require the native new-terminal action to fail with no daemon after the deliberate stop')
     run.add_argument('--reopen-timeout',type=float,default=45)
-    run.add_argument('--expect-refusal',choices=('interrupt','cancel'),help='require the exact refusal and unchanged old service, install, windows and inventory')
+    run.add_argument('--expect-refusal',choices=('interrupt','cancel','window-startup'),help='require the exact refusal and unchanged old service, install, windows and inventory')
     run.add_argument('--require-prepared',action='store_true',help='require this fresh job to reach source-bound Prepared before recovery')
     run.add_argument('--plain-restart',action='store_true',help='after verified recovery, crash only the private daemon and start it normally; verify the original census again')
     run.add_argument('--codex-pause',type=float,default=6,help='offline Codex turn pause in seconds (maximum 300)')
@@ -2467,6 +3286,12 @@ def main():
     run.add_argument('--stall-resume-after',type=float,metavar='SECONDS',help='injected fault, with --stall-window-after-flush: SIGCONT the stalled window after this long')
     run.add_argument('--codex-never-confirm-interrupt',action='store_true',help='offline peer acknowledges interrupt without settling the turn')
     run.add_argument('--codex-never-confirm-close',action='store_true',help='offline peer retains its connection to force Prepared recovery')
+    run.add_argument('--send-while-draining',action='store_true',help=f'with --queue-behind, send {queued.AGENT} one more prompt once the confirmed update waits for turns to finish; it must wait for NEW')
+    run.add_argument('--hold-modifier',action='store_true',help='press the New terminal shortcut in a new focused terminal, so it never sees that modifier released (#5564)')
+    run.add_argument('--held-tui',action='store_true',help='with --hold-modifier, run vi in the terminal holding the modifier: an idle, unviewed TUI (#5564)')
+    run.add_argument('--expect-continued-run',action='store_true',
+                     help=f'require the run of {carried.CODEX_AGENT} the update stopped to carry on and succeed as the same run '
+                          '(#5571); needs a --codex-pause that outlasts the update prompt, such as 90')
     seed_options(run)
     seed_options(commands.add_parser('seed'))
     wait=commands.add_parser('wait')
@@ -2488,9 +3313,30 @@ def main():
             or any(getattr(args,flag) for flag in ('no_init','exit_mid_turn','ignore_term','uncarryable','unreachable'))
             or args.answer.lower() not in ('yes','y')):
         parser.error('--natural-idle requires ordinary yes, a seeded Codex chat, and no working/fault/override/refusal modes')
-    if args.command == 'run' and requires_working(args) and (args.yes or any(
-            flag=='--yes' or flag.startswith('--yes=') for flag in args.upgrade_arg)):
+    if args.command == 'run' and requires_working(args) and approved_in_advance(args):
         parser.error('working cases forbid --yes because the actual working choice must be observed')
+    if args.command in ('run','seed') and (args.queue_behind < 0 or args.turn_seconds < 0):
+        parser.error('--queue-behind and --turn-seconds must not be negative')
+    if args.command in ('run','seed'):
+        # The message, and the prompt sent while draining, wait in the same queue.
+        room = queued.MAX_QUEUED - 1 - int(getattr(args,'send_while_draining',False))
+        if args.queue_behind > room:
+            parser.error(f'--queue-behind takes at most {room}: the daemon holds {queued.MAX_QUEUED} prompts and '
+                         'messages behind a run, the message and any prompt sent while draining among them')
+    if args.command == 'run' and args.queue_behind and (args.fail_new_daemon or args.expect_refusal):
+        parser.error('--queue-behind measures work after a completed update; it cannot be combined with '
+                     '--fail-new-daemon or --expect-refusal')
+    if args.command == 'run' and args.queue_behind and not args.turn_seconds:
+        parser.error('--queue-behind needs --turn-seconds: the update carries the Claude chat, running turn '
+                     'and all, so its queue moves only once that turn ends by itself')
+    if args.command == 'run' and args.held_tui and not args.hold_modifier:
+        parser.error('--held-tui runs vi in the terminal --hold-modifier leaves holding a modifier')
+    if args.command == 'run' and args.expect_continued_run and args.no_codex:
+        parser.error('--expect-continued-run checks the seeded Codex agent')
+    if args.command == 'run' and args.expect_continued_run and '--wait-for-idle' in args.upgrade_arg:
+        parser.error('--expect-continued-run needs an update that stops the Codex turn, not --wait-for-idle')
+    if args.command == 'run' and args.send_while_draining and not args.queue_behind:
+        parser.error('--send-while-draining sends to the agent --queue-behind queues for')
     if args.command in ('run','seed') and (args.scale_chats < 0 or args.scale_entries < 0 or args.scale_bytes < 0):
         parser.error('--scale-chats, --scale-entries and --scale-bytes must not be negative')
     if args.command == 'run' and args.scale_chats and (requires_working(args) or args.natural_idle):
@@ -2502,6 +3348,8 @@ def main():
         parser.error('--stall-suppress-flush, --stall-under-lock and --stall-resume-after require --stall-window-after-flush')
     if args.command == 'run' and args.restart_after_update and (not args.feed or args.expect_refusal or args.fail_new_daemon or args.ceditor):
         parser.error('--restart-after-update requires a successful in-app update (--feed) without --ceditor, whose own service would outlive the restart')
+    if args.command == 'run' and args.bundled_ceditor and (args.expect_refusal or args.fail_new_daemon or args.expect_terminal_restart_failure):
+        parser.error('--bundled-ceditor requires a successful update and serving NEW daemon')
     if args.command == 'run' and args.plain_restart and (args.expect_refusal or args.fail_new_daemon):
         parser.error('--plain-restart requires a successful recovery scenario')
     if args.command == 'run' and args.expect_console_refusal and (not args.fail_new_daemon or args.no_console):
@@ -2516,6 +3364,10 @@ def main():
         parser.error('--ended-provider opens a Codex chat; it cannot be combined with --no-codex')
     if args.command == 'run' and args.feed and args.fail_new_daemon:
         parser.error('--feed installs the published archive; it cannot inject a startup failure with --fail-new-daemon')
+    if args.command == 'run' and args.successor_fault and (
+            args.feed or args.fail_new_daemon or args.expect_refusal or args.stall_window_after_flush
+            or args.restart_after_update or args.plain_restart or not args.no_console or not args.no_codex):
+        parser.error('--successor-fault requires a staged update with --no-console and --no-codex, without another startup fault or restart')
     if args.command == 'run' and args.require_working and args.no_codex:
         parser.error('--require-working requires the seeded Codex chat')
     rehearsal=Rehearsal(args.root,args.shell)

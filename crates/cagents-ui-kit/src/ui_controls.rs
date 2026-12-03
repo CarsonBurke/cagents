@@ -10,9 +10,10 @@ pub use culled_column::{CulledColumn, culled_column, keep_in_place};
 mod display;
 mod editable;
 mod fade_text;
-pub use fade_text::{FadeEdge, FadeText, fade_text};
+pub use fade_text::{FadeEdge, FadeText, fade_text, file_label};
 pub mod field;
 mod find_options;
+pub mod search_toggle;
 pub use find_options::{FindOption, find_options};
 mod gauge;
 pub mod hover_reveal;
@@ -29,16 +30,20 @@ mod qr_code;
 pub use qr_code::{QrMatrix, qr_code};
 mod reserved;
 mod responsive;
+mod row_end;
+pub use row_end::{RowEnd, RowFill, row_end};
 mod shrinkable;
 mod tabs;
 mod trailing;
 pub use trailing::trailing;
 mod yielding;
 pub use yielding::yielding;
+mod moment;
+pub use moment::{Calendar, timestamp_ms};
 
 pub use display::{
     COUNT_BADGE_HEIGHT, CountShape, CountTone, badge, bounded_badge, change_counts, comment_card,
-    count_badge, count_badge_width_bound, count_pill, display_path, on_accent_color,
+    count_badge, count_badge_width_bound, count_pill, display_path, on_accent_color, sentence,
 };
 #[cfg(any(test, feature = "test-support"))]
 pub use gauge::activity_animates;
@@ -50,17 +55,23 @@ pub use icon::{
     passive_icon, provider_artwork, provider_icon,
 };
 pub use icon_button::{
-    IconButton, control_style, focus_ring, hover_fill, icon_button, outlined_control_style,
-    segmented_controls, selected_fill, toolbar_actions,
+    IconButton, control_style, floating_control_style, focus_ring, hover_fill, icon_button,
+    outlined_control_style, segmented_controls, selected_fill, toolbar_actions,
 };
 pub use labeled_controls::labeled_controls;
 pub use labelled::labelled;
 pub use list_row::{ListRow, list_row, row_label};
 pub use owned::owned;
 pub use placeholder::{Placeholder, placeholder};
+#[cfg(test)]
+pub(crate) use popover::focuses;
+pub(crate) use popover::whole_pixel_surface;
 pub use popover::{
-    MenuItem, SCROLLING_FRAME, menu_divider, menu_item, menu_rows, popover, popover_item,
-    popover_menu, popover_scroll, scrolling_popover, scrolling_width,
+    Close, FocusStep, InWindow, MenuItem, SCROLLING_FRAME, Steer, dialog_in_window,
+    escape_dismisses, focus_and_reveal, focus_within, focused_control, menu_anchor, menu_choice,
+    menu_divider, menu_frame, menu_frame_size, menu_item, menu_rows, overlay_surface, popover,
+    popover_item, popover_menu, popover_scroll, popover_surface, return_focus, scrolling_popover,
+    scrolling_popover_surface, scrolling_width, surface_overlay_anchor, surface_popover,
 };
 pub use pull_request_state::{
     ChecksSummary, UNPUSHED_LABEL, WorktreePullRequestState, check_state_glyph, check_state_label,
@@ -70,4 +81,7 @@ pub use pull_request_state::{
 pub use reserved::reserved;
 pub use responsive::responsive;
 pub use shrinkable::shrinkable;
-pub use tabs::{ViewTab, nested_view_tabs, view_tab, view_tab_height, view_tabs};
+pub use tabs::{
+    QUIET_TAB_UNDERLINE, QuietTab, TAB_END, TabEnd, ViewTab, nested_view_tabs, quiet_tab,
+    quiet_tab_with_end, view_tab_height, view_tabs,
+};

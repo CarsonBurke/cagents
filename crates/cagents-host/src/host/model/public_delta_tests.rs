@@ -2,6 +2,7 @@ use super::*;
 use crate::model::{BrowserId, BrowserSession, CardId, CardKind};
 use crate::workspace_model::{
     NavigationItem,
+    delta::ViewRevision,
     views::{Change, Pane, Scope},
 };
 
@@ -46,6 +47,91 @@ fn pane() -> Pane {
             fidelity: crate::model::BrowserRestoreFidelity::UrlOnly,
         }),
     }
+}
+
+#[test]
+fn a_named_channel_commits_its_empty_view_and_accepts_its_first_insert() {
+    let (mut registry, _dir, _) = setup();
+    let id = ChannelId::new();
+    let scope = Scope::Channel(id);
+    let created = registry
+        .apply_delta(&ModelEdit::CreateChannel {
+            id,
+            repository: "/repo".into(),
+            title: "new channel".into(),
+            title_source: Default::default(),
+            checkout: None,
+        })
+        .unwrap();
+    assert!(created.changed);
+    assert_eq!(created.receipt.effects.channels[0].id, id);
+    let (view, sequence) = registry.view_snapshot(&scope).unwrap();
+    let view = view.expect("channel creation persisted its view");
+    let revision = view.revision;
+    assert!(revision > 0);
+    assert_eq!(sequence, created.receipt.sequence);
+    assert_eq!(view.scope, scope);
+    assert!(view.panes.is_empty() && view.retired.is_empty());
+    assert_eq!(
+        created.receipt.effects.views,
+        [ViewRevision {
+            scope: scope.clone(),
+            before: None,
+            after: Some(revision),
+        }]
+    );
+
+    let seeded = registry
+        .apply_delta(&ModelEdit::SeedView {
+            scope: scope.clone(),
+            panes: vec![],
+            closed: vec![],
+        })
+        .unwrap();
+    assert!(!seeded.changed);
+    assert_eq!(seeded.receipt.sequence, created.receipt.sequence);
+    assert!(seeded.receipt.effects.views.is_empty());
+
+    let inserted = pane();
+    let committed = registry
+        .apply_delta(&ModelEdit::ChangeView {
+            scope: scope.clone(),
+            expected_revision: revision,
+            operation: Uuid::new_v4(),
+            change: Change::Insert {
+                pane: inserted.clone(),
+                before: None,
+            },
+        })
+        .unwrap();
+    assert_eq!(committed.receipt.sequence, created.receipt.sequence + 1);
+    let view = registry.view_snapshot(&scope).unwrap().0.unwrap();
+    assert_eq!(view.panes, [inserted]);
+    assert!(view.revision > revision);
+}
+
+#[test]
+fn an_untitled_channel_waits_for_its_first_view_publication() {
+    let (mut registry, _dir, _) = setup();
+    let id = ChannelId::new();
+    let created = registry
+        .apply_delta(&ModelEdit::CreateChannel {
+            id,
+            repository: "/repo".into(),
+            title: String::new(),
+            title_source: Default::default(),
+            checkout: None,
+        })
+        .unwrap();
+    assert!(created.changed);
+    assert!(created.receipt.effects.views.is_empty());
+    assert!(
+        registry
+            .view_snapshot(&Scope::Channel(id))
+            .unwrap()
+            .0
+            .is_none()
+    );
 }
 
 #[test]
@@ -132,10 +218,11 @@ fn a_delta_commit_and_scope_read_do_not_parse_an_unrelated_scope() {
     );
 
     let kept = pane();
+    let scope = Scope::Channel(id);
     let committed = registry
         .apply_delta(&ModelEdit::ChangeView {
-            scope: Scope::Channel(id),
-            expected_revision: 0,
+            expected_revision: registry.view_revision(&scope).unwrap(),
+            scope: scope.clone(),
             operation: Uuid::new_v4(),
             change: Change::Insert {
                 pane: kept.clone(),
@@ -145,7 +232,7 @@ fn a_delta_commit_and_scope_read_do_not_parse_an_unrelated_scope() {
         .unwrap();
     assert!(committed.changed);
     assert_eq!(committed.receipt.effects.views.len(), 1);
-    let (view, sequence) = registry.view_snapshot(&Scope::Channel(id)).unwrap();
+    let (view, sequence) = registry.view_snapshot(&scope).unwrap();
     assert_eq!(view.unwrap().panes, vec![kept.clone()]);
     assert_eq!(
         registry.pane_view(kept.id).unwrap().unwrap().panes,
@@ -199,7 +286,7 @@ fn navigation_receipts_carry_the_merged_order_and_reset() {
 
 #[test]
 fn subscriber_snapshot_excludes_transfer_tombstones_from_closed_identities() {
-    let (mut registry, _dir, id) = setup();
+    let (mut registry, dir, id) = setup();
     let other = ChannelId::new();
     registry
         .apply_delta(&ModelEdit::CreateChannel {
@@ -237,6 +324,8 @@ fn subscriber_snapshot_excludes_transfer_tombstones_from_closed_identities() {
             })
             .unwrap();
     }
+    drop(registry);
+    let registry = Registry::at(&dir.path().join("model.sqlite3")).unwrap();
     let (snapshot, ids) = registry.subscriber_snapshot().unwrap();
     assert_eq!(ids, vec![closed.id]);
     assert_eq!(snapshot, registry.model().unwrap());

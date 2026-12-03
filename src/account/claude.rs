@@ -10,12 +10,16 @@
 //!
 //! Both are normalized to a used fraction and Unix seconds here.
 
+use std::collections::BTreeSet;
+
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
 use super::{
     Credits, Identity, Money, UsageSnapshot, UsageSource, UsageStatus, UsageWindow, WindowKind,
-    humanize, parse_rfc3339, status_for,
+    humanize, parse_rfc3339,
+    resets::{ClaudeResetUsage, UnusedLimitHold},
+    status_for,
 };
 
 const FIVE_HOURS: u64 = 5 * 3_600;
@@ -326,6 +330,7 @@ pub fn parse_usage(response: &Value, observed_at: u64) -> UsageSnapshot {
         observed_at,
         source: UsageSource::Probe,
         plan,
+        codex_plan_observed_at: None,
         plan_display_name: metadata.display_name,
         rate_limit_tier: metadata.rate_limit_tier,
         detail,
@@ -335,7 +340,7 @@ pub fn parse_usage(response: &Value, observed_at: u64) -> UsageSnapshot {
 /// Inventory from the private usage endpoint. Only the provider's explicit
 /// `clears` list authorizes clearing a window; display labels never do.
 pub fn parse_resets(body: &Value, now_secs: u64) -> Vec<super::UsageReset> {
-    use super::{ResetKind, ResetScope, UsageReset, resets::UnusedLimitHold};
+    use super::{ResetKind, ResetScope, UsageReset};
     let mut resets = Vec::new();
     let program = &body["cedar_ember"];
     for grant in program["grants"].as_array().into_iter().flatten().take(256) {
@@ -373,18 +378,30 @@ pub fn parse_resets(body: &Value, now_secs: u64) -> Vec<super::UsageReset> {
         // Claude Code offers every usable grant, not only `next_grant_id`,
         // which merely names the one it would suggest first. Like claude.ai,
         // a grant is not offered while every limit it refills is unused.
-        let refills_usage = grant["percent_used"].as_object().is_none_or(|used| {
-            grant["clears"]
-                .as_array()
-                .into_iter()
-                .flatten()
-                .filter_map(Value::as_str)
-                .any(|window| {
-                    used.get(window)
-                        .and_then(Value::as_f64)
-                        .is_none_or(|used| used != 0.0)
-                })
-        });
+        let used_windows: Option<BTreeSet<String>> =
+            grant["percent_used"].as_object().map(|used| {
+                grant["clears"]
+                    .as_array()
+                    .into_iter()
+                    .flatten()
+                    .filter_map(Value::as_str)
+                    .filter(|window| {
+                        used.get(*window)
+                            .and_then(Value::as_f64)
+                            .is_none_or(|used| used != 0.0)
+                    })
+                    .map(|window| {
+                        LIVE_WINDOWS
+                            .iter()
+                            .find(|live| live.name == window)
+                            .map_or(window, |live| live.key)
+                            .to_owned()
+                    })
+                    .collect()
+            });
+        let refills_usage = used_windows
+            .as_ref()
+            .is_none_or(|windows| !windows.is_empty());
         let offered = valid_times
             && program["eligible"].as_bool() == Some(true)
             && grant["usable_now"].as_bool() == Some(true)
@@ -400,6 +417,12 @@ pub fn parse_resets(body: &Value, now_secs: u64) -> Vec<super::UsageReset> {
             expires_at,
             usable: offered && refills_usage,
             unused_limit_hold: (offered && !refills_usage).then_some(UnusedLimitHold::Held),
+            claude_usage: used_windows
+                .filter(|_| offered)
+                .map(|windows| ClaudeResetUsage {
+                    used_windows: Some(windows),
+                    ..ClaudeResetUsage::default()
+                }),
         });
     }
     let session = &body["juniper_tide"];
@@ -413,6 +436,7 @@ pub fn parse_resets(body: &Value, now_secs: u64) -> Vec<super::UsageReset> {
             expires_at: session["weekly_resets_at"].as_str().and_then(parse_rfc3339),
             usable: available && session["eligible"].as_bool() == Some(true),
             unused_limit_hold: None,
+            claude_usage: None,
         });
     }
     resets
@@ -702,6 +726,47 @@ pub struct LiveUpdate {
     pub status: Option<UsageStatus>,
 }
 
+impl LiveUpdate {
+    /// Drop stale figures and report whether a newer reading owns account status.
+    pub(super) fn discard_older_evidence(
+        &mut self,
+        snapshot: &UsageSnapshot,
+        inventory_at: u64,
+        observed_at: u64,
+        now: u64,
+    ) -> bool {
+        let latest_plausible = now.saturating_add(super::schedule::CLOCK_SLACK);
+        let is_newer = |at| at > observed_at && at <= latest_plausible;
+        let has_newer_inventory = is_newer(inventory_at);
+        let has_newer_account = has_newer_inventory || is_newer(snapshot.observed_at);
+        if has_newer_account {
+            self.status = None;
+        }
+        self.windows.retain(|window| {
+            if window.kind != WindowKind::Scoped {
+                return !has_newer_account;
+            }
+            if has_newer_inventory {
+                return false;
+            }
+            // A tracked scope records every live update, including zero.
+            // With no timestamp for it, the inventory is its latest reading.
+            // An untracked scope still needs the account clock as a fallback.
+            let key = stable_window_key(&window.key);
+            let tracked = snapshot.resets.iter().filter(|reset| {
+                reset.tracks_unused_limits() && reset_clears_window(&reset.scopes, window)
+            });
+            let inventory_is_enough = !has_newer_account || tracked.clone().next().is_some();
+            tracked
+                .filter_map(|reset| reset.window_observed_at(key))
+                .filter(|at| *at <= latest_plausible)
+                .max()
+                .map_or(inventory_is_enough, |at| !is_newer(at))
+        });
+        has_newer_account
+    }
+}
+
 /// A rate-limit type Claude Code names in a live event, and the window it is.
 struct LiveWindow {
     name: &'static str,
@@ -746,12 +811,6 @@ const FABLE: &str = "weekly_scoped:Fable";
 /// The key builds before this one gave the live Fable window, under the label
 /// "Weekly incl. extra usage". A cached reading may still hold it.
 const RETIRED_FABLE: &str = "weekly_overage";
-
-/// Whether a scoped window is Fable's, under any name Claude has given it:
-/// `Fable`, or a version of it such as `Fable 5.1`.
-fn is_fable(window: &UsageWindow) -> bool {
-    window.kind == WindowKind::Scoped && window_scope(window).is_some_and(is_fable_scope)
-}
 
 fn is_fable_scope(scope: &str) -> bool {
     scope
@@ -841,6 +900,53 @@ pub fn parse_rate_limit_event(info: &Value) -> Option<LiveUpdate> {
     Some(LiveUpdate { windows, status })
 }
 
+pub(super) fn reset_clears_window(scopes: &[super::ResetScope], window: &UsageWindow) -> bool {
+    let key = stable_window_key(&window.key);
+    (matches!(key, SESSION | WEEKLY) || key.starts_with("weekly_scoped:"))
+        && scopes.iter().any(|scope| scope.clears(window))
+}
+
+fn update_reset_holds(
+    snapshot: &mut UsageSnapshot,
+    reported: &[UsageWindow],
+    observed_at: u64,
+    latest_plausible: u64,
+) {
+    for reset in &mut snapshot.resets {
+        // Only the provider's inventory can offer a grant. Live figures
+        // update whether an offered grant has usage to refill.
+        if !reset.tracks_unused_limits() {
+            continue;
+        }
+        let clears = |window: &UsageWindow| reset_clears_window(&reset.scopes, window);
+        let mut covered = reported.iter().filter(|window| clears(window)).peekable();
+        if covered.peek().is_none() {
+            continue;
+        }
+        let other_used: Vec<_> = snapshot
+            .windows
+            .iter()
+            .filter(|window| window.used > 0.0 && clears(window))
+            .map(|window| stable_window_key(&window.key))
+            .filter(|key| {
+                !reported
+                    .iter()
+                    .any(|reported| stable_window_key(&reported.key) == *key)
+            })
+            .collect();
+        let covered: Vec<_> = covered
+            .map(|window| {
+                (
+                    stable_window_key(&window.key),
+                    observed_at,
+                    window.used > 0.0,
+                )
+            })
+            .collect();
+        reset.update_claude_usage(covered.into_iter(), &other_used, latest_plausible);
+    }
+}
+
 /// Folds a live update into the snapshot a probe produced.
 ///
 /// A live event reports only the account-wide windows and Fable's, so every
@@ -857,6 +963,15 @@ pub fn parse_rate_limit_event(info: &Value) -> Option<LiveUpdate> {
 /// reading gave it, so a model report cannot clear a rejection or make stale
 /// figures look current.
 pub fn merge_live(snapshot: &mut UsageSnapshot, update: LiveUpdate, observed_at: u64) -> bool {
+    merge_live_at(snapshot, update, observed_at, observed_at)
+}
+
+pub(super) fn merge_live_at(
+    snapshot: &mut UsageSnapshot,
+    update: LiveUpdate,
+    observed_at: u64,
+    now: u64,
+) -> bool {
     let account_wide = update.status.is_some()
         || update
             .windows
@@ -865,6 +980,12 @@ pub fn merge_live(snapshot: &mut UsageSnapshot, update: LiveUpdate, observed_at:
     snapshot
         .windows
         .retain(|window| window.key != RETIRED_FABLE);
+    update_reset_holds(
+        snapshot,
+        &update.windows,
+        observed_at,
+        now.saturating_add(super::schedule::CLOCK_SLACK),
+    );
     let rank = |window: &UsageWindow| {
         (
             window.used,
@@ -875,22 +996,11 @@ pub fn merge_live(snapshot: &mut UsageSnapshot, update: LiveUpdate, observed_at:
     let previous_ranks = (has_binding && !update.windows.is_empty())
         .then(|| snapshot.windows.iter().map(rank).collect::<Vec<_>>());
     for window in update.windows {
-        if window.used > 0.0 {
-            for reset in &mut snapshot.resets {
-                if reset.unused_limit_hold.is_some() && reset.clears(&window) {
-                    reset.unused_limit_hold = Some(super::resets::UnusedLimitHold::Released {
-                        window_key: stable_window_key(&window.key).to_owned(),
-                        observed_at,
-                    });
-                    reset.usable = true;
-                }
-            }
-        }
-        let fable = window.key == FABLE;
+        let key = stable_window_key(&window.key);
         match snapshot
             .windows
             .iter_mut()
-            .find(|existing| existing.key == window.key || (fable && is_fable(existing)))
+            .find(|existing| stable_window_key(&existing.key) == key)
         {
             Some(existing) => {
                 existing.used = window.used;
@@ -2035,7 +2145,7 @@ mod reset_tests {
             &json!({"rate_limits":{
             "limits":[
                 {"kind":"weekly_all","percent":20},
-                {"kind":"weekly_scoped","scope":"Fable 5.1","percent":0}
+                {"kind":"weekly_scoped","scope":{"model":{"display_name":"Fable 5.1"}},"percent":0}
             ],
             "cedar_ember":{"eligible":true,"at_limit":false,"grants":[
                 {"id":"fable","resets_left":1,"clears":["seven_day_overage_included"],
@@ -2070,6 +2180,20 @@ mod reset_tests {
         assert!(update("seven_day_overage_included", 0.01).apply(&mut usage, now + 3, now + 3));
         assert!(usage.resets[0].is_available(1));
         assert!(usage.resets[1..].iter().all(|reset| !reset.is_available(1)));
+        assert!(!update("seven_day_overage_included", 0.0).apply(&mut usage, now + 2, now + 3));
+        assert!(usage.resets[0].is_available(1));
+        assert_eq!(usage.windows[1].used, 0.01);
+
+        let mixed = parse_rate_limit_event(&json!({"unifiedWindows": {
+            "seven_day": {"utilization": 0.5},
+            "seven_day_overage_included": {"utilization": 0.0},
+        }}))
+        .unwrap();
+        let mut concurrent = usage.clone();
+        assert!(LiveReport::Claude(mixed).apply(&mut concurrent, now + 2, now + 3));
+        assert_eq!(concurrent.windows[0].used, 0.5);
+        assert_eq!(concurrent.windows[1].used, 0.01);
+        assert!(concurrent.resets[0].is_available(1));
 
         let mut spent = delayed.clone();
         spent.resets[0].available_count = 0;
@@ -2083,14 +2207,337 @@ mod reset_tests {
             now + 4,
             now + 4
         ));
+        assert!(!fable_reset.resets[0].is_available(1));
         fable_reset.merge_reset_inventory(&delayed, now + 4, |_| true);
         assert!(!fable_reset.resets[0].is_available(1));
+        assert!(update("seven_day_overage_included", 0.01).apply(
+            &mut fable_reset,
+            now + 5,
+            now + 5
+        ));
+        assert!(fable_reset.resets[0].is_available(1));
 
         // Newer weekly usage cannot stand in for a Fable observation after this read.
         delayed.observed_at = now + 4;
         assert!(update("seven_day", 1.0).apply(&mut usage, now + 5, now + 5));
         usage.merge_reset_inventory(&delayed, now + 5, |_| true);
         assert!(!usage.resets[0].is_available(1));
+    }
+
+    fn fable_inventory(
+        at: u64,
+        weekly: u32,
+        fable: u32,
+        count: u64,
+        paused: bool,
+    ) -> UsageSnapshot {
+        parse_usage(
+            &json!({"rate_limits":{
+                "limits":[
+                    {"kind":"weekly_all","percent":weekly},
+                    {"kind":"weekly_scoped","scope":{"model":{"display_name":"Fable 5.1"}},
+                     "percent":fable}
+                ],
+                "cedar_ember":{"eligible":true,"grants":[
+                    {"id":"fable","resets_left":count,
+                     "clears":["seven_day_overage_included"],
+                     "usable_now":true,"paused":paused,"use_requires_limit":false,
+                     "percent_used":{"seven_day_overage_included":fable}},
+                    {"id":"combined","resets_left":count,
+                     "clears":["seven_day","seven_day_overage_included"],
+                     "usable_now":true,"paused":paused,"use_requires_limit":false,
+                     "percent_used":{"seven_day":weekly,"seven_day_overage_included":fable}}
+                ]}
+            }}),
+            at,
+        )
+    }
+
+    fn fable_event(used: f64) -> super::super::LiveReport {
+        super::super::LiveReport::Claude(
+            parse_rate_limit_event(&json!({
+                "rateLimitType":"seven_day_overage_included","utilization":used
+            }))
+            .unwrap(),
+        )
+    }
+
+    #[test]
+    fn a_restored_reset_hold_rejects_delayed_scoped_usage_even_after_reload() {
+        let mut usage = fable_inventory(1_000, 0, 0, 1, false);
+        assert!(fable_event(0.4).apply(&mut usage, 1_001, 1_001));
+        assert!(fable_event(0.0).apply(&mut usage, 1_003, 1_003));
+        let mut usage: UsageSnapshot =
+            serde_json::from_value(serde_json::to_value(usage).unwrap()).unwrap();
+
+        assert!(!fable_event(0.3).apply(&mut usage, 1_002, 1_003));
+        assert_eq!(usage.windows[1].used, 0.0);
+        assert_eq!(usage.observed_at, 1_000);
+        assert!(usage.resets.iter().all(|reset| !reset.usable));
+        assert!(fable_event(0.2).apply(&mut usage, 1_004, 1_004));
+        assert!(usage.resets.iter().all(|reset| reset.usable));
+    }
+
+    #[test]
+    fn fresh_positive_inventory_can_hold_a_grant_when_live_usage_clears() {
+        let mut previous = fable_inventory(1_000, 0, 0, 1, false);
+        assert!(fable_event(0.4).apply(&mut previous, 1_001, 1_001));
+        let mut current = fable_inventory(1_002, 30, 40, 1, false);
+        assert!(!current.retain_newer_scoped_reset_usage(&previous, 1_002, |_| true));
+        assert!(current.resets.iter().all(|reset| reset.usable));
+
+        assert!(fable_event(0.0).apply(&mut current, 1_003, 1_003));
+        assert_eq!(current.windows[1].used, 0.0);
+        assert!(!current.resets[0].usable);
+        assert!(current.resets[1].usable);
+        assert!(!fable_event(0.4).apply(&mut current, 1_002, 1_003));
+    }
+
+    #[test]
+    fn delayed_inventory_keeps_the_scoped_zero_and_uses_its_other_covered_windows() {
+        let mut usage = fable_inventory(1_000, 0, 0, 1, false);
+        assert!(fable_event(0.4).apply(&mut usage, 1_001, 1_001));
+        assert!(fable_event(0.0).apply(&mut usage, 1_003, 1_003));
+
+        let delayed = fable_inventory(1_002, 30, 40, 1, false);
+        let mut excluded = delayed.clone();
+        assert!(!excluded.retain_newer_scoped_reset_usage(&usage, 1_003, |_| false));
+        assert_eq!(excluded, delayed);
+
+        let mut full = delayed.clone();
+        assert!(full.retain_newer_scoped_reset_usage(&usage, 1_003, |_| true));
+        assert_eq!(full.windows[0].used, 0.3);
+        assert_eq!(full.windows[1].used, 0.0);
+        assert!(!full.resets[0].usable);
+        assert!(full.resets[1].usable);
+        assert!(!fable_event(0.3).apply(&mut full, 1_002, 1_003));
+
+        // The provider can report different usage in its grant inventory
+        // than the account windows read alongside it.
+        for (inventory_weekly, displayed_weekly, usable) in [(30, 0.0, true), (0, 0.3, false)] {
+            let mut full = fable_inventory(1_002, inventory_weekly, 40, 1, false);
+            full.windows[0].used = displayed_weekly;
+            assert!(full.retain_newer_scoped_reset_usage(&usage, 1_003, |_| true));
+            assert!(!full.resets[0].usable);
+            assert_eq!(full.resets[1].usable, usable);
+        }
+
+        // A newer account-wide event sends the same delayed inventory through
+        // the inventory-only path instead of replacing the current windows.
+        let weekly = parse_rate_limit_event(&json!({
+            "rateLimitType":"seven_day","utilization":0.0
+        }))
+        .unwrap();
+        assert!(super::super::LiveReport::Claude(weekly).apply(&mut usage, 1_004, 1_004));
+        usage.merge_reset_inventory(&delayed, 1_004, |_| true);
+        assert!(usage.resets.iter().all(|reset| !reset.usable));
+
+        for (count, paused) in [(1, false), (2, false), (2, true)] {
+            let mut full = fable_inventory(1_005, 0, 40, count, paused);
+            assert!(!full.retain_newer_scoped_reset_usage(&usage, 1_005, |_| true));
+            for reset in &full.resets {
+                assert_eq!(reset.available_count, count);
+                assert_eq!(reset.usable, !paused);
+            }
+        }
+    }
+
+    #[test]
+    fn a_live_grant_with_multiple_limits_stays_usable_until_all_clear() {
+        use super::super::LiveReport;
+
+        let now = 1_000;
+        let mut usage = parse_usage(
+            &json!({"rate_limits":{
+                "limits":[
+                    {"kind":"session","percent":0},
+                    {"kind":"weekly_all","percent":0},
+                    {"kind":"future_daily_burst","group":"session","percent":75},
+                    {"kind":"future_weekly_burst","group":"weekly","percent":50,
+                     "scope":{"model":{"display_name":"Fable 5.1"}}},
+                    {"kind":"weekly_scoped","percent":0,
+                     "scope":{"model":{"display_name":"Fable 5.1"}}}
+                ],
+                "cedar_ember":{"eligible":true,"grants":[
+                    {"id":"combined","resets_left":1,
+                     "clears":["five_hour","seven_day","seven_day_overage_included"],
+                     "usable_now":true,"use_requires_limit":false,
+                     "percent_used":{"five_hour":0,"seven_day":0,"seven_day_overage_included":0}}
+                ]}
+            }}),
+            now,
+        );
+        assert!(!usage.resets[0].is_available(1));
+
+        for (offset, (kind, utilization, available)) in [
+            ("five_hour", 0.2, true),
+            ("seven_day", 0.3, true),
+            ("seven_day_overage_included", 0.4, true),
+            ("seven_day", 0.0, true),
+            ("five_hour", 0.0, true),
+            ("seven_day_overage_included", 0.0, false),
+        ]
+        .into_iter()
+        .enumerate()
+        {
+            let report = parse_rate_limit_event(&json!({
+                "rateLimitType": kind,
+                "utilization": utilization
+            }))
+            .unwrap();
+            let observed_at = now + offset as u64 + 1;
+            assert!(LiveReport::Claude(report).apply(&mut usage, observed_at, observed_at));
+            assert_eq!(usage.resets[0].is_available(1), available, "{kind}");
+        }
+    }
+
+    #[test]
+    fn delayed_scoped_usage_keeps_newer_account_figures_and_obeys_inventory_order() {
+        use super::super::LiveReport;
+
+        let inventory_at = 1_000;
+        let mut usage = fable_inventory(inventory_at, 0, 0, 1, false);
+        assert!(fable_event(0.4).apply(&mut usage, 1_001, 1_001));
+        let weekly = LiveReport::Claude(
+            parse_rate_limit_event(&json!({
+                "rateLimitType":"seven_day","status":"rejected","utilization":1.0
+            }))
+            .unwrap(),
+        );
+        assert!(weekly.apply(&mut usage, 1_004, 1_004));
+
+        let mixed = LiveReport::Claude(
+            parse_rate_limit_event(&json!({
+                "rateLimitType":"seven_day","status":"allowed",
+                "unifiedWindows":{
+                    "seven_day":{"utilization":0.2},
+                    "seven_day_overage_included":{"utilization":0.0}
+                }
+            }))
+            .unwrap(),
+        );
+        let before = usage.clone();
+        assert!(
+            !mixed
+                .clone()
+                .apply_with_inventory(&mut usage, 1_002, 1_004, Some(1_003))
+        );
+        assert_eq!(usage, before);
+        assert!(
+            !mixed
+                .clone()
+                .apply_with_inventory(&mut usage, 1_005, 1_006, Some(1_006))
+        );
+        assert_eq!(usage, before);
+        assert!(mixed.apply_with_inventory(&mut usage, 1_003, 1_004, Some(inventory_at)));
+        assert_eq!(usage.observed_at, 1_004);
+        assert_eq!(usage.status, UsageStatus::Limited);
+        assert_eq!(usage.windows[0].used, 1.0);
+        assert_eq!(usage.windows[1].used, 0.0);
+        assert!(!usage.resets[0].usable);
+        assert!(usage.resets[1].usable);
+        assert!(!fable_event(0.7).apply_with_inventory(
+            &mut usage,
+            1_002,
+            1_004,
+            Some(inventory_at)
+        ));
+    }
+
+    #[test]
+    fn the_first_delayed_scoped_report_updates_a_hold_without_replacing_later_status() {
+        use super::super::LiveReport;
+
+        let inventory_at = 1_000;
+        let initial = fable_inventory(inventory_at, 0, 0, 1, false);
+        let mixed = LiveReport::Claude(
+            parse_rate_limit_event(&json!({
+                "rateLimitType":"seven_day","status":"allowed",
+                "unifiedWindows":{
+                    "seven_day":{"utilization":0.1},
+                    "seven_day_overage_included":{"utilization":1.0}
+                }
+            }))
+            .unwrap(),
+        );
+        let weekly = LiveReport::Claude(
+            parse_rate_limit_event(&json!({
+                "rateLimitType":"seven_day","status":"allowed","utilization":0.2
+            }))
+            .unwrap(),
+        );
+        for legacy in [false, true] {
+            let mut delayed = initial.clone();
+            if legacy {
+                for reset in &mut delayed.resets {
+                    reset.claude_usage = None;
+                }
+            }
+            let mut chronological = delayed.clone();
+            assert!(mixed.clone().apply(&mut chronological, 1_003, 1_004));
+            assert!(weekly.clone().apply(&mut chronological, 1_004, 1_004));
+
+            assert!(weekly.clone().apply(&mut delayed, 1_004, 1_004));
+            assert!(mixed.clone().apply_with_inventory(
+                &mut delayed,
+                1_003,
+                1_004,
+                Some(inventory_at),
+            ));
+            assert_eq!(delayed.observed_at, chronological.observed_at);
+            assert_eq!(delayed.status, UsageStatus::Ok);
+            assert_eq!(delayed.windows, chronological.windows);
+            assert!(delayed.resets[0].usable);
+            assert_eq!(
+                delayed.resets[1].unused_limit_hold,
+                chronological.resets[1].unused_limit_hold,
+            );
+        }
+    }
+
+    #[test]
+    fn a_clock_rollback_replaces_an_implausible_legacy_release() {
+        use super::super::{LiveReport, schedule};
+
+        let mut usage = fable_inventory(1_000, 0, 0, 1, false);
+        let now = 1_003;
+        let future = now + schedule::CLOCK_SLACK + 1;
+        let weekly = LiveReport::Claude(
+            parse_rate_limit_event(&json!({
+                "rateLimitType":"seven_day","status":"allowed","utilization":0.2
+            }))
+            .unwrap(),
+        );
+        assert!(weekly.apply(&mut usage, future, future));
+        assert!(fable_event(0.4).apply_with_inventory(&mut usage, now, now, Some(1_000)));
+        assert_eq!(
+            usage.resets[1].unused_limit_hold,
+            Some(super::super::resets::UnusedLimitHold::Released {
+                window_key: FABLE.into(),
+                observed_at: now,
+            }),
+        );
+    }
+
+    #[test]
+    fn a_legacy_release_needs_use_in_its_own_window() {
+        use super::super::{ResetScope, resets::UnusedLimitHold};
+
+        let mut usage = fable_inventory(1_000, 0, 0, 1, false);
+        let grant = &mut usage.resets[1];
+        grant.scopes.push(ResetScope::AccountSession);
+        grant.claude_usage = None;
+        grant.update_claude_usage([(WEEKLY, 1_004, true)].into_iter(), &[SESSION], 1_004);
+        grant.update_claude_usage([(WEEKLY, 1_004, false)].into_iter(), &[SESSION], 1_004);
+        assert!(grant.usable);
+        grant.update_claude_usage([(FABLE, 1_003, true)].into_iter(), &[SESSION], 1_004);
+        assert_eq!(
+            grant.unused_limit_hold,
+            Some(UnusedLimitHold::Released {
+                window_key: FABLE.into(),
+                observed_at: 1_003,
+            }),
+        );
     }
 
     #[test]

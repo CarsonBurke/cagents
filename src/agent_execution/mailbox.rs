@@ -7,9 +7,8 @@
 //! reads its messages with `cagents inbox`.
 //!
 //! A delivered message is ordinary prompt text, framed so that the agent knows
-//! who sent it and how to answer. The daemon seals the frame, so a window shows
-//! a message as one only when the daemon wrote it, never because a prompt was
-//! made to look like one.
+//! who sent it and how to answer. The daemon records delivery evidence apart
+//! from the prompt, so a window can distinguish mail from a lookalike.
 
 use serde::{Deserialize, Serialize};
 
@@ -30,8 +29,8 @@ const TITLE_CHARS: usize = 80;
 /// Whom a message is for.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub enum To {
-    /// A live session, by its ID, its lineage, its delegated agent, or a
-    /// unique prefix of any of them.
+    /// A session, lineage or agent ID (or a unique prefix), or an open
+    /// agent's name.
     Session(String),
     /// The session that started the caller as its agent.
     Parent,
@@ -68,13 +67,15 @@ impl Outgoing {
                 MAX_WAIT_MS / 60_000
             ));
         }
+        let invalid_handle = |handle: &str| {
+            handle.is_empty() || handle.len() > 64 || handle.chars().any(char::is_control)
+        };
         match &self.to {
-            To::Session(handle) | To::Sender(handle)
-                if handle.is_empty()
-                    || handle.len() > 64
-                    || handle.chars().any(char::is_control) =>
-            {
-                Err("Name the recipient by an ID or a prefix of one".into())
+            To::Session(handle) if invalid_handle(handle) => {
+                Err("Use an agent name, an ID, or a prefix of an ID for the recipient".into())
+            }
+            To::Sender(handle) if invalid_handle(handle) => {
+                Err("Use a message ID or a prefix of one to identify the sender".into())
             }
             _ => Ok(()),
         }
@@ -160,6 +161,7 @@ pub struct Sent {
 
 /// A sent message and what its recipient can do with it now.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(remote = "Self")]
 pub struct Delivery {
     pub sent: Sent,
     /// The recipient's session as a listing reports it: a usage limit holds
@@ -167,6 +169,65 @@ pub struct Delivery {
     /// reply that cannot come before then. Absent for the user and for a
     /// recipient no session of which runs.
     pub recipient: Option<super::directory::Member>,
+    /// How the live conversation that has the message took it, when the
+    /// daemon handed it over as it was sent.
+    #[serde(
+        default,
+        skip_serializing_if = "crate::terminal_ipc::before_conversation_taking"
+    )]
+    pub taken: Option<Taken>,
+}
+
+/// As derived, except that a client from before protocol 261, which tells
+/// how a conversation took the message by the message's state and the
+/// recipient's, is sent them so: a message steered in reads as delivered to
+/// a working recipient, one prompted as delivered to an idle one, and one
+/// its conversation has yet to confirm as still waiting.
+impl Serialize for Delivery {
+    fn serialize<S: serde::Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+        let older = crate::terminal_ipc::encoding_before(crate::terminal_ipc::CONVERSATION_TAKING);
+        let (Some(taken), true) = (self.taken, older) else {
+            return Self::serialize(self, serializer);
+        };
+        let mut delivery = self.clone();
+        let mut recipient_is = |state| {
+            if let Some(member) = &mut delivery.recipient {
+                member.session.state = state;
+            }
+        };
+        match taken {
+            Taken::Steered | Taken::NextStep => recipient_is(crate::agent::ActivityState::Working),
+            Taken::Prompted => recipient_is(crate::agent::ActivityState::Idle),
+            Taken::Unconfirmed => delivery.sent.message.state = State::Pending,
+        }
+        Self::serialize(&delivery, serializer)
+    }
+}
+
+/// A receipt from a daemon from before protocol 261 says nothing of how the
+/// conversation took the message.
+impl<'de> Deserialize<'de> for Delivery {
+    fn deserialize<D: serde::Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        if crate::terminal_ipc::decoding_before(crate::terminal_ipc::CONVERSATION_TAKING) {
+            return Self::deserialize(crate::terminal_ipc::WithoutTrailing::new(deserializer, 1));
+        }
+        Self::deserialize(deserializer)
+    }
+}
+
+/// How a live conversation took a message the daemon handed it as it was
+/// sent.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub enum Taken {
+    /// Into the turn it is working on, which took it.
+    Steered,
+    /// As the prompt that starts its next turn.
+    Prompted,
+    /// Handed to the turn it is working on, whose agent takes it at the
+    /// turn's next step: Claude Code holds it until then.
+    NextStep,
+    /// Handed to it, which has yet to say it took it.
+    Unconfirmed,
 }
 
 /// How an agent cagents hosts takes a message: as its next run, so its owner
@@ -280,14 +341,17 @@ fn title(title: &str) -> String {
 }
 
 const OPENING: &str = "[cagents ";
-/// What a retained helper advertises when its [`open`] reads every frame
-/// [`frame`] writes. Raise the number whenever a frame changes in a way an
-/// earlier `open` would not read, as giving the last line its `in a shell`
-/// did, and as handing several messages over in one prompt did: a helper
-/// outlives the daemon that started it, and the daemon opens on its behalf
-/// what a helper without the current number shows.
+/// Legacy wire capability older daemons use to decide who verifies seals.
 #[cfg(feature = "host")]
-pub(crate) const FRAMES_CAPABILITY: &str = "mailbox-frames-3";
+pub const FRAMES_CAPABILITY: &str = "mailbox-frames-3";
+/// Retained helpers with this capability accept evidence alongside input.
+#[cfg(feature = "host")]
+pub const EVIDENCE_CAPABILITY: &str = "mailbox-digests-1";
+/// Retained helpers with this capability show the prompts cagents itself
+/// sends as its notes ([`crate::chat::internal_prompt`]), so the daemon
+/// recognizes them only in what an older helper shows.
+#[cfg(feature = "host")]
+pub const INTERNAL_PROMPTS_CAPABILITY: &str = "internal-prompts-1";
 const SEAL: &str = " · seal ";
 /// What separates the sealed frames of a prompt that hands over several
 /// messages at once.
@@ -300,7 +364,7 @@ const REPLY: &str = "[Reply in a shell: ";
 /// histories keep.
 const EARLIER_REPLY: &str = "[Reply: ";
 
-/// The prompt a message becomes at `now`, up to its seal. The first line says
+/// The prompt a message becomes at `now`, before the final bracket. The first line says
 /// who sent it, the last how to answer; the body between them is the sender's
 /// own.
 pub fn frame(message: &Message, now: u64) -> String {
@@ -334,6 +398,94 @@ fn framed(message: &Message, waiting: bool) -> String {
         message.body.trim_end(),
         short(message.id)
     )
+}
+
+/// A complete prompt and the boundaries of the frames the courier wrote.
+/// Boundaries are kept alongside the digest because a sender can quote a
+/// whole frame in its own message.
+#[cfg(feature = "host")]
+pub struct FramedPrompt {
+    pub text: String,
+    lengths: Vec<u32>,
+}
+
+#[cfg(feature = "host")]
+#[derive(Serialize, Deserialize)]
+pub struct FrameEvidence {
+    pub digest: [u8; 32],
+    pub lengths: Vec<u32>,
+}
+
+#[cfg(feature = "host")]
+fn digest(text: &str) -> [u8; 32] {
+    use sha2::{Digest, Sha256};
+    Sha256::digest(text.as_bytes()).into()
+}
+
+#[cfg(feature = "host")]
+impl FramedPrompt {
+    pub fn batch<'a>(messages: impl IntoIterator<Item = &'a Message>, now: u64) -> Self {
+        let mut text = String::new();
+        let mut lengths = Vec::new();
+        for message in messages {
+            if !lengths.is_empty() {
+                text.push_str(BETWEEN_FRAMES);
+            }
+            let start = text.len();
+            text.push_str(&frame(message, now));
+            text.push(']');
+            lengths.push((text.len() - start) as u32);
+        }
+        Self { text, lengths }
+    }
+
+    pub fn evidence(&self, seal: &Seal, recipient: TerminalId) -> FrameEvidence {
+        FrameEvidence {
+            digest: seal.delivery_key(recipient, &digest(&self.text)),
+            lengths: self.lengths.clone(),
+        }
+    }
+}
+
+#[cfg(feature = "host")]
+fn open_recorded(mut text: &str, lengths: &[u32]) -> Option<Vec<Opened>> {
+    if !(1..=MAX_PENDING).contains(&lengths.len()) {
+        return None;
+    }
+    let mut opened = Vec::with_capacity(lengths.len());
+    for (index, length) in lengths.iter().enumerate() {
+        if index != 0 {
+            text = text.strip_prefix(BETWEEN_FRAMES)?;
+        }
+        let (frame, rest) = text.split_at_checked(*length as usize)?;
+        opened.push(parse(frame.strip_suffix(']')?)?);
+        text = rest;
+    }
+    text.is_empty().then_some(opened)
+}
+
+/// The title heuristic only needs the shape of a frame. Presentation always
+/// requires authenticated evidence.
+#[cfg(feature = "host")]
+pub(crate) fn looks_like_delivery(text: &str) -> bool {
+    looks_like_recorded(text) || open_all(text, &SealShaped).is_some()
+}
+
+#[cfg(feature = "host")]
+fn looks_like_recorded(text: &str) -> bool {
+    text.starts_with(OPENING)
+        && text.lines().next_back().is_some_and(|line| {
+            let Some(reply) = line.strip_prefix(REPLY) else {
+                return false;
+            };
+            let Some(id) = reply
+                .strip_prefix("cagents reply ")
+                .and_then(|tail| tail.strip_suffix(" \"…\"]"))
+            else {
+                return false;
+            };
+            id.len() == 8 && id.bytes().all(|byte| byte.is_ascii_hexdigit())
+        })
 }
 
 /// A sealed frame, opened for display.
@@ -493,12 +645,16 @@ impl Seals for SealShaped {
     }
 }
 
+#[cfg(feature = "host")]
+const BATCH_SEPARATOR: &str = "\n\n---\n\n";
+
 /// What a window shows for the frames of one prompt: a message as it was
 /// sent, or several as one delivery named by their senders, whose body gives
 /// each message under its sender's name.
 #[cfg(feature = "host")]
 fn delivery(mut opened: Vec<Opened>) -> crate::chat::ItemContent {
     use crate::chat::{DeliveryKind, ItemContent};
+    use std::fmt::Write as _;
     if opened.len() == 1 {
         let opened = opened.remove(0);
         return ItemContent::Delivery {
@@ -522,25 +678,26 @@ fn delivery(mut opened: Vec<Opened>) -> crate::chat::ItemContent {
         [first, second, rest @ ..] => format!("{first}, {second} and {} others", rest.len()),
         [] => unreachable!("a delivery holds at least one frame"),
     };
-    let body = opened
-        .iter()
-        .map(|frame| {
-            let mut heading = format!("**{}**", markdown_literal(&frame.from));
-            if !frame.sender.is_empty() {
-                heading.push_str(&format!(" ({})", frame.sender));
-            }
-            if !frame.summary.is_empty() {
-                heading.push_str(&format!(" · {}", frame.summary));
-            }
-            // A code block one message leaves open would swallow the rest.
-            let body = frame.body.trim_end();
-            match open_fence(body) {
-                Some(fence) => format!("{heading}\n\n{body}\n{fence}"),
-                None => format!("{heading}\n\n{body}"),
-            }
-        })
-        .collect::<Vec<_>>()
-        .join("\n\n---\n\n");
+    let mut body = String::new();
+    for frame in &opened {
+        let start = body.len();
+        write!(body, "**{}**", markdown_literal(&frame.from)).unwrap();
+        if !frame.sender.is_empty() {
+            write!(body, " ({})", frame.sender).unwrap();
+        }
+        if !frame.summary.is_empty() {
+            write!(body, " · {}", frame.summary).unwrap();
+        }
+        body.push_str("\n\n");
+        body.push_str(frame.body.trim_end());
+        let end = body.len();
+        body.push_str(BATCH_SEPARATOR);
+        if let Some(fence) = open_fence(&body[start..]) {
+            let closer = format!("\n{fence}");
+            body.insert_str(end, &closer);
+        }
+    }
+    body.truncate(body.len() - BATCH_SEPARATOR.len());
     ItemContent::Delivery {
         kind: DeliveryKind::Message,
         from: String::new(),
@@ -561,37 +718,72 @@ fn delivery(mut opened: Vec<Opened>) -> crate::chat::ItemContent {
     }
 }
 
-/// The fence that closes the code block `markdown` leaves open, if it does,
-/// as CommonMark reads fences.
+/// Find the fence that consumes the batch separator. An unindented rule
+/// already ends a fence inside a list item or block quote.
 #[cfg(feature = "host")]
-fn open_fence(markdown: &str) -> Option<String> {
-    let mut open: Option<(char, usize)> = None;
-    for line in markdown.lines() {
-        let indented = line.trim_start_matches(' ');
-        if line.len() - indented.len() > 3 {
-            continue;
-        }
-        let line = indented;
-        let Some(mark @ ('`' | '~')) = line.chars().next() else {
-            continue;
-        };
-        let length = line.chars().take_while(|&c| c == mark).count();
-        if length < 3 {
-            continue;
-        }
-        let info = &line[length..];
-        open = match open {
-            None if mark == '`' && info.contains('`') => None,
-            None => Some((mark, length)),
-            Some((opened, at_least))
-                if mark == opened && length >= at_least && info.trim().is_empty() =>
+fn open_fence(section: &str) -> Option<&str> {
+    use pulldown_cmark::{CodeBlockKind, Event, Options, Parser, Tag};
+
+    if !section.contains(['`', '~']) {
+        return None;
+    }
+    let rule = section.len() - BATCH_SEPARATOR.trim_start().len();
+    let probe = without_html_blocks(section);
+    Parser::new_ext(&probe, Options::ENABLE_TABLES)
+        .into_offset_iter()
+        .find_map(|(event, range)| {
+            if range.start < rule
+                && rule < range.end
+                && matches!(
+                    event,
+                    Event::Start(Tag::CodeBlock(CodeBlockKind::Fenced(_)))
+                )
             {
+                let opening = &section[range.start..];
+                let mark = opening.as_bytes()[0];
+                let length = opening.bytes().take_while(|&byte| byte == mark).count();
+                Some(&opening[..length])
+            } else {
                 None
             }
-            still => still,
-        };
+        })
+}
+
+/// The native transcript reads HTML as literal text except for line breaks.
+/// Mask the other tags in the probe so they cannot hide a fence, while
+/// retaining offsets into the original text.
+#[cfg(feature = "host")]
+fn without_html_blocks(section: &str) -> std::borrow::Cow<'_, str> {
+    if !section.contains('<') {
+        return section.into();
     }
-    open.map(|(mark, length)| mark.to_string().repeat(length))
+    let mut probe = None;
+    let mut offset = 0;
+    for line in section.split_inclusive(['\r', '\n']) {
+        let unindented = line.trim_start_matches(' ');
+        let indent = line.len() - unindented.len();
+        if indent < 4 && unindented.starts_with('<') && !starts_html_line_break(unindented) {
+            let at = offset + indent;
+            probe
+                .get_or_insert_with(|| section.to_owned())
+                .replace_range(at..at + 1, "x");
+        }
+        offset += line.len();
+    }
+    match probe {
+        Some(probe) => probe.into(),
+        None => section.into(),
+    }
+}
+
+#[cfg(feature = "host")]
+fn starts_html_line_break(line: &str) -> bool {
+    line.get(..3)
+        .is_some_and(|tag| tag.eq_ignore_ascii_case("<br"))
+        && {
+            let tail = line[3..].trim_start_matches(' ');
+            tail.starts_with('>') || tail.starts_with("/>")
+        }
 }
 
 /// `text` escaped so that Markdown shows it as written.
@@ -607,10 +799,8 @@ fn markdown_literal(text: &str) -> String {
     escaped
 }
 
-/// The daemon-side signer for courier frames. Retained actors receive only a
-/// recognizer API, through authenticated private bootstrap. That recognizer
-/// still holds the registry-wide symmetric MAC material: matched helper code is
-/// inside the daemon's trusted realm, and this is not compromise containment.
+/// The registry's key for delivered frames. Retained actors receive a legacy
+/// verifier at authenticated bootstrap and new delivery evidence with input.
 #[cfg(feature = "host")]
 pub struct Seal([u8; 32]);
 
@@ -628,7 +818,7 @@ impl Seal {
     }
 
     pub fn recognizer(&self) -> Recognizer {
-        Recognizer(self.0)
+        Recognizer::new(self.0)
     }
 
     /// A truncated HMAC-SHA-256: 128 bits are far beyond what forging one
@@ -644,7 +834,6 @@ impl Seal {
             .collect()
     }
 
-    /// The prompt that delivers `message` at `now`.
     pub fn seal(&self, message: &Message, now: u64) -> String {
         self.sealed(frame(message, now))
     }
@@ -671,18 +860,71 @@ impl Seal {
         self.sealed(framed(message, false))
     }
 
+    /// Queued message runs keep their legacy format on disk so an older
+    /// daemon can dispatch them after rollback. Strip a verified seal only
+    /// at the provider boundary.
+    pub fn unseal_run(&self, text: &str) -> Option<FramedPrompt> {
+        let (framed, _) = text.rsplit_once(SEAL)?;
+        self.recognizer().open(text)?;
+        let (body, reply) = framed.rsplit_once('\n')?;
+        let text = match reply.strip_prefix(EARLIER_REPLY) {
+            Some(command) => format!("{body}\n{REPLY}{command}]"),
+            None => format!("{framed}]"),
+        };
+        let len = text.len() as u32;
+        Some(FramedPrompt {
+            text,
+            lengths: vec![len],
+        })
+    }
+
+    /// Key a text digest to its recipient. Hashing the prompt first lets
+    /// replay check several verified predecessors without rereading its body.
+    pub fn delivery_key(&self, recipient: TerminalId, digest: &[u8; 32]) -> [u8; 32] {
+        use hmac::Mac;
+        let mut mac = hmac::Hmac::<sha2::Sha256>::new_from_slice(&self.0)
+            .expect("HMAC accepts a key of any length");
+        mac.update(b"cagents delivered frame\0");
+        mac.update(recipient.as_uuid().as_bytes());
+        mac.update(digest);
+        mac.finalize().into_bytes().into()
+    }
+
     fn sealed(&self, framed: String) -> String {
         let tag = self.tag(&framed);
         format!("{framed}{SEAL}{tag}]")
     }
 }
 
-/// Recognition authority used by a Store; it exposes no frame-signing method.
-/// HMAC verification remains symmetric, so a compromised holder of this value
-/// could recover the shared signing material. Providers never receive it.
 #[cfg(feature = "host")]
-#[derive(Clone)]
-pub struct Recognizer([u8; 32]);
+pub trait DeliveryLookup: Send + Sync {
+    fn lengths(&self, digest: &[u8; 32]) -> Option<Vec<u32>>;
+    fn replay(&self) -> Result<DeliveryReplay, String>;
+}
+
+#[cfg(feature = "host")]
+#[derive(Default)]
+pub struct DeliveryReplay {
+    pub recipients: Vec<TerminalId>,
+    pub records: Vec<FrameEvidence>,
+}
+
+#[cfg(feature = "host")]
+enum Evidence {
+    LegacyOnly,
+    Durable(Box<dyn DeliveryLookup>),
+    Retained {
+        recipients: Vec<TerminalId>,
+        frames: std::sync::Mutex<std::collections::HashMap<[u8; 32], Vec<u32>>>,
+    },
+}
+
+/// Classifies provider text by legacy MAC or evidence in the current scope.
+#[cfg(feature = "host")]
+pub struct Recognizer {
+    key: [u8; 32],
+    evidence: Evidence,
+}
 
 #[cfg(feature = "host")]
 impl std::fmt::Debug for Recognizer {
@@ -695,7 +937,7 @@ impl std::fmt::Debug for Recognizer {
 /// channel. Never store in discovery, process environment, journals or logs.
 #[cfg(feature = "host")]
 #[derive(Serialize, Deserialize)]
-pub(crate) struct RetainedRecognition([u8; 32]);
+pub struct RetainedRecognition([u8; 32]);
 
 #[cfg(feature = "host")]
 impl std::fmt::Debug for RetainedRecognition {
@@ -706,8 +948,14 @@ impl std::fmt::Debug for RetainedRecognition {
 
 #[cfg(feature = "host")]
 impl RetainedRecognition {
-    pub(crate) fn into_recognizer(self) -> Recognizer {
-        Recognizer(self.0)
+    pub fn into_recognizer(self, recipients: Vec<TerminalId>) -> Recognizer {
+        Recognizer {
+            key: self.0,
+            evidence: Evidence::Retained {
+                recipients,
+                frames: Default::default(),
+            },
+        }
     }
 }
 
@@ -717,7 +965,7 @@ impl Seals for Recognizer {
 
     fn start(&self) -> Self::Running {
         use hmac::Mac;
-        hmac::Hmac::new_from_slice(&self.0).expect("HMAC accepts a key of any length")
+        hmac::Hmac::new_from_slice(&self.key).expect("HMAC accepts a key of any length")
     }
 
     fn extend(&self, running: &mut Self::Running, text: &str) {
@@ -734,14 +982,43 @@ impl Seals for Recognizer {
 
 #[cfg(feature = "host")]
 impl Recognizer {
-    /// Explicitly delegate recognition to the trusted retained actor, never to
-    /// its provider. This is a typed API restriction, not asymmetric crypto.
-    pub(crate) fn delegate_to_retained_owner(&self) -> RetainedRecognition {
-        RetainedRecognition(self.0)
+    fn new(key: [u8; 32]) -> Self {
+        Self {
+            key,
+            evidence: Evidence::LegacyOnly,
+        }
     }
 
-    #[cfg(test)]
-    pub(crate) fn open(&self, text: &str) -> Option<Opened> {
+    pub fn with_delivery_lookup(mut self, lookup: impl DeliveryLookup + 'static) -> Self {
+        self.evidence = Evidence::Durable(Box::new(lookup));
+        self
+    }
+
+    pub fn delivery_replay(&self) -> Result<DeliveryReplay, String> {
+        match &self.evidence {
+            Evidence::Durable(lookup) => lookup.replay(),
+            Evidence::LegacyOnly | Evidence::Retained { .. } => Ok(DeliveryReplay::default()),
+        }
+    }
+
+    /// Set by authenticated bootstrap history or a retained input admitted
+    /// by its adapter. The provider gets only the text.
+    pub fn record_retained(&self, evidence: impl IntoIterator<Item = FrameEvidence>) {
+        if let Evidence::Retained { frames, .. } = &self.evidence {
+            frames.lock().unwrap_or_else(|p| p.into_inner()).extend(
+                evidence
+                    .into_iter()
+                    .map(|entry| (entry.digest, entry.lengths)),
+            );
+        }
+    }
+
+    /// Delegate legacy verification to the trusted retained actor.
+    pub fn delegate_to_retained_owner(&self) -> RetainedRecognition {
+        RetainedRecognition(self.key)
+    }
+
+    fn open(&self, text: &str) -> Option<Opened> {
         open(text, |framed, seal| {
             let mut running = self.start();
             self.extend(&mut running, framed);
@@ -749,37 +1026,65 @@ impl Recognizer {
         })
     }
 
-    /// As [`open_all`], for the frames this daemon sealed.
     pub(crate) fn open_all(&self, text: &str) -> Option<Vec<Opened>> {
-        open_all(text, self)
+        if !looks_like_recorded(text) {
+            return open_all(text, self);
+        }
+        let text = text.strip_suffix('\n').unwrap_or(text);
+        let digest = digest(text);
+        match &self.evidence {
+            Evidence::LegacyOnly => None,
+            Evidence::Durable(lookup) => open_recorded(text, &lookup.lengths(&digest)?),
+            Evidence::Retained { recipients, frames } => {
+                let frames = frames.lock().unwrap_or_else(|p| p.into_inner());
+                let seal = Seal::new(self.key);
+                let lengths = recipients
+                    .iter()
+                    .find_map(|&recipient| frames.get(&seal.delivery_key(recipient, &digest)))?;
+                open_recorded(text, lengths)
+            }
+        }
     }
 
     /// A user prompt the daemon sealed, as the delivery a window shows.
     /// Whether it was one.
     pub fn recognize(&self, item: &mut crate::chat::Item) -> bool {
+        if let Some(content) = self.recognized_content(item) {
+            item.content = content;
+            true
+        } else {
+            false
+        }
+    }
+
+    /// A recognized delivery from a borrowed transcript item.
+    pub fn recognized(&self, item: &crate::chat::Item) -> Option<crate::chat::Item> {
+        let content = self.recognized_content(item)?;
+        Some(crate::chat::Item {
+            id: item.id.clone(),
+            role: item.role,
+            content,
+            started_at: item.started_at,
+            at: item.at,
+        })
+    }
+
+    fn recognized_content(&self, item: &crate::chat::Item) -> Option<crate::chat::ItemContent> {
         if !may_be_frame(item) {
-            return false;
+            return None;
         }
         let crate::chat::ItemContent::Text { text, .. } = &item.content else {
-            return false;
+            return None;
         };
-        let Some(opened) = self.open_all(text) else {
-            return false;
-        };
-        item.content = delivery(opened);
-        true
+        self.open_all(text).map(delivery)
     }
 
     /// Opens the frames among `snapshot`'s items, copying only those it
     /// opens. An opened message keeps no copy source, as one a current
     /// helper opens has none: its source would copy the frame back.
-    pub(crate) fn recognize_snapshot(&self, snapshot: &mut crate::chat::Snapshot) {
+    pub fn recognize_snapshot(&self, snapshot: &mut crate::chat::Snapshot) {
         for (index, item) in snapshot.items.iter_mut().enumerate() {
-            if !may_be_frame(item) {
-                continue;
-            }
-            let mut opened = crate::chat::Item::clone(item);
-            if self.recognize(&mut opened) {
+            if let Some(opened) = self.recognized(item) {
                 *item = std::sync::Arc::new(opened);
                 if let Some(source) = snapshot.text_copy_sources.conversation.get_mut(index) {
                     *source = None;
@@ -791,52 +1096,120 @@ impl Recognizer {
     /// As [`Self::recognize_snapshot`], for a transcript read or its update
     /// on its way to a window. One still encoded is decoded only if its bytes hold a frame's
     /// opening at all, and passes as it came if it does not decode.
-    pub(crate) fn recognize_presentation(
+    pub fn recognize_presentation(
         &self,
         response: crate::terminal_ipc::PreparedResponse,
     ) -> crate::terminal_ipc::PreparedResponse {
-        use crate::terminal_ipc::{PreparedResponse, ServerResponse};
-        let mut response = match response {
-            PreparedResponse::EncodedChat { chat_id, bytes } => {
-                if !bytes
-                    .windows(OPENING.len())
-                    .any(|window| window == OPENING.as_bytes())
-                {
+        recognize_presented(response, OPENING.as_bytes(), |item| self.recognized(item))
+    }
+}
+
+/// Recognizes, with `recognized`, the items of a transcript read or its
+/// update on its way to a window. One still encoded is decoded only if its
+/// bytes hold `needle`, which every item `recognized` replaces holds, and
+/// passes as it came if it does not decode. A recognized item keeps no copy
+/// source: its source would copy back what it stood for.
+#[cfg(feature = "host")]
+fn recognize_presented(
+    response: crate::terminal_ipc::PreparedResponse,
+    needle: &[u8],
+    recognized: impl Fn(&crate::chat::Item) -> Option<crate::chat::Item>,
+) -> crate::terminal_ipc::PreparedResponse {
+    use crate::terminal_ipc::{PreparedResponse, ServerResponse};
+    let mut response = match response {
+        PreparedResponse::EncodedChat { chat_id, bytes } => {
+            if memchr::memmem::find(&bytes, needle).is_none() {
+                return PreparedResponse::EncodedChat { chat_id, bytes };
+            }
+            match postcard::from_bytes::<ServerResponse>(&bytes) {
+                Ok(response) => response,
+                Err(error) => {
+                    tracing::warn!(%error, "a retained transcript read did not decode; its items stay as they came");
                     return PreparedResponse::EncodedChat { chat_id, bytes };
                 }
-                match postcard::from_bytes::<ServerResponse>(&bytes) {
-                    Ok(response) => response,
-                    Err(error) => {
-                        tracing::warn!(%error, "a retained transcript read did not decode; its frames stay closed");
-                        return PreparedResponse::EncodedChat { chat_id, bytes };
-                    }
-                }
             }
-            PreparedResponse::Decoded(response) => response,
-        };
-        match &mut response {
-            ServerResponse::ChatSnapshot {
-                snapshot: Some(snapshot),
-                ..
-            } => self.recognize_snapshot(snapshot),
-            ServerResponse::ChatUpdate { update, .. } => {
-                for change in &mut update.changes {
-                    // A prompt arrives whole; only a reply streams.
-                    if let crate::chat::presentation::ItemChange::Replace(item) = change {
-                        self.recognize(item);
-                    }
-                }
-            }
-            _ => {}
         }
-        PreparedResponse::Decoded(response)
+        PreparedResponse::Decoded(response) => response,
+    };
+    match &mut response {
+        ServerResponse::ChatSnapshot {
+            snapshot: Some(snapshot),
+            ..
+        } => {
+            for (index, item) in snapshot.items.iter_mut().enumerate() {
+                if let Some(opened) = recognized(item) {
+                    *item = std::sync::Arc::new(opened);
+                    if let Some(source) = snapshot.text_copy_sources.conversation.get_mut(index) {
+                        *source = None;
+                    }
+                }
+            }
+        }
+        ServerResponse::ChatUpdate { update, .. } => {
+            for change in &mut update.changes {
+                // A prompt arrives whole; only a reply streams.
+                let crate::chat::presentation::ItemChange::Replace(item) = change else {
+                    continue;
+                };
+                let Some(opened) = recognized(item) else {
+                    continue;
+                };
+                *item = opened;
+                if let Some(index) = update.order.iter().position(|id| id == &item.id)
+                    && let Some(source) = update
+                        .metadata
+                        .text_copy_sources
+                        .conversation
+                        .get_mut(index)
+                {
+                    *source = None;
+                }
+            }
+        }
+        _ => {}
     }
+    PreparedResponse::Decoded(response)
+}
+
+/// The prompts cagents itself sent among `snapshot`'s items, as
+/// [`crate::chat::internal_prompt`] shows them, for a snapshot from a
+/// retained actor that may predate that recognition.
+#[cfg(feature = "host")]
+pub fn recognize_internal_prompts(snapshot: &mut crate::chat::Snapshot) {
+    for (index, item) in snapshot.items.iter_mut().enumerate() {
+        if let Some(opened) = internal_prompt_item(item) {
+            *item = std::sync::Arc::new(opened);
+            if let Some(source) = snapshot.text_copy_sources.conversation.get_mut(index) {
+                *source = None;
+            }
+        }
+    }
+}
+
+#[cfg(feature = "host")]
+fn internal_prompt_item(item: &crate::chat::Item) -> Option<crate::chat::Item> {
+    crate::chat::internal_prompt(item).map(|content| crate::chat::Item {
+        content,
+        ..item.clone()
+    })
+}
+
+/// As [`recognize_internal_prompts`], for a transcript read or its update.
+#[cfg(feature = "host")]
+pub fn present_internal_prompts(
+    response: crate::terminal_ipc::PreparedResponse,
+) -> crate::terminal_ipc::PreparedResponse {
+    recognize_presented(
+        response,
+        crate::chat::CONTINUE_AFTER_UPDATE.as_bytes(),
+        internal_prompt_item,
+    )
 }
 
 /// Whether `item` is shaped as a frame the daemon seals: a user prompt that
 /// opens as one. Only a seal makes it one.
 #[cfg(feature = "host")]
-fn may_be_frame(item: &crate::chat::Item) -> bool {
+pub(crate) fn may_be_frame(item: &crate::chat::Item) -> bool {
     item.role == crate::chat::Role::User
         && matches!(&item.content, crate::chat::ItemContent::Text { text, thinking: false, .. }
             if text.starts_with(OPENING))
@@ -874,9 +1247,6 @@ mod tests {
         }
     }
 
-    /// A frame changed so that an earlier [`open`] would not read it must
-    /// come with a new `FRAMES_CAPABILITY`, or a running helper built before
-    /// the change shows the frame as a person's prompt.
     #[test]
     fn a_frame_names_its_sender_and_how_to_answer() {
         #[cfg(feature = "host")]
@@ -909,6 +1279,52 @@ mod tests {
         let long = title(&"x".repeat(200));
         assert_eq!(long.chars().count(), TITLE_CHARS + 1);
         assert!(long.ends_with('…'));
+    }
+
+    #[cfg(feature = "host")]
+    #[test]
+    fn recorded_boundaries_keep_quoted_frames_in_the_message_body() {
+        let nested = FramedPrompt::batch([&message()], 0).text;
+        let mut first = message();
+        first.body = format!("Here is a quoted prompt 🎉\n\n{nested}");
+        let second = message();
+        let prompt = FramedPrompt::batch([&first, &second], 0);
+        let seal = Seal::new([7; 32]);
+        let recipient = TerminalId::new();
+        let recognizer = seal
+            .recognizer()
+            .delegate_to_retained_owner()
+            .into_recognizer(vec![recipient]);
+
+        assert!(recognizer.open_all(&prompt.text).is_none());
+        recognizer.record_retained([prompt.evidence(&seal, recipient)]);
+        let opened = recognizer.open_all(&format!("{}\n", prompt.text)).unwrap();
+        assert_eq!(opened.len(), 2);
+        assert_eq!(opened[0].body, first.body);
+        assert_eq!(opened[1].body, second.body.trim_end());
+        assert!(recognizer.open_all(&nested).is_none());
+        assert!(
+            recognizer
+                .open_all(&prompt.text.replace("🎉", "📝"))
+                .is_none()
+        );
+    }
+
+    #[cfg(feature = "host")]
+    #[test]
+    fn a_waiting_run_keeps_its_stored_seal_but_sends_only_the_frame() {
+        let seal = Seal::new([7; 32]);
+        let mut question = message();
+        question.wait_until_ms = Some(10);
+        let stored = seal.seal_run(&question);
+        let prompt = seal.unseal_run(&stored).unwrap();
+        assert_eq!(prompt.text, FramedPrompt::batch([&question], 10).text);
+        let earlier = seal.sealed(framed(&question, false).replace(REPLY, EARLIER_REPLY));
+        assert_eq!(seal.unseal_run(&earlier).unwrap().text, prompt.text);
+        assert!(
+            seal.unseal_run(&stored.replace("Hold off", "Go ahead"))
+                .is_none()
+        );
     }
 
     #[cfg(feature = "host")]
@@ -1123,7 +1539,7 @@ mod tests {
             summary,
             "3 messages from Fix login bug, Review *auth* and you"
         );
-        let sections: Vec<&str> = body.split("\n\n---\n\n").collect();
+        let sections: Vec<&str> = body.split(BATCH_SEPARATOR).collect();
         assert_eq!(sections.len(), 3, "{body}");
         let session = short(first.from.session.unwrap());
         assert!(
@@ -1204,33 +1620,61 @@ mod tests {
 
     #[cfg(feature = "host")]
     #[test]
-    fn a_code_block_one_message_leaves_open_ends_with_it() {
+    fn markdown_blocks_end_before_the_next_delivery() {
         use crate::chat::ItemContent;
-        assert_eq!(open_fence("```rust\nfn main() {"), Some("```".into()));
-        assert_eq!(open_fence("~~~~\n~~~\nstill code"), Some("~~~~".into()));
-        assert_eq!(open_fence("  ```\ncode\n```"), None);
-        assert_eq!(open_fence("```sh\n``` not a close\n````"), None);
-        assert_eq!(open_fence("``` not `a` fence"), None);
-        assert_eq!(open_fence("    ```\nindented code"), None);
+        use pulldown_cmark::{Event, HeadingLevel, Options, Parser, Tag};
 
+        let seal = Seal::new([8; 32]);
+        let recognizer = seal.recognizer();
         let mut first = message();
-        first.body = "Here is the failing part:\n```rust\nfn main() {".into();
         let mut second = message();
         second.body = "# Landed\n\nThe fix is on main.".into();
-        let seal = Seal::new([8; 32]);
-        let opened = seal
-            .recognizer()
-            .open_all(&seal.seal_all([&first, &second], 0))
-            .unwrap();
-        let ItemContent::Delivery { body, .. } = delivery(opened) else {
-            panic!("a delivery");
-        };
-        let sections: Vec<&str> = body.split("\n\n---\n\n").collect();
-        assert!(sections[0].ends_with("fn main() {\n```"), "{body}");
-        assert!(
-            sections[1].ends_with("# Landed\n\nThe fix is on main."),
-            "{body}"
-        );
+        for (source, closer) in [
+            ("Here is the failing part:\n```rust\nfn main() {", "\n```"),
+            ("  ~~~~\n~~~\nstill code", "\n~~~~"),
+            ("```sh\n``` not a close\n````", ""),
+            ("``` not `a` fence", ""),
+            ("    ```\nindented code", ""),
+            ("- List item\n  ```rust\n  fn main() {", ""),
+            ("- List item\n\t```rust\n\tfn main() {", ""),
+            ("> Quote\n> ```rust\n> fn main() {", ""),
+            ("<div>\nNormal HTML block", ""),
+            ("  <PRE class=example>\nUnclosed HTML", ""),
+            ("<!--\nUnclosed comment", ""),
+            ("Before\r<!--\rUnclosed comment", ""),
+            ("<!-- note\n```rust\nlet x = 1;", "\n```"),
+            ("<pre>\n```text\nA visible code block", "\n```"),
+            ("<br>\n```text\n```\t\n\nAfter the blank.", ""),
+            ("<BR />\n```text\ncode\n\n```", "\n```"),
+        ] {
+            first.body = source.into();
+            let opened = recognizer
+                .open_all(&seal.seal_all([&first, &second], 0))
+                .unwrap();
+            assert_eq!(opened[0].body, source);
+            let ItemContent::Delivery { body, .. } = delivery(opened) else {
+                panic!("a delivery");
+            };
+            let (first, second) = body.split_once(BATCH_SEPARATOR).unwrap();
+            assert!(first.ends_with(&format!("{source}{closer}")), "{body}");
+            assert!(
+                second.ends_with("# Landed\n\nThe fix is on main."),
+                "{body}"
+            );
+            let probe = without_html_blocks(&body);
+            let mut events = Parser::new_ext(&probe, Options::ENABLE_TABLES);
+            assert!(events.any(|event| event == Event::Rule), "{body}");
+            assert!(
+                events.any(|event| matches!(
+                    event,
+                    Event::Start(Tag::Heading {
+                        level: HeadingLevel::H1,
+                        ..
+                    })
+                )),
+                "{body}"
+            );
+        }
     }
 
     #[cfg(feature = "host")]
@@ -1441,6 +1885,106 @@ mod tests {
                     content: crate::chat::ItemContent::Delivery { from, .. },
                     ..
                 }) if from == "Fix login bug"
+            )),
+            other => panic!("{other:?}"),
+        }
+    }
+
+    /// A retained helper from before cagents recognized its own prompts
+    /// shows the update's carry-on prompt as the person's; the daemon reads
+    /// it as cagents' note on its way to a window, in a snapshot or an
+    /// update, encoded or not, and relays a read without one untouched.
+    #[cfg(feature = "host")]
+    #[test]
+    fn a_retained_read_shows_the_prompt_cagents_sent_as_its_note() {
+        use crate::chat::presentation::{ItemChange, Presentation};
+        use crate::chat::{
+            CONTINUE_AFTER_UPDATE, CONTINUED_AFTER_UPDATE_NOTICE, ItemContent, Role,
+        };
+        use crate::terminal_ipc::{PreparedResponse, ServerResponse};
+        let chat_id = TerminalId::new();
+        let window = crate::chat::Snapshot {
+            items: vec![
+                prompt("person", Role::User, "Fix the build"),
+                prompt("carry-on", Role::User, CONTINUE_AFTER_UPDATE),
+            ],
+            text_copy_sources: crate::chat::TextCopySources {
+                conversation: vec![None, None],
+                ..Default::default()
+            },
+            ..Default::default()
+        };
+        let read = |snapshot| ServerResponse::ChatSnapshot {
+            chat_id,
+            snapshot: Some(snapshot),
+        };
+        let note = |content: &ItemContent| {
+            matches!(content, ItemContent::Delivery { summary, body, .. }
+                if summary == CONTINUED_AFTER_UPDATE_NOTICE && body == CONTINUE_AFTER_UPDATE)
+        };
+        let shown = |response: PreparedResponse| match response.decode().unwrap() {
+            ServerResponse::ChatSnapshot {
+                snapshot: Some(snapshot),
+                ..
+            } => snapshot
+                .items
+                .iter()
+                .map(|item| note(&item.content))
+                .collect::<Vec<_>>(),
+            other => panic!("{other:?}"),
+        };
+        let bytes = postcard::to_allocvec(&read(window.clone())).unwrap();
+        assert_eq!(
+            shown(present_internal_prompts(PreparedResponse::EncodedChat {
+                chat_id,
+                bytes
+            })),
+            [false, true]
+        );
+        assert_eq!(
+            shown(present_internal_prompts(PreparedResponse::Decoded(read(
+                window.clone()
+            )))),
+            [false, true]
+        );
+        let mut snapshot = window;
+        recognize_internal_prompts(&mut snapshot);
+        assert!(!note(&snapshot.items[0].content) && note(&snapshot.items[1].content));
+        // Bytes holding no such prompt are relayed as they came, undecoded.
+        let plain = crate::chat::Snapshot {
+            items: vec![prompt("person", Role::User, "Fix the build")],
+            ..Default::default()
+        };
+        let bytes = postcard::to_allocvec(&read(plain)).unwrap();
+        match present_internal_prompts(PreparedResponse::EncodedChat {
+            chat_id,
+            bytes: bytes.clone(),
+        }) {
+            PreparedResponse::EncodedChat { bytes: relayed, .. } => assert_eq!(relayed, bytes),
+            PreparedResponse::Decoded(_) => panic!("a read without the prompt was decoded"),
+        }
+        let update = ServerResponse::ChatUpdate {
+            chat_id,
+            update: Presentation {
+                base_generation: 1,
+                file_changes_unchanged: true,
+                metadata: Default::default(),
+                order: vec!["carry-on".into()],
+                changes: vec![ItemChange::Replace(crate::chat::Item::clone(&prompt(
+                    "carry-on",
+                    Role::User,
+                    CONTINUE_AFTER_UPDATE,
+                )))],
+                children: Vec::new(),
+            },
+        };
+        match present_internal_prompts(PreparedResponse::Decoded(update))
+            .decode()
+            .unwrap()
+        {
+            ServerResponse::ChatUpdate { update, .. } => assert!(matches!(
+                &update.changes[0],
+                ItemChange::Replace(item) if note(&item.content)
             )),
             other => panic!("{other:?}"),
         }

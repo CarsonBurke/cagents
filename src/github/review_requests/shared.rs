@@ -31,6 +31,12 @@ const CENSUS_AFTER: u64 = 5 * 60;
 /// asked again after this.
 const PROBE_REFUSED_FOR: u64 = 10 * 60;
 
+pub(super) fn backoff(failures: u32) -> u64 {
+    REFRESH
+        .saturating_mul(1 << failures.saturating_sub(1).min(16))
+        .min(MAX_BACKOFF)
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct Observation {
     pub revision: u64,
@@ -46,6 +52,8 @@ pub struct PollResult {
     pub due: u64,
     /// A durable incarnation distinguishes a recreated cache from its old one.
     pub observation: (String, u64),
+    /// Observations before or at this revision lost authority on a read error.
+    pub observation_floor: u64,
     /// Each follower consumes the bounded pages it has not yet observed.
     pub observed: Vec<Observation>,
     pub census: Option<Census>,
@@ -58,8 +66,12 @@ struct Stored {
     revision: u64,
     scan: Scan,
     error: Option<String>,
+    #[serde(default)]
+    observation_floor: Option<u64>,
     due: u64,
     failures: u32,
+    #[serde(default)]
+    page_due: u64,
     observed: Vec<Observation>,
     /// The probe's validator from when the last complete census started,
     /// and when that was.
@@ -87,8 +99,10 @@ impl Default for Stored {
             revision: 0,
             scan: Scan::default(),
             error: None,
+            observation_floor: None,
             due: 0,
             failures: 0,
+            page_due: 0,
             observed: Vec::new(),
             validator: None,
             census_at: 0,
@@ -101,15 +115,162 @@ impl Default for Stored {
 }
 
 impl Stored {
-    fn result(self, repository: &GitHubRepoKey, now: u64) -> PollResult {
-        let observed = if self.error.is_none() {
-            self.observed
-                .into_iter()
-                .filter(|page| now.saturating_sub(page.at) < OBSERVATION_AGE)
-                .collect()
+    fn record_error(&mut self, error: String) {
+        self.error = Some(error);
+        self.observation_floor = Some(self.revision);
+    }
+
+    fn schedule(&mut self, completed: u64) {
+        self.due = self
+            .scan
+            .history_due()
+            .map_or(self.page_due, |history| self.page_due.min(history))
+            .max(completed.saturating_add(PACE));
+    }
+
+    fn apply_reply(
+        &mut self,
+        work: &Work,
+        reply: Result<Reply, GitHubError>,
+        previous_viewer: Option<&str>,
+        completed: u64,
+        rate_limited: bool,
+    ) -> (Vec<u64>, bool) {
+        let mut observed = Vec::new();
+        let mut finished_census = false;
+        let applied = reply.map_err(|error| error.to_string()).and_then(|reply| {
+            let viewer = match &reply {
+                Reply::Page(page) => &page.viewer,
+                Reply::History(page) => &page.viewer,
+            }
+            .id
+            .clone();
+            observed = match &reply {
+                Reply::Page(page) => page.entries.iter().map(|entry| entry.number).collect(),
+                Reply::History(_) => match work {
+                    Work::History { number, .. } => vec![*number],
+                    _ => Vec::new(),
+                },
+            };
+            let same_viewer = previous_viewer == Some(viewer.as_str());
+            let applied = match reply {
+                Reply::Page(page) => {
+                    let first = matches!(work, Work::Page { cursor: None });
+                    if !first && !same_viewer {
+                        self.attention_scan_start = None;
+                    }
+                    finished_census = page.next_cursor.is_none() && (first || same_viewer);
+                    self.scan.page(work, page)
+                }
+                Reply::History(page) => {
+                    if !same_viewer {
+                        self.attention_scan_start = None;
+                        self.page_due = completed;
+                    }
+                    self.scan.history(work, page)
+                }
+            };
+            if self
+                .scan
+                .viewer
+                .as_ref()
+                .is_none_or(|current| current.id != viewer)
+            {
+                observed.clear();
+            }
+            applied
+        });
+        if matches!(work, Work::Page { .. }) {
+            if let Err(error) = applied {
+                self.record_error(error);
+                self.attention_scan_start = None;
+                observed.clear();
+                self.failures = self.failures.saturating_add(1);
+                self.page_due = completed.saturating_add(backoff(self.failures));
+            } else {
+                self.error = None;
+                self.failures = 0;
+                if finished_census && let Some((validator, at)) = self.pending.take() {
+                    self.validator = validator;
+                    self.census_at = at;
+                }
+                self.page_due =
+                    completed.saturating_add(if finished_census { REFRESH } else { PACE });
+            }
         } else {
-            Vec::new()
-        };
+            if self.failures == 0 {
+                self.error = None;
+            }
+            if let Err(error) = applied {
+                observed.clear();
+                self.scan.failed_history(work, completed);
+                if rate_limited {
+                    self.record_error(error);
+                } else {
+                    tracing::debug!(?work, %error, "review timeline unavailable");
+                }
+            }
+        }
+        self.schedule(completed);
+        (observed, finished_census)
+    }
+
+    fn record_observations(
+        &mut self,
+        repository: &GitHubRepoKey,
+        completed: u64,
+        observed: Vec<u64>,
+        finished_census: bool,
+    ) {
+        self.revision = self.revision.wrapping_add(1);
+        self.observed
+            .retain(|page| completed.saturating_sub(page.at) < OBSERVATION_AGE);
+        if let Some(viewer) = &self.scan.viewer {
+            let requests = observed
+                .into_iter()
+                .filter_map(|number| {
+                    self.scan
+                        .requested
+                        .get(&number)
+                        .map(|request| (number, request.current.id.clone()))
+                })
+                .collect::<Vec<_>>();
+            if !requests.is_empty() {
+                self.observed.push(Observation {
+                    revision: self.revision,
+                    at: completed,
+                    viewer: viewer.id.clone(),
+                    requests,
+                });
+            }
+        }
+        if self.observed.len() > OBSERVATION_PAGES {
+            self.observed
+                .drain(..self.observed.len() - OBSERVATION_PAGES);
+        }
+        if finished_census
+            && self.error.is_none()
+            && let Some(census) = self
+                .attention_scan_start
+                .take()
+                .and_then(|start| census_for(repository, &self.scan, start))
+        {
+            self.attention_completed = Some((completed, census));
+        }
+    }
+
+    fn result(self, repository: &GitHubRepoKey, now: u64) -> PollResult {
+        let observation_floor = self
+            .error
+            .as_ref()
+            .map_or(0, |_| self.observation_floor.unwrap_or(self.revision));
+        let observed = self
+            .observed
+            .into_iter()
+            .filter(|page| {
+                page.revision > observation_floor && now.saturating_sub(page.at) < OBSERVATION_AGE
+            })
+            .collect();
         let census = self
             .attention_completed
             .filter(|(at, _)| now.saturating_sub(*at) < OBSERVATION_AGE)
@@ -144,6 +305,7 @@ impl Stored {
             error: self.error,
             due: self.due,
             observation: (self.incarnation, self.revision),
+            observation_floor,
             observed,
             census,
         }
@@ -172,18 +334,10 @@ pub fn poll(
     repository: &GitHubRepoKey,
     cancellation: &CancellationToken,
 ) -> Result<PollResult, String> {
-    poll_observing(repository, cancellation, |_| Ok(()))
-}
-
-pub fn poll_observing(
-    repository: &GitHubRepoKey,
-    cancellation: &CancellationToken,
-    report: impl Fn(MonitorUpdate) -> Result<(), String>,
-) -> Result<PollResult, String> {
     let credentials = pr_status::credential_fingerprint()?;
     polling::bind_scope(&repository.authority(), &credentials);
     let root = pr_status::state_root()?;
-    let result = poll_with(
+    poll_with(
         &root,
         &credentials,
         repository,
@@ -225,7 +379,15 @@ pub fn poll_observing(
                 cancellation,
             )
         },
-    )?;
+    )
+}
+
+pub fn poll_observing(
+    repository: &GitHubRepoKey,
+    cancellation: &CancellationToken,
+    report: impl Fn(MonitorUpdate) -> Result<(), String>,
+) -> Result<PollResult, String> {
+    let result = poll(repository, cancellation)?;
     // Each interested daemon can adopt a vetted census from the shared cache;
     // the process that happened to fetch the last page is not its only owner.
     if let Some(census) = &result.census
@@ -296,6 +458,11 @@ fn poll_with(
         .map_err(|error| error.to_string())?
         .filter(|stored| stored.version == 1)
         .unwrap_or_default();
+    // An older reader may have written a failure without the observation
+    // floor. Establish it before accepting any newer positive responses.
+    if stored.error.is_some() && stored.observation_floor.is_none() {
+        stored.observation_floor = Some(stored.revision);
+    }
     let now = clock();
     if stored.due > now {
         return Ok(stored.result(repository, now));
@@ -307,7 +474,7 @@ fn poll_with(
         "graphql",
         cancellation,
     )? {
-        stored.error = Some(limit.to_string());
+        stored.record_error(limit.to_string());
         stored.due = limit.retry_at;
         stored.observed.clear();
         return Ok(stored.result(repository, now));
@@ -323,7 +490,9 @@ fn poll_with(
             .map(Arc::new)
             .map_err(|error| format!("Cannot inherit the GitHub review flight: {error}"))
     };
-    if stored.scan.settled()
+    let work = stored.scan.next_due_work(now, stored.page_due <= now);
+    if matches!(work, Work::Page { cursor: None })
+        && stored.scan.discovery_complete()
         && stored
             .probe_refused_at
             .is_none_or(|at| now.saturating_sub(at) >= PROBE_REFUSED_FOR)
@@ -340,10 +509,11 @@ fn poll_with(
             {
                 validate_context()?;
                 stored.probe_refused_at = None;
-                // Not past the census due at CENSUS_AFTER, however the ticks fall.
-                stored.due = clock()
+                let completed = clock();
+                stored.page_due = completed
                     .saturating_add(REFRESH)
                     .min(stored.census_at.saturating_add(CENSUS_AFTER));
+                stored.schedule(completed);
                 pr_status::store(&path, &stored).map_err(|error| error.to_string())?;
                 return Ok(stored.result(repository, now));
             }
@@ -361,7 +531,6 @@ fn poll_with(
         };
         stored.pending = Some((validator, now));
     }
-    let work = stored.scan.next_work();
     if matches!(work, Work::Page { cursor: None }) {
         stored.attention_scan_start = Some(ScanPoint {
             incarnation: stored.incarnation.clone(),
@@ -398,75 +567,13 @@ fn poll_with(
         }
         return Err("Review-request read cancelled".into());
     }
-    let mut observed = Vec::new();
-    let mut finished_census = false;
-    let applied = reply.map_err(|error| error.to_string()).and_then(|reply| {
-        let viewer = match &reply {
-            Reply::Page(page) => &page.viewer,
-            Reply::History(page) => &page.viewer,
-        }
-        .id
-        .clone();
-        observed = match &reply {
-            Reply::Page(page) => page.entries.iter().map(|entry| entry.number).collect(),
-            Reply::History(_) => match &work {
-                Work::History { number, .. } => vec![*number],
-                _ => Vec::new(),
-            },
-        };
-        let same_viewer = previous_viewer.as_deref() == Some(viewer.as_str());
-        let applied = match reply {
-            Reply::Page(page) => {
-                let first = matches!(work, Work::Page { cursor: None });
-                if !first && !same_viewer {
-                    stored.attention_scan_start = None;
-                }
-                finished_census = page.next_cursor.is_none() && (first || same_viewer);
-                stored.scan.page(&work, page)
-            }
-            Reply::History(page) => {
-                if !same_viewer {
-                    stored.attention_scan_start = None;
-                }
-                stored.scan.history(&work, page)
-            }
-        };
-        if stored
-            .scan
-            .viewer
-            .as_ref()
-            .is_none_or(|current| current.id != viewer)
-        {
-            observed.clear();
-        }
-        applied
-    });
-    if applied.is_err() {
-        // Timeline classification is independent of the repository's complete
-        // pagination. Only a failed repository page invalidates that census.
-        if matches!(work, Work::Page { .. }) {
-            stored.attention_scan_start = None;
-        }
-        stored.scan.failed_history(&work);
-        observed.clear();
-        stored.failures = stored.failures.saturating_add(1);
-    } else if stored.scan.settled() {
-        stored.failures = 0;
-        if let Some((validator, at)) = stored.pending.take() {
-            stored.validator = validator;
-            stored.census_at = at;
-        }
-    }
-    stored.error = applied.err();
-    stored.due = completed.saturating_add(if stored.failures > 0 {
-        REFRESH
-            .saturating_mul(1 << stored.failures.saturating_sub(1).min(16))
-            .min(MAX_BACKOFF)
-    } else if stored.scan.settled() {
-        REFRESH
-    } else {
-        PACE
-    });
+    let (observed, finished_census) = stored.apply_reply(
+        &work,
+        reply,
+        previous_viewer.as_deref(),
+        completed,
+        rate_limit.is_some(),
+    );
     if let Some(limit) = rate_limit {
         stored.due = stored.due.max(limit.retry_at);
         pr_status::record_cooldown(
@@ -477,44 +584,7 @@ fn poll_with(
             cancellation,
         )?;
     }
-    stored.revision = stored.revision.wrapping_add(1);
-    stored
-        .observed
-        .retain(|page| completed.saturating_sub(page.at) < OBSERVATION_AGE);
-    if let Some(viewer) = &stored.scan.viewer {
-        let requests = observed
-            .into_iter()
-            .filter_map(|number| {
-                stored
-                    .scan
-                    .requested
-                    .get(&number)
-                    .map(|request| (number, request.current.id.clone()))
-            })
-            .collect::<Vec<_>>();
-        if !requests.is_empty() {
-            stored.observed.push(Observation {
-                revision: stored.revision,
-                at: completed,
-                viewer: viewer.id.clone(),
-                requests,
-            });
-        }
-    }
-    if stored.observed.len() > OBSERVATION_PAGES {
-        stored
-            .observed
-            .drain(..stored.observed.len() - OBSERVATION_PAGES);
-    }
-    if finished_census
-        && stored.error.is_none()
-        && let Some(census) = stored
-            .attention_scan_start
-            .take()
-            .and_then(|start| census_for(repository, &stored.scan, start))
-    {
-        stored.attention_completed = Some((completed, census));
-    }
+    stored.record_observations(repository, completed, observed, finished_census);
     pr_status::store(&path, &stored).map_err(|error| error.to_string())?;
     Ok(stored.result(repository, completed))
 }
@@ -1276,7 +1346,7 @@ pub(crate) mod tests {
             &history,
             Err(GitHubError::Inspection("timeline unavailable".into())),
         );
-        assert!(failed.error.is_some());
+        assert!(failed.error.is_none());
         assert!(failed.census.is_none());
         let completed = run(
             failed.due,
@@ -1305,6 +1375,141 @@ pub(crate) mod tests {
             census.current,
             [(1, "request-1".into()), (2, "request-2".into())].into()
         );
+    }
+
+    #[test]
+    fn failing_timeline_retries_without_slowing_repository_pages() {
+        use crate::github::review_requests::{Reviewer, scan::History};
+
+        let root = private_root();
+        let cancel = CancellationToken::new();
+        let repository = repository();
+        let mut tick = 1000;
+        let mut next_page = 1;
+        let mut attempts = Vec::new();
+        let result = loop {
+            let result = poll_with(
+                root.path(),
+                "account",
+                &repository,
+                &cancel,
+                || tick,
+                |work, _| match work {
+                    Work::Page { cursor } => {
+                        let expected = (next_page != 1).then(|| format!("page-{next_page}"));
+                        assert_eq!(cursor, &expected);
+                        let next = (next_page < 13).then(|| format!("page-{}", next_page + 1));
+                        let Reply::Page(mut page) = page("viewer", &[next_page], next.as_deref())
+                        else {
+                            unreachable!()
+                        };
+                        if next_page == 1 {
+                            page.entries[0]
+                                .viewer_latest_review_request
+                                .as_mut()
+                                .unwrap()
+                                .requested_reviewer = Some(Reviewer {
+                                kind: "User".into(),
+                                id: Some("viewer".into()),
+                            });
+                        }
+                        next_page += 1;
+                        Ok(Reply::Page(page))
+                    }
+                    Work::History { number: 1, .. } => {
+                        attempts.push(tick);
+                        Err(GitHubError::Inspection("timeline unavailable".into()))
+                    }
+                    other => panic!("unexpected work {other:?}"),
+                },
+                || Ok(()),
+                unprobed,
+            )
+            .unwrap();
+            if next_page == 14 {
+                break result;
+            }
+            assert_eq!(result.due, tick + PACE);
+            tick = result.due;
+        };
+        assert_eq!(attempts, [1006, 1066]);
+        assert_eq!(result.scan.requested[&1].history, History::Unknown);
+        assert_eq!(result.census.unwrap().current.len(), 13);
+    }
+
+    #[test]
+    fn a_timeline_can_report_a_new_request_while_discovery_is_backing_off() {
+        use crate::github::review_requests::Reviewer;
+
+        let root = private_root();
+        let cancel = CancellationToken::new();
+        let run = |now, expected: &Work, reply| {
+            poll_with(
+                root.path(),
+                "account",
+                &repository(),
+                &cancel,
+                || now,
+                |actual, _| {
+                    assert_eq!(actual, expected);
+                    reply
+                },
+                || Ok(()),
+                unprobed,
+            )
+            .unwrap()
+        };
+        let Reply::Page(mut first) = page("viewer", &[1], Some("next")) else {
+            unreachable!()
+        };
+        let current = first.entries[0]
+            .viewer_latest_review_request
+            .as_mut()
+            .unwrap();
+        current.requested_reviewer = Some(Reviewer {
+            kind: "User".into(),
+            id: Some("viewer".into()),
+        });
+        let request = current.clone();
+        let viewer = first.viewer.clone();
+        let timeline = Work::History {
+            number: 1,
+            request: request.clone(),
+            before: None,
+        };
+        let discovery = Work::Page {
+            cursor: Some("next".into()),
+        };
+        run(1000, &Work::Page { cursor: None }, Ok(Reply::Page(first)));
+        run(
+            1006,
+            &timeline,
+            Err(GitHubError::Inspection("timeline unavailable".into())),
+        );
+        let failed = run(
+            1012,
+            &discovery,
+            Err(GitHubError::Inspection("discovery unavailable".into())),
+        );
+        assert!(failed.observed.is_empty());
+        let recovered = run(
+            1066,
+            &timeline,
+            Ok(Reply::History(HistoryPage {
+                viewer,
+                current: Some(super::super::Current {
+                    id: "new request".into(),
+                    ..request
+                }),
+                events: Vec::new(),
+                previous_cursor: None,
+            })),
+        );
+        assert_eq!(recovered.error.as_deref(), Some("discovery unavailable"));
+        assert!(recovered.census.is_none());
+        assert_eq!(recovered.due, 1072);
+        assert_eq!(recovered.observed.len(), 1);
+        assert_eq!(recovered.observed[0].requests, [(1, "new request".into())]);
     }
 
     #[test]

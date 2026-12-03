@@ -130,6 +130,32 @@ struct CanonicalRoots {
     resolutions: usize,
 }
 
+#[derive(Debug, Clone)]
+pub struct PassiveWorktreeOwners {
+    request: u64,
+    selection: Option<PassiveOwnerSelection>,
+    model: uuid::Uuid,
+    repository_load_sequence: u64,
+    owners_revision: u64,
+    aliases: Option<HashMap<PathBuf, Option<PathBuf>>>,
+}
+
+#[derive(Debug)]
+pub(in crate::app) struct PassiveOwnerRead {
+    request: u64,
+    paths: Arc<HashSet<PathBuf>>,
+    cancellation: CancellationToken,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(super) struct PassiveOwnerSelection {
+    project: ProjectId,
+    repository_generation: u64,
+    active: PathBuf,
+    view_generation: u64,
+    model: uuid::Uuid,
+}
+
 impl KnownWorktreeRoots {
     /// Adds `root`, returning whether it was new.
     pub(super) fn insert(&mut self, root: PathBuf) -> bool {
@@ -185,6 +211,15 @@ impl KnownWorktreeRoots {
     /// unresolved that `rows` lists.
     fn resolve_new(&mut self, rows: &WorktreePathIndex) {
         let remote = crate::device::is_remote();
+        self.resolve_new_with(rows, remote, &|path| resolve_local_alias(path, remote));
+    }
+
+    fn resolve_new_with(
+        &mut self,
+        rows: &WorktreePathIndex,
+        remote: bool,
+        resolve: &impl Fn(&Path) -> Option<PathBuf>,
+    ) {
         let canonical = &mut self.canonical;
         if canonical.remote != remote {
             *canonical = CanonicalRoots {
@@ -193,13 +228,6 @@ impl KnownWorktreeRoots {
                 ..CanonicalRoots::default()
             };
         }
-        let resolve = |root: &Path| {
-            if remote {
-                Some(root.to_owned())
-            } else {
-                root.canonicalize().ok()
-            }
-        };
         for root in std::mem::take(&mut canonical.pending) {
             #[cfg(test)]
             {
@@ -242,6 +270,26 @@ impl KnownWorktreeRoots {
         canonical.listed = listed;
     }
 
+    fn add_unresolved_listed_paths(&self, rows: &WorktreePathIndex, paths: &mut HashSet<PathBuf>) {
+        let canonical = &self.canonical;
+        if canonical.remote {
+            paths.extend(self.roots.iter().cloned());
+            return;
+        }
+        paths.extend(canonical.pending.iter().cloned());
+        if canonical.checked_rows == Some(rows.generation()) {
+            paths.extend(canonical.listed.iter().cloned());
+        } else {
+            paths.extend(
+                canonical
+                    .unresolved
+                    .iter()
+                    .filter(|root| rows.lists(root))
+                    .cloned(),
+            );
+        }
+    }
+
     /// The known root nearest above `directory`, whose canonical form is
     /// `resolved` when it could be resolved. Of two aliases of that root, the
     /// one `listed` is preferred.
@@ -270,6 +318,14 @@ impl KnownWorktreeRoots {
                 by_form(ancestor).or_else(|| self.roots.get(ancestor).map(PathBuf::as_path))
             }),
         }
+    }
+}
+
+fn resolve_local_alias(path: &Path, remote: bool) -> Option<PathBuf> {
+    if remote {
+        Some(path.to_owned())
+    } else {
+        path.canonicalize().ok()
     }
 }
 
@@ -529,31 +585,9 @@ pub(super) fn card_directory(card: &CardState) -> Option<&Path> {
 }
 
 /// A project's main checkout: its primary worktree, or the folder itself.
-///
-/// A submodule's or a `--separate-git-dir` checkout's repository is a Git
-/// directory kept elsewhere, which names none of its rows. `git worktree
-/// list` names the main checkout first, so the first row is that checkout;
-/// the Git directory itself is never a place to work.
+/// See [`SidebarProject::folder`].
 pub(super) fn project_main_checkout(project: &SidebarProject) -> PathBuf {
-    let separate = project.kind != ProjectKind::Folder
-        && project
-            .repository
-            .file_name()
-            .is_some_and(|name| name != ".git");
-    project
-        .worktrees
-        .iter()
-        .find(|worktree| sidebar::is_primary_worktree(&project.repository, &worktree.path))
-        .or_else(|| separate.then(|| project.worktrees.first()).flatten())
-        .map(|worktree| worktree.path.clone())
-        .unwrap_or_else(|| {
-            project
-                .repository
-                .parent()
-                .filter(|parent| sidebar::is_primary_worktree(&project.repository, parent))
-                .unwrap_or(&project.repository)
-                .to_path_buf()
-        })
+    project.folder().to_path_buf()
 }
 
 /// Whether `path` is still one of `project`'s worktrees. A channel's checkout
@@ -661,14 +695,19 @@ fn scope_descriptor(
         channels: Vec::new(),
         active_channel: None,
         // A projected strip is a view, never a place to file a card.
-        card_scopes: HashMap::new(),
+        card_scopes: Default::default(),
         chat_drafts: HashMap::new(),
         chat_draft_attachments: HashMap::new(),
+        chat_draft_deliveries: HashMap::new(),
         chat_draft_models: HashMap::new(),
         chat_waiting_messages: HashMap::new(),
+        chat_update_held: HashMap::new(),
         kept_chat_drafts: HashMap::new(),
         returned_chat_queues: Default::default(),
         stopping_chats: Vec::new(),
+        pending_chat_close_acknowledgements: Default::default(),
+        pending_chat_pane_removals: Default::default(),
+        pending_pane_closes: Default::default(),
         agent_updates: Default::default(),
         workspace_history: Vec::new(),
         repository_navigation: HashMap::new(),
@@ -919,6 +958,13 @@ impl Cagents {
     /// resolves only the directories of open panes and `selected`, not every
     /// worktree the window has known.
     pub(super) fn refresh_worktree_owners(&mut self, selected: Option<&Path>) -> Option<PathBuf> {
+        self.refresh_known_worktree_roots();
+        self.known_worktree_roots.resolve_new(&self.worktree_paths);
+        let remote = crate::device::is_remote();
+        self.apply_worktree_owners(selected, |path| resolve_local_alias(path, remote))
+    }
+
+    fn refresh_known_worktree_roots(&mut self) {
         // Deleted worktree rows disappear from navigation, not from ownership.
         // Otherwise a surviving nested session would fall into its parent repo.
         self.known_worktree_roots
@@ -946,16 +992,17 @@ impl Cagents {
                     }),
             );
         self.refresh_worktree_paths();
-        self.known_worktree_roots.resolve_new(&self.worktree_paths);
+    }
+
+    fn apply_worktree_owners(
+        &mut self,
+        selected: Option<&Path>,
+        alias: impl Fn(&Path) -> Option<PathBuf>,
+    ) -> Option<PathBuf> {
         let index = &self.worktree_paths;
         let known = &self.known_worktree_roots;
-        let remote = crate::device::is_remote();
         let resolve = |directory: &Path| {
-            let resolved = if remote {
-                Some(directory.to_path_buf())
-            } else {
-                directory.canonicalize().ok()
-            };
+            let resolved = alias(directory);
             known
                 .owner(directory, resolved.as_deref(), |root| index.lists(root))
                 .map(Path::to_path_buf)
@@ -963,7 +1010,7 @@ impl Cagents {
                 .unwrap_or_else(|| directory.into())
         };
         let mut directories = HashMap::<&Path, PathBuf>::new();
-        self.worktree_owners = self
+        let owners = self
             .durable
             .cards
             .iter()
@@ -981,7 +1028,228 @@ impl Cagents {
                 Some((card.id, owner.clone()))
             })
             .collect();
+        if *self.worktree_owners != owners {
+            self.worktree_owners = owners.into();
+        }
         selected.map(resolve)
+    }
+
+    fn passive_ownership_paths(&self, active: Option<&Path>) -> HashSet<PathBuf> {
+        let mut paths = active
+            .map(Path::to_path_buf)
+            .into_iter()
+            .collect::<HashSet<_>>();
+        paths.extend(
+            self.durable
+                .cards
+                .iter()
+                .filter(|card| {
+                    card.existence.is_open() && !self.durable.card_scopes.contains_key(&card.id)
+                })
+                .filter_map(|card| card_directory(card).map(Path::to_path_buf)),
+        );
+        self.known_worktree_roots
+            .add_unresolved_listed_paths(&self.worktree_paths, &mut paths);
+        paths
+    }
+
+    /// Passive repository reloads keep the current view while reading aliases.
+    /// Explicit selection still resolves a scope before placing any new panes.
+    pub(super) fn read_passive_owners(
+        &mut self,
+        project: ProjectId,
+        repository_generation: u64,
+        active: PathBuf,
+    ) -> Task<Message> {
+        if crate::device::is_remote() {
+            return self.select_worktree(active, false);
+        }
+        let selection = PassiveOwnerSelection {
+            project,
+            repository_generation,
+            active,
+            view_generation: self.workspace_view_generation,
+            model: self.workspace_model.identity,
+        };
+        self.request_passive_owner_read(selection)
+    }
+
+    fn request_passive_owner_read(&mut self, selection: PassiveOwnerSelection) -> Task<Message> {
+        self.refresh_known_worktree_roots();
+        let paths = self.passive_ownership_paths(Some(&selection.active));
+        if let Some(pending) = &self.channel_ui.pending_worktree_owners {
+            if self.channel_ui.superseded_worktree_owners.is_some()
+                || pending.paths.is_subset(&paths)
+            {
+                self.channel_ui.queued_worktree_owners = Some(selection);
+                return Task::none();
+            }
+            // The old read may be blocked in canonicalize for a path this
+            // selection no longer needs. Allow one obsolete read to drain.
+            pending.cancellation.cancel();
+            self.channel_ui.superseded_worktree_owners = Some(pending.request);
+        }
+        self.channel_ui.queued_worktree_owners = None;
+        self.spawn_passive_owner_read(Some(selection), paths)
+    }
+
+    fn start_passive_owner_read(
+        &mut self,
+        selection: Option<PassiveOwnerSelection>,
+    ) -> Task<Message> {
+        self.refresh_known_worktree_roots();
+        let active = selection.as_ref().map(|scope| scope.active.as_path());
+        let paths = self.passive_ownership_paths(active);
+        self.spawn_passive_owner_read(selection, paths)
+    }
+
+    fn spawn_passive_owner_read(
+        &mut self,
+        selection: Option<PassiveOwnerSelection>,
+        paths: HashSet<PathBuf>,
+    ) -> Task<Message> {
+        let request = crate::revision::next_revision();
+        let paths = Arc::new(paths);
+        let cancellation = CancellationToken::new();
+        self.channel_ui.pending_worktree_owners = Some(PassiveOwnerRead {
+            request,
+            paths: Arc::clone(&paths),
+            cancellation: cancellation.clone(),
+        });
+        let model = self.workspace_model.identity;
+        let repository_load_sequence = self.repository_load_sequence;
+        let owners_revision = crate::revision::Revisioned::revision(&self.worktree_owners);
+        cosmic::task::future(async move {
+            let aliases = tokio::task::spawn_blocking(move || {
+                let mut aliases = HashMap::with_capacity(paths.len());
+                for path in paths.iter() {
+                    if cancellation.is_cancelled() {
+                        return None;
+                    }
+                    aliases.insert(path.clone(), path.canonicalize().ok());
+                }
+                Some(aliases)
+            })
+            .await
+            .ok()
+            .flatten();
+            Message::PassiveWorktreeOwners(Box::new(PassiveWorktreeOwners {
+                request,
+                selection,
+                model,
+                repository_load_sequence,
+                owners_revision,
+                aliases,
+            }))
+        })
+    }
+
+    fn current_passive_selection(&self, scope: &PassiveOwnerSelection) -> Option<u64> {
+        if self.workspace_view_generation != scope.view_generation
+            || self.workspace_model.identity != scope.model
+            || self.durable.active_channel.is_some()
+            || self.active_workspace.as_ref() != Some(&scope.active)
+            || !self.project_owns_active_scope(scope.project, &scope.active)
+            || crate::device::is_remote()
+        {
+            return None;
+        }
+        self.repository_generations.get(&scope.project).copied()
+    }
+
+    pub(super) fn apply_passive_owners(&mut self, read: PassiveWorktreeOwners) -> Task<Message> {
+        if self.channel_ui.superseded_worktree_owners == Some(read.request) {
+            self.channel_ui.superseded_worktree_owners = None;
+            return if let Some(mut queued) = self.channel_ui.queued_worktree_owners.take()
+                && let Some(generation) = self.current_passive_selection(&queued)
+            {
+                queued.repository_generation = generation;
+                self.request_passive_owner_read(queued)
+            } else {
+                Task::none()
+            };
+        }
+        if self
+            .channel_ui
+            .pending_worktree_owners
+            .as_ref()
+            .is_none_or(|pending| pending.request != read.request)
+        {
+            return Task::none();
+        }
+        self.channel_ui.pending_worktree_owners = None;
+        // A completed read frees space for the latest queued selection.
+        if let Some(mut queued) = self.channel_ui.queued_worktree_owners.take()
+            && let Some(generation) = self.current_passive_selection(&queued)
+        {
+            queued.repository_generation = generation;
+            if read.selection.as_ref() != Some(&queued) {
+                return self.start_passive_owner_read(Some(queued));
+            }
+        }
+        let selection_requested = read.selection.is_some();
+        let selection = read.selection.and_then(|scope| {
+            self.current_passive_selection(&scope)
+                .map(|generation| (scope, generation))
+        });
+        if selection.is_none() && !self.channel_ui.strip_adoption_pending {
+            return Task::none();
+        }
+        if selection_requested && selection.is_none() {
+            // Once the selection is stale, read again for the live strips.
+            // A reload may have changed where the same path resolves.
+            return self.start_passive_owner_read(None);
+        }
+        let Some(aliases) = read.aliases else {
+            // A failed worker can be retried once for adoption. A failed
+            // adoption read leaves the pending work for the next reload.
+            return if selection_requested && self.channel_ui.strip_adoption_pending {
+                self.start_passive_owner_read(None)
+            } else {
+                Task::none()
+            };
+        };
+        if selection.is_none()
+            && (read.model != self.workspace_model.identity
+                || read.repository_load_sequence != self.repository_load_sequence)
+        {
+            return self.start_passive_owner_read(None);
+        }
+        let selected = selection.as_ref().map(|(scope, _)| scope.active.as_path());
+        self.refresh_known_worktree_roots();
+        if selection
+            .as_ref()
+            .is_some_and(|(scope, generation)| scope.repository_generation != *generation)
+            || read.owners_revision != crate::revision::Revisioned::revision(&self.worktree_owners)
+            || self
+                .passive_ownership_paths(selected)
+                .iter()
+                .any(|path| !aliases.contains_key(path))
+        {
+            return self.start_passive_owner_read(selection.map(|(mut scope, generation)| {
+                scope.repository_generation = generation;
+                scope
+            }));
+        }
+        let local_alias = |path: &Path| aliases.get(path).cloned().flatten();
+        self.known_worktree_roots
+            .resolve_new_with(&self.worktree_paths, false, &local_alias);
+        let resolved = self.apply_worktree_owners(selected, local_alias);
+        let task = selected
+            .zip(resolved)
+            .map_or_else(Task::none, |(selected, active)| {
+                let protected = active == selected
+                    && aliases
+                        .get(selected)
+                        .and_then(Option::as_deref)
+                        .is_some_and(|physical| {
+                            self.worktree_protections.protects_path(&active, physical)
+                        });
+                self.show_resolved_worktree(active, false, DurableChange::Content, protected)
+                    .1
+            });
+        self.adopt_strip_cards();
+        task
     }
 
     /// Rebuilds the index of the paths Projects lists, and places each
@@ -1137,18 +1405,6 @@ impl Cagents {
             .collect()
     }
 
-    /// A digest of the worktree roots, independent of their order, that
-    /// changes when one is added or removed.
-    pub(super) fn worktree_roots_digest(&self) -> u64 {
-        use std::hash::BuildHasher;
-        let hasher =
-            std::hash::BuildHasherDefault::<std::collections::hash_map::DefaultHasher>::default();
-        self.worktree_root_candidates()
-            .fold(0, |digest: u64, root| {
-                digest.wrapping_add(hasher.hash_one(root))
-            })
-    }
-
     fn worktree_root_candidates(&self) -> impl Iterator<Item = &Path> {
         self.known_worktree_roots
             .iter()
@@ -1265,7 +1521,17 @@ impl Cagents {
         let path = self
             .refresh_worktree_owners(Some(&path))
             .expect("selected scope");
-        if let Err(error) = self.worktree_protections.protect_next(&path) {
+        self.show_resolved_worktree(path, create_if_empty, change, false)
+    }
+
+    fn show_resolved_worktree(
+        &mut self,
+        path: PathBuf,
+        create_if_empty: bool,
+        change: DurableChange,
+        protected: bool,
+    ) -> (bool, Task<Message>) {
+        if !protected && let Err(error) = self.worktree_protections.protect_next(&path) {
             self.status = Some(TransientNotice::warning(format!(
                 "Cannot open this worktree yet: {error}"
             )));
@@ -1452,8 +1718,8 @@ impl Cagents {
         let source_control = self.rebind_source_control();
         // Closed panes whose conversation stopped while this strip was not
         // shown go now that it is.
-        let stopped_returns = self.remove_stopped_returns();
-        Task::batch([viewport, residency, source_control, stopped_returns])
+        let returns_to_remove = self.remove_returned_chats();
+        Task::batch([viewport, residency, source_control, returns_to_remove])
     }
 
     pub(super) fn terminal_directory(&self) -> Option<PathBuf> {
@@ -1541,11 +1807,7 @@ impl Cagents {
             .projects
             .iter()
             .filter_map(|project| {
-                let root = project
-                    .repository
-                    .parent()
-                    .filter(|parent| sidebar::is_primary_worktree(&project.repository, parent))
-                    .unwrap_or(&project.repository);
+                let root = crate::workspace_model::primary_checkout(&project.repository);
                 if !removed.starts_with(root)
                     && !project
                         .worktrees
@@ -1660,8 +1922,8 @@ impl Cagents {
             Arc::make_mut(&mut self.durable).focused = self.workspace.focused();
             self.persist();
         }
-        let stopped_returns = self.remove_stopped_returns();
-        Task::batch([stopped_returns, self.rebind_source_control()])
+        let returns_to_remove = self.remove_returned_chats();
+        Task::batch([returns_to_remove, self.rebind_source_control()])
     }
 
     /// Where a new pane goes in the strip and in the saved cards: directly
@@ -2795,6 +3057,219 @@ mod tests {
         assert_eq!(app.workspace.order().collect::<Vec<_>>(), vec![editor.id]);
     }
 
+    #[cfg(unix)]
+    async fn passive_owner_result(task: Task<Message>) -> Message {
+        use iced::futures::StreamExt;
+        let mut stream = iced::runtime::task::into_stream(task).unwrap();
+        match stream.next().await {
+            Some(iced::runtime::Action::Output(cosmic::Action::App(
+                message @ Message::PassiveWorktreeOwners(_),
+            ))) => message,
+            _ => panic!("the passive worktree owner read did not complete"),
+        }
+    }
+
+    #[cfg(unix)]
+    fn pending_owner_request(app: &Cagents) -> Option<u64> {
+        app.channel_ui
+            .pending_worktree_owners
+            .as_ref()
+            .map(|read| read.request)
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn a_passive_owner_read_reconciles_aliases_and_cannot_replace_a_new_selection() {
+        let directory = tempfile::tempdir().unwrap();
+        let root = directory.path().canonicalize().unwrap().join("repo");
+        let nested = root.join("linked");
+        let next_root = root.with_file_name("next");
+        let next_checkout = next_root.join("linked");
+        std::fs::create_dir_all(nested.join("src")).unwrap();
+        std::fs::create_dir_all(next_checkout.join("src")).unwrap();
+        let alias = directory.path().join("alias");
+        std::os::unix::fs::symlink(&root, &alias).unwrap();
+        let shell = terminal(alias.join("linked/src").to_str().unwrap());
+        let mut app = super::super::tests::context_inspector_test_app(false);
+        Arc::make_mut(&mut app.durable).cards = vec![shell.clone()].into();
+        register_worktrees(&mut app, &[root.to_str().unwrap()]);
+        drop(app.select_worktree(root.clone(), false));
+        assert_eq!(app.worktree_owners[&shell.id], root);
+
+        // The passive result arrives after the project gains a linked row.
+        register_worktrees(
+            &mut app,
+            &[
+                root.to_str().unwrap(),
+                nested.to_str().unwrap(),
+                next_checkout.to_str().unwrap(),
+            ],
+        );
+        let project = app.sidebar_model.projects[0].id;
+        app.repository_generations.insert(project, 1);
+        let read = app.read_passive_owners(project, 1, root.clone());
+        assert_eq!(app.worktree_owners[&shell.id], root);
+        app.channel_ui.strip_adoption_pending = true;
+        app.adopt_strip_cards();
+        assert!(app.channel_ui.strip_adoption_pending);
+        let completion = passive_owner_result(read).await;
+        drop(app.update(completion));
+        assert_eq!(app.worktree_owners[&shell.id], nested);
+        assert_eq!(app.card_state(shell.id).unwrap().kind, shell.kind);
+        assert!(app.channel_ui.pending_worktree_owners.is_none());
+
+        let read = app.read_passive_owners(project, 1, root);
+        drop(app.select_worktree(nested.clone(), false));
+        let completion = passive_owner_result(read).await;
+        drop(app.update(completion));
+        assert_eq!(app.active_workspace.as_ref(), Some(&nested));
+        assert_eq!(app.workspace.order().collect::<Vec<_>>(), vec![shell.id]);
+
+        let read = app.read_passive_owners(project, 1, nested.clone());
+        let first = pending_owner_request(&app);
+        for generation in [2, 3] {
+            app.repository_generations.insert(project, generation);
+            let reload = app.read_passive_owners(project, generation, nested.clone());
+            assert!(iced::runtime::task::into_stream(reload).is_none());
+            assert_eq!(pending_owner_request(&app), first);
+        }
+        let Message::PassiveWorktreeOwners(read) = passive_owner_result(read).await else {
+            unreachable!();
+        };
+        let next = app.apply_passive_owners(*read);
+        assert_ne!(pending_owner_request(&app), first);
+        assert!(app.channel_ui.queued_worktree_owners.is_none());
+        let Message::PassiveWorktreeOwners(latest) = passive_owner_result(next).await else {
+            unreachable!();
+        };
+        assert_eq!(latest.selection.as_ref().unwrap().repository_generation, 3);
+        drop(app.update(Message::PassiveWorktreeOwners(latest)));
+
+        let selected = ChannelId::new();
+        let destination = ChannelId::new();
+        let previous = ChannelId::new();
+        for (ordinal, (id, title, checkout)) in [
+            (selected, "Investigation", None),
+            (previous, "Previous checkout", Some(nested.clone())),
+            (destination, "Current checkout", Some(next_checkout.clone())),
+        ]
+        .into_iter()
+        .enumerate()
+        {
+            Arc::make_mut(&mut app.durable)
+                .channels
+                .push(crate::model::ProjectChannel {
+                    id,
+                    project_id: project,
+                    ordinal: ordinal as u32,
+                    title: title.into(),
+                    title_source: Default::default(),
+                    shared: false,
+                    checkout,
+                    cards: Vec::new(),
+                    focused: None,
+                });
+        }
+        app.workspace_model.identity = uuid::Uuid::new_v4();
+        let read = app.read_passive_owners(project, 3, nested.clone());
+        app.channel_ui.strip_adoption_pending = true;
+        let Message::PassiveWorktreeOwners(stale) = passive_owner_result(read).await else {
+            unreachable!();
+        };
+        drop(app.select_channel(selected));
+        std::fs::remove_file(&alias).unwrap();
+        std::os::unix::fs::symlink(&next_root, &alias).unwrap();
+        app.repository_generations.insert(project, 4);
+        let adoption = app.apply_passive_owners(*stale);
+        assert!(app.channel_ui.pending_worktree_owners.is_some());
+        assert!(app.channel_ui.strip_adoption_pending);
+        assert!(
+            app.durable
+                .channels
+                .iter()
+                .all(|channel| channel.cards.is_empty())
+        );
+        drop(app.update(passive_owner_result(adoption).await));
+        assert_eq!(app.durable.active_channel, Some(selected));
+        assert_eq!(app.worktree_owners[&shell.id], next_checkout);
+        let adopted = app
+            .durable
+            .channels
+            .iter()
+            .find(|channel| channel.cards.contains(&shell.id));
+        assert_eq!(adopted.map(|channel| channel.id), Some(destination));
+        assert!(app.channel_ui.pending_worktree_owners.is_none());
+        assert!(!app.channel_ui.strip_adoption_pending);
+
+        drop(app.select_worktree(nested.clone(), false));
+        let read = app.read_passive_owners(project, 4, nested);
+        app.channel_ui.strip_adoption_pending = true;
+        let Message::PassiveWorktreeOwners(mut failed) = passive_owner_result(read).await else {
+            unreachable!();
+        };
+        failed.aliases = None;
+        let adoption = app.apply_passive_owners(*failed);
+        assert!(app.channel_ui.pending_worktree_owners.is_some());
+        assert!(app.channel_ui.strip_adoption_pending);
+        drop(app.update(passive_owner_result(adoption).await));
+        assert!(app.channel_ui.pending_worktree_owners.is_none());
+        assert!(!app.channel_ui.strip_adoption_pending);
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn a_reload_can_finish_while_an_obsolete_owner_read_is_still_pending() {
+        let directory = tempfile::tempdir().unwrap();
+        let root = directory.path().canonicalize().unwrap().join("repo");
+        std::fs::create_dir(&root).unwrap();
+        let first = terminal(directory.path().join("first").to_str().unwrap());
+        let second = terminal(directory.path().join("second").to_str().unwrap());
+        let mut app = super::super::tests::context_inspector_test_app(false);
+        Arc::make_mut(&mut app.durable).cards = vec![first, second.clone()].into();
+        register_worktrees(&mut app, &[root.to_str().unwrap()]);
+        let project = app.sidebar_model.projects[0].id;
+        drop(app.select_worktree(root.clone(), false));
+        app.repository_generations.insert(project, 1);
+        let obsolete = app.read_passive_owners(project, 1, root.clone());
+        let old_request = pending_owner_request(&app);
+
+        Arc::make_mut(&mut app.durable).cards = vec![second].into();
+        app.repository_generations.insert(project, 2);
+        let replacement = app.read_passive_owners(project, 2, root.clone());
+        assert_eq!(app.channel_ui.superseded_worktree_owners, old_request);
+        let replacement_request = pending_owner_request(&app);
+        assert_ne!(replacement_request, old_request);
+
+        Arc::make_mut(&mut app.durable).cards = Vec::new().into();
+        app.repository_generations.insert(project, 3);
+        let queued = app.read_passive_owners(project, 3, root.clone());
+        assert!(iced::runtime::task::into_stream(queued).is_none());
+        assert_eq!(pending_owner_request(&app), replacement_request);
+
+        let Message::PassiveWorktreeOwners(replacement) = passive_owner_result(replacement).await
+        else {
+            unreachable!();
+        };
+        let latest = app.apply_passive_owners(*replacement);
+        let Message::PassiveWorktreeOwners(latest) = passive_owner_result(latest).await else {
+            unreachable!();
+        };
+        assert_eq!(latest.selection.as_ref().unwrap().repository_generation, 3);
+        drop(app.apply_passive_owners(*latest));
+        assert!(pending_owner_request(&app).is_none());
+        assert_eq!(app.active_workspace.as_ref(), Some(&root));
+        assert!(app.worktree_owners.is_empty());
+        assert_eq!(app.channel_ui.superseded_worktree_owners, old_request);
+
+        let Message::PassiveWorktreeOwners(obsolete) = passive_owner_result(obsolete).await else {
+            unreachable!();
+        };
+        assert!(obsolete.aliases.is_none());
+        drop(app.apply_passive_owners(*obsolete));
+        assert!(app.channel_ui.superseded_worktree_owners.is_none());
+        assert!(app.worktree_owners.is_empty());
+    }
+
     /// A root is resolved once, when it becomes known. One that did not
     /// exist yet is tried again only once Projects lists a row there, as it
     /// does for a checkout created later; a deleted one is not tried again.
@@ -3039,7 +3514,7 @@ mod tests {
             cards: vec![source.clone()].into(),
             focused: Some(source.id),
             active_worktree: Some(root.clone()),
-            card_scopes: HashMap::from([(source.id, root.clone())]),
+            card_scopes: HashMap::from([(source.id, root.clone())]).into(),
             ..WorkspaceState::default()
         });
         *app.sidebar_model.projects = vec![SidebarProject::new(

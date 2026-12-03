@@ -13,6 +13,70 @@ fn test_host() -> HostState {
     test_host_with_incarnation("test-incarnation")
 }
 
+/// The review reports what would make preparing refuse whatever the update
+/// carries, so the update takes a service stop before it interrupts anything:
+/// an earlier update's unresolved checkpoint, which the stop archives, and a
+/// preservation directory that cannot be made. This daemon's own Prepared
+/// checkpoint is prepared again and holds nothing back.
+#[test]
+fn an_update_review_reports_what_keeps_preparation_from_starting() {
+    use crate::host::fixture_test;
+    use crate::process::CommandSpec;
+    use crate::update::impact::Policy;
+    use crate::upgrade::handoff::{Checkpoint, Phase, Store};
+
+    const MODE: &str = "CAGENTS_UPDATE_REVIEW_PREPARATION_TEST";
+    let test = std::thread::current().name().unwrap().to_owned();
+    if std::env::var(MODE).as_deref() != Ok(test.as_str()) {
+        let directory = tempfile::tempdir().unwrap();
+        let root = directory.path();
+        let command = fixture_test::retain_env(
+            CommandSpec::new(std::env::current_exe().unwrap()),
+            &["PATH"],
+        );
+        let command = fixture_test::private_paths(command, root, &root.join("run"));
+        let command = fixture_test::exact(command, &test)
+            .env(MODE, &test)
+            .timeout(Duration::from_secs(60));
+        fixture_test::run(&command);
+        return;
+    }
+    let host = Arc::new(HostLock::new(test_host_with_incarnation("own")));
+    let blockers = || {
+        update::inspect(&host, Policy::Interrupt, false)
+            .unwrap()
+            .blockers
+    };
+    let unresolved =
+        |blockers: &[String]| blockers == [crate::update::impact::UNRESOLVED_CHECKPOINT.to_owned()];
+    assert_eq!(blockers(), Vec::<String>::new());
+
+    let store = Store::discover().unwrap();
+    let own = host.lock().unwrap().proof().clone();
+    let mut checkpoint = Checkpoint::new(own, Vec::new(), Vec::new(), Vec::new());
+    checkpoint.phase = Phase::Prepared;
+    store.save(&checkpoint).unwrap();
+    assert_eq!(blockers(), Vec::<String>::new());
+    checkpoint.phase = Phase::Ready;
+    store.save(&checkpoint).unwrap();
+    assert!(unresolved(&blockers()), "{:?}", blockers());
+    let other = test_host_with_incarnation("other").proof().clone();
+    store
+        .save(&Checkpoint::new(other, Vec::new(), Vec::new(), Vec::new()))
+        .unwrap();
+    assert!(unresolved(&blockers()), "{:?}", blockers());
+    std::fs::remove_file(&store.path).unwrap();
+
+    let holders = crate::terminal::holder::directory().unwrap();
+    // Each review made it, as preparing would; something else takes its place.
+    std::fs::remove_dir(&holders).unwrap();
+    std::fs::write(&holders, b"").unwrap();
+    assert_eq!(
+        blockers(),
+        [crate::update::impact::PRESERVATION_UNAVAILABLE.to_owned()]
+    );
+}
+
 #[test]
 fn restore_keeps_the_checkpoint_until_ready_publication_is_finalized() {
     use crate::upgrade::handoff::{Checkpoint, Phase, Store};
@@ -25,15 +89,9 @@ fn restore_keeps_the_checkpoint_until_ready_publication_is_finalized() {
     let store = Store::open(directory.path()).unwrap();
     let path = store.path.clone();
     store.save(&checkpoint).unwrap();
-    let restore = |store| {
-        restore_upgrade_checkpoint(
-            &host,
-            store,
-            Some(checkpoint.clone()),
-            directory.path(),
-            None,
-        )
-        .unwrap()
+    let restore = |store: Store| {
+        let saved = store.load_for_restore_with_digest(None).unwrap();
+        restore_upgrade_checkpoint(&host, store, saved, directory.path(), None).unwrap()
     };
     let interrupted = restore(store);
     let evidence = std::fs::read(&path).unwrap();
@@ -76,17 +134,18 @@ fn startup_state_is_answered_while_startup_recovery_refuses_other_requests() {
             ServerResponse::StartupState(state) => state,
             response => panic!("unexpected startup state response: {response:?}"),
         };
-    let refused = || {
-        crate::host::client::process_request(&host, 0, ClientRequest::ChatCapacitySet { limit: 1 })
-            .unwrap_err()
-            .code
+    let assert_recovery_hold = || {
+        let request = ClientRequest::ChatCapacitySet { limit: 1 };
+        let refusal = crate::host::client::process_request(&host, 0, request).unwrap_err();
+        assert_eq!(refusal.code, ProtocolErrorCode::StartupRecoveryHeld);
+        assert!(!refusal.retryable);
     };
     assert_eq!(inspect(), StartupState::Ready);
 
     let custody = TerminalId::new();
     host.lock().unwrap().startup_custody.insert(custody);
     assert_eq!(inspect(), StartupState::Restoring { awaiting: 1 });
-    assert_eq!(refused(), ProtocolErrorCode::TerminalUnavailable);
+    assert_recovery_hold();
 
     let detail = "Upgrade restore retained original ownership: fixture restore failed";
     host.lock().unwrap().retain_startup_recovery(detail.into());
@@ -101,7 +160,7 @@ fn startup_state_is_answered_while_startup_recovery_refuses_other_requests() {
         .unwrap()
         .retain_startup_recovery("a later failure".into());
     assert_eq!(inspect(), retained);
-    assert_eq!(refused(), ProtocolErrorCode::TerminalUnavailable);
+    assert_recovery_hold();
 }
 
 #[cfg(any(target_os = "linux", target_os = "macos"))]
@@ -913,7 +972,7 @@ fn notification_activation_prefers_the_focused_owner_and_restores_closed_window_
         "primary"
     );
     assert!(
-        matches!(focused.pop().unwrap().message, ServerMessage::NotificationActivated { target: found } if found == crate::notifications::Target::Session(session))
+        matches!(focused.pop().unwrap().into_message(), ServerMessage::NotificationActivated { target: found } if found == crate::notifications::Target::Session(session))
     );
     drop(host.unregister_client(1));
     drop(host.unregister_client(2));
@@ -974,13 +1033,129 @@ fn mobile_watches_are_scoped_coalesced_and_do_not_register_window_presence() {
     ] {
         delivery.close_after_drain();
         assert!(matches!(
-            delivery.pop().unwrap().message,
+            delivery.pop().unwrap().into_message(),
             ServerMessage::MobileChanged { topic: actual } if actual == topic
         ));
         assert!(delivery.pop().is_none());
     }
     other.close_after_drain();
     assert!(other.pop().is_none());
+}
+
+#[test]
+fn phone_presence_belongs_only_to_the_registered_control_connection() {
+    let mut host = test_host();
+    let observer = 1;
+    let bridge = 2;
+    let auxiliary_watch = 3;
+    let replacement = 4;
+    let delivery = host.register_client(observer);
+    host.register_client(bridge);
+    host.register_client(auxiliary_watch);
+    host.watch_mobile(observer, MobileWatch::BridgePresence)
+        .unwrap();
+    host.watch_mobile(auxiliary_watch, MobileWatch::Sessions)
+        .unwrap();
+    let endpoints = MobileBridgeEndpoints {
+        from: "100.101.102.103".parse().unwrap(),
+        to: "100.101.102.104".parse().unwrap(),
+    };
+
+    assert_eq!(host.mobile_bridges(observer, false), (0, vec![]));
+    assert!(!host.mobile_watchers[&observer].pending.get());
+    host.register_mobile_bridge(bridge, endpoints);
+    assert!(host.mobile_watchers[&observer].pending.get());
+    assert_eq!(host.mobile_bridges(observer, false), (1, vec![]));
+    assert_eq!(host.mobile_bridges(observer, true), (1, vec![endpoints]));
+
+    host.register_mobile_bridge(bridge, endpoints);
+    host.unregister_client(auxiliary_watch);
+    assert!(!host.mobile_watchers[&observer].pending.get());
+    assert_eq!(host.mobile_bridges(observer, false).0, 1);
+
+    host.unregister_client(bridge);
+    assert!(host.mobile_watchers[&observer].pending.get());
+    assert_eq!(host.mobile_bridges(observer, false).0, 0);
+    host.register_client(replacement);
+    host.register_mobile_bridge(replacement, endpoints);
+    assert!(host.mobile_watchers[&observer].pending.get());
+    assert_eq!(host.mobile_bridges(observer, false).0, 1);
+    host.forget_client_delivery(replacement);
+    assert!(host.mobile_watchers[&observer].pending.get());
+    assert_eq!(host.mobile_bridges(observer, false).0, 0);
+    host.unregister_client(replacement);
+    assert!(!host.mobile_watchers[&observer].pending.get());
+    assert_eq!(test_host().mobile_bridges(observer, false).0, 0);
+
+    // Edges still in the delivery slot coalesce until the observer reads it.
+    delivery.close_after_drain();
+    assert!(matches!(
+        delivery.pop().unwrap().into_message(),
+        ServerMessage::MobileChanged {
+            topic: MobileWatch::BridgePresence
+        }
+    ));
+    assert!(delivery.pop().is_none());
+}
+
+#[cfg(target_os = "macos")]
+#[test]
+fn a_phone_can_register_its_bridge_while_the_update_restores_terminals() {
+    use crate::{
+        host::client::process_request,
+        terminal_ipc::{ClientRequest, ServerResponse},
+    };
+
+    let mut state = test_host();
+    state.parked_update = Some(ParkedUpdate {
+        expected: BTreeSet::new(),
+        promotions: BTreeMap::new(),
+    });
+    state.publishing_startup = true;
+    let bridge = 1;
+    let observer = 2;
+    state.register_client(bridge);
+    state.register_client(observer);
+    let host = Arc::new(HostLock::new(state));
+    let endpoints = MobileBridgeEndpoints {
+        from: "100.101.102.103".parse().unwrap(),
+        to: "100.101.102.104".parse().unwrap(),
+    };
+
+    let (response, _, _) = process_request(
+        &host,
+        bridge,
+        ClientRequest::RegisterMobileBridge(endpoints),
+    )
+    .unwrap();
+    assert!(matches!(response, ServerResponse::Accepted));
+
+    let (response, _, _) = process_request(
+        &host,
+        observer,
+        ClientRequest::ReadMobileBridges {
+            include_endpoints: true,
+        },
+    )
+    .unwrap();
+    assert!(matches!(
+        response,
+        ServerResponse::MobileBridges {
+            count: 1,
+            endpoints: registered,
+        } if registered == [endpoints]
+    ));
+
+    let refusal = process_request(
+        &host,
+        bridge,
+        ClientRequest::WatchMobile {
+            topic: MobileWatch::Sessions,
+        },
+    )
+    .unwrap_err();
+    assert_eq!(refusal.code, ProtocolErrorCode::TerminalUnavailable);
+    assert!(refusal.retryable);
 }
 
 #[test]
@@ -1010,7 +1185,7 @@ fn run_notification_routes_only_to_a_cagents_window_without_a_provider_pane() {
     );
     delivery.close_after_drain();
     editor.close_after_drain();
-    assert!(matches!(delivery.pop().unwrap().message,
+    assert!(matches!(delivery.pop().unwrap().into_message(),
         ServerMessage::NotificationActivated { target: actual } if actual == target));
     assert!(editor.pop().is_none());
 }
@@ -1041,7 +1216,7 @@ fn automation_notification_routes_to_cagents_without_a_provider_and_reconnects_o
     let destination = host.activate_notification_destination(first.clone(), None, None, None);
     assert_eq!(destination.application, Application::Cagents);
     assert_eq!(destination.window, "primary");
-    assert!(matches!(agents.pop().unwrap().message,
+    assert!(matches!(agents.pop().unwrap().into_message(),
         ServerMessage::NotificationActivated { target } if target == first));
     drop(host.unregister_client(1));
     let replacement = Target::Automation { id, sequence: 42 };
@@ -1260,17 +1435,25 @@ pub(super) fn upgrade_agent_relaunch_requires_opt_in_and_survives_repeated_resto
             assert!(Instant::now() < deadline, "agent never became foreground");
             thread::sleep(Duration::from_millis(10));
         }
+        // Settle the worker's hint and its inventory event before taking the
+        // capability. Discovering the process alone does not publish the hint.
+        let _ = handle.observe_agent().unwrap();
+        crate::terminal::flush_archived_notices();
         let capability = host
             .lock()
             .unwrap()
             .shutdown_preflight(Instant::now())
             .unwrap()
             .capability;
+        let refusal = prepare_upgrade_with_policy(&host, capability, false, None, || {
+            Store::open(directory.path())
+        })
+        .unwrap_err();
         assert!(
-            prepare_upgrade_with_policy(&host, capability, false, None, || Store::open(
-                directory.path()
-            ))
-            .is_err()
+            refusal
+                .message
+                .contains("These active terminals cannot be checkpointed automatically"),
+            "{refusal:?}"
         );
         assert!(!handle.is_completed(), "refusal must preserve the agent");
         let capability = host
@@ -1309,7 +1492,11 @@ pub(super) fn upgrade_agent_relaunch_requires_opt_in_and_survives_repeated_resto
             None,
         )
         .unwrap();
-        let descriptor = host.lock().unwrap().descriptor(0, source.id).unwrap();
+        let descriptor = host
+            .lock()
+            .unwrap()
+            .descriptor_with_lineage(0, source.id)
+            .unwrap();
         assert!(!descriptor.upgrade_relaunches.is_empty());
     }
     let handle = host.lock().unwrap().terminals[&source.id].handle.clone();
@@ -1547,7 +1734,7 @@ pub(super) fn native_upgrade_retains_hidden_lineage_and_restarts_final_claude_co
         chat::{Command, Launch, Session},
         model::LaunchRecipe,
         terminal_ipc::ClientRequest,
-        upgrade::handoff::Store,
+        upgrade::handoff::{ChatSource, Store, restored_chat},
     };
     use std::os::unix::fs::PermissionsExt;
     const A: &str = "12345678-1234-4234-8234-123456789abc";
@@ -1655,30 +1842,36 @@ for line in sys.stdin:
     saved.require_ready().unwrap();
     assert_eq!(saved.chats[0].source, source);
     assert_eq!(saved.chats[0].launch.session_id.as_deref(), Some(B));
+    let confirmed = restored_chat(&saved.chats[0].source, &saved.chats[0].launch).unwrap();
     let empty_proc = cwd.join("proc");
     fs::create_dir(&empty_proc).unwrap();
     let replacement = test_host_with_incarnation("replacement-incarnation");
     let replacement = Arc::new(HostLock::new(replacement));
     restore_upgrade_from(&replacement, store, &empty_proc, None).unwrap();
-    let restored = super::super::chat::resolve_upgrade(&replacement, &source).unwrap();
+    let restored = super::super::chat::resolve_upgrade(&replacement, &confirmed).unwrap();
     assert_eq!(restored.launch.session_id.as_deref(), Some(B));
     assert_ne!(restored.proof, source.proof);
-    let mut hidden = source.clone();
+    assert!(
+        super::super::chat::resolve_upgrade(&replacement, &source).is_err(),
+        "the former thread must not resolve to the confirmed conversation"
+    );
+    let mut hidden = confirmed.clone();
     hidden.launch.session_id = None;
     assert!(
         super::super::chat::resolve_upgrade(&replacement, &hidden).is_err(),
         "a known issued source cannot manufacture an unissued pre-ID alias"
     );
-    let mut changed = source.clone();
+    let mut changed = confirmed.clone();
     changed.launch.recipe.arguments = vec!["--resume".into(), B.into()];
     assert!(super::super::chat::resolve_upgrade(&replacement, &changed).is_err());
-    changed = source.clone();
-    changed.proof = restored.proof.clone();
-    assert!(super::super::chat::resolve_upgrade(&replacement, &changed).is_err());
-    changed = source.clone();
+    let mut unissued = confirmed.clone();
+    unissued.proof.as_mut().unwrap().host_incarnation =
+        HostIncarnation::new("unissued-incarnation");
+    assert!(super::super::chat::resolve_upgrade(&replacement, &unissued).is_err());
+    changed = confirmed.clone();
     changed.id = TerminalId::new();
     assert!(super::super::chat::resolve_upgrade(&replacement, &changed).is_err());
-    changed = source.clone();
+    changed = confirmed.clone();
     changed.terminal = Some(Box::new(TerminalSession {
         owned_codex_listener: None,
         recovery_origin: None,
@@ -1700,8 +1893,8 @@ for line in sys.stdin:
         None,
     )
     .unwrap();
-    // The durable P1 card stays closed at P2. A second full handoff must
-    // carry its issued launch/proof, not just the most recent P2 source.
+    // A second full handoff must still prove the confirmed P1 descriptor,
+    // which may already be recorded outside the checkpoint.
     let capability = replacement
         .lock()
         .unwrap_or_else(|p| p.into_inner())
@@ -1715,11 +1908,18 @@ for line in sys.stdin:
     finish_upgrade(&replacement).unwrap();
     let store = Store::open(&cwd.join("checkpoint")).unwrap();
     let second = store.load().unwrap().unwrap();
-    assert_eq!(second.chats[0].previous_sources[0].source, source);
-    let mut forged = second.clone();
+    assert_eq!(second.chats[0].source, restored);
+    assert_eq!(second.chats[0].launch.session_id.as_deref(), Some(B));
+    let mut inline = second.clone();
+    inline.chats[0].previous_sources = vec![ChatSource {
+        source: confirmed.clone(),
+        launch: saved.chats[0].launch.clone(),
+    }];
+    inline.validate().unwrap();
+    let mut forged = inline.clone();
     forged.chats[0].previous_sources[0].source.id = TerminalId::new();
     assert!(forged.validate().is_err());
-    let mut forged = second.clone();
+    let mut forged = inline.clone();
     forged.chats[0].previous_sources[0]
         .source
         .launch
@@ -1727,15 +1927,16 @@ for line in sys.stdin:
         .environment
         .insert("UNRELATED".into(), "1".into());
     assert!(forged.validate().is_err());
-    let mut forged = second.clone();
+    let mut forged = inline;
     forged.chats[0].previous_sources[0].source.proof = second.chats[0].source.proof.clone();
     assert!(forged.validate().is_err());
     let third = test_host_with_incarnation("third-incarnation");
     let replacement = Arc::new(HostLock::new(third));
     restore_upgrade_from(&replacement, store, &empty_proc, None).unwrap();
-    let third = super::super::chat::resolve_upgrade(&replacement, &source).unwrap();
+    let third = super::super::chat::resolve_upgrade(&replacement, &confirmed).unwrap();
     assert_eq!(third.launch.session_id.as_deref(), Some(B));
     assert_ne!(third.proof, restored.proof);
+    assert!(super::super::chat::resolve_upgrade(&replacement, &source).is_err());
     assert!(
         super::super::chat::resolve_upgrade(&replacement, &hidden).is_err(),
         "another daemon generation cannot legitimize an unissued pre-ID alias"
@@ -1745,10 +1946,8 @@ for line in sys.stdin:
         third
     );
     assert!(super::super::chat::resolve_upgrade(&replacement, &changed).is_err());
-    let mut unrelated = source.clone();
-    unrelated.proof = third.proof.clone();
-    assert!(super::super::chat::resolve_upgrade(&replacement, &unrelated).is_err());
-    unrelated = source.clone();
+    assert!(super::super::chat::resolve_upgrade(&replacement, &unissued).is_err());
+    let mut unrelated = confirmed.clone();
     unrelated.launch.recipe.arguments = vec!["--resume".into(), B.into()];
     assert!(super::super::chat::resolve_upgrade(&replacement, &unrelated).is_err());
     restore_upgrade_from(
@@ -2350,7 +2549,7 @@ fn carried_terminal_across_upgrade(invalid_successor: bool) {
                     detail: failure.clone()
                 }
             );
-            let descriptor = state.descriptor(0, source.id).unwrap();
+            let descriptor = state.descriptor_with_lineage(0, source.id).unwrap();
             assert_eq!(descriptor.upgrade_sources, vec![carried_source]);
             assert_eq!(descriptor.session.launch, source.launch);
             state.terminals[&source.id].handle.clone()
@@ -2405,7 +2604,7 @@ fn carried_terminal_across_upgrade(invalid_successor: bool) {
     let descriptor = replacement
         .lock()
         .unwrap()
-        .descriptor(0, source.id)
+        .descriptor_with_lineage(0, source.id)
         .unwrap();
     assert_eq!(descriptor.upgrade_sources, vec![carried_source]);
     assert_eq!(descriptor.session.launch, source.launch);
@@ -2470,7 +2669,11 @@ fn a_carried_terminal_whose_holder_is_gone_restarts_from_its_recipe() {
         Some(&directory.path().join("holders")),
     )
     .unwrap();
-    let descriptor = host.lock().unwrap().descriptor(0, source.id).unwrap();
+    let descriptor = host
+        .lock()
+        .unwrap()
+        .descriptor_with_lineage(0, source.id)
+        .unwrap();
     assert_eq!(descriptor.upgrade_sources, vec![source]);
     let handle = host.lock().unwrap().terminals[&descriptor.session.id]
         .handle
@@ -2529,7 +2732,7 @@ pub(super) fn restored_shell_links_exact_old_source_and_does_not_replay_consumed
     let descriptor = host
         .lock()
         .unwrap_or_else(|p| p.into_inner())
-        .descriptor(0, source.id)
+        .descriptor_with_lineage(0, source.id)
         .unwrap();
     assert_eq!(descriptor.upgrade_sources, vec![source.clone()]);
     assert_eq!(descriptor.session.continuity.live_proof(), Some(expected));
@@ -2621,7 +2824,7 @@ pub(super) fn restored_shell_links_exact_old_source_and_does_not_replay_consumed
         let third = host
             .lock()
             .unwrap_or_else(|p| p.into_inner())
-            .descriptor(0, source.id)
+            .descriptor_with_lineage(0, source.id)
             .unwrap();
         assert_eq!(
             third.upgrade_sources,
@@ -2724,7 +2927,8 @@ fn hidden_output_is_per_subscriber_and_rearms_without_revealing() {
         delivery.close_after_drain();
         let mut epochs = Vec::new();
         while let Some(envelope) = delivery.pop() {
-            if let ServerMessage::TerminalObserved { terminal_id, epoch } = envelope.message {
+            if let ServerMessage::TerminalObserved { terminal_id, epoch } = envelope.into_message()
+            {
                 assert_eq!(terminal_id, id);
                 epochs.push(epoch);
             }
@@ -2865,12 +3069,12 @@ fn redraw_delivery_excludes_hidden_and_hibernated_subscribers() {
     }
     // The spawning client first learns which worker it started.
     assert!(matches!(
-        deliveries[0].pop().unwrap().message,
+        deliveries[0].pop().unwrap().into_message(),
         ServerMessage::TerminalWorker { terminal_id: id, instance }
             if id == terminal_id && instance == stream.handle.execution_instance()
     ));
     assert!(matches!(
-        deliveries[0].pop().unwrap().message,
+        deliveries[0].pop().unwrap().into_message(),
         ServerMessage::Snapshot { snapshot, .. } if snapshot.generation == 7
     ));
     assert!(deliveries[0].pop().is_none());
@@ -2944,7 +3148,7 @@ fn a_recorded_base_turns_a_redraw_edge_into_a_pushed_repaint() {
         if let ServerMessage::Snapshot {
             terminal_id,
             snapshot,
-        } = message.message
+        } = message.into_message()
             && terminal_id == id
         {
             pushed = Some(snapshot);
@@ -3081,7 +3285,7 @@ fn completed_terminal_history_routes_queries_after_the_event_forwarder_finishes(
                         ..
                     },
                 ..
-            } = envelope.message
+            } = envelope.into_message()
             {
                 assert_eq!(matches.len(), 1);
                 results += 1;
@@ -3159,7 +3363,7 @@ fn terminal_search_results_are_delivered_only_to_the_requesting_window_and_never
         let mut count = 0;
         while let Some(envelope) = delivery.pop() {
             if matches!(
-                envelope.message,
+                envelope.into_message(),
                 ServerMessage::Event {
                     event: WireTerminalEvent::SearchResults { request: 1, .. },
                     ..
@@ -3644,8 +3848,11 @@ fn background_task_replacement_invalidates_stop_and_update_consent() {
                         title: None,
                     },
                     Event::Ready(true),
+                    // As Claude's: its interrupt takes background tasks,
+                    // and it stops each one on its own.
                     Event::Capabilities(chat::Capabilities {
                         interrupt_stops_background: true,
+                        stop_subagent: true,
                         ..Default::default()
                     }),
                     Self::task("first", ToolStatus::Running),
@@ -3879,17 +4086,35 @@ fn background_task_replacement_invalidates_stop_and_update_consent() {
         (Policy::WhenIdle, Disposition::WaitsForIdle),
     ] {
         let impact = update::inspect(&host, policy, false).unwrap();
-        assert!(impact.blockers.is_empty(), "{:?}", impact.blockers);
+        // This runs in this machine's own runtime and data directories, where
+        // only a service stop may be able to install an update.
+        assert!(
+            impact.blockers.iter().all(|blocker| [
+                crate::update::impact::UNRESOLVED_CHECKPOINT,
+                crate::update::impact::PRESERVATION_UNAVAILABLE,
+            ]
+            .contains(&blocker.as_str())),
+            "{:?}",
+            impact.blockers
+        );
         assert_eq!(impact.sessions[0].disposition, disposition);
         assert_eq!(
             impact.sessions[0].reason,
             crate::update::impact::SessionCause::AgentRunUnconfirmed {
-                queued_prompts: true
+                queued_prompts: crate::update::impact::QueuedPrompts::ContinuesWithQueue
             }
         );
         let reason = impact.sessions[0].review().reason;
-        assert!(reason.contains("without a confirmed result"), "{reason}");
-        assert!(reason.contains("queued prompts unsent"), "{reason}");
+        assert!(
+            reason.contains("stops this agent’s current turn"),
+            "{reason}"
+        );
+        assert!(
+            reason.contains(
+                "after the update it carries on from where it stopped, where its conversation can, then takes the prompts queued behind it, in order"
+            ),
+            "{reason}"
+        );
     }
     let mut state = host.lock().unwrap_or_else(|p| p.into_inner());
     // A delivery already in flight is never redispatched after a restart:
@@ -3900,6 +4125,8 @@ fn background_task_replacement_invalidates_stop_and_update_consent() {
             .upgrade_impact_with_agent_work(
                 policy,
                 &BTreeSet::from([interrupt.sessions[0].id]),
+                &BTreeMap::new(),
+                &BTreeSet::new(),
                 &BTreeMap::new(),
             )
             .unwrap();
@@ -4239,5 +4466,143 @@ fn a_terminal_relaunch_uses_its_predecessor_agents_project() {
     assert_eq!(
         std::fs::read_to_string(marker).unwrap().trim(),
         project.to_str().unwrap()
+    );
+}
+
+#[test]
+fn terminal_lineage_does_not_fill_an_inventory_frame() {
+    use crate::terminal_ipc::{
+        FrameError, PROTOCOL_VERSION, ServerEnvelope, ServerMessage, ServerResponse,
+        UpgradeRelaunch, write_frame,
+    };
+
+    let mut host = test_host();
+    host.register_client(1);
+    let launch = crate::model::LaunchRecipe {
+        program: "/bin/sh".into(),
+        arguments: Vec::new(),
+        working_directory: PathBuf::from("/"),
+        environment: [("SYNTHETIC".into(), "x".repeat(64 * 1024))].into(),
+        unset_environment: Default::default(),
+    };
+    let id = TerminalId::new();
+    let source = |generation: usize| TerminalSession {
+        id,
+        launch: launch.clone(),
+        owned_codex_listener: None,
+        recovery_origin: None,
+        predecessor: None,
+        transcript_path: None,
+        resume_hint: None,
+        continuity: TerminalContinuity::DetachedSameBoot {
+            host_session_id: HostSessionId::new("test-session"),
+            boot_id: BootId::new("test-boot"),
+            host_incarnation: HostIncarnation::new(format!("former-{generation:03}")),
+        },
+    };
+    let current = source(128);
+    let handle = TerminalHandle::spawn_with_missing_exit_report_for_test(current.clone());
+    host.finish_spawn(1, current, handle, false).unwrap();
+
+    let envelope = |version, descriptor| ServerEnvelope {
+        version,
+        request_id: Some(1),
+        proof: host.proof().clone(),
+        message: ServerMessage::Response {
+            response: ServerResponse::ListedPage {
+                terminals: vec![descriptor],
+                complete: true,
+            },
+        },
+    };
+    let mut old = host.descriptor(1, id).unwrap();
+    old.upgrade_sources.extend((0..126).map(source));
+    let measure = |reply: &ServerEnvelope| postcard::experimental::serialized_size(reply).unwrap();
+    let before_126 = envelope(243, old.clone());
+    write_frame(&mut std::io::sink(), &before_126).unwrap();
+    old.upgrade_sources.push(source(126));
+    let before_127 = envelope(243, old);
+    assert!(matches!(
+        write_frame(&mut std::io::sink(), &before_127),
+        Err(FrameError::InvalidLength { .. })
+    ));
+    let (before_126, before_127) = (measure(&before_126), measure(&before_127));
+
+    let oldest = source(0);
+    let previous = (0..126).map(source).collect::<Vec<_>>();
+    let accepted = UpgradeRelaunch {
+        source: oldest.clone(),
+        recipe: launch.clone(),
+    };
+    host.adopt_upgrade_lineage(&source(126), &previous, std::slice::from_ref(&accepted))
+        .unwrap();
+    let (mut page, complete) = host
+        .next_terminal_page(1, None, crate::terminal_ipc::LIST_PAGE_BYTES)
+        .unwrap();
+    assert!(complete);
+    let current = page.pop().unwrap();
+    assert!(page.is_empty());
+    assert!(current.upgrade_sources.is_empty() && current.upgrade_relaunches.is_empty());
+    let lineage = current.lineage.unwrap();
+    assert!(lineage.relaunched);
+    let compact = ServerEnvelope {
+        version: PROTOCOL_VERSION,
+        request_id: Some(1),
+        proof: host.proof().clone(),
+        message: ServerMessage::Response {
+            response: ServerResponse::ListedPage {
+                terminals: vec![current.clone()],
+                complete: true,
+            },
+        },
+    };
+    write_frame(&mut std::io::sink(), &compact).unwrap();
+    let after = measure(&compact);
+    assert!(after < 67 * 1024);
+    println!(
+        "Terminal inventory payload bytes: legacy 126={before_126}, legacy 127={before_127}, compact 127={after}"
+    );
+
+    let evidence = host.terminal_lineage(lineage.token, &oldest).unwrap();
+    assert_eq!(evidence.source.as_ref(), Some(&oldest));
+    assert_eq!(evidence.relaunch.as_ref(), Some(&accepted));
+    let mut current = current;
+    assert!(evidence.apply(&mut current, &oldest));
+    assert_eq!(current.upgrade_sources, vec![oldest.clone()]);
+
+    let mut forged = oldest;
+    forged
+        .launch
+        .environment
+        .insert("SYNTHETIC".into(), "changed".into());
+    let evidence = host.terminal_lineage(lineage.token, &forged).unwrap();
+    assert!(evidence.source.is_none() && evidence.relaunch.is_none());
+    let mut changed_acceptance = accepted;
+    changed_acceptance
+        .recipe
+        .arguments
+        .push("different launch".into());
+    host.adopt_upgrade_lineage(&source(126), &previous, &[changed_acceptance])
+        .unwrap();
+    let oldest = source(0);
+    assert!(host.terminal_lineage(lineage.token, &oldest).is_err());
+    let updated = host.descriptor(1, id).unwrap().lineage.unwrap();
+    let evidence = host.terminal_lineage(updated.token, &oldest).unwrap();
+    assert_eq!(evidence.source, Some(oldest));
+    assert!(evidence.relaunch.is_none());
+}
+
+/// The confirmed preparation mints its capability in the same request, so an
+/// inventory that moved since is busy, and the update asks again with a fresh
+/// one; any other refusal stays as it was (#5767).
+#[test]
+fn a_confirmed_preparation_retries_an_inventory_that_moved() {
+    let moved =
+        super::confirmed_preparation_refusal(super::upgrade_error(super::INVENTORY_CHANGED));
+    assert_eq!(moved, ProtocolError::daemon_busy());
+    let refused = super::upgrade_error("Daemon is already shutting down");
+    assert_eq!(
+        super::confirmed_preparation_refusal(refused.clone()),
+        refused
     );
 }

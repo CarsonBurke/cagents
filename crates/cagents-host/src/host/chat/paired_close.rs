@@ -11,6 +11,23 @@ pub(super) struct Owners {
 }
 
 impl Owners {
+    pub(super) fn require_stopped_pair(
+        &self,
+        expected: Option<&crate::terminal::TerminalHandle>,
+    ) -> Result<(), ProtocolError> {
+        match (&self.paired, expected) {
+            (None, None) => Ok(()),
+            (Some((_, worker)), Some(expected))
+                if worker.same_worker(expected) && worker.is_completed() =>
+            {
+                Ok(())
+            }
+            _ => Err(retryable_unavailable(
+                "The previous terminal no longer matches the stopped conversation.",
+            )),
+        }
+    }
+
     pub(super) fn capture(state: &HostState, record: &Record) -> Result<Self, ProtocolError> {
         let target = CloseTarget::capture(state, record)?;
         let paired = match (&record.session.terminal, &record.paired_terminal) {
@@ -92,8 +109,12 @@ impl Owners {
         &self,
         host: &SharedHost,
         closing: &capacity::Reservation,
+        detached: Option<crate::daemon::owned_children::DetachedWork>,
     ) -> Result<(), ProtocolError> {
         self.require_current(host, closing)?;
+        if let Some(detached) = detached {
+            self.target.handle.decide_detached_work(detached);
+        }
         if let Err(error) = self.target.handle.close() {
             // As for an unpaired close: a helper that died while its provider
             // runs on is what holds it, not the dead channel's I/O error.

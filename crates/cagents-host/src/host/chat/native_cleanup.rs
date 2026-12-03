@@ -49,6 +49,24 @@ impl NativeClose {
         self
     }
 
+    #[cfg(all(test, target_os = "linux"))]
+    pub(super) fn with_pair(
+        mut self,
+        host: &SharedHost,
+        recovery: &chat::native_holder::Recovery,
+    ) -> Self {
+        self.paired = retained_pair(
+            host,
+            &recovery.source,
+            recovery.source.terminal.as_deref(),
+            recovery.paired_holder.as_ref(),
+            &self.owner.proof,
+        )
+        .unwrap();
+        assert!(self.paired.is_some());
+        self
+    }
+
     pub(in crate::host) fn working_directory(&self) -> &std::path::Path {
         &self.source.launch.recipe.working_directory
     }
@@ -145,7 +163,7 @@ fn close_retained_inner(
             };
         }
     }
-    let (proof, pending, actor, named) = {
+    let (proof, pending, actor, named, archived_source) = {
         let mut state = host.lock().unwrap_or_else(|p| p.into_inner());
         if state.shutting_down
             || if let Some(closing) = closing {
@@ -165,6 +183,7 @@ fn close_retained_inner(
         }) {
             return Err("The exact hosted attachment changed before native cleanup".into());
         }
+        let mut archived_source = None;
         let actor = if let Some(record) = state.chats.get(&source.id) {
             // Ordinary close has joined this exact captured attachment and
             // proved its provider teardown. A retained protocol diagnosis must
@@ -184,9 +203,11 @@ fn close_retained_inner(
                     .get(&source.id)
                     .is_some_and(|aliases| aliases.iter().any(|alias| alias.source == *source))
             {
-                return Err(
-                    "The completed native actor does not match this exact descriptor".into(),
-                );
+                let store = state
+                    .upgrade_evidence
+                    .clone()
+                    .ok_or("The completed native actor does not match this exact descriptor")?;
+                archived_source = Some((store, observed));
             }
             Some(record.handle.clone())
         } else {
@@ -213,11 +234,38 @@ fn close_retained_inner(
             state.chat_spawning.insert(source.id, source.clone());
             state.inventory_changed();
         }
-        (state.proof().clone(), pending, actor, named)
+        (
+            state.proof().clone(),
+            pending,
+            actor,
+            named,
+            archived_source,
+        )
     };
+    let mut local_startup = None;
     let result = (|| {
+        if let Some((store, observed)) = archived_source {
+            if !store.proves_exact_recovered_source(source, &observed)? {
+                return Err(
+                    "The completed native actor does not match this exact descriptor".into(),
+                );
+            }
+            let state = host.lock().unwrap_or_else(|p| p.into_inner());
+            if state.proof() != &proof
+                || state.shutting_down
+                || !state.chats.get(&source.id).is_some_and(|record| {
+                    actor
+                        .as_ref()
+                        .is_some_and(|actor| record.handle.same_attachment(actor))
+                        && record.current_session() == observed
+                })
+            {
+                return Err("The exact hosted attachment changed before native cleanup".into());
+            }
+        }
+        local_startup = super::retained_actor::prove_local_startup_closed(host, source, &named)?;
         let socket = registry::socket(&registry::directory(Kind::Native)?, source.id);
-        let receipt = match &pending {
+        let mut receipt = match &pending {
             Some(pending) => chat::native_holder::closed_source_for_owner(
                 source,
                 &proof,
@@ -236,25 +284,61 @@ fn close_retained_inner(
                 Some(record) if !chat::native_holder::retire_abandoned(&record)? => record,
                 // The owner ended without a receipt and left nothing to
                 // adopt. The resident, if any, is removed below.
-                _ => return super::settle_lost_execution(host, source, &proof),
+                _ => {
+                    return super::settle_lost_execution_after_startup(
+                        host,
+                        source,
+                        &proof,
+                        local_startup.as_ref(),
+                    );
+                }
             },
         };
-        preflight_current_retirements(host, source, &owner, &proof)?;
+        let read_owned_receipt =
+            || chat::native_holder::closed_source_for_owner(source, &proof, &owner, require_exact);
+        // A retry may have no live holder left to authenticate the current
+        // agent descriptors. In that case retirement uses allocation-wide
+        // absence evidence, while the pair still uses its captured identity.
+        let abandoned = if let Some(pending) = &pending
+            && receipt.is_none()
+            && !owner.holder.is_current()
+        {
+            if !pending.owner.retire_exited()? {
+                return Err(super::lost_execution_refusal(source, super::Holds::Running));
+            }
+            true
+        } else {
+            false
+        };
+        if abandoned {
+            // Publication precedes discovery retirement. An exited holder may
+            // have left a receipt that only became usable after retirement.
+            receipt = read_owned_receipt()?;
+        }
+        // A holder that died while its provider runs on can no longer be
+        // asked to stop it, and nothing else may: say so, rather than fail
+        // reaching the holder. Linux receipts do not distinguish Stop from
+        // Spare, so an unfinished pair still needs the survivor check there.
+        let check_survivors =
+            receipt.is_none() || cfg!(target_os = "linux") && matches!(&receipt, Some((_, false)));
+        if check_survivors
+            && !abandoned
+            && let Some(refusal) = super::holder_lost_refusal(source, &owner)?
+        {
+            return Err(refusal);
+        }
+        if !abandoned || receipt.is_some() {
+            preflight_current_retirements(host, source, &owner, &proof)?;
+        }
         if let Some((record, true)) = &receipt {
             debug_assert_eq!(*record, owner);
             retire_closed_execution(host, source, &owner, &proof, require_exact)?;
             return Ok(());
         }
-        // A holder that died while its provider runs on can no longer be
-        // asked to stop it, and nothing else may: say so, rather than fail
-        // reaching the holder.
-        if let Some(refusal) = super::holder_lost_refusal(source, &owner)? {
-            return Err(refusal);
-        }
         let mut pending = match pending {
             Some(pending) => pending,
             None if receipt.is_some() => {
-                let (record, _) = receipt.unwrap();
+                let (record, _) = receipt.as_ref().unwrap();
                 let pending = NativeClose {
                     source: source.clone(),
                     named: named.clone(),
@@ -266,7 +350,7 @@ fn close_retained_inner(
                         host,
                         source,
                         source.terminal.as_deref(),
-                        Some(&chat::native_holder::closed_pair_holder(source, &proof, &record, require_exact)?.ok_or("The native cleanup receipt lacks its original paired holder identity")?),
+                        Some(&chat::native_holder::closed_pair_holder(source, &proof, record, require_exact)?.ok_or("The native cleanup receipt lacks its original paired holder identity")?),
                         &proof,
                     )?,
                 };
@@ -277,10 +361,12 @@ fn close_retained_inner(
                 pending
             }
             None => {
-                let record = registry::recovery_candidate(&socket, Kind::Native)?
-                    .ok_or("No exact native holder or confirmed close receipt is available")?;
-                let (recovery, _) = chat::native_holder::inspect(&record, &proof)?;
-                if &recovery.source != source && !recovery.previous_sources.contains(source) {
+                let (recovery, _) = chat::native_holder::inspect_sources(
+                    &owner,
+                    &proof,
+                    std::slice::from_ref(source),
+                )?;
+                if !recovery.recognizes(source) {
                     return Err(
                         "Native holder does not recognize this exact issued descriptor".into(),
                     );
@@ -292,7 +378,7 @@ fn close_retained_inner(
                     recovery.paired_holder.as_ref(),
                     &proof,
                 )?;
-                let (holder, _) = chat::native_holder::adopt(&record, source, &proof)?;
+                let holder = chat::native_holder::adopt_for_close(&owner, source, &proof)?;
                 let pending = NativeClose {
                     source: source.clone(),
                     named: named.clone(),
@@ -328,7 +414,7 @@ fn close_retained_inner(
                 .require_current(host)
                 .map_err(|error| error.message)?;
         }
-        if !pending.closed {
+        if !pending.closed && !abandoned && receipt.is_none() {
             #[cfg(target_os = "linux")]
             pending.owner.close_retaining_receipt()?;
             #[cfg(target_os = "macos")]
@@ -344,27 +430,23 @@ fn close_retained_inner(
                 .require_current(host)
                 .map_err(|error| error.message)?;
         }
-        // An owner that ended before its Release, or with its provider during
-        // it, settled this close without a receipt, so there is none to
-        // confirm. Its close stays pending until the loss is proved; an owner
-        // still running keeps its record, which refuses the loss.
-        let owned_receipt = chat::native_holder::closed_source_for_owner(
-            source,
-            &proof,
-            &pending.owner.record,
-            require_exact,
-        )?;
-        if pending.paired.is_none() && owned_receipt.is_none() {
-            chat::native_holder::retire_abandoned(&pending.owner.record)?;
-            return super::settle_lost_execution(host, source, &proof);
+        let mut has_receipt = (!abandoned || receipt.is_some()) && read_owned_receipt()?.is_some();
+        if !has_receipt && !abandoned {
+            if !pending.owner.retire_exited()? {
+                return Err("The native cleanup receipt is unavailable and the original holder's exit is unconfirmed".into());
+            }
+            has_receipt = read_owned_receipt()?.is_some();
         }
-        if let Some(pair) = &pending.paired {
-            #[cfg(target_os = "macos")]
-            if owned_receipt.is_none() {
+        if !has_receipt {
+            if registry::recovery_candidate(&socket, Kind::Native)?.is_some() {
                 return Err(
-                    "The native close receipt for the paired terminal is unavailable".into(),
+                    "A native holder still claims this conversation. Its close remains pending."
+                        .into(),
                 );
             }
+            super::refuse_scheduled_agent(host, source)?;
+        }
+        if let Some(pair) = &pending.paired {
             if let Some(source) = &pair.source {
                 let handle = pair.handle.as_ref().expect("captured worker source");
                 handle.close_with_receipt(source, &proof)?;
@@ -393,6 +475,16 @@ fn close_retained_inner(
                 );
             }
             state.retire_terminal(pair.holder.terminal);
+        }
+        if !has_receipt {
+            // The paired holder has its own close proof. It must be gone
+            // before the lost-execution check scans for remaining writers.
+            return super::settle_lost_execution_after_startup(
+                host,
+                source,
+                &proof,
+                local_startup.as_ref(),
+            );
         }
         chat::native_holder::confirm_pair_closed(
             source,
@@ -441,6 +533,9 @@ fn close_retained_inner(
             notifications.retire(source.id);
         }
         drop(state);
+        if let Some(super::retained_actor::ClosedStartup { startup, .. }) = local_startup {
+            super::retained_actor::forget_startup(host, &startup.source, &startup.context);
+        }
         super::super::state::retire_unattached_upgrade_chat(host, source.id);
         super::super::state::retire_recovered_upgrade_chat(host, source.id);
     }
@@ -466,32 +561,32 @@ fn preflight_current_retirements(
     if sources.is_empty() {
         return Ok(());
     }
-    let mut lineage = None;
-    for retained in sources {
-        let crate::agent_execution::HostedSession::Chat(current) = &retained else {
+    let mut requested = vec![caller.clone()];
+    for retained in &sources {
+        let crate::agent_execution::HostedSession::Chat(current) = retained else {
             return Err("Retained execution ownership changed to another surface".into());
         };
         let recognized_receipt =
             chat::native_holder::closed_source_for_owner(current, proof, owner, false)?.is_some();
         if !recognized_receipt {
-            if lineage.is_none() {
-                let (recovery, _) = chat::native_holder::inspect(owner, proof)?;
-                if recovery.source != *caller && !recovery.previous_sources.contains(caller) {
-                    return Err(
-                        "Native holder does not recognize this exact issued descriptor".into(),
-                    );
-                }
-                lineage = Some(recovery);
-            }
-            let recovery = lineage.as_ref().unwrap();
-            if recovery.source != *current && !recovery.previous_sources.contains(current) {
-                return Err("The current execution descriptor is not covered by this exact native holder lineage; no teardown was requested".into());
-            }
+            requested.push(current.clone());
         }
-        store
-            .lock()
-            .unwrap_or_else(|p| p.into_inner())
-            .preflight_agent_retirement(&retained)?;
+    }
+    if requested.len() > 1 {
+        let (recovery, _) = chat::native_holder::inspect_sources(owner, proof, &requested)?;
+        if !recovery.recognizes(caller) {
+            return Err("Native holder does not recognize this exact issued descriptor".into());
+        }
+        if requested[1..]
+            .iter()
+            .any(|current| !recovery.recognizes(current))
+        {
+            return Err("The current execution descriptor is not covered by this exact native holder lineage; no teardown was requested".into());
+        }
+    }
+    let mut store = store.lock().unwrap_or_else(|p| p.into_inner());
+    for retained in &sources {
+        store.preflight_agent_retirement(retained)?;
     }
     Ok(())
 }
@@ -615,7 +710,7 @@ fn retained_pair(
             return Err("The paired terminal belongs to a different daemon owner".into());
         }
         let descriptor = state
-            .descriptor(0, holder.terminal)
+            .descriptor_with_lineage(0, holder.terminal)
             .map_err(|error| error.message)?;
         if terminal.is_some_and(|terminal| {
             projected != *terminal

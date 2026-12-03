@@ -64,7 +64,7 @@ impl Scope {
     }
 
     fn overlaps(&self, other: &Self) -> bool {
-        self.ancestors.contains(&other.identity) || other.ancestors.contains(&self.identity)
+        self.contains(&other.path, &other.ancestors) || other.contains(&self.path, &self.ancestors)
     }
 
     /// Whether a directory with these physical ancestors, at this path, lies
@@ -146,6 +146,13 @@ impl Reservation {
         &self.scope.path
     }
 
+    pub(super) fn protects(&self, checkout: &crate::fs_safety::Root) -> bool {
+        checkout.path() == self.path()
+            && checkout
+                .metadata()
+                .is_ok_and(|metadata| (metadata.dev(), metadata.ino()) == self.scope.identity)
+    }
+
     /// Refuses while hosted work runs in the worktree, durable agent or
     /// automation work targets it, or an account operation is changing a
     /// credential directory inside it. Call outside HostState.
@@ -204,6 +211,9 @@ impl Reservation {
             }
             for closing in state.native_closing.values() {
                 hosted.push(("A closing chat", closing.working_directory().to_owned()));
+            }
+            for startup in state.native_actor_startups.values() {
+                hosted.push(("A starting chat", startup.working_directory().to_owned()));
             }
             for (session, _) in state.execution_startups.values() {
                 let directory = match session {
@@ -274,6 +284,33 @@ impl Reservation {
         // distinguish those gaps from anonymous memory. Keep destructive
         // removal closed when an external process could still map a file.
         Err("macOS cannot verify all process mappings that may hold this worktree".into())
+    }
+
+    /// Device removal must also check shells that changed directory without
+    /// reporting it to the terminal. On Darwin the Work board's stricter
+    /// mapped-file check is unavailable. Check the process-wide directories
+    /// the kernel makes available; per-thread directories can be unavailable.
+    pub(super) fn ensure_no_device_processes(&self) -> Result<(), String> {
+        #[cfg(target_os = "linux")]
+        return self.ensure_no_processes();
+        #[cfg(target_os = "macos")]
+        {
+            let pids = crate::process::table::list(crate::daemon::current_uid())
+                .map_err(|error| format!("Cannot check processes using the worktree: {error}"))?;
+            for pid in pids {
+                if pid == std::process::id() || pid <= 1 {
+                    continue;
+                }
+                if let Ok(directory) = crate::process::inspect::working_directory(pid)
+                    && self.contains(&directory)
+                {
+                    return Err(format!(
+                        "Process {pid} is using this worktree; close it and retry"
+                    ));
+                }
+            }
+            Ok(())
+        }
     }
 
     /// A relative directory names nothing the daemon can resolve, and one it

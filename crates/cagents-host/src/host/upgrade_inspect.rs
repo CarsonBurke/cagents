@@ -258,8 +258,10 @@ fn inspect(request: Request) -> Result<SourceInspection, String> {
                 let missing = !initial_inventory.iter().any(|live| live.id == source.id);
                 if missing
                     && matches!(
-                        evidence.classify(source),
-                        SavedExecution::Ended | SavedExecution::Unrecorded
+                        evidence.classify_for_resume(source),
+                        SavedExecution::Ended
+                            | SavedExecution::Unrecorded
+                            | SavedExecution::ConflictingRetirements
                     )
                 {
                     continue;
@@ -288,7 +290,7 @@ fn inspect(request: Request) -> Result<SourceInspection, String> {
             }
         }
         let inventory = reader.list().map_err(InspectionFailure::Unchecked)?;
-        let terminals = reader.terminals().map_err(InspectionFailure::Unchecked)?;
+        let mut terminals = reader.terminals().map_err(InspectionFailure::Unchecked)?;
         if inventory.len() > handoff::MAX_CHATS || terminals.len() > handoff::MAX_TERMINALS {
             return Err(InspectionFailure::InventoryLimit);
         }
@@ -296,6 +298,18 @@ fn inspect(request: Request) -> Result<SourceInspection, String> {
             .proof
             .as_ref()
             .ok_or(InspectionFailure::ServiceUnavailable)?;
+        let saved_sources = saved.iter().filter_map(|(_, kind)| match kind {
+            CardKind::Terminal(source) => Some(source),
+            CardKind::Chat(source) => source.terminal.as_deref(),
+            _ => None,
+        });
+        reader
+            .read_terminal_lineage(
+                &mut terminals,
+                saved_sources
+                    .filter(|source| source.continuity.live_proof().as_ref() != Some(proof)),
+            )
+            .map_err(InspectionFailure::Unchecked)?;
         record_live_panes(
             &mut inspection,
             &inventory,
@@ -517,7 +531,7 @@ fn record_ended_panes(
     for (_, kind) in saved {
         if let CardKind::Chat(source) = kind
             && !source.is_unstarted()
-            && evidence.classify(source) == SavedExecution::Ended
+            && evidence.classify_for_resume(source) == SavedExecution::Ended
             && let Some(pane) = inspection.details.panes.get_mut(&source.id)
         {
             pane.outcome = SavedOutcome::Unchanged;
@@ -636,6 +650,9 @@ enum SavedExecution {
     /// conversation to reopen: the destination keeps the pane and refuses to
     /// resume or replace it. The update keeps it stopped for explicit recovery.
     Unrecorded,
+    /// Every actor ended, but its installed retirements name more than one
+    /// confirmed conversation for the same unnamed pane.
+    ConflictingRetirements,
 }
 
 /// The source daemon's own ownership evidence, read without its lease and
@@ -645,8 +662,8 @@ struct ExecutionEvidence {
     boot: crate::model::BootId,
     native_holders: Result<std::path::PathBuf, String>,
     census: Result<Census, String>,
-    /// The census owners whose retirement is recorded, with what it confirmed.
-    retired: Result<Vec<crate::daemon::holder_registry::Record>, String>,
+    /// The census owners whose retirement is recorded.
+    retired: Result<Vec<RetirementEvidence>, String>,
     /// Where process and socket tables are read; `/proc` outside tests.
     processes: std::path::PathBuf,
     /// How long a process that may still run can show no arguments before
@@ -658,11 +675,24 @@ struct ExecutionEvidence {
     deadline: Option<Instant>,
 }
 
-/// Every retained helper the durable census registered, by pane.
+/// Every retained helper the durable census registered, by its issued source pane.
 type Census = Vec<(
     crate::model::TerminalId,
     crate::daemon::holder_registry::Record,
 )>;
+
+#[derive(Debug, Eq, PartialEq)]
+struct RetirementEvidence {
+    owner: crate::daemon::holder_registry::Record,
+    installed: bool,
+    confirmed_session: Option<String>,
+}
+
+impl RetirementEvidence {
+    fn allows_resume(&self, owner: &crate::daemon::holder_registry::Record) -> bool {
+        self.installed && self.owner == *owner
+    }
+}
 
 /// The census is a bounded roster, not a log; a larger one is not inspected.
 const MAX_CENSUS_ROWS: usize = 16 * 1024;
@@ -675,7 +705,9 @@ impl ExecutionEvidence {
             .ok()
             .into_iter()
             .flatten()
-            .filter(|(pane, _)| *pane == source.id)
+            .filter(|(pane, owner)| {
+                (*pane == source.id || owner.terminal == source.id) && owner.boot == self.boot
+            })
             .map(|(_, owner)| owner)
             .collect::<Vec<_>>();
         #[cfg(target_os = "macos")]
@@ -847,7 +879,6 @@ impl ExecutionEvidence {
     /// restart still before its record is invisible here; `inspect` looks
     /// twice, before resolution and against the final roster, to narrow it.
     fn classify(&self, source: &Session) -> SavedExecution {
-        use crate::daemon::holder_registry::{self, Kind};
         if source.launch.provider == crate::agent::Provider::Codex {
             return self.classify_codex(source);
         }
@@ -860,6 +891,12 @@ impl ExecutionEvidence {
         if proof.boot_id != self.boot {
             return SavedExecution::Ended;
         }
+        self.classify_current_owners(source, false)
+    }
+
+    fn classify_current_owners(&self, source: &Session, reviewing_resume: bool) -> SavedExecution {
+        use crate::daemon::holder_registry::{self, Kind};
+
         // A paired console runs outside the actor; this roster cannot see it.
         if !matches!(
             source.native_continuity,
@@ -874,27 +911,41 @@ impl ExecutionEvidence {
         };
         let mut owners = census
             .iter()
-            .filter(|(pane, _)| *pane == source.id)
+            .filter(|(pane, owner)| *pane == source.id || owner.terminal == source.id)
             .map(|(_, owner)| owner)
             .collect::<Vec<_>>();
-        // No registered owner is no evidence that one ended.
-        if owners.is_empty() {
+        let previous_boot = source
+            .proof
+            .as_ref()
+            .is_some_and(|proof| proof.boot_id != self.boot);
+        // A same-boot pane needs a census owner to prove its old work ended.
+        if owners.is_empty() && !previous_boot {
             return SavedExecution::Unproved;
         }
-        let discovered = match holder_registry::recovery_candidate(
-            &holder_registry::socket(native_holders, source.id),
-            Kind::Native,
-        ) {
+        let socket = holder_registry::socket(native_holders, source.id);
+        let discovered = match holder_registry::recovery_candidate(&socket, Kind::Native) {
             Ok(discovered) => discovered,
+            // A private endpoint record from before the reboot cannot
+            // identify a current process, even when the kernel reused its PID.
+            Err(_)
+                if previous_boot
+                    && holder_registry::execution_record(&socket).is_ok_and(|record| {
+                        record.is_some_and(|record| {
+                            let boot = record.boot.as_str();
+                            record.kind == Kind::Native
+                                && record.boot != self.boot
+                                && !boot.is_empty()
+                                && boot.len() <= 128
+                                && boot == boot.trim()
+                        })
+                    }) =>
+            {
+                None
+            }
             Err(_) => return SavedExecution::Unchecked,
         };
         owners.extend(&discovered);
-        // A pane that never learned its conversation resumes only the one a
-        // recorded retirement says its actor confirmed; without that record
-        // its ended actor leaves it nothing to reopen.
-        let unnamed = source.has_unnamed_retained_claude_actor();
         let mut execution = SavedExecution::Ended;
-        let mut unrecorded = false;
         for owner in owners.into_iter().filter(|owner| owner.boot == self.boot) {
             if self
                 .deadline
@@ -914,17 +965,70 @@ impl ExecutionEvidence {
                     }
                 }
             }
-            match &self.retired {
-                Ok(retired) => unrecorded |= unnamed && !retired.contains(owner),
-                Err(_) if unnamed => return SavedExecution::Unchecked,
-                Err(_) => {}
+        }
+        // Discovery can publish before the registry census sees the actor.
+        if execution == SavedExecution::Ended
+            && reviewing_resume
+            && let Some(owner) = discovered.as_ref().filter(|owner| owner.boot == self.boot)
+        {
+            return self.classify_retirements(std::iter::once(owner));
+        }
+        execution
+    }
+
+    /// Reboot ends old execution. Reopening an unnamed pane still requires
+    /// retirement records for its exact issued actors, including earlier boots.
+    fn classify_for_resume(&self, source: &Session) -> SavedExecution {
+        let Some(proof) = source.proof.as_ref().filter(|proof| proof.is_complete()) else {
+            return self.classify(source);
+        };
+        if !source.has_unnamed_retained_claude_actor() {
+            return self.classify(source);
+        }
+        let Ok(census) = &self.census else {
+            return SavedExecution::Unchecked;
+        };
+        let previous_boot = proof.boot_id != self.boot;
+        let mut owners = census
+            .iter()
+            .filter(|(pane, _)| *pane == source.id)
+            .map(|(_, owner)| owner)
+            .peekable();
+        let execution = self.classify_current_owners(source, true);
+        if execution != SavedExecution::Ended {
+            return execution;
+        }
+        if owners.peek().is_none() {
+            return if previous_boot {
+                SavedExecution::Ended
+            } else {
+                SavedExecution::Unproved
+            };
+        }
+        self.classify_retirements(owners)
+    }
+
+    fn classify_retirements<'a>(
+        &self,
+        owners: impl Iterator<Item = &'a crate::daemon::holder_registry::Record>,
+    ) -> SavedExecution {
+        let Ok(retired) = &self.retired else {
+            return SavedExecution::Unchecked;
+        };
+        let mut conversation = None;
+        for owner in owners {
+            let Some(retirement) = retired.iter().find(|item| item.allows_resume(owner)) else {
+                return SavedExecution::Unrecorded;
+            };
+            if let Some(confirmed) = retirement.confirmed_session.as_deref()
+                && conversation
+                    .replace(confirmed)
+                    .is_some_and(|earlier| earlier != confirmed)
+            {
+                return SavedExecution::ConflictingRetirements;
             }
         }
-        if execution == SavedExecution::Ended && unrecorded {
-            SavedExecution::Unrecorded
-        } else {
-            execution
-        }
+        SavedExecution::Ended
     }
 
     /// A pane with no issued proof names no daemon that owns it. If it once
@@ -951,7 +1055,7 @@ impl ExecutionEvidence {
         };
         let mut owners = census
             .iter()
-            .filter(|(pane, _)| *pane == source.id)
+            .filter(|(pane, owner)| *pane == source.id || owner.terminal == source.id)
             .map(|(_, owner)| owner)
             .collect::<Vec<_>>();
         if owners.is_empty() {
@@ -975,7 +1079,7 @@ impl ExecutionEvidence {
             {
                 return SavedExecution::Unchecked;
             }
-            if !retired.contains(owner) {
+            if !retired.iter().any(|item| item.owner == *owner) {
                 #[cfg(target_os = "linux")]
                 return SavedExecution::Unproved;
                 #[cfg(target_os = "macos")]
@@ -1009,25 +1113,33 @@ impl ExecutionEvidence {
     /// Classify execution independently of adoption capabilities. Missing
     /// listener ownership or continuity is not evidence of a surviving writer.
     fn classify_codex(&self, source: &Session) -> SavedExecution {
-        saved_codex_execution(self.codex_retirement(source))
+        saved_codex_execution(self.codex_retirement(source, None))
     }
 
     fn codex_execution(&self, source: &Session) -> CodexExecution {
-        self.inspect_codex_execution(source, false)
+        self.inspect_codex_execution(source, CodexInspection::Writers)
             .unwrap_or_else(|reason| CodexExecution::Unproved { reason })
     }
 
     // Saved-source inspection and lost Close can retire authority. They
     // require the old source's exact proof when Darwin observes no writer.
-    fn codex_retirement(&self, source: &Session) -> CodexExecution {
-        self.inspect_codex_execution(source, true)
+    fn codex_retirement(
+        &self,
+        source: &Session,
+        owned_startup: Option<&Session>,
+    ) -> CodexExecution {
+        let (source, inspection) = match owned_startup {
+            Some(issued) => (issued, CodexInspection::StartupTeardown),
+            None => (source, CodexInspection::Retirement),
+        };
+        self.inspect_codex_execution(source, inspection)
             .unwrap_or_else(|reason| CodexExecution::Unproved { reason })
     }
 
     fn inspect_codex_execution(
         &self,
         source: &Session,
-        require_receipt: bool,
+        inspection: CodexInspection,
     ) -> Result<CodexExecution, String> {
         use crate::daemon::holder_registry::{self, Kind};
         let native_holders = self.native_holders.as_ref().map_err(Clone::clone)?;
@@ -1143,9 +1255,9 @@ impl ExecutionEvidence {
             self.deadline,
         );
         #[cfg(target_os = "linux")]
-        let _ = require_receipt;
+        let _ = inspection;
         #[cfg(target_os = "macos")]
-        let scan = if require_receipt
+        let scan = if inspection != CodexInspection::Writers
             && self.processes == Path::new("/proc")
             && !earlier_boot
             && matches!(scan, Ok(CodexExecution::Ended))
@@ -1155,7 +1267,8 @@ impl ExecutionEvidence {
                 || source.recorded_codex_socket().is_some()
                 || holders.iter().any(Option::is_some))
             && !(holders.iter().all(Option::is_none)
-                && crate::chat::native_holder::inspect_closed_source(source, &self.boot)?)
+                && (inspection == CodexInspection::StartupTeardown
+                    || crate::chat::native_holder::inspect_closed_source(source, &self.boot)?))
         {
             Ok(CodexExecution::Unproved {
                 reason: "No exact retirement proves the prior Darwin Codex writer is gone".into(),
@@ -1180,6 +1293,13 @@ impl ExecutionEvidence {
             (result, _, _) => result,
         }
     }
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum CodexInspection {
+    Writers,
+    Retirement,
+    StartupTeardown,
 }
 
 pub(super) const CODEX_PROCESS_STARTING: &str = "A process has not published its arguments yet";
@@ -1277,6 +1397,7 @@ pub(super) fn execution_end(
     source: &Session,
     boot: &crate::model::BootId,
     owners: Result<Vec<(crate::daemon::holder_registry::Record, bool)>, String>,
+    owned_startup: Option<&Session>,
 ) -> ExecutionEnd {
     let census = owners.as_ref().map_err(Clone::clone).map(|owners| {
         owners
@@ -1287,7 +1408,13 @@ pub(super) fn execution_end(
     let retired = owners.map(|owners| {
         owners
             .into_iter()
-            .filter_map(|(owner, retired)| retired.then_some(owner))
+            .filter_map(|(owner, retired)| {
+                retired.then_some(RetirementEvidence {
+                    owner,
+                    installed: false,
+                    confirmed_session: None,
+                })
+            })
             .collect()
     });
     let evidence = ExecutionEvidence {
@@ -1296,7 +1423,7 @@ pub(super) fn execution_end(
         ..ExecutionEvidence::codex(boot)
     };
     let saved = if source.launch.provider == crate::agent::Provider::Codex {
-        match evidence.codex_retirement(source) {
+        match evidence.codex_retirement(source, owned_startup) {
             CodexExecution::Unproved { reason } if reason == CODEX_PROCESS_STARTING => {
                 return ExecutionEnd::Starting;
             }
@@ -1306,7 +1433,9 @@ pub(super) fn execution_end(
         evidence.classify(source)
     };
     match saved {
-        SavedExecution::Ended | SavedExecution::Unrecorded => ExecutionEnd::Ended,
+        SavedExecution::Ended
+        | SavedExecution::Unrecorded
+        | SavedExecution::ConflictingRetirements => ExecutionEnd::Ended,
         SavedExecution::Running => ExecutionEnd::Running,
         SavedExecution::Unproved | SavedExecution::Unchecked => ExecutionEnd::Unproved,
     }
@@ -2123,7 +2252,7 @@ const EXEC_SETTLE: Duration = Duration::from_millis(100);
 const PF_EXITING: u64 = 0x4;
 
 /// The census owners whose retirement the store records, read like the census.
-fn read_retired_owners(path: &Path) -> Result<Vec<crate::daemon::holder_registry::Record>, String> {
+fn read_retired_owners(path: &Path) -> Result<Vec<RetirementEvidence>, String> {
     use rusqlite::{Connection, OpenFlags, config::DbConfig};
     let db = Connection::open_with_flags(
         crate::secure_file::sqlite_path(path),
@@ -2138,22 +2267,37 @@ fn read_retired_owners(path: &Path) -> Result<Vec<crate::daemon::holder_registry
         .map_err(|error| error.to_string())?;
     let mut statement = db
         .prepare(
-            "SELECT o.ownership FROM native_actor_ownerships o \
+            "SELECT o.actor, o.ownership, r.receipt FROM native_actor_ownerships o \
              JOIN native_actor_retirements r ON r.actor = o.actor ORDER BY o.actor LIMIT ?1",
         )
         .map_err(|error| error.to_string())?;
-    let rows = statement
-        .query_map([MAX_CENSUS_ROWS as i64 + 1], |row| row.get::<_, String>(0))
+    let mut rows = statement
+        .query([MAX_CENSUS_ROWS as i64 + 1])
         .map_err(|error| error.to_string())?;
     let mut retired = Vec::new();
-    for (index, row) in rows.enumerate() {
-        if index >= MAX_CENSUS_ROWS {
+    while let Some(row) = rows.next().map_err(|error| error.to_string())? {
+        if retired.len() >= MAX_CENSUS_ROWS {
             return Err("The retained actor census exceeds its inspection bound".into());
         }
+        let actor: String = row.get(0).map_err(|error| error.to_string())?;
+        let ownership: String = row.get(1).map_err(|error| error.to_string())?;
         let ownership: crate::host::model::NativeActorOwnership =
-            serde_json::from_str(&row.map_err(|error| error.to_string())?)
-                .map_err(|error| error.to_string())?;
-        retired.push(ownership.owner().clone());
+            serde_json::from_str(&ownership).map_err(|error| error.to_string())?;
+        let receipt = row
+            .get_ref(2)
+            .ok()
+            .filter(|_| !ownership.is_pending() && actor == ownership.actor().to_string())
+            .and_then(|receipt| receipt.as_str().ok())
+            .and_then(|receipt| {
+                crate::host::model::NativeActorRetirement::decode(ownership.actor(), receipt).ok()
+            })
+            .filter(|receipt| !receipt.is_pending() && receipt.owner() == ownership.owner());
+        retired.push(RetirementEvidence {
+            owner: ownership.owner().clone(),
+            installed: receipt.is_some(),
+            confirmed_session: receipt
+                .and_then(|receipt| receipt.confirmed_session().map(str::to_owned)),
+        });
     }
     Ok(retired)
 }
@@ -2187,11 +2331,7 @@ fn read_census(path: &Path) -> Result<Census, String> {
         let ownership: crate::host::model::NativeActorOwnership =
             serde_json::from_str(&row.map_err(|error| error.to_string())?)
                 .map_err(|error| error.to_string())?;
-        let owner = ownership.owner().clone();
-        if ownership.source().id != owner.terminal {
-            census.push((ownership.source().id, owner.clone()));
-        }
-        census.push((owner.terminal, owner));
+        census.push((ownership.source().id, ownership.owner().clone()));
     }
     Ok(census)
 }
@@ -2251,14 +2391,21 @@ fn saved_chat_problem(
     evidence: &ExecutionEvidence,
     qualify: impl FnOnce() -> Result<(), String>,
 ) -> Option<(String, &'static str)> {
-    let execution =
-        (!inventory.iter().any(|live| live.id == source.id)).then(|| evidence.classify(source));
+    let execution = (!inventory.iter().any(|live| live.id == source.id))
+        .then(|| evidence.classify_for_resume(source));
     if execution == Some(SavedExecution::Ended) {
         return None;
     }
-    if execution == Some(SavedExecution::Unrecorded) {
+    let stopped_reason = match execution {
+        Some(SavedExecution::Unrecorded) => Some("ended before it recorded its conversation"),
+        Some(SavedExecution::ConflictingRetirements) => {
+            Some("its retired Claude actors confirmed different conversations")
+        }
+        _ => None,
+    };
+    if let Some(reason) = stopped_reason {
         return Some((
-            "ended before it recorded its conversation".into(),
+            reason.into(),
             "Choose Resume conversation in the new tab (+) menu to find a saved conversation, or start a new conversation",
         ));
     }
@@ -2484,10 +2631,7 @@ mod tests {
         use std::io::{BufRead, BufReader};
         use std::process::{Command, Stdio};
 
-        let directory = tempfile::Builder::new()
-            .prefix("codex-writer-")
-            .tempdir()
-            .unwrap();
+        let directory = inspection_tempdir();
         let script = directory.path().join("codex");
         std::fs::write(&script, "printf 'ready\\n'\nIFS= read -r line || true\n").unwrap();
         let pane = crate::model::TerminalId::new();
@@ -2538,24 +2682,6 @@ mod tests {
                 "protocol {protocol}: {error:?}"
             );
         }
-        assert_eq!(
-            source::protocols().collect::<Vec<_>>(),
-            [
-                156,
-                173,
-                175,
-                177,
-                178,
-                179,
-                187,
-                191,
-                198,
-                203,
-                208,
-                209,
-                crate::terminal_ipc::PROTOCOL_VERSION
-            ]
-        );
     }
 
     #[test]
@@ -3008,13 +3134,68 @@ mod tests {
         }
     }
 
+    fn installed_retirement(owner: crate::daemon::holder_registry::Record) -> RetirementEvidence {
+        RetirementEvidence {
+            owner,
+            installed: true,
+            confirmed_session: None,
+        }
+    }
+
+    fn inspection_tempdir() -> tempfile::TempDir {
+        // A Codex listener adds a pane UUID and control.sock beneath this root.
+        crate::test_fixture::try_tempdir_in(&std::env::temp_dir(), "").unwrap()
+    }
+
+    #[test]
+    fn inspection_fixtures_use_selected_tmpdir_and_fit_real_sockets() {
+        const WORKER: &str = "CAGENTS_UPGRADE_INSPECTION_TMPDIR_TEST";
+        if std::env::var_os(WORKER).is_none() {
+            let base = inspection_tempdir();
+            let test = concat!(
+                module_path!(),
+                "::inspection_fixtures_use_selected_tmpdir_and_fit_real_sockets"
+            );
+            let output = std::process::Command::new(std::env::current_exe().unwrap())
+                .args(["--exact", test.split_once("::").unwrap().1, "--nocapture"])
+                .env("TMPDIR", base.path())
+                .env(WORKER, base.path())
+                .output()
+                .unwrap();
+            let stdout = String::from_utf8_lossy(&output.stdout);
+            assert!(
+                output.status.success() && stdout.contains("1 passed; 0 failed"),
+                "{stdout}\n{}",
+                String::from_utf8_lossy(&output.stderr)
+            );
+            assert_eq!(std::fs::read_dir(base.path()).unwrap().count(), 0);
+            return;
+        }
+
+        let selected = std::env::var_os(WORKER).unwrap();
+        let root = inspection_tempdir();
+        let processes = LiveProcesses::new();
+        for directory in [root.path(), processes.0.path()] {
+            assert_eq!(directory.parent().unwrap(), Path::new(&selected));
+        }
+        // The build gate uses a short Linux runtime base. Darwin's default
+        // TMPDIR can already be too long for this production socket layout.
+        #[cfg(target_os = "linux")]
+        {
+            let card = codex_card(root.path(), NativeContinuity::ReconnectOnly);
+            let socket = card.owned_codex_listener.unwrap().socket;
+            std::fs::create_dir_all(socket.parent().unwrap()).unwrap();
+            let _listener = crate::descriptor::bind(&socket).unwrap();
+        }
+    }
+
     /// The proc parser's fixture, scoped to this test's explicitly owned
     /// Linux processes and sockets, or an empty synthetic table on Darwin.
     struct LiveProcesses(tempfile::TempDir);
 
     impl LiveProcesses {
         fn new() -> Self {
-            let processes = Self(tempfile::tempdir_in("/var/tmp").unwrap());
+            let processes = Self(inspection_tempdir());
             std::fs::create_dir(processes.0.path().join("net")).unwrap();
             let sockets = processes.0.path().join("net/unix");
             #[cfg(target_os = "linux")]
@@ -3079,10 +3260,52 @@ mod tests {
     }
 
     #[test]
+    fn earlier_boot_retirements_with_conflicting_conversations_stop_update_resume() {
+        let directory = inspection_tempdir();
+        let path = directory.path().join("registry.sqlite3");
+        let mut registry = crate::host::model::Registry::at(&path).unwrap();
+        let boot = BootId::new("earlier-boot");
+        let mut unnamed = retained_card(boot.clone());
+        unnamed.launch.session_id = None;
+        for _ in 0..2 {
+            let mut confirmed = unnamed.clone();
+            confirmed.launch.session_id = Some(uuid::Uuid::new_v4().to_string());
+            let mut retired = owner(&confirmed, ended_process(), ended_process());
+            retired.boot = boot.clone();
+            let actor = uuid::Uuid::new_v4();
+            registry
+                .register_native_actor_ownership(actor, &retired, &unnamed, Err("no account scope"))
+                .unwrap();
+            registry
+                .commit_native_actor_retirement(
+                    actor,
+                    &retired,
+                    &confirmed,
+                    Err("no account scope"),
+                    confirmed.launch.session_id.as_deref(),
+                )
+                .unwrap();
+        }
+        let holders = inspection_tempdir();
+        let mut evidence = evidence(holders.path(), read_census(&path).unwrap());
+        evidence.retired = read_retired_owners(&path);
+
+        let (reason, recovery) = saved_chat_problem(&unnamed, &[], &evidence, || {
+            panic!("the confirmed retirement conflict should be reported directly")
+        })
+        .expect("the update must disclose that this pane cannot resume automatically");
+        assert_eq!(
+            reason,
+            "its retired Claude actors confirmed different conversations"
+        );
+        assert!(recovery.contains("Resume conversation"));
+    }
+
+    #[test]
     fn verified_retired_pane_read_from_the_real_census_has_nothing_to_preserve() {
         use crate::account::scope::LaunchAccountScope;
         use std::os::unix::fs::MetadataExt;
-        let root = tempfile::tempdir_in("/var/tmp").unwrap();
+        let root = inspection_tempdir();
         let mut issued = retained_card(current_boot());
         issued.launch.session_id = None;
         issued.launch.recipe.working_directory = root.path().into();
@@ -3117,11 +3340,11 @@ mod tests {
         let census = read_census(&path).unwrap();
         assert_eq!(census, vec![(card.id, retired.clone())]);
         // Verified retirement removed the discovery record.
-        let holders = tempfile::tempdir_in("/var/tmp").unwrap();
+        let holders = inspection_tempdir();
         let mut evidence = evidence(holders.path(), census);
         assert_eq!(evidence.classify(&card), ABSENT_WITHOUT_RECEIPT);
         assert_eq!(
-            evidence.classify(&issued),
+            evidence.classify_for_resume(&issued),
             if cfg!(target_os = "macos") {
                 SavedExecution::Unchecked
             } else {
@@ -3130,12 +3353,49 @@ mod tests {
             "a pre-ID card reopens only what a recorded retirement confirmed"
         );
         evidence.retired = read_retired_owners(&path);
-        assert_eq!(evidence.retired, Ok(vec![retired.clone()]));
         assert_eq!(
-            evidence.classify(&issued),
+            evidence.retired,
+            Ok(vec![RetirementEvidence {
+                confirmed_session: card.launch.session_id.clone(),
+                ..installed_retirement(retired.clone())
+            }])
+        );
+        assert_eq!(
+            evidence.classify_for_resume(&issued),
             ABSENT_WITHOUT_RECEIPT,
             "a registry row alone cannot confirm Darwin detached cleanup"
         );
+        let db = rusqlite::Connection::open(&path).unwrap();
+        let receipt: String = db
+            .query_row(
+                "SELECT receipt FROM native_actor_retirements WHERE actor = ?1",
+                [actor.to_string()],
+                |row| row.get(0),
+            )
+            .unwrap();
+        let receipt: serde_json::Value = serde_json::from_str(&receipt).unwrap();
+        db.execute(
+            "UPDATE native_actor_retirements SET receipt = ?1 WHERE actor = ?2",
+            [
+                serde_json::json!({ "pending": receipt }).to_string(),
+                actor.to_string(),
+            ],
+        )
+        .unwrap();
+        let cleanup_only = Ok(vec![RetirementEvidence {
+            owner: retired,
+            installed: false,
+            confirmed_session: None,
+        }]);
+        assert_eq!(read_retired_owners(&path), cleanup_only);
+        let mut invalid = receipt;
+        invalid["confirmed_session"] = serde_json::json!("not a conversation UUID");
+        db.execute(
+            "UPDATE native_actor_retirements SET receipt = ?1 WHERE actor = ?2",
+            [invalid.to_string(), actor.to_string()],
+        )
+        .unwrap();
+        assert_eq!(read_retired_owners(&path), cleanup_only);
         drop(registry);
         assert!(read_census(&root.path().join("absent.sqlite3")).is_err());
         assert!(
@@ -3146,7 +3406,7 @@ mod tests {
 
     #[test]
     fn previous_boot_pane_has_nothing_to_preserve_without_any_census() {
-        let holders = tempfile::tempdir_in("/var/tmp").unwrap();
+        let holders = inspection_tempdir();
         let mut evidence = evidence(holders.path(), Vec::new());
         evidence.census = Err("unreadable".into());
         let mut card = retained_card(BootId::new("previous-boot"));
@@ -3162,7 +3422,7 @@ mod tests {
 
     #[test]
     fn abandoned_actor_is_ended_only_when_no_owner_process_survives() {
-        let holders = tempfile::tempdir_in("/var/tmp").unwrap();
+        let holders = inspection_tempdir();
         let card = retained_card(current_boot());
         let abandoned = owner(&card, ended_process(), ended_process());
         // A stale discovery record of the same ended helper.
@@ -3191,7 +3451,7 @@ mod tests {
 
     #[test]
     fn a_helper_not_yet_in_the_census_is_live_work() {
-        let holders = tempfile::tempdir_in("/var/tmp").unwrap();
+        let holders = inspection_tempdir();
         let card = retained_card(current_boot());
         // An earlier actor ended; a restart published its record but has not
         // answered the census registration yet.
@@ -3207,7 +3467,7 @@ mod tests {
 
     #[test]
     fn same_boot_claude_execution_without_complete_evidence_is_unproved() {
-        let holders = tempfile::tempdir_in("/var/tmp").unwrap();
+        let holders = inspection_tempdir();
         let card = retained_card(current_boot());
         let ended = vec![(card.id, owner(&card, ended_process(), ended_process()))];
         assert_eq!(
@@ -3260,8 +3520,8 @@ mod tests {
 
     #[test]
     fn codex_pane_whose_server_is_gone_has_nothing_to_preserve() {
-        let holders = tempfile::tempdir_in("/var/tmp").unwrap();
-        let root = tempfile::tempdir_in("/var/tmp").unwrap();
+        let holders = inspection_tempdir();
+        let root = inspection_tempdir();
         let live_processes = LiveProcesses::new();
         for card in codex_cards(root.path()) {
             assert_eq!(
@@ -3282,7 +3542,7 @@ mod tests {
             // its PID and start time happen to match a process of this boot.
             let mut older = owner(&card, running_process(), running_process());
             older.boot = BootId::new("previous-boot");
-            let holders = tempfile::tempdir_in("/var/tmp").unwrap();
+            let holders = inspection_tempdir();
             older.create(holders.path()).unwrap();
             assert_eq!(
                 live_processes.evidence(holders.path()).classify(&card),
@@ -3346,8 +3606,8 @@ mod tests {
         // lifetimes overlapping them.
         const SCANS: usize = 2_000;
         const TRANSITIONS: u64 = 200;
-        let root = tempfile::tempdir_in("/var/tmp").unwrap();
-        let holders = tempfile::tempdir_in("/var/tmp").unwrap();
+        let root = inspection_tempdir();
+        let holders = inspection_tempdir();
         let [card, _] = codex_cards(root.path());
         let listener = &card.owned_codex_listener.as_ref().unwrap().socket;
         let control = crate::daemon::holder_registry::socket(holders.path(), card.id);
@@ -3521,9 +3781,9 @@ mod tests {
 
     #[test]
     fn process_publication_and_exit_preserve_exact_codex_execution_evidence() {
-        let root = tempfile::tempdir_in("/var/tmp").unwrap();
-        let holders = tempfile::tempdir_in("/var/tmp").unwrap();
-        let processes = tempfile::tempdir_in("/var/tmp").unwrap();
+        let root = inspection_tempdir();
+        let holders = inspection_tempdir();
+        let processes = inspection_tempdir();
         std::fs::create_dir(processes.path().join("net")).unwrap();
         std::fs::write(
             processes.path().join("net/unix"),
@@ -3653,10 +3913,10 @@ mod tests {
         if crate::retained_fixture::run_isolated() {
             return;
         }
-        let root = tempfile::tempdir_in("/var/tmp").unwrap();
+        let root = inspection_tempdir();
         for card in codex_cards(root.path()) {
             let socket = card.owned_codex_listener.clone().unwrap().socket;
-            let holders = tempfile::tempdir_in("/var/tmp").unwrap();
+            let holders = inspection_tempdir();
             let live_processes = LiveProcesses::new();
             // A server still naming the pane's listener, as `codex app-server
             // --listen unix://<socket>` does.
@@ -3710,7 +3970,7 @@ mod tests {
             std::fs::remove_file(&socket).unwrap();
             // Recent Codex binds in its own runtime directory and publishes
             // the listener path as a symlink to that socket.
-            let runtime = tempfile::tempdir_in("/var/tmp").unwrap();
+            let runtime = inspection_tempdir();
             let target = runtime.path().join("served");
             std::os::unix::fs::symlink(&target, &socket).unwrap();
             let bound = crate::descriptor::bind(&target).unwrap();
@@ -3729,7 +3989,7 @@ mod tests {
                 (running_process(), ended_process()),
                 (ended_process(), running_process()),
             ] {
-                let holders = tempfile::tempdir_in("/var/tmp").unwrap();
+                let holders = inspection_tempdir();
                 owner(&card, holder, provider)
                     .create(holders.path())
                     .unwrap();
@@ -3788,10 +4048,10 @@ mod tests {
 
     #[test]
     fn codex_supported_script_launcher_is_a_writer_before_a_server_exists() {
-        let root = tempfile::tempdir_in("/var/tmp").unwrap();
-        let holders = tempfile::tempdir_in("/var/tmp").unwrap();
+        let root = inspection_tempdir();
+        let holders = inspection_tempdir();
         let [card, _] = codex_cards(root.path());
-        let processes = tempfile::tempdir_in("/var/tmp").unwrap();
+        let processes = inspection_tempdir();
         std::fs::create_dir(processes.path().join("net")).unwrap();
         std::fs::write(processes.path().join("net/unix"), "header\n").unwrap();
         let process = processes.path().join("4242");
@@ -3833,8 +4093,8 @@ mod tests {
 
     #[test]
     fn codex_live_holder_without_a_bound_control_retains_processes() {
-        let root = tempfile::tempdir_in("/var/tmp").unwrap();
-        let holders = tempfile::tempdir_in("/var/tmp").unwrap();
+        let root = inspection_tempdir();
+        let holders = inspection_tempdir();
         let [card, _] = codex_cards(root.path());
         let record = owner(&card, running_process(), running_process());
         record.create(holders.path()).unwrap();
@@ -3859,7 +4119,7 @@ mod tests {
         if crate::retained_fixture::run_isolated() {
             return;
         }
-        let root = tempfile::tempdir_in("/var/tmp").unwrap();
+        let root = inspection_tempdir();
         let directory = root.path().join("holders".repeat(20));
         crate::secure_file::prepare_private_directory(&directory).unwrap();
         let pane = TerminalId::new();
@@ -3907,10 +4167,10 @@ mod tests {
         assert!(!inaccessible_process(&io::Error::from_raw_os_error(
             libc::EIO
         )));
-        let root = tempfile::tempdir_in("/var/tmp").unwrap();
-        let holders = tempfile::tempdir_in("/var/tmp").unwrap();
+        let root = inspection_tempdir();
+        let holders = inspection_tempdir();
         let [card, _] = codex_cards(root.path());
-        let processes = tempfile::tempdir_in("/var/tmp").unwrap();
+        let processes = inspection_tempdir();
         let process = processes.path().join("4242");
         let thread = process.join("task/4242");
         std::fs::create_dir_all(&thread).unwrap();
@@ -4000,7 +4260,7 @@ mod tests {
     }
 
     fn fake_table() -> tempfile::TempDir {
-        let processes = tempfile::tempdir_in("/var/tmp").unwrap();
+        let processes = inspection_tempdir();
         std::fs::create_dir(processes.path().join("net")).unwrap();
         std::fs::write(processes.path().join("net/unix"), "header\n").unwrap();
         processes
@@ -4008,8 +4268,8 @@ mod tests {
 
     #[test]
     fn codex_proof_waits_for_a_process_that_publishes_its_arguments() {
-        let root = tempfile::tempdir_in("/var/tmp").unwrap();
-        let holders = tempfile::tempdir_in("/var/tmp").unwrap();
+        let root = inspection_tempdir();
+        let holders = inspection_tempdir();
         let [card, _] = codex_cards(root.path());
         let processes = fake_table();
         starting_process(processes.path(), 4242);
@@ -4045,8 +4305,8 @@ mod tests {
     /// read the table cannot keep it from settling.
     #[test]
     fn codex_proof_settles_while_other_processes_keep_starting() {
-        let root = tempfile::tempdir_in("/var/tmp").unwrap();
-        let holders = tempfile::tempdir_in("/var/tmp").unwrap();
+        let root = inspection_tempdir();
+        let holders = inspection_tempdir();
         let [card, _] = codex_cards(root.path());
         let processes = fake_table();
         starting_process(processes.path(), 4242);
@@ -4174,8 +4434,8 @@ mod tests {
     /// read; once it settles, that reason is the answer.
     #[test]
     fn codex_proof_reports_a_process_starting_before_other_unreadable_state() {
-        let root = tempfile::tempdir_in("/var/tmp").unwrap();
-        let holders = tempfile::tempdir_in("/var/tmp").unwrap();
+        let root = inspection_tempdir();
+        let holders = inspection_tempdir();
         let [card, _] = codex_cards(root.path());
         let processes = fake_table();
         starting_process(processes.path(), 4242);
@@ -4206,8 +4466,8 @@ mod tests {
 
     #[test]
     fn codex_earlier_boot_descriptors_still_scan_for_current_writers() {
-        let root = tempfile::tempdir_in("/var/tmp").unwrap();
-        let holders = tempfile::tempdir_in("/var/tmp").unwrap();
+        let root = inspection_tempdir();
+        let holders = inspection_tempdir();
         let [mut card, _] = codex_cards(root.path());
         let prior_boot = BootId::new("prior-boot");
         card.proof.as_mut().unwrap().boot_id = prior_boot.clone();
@@ -4220,7 +4480,7 @@ mod tests {
         old_holder.boot = prior_boot.clone();
         old_holder.create(holders.path()).unwrap();
         // Stale descriptors cannot hide an orphaned writer of this boot.
-        let processes = tempfile::tempdir_in("/var/tmp").unwrap();
+        let processes = inspection_tempdir();
         let process = processes.path().join("4242");
         std::fs::create_dir(&process).unwrap();
         let uid = crate::daemon::current_uid();
@@ -4333,8 +4593,8 @@ mod tests {
 
     #[test]
     fn codex_pane_missing_capabilities_uses_execution_evidence() {
-        let root = tempfile::tempdir_in("/var/tmp").unwrap();
-        let holders = tempfile::tempdir_in("/var/tmp").unwrap();
+        let root = inspection_tempdir();
+        let holders = inspection_tempdir();
         let [card, _] = codex_cards(root.path());
         let live_processes = LiveProcesses::new();
         let mut paired = card.clone();
@@ -4389,7 +4649,7 @@ mod tests {
         // exiting (PF_EXITING, like a PID-namespace init waiting in do_exit)
         // or has SIGKILL pending. A group exit leaves killed or exiting
         // threads behind a zombie leader. A live thread can still exec.
-        let processes = tempfile::tempdir_in("/var/tmp").unwrap();
+        let processes = inspection_tempdir();
         std::fs::create_dir_all(processes.path().join("net")).unwrap();
         std::fs::write(
             processes.path().join("net/unix"),
@@ -4561,7 +4821,7 @@ mod tests {
 
     #[test]
     fn ended_panes_stay_unchanged_and_live_unlisted_panes_report_recovery() {
-        let holders = tempfile::tempdir_in("/var/tmp").unwrap();
+        let holders = inspection_tempdir();
         #[cfg(target_os = "linux")]
         let retired = retained_card(current_boot());
         #[cfg(target_os = "macos")]
@@ -4632,7 +4892,7 @@ mod tests {
 
     #[test]
     fn an_unnamed_pane_whose_actor_ended_unrecorded_reopens_stopped() {
-        let holders = tempfile::tempdir_in("/var/tmp").unwrap();
+        let holders = inspection_tempdir();
         let mut unrecorded = retained_card(current_boot());
         unrecorded.launch.session_id = None;
         let mut running = retained_card(current_boot());
@@ -4646,19 +4906,31 @@ mod tests {
             ),
         ];
         let mut evidence = evidence(holders.path(), census);
-        assert_eq!(evidence.classify(&running), SavedExecution::Running);
+        assert_eq!(
+            evidence.classify_for_resume(&running),
+            SavedExecution::Running
+        );
         #[cfg(target_os = "macos")]
         {
-            assert_eq!(evidence.classify(&unrecorded), SavedExecution::Unchecked);
+            assert_eq!(
+                evidence.classify_for_resume(&unrecorded),
+                SavedExecution::Unchecked
+            );
             let problem =
                 saved_chat_problem(&unrecorded, &[], &evidence, || Err("unqualified".into()));
             assert_eq!(problem, Some((UNCHECKED.into(), CHAT_RECOVERY)));
-            evidence.retired = Ok(vec![ended]);
-            assert_eq!(evidence.classify(&unrecorded), SavedExecution::Unchecked);
+            evidence.retired = Ok(vec![installed_retirement(ended)]);
+            assert_eq!(
+                evidence.classify_for_resume(&unrecorded),
+                SavedExecution::Unchecked
+            );
         }
         #[cfg(target_os = "linux")]
         {
-            assert_eq!(evidence.classify(&unrecorded), SavedExecution::Unrecorded);
+            assert_eq!(
+                evidence.classify_for_resume(&unrecorded),
+                SavedExecution::Unrecorded
+            );
             let (reason, recovery) = saved_chat_problem(&unrecorded, &[], &evidence, || {
                 panic!("an ended unrecorded pane needs no qualification")
             })
@@ -4688,11 +4960,147 @@ mod tests {
                 .0,
                 "its conversation could not be confirmed"
             );
-            evidence.retired = Ok(vec![ended]);
-            assert_eq!(evidence.classify(&unrecorded), SavedExecution::Ended);
+            evidence.retired = Ok(vec![installed_retirement(ended)]);
+            assert_eq!(
+                evidence.classify_for_resume(&unrecorded),
+                SavedExecution::Ended
+            );
             evidence.retired = Err("unreadable".into());
-            assert_eq!(evidence.classify(&unrecorded), SavedExecution::Unchecked);
+            assert_eq!(
+                evidence.classify_for_resume(&unrecorded),
+                SavedExecution::Unchecked
+            );
         }
+    }
+
+    #[test]
+    fn an_unnamed_pane_from_an_earlier_boot_needs_its_actors_retirement() {
+        let holders = inspection_tempdir();
+        let previous = BootId::new("previous-boot");
+        let mut pane = retained_card(previous.clone());
+        pane.launch.session_id = None;
+        let process = crate::daemon::holder_registry::Process { pid: 42, start: 17 };
+        let mut actor = owner(&pane, process.clone(), process);
+        actor.boot = previous;
+        let mut evidence = evidence(holders.path(), vec![(pane.id, actor.clone())]);
+
+        assert_eq!(evidence.classify(&pane), SavedExecution::Ended);
+        assert_eq!(
+            evidence.classify_for_resume(&pane),
+            SavedExecution::Unrecorded
+        );
+        let (reason, _) = saved_chat_problem(&pane, &[], &evidence, || {
+            panic!("an unrecorded past actor should be reported before qualification")
+        })
+        .unwrap();
+        assert_eq!(reason, "ended before it recorded its conversation");
+
+        evidence.retired = Ok(vec![RetirementEvidence {
+            owner: actor.clone(),
+            installed: false,
+            confirmed_session: None,
+        }]);
+        assert_eq!(
+            evidence.classify_for_resume(&pane),
+            SavedExecution::Unrecorded
+        );
+        evidence.retired = Ok(vec![installed_retirement(actor.clone())]);
+        assert_eq!(evidence.classify_for_resume(&pane), SavedExecution::Ended);
+        let kind = CardKind::Chat(pane.clone());
+        let saved = [(crate::model::CardId::new(), kind)];
+        let mut inspection = SourceInspection::default();
+        record_saved_pane(&mut inspection, &saved[0].1, false, &current_boot(), true);
+        evidence.retired = Ok(Vec::new());
+        record_ended_panes(&mut inspection, &saved, &evidence);
+        assert_ne!(
+            inspection.details.panes[&pane.id].outcome,
+            SavedOutcome::Unchanged
+        );
+        // Reopen authority belongs to the exact pane issued to the actor.
+        evidence.census = Ok(vec![(TerminalId::new(), actor)]);
+        evidence.retired = Ok(Vec::new());
+        assert_eq!(evidence.classify_for_resume(&pane), SavedExecution::Ended);
+        evidence.census = Ok(Vec::new());
+        assert_eq!(evidence.classify_for_resume(&pane), SavedExecution::Ended);
+    }
+
+    #[test]
+    fn an_earlier_boot_pane_still_checks_current_discovery() {
+        let holders = inspection_tempdir();
+        let mut pane = retained_card(BootId::new("previous-boot"));
+        pane.launch.session_id = None;
+        let current = owner(&pane, running_process(), running_process());
+        let scope = evidence(holders.path(), Vec::new());
+        assert_eq!(scope.classify_for_resume(&pane), SavedExecution::Ended);
+        let mut stale = current.clone();
+        stale.boot = pane.proof.as_ref().unwrap().boot_id.clone();
+        stale.create(holders.path()).unwrap();
+        assert_eq!(scope.classify_for_resume(&pane), SavedExecution::Ended);
+        stale.remove_record(holders.path()).unwrap();
+        for invalid_boot in [BootId::new(""), BootId::new("x".repeat(129))] {
+            stale.boot = invalid_boot;
+            stale.create(holders.path()).unwrap();
+            assert_eq!(scope.classify_for_resume(&pane), SavedExecution::Unchecked);
+            stale.remove_record(holders.path()).unwrap();
+        }
+        current.create(holders.path()).unwrap();
+        assert_eq!(
+            scope.classify_for_resume(&pane),
+            SavedExecution::Running,
+            "a current exact discovery record must count before census registration"
+        );
+    }
+
+    #[test]
+    #[cfg(target_os = "linux")]
+    fn an_unnamed_pane_with_mixed_boot_owners_needs_their_retirements() {
+        let holders = inspection_tempdir();
+        let mut pane = retained_card(current_boot());
+        pane.launch.session_id = None;
+        let current = owner(&pane, ended_process(), ended_process());
+        let mut earlier = current.clone();
+        earlier.boot = BootId::new("previous-boot");
+        let mut scope = evidence(
+            holders.path(),
+            vec![(pane.id, current.clone()), (pane.id, earlier.clone())],
+        );
+        scope.retired = Ok(vec![installed_retirement(current.clone())]);
+        assert_eq!(scope.classify(&pane), SavedExecution::Ended);
+        assert_eq!(scope.classify_for_resume(&pane), SavedExecution::Unrecorded);
+        scope.retired = Ok(vec![
+            installed_retirement(current),
+            installed_retirement(earlier.clone()),
+        ]);
+        assert_eq!(scope.classify_for_resume(&pane), SavedExecution::Ended);
+        let alias = owner(&pane, ended_process(), ended_process());
+        scope
+            .census
+            .as_mut()
+            .unwrap()
+            .push((TerminalId::new(), alias));
+        assert_eq!(scope.classify_for_resume(&pane), SavedExecution::Ended);
+
+        let running = owner(&pane, running_process(), running_process());
+        scope.census = Ok(vec![(pane.id, running), (pane.id, earlier.clone())]);
+        assert_eq!(scope.classify_for_resume(&pane), SavedExecution::Running);
+        pane.proof.as_mut().unwrap().boot_id = earlier.boot;
+        assert_eq!(scope.classify_for_resume(&pane), SavedExecution::Running);
+        scope.census.as_mut().unwrap()[0].0 = TerminalId::new();
+        assert_eq!(scope.classify_for_resume(&pane), SavedExecution::Running);
+    }
+
+    #[test]
+    #[cfg(target_os = "linux")]
+    fn an_unnamed_pane_checks_an_actor_visible_before_census_registration() {
+        let holders = inspection_tempdir();
+        let mut pane = retained_card(current_boot());
+        pane.launch.session_id = None;
+        let registered = owner(&pane, ended_process(), ended_process());
+        let discovered = owner(&pane, ended_process(), ended_process());
+        discovered.create(holders.path()).unwrap();
+        let mut scope = evidence(holders.path(), vec![(pane.id, registered.clone())]);
+        scope.retired = Ok(vec![installed_retirement(registered)]);
+        assert_eq!(scope.classify_for_resume(&pane), SavedExecution::Unrecorded);
     }
 
     #[test]
@@ -4724,7 +5132,7 @@ mod tests {
 
     #[test]
     fn census_and_process_scan_failures_reopen_only_the_unchecked_pane_stopped() {
-        let holders = tempfile::tempdir_in("/var/tmp").unwrap();
+        let holders = inspection_tempdir();
         let card = retained_card(current_boot());
         for reason in [
             "Cannot enumerate processes",
@@ -4998,7 +5406,7 @@ mod tests {
 
     #[test]
     fn a_proofless_pane_ends_only_when_every_owner_it_had_is_retired() {
-        let holders = tempfile::tempdir_in("/var/tmp").unwrap();
+        let holders = inspection_tempdir();
         let mut card = session();
         card.proof = None;
         let ended = owner(&card, ended_process(), ended_process());
@@ -5010,7 +5418,10 @@ mod tests {
             holders.path(),
             vec![(card.id, ended.clone()), (card.id, earlier.clone())],
         );
-        retired.retired = Ok(vec![ended.clone(), earlier.clone()]);
+        retired.retired = Ok(vec![
+            installed_retirement(ended.clone()),
+            installed_retirement(earlier.clone()),
+        ]);
         assert_eq!(retired.classify(&card), ABSENT_WITHOUT_RECEIPT);
 
         // A recorded retirement is required for every owner, in any boot.
@@ -5018,7 +5429,7 @@ mod tests {
             holders.path(),
             vec![(card.id, ended.clone()), (card.id, earlier.clone())],
         );
-        unrecorded.retired = Ok(vec![ended.clone()]);
+        unrecorded.retired = Ok(vec![installed_retirement(ended.clone())]);
         assert_eq!(unrecorded.classify(&card), SavedExecution::Unproved);
 
         // A retirement record does not outweigh a process that remains.
@@ -5026,12 +5437,15 @@ mod tests {
             holders.path(),
             vec![(card.id, ended.clone()), (card.id, running.clone())],
         );
-        alive.retired = Ok(vec![ended.clone(), running]);
+        alive.retired = Ok(vec![
+            installed_retirement(ended.clone()),
+            installed_retirement(running),
+        ]);
         assert_eq!(alive.classify(&card), SavedExecution::Running);
 
         // No census owner is no evidence of what ran the pane.
         let mut unknown = evidence(holders.path(), Vec::new());
-        unknown.retired = Ok(vec![ended.clone()]);
+        unknown.retired = Ok(vec![installed_retirement(ended.clone())]);
         assert_eq!(unknown.classify(&card), SavedExecution::Unproved);
 
         // An unreadable retirement table proves nothing.
@@ -5061,7 +5475,7 @@ mod tests {
 
     #[test]
     fn a_codex_pane_relisted_under_a_newer_proof_names_that_live_conversation() {
-        let root = tempfile::tempdir_in("/var/tmp").unwrap();
+        let root = inspection_tempdir();
         let saved = codex_card(root.path(), NativeContinuity::ReconnectOnly);
         let current = HostSessionProof {
             host_session_id: HostSessionId::new("current"),

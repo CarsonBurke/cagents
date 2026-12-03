@@ -1,7 +1,6 @@
 //! Each case of the startup environment contracts starts a real executable
-//! inside a planted parent session. The command line is checked in
-//! `tests/startup_environment_contract.rs`, the daemon in the daemon crate's
-//! and the window in the UI crate's.
+//! inside a planted parent session. The CLI, daemon and UI packages each own
+//! their startup environment contract.
 
 use std::{
     collections::HashMap,

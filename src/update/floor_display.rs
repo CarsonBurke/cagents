@@ -33,6 +33,12 @@ pub struct StopList {
     #[serde(default)]
     pub background_identity: String,
     pub items: Vec<StopItem>,
+    /// The conversations the update keeps whose current turn it interrupts
+    /// once this list is confirmed. Display-only, like a chat's activity: the
+    /// review's consent binds which conversations, and a turn ending or
+    /// starting meanwhile renews nothing.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub interrupted_turns: Vec<String>,
 }
 
 impl StopList {
@@ -92,6 +98,12 @@ impl StopList {
             writeln!(output, "  {}", inline(&item.label)).unwrap();
             writeln!(output, "      {}", inline(&item.running)).unwrap();
             writeln!(output, "      after the update: {}", inline(&item.recovery)).unwrap();
+        }
+        if !self.interrupted_turns.is_empty() {
+            output.push_str("\nUpdating also interrupts the current turn in these conversations, which stay open:\n");
+            for label in &self.interrupted_turns {
+                writeln!(output, "  {}", inline(label)).unwrap();
+            }
         }
         output
     }
@@ -469,6 +481,7 @@ mod tests {
                     "press Resume in the pane",
                 ),
             ],
+            interrupted_turns: Vec::new(),
         }
     }
 
@@ -595,6 +608,7 @@ mod tests {
             background_identity: String::new(),
             from_version: "old".into(),
             items: vec![item],
+            interrupted_turns: Vec::new(),
         };
         assert_eq!(list(recorded).digest(), list(idle).digest());
     }
@@ -607,6 +621,7 @@ mod tests {
             background_identity: String::new(),
             from_version: "old".into(),
             items: vec![item],
+            interrupted_turns: Vec::new(),
         };
         let working = list(chat_item_with_state(&source, &impact, "chat", "working")).digest();
         assert_eq!(
@@ -769,6 +784,7 @@ mod tests {
             background_identity: String::new(),
             from_version: "old".into(),
             items: vec![item],
+            interrupted_turns: Vec::new(),
         };
         let digest = list(before).digest();
         for (pid, start, argv) in [

@@ -99,7 +99,7 @@ pub(super) struct State {
     pub(super) loading: bool,
     queued_draft_check: Option<u64>,
     /// Panes put in place for conversations still being prepared to resume.
-    pub(super) reopening: HashMap<CardId, Reopening>,
+    pub(super) reopening: crate::revision::Revisioned<HashMap<CardId, Reopening>>,
     /// Numbers each preparation, so only the latest answer is applied.
     attempts: u64,
     queue_queries: HashMap<CardId, u64>,
@@ -592,7 +592,7 @@ fn missing_directory(session: &chat::Session) -> String {
     )
 }
 
-fn same_conversation(a: &chat::Session, b: &chat::Session) -> bool {
+pub(super) fn same_conversation(a: &chat::Session, b: &chat::Session) -> bool {
     a.launch.provider == b.launch.provider
         && a.launch.session_id == b.launch.session_id
         && a.launch.recipe.working_directory == b.launch.recipe.working_directory
@@ -1108,10 +1108,10 @@ impl Cagents {
         ]))
     }
 
-    /// Opens the picker, or answers `None` while another dialog holds the
-    /// window.
+    /// Opens the picker once no resume or other dialog is pending.
     fn open_resume(&mut self, scope: Option<Scope>) -> Option<Task<Message>> {
-        if !self.resume_history_is_available() || self.modal_is_open() {
+        if !self.resume_history_is_available() || self.modal_is_open() || self.refuse_busy_resume()
+        {
             return None;
         }
         self.chrome_ui.close();
@@ -1143,8 +1143,6 @@ impl Cagents {
         state.replace = None;
         state.asked_from = None;
         state.error = None;
-        state.loading = false;
-        state.queued_draft_check = None;
         state.indexing = Some((0, 0));
         state.limit = PAGE;
         state.selected = 0;
@@ -1159,26 +1157,28 @@ impl Cagents {
             .kept_chat_drafts
             .iter()
             .filter_map(|(id, draft)| {
-                let proof = draft.confirmed_waiting.as_ref()?;
-                let key = proof.receipt_key();
-                if draft.waiting.is_empty()
-                    || key.is_some_and(|key| self.returned_chat_queue(*id, key))
-                {
-                    return None;
+                if let Some(proof) = draft.confirmed_waiting.as_ref() {
+                    let key = proof.receipt_key();
+                    if !draft.waiting.is_empty()
+                        && !key.is_some_and(|key| self.returned_chat_queue(*id, key))
+                    {
+                        let entry = SavedConversation {
+                            card: *id,
+                            title: self.card_state(*id).map_or_else(
+                                || "Recovered queued messages".into(),
+                                |card| format!("Queued draft · {}", card.title),
+                            ),
+                            session: proof.source.clone(),
+                            open: false,
+                            updated_at_unix_ms: draft.closed_at_unix_ms,
+                        };
+                        return Some((entry, key));
+                    }
                 }
-                Some((
-                    SavedConversation {
-                        card: *id,
-                        title: current.iter().find(|card| card.id == *id).map_or_else(
-                            || "Recovered queued messages".into(),
-                            |card| format!("Queued draft · {}", card.title),
-                        ),
-                        session: proof.source.clone(),
-                        open: false,
-                        updated_at_unix_ms: draft.closed_at_unix_ms,
-                    },
-                    key,
-                ))
+                draft.returned_terminal?;
+                self.kept_chat_entry(*id)
+                    .filter(|entry| entry.session.launch.session_id.is_some())
+                    .map(|entry| (entry, None))
             })
             .collect();
         let accounts = self.resume_catalog_accounts();
@@ -1340,7 +1340,7 @@ impl Cagents {
             }
             Action::Listed(listened) => self.resume_listed(*listened),
             Action::Resume(card) => {
-                if !self.resume_ui.open || self.resume_ui.loading {
+                if !self.resume_ui.open {
                     return Task::none();
                 }
                 let Some(row) = self.resume_ui.rows.iter().find(|row| row.card == card) else {
@@ -1842,6 +1842,76 @@ impl Cagents {
         )
     }
 
+    pub(super) fn kept_chat_entry(&self, card: CardId) -> Option<SavedConversation> {
+        let draft = self.durable.kept_chat_drafts.get(&card)?;
+        if draft.is_empty()
+            || unix_millis().saturating_sub(draft.closed_at_unix_ms)
+                > crate::model::KeptChatDraft::RETENTION_MS
+        {
+            return None;
+        }
+        let state = self
+            .card_state(card)
+            .filter(|state| !state.existence.is_open())?;
+        let CardKind::Chat(session) = &state.kind else {
+            return None;
+        };
+        Some(SavedConversation {
+            card,
+            title: state.title.clone(),
+            session: session.clone(),
+            open: false,
+            updated_at_unix_ms: draft.closed_at_unix_ms,
+        })
+    }
+
+    /// Reopen pending work whose old pane no longer has a live workspace.
+    /// An absent checkout can only give back an inert draft in the checkout
+    /// the user chose, so its old conversation and launch stay in history.
+    pub(super) fn reopen_kept_chat(&mut self, entry: SavedConversation) -> Task<Message> {
+        let directory = &entry.session.launch.recipe.working_directory;
+        if crate::device::is_remote() || directory.is_dir() {
+            return if !entry.session.is_unstarted() || self.has_background_close(&entry.session) {
+                self.resume_saved_conversation(entry)
+            } else {
+                let mut session = entry.session.clone();
+                session.id = TerminalId::new();
+                self.place_resumed_conversation(entry, session, None).1
+            };
+        }
+        self.recover_kept_chat_in_active_workspace(entry)
+    }
+
+    fn recover_kept_chat_in_active_workspace(&mut self, entry: SavedConversation) -> Task<Message> {
+        let Some(destination) = self.active_workspace.clone().filter(|path| path.is_dir()) else {
+            self.status = Some(TransientNotice::warning(
+                "The chat’s folder is gone. Open a workspace, then use Reopen closed pane to recover its unsent work there.",
+            ));
+            return Task::none();
+        };
+        if self.refuse_in_deleting_worktree(&destination) {
+            return Task::none();
+        }
+        let session = match self.new_draft_session(entry.session.launch.provider, destination) {
+            Ok(session) => session,
+            Err(error) => {
+                self.resume_error(&error);
+                return Task::none();
+            }
+        };
+        let release = self.direct_queue_release(entry.card);
+        if !self.reclaim_kept_draft(entry.card) {
+            return Task::none();
+        }
+        self.close_resume();
+        self.recently_closed
+            .retain(|(card, _)| card.id != entry.card);
+        self.restore_reopened_queue_to_unstarted_draft(entry.card, entry.session.id);
+        let (card, insert) =
+            self.insert_resumed_chat_card(session, None, None, Some(entry.card), None);
+        Task::batch([insert, self.release_saved_direct_queue(card, release)])
+    }
+
     fn recoverable_queued_draft(&self, entry: &SavedConversation) -> Option<&ConfirmedQueueSource> {
         let draft = self.durable.kept_chat_drafts.get(&entry.card)?;
         let proof = draft.confirmed_waiting.as_ref()?;
@@ -1853,8 +1923,21 @@ impl Cagents {
         .then_some(proof)
     }
 
+    fn refuse_busy_resume(&mut self) -> bool {
+        if !self.resume_ui.loading {
+            return false;
+        }
+        let error = "A conversation is already opening. Wait for it to open, then try again.";
+        self.resume_error(error);
+        if self.resume_ui.open {
+            // The first request can close the picker before its error is drawn.
+            self.status = Some(TransientNotice::error(error));
+        }
+        true
+    }
+
     pub(super) fn resume_saved_conversation(&mut self, entry: SavedConversation) -> Task<Message> {
-        if self.resume_ui.loading {
+        if self.refuse_busy_resume() {
             return Task::none();
         }
         if let Some(key) = self
@@ -1865,6 +1948,7 @@ impl Cagents {
             self.resume_ui.attempts = self.resume_ui.attempts.wrapping_add(1);
             let attempt = self.resume_ui.attempts;
             self.resume_ui.queued_draft_check = Some(attempt);
+            self.resume_ui.error = None;
             self.resume_ui.loading = true;
             let origin = entry.card;
             let release = self.direct_queue_release(origin);
@@ -1892,6 +1976,9 @@ impl Cagents {
     fn resume_saved_conversation_checked(&mut self, entry: SavedConversation) -> Task<Message> {
         self.resume_ui.error = None;
         if self.recoverable_queued_draft(&entry).is_some() {
+            if !entry.session.launch.recipe.working_directory.is_dir() {
+                return self.recover_kept_chat_in_active_workspace(entry);
+            }
             // Explicitly choosing the closed queue can recover its text even
             // while a different physical account holds that conversation ID.
             let mut draft = entry.session.clone();
@@ -1947,6 +2034,9 @@ impl Cagents {
         if !session.launch.recipe.working_directory.is_dir()
             && !session.launch.needs_read_only_history()
         {
+            if self.kept_chat_entry(entry.card).is_some() {
+                return self.recover_kept_chat_in_active_workspace(entry);
+            }
             self.resume_error(&missing_directory(session));
             return Task::none();
         }
@@ -2464,8 +2554,10 @@ impl Cagents {
         if let Some(reopening) = self.resume_ui.reopening.get_mut(&card) {
             reopening.stage = ReopenStage::Failed;
         }
-        self.cards
-            .insert(card, CardRuntime::Failed(super::sentence(error).into()));
+        self.cards.insert(
+            card,
+            CardRuntime::Failed(crate::ui_controls::sentence(error).into()),
+        );
         Task::none()
     }
 
@@ -2844,14 +2936,19 @@ impl Cagents {
             }
             column.height(Length::Fill).into()
         });
-        let status: Element<'_, Message> = if state.loading {
-            design::caption("Opening the conversation…").into()
-        } else if let Some(error) = &state.error {
+        let status: Element<'_, Message> = if let Some(error) = &state.error {
             design::caption(error.as_str())
                 .class(cosmic::theme::Text::Custom(design::destructive_text))
                 .into()
+        } else if state.loading {
+            design::caption("Opening the conversation…").into()
         } else {
-            design::caption("↑↓ choose · Enter resume · Tab where to look · Esc close").into()
+            crate::interaction::key_hints([
+                (&["Up", "Down"][..], "choose"),
+                (&["Enter"][..], "resume"),
+                (&["Tab"][..], "where to look"),
+                (&["Escape"][..], "close"),
+            ])
         };
         content
             .push(
@@ -2918,10 +3015,7 @@ impl Cagents {
                 .height(Length::Fixed(ROW_HEIGHT))
                 .class(cosmic::theme::Button::ListItem([8.0; 4]))
                 .selected(index == state.selected)
-                .on_press_maybe(
-                    (!state.loading)
-                        .then_some(Message::ResumeConversation(Action::Resume(row.card))),
-                );
+                .on_press(Message::ResumeConversation(Action::Resume(row.card)));
             // Pointing at a row selects it, so the preview always describes
             // the highlighted row. A row does not hear the pointer leave the
             // list, so a pointer-only preview could outlive the pointer.
@@ -3436,6 +3530,49 @@ mod tests {
     }
 
     #[test]
+    fn a_busy_picker_reports_refusals_from_a_row_and_enter() {
+        let directory = tempfile::tempdir().unwrap();
+        let mut app = crate::app::tests::context_inspector_test_app(false);
+        let first = retained(directory.path());
+        let mut second = saved(directory.path());
+        second.session.launch.session_id = Some("5aec1039-41d2-4f85-88e8-8240e123811a".into());
+        app.resume_ui.open = true;
+        list(&mut app, 0, vec![second.clone()]);
+        app.resume_ui.loading = true;
+        app.resume_ui.queued_draft_check = Some(1);
+
+        for action in [Action::Resume(second.card), Action::Submit] {
+            app.resume_ui.error = None;
+            drop(app.update(Message::ResumeConversation(action)));
+            assert_eq!(
+                app.resume_ui.error.as_deref(),
+                Some("A conversation is already opening. Wait for it to open, then try again.")
+            );
+            assert!(app.resume_ui.open && app.resume_ui.loading);
+            assert_eq!(app.resume_ui.queued_draft_check, Some(1));
+            assert!(app.resume_ui.reopening.is_empty());
+        }
+
+        drop(
+            app.update(Message::ResumeConversation(Action::QueuedDraftChecked(
+                1,
+                Box::new(first.clone()),
+                None,
+            ))),
+        );
+        let (card, _) = reopening(&app);
+        assert_eq!(app.resume_ui.reopening[&card].entry.card, first.card);
+        assert!(!app.resume_ui.open && !app.resume_ui.loading);
+        assert!(app.notices.recent().any(|entry| {
+            entry.notice
+                == TransientNotice::error(
+                    "A conversation is already opening. Wait for it to open, then try again.",
+                )
+                && entry.repeats == 2
+        }));
+    }
+
+    #[test]
     fn retained_claude_reopen_places_its_pane_before_preparation_answers() {
         let directory = tempfile::tempdir().unwrap();
         let mut app = crate::app::tests::context_inspector_test_app(false);
@@ -3506,7 +3643,8 @@ mod tests {
         assert!(!app.cards.contains_key(&card), "nothing has attached yet");
 
         assert!(
-            app.resume_lost_work(card, "Carry on".into()).is_some(),
+            app.resume_lost_work(card, "Carry on".into(), None)
+                .is_some(),
             "a reopening conversation takes the message"
         );
         assert_eq!(app.persistent_workspace().chat_drafts[&card], "Carry on");
@@ -3524,7 +3662,10 @@ mod tests {
         let (card, _) = reopening(&app);
         assert!(app.reopen_preparing(card));
         assert!(!app.chat_takes_resume(card));
-        assert!(app.resume_lost_work(card, "Carry on".into()).is_none());
+        assert!(
+            app.resume_lost_work(card, "Carry on".into(), None)
+                .is_none()
+        );
     }
 
     #[test]

@@ -9,7 +9,7 @@
 //! dropped image into an attachment - sees one. Nothing ends a file drop with
 //! a newline, and the terminal types a drop into a child that did not ask for
 //! bracketed paste with every line break and control key blanked out (see
-//! [`crate::terminal::PasteOrigin::Drop`]), so a drop never runs anything by
+//! [`cagents::terminal::PasteOrigin::Drop`]), so a drop never runs anything by
 //! itself. A chat composer is not a shell, and takes the same names as they
 //! are.
 

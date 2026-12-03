@@ -58,6 +58,9 @@ fn mode_description(provider: Provider, mode: &str) -> &str {
             "Approve edits and safe commands; ask before irreversible actions"
         }
         (Provider::Antigravity, "plan") => "Plan carefully before carrying out a task",
+        (Provider::Antigravity, "bypassPermissions") => {
+            "Run every action without asking for approval"
+        }
         // Muse's.
         (Provider::Muse, "manual") => "Ask for approval when no permission rule covers the action",
         (Provider::Muse, "auto") => "Ask for approval only when the action requires it",
@@ -170,7 +173,13 @@ impl Runtime {
                 crate::ui_controls::icon_button(Icon::Close, "Close permissions")
                     .compact()
                     .id(card_control_id(target.card, "chat-permission-close"))
-                    .on_press(action(Action::PermissionPicker(target, false)))
+                    .on_press(
+                        self.picker_close(
+                            super::PERMISSION_PICKER_CONTROL,
+                            Action::PermissionPicker(target, false),
+                        )
+                        .dismiss(),
+                    )
                     .tone(crate::design::Tone::Themed(crate::design::muted_icon_color))
                     .into(),
             ])
@@ -227,6 +236,7 @@ impl Runtime {
                 target,
                 request,
                 &self.answers,
+                None,
                 enabled,
                 view::RequestSurface::Permissions,
             ));
@@ -608,6 +618,7 @@ mod tests {
             multiple: false,
             secret: false,
             initial: String::new(),
+            choices_only: false,
         });
         assert_eq!(notice(&snapshot).as_deref(), Some("Approval needed"));
         assert!(super::super::permissions_available(&snapshot));

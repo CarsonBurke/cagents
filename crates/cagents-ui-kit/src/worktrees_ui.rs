@@ -28,8 +28,20 @@ use crate::{
         SidebarWorktree, WorktreeOperationPhase, WorktreeOperationRow, WorktreePullRequestState,
         is_primary_worktree,
     },
-    ui_controls::{Icon, badge, icon_button, placeholder, popover, popover_item},
+    ui_controls::{
+        Close, Icon, badge, icon_button, placeholder, popover, popover_item,
+        search_toggle::{Event as SearchEvent, Ids as SearchIds, SearchToggle},
+    },
     work_ui::Layout,
+};
+
+/// The search button the filter opens from, and returns to.
+pub const FILTER_TOGGLE_ID: &str = "worktrees.filter.toggle";
+/// The filter's field, while it is open.
+pub const FILTER_ID: &str = "worktrees.filter";
+const FILTER: SearchIds = SearchIds {
+    button: FILTER_TOGGLE_ID,
+    field: FILTER_ID,
 };
 
 const MENU_WIDTH: f32 = 280.0;
@@ -41,7 +53,8 @@ const ROW_ESTIMATE: f32 = 58.0;
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum AgentState {
     Working,
-    /// Waiting on the user, for permission, for an answer, or unnamed.
+    /// Waiting on the user, for permission, an answer, a plan's review, or
+    /// unnamed.
     Waiting(AttentionState),
     Idle,
     /// An agent launched in a terminal that has yet to report.
@@ -56,6 +69,7 @@ impl AgentState {
             Self::Working => "working",
             Self::Waiting(AttentionState::Approval) => "waiting for your permission",
             Self::Waiting(AttentionState::Question) => "waiting for your answer",
+            Self::Waiting(AttentionState::Plan) => "waiting for you to review a plan",
             Self::Waiting(_) => "waiting for you",
             Self::Idle => "idle",
             Self::Starting => "starting",
@@ -85,10 +99,26 @@ pub enum Menu {
     Worktree(ProjectId, WorktreeId),
 }
 
+impl Menu {
+    /// One of this row's controls, by `role`, for focus to return to.
+    fn control_id(self, role: &str) -> widget::Id {
+        use std::hash::{Hash, Hasher};
+        let mut hasher = std::collections::hash_map::DefaultHasher::new();
+        self.hash(&mut hasher);
+        widget::Id::new(format!("worktrees.{:016x}.{role}", hasher.finish()))
+    }
+}
+
 #[derive(Debug, Clone)]
 pub enum Action {
-    Query(String),
+    /// The filter; [`SearchEvent::Open`] is also Find in pane.
+    Filter(SearchEvent),
+    /// Opens a row's actions from its actions control, or closes them.
     Menu(Option<Menu>),
+    /// Opens a row's actions from a right click on the row itself.
+    RowMenu(Menu),
+    /// Escape closed the open menu: focus goes back to what opened it.
+    Dismiss(widget::Id),
     /// Shows one of the board's layouts in the pane instead.
     Layout(Layout),
     /// One of the sidebar's own project and worktree actions.
@@ -101,13 +131,15 @@ impl Action {
     /// Whether this only closes the open menu, which nothing ever needs to
     /// refuse.
     pub fn closes_menu(&self) -> bool {
-        matches!(self, Self::Menu(None))
+        matches!(self, Self::Menu(None) | Self::Dismiss(_))
     }
 }
 
 /// What only the application can do for this view.
 #[derive(Debug, Clone)]
 pub enum Effect {
+    /// Return the keyboard to this control.
+    Focus(widget::Id),
     Layout(Layout),
     Sidebar(SidebarAction),
     FocusPane(CardId),
@@ -169,8 +201,11 @@ impl Entry {
 
 #[derive(Debug, Default)]
 pub struct State {
-    query: String,
+    filter: SearchToggle,
     menu: Option<Menu>,
+    /// Whether the open menu opened from a right click on its row, rather
+    /// than from the row's actions control.
+    menu_from_row: bool,
     entries: Vec<Entry>,
     /// The projects revision and query the entries were listed from.
     listed: Option<(u64, String)>,
@@ -180,8 +215,31 @@ pub struct State {
 }
 
 impl State {
-    /// Forgets what the view derived when the pane closes; the query stays.
+    /// The control `menu` returns the keyboard to when dismissed: the row
+    /// a right click opened it on, or the row's actions control.
+    fn menu_opener(&self, menu: Menu) -> widget::Id {
+        menu.control_id(if self.menu_from_row && self.menu == Some(menu) {
+            "open"
+        } else {
+            "actions"
+        })
+    }
+
+    /// Whether the filter shows as a field rather than its button.
+    pub fn filter_shown(&self) -> bool {
+        self.filter.shown()
+    }
+
+    /// Folds an empty filter whose field went away with the pane's view,
+    /// and with it the blur that would have folded it.
+    pub fn fold_filter(&mut self) {
+        self.filter.fold();
+    }
+
+    /// Forgets the view when the pane closes, its filter with it, as the
+    /// board forgets its own.
     pub fn reset(&mut self) {
+        self.filter = SearchToggle::default();
         self.menu = None;
         self.entries.clear();
         self.listed = None;
@@ -194,12 +252,12 @@ impl State {
         if self
             .listed
             .as_ref()
-            .is_some_and(|(listed, query)| *listed == revision && *query == self.query)
+            .is_some_and(|(listed, query)| *listed == revision && *query == self.filter.query())
         {
             return;
         }
-        self.entries = list(projects, &self.query);
-        self.listed = Some((revision, self.query.clone()));
+        self.entries = list(projects, self.filter.query());
+        self.listed = Some((revision, self.filter.query().to_owned()));
         if self.menu.is_some_and(|menu| !self.lists(menu)) {
             self.menu = None;
         }
@@ -264,18 +322,30 @@ impl State {
 
     pub fn update(&mut self, action: Action) -> Option<Effect> {
         match action {
-            Action::Query(query) => {
-                self.query = query;
-                self.menu = None;
+            Action::Filter(event) => {
+                // Opening or typing in the filter takes over from a row's
+                // menu. Leaving the field does not: a press anywhere outside
+                // it blurs it, including one inside the open menu.
+                if matches!(event, SearchEvent::Open | SearchEvent::Input(_)) {
+                    self.menu = None;
+                }
                 // Listed again by the next projection, which follows this
-                // update.
-                self.listed = None;
-                None
+                // update, if the query changed.
+                self.filter.update(event, FILTER).map(Effect::Focus)
             }
             Action::Menu(menu) => {
                 self.menu = menu;
+                self.menu_from_row = false;
                 None
             }
+            Action::RowMenu(menu) => {
+                self.menu = Some(menu);
+                self.menu_from_row = true;
+                None
+            }
+            // A dismissal queued behind another close moves nothing.
+            Action::Dismiss(opener) => self.menu.take().map(|_| Effect::Focus(opener)),
+            // The application folds the filter as the board replaces it.
             Action::Layout(layout) => Some(Effect::Layout(layout)),
             Action::Sidebar(action) => {
                 self.menu = None;
@@ -292,6 +362,7 @@ impl State {
         device: Option<&'a str>,
         current: Option<(ProjectId, WorktreeId)>,
         modal_open: bool,
+        shortcuts: &'a crate::settings::KeyboardShortcuts,
     ) -> Element<'a, Action> {
         let view = View {
             state: self,
@@ -300,6 +371,7 @@ impl State {
             device,
             current,
             modal_open,
+            shortcuts,
         };
         widget::column::with_children(vec![view.header(), design::horizontal_rule(), view.body()])
             .width(Length::Fill)
@@ -460,6 +532,8 @@ struct View<'a> {
     /// The checkout of the pane the user was last in.
     current: Option<(ProjectId, WorktreeId)>,
     modal_open: bool,
+    /// For the chord of opening a project, which the sidebar binds.
+    shortcuts: &'a crate::settings::KeyboardShortcuts,
 }
 
 impl<'a> View<'a> {
@@ -477,23 +551,18 @@ impl<'a> View<'a> {
     }
 
     fn header(&self) -> Element<'a, Action> {
-        let mut search = crate::ui_controls::field::search(
-            "Filter by project, branch or pull request",
-            &self.state.query,
-        )
-        .on_input(Action::Query)
-        .width(Length::Fill);
-        if !self.state.query.is_empty() {
-            search = search.trailing_icon(crate::ui_controls::field::clear(Action::Query(
-                String::new(),
-            )));
-        }
-        // The filter has a line of its own: beside the title and controls it
-        // was the one element left to shrink, so a pane beside a chat
-        // squeezed it down to its icon.
+        // The filter rests as a button beside the title, as the board's
+        // does, and opens in place up to a few words wide.
+        let filter = self.state.filter.view(
+            FILTER,
+            "Filter worktrees",
+            !self.modal_open,
+            self.shortcuts,
+            Action::Filter,
+        );
         let toolbar = widget::row::with_children(vec![
             design::title("Worktrees").into(),
-            widget::Space::new().width(Length::Fill).into(),
+            filter,
             crate::work_ui::layout_switch(Layout::Worktrees).map(|action| match action {
                 crate::work_ui::Action::Layout(layout) => Action::Layout(layout),
                 // The switch sends nothing else.
@@ -503,17 +572,19 @@ impl<'a> View<'a> {
             // are: a labelled button wrapped onto two lines in a pane beside
             // a chat.
             icon_button(Icon::OpenFolder, "Open project…")
+                .shortcut(
+                    crate::workspace_widget::GlobalShortcut::OpenProject,
+                    self.shortcuts,
+                )
                 .on_press_maybe(self.sidebar(SidebarAction::OpenRepositoryPicker))
                 .into(),
         ])
         .spacing(space::S)
         .align_y(Alignment::Center);
-        widget::container(
-            widget::column::with_children(vec![toolbar.into(), search.into()]).spacing(space::S),
-        )
-        .padding(Padding::from([space::S, space::L]))
-        .width(Length::Fill)
-        .into()
+        widget::container(toolbar)
+            .padding(Padding::from([space::S, space::L]))
+            .width(Length::Fill)
+            .into()
     }
 
     fn body(&self) -> Element<'a, Action> {
@@ -529,7 +600,7 @@ impl<'a> View<'a> {
                 .icon(Icon::Search.handle())
                 .detail(format!(
                     "No project, branch or pull request mentions “{}”.",
-                    self.state.query.trim()
+                    self.state.filter.query().trim()
                 ))
                 .into();
         }
@@ -661,7 +732,7 @@ impl<'a> View<'a> {
             design::heading(project.name.as_str())
                 .wrapping(iced::widget::text::Wrapping::None)
                 .into(),
-            crate::ui_controls::fade_text(crate::ui_controls::display_path(&project.repository))
+            crate::ui_controls::fade_text(crate::ui_controls::display_path(project.folder()))
                 .edge(crate::ui_controls::FadeEdge::Start)
                 .class(cosmic::theme::Text::Custom(design::muted_text))
                 .width(Length::Fill)
@@ -745,6 +816,7 @@ impl<'a> View<'a> {
         let open = self.state.menu == Some(menu);
         let anchor = icon_button(Icon::More, format!("{} actions", project.name))
             .compact()
+            .id(menu.control_id("actions"))
             .selected(open)
             .on_press_maybe(self.gated(Action::Menu((!open).then_some(menu))));
         let content = (open && !self.modal_open).then(|| {
@@ -760,7 +832,7 @@ impl<'a> View<'a> {
                 popover_item(
                     Icon::CopyPath.handle(),
                     "Copy path",
-                    crate::ui_controls::display_path(&project.repository),
+                    crate::ui_controls::display_path(project.folder()),
                     command(ProjectCommand::CopyPath),
                 )
                 .into(),
@@ -798,7 +870,17 @@ impl<'a> View<'a> {
             anchor,
             content,
             widget::popover::Position::Bottom,
+            self.menu_close(menu),
+        )
+    }
+
+    /// How a row's menu closes: Escape returns to what opened it, the row
+    /// a right click opened it on or the row's actions control.
+    fn menu_close(&self, menu: Menu) -> Close<Action> {
+        Close::new(
             Action::Menu(None),
+            self.state.menu_opener(menu),
+            Action::Dismiss,
         )
     }
 
@@ -979,6 +1061,7 @@ impl<'a> View<'a> {
         let selected = current || self.state.menu == Some(menu);
         let button = widget::button::custom(lines)
             .name(name)
+            .id(menu.control_id("open"))
             .class(crate::work_ui::card_style(selected))
             .padding([space::XS + space::XXS, space::S])
             .width(Length::Fill)
@@ -990,7 +1073,7 @@ impl<'a> View<'a> {
         if self.modal_open {
             row.into()
         } else {
-            row.on_right_press(Action::Menu(Some(menu))).into()
+            row.on_right_press(Action::RowMenu(menu)).into()
         }
     }
 
@@ -1150,6 +1233,7 @@ impl<'a> View<'a> {
                 &indicators,
                 agents.len(),
             ))
+            .id(menu.control_id("open"))
             .class(crate::work_ui::card_style(selected))
             .padding([space::XS + space::XXS, space::S])
             .width(Length::Fill)
@@ -1158,7 +1242,7 @@ impl<'a> View<'a> {
         if self.modal_open || deleting {
             row.into()
         } else {
-            row.on_right_press(Action::Menu(Some(menu))).into()
+            row.on_right_press(Action::RowMenu(menu)).into()
         }
     }
 
@@ -1292,6 +1376,7 @@ impl<'a> View<'a> {
         let deleting = worktree.deletion == Some(RowDeletion::Deleting);
         let anchor = icon_button(Icon::More, format!("{} actions", worktree.label()))
             .compact()
+            .id(menu.control_id("actions"))
             .selected(open)
             .on_press_maybe(
                 self.gated(Action::Menu((!open).then_some(menu)))
@@ -1428,7 +1513,7 @@ impl<'a> View<'a> {
             anchor,
             content,
             widget::popover::Position::Bottom,
-            Action::Menu(None),
+            self.menu_close(menu),
         )
     }
 }
@@ -1459,6 +1544,22 @@ fn editor_icon(editor: &SidebarEditor) -> widget::icon::Handle {
 mod tests {
     use super::*;
     use crate::repository::RepositoryId;
+
+    /// Each kind of wait the sidebar names is named in a checkout's row too,
+    /// rather than reading as an unnamed wait.
+    #[test]
+    fn each_named_wait_has_its_own_words() {
+        let unnamed = AgentState::Waiting(AttentionState::Waiting).label();
+        let mut said = std::collections::HashSet::new();
+        for state in AttentionState::ALL
+            .into_iter()
+            .filter(|state| state.waits_on_user() && *state != AttentionState::Waiting)
+        {
+            let label = AgentState::Waiting(state).label();
+            assert_ne!(label, unnamed, "{state:?}");
+            assert!(said.insert(label), "{state:?}: {label}");
+        }
+    }
 
     fn worktree(path: &str, branch: &str, created: i64) -> SidebarWorktree {
         let mut row =
@@ -1492,6 +1593,164 @@ mod tests {
                 Entry::Empty { .. } => "empty".to_owned(),
             })
             .collect()
+    }
+
+    /// The filter's button and field, the layout switch's first control
+    /// and the open-project control, laid out in a header `width` wide.
+    fn header_controls(
+        state: &State,
+        projects: &[SidebarProject],
+        width: f32,
+    ) -> HashMap<String, iced::Rectangle> {
+        let shortcuts = crate::settings::KeyboardShortcuts::default();
+        let view = View {
+            state,
+            projects,
+            editors: &[],
+            device: None,
+            current: None,
+            modal_open: false,
+            shortcuts: &shortcuts,
+        };
+        crate::ui_controls::accessibility_probe::focusable_bounds(
+            view.header(),
+            width,
+            &[FILTER_ID, FILTER_TOGGLE_ID],
+        )
+    }
+
+    /// #5703: a Git project's key is its common Git directory. Its heading
+    /// names the folder a person opened, and a bare repository, which has no
+    /// checkout, keeps its own path. The project menu's Copy path item names
+    /// the same [`SidebarProject::folder`]; this renders only the heading.
+    #[test]
+    fn a_project_is_shown_by_its_folder_not_its_git_directory() {
+        use cosmic::iced::advanced::{layout, mouse, widget::Tree};
+
+        let shortcuts = crate::settings::KeyboardShortcuts::default();
+        // Git lists a bare repository itself as its first worktree.
+        for (key, first, folder) in [
+            ("/src/acme-api/.git", "/src/acme-api", "/src/acme-api"),
+            ("/src/mirror.git", "/src/mirror.git", "/src/mirror.git"),
+        ] {
+            let mut entity = project(
+                "acme-api",
+                vec![
+                    worktree(first, "main", 0),
+                    worktree("/src/acme-api-fix", "fix", 0),
+                ],
+            );
+            entity.repository = key.into();
+            assert_eq!(entity.folder(), std::path::Path::new(folder));
+            let projects = [entity];
+            let state = State::default();
+            let view = View {
+                state: &state,
+                projects: &projects,
+                editors: &[],
+                device: None,
+                current: None,
+                modal_open: false,
+                shortcuts: &shortcuts,
+            };
+            let renderer = crate::ui_controls::accessibility_probe::headless_renderer();
+            let mut element = view.project_heading(&projects[0], true);
+            let mut tree = Tree::new(element.as_widget());
+            let node = element.as_widget_mut().layout(
+                &mut tree,
+                &renderer,
+                &layout::Limits::new(iced::Size::ZERO, iced::Size::new(900.0, 2000.0)),
+            );
+            let nodes = element.as_widget().a11y_nodes(
+                layout::Layout::new(&node),
+                &tree,
+                mouse::Cursor::Unavailable,
+            );
+            let text: Vec<String> = nodes
+                .root()
+                .iter()
+                .chain(nodes.children())
+                .flat_map(|node| {
+                    let node = node.node();
+                    [node.label(), node.description(), node.value()]
+                })
+                .flatten()
+                .map(str::to_owned)
+                .collect();
+            assert!(
+                text.iter().any(|text| text.contains(folder)),
+                "{key}: {text:?}"
+            );
+            if key.ends_with("/.git") {
+                assert!(
+                    !text.iter().any(|text| text.contains(".git")),
+                    "{key}: {text:?}"
+                );
+            }
+        }
+    }
+
+    /// The checkouts' filter rests as a search button on the title's line,
+    /// not a line of its own, and opens in place there; text keeps it open.
+    #[test]
+    fn the_filter_opens_in_place_on_the_title_line_and_stays_open_with_text() {
+        let projects = vec![project(
+            "cagents",
+            vec![
+                worktree("/src/cagents", "main", 0),
+                worktree("/src/cagents-fix", "fix-login", 1),
+            ],
+        )];
+        let mut state = State::default();
+        state.refresh(1, &projects);
+        let controls = header_controls(&state, &projects, 900.0);
+        let button = controls[FILTER_TOGGLE_ID];
+        assert!(!controls.contains_key(FILTER_ID));
+
+        assert!(matches!(
+            state.update(Action::Filter(SearchEvent::Open)),
+            Some(Effect::Focus(id)) if id == widget::Id::new(FILTER_ID)
+        ));
+        for width in [900.0, 540.0, 360.0] {
+            let field = header_controls(&state, &projects, width)[FILTER_ID];
+            assert!(
+                field.width <= crate::ui_controls::search_toggle::WIDTH + 0.5,
+                "{width}: {field:?}"
+            );
+            assert!(field.x + field.width <= width, "{width}: {field:?}");
+            assert!(
+                (field.y + field.height / 2.0 - (button.y + button.height / 2.0)).abs() <= 0.5,
+                "{width}: the field takes the button's line: {field:?} {button:?}"
+            );
+        }
+        let field = header_controls(&state, &projects, 900.0)[FILTER_ID];
+        assert!(
+            (field.x + field.width - (button.x + button.width)).abs() < 0.5,
+            "{field:?} ends where {button:?} did"
+        );
+
+        drop(state.update(Action::Filter(SearchEvent::Input("fix".into()))));
+        drop(state.update(Action::Filter(SearchEvent::Left)));
+        state.refresh(1, &projects);
+        assert_eq!(
+            worktree_labels(&state, &projects),
+            ["# cagents", "fix-login"]
+        );
+        assert!(header_controls(&state, &projects, 900.0).contains_key(FILTER_ID));
+        // Escape clears it, lists everything again and folds it.
+        assert!(matches!(
+            state.update(Action::Filter(SearchEvent::Close)),
+            Some(Effect::Focus(id)) if id == widget::Id::new(FILTER_TOGGLE_ID)
+        ));
+        state.refresh(1, &projects);
+        assert_eq!(worktree_labels(&state, &projects).len(), 3);
+        assert!(header_controls(&state, &projects, 900.0).contains_key(FILTER_TOGGLE_ID));
+
+        // Closing the pane forgets it.
+        drop(state.update(Action::Filter(SearchEvent::Input("fix".into()))));
+        state.reset();
+        assert!(!state.filter_shown());
+        assert!(state.filter.query().is_empty());
     }
 
     #[test]
@@ -1545,7 +1804,7 @@ mod tests {
              worktrees"
         );
 
-        drop(state.update(Action::Query("fix".into())));
+        drop(state.update(Action::Filter(SearchEvent::Input("fix".into()))));
         state.refresh(1, &projects);
         assert_eq!(
             worktree_labels(&state, &projects),
@@ -1553,7 +1812,7 @@ mod tests {
             "a row spelling the query out leads one that only contains its letters"
         );
 
-        drop(state.update(Action::Query("bmade".into())));
+        drop(state.update(Action::Filter(SearchEvent::Input("bmade".into()))));
         state.refresh(1, &projects);
         assert_eq!(
             worktree_labels(&state, &projects),
@@ -1561,7 +1820,7 @@ mod tests {
             "a creation is found by the name its worktree will have, as a worktree is"
         );
 
-        drop(state.update(Action::Query("ne".into())));
+        drop(state.update(Action::Filter(SearchEvent::Input("ne".into()))));
         state.refresh(1, &projects);
         assert_eq!(
             &worktree_labels(&state, &projects)[..3],
@@ -1569,7 +1828,7 @@ mod tests {
             "a creation that only contains the query's letters follows a worktree spelling it out"
         );
 
-        drop(state.update(Action::Query("new-feat".into())));
+        drop(state.update(Action::Filter(SearchEvent::Input("new-feat".into()))));
         state.refresh(1, &projects);
         assert_eq!(
             worktree_labels(&state, &projects),
@@ -1578,7 +1837,7 @@ mod tests {
              creation it does not find"
         );
 
-        drop(state.update(Action::Query("notes".into())));
+        drop(state.update(Action::Filter(SearchEvent::Input("notes".into()))));
         state.refresh(1, &projects);
         assert_eq!(
             worktree_labels(&state, &projects),
@@ -1657,6 +1916,32 @@ mod tests {
         assert_eq!(state.menu, None, "the deleted worktree's menu closed");
     }
 
+    /// A press in a row's menu blurs the filter's field, which must not
+    /// close the menu under it; opening or typing in the filter does.
+    #[test]
+    fn leaving_the_filter_keeps_a_rows_menu_open() {
+        let projects = vec![project(
+            "cagents",
+            vec![
+                worktree("/src/cagents", "main", 0),
+                worktree("/src/cagents-fix", "fix", 1),
+            ],
+        )];
+        let menu = Menu::Worktree(projects[0].id, projects[0].worktrees[1].id);
+        let mut state = State::default();
+        state.refresh(1, &projects);
+        drop(state.update(Action::Filter(SearchEvent::Open)));
+        drop(state.update(Action::Filter(SearchEvent::Input("fix".into()))));
+        drop(state.update(Action::Menu(Some(menu))));
+        drop(state.update(Action::Filter(SearchEvent::Left)));
+        assert_eq!(state.menu, Some(menu));
+        drop(state.update(Action::Filter(SearchEvent::Open)));
+        assert_eq!(state.menu, None);
+        drop(state.update(Action::Menu(Some(menu))));
+        drop(state.update(Action::Filter(SearchEvent::Input("fi".into()))));
+        assert_eq!(state.menu, None);
+    }
+
     /// The accessible names a project's header publishes, in tree order.
     fn heading_names(project: &SidebarProject) -> Vec<String> {
         let state = State::default();
@@ -1667,6 +1952,7 @@ mod tests {
             device: None,
             current: None,
             modal_open: false,
+            shortcuts: &crate::settings::KeyboardShortcuts::default(),
         };
         names(view.project_heading(project, true))
     }
@@ -1743,6 +2029,7 @@ mod tests {
             device: None,
             current: Some((key.project_id, key.worktree_id)),
             modal_open: false,
+            shortcuts: &crate::settings::KeyboardShortcuts::default(),
         };
         let row = names(view.folder(&projects[0]));
         assert_eq!(
@@ -1760,5 +2047,35 @@ mod tests {
         let projects = vec![notes];
         state.refresh(2, &projects);
         assert_eq!(worktree_labels(&state, &projects), ["# notes", "empty"]);
+    }
+
+    /// Escape returns the keyboard to what opened a row's menu: its actions
+    /// control, or the row a right click opened it on.
+    #[test]
+    fn dismissing_a_row_menu_returns_to_what_opened_it() {
+        let projects = vec![project(
+            "cagents",
+            vec![worktree("/src/cagents", "main", 0)],
+        )];
+        let menu = Menu::Worktree(projects[0].id, projects[0].worktrees[0].id);
+        let mut state = State::default();
+        state.refresh(1, &projects);
+        for (open, role) in [
+            (Action::Menu(Some(menu)), "actions"),
+            (Action::RowMenu(menu), "open"),
+        ] {
+            drop(state.update(open));
+            let opener = state.menu_opener(menu);
+            assert_eq!(opener, menu.control_id(role));
+            assert!(matches!(
+                state.update(Action::Dismiss(opener.clone())),
+                Some(Effect::Focus(to)) if to == opener
+            ));
+            assert_eq!(state.menu, None);
+            assert!(
+                state.update(Action::Dismiss(opener)).is_none(),
+                "nothing open, nothing to return from"
+            );
+        }
     }
 }

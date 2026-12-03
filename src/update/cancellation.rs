@@ -353,30 +353,20 @@ mod tests {
                 .spawn()
                 .unwrap());
             let child = &mut fixture.0;
-            let deadline = Instant::now() + Duration::from_secs(5);
-            while !ready.exists() {
-                assert!(
-                    Instant::now() < deadline,
-                    "child did not install cancellation handlers"
-                );
-                assert!(child.try_wait().unwrap().is_none());
-                thread::sleep(Duration::from_millis(10));
-            }
+            crate::test_timing::eventually("child to install cancellation handlers", || {
+                if let Some(status) = child.try_wait().unwrap() {
+                    panic!("child exited before installing cancellation handlers: {status}");
+                }
+                ready.exists()
+            });
             // Only this private child receives the signal. Its stdin remains
             // open and empty throughout the test.
             assert_eq!(unsafe { libc::kill(child.id() as i32, signal) }, 0);
-            loop {
-                if let Some(status) = child.try_wait().unwrap() {
-                    assert!(status.success(), "signal {signal}: {status}");
-                    break;
-                }
-                if Instant::now() >= deadline {
-                    child.kill().unwrap();
-                    child.wait().unwrap();
-                    panic!("signal {signal} did not interrupt the empty stdin wait");
-                }
-                thread::sleep(Duration::from_millis(10));
-            }
+            let status = crate::test_timing::wait_for(
+                &format!("signal {signal} to interrupt the empty stdin wait"),
+                || child.try_wait().unwrap(),
+            );
+            assert!(status.success(), "signal {signal}: {status}");
         }
     }
 }

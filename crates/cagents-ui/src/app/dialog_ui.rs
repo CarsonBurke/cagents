@@ -114,6 +114,14 @@ impl Cagents {
         if let Some((_, dismiss)) = self.pane_question() {
             return Some(dismiss);
         }
+        if let Some(target) = self
+            .focused_side_question()
+            .filter(|target| !self.pane_content_inputs_blocked(target.card))
+        {
+            return Some(Message::ChatUi(chat_ui::Action::DismissSideQuestion(
+                target,
+            )));
+        }
         self.review_popover_escape()
             .or_else(|| self.usage_reset_question(false).map(|(_, dismiss)| dismiss))
     }
@@ -242,17 +250,7 @@ pub(super) mod tests {
         messages.pop().unwrap()
     }
     pub(in crate::app) fn key_press(key: keyboard::key::Named) -> keyboard::Event {
-        keyboard::Event::KeyPressed {
-            key: keyboard::Key::Named(key),
-            modified_key: keyboard::Key::Named(key),
-            physical_key: keyboard::key::Physical::Unidentified(
-                keyboard::key::NativeCode::Unidentified,
-            ),
-            location: keyboard::Location::Standard,
-            modifiers: keyboard::Modifiers::empty(),
-            text: None,
-            repeat: false,
-        }
+        crate::app::tests::KeyPress::named(key).event()
     }
 
     pub(in crate::app) fn key_control(

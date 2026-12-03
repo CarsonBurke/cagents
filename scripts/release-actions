@@ -12,12 +12,19 @@
 #                 the keys its source trusts are exactly
 #                 RELEASE_TRUSTED_KEYS. Writes version=
 #                 and sign=true|false to $GITHUB_OUTPUT when set.
+#   require-desktop-source COMMIT VERSION
+#                 For 0.2.5 and later, require the combined desktop workflow
+#                 at the commit that the tag will run.
 #   record-tests COMMIT
 #                 Read the passing fw16 sentinel verdict for COMMIT on
 #                 stdin and publish its commit status on GitHub.
 #   require-tests COMMIT
 #                 Require that passing commit status on GitHub. Exits 3
 #                 when GitHub reports no passing status and 1 on errors.
+#   prepared-bundle COMMIT
+#                 Find a live, smoke-tested Linux bundle for COMMIT from a
+#                 successful manual release build on main in this repository.
+#                 Writes run_id= and artifact_id= to $GITHUB_OUTPUT on a hit.
 #   keygen        Make the Actions signing key in memory, store it as the
 #                 release environment's secret RELEASE_SIGNING_KEY, and its
 #                 public half and the keys releases may then trust as the
@@ -27,17 +34,18 @@
 #                 Refuses when the secret exists. However it ends, deletes
 #                 the release-keygen environment secret RELEASE_KEYGEN_TOKEN.
 #   sign DIR VERSION COMMIT
-#                 Check the bundle DIR against its metadata, then sign the
-#                 metadata with the key in RELEASE_SIGNING_KEY and check the
-#                 signature against RELEASE_SIGNING_PUBLIC_KEY.
+#                 Verify the combined desktop bundle DIR, then sign its
+#                 metadata with RELEASE_SIGNING_KEY and check the signature
+#                 against RELEASE_SIGNING_PUBLIC_KEY. Write metadata_sha256=.
 set -euo pipefail
 
 PROGRAM=release-actions
 ROOT_DIR=$(CDPATH= cd -- "$(dirname -- "$0")/.." && pwd)
 REPOSITORY=${CAGENTS_RELEASE_GITHUB_REPOSITORY:-CarsonBurke/cagents}
+source "$ROOT_DIR/scripts/release-github-tags.sh"
 VERSION_PATTERN='^(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)$'
 FW16_TESTS_CONTEXT=cagents/fw16-tests
-MANIFESTS=(Cargo.toml crates/cagents-host/Cargo.toml crates/cagents-ui/Cargo.toml crates/ceditor/Cargo.toml
+MANIFESTS=(Cargo.toml crates/cagents-cli/Cargo.toml crates/cagents-host/Cargo.toml crates/cagents-ui/Cargo.toml crates/ceditor/Cargo.toml
     crates/cagents-dictate/Cargo.toml)
 export LC_ALL=C
 SCRATCH=
@@ -81,7 +89,7 @@ output() {
 
 repository_git() (
     unset GIT_DIR GIT_WORK_TREE GIT_COMMON_DIR GIT_INDEX_FILE GIT_OBJECT_DIRECTORY GIT_ALTERNATE_OBJECT_DIRECTORIES
-    git -C "$ROOT_DIR" "$@"
+    GIT_NO_REPLACE_OBJECTS=1 git -C "$ROOT_DIR" "$@"
 )
 
 # A key list's keys, `TYPE BASE64` per line, sorted, without comments.
@@ -98,9 +106,20 @@ version_after() {
     [[ $1 != "$2" && $(printf '%s\n%s\n' "$1" "$2" | sort -V | tail -n1) == "$1" ]]
 }
 
+require_desktop_source() {
+    local commit=$1 version=$2
+    [[ $commit =~ ^[0-9a-f]{40}$ && $version =~ $VERSION_PATTERN ]] \
+        || fail 'require-desktop-source needs COMMIT VERSION'
+    if version_after 0.2.5 "$version"; then return 0; fi
+    # The workflow at the tag must actually assemble the required assets.
+    repository_git grep -q -E -e '^[[:space:]]+scripts/release-metadata assemble[[:space:]]' \
+        "$commit" -- .github/workflows/release.yml \
+        || fail "$commit predates the combined desktop Release workflow; select a commit that includes it"
+}
+
 admit() {
-    local tag=$1 version sha manifest declared published newest actions trusted at_commit generation earlier
-    local -a readers
+    local tag=$1 version sha manifest declared published newest actions trusted at_commit generation earlier earlier_commit
+    local -A readers=()
     [[ $tag =~ ^v(.*)$ && ${BASH_REMATCH[1]} =~ $VERSION_PATTERN ]] || fail "$tag is not a release tag"
     version=${tag#v}
     sha=$(repository_git rev-parse --verify --quiet "refs/tags/$tag^{commit}") || fail "this checkout has no tag $tag"
@@ -137,22 +156,24 @@ admit() {
     # trust the Actions key. A release that begins a generation is signed
     # with a key the previous generation's builds trust, locally.
     generation=$(generation_at "$sha")
-    readers=()
     while IFS= read -r earlier; do
         [[ $earlier =~ ^v(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)$ ]] || continue
         version_after "$version" "${earlier#v}" || continue
-        repository_git merge-base --is-ancestor "refs/tags/$earlier" "$sha" 2>/dev/null \
-            || fail "the published $earlier is not in $tag's history here; fetch the release tags"
-        repository_git cat-file -e "$earlier:src/update/release-keys.pub" 2>/dev/null || continue
-        [[ $(generation_at "$earlier") == "$generation" ]] && readers+=("$earlier")
+        # A release from a maintenance branch is outside this one's history,
+        # but its builds read this release all the same.
+        earlier_commit=$(repository_git rev-parse --quiet --verify "refs/tags/$earlier^{commit}") \
+            || fail "the published $earlier is not in this checkout; fetch the release tags"
+        check_published_tag_commit "$earlier" "$earlier_commit"
+        repository_git cat-file -e "$earlier_commit:src/update/release-keys.pub" 2>/dev/null || continue
+        if [[ $(generation_at "$earlier_commit") == "$generation" ]]; then readers[$earlier]=$earlier_commit; fi
     done <<< "$published"
     if ((${#readers[@]} == 0)); then
         notice "$tag begins trust generation $generation, so it is signed locally with a key every build of the generation before trusts."
         output sign=false
         return
     fi
-    for earlier in "${readers[@]}"; do
-        if ! grep -qxF -- "$actions" <(keys_at "$earlier"); then
+    for earlier in "${!readers[@]}"; do
+        if ! grep -qxF -- "$actions" <(keys_at "${readers[$earlier]}"); then
             notice "$earlier does not trust the Actions key, so its builds could not verify $tag: it is signed locally with a key they trust."
             output sign=false
             return
@@ -168,6 +189,7 @@ admit() {
     [[ -n $trusted ]] || fail 'RELEASE_TRUSTED_KEYS is not configured'
     [[ $at_commit == "$trusted" ]] \
         || fail "src/update/release-keys.pub at $tag lists other keys than RELEASE_TRUSTED_KEYS; a change of trusted keys is signed locally with the security key"
+    require_desktop_source "$sha" "$version"
     notice "Admitted $tag ($sha) for signing in Actions."
     output sign=true
 }
@@ -197,11 +219,43 @@ require_tests() {
     fi
 }
 
+prepared_bundle() {
+    local commit=$1 repository_id=${GITHUB_REPOSITORY_ID:-} runs run attempt name artifact
+    [[ $commit =~ ^[0-9a-f]{40}$ && $repository_id =~ ^[1-9][0-9]*$ ]] \
+        || fail 'prepared-bundle needs a full commit SHA and GITHUB_REPOSITORY_ID'
+    runs=$(gh api --method GET "repos/$REPOSITORY/actions/workflows/release.yml/runs" \
+        -f branch=main -f event=workflow_dispatch -f status=success -f "head_sha=$commit" -F per_page=100 \
+        | jq -r --arg sha "$commit" --argjson repo "$repository_id" '
+            .workflow_runs[]
+            | select(.path == ".github/workflows/release.yml" and .head_branch == "main"
+                and .event == "workflow_dispatch" and .status == "completed" and .conclusion == "success"
+                and .head_sha == $sha and .repository.id == $repo and .head_repository.id == $repo)
+            | [.id, .run_attempt] | @tsv
+        ') || fail 'cannot list prepared release builds'
+    while IFS=$'\t' read -r run attempt; do
+        [[ $run =~ ^[1-9][0-9]*$ && $attempt =~ ^[1-9][0-9]*$ ]] || continue
+        name=qualified-linux-$attempt
+        artifact=$(gh api --method GET "repos/$REPOSITORY/actions/runs/$run/artifacts" -f "name=$name" \
+            | jq -r --arg name "$name" --arg sha "$commit" --argjson run "$run" --argjson repo "$repository_id" '
+                [.artifacts[] | select(.name == $name and .expired == false and (.workflow_run as $source
+                    | $source.id == $run and $source.repository_id == $repo and $source.head_repository_id == $repo
+                    and $source.head_sha == $sha and $source.head_branch == "main"))]
+                | select(length == 1) | .[0].id
+            ') || fail "cannot list prepared release artifacts for run $run"
+        [[ $artifact =~ ^[1-9][0-9]*$ ]] || continue
+        output "run_id=$run" "artifact_id=$artifact"
+        notice "Reusing the smoke-tested Linux bundle for $commit from release run $run."
+        return
+    done <<< "$runs"
+    notice "No prepared Linux bundle for $commit. Building and smoke-testing the tag."
+}
+
 sign() {
-    local dist=$1 version=$2 commit=$3 private public
+    local dist=$1 version=$2 commit=$3 private public metadata_sha256
     [[ $version =~ $VERSION_PATTERN && $commit =~ ^[0-9a-f]{40}$ ]] || fail 'sign needs DIR VERSION COMMIT'
-    [[ ! -e $dist/release-metadata.json.sig ]] || fail "$dist is signed already"
-    "$ROOT_DIR/scripts/release-metadata" check --dir "$dist" --version "$version" --source-commit "$commit" >/dev/null \
+    [[ ! -e $dist/release-metadata.json.sig && ! -L $dist/release-metadata.json.sig ]] || fail "$dist is signed already"
+    metadata_sha256=$("$ROOT_DIR/scripts/release-metadata" check --dir "$dist" --version "$version" \
+        --source-commit "$commit" --require-assets desktop) \
         || fail 'the bundle does not match its metadata, version or commit'
     public=$(keys_of "${RELEASE_SIGNING_PUBLIC_KEY:-}")
     [[ -n $public && $(wc -l <<< "$public") == 1 ]] || fail 'RELEASE_SIGNING_PUBLIC_KEY must be one key'
@@ -217,7 +271,8 @@ sign() {
     ssh-keygen -q -Y verify -f "$SCRATCH/allowed" -I cagents-release -n cagents-release \
         -s "$dist/release-metadata.json.sig" < "$dist/release-metadata.json" >/dev/null \
         || { rm -f -- "$dist/release-metadata.json.sig"; fail 'the signature does not verify with RELEASE_SIGNING_PUBLIC_KEY'; }
-    notice "Signed the metadata of $version ($(sha256sum < "$dist/release-metadata.json" | cut -d' ' -f1))."
+    output "metadata_sha256=$metadata_sha256"
+    notice "Signed the metadata of $version ($metadata_sha256)."
 }
 
 keygen() {
@@ -250,8 +305,10 @@ keygen() {
 case ${1:-} in
     keygen) (($# == 1)) || fail 'usage: keygen'; keygen ;;
     admit) (($# == 2)) || fail 'usage: admit TAG'; admit "$2" ;;
+    require-desktop-source) (($# == 3)) || fail 'usage: require-desktop-source COMMIT VERSION'; require_desktop_source "$2" "$3" ;;
     record-tests) (($# == 2)) || fail 'usage: record-tests COMMIT'; record_tests "$2" ;;
     require-tests) (($# == 2)) || fail 'usage: require-tests COMMIT'; require_tests "$2" ;;
+    prepared-bundle) (($# == 2)) || fail 'usage: prepared-bundle COMMIT'; prepared_bundle "$2" ;;
     sign) (($# == 4)) || fail 'usage: sign DIR VERSION COMMIT'; sign "$2" "$3" "$4" ;;
     -h|--help) sed -n '2,/^set -euo/{/^set -euo/d;s/^# \{0,1\}//;p;}' "$0" ;;
     *) fail 'use release-actions --help for usage' ;;

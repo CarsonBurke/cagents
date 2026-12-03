@@ -59,6 +59,48 @@ pub(super) fn restore_ordinary_with_process_fixture(
 }
 
 #[cfg(target_os = "macos")]
+pub(super) struct ParkedInstalledReady {
+    pub(super) restored: state::RestoredUpgrade,
+    pub(super) capture: ready::ReadyCapture,
+    pub(super) checkpoint: crate::upgrade::handoff::Checkpoint,
+}
+
+#[cfg(target_os = "macos")]
+pub(super) fn park_installed_ready(
+    host: &SharedHost,
+    admission: &recovery::ReadyAdmission,
+) -> Result<Option<ParkedInstalledReady>, String> {
+    if !admission.has_carried_work() || !admission.can_park_checkpoint()? {
+        return Ok(None);
+    }
+    park_carried_ready(host, admission.checkpoint_digest())
+}
+
+#[cfg(target_os = "macos")]
+pub(super) fn park_carried_ready(
+    host: &SharedHost,
+    digest: &str,
+) -> Result<Option<ParkedInstalledReady>, String> {
+    let Some(ready::ObservedCarriedReady {
+        capture,
+        store,
+        checkpoint,
+    }) = ready::observe_carried(digest)?
+    else {
+        return Ok(None);
+    };
+    Ok(
+        state::stage_installed_carried_terminals(host, store, &checkpoint)?.map(|restored| {
+            ParkedInstalledReady {
+                restored,
+                capture,
+                checkpoint,
+            }
+        }),
+    )
+}
+
+#[cfg(target_os = "macos")]
 pub(super) fn restore_installed_ready(
     host: &SharedHost,
     admission: &recovery::ReadyAdmission,
@@ -71,6 +113,50 @@ pub(super) fn restore_installed_ready(
 }
 
 #[cfg(target_os = "macos")]
+pub(super) fn finish_parked_ready(
+    host: &SharedHost,
+    capture: ready::ReadyCapture,
+    checkpoint: &crate::upgrade::handoff::Checkpoint,
+) -> Result<(), String> {
+    state::finish_installed_carried_terminals(host)?;
+    for chat in &checkpoint.chats {
+        super::chat::restore_ready_checkpoint(host, &chat.source, checkpoint)?;
+    }
+    let recovered = {
+        let state = host.lock().unwrap_or_else(|error| error.into_inner());
+        checkpoint
+            .chats
+            .iter()
+            .map(|chat| {
+                let record = state
+                    .chats
+                    .get(&chat.source.id)
+                    .ok_or_else(|| format!("Retained chat {} did not reopen", chat.source.id))?;
+                let mut replacement = record.session.clone();
+                replacement.launch.session_id = record.handle.session_id();
+                replacement.native_continuity = record.handle.native_continuity();
+                Ok(crate::upgrade::handoff::RecoveredChat {
+                    evidence: chat.clone(),
+                    replacement,
+                    aliases: Vec::new(),
+                })
+            })
+            .collect::<Result<Vec<_>, String>>()?
+    };
+    if !recovered.is_empty() {
+        let store = Store::discover()?;
+        let reattached = recovered
+            .iter()
+            .map(|chat| chat.evidence.source.id)
+            .collect::<Vec<_>>();
+        store.record_recovered(&recovered)?;
+        store.record_unattached(&[], &reattached)?;
+    }
+    chat::retained_actor::reconcile_previous_boot_history(host)?;
+    publish_ready_effects(host, Some(capture))
+}
+
+#[cfg(any(target_os = "linux", target_os = "macos"))]
 pub(super) fn restore_observed_adoption(host: &SharedHost, digest: &str) -> Result<(), String> {
     restore_ordinary_with(
         host,
@@ -141,6 +227,22 @@ fn restore_ordinary_with(
     {
         return Err(detail.to_owned());
     }
+    publish_ready_effects(host, ready_capture)?;
+    if matches!(admission, Admission::Ordinary { .. }) {
+        restored.finish(host)?;
+    }
+    #[cfg(all(test, target_os = "linux"))]
+    super::observe_fixture_startup("ordinary: optional archived proof", None);
+    publish_archived_proof(host);
+    #[cfg(all(test, target_os = "linux"))]
+    super::observe_fixture_startup("ordinary: complete", None);
+    Ok(restored)
+}
+
+fn publish_ready_effects(
+    host: &SharedHost,
+    ready_capture: Option<ready::ReadyCapture>,
+) -> Result<(), String> {
     #[cfg(all(test, target_os = "linux"))]
     super::observe_fixture_startup("ordinary: reconcile retired actors", None);
     chat::retained_actor::reconcile_retired_actors(host)?;
@@ -166,21 +268,12 @@ fn restore_ordinary_with(
                 session
             })
             .collect::<Vec<_>>();
-        (state.proof().clone(), state.list(0), chats)
+        (state.proof().clone(), state.list_with_lineage(0), chats)
     };
     let executable = crate::process::current_executable().map_err(|error| error.to_string())?;
     #[cfg(all(test, target_os = "linux"))]
     super::observe_fixture_startup("ordinary: publish Ready proof", None);
-    ready::publish(ready_capture, &proof, &executable, &terminals, &chats)?;
-    if matches!(admission, Admission::Ordinary { .. }) {
-        restored.finish(host)?;
-    }
-    #[cfg(all(test, target_os = "linux"))]
-    super::observe_fixture_startup("ordinary: optional archived proof", None);
-    publish_archived_proof(host);
-    #[cfg(all(test, target_os = "linux"))]
-    super::observe_fixture_startup("ordinary: complete", None);
-    Ok(restored)
+    ready::publish(ready_capture, &proof, &executable, &terminals, &chats)
 }
 
 /// Ordinary recovery already settled unproved runs and adopted any live
@@ -246,14 +339,15 @@ pub(super) fn reconnect_selected_codex(host: &SharedHost) -> Result<(), String> 
 
 /// Settle what agents were left doing by an earlier daemon. A committed
 /// acceptance is not proof of provider delivery: until a restored actor
-/// supplies exact run evidence, never authorize a resend. With every earlier
-/// run settled, an agent whose pane records an unadopted in-place reopen from
-/// an earlier boot follows its pane, so that pane's view can open again; that
-/// repair is best effort and never holds back startup.
-fn settle_agents(
-    host: &SharedHost,
-    retained_runs: &[(crate::model::RunId, crate::agent_execution::HostedSession)],
-) -> Result<(), String> {
+/// supplies exact run evidence, never authorize a resend, except of a run a
+/// confirmed update stopped before its provider started it, which goes back
+/// to its queue as the update's stop of its turns does, unless its
+/// conversation's retained helper was not adopted and so may already have
+/// it. With every earlier run settled, an agent whose pane records an
+/// unadopted in-place reopen from an earlier boot follows its pane, so that
+/// pane's view can open again; that repair is best effort and never holds
+/// back startup.
+fn settle_agents(host: &SharedHost, retained_runs: &super::model::Retained) -> Result<(), String> {
     let boot = host
         .lock()
         .unwrap_or_else(|p| p.into_inner())
@@ -264,9 +358,32 @@ fn settle_agents(
         return Ok(());
     };
     let mut registry = registry.lock().unwrap_or_else(|p| p.into_inner());
+    settle_in_registry(&mut registry, &boot, retained_runs)
+}
+
+#[cfg(target_os = "linux")]
+pub(super) fn settle_reopened_model(
+    host: &SharedHost,
+    registry: &mut super::model::Registry,
+) -> Result<(), String> {
+    let boot = host
+        .lock()
+        .unwrap_or_else(|p| p.into_inner())
+        .proof()
+        .boot_id
+        .clone();
+    let retained = chat::retained_actor::retained_runs(host);
+    settle_in_registry(registry, &boot, &retained)
+}
+
+fn settle_in_registry(
+    registry: &mut super::model::Registry,
+    boot: &crate::model::BootId,
+    retained_runs: &super::model::Retained,
+) -> Result<(), String> {
     registry
         .interrupt_unproven_agent_runs_except(crate::chat::now_ms().unwrap_or(0), retained_runs)?;
-    match registry.adopt_reopened_panes(&boot) {
+    match registry.adopt_reopened_panes(boot) {
         Ok(0) => {}
         Ok(adopted) => {
             tracing::info!(
@@ -284,7 +401,7 @@ fn settle_agents(
 /// Observe authenticated normal restoration without changing its adoption,
 /// stopped histories or presentations. Stale optional history cannot hold the
 /// current service in recovery-only mode.
-fn publish_archived_proof(host: &SharedHost) {
+pub(super) fn publish_archived_proof(host: &SharedHost) {
     let result = (|| -> Result<(), String> {
         let store = Store::discover()?;
         let daemon = crate::process::current_executable().map_err(|error| error.to_string())?;
@@ -299,7 +416,7 @@ fn publish_archived_proof(host: &SharedHost) {
             (
                 state.proof().clone(),
                 state
-                    .list(0)
+                    .list_with_lineage(0)
                     .into_iter()
                     .map(recovery::proof_terminal_descriptor)
                     .collect::<Vec<_>>(),
@@ -377,7 +494,7 @@ fn restore_recovered(
         (
             state.proof().clone(),
             state
-                .list(0)
+                .list_with_lineage(0)
                 .into_iter()
                 .map(recovery::proof_terminal_descriptor)
                 .collect::<Vec<_>>(),
@@ -483,20 +600,14 @@ pub(super) fn restore(host: &SharedHost) -> Result<Option<recovery::RecoveryReco
     // Preserve every original pane. A paused native owner opens as recorded
     // history through the existing stop ledger; neither the crash scanner nor
     // a pane reattachment may launch its provider behind the user's back.
-    let mut paused = paused_record(
+    let (census, fallback_pages) = record.recovery_census()?;
+    let paused = paused_record(
         record.source.clone(),
-        &record.census,
+        census.as_ref(),
         &record.paused_chats,
         record.paused_terminals.clone(),
     )?;
-    if let Some(previous) = crate::upgrade::floor::load()?
-        .records
-        .iter()
-        .find(|previous| previous.source == record.source)
-    {
-        paused.protocol = previous.protocol;
-    }
-    paused.save()?;
+    paused.save_with_page_fallbacks(&fallback_pages)?;
     // A close performed by the already-approved floor can retire its managed
     // pane in the old registry. Restore that saved presentation, never its run.
     super::model::floor::restore_presentations(Some(&record.source))?;
@@ -554,7 +665,10 @@ pub(super) fn restore(host: &SharedHost) -> Result<Option<recovery::RecoveryReco
         .iter()
         .map(|entry| entry.replacement.clone())
         .collect();
-    record.adopted_terminal_descriptors = host.lock().unwrap_or_else(|p| p.into_inner()).list(0);
+    record.adopted_terminal_descriptors = host
+        .lock()
+        .unwrap_or_else(|p| p.into_inner())
+        .list_with_lineage(0);
     // The superseding record preserves Prepared byte-for-byte. It records this
     // one adoption's result; it never grants a later plain start new authority.
     record.finish(&successor).map(Some)
@@ -613,29 +727,7 @@ fn paused_record(
         .filter(|presentation| paused.chats.contains(&presentation.session))
         .cloned()
         .collect();
-    // Frozen descriptors can precede the provider's identity notification.
-    // Only the immutable captured page may fill that missing identity; later
-    // Agent, pane and receipt descriptors cannot teach history another thread.
-    for (source, saved) in paused.chats.iter_mut().zip(&mut paused.snapshots) {
-        if source.launch.session_id.is_none()
-            && let Some(identity) = saved.snapshot.session_id.clone()
-        {
-            if identity.is_empty() || identity.len() > 1024 {
-                return Err("The captured conversation identity is invalid".into());
-            }
-            if !paused.aliases.contains(source) {
-                paused.aliases.push(source.clone());
-            }
-            source.launch.session_id = Some(identity);
-            saved.source = source.clone();
-            if let Some(reason) = &mut saved.limitation {
-                *reason = reason.replace(
-                    "No conversation identity was recorded; start a new conversation explicitly to continue.",
-                    "Resume explicitly to inspect whether the recorded conversation can continue.",
-                );
-            }
-        }
-    }
+    paused.confirm_captured_identities()?;
     Ok(paused)
 }
 
@@ -652,6 +744,7 @@ fn ensure_no_ambiguous_adoption(host: &SharedHost) -> Result<(), String> {
 
 #[cfg(test)]
 mod tests {
+    use super::super::client::serve_fixture_user;
     use super::*;
     use crate::{
         chat::{self, Session},
@@ -1222,8 +1315,7 @@ mod tests {
             assert!(crate::upgrade::floor::snapshot(&history_source).is_err());
             let (client, server) = std::os::unix::net::UnixStream::pair().unwrap();
             let server_host = host.clone();
-            let server =
-                std::thread::spawn(move || super::super::client::serve(server, 1, server_host));
+            let server = std::thread::spawn(move || serve_fixture_user(server, 1, server_host));
             let failure = match chat::client::ClientHandle::fixture_restore(client, requested) {
                 Err(failure) => failure,
                 Ok(_) => panic!("a missing adopted owner cannot manufacture a paused page"),
@@ -1262,8 +1354,7 @@ mod tests {
         );
         let (client, server) = std::os::unix::net::UnixStream::pair().unwrap();
         let server_host = host.clone();
-        let server =
-            std::thread::spawn(move || super::super::client::serve(server, 2, server_host));
+        let server = std::thread::spawn(move || serve_fixture_user(server, 2, server_host));
         let expected = if provider_kind == crate::agent::Provider::Codex {
             assert!(matches!(
                 wrong_thread.native_continuity,
@@ -1295,8 +1386,7 @@ mod tests {
         let release_reader = crate::chat::runtime::hold_history_reader(&root.join("project"));
         let (client, server) = std::os::unix::net::UnixStream::pair().unwrap();
         let server_host = host.clone();
-        let server =
-            std::thread::spawn(move || super::super::client::serve(server, 1, server_host));
+        let server = std::thread::spawn(move || serve_fixture_user(server, 1, server_host));
         let client =
             chat::client::ClientHandle::fixture_restore(client, requested.clone()).unwrap();
         assert_eq!(
@@ -1656,9 +1746,7 @@ mod tests {
         let host = Arc::new(state::HostLock::new(initial));
         let (client, server) = std::os::unix::net::UnixStream::pair().unwrap();
         let server_host = host.clone();
-        let server = std::thread::spawn(move || {
-            super::super::client::serve(server, 1, server_host);
-        });
+        let server = std::thread::spawn(move || serve_fixture_user(server, 1, server_host));
         let client = match chat::client::ClientHandle::fixture_restore(client, alias.clone()) {
             Ok(client) => client,
             Err(failure) => {
@@ -1682,6 +1770,7 @@ mod tests {
                 revision: 2,
                 panes: vec![reader.clone()],
                 retired: Vec::new(),
+                chat_pane_successions: Vec::new(),
             }],
             ..Default::default()
         };
@@ -1732,6 +1821,7 @@ mod tests {
             revision: 1,
             panes: vec![reader.clone()],
             retired: Vec::new(),
+            chat_pane_successions: Vec::new(),
         });
         let ambiguous = crate::workspace_model::views::ManagedDisplayIndex::new(&model);
         assert!(!ambiguous.permits_projection(&agent, &reader));

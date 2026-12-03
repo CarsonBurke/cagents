@@ -67,31 +67,227 @@ fn tab_row<'a, Message: Clone + 'a>(
     compact: bool,
     returns: bool,
 ) -> Element<'a, Message> {
-    let row = widget::row::with_children(
+    // A tab's count comes, grows and goes with what its view holds; while
+    // the pointer is on the row, the tabs keep their widths so none slides
+    // under it.
+    let row = crate::interaction::hover_hold::held_row(
         tabs.into_iter()
-            .map(|tab| tab_button(tab, compact, None, returns))
-            .collect::<Vec<_>>(),
-    )
-    .spacing(space::XS)
-    .align_y(iced::Alignment::Center);
+            .map(|tab| tab_button(tab, compact, returns))
+            .collect(),
+        space::XS,
+    );
     widget::container(row).width(Length::Fill).clip(true).into()
 }
 
-/// A shared view tab, with an optional leading status mark. Compact tabs use
-/// caption text and the smaller inline-control height.
-pub fn view_tab<'a, Message: Clone + 'a>(
-    tab: ViewTab<'a, Message>,
-    compact: bool,
+/// One tab of a [`quiet_tab`] strip.
+pub struct QuietTab<'a, Message> {
+    /// The single-line visible name. It fades past [`QuietTab::limit`].
+    /// [`QuietTab::description`] provides the accessible name.
+    pub label: Cow<'a, str>,
+    /// How many characters of `label` the tab shows.
+    pub limit: Option<usize>,
+    /// Drawn whole after the label, which fades before it does: the number
+    /// that tells two tabs of one name apart.
+    pub suffix: Option<Cow<'a, str>>,
+    /// The accessible name and tooltip, which say what the label cannot fit.
+    pub description: Cow<'a, str>,
+    pub selected: bool,
+    pub id: Option<widget::Id>,
+    /// What choosing the tab raises. The selected tab raises it too: it stays
+    /// a focus stop, an available control and a tooltip's target, so the
+    /// keyboard and the pointer both reach what its description says about
+    /// the view it heads. Choosing it again should change nothing.
+    pub on_press: Option<Message>,
+}
+
+/// How thick the accent line under a selected [`quiet_tab`] is.
+pub const QUIET_TAB_UNDERLINE: f32 = 2.0;
+
+/// What a [`quiet_tab_with_end`] draws after its label, inside the tab.
+pub enum TabEnd<'a, Message> {
+    /// A control of the tab's own, such as Stop, [`TAB_END`] square: a
+    /// target of its own that the keyboard reaches after the tab, as a
+    /// browser tab's close button. Pass a
+    /// [`compact`](crate::ui_controls::IconButton::compact) icon button, the
+    /// size of the strip's other compact controls.
+    Control(Element<'a, Message>),
+    /// The room such a control took, left empty, so a tab whose control has
+    /// just gone keeps its width while the pointer is on its strip.
+    Room,
+}
+
+/// The side of the square a [`TabEnd`] takes: the tab's whole height, so a
+/// control at its end is as large a target as the strip's other compact
+/// controls and never makes the strip taller. Its accent line is drawn over
+/// the control's foot.
+pub const TAB_END: f32 = design::COMPACT_CONTROL_SIZE;
+
+/// A quiet tab, with an optional leading status mark: plain caption text
+/// with no surface of its own, so a strip of them reads as words rather than
+/// as a row of buttons. The selected tab is marked by an accent line along
+/// its foot and a full-strength label; the others stay muted until hovered.
+/// Every tab keeps the line's room, so selection never moves a label.
+pub fn quiet_tab<'a, Message: Clone + 'a>(
+    tab: QuietTab<'a, Message>,
     leading: Option<Element<'a, Message>>,
 ) -> Element<'a, Message> {
-    tab_button(tab, compact, leading, false)
+    quiet_tab_with_end(tab, leading, None)
+}
+
+/// A [`quiet_tab`] with a control, or the room one took, at its end. The
+/// accent line runs under both, so the control reads as part of the tab.
+pub fn quiet_tab_with_end<'a, Message: Clone + 'a>(
+    tab: QuietTab<'a, Message>,
+    leading: Option<Element<'a, Message>>,
+    end: Option<TabEnd<'a, Message>>,
+) -> Element<'a, Message> {
+    let QuietTab {
+        label,
+        limit,
+        suffix,
+        description,
+        selected,
+        id,
+        on_press,
+    } = tab;
+    let mut content = widget::row::with_capacity(3)
+        .spacing(space::XS)
+        .align_y(iced::Alignment::Center);
+    if let Some(leading) = leading {
+        content = content.push(leading);
+    }
+    content = content.push(crate::ui_controls::FadeText::control_caption(label, limit));
+    if let Some(suffix) = suffix {
+        content =
+            content.push(design::caption(suffix).wrapping(iced::widget::text::Wrapping::None));
+    }
+    let underline = widget::container(widget::Space::new())
+        .width(Length::Fill)
+        .height(QUIET_TAB_UNDERLINE)
+        .class(if selected {
+            cosmic::theme::Container::custom(|theme| widget::container::Style {
+                background: Some(iced::Background::Color(design::accent_color(theme))),
+                ..Default::default()
+            })
+        } else {
+            design::transparent()
+        });
+    let mut content: Element<'a, Message> = widget::container(content)
+        .padding([0.0, space::S])
+        .center_y(Length::Fill)
+        .into();
+    let mut control = None;
+    match end {
+        None => {}
+        // The empty room is the tab's own, so hovering it lifts the tab.
+        Some(TabEnd::Room) => {
+            content = widget::row::with_children(vec![
+                content,
+                widget::Space::new().width(TAB_END).into(),
+            ])
+            .height(Length::Fill)
+            .into();
+        }
+        Some(TabEnd::Control(end)) => {
+            // The line is drawn beneath the control, along its foot, so the
+            // whole square stays its target while the line runs on under it
+            // unbroken. (A stack would lay the line over it, but publishes
+            // nothing to assistive technology.)
+            let line = QUIET_TAB_UNDERLINE / TAB_END;
+            control = Some(
+                widget::container(end)
+                    .width(TAB_END)
+                    .height(TAB_END)
+                    .class(if selected {
+                        cosmic::theme::Container::custom(move |theme| {
+                            let accent = design::accent_color(theme);
+                            widget::container::Style {
+                                // Upward from the foot: the line, then clear.
+                                background: Some(iced::Background::Gradient(
+                                    iced::Gradient::Linear(
+                                        iced::gradient::Linear::new(iced::Radians(0.0))
+                                            .add_stop(0.0, accent)
+                                            .add_stop(line, accent)
+                                            .add_stop(
+                                                line + f32::EPSILON.sqrt(),
+                                                iced::Color::TRANSPARENT,
+                                            )
+                                            .add_stop(1.0, iced::Color::TRANSPARENT),
+                                    ),
+                                )),
+                                ..Default::default()
+                            }
+                        })
+                    } else {
+                        design::transparent()
+                    })
+                    .into(),
+            );
+        }
+    }
+    let body = widget::column::with_children(vec![content, underline.into()]);
+    let mut button = widget::button::custom(body)
+        .class(quiet_tab_style(selected))
+        .name(description.clone())
+        .selected(selected)
+        .padding(0)
+        .height(view_tab_height(true))
+        .on_press_maybe(on_press);
+    if let Some(id) = id {
+        button = button.id(id);
+    }
+    let tab = tooltip(crate::interaction::hover(button), description);
+    match control {
+        None => tab,
+        // Beside the tab's button rather than inside it, so each is a
+        // target, a focus stop and an accessible control of its own.
+        Some(control) => widget::row::with_children(vec![tab, control])
+            .align_y(iced::Alignment::Start)
+            .into(),
+    }
+}
+
+/// A quiet tab has no surface until it is hovered or pressed, and the
+/// selected one none at all: its accent line says it is the one shown.
+/// Keyboard focus rings a tab inside its bounds, as a view tab does.
+fn quiet_tab_style(selected: bool) -> cosmic::theme::Button {
+    let appearance = move |focused: bool, theme: &cosmic::Theme| widget::button::Style {
+        text_color: Some(if selected {
+            theme.current_container().component.on.into()
+        } else {
+            design::muted_color(theme)
+        }),
+        border_width: if focused { design::BORDER_WIDTH } else { 0.0 },
+        border_color: if focused {
+            design::accent_color(theme)
+        } else {
+            iced::Color::TRANSPARENT
+        },
+        ..design::button_style()
+    };
+    cosmic::theme::Button::Custom {
+        active: Box::new(appearance),
+        disabled: Box::new(move |theme| appearance(false, theme)),
+        hovered: Box::new(move |focused, theme| widget::button::Style {
+            background: (!selected).then(|| iced::Background::Color(hover_fill(theme))),
+            text_color: Some(theme.current_container().component.on.into()),
+            ..appearance(focused, theme)
+        }),
+        // Pressing the selected tab chooses nothing, so it does not give way.
+        pressed: Box::new(move |focused, theme| widget::button::Style {
+            background: (!selected).then(|| {
+                iced::Background::Color(theme.current_container().component.pressed.into())
+            }),
+            text_color: Some(theme.current_container().component.on.into()),
+            ..appearance(focused, theme)
+        }),
+    }
 }
 
 /// A view tab; `returns` keeps a selected tab's press message.
 fn tab_button<'a, Message: Clone + 'a>(
     tab: ViewTab<'a, Message>,
     compact: bool,
-    leading: Option<Element<'a, Message>>,
     returns: bool,
 ) -> Element<'a, Message> {
     let ViewTab {
@@ -102,12 +298,9 @@ fn tab_button<'a, Message: Clone + 'a>(
         id,
         on_press,
     } = tab;
-    let mut content = widget::row::with_capacity(3)
+    let mut content = widget::row::with_capacity(2)
         .spacing(space::S)
         .align_y(iced::Alignment::Center);
-    if let Some(leading) = leading {
-        content = content.push(leading);
-    }
     let label = if compact {
         design::caption(label)
     } else {
@@ -221,26 +414,175 @@ mod tests {
             }
         }
     }
+    #[test]
+    fn a_quiet_tab_has_no_surface_and_only_hover_lifts_an_unselected_one() {
+        for theme in [cosmic::Theme::dark(), cosmic::Theme::light()] {
+            for selected in [false, true] {
+                let cosmic::theme::Button::Custom {
+                    active, hovered, ..
+                } = quiet_tab_style(selected)
+                else {
+                    panic!("a custom style");
+                };
+                assert_eq!(active(false, &theme).background, None);
+                assert_eq!(
+                    active(true, &theme).background,
+                    None,
+                    "focus is not selection"
+                );
+                assert!(
+                    active(true, &theme).border_width > 0.0,
+                    "focus rings the tab"
+                );
+                assert_eq!(
+                    hovered(false, &theme).background.is_some(),
+                    !selected,
+                    "only a peer lifts under the pointer"
+                );
+            }
+        }
+    }
+
+    /// The accent line is the selected tab's only mark, and every tab keeps
+    /// its room, so choosing a tab moves no label.
+    #[test]
+    fn selecting_a_quiet_tab_does_not_resize_it() {
+        use cosmic::iced::Size;
+        use cosmic::iced::advanced::{layout, widget::Tree};
+        let renderer = headless_renderer();
+        let sizes: Vec<_> = [false, true]
+            .into_iter()
+            .map(|selected| {
+                let mut tab: Element<'_, ()> = quiet_tab(
+                    QuietTab {
+                        label: "Main".into(),
+                        limit: None,
+                        suffix: None,
+                        description: "Main conversation".into(),
+                        selected,
+                        id: None,
+                        on_press: Some(()),
+                    },
+                    None,
+                );
+                let mut tree = Tree::new(tab.as_widget());
+                let node = tab.as_widget_mut().layout(
+                    &mut tree,
+                    &renderer,
+                    &layout::Limits::new(Size::ZERO, Size::new(400.0, 80.0)),
+                );
+                node.size()
+            })
+            .collect();
+        assert_eq!(sizes[0], sizes[1]);
+        assert_eq!(sizes[0].height, design::COMPACT_CONTROL_SIZE);
+    }
+
+    /// A control at a tab's end never makes the strip taller, and the room
+    /// it leaves when it goes is as wide as it was, so a strip held still
+    /// under the pointer keeps every tab after it in place.
+    #[test]
+    fn a_tab_end_keeps_the_tabs_height_and_its_room_keeps_its_width() {
+        use cosmic::iced::Size;
+        use cosmic::iced::advanced::{layout, widget::Tree};
+        let renderer = headless_renderer();
+        let size = |end: Option<TabEnd<'static, ()>>| {
+            let mut tab: Element<'_, ()> = quiet_tab_with_end(
+                QuietTab {
+                    label: "Worker".into(),
+                    limit: Some(24),
+                    suffix: None,
+                    description: "Worker · Working".into(),
+                    selected: true,
+                    id: None,
+                    on_press: Some(()),
+                },
+                None,
+                end,
+            );
+            let mut tree = Tree::new(tab.as_widget());
+            tab.as_widget_mut()
+                .layout(
+                    &mut tree,
+                    &renderer,
+                    &layout::Limits::new(Size::ZERO, Size::new(400.0, 80.0)),
+                )
+                .size()
+        };
+        let plain = size(None);
+        let control = size(Some(TabEnd::Control(
+            crate::ui_controls::icon_button(crate::ui_controls::Icon::Stop, "Stop Worker")
+                .compact()
+                .on_press(())
+                .into(),
+        )));
+        let room = size(Some(TabEnd::Room));
+        assert_eq!(plain.height, design::COMPACT_CONTROL_SIZE);
+        assert_eq!(control.height, plain.height);
+        assert_eq!(room.height, plain.height);
+        assert_eq!(control.width, plain.width + TAB_END);
+        assert_eq!(room.width, control.width);
+    }
+
+    #[test]
+    fn a_task_named_tab_exposes_only_its_existing_accessible_description() {
+        use cosmic::iced::Size;
+        use cosmic::iced::advanced::{Layout, layout, mouse, widget::Tree};
+
+        let task = "Review the evidence used to approve this release. ".repeat(512);
+        let description =
+            "Review the evidence used to approve this release… · Working · Codex subagent";
+        let mut tab: Element<'_, ()> = quiet_tab(
+            QuietTab {
+                label: task.as_str().into(),
+                limit: Some(24),
+                suffix: None,
+                description: description.into(),
+                selected: false,
+                id: None,
+                on_press: Some(()),
+            },
+            None,
+        );
+        let renderer = headless_renderer();
+        let mut tree = Tree::new(tab.as_widget());
+        let node = tab.as_widget_mut().layout(
+            &mut tree,
+            &renderer,
+            &layout::Limits::new(Size::ZERO, Size::new(400.0, 80.0)),
+        );
+        let accessible =
+            tab.as_widget()
+                .a11y_nodes(Layout::new(&node), &tree, mouse::Cursor::Unavailable);
+        let labels = accessible
+            .root()
+            .iter()
+            .chain(accessible.children())
+            .filter_map(|node| node.node().label())
+            .collect::<Vec<_>>();
+        assert_eq!(labels, [description]);
+    }
+
     use crate::ui_controls::{accessibility_probe::headless_renderer, activity_spinner};
 
     #[test]
-    fn compact_status_tabs_select_only_an_inactive_view() {
+    fn the_selected_quiet_tab_stays_a_control_and_a_focus_stop() {
         use cosmic::iced::advanced::{Layout, Shell, clipboard, layout, mouse, widget::Tree};
         use cosmic::iced::{Event, Point, Rectangle, Size};
 
         let renderer = headless_renderer();
         let viewport = Rectangle::new(Point::ORIGIN, Size::new(400.0, 80.0));
         for selected in [false, true] {
-            let mut tab = view_tab(
-                ViewTab {
+            let mut tab = quiet_tab(
+                QuietTab {
                     label: "Worker".into(),
+                    limit: Some(24),
+                    suffix: None,
                     description: "Worker · Running".into(),
-                    count: None,
                     selected,
                     id: None,
                     on_press: Some(()),
                 },
-                true,
                 Some(activity_spinner(12.0, design::accent_color)),
             );
             let mut tree = Tree::new(tab.as_widget());
@@ -251,6 +593,31 @@ mod tests {
             );
             assert_eq!(node.size().height, design::COMPACT_CONTROL_SIZE);
             let cursor = mouse::Cursor::Available(node.bounds().center());
+            // The selected tab heads the view it shows, so it stays a focus
+            // stop and an available control: its tooltip and accessible
+            // name are how the keyboard and the pointer reach the rest of
+            // what it says.
+            struct Stops(usize);
+            impl cosmic::iced::advanced::widget::Operation for Stops {
+                fn traverse(
+                    &mut self,
+                    visit: &mut dyn FnMut(&mut dyn cosmic::iced::advanced::widget::Operation),
+                ) {
+                    visit(self);
+                }
+                fn focusable(
+                    &mut self,
+                    _: Option<&cosmic::iced::advanced::widget::Id>,
+                    _: Rectangle,
+                    state: &mut dyn cosmic::iced::advanced::widget::operation::Focusable,
+                ) {
+                    self.0 += usize::from(state.is_focus_stop());
+                }
+            }
+            let mut stops = Stops(0);
+            tab.as_widget_mut()
+                .operate(&mut tree, Layout::new(&node), &renderer, &mut stops);
+            assert_eq!(stops.0, 1, "selected: {selected}");
             let mut messages = Vec::new();
             for event in [
                 mouse::Event::ButtonPressed(mouse::Button::Left),
@@ -267,7 +634,8 @@ mod tests {
                     &viewport,
                 );
             }
-            assert_eq!(messages.len(), usize::from(!selected));
+            // Its press is the caller's, which changes nothing for it.
+            assert_eq!(messages.len(), 1, "selected: {selected}");
         }
     }
 }

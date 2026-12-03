@@ -17,9 +17,310 @@ pub(in crate::host) struct Startup {
     pub(super) source: Session,
     pub(super) requested: Session,
     pub(super) context: Arc<chat::protocol::ExecutionContext>,
+    /// A failed in-process startup needs teardown before any holder adoption.
+    pub(super) local: bool,
+    /// Its transport launches a Codex app-server on the pane's own listener.
+    pub(super) owned_codex: Option<OwnedCodexStartup>,
     /// An initial named resume failed after installation. Only this exact
     /// attachment may finish its normal semantic close before a retry starts.
     pub(super) failed_close: Option<super::CloseTarget>,
+}
+
+#[derive(Clone)]
+pub(super) struct OwnedCodexStartup {
+    /// The thread lock in the effective account home selected at launch.
+    pub(super) writer_lock: Option<std::path::PathBuf>,
+}
+
+pub(super) struct ClosedStartup {
+    pub(super) startup: Startup,
+    pub(super) outcome: chat::protocol::LaunchOutcome,
+}
+
+impl Startup {
+    pub(in crate::host) fn working_directory(&self) -> &std::path::Path {
+        &self.source.launch.recipe.working_directory
+    }
+
+    pub(in crate::host) fn local_source(&self) -> Option<&Session> {
+        self.local.then_some(&self.source)
+    }
+
+    pub(super) fn matches(&self, source: &Session) -> bool {
+        &self.source == source || &self.requested == source
+    }
+
+    pub(super) fn same_launch(&self, other: &Self) -> bool {
+        self.source == other.source && Arc::ptr_eq(&self.context, &other.context)
+    }
+
+    pub(in crate::host) fn matches_owner(
+        &self,
+        source: &Session,
+        context: &Arc<chat::protocol::ExecutionContext>,
+    ) -> bool {
+        &self.source == source && Arc::ptr_eq(&self.context, context)
+    }
+
+    fn owns_exit(&self, state: &HostState) -> bool {
+        !self.local
+            && state.ordinary_exit_cleanup_pending()
+            && state
+                .native_actor_startups
+                .get(&self.source.id)
+                .is_some_and(|current| current.matches_owner(&self.source, &self.context))
+    }
+}
+
+pub(super) fn local_startup_conflicts(
+    state: &HostState,
+    source: &Session,
+    retrying: Option<&Startup>,
+) -> bool {
+    state.native_actor_startups.values().any(|pending| {
+        pending.local
+            && (pending.source.id == source.id
+                || same_conversation(&pending.source.launch, &source.launch))
+            && retrying.is_none_or(|retrying| !pending.same_launch(retrying))
+    })
+}
+
+pub(in crate::host) fn cancel_startups_for_exit(state: &HostState) {
+    for pending in state
+        .native_actor_startups
+        .values()
+        .filter(|pending| !pending.local)
+    {
+        pending.context.request_startup_cancel();
+    }
+}
+
+#[cfg(all(test, target_os = "linux"))]
+pub(in crate::host) mod startup_install_fixture {
+    use super::TerminalId;
+    use std::sync::{Mutex, mpsc};
+
+    type Gate = (TerminalId, mpsc::SyncSender<()>, mpsc::Receiver<()>);
+    static PAUSE: Mutex<Option<Gate>> = Mutex::new(None);
+
+    pub(in crate::host) fn arm(id: TerminalId) -> (mpsc::Receiver<()>, mpsc::SyncSender<()>) {
+        let (arrived, waiting) = mpsc::sync_channel(1);
+        let (release, resumed) = mpsc::sync_channel(1);
+        let mut pause = PAUSE.lock().unwrap();
+        assert!(pause.is_none());
+        *pause = Some((id, arrived, resumed));
+        (waiting, release)
+    }
+
+    pub(super) fn pause_before_commit(id: TerminalId) {
+        let mut pause = PAUSE.lock().unwrap();
+        if pause
+            .as_ref()
+            .is_some_and(|(expected, _, _)| *expected == id)
+        {
+            let (_, arrived, resumed) = pause.take().unwrap();
+            drop(pause);
+            arrived.send(()).unwrap();
+            resumed
+                .recv_timeout(crate::test_timing::EVENTUALLY)
+                .unwrap();
+        }
+    }
+}
+
+/// A retained helper has its own sole waiter rather than an exit-drain
+/// ticket. Leave its exact registration in place until that waiter proves
+/// teardown or the installed host record takes custody.
+pub(in crate::host) fn startups_settled_for_exit(state: &HostState) -> bool {
+    state
+        .native_actor_startups
+        .values()
+        .all(|pending| pending.local)
+}
+
+/// Runs outside the accept loop after the admitted readers have returned.
+/// Keep an installed actor on the semantic path across retries, including
+/// when its helper reaps before the last Registry write succeeds.
+pub(in crate::host) fn settle_startups_for_exit(host: &SharedHost) {
+    let mut pending = {
+        let state = host.lock().unwrap_or_else(|p| p.into_inner());
+        state
+            .native_actor_startups
+            .values()
+            .filter(|startup| !startup.local)
+            .cloned()
+            .map(|startup| (startup, ExitStartup::Waiting))
+            .collect::<Vec<_>>()
+    };
+    let mut wait = Duration::from_millis(25);
+    while !pending.is_empty() {
+        pending.retain_mut(|(startup, phase)| {
+            match settle_startup_for_exit(host, startup, phase) {
+                Ok(settled) => !settled,
+                Err(error) => {
+                    tracing::warn!(%error, "Retaining original native startup during daemon exit");
+                    true
+                }
+            }
+        });
+        if !pending.is_empty() {
+            thread::sleep(wait);
+            wait = (wait * 2).min(Duration::from_secs(2));
+        }
+    }
+}
+
+enum ExitStartup {
+    Waiting,
+    Semantic(Box<(chat::runtime::ActorIdentity, Session)>),
+    Retired,
+}
+
+fn settle_startup_for_exit(
+    host: &SharedHost,
+    startup: &Startup,
+    phase: &mut ExitStartup,
+) -> Result<bool, String> {
+    let (proof, managed) = {
+        let state = host.lock().unwrap_or_else(|p| p.into_inner());
+        if !startup.owns_exit(&state) {
+            return Ok(true);
+        }
+        if state.chat_spawning.contains_key(&startup.requested.id)
+            || state.chat_spawning.contains_key(&startup.source.id)
+        {
+            return Ok(false);
+        }
+        let managed = state
+            .execution_startups
+            .iter()
+            .find_map(|(agent, (source, context))| {
+                (Arc::ptr_eq(context, &startup.context) && source.id() == startup.requested.id)
+                    .then(|| (*agent, source.clone()))
+            });
+        (state.proof().clone(), managed)
+    };
+
+    startup.context.request_startup_cancel();
+    if matches!(phase, ExitStartup::Waiting)
+        && let Some(identity) = startup.context.retained_startup_identity()
+        && !clear_uninstalled_startup(host, &startup.context)?
+    {
+        let committed = startup.context.startup_needs_semantic_cleanup();
+        let Some(source) = installed_source_for_exit(host, startup, &identity, &proof, committed)?
+        else {
+            return Ok(false);
+        };
+        *phase = ExitStartup::Semantic(Box::new((identity, source)));
+    }
+    if let ExitStartup::Semantic(target) = phase {
+        let (identity, source) = target.as_ref();
+        close_with_target_inner(
+            host,
+            source,
+            Some(identity.record.clone()),
+            CloseAuthority::Shutdown(startup, identity),
+            None,
+            Ending::Stopped,
+            super::super::agent_execution::detached_work_on_startup_close(
+                host,
+                source.id,
+                managed.as_ref(),
+            ),
+        )?;
+        *phase = ExitStartup::Retired;
+    }
+    let settled = if matches!(phase, ExitStartup::Retired) {
+        startup.context.startup_reaped()
+    } else {
+        startup.context.settle_cancelled_startup(false)
+    };
+    if !settled {
+        return Ok(false);
+    }
+    if let Some((agent, source)) = &managed {
+        super::super::agent_execution::registry(host)?
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .clear_quiescent_agent_launch(*agent, source)?;
+    }
+    let mut state = host.lock().unwrap_or_else(|p| p.into_inner());
+    if startup.owns_exit(&state) {
+        if let Some((agent, _)) = managed {
+            state.execution_startups.remove(&agent);
+        }
+        state.native_actor_startups.remove(&startup.source.id);
+        state.inventory_changed();
+    }
+    Ok(true)
+}
+
+fn clear_uninstalled_startup(
+    host: &SharedHost,
+    context: &chat::protocol::ExecutionContext,
+) -> Result<bool, String> {
+    if !context.startup_ended_uninstalled() {
+        return Ok(false);
+    }
+    let Some(source) = context.startup_census_source() else {
+        return Ok(true);
+    };
+    let identity = context
+        .retained_startup_identity()
+        .ok_or("Retained startup exit lost its exact helper identity")?;
+    super::super::agent_execution::registry(host)?
+        .lock()
+        .unwrap_or_else(|p| p.into_inner())
+        .forget_uninstalled_native_actor(&identity, &source)?;
+    Ok(true)
+}
+
+pub(in crate::host) fn reconcile_startup_cleanup(
+    host: &SharedHost,
+    context: &chat::protocol::ExecutionContext,
+) -> Result<chat::protocol::LaunchOutcome, String> {
+    let outcome = context.reconcile_cleanup()?;
+    clear_uninstalled_startup(host, context)?;
+    Ok(outcome)
+}
+
+fn installed_source_for_exit(
+    host: &SharedHost,
+    startup: &Startup,
+    identity: &chat::runtime::ActorIdentity,
+    proof: &HostSessionProof,
+    committed: bool,
+) -> Result<Option<Session>, String> {
+    let (source, lineage) = match Handle::inspect_remote(&identity.record, proof.clone()) {
+        Ok(observation) if &observation.identity == identity && observation.state.installed => {
+            (observation.source, observation.previous_sources)
+        }
+        Ok(observation) if &observation.identity == identity && !committed => return Ok(None),
+        Ok(_) => return Err("Native shutdown cleanup lost its original retained actor".into()),
+        Err(_) if !committed && !startup.context.startup_reaped() => {
+            // A still-private helper can leave on EOF while we inspect it.
+            return Ok(None);
+        }
+        Err(error) => match Handle::inspect_retained_retirement(&identity.record, proof)? {
+            RetirementInspection::Verified(retired) if &retired.receipt().identity == identity => (
+                retired.receipt().source.clone(),
+                retired.receipt().previous_sources.clone(),
+            ),
+            _ => return Err(error),
+        },
+    };
+    if source != startup.source && !lineage.contains(&startup.source) {
+        return Err("Native shutdown cleanup lost its original retained source".into());
+    }
+    let state = host.lock().unwrap_or_else(|p| p.into_inner());
+    // A named start may have published its record before confirmation. Its
+    // record is already authenticated for the semantic cleanup path.
+    let source = state
+        .chats
+        .get(&source.id)
+        .filter(|record| record.handle.actor_identity().as_ref() == Some(identity))
+        .map_or(source, |record| record.session.clone());
+    Ok(Some(source))
 }
 
 /// Unit-only HostState fixtures intentionally exercise local transports without
@@ -1162,48 +1463,108 @@ pub(super) fn forget_startup(
 
 #[cfg(test)]
 pub(super) fn reconcile_startup(host: &SharedHost, source: &Session) -> Result<bool, String> {
-    reconcile_startup_for_start(host, source).map_err(|failure| failure.to_string())
+    reconcile_startup_for_start(host, source)
+        .map(|reconciled| !matches!(reconciled, ReconciledStartup::Absent))
+        .map_err(|failure| failure.to_string())
+}
+
+pub(super) enum ReconciledStartup {
+    Absent,
+    Released,
+    Retained(Box<Startup>),
 }
 
 pub(super) fn reconcile_startup_for_start(
     host: &SharedHost,
     source: &Session,
-) -> Result<bool, chat::protocol::SetupError> {
-    use chat::protocol::SetupError;
+) -> Result<ReconciledStartup, chat::protocol::SetupError> {
     if prepare_failed_start_for_start(host, source)?.is_some() {
-        return Ok(true);
+        return Ok(ReconciledStartup::Released);
     }
-    let pending = {
-        let state = host.lock().unwrap_or_else(|p| p.into_inner());
+    use chat::protocol::SetupError;
+    let (pending, _cleanup) = {
+        let mut state = host.lock().unwrap_or_else(|p| p.into_inner());
         let Some(pending) = state.native_actor_startups.get(&source.id) else {
-            return Ok(false);
+            return Ok(ReconciledStartup::Absent);
         };
-        if &pending.source != source && &pending.requested != source {
+        if !pending.matches(source) {
             return Err(SetupError::Invalid(
                 "The retained startup belongs to another exact descriptor".into(),
             ));
         }
-        if state.chats.contains_key(&source.id) || state.chat_spawning.contains_key(&source.id) {
+        if state.chat_spawning.contains_key(&source.id)
+            || state
+                .chats
+                .get(&source.id)
+                .is_some_and(|record| !pending.local || record.handle.owns_work())
+        {
             return Err(SetupError::Unavailable(
                 "The exact retained startup is still transitioning".into(),
             ));
         }
-        (pending.source.clone(), pending.context.clone())
+        let pending = pending.clone();
+        // Hold the same fence as Close while proving and releasing the failed
+        // startup. A concurrent Close must keep its receipt through retirement.
+        let cleanup = super::capacity::Reservation::closing(host, &mut state, &pending.source)
+            .map_err(|error| SetupError::Unavailable(error.message))?;
+        (pending, cleanup)
     };
-    match pending
-        .1
-        .reconcile_cleanup()
-        .map_err(SetupError::Unavailable)?
-    {
-        chat::protocol::LaunchOutcome::NoProvider
-        | chat::protocol::LaunchOutcome::TeardownProved => {
-            forget_startup(host, &pending.0, &pending.1);
-            Ok(true)
+    let outcome = prove_startup_cleanup(host, &pending.context).map_err(SetupError::Unavailable)?;
+    if pending.owned_codex.is_some() && outcome == chat::protocol::LaunchOutcome::TeardownProved {
+        // The original receipt may already be consumed. Leave its proof
+        // available to Close until Retry actually publishes a replacement.
+        return Ok(ReconciledStartup::Retained(Box::new(pending)));
+    }
+    forget_startup(host, &pending.source, &pending.context);
+    Ok(ReconciledStartup::Released)
+}
+
+pub(in crate::host) fn has_local_startup(host: &SharedHost, id: TerminalId) -> bool {
+    host.lock()
+        .unwrap_or_else(|p| p.into_inner())
+        .native_actor_startups
+        .get(&id)
+        .is_some_and(|startup| startup.local)
+}
+
+/// The caller holds the exact close reservation. Retain the receipt until
+/// its durable retirement commits, including when that commit needs a retry.
+pub(super) fn prove_local_startup_closed(
+    host: &SharedHost,
+    source: &Session,
+    named: &Session,
+) -> Result<Option<ClosedStartup>, String> {
+    let pending = host
+        .lock()
+        .unwrap_or_else(|p| p.into_inner())
+        .native_actor_startups
+        .get(&source.id)
+        .filter(|startup| startup.local)
+        .cloned();
+    if let Some(pending) = pending {
+        if !pending.matches(source) && !pending.matches(named) {
+            return Err("The retained startup belongs to another exact descriptor".into());
         }
-        chat::protocol::LaunchOutcome::Uncertain => Err(SetupError::Unavailable(
+        let outcome = prove_startup_cleanup(host, &pending.context)?;
+        return Ok(Some(ClosedStartup {
+            startup: pending,
+            outcome,
+        }));
+    }
+    Ok(None)
+}
+
+fn prove_startup_cleanup(
+    host: &SharedHost,
+    context: &chat::protocol::ExecutionContext,
+) -> Result<chat::protocol::LaunchOutcome, String> {
+    match reconcile_startup_cleanup(host, context)? {
+        outcome @ (chat::protocol::LaunchOutcome::NoProvider
+        | chat::protocol::LaunchOutcome::TeardownProved) => Ok(outcome),
+        chat::protocol::LaunchOutcome::Uncertain => Err(
             "The exact retained startup has not proved cleanup; no second provider was started"
                 .into(),
-        )),
+        ),
     }
 }
 
@@ -1319,6 +1680,8 @@ mod startup_retryability_tests {
                 source: source.clone(),
                 requested: source.clone(),
                 context: context.clone(),
+                local: false,
+                owned_codex: None,
                 failed_close: None,
             },
         );
@@ -1352,7 +1715,10 @@ mod startup_retryability_tests {
             &context,
         ));
         host.lock().unwrap().chat_spawning.remove(&source.id);
-        assert!(reconcile_startup_for_start(&host, &source).unwrap());
+        assert!(matches!(
+            reconcile_startup_for_start(&host, &source).unwrap(),
+            ReconciledStartup::Released
+        ));
         assert!(host.lock().unwrap().native_actor_startups.is_empty());
         assert!(host.lock().unwrap().chats.is_empty());
     }
@@ -1379,7 +1745,10 @@ mod startup_retryability_tests {
             assert!(host.lock().unwrap().chats.is_empty());
         }
         cleanup.mode.store(2, Ordering::SeqCst);
-        assert!(reconcile_startup_for_start(&host, &source).unwrap());
+        assert!(matches!(
+            reconcile_startup_for_start(&host, &source).unwrap(),
+            ReconciledStartup::Released
+        ));
         assert_eq!(cleanup.calls.load(Ordering::SeqCst), 3);
         assert!(host.lock().unwrap().native_actor_startups.is_empty());
         assert_eq!(context.outcome(), LaunchOutcome::TeardownProved);
@@ -1700,6 +2069,12 @@ fn enroll_pending_for_start(
     installed: bool,
 ) -> Result<(), chat::protocol::SetupError> {
     use chat::protocol::SetupError;
+    let startup = host
+        .lock()
+        .unwrap_or_else(|p| p.into_inner())
+        .native_actor_startups
+        .get(&issued.id)
+        .map(|pending| pending.context.clone());
     let registry =
         super::super::agent_execution::registry(host).map_err(SetupError::Unavailable)?;
     let mut registry = registry.lock().unwrap_or_else(|p| p.into_inner());
@@ -1720,16 +2095,72 @@ fn enroll_pending_for_start(
         }
         issued
     };
+    if let Some(startup) = startup {
+        startup.remember_startup_census(identity, source.clone());
+    }
     registry
         .register_pending_native_actor_ownership(identity.instance, &identity.record, source, scope)
         .map_err(SetupError::Unavailable)
 }
 
+/// A live installed helper already has a complete durable registration. Read
+/// that exact registration while writers reopen. An unpublished or retired
+/// helper still needs the regular custody path before acquiring input.
+#[cfg(target_os = "linux")]
+fn verify_workspace_reopening_adoption(
+    identity: &chat::runtime::ActorIdentity,
+    issued: &Session,
+    aliases: &[Session],
+    scope: Result<&crate::account::scope::LaunchAccountScope, &str>,
+) -> Result<(), chat::protocol::SetupError> {
+    use chat::protocol::SetupError;
+    super::super::model::Registry::read_reopening_workspace(|registry| {
+        let registered = registry
+            .native_actor_ownership(identity.instance)?
+            .filter(|registered| {
+                !registered.is_pending()
+                    && registered.owner() == &identity.record
+                    && (registered.source() == issued || aliases.contains(registered.source()))
+                    && registered.scope() == scope
+            })
+            .ok_or("The live helper lacks its exact installed workspace ownership")?;
+        if registry
+            .native_actor_retirement(registered.actor())?
+            .is_some()
+        {
+            return Err("A retired helper cannot accept input during workspace recovery".into());
+        }
+        if let Ok(scope) = scope {
+            scope.revalidate()?;
+        }
+        Ok(())
+    })
+    .map_err(SetupError::Unavailable)
+}
+
 #[derive(Clone, Copy)]
 pub(super) enum Publication<'a> {
     Install,
+    UpgradeRestart,
+    TerminalHandoff,
     Console(&'a crate::host::model::console_relaunch::ConsoleRelaunch),
+    #[cfg(target_os = "linux")]
+    WorkspaceReopening,
     Close,
+}
+
+impl Publication<'_> {
+    fn workspace_reopening(self) -> bool {
+        #[cfg(target_os = "linux")]
+        {
+            matches!(self, Self::WorkspaceReopening)
+        }
+        #[cfg(not(target_os = "linux"))]
+        {
+            let _ = self;
+            false
+        }
+    }
 }
 
 #[cfg(test)]
@@ -1803,17 +2234,32 @@ pub(super) fn publish_authenticated_source_for_start(
         if inspection.identity != identity {
             return Err("Pending publication changed its exact authenticated actor".into());
         }
-        enroll_pending_for_start(
-            host,
-            &inspection.identity,
-            &inspection.source,
-            &inspection.previous_sources,
-            inspection
-                .launch_account_scope
-                .as_ref()
-                .map_err(String::as_str),
-            inspection.state.installed,
-        )?;
+        if publication.workspace_reopening() {
+            if !inspection.state.installed
+                || !inspection.state.owns_work
+                || inspection.state.completed
+                || inspection.state.close.closing
+                || inspection.state.close.exited
+            {
+                return Err(
+                    "The exact live helper changed before workspace recovery adoption".into(),
+                );
+            }
+        } else {
+            enroll_pending_for_start(
+                host,
+                &inspection.identity,
+                &inspection.source,
+                &inspection.previous_sources,
+                inspection
+                    .launch_account_scope
+                    .as_ref()
+                    .map_err(String::as_str),
+                inspection.state.installed,
+            )?;
+            #[cfg(all(test, target_os = "linux"))]
+            startup_install_fixture::pause_before_commit(source.id);
+        }
         handle
             .commit_native_installation()
             .map_err(SetupError::Unavailable)?;
@@ -1834,13 +2280,16 @@ pub(super) fn publish_authenticated_source_for_start(
     if matches!(publication, Publication::Console(_)) {
         super::console_relaunch::checkpoint("pair").map_err(SetupError::Unavailable)?;
     }
-    if install {
+    if install && !publication.workspace_reopening() {
         let registry =
             super::super::agent_execution::registry(host).map_err(SetupError::Unavailable)?;
         let successor = crate::agent_execution::HostedSession::Chat(source.clone());
         let adopted = {
             let mut registry = registry.lock().unwrap_or_else(|p| p.into_inner());
             match publication {
+                // The checkpoint owns agent lineage. Bind it only once the
+                // replacement confirms its thread and restore keeps the actor.
+                Publication::UpgradeRestart | Publication::TerminalHandoff => false,
                 Publication::Console(intent) => registry
                     .adopt_authenticated_console_session(retained, &successor, intent)
                     .map_err(SetupError::Unavailable)?,
@@ -1849,8 +2298,7 @@ pub(super) fn publish_authenticated_source_for_start(
                     .map_err(SetupError::Unavailable)?,
             }
         };
-        // Promotion follows the exact helper ACK and Registry transaction and
-        // precedes any ordinary HOST input record becoming visible.
+        // Census promotion follows the exact helper ACK and precedes input.
         register_ownership(host, handle, &source).map_err(SetupError::Unavailable)?;
         // The agent's record, and possibly its pane, now name the registered
         // successor; watching windows learn it from the edge.
@@ -1900,13 +2348,17 @@ pub(in crate::host) fn finish_interrupted_exit(
     host: &SharedHost,
     owner: &crate::daemon::holder_registry::Record,
 ) -> Result<bool, String> {
-    finish_interrupted_exit_for_start(host, owner, None).map_err(|failure| failure.to_string())
+    finish_interrupted_exit_for_start(host, owner, None, None)
+        .map_err(|failure| failure.to_string())
 }
 
+/// `attached` is the cleanup-only attachment an earlier attempt left for
+/// this exact owner, which this attempt reuses rather than replaces.
 fn finish_interrupted_exit_for_start(
     host: &SharedHost,
     owner: &crate::daemon::holder_registry::Record,
     requested: Option<&Session>,
+    attached: Option<&super::CloseTarget>,
 ) -> Result<bool, chat::protocol::SetupError> {
     use chat::protocol::SetupError;
     let proof = host
@@ -1941,7 +2393,7 @@ fn finish_interrupted_exit_for_start(
         host,
         &inspection.source,
         Some(owner.clone()),
-        None,
+        attached,
         None,
         Ending::Stopped,
         restart_close_scope(host, inspection.source.id),
@@ -1950,29 +2402,44 @@ fn finish_interrupted_exit_for_start(
     Ok(true)
 }
 
-/// [`finish_interrupted_exit`] for the helper that owns `session`, when no
-/// attachment holds it, for an owner startup discovery did not finish.
+/// [`finish_interrupted_exit`] for the helper that owns `session`, for an
+/// owner startup discovery did not finish. That includes one whose finish
+/// failed after attaching it for cleanup, as when the paired console's close
+/// timed out: the closed owner it left must not stand in for the
+/// conversation, so the pane's resume retries the finish.
 pub(in crate::host) fn finish_interrupted_exit_of_for_start(
     host: &SharedHost,
     session: &Session,
 ) -> Result<bool, chat::protocol::SetupError> {
     use crate::daemon::holder_registry::{self as registry, Kind};
     use chat::protocol::SetupError;
-    if session.launch.provider != Provider::Claude
-        || host
-            .lock()
-            .unwrap_or_else(|p| p.into_inner())
-            .chats
-            .contains_key(&session.id)
-    {
+    if session.launch.provider != Provider::Claude {
         return Ok(false);
+    }
+    let attached = {
+        let state = host.lock().unwrap_or_else(|p| p.into_inner());
+        match state.chats.get(&session.id) {
+            None => None,
+            // Only a cleanup-only attachment whose provider has exited; a
+            // usable one is the conversation itself.
+            Some(record) if record.handle.is_close_only() && record.handle.is_completed() => {
+                let Some(identity) = record.handle.actor_identity() else {
+                    return Ok(false);
+                };
+                Some((identity.record, super::CloseTarget::from_record(record)))
+            }
+            Some(_) => return Ok(false),
+        }
+    };
+    if let Some((owner, target)) = attached {
+        return finish_interrupted_exit_for_start(host, &owner, Some(session), Some(&target));
     }
     let directory = registry::directory(Kind::Native).map_err(SetupError::Unavailable)?;
     match registry::recovery_candidate(&registry::socket(&directory, session.id), Kind::Native)
         .map_err(SetupError::Unavailable)?
     {
         Some(owner) if Handle::is_remote_record(&owner) => {
-            finish_interrupted_exit_for_start(host, &owner, Some(session))
+            finish_interrupted_exit_for_start(host, &owner, Some(session), None)
         }
         _ => Ok(false),
     }
@@ -2257,7 +2724,7 @@ fn restore_actor_for_start(
         proof,
         owner.clone(),
         publish_snapshot,
-        replacing,
+        replacing.map_or(CloseAuthority::Source, CloseAuthority::Attachment),
     );
     if let Err(error) = &result {
         let console = publish_snapshot
@@ -2272,19 +2739,34 @@ fn restore_actor_for_start(
                         .and_then(crate::agent_execution::console_agent)
                         .is_some()
             });
-        let pending = super::super::agent_execution::registry(host)
-            .and_then(|registry| {
-                registry
-                    .lock()
-                    .unwrap_or_else(|p| p.into_inner())
-                    .has_console_relaunch(requested.id)
-            })
-            .unwrap_or(true);
+        let pending = pending_console_relaunch(host, client, requested.id);
         if publish_snapshot && (console || pending) {
             host.lock().unwrap_or_else(|p| p.into_inner()).retain_startup_recovery(format!("The retained agent's console could not reconnect; its provider and accepted work remain owned: {error}"));
         }
     }
     result
+}
+
+fn pending_console_relaunch(host: &SharedHost, client: ClientId, id: TerminalId) -> bool {
+    #[cfg(target_os = "linux")]
+    if super::native_recovery::workspace_defers_adoption(host, client) {
+        // Expected writer absence is not evidence that a console transfer
+        // owns this actor. Positive evidence still retains its custody.
+        return super::super::model::Registry::read_reopening_workspace(|registry| {
+            registry.has_console_relaunch(id)
+        })
+        .unwrap_or(false);
+    }
+    #[cfg(not(target_os = "linux"))]
+    let _ = client;
+    super::super::agent_execution::registry(host)
+        .and_then(|registry| {
+            registry
+                .lock()
+                .unwrap_or_else(|p| p.into_inner())
+                .has_console_relaunch(id)
+        })
+        .unwrap_or(true)
 }
 
 fn restore_actor_inner(
@@ -2294,16 +2776,17 @@ fn restore_actor_inner(
     proof: &HostSessionProof,
     owner: crate::daemon::holder_registry::Record,
     publish_snapshot: bool,
-    replacing: Option<&super::CloseTarget>,
+    authority: CloseAuthority<'_>,
 ) -> Result<ServerResponse, chat::protocol::SetupError> {
     use chat::protocol::SetupError;
+    let replacing = authority.attachment();
     if owner.terminal != requested.id
         || requested.launch.provider != Provider::Claude
         || !Handle::is_remote_record(&owner)
     {
         return Err("The retained Claude actor identity changed during inspection".into());
     }
-    if host.lock().unwrap_or_else(|p| p.into_inner()).shutting_down {
+    if !authority.permits(&host.lock().unwrap_or_else(|p| p.into_inner())) {
         return Err(SetupError::Unavailable(
             "Daemon ownership changed before retained Claude registration; the provider remains owned by its holder".into(),
         ));
@@ -2316,12 +2799,16 @@ fn restore_actor_inner(
     if inspection.identity.record != owner
         || inspection.source.id != requested.id
         || inspection.source.launch.provider != Provider::Claude
+        || !authority.matches_actor(&inspection.identity)
     {
         return Err("The retained Claude actor identity changed during inspection".into());
     }
     if requested != &inspection.source && !inspection.previous_sources.contains(requested) {
         return Err("Retained actor source/account identity does not match this chat".into());
     }
+    let workspace_reopening = publish_snapshot
+        && replacing.is_none()
+        && super::native_recovery::workspace_defers_adoption(host, client);
     if let Some(target) = replacing {
         target.require_current(host).map_err(|error| {
             let state = host.lock().unwrap_or_else(|p| p.into_inner());
@@ -2355,6 +2842,30 @@ fn restore_actor_inner(
                 .map_err(String::as_str),
         )
         .map_err(SetupError::Unavailable)?;
+    } else if workspace_reopening {
+        #[cfg(target_os = "linux")]
+        {
+            if !inspection.state.installed
+                || !inspection.state.owns_work
+                || inspection.state.completed
+                || inspection.state.close.closing
+                || inspection.state.close.exited
+            {
+                return Err(
+                    "Only an installed live helper can attach while the workspace writers reopen"
+                        .into(),
+                );
+            }
+            verify_workspace_reopening_adoption(
+                &inspection.identity,
+                &inspection.source,
+                &inspection.previous_sources,
+                inspection
+                    .launch_account_scope
+                    .as_ref()
+                    .map_err(String::as_str),
+            )?;
+        }
     } else {
         enroll_pending_for_start(
             host,
@@ -2379,8 +2890,9 @@ fn restore_actor_inner(
         Handle::adopt_remote_for_close(&owner, requested.clone(), proof.clone(), notify)
             .map_err(SetupError::Unavailable)?
     };
-    if let Some(seal) = &host.lock().unwrap_or_else(|p| p.into_inner()).mailbox_seal {
-        handle.open_frames_for_older_helper(&Arc::new(seal.recognizer()));
+    if let Some(recognizer) = crate::host::agent_execution::mailbox::recognizer(host, requested.id)
+    {
+        handle.open_retained_mailbox(recognizer);
     }
     let identity = handle
         .actor_identity()
@@ -2394,6 +2906,7 @@ fn restore_actor_inner(
     // exact paired worker. Only authenticated helper metadata names that pair.
     session.terminal = inspection.source.terminal.clone();
     let replacement = if publish_snapshot
+        && !workspace_reopening
         && !inspection.state.completed
         && inspection.state.owns_work
         && !inspection.state.close.closing
@@ -2508,10 +3021,13 @@ fn restore_actor_inner(
             .or_else(|| inspection.paired_holder.clone()),
         if let Some(replacement) = &replacement {
             Publication::Console(&replacement.intent)
-        } else if publish_snapshot {
-            Publication::Install
         } else {
-            Publication::Close
+            match publish_snapshot {
+                #[cfg(target_os = "linux")]
+                true if workspace_reopening => Publication::WorkspaceReopening,
+                true => Publication::Install,
+                false => Publication::Close,
+            }
         },
     )?;
     let after_generation = handle.observe_next_update();
@@ -2561,7 +3077,7 @@ fn restore_actor_inner(
         }
         _ => false,
     };
-    if state.shutting_down || state.proof() != proof {
+    if !authority.permits(&state) || state.proof() != proof {
         return Err(SetupError::Unavailable("Daemon ownership changed before retained Claude registration; the provider remains owned by its holder".into()));
     }
     if replacing.is_none()
@@ -2618,6 +3134,12 @@ fn restore_actor_inner(
     let retired = state.chats.insert(id, record);
     state.chat_added(id);
     state.upgrade_chats.insert(id, previous_sources);
+    #[cfg(target_os = "linux")]
+    if workspace_reopening {
+        state
+            .workspace_deferred_native
+            .insert(id, identity.instance);
+    }
     state.native_adoption_failures.clear(id);
     state.inventory_changed();
     drop(state);
@@ -2762,6 +3284,99 @@ fn close_with_target(
     ending: Ending,
     detached: DetachedWork,
 ) -> Result<(), String> {
+    close_with_target_inner(
+        host,
+        requested,
+        discovered,
+        expected.map_or(CloseAuthority::Source, CloseAuthority::Attachment),
+        closing,
+        ending,
+        detached,
+    )
+}
+
+#[derive(Clone, Copy)]
+enum CloseAuthority<'a> {
+    Source,
+    Attachment(&'a super::CloseTarget),
+    Shutdown(&'a Startup, &'a chat::runtime::ActorIdentity),
+}
+
+impl<'a> CloseAuthority<'a> {
+    fn permits(self, state: &HostState) -> bool {
+        match self {
+            Self::Shutdown(startup, _) => startup.owns_exit(state),
+            _ => !state.shutting_down,
+        }
+    }
+
+    fn attachment(self) -> Option<&'a super::CloseTarget> {
+        match self {
+            Self::Attachment(target) => Some(target),
+            _ => None,
+        }
+    }
+
+    fn matches_actor(self, actual: &chat::runtime::ActorIdentity) -> bool {
+        match self {
+            Self::Shutdown(_, expected) => actual == expected,
+            _ => true,
+        }
+    }
+
+    fn stopped_predecessor(
+        self,
+        registry: &super::super::model::Registry,
+        terminal: &crate::model::TerminalSession,
+        source: &Session,
+    ) -> Result<bool, String> {
+        let Self::Shutdown(startup, _) = self else {
+            return Ok(false);
+        };
+        if startup
+            .source
+            .terminal
+            .as_deref()
+            .is_none_or(|source| !crate::agent_execution::same_terminal_process(source, terminal))
+            || !super::super::model::Registry::terminal_resumes_chat(terminal, source)
+        {
+            return Ok(false);
+        }
+        let Some(agent) = registry.agent_for_session(terminal.id)? else {
+            return Ok(false);
+        };
+        registry.agent_process_ended(agent.id)
+    }
+
+    fn require_current(self, host: &SharedHost, target: &super::CloseTarget) -> Result<(), String> {
+        if !matches!(self, Self::Shutdown(..)) {
+            return target.require_current(host).map_err(|error| error.message);
+        }
+        let state = host.lock().unwrap_or_else(|p| p.into_inner());
+        if self.permits(&state)
+            && !state.chat_handoffs.contains_key(&target.source.id)
+            && state
+                .chats
+                .get(&target.source.id)
+                .is_some_and(|record| target.matches(record))
+        {
+            Ok(())
+        } else {
+            Err("The exact shutdown attachment changed during retained cleanup".into())
+        }
+    }
+}
+
+fn close_with_target_inner(
+    host: &SharedHost,
+    requested: &Session,
+    discovered: Option<crate::daemon::holder_registry::Record>,
+    authority: CloseAuthority<'_>,
+    closing: Option<&super::capacity::Reservation>,
+    ending: Ending,
+    detached: DetachedWork,
+) -> Result<(), String> {
+    let expected = authority.attachment();
     struct Reservation {
         host: SharedHost,
         source: Session,
@@ -2775,9 +3390,9 @@ fn close_with_target(
             }
         }
     }
-    let proof = {
+    let (proof, predecessor) = {
         let mut state = host.lock().unwrap_or_else(|p| p.into_inner());
-        if state.shutting_down
+        if !authority.permits(&state)
             || closing.map_or_else(
                 || state.chat_spawning.contains_key(&requested.id),
                 |closing| !closing.holds(&state, requested.id),
@@ -2799,8 +3414,30 @@ fn close_with_target(
             state.chat_spawning.insert(requested.id, requested.clone());
             state.inventory_changed();
         }
-        state.proof().clone()
+        let passive_predecessor = if let CloseAuthority::Shutdown(startup, _) = authority {
+            state.chats.get(&requested.id).is_some_and(|record| {
+                !record.returning_terminal
+                    && !record.handle.owns_work()
+                    && record.handle.actor_identity().is_none()
+                    && (record.handle.is_completed() || record.handle.is_read_only_history())
+                    && record.session.proof.as_ref() == Some(state.proof())
+                    && record.session.terminal.is_none()
+                    && record.paired_terminal.is_none()
+                    && record.session.launch.provider == startup.requested.launch.provider
+                    && record.session.launch.recipe == startup.requested.launch.recipe
+                    && record.handle.session_id() == startup.requested.launch.session_id
+            })
+        } else {
+            false
+        };
+        let predecessor = if passive_predecessor {
+            state.remove_chat(requested.id)
+        } else {
+            None
+        };
+        (state.proof().clone(), predecessor)
     };
+    drop(predecessor);
     let _reservation = closing.is_none().then(|| Reservation {
         host: host.clone(),
         source: requested.clone(),
@@ -2814,7 +3451,9 @@ fn close_with_target(
         let exited = match cleanup_retirement(host, requested, &proof, discovered.as_ref())? {
             CleanupRetirement::Verified(verified) => {
                 require_retirement_scope(&verified, detached)?;
-                return close_verified_unattached(host, requested, &proof, verified, ending);
+                return close_verified_unattached(
+                    host, requested, &proof, verified, ending, authority,
+                );
             }
             CleanupRetirement::None => None,
             CleanupRetirement::ExitedUnproved => {
@@ -2854,7 +3493,12 @@ fn close_with_target(
                     .into(),
             );
         }
-        restore_actor(host, 0, requested, &proof, owner.clone(), false, None)?;
+        if matches!(authority, CloseAuthority::Shutdown(..)) {
+            restore_actor_inner(host, 0, requested, &proof, owner.clone(), false, authority)
+                .map_err(|error| error.to_string())?;
+        } else {
+            restore_actor(host, 0, requested, &proof, owner.clone(), false, None)?;
+        }
     }
     let (handle, source, paired, target) = {
         let state = host.lock().unwrap_or_else(|p| p.into_inner());
@@ -2871,9 +3515,10 @@ fn close_with_target(
             .handle
             .actor_identity()
             .ok_or("This descriptor belongs to another native runtime")?;
-        if discovered
-            .as_ref()
-            .is_some_and(|owner| *owner != identity.record)
+        if !authority.matches_actor(&identity)
+            || discovered
+                .as_ref()
+                .is_some_and(|owner| *owner != identity.record)
         {
             return Err(
                 "The discovered retained actor differs from the current exact owner".into(),
@@ -2999,7 +3644,9 @@ fn close_with_target(
                 }
                 super::settle_lost_execution(host, &actor, &proof)?;
                 let paired = paired.as_ref();
-                return remove_closed_resident(host, &proof, &source, &target, paired, ending);
+                return remove_closed_resident(
+                    host, &proof, &source, &target, paired, ending, authority,
+                );
             }
         };
     verify_close_ownership(
@@ -3017,9 +3664,22 @@ fn close_with_target(
             "The retained Claude pair has no exact close proof; no pair was released".into(),
         );
     }
+    let mut failed_handoff = false;
     for retained in &sources {
-        let crate::agent_execution::HostedSession::Chat(current) = retained else {
-            return Err("Retained execution ownership changed to another surface".into());
+        use crate::agent_execution::HostedSession;
+        let current = match retained {
+            HostedSession::Chat(current) => current,
+            HostedSession::Terminal(terminal)
+                if authority.stopped_predecessor(
+                    &registry.lock().unwrap_or_else(|p| p.into_inner()),
+                    terminal,
+                    &issued,
+                )? =>
+            {
+                failed_handoff = true;
+                continue;
+            }
+            _ => return Err("Retained execution ownership changed to another surface".into()),
         };
         if issued != *current && !lineage.contains(current) {
             return Err(
@@ -3034,34 +3694,37 @@ fn close_with_target(
                 .preflight_agent_retirement(retained)?;
         }
     }
-    target
-        .require_current(host)
-        .map_err(|error| error.message)?;
+    authority.require_current(host, &target)?;
     if retired.is_none() {
-        #[cfg(target_os = "macos")]
-        handle.decide_detached_work(detached);
+        if cfg!(target_os = "macos") || matches!(authority, CloseAuthority::Shutdown(..)) {
+            handle.decide_detached_work(detached);
+        }
         handle.close()?;
     }
-    target
-        .require_current(host)
-        .map_err(|error| error.message)?;
+    authority.require_current(host, &target)?;
     if let Some((terminal, worker)) = &paired {
         close_paired_worker(host, terminal, worker, &proof)?;
     }
-    target
-        .require_current(host)
-        .map_err(|error| error.message)?;
+    authority.require_current(host, &target)?;
     if let Some(verified) = retired {
         publish_verified_retirement(host, &handle, &source, verified)?;
+    } else if failed_handoff {
+        finish_failed_upgrade_restart(host, &handle, &source)?;
     } else {
         finish_close(host, &handle, &source)?;
     }
-    target
-        .require_current(host)
-        .map_err(|error| error.message)?;
+    authority.require_current(host, &target)?;
     // Keep the closed record retryable until durable process retirement succeeds.
     ending.end(host, &source)?;
-    remove_closed_resident(host, &proof, &source, &target, paired.as_ref(), ending)
+    remove_closed_resident(
+        host,
+        &proof,
+        &source,
+        &target,
+        paired.as_ref(),
+        ending,
+        authority,
+    )
 }
 
 /// Closes a retained actor's paired console through its own worker, unless
@@ -3084,7 +3747,32 @@ fn close_paired_worker(
             "The paired worker changed before retained cleanup; replacement was preserved".into(),
         );
     }
+    #[cfg(test)]
+    if paired_close_fault::take(terminal.id) {
+        return Err(paired_close_fault::REFUSAL.into());
+    }
     worker.close_with_receipt(terminal, proof)
+}
+
+/// Test-only one-shot failure of a paired console's close, as its bounded
+/// close or receipt wait times out on a loaded computer.
+#[cfg(test)]
+pub(in crate::host) mod paired_close_fault {
+    use super::TerminalId;
+    use std::{collections::BTreeSet, sync::Mutex};
+
+    pub(in crate::host) const REFUSAL: &str =
+        "Paired terminal close is unconfirmed: fixture timeout";
+    static ARMED: Mutex<BTreeSet<TerminalId>> = Mutex::new(BTreeSet::new());
+
+    /// Fails the next paired close of `id` once.
+    pub(in crate::host) fn arm(id: TerminalId) {
+        ARMED.lock().unwrap_or_else(|p| p.into_inner()).insert(id);
+    }
+
+    pub(in crate::host) fn take(id: TerminalId) -> bool {
+        ARMED.lock().unwrap_or_else(|p| p.into_inner()).remove(&id)
+    }
 }
 
 /// Removes a resident whose retained actor is closed or proved gone, unless
@@ -3099,6 +3787,7 @@ fn remove_closed_resident(
         crate::terminal::TerminalHandle,
     )>,
     ending: Ending,
+    authority: CloseAuthority<'_>,
 ) -> Result<(), String> {
     let removed = {
         let mut state = host.lock().unwrap_or_else(|p| p.into_inner());
@@ -3126,17 +3815,19 @@ fn remove_closed_resident(
         // Ordinary Close may finish a previously failed initialization too.
         // Clear only the startup captured by this fully retired attachment;
         // a replacement owner or an unproved teardown retains its reservation.
-        if removed.as_ref().is_some_and(|record| {
-            state
-                .native_actor_startups
-                .get(&source.id)
-                .is_some_and(|pending| {
-                    pending
-                        .failed_close
-                        .as_ref()
-                        .is_some_and(|failed| failed.matches(record))
-                })
-        }) {
+        if !matches!(authority, CloseAuthority::Shutdown(..))
+            && removed.as_ref().is_some_and(|record| {
+                state
+                    .native_actor_startups
+                    .get(&source.id)
+                    .is_some_and(|pending| {
+                        pending
+                            .failed_close
+                            .as_ref()
+                            .is_some_and(|failed| failed.matches(record))
+                    })
+            })
+        {
             state.native_actor_startups.remove(&source.id);
         }
         state.native_adoption_failures.clear(source.id);
@@ -3242,8 +3933,12 @@ fn close_verified_unattached(
     proof: &HostSessionProof,
     verified: VerifiedRetirement,
     ending: Ending,
+    authority: CloseAuthority<'_>,
 ) -> Result<(), String> {
     let receipt = verified.receipt();
+    if !authority.matches_actor(&receipt.identity) {
+        return Err("Retired cleanup changed its exact owner".into());
+    }
     verify_close_ownership(
         host,
         &receipt.identity,
@@ -3279,7 +3974,7 @@ fn close_verified_unattached(
     let pair =
         {
             let state = host.lock().unwrap_or_else(|p| p.into_inner());
-            if state.shutting_down
+            if !authority.permits(&state)
                 || state.proof() != proof
                 || state.chats.contains_key(&requested.id)
                 || state.chat_spawning.get(&requested.id) != Some(requested)
@@ -3306,8 +4001,19 @@ fn close_verified_unattached(
         .unwrap_or_else(|p| p.into_inner())
         .retained_agent_sources(requested.id)?;
     for retained in &aliases {
-        let crate::agent_execution::HostedSession::Chat(source) = retained else {
-            return Err("Retained cleanup execution changed to another surface".into());
+        use crate::agent_execution::HostedSession;
+        let source = match retained {
+            HostedSession::Chat(source) => source,
+            HostedSession::Terminal(terminal)
+                if authority.stopped_predecessor(
+                    &registry.lock().unwrap_or_else(|p| p.into_inner()),
+                    terminal,
+                    &receipt.source,
+                )? =>
+            {
+                continue;
+            }
+            _ => return Err("Retained cleanup execution changed to another surface".into()),
         };
         if source != &receipt.source && !receipt.previous_sources.contains(source) {
             return Err("Retained cleanup execution is outside the exact issued lineage".into());
@@ -3339,7 +4045,7 @@ fn close_verified_unattached(
     }
     {
         let mut state = host.lock().unwrap_or_else(|p| p.into_inner());
-        if state.shutting_down
+        if !authority.permits(&state)
             || state.proof() != proof
             || state.chats.contains_key(&requested.id)
             || state.chat_spawning.get(&requested.id) != Some(requested)
@@ -3376,10 +4082,10 @@ fn close_verified_unattached(
 /// same process. `persist_identity` rebinds the agent to the projection of the
 /// conversation an outcome followed before the census row and the outcome
 /// commit; a failure or restart in between leaves the agent on that projection,
-/// and its runs stay protected for the helper's outcome.
-pub(in crate::host) fn retained_runs(
-    host: &SharedHost,
-) -> Vec<(crate::model::RunId, crate::agent_execution::HostedSession)> {
+/// and its runs stay protected for the helper's outcome. Every adopted helper's
+/// descriptors are listed too, whether or not it owns a run, so a conversation
+/// whose helper is missing from them is one this daemon did not adopt.
+pub(in crate::host) fn retained_runs(host: &SharedHost) -> super::super::model::Retained {
     let actors = {
         let state = host.lock().unwrap_or_else(|p| p.into_inner());
         state
@@ -3393,44 +4099,45 @@ pub(in crate::host) fn retained_runs(
             .collect::<Vec<_>>()
     };
     let registry = super::super::agent_execution::registry(host).ok();
-    actors
-        .into_iter()
-        .flat_map(|(handle, source)| {
-            let bound = registry.as_ref().and_then(|registry| {
-                match registry
-                    .lock()
-                    .unwrap_or_else(|p| p.into_inner())
-                    .agent_for_session(source.id)
-                    .ok()??
-                    .session?
-                {
-                    crate::agent_execution::HostedSession::Chat(bound)
-                        if crate::agent_execution::same_chat_process(&bound, &source) =>
-                    {
-                        Some(bound)
-                    }
-                    _ => None,
-                }
-            });
-            let mut aliases = vec![source.clone()];
-            for alias in confirmed_projection(&handle, &source)
-                .into_iter()
-                .chain(bound)
+    let mut retained = super::super::model::Retained::default();
+    for (handle, source) in actors {
+        let bound = registry.as_ref().and_then(|registry| {
+            match registry
+                .lock()
+                .unwrap_or_else(|p| p.into_inner())
+                .agent_for_session(source.id)
+                .ok()??
+                .session?
             {
-                if !aliases.contains(&alias) {
-                    aliases.push(alias);
+                crate::agent_execution::HostedSession::Chat(bound)
+                    if crate::agent_execution::same_chat_process(&bound, &source) =>
+                {
+                    Some(bound)
                 }
+                _ => None,
             }
-            let aliases = aliases
-                .into_iter()
-                .map(crate::agent_execution::HostedSession::Chat)
-                .collect::<Vec<_>>();
-            handle
-                .retained_runs()
-                .into_iter()
-                .flat_map(move |run| aliases.clone().into_iter().map(move |alias| (run, alias)))
-        })
-        .collect()
+        });
+        let mut aliases = vec![source.clone()];
+        for alias in confirmed_projection(&handle, &source)
+            .into_iter()
+            .chain(bound)
+        {
+            if !aliases.contains(&alias) {
+                aliases.push(alias);
+            }
+        }
+        let aliases = aliases
+            .into_iter()
+            .map(crate::agent_execution::HostedSession::Chat)
+            .collect::<Vec<_>>();
+        for run in handle.retained_runs() {
+            retained
+                .runs
+                .extend(aliases.iter().map(|alias| (run, alias.clone())));
+        }
+        retained.actors.extend(aliases);
+    }
+    retained
 }
 
 /// Boot records each known loss before deciding which accepted runs remain
@@ -3887,6 +4594,69 @@ pub(in crate::host) fn finish_close(
     handle: &Handle,
     requested: &Session,
 ) -> Result<(), String> {
+    finish_close_inner(host, handle, requested, false)
+}
+
+/// Ordinary shutdown may stop an already authenticated provider before the
+/// workspace writer is available to finalize its helper. Leave its journal
+/// and its existing durable ownership for the next writer.
+#[cfg(target_os = "linux")]
+pub(in crate::host) fn defer_proved_shutdown(
+    host: &SharedHost,
+    handle: &Handle,
+    requested: &Session,
+) -> Result<bool, String> {
+    let Some(identity) = handle.actor_identity() else {
+        return Ok(false);
+    };
+    let proof = {
+        let state = host.lock().unwrap_or_else(|p| p.into_inner());
+        if !state.workspace_reopening
+            || state.execution_registry.is_some()
+            || state.workspace_deferred_native.get(&requested.id) != Some(&identity.instance)
+        {
+            return Ok(false);
+        }
+        if !state.shutting_down
+            || !state.chats.get(&requested.id).is_some_and(|record| {
+                record.execution_instance == identity.instance
+                    && record.session == *requested
+                    && record.handle.same_attachment(handle)
+            })
+        {
+            return Err("The retained shutdown attachment changed; its journal was kept".into());
+        }
+        state.proof().clone()
+    };
+    match Handle::inspect_retained_retirement(&identity.record, &proof)? {
+        RetirementInspection::Verified(verified) => {
+            require_retirement_matches(handle, requested, &verified)?;
+        }
+        RetirementInspection::Running if handle.retained_close_proved(requested, &proof)? => {}
+        RetirementInspection::Running | RetirementInspection::ExitedUnproved => {
+            return Err("The exact provider close is unproved; its journal was kept".into());
+        }
+    }
+    tracing::info!(id = %requested.id, "retained provider stopped; retirement awaits the workspace writer");
+    Ok(true)
+}
+
+/// A failed upgrade restart never acquired the saved agent's binding. Settle
+/// the replacement's own final journal under its authenticated source.
+pub(super) fn finish_failed_upgrade_restart(
+    host: &SharedHost,
+    handle: &Handle,
+    source: &Session,
+) -> Result<(), String> {
+    finish_close_inner(host, handle, source, true)
+}
+
+fn finish_close_inner(
+    host: &SharedHost,
+    handle: &Handle,
+    requested: &Session,
+    failed_upgrade_restart: bool,
+) -> Result<(), String> {
     let Some(identity) = handle.actor_identity() else {
         return Ok(());
     };
@@ -3905,7 +4675,9 @@ pub(in crate::host) fn finish_close(
     }
     let registry = super::super::agent_execution::registry(host)?;
     let mut execution_owner = None;
-    let source = {
+    let source = if failed_upgrade_restart {
+        requested.clone()
+    } else {
         let registry = registry.lock().unwrap_or_else(|p| p.into_inner());
         match registry
             .agent_for_session(requested.id)?
@@ -3940,10 +4712,22 @@ pub(in crate::host) fn finish_close(
     // Shutdown may already have stopped the background broker, and the
     // provider can confirm its conversation while Close is in progress.
     // Flush that final identity before acknowledging outcomes or retirement.
-    persist_confirmed_identity(host, &target, &registry)?;
+    if !failed_upgrade_restart {
+        persist_confirmed_identity(host, &target, &registry)?;
+    }
+    let check_execution = |execution| {
+        if failed_upgrade_restart && execution {
+            Err(
+                "The failed upgrade restart has unexpected run outcomes; its evidence remains retained",
+            )
+        } else {
+            Ok(())
+        }
+    };
     let loss = handle.continuity_loss();
     if let Some(loss) = &loss {
         let execution = !loss.affected_runs.is_empty();
+        check_execution(execution)?;
         let owner = capture_execution_owner(
             &registry,
             handle,
@@ -4006,6 +4790,7 @@ pub(in crate::host) fn finish_close(
                 }
             };
             let execution = matches!(event, NativeActorEvent::Execution { .. });
+            check_execution(execution)?;
             let required = target.required_identity(execution, followed.as_deref());
             // The page was read before the identity it follows was refreshed.
             target.publish_required(host, &registry, required.as_deref(), &mut execution_owner)?;
@@ -4078,7 +4863,9 @@ pub(in crate::host) fn finish_close(
         }
     }
     // An outcome that followed a conversation since reset republished it.
-    persist_confirmed_identity(host, &target, &registry)?;
+    if !failed_upgrade_restart {
+        persist_confirmed_identity(host, &target, &registry)?;
+    }
     // A confirmed turn can be interrupted without ever adding an attention
     // outcome. Its marker must survive retirement even with an empty outbox.
     acknowledge_retained_turn(host, &target, None, deadline)?;
@@ -4131,20 +4918,8 @@ fn publish_verified_retirement(
     source: &Session,
     verified: VerifiedRetirement,
 ) -> Result<(), String> {
-    let identity = handle
-        .actor_identity()
-        .ok_or("Final retirement lost its exact retained actor identity")?;
+    let identity = require_retirement_matches(handle, source, &verified)?;
     let receipt = verified.receipt();
-    if receipt.identity != identity
-        || (&receipt.source != source && !receipt.previous_sources.contains(source))
-        || receipt
-            .launch_account_scope
-            .as_ref()
-            .map_err(String::as_str)
-            != handle.launch_account_scope()
-    {
-        return Err("Final retirement changed its exact actor, source or captured account".into());
-    }
     verify_close_ownership(
         host,
         &identity,
@@ -4171,6 +4946,28 @@ fn publish_verified_retirement(
         )
 }
 
+fn require_retirement_matches(
+    handle: &Handle,
+    source: &Session,
+    verified: &VerifiedRetirement,
+) -> Result<chat::runtime::ActorIdentity, String> {
+    let identity = handle
+        .actor_identity()
+        .ok_or("Final retirement lost its exact retained actor identity")?;
+    let receipt = verified.receipt();
+    if receipt.identity != identity
+        || (&receipt.source != source && !receipt.previous_sources.contains(source))
+        || receipt
+            .launch_account_scope
+            .as_ref()
+            .map_err(String::as_str)
+            != handle.launch_account_scope()
+    {
+        return Err("Final retirement changed its exact actor, source or captured account".into());
+    }
+    Ok(identity)
+}
+
 /// No global state lock is held across the durable census publication. A
 /// failed publication leaves the exact helper owned, without exposing input.
 pub(super) fn register_ownership(
@@ -4191,4 +4988,65 @@ pub(super) fn register_ownership(
             source,
             handle.launch_account_scope(),
         )
+}
+
+/// Rebind the durable records of a helper already adopted during workspace
+/// recovery. Authenticate the old row under the current attachment epoch
+/// before updating it. This does not submit input or renew the attachment.
+#[cfg(target_os = "linux")]
+pub(super) fn publish_reopened_authority(
+    handle: &Handle,
+    source: &Session,
+    registry: &super::super::agent_execution::SharedRegistry,
+) -> Result<bool, String> {
+    use crate::agent_execution::HostedSession;
+
+    let identity = handle
+        .actor_identity()
+        .ok_or("Retained adoption lost its authenticated helper")?;
+    let scope = handle.launch_account_scope();
+    let (registered, mut retained) = {
+        let registry = registry.lock().unwrap_or_else(|p| p.into_inner());
+        let registered = registry
+            .native_actor_ownership(identity.instance)?
+            .filter(|registered| {
+                !registered.is_pending()
+                    && registered.owner() == &identity.record
+                    && registered.scope() == scope
+            })
+            .ok_or("The installed workspace ownership changed during reopen")?;
+        if registry
+            .native_actor_retirement(identity.instance)?
+            .is_some()
+        {
+            return Err("The helper retired before the workspace reopened".into());
+        }
+        (registered, registry.retained_agent_sources(source.id)?)
+    };
+    retained.push(HostedSession::Chat(registered.source().clone()));
+    let issued = retained
+        .iter()
+        .map(|retained| match retained {
+            HostedSession::Chat(chat) => Ok(chat.clone()),
+            _ => Err("The retained agent changed its execution surface"),
+        })
+        .collect::<Result<Vec<_>, _>>()?;
+    let until = Instant::now() + Duration::from_secs(2);
+    // A managed agent contributes both its issuing authority and its saved
+    // binding in addition to the actor census. The helper accepts at most
+    // two exact sources per request.
+    for sources in issued.chunks(2) {
+        handle.recognize_retained_sources_until(sources, until)?;
+    }
+    if handle.is_completed() || !handle.owns_work() {
+        return Err("The helper stopped before the workspace reopened".into());
+    }
+    let mut registry = registry.lock().unwrap_or_else(|p| p.into_inner());
+    if registry.native_actor_ownership(identity.instance)?.as_ref() != Some(&registered) {
+        return Err("The installed workspace ownership changed before publication".into());
+    }
+    // Update the census under its original physical account before moving the
+    // agent binding. Any disagreement preserves the old issuing authority.
+    registry.register_native_actor_ownership(identity.instance, &identity.record, source, scope)?;
+    registry.adopt_authenticated_agent_session(&retained, &HostedSession::Chat(source.clone()))
 }

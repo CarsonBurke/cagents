@@ -1,8 +1,10 @@
 //! Candidate-owned fallback for source daemons that cannot checkpoint work.
 use super::floor_display::{StopList, chat_item_with_state, terminal_item};
+use super::in_flight::{Fate, InFlight, Outcome, ResumePoint};
 use super::*;
 use crate::model::TerminalId;
 use crate::terminal_ipc::{ShutdownCapability, ShutdownOutcome, TerminalDescriptor};
+use crate::upgrade::handoff::{UnattachedDisposition, UnattachedSummary};
 use std::collections::{BTreeMap, BTreeSet};
 
 /// The command that runs this job's update from a terminal, where stopping
@@ -47,7 +49,7 @@ pub(super) fn preview_stop_list(
             &inventory.chats,
             &inventory.terminals,
         )?;
-    stop_list(preview, &inventory, service).map(Some)
+    Ok(Some(stop_list(preview, &inventory, service)?))
 }
 
 pub(super) fn needs_service_stop(daemon: &impact::DaemonImpact) -> bool {
@@ -68,11 +70,32 @@ struct Inventory {
     processes: super::floor_display::TerminalProcesses,
 }
 
+#[derive(Debug)]
+enum StopListError {
+    InventoryChanged(&'static str),
+    Update(UpdateError),
+}
+
+impl From<UpdateError> for StopListError {
+    fn from(error: UpdateError) -> Self {
+        Self::Update(error)
+    }
+}
+
+impl From<StopListError> for UpdateError {
+    fn from(error: StopListError) -> Self {
+        match error {
+            StopListError::InventoryChanged(message) => invalid(message),
+            StopListError::Update(error) => error,
+        }
+    }
+}
+
 fn stop_list(
     preview: &impact::Preview,
     inventory: &Inventory,
     service: bool,
-) -> Result<StopList, UpdateError> {
+) -> Result<StopList, StopListError> {
     let daemon = preview
         .daemon
         .as_ref()
@@ -88,9 +111,9 @@ fn stop_list(
                     .chats
                     .iter()
                     .find(|chat| chat.id == item.id)
-                    .ok_or_else(|| {
-                        invalid("The source conversations changed during stop review")
-                    })?;
+                    .ok_or(StopListError::InventoryChanged(
+                        "The source conversations changed during stop review",
+                    ))?;
                 items.push(chat_item_with_state(
                     chat,
                     item,
@@ -112,7 +135,9 @@ fn stop_list(
                     .terminals
                     .iter()
                     .find(|terminal| terminal.session.id == item.id)
-                    .ok_or_else(|| invalid("The source terminals changed during stop review"))?;
+                    .ok_or(StopListError::InventoryChanged(
+                        "The source terminals changed during stop review",
+                    ))?;
                 if terminal
                     .session
                     .continuity
@@ -195,15 +220,38 @@ fn stop_list(
         let identity = if tasks.is_empty() {
             String::new()
         } else {
-            format!("{:x}", Sha256::digest(serde_json::to_vec(&tasks)?))
+            let encoded = serde_json::to_vec(&tasks).map_err(UpdateError::from)?;
+            format!("{:x}", Sha256::digest(encoded))
         };
         (tasks.len() as u64, identity)
+    };
+    // A service stop lists these conversations among what it ends.
+    let interrupted_turns = if service {
+        Vec::new()
+    } else {
+        daemon
+            .sessions
+            .iter()
+            .filter(|item| {
+                item.kind == impact::SessionKind::NativeChat
+                    && item.disposition == impact::Disposition::Interrupted
+            })
+            .map(|item| {
+                preview
+                    .labels
+                    .names
+                    .get(&item.id)
+                    .unwrap_or(&item.title)
+                    .clone()
+            })
+            .collect()
     };
     Ok(StopList {
         from_version: preview.from_version.clone(),
         background_tasks,
         background_identity,
         items,
+        interrupted_turns,
     })
 }
 
@@ -243,6 +291,16 @@ trait FloorSource {
         daemon: &impact::DaemonImpact,
         service: bool,
     ) -> Result<Inventory, UpdateError>;
+    /// Refuse what would refuse the census, and so the update, before the
+    /// update interrupts anything: this reads the source and changes nothing.
+    fn preflight_floor(
+        &mut self,
+        _state: &Path,
+        _job: &UpdateJob,
+        _daemon: &impact::DaemonImpact,
+    ) -> Result<(), UpdateError> {
+        Ok(())
+    }
     fn capture_before_floor(
         &mut self,
         _state: &Path,
@@ -259,6 +317,10 @@ trait FloorSource {
     ) -> Result<(), UpdateError> {
         Ok(())
     }
+    fn observe_before_window_close(
+        &mut self,
+        daemon: &impact::DaemonImpact,
+    ) -> Result<Option<impact::Preview>, UpdateError>;
     fn close_saved_windows(&mut self) -> Result<bool, UpdateError>;
     fn prepare(&mut self, daemon: &impact::DaemonImpact) -> Result<(), source::PrepareError>;
     fn begin_interrupts(
@@ -267,12 +329,21 @@ trait FloorSource {
         deadline: Instant,
     ) -> Result<(), UpdateError>;
     fn pending_interrupts(&mut self) -> Result<Vec<TerminalId>, UpdateError>;
+    /// Those of `pending` left waiting for background agents nothing the
+    /// update sends can stop.
+    fn waiting_for_background(&self, _pending: &[TerminalId]) -> Vec<TerminalId> {
+        Vec::new()
+    }
     fn interrupt_impact(&self) -> Result<impact::DaemonImpact, UpdateError>;
     fn close_chat(
         &mut self,
         daemon: &impact::DaemonImpact,
         chat: crate::chat::Session,
     ) -> Result<crate::chat::Snapshot, UpdateError>;
+    fn retain_closed_queue(&mut self, _chat: &crate::chat::Session) {}
+    fn final_queue_census(&self) -> Option<&super::resume_census::Capture> {
+        None
+    }
     fn capture_record(
         &mut self,
         daemon: &impact::DaemonImpact,
@@ -340,6 +411,8 @@ struct NativeSource<'a, O> {
     preparing_client: Option<source::Client>,
     preparation: Option<crate::upgrade::recovery::Preparation>,
     original_census: Option<crate::upgrade::recovery::Census>,
+    resume_census: super::resume_census::Capture,
+    closed_queue_client: Option<(crate::chat::Session, source::Client)>,
 }
 
 impl<O: FnMut(impact::Policy) -> Result<impact::Preview, UpdateError>> FloorSource
@@ -393,51 +466,57 @@ impl<O: FnMut(impact::Policy) -> Result<impact::Preview, UpdateError>> FloorSour
             terminals,
         })
     }
+    fn preflight_floor(
+        &mut self,
+        state: &Path,
+        job: &UpdateJob,
+        daemon: &impact::DaemonImpact,
+    ) -> Result<(), UpdateError> {
+        let census = take_census(
+            &self.proof,
+            self.guard,
+            self.survivors,
+            daemon,
+            |_, _, _| {},
+        )?;
+        // A source with no known ends goes on to prepare; see quiesce_inner.
+        if daemon.blocked() {
+            crate::upgrade::recovery::preflight_capture(
+                &self.proof,
+                &census,
+                self.guard,
+                state,
+                &job.id,
+            )
+        } else {
+            crate::upgrade::recovery::Preparation::preflight(
+                state, &job.id, daemon, census, self.guard,
+            )
+        }
+        .map_err(invalid)
+    }
     fn capture_before_floor(
         &mut self,
         state: &Path,
         job: &UpdateJob,
         daemon: &impact::DaemonImpact,
     ) -> Result<(), UpdateError> {
-        let mut client = source_client_for(daemon)?;
-        let chats = client.list_chats()?;
-        let mut snapshots = crate::upgrade::recovery::SnapshotCapture::default();
-        let mut in_flight = Vec::new();
-        for chat in &chats {
-            let snapshot = client.capture_chat_snapshot(chat.clone())?;
-            // Read before the page keeps only what a reader shows.
-            let work = self.survivors.observe_in_flight(chat, &snapshot);
-            if !work.is_empty() {
-                in_flight.push(work);
-            }
-            snapshots.push(chat.clone(), snapshot).map_err(invalid)?;
-        }
-        let terminals: Vec<_> = client
-            .list()?
-            .into_iter()
-            .map(|item| item.session)
-            .collect();
-        let mut presentation = crate::upgrade::floor::Record::new(
-            self.proof.clone(),
-            chats.clone(),
-            terminals.iter().map(|terminal| terminal.id).collect(),
-        );
-        presentation.protocol = client.protocol();
-        // Saved panes can predate ChatList's confirmed conversation ID.
-        // Capture their exact aliases before preparation changes ownership.
-        let presentation = capture_floor(self.guard, presentation)?;
-        let mut census = crate::upgrade::recovery::Census {
-            terminals,
-            chats,
-            snapshots: snapshots.finish(),
-            aliases: presentation.aliases,
-            presentations: presentation.presentations,
-            in_flight,
-        };
-        census
-            .fit_pages(&self.proof, daemon, self.guard.prepared_window_slots())
-            .map_err(invalid)?;
+        let mut resume_points = BTreeMap::new();
+        let mut resume_census = super::resume_census::Capture::new();
+        let census = take_census(
+            &self.proof,
+            self.guard,
+            self.survivors,
+            daemon,
+            |chat, snapshot, work| {
+                resume_census.observe(work, snapshot);
+                if let Some(point) = update_resume_point(&chat.launch, snapshot) {
+                    resume_points.insert(chat.id, point);
+                }
+            },
+        )?;
         self.survivors.record_census(self.reviewed, daemon, &census);
+        self.survivors.resume_points = resume_points;
         let census = self.original_census.insert(census);
         crate::upgrade::recovery::capture_before_floor(
             &self.proof,
@@ -446,7 +525,12 @@ impl<O: FnMut(impact::Policy) -> Result<impact::Preview, UpdateError>> FloorSour
             state,
             &job.id,
         )
-        .map_err(invalid)
+        .map_err(invalid)?;
+        if let Err(error) = resume_census.save(state, &job.id) {
+            tracing::warn!(%error, "could not retain optional update resume data");
+        }
+        self.resume_census = resume_census;
+        Ok(())
     }
     fn begin_preparation(
         &mut self,
@@ -487,6 +571,19 @@ impl<O: FnMut(impact::Policy) -> Result<impact::Preview, UpdateError>> FloorSour
         self.preparing_client = Some(client);
         Ok(())
     }
+    fn observe_before_window_close(
+        &mut self,
+        daemon: &impact::DaemonImpact,
+    ) -> Result<Option<impact::Preview>, UpdateError> {
+        if self.guard.prepared_window_slots().is_empty() {
+            return Ok(None);
+        }
+        // The launch fence holds back new agent work on the source. Use the
+        // control writer to drain work admitted before that fence, then check
+        // consent again while the windows can still cancel their preparation.
+        source_client_for(daemon)?.inventory_generation()?;
+        self.observe_policy(daemon.policy).map(Some)
+    }
     fn close_saved_windows(&mut self) -> Result<bool, UpdateError> {
         self.guard
             .close_remaining_prepared_windows(Duration::from_secs(45))
@@ -498,7 +595,13 @@ impl<O: FnMut(impact::Policy) -> Result<impact::Preview, UpdateError>> FloorSour
                 "The update has not captured its source preparation census",
             ))
         })?;
-        client.prepare_confirmed_upgrade(daemon.clone(), false)?;
+        self.survivors.service_asked_to_end = true;
+        if let Err(error) = client.prepare_confirmed_upgrade(daemon.clone(), false) {
+            // Only an unconfirmed preparation may have ended the service.
+            self.survivors.service_asked_to_end =
+                matches!(error, source::PrepareError::Unconfirmed(_));
+            return Err(error);
+        }
         // An accepted prepare has crossed the point of no return even when
         // capturing its checkpoint subsequently fails. Never classify that
         // local capture failure as a refused prepare and stop the service.
@@ -521,8 +624,9 @@ impl<O: FnMut(impact::Policy) -> Result<impact::Preview, UpdateError>> FloorSour
     ) -> Result<(), UpdateError> {
         self.survivors
             .record_interrupt_requests(self.reviewed, daemon);
-        self.interrupt_reviewed = Some(daemon.clone());
-        self.interrupts = Some(source::Interrupts::begin(daemon, deadline)?);
+        let interrupts = source::Interrupts::begin(daemon, deadline)?;
+        self.interrupt_reviewed = Some(interrupts.scope().clone());
+        self.interrupts = Some(interrupts);
         Ok(())
     }
     fn pending_interrupts(&mut self) -> Result<Vec<TerminalId>, UpdateError> {
@@ -531,12 +635,22 @@ impl<O: FnMut(impact::Policy) -> Result<impact::Preview, UpdateError>> FloorSour
             .as_mut()
             .ok_or_else(|| invalid("The update has not requested these interruptions"))?;
         let pending = interrupts.poll()?;
-        if let Some(reviewed) = &self.interrupt_reviewed {
-            self.survivors
-                .record_settled_interruptions(self.reviewed, reviewed, &pending);
-        }
+        // The scope grows by any conversation whose provider started a turn
+        // since, and by the background subagents stopped with each turn.
+        let scope = interrupts.scope().clone();
+        self.survivors
+            .record_interrupt_requests(self.reviewed, &scope);
+        self.survivors
+            .record_settled_interruptions(self.reviewed, &scope, &pending);
+        self.interrupt_reviewed = Some(scope);
         self.survivors.late_turns.extend(interrupts.late_turns());
         Ok(pending)
+    }
+    fn waiting_for_background(&self, pending: &[TerminalId]) -> Vec<TerminalId> {
+        self.interrupts
+            .as_ref()
+            .map(|interrupts| interrupts.waiting_for_background(pending))
+            .unwrap_or_default()
     }
     fn interrupt_impact(&self) -> Result<impact::DaemonImpact, UpdateError> {
         self.interrupts
@@ -549,7 +663,29 @@ impl<O: FnMut(impact::Policy) -> Result<impact::Preview, UpdateError>> FloorSour
         daemon: &impact::DaemonImpact,
         chat: crate::chat::Session,
     ) -> Result<crate::chat::Snapshot, UpdateError> {
-        source_client_for(daemon)?.close_chat(chat)
+        let mut client = source_client_for(daemon)?;
+        let snapshot = client.close_chat(chat.clone())?;
+        // Review can stay open across new turns. Use the transcript the
+        // actual close acknowledged for this conversation.
+        self.survivors.resume_points.remove(&chat.id);
+        if let Some(point) = update_resume_point(&chat.launch, &snapshot) {
+            self.survivors.resume_points.insert(chat.id, point);
+        }
+        if chat.launch.session_id.is_some() && self.resume_census.contains(chat.id) {
+            self.closed_queue_client = Some((chat, client));
+        }
+        Ok(snapshot)
+    }
+    fn retain_closed_queue(&mut self, chat: &crate::chat::Session) {
+        if let Some((closed, mut client)) = self.closed_queue_client.take()
+            && &closed == chat
+            && let Ok(Some(queue)) = client.read_exited_chat_queue(closed.clone())
+        {
+            self.resume_census.confirm_exit(&closed, &queue);
+        }
+    }
+    fn final_queue_census(&self) -> Option<&super::resume_census::Capture> {
+        Some(&self.resume_census)
     }
     fn capture_record(
         &mut self,
@@ -581,7 +717,11 @@ impl<O: FnMut(impact::Policy) -> Result<impact::Preview, UpdateError>> FloorSour
         daemon: &impact::DaemonImpact,
         capability: ShutdownCapability,
     ) -> Result<ShutdownOutcome, UpdateError> {
-        source_client_for(daemon)?.confirm_shutdown(capability)
+        let mut client = source_client_for(daemon)?;
+        self.survivors.service_asked_to_end = true;
+        let outcome = client.confirm_shutdown(capability)?;
+        self.survivors.service_asked_to_end = !leaves_service_running(&outcome);
+        Ok(outcome)
     }
     fn retain(
         &mut self,
@@ -649,6 +789,11 @@ impl<O: FnMut(impact::Policy) -> Result<impact::Preview, UpdateError>> FloorSour
                 .ended
                 .insert((item.kind, item.id), item.clone());
         }
+        if service {
+            // Service shutdown fences inventory, not the turns running while
+            // its separate consent prompt is open. It returns no final pages.
+            self.survivors.resume_points.clear();
+        }
         self.survivors.service_stopped |= service;
         self.survivors.background_tasks = background_tasks;
     }
@@ -705,22 +850,123 @@ pub(super) fn quiesce(
         preparing_client: None,
         preparation: None,
         original_census: None,
+        resume_census: super::resume_census::Capture::new(),
+        closed_queue_client: None,
     };
     quiesce_source(state, job, confirmed, terminal, &mut source)
 }
 
-fn reviewed_inventory(
-    source: &mut impl FloorSource,
-    preview: impact::Preview,
-    service: bool,
+fn reviewed_inventory<S: FloorSource>(
+    source: &mut S,
+    mut preview: impact::Preview,
+    mut select_service: impl FnMut(&mut S, &impact::Preview, &Inventory) -> Result<bool, UpdateError>,
 ) -> Result<(impact::Preview, StopList, Inventory), UpdateError> {
-    let daemon = preview
+    let mut refreshed = false;
+    loop {
+        let daemon = preview
+            .daemon
+            .as_ref()
+            .ok_or_else(|| invalid("The source disappeared during stop review"))?;
+        let inventory = source.inventory(daemon, true)?;
+        let service = select_service(source, &preview, &inventory)?;
+        match stop_list(&preview, &inventory, service) {
+            Ok(list) => return Ok((preview, list, inventory)),
+            Err(StopListError::InventoryChanged(_)) if !refreshed => {
+                let current = source.observe()?;
+                if !preview.preserves_stop_consent(&current) {
+                    return Err(invalid("The source changed during stop review"));
+                }
+                preview = current;
+                refreshed = true;
+            }
+            Err(error) => return Err(error.into()),
+        }
+    }
+}
+
+fn kept_sessions_covered(
+    reviewed: &impact::Preview,
+    observed: &impact::Preview,
+    listed: &StopList,
+) -> bool {
+    let kept = |preview: &impact::Preview| {
+        let mut daemon = preview.daemon.clone().unwrap();
+        daemon.blockers.clear();
+        // A listed chat also ends its paired terminal, which shares its ID.
+        daemon
+            .sessions
+            .retain(|item| !listed.items.iter().any(|ending| ending.id == item.id));
+        daemon
+    };
+    kept(reviewed).covers(&kept(observed))
+}
+
+fn has_unsettled_chats(preview: &impact::Preview) -> bool {
+    preview
         .daemon
         .as_ref()
-        .ok_or_else(|| invalid("The source disappeared during stop review"))?;
-    let inventory = source.inventory(daemon, service)?;
-    let list = stop_list(&preview, &inventory, service)?;
-    Ok((preview, list, inventory))
+        .unwrap()
+        .sessions
+        .iter()
+        .any(|item| {
+            item.kind == impact::SessionKind::NativeChat
+                && matches!(
+                    item.disposition,
+                    impact::Disposition::Interrupted | impact::Disposition::WaitsForIdle
+                )
+        })
+}
+
+fn reviewed_service_stop(
+    state: &Path,
+    job: &mut UpdateJob,
+    source: &mut impl FloorSource,
+    reviewed: &impact::Preview,
+    listed: &StopList,
+) -> Result<Option<ShutdownOutcome>, UpdateError> {
+    let daemon = reviewed.daemon.as_ref().unwrap();
+    // A child can come and go between minting a capability and reading the
+    // stop list again, or between that and the confirmed shutdown. Refresh
+    // once if the reviewed list is still exact.
+    for _ in 0..2 {
+        let capability = source.preflight(daemon)?;
+        let observed = source.observe()?;
+        let (last, last_list, _) = reviewed_inventory(source, observed, |_, _, _| Ok(true))?;
+        if !reviewed.preserves_stop_consent(&last) || listed.digest() != last_list.digest() {
+            return Ok(None);
+        }
+        let current_daemon = last.daemon.as_ref().unwrap();
+        let inventory = &current_daemon.capability;
+        if capability.proof == inventory.proof
+            && capability.inventory_generation == inventory.inventory_generation
+            && capability.live_terminals == inventory.live_terminals
+            && capability.background_subagents == inventory.background_subagents
+            && capability.background_identity == inventory.background_identity
+        {
+            confirmation::prepared(state, job)?;
+            match source.shutdown(current_daemon, capability)? {
+                ShutdownOutcome::InventoryChanged { .. } => {
+                    confirmation::resume_cancellation(state, job)?;
+                }
+                outcome => return Ok(Some(outcome)),
+            }
+        }
+    }
+    Ok(None)
+}
+
+/// Whether `outcome` refused the stop and left the service that answered
+/// it serving, as the source's own definite refusals do. A source already
+/// shutting down, or one restarted since, no longer serves what it ran.
+fn leaves_service_running(outcome: &ShutdownOutcome) -> bool {
+    matches!(
+        outcome,
+        ShutdownOutcome::EmptyRequired { .. }
+            | ShutdownOutcome::InventoryChanged { .. }
+            | ShutdownOutcome::Expired
+            | ShutdownOutcome::InvalidCapability
+            | ShutdownOutcome::ConfirmationRequired { .. }
+    )
 }
 
 fn shutdown_refusal(outcome: &ShutdownOutcome) -> &'static str {
@@ -746,6 +992,24 @@ fn recovery_not_confirmed(item: &mut super::floor_display::StopItem) {
         }
     }
     .into();
+}
+
+/// After interrupted turns, when the update stopped before the service that
+/// ran them: what the person does to continue each.
+const STILL_OPEN: &str = "These conversations are still open; send one a message to continue it. An agent with queued prompts goes on to them by itself.\n";
+
+pub(super) fn interrupted_turns_report<'a>(labels: impl Iterator<Item = &'a str>) -> String {
+    let mut labels = labels.peekable();
+    if labels.peek().is_none() {
+        return String::new();
+    }
+    let mut report = String::from("\nCurrent turns interrupted:\n");
+    for label in labels {
+        report.push_str("  ");
+        report.push_str(label);
+        report.push('\n');
+    }
+    report
 }
 
 fn background_recovery(tasks: u64) -> String {
@@ -787,23 +1051,58 @@ fn quiesce_source(
     let mut completed = Vec::new();
     let mut service_stopped = false;
     let mut background_tasks = 0;
-    let result = quiesce_inner(
-        state,
-        job,
-        confirmed,
-        terminal,
-        source,
-        &mut completed,
-        &mut service_stopped,
-        &mut background_tasks,
-    );
+    let mut renewed = None;
+    let result = loop {
+        match quiesce_inner(
+            state,
+            job,
+            renewed.as_ref().unwrap_or(confirmed),
+            terminal,
+            source,
+            &mut completed,
+            &mut service_stopped,
+            &mut background_tasks,
+        ) {
+            Ok(FloorProgress::Complete) => break Ok(()),
+            Err(error) => break Err(error),
+            Ok(FloorProgress::ReviewAgain(preview)) => {
+                match confirmation::wait_approved(state, job, terminal, *preview, |policy| {
+                    let current = source.observe_policy(policy)?;
+                    if !confirmed.preserves_stop_consent(&current) {
+                        return Err(invalid("The source changed during stop review"));
+                    }
+                    Ok(current)
+                }) {
+                    Ok(preview) => renewed = Some(preview),
+                    Err(error) => break Err(error),
+                }
+            }
+        }
+    };
+    // Normal partial failures still publish the chats that already stopped.
+    // Finish their optional queue evidence before the worker records that result.
+    if let Some(census) = source.final_queue_census()
+        && census.has_confirmed_exit()
+        && let Err(error) = census.save(state, &job.id)
+    {
+        tracing::warn!(%error, "could not retain optional final update resume data");
+    }
     result.map_err(|error| completed_error(error, &completed, service_stopped, background_tasks))
 }
 
-fn acknowledged_prepare_required() -> UpdateError {
-    invalid(
-        "The installed update requires the source to checkpoint its live work. The current terminal service is still running.",
-    )
+enum FloorProgress {
+    Complete,
+    ReviewAgain(Box<impact::Preview>),
+}
+
+/// Names what kept the source from checkpointing, as the review did.
+fn acknowledged_prepare_required(daemon: &impact::DaemonImpact) -> UpdateError {
+    let mut message = "The installed update requires the source to checkpoint its live work. The current terminal service is still running.".to_owned();
+    for notice in daemon.review_notices() {
+        message.push(' ');
+        message.push_str(&notice);
+    }
+    invalid(message)
 }
 
 fn quiesce_inner(
@@ -815,26 +1114,23 @@ fn quiesce_inner(
     completed: &mut Vec<super::floor_display::StopItem>,
     service_stopped: &mut bool,
     background_tasks: &mut u64,
-) -> Result<(), UpdateError> {
+) -> Result<FloorProgress, UpdateError> {
     let Some(initial) = &confirmed.daemon else {
-        return Ok(());
+        return Ok(FloorProgress::Complete);
     };
     confirmation::check_cancelled(state, job)?;
     let mut preview = source.observe()?;
     confirmation::check_cancelled(state, job)?;
-    if !confirmed.preserves_consent(&preview) {
+    if !confirmed.covers(&preview) {
         return Err(invalid(
             "Session ownership changed before stopping the source; review the update again",
         ));
     }
     let acknowledged_only = source.preparation_mode() == PreparationMode::AcknowledgedOnly;
     if acknowledged_only
-        && preview
-            .daemon
-            .as_ref()
-            .is_some_and(impact::DaemonImpact::blocked)
+        && let Some(daemon) = preview.daemon.as_ref().filter(|daemon| daemon.blocked())
     {
-        return Err(acknowledged_prepare_required());
+        return Err(acknowledged_prepare_required(daemon));
     }
     // Finish the ordinary, cancellable wait before collecting destructive consent.
     if preview.daemon.as_ref().is_some_and(|daemon| {
@@ -847,31 +1143,78 @@ fn quiesce_inner(
             source.observe_policy(policy)
         })?;
     }
-    // Interrupted is a consented outcome, not a provider receipt. Old sources
-    // prepare their checkpoint before attempting interruption during shutdown;
-    // settle it while they can still serve, before crossing that boundary.
-    preview = settle_interrupts(state, job, preview, source, Duration::from_secs(30))?;
-    let daemon = preview
+    // Whatever the census would refuse, refuse before interrupting anything,
+    // so the refusal leaves every conversation's turn as it was.
+    if let Some(daemon) = &preview.daemon
+        && daemon
+            .sessions
+            .iter()
+            .any(|item| item.disposition == impact::Disposition::Interrupted)
+    {
+        set_phase(
+            state,
+            job,
+            UpdatePhase::ClosingWindows,
+            "Checking that the update can go ahead before interrupting any conversation",
+        )?;
+        source.preflight_floor(state, job, daemon)?;
+        confirmation::check_cancelled(state, job)?;
+    }
+    // A blocked source ends something, so its interruptions wait for the
+    // stop list's own consent: confirming the review only asked to see what
+    // stops, and cancelling that list must leave every turn running. The
+    // census preflight above already refused what capturing would refuse.
+    let mut interrupts_after_stop_consent = preview.daemon.as_ref().is_some_and(|daemon| {
+        daemon.blocked()
+            && daemon
+                .sessions
+                .iter()
+                .any(|item| item.disposition == impact::Disposition::Interrupted)
+    });
+    if !interrupts_after_stop_consent {
+        // Interrupted is a consented outcome, not a provider receipt. Old sources
+        // prepare their checkpoint before attempting interruption during shutdown;
+        // settle it while they can still serve, before crossing that boundary.
+        preview = settle_interrupts(state, job, preview, source, INTERRUPT_SETTLE)?;
+    }
+    let mut daemon = preview
         .daemon
-        .as_ref()
+        .clone()
         .ok_or_else(|| invalid("The source disappeared during update review"))?;
     if acknowledged_only && daemon.blocked() {
-        return Err(acknowledged_prepare_required());
+        return Err(acknowledged_prepare_required(&daemon));
     }
-    // Retain the full original census before any floor action can remove a
-    // conversation. A later Ready checkpoint contains only its surviving subset.
-    source.capture_before_floor(state, job, daemon)?;
-    let mut service = needs_service_stop(daemon);
+    if !interrupts_after_stop_consent {
+        // Retain the full original census before any floor action can remove a
+        // conversation. A later Ready checkpoint contains only its surviving subset.
+        source.capture_before_floor(state, job, &daemon)?;
+    }
+    let mut service = needs_service_stop(&daemon);
     // With no known ends, prepare itself determines whether the service can
     // checkpoint. A refusal has not ended anything and precedes the one stop list.
     if !daemon.blocked() {
-        source.begin_preparation(state, job, daemon)?;
+        source.begin_preparation(state, job, &daemon)?;
+        confirmation::check_cancelled(state, job)?;
+        if let Some(current) = source.observe_before_window_close(&daemon)? {
+            preview = settle_before_window_close(
+                state, job, confirmed, terminal, preview, current, source,
+            )?;
+            daemon = preview
+                .daemon
+                .clone()
+                .ok_or_else(|| invalid("The source disappeared during update review"))?;
+        }
+        confirmation::check_cancelled(state, job)?;
         // A mixed-protocol successor cannot start until the old windows
         // release their leases. Prove that while the source still serves.
         let drained_windows = source.close_saved_windows()?;
         confirmation::prepared(state, job)?;
-        match source.prepare(daemon) {
-            Ok(()) => return source.stopped(state, job, false),
+        match source.prepare(&daemon) {
+            Ok(()) => {
+                return source
+                    .stopped(state, job, false)
+                    .map(|()| FloorProgress::Complete);
+            }
             Err(source::PrepareError::Refused(error)) => {
                 if drained_windows || acknowledged_only {
                     return Err(error);
@@ -885,10 +1228,6 @@ fn quiesce_inner(
             Err(error) => return Err(error.into()),
         }
     }
-    if !service {
-        let inventory = source.inventory(daemon, true)?;
-        service = source.predict_service(&preview, &inventory)?;
-    }
     'review: loop {
         let (reviewed, listed) = confirmation::wait_stop(state, job, terminal, || {
             let current = source.observe()?;
@@ -899,19 +1238,35 @@ fn quiesce_inner(
             {
                 return Err(invalid("The source changed during stop review"));
             }
-            let (_, _, inventory) = reviewed_inventory(source, current.clone(), true)?;
-            service |= needs_service_stop(current.daemon.as_ref().unwrap())
-                || source.predict_service(&current, &inventory)?;
+            let mut observed_service = service;
+            let (current, mut list, _) =
+                reviewed_inventory(source, current, |source, current, inventory| {
+                    observed_service = service
+                        || needs_service_stop(current.daemon.as_ref().unwrap())
+                        || source.predict_service(current, inventory)?;
+                    Ok(observed_service)
+                })?;
+            service = observed_service;
+            if !service && list.items.is_empty() {
+                return Ok((current, None));
+            }
             // Mint the service capability before asking, then validate it again
             // against a fresh descriptor/job digest immediately before the action.
             if service {
                 source.preflight(current.daemon.as_ref().unwrap())?;
             }
-            let list = stop_list(&current, &inventory, service)?;
-            Ok((current, list))
+            if !interrupts_after_stop_consent {
+                // Turns were settled before this list; a late one is refused.
+                list.interrupted_turns.clear();
+            }
+            Ok((current, Some(list)))
         })?;
+        let Some(listed) = listed else {
+            return Ok(FloorProgress::ReviewAgain(Box::new(preview)));
+        };
         let current = source.observe()?;
-        let (latest, latest_list, inventory) = reviewed_inventory(source, current, service)?;
+        let (latest, latest_list, inventory) =
+            reviewed_inventory(source, current, |_, _, _| Ok(service))?;
         if !service
             && (needs_service_stop(latest.daemon.as_ref().unwrap())
                 || source.predict_service(&latest, &inventory)?)
@@ -922,6 +1277,21 @@ fn quiesce_inner(
         if !reviewed.preserves_stop_consent(&latest) || listed.digest() != latest_list.digest() {
             continue;
         }
+        // Typed consent binds the conversations that end. Before touching
+        // one of them, renew the ordinary review if a chat that stays open
+        // has changed owner or needs settlement we did not plan for.
+        if !service
+            && (!kept_sessions_covered(&preview, &latest, &listed)
+                || (!interrupts_after_stop_consent && has_unsettled_chats(&latest)))
+        {
+            return Ok(FloorProgress::ReviewAgain(Box::new(preview)));
+        }
+        let latest = if interrupts_after_stop_consent {
+            interrupts_after_stop_consent = false;
+            after_stop_consent(state, job, latest, service, source)?
+        } else {
+            latest
+        };
         let daemon = latest.daemon.as_ref().unwrap();
         let ending: Vec<_> = inventory
             .chats
@@ -949,7 +1319,8 @@ fn quiesce_inner(
         // Snapshot capture and survivor inspection can take time. A new owner or
         // foreground command must be shown to the person before anything ends.
         let observed = source.observe()?;
-        let (fresh, fresh_list, fresh_inventory) = reviewed_inventory(source, observed, service)?;
+        let (fresh, fresh_list, fresh_inventory) =
+            reviewed_inventory(source, observed, |_, _, _| Ok(service))?;
         if !service
             && (needs_service_stop(fresh.daemon.as_ref().unwrap())
                 || source.predict_service(&fresh, &fresh_inventory)?)
@@ -960,16 +1331,17 @@ fn quiesce_inner(
         if !latest.preserves_stop_consent(&fresh) || listed.digest() != fresh_list.digest() {
             continue;
         }
+        if !service
+            && (!kept_sessions_covered(&preview, &fresh, &listed) || has_unsettled_chats(&fresh))
+        {
+            return Ok(FloorProgress::ReviewAgain(Box::new(preview)));
+        }
         let daemon = fresh.daemon.as_ref().unwrap();
         if service {
-            let capability = source.preflight(daemon)?;
-            let observed = source.observe()?;
-            let (last, last_list, _) = reviewed_inventory(source, observed, true)?;
-            if !fresh.preserves_stop_consent(&last) || listed.digest() != last_list.digest() {
+            let Some(outcome) = reviewed_service_stop(state, job, source, &fresh, &listed)? else {
                 continue;
-            }
-            confirmation::prepared(state, job)?;
-            match source.shutdown(last.daemon.as_ref().unwrap(), capability)? {
+            };
+            match outcome {
                 ShutdownOutcome::Accepted { .. } => {
                     *service_stopped = true;
                     *background_tasks = listed.background_tasks;
@@ -994,9 +1366,11 @@ fn quiesce_inner(
                             )));
                         }
                     }
-                    return source.stopped(state, job, true);
+                    return source
+                        .stopped(state, job, true)
+                        .map(|()| FloorProgress::Complete);
                 }
-                ShutdownOutcome::InventoryChanged { .. } | ShutdownOutcome::Expired => {
+                ShutdownOutcome::Expired => {
                     confirmation::resume_cancellation(state, job)?;
                     continue;
                 }
@@ -1019,7 +1393,8 @@ fn quiesce_inner(
                     // inventory read. It has not authorized any close: renew the
                     // same confirmation flow when its exact list changed.
                     let observed = source.observe()?;
-                    let (current, current_list, _) = reviewed_inventory(source, observed, service)?;
+                    let (current, current_list, _) =
+                        reviewed_inventory(source, observed, |_, _, _| Ok(service))?;
                     if !fresh.preserves_stop_consent(&current)
                         || listed.digest() != current_list.digest()
                     {
@@ -1068,6 +1443,7 @@ fn quiesce_inner(
                 source.ended(completed, false, *background_tasks);
                 return Err(error);
             }
+            source.retain_closed_queue(&chat);
         }
         let current = source.observe()?;
         let daemon = current
@@ -1097,8 +1473,37 @@ fn quiesce_inner(
             }
             Err(error) => return Err(error.into()),
         }
-        return source.stopped(state, job, false);
+        return source
+            .stopped(state, job, false)
+            .map(|()| FloorProgress::Complete);
     }
+}
+
+/// What a blocked source's update does once the person has confirmed its
+/// stop list, before it ends anything: only now does it interrupt the turns
+/// the review said it would, then retain the census of what they left.
+///
+/// A service stop ends those turns with everything else it lists, so it
+/// interrupts none of them. Stopping their background tasks first would also
+/// change the stop list the person just confirmed.
+fn after_stop_consent(
+    state: &Path,
+    job: &mut UpdateJob,
+    latest: impact::Preview,
+    service: bool,
+    source: &mut impl FloorSource,
+) -> Result<impact::Preview, UpdateError> {
+    let latest = if service {
+        latest
+    } else {
+        settle_interrupts(state, job, latest, source, INTERRUPT_SETTLE)?
+    };
+    let daemon = latest
+        .daemon
+        .as_ref()
+        .ok_or_else(|| invalid("The source disappeared during stop review"))?;
+    source.capture_before_floor(state, job, daemon)?;
+    Ok(latest)
 }
 
 /// How long the update pauses between checks that the confirmed
@@ -1109,6 +1514,124 @@ fn interrupt_poll() -> Duration {
     } else {
         Duration::from_millis(100)
     }
+}
+
+/// How long the update waits for the turns it interrupts to stop.
+const INTERRUPT_SETTLE: Duration = Duration::from_secs(30);
+
+/// How many turns started after the interruptions the update stops in turn
+/// before closing windows, so a provider that keeps starting them cannot hold
+/// the windows saving indefinitely.
+const LATE_TURN_PASSES: usize = 3;
+
+/// Checks, before the windows close, that the work is still as `settled`,
+/// with every confirmed interruption done, and returns what the update then
+/// prepares. `current` is what the source reports as the windows save.
+///
+/// A turn a provider starts after its interruption, such as one it takes up
+/// on its own or work admitted just before the launch fence, is one the
+/// confirmation covers: it is interrupted as the others were, rather than
+/// refusing the update after they were stopped. A carried terminal given
+/// input meanwhile is waited for. Anything else the confirmation does not
+/// cover ends the update before it prepares anything.
+fn settle_before_window_close(
+    state: &Path,
+    job: &mut UpdateJob,
+    confirmed: &impact::Preview,
+    terminal: bool,
+    mut settled: impact::Preview,
+    mut current: impact::Preview,
+    source: &mut impl FloorSource,
+) -> Result<impact::Preview, UpdateError> {
+    let unsettled = |settled: &impact::Preview, current: &impact::Preview| {
+        !settled.preserves_consent(current)
+            || current
+                .daemon
+                .as_ref()
+                .is_none_or(|daemon| !daemon.ready() && !daemon.settling_terminal_input())
+    };
+    for pass in 0..=LATE_TURN_PASSES {
+        if !unsettled(&settled, &current) {
+            break;
+        }
+        let interrupting = source.observe_policy(impact::Policy::Interrupt)?;
+        confirmation::check_cancelled(state, job)?;
+        let Some(daemon) = interrupting.daemon.as_ref() else {
+            break;
+        };
+        let late: Vec<_> = daemon
+            .sessions
+            .iter()
+            .filter(|item| item.disposition == impact::Disposition::Interrupted)
+            .map(|item| {
+                confirmed
+                    .labels
+                    .names
+                    .get(&item.id)
+                    .unwrap_or(&item.title)
+                    .clone()
+            })
+            .collect();
+        // Interrupting them must be all the update then waits on, or it
+        // would stop those turns only to refuse anyway.
+        if late.is_empty()
+            || !(daemon.ready() || daemon.settling_terminal_input())
+            || !confirmed.covers(&interrupting)
+        {
+            break;
+        }
+        if pass == LATE_TURN_PASSES {
+            return Err(invalid(format!(
+                "{} kept starting new turns after the update interrupted {}; nothing was changed in the installation. Existing windows were kept open, and the source daemon and panes are still running. Update again once {} idle.",
+                late.join(", "),
+                if late.len() == 1 { "it" } else { "them" },
+                if late.len() == 1 { "it is" } else { "they are" },
+            )));
+        }
+        settled = settle_interrupts(state, job, interrupting, source, INTERRUPT_SETTLE)?;
+        set_phase(
+            state,
+            job,
+            UpdatePhase::ClosingWindows,
+            "Saving and closing all application windows",
+        )?;
+        let daemon = settled
+            .daemon
+            .as_ref()
+            .ok_or_else(|| invalid("The source disappeared during update review"))?;
+        let Some(next) = source.observe_before_window_close(daemon)? else {
+            return Ok(settled);
+        };
+        current = next;
+    }
+    // A carried terminal given input since the review delays the update,
+    // cancellably, until its program has it. The windows are saving and
+    // cannot reach the terminal, so this waits only as long as a program
+    // reading by itself plausibly takes.
+    if settled.preserves_consent(&current)
+        && current
+            .daemon
+            .as_ref()
+            .is_some_and(impact::DaemonImpact::settling_terminal_input)
+    {
+        current = confirmation::wait_input_settled(state, job, terminal, current, |policy| {
+            source.observe_policy(policy)
+        })?;
+        set_phase(
+            state,
+            job,
+            UpdatePhase::ClosingWindows,
+            "Saving and closing all application windows",
+        )?;
+    }
+    if !settled.preserves_consent(&current)
+        || current.daemon.as_ref().is_none_or(|daemon| !daemon.ready())
+    {
+        return Err(invalid(
+            "Session ownership or work changed before closing windows. Review the update again. Existing windows were kept open.",
+        ));
+    }
+    Ok(settled)
 }
 
 /// A preparation still refused as busy after the reviewed conversations ended.
@@ -1139,18 +1662,59 @@ fn settle_interrupts(
     }
     confirmation::check_cancelled(state, job)?;
     let deadline = Instant::now() + timeout;
-    let timeout_error = |pending: &[TerminalId]| {
-        let names: Vec<_> = if pending.is_empty() {
-            interrupted.values().map(String::as_str).collect()
-        } else {
-            pending
-                .iter()
-                .filter_map(|id| interrupted.get(id).map(String::as_str))
-                .collect()
+    // A conversation whose provider started a turn after the review is
+    // interrupted too, so name any pending one by its review label.
+    let label = |id: &TerminalId| {
+        interrupted.get(id).map(String::as_str).or_else(|| {
+            preview
+                .labels
+                .names
+                .get(id)
+                .map(String::as_str)
+                .or_else(|| {
+                    daemon
+                        .sessions
+                        .iter()
+                        .find(|item| item.id == *id)
+                        .map(|item| item.title.as_str())
+                })
+        })
+    };
+    // The windows are already saved, so the update does not wait out
+    // background agents it cannot stop: a turn ended, or a new one started
+    // them, after the review. It says so and leaves everything running.
+    let timeout_error = |pending: &[TerminalId], background: &[TerminalId]| {
+        let names = |ids: &mut dyn Iterator<Item = &TerminalId>| {
+            ids.filter_map(label).collect::<Vec<_>>().join(", ")
         };
+        let stuck = if pending.is_empty() {
+            interrupted
+                .values()
+                .map(String::as_str)
+                .collect::<Vec<_>>()
+                .join(", ")
+        } else {
+            names(&mut pending.iter().filter(|id| !background.contains(id)))
+        };
+        let mut causes = Vec::new();
+        if !stuck.is_empty() {
+            causes.push(format!("{stuck} did not stop in time"));
+        }
+        if !background.is_empty() {
+            causes.push(format!(
+                "{} still {} background tasks the update cannot stop",
+                names(&mut background.iter()),
+                if background.len() == 1 { "has" } else { "have" }
+            ));
+        }
         invalid(format!(
-            "{} did not stop in time; nothing was changed in the installation. The source daemon and panes are still running.",
-            names.join(", ")
+            "{}; nothing was changed in the installation. The source daemon and panes are still running.{}",
+            causes.join(", and "),
+            if background.is_empty() {
+                ""
+            } else {
+                " Update again once those tasks finish."
+            }
         ))
     };
     let mut pending: Vec<_> = interrupted.keys().copied().collect();
@@ -1166,7 +1730,7 @@ fn settle_interrupts(
     );
     if let Err(error) = source.begin_interrupts(daemon, deadline) {
         return Err(if Instant::now() >= deadline {
-            timeout_error(&pending)
+            timeout_error(&pending, &[])
         } else {
             error
         });
@@ -1174,36 +1738,50 @@ fn settle_interrupts(
     loop {
         confirmation::check_cancelled(state, job)?;
         if Instant::now() >= deadline {
-            return Err(timeout_error(&pending));
+            return Err(timeout_error(
+                &pending,
+                &source.waiting_for_background(&pending),
+            ));
         }
         pending = match source.pending_interrupts() {
             Ok(pending) => pending,
             Err(error) => {
                 return Err(if Instant::now() >= deadline {
-                    timeout_error(&pending)
+                    timeout_error(&pending, &source.waiting_for_background(&pending))
                 } else {
                     error
                 });
             }
         };
         confirmation::check_cancelled(state, job)?;
-        if Instant::now() >= deadline {
-            return Err(timeout_error(&pending));
-        }
         if pending.is_empty() {
             // The interrupt observer obtains this final idle capability with
             // the same deadline. An independent observation here could extend
             // the bound or allow Interrupt preparation of newly busy work.
-            let mut current = preview.clone();
-            current.daemon = Some(source.interrupt_impact()?);
+            let observed = source.interrupt_impact()?;
             let mut expected = preview.clone();
             let idle = expected.daemon.as_mut().unwrap();
             idle.policy = impact::Policy::WhenIdle;
             for item in &mut idle.sessions {
                 if interrupted.contains_key(&item.id) {
                     item.disposition = impact::Disposition::Resumes;
+                    // Stopping a turn can publish its conversation title for
+                    // the first time. Keep the saved review label and let the
+                    // ordinary consent check still verify the exact owner.
+                    if item.kind == impact::SessionKind::NativeChat
+                        && expected.labels.names.contains_key(&item.id)
+                        && let Some(now) = observed.sessions.iter().find(|now| {
+                            now.id == item.id
+                                && now.kind == item.kind
+                                && now.disposition == impact::Disposition::Resumes
+                        })
+                    {
+                        item.title.clone_from(&now.title);
+                    }
                 }
             }
+            let mut current = preview.clone();
+            current.daemon = Some(observed);
             confirmation::check_cancelled(state, job)?;
             if !expected.preserves_consent(&current)
                 || current.daemon.as_ref().is_none_or(|daemon| {
@@ -1222,6 +1800,107 @@ fn settle_interrupts(
         }
         thread::sleep(interrupt_poll().min(deadline.saturating_duration_since(Instant::now())));
     }
+}
+
+/// How many times the census reads the source's conversations and
+/// terminals before it gives up on reading them within one generation.
+const CENSUS_ATTEMPTS: u32 = 5;
+
+/// What `read` lists between two reads of the source's inventory
+/// generation, once both are the same. Interrupting turns and settling
+/// their providers moves the generation, so a listing that straddles a move
+/// is read again, after a short pause, rather than refusing the update after
+/// its turns were stopped. A listing that holds still is as good as one
+/// read the first time. Neither is compared with the confirmation here: the
+/// source's own preparation refuses work the person did not review.
+fn within_one_generation<T>(
+    mut read: impl FnMut() -> Result<(u64, T, u64), UpdateError>,
+) -> Result<T, UpdateError> {
+    for attempt in 1..=CENSUS_ATTEMPTS {
+        let (before, listed, after) = read()?;
+        if before == after {
+            return Ok(listed);
+        }
+        if attempt < CENSUS_ATTEMPTS {
+            thread::sleep(census_retry_pause() * attempt);
+        }
+    }
+    Err(invalid(
+        "The source's conversations and terminals kept changing while the update read them. Update again once they settle.",
+    ))
+}
+
+/// The pause before the census reads again, growing with each attempt.
+fn census_retry_pause() -> Duration {
+    if crate::test_binary::is_test_binary() {
+        Duration::from_millis(1)
+    } else {
+        Duration::from_millis(50)
+    }
+}
+
+/// The source's census as preparation retains it: every chat's snapshot,
+/// the saved panes' exact aliases and the pages fitted to their bounds,
+/// refusing only identity evidence that no page can make room for. It reads
+/// the source and changes nothing. `observe` sees each chat with work in
+/// flight, with its snapshot before its page is fitted.
+fn take_census(
+    proof: &crate::model::HostSessionProof,
+    guard: &crate::instance::UiUpdateGuard,
+    survivors: &Survivors,
+    daemon: &impact::DaemonImpact,
+    mut observe: impl FnMut(&crate::chat::Session, &crate::chat::Snapshot, &super::in_flight::InFlight),
+) -> Result<crate::upgrade::recovery::Census, UpdateError> {
+    let mut client = source_client_for(daemon)?;
+    // Released daemons may serve unfenced terminal pages. Keep chat and
+    // terminal ownership inside the same census generation even there.
+    let (chats, terminals) = within_one_generation(|| {
+        let generation = client.inventory_generation()?;
+        let chats = client.list_chats()?;
+        let terminals: Vec<_> = client
+            .list()?
+            .into_iter()
+            .map(|item| item.session)
+            .collect();
+        Ok((
+            generation,
+            (chats, terminals),
+            client.inventory_generation()?,
+        ))
+    })?;
+    let mut snapshots = crate::upgrade::recovery::SnapshotCapture::default();
+    let mut in_flight = Vec::new();
+    for chat in &chats {
+        let snapshot = client.capture_chat_snapshot(chat.clone())?;
+        // Read before the page keeps only what a reader shows.
+        let work = survivors.observe_in_flight(chat, &snapshot);
+        if !work.is_empty() {
+            observe(chat, &snapshot, &work);
+            in_flight.push(work);
+        }
+        snapshots.push(chat.clone(), snapshot).map_err(invalid)?;
+    }
+    let mut presentation = crate::upgrade::floor::Record::new(
+        proof.clone(),
+        chats.clone(),
+        terminals.iter().map(|terminal| terminal.id).collect(),
+    );
+    presentation.protocol = client.protocol();
+    // Saved panes can predate ChatList's confirmed conversation ID.
+    // Capture their exact aliases before preparation changes ownership.
+    let presentation = capture_floor(guard, presentation)?;
+    let mut census = crate::upgrade::recovery::Census {
+        terminals,
+        chats,
+        snapshots: snapshots.finish(),
+        aliases: presentation.aliases,
+        presentations: presentation.presentations,
+        in_flight,
+    };
+    census
+        .fit_pages(proof, daemon, guard.prepared_window_slots())
+        .map_err(invalid)?;
+    Ok(census)
 }
 
 fn floor_record_helper(
@@ -1290,6 +1969,8 @@ pub(super) struct Survivors {
     recovery_capture_error: Option<String>,
     receipt: Option<crate::upgrade::recovery::Receipt>,
     recovery_outcome: Option<crate::upgrade::recovery::RecoveryOutcome>,
+    #[cfg(target_os = "linux")]
+    ready_unattached: Option<Vec<UnattachedSummary>>,
     verified_paused_history: BTreeSet<TerminalId>,
     successor_target: Option<PathBuf>,
     interrupted: BTreeMap<(impact::SessionKind, TerminalId), InterruptedTurn>,
@@ -1305,9 +1986,121 @@ pub(super) struct Survivors {
     /// The census's work in flight, and what the reviewed source said would
     /// become of each conversation, captured together before preparation.
     in_flight: Vec<super::in_flight::InFlight>,
+    resume_points: BTreeMap<TerminalId, super::in_flight::ResumePoint>,
     capture_dispositions: BTreeMap<TerminalId, impact::Disposition>,
     /// The confirmed successor serves and has finished its restore.
     successor_serving: bool,
+    /// The source was asked to prepare or stop and gave no definite refusal,
+    /// so the service that ran the interrupted turns may have ended.
+    service_asked_to_end: bool,
+}
+
+fn update_resume_point(
+    launch: &crate::chat::Launch,
+    snapshot: &crate::chat::Snapshot,
+) -> Option<ResumePoint> {
+    let point = ResumePoint::capture(launch.provider, snapshot)?;
+    if cfg!(target_os = "linux")
+        && (snapshot
+            .session_id
+            .as_ref()
+            .is_none_or(|id| id.trim().is_empty() || id.len() > 1024)
+            || launch.session_id.is_some() && !point.matches_launch(launch))
+    {
+        return None;
+    }
+    Some(point)
+}
+
+/// The worker's observations and completed actions, before the successor
+/// restores any conversations. This has no startup or provider authority.
+#[derive(Serialize, Deserialize)]
+pub(super) struct RecordedWork {
+    pub(super) outcome: Outcome,
+    disposition: Option<impact::Disposition>,
+}
+
+pub(super) enum WorkRestore<'a> {
+    Original,
+    Unverified,
+    Successor {
+        inventory_verified: bool,
+        unattached: &'a [UnattachedSummary],
+        paused: &'a [TerminalId],
+        adopted: &'a [TerminalId],
+    },
+}
+
+impl RecordedWork {
+    #[cfg(target_os = "linux")]
+    pub(super) fn from_capture(
+        work: &InFlight,
+        saved: &crate::upgrade::floor::StoppedSnapshot,
+    ) -> Self {
+        let resume_point = update_resume_point(&saved.source.launch, &saved.snapshot);
+        Self {
+            outcome: Outcome {
+                work: work.clone(),
+                resume: Default::default(),
+                resume_unverified: resume_point.is_none(),
+                resume_point,
+                label: String::new(),
+                fate: Fate::Unknown,
+            },
+            disposition: None,
+        }
+    }
+
+    pub(super) fn settle(&self, restore: &WorkRestore<'_>) -> Outcome {
+        let mut outcome = self.outcome.clone();
+        if outcome.fate != Fate::Unknown {
+            return outcome;
+        }
+        let id = outcome.work.id;
+        outcome.fate = match restore {
+            WorkRestore::Original => Fate::Continued,
+            WorkRestore::Unverified => {
+                if cfg!(target_os = "linux") {
+                    outcome.resume_unverified = true;
+                }
+                match self.disposition {
+                    Some(impact::Disposition::Resumes | impact::Disposition::ResumePicker) => {
+                        Fate::Stopped
+                    }
+                    _ => Fate::Unknown,
+                }
+            }
+            WorkRestore::Successor {
+                inventory_verified,
+                unattached,
+                paused,
+                adopted,
+            } => {
+                if let Some(conversation) =
+                    unattached.iter().find(|conversation| conversation.id == id)
+                {
+                    match conversation.disposition {
+                        UnattachedDisposition::Stopped => Fate::Stopped,
+                        UnattachedDisposition::Retained => Fate::Detached,
+                    }
+                } else if paused.contains(&id) {
+                    Fate::Stopped
+                } else if adopted.contains(&id) {
+                    Fate::Continued
+                } else if *inventory_verified {
+                    match self.disposition {
+                        Some(impact::Disposition::Continues) => Fate::Continued,
+                        Some(impact::Disposition::Resumes) => Fate::Restarted,
+                        Some(impact::Disposition::ResumePicker) => Fate::Stopped,
+                        _ => Fate::Unknown,
+                    }
+                } else {
+                    Fate::Unknown
+                }
+            }
+        };
+        outcome
+    }
 }
 
 struct PreparationEvidence {
@@ -1432,14 +2225,76 @@ impl Survivors {
             }
             self.recovery_outcome = Some(receipt.verify_successor(serving).map_err(invalid)?);
         }
+        #[cfg(target_os = "linux")]
+        if self.receipt.is_none() {
+            self.record_verified_pauses(&verified.outcome, |_| false);
+        }
         self.successor_serving = true;
         Ok(())
+    }
+
+    /// A Ready successor can prove individual outcomes when a different
+    /// conversation or terminal prevents the whole inventory from verifying.
+    #[cfg(target_os = "linux")]
+    pub(super) fn observe_restored_work(&mut self, verified: &recovery::Receipt) {
+        use crate::terminal_ipc::StartupState;
+        let Some(source) = self
+            .prepared_source
+            .as_ref()
+            .filter(|_| self.source_prepared && !self.in_flight.is_empty())
+            .map(|evidence| &evidence.daemon.capability.proof)
+        else {
+            return;
+        };
+        let serving = match &verified.outcome {
+            recovery::Outcome::Usable { serving, .. }
+            | recovery::Outcome::Unverified {
+                serving: Some(serving),
+                readiness: Some(StartupState::Ready),
+                ..
+            } if serving != source => serving,
+            _ => return,
+        };
+        let Some(target) = &self.successor_target else {
+            return;
+        };
+        let Ok(socket) = crate::terminal_ipc::daemon_socket_path() else {
+            return;
+        };
+        if source::Peer::confirm_serving(&socket, target, serving).is_err() {
+            return;
+        }
+        if let Some(receipt) = &self.receipt {
+            let Ok(outcome) = receipt.verify_successor(serving) else {
+                return;
+            };
+            self.recovery_outcome = Some(outcome);
+        } else {
+            if self.ready_unattached.is_none() {
+                self.ready_unattached = Some(unattached_after_update(source));
+            }
+            self.record_verified_pauses(&verified.outcome, |_| false);
+        }
+        self.successor_serving |= verified.usable();
     }
 
     pub(super) fn release_recovery_reservation(&mut self) {
         if let Some(receipt) = &mut self.receipt {
             receipt.release_daemon_reservation();
         }
+    }
+
+    /// An unsuccessful worker has finished transferring authority and only
+    /// needs to reopen its windows. Close its remaining handoff descriptions
+    /// before waiting on the successor's launch fence.
+    #[cfg(target_os = "linux")]
+    pub(super) fn finish_failed_window_handoff(
+        &mut self,
+        handoff: &mut Option<crate::daemon::lease_handoff::LeaseHandoff>,
+    ) {
+        self.captured_preparation.take();
+        self.receipt.take();
+        handoff.take();
     }
 
     pub(super) fn record_verified_pauses(
@@ -1453,15 +2308,17 @@ impl Survivors {
             ..
         } = outcome
         {
-            self.verified_paused_history = paused_chats
+            let recovery = self.recovery_outcome.get_or_insert_with(Default::default);
+            if !cfg!(target_os = "linux") || !self.successor_serving {
+                recovery.paused_chats.clone_from(paused_chats);
+                recovery.paused_terminals.clone_from(paused_terminals);
+            }
+            self.verified_paused_history = recovery
+                .paused_chats
                 .iter()
                 .copied()
                 .filter(has_recorded_chat)
                 .collect();
-            self.recovery_outcome = Some(crate::upgrade::recovery::RecoveryOutcome {
-                paused_chats: paused_chats.clone(),
-                paused_terminals: paused_terminals.clone(),
-            });
         }
     }
 
@@ -1544,6 +2401,8 @@ impl Survivors {
         daemon: &impact::DaemonImpact,
     ) {
         for session in &daemon.sessions {
+            // Including a turn an earlier interruption stopped: one that
+            // started since is unconfirmed until this interruption stops it.
             if session.disposition == impact::Disposition::Interrupted {
                 self.unconfirmed_interrupts.insert(
                     (session.kind, session.id),
@@ -1573,10 +2432,15 @@ impl Survivors {
     ) {
         for session in &daemon.sessions {
             let key = (session.kind, session.id);
-            if session.disposition != impact::Disposition::Interrupted
-                || self.ended.contains_key(&key)
-                || pending.contains(&session.id)
-            {
+            if self.ended.contains_key(&key) {
+                continue;
+            }
+            if session.disposition != impact::Disposition::Interrupted {
+                // Keep a tentative request until the observer finishes
+                // checking this conversation. A later poll can still stop it.
+                if !pending.contains(&session.id) {
+                    self.unconfirmed_interrupts.remove(&key);
+                }
                 continue;
             }
             let label = reviewed
@@ -1585,13 +2449,23 @@ impl Survivors {
                 .get(&session.id)
                 .unwrap_or(&session.title)
                 .clone();
+            // A turn the update interrupted once can start again and be
+            // interrupted anew: until that stops too, it is unconfirmed,
+            // beside the turn that did stop.
+            if pending.contains(&session.id) {
+                self.unconfirmed_interrupts.insert(key, label);
+                continue;
+            }
             self.unconfirmed_interrupts.remove(&key);
+            // Subagents a later interruption stopped count with the first's.
             self.interrupted
                 .entry(key)
                 .or_insert_with(|| InterruptedTurn {
                     label,
-                    background_tasks: session.interrupted_subagents.iter().cloned().collect(),
-                });
+                    background_tasks: BTreeSet::new(),
+                })
+                .background_tasks
+                .extend(session.interrupted_subagents.iter().cloned());
         }
     }
 
@@ -1604,13 +2478,8 @@ impl Survivors {
         if turns.is_empty() && self.unconfirmed_interrupts.is_empty() {
             return String::new();
         }
-        let mut report = String::new();
-        if !turns.is_empty() {
-            report.push_str("\nCurrent turns interrupted:\n");
-        }
-        for (_, turn) in &turns {
-            report.push_str(&format!("  {}\n", turn.label));
-        }
+        let mut report =
+            interrupted_turns_report(turns.iter().map(|(_, turn)| turn.label.as_str()));
         for ((_, id), turn) in &self.interrupted {
             if self.late_turns.contains(id) {
                 report.push_str(&format!(
@@ -1624,6 +2493,14 @@ impl Survivors {
             .map(|(_, turn)| turn.background_tasks.len())
             .sum();
         report.push_str(&background_recovery(background_tasks as u64));
+        // Nothing past the interruptions ended the service they ran in.
+        if !turns.is_empty()
+            && !self.needs_daemon_recovery()
+            && !self.successor_serving
+            && !self.service_asked_to_end
+        {
+            report.push_str(STILL_OPEN);
+        }
         if !self.unconfirmed_interrupts.is_empty() {
             report.push_str("\nInterruption was not confirmed:\n");
             for (key, label) in &self.unconfirmed_interrupts {
@@ -1682,19 +2559,52 @@ impl Survivors {
         work
     }
 
-    /// What became of each conversation's work in flight, once the update
-    /// has finished or failed. `unattached` is what the serving daemon
-    /// recorded of the conversations its restore could not reattach, read
-    /// only when needed. Empty while nothing in flight was recorded, or no
-    /// provider was changed.
+    /// What became of each conversation's work once the update settled.
     pub(super) fn in_flight_outcomes(
         &self,
-        unattached: impl FnOnce() -> Vec<crate::upgrade::handoff::UnattachedSummary>,
-    ) -> Vec<super::in_flight::Outcome> {
-        use super::in_flight::{Fate, Outcome};
-        use crate::upgrade::handoff::UnattachedDisposition;
-        // An update that failed between settling its interruptions and taking
-        // the census still interrupted those turns.
+        unattached: impl FnOnce() -> Vec<UnattachedSummary>,
+    ) -> Vec<Outcome> {
+        let recorded = self.recorded_work();
+        if recorded.is_empty() {
+            return Vec::new();
+        }
+        #[cfg(target_os = "linux")]
+        let observed = self.ready_unattached.is_some() || self.recovery_outcome.is_some();
+        #[cfg(not(target_os = "linux"))]
+        let observed = false;
+        let unrestored;
+        let restore = if !self.source_prepared {
+            WorkRestore::Original
+        } else if self.successor_serving || observed {
+            unrestored = unattached();
+            WorkRestore::Successor {
+                inventory_verified: self.successor_serving,
+                unattached: &unrestored,
+                paused: self
+                    .recovery_outcome
+                    .as_ref()
+                    .map_or(&[], |outcome| &outcome.paused_chats),
+                adopted: self
+                    .recovery_outcome
+                    .as_ref()
+                    .map_or(&[], |outcome| &outcome.adopted_chats),
+            }
+        } else {
+            WorkRestore::Unverified
+        };
+        recorded.iter().map(|work| work.settle(&restore)).collect()
+    }
+
+    pub(super) fn recorded_work(&self) -> Vec<RecordedWork> {
+        if !self.source_prepared
+            && !self.service_stopped
+            && self.ended.is_empty()
+            && self.interrupted.is_empty()
+        {
+            return Vec::new();
+        }
+        // A failure between interrupting the source and taking its census
+        // still leaves a confirmed interruption.
         let unrecorded = self
             .interrupted
             .iter()
@@ -1703,106 +2613,63 @@ impl Survivors {
                     && !self.in_flight.iter().any(|work| work.id == *id)
             })
             .map(|((_, id), turn)| {
-                let mut work = super::in_flight::InFlight {
+                let mut work = InFlight {
                     id: *id,
                     ..Default::default()
                 };
                 work.interrupted(&turn.background_tasks);
                 work
             });
-        let works: Vec<_> = self.in_flight.iter().cloned().chain(unrecorded).collect();
-        if works.is_empty()
-            || !self.source_prepared
-                && !self.service_stopped
-                && self.ended.is_empty()
-                && self.interrupted.is_empty()
-        {
-            return Vec::new();
-        }
-        let unattached = if self.source_prepared && self.successor_serving {
-            unattached()
-        } else {
-            Vec::new()
-        };
-        // What the prepared source said would become of each conversation;
-        // the census's own review stands in where preparation recorded none.
-        let disposition = |id: TerminalId| {
-            self.prepared_source
-                .as_ref()
-                .and_then(|evidence| {
-                    evidence
-                        .daemon
-                        .sessions
-                        .iter()
-                        .find(|session| {
-                            session.kind == impact::SessionKind::NativeChat && session.id == id
-                        })
-                        .map(|session| session.disposition)
-                })
-                .or_else(|| self.capture_dispositions.get(&id).copied())
-        };
-        works
-            .into_iter()
+        let prepared: BTreeMap<_, _> = self
+            .prepared_source
+            .iter()
+            .flat_map(|evidence| &evidence.daemon.sessions)
+            .filter(|session| session.kind == impact::SessionKind::NativeChat)
+            .map(|session| (session.id, session.disposition))
+            .collect();
+        self.in_flight
+            .iter()
+            .cloned()
+            .chain(unrecorded)
             .map(|work| {
                 let key = (impact::SessionKind::NativeChat, work.id);
+                let interrupted = self.interrupted.get(&key);
                 let fate = if self.ended.contains_key(&key) || self.service_stopped {
                     Fate::Ended
-                } else if self.interrupted.contains_key(&key) {
-                    // Settled before preparation, so it stands even when the
-                    // update went no further.
+                } else if interrupted.is_some() {
                     Fate::Interrupted
-                } else if !self.source_prepared {
-                    // The source was never prepared, so it kept running every
-                    // conversation the update did not end or interrupt.
-                    Fate::Continued
-                } else if !self.successor_serving {
-                    // Preparation crossed the point of no return: the source
-                    // exited with every provider it did not retain, and no
-                    // successor confirmed restarting one. Only a retained
-                    // provider may still be running its work.
-                    match disposition(work.id) {
-                        Some(impact::Disposition::Resumes | impact::Disposition::ResumePicker) => {
-                            Fate::Stopped
-                        }
-                        _ => Fate::Unknown,
-                    }
-                } else if let Some(conversation) = unattached
-                    .iter()
-                    .find(|conversation| conversation.id == work.id)
-                {
-                    match conversation.disposition {
-                        UnattachedDisposition::Stopped => Fate::Stopped,
-                        UnattachedDisposition::Retained => Fate::Detached,
-                    }
-                } else if self
-                    .recovery_outcome
-                    .as_ref()
-                    .is_some_and(|outcome| outcome.paused_chats.contains(&work.id))
-                {
-                    Fate::Stopped
                 } else {
-                    match disposition(work.id) {
-                        Some(impact::Disposition::Continues) => Fate::Continued,
-                        Some(impact::Disposition::Resumes) => Fate::Restarted,
-                        Some(impact::Disposition::Interrupted) => Fate::Interrupted,
-                        // Its provider stopped, and the conversation does not
-                        // reopen on its own.
-                        Some(impact::Disposition::ResumePicker) => Fate::Stopped,
-                        _ => Fate::Unknown,
-                    }
+                    Fate::Unknown
                 };
-                Outcome {
-                    label: self
-                        .labels
+                let resume_point = self.resume_points.get(&work.id).cloned();
+                RecordedWork {
+                    disposition: prepared
                         .get(&work.id)
-                        .or_else(|| self.interrupted.get(&key).map(|turn| &turn.label))
-                        .cloned()
-                        .unwrap_or_default(),
-                    work,
-                    fate,
+                        .or_else(|| self.capture_dispositions.get(&work.id))
+                        .copied(),
+                    outcome: Outcome {
+                        resume: Default::default(),
+                        label: self
+                            .labels
+                            .get(&work.id)
+                            .or_else(|| interrupted.map(|turn| &turn.label))
+                            .cloned()
+                            .unwrap_or_default(),
+                        resume_unverified: cfg!(target_os = "linux")
+                            && self.source_prepared
+                            && resume_point.is_none(),
+                        resume_point,
+                        work,
+                        fate,
+                    },
                 }
             })
             .collect()
+    }
+
+    #[cfg(target_os = "linux")]
+    pub(super) fn ready_unattached(&self) -> Vec<UnattachedSummary> {
+        self.ready_unattached.clone().unwrap_or_default()
     }
 
     pub(super) fn needs_daemon_recovery(&self) -> bool {

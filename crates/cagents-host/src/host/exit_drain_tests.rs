@@ -13,12 +13,17 @@ use crate::{
     test_timing::EVENTUALLY,
 };
 use std::{
+    collections::BTreeSet,
     fs::File,
     io::Read,
-    os::fd::{AsRawFd, FromRawFd},
+    os::{
+        fd::{AsRawFd, FromRawFd},
+        linux::net::SocketAddrExt,
+        unix::net::SocketAddr,
+    },
     path::{Path, PathBuf},
     process::{Child, Command, Stdio},
-    sync::{OnceLock, mpsc},
+    sync::{Mutex, OnceLock, mpsc},
     time::{Duration, Instant},
 };
 
@@ -27,6 +32,15 @@ const TEST: &str = "CAGENTS_EXIT_DRAIN_TEST_NAME";
 const SCOPE: &str = "CAGENTS_EXIT_DRAIN_INHERITED_SCOPE";
 static READY: OnceLock<mpsc::Sender<Result<SharedHost, String>>> = OnceLock::new();
 static STARTUP: OnceLock<std::sync::Mutex<StartupObservation>> = OnceLock::new();
+static PENDING_CLIENTS: Mutex<BTreeSet<[u8; 16]>> = Mutex::new(BTreeSet::new());
+
+/// Match an opted-in client once, using the source address of its real socket.
+/// The fixture handler separately verifies the kernel peer PID and UID.
+pub(super) fn take_fixture_client(address: &SocketAddr) -> bool {
+    address
+        .as_abstract_name()
+        .is_some_and(|name| PENDING_CLIENTS.lock().unwrap().remove(name))
+}
 
 struct StartupObservation {
     began: Instant,
@@ -118,6 +132,7 @@ fn private_runtime(name: &str) -> Option<PathBuf> {
 
 pub(super) fn private_runtime_case(name: &str, case: Option<&str>) -> Option<PathBuf> {
     const CASE: &str = "CAGENTS_EXIT_DRAIN_TEST_CASE";
+    let retained_startup = case == Some("retained-startup");
     if let Some(root) = std::env::var_os(ROOT) {
         assert_eq!(std::env::var(TEST).as_deref(), Ok(name));
         assert_eq!(std::env::var(CASE).ok().as_deref(), case);
@@ -147,7 +162,12 @@ pub(super) fn private_runtime_case(name: &str, case: Option<&str>) -> Option<Pat
     // Leave the actual caller's opaque delegation inherited. Only a public
     // equality-derived presence boolean crosses this fixture's boundary.
     for (key, _) in std::env::vars_os() {
-        if key != std::ffi::OsStr::new(crate::agent_execution::AUTHORITY_ENV) {
+        if key != crate::agent_execution::AUTHORITY_ENV
+            && !(retained_startup
+                && super::fixture_test::RETAINED_ENV
+                    .iter()
+                    .any(|name| key == *name))
+        {
             command.env_remove(key);
         }
     }
@@ -180,6 +200,20 @@ pub(super) fn private_runtime_case(name: &str, case: Option<&str>) -> Option<Pat
         .stderr(Stdio::from(File::create(&stderr).unwrap()));
     if let Some(case) = case {
         command.env(CASE, case);
+    }
+    if retained_startup {
+        assert!(std::env::var_os(super::fixture_test::MATCHED_HELPER).is_some());
+        fs::create_dir(root.join("home/.claude")).unwrap();
+        fs::create_dir(root.join("project")).unwrap();
+        fs::create_dir(root.join("bin")).unwrap();
+        super::agent_execution::tests::install_claude(&root.join("bin/claude"));
+        command
+            .env("CAGENTS_RETAINED_ACTOR_FIXTURE", "1")
+            .env(
+                "PATH",
+                format!("{}:/usr/bin:/bin", root.join("bin").display()),
+            )
+            .env("CLAUDE_CONFIG_DIR", root.join("home/.claude"));
     }
     let mut child = TestChild(command.spawn().unwrap());
     // Each of the child's waits fails within EVENTUALLY of the step before
@@ -217,9 +251,44 @@ struct Rpc {
 }
 impl Rpc {
     fn connect(socket: &Path) -> Self {
-        let stream = UnixStream::connect(socket).unwrap();
-        Self::from_stream(stream)
+        use rustix::net::{AddressFamily, SocketAddrUnix, SocketFlags, SocketType};
+
+        let target = SocketAddrUnix::new(socket).unwrap();
+        let source = uuid::Uuid::new_v4().into_bytes();
+        let stream = rustix::net::socket_with(
+            AddressFamily::UNIX,
+            SocketType::STREAM,
+            SocketFlags::CLOEXEC,
+            None,
+        )
+        .unwrap();
+        rustix::net::bind(
+            &stream,
+            &SocketAddrUnix::new_abstract_name(&source).unwrap(),
+        )
+        .unwrap();
+        // Bind before registering. Until this stream closes, no other socket
+        // can claim its address. The listener consumes the opt-in at accept.
+        assert!(PENDING_CLIENTS.lock().unwrap().insert(source));
+        let connected = rustix::net::connect(&stream, &target);
+        if connected.is_err() {
+            PENDING_CLIENTS.lock().unwrap().remove(&source);
+        }
+        connected.unwrap();
+        let rpc = Self::fixture_user(stream.into());
+        assert!(!PENDING_CLIENTS.lock().unwrap().contains(&source));
+        rpc
     }
+
+    fn fixture_user(stream: UnixStream) -> Self {
+        let mut rpc = Self::from_stream(stream);
+        assert!(matches!(
+            rpc.authenticate_user().unwrap(),
+            ServerResponse::Accepted
+        ));
+        rpc
+    }
+
     fn from_stream(mut stream: UnixStream) -> Self {
         stream.set_read_timeout(Some(EVENTUALLY)).unwrap();
         stream.set_write_timeout(Some(EVENTUALLY)).unwrap();
@@ -244,19 +313,17 @@ impl Rpc {
             panic!("actual private HOST must complete a fresh Connect");
         };
         assert_eq!(envelope.proof, proof);
-        let mut rpc = Self {
+        Self {
             stream,
             proof,
             next: 2,
-        };
-        assert!(matches!(
-            rpc.request(ClientRequest::Authenticate {
-                authority: crate::agent_execution::Authority::default(),
-            })
-            .unwrap(),
-            ServerResponse::Accepted
-        ));
-        rpc
+        }
+    }
+
+    fn authenticate_user(&mut self) -> Result<ServerResponse, ProtocolError> {
+        self.request(ClientRequest::Authenticate {
+            authority: crate::agent_execution::Authority::default(),
+        })
     }
     fn request(&mut self, request: ClientRequest) -> Result<ServerResponse, ProtocolError> {
         let id = self.next;
@@ -408,8 +475,10 @@ fn run_host() -> (
         lease: None,
         _guard: crate::instance::DaemonAdmissionGuard::acquire().unwrap(),
         retirement_owned_by_updater: false,
-        #[cfg(target_os = "linux")]
+        workspace_candidate: None,
         standby: None,
+        fixture_user: None,
+        fixture_provider_scheduler: false,
     };
     let (complete, completion) = mpsc::channel();
     let thread = thread::spawn(move || {
@@ -483,6 +552,64 @@ fn startup_error_reports_the_actual_host_failure_instead_of_ready_timeout() {
     assert!(!child_reaper::has_outstanding_ownership());
     drop(lease);
     assert!(!HostLease::is_held(&paths).unwrap());
+}
+
+#[test]
+fn ordinary_exit_serves_inspection_while_admitted_control_is_busy() {
+    const NAME: &str =
+        "host::exit_drain_tests::ordinary_exit_serves_inspection_while_admitted_control_is_busy";
+    let Some(_) = private_runtime(NAME) else {
+        return;
+    };
+    let paths = RuntimePaths::discover().unwrap();
+    let (host, completed, running) = run_host();
+    let gate = host.lock().unwrap().control_gate.clone();
+    let admitted = gate.shared();
+    host.lock().unwrap().request_shutdown();
+    crate::daemon::wake();
+    wait_for(|| host.lock().unwrap().ordinary_exit_admitted());
+    assert!(!host.lock().unwrap().ordinary_exit_cleanup_pending());
+    assert_lease_held(&paths);
+
+    let mut inspection = Rpc::connect(&paths.socket);
+    assert!(matches!(
+        inspection.request(ClientRequest::List).unwrap(),
+        ServerResponse::Listed { terminals } if terminals.is_empty()
+    ));
+    let refusal = inspection
+        .request(ClientRequest::AcknowledgeRedraw {
+            terminal_id: TerminalId::new(),
+            generation: 0,
+        })
+        .unwrap_err();
+    assert_eq!(refusal.code, ProtocolErrorCode::DaemonShutdownCommitted);
+    inspection
+        .stream
+        .shutdown(std::net::Shutdown::Write)
+        .unwrap();
+    assert!(
+        read_frame::<ServerEnvelope>(&mut inspection.stream)
+            .unwrap()
+            .is_none(),
+        "a disconnected inspector must release its delivery while control is held"
+    );
+    assert!(host.lock().unwrap().clients.is_empty());
+    drop(inspection);
+
+    let mut inspection = Rpc::from_stream(UnixStream::connect(&paths.socket).unwrap());
+    assert!(matches!(
+        inspection.request(ClientRequest::List).unwrap(),
+        ServerResponse::Listed { terminals } if terminals.is_empty()
+    ));
+    assert!(completed.try_recv().is_err());
+
+    // Leave the second inspector connected through the handover.
+    drop(admitted);
+    completed.recv_timeout(EVENTUALLY).unwrap().unwrap();
+    running.join().unwrap();
+    assert!(!paths.socket.exists());
+    assert!(!HostLease::is_held(&paths).unwrap());
+    drop(inspection);
 }
 
 #[test]
@@ -575,6 +702,22 @@ fn healthy_host_exit_joins_its_actual_terminal_without_reopening_reservations() 
     let paths = RuntimePaths::discover().unwrap();
     let (host, completed, running) = run_host();
     let mut rpc = Rpc::connect(&paths.socket);
+    let ordinary = UnixStream::connect(&paths.socket).unwrap();
+    // Here both ends belong to the same test process. The ordinary socket
+    // must still receive the decision the kernel peer classifier makes.
+    let peer = daemon::peer_credentials(&ordinary).unwrap();
+    let requires_authority = daemon::peer_requires_session_authority(&ordinary, peer);
+    let mut ordinary = Rpc::from_stream(ordinary);
+    let result = ordinary.authenticate_user();
+    if requires_authority {
+        assert_eq!(
+            result.unwrap_err().code,
+            ProtocolErrorCode::PermissionDenied
+        );
+    } else {
+        assert!(matches!(result.unwrap(), ServerResponse::Accepted));
+    }
+    drop(ordinary);
     let source = session(&root);
     assert!(
         matches!(rpc.request(ClientRequest::Spawn { session: source.clone(), options: TerminalSpawnOptions::default() }).unwrap(), ServerResponse::Spawned { terminal } if terminal.session.id == source.id)
@@ -621,8 +764,8 @@ fn pending_exit_keeps_actual_checked_close_and_fences_late_registration() {
     let host = Arc::new(state::HostLock::new(state));
     let (peer, server) = UnixStream::pair().unwrap();
     let serve_host = host.clone();
-    let serving = thread::spawn(move || client::serve(server, 1, serve_host));
-    let mut rpc = Rpc::from_stream(peer);
+    let serving = thread::spawn(move || client::serve_fixture_user(server, 1, serve_host));
+    let mut rpc = Rpc::fixture_user(peer);
     let source = session(&root);
     assert!(source.continuity.live_proof().is_none());
     let ServerResponse::Spawned { terminal } = rpc
@@ -654,7 +797,9 @@ fn pending_exit_keeps_actual_checked_close_and_fences_late_registration() {
     );
     let mut root_pin = OriginalPin::new(owner.root.pid as u32);
     let mut holder_pin = OriginalPin::new(owner.holder.pid as u32);
-    let drain = begin_ordinary_exit(&host).expect("ordinary fixture, no committed successor");
+    let OrdinaryExit::Draining(drain) = begin_ordinary_exit(&host, false) else {
+        panic!("ordinary fixture must enter cleanup");
+    };
     assert!(!drain.try_seal_absence());
     assert!(
         matches!(rpc.request(ClientRequest::Attach { terminal_id: source.id, after_generation: 0, after_event_sequence: 0 }).unwrap(), ServerResponse::Attached { terminal } if terminal.session.id == source.id)
@@ -739,4 +884,5 @@ fn pending_exit_keeps_actual_checked_close_and_fences_late_registration() {
 }
 
 pub(super) mod lifecycle_retention_tests;
+mod native_startup_shutdown_tests;
 mod startup_recovery_tests;

@@ -235,6 +235,19 @@ impl NativeActorRetirement {
         self.confirmed_session.as_deref()
     }
 
+    pub(in crate::host) fn decode(actor: Uuid, encoded: &str) -> Result<Self, SetupError> {
+        if encoded.len() > MAX_RECEIPT_BYTES {
+            return Err("Stored actor retirement exceeds its metadata bound".into());
+        }
+        let receipt: Self = serde_json::from_str(encoded)
+            .map_err(|error| SetupError::Invalid(error.to_string()))?;
+        receipt.validate().map_err(SetupError::Invalid)?;
+        if receipt.actor != actor {
+            return Err("Stored actor retirement belongs to another actor".into());
+        }
+        Ok(receipt)
+    }
+
     fn validate(&self) -> Result<(), String> {
         if self.actor.is_nil()
             || self.owner.kind != crate::daemon::holder_registry::Kind::Native
@@ -354,6 +367,56 @@ fn validate_actor_source(
 }
 
 impl Registry {
+    /// Remove only the private census entry of a helper that the original
+    /// waiter proved reaped without installation. Any installed, journaled,
+    /// or semantically retired entry must retain its own authority.
+    pub(in crate::host) fn forget_uninstalled_native_actor(
+        &mut self,
+        identity: &chat::runtime::ActorIdentity,
+        source: &chat::Session,
+    ) -> Result<(), String> {
+        let actor = identity.instance.to_string();
+        let tx = self
+            .db
+            .transaction_with_behavior(TransactionBehavior::Immediate)
+            .map_err(|error| error.to_string())?;
+        let encoded: Option<String> = tx
+            .query_row(
+                "SELECT ownership FROM native_actor_ownerships WHERE actor=?1",
+                [&actor],
+                |row| row.get(0),
+            )
+            .optional()
+            .map_err(|error| error.to_string())?;
+        if let Some(encoded) = encoded {
+            if encoded.len() > MAX_RECEIPT_BYTES {
+                return Err("Stored actor census exceeds its metadata bound".into());
+            }
+            let entry: NativeActorOwnership =
+                serde_json::from_str(&encoded).map_err(|error| error.to_string())?;
+            if entry.actor != identity.instance
+                || entry.owner != identity.record
+                || &entry.source != source
+                || !entry.is_pending()
+            {
+                return Err("A different or installed actor holds this census entry".into());
+            }
+            let removed = tx
+                .execute(
+                    "DELETE FROM native_actor_ownerships WHERE actor=?1
+                 AND NOT EXISTS(SELECT 1 FROM native_actor_cursors WHERE actor=?1)
+                 AND NOT EXISTS(SELECT 1 FROM native_actor_retirements WHERE actor=?1)
+                 AND NOT EXISTS(SELECT 1 FROM console_relaunches WHERE actor=?1)",
+                    [&actor],
+                )
+                .map_err(|error| error.to_string())?;
+            if removed != 1 {
+                return Err("A durable outcome still needs its exact actor census entry".into());
+            }
+        }
+        tx.commit().map_err(|error| error.to_string())
+    }
+
     /// Publish after authenticating installation/adoption and before exposing
     /// a handle that accepts input. This is a known-owner census, not launch
     /// authority; only that exact helper's authenticated route may refresh it.
@@ -586,13 +649,32 @@ impl Registry {
         after: Option<Uuid>,
         limit: usize,
     ) -> Result<Vec<NativeActorOwnership>, SetupError> {
+        self.native_actor_ownership_page(after, limit, None)
+    }
+
+    /// A text prefilter spares decoding other allocations' ownership rows.
+    /// The caller still checks the decoded allocation and exact receipt.
+    pub(in crate::host) fn native_actor_ownership_page(
+        &self,
+        after: Option<Uuid>,
+        limit: usize,
+        pane: Option<crate::model::TerminalId>,
+    ) -> Result<Vec<NativeActorOwnership>, SetupError> {
         if !(1..=128).contains(&limit) {
             return Err("Retained actor census page must contain between one and 128 rows".into());
         }
         let after = after.map(|id| id.to_string()).unwrap_or_default();
-        let mut statement=self.db.prepare("SELECT actor,ownership FROM native_actor_ownerships WHERE actor>?1 ORDER BY actor LIMIT ?2").map_err(read_error)?;
+        let pane = pane.map(|id| id.to_string());
+        let mut statement = self
+            .db
+            .prepare(
+                "SELECT actor,ownership FROM native_actor_ownerships
+             WHERE actor>?1 AND (?3 IS NULL OR instr(ownership, ?3) > 0)
+             ORDER BY actor LIMIT ?2",
+            )
+            .map_err(read_error)?;
         let rows = statement
-            .query_map(params![after, limit as i64], |row| {
+            .query_map(params![after, limit as i64, pane], |row| {
                 Ok((row.get::<_, String>(0)?, row.get::<_, String>(1)?))
             })
             .map_err(read_error)?;
@@ -804,18 +886,7 @@ impl Registry {
             .optional()
             .map_err(read_error)?;
         encoded
-            .map(|encoded| {
-                if encoded.len() > MAX_RECEIPT_BYTES {
-                    return Err("Stored actor retirement exceeds its metadata bound".into());
-                }
-                let receipt: NativeActorRetirement = serde_json::from_str(&encoded)
-                    .map_err(|error| SetupError::Invalid(error.to_string()))?;
-                receipt.validate().map_err(SetupError::Invalid)?;
-                if receipt.actor != actor {
-                    return Err("Stored actor retirement belongs to another actor".into());
-                }
-                Ok(receipt)
-            })
+            .map(|encoded| NativeActorRetirement::decode(actor, &encoded))
             .transpose()
     }
 }

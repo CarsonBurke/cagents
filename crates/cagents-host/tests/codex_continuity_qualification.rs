@@ -13,14 +13,14 @@
 //! - a poll of a command that yielded while it runs, and
 //! - an approval that nobody has answered.
 //!
-//! They are ignored by default because they need an executable this
-//! repository does not ship. To qualify a version, add it to the allowlist
-//! locally, then run
+//! They need Linux and an executable this repository does not ship, so they
+//! are ignored, and the target is built only with the host's `qualification`
+//! feature. To qualify a version, add it to the allowlist locally, then run
 //!
 //! ```sh
 //! CAGENTS_QUALIFY_CODEX=/path/to/native/codex cargo test --locked \
-//!     --no-default-features -p cagents-host \
-//!     --test codex_continuity_qualification -- --ignored --test-threads=1
+//!     --no-default-features -p cagents-host --features qualification \
+//!     --test codex_continuity_qualification -- --include-ignored --test-threads=1
 //! ```
 //!
 //! and keep the allowlist entry only if all three pass. The path must name the
@@ -30,8 +30,12 @@
 
 #[path = "support/cli.rs"]
 mod cli;
+#[path = "support/host_fixture.rs"]
+mod host_fixture;
 #[path = "support/hosted_agent_cleanup.rs"]
 mod hosted_agent_cleanup;
+#[path = "support/private_cli_capture.rs"]
+mod private_cli_capture;
 
 use cagents::{
     chat::{Command as ChatCommand, NativeContinuity, Session, Snapshot},
@@ -41,18 +45,16 @@ use cagents::{
         ServerResponse, read_frame, write_frame,
     },
 };
+use host_fixture::{Options, PrivateHostFixture, retained_fixture};
+use private_cli_capture::{PrivateEnvironment, capture};
 use serde_json::{Value, json};
 use std::{
     collections::BTreeSet,
     fs,
     io::{BufRead, BufReader, Read, Write},
     net::{TcpListener, TcpStream},
-    os::unix::{
-        fs::{PermissionsExt, symlink},
-        net::UnixStream,
-    },
+    os::unix::{fs::symlink, net::UnixStream},
     path::{Path, PathBuf},
-    process::{Child, Command, Output, Stdio},
     sync::{Arc, Mutex},
     thread,
     time::{Duration, Instant},
@@ -393,42 +395,35 @@ fn exchange(
 // has its own runtime, data and account directories, so it can be killed
 // without touching an installed one.
 struct Fixture {
-    root: tempfile::TempDir,
-    daemon: Child,
+    host: PrivateHostFixture,
     model: Model,
     version: String,
-    agents: hosted_agent_cleanup::Agents,
 }
 
-impl Fixture {
-    fn command(root: &Path, program: &Path) -> Command {
-        let mut command = Command::new(program);
-        command
-            .env_clear()
-            .env(cagents::account::probe::login_path::ADOPTED_ENV, "1")
-            .env("HOME", root.join("home"))
-            .env("XDG_RUNTIME_DIR", root.join("run"))
-            .env("XDG_DATA_HOME", root.join("data"))
-            .env("XDG_CONFIG_HOME", root.join("config"))
-            .env("XDG_CACHE_HOME", root.join("cache"))
-            .env("TMPDIR", root.join("tmp"))
-            .env("TERM", "xterm-256color")
-            .env(
-                "PATH",
-                format!("{}:/usr/bin:/bin", root.join("bin").display()),
-            )
-            .current_dir(root)
-            .stdin(Stdio::null());
-        command
-    }
+const ENVIRONMENT: PrivateEnvironment = PrivateEnvironment {
+    inherit_authority: false,
+    claude_config: false,
+    terminal: true,
+    adopted_path: true,
+};
 
+impl Fixture {
     fn new() -> Self {
         let codex = std::env::var_os(CODEX).unwrap_or_else(|| {
             panic!("set {CODEX} to the native Codex executable this run qualifies")
         });
         let codex = fs::canonicalize(&codex)
             .unwrap_or_else(|error| panic!("{CODEX}={codex:?} is not an executable: {error}"));
-        let reported = Command::new(&codex).arg("--version").output().unwrap();
+        let mut host = PrivateHostFixture::new_unstarted(Options {
+            daemon_environment: ENVIRONMENT,
+            cli_environment: ENVIRONMENT,
+            readiness_timeout: Duration::from_secs(20),
+            command_timeout: Duration::from_secs(90),
+            close_timeout: Duration::from_secs(90),
+        });
+        let version_probe = ENVIRONMENT.spec(host.root.path(), &codex).arg("--version");
+        let reported = capture(version_probe, Instant::now() + Duration::from_secs(20)).unwrap();
+        assert!(reported.status.success(), "{reported:?}");
         let reported = String::from_utf8_lossy(&reported.stdout);
         let version = reported
             .trim()
@@ -441,37 +436,16 @@ impl Fixture {
             })
             .to_owned();
 
-        let root = tempfile::tempdir().unwrap();
-        for directory in [
-            "home/.codex",
-            "run",
-            "data",
-            "config",
-            "cache",
-            "tmp",
-            "bin",
-            "project",
-        ] {
-            fs::create_dir_all(root.path().join(directory)).unwrap();
-        }
-        fs::set_permissions(root.path().join("run"), fs::Permissions::from_mode(0o700)).unwrap();
-        // Keep project discovery inside this fixture even when TMPDIR has
-        // enclosing Git metadata. This does not qualify the provider itself.
-        let initialized = Self::command(root.path(), Path::new("/usr/bin/git"))
-            .env("GIT_CONFIG_NOSYSTEM", "1")
-            .env("GIT_CONFIG_GLOBAL", "/dev/null")
-            .args(["init", "--quiet", "--template=", "--initial-branch=main"])
-            .arg(root.path().join("project"))
-            .output()
-            .unwrap();
-        assert!(initialized.status.success(), "{initialized:?}");
-        symlink(&codex, root.path().join("bin/codex")).unwrap();
+        host.init_project("main", false);
+        let root = host.root.path();
+        fs::create_dir(root.join("home/.codex")).unwrap();
+        symlink(&codex, root.join("bin/codex")).unwrap();
         let model = Model::start();
         // No sandbox, so a command's fate depends only on the approval policy
         // each scenario asks for; no retries, so a resent request is visible
         // as a request rather than absorbed.
         fs::write(
-            root.path().join("home/.codex/config.toml"),
+            root.join("home/.codex/config.toml"),
             format!(
                 r#"model = "qualification"
 model_provider = "fixture"
@@ -491,81 +465,26 @@ unified_exec = true
             ),
         )
         .unwrap();
-        let daemon = Self::daemon(root.path());
-        let fixture = Self {
-            root,
-            daemon,
+        host.start_daemon();
+        Self {
+            host,
             model,
             version,
-            agents: Default::default(),
-        };
-        fixture.await_daemon();
-        fixture
-    }
-
-    fn daemon(root: &Path) -> Child {
-        let log = fs::OpenOptions::new()
-            .create(true)
-            .append(true)
-            .open(root.join("daemon.log"))
-            .unwrap();
-        Self::command(root, Path::new(env!("CARGO_BIN_EXE_cagentsd")))
-            .stdout(log.try_clone().unwrap())
-            .stderr(log)
-            .spawn()
-            .unwrap()
-    }
-
-    fn await_daemon(&self) {
-        let deadline = Instant::now() + Duration::from_secs(20);
-        loop {
-            let output = self.output_until(&["daemon", "status"], deadline);
-            if output.status.success()
-                && serde_json::from_slice::<Value>(&output.stdout).unwrap()["data"]["running"]
-                    == true
-            {
-                return;
-            }
-            assert!(Instant::now() < deadline, "fixture daemon did not start");
-            thread::sleep(Duration::from_millis(20));
         }
     }
 
-    fn output(&self, arguments: &[&str]) -> Output {
-        self.output_until(arguments, Instant::now() + Duration::from_secs(90))
-    }
-
-    fn output_until(&self, arguments: &[&str], deadline: Instant) -> Output {
-        let mut command = Self::command(self.root.path(), crate::cli::cagents());
-        command.arg("--json").args(arguments);
-        let output = run_until(command, deadline);
-        self.agents.observe(&output);
-        output
-    }
-
     fn cli(&self, arguments: &[&str]) -> Value {
-        let output = self.output(arguments);
-        assert!(output.status.success(), "{arguments:?}: {output:?}");
-        let value: Value = serde_json::from_slice(&output.stdout).unwrap();
-        assert_eq!(value["ok"], true, "{value}");
-        value["data"].clone()
+        self.host.cli(arguments)
     }
 
     fn window(&self) -> Window {
-        Window::connect(
-            &self
-                .root
-                .path()
-                .join("run")
-                .join(cagents::instance::RUNTIME_SUBDIRECTORY)
-                .join(cagents::terminal_ipc::SOCKET_FILE_NAME),
-        )
+        Window::connect(&self.host.socket_path())
     }
 
     /// Starts a conversation on `scenario` under `approval`, Codex's own
     /// approval policy, and returns the agent that owns it.
     fn start(&self, scenario: &str, approval: &str) -> String {
-        let project = self.root.path().join("project");
+        let project = self.host.root.path().join("project");
         let project = project.to_str().unwrap();
         self.cli(&["project", "open", project]);
         let accepted = self.cli(&[
@@ -611,7 +530,7 @@ unified_exec = true
     /// The provider's processes: everything running its app-server on a
     /// socket inside this fixture.
     fn servers(&self) -> BTreeSet<Identity> {
-        let root = self.root.path().to_str().unwrap();
+        let root = self.host.root.path().to_str().unwrap();
         processes()
             .into_iter()
             .filter(|(_, command)| command.contains("app-server") && command.contains(root))
@@ -622,58 +541,13 @@ unified_exec = true
     /// Kills the daemon the way a crash or an out-of-memory kill does, and
     /// starts its replacement once the holder has had time to notice.
     fn replace_daemon(&mut self) {
-        self.daemon.kill().unwrap();
-        self.daemon.wait().unwrap();
+        self.host.kill_daemon();
         thread::sleep(Duration::from_secs(2));
-        self.daemon = Self::daemon(self.root.path());
-        self.await_daemon();
+        self.host.start_daemon();
     }
 
     fn marker(&self) -> PathBuf {
-        self.root.path().join("project").join(APPROVAL_MARKER)
-    }
-}
-
-impl Drop for Fixture {
-    fn drop(&mut self) {
-        let panicking = thread::panicking();
-        if panicking {
-            self.root.disable_cleanup(true);
-            hosted_agent_cleanup::diagnostics(self.root.path());
-        }
-        // Recovery tests keep their deliberate daemon SIGKILL boundary above.
-        // Only after final assertions, retire the exact accepted private agents
-        // through the matched public CLI; never signal a process by a path match.
-        let result = self
-            .agents
-            .close(self.root.path())
-            .and_then(|()| hosted_agent_cleanup::stop(self.root.path()));
-        let deadline = Instant::now() + Duration::from_secs(3);
-        while self.daemon.try_wait().ok().flatten().is_none() && Instant::now() < deadline {
-            thread::sleep(Duration::from_millis(10));
-        }
-        let daemon_stopped = self.daemon.try_wait().ok().flatten().is_some();
-        if !daemon_stopped {
-            let _ = self.daemon.kill();
-        }
-        let _ = self.daemon.wait();
-        if let Err(error) = result.and_then(|()| {
-            if daemon_stopped {
-                Ok(())
-            } else {
-                Err("Private daemon did not exit after public cleanup".into())
-            }
-        }) {
-            self.root.disable_cleanup(true);
-            hosted_agent_cleanup::diagnostics(self.root.path());
-            eprintln!(
-                "Private cleanup evidence retained at {}: {error}",
-                self.root.path().display()
-            );
-            if !panicking {
-                panic!("private fixture cleanup failed: {error}");
-            }
-        }
+        self.host.root.path().join("project").join(APPROVAL_MARKER)
     }
 }
 
@@ -705,48 +579,6 @@ fn processes() -> Vec<(Identity, String)> {
             Some(((pid, start), command))
         })
         .collect()
-}
-
-fn run_until(mut command: Command, deadline: Instant) -> Output {
-    let mut child = command
-        .stdout(Stdio::piped())
-        .stderr(Stdio::piped())
-        .spawn()
-        .unwrap();
-    let mut stdout = child.stdout.take().unwrap();
-    let mut stderr = child.stderr.take().unwrap();
-    let stdout = thread::spawn(move || {
-        let mut bytes = Vec::new();
-        stdout.read_to_end(&mut bytes).unwrap();
-        bytes
-    });
-    let stderr = thread::spawn(move || {
-        let mut bytes = Vec::new();
-        stderr.read_to_end(&mut bytes).unwrap();
-        bytes
-    });
-    let (status, timed_out) = loop {
-        if let Some(status) = child.try_wait().unwrap() {
-            break (status, false);
-        }
-        if Instant::now() >= deadline {
-            let _ = child.kill();
-            break (child.wait().unwrap(), true);
-        }
-        thread::sleep(Duration::from_millis(10));
-    };
-    let output = Output {
-        status,
-        stdout: stdout.join().unwrap(),
-        stderr: stderr.join().unwrap(),
-    };
-    if timed_out {
-        panic!(
-            "CLI timed out: {:?}: {output:?}",
-            command.get_args().collect::<Vec<_>>()
-        );
-    }
-    output
 }
 
 fn until<T>(timeout: Duration, what: &str, mut ready: impl FnMut() -> Option<T>) -> T {
@@ -880,39 +712,29 @@ fn running_command_survives(scenario: &str, marker: &str, requests: usize) {
 }
 
 #[test]
-fn run_until_drains_output_larger_than_a_pipe() {
-    let mut command = Command::new("sh");
-    command.args([
-        "-c",
-        "head -c 1048576 /dev/zero; head -c 1048576 /dev/zero >&2",
-    ]);
-    let started = Instant::now();
-    let output = run_until(command, started + Duration::from_secs(20));
-    let elapsed = started.elapsed();
-    assert!(output.status.success(), "{output:?}");
-    assert_eq!(output.stdout.len(), 1048576);
-    assert_eq!(output.stderr.len(), 1048576);
-    assert!(
-        elapsed < Duration::from_secs(10),
-        "capture took {elapsed:?}"
-    );
-}
-
-#[test]
 #[ignore = "needs a real Codex executable; see the module documentation"]
 fn a_running_command_survives_a_killed_daemon() {
+    if retained_fixture::run_isolated() {
+        return;
+    }
     running_command_survives("long", LONG_MARKER, 2);
 }
 
 #[test]
 #[ignore = "needs a real Codex executable; see the module documentation"]
 fn a_yielded_command_poll_survives_a_killed_daemon() {
+    if retained_fixture::run_isolated() {
+        return;
+    }
     running_command_survives("yield", YIELD_MARKER, 3);
 }
 
 #[test]
 #[ignore = "needs a real Codex executable; see the module documentation"]
 fn a_pending_approval_survives_a_killed_daemon_unanswered() {
+    if retained_fixture::run_isolated() {
+        return;
+    }
     let mut fixture = Fixture::new();
     let (mut window, chat, servers) =
         survive(&mut fixture, "approval", "untrusted", |fixture, agent| {

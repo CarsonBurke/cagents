@@ -3,6 +3,9 @@ use crate::automation_ui::{Action, Effect, TargetChoice};
 
 pub(super) mod transport;
 
+#[cfg(test)]
+mod tests;
+
 impl Cagents {
     pub(super) fn automation_subscription(&self) -> Subscription<Message> {
         if self.refresh_ui.focused
@@ -77,6 +80,14 @@ impl Cagents {
     }
 
     pub(super) fn update_automation_ui(&mut self, action: Action) -> Task<Message> {
+        self.apply_automation_ui(action, None)
+    }
+
+    pub(super) fn apply_automation_ui(
+        &mut self,
+        action: Action,
+        host: Option<HostSessionProof>,
+    ) -> Task<Message> {
         // Restored utility cards bypass open_automations, and the account
         // catalog can finish loading after the card opens. Keep labels and
         // availability current before displaying or confirming a definition.
@@ -131,19 +142,15 @@ impl Cagents {
             }
             None => Task::none(),
             Some(Effect::ReadRun(run)) => {
-                let ids = self
-                    .notification_ui
-                    .snapshot
-                    .notices
-                    .iter()
-                    .filter(|notice| {
-                        notice.event.target() == crate::notifications::Target::AgentRun(run)
-                            && !notice.acknowledged
-                    })
-                    .map(|notice| notice.id)
-                    .collect::<Vec<_>>();
-                for id in ids {
-                    self.notification_ui.acknowledge(id);
+                if let Some(host) = host
+                    && !self.modal_is_open()
+                    && self
+                        .workspace
+                        .focused()
+                        .and_then(|id| self.card_state(id))
+                        .is_some_and(|card| matches!(card.kind, CardKind::Automations))
+                {
+                    self.read_run_attention(run, host);
                 }
                 Task::none()
             }
@@ -166,20 +173,21 @@ impl Cagents {
                         } else {
                             Vec::new()
                         };
-                        Ok::<_, String>((response, labels))
+                        Ok::<_, String>((response, labels, client.proof().clone()))
                     })
                     .await
                     .unwrap_or_else(|error| Err(error.to_string()))
                 })
                 .then(move |result| {
-                    let (result, labels) = match result {
-                        Ok((response, labels)) => (Ok(response), labels),
-                        Err(error) => (Err(error), Vec::new()),
+                    let (result, labels, host) = match result {
+                        Ok((response, labels, host)) => (Ok(response), labels, Some(host)),
+                        Err(error) => (Err(error), Vec::new(), None),
                     };
-                    let received = cosmic::task::message(Message::AutomationUi(Action::Received {
+                    let received = cosmic::task::message(Message::AutomationReceived {
                         sequence,
                         result: Arc::new(result),
-                    }));
+                        host,
+                    });
                     if labels.is_empty() {
                         received
                     } else {

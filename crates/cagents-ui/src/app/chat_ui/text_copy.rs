@@ -1,5 +1,11 @@
 //! Logical message Copy reads canonical source pages off the UI thread.
 use super::*;
+use cagents_ui_transcript::chat_ui::text_copy::compatible;
+#[cfg(test)]
+pub(super) use cagents_ui_transcript::chat_ui::text_copy::isolated_context;
+pub(super) use cagents_ui_transcript::chat_ui::text_copy::{
+    CopyState, Intent, invalidate, write_shared_literal,
+};
 
 pub(super) const UNAVAILABLE: &str = chat::TEXT_COPY_UNAVAILABLE;
 
@@ -24,15 +30,19 @@ const REFUSED_FOR: Duration = if cfg!(test) {
 #[derive(Debug, Clone, PartialEq, Eq, Hash)]
 pub(super) enum CopyKey {
     /// An item's own Copy, in the row under it.
+    #[cfg(test)]
     Item(String),
     /// The Copy on one block of a step: its input, its output or a change.
+    #[cfg(test)]
     Block(String, CopyPart),
+    Row(RowTarget, CopyPart),
     /// A failure card's Copy details.
     Failure(String),
 }
 
 impl CopyKey {
     /// The control a copy of item `id`, or of its `part`, was made from.
+    #[cfg(test)]
     pub(super) fn of(id: String, part: Option<&CopyPart>) -> Self {
         match part {
             None | Some(CopyPart::Text) => Self::Item(id),
@@ -41,77 +51,32 @@ impl CopyKey {
     }
 
     /// Whether this is the control for item `id`, or for its `part`.
+    #[cfg(test)]
     pub(super) fn is(&self, id: &str, part: Option<&CopyPart>) -> bool {
         match (self, part) {
             (Self::Item(item), None | Some(CopyPart::Text)) => item == id,
             (Self::Block(item, block), Some(part)) => item == id && block == part,
+            (Self::Row(row, copied), part) => {
+                row.id == id && copied == part.unwrap_or(&CopyPart::Text)
+            }
             _ => false,
         }
     }
 
-    /// The item whose control this is, or "" for a failure card's.
-    pub(super) fn item(&self) -> &str {
+    fn owns_item(&self, runtime: &Runtime, item: &chat::Item) -> bool {
         match self {
-            Self::Item(id) | Self::Block(id, _) => id,
-            Self::Failure(_) => "",
-        }
-    }
-}
-
-/// What a copy control shows: ready to copy, that it just copied, or why it
-/// didn't. Pressing it again is how a refused copy is retried.
-#[derive(Debug, Clone, Default)]
-pub(super) enum CopyState {
-    #[default]
-    Ready,
-    Copied,
-    Refused(Arc<str>),
-}
-
-impl CopyState {
-    pub(super) fn icon(&self) -> Icon {
-        match self {
-            Self::Ready => Icon::Copy,
-            Self::Copied => Icon::Check,
-            Self::Refused(_) => Icon::Warning,
-        }
-    }
-
-    /// Whether the control has something to say, and so stays in view while
-    /// it says it.
-    pub(super) fn is_telling(&self) -> bool {
-        !matches!(self, Self::Ready)
-    }
-
-    /// The control's accessible name: `ready` until a copy is made from it,
-    /// then what that copy did. Why one didn't is in [`Self::said`].
-    pub(super) fn label(&self, ready: &'static str) -> &'static str {
-        match self {
-            Self::Ready => ready,
-            Self::Copied => "Copied",
-            Self::Refused(_) => "Copy again",
-        }
-    }
-
-    /// What the control says beside itself: that it copied, or why it
-    /// didn't. Text is announced as it appears, so a reader who can't see the
-    /// icon change hears it too.
-    pub(super) fn said(&self) -> Option<Element<'static, Message>> {
-        match self {
-            Self::Ready => None,
-            Self::Copied => Some(
-                design::caption("Copied")
-                    .class(cosmic::theme::Text::Custom(design::muted_text))
-                    .into(),
-            ),
-            // One line, in the control's own row: a refusal that wrapped
-            // would draw over the text it was copying in a narrow pane. The
-            // whole of it is in the tooltip.
-            Self::Refused(refusal) => Some(crate::interaction::tooltip(
-                crate::ui_controls::FadeText::caption(refusal.to_string())
-                    .class(cosmic::theme::Text::Custom(design::warning_text)),
-                refusal.to_string(),
-            )),
+            Self::Row(row, _) => {
+                #[cfg(test)]
+                if row.test_by_id {
+                    return row.id == item.id;
+                }
+                runtime.owns_row(row, item)
+            }
+            #[cfg(test)]
+            Self::Item(id) | Self::Block(id, _) => {
+                id == &item.id && !runtime.colliding_row_ids.contains(id)
+            }
+            Self::Failure(_) => false,
         }
     }
 }
@@ -157,8 +122,27 @@ impl Runtime {
     }
 
     /// What the Copy for item `id`, or for its `part`, shows.
+    #[cfg(test)]
     pub(super) fn copy_state(&self, id: &str, part: Option<&CopyPart>) -> CopyState {
         self.copy_state_where(|key| key.is(id, part))
+    }
+
+    pub(super) fn row_copy_state(&self, item: &chat::Item, part: Option<&CopyPart>) -> CopyState {
+        self.copy_state_where(|key| {
+            key.owns_item(self, item)
+                && match key {
+                    CopyKey::Row(_, copied) => copied == part.unwrap_or(&CopyPart::Text),
+                    #[cfg(test)]
+                    CopyKey::Item(_) | CopyKey::Block(..) => key.is(&item.id, part),
+                    CopyKey::Failure(_) => false,
+                }
+        })
+    }
+
+    pub(super) fn row_copy_feedback(&self, item: &chat::Item) -> Option<&CopyFeedback> {
+        self.copy_feedback
+            .as_ref()
+            .filter(|feedback| feedback.key.owns_item(self, item))
     }
 
     /// What failure `key`'s Copy details shows.
@@ -179,66 +163,9 @@ impl Runtime {
     }
 }
 
-/// All production UI surfaces share one clipboard intent context. A request
-/// owns this context so async task polling never depends on thread-local state.
-#[derive(Clone, Default)]
-struct ClipboardContext(Arc<AtomicU64>);
-
-impl ClipboardContext {
-    fn advance(&self) -> u64 {
-        self.0.fetch_add(1, Ordering::Relaxed).wrapping_add(1)
-    }
-    fn is_current(&self, intent: u64) -> bool {
-        self.0.load(Ordering::Relaxed) == intent
-    }
-}
-
-fn current_context() -> ClipboardContext {
-    #[cfg(test)]
-    if let Some(context) = TEST_CONTEXT.with(|slot| slot.borrow().clone()) {
-        return context;
-    }
-    static PROCESS: std::sync::OnceLock<ClipboardContext> = std::sync::OnceLock::new();
-    PROCESS.get_or_init(ClipboardContext::default).clone()
-}
-
-/// A newer copy (including widget-owned selection) supersedes an in-flight read.
-pub(super) fn invalidate() -> u64 {
-    current_context().advance()
-}
-
-#[cfg(test)]
-thread_local! {
-    static TEST_CONTEXT: std::cell::RefCell<Option<ClipboardContext>> = const { std::cell::RefCell::new(None) };
-}
-
-/// Scope only UI event entrypoints; asynchronous work captures the owned
-/// context. The guard cannot move to a different thread and restores nesting.
-#[cfg(test)]
-pub(super) struct TestContext {
-    previous: Option<ClipboardContext>,
-    _thread: std::marker::PhantomData<std::rc::Rc<()>>,
-}
-#[cfg(test)]
-pub(super) fn isolated_context() -> TestContext {
-    TestContext {
-        previous: TEST_CONTEXT.with(|slot| slot.replace(Some(ClipboardContext::default()))),
-        _thread: std::marker::PhantomData,
-    }
-}
-#[cfg(test)]
-impl Drop for TestContext {
-    fn drop(&mut self) {
-        TEST_CONTEXT.with(|slot| {
-            slot.replace(self.previous.take());
-        });
-    }
-}
-
 #[derive(Clone)]
 pub struct Request {
-    context: ClipboardContext,
-    intent: u64,
+    intent: Intent,
     handle: Arc<ClientHandle>,
     source: chat::TextCopySource,
     conversation_revision: u64,
@@ -253,8 +180,7 @@ pub struct Request {
 
 #[derive(Clone)]
 pub struct FailureRequest {
-    context: ClipboardContext,
-    intent: u64,
+    intent: Intent,
     handle: Arc<ClientHandle>,
     scope: Option<String>,
     plan: failure::CopyPlan,
@@ -267,11 +193,8 @@ impl FailureRequest {
         scope: Option<String>,
         plan: failure::CopyPlan,
     ) -> Self {
-        let context = current_context();
-        let intent = context.advance();
         Self {
-            context,
-            intent,
+            intent: Intent::begin(),
             handle,
             scope,
             plan,
@@ -307,7 +230,7 @@ fn item_with_source<'a>(
 }
 
 impl Request {
-    fn read(self, target: Target, id: String) -> Task<Message> {
+    fn read(self, target: Target, row: RowTarget) -> Task<Message> {
         let handle = self.handle.clone();
         let source = self.source.clone();
         cosmic::task::future(async move {
@@ -315,7 +238,7 @@ impl Request {
                 .await
                 .map_err(|error| error.to_string())
                 .and_then(|result| result);
-            Message::ChatUi(Action::MessageCopied(target, id, self, result))
+            Message::ChatUi(Action::MessageCopied(target, row, self, result))
         })
     }
 
@@ -392,11 +315,8 @@ impl Request {
 impl Request {
     pub(super) fn for_test(handle: Arc<ClientHandle>, source: chat::TextCopySource) -> Self {
         let conversation_revision = handle.snapshot().text_copy_sources.conversation_revision;
-        let context = current_context();
-        let intent = context.advance();
         Self {
-            context,
-            intent,
+            intent: Intent::begin(),
             handle,
             source,
             conversation_revision,
@@ -479,8 +399,7 @@ impl Runtime {
 
 impl Cagents {
     pub(super) fn start_failure_copy(&mut self, target: Target, key: String) -> Task<Message> {
-        let context = current_context();
-        let intent = context.advance();
+        let intent = Intent::begin();
         let Some(runtime) = self.chat_runtime_mut(target) else {
             return Task::none();
         };
@@ -499,19 +418,17 @@ impl Cagents {
             );
         };
         let request = FailureRequest {
-            context: context.clone(),
-            intent,
+            intent: intent.clone(),
             handle: handle.clone(),
             scope: runtime.selected_subagent.clone(),
             plan: plan.clone(),
         };
         cosmic::task::future(async move {
-            let result = tokio::task::spawn_blocking(move || {
-                plan.read(&handle, || context.is_current(intent))
-            })
-            .await
-            .map_err(|error| error.to_string())
-            .and_then(|result| result);
+            let result =
+                tokio::task::spawn_blocking(move || plan.read(&handle, || intent.is_current()))
+                    .await
+                    .map_err(|error| error.to_string())
+                    .and_then(|result| result);
             Message::ChatUi(Action::FailureCopied(target, key, request, result))
         })
     }
@@ -523,9 +440,7 @@ impl Cagents {
         request: FailureRequest,
         result: Result<String, String>,
     ) -> Task<Message> {
-        if !request.context.is_current(request.intent)
-            || self.workspace.focused() != Some(target.card)
-        {
+        if !request.intent.is_current() || self.workspace.focused() != Some(target.card) {
             return Task::none();
         }
         let Some(runtime) = self.chat_runtime_mut(target) else {
@@ -546,13 +461,9 @@ impl Cagents {
                 {
                     return runtime.tell_copy(details, Some(DETAILS_CHANGED.into()));
                 }
-                let context = request.context.clone();
-                let intent = request.intent;
                 let (plan, handle) = (request.plan.clone(), request.handle.clone());
                 Task::batch([
-                    clipboard_write(
-                        context,
-                        intent,
+                    request.intent.clone().write_text(
                         text,
                         move || plan.is_current(&handle.snapshot()),
                         move |text| {
@@ -587,16 +498,15 @@ impl Cagents {
     pub(super) fn start_message_copy(
         &mut self,
         target: Target,
-        id: String,
+        row: RowTarget,
         part: Option<CopyPart>,
         source: Option<chat::TextCopySource>,
     ) -> Task<Message> {
-        let context = current_context();
-        let intent = context.advance();
+        let intent = Intent::begin();
         let Some(runtime) = self.chat_runtime_mut(target) else {
             return Task::none();
         };
-        let key = CopyKey::of(id.clone(), part.as_ref());
+        let key = CopyKey::Row(row.clone(), part.clone().unwrap_or(CopyPart::Text));
         let Some(source) = source.filter(|source| runtime.contains_copy_source(source)) else {
             return runtime.tell_copy(key, Some(UNAVAILABLE.into()));
         };
@@ -618,7 +528,6 @@ impl Cagents {
             );
         };
         let request = Request {
-            context,
             intent,
             handle: handle.clone(),
             source: source.clone(),
@@ -627,19 +536,17 @@ impl Cagents {
             prefix,
             retried: false,
         };
-        request.read(target, id)
+        request.read(target, row)
     }
 
     pub(super) fn finish_message_copy(
         &mut self,
         target: Target,
-        id: String,
+        row: RowTarget,
         request: Request,
         result: Result<String, String>,
     ) -> Task<Message> {
-        if !request.context.is_current(request.intent)
-            || self.workspace.focused() != Some(target.card)
-        {
+        if !request.intent.is_current() || self.workspace.focused() != Some(target.card) {
             return Task::none();
         }
         let Some(runtime) = self.chat_runtime_mut(target) else {
@@ -667,18 +574,18 @@ impl Cagents {
         let refused = result
             .as_ref()
             .is_err_and(|error| error == chat::TEXT_COPY_CHANGED);
-        let key = CopyKey::of(id.clone(), request.part.as_ref());
+        let key = CopyKey::Row(row.clone(), request.part.clone().unwrap_or(CopyPart::Text));
         if refused || !request.snapshot_is_current(&current_snapshot) {
             // It may have been accepted once, before its write found the
             // source changed.
             if runtime.copy_feedback_at(&key).is_some() {
                 runtime.copy_feedback = None;
             }
-            return match request.reread(&current_snapshot, &id) {
+            return match request.reread(&current_snapshot, &row.id) {
                 Some(reread)
                     if !request.retried && !(refused && reread.source == request.source) =>
                 {
-                    reread.read(target, id)
+                    reread.read(target, row)
                 }
                 Some(_) => runtime.tell_copy(key, Some(chat::TEXT_COPY_CHANGED.into())),
                 None => runtime.tell_copy(key, Some(UNAVAILABLE.into())),
@@ -686,7 +593,7 @@ impl Cagents {
         }
         match result {
             Ok(text) => Task::batch([
-                message_clipboard_write(target, id, request, text),
+                message_clipboard_write(target, row, request, text),
                 runtime.tell_copy(key, None),
             ]),
             Err(error) => runtime.tell_copy(key, Some(error)),
@@ -694,106 +601,28 @@ impl Cagents {
     }
 }
 
-/// A native code button retains immutable raw bytes, never a view-time String.
-/// It supersedes older logical reads and checks newer clipboard intent at the
-/// actual effect boundary before materializing bytes exactly once.
-pub(super) fn write_shared_literal(text: Arc<str>) -> Task<Message> {
-    let context = current_context();
-    let intent = context.advance();
-    iced::Task::done(()).then(move |_| {
-        if context.is_current(intent) {
-            iced::clipboard::write(text.to_string()).map(cosmic::Action::App)
-        } else {
-            Task::none()
-        }
-    })
-}
-
-/// A copy whose clipboard contents are produced later, off the UI thread. It
-/// joins the shared intent order: starting one supersedes older copies, and
-/// any newer copy (including a widget's own selection copy) supersedes it.
-#[derive(Clone)]
-pub struct Intent {
-    context: ClipboardContext,
-    intent: u64,
-}
-
-impl Intent {
-    pub(super) fn begin() -> Self {
-        let context = current_context();
-        let intent = context.advance();
-        Self { context, intent }
-    }
-
-    pub(super) fn is_current(&self) -> bool {
-        self.context.is_current(self.intent)
-    }
-
-    /// Like [`clipboard_write`], the gate runs when the effect is polled.
-    pub(super) fn write_data(
-        self,
-        contents: impl iced::clipboard::mime::AsMimeTypes + Send + Sync + 'static,
-    ) -> Task<Message> {
-        let mut contents = Some(contents);
-        iced::Task::done(()).then(move |_| match contents.take() {
-            Some(contents) if self.is_current() => {
-                iced::clipboard::write_data(contents).map(cosmic::Action::App)
-            }
-            _ => Task::none(),
-        })
-    }
-}
-
-/// Check again when the returned task is polled, not just when completion is
-/// handled: clipboard intent or source authority may change while this effect
-/// is still pending. Keep both checks next to the emitted clipboard effect.
-/// A source that changed hands the text to `stale`, whose message handles
-/// the read as if the change had come first, rather than dropping the copy
-/// without a word.
-fn clipboard_write(
-    context: ClipboardContext,
-    intent: u64,
-    text: String,
-    authority_is_current: impl Fn() -> bool + Send + 'static,
-    stale: impl FnOnce(String) -> Message + Send + 'static,
-) -> Task<Message> {
-    let mut pending = Some((text, stale));
-    iced::Task::done(()).then(move |_| {
-        let Some((text, stale)) = pending.take() else {
-            return Task::none();
-        };
-        if !context.is_current(intent) {
-            Task::none()
-        } else if authority_is_current() {
-            iced::clipboard::write(text).map(cosmic::Action::App)
-        } else {
-            cosmic::task::message(stale(text))
-        }
-    })
-}
-
 /// Writes the text `request` read for item `id`, checked like
-/// [`clipboard_write`] when the effect is polled. A source that changed after
+/// [`Intent::write_text`] when the effect is polled. A source that changed after
 /// the read was accepted is read again, as if the change had come first,
 /// rather than dropping the copy without a word.
 fn message_clipboard_write(
     target: Target,
-    id: String,
+    row: RowTarget,
     request: Request,
     text: String,
 ) -> Task<Message> {
-    let mut read = Some((id, request, text));
+    let mut read = Some((row, request, text));
     iced::Task::done(()).then(move |_| {
-        let Some((id, request, text)) = read.take() else {
+        let Some((row, request, text)) = read.take() else {
             return Task::none();
         };
-        if !request.context.is_current(request.intent) {
+        if !request.intent.is_current() {
             return Task::none();
         }
         if !request.snapshot_is_current(&request.handle.snapshot()) {
             return cosmic::task::message(Message::ChatUi(Action::MessageCopied(
                 target,
-                id,
+                row,
                 request,
                 Ok(text),
             )));
@@ -805,14 +634,6 @@ fn message_clipboard_write(
         };
         iced::clipboard::write(text).map(cosmic::Action::App)
     })
-}
-
-fn compatible(captured: &chat::TextCopySource, current: &chat::TextCopySource) -> bool {
-    captured.cache == current.cache
-        && captured.scope == current.scope
-        && captured.token == current.token
-        && captured.revision == current.revision
-        && captured.bytes <= current.bytes
 }
 
 #[cfg(test)]
@@ -945,7 +766,7 @@ mod tests {
                 else {
                     panic!("a changed copy reads again and writes nothing yet");
                 };
-                assert_eq!((read_target, id.as_str()), (target, "step"));
+                assert_eq!((read_target, id.id.as_str()), (target, "step"));
                 assert!(effects.next().await.is_none());
                 request
             })
@@ -1067,7 +888,7 @@ mod tests {
             let state = runtime.copy_state("step", None);
             // The control names what happened, and says why beside itself.
             assert_eq!(state.label("Copy this message"), "Copy again");
-            assert!(state.said().is_some());
+            assert!(state.said::<Message>().is_some());
             assert!(matches!(
                 runtime.copy_state("step", Some(&CopyPart::Output)),
                 CopyState::Ready
@@ -1075,19 +896,6 @@ mod tests {
             assert!(runtime.error.is_none(), "{scope:?}");
             assert_eq!(runtime.reported_errors().count(), 0, "{scope:?}");
         }
-    }
-
-    /// Each state names itself to a reader who can't see its icon.
-    #[test]
-    fn a_copy_control_names_what_its_copy_did() {
-        assert_eq!(CopyState::Ready.label("Copy this block"), "Copy this block");
-        assert!(CopyState::Ready.said().is_none() && !CopyState::Ready.is_telling());
-        assert_eq!(CopyState::Copied.label("Copy this block"), "Copied");
-        assert!(CopyState::Copied.said().is_some() && CopyState::Copied.is_telling());
-        let refused = CopyState::Refused(chat::TEXT_COPY_UNAVAILABLE.into());
-        assert_eq!(refused.label("Copy this block"), "Copy again");
-        assert_eq!(refused.icon(), Icon::Warning);
-        assert!(refused.said().is_some() && refused.is_telling());
     }
 
     /// A block's Copy answers at that block: copying a step's output does not
@@ -1264,40 +1072,10 @@ mod tests {
     }
 
     #[test]
-    fn appended_prefix_is_valid_but_rewrite_scope_and_cache_changes_are_not() {
-        let _context = isolated_context();
-        let captured = chat::TextCopySource {
-            cache: uuid::Uuid::new_v4(),
-            scope: chat::TextCopyScope::Conversation,
-            token: 1,
-            revision: 2,
-            bytes: 300 * 1024,
-        };
-        let mut current = captured.clone();
-        current.bytes += 15;
-        assert!(compatible(&captured, &current));
-        current.revision += 1;
-        assert!(!compatible(&captured, &current));
-        current = captured.clone();
-        current.scope = chat::TextCopyScope::Subagent {
-            id: "same-id".into(),
-        };
-        assert!(!compatible(&captured, &current));
-        current = captured.clone();
-        current.cache = uuid::Uuid::new_v4();
-        assert!(!compatible(&captured, &current));
-        current = captured.clone();
-        current.bytes -= 1;
-        assert!(!compatible(&captured, &current));
-    }
-    #[test]
     fn cross_surface_copy_invalidates_an_already_scheduled_chat_write() {
         use iced::futures::StreamExt;
         let _context = isolated_context();
-        let context = current_context();
-        let task = clipboard_write(
-            context.clone(),
-            context.advance(),
+        let task: Task<Message> = Intent::begin().write_text(
             "old logical message".into(),
             || true,
             |_| unreachable!("the source is current"),
@@ -1316,46 +1094,6 @@ mod tests {
         assert!(
             effects.is_empty(),
             "the gate must run when the clipboard task is polled"
-        );
-    }
-    #[test]
-    fn isolated_contexts_do_not_cancel_each_other_and_captured_context_survives_thread_change() {
-        use iced::futures::StreamExt;
-        let _scope = isolated_context();
-        let first = current_context();
-        let intent = first.advance();
-        {
-            let _other_scope = isolated_context();
-            invalidate();
-            assert!(first.is_current(intent));
-        }
-        let task = clipboard_write(
-            first.clone(),
-            intent,
-            "first context source".into(),
-            || true,
-            |_| unreachable!("the source is current"),
-        );
-        let copied = std::thread::spawn(move || {
-            // This thread has no injected context. The task must use its
-            // captured first context rather than the process default.
-            iced::futures::executor::block_on(async {
-                let mut effects = iced::runtime::task::into_stream(task).unwrap();
-                match effects.next().await {
-                    Some(iced::runtime::Action::Clipboard(
-                        iced::runtime::clipboard::Action::Write { contents, .. },
-                    )) => Some(contents),
-                    _ => None,
-                }
-            })
-        })
-        .join()
-        .unwrap();
-        assert_eq!(copied.as_deref(), Some("first context source"));
-        invalidate();
-        assert!(
-            !first.is_current(intent),
-            "the restored shared UI context must cancel its own request"
         );
     }
 }

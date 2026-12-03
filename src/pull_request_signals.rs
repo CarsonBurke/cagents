@@ -8,6 +8,7 @@
 use crate::github_identity::{GitHubRepoKey, PullRequestKey};
 use serde::{Deserialize, Serialize};
 
+pub mod scope;
 #[cfg(test)]
 mod tests;
 
@@ -21,6 +22,22 @@ pub enum Reference {
     /// `#N` or a bare number: the conversation's own repository, and only if
     /// the forge says it is a pull request rather than an issue.
     Number(u64),
+    /// `#N` written in prose, where it means the conversation's own
+    /// repository's only if what was written points nowhere else: the
+    /// message, which names these repositories, and the rest of the
+    /// conversation, which may name number `N` in another. A command's bare
+    /// number runs in the conversation's own repository, so it is a
+    /// [`Self::Number`].
+    Bare {
+        number: u64,
+        /// The first two repositories the message names, by `owner/repo#N`,
+        /// a pull request's or issue's address or API path, or `gh -R`, as
+        /// [`scope::Scope`] reads them; or, when `numbered`, the first two it
+        /// names number `N` in, which it then means whatever the rest of the
+        /// conversation named.
+        message: Box<[RepoKeyOrd]>,
+        numbered: bool,
+    },
     /// The pull request whose head is this branch.
     Branch {
         /// The repository the branch was pushed to, when the output said.
@@ -152,6 +169,65 @@ fn script(
     }
 }
 
+/// What a shell command or tool call among a conversation's items points
+/// at, read as [`command`] and [`tool`] read one, or `None` while it has not
+/// settled or when `content` is no call. A command is read with its output,
+/// and as failed when it exited nonzero; one that only read, searched or
+/// listed files names no work.
+pub fn call(content: &crate::chat::ItemContent) -> Option<Vec<Signal>> {
+    use crate::chat::{CommandAction, ItemContent, ToolStatus};
+    match content {
+        ItemContent::Command {
+            command,
+            working_directory,
+            action,
+            status,
+            exit_code,
+            output,
+            ..
+        } => {
+            if status.is_live() {
+                return None;
+            }
+            // Reads, searches and listings name files, not work.
+            if *action != CommandAction::Run {
+                return Some(Vec::new());
+            }
+            let script = if working_directory.is_empty() {
+                command.clone()
+            } else {
+                format!("cd {} && {command}", shell_quote(working_directory))
+            };
+            let succeeded = match status {
+                ToolStatus::Succeeded => Some(exit_code.is_none_or(|code| code == 0)),
+                ToolStatus::Failed => Some(false),
+                _ => exit_code.map(|code| code == 0),
+            };
+            Some(self::command(&script, output, succeeded))
+        }
+        ItemContent::Tool {
+            name,
+            input,
+            output,
+            status,
+        } => (!status.is_live()).then(|| tool(name, input, output)),
+        _ => None,
+    }
+}
+
+/// `word` as one shell word.
+pub fn shell_quote(word: &str) -> String {
+    if !word.is_empty()
+        && word
+            .bytes()
+            .all(|byte| byte.is_ascii_alphanumeric() || b"-_./:=@+,%".contains(&byte))
+    {
+        word.to_owned()
+    } else {
+        format!("'{}'", word.replace('\'', r"'\''"))
+    }
+}
+
 /// A tool call other than a shell command, such as a forge MCP server's.
 pub fn tool(name: &str, input: &str, output: &str) -> Vec<Signal> {
     let lower = name.to_ascii_lowercase();
@@ -192,6 +268,35 @@ pub fn prose(text: &str) -> Vec<Signal> {
         .collect::<Vec<_>>();
     for line in outside_code(text) {
         hash_references(&line, &mut signals);
+    }
+    if signals
+        .iter()
+        .any(|signal| matches!(signal.reference, Reference::Number(_)))
+    {
+        let scope = scope::Scope::of(text, false);
+        // Only whether every repository counted is the chat's own matters,
+        // which two that differ already answer.
+        let first_two = |repositories: &mut dyn Iterator<Item = &scope::Qualifier>| {
+            repositories
+                .filter_map(|(owner, name)| {
+                    GitHubRepoKey::new("github.com", None, &**owner, &**name).ok()
+                })
+                .map(|repository| RepoKeyOrd::from(&repository))
+                .take(2)
+                .collect::<Box<[RepoKeyOrd]>>()
+        };
+        let named = first_two(&mut scope.repositories.iter());
+        for signal in &mut signals {
+            if let Reference::Number(number) = signal.reference {
+                let numbering = first_two(&mut scope.numbering(number));
+                let numbered = !numbering.is_empty();
+                signal.reference = Reference::Bare {
+                    number,
+                    message: if numbered { numbering } else { named.clone() },
+                    numbered,
+                };
+            }
+        }
     }
     dedupe(signals)
 }

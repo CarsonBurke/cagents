@@ -14,6 +14,7 @@ import contextlib
 import fcntl
 import io
 import json
+import marshal
 import os
 import pwd
 import resource
@@ -31,6 +32,7 @@ import time
 import tomllib
 from types import SimpleNamespace
 import unittest
+import zlib
 from unittest.mock import patch
 
 
@@ -66,6 +68,11 @@ offload = load_offload()
 os.environ["CAGENTS_BUILD_SCOPE"] = "0"
 
 
+def local_agent_command(*arguments):
+    # Use the same encoded argument as SSH, including its per-argument bound.
+    return [sys.executable, "-I", "-B", "-c", offload.BOOTSTRAP_CODE, offload.remote_command(arguments)[-1]]
+
+
 def setUpModule():
     """Fails the suite if it leaves anything in the runtime directories'
     `cof`, where the build host's agent puts each slot's temporary files by
@@ -85,7 +92,7 @@ def setUpModule():
         for the first time while the suite runs adds one."""
         temporary_directory = agent_function("temporary_directory")
         with patch.dict(os.environ, {"CAGENTS_OFFLOAD_TEMPORARY_ROOT": str(root)}):
-            return {os.path.basename(temporary_directory(str(slot))) for slot in
+            return {os.path.basename(temporary_directory(str(slot), create=False)) for slot in
                     Path("~/.cache/cagents-offload").expanduser().glob("*/slot-*")}
 
     before = {root: names(root) for root in roots}
@@ -277,14 +284,18 @@ class RemoteCommand(unittest.TestCase):
         self.assertNotIn("'", bootstrap[1:-1])
         echo = "import sys; print(repr(sys.argv[1:]))"
         command = " ".join(words).replace("REMOTE_AGENT", "")
-        payload = json.loads(__import__("base64").b64decode(words[-1]))
+        payload = offload.remote_payload(words[-1])
         self.assertEqual(payload[1], arguments)
+        # The kernel takes no single argument longer than 128 KiB; the agent
+        # alone is near that, and a lease's arguments carry Cargo settings.
+        lease = offload.remote_command(["lease", "~/base", 8, "host:" + "/x" * 200, 0, "s" * 4096])
+        self.assertLess(len(" ".join(lease)), 2**17 // 2)
         for shell in ("sh", "bash", "fish"):
             if shutil.which(shell):
                 with self.subTest(shell=shell):
                     probe = offload.remote_command(arguments)
                     probe[-1] = __import__("base64").b64encode(
-                        json.dumps([echo, arguments]).encode()).decode()
+                        zlib.compress(json.dumps([echo, arguments]).encode())).decode()
                     result = subprocess.run([shell, "-c", " ".join(probe)],
                                             capture_output=True, text=True, check=True)
                     self.assertEqual(result.stdout.strip(), repr(arguments))
@@ -300,6 +311,17 @@ def agent_function(name):
     scope = {"os": os, "hashlib": hashlib, "shutil": shutil, "stat": stat, "sys": sys}
     exec(compile(ast.Module([function], []), "agent", "exec"), scope)
     return scope[name]
+
+
+def offload_agent():
+    """The build host agent's definitions, once."""
+    global _AGENT
+    if _AGENT is None:
+        _AGENT = agent_scope()
+    return _AGENT
+
+
+_AGENT = None
 
 
 def agent_scope():
@@ -473,10 +495,14 @@ class Transport(unittest.TestCase):
             prefix = Path(scope.name, "sync.lock")
             transfer = textwrap.dedent("""
                 import os, signal
-                signal.signal(signal.SIGTERM, lambda *_: print("draining", flush=True))
+                # TERM can arrive as soon as the PID becomes readable. Wait
+                # synchronously so the drain receipt cannot interrupt its write.
+                termination = {signal.SIGTERM}
+                signal.pthread_sigmask(signal.SIG_BLOCK, termination)
                 print(os.getpid(), flush=True)
                 while True:
-                    signal.pause()
+                    signal.sigwait(termination)
+                    print("draining", flush=True)
             """)
             client = textwrap.dedent("""
                 import runpy, sys
@@ -677,6 +703,20 @@ class TemporaryDirectory(unittest.TestCase):
             self.assertRegex(long, r"/[0-9a-f]{6}-2$")
             self.assertEqual(os.stat(short).st_mode & 0o777, 0o700)
 
+    def test_tests_refuse_a_runtime_inside_the_passwd_home_before_creation(self):
+        temporary_directory = offload_agent()["temporary_directory"]
+        with tempfile.TemporaryDirectory() as root:
+            home = Path(root, "account")
+            runtime = home / "run"
+            runtime.mkdir(parents=True, mode=0o700)
+            settings = {"HOME": str(Path(root, "changed-home")), "XDG_RUNTIME_DIR": str(runtime)}
+            with patch.dict(os.environ, settings, clear=True), patch.object(
+                pwd, "getpwuid", return_value=SimpleNamespace(pw_dir=str(home))
+            ):
+                with self.assertRaisesRegex(ValueError, "inside a protected home"):
+                    temporary_directory("/cache/repo/slot-0", tests=True)
+            self.assertFalse((runtime / "cof").exists())
+
     def test_another_users_directory_is_not_used(self):
         temporary_directory = self.scope()
         with tempfile.TemporaryDirectory() as root:
@@ -693,6 +733,7 @@ class Settings(unittest.TestCase):
         environment = {
             "RUST_BACKTRACE": "1", "RUSTFLAGS": "-Dwarnings", "CARGO_TERM_COLOR": "always",
             "CARGO_PROFILE_DEV_DEBUG": "0", "CAGENTS_LIVE_TESTS": "0",
+            "GHOSTTY_VT_OPTIMIZE": "ReleaseSafe", "GHOSTTY_VT_ARCHIVE_DIR": "/home/u/archives",
             "CAGENTS_STATE_DIR": "/home/u/state", "CAGENTS_BUILD_SLOTS": "2",
             "CARGO_HOME": "/home/u/.cargo", "CARGO_TARGET_DIR": "/t", "CARGO_BUILD_JOBS": "12",
             "HOME": "/home/u", "PATH": "/usr/bin", "CAGENTS_SESSION_TOKEN": "t",
@@ -701,6 +742,7 @@ class Settings(unittest.TestCase):
         self.assertEqual(offload.forwarded_environment(environment), {
             "RUST_BACKTRACE": "1", "RUSTFLAGS": "-Dwarnings", "CARGO_TERM_COLOR": "always",
             "CARGO_PROFILE_DEV_DEBUG": "0", "CAGENTS_LIVE_TESTS": "0",
+            "GHOSTTY_VT_OPTIMIZE": "ReleaseSafe",
         })
 
     def test_settings_naming_files_here_are_found_and_script_settings_are_not(self):
@@ -919,7 +961,8 @@ ulimit -Sn 256
 exec env -i HOME="$HOME" PATH="$STAND_IN_HOST_PATH" CARGO_HOME="$HOME/.cargo" \
     RUSTUP_HOME="$RUSTUP_HOME" CARGO_BUILD_BUILD_DIR="$HOME/build{workspace-root}/target" \
     CAGENTS_BUILD_SCOPE=0 CAGENTS_BUILD_LOCK="$HOME/shares.lock" CAGENTS_BUILD_SLOTS="${STAND_IN_SHARES:-4}" \
-    CAGENTS_OFFLOAD_TEMPORARY_ROOT="$HOME/cof" sh -c "$*"
+    XDG_RUNTIME_DIR="${STAND_IN_RUNTIME-}" \
+    CAGENTS_OFFLOAD_TEMPORARY_ROOT="${STAND_IN_TEMPORARY_ROOT-}" sh -c "$*"
 """
 
 
@@ -928,6 +971,11 @@ class StandInHost(unittest.TestCase):
     """A tiny crate built through the gate on a stand-in build host."""
 
     def setUp(self):
+        # The stand-in build host selects its own short scratch root,
+        # independently of the caller's TMPDIR, as a remote host does.
+        scratch = FixtureDirectory(prefix="", dir="/var/tmp")
+        self.addCleanup(scratch.close)
+        self.host_temporary_root = Path(scratch.name).resolve()
         self.scope = FixtureDirectory(prefix="cagents-offload-")
         self.addCleanup(self.scope.close)
         self.root = Path(self.scope.name)
@@ -941,7 +989,7 @@ class StandInHost(unittest.TestCase):
         (python_tools / "python3").symlink_to(Path(sys.executable).resolve())
         for name in ("build-host", "cargo-gate", "cargo-gate-command.py", "cargo-gate-rustc-guard",
                      "cargo-incremental-retry.py", "cargo-offload", "offload_client.py", "native_slots.py",
-                     "git_ancestry.py", "memory-capped"):
+                     "git_ancestry.py", "memory-capped", "cargo_build_layout.py", "cargo_lease_timing.py"):
             shutil.copy2(ROOT / "scripts" / name, tools / name)
         (tools / "ssh").write_text(STAND_IN_SSH)
         (tools / "ssh").chmod(0o755)
@@ -986,6 +1034,7 @@ class StandInHost(unittest.TestCase):
             # Builds here run in place, never in a scope of this host's.
             "CAGENTS_BUILD_SCOPE": "0",
             "CAGENTS_BUILD_REMOTE": "stand-in",
+            "STAND_IN_TEMPORARY_ROOT": str(self.host_temporary_root),
             "CAGENTS_BUILD_REMOTE_SLOTS": "2",
             "CAGENTS_BUILD_SEED": "0",
             "CAGENTS_BUILD_FREE_FLOOR_GIB": "0",
@@ -1145,7 +1194,7 @@ fn bounded_allocation() {
             "CARGO_HOME": self.host_home / ".cargo", "RUSTUP_HOME": self.env["RUSTUP_HOME"],
             "CARGO_BUILD_BUILD_DIR": f"{self.host_home}/build{{workspace-root}}/target",
             "CAGENTS_BUILD_SCOPE": "0", "CAGENTS_BUILD_LOCK": self.host_home / "shares.lock",
-            "CAGENTS_BUILD_SLOTS": "4", "CAGENTS_OFFLOAD_TEMPORARY_ROOT": self.host_home / "cof",
+            "CAGENTS_BUILD_SLOTS": "4", "CAGENTS_OFFLOAD_TEMPORARY_ROOT": self.host_temporary_root,
         }
         shell.write_text("#!/bin/sh\n"
                          f"cd {shlex.quote(str(self.host_home))}\n"
@@ -1223,6 +1272,63 @@ fn bounded_allocation() {
                                 capture_output=True, text=True, timeout=120)
         self.assertEqual(result.returncode, 0, result.stderr)
         self.assertNotIn("Compiling", result.stderr)
+
+    def test_only_the_sources_that_changed_are_sent_again(self):
+        env = self.remote_env() | {"CAGENTS_BUILD_REMOTE_SLOTS": "1", "CAGENTS_BUILD_TRACE": "1"}
+
+        def sent():
+            result = self.gate_run("build", env=env)
+            self.assertEqual(result.returncode, 0, result.stderr)
+            return [line.rpartition(": ")[2] for line in result.stderr.splitlines()
+                    if "compared the sources" in line]
+
+        # What was sent is compared again, which finds the copy whole.
+        self.assertEqual(sent(), ["4 to send", "0 to send"])
+        self.assertEqual(sent(), ["0 to send"])
+        (self.crate / "src/main.rs").write_text('fn main() { println!("edited"); }\n')
+        self.assertEqual(sent(), ["1 to send", "0 to send"])
+        # A copy changed on the host, as a test writing in the checkout
+        # there would, is sent again.
+        (self.host_home / ".cache/cagents-offload/crate/slot-0/src/Cargo.toml").write_text("")
+        self.assertEqual(sent(), ["1 to send", "0 to send"])
+        # A directory there that is a file here is replaced.
+        (self.host_home / ".cache/cagents-offload/crate/slot-0/src/notes").mkdir()
+        (self.host_home / ".cache/cagents-offload/crate/slot-0/src/notes/old").write_text("")
+        (self.crate / "notes").write_text("now a file\n")
+        self.assertEqual(sent(), ["1 to send", "0 to send"])
+        result = self.gate_run("run", "--quiet", env=env)
+        self.assertEqual((result.returncode, result.stdout), (0, "edited\n"), result.stderr)
+
+    def test_a_slot_records_what_it_built_from_which_sources(self):
+        env = self.remote_env() | {"CAGENTS_BUILD_REMOTE_SLOTS": "1", "CAGENTS_BUILD_TRACE": "1"}
+        (self.crate / "Cargo.lock").write_text(
+            'version = 4\n\n[[package]]\nname = "probe"\nversion = "0.1.0"\n')
+
+        def build(*arguments, status=0):
+            result = self.gate_run(*arguments, env=env)
+            self.assertEqual(result.returncode, status, result.stderr)
+            distances = [line.rpartition(" at distance ")[2] for line in result.stderr.splitlines()
+                         if " at distance " in line]
+            return distances, "Compiling probe" in result.stderr
+
+        # A new slot has built nothing; then it has built this command from
+        # these sources, and Cargo agrees there is nothing to compile.
+        self.assertEqual(build("build"), (["None"], True))
+        self.assertEqual(build("build"), (["0"], False))
+        # Another command it has not built counts as such until it has.
+        self.assertEqual(build("test", "--no-run"), ([str(offload_agent()["UNBUILT"])], True))
+        self.assertEqual(build("test", "--no-run"), (["0"], False))
+        main = self.crate / "src/main.rs"
+        main.write_text('fn main() { println!("edited"); }\n')
+        self.assertEqual(build("build"), ([str(offload.group_weight("src:"))], True))
+        # A build that failed stands for nothing built: the same sources'
+        # library is still to build.
+        main.write_text("fn main() { broken }\n")
+        build("build", status=101)
+        self.assertEqual(build("build", status=101), ([str(offload.group_weight("src:"))], True))
+        main.write_text('fn main() { println!("edited"); }\n')
+        build("build")
+        self.assertEqual(build("build"), (["0"], False))
 
     def test_a_slot_synced_by_modification_time_rebuilds_its_sources_once(self):
         env = self.remote_env() | {"CAGENTS_BUILD_REMOTE_SLOTS": "1"}
@@ -1621,7 +1727,7 @@ fn bounded_allocation() {
         """How many slots the build host was asked to lease."""
         if not log.exists():
             return 0
-        requests = [json.loads(base64.b64decode(shlex.split(line)[-1]))[1]
+        requests = [offload.remote_payload(shlex.split(line)[-1])[1]
                     for line in log.read_text().splitlines() if "cargo-offload" in line]
         return sum(1 for request in requests if request[:1] == ["lease"])
 
@@ -1911,10 +2017,30 @@ fn bounded_allocation() {
         self.assertFalse((slot / "src/extra.rs").exists())
         self.assertTrue((slot / "target").is_dir())
 
+    def test_unavailable_runtime_refuses_tests_before_using_the_in_home_slot(self):
+        runtime = self.host_temporary_root / "absent"
+        env = self.remote_env() | {
+            "STAND_IN_RUNTIME": str(runtime),
+            "STAND_IN_TEMPORARY_ROOT": "",
+        }
+        slot = self.host_home / ".cache/cagents-offload/crate/slot-0"
+        result = self.gate_run("test", env=env)
+        self.assertEqual(result.returncode, 78, result.stdout + result.stderr)
+        self.assertIn("no safe temporary directory for offloaded tests", result.stderr)
+        self.assertIn("XDG_RUNTIME_DIR on the build host", result.stderr)
+        self.assertIn(str(runtime / "cof"), result.stderr)
+        self.assertIn("No such file or directory", result.stderr)
+        self.assertTrue(slot.is_dir())
+        self.assertFalse((slot / "tmp").exists())
+
+        for arguments in [("check",), ("test", "--no-run")]:
+            with self.subTest(arguments=arguments):
+                result = self.gate_run(*arguments, env=env)
+                self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+        self.assertTrue((slot / "tmp").is_dir())
+
     def test_temporary_files_go_in_the_slot_and_do_not_outlive_the_next_command(self):
-        # The stand-in host's private temporary root; on a real host it is
-        # /var/tmp/cof-<uid>.
-        tmp = self.host_home / "cof"
+        tmp = self.host_temporary_root
         (self.crate / "build.rs").write_text(textwrap.dedent(f"""
             fn main() {{
                 let dir = std::env::temp_dir();
@@ -2330,7 +2456,7 @@ def incremental_session(slot, crate, *, age, size=64 * 1024, profile="debug"):
 
 # What a gate sends the build host to run each command with.
 TOOLS = {name: (ROOT / "scripts" / name).read_text()
-         for name in ("build-host", "memory-capped", "cargo-gate-rustc-guard", "cargo-incremental-retry.py")}
+         for name in offload.TOOLS}
 
 
 def wait_until(condition, timeout=HANG_GUARD):
@@ -2349,8 +2475,11 @@ class RemoteRun(unittest.TestCase):
         """Starts the build host's agent in `scope`, as ssh would there. Its
         temporary directories and build shares stay in the scope, apart
         from the host's own builds."""
+        # As remote_command starts it, so it can start itself.
+        encoded = base64.b64encode(zlib.compress(json.dumps(
+            [prelude + offload.REMOTE_AGENT, [str(argument) for argument in arguments]]).encode())).decode()
         return scope.popen(
-            [sys.executable, "-c", prelude + offload.REMOTE_AGENT, *arguments],
+            [sys.executable, "-c", offload.BOOTSTRAP_CODE, encoded],
             env=os.environ | {"CAGENTS_OFFLOAD_TEMPORARY_ROOT": str(Path(scope.name, "cof")),
                               "CAGENTS_BUILD_LOCK": str(Path(scope.name, "shares.lock")),
                               "CAGENTS_BUILD_SLOTS": "4", "CAGENTS_BUILD_SCOPE": "0"}
@@ -2473,6 +2602,61 @@ class RemoteRun(unittest.TestCase):
                     agent.stdin.close()
                     self.assertFalse(crate.exists())
 
+    def test_what_cargo_says_of_the_workspace_is_kept_until_a_manifest_changes(self):
+        with FixtureDirectory() as scope:
+            slot = Path(scope.name, "slot-0")
+            target = slot / "src/target"
+            (slot / "src/crate").mkdir(parents=True)
+            manifest = slot / "src/Cargo.toml"
+            manifest.write_text("[workspace]\n")
+            described = slot / "described"
+            package = {"id": "probe", "manifest_path": str(slot / "src/Cargo.toml")}
+            metadata = {"target_directory": str(target), "build_directory": str(target),
+                        "workspace_members": ["probe"], "packages": [package]}
+            cargo = slot / "cargo"
+            cargo.write_text(f"#!/bin/sh\ntest \"$1\" = metadata\necho >>'{described}'\n"
+                             f"printf '%s\\n' '{json.dumps(metadata)}'\n")
+            cargo.chmod(0o755)
+            host = ("import json, os\n"
+                    f"assert os.environ['CAGENTS_BUILD_OFFLOAD_BUILD_DIR'] == {str(target)!r}\n"
+                    "assert json.loads(os.environ['CAGENTS_BUILD_OFFLOAD_WORKSPACE_DIRS']) == "
+                    f"[{os.path.realpath(slot / 'src')!r}]\n")
+
+            def run(manifests, environment=None):
+                agent = self.agent(scope, "run", str(slot), ".", str(cargo), "check",
+                                   stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.PIPE)
+                request = {"environment": environment or {}, "tools": {"build-host": host},
+                           "metadata": [[], []], "manifests": manifests, "report_directories": True}
+                agent.stdin.write(json.dumps(request).encode() + b"\n")
+                agent.stdin.flush()
+                # The request channel stays open while it runs, as a build's does.
+                self.assertEqual(agent.wait(timeout=HANG_GUARD), 0, agent.stderr.read().decode())
+                agent.stdin.close()
+                stdout = agent.stdout.read()
+                agent.stdout.close()
+                agent.stderr.close()
+                self.assertEqual(json.loads(stdout.decode().removeprefix(offload.DIRECTORIES_MARKER)),
+                                 {"target": str(target), "build": str(target)})
+                return len(described.read_text().splitlines())
+
+            self.assertEqual(run(["Cargo.toml"]), 1)
+            self.assertEqual(run(["Cargo.toml"]), 1)
+            # Rewritten, even as it was.
+            manifest.write_text("[workspace]\n")
+            self.assertEqual(run(["Cargo.toml"]), 2)
+            # A member it did not have, as a workspace's pattern finds one.
+            (slot / "src/crate/Cargo.toml").write_text("[package]\n")
+            self.assertEqual(run(["Cargo.toml", "crate/Cargo.toml"]), 3)
+            self.assertEqual(run(["Cargo.toml", "crate/Cargo.toml"]), 3)
+            # Settings that move Cargo's directories, and their files.
+            self.assertEqual(run(["Cargo.toml", "crate/Cargo.toml"], {"CARGO_TARGET_DIR": str(target)}), 4)
+            (slot / ".cargo").mkdir()
+            (slot / ".cargo/config.toml").write_text("[build]\n")
+            self.assertEqual(run(["Cargo.toml", "crate/Cargo.toml"]), 5)
+            # Without the caller's names, Cargo is asked each time.
+            self.assertEqual(run(None), 6)
+            self.assertEqual(run(None), 7)
+
     def test_a_run_channel_closed_while_waiting_cannot_start_cargo(self):
         with FixtureDirectory() as scope:
             slot = Path(scope.name, "slot-0")
@@ -2563,6 +2747,24 @@ class RemoteRun(unittest.TestCase):
                 self.assertEqual(status, 0)
                 self.assertTrue(lock.is_file())
                 self.assertTrue(Path(f"{lock}.queue").is_file())
+
+    def test_cargo_starts_only_once_the_leases_trim_has_ended(self):
+        with FixtureDirectory() as scope:
+            base = Path(scope.name, "slot-0")
+            (base / "src").mkdir(parents=True)
+            trimming = open(base / "trimming", "a")
+            self.addCleanup(trimming.close)
+            fcntl.flock(trimming, fcntl.LOCK_EX)
+            child = self.agent(scope, "run", str(base), ".", "cargo", "check",
+                               stdin=subprocess.PIPE, stdout=subprocess.PIPE)
+            child.stdin.write(json.dumps({"environment": {}, "tools": {
+                "build-host": "print('started', flush=True)", "memory-capped": ""}}).encode() + b"\n")
+            child.stdin.flush()
+            with self.assertRaises(subprocess.TimeoutExpired):
+                child.wait(timeout=1.5)
+            fcntl.flock(trimming, fcntl.LOCK_UN)
+            self.assertEqual(child.stdout.read().decode().strip(), "started")
+            self.assertEqual(child.wait(timeout=HANG_GUARD), 0)
 
     def test_the_remote_launch_runs_the_build_host_it_was_sent(self):
         with FixtureDirectory() as scope:
@@ -2663,11 +2865,15 @@ class RemoteRun(unittest.TestCase):
             self.scope = scope
             yield scope.name
 
-    def lease(self, base, *, slots=2, build="", slot_disk=0, floor=0, budget=""):
+    def lease(self, base, *, slots=2, build="", slot_disk=0, floor=0, budget="", compiles="",
+              tree=None, kind="", alongside=None, prelude=""):
+        encoded = "" if tree is None else base64.b64encode(zlib.compress(json.dumps(tree).encode())).decode()
         lease = self.agent(
-            self.scope, "lease", base, str(slots), "key", str(floor), "", build, str(budget),
-            stdin=subprocess.PIPE, stdout=subprocess.PIPE, text=True,
-            env={"CAGENTS_OFFLOAD_SLOT_DISK_BYTES": str(slot_disk)})
+            self.scope, "lease", base, str(slots), "key", str(floor), "", build, str(budget), kind,
+            compiles, encoded,
+            stdin=subprocess.PIPE, stdout=subprocess.PIPE, text=True, prelude=prelude,
+            env={"CAGENTS_OFFLOAD_SLOT_DISK_BYTES": str(slot_disk)}
+            | ({} if alongside is None else {"CAGENTS_OFFLOAD_TRIM_ALONGSIDE_BYTES": str(alongside)}))
         return lease, offload.Lines(lease.stdout)
 
     def hold(self, base, index, claim=None):
@@ -2682,6 +2888,38 @@ class RemoteRun(unittest.TestCase):
         fcntl.flock(lock, fcntl.LOCK_EX)
         return lock
 
+    def test_test_lease_records_the_build_and_run_phases_on_release(self):
+        for kind, subcommand, expected in (("test:2:run", "test", True),
+                                           ("clippy:2", "clippy", False)):
+            with self.subTest(kind=kind), self.slots() as base:
+                lease, lines = self.lease(base, slots=1, kind=kind)
+                slot = json.loads(lines.next(HANG_GUARD).removeprefix("slot "))
+                command = self.agent(self.scope, "run-client", slot["path"], ".", "/bin/true",
+                                     subcommand, stdin=subprocess.PIPE, stdout=subprocess.PIPE, text=True)
+                self.assertEqual(offload.Lines(command.stdout).next(HANG_GUARD), "cargo-offload-ready")
+                phase_path = agent_scope()["timing"].path_for(slot["path"], slot["generation"])
+                self.assertEqual(phase_path.exists(), expected)
+                request = {"environment": {}, "tools": {name: body for name, body in TOOLS.items()
+                                                          if name != "memory-capped"},
+                           "generation": slot["generation"], "shares": 2, "phase_sync_ms": 123}
+                command.stdin.write(json.dumps(request) + "\n")
+                command.stdin.flush()
+                self.assertEqual(command.wait(timeout=HANG_GUARD), 0)
+                command.stdin.close()
+                self.assertFalse(Path(base, "holds.log").exists())
+                lease.stdin.close()
+                self.assertEqual(lease.wait(timeout=HANG_GUARD), 0)
+                row = json.loads(Path(base, "holds.log").read_text())
+                self.assertEqual(row["kind"], kind)
+                self.assertFalse(phase_path.exists())
+                if expected:
+                    phases = row["phases"]
+                    self.assertEqual((phases["version"], phases["sync_ms"], phases["status"]), (1, 123, 0))
+                    for name in ("prepare_ms", "share_wait_ms", "build_ms", "run_ms"):
+                        self.assertGreaterEqual(phases[name], 0)
+                else:
+                    self.assertNotIn("phases", row)
+
     def test_a_lease_trims_its_slot_before_the_build_and_keeps_what_a_rustc_holds(self):
         with self.slots() as base:
             slot = Path(base, "slot-0")
@@ -2693,12 +2931,53 @@ class RemoteRun(unittest.TestCase):
                 fcntl.flock(rustc, fcntl.LOCK_EX)
                 lease, lines = self.lease(base, budget=0)
                 self.assertEqual(json.loads(lines.next(HANG_GUARD).removeprefix("slot "))["index"], 0)
+                # It trims while the sources are sent; a command waits for it
+                # to end before Cargo starts, as here.
+                with open(slot / "trimming", "a") as trimming:
+                    fcntl.flock(trimming, fcntl.LOCK_SH)
             self.assertFalse(stale.exists())
             self.assertTrue(compiling.exists())
             # What it moved out goes in the background.
             wait_until(lambda: not any((slot / "evicted").iterdir()))
             lease.stdin.close()
             self.assertEqual(lease.wait(timeout=HANG_GUARD), 0)
+
+    def test_only_near_the_floor_a_lease_trims_before_it_hands_out_the_slot(self):
+        for near in (True, False):
+            with self.subTest(near=near), self.slots() as base:
+                slot = Path(base, "slot-0")
+                (slot / "owner").parent.mkdir(parents=True)
+                (slot / "owner").write_text("key\n")
+                stale = incremental_session(slot, "stale-1", age=3600)
+                # The slot's trim ends only once `ended` exists.
+                ended = Path(base, "ended")
+                prelude = (f"import fcntl as _fcntl, os as _os, time as _time\n"
+                           f"_flock = _fcntl.flock\n"
+                           f"def _held(file, operation):\n"
+                           f"    if operation == _fcntl.LOCK_UN and file.name.endswith('/trimming'):\n"
+                           f"        while not _os.path.exists({str(ended)!r}):\n"
+                           f"            _time.sleep(0.01)\n"
+                           f"    return _flock(file, operation)\n"
+                           f"_fcntl.flock = _held\n")
+                lease, lines = self.lease(base, slots=1, budget=0, prelude=prelude,
+                                          alongside=2**62 if near else 0)
+                if near:
+                    with self.assertRaises(TimeoutError):
+                        lines.next(1)
+                    ended.touch()
+                    self.assertEqual(json.loads(lines.next(HANG_GUARD).removeprefix("slot "))["index"], 0)
+                else:
+                    # Handed out while its trim goes on.
+                    self.assertEqual(json.loads(lines.next(HANG_GUARD).removeprefix("slot "))["index"], 0)
+                    with open(slot / "trimming", "a") as trimming:
+                        with self.assertRaises(BlockingIOError):
+                            fcntl.flock(trimming, fcntl.LOCK_SH | fcntl.LOCK_NB)
+                    ended.touch()
+                    with open(slot / "trimming", "a") as trimming:
+                        fcntl.flock(trimming, fcntl.LOCK_SH)
+                self.assertFalse(stale.exists())
+                lease.stdin.close()
+                self.assertEqual(lease.wait(timeout=HANG_GUARD), 0)
 
     def test_below_twice_the_floor_a_lease_trims_the_slots_no_lease_holds(self):
         free = shutil.disk_usage(tempfile.gettempdir()).free // 2**30
@@ -2707,10 +2986,11 @@ class RemoteRun(unittest.TestCase):
         # Between the floor and twice it, and with room.
         roomy = shutil.disk_usage(tempfile.gettempdir()).free >= \
             agent_scope()["pressure_floor"](tempfile.gettempdir(), 0)
-        for floor, pressed in ((free * 2 // 3, True), (0, False)):
+        for floor, pressed, alongside in ((free * 2 // 3, True, 0), (free * 2 // 3, True, 2**62),
+                                          (0, False, 0)):
             if not pressed and not roomy:
                 continue
-            with self.subTest(pressed=pressed), self.slots() as base:
+            with self.subTest(pressed=pressed, alongside=not alongside), self.slots() as base:
                 idle = incremental_session(Path(base, "slot-0"), "idle-1", age=60)
                 Path(base, "slot-0", "owner").write_text("other\n")
                 mine = incremental_session(Path(base, "slot-1"), "mine-1", age=60)
@@ -2718,13 +2998,22 @@ class RemoteRun(unittest.TestCase):
                 lock = self.hold(base, 2)
                 Path(base, "slot-2", "owner").write_text("other\n")
                 leased = incremental_session(Path(base, "slot-2"), "leased-1", age=60)
-                lease, lines = self.lease(base, slots=3, floor=floor, budget=0)
+                lease, lines = self.lease(base, slots=3, floor=floor, budget=0, alongside=alongside)
                 self.assertEqual(json.loads(lines.next(HANG_GUARD).removeprefix("slot "))["index"], 1)
+                # Cargo waits for the slot's own trim.
+                with open(Path(base, "slot-1", "trimming"), "a") as trimming:
+                    fcntl.flock(trimming, fcntl.LOCK_SH)
                 self.assertFalse(mine.exists())
-                self.assertEqual(idle.exists(), not pressed)
-                self.assertTrue(leased.exists())
+                # The other slots' trim alongside the build outlasts a lease
+                # that ends first, and what it moved out is removed.
                 lease.stdin.close()
                 self.assertEqual(lease.wait(timeout=HANG_GUARD), 0)
+                if pressed:
+                    wait_until(lambda: not idle.exists()
+                               and not any(Path(base, "slot-0", "evicted").iterdir()))
+                self.assertEqual(idle.exists(), not pressed)
+                self.assertTrue(leased.exists())
+                wait_until(lambda: not any(Path(base, "slot-1", "evicted").iterdir()))
                 lock.close()
 
     def slot_leased(self, base, index, owner, age, built=True):
@@ -2733,6 +3022,7 @@ class RemoteRun(unittest.TestCase):
         (slot / "owner").write_text(f"{owner}\n")
         leased = time.time() - age
         os.utime(slot / "owner", (leased, leased))
+        (slot / "released").unlink(missing_ok=True)
 
     def leased_slot(self, base, slots):
         lease, lines = self.lease(base, slots=slots)
@@ -2752,6 +3042,102 @@ class RemoteRun(unittest.TestCase):
             records = [json.loads(line) for line in Path(base, "leases.log").read_text().splitlines()]
             self.assertEqual([(record["slot"], record["own"], record["previous"]) for record in records],
                              [(1, False, "checkout-1"), (1, True, "key")])
+
+    def slot_synced(self, base, index, tree, built=None, compiles="check"):
+        """Records slot `index`'s sources as groups `tree`, each written two
+        hours ago, and that it started a build of `compiles` that finished
+        `built` seconds ago."""
+        slot = Path(base, f"slot-{index}")
+        written = time.time() - 7200.0
+        with open(slot / "synced-tree", "wb") as file:
+            marshal.dump({group: (digest, written) for group, digest in tree.items()}, file)
+        if built is not None:
+            (slot / "src/target/.cagents-offload-built").write_text("token")
+            content = {group: digest for group, digest in tree.items()
+                       if group.partition(":")[0] in offload.BY_CONTENT}
+            with open(slot / "built-at", "wb") as file:
+                marshal.dump({"target": "token",
+                              "built": {compiles: (time.time() - built, content)}}, file)
+
+    def test_without_its_own_slot_a_lease_takes_the_one_nearest_its_sources(self):
+        mine = {"lockfile": "a", "src:": "a", "src:crates/x": "a", "tests:": "a", "other:": "a"}
+        with self.slots() as base:
+            ages = {0: 7200, 1: 1800, 2: 3600, 3: 60, 4: 5000, 5: 9000, 6: 8000}
+            for index, age in ages.items():
+                self.slot_leased(base, index, f"checkout-{index}", age)
+            # Idle, slot 0 differs in the lockfile, slot 1 in the root
+            # package's tests and slot 2 in a crate's library; slot 3, the
+            # same, was leased a minute ago, so its checkout is likely back
+            # soon; slot 4 differs in a document and has a group this
+            # checkout lacks; slot 5 never built the command, and slot 6,
+            # the same by its record, was since copied to by a gate that
+            # keeps none.
+            self.slot_synced(base, 0, {**mine, "lockfile": "b"}, built=60)
+            self.slot_synced(base, 1, {**mine, "tests:": "b"}, built=60)
+            self.slot_synced(base, 2, {**mine, "src:crates/x": "b"}, built=60)
+            self.slot_synced(base, 3, mine, built=60)
+            self.slot_synced(base, 4, {**mine, "other:": "b", "other:vendor/z": "z"}, built=60)
+            self.slot_synced(base, 5, mine)
+            self.slot_synced(base, 6, mine, built=60)
+            os.utime(Path(base, "slot-6", "synced-tree"), (time.time() - 9000,) * 2)
+            # Slots 1 and 4 share the nearest band; slot 4 was leased less lately.
+            lease, lines = self.lease(base, slots=7, compiles="check", tree=mine)
+            leased = json.loads(lines.next(HANG_GUARD).removeprefix("slot "))
+            self.assertEqual((leased["index"], leased["distance"]), (4, 2))
+            lease.stdin.close()
+            self.assertEqual(lease.wait(timeout=HANG_GUARD), 0)
+            record = json.loads(Path(base, "leases.log").read_text().splitlines()[-1])
+            self.assertEqual((record["slot"], record["own"], record["distance"]), (4, False, 2))
+            # A build of a command none built counts the same beyond what
+            # differs, whatever groups each slot has: by band, slot 6 last.
+            for index, age in ages.items():
+                self.slot_leased(base, index, f"checkout-{index}", age)
+            lease, lines = self.lease(base, slots=7, compiles="test", tree=mine)
+            self.assertEqual(json.loads(lines.next(HANG_GUARD).removeprefix("slot "))["index"], 5)
+            lease.stdin.close()
+            self.assertEqual(lease.wait(timeout=HANG_GUARD), 0)
+            # A damaged record leaves only that slot's distance unknown.
+            Path(base, "slot-5", "built-at").write_bytes(b"\xff")
+            Path(base, "slot-0", "synced-tree").write_bytes(marshal.dumps({"lockfile": ("a", "b")}))
+            for index, age in ages.items():
+                self.slot_leased(base, index, f"checkout-{index}", age)
+            lease, lines = self.lease(base, slots=7, compiles="check", tree=mine)
+            self.assertEqual(json.loads(lines.next(HANG_GUARD).removeprefix("slot "))["index"], 4)
+            lease.stdin.close()
+            self.assertEqual(lease.wait(timeout=HANG_GUARD), 0)
+
+    def test_a_hold_records_its_build_from_when_its_sources_were_last_sealed(self):
+        with self.slots() as base:
+            # Only a hold whose last build, of the sources last sealed, succeeded.
+            # Nor without the slot's sources known, whose manifests it built.
+            for kind, ended, known, recorded in (
+                    ("hold:test-lib", "3 0", True, True), ("test:1", "3 0", True, False),
+                    ("hold:test-lib", "3 101", True, False), ("hold:test-lib", "2 0", True, False),
+                    ("hold:test-lib", "3 0", False, False)):
+                with self.subTest(kind=kind, ended=ended, known=known):
+                    lease, lines = self.lease(base, slots=1, compiles="held", kind=kind)
+                    leased = json.loads(lines.next(HANG_GUARD).removeprefix("slot "))
+                    slot = Path(base, "slot-0")
+                    (slot / "src/target").mkdir(exist_ok=True)
+                    (slot / "sources-sealed").write_text(f"{leased['generation']} 3")
+                    (slot / "last-build").write_text(f"{leased['generation']} {ended}")
+                    (slot / "src/Cargo.toml").write_text("[package]\n")
+                    if known:
+                        (slot / "synced-files").write_bytes(marshal.dumps({b"Cargo.toml": "m"}))
+                    else:
+                        (slot / "synced-files").unlink(missing_ok=True)
+                    sealed = time.time() - 30
+                    os.utime(slot / "sources-sealed", (sealed, sealed))
+                    lease.stdin.close()
+                    self.assertEqual(lease.wait(timeout=HANG_GUARD), 0)
+                    built = agent_scope()["built_record"](str(slot))
+                    self.assertEqual("held" in built, recorded)
+                    if recorded:
+                        self.assertAlmostEqual(built["held"][0], sealed, delta=1)
+                        self.assertEqual(set(built["held"][1]), {"manifest:"})
+                    # Its lease ended now, which counts as recent use.
+                    self.assertAlmostEqual((slot / "released").stat().st_mtime, time.time(), delta=30)
+                    (slot / "built-at").unlink(missing_ok=True)
 
     def test_of_its_own_slots_a_checkout_takes_the_one_it_used_last(self):
         with self.slots() as base:
@@ -2835,6 +3221,175 @@ class RemoteRun(unittest.TestCase):
                 waits.next(1.5)
             line.close()
             self.assertEqual(json.loads(waits.next(HANG_GUARD).removeprefix("slot "))["index"], 0)
+
+    def recorded_holds(self, base, moved, stayed, count=20):
+        """A record of leases held for `moved` seconds in another checkout's
+        slot and `stayed` in their own, `count` of each."""
+        with open(Path(base, "holds.log"), "w") as record:
+            for held, own in [(moved, False), (stayed, True)] * count:
+                record.write(json.dumps({"time": 0, "slot": 0, "key": "k", "own": own,
+                                         "held": held}) + "\n")
+
+    def test_a_checkout_waits_for_its_own_busy_slot_while_that_is_worth_it(self):
+        with self.slots() as base:
+            # Moving costs some four minutes; its own slot's command, a
+            # moment old, is expected to end well before.
+            self.recorded_holds(base, moved=300, stayed=40)
+            lock = self.hold(base, 0, {"build": "", "key": "key", "own": True})
+            self.slot_leased(base, 1, "checkout-1", 600)
+            lease, lines = self.lease(base)
+            self.assertEqual(lines.next(HANG_GUARD), "wait own")
+            with self.assertRaises(TimeoutError):
+                lines.next(1.5)
+            # Out of the queue meanwhile: another checkout's build goes on.
+            queue = open(Path(base, "queue"), "a")
+            self.addCleanup(queue.close)
+            fcntl.flock(queue, fcntl.LOCK_EX | fcntl.LOCK_NB)
+            queue.close()
+            lock.close()
+            self.assertEqual(json.loads(lines.next(HANG_GUARD).removeprefix("slot "))["index"], 0)
+            lease.stdin.close()
+            self.assertEqual(lease.wait(timeout=HANG_GUARD), 0)
+            records = [json.loads(line) for line in Path(base, "leases.log").read_text().splitlines()]
+            self.assertTrue(records[-1]["own"])
+            self.assertGreater(records[-1]["waited"], 1)
+            # Its release records how long it held the slot, in its own.
+            held = json.loads(Path(base, "holds.log").read_text().splitlines()[-1])
+            self.assertEqual((held["slot"], held["key"], held["own"]), (0, "key", True))
+            self.assertGreaterEqual(held["held"], 0)
+
+    def test_a_checkout_does_not_wait_for_its_own_slot_when_that_is_not_worth_it(self):
+        cases = {
+            # Nothing recorded yet.
+            "unmeasured": None,
+            # Moving costs nothing.
+            "no gain": (40, 40),
+            # Its own slot's command has gone on longer than any recorded.
+            "overdue": (300, 40),
+        }
+        for case, holds in cases.items():
+            with self.subTest(case=case), self.slots() as base:
+                if holds:
+                    self.recorded_holds(base, *holds)
+                self.hold(base, 0)
+                if case == "overdue":
+                    old = time.time() - 3600
+                    os.utime(Path(base, "slot-0", "owner"), (old, old))
+                self.slot_leased(base, 1, "checkout-1", 600)
+                self.assertEqual(self.leased_slot(base, 2), 1)
+                records = [json.loads(line) for line in Path(base, "leases.log").read_text().splitlines()]
+                self.assertEqual((records[-1]["own"], records[-1]["waited"]), (False, 0))
+
+    def test_the_wait_for_a_checkouts_own_slot_ends_when_it_is_no_longer_worth_it(self):
+        with self.slots() as base:
+            # Moving costs two seconds, and its own slot's command is
+            # expected to end in one; then it has gone on longer than any.
+            self.recorded_holds(base, moved=42, stayed=40)
+            self.hold(base, 0, {"build": "", "key": "key", "own": True})
+            old = time.time() - 39
+            os.utime(Path(base, "slot-0", "owner"), (old, old))
+            self.slot_leased(base, 1, "checkout-1", 600)
+            lease, lines = self.lease(base)
+            self.assertEqual(lines.next(HANG_GUARD), "wait own")
+            self.assertEqual(json.loads(lines.next(HANG_GUARD).removeprefix("slot "))["index"], 1)
+            lease.stdin.close()
+            self.assertEqual(lease.wait(timeout=HANG_GUARD), 0)
+            records = [json.loads(line) for line in Path(base, "leases.log").read_text().splitlines()]
+            self.assertFalse(records[-1]["own"])
+            self.assertGreaterEqual(records[-1]["waited"], 0.5)
+
+    def test_a_checkout_waiting_for_its_own_slot_moves_on_once_another_takes_it(self):
+        with self.slots() as base:
+            self.recorded_holds(base, moved=300, stayed=40)
+            lock = self.hold(base, 0, {"build": "", "key": "key", "own": True})
+            self.slot_leased(base, 1, "checkout-1", 600)
+            lease, lines = self.lease(base)
+            self.assertEqual(lines.next(HANG_GUARD), "wait own")
+            # Another checkout's lease takes it as it frees.
+            Path(base, "slot-0", "owner").write_text("checkout-0\n")
+            self.assertEqual(json.loads(lines.next(HANG_GUARD).removeprefix("slot "))["index"], 1)
+            lease.stdin.close()
+            self.assertEqual(lease.wait(timeout=HANG_GUARD), 0)
+            lock.close()
+
+    def test_a_wait_for_its_own_slot_ends_in_line_even_with_every_slot_busy(self):
+        with self.slots() as base:
+            self.recorded_holds(base, moved=42, stayed=40)
+            self.hold(base, 0, {"build": "", "key": "key", "own": True})
+            old = time.time() - 39
+            os.utime(Path(base, "slot-0", "owner"), (old, old))
+            self.slot_leased(base, 1, "checkout-1", 600)
+            lease, lines = self.lease(base)
+            self.assertEqual(lines.next(HANG_GUARD), "wait own")
+            # Taken meanwhile, so nothing is free once the wait ends.
+            other = open(Path(base, "slot-1", "lock"), "a")
+            self.addCleanup(other.close)
+            fcntl.flock(other, fcntl.LOCK_EX)
+            queue = open(Path(base, "queue"), "a")
+            self.addCleanup(queue.close)
+
+            def in_line():
+                try:
+                    fcntl.flock(queue, fcntl.LOCK_EX | fcntl.LOCK_NB)
+                except BlockingIOError:
+                    return True
+                fcntl.flock(queue, fcntl.LOCK_UN)
+                return False
+            wait_until(in_line)
+            other.close()
+            self.assertEqual(json.loads(lines.next(HANG_GUARD).removeprefix("slot "))["index"], 1)
+            lease.stdin.close()
+            self.assertEqual(lease.wait(timeout=HANG_GUARD), 0)
+
+    def test_with_every_slot_busy_a_checkout_keeps_its_place_in_line(self):
+        with self.slots() as base:
+            self.recorded_holds(base, moved=300, stayed=40)
+            own = self.hold(base, 0, {"build": "", "key": "key", "own": True})
+            other = self.hold(base, 1)
+            Path(base, "slot-1", "owner").write_text("checkout-1\n")
+            Path(base, "slot-1", "src", "target").mkdir()
+            lease, lines = self.lease(base)
+            self.assertEqual(lines.next(HANG_GUARD), "wait")
+            # Still at the head of the line, where a lease waits its turn.
+            queue = open(Path(base, "queue"), "a")
+            self.addCleanup(queue.close)
+            with self.assertRaises(BlockingIOError):
+                fcntl.flock(queue, fcntl.LOCK_EX | fcntl.LOCK_NB)
+            own.close()
+            self.assertEqual(json.loads(lines.next(HANG_GUARD).removeprefix("slot "))["index"], 0)
+            lease.stdin.close()
+            self.assertEqual(lease.wait(timeout=HANG_GUARD), 0)
+            other.close()
+
+    def test_how_long_a_lease_is_expected_to_last_is_judged_by_those_like_it(self):
+        agent = agent_scope()
+        holds = [(30.0, True, "check:1")] * 10 + [(600.0, True, "test:2:run")] * 10 + \
+                [(400.0, False, "check:1")] * 10 + [(1000.0, False, "test:2:run")] * 10
+        self.assertEqual(agent["expected_rest"](holds, 10, "check:1", True), 20)
+        self.assertEqual(agent["expected_rest"](holds, 10, "test:2:run", True), 590)
+        self.assertEqual(agent["expected_rest"](holds, 10, "check:1", False), 390)
+        # Too few of its kind: those as much in their own slot as it.
+        self.assertEqual(agent["expected_rest"](holds[:15], 10, "test:2:run", True), 20)
+        self.assertIsNone(agent["expected_rest"](holds, 2000, "check:1", True))
+        self.assertEqual(agent["worth_waiting"](holds, "check:1"), 370)
+        # Too few of its kind: every kind's.
+        self.assertEqual(agent["worth_waiting"](holds, "build:2"), 1000 - 600)
+        self.assertIsNone(agent["worth_waiting"](holds[:15], "check:1"))
+
+    def test_what_cargo_says_is_kept_by_the_files_the_command_names(self):
+        agent = agent_scope()
+        with FixtureDirectory() as scope:
+            slot = Path(scope.name)
+            (slot / "src").mkdir()
+            settings = slot / "src" / "settings.toml"
+            settings.write_text("[build]\n")
+            command = ["cargo", "metadata", "--config", str(settings)]
+            key = lambda: agent["metadata_key"](str(slot), str(slot / "src"), command, {}, [])
+            first = key()
+            self.assertEqual(key(), first)
+            settings.write_text("[build]\ntarget-dir = 'elsewhere'\n")
+            self.assertNotEqual(key(), first)
+            self.assertIsNone(agent["metadata_key"](str(slot), str(slot / "src"), command, {}, None))
 
     def test_the_same_build_from_another_checkout_is_not_waited_for(self):
         with self.slots() as base:
@@ -3047,6 +3602,56 @@ class Trim(unittest.TestCase):
         self.assertTrue(compiling.exists())
         self.assertFalse(idle.exists())
 
+    def test_incremental_trim_skips_an_unsafe_profile_and_trims_its_siblings(self):
+        idle = incremental_session(self.slot, "idle-1", age=60)
+        outside = incremental_session(self.slot / "outside", "keep-1", age=60)
+        build = self.slot / "src/target"
+        release = build / "release"
+        release.mkdir()
+        (release / "incremental").symlink_to(outside.parent, target_is_directory=True)
+
+        # Repair needs a complete inventory before attesting to the cache.
+        self.assertFalse(self.repair_incremental(build))
+        self.assertTrue(idle.is_dir())
+        self.assertFalse((build / ".cagents-incremental-verified").exists())
+
+        self.assertGreater(self.trim(0), 0)
+        self.assertFalse(idle.exists())
+        self.assertTrue(outside.is_dir())
+
+    def test_incremental_trim_keeps_an_unreadable_cache_and_trims_its_siblings(self):
+        idle = incremental_session(self.slot, "idle-1", age=60)
+        unreadable_crate = incremental_session(self.slot, "keep-1", age=60)
+        unreadable_profile = incremental_session(self.slot, "keep-2", age=60, profile="release")
+        scandir = os.scandir
+
+        def scan(path):
+            if Path(path) in (unreadable_crate, unreadable_profile.parent):
+                raise PermissionError(path)
+            return scandir(path)
+
+        with patch.object(os, "scandir", side_effect=scan):
+            self.assertGreater(self.trim(0), 0)
+        self.assertFalse(idle.exists())
+        self.assertTrue(unreadable_crate.is_dir())
+        self.assertTrue(unreadable_profile.is_dir())
+
+    def test_unsafe_profile_marker_does_not_turn_example_outputs_into_a_profile(self):
+        idle = incremental_session(self.slot, "idle-1", age=60, profile="dev-runtime")
+        examples = incremental_session(self.slot, "keep-1", age=60, profile="debug/examples")
+        build = self.slot / "src/target"
+        fingerprint = build / "debug/examples/.fingerprint/example-1a/lib-example"
+        fingerprint.parent.mkdir(parents=True)
+        fingerprint.write_text("example")
+        os.utime(fingerprint, (100, 100))
+        (build / "debug/incremental").symlink_to(examples.parent, target_is_directory=True)
+
+        self.assertGreater(self.trim(0), 0)
+        self.assertFalse(idle.exists())
+        self.assertTrue(examples.is_dir())
+        self.assertEqual(self.agent["sweep_dependencies"](str(self.slot), 200), 0)
+        self.assertTrue(fingerprint.is_file())
+
     def test_the_large_session_compiled_last_stays_though_it_crosses_the_budget(self):
         small = incremental_session(self.slot, "small-1", age=3600)
         large = incremental_session(self.slot, "large-1", age=60, size=256 * 1024)
@@ -3171,6 +3776,83 @@ class Trim(unittest.TestCase):
         self.trim(2**40, pressed=True)
         self.assertFalse(any(path.exists() for path in later))
 
+    def test_a_killed_rustcs_scratch_directory_neither_hides_the_profile_nor_stays(self):
+        """Rustc writes metadata through deps/rmetaXXXXXX and leaves it when
+        it is killed; every profile on the build host held one, and with it
+        no unit of theirs went."""
+        profile = self.slot / "src/target/debug"
+        def written(path, days):
+            path.parent.mkdir(parents=True, exist_ok=True)
+            path.write_bytes(b"output")
+            then = time.time() - days * 86400
+            os.utime(path, (then, then))
+            return path
+        stale = written(profile / ".fingerprint/old-crate-1a/lib-old_crate", 4).parent
+        library = written(profile / "deps/libold_crate-1a.rlib", 4)
+        abandoned = written(profile / "deps/rmetaAb12Cd/full.rmeta", 4).parent
+        os.utime(abandoned, (time.time() - 4 * 86400,) * 2)
+        recent = written(profile / "deps/rmetaZz98Yx/full.rmeta", 0).parent
+        # An old directory a rustc writes in now.
+        writing = written(profile / "deps/rmetaQq55Rr/full.rmeta", 0).parent
+        os.utime(writing, (time.time() - 4 * 86400,) * 2)
+        moved = self.agent["sweep_dependencies"](str(self.slot), time.time() - 3 * 86400)
+        self.assertGreater(moved, 0)
+        self.assertEqual([path.exists() for path in (stale, library, abandoned, recent, writing)],
+                         [False, False, False, True, True])
+
+    def test_a_workspace_members_unit_goes_after_two_days_unread(self):
+        profile = self.slot / "src/target/debug"
+        def written(path, days, text="output"):
+            path.parent.mkdir(parents=True, exist_ok=True)
+            path.write_text(text)
+            then = time.time() - days * 86400
+            os.utime(path, (then, then))
+            return path
+        def unit(crate, unit_hash, source, *, looked):
+            """A legacy unit whose dependency list names `source` first, or
+            that has none."""
+            written(profile / f".fingerprint/{crate}-{unit_hash}/lib-{crate}", looked)
+            listed = source and written(profile / f"deps/{crate}-{unit_hash}.d", looked,
+                                        f"{profile}/deps/lib{crate}-{unit_hash}.rlib: {source} other.rs\n")
+            written(profile / f"deps/lib{crate}-{unit_hash}.rlib", looked)
+            return profile / f".fingerprint/{crate}-{unit_hash}", listed
+        idle = self.agent["WORKSPACE_IDLE"] / 86400
+        member = unit("member", "1a", "crates/member/src/lib.rs", looked=idle + 0.5)
+        recent = unit("recent", "2b", "src/lib.rs", looked=idle - 0.5)
+        dependency = unit("dependency", "3c", "/registry/dependency/src/lib.rs", looked=idle + 0.5)
+        vendored = unit("vendored", "4d", "vendor/vendored/src/lib.rs", looked=idle + 0.5)
+        unlisted = unit("unlisted", "5e", None, looked=idle + 0.5)
+        read = os.stat(dependency[1]).st_atime
+        now = time.time()
+        moved = self.agent["sweep_dependencies"](str(self.slot), now - 3 * 86400,
+                                                 now - self.agent["WORKSPACE_IDLE"])
+        self.assertGreater(moved, 0)
+        self.assertEqual([fingerprint.exists() for fingerprint, _ in (member, recent, dependency, vendored, unlisted)],
+                         [False, True, True, True, True])
+        # Telling which a unit is leaves it as unread as it was, where the
+        # file system would mark a read.
+        self.assertEqual(os.stat(dependency[1]).st_atime, read)
+
+    def test_a_stale_examples_executable_goes_with_its_unit(self):
+        profile = self.slot / "src/target/debug"
+        def written(path, days):
+            path.parent.mkdir(parents=True, exist_ok=True)
+            path.write_bytes(b"output")
+            then = time.time() - days * 86400
+            os.utime(path, (then, then))
+            return path
+        unit_hash = "0123456789abcdef"
+        fingerprint = written(profile / f".fingerprint/some-crate-{unit_hash}/example-demo", 4).parent
+        executable = written(profile / f"examples/demo-{unit_hash}", 4)
+        uplifted = profile / "examples/demo"
+        os.link(executable, uplifted)
+        # Of a unit an earlier sweep moved out, or that a build reads now.
+        unclaimed = written(profile / "examples/gone-fedcba9876543210", 4)
+        running = written(profile / "examples/kept-0011223344556677", 0)
+        self.assertGreater(self.agent["sweep_dependencies"](str(self.slot), time.time() - 3 * 86400), 0)
+        self.assertEqual([path.exists() for path in (fingerprint, executable, uplifted, unclaimed, running)],
+                         [False, False, True, False, True])
+
     def test_from_cargo_1_100_a_stale_unit_directory_goes_whole(self):
         """Cargo 1.100 keeps each unit in <profile>/build/<package>/<hash>,
         its fingerprint beside its outputs, with no .fingerprint or deps."""
@@ -3214,6 +3896,43 @@ class Trim(unittest.TestCase):
                          ["1a1a1a1a1a1a1a1a", "2b2b2b2b2b2b2b2b"])
         self.assertTrue(all((path / "fingerprint").is_dir() for path in evicted))
         self.assertGreater(moved, 0)
+
+    def test_unknown_profile_and_failed_fingerprint_rename_keep_outputs(self):
+        sweep = self.agent["sweep_dependencies"]
+        profile = self.slot / "src/target/debug"
+        fingerprint = profile / ".fingerprint/old-1a"
+        fingerprint.mkdir(parents=True)
+        output = profile / "deps/libold-1a.rlib"
+        output.parent.mkdir()
+        output.write_text("old")
+        os.utime(output, (100, 100))
+
+        unsupported = profile / "unknown-units"
+        unsupported.mkdir()
+        self.assertEqual(sweep(str(self.slot), 200), 0)
+        self.assertTrue(fingerprint.is_dir())
+        self.assertTrue(output.is_file())
+        unsupported.rmdir()
+
+        with patch.dict(sweep.__globals__, {"evict": unittest.mock.Mock(side_effect=OSError)}):
+            self.assertEqual(sweep(str(self.slot), 200), 0)
+            sweep.__globals__["evict"].assert_called_once_with(str(self.slot), fingerprint)
+        self.assertTrue(fingerprint.is_dir())
+        self.assertTrue(output.is_file())
+
+    def test_dependency_sweep_skips_an_unsafe_profile_and_sweeps_its_siblings(self):
+        build = self.slot / "src/target"
+        outside = self.slot / "outside"
+        for profile in (build / "debug", outside):
+            fingerprint = profile / ".fingerprint/old-1a/lib-old"
+            fingerprint.parent.mkdir(parents=True)
+            fingerprint.write_text("old")
+            os.utime(fingerprint, (100, 100))
+        (build / "release").symlink_to(outside, target_is_directory=True)
+
+        self.assertGreater(self.agent["sweep_dependencies"](str(self.slot), 200), 0)
+        self.assertFalse((build / "debug/.fingerprint/old-1a").exists())
+        self.assertTrue((outside / ".fingerprint/old-1a/lib-old").is_file())
 
     def test_a_removal_a_build_waits_for_does_not_wait_behind_an_idle_one(self):
         evicted = self.slot / "evicted"
@@ -3457,7 +4176,7 @@ class Prune(unittest.TestCase):
                 Path(source, name).write_text("")
             Path(source, "link").symlink_to("keep.rs")
             listing = b"keep.rs\0a/keep.rs\0"
-            scope.run([sys.executable, "-c", offload.REMOTE_AGENT, "prune", base, str(len(listing))],
+            scope.run(local_agent_command("prune", base, len(listing)),
                       input=listing, check=True, timeout=HANG_GUARD)
             left = sorted(str(path.relative_to(source)) for path in source.rglob("*"))
             self.assertEqual(left, ["a", "a/keep.rs", "keep.rs", "target", "target/debug",
@@ -3468,10 +4187,260 @@ class Prune(unittest.TestCase):
             source = Path(scope.name, "src")
             source.mkdir()
             (source / "keep.rs").touch()
-            result = scope.run([sys.executable, "-c", offload.REMOTE_AGENT, "prune", scope.name, "8"],
+            result = scope.run(local_agent_command("prune", scope.name, 8),
                                input=b"keep", timeout=HANG_GUARD)
             self.assertEqual(result.returncode, 255)
             self.assertTrue((source / "keep.rs").is_file())
+
+
+def offer(digests):
+    """The `sources` command's input for these names and digests."""
+    import zlib
+    return zlib.compress(b"".join(name + b"\0" + digest.encode() + b"\0"
+                                  for name, digest in digests.items()))
+
+
+class Sources(unittest.TestCase):
+    """How the build host's copy of the checkout is compared with this one's:
+    by digests of content and permissions that each side keeps by a file's
+    status, so that only what differs is sent and nothing unchanged is read
+    again."""
+
+    def sources(self, base, digests, *generation):
+        data = offer(digests)
+        return subprocess.run(local_agent_command("sources", base, len(data), *generation),
+                              input=data, capture_output=True,
+                              timeout=HANG_GUARD)
+
+    @staticmethod
+    def write(path, text, mode=0o644, age=3600):
+        path.parent.mkdir(parents=True, exist_ok=True)
+        path.write_text(text)
+        path.chmod(mode)
+        then = time.time() - age
+        os.utime(path, (then, then))
+
+    def local_digests(self, root, names):
+        root = os.fsencode(root)
+        return offload.source_digests(root, names, {})[0]
+
+    def test_only_what_differs_is_named_and_an_equal_copy_is_pruned_at_once(self):
+        with FixtureDirectory() as scope:
+            here, slot = Path(scope.name, "here"), Path(scope.name, "slot")
+            for name, text in (("same.rs", "same"), ("edited.rs", "new"), ("added.rs", "new"),
+                               ("script", "run")):
+                self.write(here / name, text, 0o755 if name == "script" else 0o644)
+            (here / "link").symlink_to("same.rs")
+            for name, text in (("same.rs", "same"), ("edited.rs", "old"), ("script", "run"),
+                               ("stale.rs", "gone"), ("target/debug/x", "built")):
+                self.write(slot / "src" / name, text)
+            (slot / "src/link").symlink_to("same.rs")
+            names = [b"same.rs", b"edited.rs", b"added.rs", b"script", b"link"]
+            digests = self.local_digests(here, names)
+            result = self.sources(slot, digests)
+            self.assertEqual(result.returncode, 0, result.stderr)
+            # The script differs only in its permissions.
+            self.assertEqual(result.stdout, b"needed\nedited.rs\0added.rs\0script\0")
+            # Nothing is pruned or sealed while files are still to come.
+            self.assertTrue((slot / "src/stale.rs").exists())
+            for name in ("edited.rs", "added.rs", "script"):
+                shutil.copy2(here / name, slot / "src" / name)
+            result = self.sources(slot, digests)
+            self.assertEqual((result.returncode, result.stdout), (0, b"sealed\n"), result.stderr)
+            left = sorted(str(path.relative_to(slot / "src")) for path in (slot / "src").rglob("*"))
+            self.assertEqual(left, ["added.rs", "edited.rs", "link", "same.rs", "script", "target",
+                                    "target/debug", "target/debug/x"])
+
+    def test_files_group_by_what_a_change_in_them_builds_again(self):
+        packages = {b"", b"crates/x", b"vendor/y", b"vendor/y/inner"}
+        for name, group in ((b"rust-toolchain.toml", "toolchain"), (b"Cargo.lock", "lockfile"),
+                            (b".cargo/config.toml", "settings"), (b"Cargo.toml", "manifest:"),
+                            (b"src/lib.rs", "src:"), (b"build.rs", "src:"),
+                            (b"tests/contracts/main.rs", "tests:"), (b"docs/a.md", "other:"),
+                            (b"tests", "other:"), (b"crates/x/src/main.rs", "src:crates/x"),
+                            (b"crates/x/benches/a.rs", "benches:crates/x"),
+                            (b"vendor/y/inner/src/lib.rs", "src:vendor/y/inner"),
+                            (b"vendor/y/README.md", "other:vendor/y")):
+            with self.subTest(name=name):
+                self.assertEqual(offload.source_group(name, packages), group)
+        self.assertEqual(offload.source_group(b"lib.rs", set()), "other:")
+        # The shared packages weigh more than a crate's, and a crate's
+        # library more than every test.
+        weights = [offload.group_weight(group) for group in
+                   ("toolchain", "lockfile", "src:vendor/y", "src:crates/x", "tests:", "other:")]
+        self.assertEqual(weights, sorted(weights, reverse=True))
+        groups = offload.source_groups({b"Cargo.toml": "m", b"src/a.rs": "1", b"src/b.rs": "2",
+                                        b"gone.rs": None})
+        self.assertEqual(set(groups), {"manifest:", "src:"})
+        self.assertNotEqual(groups["src:"], offload.source_groups(
+            {b"Cargo.toml": "m", b"src/a.rs": "1", b"src/b.rs": "3"})["src:"])
+
+    def test_the_slot_records_its_sources_groups_and_when_each_was_written(self):
+        with FixtureDirectory() as scope:
+            here, slot = Path(scope.name, "here"), Path(scope.name, "slot")
+            for name in ("Cargo.toml", "Cargo.lock", "src/lib.rs", "tests/a/main.rs"):
+                self.write(here / name, name)
+                self.write(slot / "src" / name, name)
+            names = [b"Cargo.toml", b"Cargo.lock", b"src/lib.rs", b"tests/a/main.rs"]
+            agent = offload_agent()
+            (slot / "owner").write_text("key\n")
+            os.utime(slot / "owner", (time.time() - 60,) * 2)
+            self.assertEqual(self.sources(slot, self.local_digests(here, names)).stdout, b"sealed\n")
+            first = agent["synced_tree"](str(slot))
+            self.assertEqual(set(first), {"manifest:", "lockfile", "src:", "tests:"})
+            # What was sent is written as it arrives, after the slot built.
+            built = time.time()
+            self.write(here / "src/lib.rs", "edited", age=0)
+            self.assertEqual(self.sources(slot, self.local_digests(here, names)).stdout,
+                             b"needed\nsrc/lib.rs\0")
+            # Until the copy is whole, the slot's sources are unknown.
+            self.assertIsNone(agent["synced_tree"](str(slot)))
+            shutil.copy2(here / "src/lib.rs", slot / "src/src/lib.rs")
+            self.assertEqual(self.sources(slot, self.local_digests(here, names)).stdout, b"sealed\n")
+            second = agent["synced_tree"](str(slot))
+            self.assertEqual(second["tests:"], first["tests:"])
+            mine = {group: entry[0] for group, entry in second.items()}
+            content = {group: mine[group] for group in ("manifest:", "lockfile")}
+            self.assertEqual(offload.tree_distance(mine, second, (built, content)),
+                             offload.group_weight("src:"))
+            self.assertEqual(offload.tree_distance(mine, second, (time.time(), content)), 0)
+            # A group Cargo judges by content counts by what the build had,
+            # whatever the slot's copy says now, as after another command's sync.
+            self.assertEqual(offload.tree_distance(mine, second, (time.time(), {**content, "lockfile": "old"})),
+                             offload.group_weight("lockfile"))
+            self.assertEqual(offload.tree_distance(mine, second, (time.time(), {"manifest:": content["manifest:"]})),
+                             offload.group_weight("lockfile"))
+            self.assertEqual(offload.tree_distance(mine, second, None), agent["UNBUILT"])
+            rebuilt = time.time()
+            # The lockfile goes by what it says, as Cargo judges it: a
+            # command that rewrites it, as Cargo may, leaves it as built.
+            self.write(slot / "src/Cargo.lock", "updated", age=0)
+            agent["refresh_synced"](str(slot), [b"Cargo.lock", b"added.rs"])
+            third = agent["synced_tree"](str(slot))
+            self.assertNotEqual(third["lockfile"], second["lockfile"])
+            self.assertEqual(set(third), set(second))
+            mine["lockfile"] = third["lockfile"][0]
+            self.assertEqual(offload.tree_distance(mine, third, (rebuilt, {**content, "lockfile": mine["lockfile"]})), 0)
+            # A lease since that no gate keeping the record followed leaves
+            # the slot's sources unknown.
+            os.utime(slot / "owner", (time.time() + 1,) * 2)
+            self.assertIsNone(agent["synced_tree"](str(slot)))
+
+    def test_a_kept_digest_is_not_trusted_once_the_file_is_written_again(self):
+        with FixtureDirectory() as scope:
+            here, slot = Path(scope.name, "here"), Path(scope.name, "slot")
+            self.write(here / "lib.rs", "one")
+            self.write(slot / "src/lib.rs", "one")
+            digests = self.local_digests(here, [b"lib.rs"])
+            self.assertEqual(self.sources(slot, digests).stdout, b"sealed\n")
+            self.assertTrue((slot / "source-digests").is_file())
+            # The same size and modification time, as a test restoring a
+            # fixture's time might leave it; the change time still moves.
+            before = (slot / "src/lib.rs").stat()
+            (slot / "src/lib.rs").write_text("two")
+            os.utime(slot / "src/lib.rs", ns=(before.st_atime_ns, before.st_mtime_ns))
+            self.assertEqual(self.sources(slot, digests).stdout, b"needed\nlib.rs\0")
+
+    def test_a_file_reached_through_a_link_on_the_host_is_sent(self):
+        with FixtureDirectory() as scope:
+            here, slot = Path(scope.name, "here"), Path(scope.name, "slot")
+            self.write(here / "module/lib.rs", "same")
+            self.write(slot / "elsewhere/lib.rs", "same")
+            (slot / "src").mkdir()
+            (slot / "src/module").symlink_to(slot / "elsewhere")
+            digests = self.local_digests(here, [b"module/lib.rs"])
+            self.assertEqual(self.sources(slot, digests).stdout, b"needed\nmodule/lib.rs\0")
+
+    def test_a_retry_finishes_this_builds_pruning_and_a_late_one_leaves_its_writes(self):
+        with FixtureDirectory() as scope:
+            here, slot = Path(scope.name, "here"), Path(scope.name, "slot")
+            self.write(here / "lib.rs", "same")
+            self.write(slot / "src/lib.rs", "same")
+            self.write(slot / "src/stale.rs", "gone")
+            # The first attempt sealed and was cut off while it pruned.
+            (slot / "sources-sealed").write_text("held 1")
+            with (slot / "lease-live").open("w") as lease:
+                fcntl.flock(lease, fcntl.LOCK_EX)
+                lease.write("held")
+                lease.flush()
+                (slot / "operation").write_text("held 1")
+                digests = self.local_digests(here, [b"lib.rs"])
+                result = self.sources(slot, digests, "held", "1")
+                self.assertEqual((result.returncode, result.stdout), (0, b"sealed\n"), result.stderr)
+                self.assertFalse((slot / "src/stale.rs").exists())
+                # The command then runs and writes in the checkout; neither a
+                # late comparison nor a late prune of this build removes it.
+                self.write(slot / "src/recorded.snap", "written")
+                result = self.sources(slot, digests, "held", "1")
+                self.assertEqual((result.returncode, result.stdout), (0, b"sealed\n"), result.stderr)
+                listing = b"lib.rs\0"
+                late = subprocess.run(local_agent_command("prune", slot, len(listing), "held", "1"), input=listing,
+                                      capture_output=True, timeout=HANG_GUARD)
+                self.assertEqual(late.returncode, 255)
+                self.assertTrue((slot / "src/recorded.snap").exists())
+
+    def test_a_file_still_differing_after_it_was_sent_is_pruned_around_and_a_vanished_one_not_offered(self):
+        with FixtureDirectory() as scope:
+            top = Path(scope.name, "checkout")
+            self.write(top / "lib.rs", "edited while sent")
+            self.write(top / "gone.rs", "removed after listing")
+            scope.run(["git", "init", "-q"], cwd=top, check=True)
+            build = offload.Offload("host", offload.parse(["check"]), {})
+            calls = []
+            real_digests = offload.source_digests
+
+            def listed_then_removed(root, names, known):
+                (top / "gone.rs").unlink()
+                return real_digests(root, names, known)
+
+            def transfer(command, *, data=None, **_options):
+                kind = "rsync" if command[0] == "rsync" else offload.remote_payload(command[-1])[1][0]
+                calls.append((kind, data))
+                stdout = b"needed\nlib.rs\0" if kind == "sources" else b""
+                return subprocess.CompletedProcess(command, 0, stdout, b"")
+
+            with patch.object(build, "transfer", side_effect=transfer), \
+                    patch.object(offload, "source_digests", side_effect=listed_then_removed):
+                _sent, _inputs, status = build.send_sources("/slot", str(top), str(top / "target"),
+                                                            "/slot/src/target", "ssh")
+            self.assertEqual(status, 0)
+            self.assertEqual([kind for kind, _ in calls], ["sources", "rsync", "sources", "prune"])
+            self.assertEqual(calls[1][1], b"lib.rs\0")
+            self.assertEqual(calls[3][1], b"lib.rs\0")
+
+    def test_a_damaged_offer_changes_nothing(self):
+        with FixtureDirectory() as scope:
+            slot = Path(scope.name, "slot")
+            self.write(slot / "src/stale.rs", "kept")
+            for data in (b"not compressed", offer({b"lib.rs": "x"})[:-2]):
+                result = subprocess.run(local_agent_command("sources", slot, len(data)), input=data,
+                                        capture_output=True, timeout=HANG_GUARD)
+                self.assertEqual(result.returncode, 255)
+                self.assertTrue((slot / "src/stale.rs").exists())
+
+    def test_a_digest_is_kept_only_for_a_file_written_well_before_it_was_read(self):
+        with FixtureDirectory() as scope:
+            root = Path(scope.name)
+            # A change time cannot be set, so "well before" is shortened here.
+            self.write(root / "old.rs", "old")
+            time.sleep(0.5)
+            (root / "new.rs").write_text("new")
+            names = [b"old.rs", b"new.rs", b"missing.rs"]
+            with patch.object(offload, "SETTLED_NS", 250_000_000):
+                digests, keep = offload.source_digests(os.fsencode(root), names, {})
+            self.assertIsNone(digests[b"missing.rs"])
+            self.assertEqual(set(keep), {b"old.rs"})
+            # A kept digest stands for the file while its status does; the
+            # file is not read again.
+            with patch.object(offload, "source_digest", side_effect=AssertionError("read")):
+                again, _ = offload.source_digests(os.fsencode(root), [b"old.rs"], keep)
+            self.assertEqual(again[b"old.rs"], digests[b"old.rs"])
+            # Its record survives a round trip, and a damaged one is no record.
+            record = str(root / "digests")
+            offload.save_digests(record, keep)
+            self.assertEqual(offload.load_digests(record), keep)
+            Path(record).write_bytes(b"\xff damaged")
+            self.assertEqual(offload.load_digests(record), {})
 
 
 if __name__ == "__main__":

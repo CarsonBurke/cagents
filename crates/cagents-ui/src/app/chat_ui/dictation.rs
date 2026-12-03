@@ -21,7 +21,7 @@ use cagents_dictate::{
 use cosmic::iced::advanced::{self, Widget, layout, renderer, widget::tree};
 
 use super::*;
-use crate::dictation::{Client, Level, Update};
+use crate::dictation::{Client, Level, Update, chosen_model, megabytes};
 
 /// How long the helper keeps its model loaded after dictation, so that the
 /// next dictation starts at once. A loaded model holds about 900 MB.
@@ -140,6 +140,18 @@ pub(super) struct Session {
     names: HashSet<String>,
 }
 
+impl Runtime {
+    pub(super) fn has_deferred_dictation_send(&self) -> bool {
+        matches!(&self.dictation, Some(Pane::Session(session)) if session.send.is_some())
+    }
+
+    pub(super) fn cancel_deferred_dictation_send(&mut self) {
+        if let Some(Pane::Session(session)) = &mut self.dictation {
+            session.send = None;
+        }
+    }
+}
+
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum Phase {
     /// The microphone is opening.
@@ -164,14 +176,7 @@ fn problem(kind: ErrorKind, message: &str) -> String {
     }
 }
 
-/// The model chosen in Settings, or the default one.
-pub(in crate::app) fn chosen_model(id: &str) -> &'static Model {
-    catalog::find(id)
-        .or_else(|| catalog::find(catalog::DEFAULT))
-        .expect("the default model is in the catalog")
-}
-
-/// The models downloaded. Looks at a handful of files for each.
+// The models downloaded. Looks at a handful of files for each.
 fn installed_models() -> Vec<&'static str> {
     let Some(root) = store::root() else {
         return Vec::new();
@@ -181,11 +186,6 @@ fn installed_models() -> Vec<&'static str> {
         .filter(|model| store::status(&root, model) == store::Status::Installed)
         .map(|model| model.id)
         .collect()
-}
-
-/// `bytes` in megabytes, for sizes people read.
-pub(in crate::app) fn megabytes(bytes: u64) -> u64 {
-    bytes.div_ceil(1 << 20)
 }
 
 impl Runtime {
@@ -275,10 +275,9 @@ impl Runtime {
         ) else {
             return;
         };
-        for bookmark in self.attachment_bookmarks.values_mut() {
-            bookmark.changed(&change);
-        }
-        self.cancel_invalid_attachment_jobs();
+        self.mutate_attachment_draft(draft_input::Mutation::Text(&change));
+        self.scan_for_file_mentions = true;
+        self.refresh_reference_counts();
         let undo_change = change.clone();
         if let Some(Pane::Session(session)) = &mut self.dictation {
             session.start.changed(&change);
@@ -366,10 +365,7 @@ impl Runtime {
         );
         if let Some(change) = attachment_draft::edit(&mut self.composer, text_editor::Edit::Delete)
         {
-            for bookmark in self.attachment_bookmarks.values_mut() {
-                bookmark.changed(&change);
-            }
-            self.cancel_invalid_attachment_jobs();
+            self.mutate_attachment_draft(draft_input::Mutation::Text(&change));
             // Discarding is a step too, so undo brings the words back.
             self.composer_undo.record(
                 change,
@@ -397,9 +393,10 @@ impl Runtime {
         }
         let target = self.target;
         let (tooltip, selected) = match &self.dictation {
-            Some(Pane::Session(session)) if session.phase == Phase::Finishing => {
-                ("Finishing dictation".to_owned(), true)
-            }
+            Some(Pane::Session(session)) if session.phase == Phase::Finishing => (
+                crate::interaction::RichTip::new("Finishing dictation"),
+                true,
+            ),
             Some(Pane::Session(_)) => (
                 shortcut_tooltip_named(GlobalShortcut::Dictate, shortcuts, "Stop dictating"),
                 true,
@@ -1088,11 +1085,9 @@ impl Cagents {
     }
 
     /// How the speech models stand, for Settings.
-    pub(in crate::app) fn dictation_settings(
-        &self,
-    ) -> crate::app::settings_ui::DictationSettings<'_> {
+    pub(in crate::app) fn dictation_settings(&self) -> cagents_ui_settings::DictationSettings<'_> {
         let shared = &self.chat_ui.dictation;
-        crate::app::settings_ui::DictationSettings {
+        cagents_ui_settings::DictationSettings {
             available: crate::dictation::available(),
             installed: &shared.installed,
             downloading: shared.progress,

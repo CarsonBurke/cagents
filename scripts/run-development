@@ -7,6 +7,7 @@ cd "$root"
 
 browserless=false
 dictation_product=
+browser_product=
 debug=false
 fresh_daemon=false
 hot=false
@@ -28,6 +29,7 @@ while [ "$#" -gt 0 ]; do
         __watch-instance) watch_instance=true; shift; break ;;
         --browserless) browserless=true ;;
         --dictation) dictation_product=cagents-dictate ;;
+        --cef) browser_product=cagents-browser ;;
         --debug) debug=true ;;
         --fresh-daemon) fresh_daemon=true ;;
         --hot) hot=true; browserless=true ;;
@@ -105,11 +107,13 @@ Usage: scripts/run-development [OPTIONS] [-- UI_ARGUMENTS...]
 Options:
   --browserless    Build without Servo and open saved browser URLs externally
   --dictation      Also build the speech recognition helper (without hot reload)
+  --cef            Render browser panes with the CEF browser host instead of
+                   Servo, building it too (without --browserless or hot reload)
   --debug          Enable cagents debug logs and Rust backtraces
   --fresh-daemon   Stop development sessions and background subagents after building
   --hot            Experimental browserless Linux hot reload (pinned cargo-hot/bwrap)
   --hot-integrated  Explicit embedded-browser hot reload
-  --log-file PATH  Write UI tracing output to PATH (relative to caller)
+  --log-file PATH  Append UI tracing output to PATH (relative to caller)
   --daemon-log PATH
                    Append the development daemon's tracing output to PATH
                    (relative to caller); implies --debug. Works with --instance.
@@ -166,6 +170,10 @@ done
 
 if [ -n "$dictation_product" ] && [ "$hot" = true ]; then
     printf '%s\n' "--dictation is unavailable with hot reload" >&2
+    exit 2
+fi
+if [ -n "$browser_product" ] && { [ "$hot" = true ] || [ "$browserless" = true ]; }; then
+    printf '%s\n' "--cef needs the integrated browser, without --browserless or hot reload" >&2
     exit 2
 fi
 
@@ -869,10 +877,18 @@ if [ "$hot" = true ]; then
 fi
 
 # The flags choose the daemon's log, never an inherited environment.
+unset CAGENTS_DEVELOPMENT_UI_LOG
 if [ -n "$daemon_log" ]; then
     export CAGENTS_DEVELOPMENT_DAEMON_LOG="$daemon_log"
 else
     unset CAGENTS_DEVELOPMENT_DAEMON_LOG
+fi
+
+# The flag chooses the browser engine, never an inherited environment.
+if [ -n "$browser_product" ]; then
+    export CAGENTS_BROWSER_ENGINE=cef
+else
+    unset CAGENTS_BROWSER_ENGINE
 fi
 
 if [ "$debug" = true ]; then
@@ -1078,13 +1094,10 @@ fi
 # `cargo run` would check the build again outside any build slot.
 locate_products() {
     [ -z "${products:-}" ] || return 0
-    metadata=$(cargo metadata --locked --format-version 1 --no-deps 2>/dev/null) || return 1
-    target=$(printf '%s\n' "$metadata" | sed -n 's/.*"target_directory":"\([^"]*\)".*/\1/p')
-    [ -n "$target" ] || return 1
+    build_metadata=$(cargo metadata --locked --format-version 1 --no-deps 2>/dev/null) || return 1
+    target=$(printf '%s\n' "$build_metadata" |
+        /usr/bin/python3 -I -B "$root/scripts/cargo_build_layout.py" metadata target) || return 1
     products=$target/dev-runtime
-    # Build scripts run in the build directory, which defaults to the target.
-    build_dir=$(printf '%s\n' "$metadata" | sed -n 's/.*"build_directory":"\([^"]*\)".*/\1/p')
-    build_dir=${build_dir:-$target}
 }
 find_products() {
     locate_products || {
@@ -1093,7 +1106,6 @@ find_products() {
     }
 }
 products=
-build_dir=
 under_lock=false
 
 # Builds the matched set in one slot the gate holds for the three: on the
@@ -1113,18 +1125,21 @@ build_products() {
     "$@" "$root/scripts/cargo-gate" exec --hold sh -ec '
         lane=$1
         shift
-        "$lane" --allow-warnings build --locked --profile dev-runtime --no-default-features --features development --bin cagents
+        "$lane" --allow-warnings build --locked --profile dev-runtime --no-default-features -p cagents-cli --features development --bin cagents
         "$lane" --allow-warnings build --locked --profile dev-runtime --no-default-features -p cagents-host --features development --bin cagentsd
         "$lane" --allow-warnings build --locked --profile dev-runtime $1 --bin cagents-ui
         if [ -n "$4" ]; then
             "$lane" --allow-warnings build --locked --profile dev-runtime -p cagents-dictate --features engine --bin "$4"
         fi
+        if [ -n "$5" ]; then
+            "$lane" --allow-warnings build --locked --profile dev-runtime --no-default-features -p cagents-browser --features engine --bin "$5"
+        fi
         if [ -n "$2" ]; then
-            for executable in cagents cagentsd cagents-ui ${4:+"$4"}; do
+            for executable in cagents cagentsd cagents-ui ${4:+"$4"} ${5:+"$5"}; do
                 stat -c "%n %i %s %.9Y" "$3/$executable"
             done >"$2"
         fi
-    ' build-products "$root/scripts/cargo-lane" "$ui_features" "${built:-}" "$products" "$dictation_product"
+    ' build-products "$root/scripts/cargo-lane" "$ui_features" "${built:-}" "$products" "$dictation_product" "$browser_product"
 }
 
 # A launch with nothing to build skips the build gate, whose queue can be long
@@ -1142,15 +1157,7 @@ build_identity_inputs() {
         grep -v -e '^CARGO_BUILD_JOBS=' -e '^CARGO_HOME=' | LC_ALL=C sort
     # Variables a build script asked Cargo to watch, and those read at
     # compile time through env! or option_env!.
-    watched=$({
-        build_script_watches env-changed
-        # Cargo up to 1.99 keeps rustc's dependency lists in deps/, and from
-        # 1.100 in each unit's build/<package>/<hash>/out/. There this also
-        # reads the lists of compiled build scripts and any .d file a build
-        # script writes to its OUT_DIR, which only makes the check stricter.
-        sed -n 's/^# env-dep:\([^=]*\).*/\1/p' "$build_dir"/dev-runtime/deps/*.d \
-            "$build_dir"/dev-runtime/build/*/*/out/*.d 2>/dev/null
-    } | LC_ALL=C sort -u)
+    watched=$(printf '%s\n' "$watch_inputs" | sed -n 's/^env //p')
     env | awk -v watched="$watched" '
         BEGIN { count = split(watched, names, "\n"); for (i = 1; i <= count; i++) seen[names[i]] }
         { name = $0; sub(/=.*/, "", name) }
@@ -1166,29 +1173,24 @@ build_identity() {
     fingerprint=$(printf '%s\n' "$identity" | sha256sum) || return 1
     printf 'identity-sha256 %s\n' "${fingerprint%% *}"
 }
-# What the dev-runtime build scripts asked Cargo to watch: env-changed for
-# variable names, or changed for paths. Outputs of earlier builds count too,
-# which only makes the check stricter. Cargo up to 1.99 keeps what a build
-# script printed in build/<package>-<hash>/output, and from 1.100 in
-# build/<package>/<hash>/run/stdout.
-build_script_watches() {
-    sed -n "s/^cargo::\{0,1\}rerun-if-$1=//p" "$build_dir"/dev-runtime/build/*/output \
-        "$build_dir"/dev-runtime/build/*/*/run/stdout 2>/dev/null |
-        LC_ALL=C sort -u
+# An unreadable or unfamiliar layout leaves freshness to Cargo.
+discover_watch_inputs() {
+    watch_inputs=$(printf '%s\n' "$build_metadata" |
+        /usr/bin/python3 -I -B "$root/scripts/cargo_build_layout.py" watch-inputs dev-runtime 2>/dev/null)
 }
 # Files the build read outside the checkout scan: the executables' dependency
 # lists from Cargo, absolute paths the build scripts watch (such as Git
 # metadata in the shared repository), and every Cargo configuration file
 # Cargo would load from this checkout.
 outside_inputs() {
-    for executable in cagents cagentsd cagents-ui ${dictation_product:+"$dictation_product"}; do
+    for executable in cagents cagentsd cagents-ui ${dictation_product:+"$dictation_product"} ${browser_product:+"$browser_product"}; do
         dependencies=$products/$executable.d
         [ -f "$dependencies" ] || return 1
         # Escaped spaces would split a path; let Cargo decide instead.
         ! grep -q '\\' "$dependencies" || return 1
         sed 's/^[^:]*://' "$dependencies" | tr ' ' '\n' | sed '/^$/d'
     done
-    build_script_watches changed | grep '^/' | sed 's/^/optional /'
+    printf '%s\n' "$watch_inputs" | sed -n 's/^path /optional /p'
     directory=$root
     while :; do
         printf 'optional %s/.cargo/config.toml\noptional %s/.cargo/config\n' \
@@ -1200,12 +1202,12 @@ outside_inputs() {
     printf 'optional %s/config.toml\noptional %s/config\n' "$cargo_home" "$cargo_home"
 }
 built_executables() {
-    for executable in cagents cagentsd cagents-ui ${dictation_product:+"$dictation_product"}; do
+    for executable in cagents cagentsd cagents-ui ${dictation_product:+"$dictation_product"} ${browser_product:+"$browser_product"}; do
         stat -c '%n %i %s %.9Y' "$products/$executable" || return 1
     done
 }
 build_record() {
-    printf '%s/.run-development-%s%s' "$products" "$ui_feature" "${dictation_product:+-dictation}"
+    printf '%s/.run-development-%s%s%s' "$products" "$ui_feature" "${dictation_product:+-dictation}" "${browser_product:+-cef}"
 }
 # Whether the gate builds on this host, as it decides. Builds on the build
 # host leave Cargo's dependency lists and build-script outputs there, so only
@@ -1226,6 +1228,7 @@ products_current() {
     locate_products || return 1
     record=$(build_record)
     [ -f "$record" ] || return 1
+    discover_watch_inputs || return 1
     current=$(build_identity && built_executables 2>/dev/null) || return 1
     [ "$(cat "$record")" = "$current" ] || return 1
     changed=$(find "$root" \( -path "$root/target" -o -path "$root/.git" \
@@ -1275,7 +1278,7 @@ build_and_record() {
         rm -f -- "$started" "$replacement" "$built"
         return "$status"
     }
-    if build_identity >"$replacement" && cat -- "$built" >>"$replacement"; then
+    if builds_here && discover_watch_inputs && build_identity >"$replacement" && cat -- "$built" >>"$replacement"; then
         touch -r "$started" "$replacement"
         mv -f -- "$replacement" "$record"
     fi
@@ -1294,7 +1297,7 @@ instance_cli_path() {
     find_products
     if [ ! -x "$products/cagents" ]; then
         "$root/scripts/cargo-gate" build --locked --profile dev-runtime --no-default-features \
-            --features development --bin cagents >&2
+            -p cagents-cli --features development --bin cagents >&2
     fi
     printf '%s\n' "$products/cagents"
 }
@@ -1402,6 +1405,11 @@ else
     build_and_record
 fi
 find_products
+# The browser host links CEF where the build host prepared it, at the same
+# path, so it must be prepared here too before the host starts.
+if [ -n "$browser_product" ]; then
+    "$root/scripts/cef-dist" ensure >/dev/null
+fi
 
 # What the app is started with: the daemons hosting this session, for the
 # CLI's hosted stop check, because the app's own processes may leave this
@@ -1489,7 +1497,7 @@ if [ -n "$log_file" ]; then
     # Only the app's output goes there: a person watching this terminal needs to
     # hear from the memory limit if it stops the app.
     # shellcheck disable=SC2016 # expanded by the inner shell
-    set -- sh -c 'log_file=$1; shift; exec "$@" >"$log_file" 2>&1' run-ui "$log_file" "$products/cagents-ui" "$@"
+    set -- sh -c 'export CAGENTS_DEVELOPMENT_UI_LOG=$1; shift; exec "$@" >>"$CAGENTS_DEVELOPMENT_UI_LOG" 2>&1' run-ui "$log_file" "$products/cagents-ui" "$@"
 else
     set -- "$products/cagents-ui" "$@"
 fi

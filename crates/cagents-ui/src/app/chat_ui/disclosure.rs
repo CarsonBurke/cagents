@@ -92,8 +92,13 @@ pub(super) enum Mark {
     Stopped,
     WaitingOnBackgroundWork,
     Denied,
-    /// Waiting on the person: a still dot in the warning colour.
+    /// Something for the person to look at, such as a message not yet
+    /// confirmed: a still dot in the warning colour.
     Attention,
+    /// An agent, or a plan, waiting on the person: the mark every other
+    /// surface gives that state, so a narrow row that keeps only its mark
+    /// still says it waits, in shape as well as colour (#3633).
+    Waiting(crate::sidebar::AttentionState),
 }
 
 impl Mark {
@@ -117,7 +122,8 @@ impl Mark {
             Self::Stopped => "stopped",
             Self::WaitingOnBackgroundWork => "waiting on background work",
             Self::Denied => "denied",
-            Self::Attention => "waiting",
+            Self::Attention => "needs attention",
+            Self::Waiting(_) => "waiting",
         }
     }
 
@@ -143,6 +149,7 @@ impl Mark {
             }
             Self::Working => centred(state_dot(design::accent_color)),
             Self::Attention => centred(state_dot(design::warning_color)),
+            Self::Waiting(state) => crate::sidebar::attention_mark(state, size),
             Self::Finished => crate::ui_controls::passive_icon(Icon::Check, size),
             Self::Stopped => crate::ui_controls::passive_icon(Icon::Ended, size),
             Self::WaitingOnBackgroundWork => {
@@ -448,7 +455,12 @@ pub(super) fn row_named(
         .spacing(step::GAP_S)
         .align_y(Alignment::Center);
     if let Some(toggle) = toggle {
-        crate::interaction::a11y_target(
+        let owner = match &toggle {
+            Action::Toggle(_, row) => Some((row.clone(), None)),
+            Action::Unfold(_, row, part) => Some((row.clone(), Some(part.clone()))),
+            _ => None,
+        };
+        let control = crate::interaction::a11y_target(
             widget::button::custom(line)
                 .name(name)
                 .description(if expanded == Some(true) {
@@ -460,7 +472,11 @@ pub(super) fn row_named(
                 .width(Length::Fill)
                 .padding([step::GAP_XS as u16, step::GAP_S as u16])
                 .on_press(action(toggle)),
-        )
+        );
+        match owner {
+            Some(owner) => crate::ui_controls::owned(owner, control),
+            None => control,
+        }
     } else {
         widget::container(line)
             .width(Length::Fill)

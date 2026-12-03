@@ -13,22 +13,23 @@
 //!
 //! The file is written whole to a temporary sibling and renamed over the
 //! original, under an advisory lock, so a reader never sees half of it and
-//! two writers never lose each other's entries. It holds display metadata
-//! only - the same figures, identity and model names the interface shows -
-//! and is kept private to the user like every other file in the data
-//! directories.
+//! two writers never lose each other's entries. It holds provider observations
+//! and file metadata used to validate routing. It is kept private to the user
+//! like every other file in the data directories.
 
 use std::{
     collections::{BTreeMap, BTreeSet},
     fs::OpenOptions,
     io::{self, Read, Write},
-    os::unix::fs::OpenOptionsExt,
+    os::unix::fs::{MetadataExt, OpenOptionsExt},
     path::{Path, PathBuf},
 };
 
 use serde::{Deserialize, Serialize};
 
-use super::{Identity, UsageSnapshot, schedule::CLOCK_SLACK};
+pub use super::observations::{Catalog, CatalogObservation, Entry};
+
+use super::{Identity, codex, resets::may_act_for, schedule::CLOCK_SLACK};
 use crate::{agent::Provider, chat::Model};
 
 const FILE_NAME: &str = "account-usage.json";
@@ -41,27 +42,114 @@ const MAX_BYTES: u64 = 1024 * 1024;
 /// milliseconds.
 const ORPHAN_AFTER: u64 = 7 * 24 * 3_600_000;
 
-/// What is remembered about one account.
-#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
-pub struct Entry {
-    pub identity: Option<Identity>,
-    pub snapshot: UsageSnapshot,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub inventory_observed_at: Option<u64>,
+impl Entry {
+    fn retain_newer_observations(&mut self, other: &Self, now: u64) -> bool {
+        if !may_act_for(self.identity.as_ref(), other.identity.as_ref())
+            || !may_act_for(other.identity.as_ref(), self.identity.as_ref())
+        {
+            return false;
+        }
+        let inventory_at = self
+            .inventory_observed_at
+            .unwrap_or(self.snapshot.observed_at);
+        let retained_scoped_usage = self.snapshot.retain_newer_scoped_reset_usage_since(
+            &other.snapshot,
+            inventory_at,
+            now,
+            |_| true,
+        );
+        let conflicts = self
+            .snapshot
+            .plan
+            .as_ref()
+            .or_else(|| self.identity.as_ref()?.plan.as_ref())
+            .is_some_and(|plan| other.snapshot.plan.as_ref() != Some(plan));
+        let retained = codex::retain_newer_plan(&mut self.snapshot, &other.snapshot, now);
+        if retained && (conflicts || other.inventory_observed_at.is_none()) {
+            // Another window may still be verifying a plan change even when
+            // the older probe already named the same plan.
+            self.inventory_observed_at = None;
+        }
+        retained_scoped_usage || retained
+    }
 }
 
-/// The models a provider last listed.
-#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
-pub struct Catalog {
-    pub models: Vec<Model>,
-    /// Unix milliseconds at which the provider listed them.
-    pub observed_at: u64,
-    /// Last model explicitly advertised as the provider's default.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub default_model: Option<String>,
-    /// Advertised defaults, separate from a conversation's chosen override.
-    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
-    pub reasoning_defaults: BTreeMap<String, String>,
+/// Cached usage and any validated evidence for explicit model routing.
+pub struct RoutingEntry {
+    pub(super) entry: Entry,
+    antigravity_quota: Option<CompleteAntigravityQuota>,
+}
+
+impl RoutingEntry {
+    pub(super) fn antigravity_quota(
+        &self,
+        account: &super::Account,
+    ) -> Option<&CompleteAntigravityQuota> {
+        let quota = self.antigravity_quota.as_ref()?;
+        let home = account.resolved_home()?;
+        if !account.is_system() {
+            crate::secure_file::reject_symlink_components(&crate::agent::antigravity::oauth_token(
+                &home,
+            ))
+            .ok()?;
+            crate::secure_file::validate_owned_directory(&home).ok()?;
+        }
+        (AntigravitySignIn::read(&home) == Some(quota.sign_in)).then_some(quota)
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub(super) struct AntigravitySignIn {
+    device: u64,
+    inode: u64,
+    size: u64,
+    modified: (i64, i64),
+    changed: (i64, i64),
+}
+
+impl AntigravitySignIn {
+    /// Metadata alone identifies the file-backed sign-in for this observation.
+    pub(super) fn read(home: &Path) -> Option<Self> {
+        let metadata =
+            std::fs::symlink_metadata(crate::agent::antigravity::oauth_token(home)).ok()?;
+        metadata.is_file().then(|| Self {
+            device: metadata.dev(),
+            inode: metadata.ino(),
+            size: metadata.len(),
+            modified: (metadata.mtime(), metadata.mtime_nsec()),
+            changed: (metadata.ctime(), metadata.ctime_nsec()),
+        })
+    }
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub(super) struct CompleteAntigravityQuota {
+    pub(super) observed_at: u64,
+    pub(super) sign_in: AntigravitySignIn,
+    pub(super) models: BTreeMap<String, Vec<String>>,
+}
+
+impl CompleteAntigravityQuota {
+    pub(super) fn offers(&self, model: &str, effort: Option<&str>) -> bool {
+        // A literal model ID may end with the name of a reasoning level.
+        // The ACP adapter checks the literal ID before trying a combined one.
+        let levels = self.models.get(model).or_else(|| {
+            self.models.iter().find_map(|(base, levels)| {
+                crate::chat::acp_levels::split(model, levels, |name| name == base).map(|_| levels)
+            })
+        });
+        levels.is_some_and(|levels| {
+            effort.is_none_or(|effort| levels.iter().any(|level| level == effort))
+        })
+    }
+}
+
+pub(super) fn model_levels(catalog: &CatalogObservation) -> BTreeMap<String, Vec<String>> {
+    catalog
+        .models
+        .iter()
+        .map(|model| (model.id.clone(), model.reasoning.clone()))
+        .collect()
 }
 
 impl Catalog {
@@ -93,14 +181,125 @@ impl Catalog {
     }
 }
 
+impl CatalogObservation {
+    /// The levels this catalog has evidence for, including an empty report.
+    pub fn reported_reasoning(&self, id: &str) -> Option<&[String]> {
+        let model = self.models.iter().find(|model| model.id == id)?;
+        reasoning_stamp(&self.reasoning_observed_at, model, self.observed_at)?;
+        Some(&model.reasoning)
+    }
+
+    /// Update an in-memory or on-disk catalog by the same observation rules.
+    pub fn record(
+        catalogs: &mut BTreeMap<Provider, Self>,
+        provider: Provider,
+        incoming: Self,
+        now: u64,
+    ) -> bool {
+        match catalogs.entry(provider) {
+            std::collections::btree_map::Entry::Occupied(mut entry) => {
+                entry.get_mut().replace(provider, incoming, now)
+            }
+            std::collections::btree_map::Entry::Vacant(entry) => {
+                entry.insert(incoming);
+                true
+            }
+        }
+    }
+
+    fn replace(&mut self, provider: Provider, mut incoming: Self, now: u64) -> bool {
+        if supersedes(self.observed_at, incoming.observed_at, now) {
+            // The model list and its reasoning reports can arrive out of
+            // order. An older list may contain a later report for a model
+            // the newer list still offers.
+            return provider.speaks_acp() && self.merge_reasoning(&incoming, now);
+        }
+        if provider.speaks_acp() {
+            incoming.merge_reasoning(self, now);
+        }
+        incoming.catalog.inherit_defaults(self);
+        *self = incoming;
+        true
+    }
+
+    /// Merge newer reasoning reports into the chosen model list. A window
+    /// can publish data it inherited from its own older view of the cache.
+    fn merge_reasoning(&mut self, other: &Self, now: u64) -> bool {
+        let other_models: BTreeMap<_, _> = other
+            .models
+            .iter()
+            .map(|model| (&model.id, model))
+            .collect();
+        let catalog_at = self.observed_at;
+        let mut changed = false;
+        let mut observations = BTreeMap::new();
+        for model in &mut self.catalog.models {
+            let current = reasoning_stamp(&self.reasoning_observed_at, model, catalog_at);
+            let reported = other_models.get(&model.id).and_then(|other_model| {
+                let at =
+                    reasoning_stamp(&other.reasoning_observed_at, other_model, other.observed_at)?;
+                Some((*other_model, at))
+            });
+            let stamp = match reported {
+                Some((reported_model, at))
+                    if current.is_none_or(|current| supersedes(at, current, now)) =>
+                {
+                    model.reasoning.clone_from(&reported_model.reasoning);
+                    changed = true;
+                    Some(at)
+                }
+                _ => current,
+            };
+            if let Some(at) = stamp {
+                observations.insert(model.id.clone(), at);
+            }
+        }
+        if changed {
+            self.reasoning_observed_at = Some(observations.into());
+            self.catalog.reasoning_defaults.retain(|id, effort| {
+                self.catalog
+                    .models
+                    .iter()
+                    .any(|model| &model.id == id && model.reasoning.contains(effort))
+            });
+        }
+        changed
+    }
+}
+
+/// Legacy ACP catalogs recorded evidence only implicitly. A populated list
+/// is evidence; an empty one could have meant the model was unobserved.
+fn reasoning_stamp(
+    observations: &Option<std::sync::Arc<BTreeMap<String, u64>>>,
+    model: &Model,
+    catalog_at: u64,
+) -> Option<u64> {
+    match observations {
+        Some(observations) => observations.get(&model.id).copied(),
+        None => (!model.reasoning.is_empty()).then_some(catalog_at),
+    }
+}
+
 #[derive(Debug, Default, Serialize, Deserialize)]
 struct Document {
     version: u32,
     entries: BTreeMap<String, Entry>,
+    /// Evidence from complete Antigravity reports and their own sessions.
+    /// Earlier caches have usage figures but no evidence of completeness.
+    #[serde(
+        default,
+        skip_serializing_if = "BTreeMap::is_empty",
+        deserialize_with = "readable_complete_antigravity_quota"
+    )]
+    complete_antigravity_quota: BTreeMap<String, CompleteAntigravityQuota>,
     /// Added after the first version, which the version does not count: a
     /// build that predates it reads the rest, and drops it when it writes.
     #[serde(default, deserialize_with = "readable_catalogs")]
-    catalogs: BTreeMap<Provider, Catalog>,
+    catalogs: BTreeMap<Provider, CatalogObservation>,
+    /// The installed version that produced the cached Claude model list.
+    /// Replacing that list through another writer invalidates this receipt.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    managed_claude_catalog_version: Option<String>,
     /// Added after the first version, like `catalogs`: each account's
     /// settled disagreement between two records of its login, by account
     /// key. A build that predates it drops it when it writes, which only
@@ -142,18 +341,44 @@ impl Document {
     fn record_entry(
         &mut self,
         key: &str,
-        entry: Entry,
+        mut entry: Entry,
         fingerprint: Option<String>,
         now: u64,
     ) -> bool {
-        if self.entries.get(key).is_some_and(|existing| {
-            supersedes(
-                existing.snapshot.observed_at,
-                entry.snapshot.observed_at,
-                now,
-            )
-        }) {
-            return false;
+        if let Some(existing) = self.entries.get_mut(key) {
+            let mut replaces_unidentified = false;
+            if key
+                .split_once(':')
+                .is_some_and(|(provider, _)| provider == Provider::Codex.executable())
+            {
+                if codex::has_unidentified_usage(&entry.snapshot, entry.identity.as_ref())
+                    && codex::verified_login_mode(
+                        Some(&existing.snapshot),
+                        existing.identity.as_ref(),
+                    )
+                    .is_some()
+                    && existing.snapshot.observed_at <= now.saturating_add(CLOCK_SLACK)
+                {
+                    return false;
+                }
+                replaces_unidentified =
+                    codex::verified_login_mode(Some(&entry.snapshot), entry.identity.as_ref())
+                        .is_some()
+                        && codex::has_unidentified_usage(
+                            &existing.snapshot,
+                            existing.identity.as_ref(),
+                        );
+            }
+            if !replaces_unidentified
+                && supersedes(
+                    existing.snapshot.observed_at,
+                    entry.snapshot.observed_at,
+                    now,
+                )
+            {
+                return existing.retain_newer_observations(&entry, now);
+            }
+            entry.retain_newer_observations(existing, now);
         }
         match fingerprint {
             Some(fingerprint) => {
@@ -169,19 +394,22 @@ impl Document {
                 self.inputs.remove(key);
             }
         }
+        self.complete_antigravity_quota.remove(key);
         self.entries.insert(key.to_owned(), entry);
         true
     }
 
-    fn record_catalog(&mut self, provider: Provider, mut catalog: Catalog, now: u64) -> bool {
-        if let Some(previous) = self.catalogs.get(&provider) {
-            if supersedes(previous.observed_at, catalog.observed_at, now) {
-                return false;
-            }
-            catalog.inherit_defaults(previous);
+    fn record_catalog(
+        &mut self,
+        provider: Provider,
+        catalog: CatalogObservation,
+        now: u64,
+    ) -> bool {
+        let changed = CatalogObservation::record(&mut self.catalogs, provider, catalog, now);
+        if changed && provider == Provider::Claude {
+            self.managed_claude_catalog_version = None;
         }
-        self.catalogs.insert(provider, catalog);
-        true
+        changed
     }
 }
 
@@ -265,13 +493,29 @@ fn readable_plan_profiles<'de, D: serde::Deserializer<'de>>(
         .collect())
 }
 
+fn readable_complete_antigravity_quota<'de, D: serde::Deserializer<'de>>(
+    deserializer: D,
+) -> Result<BTreeMap<String, CompleteAntigravityQuota>, D::Error> {
+    let serde_json::Value::Object(records) = serde_json::Value::deserialize(deserializer)? else {
+        return Ok(BTreeMap::new());
+    };
+    Ok(records
+        .into_iter()
+        .filter_map(|(key, value)| {
+            CompleteAntigravityQuota::deserialize(value)
+                .ok()
+                .map(|record| (key, record))
+        })
+        .collect())
+}
+
 fn readable_plan_epochs<'de, D: serde::Deserializer<'de>>(
     deserializer: D,
 ) -> Result<BTreeMap<String, u64>, D::Error> {
-    let serde_json::Value::Object(epochs) = serde_json::Value::deserialize(deserializer)? else {
+    let serde_json::Value::Object(stamps) = serde_json::Value::deserialize(deserializer)? else {
         return Ok(BTreeMap::new());
     };
-    Ok(epochs
+    Ok(stamps
         .into_iter()
         .filter_map(|(key, value)| value.as_u64().map(|value| (key, value)))
         .collect())
@@ -315,7 +559,7 @@ fn readable_settlements<'de, D: serde::Deserializer<'de>>(
 /// a provider added since, say - costs only that list, not the whole file.
 fn readable_catalogs<'de, D: serde::Deserializer<'de>>(
     deserializer: D,
-) -> Result<BTreeMap<Provider, Catalog>, D::Error> {
+) -> Result<BTreeMap<Provider, CatalogObservation>, D::Error> {
     let serde_json::Value::Object(catalogs) = serde_json::Value::deserialize(deserializer)? else {
         return Ok(BTreeMap::new());
     };
@@ -324,7 +568,7 @@ fn readable_catalogs<'de, D: serde::Deserializer<'de>>(
         .filter_map(|(provider, catalog)| {
             Some((
                 Provider::deserialize(serde_json::Value::String(provider)).ok()?,
-                Catalog::deserialize(catalog).ok()?,
+                CatalogObservation::deserialize(catalog).ok()?,
             ))
         })
         .collect())
@@ -359,17 +603,39 @@ impl Cache {
     /// stamped in the future is left out: the cache only ever saves a probe,
     /// so losing it costs one.
     pub fn load(&self, now: u64) -> BTreeMap<String, Entry> {
-        read_document(&self.path())
-            .map(|document| {
-                document
-                    .entries
-                    .into_iter()
-                    .filter(|(_, entry)| {
-                        entry.snapshot.observed_at <= now.saturating_add(CLOCK_SLACK)
-                    })
-                    .collect()
+        self.current_document(now).entries
+    }
+
+    /// Reads usage and completeness from the same atomic cache snapshot.
+    pub fn load_for_routing(&self, now: u64) -> BTreeMap<String, RoutingEntry> {
+        let Document {
+            entries,
+            mut complete_antigravity_quota,
+            ..
+        } = self.current_document(now);
+        entries
+            .into_iter()
+            .map(|(key, entry)| {
+                let antigravity_quota = complete_antigravity_quota
+                    .remove(&key)
+                    .filter(|quota| quota.observed_at == entry.snapshot.observed_at);
+                (
+                    key,
+                    RoutingEntry {
+                        entry,
+                        antigravity_quota,
+                    },
+                )
             })
-            .unwrap_or_default()
+            .collect()
+    }
+
+    fn current_document(&self, now: u64) -> Document {
+        let mut document = read_document(&self.path()).unwrap_or_default();
+        document
+            .entries
+            .retain(|_, entry| entry.snapshot.observed_at <= now.saturating_add(CLOCK_SLACK));
+        document
     }
 
     /// Remembers `entry` for `key`, unless another writer already stored a
@@ -395,27 +661,104 @@ impl Cache {
     /// Publishes the figures and models from one probe. On a write failure,
     /// try each observation on its own so an oversized one cannot discard
     /// the other.
-    pub(crate) fn store_probe(
+    pub(super) fn store_probe(
         &self,
         key: &str,
         entry: Entry,
         fingerprint: Option<String>,
         provider: Provider,
-        catalog: Option<Catalog>,
+        catalog: Option<CatalogObservation>,
+        complete_antigravity_quota: Option<CompleteAntigravityQuota>,
     ) {
+        let observed_at = entry.snapshot.observed_at;
+        let record_entry = |document: &mut Document, entry: Entry, fingerprint, now| {
+            let changed = document.record_entry(key, entry, fingerprint, now);
+            if changed
+                && let Some(quota) = &complete_antigravity_quota
+                && quota.observed_at == observed_at
+                && document
+                    .entries
+                    .get(key)
+                    .is_some_and(|entry| entry.snapshot.observed_at == observed_at)
+            {
+                document
+                    .complete_antigravity_quota
+                    .insert(key.to_owned(), quota.clone());
+            }
+            changed
+        };
         let Some(catalog) = catalog else {
-            let _ = self.store_observed(key, entry, fingerprint);
+            let _ = self.publish(|document, now| record_entry(document, entry, fingerprint, now));
             return;
         };
         let result = self.publish(|document, now| {
-            let entry_changed = document.record_entry(key, entry.clone(), fingerprint.clone(), now);
+            let entry_changed = record_entry(document, entry.clone(), fingerprint.clone(), now);
             let catalog_changed = document.record_catalog(provider, catalog.clone(), now);
             entry_changed || catalog_changed
         });
         if result.is_err() {
-            let _ = self.store_observed(key, entry, fingerprint);
+            let _ = self.publish(|document, now| record_entry(document, entry, fingerprint, now));
             let _ = self.store_catalog(provider, catalog);
         }
+    }
+
+    /// Retains quota after a scheduled read failed. The independent session
+    /// can still advance plan and model information under the probe lock.
+    pub(crate) fn retain_antigravity_quota(
+        &self,
+        key: &str,
+        observed_at: u64,
+        plan: Option<String>,
+        catalog: Option<CatalogObservation>,
+    ) -> bool {
+        let has_quota = |entry: &Entry, now: u64| {
+            entry.snapshot.observed_at <= now.saturating_add(CLOCK_SLACK)
+                && !entry.snapshot.windows.is_empty()
+        };
+        let mut retained = None;
+        let result = self.publish(|document, now| {
+            let entry = document
+                .entries
+                .get_mut(key)
+                .filter(|entry| has_quota(entry, now));
+            retained = Some(entry.is_some());
+            let Some(entry) = entry else {
+                return false;
+            };
+            let mut changed = false;
+            if let Some(plan) = plan
+                && entry.snapshot.observed_at <= observed_at
+            {
+                changed = entry.snapshot.plan_display_name.as_ref() != Some(&plan);
+                entry.snapshot.plan_display_name = Some(plan.clone());
+                if let Some(identity) = &mut entry.identity {
+                    changed |= identity.plan.as_ref() != Some(&plan);
+                    identity.plan = Some(plan);
+                }
+            }
+            // Display can retain this observation. A fresh report is needed
+            // before offering its quota to another launch.
+            if entry.snapshot.observed_at <= observed_at {
+                changed |= document.complete_antigravity_quota.remove(key).is_some();
+            }
+            if let Some(catalog) = catalog.clone() {
+                changed |= document.record_catalog(Provider::Antigravity, catalog, now);
+            }
+            changed
+        });
+        let retained = retained.unwrap_or_else(|| {
+            let now = crate::chat::now_ms().unwrap_or_default();
+            self.load(now)
+                .get(key)
+                .is_some_and(|entry| has_quota(entry, now))
+        });
+        if retained
+            && result.is_err()
+            && let Some(catalog) = catalog
+        {
+            let _ = self.store_catalog(Provider::Antigravity, catalog);
+        }
+        retained
     }
 
     /// The entry for `key`, if it was observed less than `within` before
@@ -444,6 +787,15 @@ impl Cache {
     /// The models each provider last listed, as of `now`. Like
     /// [`Cache::load`], a list stamped in the future is left out.
     pub fn catalogs(&self, now: u64) -> BTreeMap<Provider, Catalog> {
+        self.catalog_observations(now)
+            .into_iter()
+            .map(|(provider, observation)| (provider, observation.catalog))
+            .collect()
+    }
+
+    /// The catalog and its reasoning observations, for readers that merge it
+    /// with live lists and publish the result back to the cache.
+    pub fn catalog_observations(&self, now: u64) -> BTreeMap<Provider, CatalogObservation> {
         read_document(&self.path())
             .map(|document| {
                 document
@@ -457,8 +809,54 @@ impl Cache {
 
     /// Remembers what `provider` listed, unless another window has written
     /// a newer list meanwhile - the same rule [`Cache::store`] keeps.
-    pub fn store_catalog(&self, provider: Provider, catalog: Catalog) -> io::Result<()> {
-        self.publish(|document, now| document.record_catalog(provider, catalog, now))
+    pub fn store_catalog(
+        &self,
+        provider: Provider,
+        catalog: impl Into<CatalogObservation>,
+    ) -> io::Result<()> {
+        self.publish(|document, now| document.record_catalog(provider, catalog.into(), now))
+    }
+
+    /// Whether the current cache contains a readable list from this installed
+    /// Claude Code version.
+    #[cfg(feature = "host")]
+    pub fn managed_claude_catalog_is_current(&self, version: &str) -> bool {
+        let Some(now) = crate::chat::now_ms() else {
+            return false;
+        };
+        read_document(&self.path()).is_some_and(|document| {
+            document.managed_claude_catalog_version.as_deref() == Some(version)
+                && document
+                    .catalogs
+                    .get(&Provider::Claude)
+                    .is_some_and(|catalog| {
+                        !catalog.models.is_empty()
+                            && catalog.observed_at <= now.saturating_add(CLOCK_SLACK)
+                    })
+        })
+    }
+
+    /// Publish the list and its installed version in the same cache write.
+    #[cfg(feature = "host")]
+    pub(crate) fn store_managed_claude_catalog(
+        &self,
+        catalog: CatalogObservation,
+        version: &str,
+    ) -> io::Result<()> {
+        let mut stored = false;
+        self.publish(|document, now| {
+            stored = document.record_catalog(Provider::Claude, catalog, now);
+            if stored {
+                document.managed_claude_catalog_version = Some(version.into());
+            }
+            stored
+        })?;
+        if !stored {
+            return Err(io::Error::other(
+                "A newer Claude Code model list was saved during the refresh",
+            ));
+        }
+        Ok(())
     }
 
     fn publish(&self, record: impl FnOnce(&mut Document, u64) -> bool) -> io::Result<()> {
@@ -627,6 +1025,9 @@ impl Cache {
             .settled
             .retain(|key, _| keep.contains(key) || entries.contains_key(key));
         document.inputs.retain(|key, _| entries.contains_key(key));
+        document
+            .complete_antigravity_quota
+            .retain(|key, _| entries.contains_key(key));
         document.plan_profiles.retain(|key, profile| {
             keep.contains(key)
                 || profile.observed_at <= now.saturating_add(CLOCK_SLACK)
@@ -719,9 +1120,249 @@ fn read_document(path: &Path) -> Option<Document> {
 
 #[cfg(test)]
 mod tests {
+    use super::super::UsageSnapshot;
     use super::*;
     use crate::account::{UsageSource, UsageStatus};
     use std::{fs, os::unix::fs::PermissionsExt};
+
+    #[test]
+    fn cache_keeps_a_newer_scoped_zero_only_for_the_same_claude_login() {
+        use crate::account::{LiveReport, claude};
+        use serde_json::json;
+
+        let snapshot = |observed_at, percent| {
+            claude::parse_usage(
+                &json!({"rate_limits":{
+                    "limits":[{"kind":"weekly_scoped",
+                        "scope":{"model":{"display_name":"Fable"}},"percent":percent}],
+                    "cedar_ember":{"eligible":true,"grants":[
+                        {"id":"fable","resets_left":1,"clears":["seven_day_overage_included"],
+                         "usable_now":true,"use_requires_limit":false,
+                         "percent_used":{"seven_day_overage_included":percent}}
+                    ]}
+                }}),
+                observed_at,
+            )
+        };
+        let mut live = Entry {
+            snapshot: snapshot(10, 0),
+            ..entry(10, "")
+        };
+        for (at, used) in [(15, 0.4), (30, 0.0)] {
+            let update = claude::parse_rate_limit_event(&json!({
+                "rateLimitType":"seven_day_overage_included","utilization":used
+            }))
+            .unwrap();
+            assert!(LiveReport::Claude(update).apply(&mut live.snapshot, at, 40));
+        }
+
+        let key = "claude:/fixture";
+        for (same_login, live_first, newer_weekly_event) in [
+            (true, true, false),
+            (true, false, false),
+            (false, true, false),
+            (true, true, true),
+            (true, false, true),
+        ] {
+            let mut probe = Entry {
+                snapshot: snapshot(20, 40),
+                ..entry(20, "")
+            };
+            if !same_login {
+                probe.identity.as_mut().unwrap().organization = Some("other".into());
+            }
+            if newer_weekly_event {
+                let update = claude::parse_rate_limit_event(&json!({
+                    "rateLimitType":"seven_day","utilization":0.1
+                }))
+                .unwrap();
+                assert!(LiveReport::Claude(update).apply(&mut probe.snapshot, 40, 40));
+            }
+            let (first, second) = if live_first {
+                (live.clone(), probe)
+            } else {
+                (probe, live.clone())
+            };
+            let mut document = Document::default();
+            assert!(document.record_entry(key, first, None, 40));
+            assert!(document.record_entry(key, second, None, 40));
+            let saved = &document.entries[key];
+            assert_eq!(
+                saved.snapshot.observed_at,
+                if newer_weekly_event { 40 } else { 20 }
+            );
+            assert_eq!(saved.inventory_observed_at, Some(20));
+            assert_eq!(saved.snapshot.resets[0].usable, !same_login);
+            assert_eq!(
+                saved.snapshot.windows[0].used,
+                if same_login { 0.0 } else { 0.4 }
+            );
+        }
+    }
+
+    #[test]
+    fn a_cached_fable_warning_respects_the_account_reading_in_both_write_orders() {
+        use crate::account::{LiveReport, claude};
+        use serde_json::json;
+
+        let inventory = Entry {
+            snapshot: claude::parse_usage(
+                &json!({"rate_limits":{
+                    "limits":[{"kind":"weekly_scoped",
+                        "scope":{"model":{"display_name":"Fable"}},"percent":0}],
+                    "cedar_ember":{"eligible":true,"grants":[
+                        {"id":"fable","resets_left":1,"clears":["seven_day_overage_included"],
+                         "usable_now":true,"use_requires_limit":false,
+                         "percent_used":{"seven_day_overage_included":0}}
+                    ]}
+                }}),
+                10,
+            ),
+            ..entry(10, "")
+        };
+        let report =
+            |payload| LiveReport::Claude(claude::parse_rate_limit_event(&payload).unwrap());
+        let mut weekly = inventory.clone();
+        assert!(
+            report(json!({
+                "rateLimitType":"seven_day","status":"allowed","utilization":0.2
+            }))
+            .apply(&mut weekly.snapshot, 40, 50)
+        );
+
+        let key = "claude:/fixture";
+        for (scope_at, expected) in [(30, UsageStatus::Ok), (50, UsageStatus::Warning)] {
+            let mut scoped = inventory.clone();
+            assert!(
+                report(json!({
+                    "rateLimitType":"seven_day_overage_included","utilization":1.0
+                }))
+                .apply(&mut scoped.snapshot, scope_at, 50)
+            );
+            for (first, second) in [(&weekly, &scoped), (&scoped, &weekly)] {
+                let mut document = Document::default();
+                assert!(document.record_entry(key, first.clone(), None, 50));
+                assert!(document.record_entry(key, second.clone(), None, 50));
+                let snapshot = &document.entries[key].snapshot;
+                assert_eq!(snapshot.observed_at, 40);
+                assert_eq!(snapshot.status, expected);
+                let fable = snapshot
+                    .windows
+                    .iter()
+                    .find(|window| window.kind == crate::account::WindowKind::Scoped)
+                    .unwrap();
+                assert_eq!(fable.used, 1.0);
+                assert_eq!(
+                    snapshot.resets[0].window_observed_at(claude::stable_window_key(&fable.key)),
+                    Some(scope_at),
+                );
+                assert!(snapshot.resets[0].usable);
+            }
+        }
+    }
+
+    #[test]
+    fn cache_orders_codex_plan_and_quota_independently_within_one_login() {
+        let entry = |plan, plan_at, usage_at, organization: &str| Entry {
+            identity: Some(Identity {
+                email: Some("fixture@example.test".into()),
+                organization: Some(organization.into()),
+                ..Identity::default()
+            }),
+            snapshot: UsageSnapshot {
+                plan: Some(String::from(plan)),
+                codex_plan_observed_at: Some(plan_at),
+                ..UsageSnapshot::state(UsageStatus::Ok, "", usage_at)
+            },
+            inventory_observed_at: Some(usage_at),
+        };
+        let key = "codex/test";
+        for (plan, organization, live_inventory, saved_inventory) in [
+            ("team", "personal", Some(10), None),
+            ("pro", "personal", None, None),
+            ("pro", "personal", Some(10), Some(20)),
+            ("team", "work", None, Some(20)),
+        ] {
+            for live_first in [true, false] {
+                let probe = entry("pro", 20, 20, "personal");
+                let mut live = entry(plan, 30, 10, organization);
+                live.inventory_observed_at = live_inventory;
+                let (first, second) = if live_first {
+                    (live, probe)
+                } else {
+                    (probe, live)
+                };
+                let mut document = Document::default();
+                assert!(document.record_entry(key, first, None, 40));
+                document.record_entry(key, second, None, 40);
+                let saved = &document.entries[key];
+                let same_org = organization == "personal";
+                assert_eq!(saved.snapshot.observed_at, 20);
+                assert_eq!(
+                    saved.snapshot.plan.as_deref(),
+                    Some(if same_org { plan } else { "pro" })
+                );
+                assert_eq!(
+                    saved.snapshot.codex_plan_observed_at,
+                    Some(if same_org { 30 } else { 20 })
+                );
+                assert_eq!(saved.inventory_observed_at, saved_inventory);
+            }
+        }
+    }
+
+    #[test]
+    fn limits_only_codex_probe_cannot_replace_an_identified_reading() {
+        let reading = |email: Option<&str>, plan, plan_at, usage_at| Entry {
+            identity: email.map(|email| Identity {
+                email: Some(email.into()),
+                ..Identity::default()
+            }),
+            snapshot: UsageSnapshot {
+                plan: Some(String::from(plan)),
+                codex_plan_observed_at: Some(plan_at),
+                ..UsageSnapshot::state(UsageStatus::Ok, "", usage_at)
+            },
+            inventory_observed_at: Some(usage_at),
+        };
+        let original = reading(Some("first@example.test"), "team", 40, 10);
+        let limits_only = reading(None, "plus", 30, 30);
+        let switched = reading(Some("second@example.test"), "pro", 35, 35);
+        let key = "codex:/fixture";
+        for identified_first in [true, false] {
+            let mut document = Document::default();
+            if identified_first {
+                assert!(document.record_entry(key, original.clone(), None, 50));
+                assert!(!document.record_entry(key, limits_only.clone(), None, 50));
+            } else {
+                assert!(document.record_entry(key, limits_only.clone(), None, 50));
+                assert_eq!(document.entries[key], limits_only);
+                assert!(document.record_entry(key, original.clone(), None, 50));
+            }
+            assert_eq!(document.entries[key], original);
+            assert!(document.record_entry(key, switched.clone(), None, 50));
+            assert!(!document.record_entry(key, reading(None, "team", 45, 45), None, 50));
+            assert_eq!(document.entries[key], switched);
+        }
+
+        let unverified = Entry {
+            identity: None,
+            snapshot: UsageSnapshot::state(UsageStatus::Unavailable, "", 10),
+            inventory_observed_at: None,
+        };
+        let future = reading(
+            Some("first@example.test"),
+            "team",
+            51 + CLOCK_SLACK,
+            51 + CLOCK_SLACK,
+        );
+        for earlier in [unverified, future] {
+            let mut document = Document::default();
+            assert!(document.record_entry(key, earlier, None, 50));
+            assert!(document.record_entry(key, limits_only.clone(), None, 50));
+            assert_eq!(document.entries[key], limits_only);
+        }
+    }
 
     fn entry(observed_at: u64, detail: &str) -> Entry {
         let mut snapshot = UsageSnapshot::state(UsageStatus::NeedsLogin, detail, observed_at);
@@ -1167,7 +1808,14 @@ mod tests {
         separate
             .store_catalog(Provider::Codex, models.clone())
             .unwrap();
-        combined.store_probe(key, usage, fingerprint, Provider::Codex, Some(models));
+        combined.store_probe(
+            key,
+            usage,
+            fingerprint,
+            Provider::Codex,
+            Some(models.into()),
+            None,
+        );
 
         assert_eq!(
             fs::read(separate.path()).unwrap(),
@@ -1191,14 +1839,16 @@ mod tests {
             usage.clone(),
             Some("current".into()),
             Provider::Codex,
-            Some(known),
+            Some(known.into()),
+            None,
         );
         cache.store_probe(
             key,
             entry(20, "older usage"),
             Some("older".into()),
             Provider::Codex,
-            Some(catalog(40, "model")),
+            Some(catalog(40, "model").into()),
+            None,
         );
 
         assert_eq!(cache.unchanged(key, "current", 100, 100), Some(usage));
@@ -1212,7 +1862,8 @@ mod tests {
             usage.clone(),
             Some("newer".into()),
             Provider::Codex,
-            Some(catalog(20, "older model")),
+            Some(catalog(20, "older model").into()),
+            None,
         );
         assert_eq!(cache.unchanged(key, "newer", 100, 100), Some(usage));
         assert_eq!(cache.catalogs(100)[&Provider::Codex], models);
@@ -1227,7 +1878,14 @@ mod tests {
         let oversized = "x".repeat(MAX_BYTES as usize);
         let mut models = catalog(20, "model");
         models.models[0].label.clone_from(&oversized);
-        cache.store_probe(key, usage.clone(), None, Provider::Codex, Some(models));
+        cache.store_probe(
+            key,
+            usage.clone(),
+            None,
+            Provider::Codex,
+            Some(models.into()),
+            None,
+        );
         assert_eq!(cache.load(100)[key], usage);
         assert!(cache.catalogs(100).is_empty());
 
@@ -1237,7 +1895,8 @@ mod tests {
             entry(20, &oversized),
             None,
             Provider::Codex,
-            Some(models.clone()),
+            Some(models.clone().into()),
+            None,
         );
         assert_eq!(cache.load(100)[key], usage);
         assert_eq!(cache.catalogs(100)[&Provider::Codex], models);
@@ -1293,6 +1952,128 @@ mod tests {
         }))
         .unwrap();
         assert_eq!(legacy.default_effort(None), None);
+    }
+
+    #[test]
+    fn acp_catalog_replacement_keeps_known_levels_until_the_model_reports_again() {
+        let directory = tempfile::tempdir().unwrap();
+        let cache = Cache::at(directory.path());
+        let provider = Provider::Muse;
+        // A cache written by a prior version has a list but no observation map.
+        let mut original = catalog(10, "spark");
+        original.default_model = Some("spark".into());
+        original
+            .reasoning_defaults
+            .insert("spark".into(), "high".into());
+        cache.store_catalog(provider, original).unwrap();
+
+        let observation = |at, levels: &[&str], reported| {
+            let mut catalog = catalog(at, "spark");
+            catalog.models[0].label = "Spark (latest label)".into();
+            catalog.models[0].reasoning = levels.iter().map(|level| (*level).into()).collect();
+            let observations = if reported {
+                BTreeMap::from([("spark".into(), at)])
+            } else {
+                BTreeMap::new()
+            };
+            CatalogObservation {
+                catalog,
+                reasoning_observed_at: Some(observations.into()),
+            }
+        };
+        let read = || cache.catalog_observations(100).remove(&provider).unwrap();
+
+        cache
+            .store_catalog(provider, observation(20, &[], false))
+            .unwrap();
+        let mut peer = read();
+        assert_eq!(peer.models[0].label, "Spark (latest label)");
+        assert_eq!(peer.models[0].reasoning, ["high"]);
+        assert_eq!(peer.default_effort(None), Some("high"));
+
+        cache
+            .store_catalog(provider, observation(30, &["low"], true))
+            .unwrap();
+        assert_eq!(read().models[0].reasoning, ["low"]);
+        assert_eq!(read().default_effort(None), None);
+
+        cache
+            .store_catalog(provider, observation(40, &[], true))
+            .unwrap();
+        // This window still has the original inheritance, with a newer
+        // overall list because it received another partial observation.
+        peer.catalog.observed_at = 50;
+        cache.store_catalog(provider, peer).unwrap();
+        assert!(read().models[0].reasoning.is_empty());
+        assert_eq!(read().reasoning_observed_at.unwrap()["spark"], 40);
+        assert_eq!(read().default_effort(None), None);
+
+        cache
+            .store_catalog(provider, observation(60, &[], false))
+            .unwrap();
+        assert_eq!(read().reasoning_observed_at.unwrap()["spark"], 40);
+        cache
+            .store_catalog(provider, catalog(70, "wonder"))
+            .unwrap();
+        cache
+            .store_catalog(provider, observation(80, &[], false))
+            .unwrap();
+        assert!(read().reasoning_observed_at.unwrap().is_empty());
+    }
+
+    #[test]
+    fn a_delayed_acp_list_can_update_levels_without_replacing_a_newer_list() {
+        let directory = tempfile::tempdir().unwrap();
+        let cache = Cache::at(directory.path());
+        let provider = Provider::Muse;
+        let mut first = catalog(10, "spark");
+        first
+            .reasoning_defaults
+            .insert("spark".into(), "high".into());
+        cache.store_catalog(provider, first).unwrap();
+
+        let mut latest = catalog(30, "spark");
+        latest.models[0].label = "Latest Spark".into();
+        latest.models[0].reasoning.clear();
+        latest.models.push(catalog(30, "wonder").models.remove(0));
+        latest.models[1].reasoning.clear();
+        cache
+            .store_catalog(
+                provider,
+                CatalogObservation {
+                    catalog: latest,
+                    reasoning_observed_at: Some(BTreeMap::from([("wonder".into(), 30)]).into()),
+                },
+            )
+            .unwrap();
+        assert_eq!(cache.catalogs(100)[&provider].models[0].reasoning, ["high"]);
+
+        let mut delayed = catalog(20, "spark");
+        delayed.models[0].reasoning.clear();
+        delayed.models.push(catalog(20, "removed").models.remove(0));
+        cache
+            .store_catalog(
+                provider,
+                CatalogObservation {
+                    catalog: delayed,
+                    reasoning_observed_at: Some(
+                        BTreeMap::from([("spark".into(), 20), ("removed".into(), 20)]).into(),
+                    ),
+                },
+            )
+            .unwrap();
+
+        let latest = cache.catalog_observations(100).remove(&provider).unwrap();
+        assert_eq!(latest.observed_at, 30);
+        assert_eq!(latest.models[0].label, "Latest Spark");
+        assert_eq!(latest.models[1].id, "wonder");
+        assert_eq!(latest.models.len(), 2);
+        assert!(latest.models.iter().all(|model| model.reasoning.is_empty()));
+        assert!(latest.reasoning_defaults.is_empty());
+        assert_eq!(
+            *latest.reasoning_observed_at.unwrap(),
+            BTreeMap::from([("spark".into(), 20), ("wonder".into(), 30),])
+        );
     }
 
     /// Each provider's list is kept beside the figures, and the newer of two
@@ -1351,6 +2132,39 @@ mod tests {
         assert_eq!(catalogs[&Provider::Claude], newer_catalog);
         assert_eq!(catalogs[&Provider::Codex], other_catalog);
         assert_eq!(cache.load(now).remove("other-account"), Some(figures));
+    }
+
+    #[cfg(feature = "host")]
+    #[test]
+    fn the_managed_catalog_receipt_tracks_the_list_that_won_publication() {
+        let directory = tempfile::tempdir().unwrap();
+        let cache = Cache::at(directory.path());
+        cache
+            .store_managed_claude_catalog(catalog(20, "managed").into(), "2.0.0")
+            .unwrap();
+        cache
+            .store_catalog(Provider::Claude, catalog(10, "delayed"))
+            .unwrap();
+        assert!(cache.managed_claude_catalog_is_current("2.0.0"));
+        assert_eq!(
+            cache.catalogs(30)[&Provider::Claude].models[0].id,
+            "managed"
+        );
+
+        cache
+            .store_catalog(Provider::Claude, catalog(30, "replacement"))
+            .unwrap();
+        assert!(!cache.managed_claude_catalog_is_current("2.0.0"));
+        assert!(
+            cache
+                .store_managed_claude_catalog(catalog(25, "delayed-managed").into(), "2.0.0")
+                .is_err()
+        );
+        assert!(!cache.managed_claude_catalog_is_current("2.0.0"));
+        assert_eq!(
+            cache.catalogs(30)[&Provider::Claude].models[0].id,
+            "replacement"
+        );
     }
 
     #[test]

@@ -15,6 +15,68 @@ use crate::workspace_model::{
     project_order_after,
 };
 
+/// The window's mirror, with a revision for the canonical view inputs.
+/// A delayed receipt can install a newer view at the same registry watermark.
+#[derive(Debug)]
+pub(super) struct WindowModel {
+    model: WorkspaceModel,
+    views_revision: u64,
+}
+
+impl WindowModel {
+    pub(super) fn views_revision(&self) -> u64 {
+        self.views_revision
+    }
+
+    fn observes_registry(&self, identity: uuid::Uuid) -> bool {
+        identity != NO_REGISTRY && self.identity == identity
+    }
+
+    #[cfg(test)]
+    pub(super) fn into_model(self) -> WorkspaceModel {
+        self.model
+    }
+}
+
+impl Default for WindowModel {
+    fn default() -> Self {
+        WorkspaceModel::default().into()
+    }
+}
+
+impl From<WorkspaceModel> for WindowModel {
+    fn from(model: WorkspaceModel) -> Self {
+        Self {
+            model,
+            views_revision: crate::revision::next_revision(),
+        }
+    }
+}
+
+impl std::ops::Deref for WindowModel {
+    type Target = WorkspaceModel;
+
+    fn deref(&self) -> &Self::Target {
+        &self.model
+    }
+}
+
+impl std::ops::DerefMut for WindowModel {
+    fn deref_mut(&mut self) -> &mut Self::Target {
+        // A general mutable borrow can replace any view. The edge installer
+        // narrows this to the canonical rows it actually changed.
+        self.views_revision = crate::revision::next_revision();
+        &mut self.model
+    }
+}
+
+#[cfg(test)]
+impl PartialEq<WorkspaceModel> for WindowModel {
+    fn eq(&self, other: &WorkspaceModel) -> bool {
+        **self == *other
+    }
+}
+
 #[cfg(feature = "development")]
 mod terminal_creation_fixture;
 
@@ -43,6 +105,8 @@ type Unsent = (ModelRequest, std::time::SystemTime);
 pub(super) struct ModelRequest {
     pub(super) edit: ModelEdit,
     pub(super) seed_attempt: Option<uuid::Uuid>,
+    placement_close: Option<(uuid::Uuid, Box<crate::workspace_model::views::Pane>)>,
+    close_committed_at: Option<std::time::SystemTime>,
     #[cfg(feature = "development")]
     fixture_unchanged_edge: bool,
 }
@@ -53,6 +117,8 @@ impl From<ModelEdit> for ModelRequest {
         Self {
             edit,
             seed_attempt,
+            placement_close: None,
+            close_committed_at: None,
             #[cfg(feature = "development")]
             fixture_unchanged_edge: false,
         }
@@ -79,7 +145,6 @@ pub enum ModelUpdate {
     /// why it is distinct from [`ModelUpdate::Read`]: it is where the window
     /// compares the registry's identity against the one it recorded and decides
     /// whether anything it holds has ever been shared with this registry.
-    Connected(WorkspaceModel),
     ConnectedClosed {
         model: WorkspaceModel,
         closed: Vec<CardId>,
@@ -96,7 +161,8 @@ pub enum ModelUpdate {
         edit: ModelEdit,
         views: ViewChanges,
     },
-    /// Refresh only the scope whose immutable source fields conflicted.
+    /// Refresh only the scope whose immutable source fields conflicted. A
+    /// revision retry cannot make the captured intent authoritative.
     ScopeConflicted {
         identity: Option<uuid::Uuid>,
         scope: crate::workspace_model::views::Scope,
@@ -109,19 +175,11 @@ pub enum ModelUpdate {
     /// The daemon answered but has no shared model to give, so this window's
     /// shared panes have no registry to wait for.
     Unavailable(String),
-    /// A fresh read, taken because an edge does not carry the ranks it changed.
+    /// A refresh of the already observed registry from another connection.
     Read(WorkspaceModel),
-    Reopened {
-        repository: PathBuf,
-        model: WorkspaceModel,
-    },
     ReopenFailed {
         repository: PathBuf,
         error: String,
-    },
-    Edited {
-        sequence: u64,
-        edit: ModelEdit,
     },
     /// An edge that changed views, or channel or agent rows beyond what its
     /// edit says, with what it changed: complete views for the scopes it
@@ -131,29 +189,12 @@ pub enum ModelUpdate {
         edit: ModelEdit,
         changes: EdgeChanges,
     },
-    /// The rank the registry gave a channel this window created.
-    ///
-    /// It is also the proof that the registry holds the channel, which is what
-    /// marks it shared: from here on, the registry's silence about that channel
-    /// means it was deleted somewhere rather than never known.
-    ViewApplied {
-        scope: crate::workspace_model::views::Scope,
-        operation: Option<uuid::Uuid>,
-        model: WorkspaceModel,
-    },
     NavigationFailed(String),
     /// The registry answered, or refused, one of this window's project moves.
     /// It arrives after the receipt, or before the model read that restores the
     /// registry's order after a refusal.
     ProjectMoveAnswered {
         refused: bool,
-    },
-    /// The registry's answer to this window's request to retire an emptied
-    /// channel: the model after it decided, either way. A channel still in it
-    /// was kept.
-    RetirementAnswered {
-        channel: ChannelId,
-        model: WorkspaceModel,
     },
     /// A definitive refusal of the edit itself, rather than an unknown
     /// transport outcome that the publisher will retry.
@@ -184,11 +225,6 @@ pub enum ModelUpdate {
         edit: ModelEdit,
         views: ViewChanges,
     },
-    SeedApplied {
-        scope: crate::workspace_model::views::Scope,
-        attempt: uuid::Uuid,
-        model: WorkspaceModel,
-    },
     SeedRefused {
         scope: crate::workspace_model::views::Scope,
         attempt: uuid::Uuid,
@@ -198,19 +234,6 @@ pub enum ModelUpdate {
         scope: crate::workspace_model::views::Scope,
         operation: uuid::Uuid,
         error: String,
-    },
-    /// The host did not apply any part of this edit. Its source basis changed;
-    /// ordinary revision retries cannot make that captured intent authoritative.
-    ViewConflicted {
-        scope: crate::workspace_model::views::Scope,
-        operation: uuid::Uuid,
-        change: crate::workspace_model::views::Change,
-        model: WorkspaceModel,
-        error: String,
-    },
-    Ranked {
-        channel: ChannelId,
-        model: WorkspaceModel,
     },
 }
 
@@ -258,6 +281,7 @@ fn channel_title_only(
         && effects.removed_channels.is_empty()
         && effects.navigation_orders.is_empty()
         && effects.project_order.is_none()
+        && effects.browser_agents.is_none()
         && effects.agents.is_empty()
         && effects.removed_agents.is_empty()
         && effects.channels.iter().all(|channel| channel.id == *id)
@@ -348,6 +372,8 @@ pub(super) enum MetadataKey {
     Agent(crate::model::AgentId),
     /// The one shared order of projects.
     ProjectOrder,
+    /// The one list of agent browser panes and who controls each.
+    BrowserAgents,
 }
 
 /// What a run of shared model updates owes the window at its end, or before
@@ -598,33 +624,44 @@ fn publish_with_mirror(
 ) -> Result<(), String> {
     loop {
         let (request, first) = match pending.take() {
-            Some((request, first)) => {
-                if !may_resend(&request.edit, first, std::time::SystemTime::now()) {
-                    tracing::warn!(
-                        "a pane change waited too long for the daemon and was not resent"
-                    );
-                    if let ModelEdit::ChangeView {
-                        scope, operation, ..
-                    } = &request.edit
-                    {
-                        let _ = updates.send_blocking(ModelUpdate::ViewRefused {
-                            scope: scope.clone(),
-                            operation: *operation,
-                            error: "The pane change waited too long for the daemon to be resent"
-                                .into(),
-                        });
-                    }
-                    continue;
-                }
+            Some(unsent) => unsent,
+            None => {
+                let request = requests
+                    .recv_blocking()
+                    .map_err(|_| "the window stopped publishing".to_owned())?;
+                let first = request
+                    .close_committed_at
+                    .unwrap_or_else(std::time::SystemTime::now);
                 (request, first)
             }
-            None => (
-                requests
-                    .recv_blocking()
-                    .map_err(|_| "the window stopped publishing".to_owned())?,
-                std::time::SystemTime::now(),
-            ),
         };
+        if !may_resend(&request.edit, first, std::time::SystemTime::now()) {
+            tracing::warn!("a pane change waited too long for the daemon and was not resent");
+            if let ModelEdit::ChangeView {
+                scope, operation, ..
+            } = &request.edit
+            {
+                let _ = updates.send_blocking(ModelUpdate::ViewRefused {
+                    scope: scope.clone(),
+                    operation: *operation,
+                    error: "The pane change waited too long for the daemon to be resent".into(),
+                });
+            }
+            continue;
+        }
+        if let ModelEdit::ChangeView {
+            scope, operation, ..
+        } = &request.edit
+            && let Some((registry, _)) = &request.placement_close
+            && mirror.identity() != Some(*registry)
+        {
+            let _ = updates.send_blocking(ModelUpdate::ViewRefused {
+                scope: scope.clone(),
+                operation: *operation,
+                error: "The workspace registry changed before the pane could be removed".into(),
+            });
+            continue;
+        }
         #[cfg(feature = "development")]
         if let Some(update) = terminal_creation_fixture::update(&request, client)? {
             updates
@@ -636,8 +673,19 @@ fn publish_with_mirror(
         // reconnection rather than the edit.
         *pending = Some((request.clone(), first));
         let seed_attempt = request.seed_attempt;
+        let placement = request
+            .placement_close
+            .as_ref()
+            .map(|(_, pane)| pane.as_ref());
         let request = request.edit;
-        match send_with_mirror(client, request.clone(), seed_attempt, updates, mirror) {
+        match send_with_mirror(
+            client,
+            request.clone(),
+            seed_attempt,
+            updates,
+            mirror,
+            placement,
+        ) {
             Ok(()) => {
                 *pending = None;
                 if matches!(&request, ModelEdit::ReorderProjects { .. }) {
@@ -682,28 +730,41 @@ fn publish_with_mirror(
                         let _ = updates.send_blocking(ModelUpdate::RestoreCanonicalTitle);
                     }
                     if let ModelEdit::ChangeView {
-                        scope, operation, ..
+                        scope,
+                        operation,
+                        change,
+                        ..
                     } = &request
                     {
-                        if let ModelEdit::ChangeView { change, .. } = &request
-                            && matches!(
-                                change,
-                                crate::workspace_model::views::Change::RemoveSource { .. }
-                                    | crate::workspace_model::views::Change::UpdateTerminalSource { .. }
-                            )
-                        {
-                            let (view, sequence) = client
-                                .read_workspace_view(scope.clone())
-                                .map_err(|error| error.to_string())?;
-                            let views = mirror.install_at(scope.clone(), view, sequence);
-                            let _ = updates.send_blocking(ModelUpdate::ScopeConflicted {
-                                identity: mirror.identity(),
-                                scope: scope.clone(),
-                                operation: *operation,
-                                change: change.clone(),
-                                views,
-                                error: error.to_string(),
-                            });
+                        if matches!(
+                            change,
+                            crate::workspace_model::views::Change::Remove { .. }
+                                | crate::workspace_model::views::Change::RemoveSource { .. }
+                                | crate::workspace_model::views::Change::UpdateTerminalSource { .. }
+                        ) {
+                            match client.read_workspace_view(scope.clone()) {
+                                Ok((view, sequence)) => {
+                                    let views = mirror.install_at(scope.clone(), view, sequence);
+                                    let _ = updates.send_blocking(ModelUpdate::ScopeConflicted {
+                                        identity: mirror.identity(),
+                                        scope: scope.clone(),
+                                        operation: *operation,
+                                        change: change.clone(),
+                                        views,
+                                        error: error.to_string(),
+                                    });
+                                }
+                                Err(read_error) => {
+                                    // The refusal is definitive even if the
+                                    // connection dropped before the follow-up read.
+                                    let _ = updates.send_blocking(ModelUpdate::ViewRefused {
+                                        scope: scope.clone(),
+                                        operation: *operation,
+                                        error: error.to_string(),
+                                    });
+                                    return Err(read_error.to_string());
+                                }
+                            }
                         } else {
                             tracing::debug!(%error, "the registry refused a view edit");
                             // The registry's own sentence, which a refused
@@ -772,8 +833,17 @@ fn send(
     seed_attempt: Option<uuid::Uuid>,
     updates: &async_channel::Sender<ModelUpdate>,
 ) -> Result<(), ControlError> {
-    send_with_mirror(client, edit, seed_attempt, updates, &mut Mirror::default())
+    send_with_mirror(
+        client,
+        edit,
+        seed_attempt,
+        updates,
+        &mut Mirror::default(),
+        None,
+    )
 }
+
+const VIEW_CONFLICT_RETRIES: u64 = 8;
 
 fn send_with_mirror(
     client: &mut ControlClient,
@@ -781,9 +851,36 @@ fn send_with_mirror(
     seed_attempt: Option<uuid::Uuid>,
     updates: &async_channel::Sender<ModelUpdate>,
     mirror: &mut Mirror,
+    placement: Option<&crate::workspace_model::views::Pane>,
 ) -> Result<(), ControlError> {
     use crate::workspace_model::views::{Change, Scope};
     let mut request = edit;
+    // A retained placement removal has no daemon-side source predicate.
+    // Check the descriptor before the first write too: a cold conversion
+    // of the registry can reuse a revision held in the saved workspace.
+    if let Some(before) = placement
+        && let ModelEdit::ChangeView {
+            scope,
+            operation,
+            change,
+            expected_revision,
+        } = &mut request
+    {
+        let (view, sequence) = client.read_workspace_view(scope.clone())?;
+        let views = mirror.install_at(scope.clone(), view.clone(), sequence);
+        if !view_holds_removal_source(view.as_ref(), before) {
+            let _ = updates.send_blocking(ModelUpdate::ScopeConflicted {
+                identity: mirror.identity(),
+                scope: scope.clone(),
+                operation: *operation,
+                change: change.clone(),
+                views,
+                error: crate::workspace_model::views::REMOVAL_SOURCE_CONFLICT.into(),
+            });
+            return Ok(());
+        }
+        *expected_revision = view.map_or(0, |view| view.revision);
+    }
     let mut conflicts = 0;
     let mut title_busy = 0;
     let receipt = loop {
@@ -810,10 +907,6 @@ fn send_with_mirror(
                 },
             ) => {
                 conflicts += 1;
-                if conflicts > 8 {
-                    return Err(error);
-                }
-                std::thread::sleep(Duration::from_millis(20 * conflicts));
                 let ModelEdit::ChangeView {
                     scope,
                     operation,
@@ -823,26 +916,43 @@ fn send_with_mirror(
                 else {
                     return Err(error);
                 };
-                let previous = mirror.views().find(|view| &view.scope == scope).cloned();
-                let (view, read_sequence) = client.read_workspace_view(scope.clone())?;
-                mirror.install_at(scope.clone(), view.clone(), read_sequence);
+                let exhausted = conflicts > VIEW_CONFLICT_RETRIES;
+                if exhausted
+                    && !matches!(change, Change::RemoveSource { .. } | Change::Remove { .. })
+                {
+                    return Err(error);
+                }
+                let removal = matches!(change, Change::Remove { .. } | Change::RemoveSource { .. });
+                if !exhausted {
+                    std::thread::sleep(Duration::from_millis(20 * conflicts));
+                }
+                let (view, read_sequence) = match client.read_workspace_view(scope.clone()) {
+                    Ok(current) => current,
+                    Err(_) if removal => {
+                        // The write was refused. Failure to refresh its
+                        // scope does not renew the removal on reconnect.
+                        let _ = updates.send_blocking(ModelUpdate::ViewRefused {
+                            scope: scope.clone(),
+                            operation: *operation,
+                            error: error.to_string(),
+                        });
+                        return Ok(());
+                    }
+                    Err(read_error) => return Err(read_error),
+                };
                 let scoped = WorkspaceModel {
                     views: view.clone().into_iter().collect(),
                     ..Default::default()
                 };
-                let removal_changed = match change {
-                    Change::RemoveSource { before, .. } => !view.as_ref().is_some_and(|view| {
-                        let mut sources = view.panes.iter().filter(|pane| pane.id == before.id);
-                        sources.next().is_some_and(|pane| {
-                            crate::workspace_model::views::same_removal_source(before, pane)
-                        }) && sources.next().is_none()
-                    }),
-                    Change::Remove { id } => {
-                        started_meanwhile(previous.as_ref(), view.as_ref(), *id)
-                    }
-                    _ => false,
+                let original = match change {
+                    Change::RemoveSource { before, .. } => Some(&*before),
+                    Change::Remove { .. } => placement,
+                    _ => None,
                 };
-                if removal_changed || source_update_conflicts(&scoped, scope, change) {
+                let removal_changed = removal
+                    && !original
+                        .is_some_and(|before| view_holds_removal_source(view.as_ref(), before));
+                if exhausted || removal_changed || source_update_conflicts(&scoped, scope, change) {
                     let views = mirror.install_at(scope.clone(), view, read_sequence);
                     let _ = updates.send_blocking(ModelUpdate::ScopeConflicted {
                         identity: mirror.identity(),
@@ -854,6 +964,7 @@ fn send_with_mirror(
                     });
                     return Ok(());
                 }
+                mirror.install_at(scope.clone(), view.clone(), read_sequence);
                 *expected_revision = view.as_ref().map_or(0, |view| view.revision);
             }
             Err(error) => return Err(error),
@@ -905,20 +1016,17 @@ fn send_with_mirror(
     Ok(())
 }
 
-/// Whether the terminal `card`, whose start was pending in `previous`, has
-/// started by `current`. An identity Remove is for a pane with no source:
-/// started meanwhile, by a peer say, it has one, which that Remove must not
-/// bypass, so the Remove is refused as a conflict rather than retried.
-fn started_meanwhile(
-    previous: Option<&crate::workspace_model::views::View>,
-    current: Option<&crate::workspace_model::views::View>,
-    card: CardId,
+fn view_holds_removal_source(
+    view: Option<&crate::workspace_model::views::View>,
+    before: &crate::workspace_model::views::Pane,
 ) -> bool {
-    let pending = |view: Option<&crate::workspace_model::views::View>| {
-        view.and_then(|view| view.panes.iter().find(|pane| pane.id == card))
-            .map(|pane| pane.pending_terminal_start)
-    };
-    pending(previous) == Some(true) && pending(current) == Some(false)
+    view.is_some_and(|view| {
+        let mut sources = view.panes.iter().filter(|pane| pane.id == before.id);
+        sources
+            .next()
+            .is_some_and(|pane| crate::workspace_model::views::same_removal_source(before, pane))
+            && sources.next().is_none()
+    })
 }
 
 pub(in crate::app) fn source_update_conflicts(
@@ -1098,8 +1206,27 @@ impl Cagents {
     /// Keep complete view/agent snapshots ordered independently of observed
     /// metadata edges. A title/rank/project edge has no replacement pane data.
     pub(super) fn install_workspace_model_snapshot(&mut self, mut model: WorkspaceModel) -> bool {
+        fn open_panes(model: &WorkspaceModel) -> HashSet<CardId> {
+            model
+                .views
+                .iter()
+                .flat_map(|view| view.panes.iter().map(|pane| pane.id))
+                .collect()
+        }
+
+        fn closed_panes(model: &WorkspaceModel) -> impl Iterator<Item = CardId> + '_ {
+            let open = open_panes(model);
+            model
+                .views
+                .iter()
+                .flat_map(|view| view.retired.iter().copied())
+                .filter(move |id| !open.contains(id))
+        }
+
         let snapshot_sequence = model.sequence;
+        let mut snapshot_closed = None;
         if model.identity != self.workspace_model.identity {
+            self.browser_agents.forget_registry();
             self.shared_views.snapshot_sequence = 0;
             self.shared_views.metadata_revisions.clear();
             self.shared_views.view_sequences.clear();
@@ -1128,6 +1255,10 @@ impl Cagents {
             // scoped read taken ahead of the last processed model edge. Keep
             // each newer row while still installing unrelated changes this
             // complete read recovered during the lost connection.
+            // Only the incoming snapshot can distinguish a transfer's source
+            // tombstone from a closed pane. The newer reads may have removed
+            // the source before the matching destination arrived.
+            snapshot_closed = Some(closed_panes(&model).collect::<Vec<_>>());
             let sequence = model.sequence;
             let (protected_channels, protected_projects) = self.newer_live_ancestors(sequence);
             let newer = |key: &MetadataKey| {
@@ -1204,6 +1335,9 @@ impl Cagents {
             if newer(&MetadataKey::ProjectOrder) {
                 model.project_order = self.workspace_model.project_order.clone();
             }
+            if newer(&MetadataKey::BrowserAgents) {
+                model.browser_agents = self.workspace_model.browser_agents.clone();
+            }
             model.navigation_orders.retain(|order| {
                 !newer(&MetadataKey::Navigation(order.repository.clone()))
                     || self
@@ -1249,28 +1383,44 @@ impl Cagents {
         // caller's original read sequence is the complete baseline's floor.
         self.shared_views.snapshot_sequence =
             self.shared_views.snapshot_sequence.max(snapshot_sequence);
+        self.browser_agents.known_through(snapshot_sequence);
+        let floor = self.shared_views.snapshot_sequence;
         self.shared_views
             .metadata_revisions
-            .retain(|_, sequence| *sequence > self.shared_views.snapshot_sequence);
-        let open: HashSet<_> = model
-            .views
-            .iter()
-            .flat_map(|view| view.panes.iter().map(|pane| pane.id))
-            .collect();
-        self.shared_views.closed.extend(
-            model
-                .views
-                .iter()
-                .flat_map(|view| view.retired.iter().copied())
-                .filter(|id| !open.contains(id)),
-        );
+            .retain(|_, sequence| *sequence > floor);
+        // The complete model covers every scope, including scopes it lacks.
+        // Only observations newer than that model can affect a later merge.
+        for observations in [
+            &mut self.shared_views.view_sequences,
+            &mut self.shared_views.scope_absences,
+        ] {
+            observations.retain(|_, sequence| *sequence > floor);
+            if observations.len() < observations.capacity() / 4 {
+                observations.shrink_to_fit();
+            }
+        }
+        if let Some(closed) = snapshot_closed {
+            if !closed.is_empty() {
+                let open = open_panes(&model);
+                self.shared_views
+                    .closed
+                    .extend(closed.into_iter().filter(|id| !open.contains(id)));
+            }
+        } else {
+            self.shared_views.closed.extend(closed_panes(&model));
+        }
         // Fence what this snapshot fences before anything publishes against
         // it. Only projection lifts a fence, with the aliases it recomputes.
         let display_index = crate::workspace_model::views::ManagedDisplayIndex::new(&model);
         let fenced =
             super::shared_views::quarantined_managed_panes(&model, &model.views, &display_index);
         self.shared_views.quarantined.extend(fenced);
-        self.workspace_model = model;
+        for project in &model.projects {
+            if self.project_ui.closed.remove(&project.repository) {
+                self.cancel_shared_project_close(&project.repository);
+            }
+        }
+        self.workspace_model = model.into();
         self.channel_ui.strip_adoption_pending = true;
         true
     }
@@ -1370,6 +1520,23 @@ impl Cagents {
     /// Gives the application an explicit tail budget. Only a proven
     /// presentation change may avoid structural sidebar/ownership work.
     pub(super) fn apply_workspace_model_update_projection(
+        &mut self,
+        update: ModelUpdate,
+    ) -> (Task<Message>, Projection) {
+        let (task, projection) = self.apply_workspace_model_update_rows(update);
+        // Agent panes the update listed, or panes waiting for it to say
+        // whose they are.
+        let (settled, settled_projection) = self.settle_browser_agents();
+        // An update that settled nothing keeps its own task as it is.
+        let task = if settled.units() == 0 {
+            task
+        } else {
+            Task::batch([task, settled])
+        };
+        (task, projection.widen(settled_projection))
+    }
+
+    fn apply_workspace_model_update_rows(
         &mut self,
         update: ModelUpdate,
     ) -> (Task<Message>, Projection) {
@@ -1474,6 +1641,11 @@ impl Cagents {
         if foreign {
             return (Task::none(), Projection::Unchanged);
         }
+        if let ModelUpdate::Changed { sequence, .. } = &update {
+            // The observer delivers every edge in order, each with the agent
+            // panes when it changes them.
+            self.browser_agents.known_through(*sequence);
+        }
         let update = match update {
             ModelUpdate::Committed {
                 receipt,
@@ -1556,6 +1728,7 @@ impl Cagents {
             && effects.removed_channels.is_empty()
             && effects.navigation_orders.is_empty()
             && effects.project_order.is_none()
+            && effects.browser_agents.is_none()
             && effects.agents.is_empty()
             && effects.removed_agents.is_empty()
             && &project.repository == repository
@@ -1650,6 +1823,7 @@ impl Cagents {
             || !effects.removed_projects.is_empty()
             || !effects.navigation_orders.is_empty()
             || effects.project_order.is_some()
+            || effects.browser_agents.is_some()
             || !effects.agents.is_empty()
             || !effects.removed_agents.is_empty()
             || effects.views.len() > 1
@@ -1779,38 +1953,16 @@ impl Cagents {
         (Task::batch([installed, projected, openings]), projection)
     }
 
-    /// Only stale complete snapshots skip projection. Even an equal model can
-    /// restore optimistic local state after refusal (for example channel titles).
-    /// Newer metadata edges may still lack an older snapshot's full inventory.
+    /// An explicit read can refresh only a registry the observer has joined.
+    /// Within that registry, even an equal snapshot can restore optimistic
+    /// local state after a refusal.
     fn apply_workspace_model_update_full_effect(
         &mut self,
         update: ModelUpdate,
     ) -> (Task<Message>, bool) {
-        if let ModelUpdate::RetirementAnswered { channel, model } = update {
-            // The registry never echoes this window's own retirement, so the
-            // answer's model is the evidence of it: a channel absent there
-            // retired, even when metadata folded since keeps an older channel
-            // list. It retires here while the retirement still reads as this
-            // window's own, which keeps its cards reopenable.
-            let retired =
-                model.channel(channel).is_none() && model.identity == self.workspace_model.identity;
-            let (mut task, applied) =
-                self.apply_workspace_model_update_effect(ModelUpdate::Read(model));
-            if retired {
-                self.workspace_model
-                    .channels
-                    .retain(|shared| shared.id != channel);
-                task = Task::batch([task, self.retire_peer_channel(channel)]);
-            }
-            self.channel_ui.retiring.remove(&channel);
-            return (
-                Task::batch([task, self.finish_channel_reopen(channel)]),
-                applied || retired,
-            );
-        }
         if let ModelUpdate::Read(model) = &update
-            && model.identity == self.workspace_model.identity
-            && model.sequence < self.shared_views.snapshot_sequence
+            && (!self.workspace_model.observes_registry(model.identity)
+                || model.sequence < self.shared_views.snapshot_sequence)
         {
             return (Task::none(), false);
         }
@@ -1852,6 +2004,7 @@ impl Cagents {
                     return Task::none();
                 }
                 self.shared_views.registry_unavailable = false;
+                self.browser_agents.reconnected();
                 self.join_workspace_model(model.identity);
                 self.install_workspace_model_snapshot(model);
                 self.shared_views.closed.extend(closed);
@@ -1861,8 +2014,7 @@ impl Cagents {
                 Task::batch([closed, reconciled])
             }
             ModelUpdate::PublisherConnected { identity, ready } => {
-                let matches = identity != NO_REGISTRY && identity == self.workspace_model.identity;
-                let _ = ready.send(matches);
+                let _ = ready.send(self.workspace_model.observes_registry(identity));
                 Task::none()
             }
             ModelUpdate::Committed {
@@ -1941,7 +2093,8 @@ impl Cagents {
                 if identity.is_some_and(|identity| identity != self.workspace_model.identity) {
                     return Task::none();
                 }
-                self.install_edge_views(views, true);
+                let current = views.sequence > self.shared_views.snapshot_sequence;
+                self.install_edge_views(views, current);
                 self.refuse_conflicting_view_change(scope, operation, change, error)
             }
             ModelUpdate::RestoreCanonicalTitle => self.reconcile_workspace_model(),
@@ -1972,30 +2125,9 @@ impl Cagents {
                 self.defer_channel_title_suggestion(&edit);
                 Task::none()
             }
-            ModelUpdate::ViewConflicted {
-                scope,
-                operation,
-                change,
-                model,
-                error,
-            } => self.refuse_conflicting_view_update(scope, operation, change, model, error),
             ModelUpdate::PaneTransferFailed { operation, error } => {
                 self.reject_pane_transfer(operation, error);
                 self.reconcile_shared_views()
-            }
-            ModelUpdate::SeedApplied {
-                scope,
-                attempt,
-                model,
-            } => {
-                if self.shared_views.seed_attempts.get(&scope) != Some(&attempt) {
-                    return Task::none();
-                }
-                self.apply_workspace_model_update_inner(ModelUpdate::ViewApplied {
-                    scope,
-                    operation: None,
-                    model,
-                })
             }
             ModelUpdate::SeedRefused {
                 scope,
@@ -2017,18 +2149,18 @@ impl Cagents {
                 if self.shared_views.is_requested_transfer(operation) {
                     self.reject_pane_transfer(operation, error);
                 } else {
-                    let closed = self
+                    let Some((_, _, change)) = self
                         .shared_views
                         .pending
                         .iter()
                         .find(|(id, owner, _)| *id == operation && *owner == scope)
-                        .and_then(|(_, _, change)| match change {
-                            crate::workspace_model::views::Change::Remove { id } => Some(*id),
-                            crate::workspace_model::views::Change::RemoveSource {
-                                before, ..
-                            } => Some(before.id),
-                            _ => None,
-                        });
+                    else {
+                        return Task::none();
+                    };
+                    use crate::workspace_model::views::Change;
+                    let closed =
+                        matches!(change, Change::Remove { .. } | Change::RemoveSource { .. })
+                            .then(|| change.pane_id());
                     let refused_creation = self.refuse_shared_view_edit(&scope, operation, &error);
                     // The error is the registry's own wording, or a resend's
                     // deadline; the trace keeps it, and the person is told
@@ -2081,24 +2213,6 @@ impl Cagents {
                 )));
                 Task::none()
             }
-            ModelUpdate::ViewApplied {
-                scope,
-                operation,
-                model,
-            } => {
-                if self.workspace_model.identity != crate::workspace_model::NO_REGISTRY
-                    && model.identity != self.workspace_model.identity
-                {
-                    return Task::none();
-                }
-                let transferred = operation
-                    .and_then(|operation| self.shared_views.requested_transfer_card(operation));
-                self.install_workspace_model_snapshot(model);
-                self.acknowledge_view_edit(scope, operation);
-                self.retire_settled_empty_channels();
-                self.retarget_transferred_pane_updates(transferred);
-                self.reconcile_workspace_model()
-            }
             ModelUpdate::Unavailable(error) => {
                 tracing::debug!(%error, "this daemon has no shared workspace model");
                 self.shared_views.registry_unavailable = true;
@@ -2117,48 +2231,10 @@ impl Cagents {
                     default,
                 ])
             }
-            ModelUpdate::Connected(model) => {
-                if model.identity == self.workspace_model.identity
-                    && model.sequence < self.shared_views.snapshot_sequence
-                {
-                    return Task::none();
-                }
-                self.shared_views.registry_unavailable = false;
-                self.join_workspace_model(model.identity);
-                self.install_workspace_model_snapshot(model);
-                let closed = self.apply_closed_project_tombstones();
-                let reconciled = self.reconcile_workspace_model();
-                self.sweep_empty_channels();
-                Task::batch([closed, reconciled])
-            }
-            ModelUpdate::RetirementAnswered { .. } => {
-                unreachable!("a retirement answer is applied as the snapshot it carries")
-            }
             ModelUpdate::Read(model) => {
                 if !self.install_workspace_model_snapshot(model) {
                     return Task::none();
                 }
-                let closed = self.apply_closed_project_tombstones();
-                Task::batch([closed, self.reconcile_workspace_model()])
-            }
-            ModelUpdate::Reopened { repository, model } => {
-                if model.identity == self.workspace_model.identity
-                    && model.sequence < self.workspace_model.sequence
-                {
-                    self.project_ui
-                        .reopening
-                        .retain(|_, path| path != &repository);
-                    return self.apply_closed_project_tombstones();
-                }
-                self.join_workspace_model(model.identity);
-                if model.project(&repository).is_some() {
-                    self.cancel_shared_project_close(&repository);
-                    self.project_ui.closed.remove(&repository);
-                    self.project_ui
-                        .reopening
-                        .retain(|_, path| path != &repository);
-                }
-                self.install_workspace_model_snapshot(model);
                 let closed = self.apply_closed_project_tombstones();
                 Task::batch([closed, self.reconcile_workspace_model()])
             }
@@ -2171,163 +2247,10 @@ impl Cagents {
                 )));
                 self.apply_closed_project_tombstones()
             }
-            ModelUpdate::Edited { sequence, edit } => self.apply_model_edge(sequence, edit),
             ModelUpdate::Changed { .. } => {
                 unreachable!("a changed edge is applied with its own projection")
             }
-            ModelUpdate::Ranked { channel, model } => {
-                // The publisher and observer use separate connections. Keep the
-                // complete response: a rank alone cannot fence an older observer
-                // read, and a late create echo must not erase this rank proof.
-                if model.identity == NO_REGISTRY
-                    || model.identity != self.workspace_model.identity
-                    || model.sequence < self.shared_views.snapshot_sequence
-                    || self.channel_ui.is_deleting(channel)
-                    || self.channel_ui.was_deleted(channel)
-                    || !self
-                        .durable
-                        .channels
-                        .iter()
-                        .any(|local| local.id == channel)
-                {
-                    return Task::none();
-                }
-                let Some(receipt) = model
-                    .channel(channel)
-                    .filter(|entry| entry.ordinal != PENDING_ORDINAL)
-                    .cloned()
-                else {
-                    return Task::none();
-                };
-                if model.sequence < self.workspace_model.sequence
-                    && self.workspace_model.channel(channel).is_none()
-                {
-                    // Newer folded metadata removed this identity. The older
-                    // publisher response cannot introduce it again.
-                    return Task::none();
-                }
-                if !self.install_workspace_model_snapshot(model) {
-                    return Task::none();
-                }
-                if let Some(current) = self
-                    .workspace_model
-                    .channels
-                    .iter_mut()
-                    .find(|entry| entry.id == channel)
-                    && current.repository == receipt.repository
-                    && current.ordinal == PENDING_ORDINAL
-                {
-                    // A newer unrelated echo can precede an older full reply.
-                    // Preserve that newer metadata while completing this exact
-                    // channel's still-pending rank from its canonical receipt.
-                    current.ordinal = receipt.ordinal;
-                }
-                let closed = self.apply_closed_project_tombstones();
-                Task::batch([closed, self.reconcile_workspace_model()])
-            }
         }
-    }
-
-    /// Folds one observed edge that carries no change set.
-    fn apply_model_edge(&mut self, sequence: u64, edit: ModelEdit) -> Task<Message> {
-        if sequence <= self.workspace_model.sequence {
-            // A snapshot overtook this edge, so its channel and agent rows are
-            // older than the window's.
-            if let ModelEdit::DeleteChannel { id } = edit {
-                // A snapshot can overtake this explicit instruction.
-                // It must still revoke automatic revival, even when
-                // absence already removed the local channel.
-                self.forget_channel_revival(id);
-                self.workspace_model
-                    .channels
-                    .retain(|channel| channel.id != id);
-                let retired = self.retire_peer_channel(id);
-                return Task::batch([retired, self.finish_channel_reopen(id)]);
-            }
-            return Task::none();
-        }
-        // An explicit delete is an instruction rather than an absence,
-        // so folding it in retires the channel whether or not this
-        // window had recorded the channel as shared - which is exactly
-        // the case absence may not be trusted in.
-        let deleted = match &edit {
-            ModelEdit::DeleteChannel { id } => Some(*id),
-            _ => None,
-        };
-        let closing = match &edit {
-            ModelEdit::CloseProject { repository } => Some(repository.clone()),
-            ModelEdit::ReopenProject { repository, .. } => {
-                self.cancel_shared_project_close(repository);
-                self.project_ui.closed.remove(repository);
-                // The observer can see a reopen from another window
-                // before this window's own publish reply. Only that
-                // reply completes this window's pending intent.
-                None
-            }
-            ModelEdit::OpenProject { .. } => None,
-            _ => None,
-        };
-        let keys: Vec<_> = match &edit {
-            ModelEdit::OpenProject { repository, .. }
-            | ModelEdit::ReopenProject { repository, .. } => {
-                vec![MetadataKey::Project(repository.clone())]
-            }
-            ModelEdit::CloseProject { repository } => {
-                std::iter::once(MetadataKey::Project(repository.clone()))
-                    .chain(
-                        self.workspace_model
-                            .channels
-                            .iter()
-                            .filter(|channel| &channel.repository == repository)
-                            .map(|channel| MetadataKey::Channel(channel.id)),
-                    )
-                    .collect()
-            }
-            ModelEdit::CreateChannel { id, .. }
-            | ModelEdit::DeleteChannel { id }
-            | ModelEdit::RetitleChannel { id, .. }
-            | ModelEdit::SuggestChannelTitle { id, .. }
-            | ModelEdit::SuggestConversationTitle { id, .. } => vec![MetadataKey::Channel(*id)],
-            ModelEdit::ResetNavigation { repository }
-            | ModelEdit::ReorderNavigation { repository, .. } => {
-                vec![MetadataKey::Navigation(repository.clone())]
-            }
-            ModelEdit::ReorderProjects { .. } | ModelEdit::SeedProjectOrder { .. } => {
-                vec![MetadataKey::ProjectOrder]
-            }
-            _ => Vec::new(),
-        };
-        for key in keys {
-            self.shared_views.metadata_revisions.insert(key, sequence);
-        }
-        self.workspace_model.fold(sequence, &edit);
-        if let ModelEdit::RetitleChannel { id, .. } | ModelEdit::SuggestChannelTitle { id, .. } =
-            &edit
-            && let Some(task) = self.absorb_channel_title(*id)
-        {
-            return task;
-        }
-        let removed = closing.map_or_else(Task::none, |repository| {
-            self.close_shared_project(&repository)
-        });
-        let retired = deleted.map_or_else(Task::none, |id| {
-            // An explicit deletion is final even if an automatic
-            // retirement of this identity was already in flight.
-            self.forget_channel_revival(id);
-            // The registry has authoritatively removed this identity,
-            // even if its creation acknowledgment never reached us.
-            // A failed session close must not make it publishable again.
-            if let Some(channel) = Arc::make_mut(&mut self.durable)
-                .channels
-                .iter_mut()
-                .find(|channel| channel.id == id)
-            {
-                channel.shared = true;
-            }
-            let retired = self.retire_registry_removed_channel(id);
-            Task::batch([retired, self.finish_channel_reopen(id)])
-        });
-        Task::batch([removed, retired, self.reconcile_workspace_model()])
     }
 
     /// Installs one observed change and projects it once. A publishing window
@@ -2349,7 +2272,7 @@ impl Cagents {
         let Some(Installed {
             task: installed,
             changed,
-        }) = self.install_edge(sequence, edit, changes)
+        }) = self.install_edge(sequence, edit, changes, true)
         else {
             return (Task::none(), Projection::Unchanged);
         };
@@ -2405,7 +2328,7 @@ impl Cagents {
     /// registry request failed or a local conversation still waiting to
     /// publish; every edge until it settles then reconciles, as before edges
     /// could skip, and the trace gives the reason.
-    fn reconciliation_owed(&self) -> Option<&'static str> {
+    fn reconciliation_owed(&mut self) -> Option<&'static str> {
         if !self.pending_repository_reconciliation.is_empty() {
             Some("a repository reconciliation is deferred")
         } else if self.holds_unpublished_local_chat() {
@@ -2416,8 +2339,8 @@ impl Cagents {
             Some("a channel name suggestion is waiting")
         } else if self.channel_ui.deletion_unsettled() {
             Some("a channel deletion is unsettled")
-        } else if self.shared_views.reconciled_roots != self.worktree_roots_digest() {
-            Some("the worktree roots changed")
+        } else if self.shared_views.reconciled_topology != self.view_topology_revision() {
+            Some("the worktree topology changed")
         } else {
             None
         }
@@ -2429,7 +2352,7 @@ impl Cagents {
         edit: &ModelEdit,
         changes: EdgeChanges,
     ) -> Option<Task<Message>> {
-        self.install_edge(sequence, edit, changes)
+        self.install_edge(sequence, edit, changes, false)
             .map(|installed| installed.task)
     }
 
@@ -2444,6 +2367,7 @@ impl Cagents {
         sequence: u64,
         edit: &ModelEdit,
         changes: EdgeChanges,
+        observed: bool,
     ) -> Option<Installed> {
         if changes
             .identity
@@ -2481,6 +2405,43 @@ impl Cagents {
         ) | (self.shared_views.closed.len() != closed)
             | settles_lifecycle;
         if sequence < self.shared_views.snapshot_sequence {
+            // A later snapshot can show the absence without telling us that
+            // another window explicitly deleted this channel. That proof
+            // revokes an automatic revival, unless the channel is live again.
+            // A publisher receipt can instead confirm this window's own
+            // no-op deletion after empty-channel retirement.
+            let tombstone = match *edit {
+                ModelEdit::DeleteChannel { id } if observed => Some(id),
+                ModelEdit::CreateChannel { id, .. } => Some(id),
+                _ => None,
+            };
+            if let Some(id) = tombstone
+                && changes.effects.removed_channels.contains(&id)
+                && self.workspace_model.channel(id).is_none()
+                && self
+                    .workspace_model
+                    .views
+                    .iter()
+                    .all(|view| view.scope != crate::workspace_model::views::Scope::Channel(id))
+            {
+                tasks.push(self.settle_removed_channel(edit, id));
+            }
+            if let ModelEdit::CloseProject { repository }
+            | ModelEdit::CloseConfirmedProject { repository, .. } = edit
+            {
+                let removed: Vec<_> = changes
+                    .effects
+                    .removed_channels
+                    .into_iter()
+                    .filter(|id| self.workspace_model.channel(*id).is_none())
+                    .collect();
+                if self.workspace_model.closed_projects.contains(repository) {
+                    tasks.push(self.close_shared_project(repository, &removed));
+                }
+                for id in removed {
+                    tasks.push(self.settle_removed_channel(edit, id));
+                }
+            }
             return Some(Installed {
                 task: settled_tasks(tasks),
                 changed,
@@ -2505,7 +2466,9 @@ impl Cagents {
                 true
             }
         };
-        let model = &mut self.workspace_model;
+        // View changes are installed separately, above. Updating the rows
+        // and sequence below does not invalidate a view publication.
+        let model = &mut self.workspace_model.model;
         let effects = changes.effects;
         let mut closed_projects = Vec::new();
         let mut removed_channels = Vec::new();
@@ -2611,6 +2574,13 @@ impl Cagents {
             model.project_order = order;
             changed = true;
         }
+        if let Some(browsers) = effects.browser_agents
+            && accepts(MetadataKey::BrowserAgents)
+            && model.browser_agents != browsers
+        {
+            model.browser_agents = browsers;
+            changed = true;
+        }
         for agent in effects.agents {
             if !accepts(MetadataKey::Agent(agent.id)) {
                 continue;
@@ -2637,14 +2607,10 @@ impl Cagents {
         }
         model.sequence = model.sequence.max(sequence);
         for repository in closed_projects {
-            tasks.push(self.close_shared_project(&repository));
+            tasks.push(self.close_shared_project(&repository, &removed_channels));
         }
         for id in removed_channels {
-            if !matches!(edit, ModelEdit::RetireEmptyChannel { .. }) {
-                self.forget_channel_revival(id);
-            }
-            tasks.push(self.retire_registry_removed_channel(id));
-            tasks.push(self.finish_channel_reopen(id));
+            tasks.push(self.settle_removed_channel(edit, id));
         }
         if let ModelEdit::ReopenProject { repository, .. } = edit
             && self.workspace_model.project(repository).is_some()
@@ -2659,17 +2625,47 @@ impl Cagents {
         })
     }
 
-    /// Installs complete views by revision, adding a scope the window lacks
-    /// only when `current`; returns whether any changed.
+    fn settle_removed_channel(&mut self, edit: &ModelEdit, id: ChannelId) -> Task<Message> {
+        if !matches!(edit, ModelEdit::RetireEmptyChannel { .. }) {
+            self.forget_channel_revival(id);
+        }
+        let registered_close = matches!(
+            edit,
+            ModelEdit::CloseProject { .. }
+                | ModelEdit::CloseConfirmedProject { .. }
+                | ModelEdit::CreateChannel { .. }
+        );
+        if (registered_close || matches!(edit, ModelEdit::DeleteChannel { .. }))
+            && let Some(index) = self
+                .durable
+                .channels
+                .iter()
+                .position(|channel| channel.id == id && !channel.shared)
+        {
+            // An unacknowledged creation was shared if the registry deleted it.
+            Arc::make_mut(&mut self.durable).channels[index].shared = true;
+            if registered_close {
+                // A late close edge or the tombstone returned by a replayed
+                // creation can be the first proof that the registry removed
+                // this channel. Run its checked session cleanup.
+                return self.delete_project_channels(vec![id]);
+            }
+        }
+        Task::batch([
+            self.retire_registry_removed_channel(id),
+            self.finish_channel_reopen(id),
+        ])
+    }
+
+    /// Installs complete views by revision. A missing scope requires a current
+    /// edge or its own scoped read taken after the complete snapshot.
     fn install_edge_views(&mut self, changes: ViewChanges, current: bool) -> bool {
-        let views = &mut self.workspace_model.views;
+        let floor = self.shared_views.snapshot_sequence;
+        let views = &mut self.workspace_model.model.views;
         let mut changed = false;
         for view in changes.views {
-            let sequence = changes
-                .observed
-                .get(&view.scope)
-                .copied()
-                .unwrap_or(changes.sequence);
+            let read = changes.observed.get(&view.scope).copied();
+            let sequence = read.unwrap_or(changes.sequence);
             if self
                 .shared_views
                 .scope_absences
@@ -2678,56 +2674,80 @@ impl Cagents {
             {
                 continue;
             }
-            self.shared_views
-                .view_sequences
-                .entry(view.scope.clone())
-                .and_modify(|held| *held = (*held).max(sequence))
-                .or_insert(sequence);
+            if sequence > floor {
+                self.shared_views
+                    .view_sequences
+                    .entry(view.scope.clone())
+                    .and_modify(|held| *held = (*held).max(sequence))
+                    .or_insert(sequence);
+            }
             match views.iter_mut().find(|held| held.scope == view.scope) {
                 Some(held) if held.revision < view.revision => {
                     *held = view;
                     changed = true;
                 }
                 Some(_) => {}
-                None if current => {
+                None if read.map_or(current, |sequence| sequence > floor) => {
                     views.push(view);
                     changed = true;
                 }
                 None => {}
             }
         }
-        for (scope, revision) in changes.removed {
-            self.shared_views
-                .view_sequences
-                .entry(scope.clone())
-                .and_modify(|held| *held = (*held).max(changes.sequence))
-                .or_insert(changes.sequence);
-            let newer_incarnation = views
-                .iter()
-                .any(|view| view.scope == scope && view.revision > revision);
-            if !newer_incarnation {
-                self.shared_views
-                    .scope_absences
-                    .entry(scope.clone())
-                    .and_modify(|held| *held = (*held).max(changes.sequence))
-                    .or_insert(changes.sequence);
+        if !changes.removed.is_empty() {
+            // Registry maintenance can retire a batch of empty views at
+            // once. Compact the window's views in order, using the newest
+            // removal per scope as its revision fence.
+            let mut removed = HashMap::with_capacity(changes.removed.len());
+            for (scope, revision) in changes.removed {
+                removed
+                    .entry(scope)
+                    .and_modify(|(held, _)| *held = u64::max(*held, revision))
+                    .or_insert((revision, false));
             }
             let held = views.len();
-            views.retain(|view| view.scope != scope || view.revision > revision);
+            views.retain(|view| {
+                let Some((revision, recreated)) = removed.get_mut(&view.scope) else {
+                    return true;
+                };
+                if view.revision <= *revision {
+                    return false;
+                }
+                *recreated = true;
+                true
+            });
             changed |= views.len() != held;
+            if changes.sequence > floor {
+                for (scope, (_, recreated)) in removed {
+                    self.shared_views
+                        .view_sequences
+                        .entry(scope.clone())
+                        .and_modify(|held| *held = (*held).max(changes.sequence))
+                        .or_insert(changes.sequence);
+                    if !recreated {
+                        self.shared_views
+                            .scope_absences
+                            .entry(scope)
+                            .and_modify(|held| *held = (*held).max(changes.sequence))
+                            .or_insert(changes.sequence);
+                    }
+                }
+            }
         }
         for (scope, sequence) in changes.absent {
+            if sequence <= floor {
+                continue;
+            }
             self.shared_views
                 .scope_absences
                 .entry(scope.clone())
                 .and_modify(|held| *held = (*held).max(sequence))
                 .or_insert(sequence);
-            if sequence < self.shared_views.snapshot_sequence
-                || self
-                    .shared_views
-                    .view_sequences
-                    .get(&scope)
-                    .is_some_and(|held| *held > sequence)
+            if self
+                .shared_views
+                .view_sequences
+                .get(&scope)
+                .is_some_and(|held| *held > sequence)
             {
                 continue;
             }
@@ -2735,6 +2755,9 @@ impl Cagents {
             views.retain(|view| view.scope != scope);
             changed |= count != views.len();
             self.shared_views.view_sequences.insert(scope, sequence);
+        }
+        if changed {
+            self.workspace_model.views_revision = crate::revision::next_revision();
         }
         changed
     }
@@ -2788,7 +2811,7 @@ impl Cagents {
         Task::batch(
             closed
                 .into_iter()
-                .map(|repository| self.close_shared_project(&repository)),
+                .map(|repository| self.close_shared_project(&repository, &[])),
         )
     }
 
@@ -2934,6 +2957,10 @@ impl Cagents {
                 Adoption::Opening(task) => tasks.push(task),
                 Adoption::Retained => {}
             }
+        }
+        if let Some(restored) = self.restore_parked_project_channels(&model) {
+            changed = true;
+            tasks.push(restored);
         }
         phase.mark("reconcile_projects");
         // Written only where an order changed, so an unchanged sidebar keeps
@@ -3103,12 +3130,88 @@ impl Cagents {
         }
         phase.mark("reconcile_naming");
         if repositories.is_none() {
-            // Which worktree a card belongs to reads these roots, so a change
-            // to them owes the next edge a reconciliation. Read after the
-            // pass, which can adopt projects and their worktrees.
-            self.shared_views.reconciled_roots = self.worktree_roots_digest();
+            // Read after the pass, which can adopt projects and worktrees.
+            self.shared_views.reconciled_topology = self.view_topology_revision();
         }
         Task::batch(tasks)
+    }
+
+    fn restore_parked_project_channels(&mut self, model: &WorkspaceModel) -> Option<Task<Message>> {
+        if self.project_ui.parked_channels.is_empty() {
+            return None;
+        }
+        let registered: HashSet<_> = model
+            .projects
+            .iter()
+            .map(|project| project.repository.as_path())
+            .collect();
+        let reopened: HashMap<_, _> = self
+            .sidebar_model
+            .projects
+            .iter()
+            .filter(|project| registered.contains(project.repository.as_path()))
+            .map(|project| (project.repository.as_path(), project.id))
+            .collect();
+        let mut changed = false;
+        let mut remaining = HashSet::new();
+        let mut cards = Vec::new();
+        for channel in &mut Arc::make_mut(&mut self.durable).channels {
+            let previous = channel.project_id;
+            let Some(repository) = self.project_ui.parked_channels.get(&previous) else {
+                continue;
+            };
+            if let Some(&project) = reopened.get(repository.as_path())
+                && !self.channel_ui.is_deleting(channel.id)
+            {
+                channel.project_id = project;
+                changed = true;
+                cards.extend(channel.cards.iter().map(|&card| (card, previous, project)));
+            } else {
+                remaining.insert(previous);
+            }
+        }
+        self.project_ui
+            .parked_channels
+            .retain(|id, _| remaining.contains(id));
+        if !changed {
+            return None;
+        }
+        let mut tasks = Vec::new();
+        for (card, previous, project) in cards {
+            let Some(CardState {
+                kind: CardKind::Repository(view),
+                existence: Existence::Open,
+                ..
+            }) = self.card_state_mut(card)
+            else {
+                continue;
+            };
+            if view.project != previous {
+                continue;
+            }
+            view.project = project;
+            let view = view.clone();
+            if let Some(navigation) = Arc::make_mut(&mut self.durable)
+                .repository_navigation
+                .get_mut(&card)
+                && navigation.project == previous
+            {
+                navigation.project = project;
+            }
+            if let Some(navigation) = self.released_repository_navigation.get_mut(&card)
+                && navigation.project == previous
+            {
+                navigation.project = project;
+            }
+            if let Some(CardRuntime::Repository(runtime)) = self.cards.get_mut(&card) {
+                // Keep the editor already attached here, including its buffer.
+                runtime.descriptor.project = project;
+            } else {
+                tasks.push(self.attach_repository_pane(card, view));
+            }
+        }
+        tasks.push(self.save_snapshot_soon());
+        Some(Task::batch(tasks))
     }
 
     /// Adoption records the daemon's exact descriptor without launching a
@@ -3190,7 +3293,7 @@ impl Cagents {
         else {
             return false;
         };
-        if !crate::chat::is_first_codex_identity_update(current, learned) {
+        if !crate::chat::is_first_stable_identity_update(current, learned) {
             return false;
         }
         let Some(state) = self.card_state_mut(card) else {
@@ -3212,7 +3315,7 @@ impl Cagents {
             (
                 crate::agent_execution::HostedSession::Chat(shown),
                 Some(crate::agent_execution::HostedSession::Chat(saved)),
-            ) if crate::chat::is_first_codex_identity_update(shown, saved) => {
+            ) if crate::chat::is_first_stable_identity_update(shown, saved) => {
                 crate::agent_execution::HostedSession::Chat(saved.clone())
             }
             _ => session,
@@ -3438,6 +3541,9 @@ impl Cagents {
     /// Takes the shared half of a channel this window already has.
     fn absorb_shared_channel(&mut self, index: usize, shared: &ModelChannel) -> bool {
         let local = &self.durable.channels[index];
+        if self.project_ui.channel_is_parked(local) {
+            return false;
+        }
         // The shared title wins even where this window's own derivation would
         // differ: one window deferring is better than two windows showing one
         // channel under two names.
@@ -3597,12 +3703,17 @@ impl Cagents {
             return false;
         }
         let order = &self.workspace_model.project_order;
-        let moved = self.sidebar_model.apply_shared_project_order(order);
+        let mut ranks = HashMap::with_capacity(order.len());
+        for (rank, repository) in order.iter().enumerate() {
+            // A repeated path in an older snapshot keeps its first rank.
+            ranks.entry(repository.as_path()).or_insert(rank);
+        }
+        let moved = self.sidebar_model.apply_shared_project_order(&ranks);
         let arranged = self
             .sidebar_model
             .projects
             .iter()
-            .filter(|project| order.contains(&project.repository))
+            .take_while(|project| ranks.contains_key(project.repository.as_path()))
             .map(|project| project.id);
         if !self
             .durable
@@ -3958,16 +4069,13 @@ impl Cagents {
             return;
         };
         let repository = project.repository.clone();
-        // A worktree removed or broken while the channel was unshared would
-        // have the registry refuse the channel every time it is offered, so
-        // the checkout is checked as the registry checks it, and a channel
-        // whose worktree fails is offered in the main checkout instead.
-        let checkout = checkout.filter(|checkout| {
-            crate::device::is_remote()
-                || std::fs::canonicalize(&repository).is_ok_and(|repository| {
-                    crate::workspace_model::canonical_checkout(&repository, checkout)
-                        .is_ok_and(|checkout| checkout.is_some())
-                })
+        // Keep removed worktrees recorded when introducing a saved channel.
+        // A checkout that now belongs to another repository cannot be used.
+        let checkout = checkout.and_then(|checkout| {
+            let repository = crate::workspace_model::canonical_repository(&repository).ok()?;
+            crate::workspace_model::canonical_channel_checkout(&repository, &checkout)
+                .ok()
+                .flatten()
         });
         if self.project_ui.closed.contains(&repository) {
             return;
@@ -4063,20 +4171,43 @@ impl Cagents {
     /// the outcome as an update like any other.
     /// Whether the edit was queued.
     pub(super) fn publish_model_edit(&mut self, edit: ModelEdit) -> bool {
+        self.publish_model_request(edit.into())
+    }
+
+    pub(super) fn publish_pending_pane_close(
+        &mut self,
+        close: &crate::workspace_model::views::PendingPaneClose,
+        closed_at_unix_ms: i64,
+    ) -> bool {
+        let mut request = ModelRequest::from(ModelEdit::ChangeView {
+            scope: close.scope.clone(),
+            expected_revision: close.revision,
+            operation: close.operation.as_uuid(),
+            change: close.change.clone(),
+        });
+        request.placement_close = close.placement.clone().map(|pane| (close.registry, pane));
+        request.close_committed_at = Some(
+            std::time::UNIX_EPOCH
+                + Duration::from_millis(closed_at_unix_ms.try_into().unwrap_or(0)),
+        );
+        self.publish_model_request(request)
+    }
+
+    fn publish_model_request(&mut self, request: ModelRequest) -> bool {
+        let edit = &request.edit;
         #[cfg(test)]
         super::reconcile_oracle::published();
-        self.capture_view_update_source(&edit);
+        self.capture_view_update_source(edit);
         let navigation = matches!(
-            &edit,
+            edit,
             ModelEdit::ReorderNavigation { .. }
                 | ModelEdit::ResetNavigation { .. }
                 | ModelEdit::ReorderProjects { .. }
         );
-        let retitle = match &edit {
+        let retitle = match edit {
             ModelEdit::RetitleChannel { id, title } => Some((*id, !title.is_empty())),
             _ => None,
         };
-        let request = ModelRequest::from(edit);
         #[cfg(feature = "development")]
         if terminal_creation_fixture::terminal_insert(&request.edit).is_some()
             && terminal_creation_fixture::take(terminal_creation_fixture::UNQUEUED)
@@ -4135,7 +4266,13 @@ pub(in crate::app) struct TestModelRequests(async_channel::Receiver<ModelRequest
 #[cfg(test)]
 impl TestModelRequests {
     pub(in crate::app) fn try_recv(&self) -> Result<ModelEdit, async_channel::TryRecvError> {
-        self.0.try_recv().map(|request| request.edit)
+        self.try_recv_request().map(|request| request.edit)
+    }
+
+    pub(in crate::app) fn try_recv_request(
+        &self,
+    ) -> Result<ModelRequest, async_channel::TryRecvError> {
+        self.0.try_recv()
     }
 }
 
@@ -4146,5 +4283,7 @@ pub(in crate::app) fn test_model_channel()
     (sender, TestModelRequests(requests))
 }
 
+#[cfg(test)]
+pub(super) mod test_server;
 #[cfg(test)]
 mod tests;

@@ -106,86 +106,28 @@ impl RepositoryRequest {
         )
     }
 
-    /// Answers the request with `service`, against the worktree it names.
-    pub fn run<E: ProcessExecutor>(
-        self,
-        service: &RepositoryService<E>,
-        cancellation: &CancellationToken,
-    ) -> Result<RepositoryReply, RepositoryError> {
-        Ok(match self {
-            Self::Snapshot {
-                worktree,
-                options,
-                previous,
-                files,
-            } => {
-                let mut read = service.snapshot_if_changed(
-                    &worktree,
-                    options,
-                    previous.as_ref(),
-                    cancellation,
-                )?;
-                if !files && let SnapshotRead::Changed { snapshot, .. } = &mut read {
-                    snapshot.files = WorkingFiles {
-                        tracked_count: snapshot.files.tracked_count,
-                        ..WorkingFiles::default()
-                    };
-                }
-                RepositoryReply::Snapshot(read)
-            }
-            Self::History(request) => {
-                RepositoryReply::History(service.history(&request, cancellation)?)
-            }
-            Self::CommitFiles {
-                worktree,
-                oid,
-                parent,
-            } => RepositoryReply::Files(service.commit_diff_entries(
-                &worktree,
-                &oid,
-                parent.as_ref(),
-                cancellation,
-            )?),
-            Self::BranchComparison { worktree, base_ref } => RepositoryReply::BranchComparison(
-                service.branch_comparison(&worktree, &base_ref, cancellation)?,
-            ),
-            Self::Diff(request) => RepositoryReply::Diff(service.diff(&request, cancellation)?),
-            Self::Stage(request) => {
-                RepositoryReply::Mutation(service.stage(&request, cancellation)?)
-            }
-            Self::StageWithConflictMarkers(request) => RepositoryReply::Mutation(
-                service.stage_with_conflict_markers(&request, cancellation)?,
-            ),
-            Self::Unstage(request) => {
-                RepositoryReply::Mutation(service.unstage(&request, cancellation)?)
-            }
-            Self::ApplyIndexPatch(request) => {
-                RepositoryReply::Mutation(service.apply_index_patch(&request, cancellation)?)
-            }
-            Self::Discard(request) => {
-                RepositoryReply::Mutation(service.discard(&request, cancellation)?)
-            }
-            Self::Commit { request, amend } => {
-                RepositoryReply::Commit(service.commit_with_amend(&request, amend, cancellation)?)
-            }
-            Self::Push(request) => RepositoryReply::Push(service.push(&request, cancellation)?),
-            Self::Abort { worktree, kind } => {
-                RepositoryReply::Mutation(service.abort_operation(&worktree, kind, cancellation)?)
-            }
-            Self::Continue {
-                worktree,
-                kind,
-                message,
-            } => RepositoryReply::Mutation(service.continue_operation(
-                &worktree,
-                kind,
-                message.as_deref(),
-                cancellation,
-            )?),
-            Self::Skip { worktree, kind } => {
-                RepositoryReply::Mutation(service.skip_operation(&worktree, kind, cancellation)?)
-            }
-        })
+    /// Use the physical checkout selected before waiting for the device lock.
+    #[cfg(feature = "host")]
+    pub fn use_selected_worktree(&mut self, selected: &Path) {
+        let worktree = match self {
+            Self::Stage(request) | Self::StageWithConflictMarkers(request) => &mut request.worktree,
+            Self::Unstage(request) => &mut request.worktree,
+            Self::ApplyIndexPatch(request) => &mut request.worktree,
+            // Preserve validation of the path the caller supplied.
+            Self::Discard(request) if request.worktree.is_absolute() => &mut request.worktree,
+            Self::Commit { request, .. } => &mut request.worktree,
+            Self::Push(request) => &mut request.worktree,
+            Self::Abort { worktree, .. }
+            | Self::Continue { worktree, .. }
+            | Self::Skip { worktree, .. } => worktree,
+            Self::Discard(_)
+            | Self::Snapshot { .. }
+            | Self::History(_)
+            | Self::CommitFiles { .. }
+            | Self::BranchComparison { .. }
+            | Self::Diff(_) => return,
+        };
+        *worktree = selected.to_path_buf();
     }
 }
 

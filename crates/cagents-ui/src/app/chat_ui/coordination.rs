@@ -1,4 +1,4 @@
-//! Drawing what an agent did to work with other agents.
+//! Drawing what an agent did to work with other agents, or with the person.
 //!
 //! A message one agent sends another, and an agent one starts, is routine
 //! activity, so each is one row of the step list: "Message to Relocate the
@@ -9,12 +9,17 @@
 //! transcript. Every other coordinating step stays one line of the
 //! step strip, but says what it did - "Waited for reviewer" - rather than
 //! reprinting the command that did it.
+//!
+//! A plan Claude proposed is a row too: its title and how the person
+//! answered it, or that it waits for them, opening to the plan and what was
+//! asked to change, in place of the call that carried them.
 
 use super::*;
 use crate::agent_execution::State;
 use crate::chat::ToolStatus;
 use crate::chat::coordination::{
-    Act, Arrival, Coordination, Delivery, Kind, Outbound, OutboundKind, Run, Spawn, Text,
+    Act, Arrival, Coordination, Delivery, Kind, Outbound, OutboundKind, Plan, PlanAnswer, Run,
+    Spawn, Text,
 };
 
 #[cfg(test)]
@@ -54,6 +59,7 @@ impl Prepared {
                         .filter_map(|agent| agent.prompt.inline()),
                 )
                 .collect(),
+            Kind::Plan(plan) => vec![plan.text.as_str()],
             Kind::Act(_) => Vec::new(),
         };
         prompts
@@ -105,7 +111,8 @@ impl Prepared {
                 .iter()
                 .map(|agent| inline(&agent.prompt))
                 .collect::<Result<Vec<_>, String>>()?,
-            Kind::Act(_) => Vec::new(),
+            Kind::Plan(plan) if !plan.text.trim().is_empty() => vec![Some(parse(&plan.text)?)],
+            Kind::Plan(_) | Kind::Act(_) => Vec::new(),
         };
         let brief = match &reading.kind {
             Kind::Spawn(spawn) if !spawn.brief.trim().is_empty() => Some(parse(&spawn.brief)?),
@@ -121,6 +128,15 @@ impl Prepared {
             && !run.result.is_empty()
         {
             answers.push(parse(&run.result)?);
+        }
+        if let Kind::Plan(Plan {
+            answer: Some(PlanAnswer::KeptPlanning(feedback)),
+            ..
+        }) = &reading.kind
+            && !feedback.is_empty()
+        {
+            // Written in a box several lines tall, so each line stays one.
+            answers.push(parse(&feedback.replace('\n', "  \n"))?);
         }
         let mut prepared = Self {
             reading,
@@ -207,7 +223,7 @@ impl Coordinated {
     pub(super) fn from_prepared(mut prepared: Prepared) -> Self {
         let documents = std::mem::take(&mut prepared.documents)
             .into_iter()
-            .map(prose_document::Document::new)
+            .map(|data| prose_document::Document::new(data, preparation::retire_document))
             .collect();
         Self {
             prepared: Some(prepared),
@@ -263,6 +279,7 @@ impl Coordinated {
                     .collect();
                 (!prompts.is_empty()).then(|| prompts.join("\n\n"))
             }
+            Kind::Plan(plan) => (!plan.text.trim().is_empty()).then(|| plan.text.clone()),
             Kind::Act(_) => None,
         }
     }
@@ -272,6 +289,7 @@ impl Coordinated {
         Some(match &self.reading.kind {
             Kind::Message(_) => Icon::Send,
             Kind::Spawn(_) => Icon::Agent,
+            Kind::Plan(_) => Icon::List,
             Kind::Act(Act::Inbox { .. }) => Icon::Chat,
             Kind::Act(Act::Linear { .. }) => Icon::Comment,
             Kind::Act(Act::Sessions | Act::Whoami | Act::Agents) => Icon::Users,
@@ -300,6 +318,8 @@ impl Coordinated {
                 }
                 .unwrap_or_else(|| started(spawn)),
             ),
+            // The plan's title is the row's name; a summary needs only this.
+            Kind::Plan(_) => (PLAN_VERB, String::new()),
             Kind::Act(act) => match act {
                 Act::Sessions => ("Listed", "live sessions".into()),
                 Act::Whoami => ("Looked up", "this session".into()),
@@ -354,6 +374,34 @@ impl Coordinated {
         } else {
             format!("{verb} {label}")
         }
+    }
+}
+
+const PLAN_VERB: &str = "Proposed a plan";
+
+/// How an answered plan stands, as its row's status, given how its call
+/// `status` was reported with `output`.
+fn plan_state(plan: &Plan, status: ToolStatus, output: &str) -> RowStatus {
+    use disclosure::Mark;
+    match (&plan.answer, status) {
+        (Some(PlanAnswer::Approved(Some(how))), _) => {
+            RowStatus::plain(format!("Approved, {how}")).marked(Mark::Finished)
+        }
+        // A call answered before its result was settled reads as Claude
+        // reported it: it ran, so the plan was approved.
+        (Some(PlanAnswer::Approved(None)), _) | (None, ToolStatus::Succeeded) => {
+            RowStatus::plain("Approved").marked(Mark::Finished)
+        }
+        (Some(PlanAnswer::KeptPlanning(_)), _) => RowStatus::plain("Kept planning"),
+        (None, ToolStatus::Running) => {
+            let plan = crate::sidebar::AttentionState::Plan;
+            RowStatus::warning(plan.look().label).marked(Mark::Waiting(plan))
+        }
+        (None, ToolStatus::Failed | ToolStatus::Denied) => RowStatus {
+            detail: Some(last_line(output).to_owned()).filter(|line| !line.is_empty()),
+            ..RowStatus::error("Failed")
+        },
+        (None, _) => RowStatus::plain("Not answered").marked(Mark::Stopped),
     }
 }
 
@@ -515,11 +563,9 @@ pub(super) struct MessageRun {
     shared: bool,
     state: RowStatus,
     /// Whom each message went to and how it stands, for the tooltip.
-    each: Vec<String>,
+    each: Vec<(String, RowStatus)>,
     /// The whole of the words they share, for the tooltip and to copy.
     full: Option<String>,
-    /// The first message, whose words copying takes when they share them.
-    first: String,
 }
 
 /// One agent a run of messages went to: every name a send to it went by,
@@ -595,7 +641,6 @@ impl MessageRun {
         let mut agents: Vec<Agent> = Vec::new();
         let mut states = Vec::new();
         let mut each = Vec::new();
-        let mut first = None;
         // How many agents the messages reached between them, and whether
         // one went to every teammate, which is more than this can count.
         let (mut reached, mut everyone) = (0, false);
@@ -604,14 +649,9 @@ impl MessageRun {
             let Kind::Message(message) = &reading.kind else {
                 return None;
             };
-            first.get_or_insert_with(|| item.id.clone());
             let (status, output) = reported(item, coordinated);
             let state = message_state(reading, message, status, output);
-            each.push(tip_line(&format!(
-                "{}: {}",
-                recipient(message, reading, listed).plain(),
-                state.reason()
-            )));
+            each.push((recipient(message, reading, listed).plain(), state.clone()));
             states.push(state);
             // Compared whole, as the agent wrote them: messages that open
             // alike and differ further on are not one message.
@@ -695,22 +735,27 @@ impl MessageRun {
             state: rollup(states),
             each,
             full,
-            first: first?,
         })
     }
 
     /// The tooltip: whom each message went to and how it stands, then the
     /// words they share.
-    pub(super) fn tip(&self) -> String {
+    pub(super) fn tip(&self) -> crate::interaction::RichTip<'static> {
         const LISTED: usize = 12;
-        let mut tip = vec![format!("{} {}", self.verb, self.count)];
-        let mut each = self.each.iter().take(LISTED).cloned().collect::<Vec<_>>();
+        let mut tip = crate::interaction::RichTip::new(format!("{} {}", self.verb, self.count))
+            .rows(
+                self.each
+                    .iter()
+                    .take(LISTED)
+                    .map(|(to, state)| state.tip_row(tip_label(to))),
+            );
         if self.each.len() > LISTED {
-            each.push(format!("and {} more", self.each.len() - LISTED));
+            tip = tip.note(format!("and {} more", self.each.len() - LISTED));
         }
-        tip.push(each.join("\n"));
-        tip.extend(self.full.as_deref().map(bounded));
-        tip.join("\n\n")
+        if let Some(full) = &self.full {
+            tip = tip.note_in(bounded(full), crate::interaction::TipTone::Primary);
+        }
+        tip
     }
 
     /// The row as one line of plain text.
@@ -823,6 +868,10 @@ fn message_state(
 fn arrival(arrival: Arrival) -> &'static str {
     match arrival {
         Arrival::WhenIdle => "Arrives when they are idle",
+        Arrival::Steered => "Went into the turn they are working on",
+        Arrival::Prompted => "Started their next turn",
+        Arrival::NextStep => "Handed to them; arrives at their next step",
+        Arrival::Handed => "Handed to them; not yet confirmed",
         Arrival::Inbox => "Left in their inbox",
         Arrival::NextSession => "Held for their next session",
         Arrival::User => "Left in your inbox",
@@ -832,6 +881,7 @@ fn arrival(arrival: Arrival) -> &'static str {
         Arrival::NoSlot => "Waits for a free agent slot",
         Arrival::Ended => "Ran for them; the run ended",
         Arrival::Unknown => "Run ended; may not have arrived",
+        Arrival::Read => "Read from their inbox; the run may not have taken it",
     }
 }
 
@@ -845,10 +895,16 @@ fn received(arrival_of: Arrival) -> RowStatus {
             | Arrival::Queued
             | Arrival::Behind
             | Arrival::NoSlot => RowStatus::plain("Queued"),
+            // Their agent has it, and takes it at once or soon.
+            Arrival::NextStep | Arrival::Handed => RowStatus::plain("Handed over"),
             // A run that ended had the message all the same.
-            Arrival::Inbox | Arrival::User | Arrival::Started | Arrival::Ended => {
-                RowStatus::plain("Delivered").marked(disclosure::Mark::Finished)
-            }
+            Arrival::Steered
+            | Arrival::Prompted
+            | Arrival::Inbox
+            | Arrival::User
+            | Arrival::Started
+            | Arrival::Ended
+            | Arrival::Read => RowStatus::plain("Delivered").marked(disclosure::Mark::Finished),
             Arrival::Unknown => RowStatus::warning("Not confirmed"),
         }
     }
@@ -1049,15 +1105,16 @@ fn plain(markdown: &str) -> String {
     text.trim().to_owned()
 }
 
-/// `text` as one line of a tooltip's list, cut where it runs long.
-fn tip_line(text: &str) -> String {
-    const CHARS: usize = 160;
-    let mut line = one_line_of(text);
-    if let Some((end, _)) = line.char_indices().nth(CHARS) {
-        line.truncate(end);
-        line = format!("{}…", line.trim_end());
+/// `text` as a tooltip row's label, which keeps to one line: cut shorter
+/// than a line of a list, so the value beside it stays in the tip.
+fn tip_label(text: &str) -> String {
+    const CHARS: usize = 40;
+    let mut label = one_line_of(text);
+    if let Some((end, _)) = label.char_indices().nth(CHARS) {
+        label.truncate(end);
+        label = format!("{}…", label.trim_end());
     }
-    line
+    label
 }
 
 /// `text` bounded for a tooltip, which wraps at its own width.
@@ -1102,6 +1159,9 @@ impl Plain {
                     .iter()
                     .map(|agent| inline(&agent.prompt))
                     .collect(),
+                // The row names the plan by its title, so what it says
+                // follows it without the title again.
+                Kind::Plan(plan) => vec![plain(&plan.untitled())],
                 Kind::Act(_) => Vec::new(),
             },
             answers: reading
@@ -1213,7 +1273,7 @@ impl Row {
     /// What the tooltip and a screen reader give whole: the agent's whole
     /// name where the row cut it, the outcome's reason, what pressing does
     /// where it opens no agent, and then the message or prompt.
-    fn described(&self) -> (String, String) {
+    fn described(&self) -> (crate::interaction::RichTip<'static>, String) {
         // A warning or a failure names itself, as a narrow row keeps only
         // its mark; a plain state is either drawn or the working dot.
         let reason = match (self.state.tone, self.state.detail.as_deref()) {
@@ -1232,17 +1292,20 @@ impl Row {
         };
         // The row fades its name where the pane runs short, so the tooltip
         // names it whole.
-        let mut tip = vec![if matches!(&self.open, Some(Action::OpenAgent(_))) {
-            format!("Open {}", self.label)
-        } else {
-            format!("{} {}", self.verb, self.label)
-        }];
-        tip.extend(reason);
+        let mut tip =
+            crate::interaction::RichTip::new(if matches!(&self.open, Some(Action::OpenAgent(_))) {
+                format!("Open {}", self.label)
+            } else {
+                format!("{} {}", self.verb, self.label)
+            });
+        if let Some(reason) = reason {
+            tip = tip.note_in(reason, self.state.tip_tone());
+        }
         if self.open.is_none() {
-            tip.push(pressing.to_owned());
+            tip = tip.note(pressing);
         }
         if !self.full.is_empty() {
-            tip.push(bounded(&self.full));
+            tip = tip.note_in(bounded(&self.full), crate::interaction::TipTone::Primary);
         }
         let name = [
             format!("{} {}", self.verb, self.label),
@@ -1263,7 +1326,7 @@ impl Row {
         .filter(|part| !part.trim().is_empty())
         .collect::<Vec<_>>()
         .join(" · ");
-        (tip.join("\n\n"), name)
+        (tip, name)
     }
 }
 
@@ -1343,17 +1406,36 @@ impl RowStatus {
     fn error(text: impl Into<Cow<'static, str>>) -> Self {
         Self::with(text, Tone::Error, false)
     }
-    /// The state in words with its reason, as a tooltip lists it.
-    fn reason(&self) -> String {
-        match self
+    /// The state as a tooltip row under `label`: its words as the value, in
+    /// its tone, and its reason after them.
+    fn tip_row(&self, label: String) -> crate::interaction::TipRow<'static> {
+        let detail = self
             .detail
             .as_deref()
-            .filter(|detail| !detail.trim().is_empty())
-        {
-            // "Queued for its next step" says "Queued" already.
-            Some(detail) if detail.contains(&*self.text) => detail.to_owned(),
-            Some(detail) => format!("{}: {detail}", self.text),
-            None => self.text.to_string(),
+            .map(str::trim)
+            .filter(|detail| !detail.is_empty())
+            // "Queued for its next step" goes on from "Queued".
+            .map(|detail| {
+                detail
+                    .strip_prefix(&*self.text)
+                    .map_or(detail, str::trim_start)
+                    .to_owned()
+            })
+            .filter(|detail| !detail.is_empty());
+        let row =
+            crate::interaction::TipRow::new(label, self.text.to_string()).detail_maybe(detail);
+        match self.tone {
+            Tone::Plain => row,
+            Tone::Warning | Tone::Error => row.warning(),
+        }
+    }
+
+    /// The state's tone in a tooltip's note.
+    fn tip_tone(&self) -> crate::interaction::TipTone {
+        match self.tone {
+            Tone::Plain => crate::interaction::TipTone::Secondary,
+            Tone::Warning => crate::interaction::TipTone::Warning,
+            Tone::Error => crate::interaction::TipTone::Error,
         }
     }
 }
@@ -1382,7 +1464,7 @@ fn run_status(run: &Run) -> RowStatus {
 #[derive(Clone, Copy, PartialEq, Eq)]
 struct RowCommand<'a> {
     target: Target,
-    id: &'a str,
+    row: &'a RowTarget,
     copy: bool,
 }
 
@@ -1390,11 +1472,10 @@ impl widget::menu::Action for RowCommand<'_> {
     type Message = Message;
 
     fn message(&self) -> Message {
-        let id = self.id.to_owned();
         action(if self.copy {
-            Action::Copy(self.target, id, CopyPart::Text)
+            Action::Copy(self.target, self.row.clone(), CopyPart::Text)
         } else {
-            Action::Toggle(self.target, id)
+            Action::Toggle(self.target, self.row.clone())
         })
     }
 }
@@ -1405,7 +1486,7 @@ impl widget::menu::Action for RowCommand<'_> {
 struct RunCommand<'a> {
     target: Target,
     key: &'a str,
-    first: &'a str,
+    first: &'a RowTarget,
     copy: bool,
 }
 
@@ -1414,7 +1495,7 @@ impl widget::menu::Action for RunCommand<'_> {
 
     fn message(&self) -> Message {
         action(if self.copy {
-            Action::Copy(self.target, self.first.to_owned(), CopyPart::Text)
+            Action::Copy(self.target, self.first.clone(), CopyPart::Text)
         } else {
             Action::ToggleTurn(self.target, self.key.to_owned())
         })
@@ -1547,6 +1628,9 @@ enum BackgroundState<'a> {
     Denied,
     Ended,
     Finished,
+    /// Known only from a listing: neither working here nor known to have
+    /// finished.
+    Unloaded(&'static str),
 }
 
 impl BackgroundState<'_> {
@@ -1561,6 +1645,7 @@ impl BackgroundState<'_> {
             Self::Denied => "Denied",
             Self::Ended => "Ended",
             Self::Finished => "Finished",
+            Self::Unloaded(caption) => caption,
         })
     }
 
@@ -1574,7 +1659,9 @@ impl BackgroundState<'_> {
         let caption = self.caption();
         match self {
             Self::Working => RowStatus::live(caption).quiet(),
-            Self::Waiting => RowStatus::warning(caption).quiet(),
+            Self::Waiting => RowStatus::warning(caption)
+                .marked(Mark::Waiting(crate::sidebar::AttentionState::Waiting))
+                .quiet(),
             Self::Failed => RowStatus::error(caption).quiet(),
             Self::OnBackgroundWork(work) => RowStatus {
                 quiet: work.is_none(),
@@ -1583,6 +1670,7 @@ impl BackgroundState<'_> {
             Self::Stopped | Self::Ended => RowStatus::plain(caption).marked(Mark::Stopped).quiet(),
             Self::Denied => RowStatus::plain(caption).marked(Mark::Denied).quiet(),
             Self::Finished => RowStatus::plain(caption).marked(Mark::Finished).quiet(),
+            Self::Unloaded(_) => RowStatus::plain(caption),
         }
     }
 }
@@ -1654,6 +1742,7 @@ impl Runtime {
         let row = match &coordinated.reading.kind {
             Kind::Message(message) => self.message_row(coordinated, message, status, output),
             Kind::Spawn(spawn) => self.spawn_row(coordinated, spawn, status, output),
+            Kind::Plan(plan) => Self::plan_row(coordinated, plan, status, output),
             Kind::Act(_) => return widget::Space::new().into(),
         };
         // The row keeps its place in the widget tree whether or not its tool
@@ -1747,6 +1836,40 @@ impl Runtime {
         }
     }
 
+    /// A plan, named by its title, with what was asked to change where the
+    /// person kept it planning. A plan with no title is named by the start
+    /// of what it says; beside a title, that start is cut to a letter or two
+    /// by how the plan was answered, and says nothing the title doesn't.
+    fn plan_row(coordinated: &Coordinated, plan: &Plan, status: ToolStatus, output: &str) -> Row {
+        let said = coordinated.plain.said.first().cloned().unwrap_or_default();
+        let preview = match &plan.answer {
+            Some(PlanAnswer::KeptPlanning(feedback)) if !feedback.is_empty() => {
+                one_line_of(&plain(feedback))
+            }
+            _ if plan.title.is_empty() => one_line_of(&said),
+            _ => String::new(),
+        };
+        Row {
+            glyph: Icon::List,
+            verb: PLAN_VERB,
+            label: plan.title.clone(),
+            shown: Self::short_description(&plan.title, LABEL_CHARS),
+            tag: String::new(),
+            preview,
+            agent_type: None,
+            full: said.trim().to_owned(),
+            state: plan_state(plan, status, output),
+            elapsed: None,
+            open: None,
+            several: false,
+            copy: if plan.text.trim().is_empty() {
+                "Copy tool call"
+            } else {
+                "Copy plan"
+            },
+        }
+    }
+
     fn spawn_row(
         &self,
         coordinated: &Coordinated,
@@ -1768,8 +1891,22 @@ impl Runtime {
                 agent.and_then(|agent| agent.prompt.inline()),
             )
         });
+        // An agent started without a name goes by its task, which can run
+        // far longer than a name; it is cut as a native agent's task is, so
+        // its destination still shows beside it.
+        let named_by_task = reading.cli
+            && spawn
+                .agents
+                .first()
+                .and_then(|agent| crate::names::normalize_card_name(&agent.name))
+                .is_none();
         let (label, (shown, tag)) = if let Some((label, _)) = &cli_label {
-            (label.clone(), (label.clone(), String::new()))
+            let shown = if named_by_task {
+                Self::short_description(label, LABEL_CHARS)
+            } else {
+                label.clone()
+            };
+            (label.clone(), (shown, String::new()))
         } else {
             match listed {
                 Some(agent) => (
@@ -1788,11 +1925,13 @@ impl Runtime {
             .then_some(reading.outcome.run.as_ref())
             .flatten()
             .and_then(|run| run.placed_in.as_ref());
-        let destination = placed.map(|placed| {
-            placed.title.as_ref().map_or_else(
-                || "in another channel".to_owned(),
-                |title| format!("in channel “{title}”"),
-            )
+        // A channel titled for the task the row already names the agent by
+        // is only another channel; naming it would repeat the task.
+        let destination = placed.map(|placed| match &placed.title {
+            Some(title) if !(named_by_task && *title == label) => {
+                format!("in channel “{title}”")
+            }
+            _ => "in another channel".to_owned(),
         });
         let mut agent_type = None;
         let mut preview = if let Some((_, task)) = &cli_label {
@@ -1825,14 +1964,24 @@ impl Runtime {
             let duplicate_task = placed
                 .and_then(|placed| placed.title.as_deref())
                 .is_some_and(|title| {
+                    // The channel was named for the task, as a new one is, or
+                    // given the line the agent goes by or its whole first line.
                     spawn
                         .agents
                         .first()
                         .and_then(|agent| agent.prompt.inline())
-                        .and_then(|task| task.trim().lines().next())
-                        .and_then(crate::names::normalize_card_name)
-                        .as_deref()
-                        == Some(title)
+                        .is_some_and(|task| {
+                            crate::workspace_model::channel_title_from_prompt(task).as_deref()
+                                == Some(title)
+                                || crate::agent_execution::task_line(task).as_deref() == Some(title)
+                                || task
+                                    .trim()
+                                    .lines()
+                                    .next()
+                                    .and_then(crate::names::normalize_card_name)
+                                    .as_deref()
+                                    == Some(title)
+                        })
                 });
             preview = if preview.is_empty() || duplicate_task {
                 destination.clone()
@@ -1971,7 +2120,7 @@ impl Runtime {
             .unwrap_or_else(|| disclosure::item_duration_ms(item, self.source_now_ms()))
             .and_then(disclosure::shown_duration);
         let content = row_content(row.glyph, words, &row.state, elapsed);
-        let open_tool = self.item_expanded(&item.id);
+        let open_tool = self.row_expanded(item);
         // The detail holds what was said and reported in full, then the
         // command or tool call that carried it.
         let source = if open_tool {
@@ -1979,11 +2128,12 @@ impl Runtime {
         } else {
             "Show details"
         };
-        let (target, id, copy) = (self.target, item.id.clone(), row.copy);
+        let owner = self.row_target(item);
+        let (target, menu_owner, copy) = (self.target, owner.clone(), row.copy);
         let menu = move || {
             let command = |copy| RowCommand {
                 target,
-                id: &id,
+                row: &menu_owner,
                 copy,
             };
             widget::menu::items(
@@ -1994,13 +2144,8 @@ impl Runtime {
                 ],
             )
         };
-        let tipped = |content: Element<'static, Message>| {
-            if tip.is_empty() {
-                content
-            } else {
-                crate::interaction::tooltip(content, tip.clone())
-            }
-        };
+        let tipped =
+            |content: Element<'static, Message>| crate::interaction::tooltip(content, tip.clone());
         // Every row keeps room for the open arrow at its trailing edge, so
         // the statuses end in line whether or not a row opens.
         let padding = iced::Padding {
@@ -2014,7 +2159,7 @@ impl Runtime {
         let opens = row.open.is_some();
         let pressed = row
             .open
-            .unwrap_or_else(|| Action::Toggle(self.target, item.id.clone()));
+            .unwrap_or_else(|| Action::Toggle(self.target, self.row_target(item)));
         let mut button = widget::button::custom(content)
             .name(name)
             .class(crate::ui_controls::control_style(false, None))
@@ -2048,7 +2193,7 @@ impl Runtime {
         } else {
             tipped(button)
         };
-        crate::interaction::context_menu_lazy(row, menu)
+        crate::ui_controls::owned(owner, crate::interaction::context_menu_lazy(row, menu))
     }
 
     /// The row a group of messages folds into: how many went to whom, the
@@ -2069,7 +2214,10 @@ impl Runtime {
             .iter()
             .map(|placed| {
                 let item = items.get(placed.index)?;
-                Some((&**item, cache.get(&item.id)?.coordination.as_deref()?))
+                Some((
+                    &**item,
+                    cache.get(self.cache_key(item))?.coordination.as_deref()?,
+                ))
             })
             .collect::<Option<Vec<_>>>()?;
         let run = MessageRun::of(sent, &|id| self.listed_agent_name(id))?;
@@ -2114,8 +2262,8 @@ impl Runtime {
         let row = crate::interaction::tooltip(button, run.tip());
         // As each message's row does: copy the words they share, and show
         // or hide the messages.
-        let (target, key, first, shared) =
-            (self.target, turn.key.clone(), run.first, run.full.is_some());
+        let first = self.row_target(items.get(turn.steps.first()?.index)?);
+        let (target, key, shared) = (self.target, turn.key.clone(), run.full.is_some());
         let shows = if open {
             "Hide messages"
         } else {
@@ -2151,12 +2299,12 @@ impl Runtime {
         if spawn.waits || coordinated.reading.cli {
             return None;
         }
-        let agents: Vec<&chat::Subagent> = self
+        let (agents, unloaded): (Vec<&chat::Subagent>, Vec<_>) = self
             .listed_subagents(coordinated)
-            .filter(|agent| !agent.last_seen_running())
-            .collect();
+            .partition(|agent| agent.unloaded().is_none());
+        let unloaded = unloaded.first().and_then(|agent| agent.unloaded());
         let any = |wanted: ToolStatus| agents.iter().any(|agent| agent.status == wanted);
-        if agents.is_empty() {
+        if agents.is_empty() && unloaded.is_none() {
             None
         } else if agents
             .iter()
@@ -2184,6 +2332,8 @@ impl Runtime {
             Some(BackgroundState::Denied)
         } else if any(ToolStatus::Ended) {
             Some(BackgroundState::Ended)
+        } else if let Some(unloaded) = unloaded {
+            Some(BackgroundState::Unloaded(unloaded))
         } else {
             Some(BackgroundState::Finished)
         }
@@ -2249,6 +2399,41 @@ impl Runtime {
                     ));
                 }
             }
+            Kind::Plan(plan) => {
+                match coordinated.prompts.first().and_then(Option::as_ref) {
+                    Some(content) => rows.push(self.folded_markdown(
+                        item,
+                        cached,
+                        "plan",
+                        content,
+                        "Show full plan",
+                        settings,
+                        transcript_surface,
+                    )),
+                    None => rows.push(
+                        design::caption(if item.content.status() == Some(ToolStatus::Running) {
+                            "The plan waits for your answer at the end of the conversation."
+                        } else {
+                            "The plan wasn't kept with this conversation."
+                        })
+                        .class(cosmic::theme::Text::Custom(design::muted_text))
+                        .into(),
+                    ),
+                }
+                if let Some(PlanAnswer::KeptPlanning(feedback)) = &plan.answer
+                    && !feedback.is_empty()
+                    && let Some(feedback) = coordinated.answers.last()
+                {
+                    rows.push(self.answer_block(
+                        item,
+                        cached,
+                        "feedback",
+                        "What should change".to_owned(),
+                        feedback,
+                        settings,
+                    ));
+                }
+            }
             Kind::Act(_) => {}
         }
         rows.extend(self.arrived(item, cached, coordinated, "From", settings));
@@ -2309,8 +2494,7 @@ impl Runtime {
         settings: markdown::Settings,
         surface: fn(&cosmic::Theme) -> iced::Color,
     ) -> Element<'static, Message> {
-        let key = format!("{}#{part}", item.id);
-        let open = self.part_unfolded(&key);
+        let open = self.row_part_unfolded(item, part);
         let label = if open { "Show less" } else { unfold }.to_owned();
         let toggle = disclosure::row(
             label.clone(),
@@ -2319,7 +2503,11 @@ impl Runtime {
             None,
             None,
             Some(open),
-            Some(Action::Unfold(self.target, key)),
+            Some(Action::Unfold(
+                self.target,
+                self.row_target(item),
+                part.to_owned(),
+            )),
         );
         fold::fold(
             prose::content_view(cached, content, settings, self.target, self.find.as_deref()),
@@ -2471,6 +2659,7 @@ mod identity_tests {
             assert_eq!(default.preview, "");
             assert_eq!(default.agent_type.as_ref().unwrap().drawn(), None);
             let (tip, name) = default.described();
+            let tip = tip.plain();
             assert!(tip.contains("general-purpose"), "{tip}");
             assert!(name.contains("general-purpose"), "{name}");
         }
@@ -2492,52 +2681,86 @@ mod identity_tests {
         let long_task = "Review the deployment carefully. ".repeat(7);
         let long_destination = format!("in channel “{}”", long_task.trim());
         let oversized_task = "x".repeat(TIP_CHARS + 100);
-        let oversized_preview = format!("in channel “Release” · {}…", "x".repeat(160));
-        for (placed, title, task, expected) in [
+        // A task is previewed as a conversation title would be.
+        let oversized_preview = format!("in channel “Release” · {}…", "x".repeat(79));
+        for (name, placed, title, task, expected) in [
             (
+                name,
                 true,
                 Some("Release"),
                 "Review deployment",
                 "in channel “Release” · Review deployment",
             ),
             (
+                name,
                 true,
                 Some("Review the cards"),
                 "Review the cards",
                 "in channel “Review the cards”",
             ),
             (
+                name,
                 true,
                 Some("Review the cards"),
                 "Review  the cards",
                 "in channel “Review the cards”",
             ),
             (
+                name,
                 true,
                 Some("Review the cards"),
                 "\n Review the cards \nKeep the details",
                 "in channel “Review the cards”",
             ),
-            (true, Some("Release"), "", "in channel “Release”"),
+            (name, true, Some("Release"), "", "in channel “Release”"),
             (
+                name,
                 true,
                 None,
                 "Review deployment",
                 "in another channel · Review deployment",
             ),
-            (false, None, "Review deployment", "Review deployment"),
+            (name, false, None, "Review deployment", "Review deployment"),
             (
+                name,
                 true,
                 Some(long_task.trim()),
                 long_task.as_str(),
                 long_destination.as_str(),
             ),
             (
+                name,
                 true,
                 Some("Release"),
                 oversized_task.as_str(),
                 oversized_preview.as_str(),
             ),
+            // An agent started without a name goes by its task, so a
+            // channel titled for that task is only another channel.
+            (
+                "",
+                true,
+                Some("Review the cards"),
+                "Review the cards\nKeep the details",
+                "in another channel",
+            ),
+            (
+                "",
+                true,
+                Some("Release"),
+                "Review deployment",
+                "in channel “Release”",
+            ),
+            ("", true, None, "Review deployment", "in another channel"),
+            // A long task is cut as the name, so the destination still shows.
+            (
+                "",
+                true,
+                Some("Release"),
+                long_task.as_str(),
+                "in channel “Release”",
+            ),
+            ("", false, None, "Review deployment", ""),
         ] {
             let spawn = Spawn {
                 agents: vec![crate::chat::coordination::Delegate {
@@ -2566,17 +2789,20 @@ mod identity_tests {
             });
             let row = runtime.spawn_row(&reading, &spawn, ToolStatus::Succeeded, "");
             assert_eq!(row.verb, "Started");
-            assert_eq!(row.shown, name, "the name stays whole in either layout");
+            if name.is_empty() {
+                let task = crate::agent_execution::task_line(task).unwrap();
+                assert_eq!(row.shown, Runtime::short_description(&task, LABEL_CHARS));
+            } else {
+                assert_eq!(row.shown, name, "the name stays whole in either layout");
+            }
             assert_eq!(row.preview, expected);
             assert_eq!(row.state.text, "Launch accepted");
             let (tip, accessible) = row.described();
+            let tip = tip.plain();
             assert!(accessible.contains(expected));
             if placed {
-                let destination = title.map_or_else(
-                    || "in another channel".to_owned(),
-                    |title| format!("in channel “{title}”"),
-                );
-                assert!(tip.contains(&destination));
+                let destination = expected.split(" · ").next().unwrap();
+                assert!(tip.contains(destination), "{tip}");
             }
         }
     }
@@ -2648,6 +2874,7 @@ mod identity_tests {
         assert_eq!(kind.name, "general-purpose");
         assert_eq!(kind.drawn(), None);
         let (tip, name) = started.described();
+        let tip = tip.plain();
         assert!(tip.contains("general-purpose"), "{tip}");
         assert!(name.ends_with(" · general-purpose"), "{name}");
         assert_eq!(started.state.text, "Waiting on scripts/restart-check");
@@ -2713,6 +2940,21 @@ mod identity_tests {
         assert_eq!(row(&runtime).state.text, "Waiting on background work");
         // Work it does not name is told by the mark alone.
         assert_eq!(row(&runtime).state.trailing(None).detail, None);
+        // Known only from a listing, it is neither working nor finished.
+        for (status, detail) in [
+            (ToolStatus::Running, chat::UNLOADED_CHILD_RUNNING),
+            (ToolStatus::Succeeded, chat::UNLOADED_CHILD),
+        ] {
+            let agent = &mut std::sync::Arc::make_mut(&mut runtime.snapshot).subagents[0];
+            agent.status = status;
+            agent.detail = detail.into();
+            observe(&mut runtime);
+            assert_eq!(row(&runtime).state.text, detail);
+            assert_eq!(row(&runtime).state.trailing(None).mark, None);
+        }
+        std::sync::Arc::make_mut(&mut runtime.snapshot).subagents[0]
+            .detail
+            .clear();
         // Settled, it names no work.
         std::sync::Arc::make_mut(&mut runtime.snapshot).subagents[0].status = ToolStatus::Succeeded;
         observe(&mut runtime);
@@ -2803,6 +3045,73 @@ mod identity_tests {
         Coordinated::new(chat::coordination::recognize(&item, Provider::Claude).unwrap())
     }
 
+    /// An answered plan is one row named by its title, saying how it was
+    /// answered, which opens to the plan and what was asked to change rather
+    /// than the call: keeping it planning is no failure.
+    #[test]
+    fn an_answered_plan_reads_as_its_title_and_answer() {
+        let plan = "# Retry failed uploads\n\nThe worker gives up after one error.\n\n1. Retry";
+        let row = |output: &str, status: ToolStatus| {
+            let step = claude_step("ExitPlanMode", serde_json::json!({ "plan": plan }), output);
+            let Kind::Plan(reading) = &step.reading.kind else {
+                panic!("{:?}", step.reading.kind);
+            };
+            assert!(step.is_card() && !step.reading.involves_agents());
+            assert_eq!(step.glyph(), Some(Icon::List));
+            assert_eq!(step.summary(), "Proposed a plan");
+            assert_eq!(step.copy_text().as_deref(), Some(plan));
+            Runtime::plan_row(&step, reading, status, output)
+        };
+        let approved = row("Approved · auto-accept edits", ToolStatus::Succeeded);
+        assert_eq!(
+            (
+                approved.verb,
+                approved.label.as_str(),
+                approved.preview.as_str()
+            ),
+            ("Proposed a plan", "Retry failed uploads", "")
+        );
+        assert!(
+            approved
+                .full
+                .starts_with("The worker gives up after one error."),
+            "the tooltip gives what it says: {}",
+            approved.full
+        );
+        assert_eq!(approved.state.text, "Approved, auto-accept edits");
+        assert_eq!(approved.state.tone, Tone::Plain);
+        assert!(approved.open.is_none(), "pressing it shows the plan");
+        assert_eq!(approved.copy, "Copy plan");
+
+        let kept = row("Kept planning\n\nSmaller steps", ToolStatus::Succeeded);
+        assert_eq!(kept.state.text, "Kept planning");
+        assert_eq!(kept.state.tone, Tone::Plain, "no failure");
+        assert_eq!(kept.preview, "Smaller steps", "what was asked to change");
+
+        let waiting = row("", ToolStatus::Running);
+        assert_eq!(waiting.state.text, "Waiting for you to review a plan");
+        assert_eq!(
+            row("[Request interrupted by user]", ToolStatus::Stopped)
+                .state
+                .text,
+            "Not answered"
+        );
+        let failed = row("You are not in plan mode.", ToolStatus::Failed);
+        assert_eq!(failed.state.tone, Tone::Error);
+        assert_eq!(
+            failed.state.detail.as_deref(),
+            Some("You are not in plan mode.")
+        );
+
+        // The plan and what was asked are prepared to draw, folded.
+        let step = claude_step(
+            "ExitPlanMode",
+            serde_json::json!({ "plan": plan }),
+            "Kept planning\n\nSmaller steps",
+        );
+        assert_eq!(step.contents().count(), 2);
+    }
+
     /// An agent Claude refused to start, past its limit of agents at once,
     /// says so where it was asked for, and pressing it shows why; one that
     /// worked before it failed is still an agent to open.
@@ -2848,6 +3157,7 @@ mod identity_tests {
             }];
             let row = runtime.spawn_row(&step, spawn, ToolStatus::Failed, refusal);
             let (tip, accessible) = row.described();
+            let tip = tip.plain();
             assert!(tip.contains(refusal), "{worked}: {tip}");
             assert!(accessible.contains(refusal), "{worked}: {accessible}");
             if worked {
@@ -2857,7 +3167,7 @@ mod identity_tests {
                 assert_eq!(row.state.trailing(None), disclosure::Trailing::default());
                 // The tooltip names the agent whole, then how it stands.
                 assert!(
-                    tip.starts_with(&format!("Started {}\n\nFailed: {refusal}", row.label)),
+                    tip.starts_with(&format!("Started {}\nFailed: {refusal}", row.label)),
                     "{tip}"
                 );
                 assert!(row.open.is_some(), "its transcript opens");
@@ -2871,7 +3181,7 @@ mod identity_tests {
                 // A state with no words gives its bare reason, not ": reason",
                 // after what could not start.
                 assert!(
-                    tip.starts_with(&format!("Couldn't start {}\n\n{refusal}", row.label)),
+                    tip.starts_with(&format!("Couldn't start {}\n{refusal}", row.label)),
                     "{tip}"
                 );
             }
@@ -3162,7 +3472,7 @@ mod identity_tests {
         for waiting in [Arrival::Queued, Arrival::Behind, Arrival::NoSlot] {
             assert_eq!(word(waiting), ("Queued".to_owned(), false));
         }
-        for given in [Arrival::Started, Arrival::Ended] {
+        for given in [Arrival::Started, Arrival::Ended, Arrival::Read] {
             assert_eq!(word(given), ("Delivered".to_owned(), false));
         }
         assert_eq!(word(Arrival::Unknown), ("Not confirmed".to_owned(), true));
@@ -3170,6 +3480,16 @@ mod identity_tests {
             received(Arrival::Unknown).detail.as_deref(),
             Some(arrival(Arrival::Unknown))
         );
+    }
+
+    #[test]
+    fn a_message_a_conversation_already_received_reads_as_delivered_with_how() {
+        for given in [Arrival::Steered, Arrival::Prompted] {
+            let status = received(given);
+            assert_eq!(status.text, "Delivered");
+            assert_eq!(status.detail.as_deref(), Some(arrival(given)));
+        }
+        assert_eq!(received(Arrival::WhenIdle).text, "Queued");
     }
 
     #[test]
@@ -3269,9 +3589,10 @@ mod identity_tests {
             RowStatus::plain("Queued"),
         );
         let (tip, name) = opens.described();
+        let tip = tip.plain();
         assert_eq!(
             tip,
-            format!("Message to {long}\n\nThe repo is now at /srv/repos/t3code.")
+            format!("Message to {long}\nThe repo is now at /srv/repos/t3code.")
         );
         assert_eq!(
             name,
@@ -3286,9 +3607,10 @@ mod identity_tests {
             RowStatus::plain("Queued"),
         )
         .described();
+        let tip = tip.plain();
         assert_eq!(
             tip,
-            "Message to reviewer\n\nThe repo is now at /srv/repos/t3code."
+            "Message to reviewer\nThe repo is now at /srv/repos/t3code."
         );
 
         // A row with no agent to open says so, after the outcome's reason.
@@ -3297,11 +3619,12 @@ mod identity_tests {
             ..RowStatus::error("Not sent")
         };
         let (tip, name) = row("release-notes", "release-notes", None, refused()).described();
+        let tip = tip.plain();
         assert_eq!(
             tip,
             format!(
-                "Message to release-notes\n\n\
-                 Not sent: No agent named 'release-notes' is reachable.\n\n{OPENS_DETAIL}\n\n\
+                "Message to release-notes\n\
+                 Not sent: No agent named 'release-notes' is reachable.\n{OPENS_DETAIL}\n\
                  The repo is now at /srv/repos/t3code."
             )
         );
@@ -3322,7 +3645,13 @@ mod identity_tests {
                 RowStatus::plain("Delivered"),
             )
         };
-        assert!(several.described().0.contains(OPENS_DETAIL_OF_SEVERAL));
+        assert!(
+            several
+                .described()
+                .0
+                .plain()
+                .contains(OPENS_DETAIL_OF_SEVERAL)
+        );
     }
 
     /// A row names an agent as its tab does, so two whose tasks a tab cuts

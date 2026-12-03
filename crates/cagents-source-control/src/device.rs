@@ -1,0 +1,126 @@
+//! Answers a window's Git request on the worktree's device.
+
+#[cfg(test)]
+mod tests;
+
+use super::{CancellationToken, RepositoryRequest, RepositoryService, run};
+use cagents::device_service::{MAX_DEVICE_IMAGE_BYTES, Reply, mutation_lock};
+use cagents::fs_safety;
+use std::path::PathBuf;
+
+pub fn execute(request: String) -> Result<Reply, String> {
+    serde_json::from_str(&request)
+        .map_err(|error| format!("The device could not read this request: {error}"))
+        .and_then(repository)
+        .map(Reply::Repository)
+}
+
+/// The largest diff side a device sends. Two of them, escaped as JSON, stay
+/// well inside one IPC frame; a larger side is reported as too large to show,
+/// as one past the service's own limit is.
+const MAX_REMOTE_DIFF_SIDE_BYTES: u64 = 2 * 1024 * 1024;
+
+fn select_repository_worktree(request: &mut RepositoryRequest) -> Result<PathBuf, String> {
+    let requested = request.worktree();
+    let worktree = std::fs::canonicalize(requested).map_err(|error| {
+        if matches!(
+            error.kind(),
+            std::io::ErrorKind::NotFound | std::io::ErrorKind::NotADirectory
+        ) {
+            format!(
+                "The device checkout could not be found at {}. Open an existing checkout to see its changes.",
+                requested.display()
+            )
+        } else {
+            format!("Couldn't read the device checkout at {}: {error}", requested.display())
+        }
+    })?;
+    request.use_selected_worktree(&worktree);
+    Ok(worktree)
+}
+
+/// Answers a device window's source-control request, as JSON text.
+fn repository(mut request: RepositoryRequest) -> Result<String, String> {
+    let worktree = select_repository_worktree(&mut request)?;
+    // A change waits for any other change to the same worktree, from this
+    // window or another, as Device files' Git operations do.
+    let too_large = match &request {
+        RepositoryRequest::Snapshot { .. } => {
+            "There are too many changes to send from the device. Collapse Untracked, or run git status in a terminal on the device."
+        }
+        RepositoryRequest::Diff(_) => {
+            "This comparison is too large to send from the device. Open the file on the device instead."
+        }
+        _ => {
+            "The device's answer is too large to send. Run git in a terminal on the device instead."
+        }
+    };
+    let selected = request
+        .mutates()
+        .then(|| fs_safety::Root::open(&worktree))
+        .transpose()
+        .map_err(|error| error.to_string())?;
+    let lock = selected.as_ref().map(|_| mutation_lock(worktree));
+    let _guard = lock
+        .as_ref()
+        .map(|lock| lock.lock().unwrap_or_else(|poison| poison.into_inner()));
+    if let Some(selected) = &selected {
+        cagents::repository::check_checkout_location(selected)
+            .map_err(|error| error.to_string())?;
+    }
+    let cancellation = CancellationToken::new();
+    let reply = if matches!(&request, RepositoryRequest::Push(_)) {
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(45);
+        let service =
+            RepositoryService::new("git", std::sync::Arc::new(DevicePushExecutor { deadline }));
+        run(request, &service, selected.as_ref(), &cancellation)
+    } else {
+        run(
+            request,
+            &RepositoryService::system("git"),
+            selected.as_ref(),
+            &cancellation,
+        )
+    }
+    .map_err(|error| error.to_string())?
+    .bounded(MAX_REMOTE_DIFF_SIDE_BYTES);
+    let encoded = serde_json::to_string(&reply).map_err(|error| error.to_string())?;
+    if encoded.len() > MAX_DEVICE_IMAGE_BYTES {
+        return Err(too_large.into());
+    }
+    Ok(encoded)
+}
+
+/// Bound the device's mutation lock across the push and every reconciliation
+/// command, even those that deliberately use a fresh cancellation token.
+struct DevicePushExecutor {
+    deadline: std::time::Instant,
+}
+
+impl cagents::process::ProcessExecutor for DevicePushExecutor {
+    fn execute(
+        &self,
+        command: &cagents::process::CommandSpec,
+        cancellation: &cagents::process::CancellationToken,
+    ) -> Result<cagents::process::ProcessOutput, cagents::process::ProcessFailure> {
+        use cagents::process::{ProcessFailureKind, SystemProcessExecutor, process_failure};
+        let remaining = self
+            .deadline
+            .saturating_duration_since(std::time::Instant::now());
+        if remaining.is_zero() {
+            return Err(process_failure(
+                command,
+                ProcessFailureKind::TimedOut,
+                "the device push exceeded its time limit",
+                false,
+            ));
+        }
+        // Cap each command at 30 seconds to leave room for a follow-up
+        // check within the overall budget if the push times out.
+        let limit = remaining.min(std::time::Duration::from_secs(30));
+        let command = command
+            .clone()
+            .timeout(command.timeout.map_or(limit, |timeout| timeout.min(limit)));
+        SystemProcessExecutor.execute(&command, cancellation)
+    }
+}

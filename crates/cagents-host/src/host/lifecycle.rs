@@ -1,6 +1,7 @@
 //! Deadline-driven retirement. Cleanup and receipt reads run outside HostState.
 use super::model::Registry;
 use super::state::{Retirement, SharedHost};
+use crate::upgrade::handoff::UnattachedDisposition;
 use crate::{daemon::child_reaper, model::TerminalId, terminal::TerminalRetirement};
 use std::{
     collections::BTreeSet,
@@ -10,8 +11,8 @@ use std::{
 
 const EXITED_RETENTION: Duration = Duration::from_secs(10 * 60);
 // Match the existing five-second durable-notification retry cadence. Only an
-// uncertain or deferred expired pin census, or suspended child custody, arms
-// this deadline; it grants no cleanup.
+// uncertain or deferred pin census, lost native owner without a process
+// to watch, or suspended child custody arms this deadline.
 const RETENTION_RETRY: Duration = Duration::from_secs(5);
 
 pub(super) struct Lifecycle {
@@ -64,10 +65,16 @@ impl Lifecycle {
     pub(super) fn maintain(&mut self, host: &SharedHost, connected: bool) -> Option<Instant> {
         self.settlement_retry = None;
         self.settle_retirements(host);
+        #[cfg(target_os = "linux")]
+        self.settle_lost_native_owners(host);
         let retention = earliest(self.maintain_retention(host), self.settlement_retry);
-        let retention = earliest(retention, self.retry_suspended_custody(Instant::now()));
+        let deadline = earliest(retention, self.retry_suspended_custody(Instant::now()));
+        let deadline = earliest(
+            deadline,
+            crate::device_service::image_upload::expire_idle(Instant::now()),
+        );
         if !self.idle.enabled {
-            return retention;
+            return deadline;
         }
         let (candidate, gate, registry, evidence) = {
             let state = host.lock().unwrap_or_else(|p| p.into_inner());
@@ -85,7 +92,7 @@ impl Lifecycle {
             // Waiting for it would stop the accept loop, so look again soon
             // and keep the idle deadline.
             let Some(_admission) = gate.try_exclusive() else {
-                return earliest(retention, Some(now + RETENTION_RETRY));
+                return earliest(deadline, Some(now + RETENTION_RETRY));
             };
             let quiescent = registry.is_some_and(|registry| {
                 let registry = registry.lock().unwrap_or_else(|p| p.into_inner());
@@ -102,7 +109,12 @@ impl Lifecycle {
                             && saved.carried.is_empty()
                             && saved.chats.is_empty()
                     })
-                }) && store.unattached().is_ok_and(|rows| rows.is_empty())
+                }) && store.unattached().is_ok_and(|rows| {
+                    // A stopped entry records a restart whose teardown was
+                    // proved. The separate holder census still has to pass.
+                    rows.iter()
+                        .all(|row| row.disposition == UnattachedDisposition::Stopped)
+                })
             });
             let no_holders = quiescent && recovered && holders_empty();
             let mut state = host.lock().unwrap_or_else(|p| p.into_inner());
@@ -117,7 +129,32 @@ impl Lifecycle {
             false
         };
         let idle = self.idle.update(now, idle);
-        earliest(retention, idle)
+        earliest(deadline, idle)
+    }
+
+    #[cfg(target_os = "linux")]
+    fn settle_lost_native_owners(&mut self, host: &SharedHost) {
+        use crate::chat::native_holder::NativeExit;
+
+        let pending = host
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .chats
+            .values()
+            .filter(|record| record.handle.native_exit_pending())
+            .map(|record| record.handle.clone())
+            .collect::<Vec<_>>();
+        // Process inspection and completion callbacks must run outside HostState.
+        for handle in pending {
+            match handle.settle_lost_native_owner() {
+                NativeExit::Waiting(process) => self.waiting.push(Arc::new(process)),
+                NativeExit::Pending => {
+                    self.settlement_retry
+                        .get_or_insert_with(|| Instant::now() + RETENTION_RETRY);
+                }
+                NativeExit::Exited | NativeExit::Unobservable => {}
+            }
+        }
     }
 
     fn retry_suspended_custody(&mut self, now: Instant) -> Option<Instant> {
@@ -435,6 +472,7 @@ fn holders_empty() -> bool {
 /// Absence observation must never repair permissions, parse away uncertainty,
 /// remove a stale holder's still-live root evidence, or contact a process.
 fn holder_directory_empty(directory: &std::path::Path) -> std::io::Result<bool> {
+    use crate::daemon::holder_registry::is_discovery_record;
     use std::{fs, io, os::unix::fs::MetadataExt};
     crate::secure_file::reject_symlink_components(directory)?;
     let private = |metadata: &fs::Metadata| {
@@ -475,18 +513,10 @@ fn holder_directory_empty(directory: &std::path::Path) -> std::io::Result<bool> 
     }
     // Readdir is bound to the already-validated directory, even if its public
     // name is replaced while scanning. No record bytes or targets are opened.
-    let (names, more) =
-        crate::fs_safety::first_entries_beneath(&held, std::path::Path::new(""), 8192)
-            .map_err(|error| io::Error::other(error.to_string()))?;
-    if names.iter().any(|name| {
-        std::path::Path::new(name)
-            .extension()
-            .is_some_and(|extension| extension == "json")
-    }) {
+    if crate::fs_safety::any_entry_within(&held, is_discovery_record)
+        .map_err(|error| io::Error::other(error.to_string()))?
+    {
         return Ok(false);
-    }
-    if more {
-        return Err(io::Error::other("holder absence census limit exceeded"));
     }
     let after = fs::symlink_metadata(directory)?;
     if !private(&after) || (after.dev(), after.ino()) != (opened.dev(), opened.ino()) {
@@ -514,7 +544,7 @@ mod tests {
     };
     use std::{
         collections::BTreeMap,
-        fs::{self, File},
+        fs,
         io::Write,
         os::unix::fs::{MetadataExt, PermissionsExt, symlink},
         process::{Child, Command, Stdio},
@@ -527,44 +557,23 @@ mod tests {
         if std::env::var(CHILD).as_deref() == Ok(name.as_str()) {
             return false;
         }
-        let private = tempfile::Builder::new().prefix("lc-").tempdir().unwrap();
-        fs::set_permissions(private.path(), fs::Permissions::from_mode(0o700)).unwrap();
-        let output = private.path().join("child.log");
-        let log = File::create(&output).unwrap();
-        let mut child = Command::new(std::env::current_exe().unwrap())
-            .args(["--exact", &name, "--nocapture", "--test-threads=1"])
-            .env(CHILD, &name)
-            .env("XDG_RUNTIME_DIR", private.path())
-            .env("TMPDIR", private.path())
-            .stdout(log.try_clone().unwrap())
-            .stderr(log)
-            .spawn()
-            .unwrap();
+        use crate::{host::fixture_test, process::CommandSpec};
+        let private = fixture_test::root("lc-", &std::env::temp_dir());
+        let command =
+            fixture_test::exact(CommandSpec::new(std::env::current_exe().unwrap()), &name)
+                .env(CHILD, &name)
+                .env("XDG_RUNTIME_DIR", private.path())
+                .env("TMPDIR", private.path())
+                .timeout(Duration::from_secs(40));
         // HOME and opaque caller authority remain inherited; only fixture paths
         // and this exact self-child selector change.
-        let deadline = Instant::now() + Duration::from_secs(40);
-        let status = loop {
-            if let Some(status) = child.try_wait().unwrap() {
-                break status;
-            }
-            if Instant::now() >= deadline {
-                let _ = child.kill();
-                let _ = child.wait();
-                panic!(
-                    "lifecycle child timed out; evidence: {}",
-                    private.keep().display()
-                );
-            }
-            thread::sleep(Duration::from_millis(5));
-        };
-        let output = fs::read_to_string(output).unwrap();
-        print!("{output}");
-        assert!(
-            status.success(),
-            "lifecycle child failed ({status}); evidence: {}",
-            private.keep().display()
-        );
-        assert!(output.contains(&name) && output.contains("1 passed; 0 failed"));
+        let output = fixture_test::run_logged(&command, private.path(), "stdout.log", "stderr.log");
+        if !output.passed() {
+            eprintln!("lifecycle child evidence: {}", private.keep().display());
+        }
+        output.assert_passed(&command);
+        print!("{}", String::from_utf8_lossy(&output.stdout));
+        eprint!("{}", String::from_utf8_lossy(&output.stderr));
         true
     }
 
@@ -763,6 +772,7 @@ mod tests {
             options: Default::default(),
             execution_environment: None,
             execution_recipe: None,
+            archived_history: None,
         };
         let handle = TerminalHandle::spawn(
             source.clone(),
@@ -866,8 +876,60 @@ mod tests {
     }
 
     #[test]
+    fn only_stopped_upgrade_evidence_allows_development_idle_stop() {
+        if isolated_lifecycle_case() {
+            return;
+        }
+        use crate::upgrade::handoff::{Chat, Store, UnattachedChat};
+
+        let (host, _lease, paths, _) = fixture_host();
+        let source = crate::chat::Session {
+            id: TerminalId::new(),
+            launch: crate::chat::Launch {
+                provider: crate::agent::Provider::Claude,
+                recipe: crate::model::LaunchRecipe {
+                    program: "claude".into(),
+                    arguments: Vec::new(),
+                    working_directory: paths.directory.clone(),
+                    environment: Default::default(),
+                    unset_environment: Default::default(),
+                },
+                session_id: Some(uuid::Uuid::new_v4().to_string()),
+                draft_model: None,
+            },
+            proof: Some(host.lock().unwrap().proof().clone()),
+            terminal: None,
+            owned_codex_listener: None,
+            native_continuity: Default::default(),
+        };
+        let evidence = Chat {
+            launch: source.launch.clone(),
+            source,
+            previous_sources: Vec::new(),
+        };
+        let store = Arc::new(Store::open(&paths.directory).unwrap());
+        let retained = UnattachedChat::new(evidence.clone(), "retained fixture".into());
+        store.record_unattached(&[retained], &[]).unwrap();
+        host.lock().unwrap().upgrade_evidence = Some(store.clone());
+
+        let mut lifecycle = Lifecycle::testing(Duration::ZERO);
+        lifecycle.idle = IdleTimer::new(true, Duration::ZERO);
+        assert!(lifecycle.maintain(&host, false).is_none());
+        assert!(!host.lock().unwrap().is_shutting_down());
+
+        let stopped = UnattachedChat::stopped(evidence, "restart stopped".into());
+        store
+            .record_unattached(std::slice::from_ref(&stopped), &[])
+            .unwrap();
+        assert!(lifecycle.maintain(&host, false).is_some());
+        lifecycle.maintain(&host, false);
+        assert!(host.lock().unwrap().is_shutting_down());
+        assert_eq!(store.unattached().unwrap(), [stopped.summary]);
+    }
+
+    #[test]
     fn holder_absence_census_keeps_missing_unknown_and_unsafe_paths_distinct() {
-        let private = tempfile::Builder::new().prefix("hc-").tempdir().unwrap();
+        let private = crate::fixture_tempdir().unwrap();
         fs::set_permissions(private.path(), fs::Permissions::from_mode(0o700)).unwrap();
         let missing = private.path().join("missing");
         assert!(holder_directory_empty(&missing).unwrap());
@@ -875,6 +937,9 @@ mod tests {
         let directory = private.path().join("holders");
         fs::create_dir(&directory).unwrap();
         fs::set_permissions(&directory, fs::Permissions::from_mode(0o700)).unwrap();
+        for index in 0..8193 {
+            fs::File::create(directory.join(format!("old-{index}.closed"))).unwrap();
+        }
         let unknown = directory.join("unknown.json");
         fs::write(&unknown, b"not a record; do not delete").unwrap();
         assert!(!holder_directory_empty(&directory).unwrap());
@@ -939,6 +1004,7 @@ mod tests {
             options: Default::default(),
             execution_environment: None,
             execution_recipe: None,
+            archived_history: None,
         };
         let handle = TerminalHandle::spawn(
             source.clone(),
@@ -1181,6 +1247,7 @@ mod tests {
             options: Default::default(),
             execution_environment: None,
             execution_recipe: None,
+            archived_history: None,
         };
         let handle = TerminalHandle::spawn(
             source.clone(),
@@ -1309,6 +1376,7 @@ mod tests {
             options: Default::default(),
             execution_environment: None,
             execution_recipe: None,
+            archived_history: None,
         };
         let handle = TerminalHandle::spawn(
             source.clone(),
@@ -1442,6 +1510,7 @@ mod tests {
                         options: Default::default(),
                         execution_environment: None,
                         execution_recipe: None,
+                        archived_history: None,
                     }),
                     ..Default::default()
                 },

@@ -18,8 +18,18 @@
 # VARIANT=diverged leaves the daemon free, but gives the other account a
 # different copy of the conversation's history, so the daemon refuses the
 # switch for that reason before changing anything; the scene then removes the
-# copy and sends again.
+# copy and sends again. VARIANT=late introduces a conflict during shutdown,
+# after the copy was staged, and verifies the draft and source account.
+# VARIANT=late-stopped also refuses the original account's resume and asks a
+# side question while the pane is stopped. With CANCEL=1, the person cancels
+# the waiting send instead of waiting for the refusal (with VARIANT=exclusive,
+# before the switch has reached the daemon at all); the scene checks that the
+# message stays in the composer, frees the daemon and sends it again.
 set -euo pipefail
+. "$(dirname -- "$(readlink -f -- "${BASH_SOURCE[0]}")")/lib/fixture-home.sh"
+require_fixture_home HOME "${CAGENTS_EVIDENCE_TASK:+$CAGENTS_EVIDENCE_TASK/fixture/home}"
+require_fixture_home CLAUDE_CONFIG_DIR "$CAGENTS_EVIDENCE_TASK/fixture/home/.claude"
+require_fixture_home CODEX_HOME "$CAGENTS_EVIDENCE_TASK/fixture/home/.codex"
 scene=${1:?usage: account-switch-busy-scene.sh prepare|wide|narrow}
 case $scene in prepare|wide|narrow) ;; *) exit 2 ;; esac
 here=$(cd "$(dirname "$0")" && pwd)
@@ -28,7 +38,10 @@ ne=${CAGENTS_EVIDENCE_COMMAND:-$here/../../scripts/native-evidence}
 alternate=alt-codex
 
 limits() { # HOME-relative Codex home, allowed true|false
-    "$ne" env sh -c 'printf "{\"ordinaryUsageAllowed\": %s}\n" "$2" >"$HOME/$1/fixture-rate-limits.json"' sh "$1" "$2"
+    "$ne" env sh -c 'used=5
+        if [ "$2" = false ]; then used=100; fi
+        printf "{\"ordinaryUsageAllowed\":%s,\"rateLimits\":{\"limitId\":\"codex\",\"planType\":\"free\",\"primary\":{\"usedPercent\":%s,\"windowDurationMins\":300,\"resetsAt\":%s}}}\n" \
+            "$2" "$used" "$(($(date +%s) + 3600))" >"$HOME/$1/fixture-rate-limits.json"' sh "$1" "$2"
 }
 
 if [ "$scene" = prepare ]; then
@@ -51,6 +64,7 @@ fi
 # Each step leaves the located text beside the shots, so a failed run says
 # where it stopped.
 notes=${CAGENTS_EVIDENCE_NOTES:-$CAGENTS_EVIDENCE_TASK/scene-${SIDE:-side}-$scene${VARIANT:+-$VARIANT}}
+require_fixture_home CAGENTS_EVIDENCE_NOTES "$notes"
 mkdir -p "$notes"
 step() {
     echo "== $1" >&2
@@ -94,18 +108,30 @@ release() {
 }
 trap release EXIT
 refresh() { # Ask the app to check the system Codex account again now.
-    local at
+    local at x y
+    "$ne" cli account info --account codex/system --refresh | rg 'Limited'
     at=$(locate '\+1')
     [ -n "$at" ] || { echo 'Could not locate the Codex account status.' >&2; return 1; }
-    "$ne" drive click "$at" >/dev/null
-    "$ne" drive wait 'Linked account' --timeout 10 >/dev/null
-    # The check button sits just right of the account's plan chip.
+    IFS=, read -r x y <<< "$at"
+    # Aim inside the chip so a shorter countdown or count cannot move it.
+    "$ne" drive click "$((x - 55)),$y" >/dev/null
+    "$ne" drive wait 'System default' --timeout 10 >/dev/null
+    step refresh-open
+    # The check button sits just right of the account's plan chip. Without
+    # a chip to find, the popover opens with the keyboard on that button.
     at=$("$ne" drive observe 2>/dev/null |
         sed -nE '/ Free$/s/^ *\[t[0-9]+\] +([0-9]+), +([0-9]+) +([0-9]+)x([0-9]+).*/\1 \2 \3 \4/p' |
         head -1 | awk '{printf "%d,%d", $1 + $3 + 21, $2 + $4 / 2}')
-    [ -n "$at" ] || { echo 'Could not locate the account check button.' >&2; return 1; }
-    "$ne" drive click "$at" >/dev/null
-    "$ne" drive wait 'Limited' --timeout 20 >/dev/null
+    if [ -n "$at" ]; then
+        "$ne" drive click "$at" >/dev/null
+    else
+        "$ne" drive key Return >/dev/null
+    fi
+    if ! "$ne" drive wait 'Limited' --timeout 12 >/dev/null 2>&1 &&
+        ! "$ne" drive wait '0% left' --timeout 5 >/dev/null; then
+        step refresh-failed
+        return 1
+    fi
     sleep 1
     step limited
     "$ne" drive key Escape >/dev/null
@@ -129,16 +155,17 @@ peer_exits() { # End the conversation's own Codex process on the first account.
     done; :'
 }
 
-"$ne" cli project open "$CAGENTS_EVIDENCE_TASK/fixture/project" >/dev/null
-"$ne" drive wait main --timeout 30 >/dev/null
-"$ne" drive click main >/dev/null
-"$ne" drive key ctrl+shift+m >/dev/null
-"$ne" drive wait models --timeout 20 >/dev/null
-"$ne" drive type codex >/dev/null
-"$ne" drive key Return >/dev/null
-"$ne" drive wait models --gone --timeout 20 >/dev/null
+project=$CAGENTS_EVIDENCE_TASK/fixture/project
+"$ne" cli project open "$project" >/dev/null
+"$ne" cli channel spawn --repository "$project" --title 'Account switching fixture' >/dev/null
+"$ne" drive wait switching --timeout 30 >/dev/null
+"$ne" drive click switching >/dev/null
+"$ne" drive key ctrl+m >/dev/null
+"$ne" drive wait 'Offline fixture' --timeout 20 >/dev/null
+"$ne" drive click 'Offline fixture' >/dev/null
+"$ne" drive wait 'Whichever its settings choose' --gone --timeout 20 >/dev/null
 if "$ne" drive observe 2>/dev/null | rg -F 'Source control' >/dev/null; then
-    "$ne" drive key ctrl+shift+i >/dev/null
+    "$ne" drive key alt+i >/dev/null
 fi
 step draft
 composer
@@ -168,6 +195,67 @@ refresh
 
 composer
 "$ne" drive type 'Now list the open questions.' >/dev/null
+if [[ ${VARIANT:-} == late || ${VARIANT:-} == late-stopped ]]; then
+    "$ne" env sh -c 'touch "$HOME/.codex/fixture-fail-handoff-on-close"
+        for account in .codex "$1"; do
+            touch "$HOME/$account/fixture-resume-audit"
+            printf "[]\n" >"$HOME/$account/fixture-turn-audit.json"
+        done' sh "$alternate"
+    if [ "$VARIANT" = late-stopped ]; then
+        "$ne" env sh -c ': > "$HOME/.codex/fixture-refuse-thread-resume"'
+    fi
+    "$ne" drive key Return >/dev/null
+    if [ "$VARIANT" = late-stopped ]; then
+        "$ne" drive wait 'did not start' --timeout 30 >/dev/null
+        "$ne" env sh -c 'test -s "$HOME/.codex/fixture-refuse-thread-resume"'
+    elif [ "${SIDE:-after}" = before ]; then
+        sleep 8
+    else
+        for attempt in $(seq 1 30); do
+            if "$ne" env test -s "$CAGENTS_EVIDENCE_TASK/fixture/home/.codex/fixture-resume-audit"; then
+                break
+            fi
+            sleep 1
+        done
+    fi
+    "$ne" env sh -c 'set -e
+        test ! -e "$HOME/.codex/fixture-fail-handoff-on-close"
+        grep -R -F fixture_shutdown "$HOME/.codex/sessions" >/dev/null
+        grep -R -F fixture_conflict "$HOME/$1/sessions" >/dev/null
+        test ! -s "$HOME/$1/fixture-resume-audit"
+        for account in .codex "$1"; do
+            test "$(cat "$HOME/$account/fixture-turn-audit.json")" = "[]"
+        done' sh "$alternate"
+    if [ "$VARIANT" = late-stopped ]; then
+        composer
+        "$ne" drive key ctrl+a >/dev/null
+        "$ne" drive type '/btw Keep the draft?' >/dev/null
+        "$ne" drive key Return >/dev/null
+        shot side-question-draft
+        exit 0
+    fi
+    shot late-publication
+    if [ "${SIDE:-after}" = before ]; then
+        "$ne" env sh -c 'test ! -s "$HOME/.codex/fixture-resume-audit"'
+        "$ne" drive wait Reconnect --timeout 5 >/dev/null
+    else
+        "$ne" env python3 -c '
+import json
+from pathlib import Path
+
+home = Path.home() / ".codex"
+history, = (home / "sessions").rglob("turn-*.json")
+saved = json.loads(history.read_text())
+resumed = (home / "fixture-resume-audit").read_text().splitlines()
+assert resumed.count(saved["thread"]) == 1, resumed
+# Reading the restored transcript can also load its child conversation.
+assert set(resumed) <= {saved["thread"], saved["child"]}, resumed
+'
+        "$ne" drive wait Reconnect --gone --timeout 5 >/dev/null
+    fi
+    "$ne" drive wait questions --timeout 5 >/dev/null
+    exit 0
+fi
 if [ "${VARIANT:-}" = diverged ]; then
     # Nothing holds the daemon, so its refusal arrives at once.
     diverge
@@ -190,6 +278,31 @@ hold
 "$ne" drive key Return >/dev/null
 sleep 5
 shot waiting
+if [ -n "${CANCEL:-}" ]; then
+    at=$(locate ' Cancel$')
+    [ -n "$at" ] || { echo 'Could not locate the waiting send'"'"'s Cancel.' >&2; exit 1; }
+    "$ne" drive click "$at" >/dev/null
+    "$ne" drive wait 'Moving this conversation' --gone --timeout 10 >/dev/null
+    "$ne" drive wait 'Cancelling' --gone --timeout 10 >/dev/null
+    sleep 1
+    shot cancelled
+    # The message is back in the composer, with nothing reported.
+    "$ne" drive wait questions --timeout 5 >/dev/null
+    if "$ne" drive observe 2>/dev/null | rg "wasn.t sent|already moved" >/dev/null; then
+        step cancel-reported
+        echo 'The cancelled send was reported.' >&2
+        exit 1
+    fi
+    # And editable: a word typed at its end goes out with it.
+    release
+    composer
+    "$ne" drive key End >/dev/null
+    "$ne" drive type ' Briefly.' >/dev/null
+    "$ne" drive key Return >/dev/null
+    sleep 15
+    shot sent-after-cancel
+    exit 0
+fi
 # The switch waits at the gate for its 35 second deadline.
 if [ "${VARIANT:-}" = exit ]; then
     peer_exits

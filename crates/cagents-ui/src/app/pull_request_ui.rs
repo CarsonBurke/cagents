@@ -126,27 +126,80 @@ impl State {
     }
 
     /// The latest list of pull requests an inspector holds for
-    /// `conversation`, with its revision, which its chats label their links
-    /// from.
+    /// `conversation`, which its chats label their links from.
     pub(super) fn conversation_list(
         &self,
         conversation: TerminalId,
-    ) -> Option<(u64, &Arc<crate::work::ConversationPullRequests>)> {
+    ) -> Option<&Arc<crate::work::ConversationPullRequests>> {
         self.conversations
             .values()
             .filter_map(conversation::State::latest_list)
             .filter(|(listed, _, _)| *listed == conversation)
-            .map(|(_, revision, list)| (revision, list))
-            .max_by_key(|(revision, _)| *revision)
+            .max_by_key(|(_, revision, _)| *revision)
+            .map(|(_, _, list)| list)
     }
 }
 
 impl Cagents {
+    /// Takes what a reader saw of some pull requests, and shows any it saw
+    /// newer wherever the window shows them.
+    pub(super) fn observe_pull_requests(
+        &mut self,
+        take: impl FnOnce(&mut crate::pull_request_observations::Observations) -> bool,
+    ) {
+        if !take(Arc::make_mut(&mut self.pull_request_observations)) {
+            return;
+        }
+        let seen = &self.pull_request_observations;
+        for project in &mut self.sidebar_model.projects {
+            project.show_newest_pull_requests(seen);
+        }
+        self.work_ui.show_pull_requests(seen);
+        let relisted: HashSet<TerminalId> = self
+            .pull_request_inspector
+            .conversations
+            .values_mut()
+            .filter_map(|state| state.show_pull_requests(seen))
+            .collect();
+        for runtime in self.cards.values_mut() {
+            if let CardRuntime::Chat(runtime) = runtime
+                && relisted.contains(&runtime.session.id)
+            {
+                runtime.relabel_pull_requests();
+            }
+        }
+    }
+
+    /// Shows the pull requests a poll just listed for `project` as the newest
+    /// read of each, and that poll's wherever it is newer.
+    pub(super) fn show_listed_pull_requests(
+        &mut self,
+        project: ProjectId,
+        availability: &GitHubAvailability,
+    ) {
+        if let GitHubAvailability::Ready {
+            pull_requests,
+            read,
+            ..
+        } = availability
+        {
+            self.observe_pull_requests(|seen| {
+                seen.take_listed(pull_requests.iter().map(|(found, _)| (found, *read)))
+            });
+        }
+        if let Some(project) = self
+            .sidebar_model
+            .projects
+            .iter_mut()
+            .find(|row| row.id == project)
+        {
+            project.show_newest_pull_requests(&self.pull_request_observations);
+        }
+    }
+
     pub(super) fn handle_pull_request_ui(&mut self, action: Action) -> Task<Message> {
-        if let Action::Conversation(watch) = &action {
-            // The conversation's chat labels its links from the same list
-            // rather than watching it a second time.
-            self.label_chat_pull_request_links(watch);
+        if let Action::Conversation(ConversationWatch::Listed { list, .. }) = &action {
+            self.observe_pull_requests(|seen| seen.take_conversation(list));
         }
         match action {
             Action::Conversation(watch) => {
@@ -155,7 +208,12 @@ impl Cagents {
                 // its first list would be dropped and it would read forever.
                 self.sync_pull_request_inspector();
                 for state in self.pull_request_inspector.conversations.values_mut() {
-                    state.update(watch.clone());
+                    state.update(watch.clone(), &self.pull_request_observations);
+                }
+                // The conversation's chat labels its links from the same list
+                // rather than watching it a second time.
+                if let ConversationWatch::Listed { conversation, .. } = watch {
+                    self.label_chat_pull_request_links(conversation);
                 }
                 self.place_inspected_work();
                 Task::none()
@@ -259,11 +317,10 @@ impl Cagents {
     /// away keeps its state but watches nothing, so many panes cost only
     /// what is in view.
     fn mounted_inspectors(&self) -> impl Iterator<Item = CardId> + '_ {
-        self.pane_inspectors.watching().filter(|card| {
-            self.workspace
-                .visibility(*card)
-                .is_some_and(crate::workspace::VisibilityClass::is_mounted)
-        })
+        self.workspace
+            .mounted_visibility()
+            .map(|(card, _)| card)
+            .filter(|card| self.pane_inspectors.watches(*card))
     }
 
     /// The conversations of the mounted inspectors that the daemon can be
@@ -920,6 +977,30 @@ mod tests {
         assert_eq!(app.work_summary(chat).count, 1);
         assert_eq!(app.work_summary(other_id).count, 2);
 
+        // Panning away from an open inspector pauses its watch, while the
+        // mounted inspector still has access to the list it was showing.
+        let narrow = 500.0;
+        drop(app.workspace.resize_viewport(narrow));
+        let chat_width = app.workspace.card(chat).unwrap().width;
+        drop(
+            app.workspace
+                .set_card_width(chat, crate::workspace::CardWidth::Fixed(narrow))
+                .unwrap(),
+        );
+        let end = app.workspace.geometry().max_offset(narrow);
+        drop(app.workspace.native_scroll(end, narrow));
+        assert_eq!(
+            app.workspace.visibility(chat),
+            Some(VisibilityClass::Offscreen)
+        );
+        assert!(!app.inspector_watches(conversation));
+        assert!(!app.listed_watched_conversations().contains(&conversation));
+        drop(app.workspace.native_scroll(0.0, narrow));
+        assert!(app.inspector_watches(conversation));
+        assert!(app.listed_watched_conversations().contains(&conversation));
+        drop(app.workspace.set_card_width(chat, chat_width).unwrap());
+        drop(app.workspace.resize_viewport(2400.0));
+
         // Closing one pane's inspector stops only its watch.
         drop(app.set_pane_inspector_open(other_id, false));
         app.settle_pane_inspectors();
@@ -1146,6 +1227,7 @@ mod tests {
                 deletions: 1,
             }),
             pull_request,
+            last_activity_unix_ms: None,
         }
     }
 
@@ -1335,6 +1417,7 @@ mod workload {
             changed_paths: Some(3),
             diff: None,
             pull_request,
+            last_activity_unix_ms: None,
         };
         let rows: Vec<(u64, Relation)> = (1..=4)
             .map(|number| (number, Relation::Pushed))
@@ -1381,7 +1464,7 @@ mod workload {
             drop(std::hint::black_box(app.context_sections_view(
                 chat,
                 360.0,
-                app.pane_inspector_toggle(chat, true),
+                |compact| app.pane_inspector_toggle(chat, true, compact),
             )))
         });
     }

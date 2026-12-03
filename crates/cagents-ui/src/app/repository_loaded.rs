@@ -131,6 +131,7 @@ impl Cagents {
                     }
                     self.github_availability.remove(&project_id);
                     self.review_repositories.remove(&project_id);
+                    self.review_watches.remove(&project_id);
                     self.sync_worktree_operation_rows();
                     self.sidebar_model.data_state = SidebarDataState::Ready;
                     if open_cards && !self.refuse_in_deleting_worktree(&worktree) {
@@ -172,10 +173,15 @@ impl Cagents {
                     })
                     .collect();
                 let pull_requests = match &loaded.github {
-                    GitHubAvailability::Ready { pull_requests, .. } => pull_requests
+                    GitHubAvailability::Ready {
+                        pull_requests,
+                        read,
+                        ..
+                    } => pull_requests
                         .iter()
                         .map(|(pull_request, checks)| {
                             SidebarPullRequest::from_github(loaded.project.id, pull_request, checks)
+                                .read_by(*read)
                         })
                         .collect(),
                     _ => self
@@ -200,20 +206,11 @@ impl Cagents {
                     pull_requests,
                 )
                 .with_kind(loaded.project.kind);
-                if let GitHubAvailability::Ready {
-                    pull_requests: recent,
-                    ..
-                } = &loaded.github
-                {
-                    let recent = recent.iter().map(|(pr, _)| pr.clone()).collect::<Vec<_>>();
-                    apply_attached_worktree_prs(
-                        &mut sidebar_project,
-                        &loaded.worktrees,
-                        &recent,
-                        &[],
-                    );
-                }
                 sidebar_project.github_ready = loaded.github.repository_key().is_some();
+                if matches!(loaded.github, GitHubAvailability::Ready { .. }) {
+                    apply_attached_worktree_prs(&mut sidebar_project, &loaded.worktrees, &[]);
+                    self.refresh_ui.listed(project_id);
+                }
                 if !sidebar_project.github_ready {
                     sidebar_project.revoke_github();
                 }
@@ -222,11 +219,11 @@ impl Cagents {
                 } else {
                     loaded.github.label().into()
                 };
-                if let Some(key) = loaded.review_repository.clone() {
-                    self.review_repositories.insert(project_id, key);
-                } else {
-                    self.review_repositories.remove(&project_id);
-                }
+                self.update_review_binding(
+                    project_id,
+                    &loaded.github,
+                    loaded.review_binding.clone(),
+                );
                 self.github_availability
                     .insert(project_id, loaded.github.clone());
                 if let Some(existing) = self
@@ -239,6 +236,7 @@ impl Cagents {
                 } else {
                     self.sidebar_model.projects.push(sidebar_project);
                 }
+                self.show_listed_pull_requests(project_id, &loaded.github);
                 self.order_sidebar_projects();
                 self.sync_worktree_operation_rows();
                 self.sidebar_model.data_state = SidebarDataState::Ready;
@@ -282,7 +280,7 @@ impl Cagents {
                                 generation,
                                 worktrees,
                                 recent,
-                                archived,
+                                archived: archived.associations,
                                 expected,
                             }
                         })
@@ -312,7 +310,7 @@ impl Cagents {
                     task = if let Some(channel) = self.durable.active_channel {
                         self.select_channel(channel)
                     } else {
-                        self.select_worktree(active, false)
+                        self.read_passive_owners(project_id, generation, active)
                     };
                 }
                 // Every window shares which projects exist, and a
@@ -345,7 +343,6 @@ impl Cagents {
                     project.github_status = unavailable.label().into();
                 }
                 self.github_availability.insert(project_id, unavailable);
-                self.review_repositories.remove(&project_id);
                 self.status = Some(TransientNotice::error(error.clone()));
                 finish_repository_load_failure(&mut self.sidebar_model, project_id, error);
                 task = self.apply_closed_project_tombstones();

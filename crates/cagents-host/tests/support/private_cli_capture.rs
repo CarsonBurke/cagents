@@ -4,40 +4,95 @@ use cagents::process::{
     SystemProcessExecutor,
 };
 use std::{
+    ffi::{OsStr, OsString},
     os::unix::process::ExitStatusExt,
     path::Path,
-    process::{ExitStatus, Output},
+    process::{Command, ExitStatus, Output, Stdio},
     time::Instant,
 };
 
 const STREAM_LIMIT: usize = 4 * 1024 * 1024;
 
-pub fn private_cli(root: &Path) -> CommandSpec {
-    let mut spec = CommandSpec::new(crate::cli::cagents())
-        .arg("--json")
-        .cwd(root);
-    // Match the fixture's env_clear Command without inheriting the invoking
-    // provider session, account overrides, or application profile. Retain the
-    // caller's delegated authority across the fixture invocation.
-    for (name, _) in std::env::vars_os() {
-        if name != cagents::agent_execution::AUTHORITY_ENV {
-            spec = spec.env_remove(name);
+#[derive(Clone, Copy)]
+pub(super) struct PrivateEnvironment {
+    pub inherit_authority: bool,
+    pub claude_config: bool,
+    pub terminal: bool,
+    pub adopted_path: bool,
+}
+
+pub(super) const DEFAULT_CLI_ENVIRONMENT: PrivateEnvironment = PrivateEnvironment {
+    inherit_authority: true,
+    claude_config: true,
+    terminal: false,
+    adopted_path: false,
+};
+
+impl PrivateEnvironment {
+    fn variables(self, root: &Path) -> Vec<(&'static str, OsString)> {
+        let mut vars: Vec<_> = [
+            ("HOME", "home"),
+            ("XDG_RUNTIME_DIR", "run"),
+            ("XDG_DATA_HOME", "data"),
+            ("XDG_CONFIG_HOME", "config"),
+            ("XDG_CACHE_HOME", "cache"),
+            ("TMPDIR", "tmp"),
+        ]
+        .map(|(name, leaf)| (name, root.join(leaf).into_os_string()))
+        .into();
+        vars.push((
+            "PATH",
+            format!("{}:/usr/bin:/bin", root.join("bin").display()).into(),
+        ));
+        if self.claude_config {
+            vars.push((
+                "CLAUDE_CONFIG_DIR",
+                root.join("home/.claude").into_os_string(),
+            ));
         }
+        if self.terminal {
+            vars.push(("TERM", "xterm-256color".into()));
+        }
+        if self.adopted_path {
+            vars.push((cagents::account::probe::login_path::ADOPTED_ENV, "1".into()));
+        }
+        vars
     }
-    for (name, leaf) in [
-        ("HOME", "home"),
-        ("XDG_RUNTIME_DIR", "run"),
-        ("XDG_DATA_HOME", "data"),
-        ("XDG_CONFIG_HOME", "config"),
-        ("XDG_CACHE_HOME", "cache"),
-        ("TMPDIR", "tmp"),
-    ] {
-        spec = spec.env(name, root.join(leaf));
+
+    pub fn command(self, root: &Path, program: impl AsRef<OsStr>) -> Command {
+        let mut command = Command::new(program);
+        command
+            .env_clear()
+            .envs(self.variables(root))
+            .current_dir(root)
+            .stdin(Stdio::null());
+        let name = cagents::agent_execution::AUTHORITY_ENV;
+        if self.inherit_authority
+            && let Some(authority) = std::env::var_os(name)
+        {
+            command.env(name, authority);
+        }
+        command
     }
-    spec.env(
-        "PATH",
-        format!("{}:/usr/bin:/bin", root.join("bin").display()),
-    )
+
+    pub fn spec(self, root: &Path, program: &Path) -> CommandSpec {
+        let mut spec = CommandSpec::new(program).cwd(root);
+        for (name, _) in std::env::vars_os() {
+            if !self.inherit_authority || name != cagents::agent_execution::AUTHORITY_ENV {
+                spec = spec.env_remove(name);
+            }
+        }
+        for (name, value) in self.variables(root) {
+            spec = spec.env(name, value);
+        }
+        spec
+    }
+}
+
+pub fn private_cli(root: &Path) -> CommandSpec {
+    DEFAULT_CLI_ENVIRONMENT
+        .spec(root, super::cli::cagents())
+        .arg("--json")
 }
 
 pub fn capture(spec: CommandSpec, deadline: Instant) -> Result<Output, ProcessFailure> {
@@ -102,6 +157,33 @@ mod tests {
         assert_eq!(output.stderr, vec![0; BYTES]);
     }
 
+    /// The Codex qualification's environment: a terminal and the adopted
+    /// `PATH`, without the caller's authority or Claude configuration.
+    #[test]
+    fn a_terminal_environment_drains_output_larger_than_a_pipe() {
+        let root = tempfile::tempdir().unwrap();
+        let environment = PrivateEnvironment {
+            inherit_authority: false,
+            claude_config: false,
+            terminal: true,
+            adopted_path: true,
+        };
+        let spec = environment.spec(root.path(), Path::new("/bin/sh")).args([
+            "-c",
+            "head -c 1048576 /dev/zero; head -c 1048576 /dev/zero >&2",
+        ]);
+        let started = Instant::now();
+        let output = capture(spec, started + Duration::from_secs(20)).unwrap();
+        let elapsed = started.elapsed();
+        assert!(output.status.success(), "{output:?}");
+        assert_eq!(output.stdout.len(), 1048576);
+        assert_eq!(output.stderr.len(), 1048576);
+        assert!(
+            elapsed < Duration::from_secs(10),
+            "capture took {elapsed:?}"
+        );
+    }
+
     #[test]
     fn preserves_signal_exit_status() {
         let root = tempfile::tempdir().unwrap();
@@ -117,13 +199,13 @@ mod tests {
         let root = tempfile::tempdir().unwrap();
         let spec = private_program(root.path(), "/bin/sh").args([
             "-c",
-            "printf '%s\\n' \"$HOME\" \"$TMPDIR\" \"${CAGENTS_AGENT_AUTHORITY+present}\"",
+            "printf '%s\\n' \"$HOME\" \"$CLAUDE_CONFIG_DIR\" \"$TMPDIR\" \"${CAGENTS_AGENT_AUTHORITY+present}\"",
         ]);
         let command = spec.to_command();
         let environment: std::collections::BTreeMap<_, _> = command.get_envs().collect();
         assert_eq!(
             environment.values().filter(|value| value.is_some()).count(),
-            7
+            8
         );
         assert!(std::env::vars_os().all(|(name, _)| {
             name == cagents::agent_execution::AUTHORITY_ENV
@@ -134,6 +216,7 @@ mod tests {
         let variables = String::from_utf8(output.stdout).unwrap();
         let mut values = variables.lines();
         assert_eq!(values.next(), root.path().join("home").to_str());
+        assert_eq!(values.next(), root.path().join("home/.claude").to_str());
         assert_eq!(values.next(), root.path().join("tmp").to_str());
         let authority = std::env::var_os(cagents::agent_execution::AUTHORITY_ENV);
         assert_eq!(

@@ -1,8 +1,8 @@
 //! Reading another session's conversation from its provider's saved history.
 use super::*;
 use crate::agent_execution::{
-    Placement,
-    directory::{Directory, Members, Scope},
+    Lineage, Placement,
+    directory::{Directory, Members, Scope, Surface as DirectorySurface},
     transcript::{Content, Page, Query},
 };
 use crate::model::{ChannelId, TerminalId};
@@ -44,6 +44,162 @@ fn directory(host: &SharedHost, authority: &Authority, scope: Scope) -> Result<D
     }
 }
 
+#[test]
+fn an_acp_transcript_pages_through_a_saved_pane_without_starting_its_provider() {
+    use crate::{
+        model::{CardId, CardKind, LaunchRecipe},
+        workspace_model::views::Pane,
+    };
+    if isolated("host::agent_execution::tests::transcript::an_acp_transcript_pages_through_a_saved_pane_without_starting_its_provider").is_some() {
+        return;
+    }
+    let (host, _, path) = fixture();
+    let root = path.parent().unwrap();
+    let project = root.join("project");
+    let model = registry(&host).unwrap();
+    let channel = ChannelId::new();
+    model
+        .lock()
+        .unwrap()
+        .apply(&ModelEdit::CreateChannel {
+            id: channel,
+            repository: project.clone(),
+            title: "Saved chats".into(),
+            title_source: Default::default(),
+            checkout: None,
+        })
+        .unwrap();
+
+    let mut panes = Vec::new();
+    for (provider, conversation) in [
+        (
+            Provider::Antigravity,
+            "8595ec1a-1020-4b26-9397-7856916f1120",
+        ),
+        (Provider::Muse, "a9f7e05e-00d9-494b-9703-2e90003e1170"),
+    ] {
+        let named_home = root.join("selected-home");
+        let data_home = root.join("selected-data");
+        let recipe = LaunchRecipe {
+            program: root
+                .join("no-provider-executable")
+                .to_string_lossy()
+                .into_owned(),
+            working_directory: project.clone(),
+            arguments: if provider == Provider::Antigravity {
+                vec![
+                    "--gemini_dir".into(),
+                    named_home.to_string_lossy().into_owned(),
+                ]
+            } else {
+                Vec::new()
+            },
+            environment: [(
+                "XDG_DATA_HOME".into(),
+                data_home.to_string_lossy().into_owned(),
+            )]
+            .into(),
+            unset_environment: ["HOME".into()].into(),
+        };
+        let (path, rows) = match provider {
+            Provider::Antigravity => (
+                named_home.join(format!(
+                    "antigravity-cli/brain/{conversation}/.system_generated/logs/transcript.jsonl"
+                )),
+                [
+                    json!({"step_index": 2, "source": "USER_EXPLICIT", "type": "USER_INPUT", "status": "DONE", "content": "<USER_REQUEST>Inspect the fixture</USER_REQUEST>\n<ADDITIONAL_METADATA>private</ADDITIONAL_METADATA>"}),
+                    json!({"step_index": 3, "source": "MODEL", "type": "PLANNER_RESPONSE", "status": "DONE", "content": "The fixture is ready."}),
+                ],
+            ),
+            Provider::Muse => {
+                let event = |sequence, event| {
+                    json!({
+                        "schema_version":1, "sequence": sequence, "recorded_at": 1750000000000000_u64 + sequence,
+                        "stream": {"kind":"session", "id": conversation},
+                        "record_type":"event", "durability":"durable",
+                        "payload_type":"runtime.session", "payload_schema_version":1,
+                        "payload":{"kind":"run", "run_id":"fixture-run", "event":event}
+                    })
+                };
+                (
+                    data_home.join(format!(
+                        "muse/sessions/2026/12/02/{conversation}/session.jsonl"
+                    )),
+                    [
+                        event(1, json!({"kind":"started", "prompt":"Inspect the fixture"})),
+                        event(
+                            2,
+                            json!({"kind":"assistant_message_committed", "message_id":"answer", "phase":"final_answer", "text":"The fixture is ready."}),
+                        ),
+                    ],
+                )
+            }
+            _ => unreachable!(),
+        };
+        std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+        let mut log = std::fs::File::create(path).unwrap();
+        for row in rows {
+            writeln!(log, "{row}").unwrap();
+        }
+        write!(log, "{{\"still_writing\":").unwrap();
+        let session = crate::chat::Session {
+            id: TerminalId::new(),
+            launch: crate::chat::Launch {
+                provider,
+                recipe,
+                session_id: Some(conversation.into()),
+                draft_model: None,
+            },
+            proof: None,
+            terminal: None,
+            owned_codex_listener: None,
+            native_continuity: Default::default(),
+        };
+        panes.push(Pane {
+            id: CardId::new(),
+            title: provider.label().into(),
+            user_title: None,
+            pending_terminal_start: false,
+            width_fraction: 0.5,
+            kind: CardKind::Chat(session),
+            scope: Some(project.clone()),
+        });
+    }
+    model
+        .lock()
+        .unwrap()
+        .apply(&ModelEdit::SeedView {
+            scope: Placement::Channel(channel),
+            closed: vec![],
+            panes: panes.clone(),
+        })
+        .unwrap();
+
+    for pane in panes {
+        let CardKind::Chat(chat) = pane.kind else {
+            unreachable!()
+        };
+        let session = chat.id.to_string();
+        let authority = Authority::default();
+        let last = read(&host, &authority, query(&session, None, 1)).unwrap();
+        assert_eq!(last.session.session.provider, Some(chat.launch.provider));
+        assert!(last.session.exited);
+        assert!(last.session.active_at.is_some());
+        assert!(
+            matches!(&last.entries[..], [entry] if matches!(&entry.content, Content::Assistant { text, .. } if text.text == "The fixture is ready."))
+        );
+
+        let conversation = chat.launch.session_id.unwrap();
+        let cursor = crate::agent_execution::transcript::cursor(last.earlier.as_deref().unwrap());
+        let prior = read(&host, &authority, query(&conversation, Some(&cursor), 1)).unwrap();
+        assert!(
+            matches!(&prior.entries[..], [entry] if matches!(&entry.content, Content::User(text) if text.text == "Inspect the fixture"))
+        );
+        assert!(prior.earlier.is_none());
+    }
+    assert!(host.lock().unwrap().chats.is_empty());
+}
+
 /// Writes the conversation Claude would have saved for the fixture project:
 /// a prompt, a run of tool calls, an answer, a compaction and a second prompt.
 fn save_claude_transcript(host: &SharedHost, session: TerminalId, root: &Path) {
@@ -83,6 +239,133 @@ fn save_claude_transcript(host: &SharedHost, session: TerminalId, root: &Path) {
     for row in rows {
         writeln!(file, "{row}").unwrap();
     }
+}
+
+#[test]
+#[cfg_attr(
+    target_os = "macos",
+    ignore = "the retained fixture adopts escaped descendants as a subreaper, which Darwin lacks (#4045)"
+)]
+fn transcript_reads_the_saved_provider_of_a_stopped_managed_console() {
+    if super::retained_automation::isolated_retained_with_console() {
+        return;
+    }
+    let (host, mut request, path) = fixture();
+    let root = path.parent().unwrap();
+    let proof = host.lock().unwrap().proof().clone();
+    let paths = crate::daemon::RuntimePaths::discover().unwrap();
+    let _lease = crate::daemon::HostLease::acquire(&paths, &proof).unwrap();
+    let notifications = crate::host::notifications::Broker::start(
+        &host,
+        crate::notifications::Application::Cagents,
+    )
+    .unwrap();
+    {
+        let mut state = host.lock().unwrap();
+        state.enable_holder_recovery();
+        state.notifications = Some(notifications.handle());
+    }
+    let cli = root.join("console/cagents");
+    std::fs::write(&cli, "#!/bin/sh\nexec cat >/dev/null\n").unwrap();
+    std::fs::set_permissions(&cli, std::fs::Permissions::from_mode(0o700)).unwrap();
+    let Destination::New(spec) = &mut request.destination else {
+        unreachable!();
+    };
+    spec.surface = Surface::Terminal;
+    let accepted = submit(&host, &Authority::default(), request).unwrap();
+    let completed = settled(&host, accepted.run.id);
+    assert_eq!(completed.state, State::Succeeded, "{:?}", completed.result);
+    let id = accepted.agent.id;
+    let saved = registry(&host).unwrap().lock().unwrap().agent(id).unwrap();
+    let console = saved.console.as_ref().unwrap().id;
+    save_claude_transcript(&host, console, root);
+    let actor = host.lock().unwrap().chats[&console].handle.clone();
+    let confirmed = actor.confirmed_session_id().unwrap();
+    assert!(actor.actor_identity().is_some());
+    crate::host::finish_chat_shutdown(&host).unwrap();
+    assert!(!actor.owns_work());
+    drop(host);
+
+    let mut state = HostState::new(HostSessionProof {
+        host_session_id: HostSessionId::new("after-transcript-reboot"),
+        boot_id: crate::model::BootId::new("after-transcript-reboot"),
+        host_incarnation: HostIncarnation::new("after-transcript-reboot"),
+    });
+    state.install_model(Registry::at(&path).unwrap());
+    let host = Arc::new(crate::host::state::HostLock::new(state));
+    let registry = registry(&host).unwrap();
+    let (original, lineage, sequence) = {
+        let store = registry.lock().unwrap();
+        (
+            store.agent(id).unwrap(),
+            store
+                .session_lineage(console)
+                .unwrap()
+                .unwrap_or(Lineage(console)),
+            store.execution_sequence().unwrap(),
+        )
+    };
+    assert!(!original.closed);
+    assert_eq!(original.console.as_ref().unwrap().id, console);
+    assert!(
+        matches!(&original.session, Some(HostedSession::Chat(session))
+            if session.launch.session_id.as_deref() == Some(confirmed.as_str()))
+    );
+    let handle = id.to_string();
+    let page = read(&host, &Authority::default(), query(&handle, None, 10)).unwrap();
+    assert!(page.session.exited);
+    assert_eq!(page.session.session.surface, DirectorySurface::Terminal);
+    assert_eq!(page.session.session.id, console);
+    assert_eq!(page.session.session.lineage, lineage);
+    assert_eq!(page.session.session.delegation.unwrap().agent, id);
+    assert!(
+        matches!(&page.entries[0].content, Content::User(text) if text.text == "Find why the login test is flaky")
+    );
+    assert!(
+        matches!(&page.entries.last().unwrap().content, Content::User(text) if text.text == "Now open a PR")
+    );
+    let abbreviated = read(&host, &Authority::default(), query(&handle[..8], None, 10)).unwrap();
+    assert_eq!(abbreviated.entries, page.entries);
+    let session_handle = page.session.session.id.to_string();
+    assert_ne!(session_handle, handle);
+    for alias in [
+        session_handle.as_str(),
+        &session_handle[..8],
+        confirmed.as_str(),
+        &confirmed[..8],
+    ] {
+        let by_session = read(&host, &Authority::default(), query(alias, None, 10)).unwrap();
+        assert_eq!(by_session.session.session.id, console);
+        assert_eq!(by_session.entries, page.entries);
+    }
+    let recent = read(&host, &Authority::default(), query(&handle[..8], None, 1)).unwrap();
+    let earlier = read(
+        &host,
+        &Authority::default(),
+        query(&handle[..8], Some(recent.earlier.as_deref().unwrap()), 10),
+    )
+    .unwrap();
+    let mut paged = earlier.entries;
+    paged.extend(recent.entries);
+    assert_eq!(paged, page.entries);
+
+    let unregistered = Authority::session(uuid::Uuid::new_v4().to_string());
+    for alias in [&handle, &session_handle, &confirmed] {
+        let denied = read(&host, &unregistered, query(alias, None, 10)).unwrap_err();
+        assert!(denied.contains("No session"), "{denied}");
+    }
+
+    let store = registry.lock().unwrap();
+    assert_eq!(store.agent(id).unwrap(), original);
+    assert_eq!(store.execution_sequence().unwrap(), sequence);
+    assert_eq!(store.lineage_succession(lineage).unwrap(), vec![console]);
+    drop(store);
+    let state = host.lock().unwrap();
+    assert!(state.chats.is_empty() && state.terminals.is_empty());
+    assert_eq!(
+        std::fs::read_to_string(root.join("spawns")).unwrap(),
+        "spawn\n"
+    );
 }
 
 #[test]

@@ -4,7 +4,6 @@
 //! Mounted chunks only contribute sparse hit geometry; endpoints name a whole
 //! rendered block and a UTF-8 byte, independently of chunk boundaries.
 use super::*;
-use std::hash::{Hash, Hasher};
 
 #[derive(Clone, Copy, Default)]
 pub(in crate::app::chat_ui) struct Bookmark {
@@ -151,12 +150,6 @@ impl Catalog {
     }
 }
 
-pub(in crate::app::chat_ui) fn identity(item: &str, path: &[u32]) -> u64 {
-    let mut hash = crate::fingerprint::hasher();
-    ("native-rendered-block", item, path).hash(&mut hash);
-    hash.finish()
-}
-
 pub(in crate::app::chat_ui) struct Builder {
     read: Read,
     prefixes: HashMap<u64, Arc<Vec<[u8; 32]>>>,
@@ -190,7 +183,7 @@ impl Builder {
         text: Arc<str>,
         copies: Option<Arc<markdown::Inlines>>,
     ) {
-        let identity = identity(item, path);
+        let identity = logical_identity(item, path);
         self.logical_copying(identity, text, copies);
         let owner = self
             .owner_pool
@@ -205,14 +198,14 @@ impl Builder {
         text: Arc<str>,
         prefixes: Arc<Vec<[u8; 32]>>,
     ) {
-        let key = identity(item, path);
+        let key = logical_identity(item, path);
         self.plain(item, path, text);
         self.prefixes.insert(key, prefixes);
     }
     /// Rendered Markdown text, which may copy other than it reads: a pull
     /// request link shown by its label copies as its address.
     fn rendered(&mut self, item: &str, path: &[u32], text: &markdown::Text) {
-        let key = identity(item, path);
+        let key = logical_identity(item, path);
         self.plain_copying(item, path, text.plain(), text.inlines());
         self.prefixes.insert(key, text.plain_prefixes());
     }
@@ -221,7 +214,7 @@ impl Builder {
             None,
             Rectangle::default(),
             &mut boundary::Enter {
-                identity: identity(item, path),
+                identity: logical_identity(item, path),
                 kind,
             },
         );
@@ -408,7 +401,7 @@ mod tests {
         let mut builder = Catalog::builder();
         builder.indexed("source", &[0], plain.clone(), prefixes.clone());
         let catalog = builder.finish();
-        let identity = identity("source", &[0]);
+        let identity = logical_identity("source", &[0]);
         assert!(Arc::ptr_eq(&catalog.prefix_hashes[&identity], &prefixes));
         let mut reference = Catalog::builder();
         reference.plain("source", &[0], plain.clone());
@@ -430,7 +423,7 @@ mod tests {
         builder.plain("history", &[0], first);
         builder.plain("tail", &[0], Arc::from("new streamed tail"));
         let next = builder.finish_reusing(Some(&original));
-        let identity = identity("history", &[0]);
+        let identity = logical_identity("history", &[0]);
         assert!(Arc::ptr_eq(
             &original.prefix_hashes[&identity],
             &next.prefix_hashes[&identity]

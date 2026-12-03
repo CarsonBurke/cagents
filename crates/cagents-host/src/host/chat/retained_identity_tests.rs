@@ -148,3 +148,193 @@ for line in sys.stdin:
 "#).unwrap();
     fs::set_permissions(path, fs::Permissions::from_mode(0o700)).unwrap();
 }
+
+#[test]
+fn exact_closed_claude_queue_is_readable_from_its_retirement() {
+    #[cfg(target_os = "linux")]
+    if crate::retained_fixture::run_isolated() {
+        return;
+    }
+    let Some(root) = super::retained_resolution_tests::isolated() else {
+        return;
+    };
+    let provider = root.join("bin/claude");
+    fs::write(
+        &provider,
+        r#"#!/usr/bin/python3
+import json, pathlib, sys
+session=next(arg.split('=',1)[1] for arg in sys.argv[1:] if arg.startswith('--session-id='))
+def send(frame): print(json.dumps(frame), flush=True)
+for line in sys.stdin:
+    frame=json.loads(line)
+    if frame.get('type') == 'control_request':
+        send({'type':'control_response', 'response':{'subtype':'success','request_id':frame['request_id'],'response':{'claude_code_version':'2.1.286'}}})
+        if frame.get('request',{}).get('subtype') == 'interrupt':
+            send({'type':'result','uuid':'interrupted-turn','subtype':'success','is_error':False,'session_id':session,'terminal_reason':'aborted_streaming'})
+    elif frame.get('type') == 'user':
+        if frame.get('priority') == 'later':
+            if pathlib.Path('acknowledge').exists():
+                send({'type':'command_lifecycle','command_uuid':frame['uuid'],'state':'queued','session_id':session})
+            pathlib.Path('queue-received').touch()
+        else:
+            send({'type':'user','uuid':frame['uuid'],'session_id':session,'message':frame['message']})
+"#,
+    )
+    .unwrap();
+    fs::set_permissions(&provider, fs::Permissions::from_mode(0o700)).unwrap();
+    let proof = HostSessionProof {
+        host_session_id: crate::model::HostSessionId::new("retired-queue-fixture"),
+        boot_id: crate::daemon::read_boot_id().unwrap(),
+        host_incarnation: crate::model::HostIncarnation::new("first"),
+    };
+    let paths = crate::daemon::RuntimePaths::discover().unwrap();
+    let _lease = crate::daemon::HostLease::acquire(&paths, &proof).unwrap();
+    let mut state = HostState::new(proof);
+    state.install_model(super::super::model::Registry::at(&root.join("registry.sqlite3")).unwrap());
+    let host = Arc::new(HostLock::new(state));
+    let notifications = super::super::notifications::Broker::start(
+        &host,
+        crate::notifications::Application::Cagents,
+    )
+    .unwrap();
+    host.lock().unwrap().notifications = Some(notifications.handle());
+    let working = root.join("project");
+    fn wait(mut condition: impl FnMut() -> bool) {
+        let deadline = Instant::now() + Duration::from_secs(10);
+        while !condition() {
+            assert!(Instant::now() < deadline);
+            thread::sleep(Duration::from_millis(10));
+        }
+    }
+    struct Cleanup(crate::daemon::holder_registry::Record);
+    impl Drop for Cleanup {
+        fn drop(&mut self) {
+            for process in [&self.0.root, &self.0.holder] {
+                super::retained_resolution_tests::stop_fixture_process(process);
+            }
+        }
+    }
+    let prompt = |text: &str, mode| chat::Command::Prompt {
+        text: text.into(),
+        attachments: Vec::new(),
+        mode,
+    };
+    let queued = "this message remained held";
+    let received = working.join("queue-received");
+    for acknowledge in [false, true] {
+        if acknowledge {
+            fs::write(working.join("acknowledge"), "").unwrap();
+        }
+        let id = TerminalId::new();
+        let source = chat::fresh_session(
+            Provider::Claude,
+            id,
+            working.clone(),
+            &crate::account::Account::system(Provider::Claude),
+        )
+        .unwrap();
+        let context = Arc::new(chat::protocol::ExecutionContext::capture(&working).unwrap());
+        start_execution(&host, 0, source, context).unwrap();
+        let handle = host.lock().unwrap().chats[&id].handle.clone();
+        let _cleanup = Cleanup(handle.actor_identity().unwrap().record);
+        wait(|| handle.attachment_snapshot().ready);
+        handle
+            .command(prompt("first message", chat::PromptMode::Send))
+            .unwrap();
+        wait(|| handle.confirmed_session_id().is_some());
+        handle
+            .command(prompt(queued, chat::PromptMode::Queue))
+            .unwrap();
+        wait(|| received.exists());
+        fs::remove_file(&received).unwrap();
+        wait(|| {
+            handle.snapshot(None).is_some_and(|snapshot| {
+                (!acknowledge || snapshot.detail == "Claude command queued")
+                    && snapshot
+                        .queued_messages
+                        .iter()
+                        .any(|message| message.text == queued)
+            })
+        });
+
+        let source = host.lock().unwrap().chats[&id].current_session();
+        assert!(matches!(
+            process(&host, 0, ClientRequest::ChatClose { chat_id: id }).unwrap(),
+            ServerResponse::ChatClosed { .. }
+        ));
+        assert!(!host.lock().unwrap().chats.contains_key(&id));
+        let read = |source| {
+            process(
+                &host,
+                0,
+                ClientRequest::ChatReadExitedQueue {
+                    source,
+                    execution: None,
+                },
+            )
+        };
+        let attest = |source| {
+            process(
+                &host,
+                0,
+                ClientRequest::ChatReadRetiredQueueAttestation { source },
+            )
+        };
+        assert!(matches!(
+            read(source.clone()).unwrap(),
+            ServerResponse::ChatExitedQueue { queued: None, .. }
+        ));
+        let ServerResponse::ChatExitedQueue {
+            source: recovered,
+            queued: page,
+        } = attest(source.clone()).unwrap()
+        else {
+            panic!("missing exact queue response");
+        };
+        assert_eq!(recovered, id);
+        if !acknowledge {
+            assert!(page.is_none(), "the optimistic queue was never confirmed");
+            continue;
+        }
+        let page = page.expect("the exact retired queue is missing");
+        let queue: chat::ExitedQueue = postcard::from_bytes(&page.bytes).unwrap();
+        assert_eq!(queue.confirmed_session, source.launch.session_id);
+        assert!(queue.account_scope.is_some());
+        assert_eq!(queue.messages.len(), 1);
+        assert_eq!(queue.messages[0].text, queued);
+
+        assert!(matches!(
+            process(
+                &host,
+                0,
+                ClientRequest::ChatCommitExitedQueue {
+                    source: source.clone(),
+                    queue_ids: vec![queue.messages[0].id.clone()],
+                },
+            )
+            .unwrap(),
+            ServerResponse::Accepted
+        ));
+        assert!(matches!(
+            read(source.clone()).unwrap(),
+            ServerResponse::ChatExitedQueue { queued: None, .. }
+        ));
+        let ServerResponse::ChatExitedQueue {
+            queued: Some(after),
+            ..
+        } = attest(source.clone()).unwrap()
+        else {
+            panic!("the retained attestation must survive a consumable queue commit");
+        };
+        assert_eq!(after.bytes, page.bytes);
+        let mut foreign = source;
+        foreign.launch.session_id = Some("unissued-session".into());
+        assert!(!matches!(
+            attest(foreign),
+            Ok(ServerResponse::ChatExitedQueue {
+                queued: Some(_),
+                ..
+            })
+        ));
+    }
+}

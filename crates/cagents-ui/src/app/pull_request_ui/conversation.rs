@@ -10,6 +10,7 @@
 
 use super::*;
 use crate::design::list;
+use crate::pull_request_observations::Observations;
 use crate::work::{
     Check, ConversationPullRequest, ConversationPullRequests, ConversationWorktree,
     TranscriptCoverage,
@@ -22,6 +23,11 @@ const CHECKS_SHOWN: usize = 6;
 /// While GitHub cannot be reached, a row checked longer ago than this says
 /// when it was.
 const STALE_AFTER_MS: u64 = 5 * 60 * 1000;
+/// How long the Work rows keep their order once sorted by when each last
+/// changed. An agent editing two worktrees by turns would otherwise swap
+/// them on every edit; at most once a minute, a row the user is about to
+/// press stays where it is.
+const RESORT_AFTER_MS: u64 = 60 * 1000;
 
 /// A piece of work the inspector can show the changes and files of.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -152,16 +158,26 @@ thread_local! {
 pub struct State {
     pub(super) conversation: Option<TerminalId>,
     revision: u64,
+    /// What the daemon listed.
+    listed: Option<Arc<ConversationPullRequests>>,
+    /// `listed` as shown: each pull request as the window last saw it.
     list: Option<Arc<ConversationPullRequests>>,
     /// The daemon could not be asked for a list, and none has arrived. The
     /// watch keeps trying.
     lost: bool,
-    /// The Work rows in the order they were first shown, so a list that
-    /// fills in while GitHub answers never moves a row the user may be
-    /// about to click: work found later goes after what is shown, and a
-    /// worktree found to head a pull request becomes that pull request's row
-    /// where it is.
+    /// The Work rows in the order they are shown: the work that changed
+    /// most recently first, as of [`Self::sorted_at_unix_ms`]. Between
+    /// sorts no row moves, so a list that fills in while GitHub answers
+    /// never moves a row the user may be about to click: work found later
+    /// goes after what is shown, and a worktree found to head a pull
+    /// request becomes that pull request's row where it is.
     slots: Vec<Slot>,
+    /// The fallback scope when the conversation's worktree is unavailable.
+    /// The file and change panels follow this work's identity across sorts.
+    default_work: Option<Slot>,
+    /// When the rows were last sorted, by the daemon's clock, which each
+    /// list is dated by; `None` before any were shown.
+    sorted_at_unix_ms: Option<u64>,
     /// How many rows the Work section lists, counted once per list rather
     /// than on every frame that shows it.
     work_count: usize,
@@ -247,7 +263,7 @@ struct Chosen {
 }
 
 impl State {
-    pub(super) fn update(&mut self, watch: Watch) {
+    pub(super) fn update(&mut self, watch: Watch, seen: &Observations) {
         match watch {
             Watch::Listed {
                 conversation,
@@ -268,8 +284,8 @@ impl State {
                 if unread(&list) && self.list.is_some() {
                     return;
                 }
-                self.list = Some(list);
-                self.work_count = self.count_work();
+                self.listed = Some(list);
+                self.show_pull_requests(seen);
             }
             // The last list stays: it is what was true, and the daemon's own
             // health is reported elsewhere.
@@ -283,6 +299,16 @@ impl State {
                 tracing::debug!(%conversation, %error, "conversation pull requests unavailable")
             }
         }
+    }
+
+    /// Shows the list's pull requests as the newest read the window has seen,
+    /// and returns the conversation when that changed the list.
+    pub(super) fn show_pull_requests(&mut self, seen: &Observations) -> Option<TerminalId> {
+        let shown = seen.show_conversation(self.listed.as_ref()?);
+        let changed = self.list.as_ref() != Some(&shown);
+        self.list = Some(shown);
+        self.work_count = self.count_work();
+        changed.then_some(self.conversation).flatten()
     }
 
     /// The inspected conversation's latest list, with its revision.
@@ -319,9 +345,9 @@ impl State {
             .collect()
     }
 
-    /// Every piece of work the conversation did, in the order its rows were
-    /// first shown, as [`Self::place`] last placed them; work it hasn't
-    /// placed goes last. `here` is the worktree the conversation runs in,
+    /// Every piece of work the conversation did, in the order
+    /// [`Self::place`] last placed its rows; work it hasn't placed goes
+    /// last. `here` is the worktree the conversation runs in,
     /// listed when none of the work is in a worktree Projects lists, which
     /// `openable` says, so its changes stay a click away.
     pub(crate) fn work<'a>(
@@ -343,9 +369,7 @@ impl State {
 
     /// The work the inspector shows: the one chosen while it is listed in
     /// `work` or `mentioned`, else the one of `work` where the conversation
-    /// runs, else the first checked out in a worktree Projects lists, which
-    /// `openable` says, so the panel has something to show. A mention is
-    /// shown only once chosen.
+    /// runs, else the fallback work. A mention is shown only once chosen.
     pub(crate) fn shown<'w>(
         &self,
         choices: &Choices,
@@ -363,12 +387,27 @@ impl State {
             .or_else(|| {
                 here.and_then(|here| work.iter().find(|work| work.worktree() == Some(here)))
             })
-            .or_else(|| {
-                work.iter()
-                    .find(|work| work.worktree().is_some_and(openable))
-            })
-            .or_else(|| work.first())
+            .or_else(|| self.default_shown(work, openable))
             .copied()
+    }
+
+    /// Prefer a checkout that can be opened and retain the current fallback
+    /// within that set while it is still listed.
+    fn default_shown<'w>(
+        &self,
+        work: &'w [Work<'w>],
+        openable: &dyn Fn(&Path) -> bool,
+    ) -> Option<&'w Work<'w>> {
+        let current = self
+            .default_work
+            .as_ref()
+            .and_then(|slot| work.iter().find(|work| slot.names(work)));
+        let checked_out = |work: &Work<'_>| work.worktree().is_some_and(openable);
+        current
+            .filter(|work| checked_out(work))
+            .or_else(|| work.iter().find(|work| checked_out(work)))
+            .or(current)
+            .or_else(|| work.first())
     }
 
     /// The work the latest list names, as the daemon orders it: pull
@@ -401,18 +440,40 @@ impl State {
     }
 
     /// Fits the latest list, with `here` and `openable` as [`Self::work`]
-    /// takes them, into the rows already shown: a row keeps its place while
-    /// anything it is known by is still listed, taking on what the list now
-    /// knows it by; two rows the list finds are one piece of work become
-    /// one, in the earlier's place; and work the list names for the first
-    /// time goes last. A row whose work is no longer listed leaves. Placing
-    /// the same list again changes nothing.
+    /// takes them, into the rows shown.
+    ///
+    /// The first rows shown, and every row once [`RESORT_AFTER_MS`] has
+    /// passed since the last sort, are sorted by when their work last
+    /// changed, most recent first (see [`changed_at`]). Otherwise a row
+    /// keeps its place while anything it is known by is still listed,
+    /// taking on what the list now knows it by; two rows the list finds are
+    /// one piece of work become one, in the earlier's place; and work the
+    /// list names for the first time goes last. A row whose work is no
+    /// longer listed leaves. Placing the same list again changes nothing
+    /// until the next sort is due.
     pub(super) fn place(&mut self, here: Option<&Path>, openable: &dyn Fn(&Path) -> bool) {
-        let listed: Vec<Slot> = self
-            .listed_work(here, openable)
-            .iter()
-            .map(Slot::of)
-            .collect();
+        let now = self
+            .list
+            .as_deref()
+            .map_or(0, |list| list.generated_at_unix_ms);
+        let mut listed = self.listed_work(here, openable);
+        let due = self
+            .sorted_at_unix_ms
+            .is_none_or(|at| now.saturating_sub(at) >= RESORT_AFTER_MS);
+        let default_work = self.default_shown(&listed, openable).map(Slot::of);
+        let sort = self.slots.is_empty() || due;
+        if sort {
+            // Stable, so work with the same time, or none, keeps the
+            // daemon's order.
+            listed.sort_by_cached_key(|work| std::cmp::Reverse(changed_at(work)));
+        }
+        let listed: Vec<Slot> = listed.iter().map(Slot::of).collect();
+        self.default_work = default_work;
+        if sort {
+            self.slots = listed;
+            self.sorted_at_unix_ms = (!self.slots.is_empty()).then_some(now);
+            return;
+        }
         // Each row goes to the work with its pull request, else to the work
         // in its worktree, so a worktree moved to another pull request's
         // branch takes no row from a pull request still listed.
@@ -553,6 +614,27 @@ impl State {
     }
 }
 
+/// When `work` last changed, for ordering the Work rows: its worktree's files
+/// or commits, else, for a pull request with no worktree here, when GitHub
+/// last updated it, as the Work board dates its cards. Work with neither,
+/// such as the worktree the conversation runs in, sorts last.
+fn changed_at(work: &Work<'_>) -> Option<u64> {
+    match work {
+        Work::PullRequest { row, worktree } => worktree
+            .and_then(|worktree| worktree.last_activity_unix_ms)
+            .or_else(|| {
+                let updated = row
+                    .pull_request
+                    .as_ref()?
+                    .updated_at
+                    .parse::<jiff::Timestamp>();
+                u64::try_from(updated.ok()?.as_millisecond()).ok()
+            }),
+        Work::Worktree(worktree) => worktree.last_activity_unix_ms,
+        Work::Here(_) => None,
+    }
+}
+
 /// The daemon's lists for one conversation, from a thread that holds the
 /// subscription. Dropping the stream hangs the connection up, so the daemon
 /// stops reading the conversation for this window.
@@ -573,29 +655,20 @@ fn stream(conversation: TerminalId) -> impl cosmic::iced::futures::Stream<Item =
                     if let Some(hangup) = held.lock().unwrap_or_else(|p| p.into_inner()).take() {
                         hangup.hang_up();
                     }
-                    let delay = match watched {
-                        Ok(()) => crate::daemon_health::retry_delay(),
-                        Err(error) => {
-                            // A conversation this daemon does not host will
-                            // not appear on it soon.
-                            let delay = match &error {
-                                crate::control::ControlError::Remote { .. } => {
-                                    Duration::from_secs(30)
-                                }
-                                _ => crate::daemon_health::retry_delay(),
-                            };
-                            if sender
-                                .send_blocking(Watch::Lost {
-                                    conversation,
-                                    error: error.to_string(),
-                                })
-                                .is_err()
-                            {
-                                break;
-                            }
-                            delay
-                        }
-                    };
+                    let delay = watch_retry_delay(
+                        watched.as_ref().err(),
+                        crate::daemon_health::retry_delay(),
+                    );
+                    if let Err(error) = watched
+                        && sender
+                            .send_blocking(Watch::Lost {
+                                conversation,
+                                error: error.to_string(),
+                            })
+                            .is_err()
+                    {
+                        break;
+                    }
                     std::thread::sleep(delay);
                 }
             });
@@ -615,6 +688,18 @@ fn stream(conversation: TerminalId) -> impl cosmic::iced::futures::Stream<Item =
             }
         }
     })
+}
+
+fn watch_retry_delay(
+    error: Option<&crate::control::ControlError>,
+    daemon_delay: Duration,
+) -> Duration {
+    match error {
+        Some(crate::control::ControlError::Remote {
+            retryable: false, ..
+        }) => Duration::from_secs(30),
+        _ => daemon_delay,
+    }
 }
 
 fn watch(
@@ -665,6 +750,21 @@ const ROW_SPACING: f32 = space::XXS;
 /// Above and below the list's notes.
 const NOTE_PADDING: f32 = space::XS;
 
+/// Native focus and press state follow the identified action if rows move.
+fn row_key(work: Work<'_>, part: &[u8]) -> [u8; 32] {
+    let mut hash = blake3::Hasher::new();
+    hash.update(part);
+    if let Some(row) = work.pull_request() {
+        hash.update(b"pr\0")
+            .update(&row.number.to_le_bytes())
+            .update(row.repository.gh_selector().to_ascii_lowercase().as_bytes());
+    } else if let Some(path) = work.worktree() {
+        hash.update(b"checkout\0")
+            .update(path.as_os_str().as_encoded_bytes());
+    }
+    *hash.finalize().as_bytes()
+}
+
 /// `card`'s list of `work`, the Work section's or the Mentioned section's, with
 /// the `shown` row expanded, and marked while `shown_open` says its changes
 /// or files are open beneath, then the list's notes when `with_note` asks
@@ -684,7 +784,7 @@ pub(super) fn view<'a>(
     openable: &dyn Fn(&Path) -> bool,
     reviewable: &dyn Fn(&GitHubRepoKey, u64) -> bool,
 ) -> Element<'a, Action> {
-    let mut children: Vec<Element<'a, Action>> = Vec::with_capacity(work.len() + 2);
+    let mut children = Vec::with_capacity(work.len() + 2);
     let list = state.list.as_deref();
     for item in work {
         let chosen = shown.is_some_and(|key| item.is(key));
@@ -692,26 +792,26 @@ pub(super) fn view<'a>(
         let review = item
             .pull_request()
             .is_some_and(|row| reviewable(&row.repository, row.number));
-        children.push(work_row(
-            card,
-            list,
-            *item,
-            chosen && shown_open,
-            details,
-            openable,
-            review,
+        children.push((
+            row_key(*item, b"row\0"),
+            work_row(
+                card,
+                list,
+                *item,
+                chosen && shown_open,
+                details,
+                openable,
+                review,
+            ),
         ));
         if details && let Some(details) = item.pull_request().and_then(chosen_details) {
-            children.push(details);
+            children.push((row_key(*item, b"details\0"), details));
         }
     }
     if with_note && let Some(note) = list.and_then(note) {
-        children.push(note);
+        children.push((*blake3::hash(b"note").as_bytes(), note));
     }
-    widget::column::with_children(children)
-        .spacing(ROW_SPACING)
-        .width(Length::Fill)
-        .into()
+    crate::interaction::keyed_list_rows_with_spacing(children, ROW_SPACING)
 }
 
 /// How tall [`view`] draws the list, and how much of that the shown work's
@@ -1112,33 +1212,41 @@ fn work_row<'a>(
             .align_y(Alignment::Center)
             .into()
     });
-    // A pull request's marks give way to opening it while the pointer is on
-    // its row or the button has focus, where Projects would open it: in the
-    // review pane, or else on GitHub. Pressing the rest of the row still
-    // shows its changes here.
-    let opens = work
-        .pull_request()
-        .and_then(|row| Some((row.number, open(row)?)));
+    // A pull request's actions show over the end of its row while the
+    // pointer is on it or a button has focus, hiding its marks: reviewing it
+    // here, where Projects can, and opening it on GitHub, which a merged or
+    // closed one is mostly opened for. Pressing the rest of the row still
+    // shows its changes here. At rest the title runs up to the marks, or to
+    // the row's end without them, keeping no room for the hidden actions.
+    if let Some(idle) = idle {
+        row = row.marks(idle);
+    }
+    let opens = work.pull_request().and_then(|row| {
+        let browser = Url::parse(&row.url()).ok()?;
+        Some((row.number, review.then(|| open(row)).flatten(), browser))
+    });
     let region = crate::ui_controls::hover_reveal::Region::new();
-    match (opens, idle) {
-        (Some((number, opening)), idle) => {
-            let open = crate::ui_controls::icon_button(
-                if review {
-                    Icon::PullRequest
-                } else {
-                    Icon::PopOut
-                },
-                open_label(number, review),
-            )
-            .on_press(opening);
-            row = row.trailing(crate::ui_controls::hover_reveal::reveal(
-                idle.unwrap_or_else(|| iced::widget::Space::new().into()),
-                open,
-                &region,
-            ));
+    if let Some((number, reviewing, browser)) = opens {
+        let mut actions: Vec<Element<'a, Action>> = Vec::with_capacity(2);
+        if let Some(reviewing) = reviewing {
+            actions.push(
+                crate::ui_controls::icon_button(Icon::PullRequest, open_label(number, true))
+                    .on_press(reviewing)
+                    .into(),
+            );
         }
-        (None, Some(idle)) => row = row.trailing(idle),
-        (None, None) => {}
+        actions.push(
+            crate::ui_controls::icon_button(Icon::PopOut, open_label(number, false))
+                .on_press(Action::OpenInBrowser(browser))
+                .into(),
+        );
+        row = row.hover_actions(
+            widget::row::with_children(actions)
+                .spacing(space::XXS)
+                .align_y(Alignment::Center),
+            &region,
+            inspector_ground,
+        );
     }
     // The changes mark comes last on every row, so it lines up down the
     // list, and stays while the pointer is on the row so its tooltip can be
@@ -1170,6 +1278,11 @@ fn work_row<'a>(
         }
         widget::menu::items(&HashMap::new(), entries)
     })
+}
+
+/// The surface the inspector's rows sit on: the panel's own background.
+fn inspector_ground(theme: &cosmic::Theme) -> iced::Color {
+    theme.cosmic().background(false).base.into()
 }
 
 /// What opening a pull request from its row does, said on its button.
@@ -1409,6 +1522,31 @@ mod tests {
     use super::*;
     use crate::work::{CheckState, PullRequest, PullRequestState, Relation};
 
+    #[test]
+    fn work_watch_retries_a_temporary_refusal_on_the_daemon_health_delay() {
+        use crate::{control::ControlError, terminal::ipc::ProtocolErrorCode};
+
+        let pending = ControlError::Remote {
+            code: ProtocolErrorCode::TerminalUnavailable,
+            message: "The conversation is not hosted yet".into(),
+            retryable: true,
+        };
+        let unknown = ControlError::Remote {
+            code: ProtocolErrorCode::InvalidRequest,
+            message: "No such conversation".into(),
+            retryable: false,
+        };
+        let daemon_delay = Duration::from_secs(2);
+        assert_eq!(
+            watch_retry_delay(Some(&pending), daemon_delay),
+            daemon_delay
+        );
+        assert_eq!(
+            watch_retry_delay(Some(&unknown), daemon_delay),
+            Duration::from_secs(30)
+        );
+    }
+
     fn repo(owner: &str) -> GitHubRepoKey {
         GitHubRepoKey::new("github.com", None, owner, "repo").unwrap()
     }
@@ -1431,6 +1569,7 @@ mod tests {
                 checks: None,
                 review: None,
                 updated_at: String::new(),
+                read: None,
             }),
             observed_at_unix_ms: None,
             diff: None,
@@ -1475,30 +1614,37 @@ mod tests {
         assert!(state.retarget(Some(conversation)));
         // Retargeting to the conversation it already follows keeps it.
         assert!(!state.retarget(Some(conversation)));
-        state.update(listed(
-            conversation,
-            2,
-            vec![row(1, Relation::Created)],
-            true,
-        ));
+        state.update(
+            listed(conversation, 2, vec![row(1, Relation::Created)], true),
+            &Observations::default(),
+        );
         assert_eq!(state.rows().len(), 1);
         // An older revision on the same connection is not newer.
-        state.update(listed(conversation, 1, Vec::new(), false));
+        state.update(
+            listed(conversation, 1, Vec::new(), false),
+            &Observations::default(),
+        );
         assert_eq!(state.rows().len(), 1);
         // A reconnection starts its revisions again.
-        state.update(listed(
-            conversation,
-            1,
-            vec![row(1, Relation::Created), row(2, Relation::Mentioned)],
-            true,
-        ));
+        state.update(
+            listed(
+                conversation,
+                1,
+                vec![row(1, Relation::Created), row(2, Relation::Mentioned)],
+                true,
+            ),
+            &Observations::default(),
+        );
         assert_eq!(state.work(None, &|_| true).len(), 1);
         assert!(state.mentioned(false).is_empty(), "unless the settings ask");
         assert_eq!(state.mentioned(true).len(), 1);
         assert!(state.lists_work());
         assert_eq!(state.phase(), Phase::Listed);
         // Another conversation's list is not this one's.
-        state.update(listed(TerminalId::new(), 9, Vec::new(), true));
+        state.update(
+            listed(TerminalId::new(), 9, Vec::new(), true),
+            &Observations::default(),
+        );
         assert_eq!(state.rows().len(), 2);
         // The next conversation's list is read afresh.
         assert!(state.retarget(Some(TerminalId::new())));
@@ -1520,12 +1666,15 @@ mod tests {
             conversation,
             error: "refused".to_owned(),
         };
-        state.update(lost());
+        state.update(lost(), &Observations::default());
         assert_eq!(state.phase(), Phase::Unavailable);
-        state.update(listed(conversation, 1, Vec::new(), true));
+        state.update(
+            listed(conversation, 1, Vec::new(), true),
+            &Observations::default(),
+        );
         assert_eq!(state.phase(), Phase::Listed, "an empty list is listed");
         // A list that arrived stays what was true when the watch is lost.
-        state.update(lost());
+        state.update(lost(), &Observations::default());
         assert_eq!(state.phase(), Phase::Listed);
         // Another conversation starts reading again.
         state.retarget(Some(TerminalId::new()));
@@ -1537,12 +1686,10 @@ mod tests {
         let conversation = TerminalId::new();
         let mut state = State::default();
         state.retarget(Some(conversation));
-        state.update(listed(
-            conversation,
-            5,
-            vec![row(4, Relation::Created)],
-            true,
-        ));
+        state.update(
+            listed(conversation, 5, vec![row(4, Relation::Created)], true),
+            &Observations::default(),
+        );
         assert!(state.lists_work());
         // A restarted daemon lists the conversation afresh before reading
         // its transcript again.
@@ -1553,16 +1700,22 @@ mod tests {
             transcript: TranscriptCoverage::Pending,
             ..(*list).clone()
         });
-        state.update(Watch::Listed {
-            conversation,
-            revision: 1,
-            list: unread,
-            first: true,
-        });
+        state.update(
+            Watch::Listed {
+                conversation,
+                revision: 1,
+                list: unread,
+                first: true,
+            },
+            &Observations::default(),
+        );
         assert!(state.lists_work(), "the work it listed stays");
         assert_eq!(state.phase(), Phase::Listed);
         // The read that follows is what replaces it, even when it finds none.
-        state.update(listed(conversation, 2, Vec::new(), false));
+        state.update(
+            listed(conversation, 2, Vec::new(), false),
+            &Observations::default(),
+        );
         assert!(!state.lists_work());
         assert_eq!(state.phase(), Phase::Listed);
     }
@@ -1594,12 +1747,18 @@ mod tests {
         };
         // The daemon lists a conversation before it has read its transcript:
         // that says nothing yet, so it is not "no work".
-        state.update(pending(1, Vec::new()));
+        state.update(pending(1, Vec::new()), &Observations::default());
         assert_eq!(state.phase(), Phase::Reading);
         // What a partly read transcript named is shown while the rest is read.
-        state.update(pending(2, vec![row(4, Relation::Created)]));
+        state.update(
+            pending(2, vec![row(4, Relation::Created)]),
+            &Observations::default(),
+        );
         assert_eq!(state.phase(), Phase::Listed);
-        state.update(listed(conversation, 3, Vec::new(), false));
+        state.update(
+            listed(conversation, 3, Vec::new(), false),
+            &Observations::default(),
+        );
         assert_eq!(
             state.phase(),
             Phase::Listed,
@@ -1615,6 +1774,7 @@ mod tests {
             changed_paths: Some(1),
             diff: None,
             pull_request,
+            last_activity_unix_ms: None,
         }
     }
 
@@ -1644,7 +1804,7 @@ mod tests {
 
     /// `watch` arriving and its rows placed, with no worktree of its own.
     fn show(state: &mut State, watch: Watch) {
-        state.update(watch);
+        state.update(watch, &Observations::default());
         state.place(None, &|_| true);
     }
 
@@ -1658,6 +1818,90 @@ mod tests {
                 None => work.scope_label(),
             })
             .collect()
+    }
+
+    /// The rows go most recently changed first: a worktree by its files and
+    /// commits, a pull request by its worktree's, or by GitHub's update when
+    /// it has none here. While an agent edits two worktrees by turns, the
+    /// rows hold still; a minute after they were sorted, the next list sorts
+    /// them again.
+    #[test]
+    fn rows_go_most_recently_changed_first_and_hold_still_between_sorts() {
+        const MINUTE: u64 = 60 * 1000;
+        let at = |mut watch: Watch, now: u64| {
+            let Watch::Listed { list, .. } = &mut watch else {
+                unreachable!()
+            };
+            Arc::make_mut(list).generated_at_unix_ms = now;
+            watch
+        };
+        let edited = |path: &str, pull_request, changed: u64| ConversationWorktree {
+            last_activity_unix_ms: Some(changed),
+            ..worktree(path, pull_request)
+        };
+        let mut merged = row(35, Relation::Updated);
+        // 1970-01-01T00:00:05Z: GitHub's update, for a row with no worktree.
+        merged.pull_request.as_mut().unwrap().updated_at = "1970-01-01T00:00:05Z".into();
+        let rows = vec![row(41, Relation::Created), merged];
+        let mut state = State::default();
+        let conversation = TerminalId::new();
+        state.retarget(Some(conversation));
+        let list = |revision, cache: u64, docs: u64| {
+            with_worktrees(
+                conversation,
+                revision,
+                rows.clone(),
+                vec![
+                    edited("/cache", Some(41), cache),
+                    edited("/docs", None, docs),
+                ],
+            )
+        };
+        // The daemon lists pull requests first; the rows go by time.
+        show(&mut state, at(list(1, 1_000, 9_000), 10 * MINUTE));
+        assert_eq!(rows_of(&state), ["docs", "#35", "#41"]);
+
+        let mut choices = Choices::default();
+        let shown_path = |state: &State, choices: &Choices| {
+            let work = state.work(None, &|_| true);
+            state
+                .shown(choices, &work, &[], None, &|_| true)
+                .and_then(Work::worktree)
+                .map(Path::to_path_buf)
+        };
+        assert_eq!(shown_path(&state, &choices), Some(PathBuf::from("/cache")));
+        state.choose(&mut choices, WorkKey::Worktree("/docs".into()), false);
+        // #41's worktree is edited now, and docs' again: nothing moves
+        // within the minute.
+        show(
+            &mut state,
+            at(list(2, 10 * MINUTE + 1_000, 9_000), 10 * MINUTE + 1_000),
+        );
+        assert_eq!(rows_of(&state), ["docs", "#35", "#41"]);
+        show(
+            &mut state,
+            at(
+                list(3, 10 * MINUTE + 1_000, 10 * MINUTE + 2_000),
+                10 * MINUTE + 2_000,
+            ),
+        );
+        assert_eq!(rows_of(&state), ["docs", "#35", "#41"]);
+        // A minute after the sort, the next list sorts them again.
+        show(
+            &mut state,
+            at(list(4, 11 * MINUTE, 10 * MINUTE + 2_000), 11 * MINUTE),
+        );
+        assert_eq!(rows_of(&state), ["#41", "docs", "#35"]);
+        assert_eq!(shown_path(&state, &choices), Some(PathBuf::from("/docs")));
+        // And they hold again from there.
+        show(
+            &mut state,
+            at(
+                list(5, 11 * MINUTE, 11 * MINUTE + 1_000),
+                11 * MINUTE + 1_000,
+            ),
+        );
+        assert_eq!(rows_of(&state), ["#41", "docs", "#35"]);
     }
 
     /// While GitHub answers, a list fills in: its worktrees are found to head
@@ -1806,7 +2050,7 @@ mod tests {
         // `a_listed` says so.
         let fill = |state: &mut State, watch: Watch, a_listed: bool| -> Vec<String> {
             let openable = |path: &Path| path == here || (a_listed && path == Path::new("/a"));
-            state.update(watch);
+            state.update(watch, &Observations::default());
             state.place(Some(here), &openable);
             state
                 .work(Some(here), &openable)
@@ -1875,6 +2119,222 @@ mod tests {
         );
     }
 
+    #[test]
+    fn releasing_after_a_work_row_moves_does_not_choose_the_row_that_replaced_it() {
+        use cosmic::iced::{
+            Point, Rectangle, Size,
+            advanced::{Layout, Shell, clipboard, layout, widget::Tree},
+            mouse,
+        };
+
+        let state = State::default();
+        let choices = Choices::default();
+        let card = CardId::new();
+        let docs = worktree("/docs", None);
+        let cache = worktree("/cache", None);
+        let render = |work: &[Work<'_>]| {
+            view(
+                card,
+                &state,
+                &choices,
+                work,
+                None,
+                false,
+                false,
+                &|_| true,
+                &|_, _| false,
+            )
+        };
+        let renderer = crate::ui_controls::accessibility_probe::headless_renderer();
+        let viewport = Rectangle::with_size(Size::new(260.0, 400.0));
+        let cursor =
+            mouse::Cursor::Available(Point::new(20.0, row_height(&Work::Worktree(&docs)) / 2.0));
+        let update = |element: &mut Element<'_, Action>, tree: &mut Tree, event| {
+            let layout = element.as_widget_mut().layout(
+                tree,
+                &renderer,
+                &layout::Limits::new(Size::ZERO, viewport.size()),
+            );
+            let mut messages = Vec::new();
+            element.as_widget_mut().update(
+                tree,
+                &iced::Event::Mouse(event),
+                Layout::new(&layout),
+                cursor,
+                &renderer,
+                &mut clipboard::Null,
+                &mut Shell::new(&mut messages),
+                &viewport,
+            );
+            messages
+        };
+
+        let mut before = render(&[Work::Worktree(&docs), Work::Worktree(&cache)]);
+        let mut tree = Tree::new(before.as_widget());
+        let press = mouse::Event::ButtonPressed(mouse::Button::Left);
+        let release = mouse::Event::ButtonReleased(mouse::Button::Left);
+        assert!(update(&mut before, &mut tree, press).is_empty());
+
+        let mut after = render(&[Work::Worktree(&cache), Work::Worktree(&docs)]);
+        tree.diff(after.as_widget_mut());
+        assert!(update(&mut after, &mut tree, release).is_empty());
+
+        assert!(update(&mut after, &mut tree, press).is_empty());
+        let messages = update(&mut after, &mut tree, release);
+        assert!(matches!(
+            messages.as_slice(),
+            [Action::Choose { key: WorkKey::Worktree(path), .. }] if path == Path::new("/cache")
+        ));
+    }
+
+    /// A pull request's title runs to its row's end at rest, keeping no
+    /// room for the actions a hover shows over its end; a mark that is
+    /// present ends it instead. Revealing the actions moves nothing, and a
+    /// press on one is the action's, not the row's.
+    #[test]
+    fn a_pull_request_title_runs_under_its_hidden_actions() {
+        use cosmic::iced::{
+            Rectangle, Size,
+            advanced::{
+                Layout, Shell, clipboard, layout,
+                widget::{Operation, Tree, operation},
+            },
+            mouse,
+        };
+
+        #[derive(Default)]
+        struct Parts {
+            texts: Vec<(String, Rectangle)>,
+            focusables: Vec<Rectangle>,
+        }
+        impl Operation for Parts {
+            fn traverse(&mut self, operate: &mut dyn FnMut(&mut dyn Operation)) {
+                operate(self);
+            }
+            fn text(&mut self, _: Option<&widget::Id>, bounds: Rectangle, text: &str) {
+                self.texts.push((text.to_owned(), bounds));
+            }
+            fn focusable(
+                &mut self,
+                _: Option<&widget::Id>,
+                bounds: Rectangle,
+                _: &mut dyn operation::Focusable,
+            ) {
+                self.focusables.push(bounds);
+            }
+        }
+
+        let width = 280.0;
+        let viewport = Rectangle::with_size(Size::new(width, 400.0));
+        let renderer = crate::ui_controls::accessibility_probe::headless_renderer();
+        let card = CardId::new();
+        let choices = Choices::default();
+        let mut checked = row(2, Relation::Created);
+        checked.checks = vec![check("lint", CheckState::Failed)];
+        for (pull_request, marked) in [(row(1, Relation::Created), false), (checked, true)] {
+            let title = pull_request
+                .pull_request
+                .as_ref()
+                .map(|pr| pr.title.clone())
+                .unwrap();
+            let mut state = State::default();
+            let conversation = TerminalId::new();
+            state.retarget(Some(conversation));
+            state.update(
+                with_worktrees(conversation, 1, vec![pull_request], Vec::new()),
+                &Observations::default(),
+            );
+            let work = state.work(None, &|_| true);
+            let mut element = view(
+                card,
+                &state,
+                &choices,
+                &work,
+                None,
+                false,
+                false,
+                &|_| true,
+                &|_, _| true,
+            );
+            let mut tree = Tree::new(&element);
+            let node = element.as_widget_mut().layout(
+                &mut tree,
+                &renderer,
+                &layout::Limits::new(Size::ZERO, viewport.size()),
+            );
+            let parts =
+                |element: &mut Element<'_, Action>, tree: &mut Tree, node: &layout::Node| {
+                    let mut parts = Parts::default();
+                    element
+                        .as_widget_mut()
+                        .operate(tree, Layout::new(node), &renderer, &mut parts);
+                    let title = parts
+                        .texts
+                        .iter()
+                        .find(|(text, _)| *text == title)
+                        .expect("the title is laid out")
+                        .1;
+                    (title, parts.focusables)
+                };
+            let (resting, focusables) = parts(&mut element, &mut tree, &node);
+            let [row, .., browser] = focusables[..] else {
+                panic!("the row and its actions: {focusables:?}");
+            };
+            let content_end = row.x + row.width - list::INSET;
+            if marked {
+                assert!(
+                    resting.x + resting.width < content_end - design::COMPACT_ICON_SIZE as f32,
+                    "{title:?} {resting:?} runs under its checks mark"
+                );
+            } else {
+                assert!(
+                    (resting.x + resting.width - content_end).abs() < 0.5,
+                    "{title:?} {resting:?} stops short of the row's end at {content_end}"
+                );
+            }
+            // The pointer over the shown browser action, over the end of the
+            // title, opens the pull request rather than the row.
+            let at = browser.center();
+            let send =
+                |element: &mut Element<'_, Action>, tree: &mut Tree, node: &layout::Node, event| {
+                    let mut messages = Vec::new();
+                    element.as_widget_mut().update(
+                        tree,
+                        &iced::Event::Mouse(event),
+                        Layout::new(node),
+                        mouse::Cursor::Available(at),
+                        &renderer,
+                        &mut clipboard::Null,
+                        &mut Shell::new(&mut messages),
+                        &viewport,
+                    );
+                    messages
+                };
+            send(
+                &mut element,
+                &mut tree,
+                &node,
+                mouse::Event::CursorMoved { position: at },
+            );
+            let mut messages = send(
+                &mut element,
+                &mut tree,
+                &node,
+                mouse::Event::ButtonPressed(mouse::Button::Left),
+            );
+            messages.extend(send(
+                &mut element,
+                &mut tree,
+                &node,
+                mouse::Event::ButtonReleased(mouse::Button::Left),
+            ));
+            assert!(
+                matches!(messages.as_slice(), [Action::OpenInBrowser(_)]),
+                "{title:?}: {messages:?}"
+            );
+        }
+    }
+
     /// The height the list reports is the height it lays out at, so its
     /// section neither clips a row nor leaves a gap below the last.
     #[test]
@@ -1892,18 +2352,21 @@ mod tests {
         // A lone worktree's row is one line, beside the pull requests' two.
         let mut unread = row(5, Relation::Pushed);
         unread.pull_request = None;
-        state.update(with_worktrees(
-            conversation,
-            1,
-            vec![
-                created,
-                row(2, Relation::Pushed),
-                unread,
-                row(3, Relation::Mentioned),
-                row(4, Relation::Mentioned),
-            ],
-            vec![worktree("/repo/notes", None)],
-        ));
+        state.update(
+            with_worktrees(
+                conversation,
+                1,
+                vec![
+                    created,
+                    row(2, Relation::Pushed),
+                    unread,
+                    row(3, Relation::Mentioned),
+                    row(4, Relation::Mentioned),
+                ],
+                vec![worktree("/repo/notes", None)],
+            ),
+            &Observations::default(),
+        );
         let renderer = crate::ui_controls::accessibility_probe::headless_renderer();
         let keys: Vec<WorkKey> = state.work(None, &|_| true).iter().map(Work::key).collect();
         // Shown work, whether it was chosen and so unfolds its checks, and
@@ -1967,7 +2430,10 @@ mod tests {
         let rows = || vec![row(1, Relation::Created), row(2, Relation::Pushed)];
         let show = |state: &mut State, conversation| {
             state.retarget(Some(conversation));
-            state.update(listed(conversation, 1, rows(), true));
+            state.update(
+                listed(conversation, 1, rows(), true),
+                &Observations::default(),
+            );
         };
         let shown = |state: &State, choices: &Choices| {
             let work = state.work(None, &|_| true);
@@ -2001,12 +2467,10 @@ mod tests {
         let mut choices = Choices::default();
         let conversation = TerminalId::new();
         state.retarget(Some(conversation));
-        state.update(listed(
-            conversation,
-            1,
-            vec![row(1, Relation::Created)],
-            true,
-        ));
+        state.update(
+            listed(conversation, 1, vec![row(1, Relation::Created)], true),
+            &Observations::default(),
+        );
         let key = WorkKey::PullRequest {
             repository: repo("me"),
             number: 1,
@@ -2037,12 +2501,15 @@ mod tests {
         };
         let mut list = Arc::unwrap_or_clone(list);
         list.worktrees = vec![worktree("/elsewhere", None)];
-        state.update(Watch::Listed {
-            conversation,
-            revision: 1,
-            list: Arc::new(list),
-            first: true,
-        });
+        state.update(
+            Watch::Listed {
+                conversation,
+                revision: 1,
+                list: Arc::new(list),
+                first: true,
+            },
+            &Observations::default(),
+        );
         let here = Path::new("/scratch");
         let listed = |openable: &dyn Fn(&Path) -> bool| {
             state
@@ -2084,12 +2551,15 @@ mod tests {
         };
         let mut list = Arc::unwrap_or_clone(list);
         list.worktrees = vec![worktree("/feature", Some(2)), worktree("/scratch", None)];
-        state.update(Watch::Listed {
-            conversation,
-            revision: 1,
-            list: Arc::new(list),
-            first: true,
-        });
+        state.update(
+            Watch::Listed {
+                conversation,
+                revision: 1,
+                list: Arc::new(list),
+                first: true,
+            },
+            &Observations::default(),
+        );
         let here = Path::new("/scratch");
         let work = state.work(Some(here), &|_| true);
         // Mentions are not work, and #2's worktree is shown on its row.
@@ -2162,12 +2632,10 @@ mod tests {
         let choices = Choices::default();
         let conversation = TerminalId::new();
         state.retarget(Some(conversation));
-        state.update(listed(
-            conversation,
-            1,
-            vec![row(1, Relation::Created)],
-            true,
-        ));
+        state.update(
+            listed(conversation, 1, vec![row(1, Relation::Created)], true),
+            &Observations::default(),
+        );
         let here = Path::new("/main");
         let work = state.work(Some(here), &|_| true);
         assert_eq!(work.len(), 2);
@@ -2180,12 +2648,10 @@ mod tests {
             Some(WorkKey::Worktree(PathBuf::from("/main")))
         );
         // A conversation that worked on nothing has no Work at all.
-        state.update(listed(
-            conversation,
-            2,
-            vec![row(1, Relation::Mentioned)],
-            false,
-        ));
+        state.update(
+            listed(conversation, 2, vec![row(1, Relation::Mentioned)], false),
+            &Observations::default(),
+        );
         assert!(state.work(Some(here), &|_| true).is_empty());
     }
 

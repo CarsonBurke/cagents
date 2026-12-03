@@ -267,7 +267,7 @@ fn only_the_daemons_busy_refusal_reads_as_busy() {
     for (refusal, expected) in [
         (
             ServerMessage::Error(ProtocolError::new(
-                ProtocolErrorCode::Internal,
+                ProtocolErrorCode::DaemonBusy,
                 crate::terminal_ipc::DAEMON_BUSY,
                 true,
             )),
@@ -501,4 +501,64 @@ fn only_a_devices_daemon_refusal_is_retyped() {
         panic!("a local refusal was retyped");
     };
     assert_eq!(local, refusal().to_string());
+}
+
+/// A device bridge that cannot forward a connection drops it with the
+/// client's Connect unread, which the client reads as a reset. That is a lost
+/// connection, said as such, rather than the device's answer; this
+/// computer's own daemon keeps the transport's words.
+#[cfg(all(feature = "ui", target_os = "linux"))]
+#[test]
+fn a_bridge_dropping_the_connection_unread_is_a_lost_device_connection() {
+    for device in [Some("amd"), None] {
+        let directory = tempfile::Builder::new().prefix("dv-").tempdir().unwrap();
+        let socket = directory.path().join("selected.sock");
+        let listener = crate::descriptor::bind(&socket).unwrap();
+        let dropper = thread::spawn(move || {
+            let (peer, _) = listener.accept().unwrap();
+            // Wait for the Connect frame to arrive, then drop it unread.
+            let mut poll = libc::pollfd {
+                fd: std::os::fd::AsRawFd::as_raw_fd(&peer),
+                events: libc::POLLIN,
+                revents: 0,
+            };
+            // SAFETY: one live pollfd for the call.
+            assert_eq!(unsafe { libc::poll(&mut poll, 1, 3000) }, 1);
+            drop(peer);
+        });
+        let failure = super::request_described(
+            Operation::Home,
+            Authority::default(),
+            true,
+            || Ok(socket),
+            || panic!("no daemon is started"),
+            |error| {
+                super::read_failure_from(
+                    device,
+                    || Some("Could not start SSH to amd: Too many open files".into()),
+                    error,
+                )
+            },
+        )
+        .unwrap_err();
+        dropper.join().unwrap();
+        match device {
+            Some(device) => {
+                let super::ReadFailure::Disconnected { device: named, detail } = &failure else {
+                    panic!("{failure:?}");
+                };
+                assert_eq!(named, device);
+                assert!(detail.contains("os error 104"), "{detail}");
+                assert!(detail.ends_with("\nCould not start SSH to amd: Too many open files"));
+                assert_eq!(failure.to_string(), "lost the connection to amd");
+            }
+            None => assert_eq!(
+                failure,
+                super::ReadFailure::Failed(
+                    "I/O error while transferring IPC frame: Connection reset by peer (os error 104)"
+                        .into()
+                )
+            ),
+        }
+    }
 }

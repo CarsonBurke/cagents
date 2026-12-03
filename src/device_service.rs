@@ -6,6 +6,7 @@ use std::path::PathBuf;
 pub const MAX_TEXT_BYTES: u64 = 512 * 1024;
 /// Leave room for the response envelope without increasing the IPC frame cap.
 pub const MAX_DEVICE_IMAGE_BYTES: usize = crate::terminal::ipc::MAX_FRAME_BYTES - 4096;
+pub mod image_upload;
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub enum Operation {
     Home,
@@ -97,6 +98,20 @@ pub enum Operation {
     /// appended after it alike. Appended wire tag.
     Repository(String),
     CloseSessions(SessionCloseScope),
+    /// Refresh the owning daemon's provider discovery before reading Accounts.
+    AccountsRefresh,
+    /// One part of an image a device window sends from the computer
+    /// displaying it, staged in this device's image store once whole.
+    /// Appended wire tag.
+    StageImagePart(image_upload::ImagePart),
+    /// A device window's Close asks whether the terminal of a pane it shows is
+    /// gone from this device, which only this device's daemon can prove: the
+    /// recovery lease, the holders it didn't adopt and the process table are
+    /// this computer's. Answered with [`Reply::TerminalCloseProof`] and
+    /// changes nothing, except closing a lost agent's own conversation once
+    /// every check has let its pane go. Appended wire tag.
+    CloseTerminalProof(Box<crate::close_proof::CloseProofRequest>),
+    CloseTerminalRetained(Box<crate::close_proof::RetainedCloseRequest>),
 }
 /// Removing a project preserves independently owned sessions. Deleting a
 /// checkout closes all sessions inside the directory that is going away.
@@ -154,6 +169,10 @@ pub enum GitOperation {
         branch: String,
         base: String,
     },
+    /// Close the checkout's sessions and remove it under one daemon reservation.
+    CloseAndRemoveWorktree {
+        name: String,
+    },
 }
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub struct Entry {
@@ -204,6 +223,16 @@ pub enum Reply {
     WorktreeCreated {
         path: PathBuf,
     },
+    /// The image bytes the device holds of a [`Operation::StageImagePart`]
+    /// transfer, and the attachment it staged once the image was whole.
+    ImageStaging {
+        received: u64,
+        attachment: Option<crate::chat::Attachment>,
+    },
+    /// This device's answer to [`Operation::CloseTerminalProof`]. Appended
+    /// wire tag.
+    TerminalCloseProof(crate::close_proof::CloseProofReply),
+    TerminalRetainedClosed,
 }
 
 /// Daemon-resolved directories used for workspace navigation. No displaying
@@ -262,6 +291,9 @@ pub fn execute(operation: Operation) -> Result<Reply, String> {
     use std::fs;
     match operation {
         Operation::CloseSessions(_) => Err("Session closure requires daemon admission".into()),
+        Operation::CloseTerminalProof(_) | Operation::CloseTerminalRetained(_) => {
+            Err("A terminal's absence is proven under daemon admission".into())
+        }
         Operation::AccountReset { .. } => Err("Account resets require daemon admission".into()),
         Operation::RemoveMergedWorktree { .. } => {
             Err("Automatic cleanup requires the daemon lifecycle fence".into())
@@ -269,7 +301,7 @@ pub fn execute(operation: Operation) -> Result<Reply, String> {
         Operation::ProjectNavigation { repository, kind } => {
             navigation(repository, kind).map(Reply::ProjectNavigation)
         }
-        Operation::AccountsRead => accounts(),
+        Operation::AccountsRead | Operation::AccountsRefresh => accounts(|| {}),
         // Under the daemon, account preference changes run typed, through
         // [`account_default`] and [`update_accounts`], so a held account list
         // reaches the window as a retryable refusal.
@@ -282,11 +314,11 @@ pub fn execute(operation: Operation) -> Result<Reply, String> {
         Operation::AccountsCache { reports } => {
             use crate::account::{
                 Account,
-                cache::{Cache, Catalog, Entry},
+                cache::{Cache, CatalogObservation, Entry},
             };
             let (entries, catalogs): (
                 Vec<(Account, Entry)>,
-                Vec<(crate::agent::Provider, Catalog)>,
+                Vec<(crate::agent::Provider, CatalogObservation)>,
             ) = serde_json::from_value(reports).map_err(|error| error.to_string())?;
             let cache = Cache::installation().ok_or("The device account cache is unavailable")?;
             for (account, entry) in entries {
@@ -307,10 +339,9 @@ pub fn execute(operation: Operation) -> Result<Reply, String> {
         Operation::AccountLogin { account } => account_login(account),
         Operation::AccountProbe { account, force } => probe_account(account, force, false),
         Operation::AccountProbeAfterLogin { account } => probe_account(account, true, true),
-        Operation::Repository(request) => serde_json::from_str(&request)
-            .map_err(|error| format!("The device could not read this request: {error}"))
-            .and_then(repository)
-            .map(Reply::Repository),
+        Operation::Repository(_) => {
+            Err("Repository operations require the daemon's Git service".into())
+        }
         Operation::Home => {
             let path = std::env::var_os("HOME")
                 .map(PathBuf::from)
@@ -377,6 +408,10 @@ pub fn execute(operation: Operation) -> Result<Reply, String> {
         Operation::ReadImage { root, path } => {
             read_image_file(&root, &path, MAX_DEVICE_IMAGE_BYTES).map(Reply::Image)
         }
+        // A transfer is its connection's; the daemon passes it the connection.
+        Operation::StageImagePart(_) => {
+            Err("An image part needs the connection sending it.".into())
+        }
         Operation::ReadImageAsset { reference } => {
             crate::chat::attachment_assets::read(&reference, MAX_DEVICE_IMAGE_BYTES)
                 .map(Reply::Image)
@@ -394,13 +429,13 @@ pub fn execute(operation: Operation) -> Result<Reply, String> {
 /// Read the producer's exact concrete filename on its owning device. Resolve
 /// relative names only against the verified conversation cwd; never search
 /// directories, expand patterns, or reinterpret a path on the UI computer.
+#[cfg(any(feature = "host", feature = "ui"))]
 pub fn read_image_file(
     root: &std::path::Path,
     path: &std::path::Path,
     limit: usize,
 ) -> Result<Vec<u8>, String> {
     let limit = limit.min(crate::chat::MAX_INLINE_IMAGE_BYTES);
-    use std::os::unix::fs::OpenOptionsExt;
     if !path.is_absolute() && !root.is_absolute() {
         return Err("the conversation working directory is unavailable".into());
     }
@@ -408,13 +443,8 @@ pub fn read_image_file(
     // legitimately name /tmp artifacts or a sibling worktree.
     let path = root.join(path);
     let io_error = |error: std::io::Error| format!("{}: {error}", path.display());
-    let mut file = std::fs::OpenOptions::new()
-        .read(true)
-        .custom_flags(libc::O_NONBLOCK | libc::O_CLOEXEC)
-        .open(&path)
-        .map_err(io_error)?;
-    let metadata = file.metadata().map_err(io_error)?;
-    if !metadata.is_file() {
+    let file = crate::file_read::Reader::open_nonblocking(&path).map_err(io_error)?;
+    if !file.info.regular {
         return Err(format!(
             "{}: the image must be a regular file",
             path.display()
@@ -427,10 +457,11 @@ pub fn read_image_file(
             limit / 1024
         )
     };
-    if metadata.len() > limit as u64 {
+    if file.info.bytes > limit as u64 {
         return Err(too_large());
     }
-    let bytes = crate::fs_safety::read_bounded(&mut file, limit as u64)
+    let bytes = file
+        .read_up_to(limit as u64 + 1)
         .map_err(|error| error.to_string())?;
     if bytes.len() > limit {
         return Err(too_large());
@@ -588,15 +619,13 @@ fn parse_navigation(bytes: &[u8]) -> Result<Vec<NavigationWorktree>, String> {
 
 #[cfg(feature = "host")]
 fn read(root: &crate::fs_safety::Root, path: &std::path::Path) -> Result<String, String> {
-    let mut file = crate::fs_safety::open_beneath(root, path).map_err(|error| error.to_string())?;
-    if !file
-        .metadata()
-        .map_err(|error| error.to_string())?
-        .is_file()
-    {
+    let file =
+        crate::file_read::Reader::open_beneath(root, path).map_err(|error| error.to_string())?;
+    if !file.info.regular {
         return Err("only regular text files can be edited".into());
     }
-    let bytes = crate::fs_safety::read_bounded(&mut file, MAX_TEXT_BYTES)
+    let bytes = file
+        .read_up_to(MAX_TEXT_BYTES + 1)
         .map_err(|error| error.to_string())?;
     if bytes.len() as u64 > MAX_TEXT_BYTES {
         return Err("text exceeds remote editor limit (512 KiB)".into());
@@ -606,113 +635,14 @@ fn read(root: &crate::fs_safety::Root, path: &std::path::Path) -> Result<String,
     }
     String::from_utf8(bytes).map_err(|_| "file is not UTF-8 text".into())
 }
-/// The largest diff side a device sends. Two of them, escaped as JSON, stay
-/// well inside one IPC frame; a larger side is reported as too large to show,
-/// as one past the service's own limit is.
-#[cfg(feature = "host")]
-const MAX_REMOTE_DIFF_SIDE_BYTES: u64 = 2 * 1024 * 1024;
-
-/// Answers a device window's source-control request, as JSON text.
-#[cfg(feature = "host")]
-fn repository(request: crate::repository::RepositoryRequest) -> Result<String, String> {
-    use crate::repository::{CancellationToken, RepositoryService};
-    let requested = request.worktree();
-    let worktree = std::fs::canonicalize(requested).map_err(|error| {
-        if matches!(
-            error.kind(),
-            std::io::ErrorKind::NotFound | std::io::ErrorKind::NotADirectory
-        ) {
-            format!(
-                "The device checkout could not be found at {}. Open an existing checkout to see its changes.",
-                requested.display()
-            )
-        } else {
-            format!("Couldn't read the device checkout at {}: {error}", requested.display())
-        }
-    })?;
-    // A change waits for any other change to the same worktree, from this
-    // window or another, as Device files' Git operations do.
-    let too_large = match &request {
-        crate::repository::RepositoryRequest::Snapshot { .. } => {
-            "There are too many changes to send from the device. Collapse Untracked, or run git status in a terminal on the device."
-        }
-        crate::repository::RepositoryRequest::Diff(_) => {
-            "This comparison is too large to send from the device. Open the file on the device instead."
-        }
-        _ => {
-            "The device's answer is too large to send. Run git in a terminal on the device instead."
-        }
-    };
-    let lock = request.mutates().then(|| mutation_lock(worktree));
-    let _guard = lock
-        .as_ref()
-        .map(|lock| lock.lock().unwrap_or_else(|poison| poison.into_inner()));
-    let cancellation = CancellationToken::new();
-    let reply = if matches!(&request, crate::repository::RepositoryRequest::Push(_)) {
-        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(45);
-        let service =
-            RepositoryService::new("git", std::sync::Arc::new(DevicePushExecutor { deadline }));
-        request.run(&service, &cancellation)
-    } else {
-        request.run(&RepositoryService::system("git"), &cancellation)
-    }
-    .map_err(|error| error.to_string())?
-    .bounded(MAX_REMOTE_DIFF_SIDE_BYTES);
-    let encoded = serde_json::to_string(&reply).map_err(|error| error.to_string())?;
-    if encoded.len() > MAX_DEVICE_IMAGE_BYTES {
-        return Err(too_large.into());
-    }
-    Ok(encoded)
-}
-
-/// Bound the device's mutation lock across the push and every reconciliation
-/// command, even those that deliberately use a fresh cancellation token.
-#[cfg(feature = "host")]
-struct DevicePushExecutor {
-    deadline: std::time::Instant,
-}
-
-#[cfg(feature = "host")]
-impl crate::process::ProcessExecutor for DevicePushExecutor {
-    fn execute(
-        &self,
-        command: &crate::process::CommandSpec,
-        cancellation: &crate::process::CancellationToken,
-    ) -> Result<crate::process::ProcessOutput, crate::process::ProcessFailure> {
-        use crate::process::{ProcessFailureKind, SystemProcessExecutor, process_failure};
-        let remaining = self
-            .deadline
-            .saturating_duration_since(std::time::Instant::now());
-        if remaining.is_zero() {
-            return Err(process_failure(
-                command,
-                ProcessFailureKind::TimedOut,
-                "the device push exceeded its time limit",
-                false,
-            ));
-        }
-        // Cap each command at 30 seconds to leave room for a follow-up
-        // check within the overall budget if the push times out.
-        let limit = remaining.min(std::time::Duration::from_secs(30));
-        let command = command
-            .clone()
-            .timeout(command.timeout.map_or(limit, |timeout| timeout.min(limit)));
-        SystemProcessExecutor.execute(&command, cancellation)
-    }
-}
-
 #[cfg(feature = "host")]
 fn git(root: PathBuf, operation: GitOperation) -> Result<Reply, String> {
-    use crate::process::{CancellationToken, CommandSpec, ProcessExecutor, SystemProcessExecutor};
+    use crate::process::{CancellationToken, ProcessExecutor, SystemProcessExecutor};
     let root = std::fs::canonicalize(root).map_err(|error| error.to_string())?;
     let lock = mutation_lock(root.clone());
     let _guard = lock.lock().unwrap_or_else(|poison| poison.into_inner());
-    let mut command =
-        CommandSpec::new("git")
-            .cwd(root.clone())
-            .args(["--no-pager", "-c", "color.ui=false"]);
+    let mut command = git_command(&root);
     command.stdout_limit = MAX_TEXT_BYTES as usize;
-    command.timeout = Some(std::time::Duration::from_secs(30));
     let staging = matches!(&operation, GitOperation::Stage { .. });
     let mut created = None;
     command = match operation {
@@ -740,13 +670,8 @@ fn git(root: PathBuf, operation: GitOperation) -> Result<Reply, String> {
             );
             create_worktree_command(command, &name, &branch, Some(&base))?
         }
-        GitOperation::RemoveWorktree { name } => {
-            let root = command
-                .current_dir
-                .as_ref()
-                .ok_or("repository directory unavailable")?;
-            let destination = removable_worktree(root, &name)?;
-            command.args(["worktree", "remove", "--"]).arg(destination)
+        GitOperation::RemoveWorktree { .. } | GitOperation::CloseAndRemoveWorktree { .. } => {
+            return Err("Worktree removal requires daemon admission".into());
         }
         GitOperation::CheckWorktreeRemoval { name } => {
             let root = command
@@ -754,7 +679,10 @@ fn git(root: PathBuf, operation: GitOperation) -> Result<Reply, String> {
                 .as_ref()
                 .ok_or("repository directory unavailable")?;
             return Ok(Reply::Text(
-                removable_worktree(root, &name).err().unwrap_or_default(),
+                managed_worktree_path(root, &name)
+                    .and_then(|path| check_removable_worktree(root, &path))
+                    .err()
+                    .unwrap_or_default(),
             ));
         }
         GitOperation::Diff { staged } => {
@@ -890,19 +818,56 @@ fn create_worktree_command(
     Ok(command)
 }
 
-/// Where worktree `name` of the repository at `root` is, when the device
-/// would remove it: checked without changing anything, for both the removal
-/// and the check a window runs before closing the worktree's sessions.
+#[cfg(feature = "host")]
+const DEVICE_GIT_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(30);
+
+#[cfg(feature = "host")]
+fn git_command(root: &std::path::Path) -> crate::process::CommandSpec {
+    crate::process::CommandSpec::new("git")
+        .cwd(root)
+        .args(["--no-pager", "-c", "color.ui=false"])
+        .timeout(DEVICE_GIT_TIMEOUT)
+}
+
+#[cfg(feature = "host")]
+fn remove_worktree_command(
+    root: &std::path::Path,
+    destination: &std::path::Path,
+) -> crate::process::CommandSpec {
+    // Git checks again before removing the checkout. Count files created
+    // after our own check even when the repository hides untracked files.
+    git_command(root)
+        .args([
+            "-c",
+            "status.showUntrackedFiles=all",
+            "worktree",
+            "remove",
+            "--",
+        ])
+        .arg(destination)
+}
+
+#[cfg(feature = "host")]
+fn managed_worktree_path(root: &std::path::Path, name: &str) -> Result<PathBuf, String> {
+    worktree_name(name)?;
+    Ok(root
+        .join(crate::settings::DEFAULT_MANAGED_WORKTREE_DIRECTORY)
+        .join(name))
+}
+
+/// Check without changing anything, both before closing sessions and again
+/// before removing the checkout.
 ///
 /// The removal runs without `--force`, so this refuses what Git would, and
 /// more: Git's own check follows `status.showUntrackedFiles`, which can hide
 /// untracked files it would then delete, while this counts every one.
 #[cfg(feature = "host")]
-fn removable_worktree(root: &std::path::Path, name: &str) -> Result<PathBuf, String> {
+fn check_removable_worktree(
+    root: &std::path::Path,
+    destination: &std::path::Path,
+) -> Result<Option<String>, String> {
     use crate::process::CancellationToken;
-    worktree_name(name)?;
-    let destination = root.join(".worktrees").join(name);
-    crate::secure_file::reject_symlink_components(&destination)
+    crate::secure_file::reject_symlink_components(destination)
         .map_err(|error| error.to_string())?;
     let service = crate::repository::RepositoryService::system("git");
     let cancellation = CancellationToken::new();
@@ -911,11 +876,13 @@ fn removable_worktree(root: &std::path::Path, name: &str) -> Result<PathBuf, Str
         .map_err(|error| error.to_string())?;
     let record = records
         .iter()
-        .find(|record| record.path == destination)
+        .skip(1) // The first record is the primary worktree.
+        .find(|record| record.path == destination && !record.bare)
         .ok_or("worktree is not registered with Git")?;
     if record.lock.locked {
         return Err("the worktree is locked; unlock it in Git on the device first".into());
     }
+    crate::repository::refuse_nested_worktrees(destination, &records)?;
     // Git refuses a dirty worktree itself, but not one whose detached HEAD is
     // the only thing holding its commits.
     service.refuse_losing_detached_commits(root, record, &cancellation)?;
@@ -924,7 +891,7 @@ fn removable_worktree(root: &std::path::Path, name: &str) -> Result<PathBuf, Str
     // removed like any directory. Only a gitlink can hold one: every other
     // index entry is a file.
     let index = service
-        .index_paths(&destination, &cancellation)
+        .index_paths(destination, &cancellation)
         .map_err(|error| error.to_string())?;
     if index.gitlinks
         && index.paths.iter().any(|path| {
@@ -942,7 +909,7 @@ fn removable_worktree(root: &std::path::Path, name: &str) -> Result<PathBuf, Str
         );
     }
     if service
-        .status_for_removal(&destination, &cancellation)
+        .status_for_removal(destination, &cancellation)
         .map_err(|error| error.to_string())?
         .dirty
         .is_dirty()
@@ -953,7 +920,157 @@ fn removable_worktree(root: &std::path::Path, name: &str) -> Result<PathBuf, Str
                 .into(),
         );
     }
-    Ok(destination)
+    Ok(if record.detached {
+        record.head_oid.clone()
+    } else {
+        None
+    })
+}
+
+/// The checkout and administrative directory inspected before any session
+/// was closed. Their descriptors keep either inode from being reused.
+#[cfg(feature = "host")]
+pub struct PreparedWorktreeRemoval {
+    root: PathBuf,
+    checkout: crate::fs_safety::Root,
+    admin: crate::fs_safety::Root,
+}
+
+#[cfg(feature = "host")]
+impl PreparedWorktreeRemoval {
+    pub fn prepare(root: PathBuf, name: &str) -> Result<Self, String> {
+        let root = root.canonicalize().map_err(|error| error.to_string())?;
+        let path = managed_worktree_path(&root, name)?;
+        let lock = mutation_lock(root.clone());
+        let _guard = lock.lock().unwrap_or_else(|p| p.into_inner());
+        crate::secure_file::reject_symlink_components(&path).map_err(|error| error.to_string())?;
+        let checkout = crate::fs_safety::Root::open(&path).map_err(|error| error.to_string())?;
+        let admin = crate::fs_safety::Root::open(&worktree_admin_dir(&path)?)
+            .map_err(|error| error.to_string())?;
+        let removal = Self {
+            root,
+            checkout,
+            admin,
+        };
+        removal.ensure_current()?;
+        Ok(removal)
+    }
+
+    pub fn checkout(&self) -> &crate::fs_safety::Root {
+        &self.checkout
+    }
+
+    /// Check the content after the daemon reserves the checkout and before
+    /// it closes any sessions.
+    pub fn ensure_removable(&self) -> Result<(), String> {
+        let lock = mutation_lock(self.root.clone());
+        let _guard = lock.lock().unwrap_or_else(|p| p.into_inner());
+        check_removable_worktree(&self.root, self.checkout.path())?;
+        self.ensure_current()
+    }
+
+    /// Cheap identity check before acting on a captured session.
+    pub fn ensure_directories_current(&self) -> Result<(), String> {
+        use std::os::unix::fs::MetadataExt;
+        let current = |directory: &crate::fs_safety::Root| {
+            let identity = |metadata: std::fs::Metadata| (metadata.dev(), metadata.ino());
+            directory
+                .metadata()
+                .ok()
+                .map(identity)
+                .is_some_and(|expected| {
+                    directory
+                        .path()
+                        .symlink_metadata()
+                        .is_ok_and(|actual| actual.is_dir() && identity(actual) == expected)
+                })
+        };
+        if current(&self.checkout) && current(&self.admin) {
+            return Ok(());
+        }
+        Err(WORKTREE_CHANGED.into())
+    }
+
+    fn ensure_current(&self) -> Result<(), String> {
+        self.ensure_directories_current()?;
+        if worktree_admin_dir(self.checkout.path())? == self.admin.path() {
+            return Ok(());
+        }
+        Err(WORKTREE_CHANGED.into())
+    }
+
+    /// The caller retains the daemon's worktree reservation through this call.
+    pub fn remove(
+        self,
+        deadline: std::time::Instant,
+        check_occupancy: impl FnOnce() -> Result<(), String>,
+    ) -> Result<Reply, String> {
+        use crate::process::{CancellationToken, ProcessExecutor, SystemProcessExecutor};
+        let path = self.checkout.path();
+        // Worktree creation and deletion address the main checkout. Source
+        // control writes, including detached commits, address the linked one.
+        let root_lock = mutation_lock(self.root.clone());
+        let checkout_lock = mutation_lock(path.to_owned());
+        let _root_guard = root_lock.lock().unwrap_or_else(|p| p.into_inner());
+        let _checkout_guard = checkout_lock.lock().unwrap_or_else(|p| p.into_inner());
+        // The device locks serialize its requests. Git in another shell can
+        // still update detached HEAD, which Git's own clean-worktree check
+        // would not protect. Fence that ref before counting unique commits.
+        use crate::repository::RepositoryService;
+        self.ensure_directories_current()?;
+        let cancellation = CancellationToken::new();
+        let service = RepositoryService::system("git");
+        let mut head = service.lock_worktree_head(path, &self.admin, &cancellation)?;
+        let detached_head = check_removable_worktree(&self.root, path)?;
+        let time_left = || deadline.saturating_duration_since(std::time::Instant::now());
+        let too_late = "The worktree removal took too long to start. Retry to remove it.";
+        let run = |command: crate::process::CommandSpec| {
+            SystemProcessExecutor
+                .execute(&command, &cancellation)
+                .and_then(|output| output.require_success(&command.program))
+                .map_err(|error| error.reported_detail())
+        };
+        if let Some(oid) = detached_head {
+            self.ensure_current()?;
+            head.check()?;
+            let budget = time_left().saturating_sub(DEVICE_GIT_TIMEOUT);
+            if budget.is_zero() {
+                return Err(too_late.into());
+            }
+            service.preserve_detached_removal_head(
+                &self.root,
+                &oid,
+                budget.min(DEVICE_GIT_TIMEOUT),
+                &cancellation,
+            )?;
+        }
+        check_occupancy()?;
+        self.ensure_current()?;
+        head.check()?;
+        let records = service
+            .list_worktrees(&self.root, &cancellation)
+            .map_err(|error| error.to_string())?;
+        crate::repository::refuse_nested_worktrees(path, &records)?;
+        if time_left() < DEVICE_GIT_TIMEOUT {
+            return Err(too_late.into());
+        }
+        let output = run(remove_worktree_command(&self.root, path))?;
+        head.retired_with_directory();
+        String::from_utf8(output.stdout)
+            .map(Reply::Text)
+            .map_err(|_| "Git output is not UTF-8".into())
+    }
+}
+
+#[cfg(feature = "host")]
+const WORKTREE_CHANGED: &str =
+    "The worktree changed before it could be removed. Refresh and retry.";
+
+#[cfg(feature = "host")]
+fn worktree_admin_dir(path: &std::path::Path) -> Result<PathBuf, String> {
+    crate::repository::RepositoryService::system("git")
+        .git_dir(path, &crate::process::CancellationToken::new())
+        .map_err(|error| error.to_string())
 }
 /// Existing commits use the original restore operation. An unborn branch
 /// instead removes selected index entries, leaving even edited files intact.
@@ -1041,19 +1158,6 @@ mod tests {
     use super::*;
     use std::path::Path;
 
-    #[test]
-    fn an_expired_device_push_does_not_start_another_git_command() {
-        use crate::process::{CancellationToken, CommandSpec, ProcessExecutor, ProcessFailureKind};
-        let executor = DevicePushExecutor {
-            deadline: std::time::Instant::now(),
-        };
-        let failure = executor
-            .execute(&CommandSpec::new("git"), &CancellationToken::new())
-            .unwrap_err();
-        assert_eq!(failure.kind, ProcessFailureKind::TimedOut);
-        assert!(!failure.started);
-    }
-
     /// Postcard numbers an enum's variants by position, so the CLI, a window
     /// and a daemon of one protocol version agree on a variant only while
     /// every build has every variant in the same place.
@@ -1062,6 +1166,60 @@ mod tests {
         assert_eq!(
             postcard::to_allocvec(&Operation::Repository(String::new())).unwrap(),
             [20, 0]
+        );
+    }
+
+    /// A device that asks another's daemon to prove a terminal gone depends on
+    /// both ends numbering the appended variants alike, and on the question and
+    /// its answer surviving the wire whole.
+    #[test]
+    fn a_terminal_close_proof_keeps_its_appended_wire_tags_and_round_trips() {
+        use crate::{
+            close_proof::{CloseProofReply, CloseProofRequest, KeptPane},
+            model::{LaunchRecipe, TerminalContinuity, TerminalExit, TerminalId, TerminalSession},
+            workspace_model::removal::TerminalCleanupAuthority,
+        };
+        let request = CloseProofRequest {
+            session: TerminalSession {
+                owned_codex_listener: None,
+                recovery_origin: None,
+                predecessor: None,
+                id: TerminalId::new(),
+                launch: LaunchRecipe::shell(PathBuf::from("/")).unwrap(),
+                transcript_path: None,
+                resume_hint: None,
+                continuity: TerminalContinuity::Exited {
+                    last_exit: TerminalExit {
+                        code: Some(0),
+                        signal: None,
+                        occurred_at_unix_ms: 1,
+                    },
+                },
+            },
+            leave: Vec::new(),
+            authority: TerminalCleanupAuthority::Local,
+        };
+        let operation = Operation::CloseTerminalProof(Box::new(request));
+        let encoded = postcard::to_allocvec(&operation).unwrap();
+        assert_eq!(encoded[0], 24, "after StageImagePart");
+        assert_eq!(
+            postcard::from_bytes::<Operation>(&encoded).unwrap(),
+            operation
+        );
+        let staging = Reply::ImageStaging {
+            received: 0,
+            attachment: None,
+        };
+        let reply = Reply::TerminalCloseProof(CloseProofReply::Kept(KeptPane::from("kept")));
+        let encoded_reply = postcard::to_allocvec(&reply).unwrap();
+        assert_eq!(
+            encoded_reply[0],
+            postcard::to_allocvec(&staging).unwrap()[0] + 1,
+            "after ImageStaging"
+        );
+        assert_eq!(
+            postcard::from_bytes::<Reply>(&encoded_reply).unwrap(),
+            reply
         );
     }
 
@@ -1127,6 +1285,36 @@ mod tests {
         let saved: crate::account::registry::Registry = serde_json::from_value(saved).unwrap();
         assert_eq!(saved.label(&system), Some("Work"));
     }
+    #[test]
+    fn remote_antigravity_preferences_cannot_redirect_a_home() {
+        use crate::account::{Account, registry::Store};
+        use crate::agent::Provider;
+
+        let directory = tempfile::tempdir().unwrap();
+        let store = Store::at(directory.path());
+        let provider = Provider::Antigravity;
+        let key = uuid::Uuid::new_v4();
+        let home = directory.path().join("linked");
+        let account = Account::linked(provider, key, home.clone());
+        let (current, _) = store
+            .update(|registry| registry.link(provider, key, home, None, None, 0))
+            .unwrap();
+        let mut next = current.clone();
+        next.set_label(&account, Some("Work".into()));
+        let Reply::AccountRegistry(saved) =
+            update_accounts_in(&store, current.revision(), next).unwrap()
+        else {
+            panic!("expected the updated account registry");
+        };
+        let current: crate::account::registry::Registry =
+            serde_json::from_value(saved.clone()).unwrap();
+        assert_eq!(current.label(&account), Some("Work"));
+        let mut forged = saved;
+        forged["antigravity_account"][0]["linked_home"] = serde_json::json!("/other/home");
+        let forged = serde_json::from_value(forged).unwrap();
+        assert!(update_accounts_in(&store, current.revision(), forged).is_err());
+    }
+
     #[test]
     fn image_asset_operation_reads_backend_receipts_and_refuses_foreign_or_missing_identity() {
         crate::chat::attachment_assets::with_test_image(|backend| {
@@ -1627,114 +1815,13 @@ mod tests {
     }
 
     #[test]
-    fn a_missing_device_checkout_names_its_path() {
-        use crate::repository::{RepositoryRequest, SnapshotOptions};
-
-        let directory = tempfile::tempdir().unwrap();
-        let checkout = directory.path().join("removed-worktree");
-        let error = repository(RepositoryRequest::Snapshot {
-            worktree: checkout.clone(),
-            options: SnapshotOptions::default(),
-            previous: None,
-            files: false,
-        })
-        .unwrap_err();
-        assert!(error.contains("The device checkout could not be found"));
-        assert!(error.contains(checkout.to_string_lossy().as_ref()));
-    }
-
-    #[test]
-    fn source_control_requests_are_answered_by_the_devices_git() {
-        use crate::repository::{
-            ChangeArea, DiffBasis, DiffContent, DiffRequest, DiffSide, MutationOutcome,
-            PathSelection, RepoPath, RepositoryReply, RepositoryRequest, SnapshotOptions,
-            SnapshotRead, StageRequest,
-        };
-        let directory = tempfile::tempdir().unwrap();
-        let root = std::fs::canonicalize(directory.path()).unwrap();
-        for arguments in [
-            &["init", "-q"][..],
-            &["config", "user.name", "Test"],
-            &["config", "user.email", "test@example.invalid"],
-        ] {
-            git_output(&root, arguments);
-        }
-        std::fs::write(root.join("notes.txt"), "one\n").unwrap();
-        git_output(&root, &["add", "notes.txt"]);
-        git_output(&root, &["commit", "-qm", "first"]);
-        std::fs::write(root.join("notes.txt"), "one\ntwo\n").unwrap();
-        // Each request crosses the wire as a window sends it.
-        let answer = |request: RepositoryRequest| -> RepositoryReply {
-            let operation = Operation::Repository(serde_json::to_string(&request).unwrap());
-            let operation: Operation =
-                postcard::from_bytes(&postcard::to_allocvec(&operation).unwrap()).unwrap();
-            let reply = execute(operation).unwrap();
-            let reply: Reply =
-                postcard::from_bytes(&postcard::to_allocvec(&reply).unwrap()).unwrap();
-            let Reply::Repository(encoded) = reply else {
-                panic!("a repository request has a repository reply");
-            };
-            serde_json::from_str(&encoded).unwrap()
-        };
-        let snapshot = |answer: &dyn Fn(RepositoryRequest) -> RepositoryReply| {
-            let read = answer(RepositoryRequest::Snapshot {
-                worktree: root.clone(),
-                options: SnapshotOptions::default(),
-                previous: None,
-                files: false,
-            })
-            .into_snapshot()
-            .unwrap();
-            let SnapshotRead::Changed { snapshot, .. } = read else {
-                panic!("a read with no previous digest is a change");
-            };
-            snapshot
-        };
-        let before = snapshot(&answer);
-        assert!(
-            before.files.paths.is_empty(),
-            "the listing stays on the device"
-        );
-        assert_eq!(before.files.tracked_count, 1);
-        let [entry] = before.status.entries.as_slice() else {
-            panic!("one changed file: {:?}", before.status.entries);
-        };
-        assert_eq!(entry.area, ChangeArea::Unstaged);
-        let path = RepoPath::parse(std::path::Path::new("notes.txt")).unwrap();
-        let diff = answer(RepositoryRequest::Diff(DiffRequest {
-            worktree: root.clone(),
-            basis: DiffBasis::IndexToWorktree,
-            path: path.clone(),
-            old_path: None,
-        }))
-        .into_diff()
-        .unwrap();
-        assert!(matches!(
-            diff,
-            DiffContent::Comparison { new: DiffSide::Text { ref text, .. }, .. } if text == "one\ntwo\n"
-        ));
-        let staged = answer(RepositoryRequest::Stage(StageRequest {
-            worktree: root.clone(),
-            selection: vec![PathSelection::new(path)],
-        }))
-        .into_mutation()
-        .unwrap();
-        assert!(
-            matches!(staged, MutationOutcome::Applied { .. }),
-            "{staged:?}"
-        );
-        let after = snapshot(&answer);
-        assert_eq!(after.status.entries[0].area, ChangeArea::Staged);
-    }
-
-    #[test]
     fn worktree_creation_uses_the_exact_device_branch_tip() {
-        if crate::repository::isolated_git_test(concat!(
+        let Some(_git_fixture) = crate::repository::isolated_git_test(concat!(
             module_path!(),
             "::worktree_creation_uses_the_exact_device_branch_tip"
-        )) {
+        )) else {
             return;
-        }
+        };
         let directory = crate::repository::retained_managed_fixture_directory();
         let root = directory.path().to_owned();
         let git = |args: &[&str]| {
@@ -1806,13 +1893,241 @@ mod tests {
     }
 
     #[test]
+    fn final_device_worktree_removal_preserves_a_new_untracked_file() {
+        use crate::process::{CancellationToken, ProcessExecutor, SystemProcessExecutor};
+
+        let Some(_git_fixture) = crate::repository::isolated_git_test(concat!(
+            module_path!(),
+            "::final_device_worktree_removal_preserves_a_new_untracked_file"
+        )) else {
+            return;
+        };
+        let directory = crate::repository::retained_managed_fixture_directory();
+        let root = directory.path();
+        git_output(root, &["init", "-q", "-b", "main"]);
+        git_output(root, &["config", "user.name", "Test"]);
+        git_output(root, &["config", "user.email", "test@example.invalid"]);
+        git_output(root, &["commit", "--allow-empty", "-m", "initial"]);
+        git_output(
+            root,
+            &["worktree", "add", "-b", "feature", ".worktrees/feature"],
+        );
+        git_output(root, &["config", "status.showUntrackedFiles", "no"]);
+
+        let path = managed_worktree_path(root, "feature").unwrap();
+        check_removable_worktree(root, &path).unwrap();
+        let command = remove_worktree_command(root, &path);
+        let draft = root.join(".worktrees/feature/notes.txt");
+        // An editor can save new work after the preflight census.
+        std::fs::write(&draft, "unsaved in Git\n").unwrap();
+        let output = SystemProcessExecutor
+            .execute(&command, &CancellationToken::new())
+            .unwrap();
+        assert!(!output.success);
+        assert_eq!(std::fs::read_to_string(&draft).unwrap(), "unsaved in Git\n");
+        assert_eq!(
+            git_output(root, &["config", "--get", "status.showUntrackedFiles"]),
+            b"no\n"
+        );
+        std::fs::remove_file(draft).unwrap();
+        assert!(
+            SystemProcessExecutor
+                .execute(&command, &CancellationToken::new())
+                .unwrap()
+                .success
+        );
+    }
+
+    #[test]
+    fn device_removal_preserves_an_ignored_nested_worktree() {
+        use std::time::{Duration, Instant};
+
+        let Some(_git_fixture) = crate::repository::isolated_git_test(concat!(
+            module_path!(),
+            "::device_removal_preserves_an_ignored_nested_worktree"
+        )) else {
+            return;
+        };
+        let directory = crate::repository::retained_managed_fixture_directory();
+        let root = directory.path();
+        git_output(root, &["init", "-q", "-b", "main"]);
+        git_output(root, &["config", "user.name", "Test"]);
+        git_output(root, &["config", "user.email", "test@example.invalid"]);
+        git_output(root, &["commit", "--allow-empty", "-m", "initial"]);
+        std::fs::create_dir_all(root.join(".git/info")).unwrap();
+        std::fs::write(root.join(".git/info/exclude"), ".worktrees/\n").unwrap();
+        let parent = ".worktrees/parent";
+        let nested = ".worktrees/parent/.worktrees/nested";
+        git_output(root, &["worktree", "add", "-b", "parent", parent]);
+        let removal = PreparedWorktreeRemoval::prepare(root.to_owned(), "parent").unwrap();
+        removal.ensure_removable().unwrap();
+
+        let draft = root.join(nested).join("draft.txt");
+        let failure = removal
+            .remove(Instant::now() + Duration::from_secs(60), || {
+                git_output(root, &["worktree", "add", "-b", "nested", nested]);
+                std::fs::write(&draft, "uncommitted work\n").unwrap();
+                Ok(())
+            })
+            .unwrap_err();
+        assert!(failure.contains("another registered worktree"), "{failure}");
+        assert_eq!(
+            std::fs::read_to_string(&draft).unwrap(),
+            "uncommitted work\n"
+        );
+
+        let failure = check_removable_worktree(root, &root.join(parent)).unwrap_err();
+        assert!(failure.contains("another registered worktree"), "{failure}");
+    }
+
+    #[test]
+    fn final_device_worktree_removal_preserves_a_replacement_checkout() {
+        use std::time::{Duration, Instant};
+
+        let Some(_git_fixture) = crate::repository::isolated_git_test(concat!(
+            module_path!(),
+            "::final_device_worktree_removal_preserves_a_replacement_checkout"
+        )) else {
+            return;
+        };
+        let directory = crate::repository::retained_managed_fixture_directory();
+        let root = directory.path();
+        git_output(root, &["init", "-q", "-b", "main"]);
+        git_output(root, &["config", "user.name", "Test"]);
+        git_output(root, &["config", "user.email", "test@example.invalid"]);
+        git_output(root, &["commit", "--allow-empty", "-m", "initial"]);
+        git_output(
+            root,
+            &["worktree", "add", "-b", "feature", ".worktrees/feature"],
+        );
+
+        let prepare = || PreparedWorktreeRemoval::prepare(root.into(), "feature").unwrap();
+        let error = prepare().remove(Instant::now(), || Ok(())).unwrap_err();
+        assert!(error.contains("too long to start"), "{error}");
+        assert!(root.join(".worktrees/feature").is_dir());
+
+        let error = prepare()
+            .remove(Instant::now() + Duration::from_secs(60), || {
+                git_output(
+                    root,
+                    &["worktree", "move", ".worktrees/feature", ".worktrees/moved"],
+                );
+                git_output(
+                    root,
+                    &["worktree", "add", "-b", "replacement", ".worktrees/feature"],
+                );
+                Ok(())
+            })
+            .unwrap_err();
+        assert_eq!(error, WORKTREE_CHANGED);
+        assert!(root.join(".worktrees/moved").is_dir());
+        assert!(root.join(".worktrees/feature").is_dir());
+    }
+
+    #[test]
+    fn final_device_worktree_removal_fences_detached_head() {
+        use std::time::{Duration, Instant};
+
+        let Some(_git_fixture) = crate::repository::isolated_git_test(concat!(
+            module_path!(),
+            "::final_device_worktree_removal_fences_detached_head"
+        )) else {
+            return;
+        };
+        for format in ["files", "reftable"] {
+            let directory = crate::repository::retained_managed_fixture_directory();
+            let root = directory.path();
+            let init = std::process::Command::new("git")
+                .current_dir(root)
+                .env_remove("GIT_DEFAULT_REF_FORMAT")
+                .args([
+                    "-c",
+                    &format!("init.defaultRefFormat={format}"),
+                    "init",
+                    "-q",
+                    "-b",
+                    "main",
+                ])
+                .output()
+                .unwrap();
+            assert!(
+                init.status.success(),
+                "{}",
+                String::from_utf8_lossy(&init.stderr)
+            );
+            let service = crate::repository::RepositoryService::system("git");
+            let files = service
+                .uses_files_ref_storage(root, &crate::process::CancellationToken::new())
+                .unwrap();
+            if format == "reftable" && files {
+                // Git versions predating reftable ignore init.defaultRefFormat.
+                continue;
+            }
+            assert_eq!(files, format == "files");
+
+            git_output(root, &["config", "user.name", "Test"]);
+            git_output(root, &["config", "user.email", "test@example.invalid"]);
+            git_output(root, &["commit", "--allow-empty", "-m", "initial"]);
+            git_output(root, &["worktree", "add", "--detach", ".worktrees/feature"]);
+            let checkout = root.join(".worktrees/feature");
+            let head = git_output(&checkout, &["rev-parse", "HEAD"]);
+            PreparedWorktreeRemoval::prepare(root.into(), "feature")
+                .unwrap()
+                .remove(Instant::now() + Duration::from_secs(60), || {
+                    let attempt = std::process::Command::new("git")
+                        .current_dir(&checkout)
+                        .args(["commit", "--allow-empty", "-m", "detached commit"])
+                        .output()
+                        .unwrap();
+                    assert!(!attempt.status.success(), "{format}: detached HEAD moved");
+                    assert_eq!(git_output(&checkout, &["rev-parse", "HEAD"]), head);
+                    Ok(())
+                })
+                .unwrap();
+            assert!(!checkout.exists());
+
+            git_output(root, &["worktree", "add", "--detach", ".worktrees/feature"]);
+            git_output(
+                &checkout,
+                &["commit", "--allow-empty", "-m", "detached tip"],
+            );
+            let tip = git_output(&checkout, &["rev-parse", "HEAD"]);
+            let oid = std::str::from_utf8(&tip).unwrap().trim_end();
+            git_output(root, &["branch", "holds-detached-tip", oid]);
+
+            PreparedWorktreeRemoval::prepare(root.into(), "feature")
+                .unwrap()
+                .remove(Instant::now() + Duration::from_secs(60), || {
+                    // Git in a different checkout can delete the last branch
+                    // after the reachability check, even with HEAD locked.
+                    git_output(root, &["branch", "-D", "holds-detached-tip"]);
+                    assert_eq!(git_output(&checkout, &["rev-parse", "HEAD"]), tip);
+                    Ok(())
+                })
+                .unwrap();
+            assert!(!checkout.exists());
+            assert_eq!(
+                git_output(
+                    root,
+                    &[
+                        "rev-parse",
+                        &format!("{}{oid}", crate::repository::REMOVED_WORKTREE_HEADS)
+                    ]
+                ),
+                tip,
+                "{format}: detached tip must be reachable from a shared ref"
+            );
+        }
+    }
+
+    #[test]
     fn git_operations_and_worktrees_target_the_daemon_directory() {
-        if crate::repository::isolated_git_test(concat!(
+        let Some(_git_fixture) = crate::repository::isolated_git_test(concat!(
             module_path!(),
             "::git_operations_and_worktrees_target_the_daemon_directory"
-        )) {
+        )) else {
             return;
-        }
+        };
         let directory = crate::repository::retained_managed_fixture_directory();
         let root = directory.path().to_owned();
         let run = |arguments: &[&str]| {
@@ -1831,11 +2146,23 @@ mod tests {
         run(&["config", "user.name", "Test"]);
         run(&["config", "user.email", "test@example.invalid"]);
         std::fs::write(root.join("-option"), "initial\n").unwrap();
-        let invoke = |operation| {
-            execute(Operation::Git {
+        let invoke = |operation| match operation {
+            GitOperation::RemoveWorktree { ref name } => {
+                assert!(
+                    execute(Operation::Git {
+                        root: root.clone(),
+                        operation: operation.clone(),
+                    })
+                    .unwrap_err()
+                    .contains("requires daemon admission")
+                );
+                let deadline = std::time::Instant::now() + std::time::Duration::from_secs(60);
+                PreparedWorktreeRemoval::prepare(root.clone(), name)?.remove(deadline, || Ok(()))
+            }
+            operation => execute(Operation::Git {
                 root: root.clone(),
                 operation,
-            })
+            }),
         };
         invoke(GitOperation::Stage {
             paths: vec!["-option".into()],
@@ -2314,30 +2641,6 @@ pub fn request(operation: Operation) -> Result<Reply, String> {
     )
 }
 
-/// Answers a source-control request where the window's worktrees are: on
-/// this computer with its own Git, or in a device window by the device's.
-/// `cancellation` stops a local answer; a device's runs to its end.
-#[cfg(feature = "ui")]
-pub fn answer_repository(
-    request: crate::repository::RepositoryRequest,
-    cancellation: &crate::repository::CancellationToken,
-) -> Result<crate::repository::RepositoryReply, String> {
-    if !crate::device::is_remote() {
-        return request
-            .run(
-                &crate::repository::RepositoryService::system("git"),
-                cancellation,
-            )
-            .map_err(|error| error.to_string());
-    }
-    let request = serde_json::to_string(&request).map_err(|error| error.to_string())?;
-    match request_for_reader(Operation::Repository(request))? {
-        Reply::Repository(encoded) => serde_json::from_str(&encoded)
-            .map_err(|error| format!("The device's answer could not be read: {error}")),
-        _ => Err("Unexpected device response".into()),
-    }
-}
-
 /// [`request`] for an operation whose refusal is shown to the person who
 /// asked for it in place of its result. The daemon words its own refusals for
 /// them; the protocol code it attaches is for programs, so only a transport
@@ -2352,6 +2655,167 @@ pub fn request_for_reader(operation: Operation) -> Result<Reply, String> {
         || crate::terminal::ipc::daemon_socket_path().map_err(|error| error.to_string()),
         ready_client,
         reader_message,
+    )
+}
+
+/// Asks the selected device's daemon whether the terminal of a pane is gone
+/// from that device, so Close can retire the pane (see [`crate::close_proof`]).
+/// `Err` is the sentence for the person: the question got no answer, and the
+/// pane stays.
+#[cfg(feature = "ui")]
+pub fn prove_terminal_gone(
+    request: crate::close_proof::CloseProofRequest,
+) -> Result<crate::close_proof::CloseProofReply, String> {
+    match terminal_close_operation(Operation::CloseTerminalProof(Box::new(request)))? {
+        Reply::TerminalCloseProof(reply) => Ok(reply),
+        _ => Err(unexpected_close_reply()),
+    }
+}
+
+#[cfg(feature = "ui")]
+pub fn close_retained_terminal(
+    request: crate::close_proof::RetainedCloseRequest,
+) -> Result<(), String> {
+    match terminal_close_operation(Operation::CloseTerminalRetained(Box::new(request)))? {
+        Reply::TerminalRetainedClosed => Ok(()),
+        _ => Err(unexpected_close_reply()),
+    }
+}
+
+#[cfg(feature = "ui")]
+fn unexpected_close_reply() -> String {
+    proof_failure_text(
+        crate::device::selected().map(|device| device.name.as_str()),
+        "it answered with something else",
+    )
+}
+
+#[cfg(feature = "ui")]
+fn terminal_close_operation(operation: Operation) -> Result<Reply, String> {
+    let device = crate::device::selected().map(|device| device.name.clone());
+    let authority = crate::agent_execution::Authority::from_environment();
+    let failed = |error| proof_failure(device.as_deref(), error);
+    let socket = crate::terminal::existing_daemon_socket_path()
+        .map_err(|error| proof_failure_text(device.as_deref(), &error.to_string()))?;
+    let mut client = crate::control::ControlClient::connect(&socket).map_err(failed)?;
+    client.authenticate(authority).map_err(failed)?;
+    client.device_operation(operation).map_err(failed)
+}
+
+/// Why no proof came back from the device, which keeps the pane. A device on
+/// another protocol cannot take the question at all, and says which side
+/// updates.
+#[cfg(feature = "ui")]
+fn proof_failure(device: Option<&str>, error: crate::control::ControlError) -> String {
+    use crate::control::ControlError;
+    match (&error, device) {
+        (ControlError::UnsupportedVersion { actual }, Some(device)) => format!(
+            "The pane was kept because {device} can't be asked whether the terminal is still running. {}",
+            crate::device::Incompatible {
+                device: device.to_owned(),
+                actual: *actual,
+            }
+        ),
+        // The device words its own refusal for the person.
+        (ControlError::Remote { message, .. }, _) => message.clone(),
+        _ => proof_failure_text(device, &error.to_string()),
+    }
+}
+
+#[cfg(feature = "ui")]
+fn proof_failure_text(device: Option<&str>, detail: &str) -> String {
+    let device = device.unwrap_or("This computer's daemon");
+    tracing::warn!(%detail, "a terminal's absence could not be asked of its daemon");
+    format!(
+        "Cagents couldn't ask {device} whether the terminal is still running, so the pane was kept. Close it again once {device} is back."
+    )
+}
+
+/// Why a read sent to the selected daemon brought back no answer.
+#[cfg(feature = "ui")]
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum ReadFailure {
+    /// The connection to the device ended before it answered: SSH dropped
+    /// it, this computer could not keep it open, or the device's daemon went
+    /// away. A read may be sent again.
+    Disconnected {
+        device: String,
+        /// What the transport reported, for a log rather than a person.
+        detail: String,
+    },
+    /// The daemon's answer, or a failure that sending again would repeat.
+    Failed(String),
+}
+
+#[cfg(feature = "ui")]
+impl std::fmt::Display for ReadFailure {
+    /// Lower case, to follow a colon, as Git's and the filesystem's do.
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::Disconnected { device, .. } => {
+                write!(formatter, "lost the connection to {device}")
+            }
+            Self::Failed(message) => formatter.write_str(message),
+        }
+    }
+}
+
+#[cfg(feature = "ui")]
+impl From<String> for ReadFailure {
+    fn from(message: String) -> Self {
+        Self::Failed(message)
+    }
+}
+
+/// Whether `error` means the connection ended rather than the daemon
+/// answering: a closed or reset stream, or a bridge socket nothing accepts on.
+#[cfg(feature = "ui")]
+fn connection_lost(error: &crate::control::ControlError) -> bool {
+    error.is_connection_closed() || matches!(error, crate::control::ControlError::Connect(_))
+}
+
+#[cfg(feature = "ui")]
+fn read_failure(error: crate::control::ControlError) -> ReadFailure {
+    read_failure_from(
+        crate::device::selected().map(|device| device.name.as_str()),
+        crate::device::newest_stream_diagnostic,
+        error,
+    )
+}
+
+/// A lost connection is only a lost device connection in a device window;
+/// this computer's own daemon keeps its own words. The details add what SSH
+/// said, which names the cause, such as a refused connection or SSH that
+/// could not start, where the client saw only its connection close.
+#[cfg(feature = "ui")]
+fn read_failure_from(
+    device: Option<&str>,
+    diagnostic: impl FnOnce() -> Option<String>,
+    error: crate::control::ControlError,
+) -> ReadFailure {
+    match device {
+        Some(device) if connection_lost(&error) => ReadFailure::Disconnected {
+            device: device.to_owned(),
+            detail: match diagnostic() {
+                Some(diagnostic) => format!("{error}\n{diagnostic}"),
+                None => error.to_string(),
+            },
+        },
+        _ => ReadFailure::Failed(reader_message(error)),
+    }
+}
+
+/// [`request_for_reader`] that tells a lost device connection from the
+/// device's answer, so a read can be sent again and the loss said plainly.
+#[cfg(feature = "ui")]
+pub fn request_read(operation: Operation) -> Result<Reply, ReadFailure> {
+    request_described(
+        operation,
+        crate::agent_execution::Authority::from_environment(),
+        crate::control::daemon_autostart_disabled(),
+        || crate::terminal::ipc::daemon_socket_path().map_err(|error| error.to_string()),
+        ready_client,
+        read_failure,
     )
 }
 
@@ -2378,14 +2842,14 @@ fn ready_client() -> Result<crate::control::ControlClient, ReadyError> {
         .map_err(|error| ready_error(error, crate::device::is_remote()))
 }
 
-/// A device's protocol refusal stays typed so it can say which side to
-/// update. This computer's own daemon keeps its rebuild guidance.
+/// A device's connection failure stays typed, so a caller can say which
+/// side to update or that the connection was lost. This computer's own
+/// daemon keeps its rebuild guidance.
 fn ready_error(error: crate::terminal::HostedTerminalStartError, remote: bool) -> ReadyError {
     use crate::terminal::HostedTerminalStartError;
     match error {
-        HostedTerminalStartError::Connect(
-            error @ crate::control::ControlError::UnsupportedVersion { .. },
-        ) => ReadyError::Control(error),
+        // Transparent, so a caller that only words the error sees the same.
+        HostedTerminalStartError::Connect(error) => ReadyError::Control(error),
         HostedTerminalStartError::HostIncompatible { actual } if remote => {
             ReadyError::Control(crate::control::ControlError::UnsupportedVersion { actual })
         }
@@ -2439,28 +2903,41 @@ fn request_described<E: From<String>>(
     ready_client: impl FnOnce() -> Result<crate::control::ControlClient, ReadyError>,
     mut describe: impl FnMut(crate::control::ControlError) -> E,
 ) -> Result<Reply, E> {
+    connect_described(
+        authority,
+        no_start,
+        selected_socket,
+        ready_client,
+        &mut describe,
+    )?
+    .device_operation(operation)
+    .map_err(describe)
+}
+
+/// An authenticated connection to the selected daemon, for a caller that
+/// sends it several device operations in turn.
+fn connect_described<E: From<String>>(
+    authority: crate::agent_execution::Authority,
+    no_start: bool,
+    selected_socket: impl FnOnce() -> Result<PathBuf, String>,
+    ready_client: impl FnOnce() -> Result<crate::control::ControlClient, ReadyError>,
+    mut describe: impl FnMut(crate::control::ControlError) -> E,
+) -> Result<crate::control::ControlClient, E> {
     // A session's capability proves its lineage to the device as the
     // connection authenticates (`ControlClient::for_device`); the device then
     // admits only the path lookups a session needs, and refuses the rest.
     // Presence, including an empty/invalid capability, must never become User
     // startup or scope. Use the same captured authority after resolving a socket.
     let mut client = if authority.token().is_some() || no_start {
-        crate::control::ControlClient::connect(&selected_socket()?).map_err(
-            |error| match error {
-                error @ crate::control::ControlError::UnsupportedVersion { .. } => describe(error),
-                error => E::from(error.to_string()),
-            },
-        )?
+        crate::control::ControlClient::connect(&selected_socket()?).map_err(&mut describe)?
     } else {
         ready_client().map_err(|error| match error {
             ReadyError::Control(error) => describe(error),
             ReadyError::Other(message) => E::from(message),
         })?
     };
-    client
-        .authenticate(authority)
-        .and_then(|()| client.device_operation(operation))
-        .map_err(describe)
+    client.authenticate(authority).map_err(describe)?;
+    Ok(client)
 }
 
 /// Why a device operation failed: refused to the caller, or not carried out.
@@ -2521,12 +2998,41 @@ pub struct AccountSnapshot {
     /// Canonical cache keys must be resolved by this daemon, never the UI's filesystem.
     #[serde(default)]
     pub cache_keys: std::collections::BTreeMap<crate::account::AccountId, String>,
-    pub catalogs:
-        std::collections::BTreeMap<crate::agent::Provider, crate::account::cache::Catalog>,
+    pub catalogs: std::collections::BTreeMap<
+        crate::agent::Provider,
+        crate::account::cache::CatalogObservation,
+    >,
     pub installed: std::collections::BTreeMap<crate::agent::Provider, bool>,
+    /// Device accounts whose settings grant bypass for new Antigravity chats.
+    /// An older device leaves this empty, so its unnamed drafts ask.
+    #[serde(default, skip_serializing_if = "std::collections::BTreeSet::is_empty")]
+    pub antigravity_bypass_accounts: std::collections::BTreeSet<crate::account::AccountId>,
+    /// This daemon enforces Antigravity review policy for saved conversations
+    /// and terminal conversions.
+    #[serde(default)]
+    pub supports_antigravity_resume_policy: bool,
 }
 #[cfg(feature = "host")]
-fn accounts() -> Result<Reply, String> {
+fn antigravity_draft_bypass(account: &crate::account::Account) -> bool {
+    use crate::agent::Provider;
+
+    if account.provider != Provider::Antigravity {
+        return false;
+    }
+    let mut recipe = crate::model::LaunchRecipe {
+        program: Provider::Antigravity.executable().into(),
+        arguments: Vec::new(),
+        working_directory: PathBuf::new(),
+        environment: Default::default(),
+        unset_environment: Default::default(),
+    };
+    account.bind_home(&mut recipe).is_ok() && crate::chat::antigravity_configured_bypass(&recipe)
+}
+
+/// Keep the interrupted-removal sweep under admission. Permission previews
+/// read settings only after the caller has released its admission guard.
+#[cfg(feature = "host")]
+pub fn accounts(release_admission: impl FnOnce()) -> Result<Reply, String> {
     use crate::account::{cache::Cache, home::Homes, probe, registry::Store};
     let homes = Homes::installation();
     let registry = match (Store::installation(), homes.as_ref()) {
@@ -2537,30 +3043,14 @@ fn accounts() -> Result<Reply, String> {
     .map_err(|error| error.to_string())?;
     let now = crate::chat::now_ms().unwrap_or_default();
     let cache = Cache::installation();
-    let runtime = tokio::runtime::Builder::new_current_thread()
-        .enable_all()
-        .build()
-        .map_err(|error| error.to_string())?;
-    let search_path = runtime.block_on(probe::search_path());
-    let installed = [
-        crate::agent::Provider::Claude,
-        crate::agent::Provider::Codex,
-        crate::agent::Provider::Omp,
-    ]
-    .into_iter()
-    .map(|provider| {
-        (
-            provider,
-            probe::find_executable(provider.executable(), search_path.as_deref()).is_some(),
-        )
-    })
-    .collect();
-    let cache_keys = registry
-        .accounts(homes.as_ref())
-        .into_iter()
+    let search_path = probe::current_search_path();
+    let installed = probe::provider_installations(search_path.as_deref());
+    let accounts = registry.accounts(homes.as_ref());
+    let cache_keys = accounts
+        .iter()
         .filter_map(|account| account.cache_key().map(|key| (account.id(), key)))
         .collect();
-    let snapshot = AccountSnapshot {
+    let mut snapshot = AccountSnapshot {
         cache_keys,
         registry,
         homes,
@@ -2578,10 +3068,18 @@ fn accounts() -> Result<Reply, String> {
             .unwrap_or_default(),
         catalogs: cache
             .as_ref()
-            .map(|cache| cache.catalogs(now))
+            .map(|cache| cache.catalog_observations(now))
             .unwrap_or_default(),
         installed,
+        antigravity_bypass_accounts: Default::default(),
+        supports_antigravity_resume_policy: true,
     };
+    release_admission();
+    snapshot.antigravity_bypass_accounts = accounts
+        .iter()
+        .filter(|account| antigravity_draft_bypass(account))
+        .map(crate::account::Account::id)
+        .collect();
     serde_json::to_value(snapshot)
         .map(Reply::Accounts)
         .map_err(|error| error.to_string())
@@ -2646,10 +3144,13 @@ fn update_accounts_in(
             for key in ["defaults", "project_defaults", "system_labels", "archived"] {
                 document.remove(key);
             }
-            if let Some(accounts) = document
-                .get_mut("account")
-                .and_then(|accounts| accounts.as_array_mut())
-            {
+            for table in ["account", "antigravity_account"] {
+                let Some(accounts) = document
+                    .get_mut(table)
+                    .and_then(serde_json::Value::as_array_mut)
+                else {
+                    continue;
+                };
                 for account in accounts {
                     if let Some(account) = account.as_object_mut() {
                         for key in ["label", "email", "organization"] {
@@ -2737,6 +3238,12 @@ fn account_login(account: crate::account::Account) -> Result<Reply, String> {
                 account.provider.label()
             )
         })?;
+    if account.provider == Provider::Antigravity && !account.is_system() {
+        runtime.block_on(probe::require_antigravity_account_home(
+            &program,
+            search_path.as_deref(),
+        ))?;
+    }
     // The sign-in this device's own Accounts pane runs, so one made from
     // another device, such as Antigravity's on a headless machine, is the
     // same.
@@ -2756,7 +3263,8 @@ fn account_login(account: crate::account::Account) -> Result<Reply, String> {
 }
 
 #[cfg(feature = "host")]
-fn mutation_lock(path: PathBuf) -> std::sync::Arc<std::sync::Mutex<()>> {
+#[doc(hidden)]
+pub fn mutation_lock(path: PathBuf) -> std::sync::Arc<std::sync::Mutex<()>> {
     static LOCKS: std::sync::OnceLock<
         std::sync::Mutex<
             std::collections::BTreeMap<PathBuf, std::sync::Weak<std::sync::Mutex<()>>>,
@@ -2814,11 +3322,80 @@ mod wire_tests {
     }
 
     #[test]
+    fn image_parts_and_staging_replies_roundtrip_on_binary_and_json_wires() {
+        let part = Operation::StageImagePart(image_upload::ImagePart {
+            upload: uuid::Uuid::new_v4(),
+            provider: Provider::Omp,
+            name: "Screenshot · 2026.png".into(),
+            total: 3 * 1024 * 1024,
+            sha256: "a".repeat(64),
+            offset: 1024 * 1024,
+            bytes: vec![0, 1, 2, 255],
+        });
+        roundtrip(&part);
+        roundtrip(&Reply::ImageStaging {
+            received: 1024,
+            attachment: None,
+        });
+        roundtrip(&Reply::ImageStaging {
+            received: 4,
+            attachment: Some(crate::chat::Attachment {
+                path: "/device/chat-image-assets/image.png".into(),
+                reference: Some(crate::chat::ImageReference {
+                    id: uuid::Uuid::new_v4(),
+                    number: 3,
+                    device: uuid::Uuid::new_v4(),
+                    name: "Screenshot · 2026.png".into(),
+                    sha256: "b".repeat(64),
+                    extension: "png".into(),
+                }),
+            }),
+        });
+        // One full part stays within the frame the device reads from a client.
+        let mut full = postcard::to_allocvec(&Operation::StageImagePart(image_upload::ImagePart {
+            upload: uuid::Uuid::new_v4(),
+            provider: Provider::Codex,
+            name: "n".repeat(256),
+            total: u64::MAX,
+            sha256: "c".repeat(64),
+            offset: u64::MAX,
+            bytes: vec![0; image_upload::PART_BYTES],
+        }))
+        .unwrap();
+        full.extend_from_slice(&[0; 1024]);
+        assert!(full.len() < crate::terminal::ipc::MAX_CLIENT_FRAME_BYTES);
+    }
+
+    #[test]
     fn published_save_outcomes_roundtrip_on_binary_and_json_wires() {
         roundtrip(&Reply::Saved);
         roundtrip(&Reply::SavedUnconfirmed {
             error: "directory sync failed".into(),
         });
+    }
+
+    #[test]
+    fn worktree_removal_preserves_the_removal_only_wire_tag() {
+        for (operation, tag) in [
+            (
+                GitOperation::RemoveWorktree {
+                    name: "feature".into(),
+                },
+                3,
+            ),
+            (
+                GitOperation::CloseAndRemoveWorktree {
+                    name: "feature".into(),
+                },
+                10,
+            ),
+        ] {
+            assert_eq!(postcard::to_allocvec(&operation).unwrap()[0], tag);
+            roundtrip(&Operation::Git {
+                root: "/project".into(),
+                operation,
+            });
+        }
     }
 
     #[test]
@@ -2847,6 +3424,7 @@ mod wire_tests {
         }
         for request in [
             Operation::AccountsRead,
+            Operation::AccountsRefresh,
             Operation::AccountDefault {
                 expected_revision: 3,
                 provider: crate::agent::Provider::Claude,

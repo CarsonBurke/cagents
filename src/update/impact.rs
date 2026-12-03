@@ -20,6 +20,12 @@ pub enum SessionKind {
     NativeChat,
 }
 
+/// A source's blockers for what keeps it from preparing any update, whatever
+/// the update carries. Waiting never clears them; only a service stop installs.
+pub const UNRESOLVED_CHECKPOINT: &str = "An earlier update's checkpoint is unresolved.";
+pub const PRESERVATION_UNAVAILABLE: &str = "Terminal preservation is unavailable.";
+const CLEARED_ONLY_BY_SERVICE_STOP: &[&str] = &[UNRESOLVED_CHECKPOINT, PRESERVATION_UNAVAILABLE];
+
 /// A conversation has a delivery in flight: a run its dispatcher claimed but
 /// the provider hasn't started, which is never redispatched after a restart,
 /// so it waits under either policy. Daemons before the line that carries
@@ -42,6 +48,7 @@ pub const PROVIDER_ENDED: &str =
     "Its provider already stopped. The saved conversation will reopen with a new provider process.";
 
 const BACKGROUND_WORK: &str = "Its turn finished, but background agents are still running. Review stopping them to continue the update.";
+const BACKGROUND_UNSTOPPABLE: &str = "Its provider cannot stop its background agents for an update, so the update waits for them to finish.";
 const RETURNING_TO_TERMINAL: &str =
     "Finish the pending return to terminal or close this conversation.";
 const PROVIDER_STARTING: &str = "Its provider is not ready yet. This clears on its own once it finishes starting; close the conversation if it does not.";
@@ -49,6 +56,16 @@ const UNRECORDED_CONVERSATION: &str = "Its provider has not reported which conve
 const TERMINAL_CANNOT_CARRY: &str = "This terminal cannot preserve its live process through this update; finish it or close it before updating.";
 const PAIRED_TERMINAL_CANNOT_CARRY: &str =
     "The paired console cannot preserve its live process through this update.";
+/// A conversation whose provider's background commands a preserving update
+/// cannot keep running, which its preparation refuses. Only daemons with
+/// this cause report it; the review shows its own words.
+const DETACHED_WORK_CANNOT_CARRY: &str = "This update can't keep running any commands this conversation's provider started in the background.";
+/// A terminal the update carries still holds input its program has not
+/// taken, which its preparation would refuse to checkpoint, so the update
+/// waits for it. Only daemons with this cause report it; the review shows its
+/// own words.
+const TERMINAL_INPUT_SETTLING: &str =
+    "Input sent to this terminal has not reached its program yet, so the update waits for it.";
 
 // These two values are encoded in the existing string slot. Reviews use
 // their own wording so they can describe either update choice.
@@ -57,6 +74,10 @@ const QUEUED_PROMPTS_READY: &str =
 const AGENT_RUN_UNCONFIRMED: &str = "Updating now ends this agent's run with an unknown outcome.";
 const AGENT_RUN_UNCONFIRMED_WITH_QUEUE: &str =
     "Updating now ends this agent's run with an unknown outcome and leaves queued prompts unsent.";
+const AGENT_RUN_SUSPENDED_WITH_QUEUE: &str = "Updating now ends this agent's run with an unknown outcome; its queued prompts are kept for after the update.";
+const AGENT_RUN_CONTINUES: &str =
+    "Updating now stops this agent's turn; it carries on after the update where it can.";
+const AGENT_RUN_CONTINUES_WITH_QUEUE: &str = "Updating now stops this agent's turn; it carries on after the update where it can, ahead of its queued prompts.";
 
 /// The reason for an update disposition. The existing wire and on-disk review
 /// records store text, so their fixed messages are decoded at this boundary.
@@ -68,13 +89,42 @@ pub enum SessionCause {
     ProviderEnded,
     UnsettledProvider,
     BackgroundWork,
+    /// Interrupting would leave background agents the update cannot stop, so
+    /// it waits for them under either policy.
+    BackgroundUnstoppable,
     ReturningToTerminal,
     ProviderStarting,
     UnrecordedConversation,
     TerminalCannotCarry,
     PairedTerminalCannotCarry,
-    AgentRunUnconfirmed { queued_prompts: bool },
+    DetachedWorkCannotCarry,
+    /// A terminal still delivering input to its program, which the update
+    /// waits for under either policy, since it never interrupts a terminal.
+    TerminalInputSettling,
+    AgentRunUnconfirmed {
+        queued_prompts: QueuedPrompts,
+    },
     Detail(String),
+}
+
+/// What an update that stops an agent's run does to the prompts queued behind
+/// it. The source daemon reports this, since it decides how the run stops.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum QueuedPrompts {
+    None,
+    /// A source before [`crate::terminal_ipc::UPDATE_SUSPENSION_PROTOCOL`]
+    /// interrupts a run as its owner would, which some providers answer by
+    /// withdrawing the prompts queued behind it.
+    Withdrawable,
+    /// The source suspends the run for the update and keeps its queue, which
+    /// whichever daemon serves next sends in order.
+    Kept,
+    /// The source suspends the run for the update, and whichever daemon
+    /// serves next carries on its turn as the same run where it can.
+    Continues,
+    /// [`Self::Continues`], then sends the prompts queued behind the run, in
+    /// order.
+    ContinuesWithQueue,
 }
 
 impl SessionCause {
@@ -85,17 +135,21 @@ impl SessionCause {
             Self::ProviderEnded => PROVIDER_ENDED,
             Self::UnsettledProvider => STOPPED_WITH_UNSETTLED_WORK,
             Self::BackgroundWork => BACKGROUND_WORK,
+            Self::BackgroundUnstoppable => BACKGROUND_UNSTOPPABLE,
             Self::ReturningToTerminal => RETURNING_TO_TERMINAL,
             Self::ProviderStarting => PROVIDER_STARTING,
             Self::UnrecordedConversation => UNRECORDED_CONVERSATION,
             Self::TerminalCannotCarry => TERMINAL_CANNOT_CARRY,
             Self::PairedTerminalCannotCarry => PAIRED_TERMINAL_CANNOT_CARRY,
-            Self::AgentRunUnconfirmed {
-                queued_prompts: false,
-            } => AGENT_RUN_UNCONFIRMED,
-            Self::AgentRunUnconfirmed {
-                queued_prompts: true,
-            } => AGENT_RUN_UNCONFIRMED_WITH_QUEUE,
+            Self::DetachedWorkCannotCarry => DETACHED_WORK_CANNOT_CARRY,
+            Self::TerminalInputSettling => TERMINAL_INPUT_SETTLING,
+            Self::AgentRunUnconfirmed { queued_prompts } => match queued_prompts {
+                QueuedPrompts::None => AGENT_RUN_UNCONFIRMED,
+                QueuedPrompts::Withdrawable => AGENT_RUN_UNCONFIRMED_WITH_QUEUE,
+                QueuedPrompts::Kept => AGENT_RUN_SUSPENDED_WITH_QUEUE,
+                QueuedPrompts::Continues => AGENT_RUN_CONTINUES,
+                QueuedPrompts::ContinuesWithQueue => AGENT_RUN_CONTINUES_WITH_QUEUE,
+            },
             Self::Detail(text) => text,
         }
     }
@@ -105,20 +159,22 @@ impl SessionCause {
     }
 
     fn permits_agent_run_warning(&self, observed: &Self) -> bool {
-        match observed {
-            Self::AgentRunUnconfirmed {
-                queued_prompts: true,
-            } => {
-                matches!(
-                    self,
-                    Self::AgentRunUnconfirmed {
-                        queued_prompts: true
-                    }
-                )
-            }
-            Self::AgentRunUnconfirmed {
-                queued_prompts: false,
-            } => self.unconfirmed_agent_run(),
+        // A warning about a queue covers a gentler one, never a harsher one.
+        let severity = |queue: QueuedPrompts| match queue {
+            QueuedPrompts::Continues => 0,
+            QueuedPrompts::ContinuesWithQueue => 1,
+            QueuedPrompts::None => 2,
+            QueuedPrompts::Kept => 3,
+            QueuedPrompts::Withdrawable => 4,
+        };
+        match (self, observed) {
+            (
+                Self::AgentRunUnconfirmed { queued_prompts },
+                Self::AgentRunUnconfirmed {
+                    queued_prompts: observed,
+                },
+            ) => severity(*queued_prompts) >= severity(*observed),
+            (_, Self::AgentRunUnconfirmed { .. }) => false,
             _ => true,
         }
     }
@@ -132,16 +188,28 @@ impl From<String> for SessionCause {
             PROVIDER_ENDED => Self::ProviderEnded,
             STOPPED_WITH_UNSETTLED_WORK => Self::UnsettledProvider,
             BACKGROUND_WORK => Self::BackgroundWork,
+            BACKGROUND_UNSTOPPABLE => Self::BackgroundUnstoppable,
             RETURNING_TO_TERMINAL => Self::ReturningToTerminal,
             PROVIDER_STARTING => Self::ProviderStarting,
             UNRECORDED_CONVERSATION => Self::UnrecordedConversation,
             TERMINAL_CANNOT_CARRY => Self::TerminalCannotCarry,
             PAIRED_TERMINAL_CANNOT_CARRY => Self::PairedTerminalCannotCarry,
+            DETACHED_WORK_CANNOT_CARRY => Self::DetachedWorkCannotCarry,
+            TERMINAL_INPUT_SETTLING => Self::TerminalInputSettling,
             AGENT_RUN_UNCONFIRMED => Self::AgentRunUnconfirmed {
-                queued_prompts: false,
+                queued_prompts: QueuedPrompts::None,
             },
             AGENT_RUN_UNCONFIRMED_WITH_QUEUE => Self::AgentRunUnconfirmed {
-                queued_prompts: true,
+                queued_prompts: QueuedPrompts::Withdrawable,
+            },
+            AGENT_RUN_SUSPENDED_WITH_QUEUE => Self::AgentRunUnconfirmed {
+                queued_prompts: QueuedPrompts::Kept,
+            },
+            AGENT_RUN_CONTINUES => Self::AgentRunUnconfirmed {
+                queued_prompts: QueuedPrompts::Continues,
+            },
+            AGENT_RUN_CONTINUES_WITH_QUEUE => Self::AgentRunUnconfirmed {
+                queued_prompts: QueuedPrompts::ContinuesWithQueue,
             },
             _ => Self::Detail(text),
         }
@@ -177,6 +245,16 @@ pub enum Disposition {
     Blocked,
 }
 
+/// The activity that must settle before an update can continue.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum WaitReason {
+    FinishingTurn,
+    PendingDelivery,
+    /// A terminal still delivering input to its program. Interrupting
+    /// never applies to it.
+    TerminalInput,
+}
+
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct SessionImpact {
     pub id: TerminalId,
@@ -200,11 +278,33 @@ pub struct SessionReview {
     pub kind: SessionKind,
     pub title: String,
     pub disposition: Disposition,
+    pub wait_reason: Option<WaitReason>,
     pub reason: String,
     pub warns_about_agent_run: bool,
 }
 
 impl SessionImpact {
+    pub fn wait_reason(&self) -> Option<WaitReason> {
+        match self.disposition {
+            Disposition::WaitsForIdle if self.reason == SessionCause::PendingDelivery => {
+                Some(WaitReason::PendingDelivery)
+            }
+            Disposition::WaitsForIdle if self.settles_terminal_input() => {
+                Some(WaitReason::TerminalInput)
+            }
+            Disposition::WaitsForIdle => Some(WaitReason::FinishingTurn),
+            _ => None,
+        }
+    }
+
+    /// A terminal the update carries, waiting for its input to reach its
+    /// program first.
+    pub(super) fn settles_terminal_input(&self) -> bool {
+        self.kind == SessionKind::Terminal
+            && self.disposition == Disposition::WaitsForIdle
+            && self.reason == SessionCause::TerminalInputSettling
+    }
+
     fn permits_agent_run_warning(&self, observed: &Self, policy: Policy) -> bool {
         match (policy, self.disposition, observed.disposition) {
             // This risk is disclosed as a consequence of updating sooner.
@@ -226,6 +326,26 @@ impl SessionImpact {
     }
 
     pub fn review(&self) -> SessionReview {
+        self.review_naming(None)
+    }
+
+    /// [`Self::review`], naming the background tasks an interruption stops
+    /// where `named` knows them by the IDs this impact lists.
+    pub fn review_naming(
+        &self,
+        named: Option<&BTreeMap<String, crate::chat::HeldSubagent>>,
+    ) -> SessionReview {
+        let wait_reason = self.wait_reason();
+        let tasks = self.interrupted_subagents.len();
+        let listed = named
+            .and_then(|named| {
+                self.interrupted_subagents
+                    .iter()
+                    .filter_map(|id| named.get(id))
+                    .collect::<crate::chat::Held>()
+                    .names()
+            })
+            .map_or_else(String::new, |names| format!(" ({names})"));
         let warns_about_agent_run = self.kind == SessionKind::NativeChat
             && matches!(
                 self.disposition,
@@ -243,23 +363,33 @@ impl SessionImpact {
             },
             Disposition::Resumes => "Restarts on its recorded conversation.".into(),
             Disposition::WaitsForIdle => {
-                let tasks = self.interrupted_subagents.len();
-                if self.reason == SessionCause::PendingDelivery {
+                if wait_reason == Some(WaitReason::PendingDelivery) {
                     "Messages sent to it are still being delivered; the update waits for them.".into()
+                } else if wait_reason == Some(WaitReason::TerminalInput) {
+                    "Input sent to it hasn't reached its program yet; the update waits so none of it is lost. Cancel the update if its program isn't reading input.".into()
+                } else if self.reason == SessionCause::BackgroundUnstoppable {
+                    // Nothing lists these, since the update stops none of
+                    // them; the review names every live one it knows.
+                    let held: crate::chat::Held = named.into_iter().flat_map(|named| named.values()).collect();
+                    let names = held.names();
+                    let one = names.is_some() && held.len() == 1;
+                    let subject = names.map_or_else(
+                        || "Its background tasks".into(),
+                        |names| format!("{} ({names})", capitalized(&its_background_tasks(held.len()))),
+                    );
+                    let (keeps, them) = if one { ("keeps", "it") } else { ("keep", "them") };
+                    format!("{subject} {keeps} running; the update waits for {them} to finish, then interrupts its turn if it is still running.")
                 } else if tasks == 0 {
                     "Finishing its turn; the update waits.".into()
                 } else {
-                    let noun = if tasks == 1 { "task" } else { "tasks" };
-                    format!("Finishing its turn; interrupting now also stops {tasks} background {noun}; background work will not resume automatically.")
+                    format!("Finishing its turn; interrupting now also stops {}{listed}; background work will not resume automatically.", its_background_tasks(tasks))
                 }
             },
             Disposition::Interrupted => {
-                let tasks = self.interrupted_subagents.len();
                 if tasks == 0 {
                     "Its current turn is interrupted.".into()
                 } else {
-                    let noun = if tasks == 1 { "task" } else { "tasks" };
-                    format!("Its current turn and {tasks} background {noun} stop; background work will not resume automatically.")
+                    format!("Its current turn and {}{listed} stop; background work will not resume automatically.", its_background_tasks(tasks))
                 }
             }
             Disposition::ResumePicker => "Its conversation cannot reopen automatically.".into(),
@@ -271,6 +401,7 @@ impl SessionImpact {
                 SessionCause::UnrecordedConversation => "Its conversation has not been recorded yet. Send it a message or close it before updating.".into(),
                 SessionCause::TerminalCannotCarry => "Its running processes cannot be preserved through this update. Finish their work or close this terminal before updating.".into(),
                 SessionCause::PairedTerminalCannotCarry => "Its terminal cannot keep running through this update. Finish its work or close it before updating.".into(),
+                SessionCause::DetachedWorkCannotCarry => "This update can't keep running any commands its provider started in the background, so updating would stop this conversation and those commands.".into(),
                 _ => match self.kind {
                     SessionKind::Terminal => "Its terminal could not be prepared for this update. Let its work finish, then try again; close the terminal if the problem continues.".into(),
                     SessionKind::NativeChat => "Its conversation could not be prepared for this update. Let its work finish, then try again; close the conversation if the problem continues.".into(),
@@ -285,17 +416,26 @@ impl SessionImpact {
             } else {
                 " Updating"
             });
-            reason.push_str(" can leave this agent’s run without a confirmed result. The agent may then stop taking new work");
-            if queued_prompts {
-                reason.push_str(", leaving its queued prompts unsent");
-            }
-            reason.push_str(". Messages can still reach the conversation.");
+            // An older source interrupts the run as its owner would, which
+            // withdraws the prompts queued behind it where the provider's
+            // interrupt also stops background agents; a newer one suspends
+            // the run and keeps them, and a current one carries the run on
+            // after the update (#5571). Messages other agents sent arrive
+            // after the update either way.
+            reason.push_str(match queued_prompts {
+                QueuedPrompts::None => " ends this agent’s current run as stopped; the agent takes new prompts after the update.",
+                QueuedPrompts::Withdrawable => " ends this agent’s current run as stopped and can withdraw the prompts queued behind it, unsent; messages from other agents are still sent after the update.",
+                QueuedPrompts::Kept => " ends this agent’s current run as stopped; the prompts queued behind it are kept and sent after the update, in order.",
+                QueuedPrompts::Continues => " stops this agent’s current turn; after the update it carries on from where it stopped, where its conversation can.",
+                QueuedPrompts::ContinuesWithQueue => " stops this agent’s current turn; after the update it carries on from where it stopped, where its conversation can, then takes the prompts queued behind it, in order.",
+            });
         }
         SessionReview {
             id: self.id,
             kind: self.kind,
             title: self.title.clone(),
             disposition: self.disposition,
+            wait_reason,
             reason,
             warns_about_agent_run,
         }
@@ -308,6 +448,14 @@ pub struct DaemonImpact {
     pub policy: Policy,
     pub sessions: Vec<SessionImpact>,
     pub blockers: Vec<String>,
+}
+
+/// When a consent check is made: while the person can still answer the
+/// review, or after they confirmed it.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Stage {
+    Review,
+    Confirmed,
 }
 
 impl Disposition {
@@ -346,6 +494,12 @@ impl DaemonImpact {
                 "Additional automation prechecks must settle before updating" => {
                     "Scheduled work is still being checked. Wait for it to finish before updating."
                 }
+                UNRESOLVED_CHECKPOINT => {
+                    "An earlier update did not finish, and waiting will not clear it. Installing this update means stopping the terminal service and the work running in it."
+                }
+                PRESERVATION_UNAVAILABLE => {
+                    "Running work cannot be kept through this update, and waiting will not change that. Installing it means stopping the terminal service and the work running in it."
+                }
                 _ => {
                     "The update could not confirm that running work can be preserved. Let pending work finish, check that conversations and terminals respond, then try the update again."
                 }
@@ -355,6 +509,14 @@ impl DaemonImpact {
             }
         }
         notices
+    }
+
+    /// Whether something holds the update back that waiting never clears,
+    /// so it installs only by stopping the terminal service.
+    pub fn needs_service_stop_to_install(&self) -> bool {
+        self.blockers
+            .iter()
+            .any(|blocker| CLEARED_ONLY_BY_SERVICE_STOP.contains(&blocker.as_str()))
     }
 
     /// Whether something has to be resolved by hand before the update can
@@ -377,6 +539,24 @@ impl DaemonImpact {
             })
     }
 
+    /// Whether all that keeps this impact from being [ready](Self::ready) is
+    /// terminals still delivering input to their programs, which the update
+    /// waits for.
+    pub fn settling_terminal_input(&self) -> bool {
+        self.blockers.is_empty()
+            && self
+                .sessions
+                .iter()
+                .any(SessionImpact::settles_terminal_input)
+            && self.sessions.iter().all(|session| {
+                session.settles_terminal_input()
+                    || !matches!(
+                        session.disposition,
+                        Disposition::Blocked | Disposition::WaitsForIdle
+                    )
+            })
+    }
+
     /// An idle approval can outlive new warnings about interrupting a turn.
     /// A separate choice to interrupt still has to show those warnings.
     pub(super) fn expands_interruption_warning(&self, observed: &Self) -> bool {
@@ -394,7 +574,61 @@ impl DaemonImpact {
     /// A renewed short-lived capability may retain consent only for the same
     /// daemon and exact session owners. Waiting authorizes the observed busy
     /// conversations to become idle; it never authorizes an extra interruption.
+    /// Interrupting authorizes stopping the turns of the reviewed
+    /// conversations, whenever they run, and the background tasks the review
+    /// lists; a review that lists more must be answered again.
     pub fn preserves_consent(&self, observed: &Self) -> bool {
+        self.consents(observed, Stage::Review)
+    }
+
+    /// What the source reports, with each conversation the person confirmed
+    /// the update waits for, because nothing it sends stops its background
+    /// tasks, still a wait while they run. A turn its provider starts
+    /// meanwhile could take them along, so the source reports them
+    /// interrupted; but the person was told they keep running, so the
+    /// update goes on waiting until they end.
+    pub fn keeping_waits(&self, mut observed: Self) -> Self {
+        for current in &mut observed.sessions {
+            if let Some(previous) = self
+                .sessions
+                .iter()
+                .find(|previous| previous.id == current.id && previous.kind == current.kind)
+                && previous.disposition == Disposition::WaitsForIdle
+                && previous.reason == SessionCause::BackgroundUnstoppable
+                && previous.identity == current.identity
+                && current.disposition == Disposition::Interrupted
+                && !current.interrupted_subagents.is_empty()
+            {
+                *current = previous.clone();
+            }
+        }
+        observed
+    }
+
+    /// Whether this confirmed impact still covers what the source reports
+    /// now, as every step after confirmation checks before going on. It is
+    /// [`Self::preserves_consent`], except that an interrupted conversation's
+    /// background tasks stop with it, including any its turn started since
+    /// the review: once the update holds new turns, only that turn can have
+    /// started them, and the person chose to stop it. Refusing instead would
+    /// fail an update after it was confirmed.
+    pub fn covers(&self, observed: &Self) -> bool {
+        self.consents(observed, Stage::Confirmed)
+    }
+
+    fn consents(&self, observed: &Self, stage: Stage) -> bool {
+        self.consent_gap(observed, stage).is_none()
+    }
+
+    /// What [`Self::covers`] finds no longer covered, named so a refusal
+    /// says which conversation and which part of its review changed.
+    pub fn uncovered(&self, observed: &Self) -> Option<String> {
+        self.consent_gap(observed, Stage::Confirmed)
+    }
+
+    /// The first difference between this consent and `observed` that the
+    /// consent at `stage` does not cover, or `None` when it covers them all.
+    fn consent_gap(&self, observed: &Self, stage: Stage) -> Option<String> {
         fn keyed(
             sessions: &[SessionImpact],
         ) -> BTreeMap<(TerminalId, SessionKind), &SessionImpact> {
@@ -403,42 +637,191 @@ impl DaemonImpact {
                 .map(|session| ((session.id, session.kind), session))
                 .collect()
         }
+        if self.policy != observed.policy {
+            return Some("the source answered for a different way of updating".into());
+        }
+        if self.capability.proof != observed.capability.proof {
+            return Some("the source daemon is a different one".into());
+        }
+        if self.blockers != observed.blockers {
+            let list = |blockers: &[String]| match blockers {
+                [] => "nothing".to_owned(),
+                blockers => blockers.join("; "),
+            };
+            return Some(format!(
+                "what blocks the update changed from {} to {}",
+                list(&self.blockers),
+                list(&observed.blockers)
+            ));
+        }
         let previous = keyed(&self.sessions);
         let current = keyed(&observed.sessions);
-        self.policy == observed.policy
-            && self.capability.proof == observed.capability.proof
-            && self.blockers == observed.blockers
-            && self.sessions.len() == observed.sessions.len()
-            && previous.len() == self.sessions.len()
-            && current.len() == observed.sessions.len()
-            && previous.iter().all(|(key, previous)| {
-                current.get(key).is_some_and(|current| {
-                    let permitted: BTreeSet<_> = previous
-                        .interrupted_subagents
-                        .iter()
-                        .map(String::as_str)
-                        .collect();
-                    previous.identity == current.identity
-                        && previous.permits_agent_run_warning(current, self.policy)
-                        && current
-                            .interrupted_subagents
-                            .iter()
-                            .all(|id| permitted.contains(id.as_str()))
-                        && (previous.disposition == current.disposition
-                            // Waiting authorizes the wait's own end: resuming
-                            // or, for a provider that outlives the update,
-                            // continuing. Never an interruption.
-                            || (previous.disposition == Disposition::WaitsForIdle
-                                && matches!(
-                                    current.disposition,
-                                    Disposition::Resumes | Disposition::Continues
-                                ))
-                            || (self.policy == Policy::Interrupt
-                                && previous.disposition == Disposition::Interrupted
-                                && current.disposition == Disposition::Resumes))
-                })
-            })
+        if self.sessions.len() != observed.sessions.len()
+            || previous.len() != self.sessions.len()
+            || current.len() != observed.sessions.len()
+            || previous.keys().any(|key| !current.contains_key(key))
+        {
+            return Some("its conversations and terminals are no longer those reviewed".into());
+        }
+        previous.iter().find_map(|(key, previous)| {
+            let current = current[key];
+            let title = &current.title;
+            let permitted: BTreeSet<_> = previous
+                .interrupted_subagents
+                .iter()
+                .map(String::as_str)
+                .collect();
+            // Never tasks the person was told the update waits for.
+            // Once that wait ends, the row is a plain interruption,
+            // so a task its turn starts later is stopped with it.
+            let stops_with_turn = stage == Stage::Confirmed
+                && self.policy == Policy::Interrupt
+                && current.disposition == Disposition::Interrupted
+                && previous.reason != SessionCause::BackgroundUnstoppable;
+            // A wait for background tasks says the update then
+            // interrupts the turn. Suspending an agent's run instead
+            // is that interruption, keeping the run's queue, so once
+            // confirmed its warning may come back as those tasks end.
+            let suspends_after_wait = stage == Stage::Confirmed
+                && self.policy == Policy::Interrupt
+                && previous.reason == SessionCause::BackgroundUnstoppable
+                && matches!(
+                    current.reason,
+                    SessionCause::AgentRunUnconfirmed { queued_prompts }
+                        if queued_prompts != QueuedPrompts::Withdrawable
+                );
+            let permitted_disposition = previous.disposition == current.disposition
+                // Waiting authorizes the wait's own end: resuming
+                // or, for a provider that outlives the update,
+                // continuing. Never an interruption.
+                || (previous.disposition == Disposition::WaitsForIdle
+                    && matches!(
+                        current.disposition,
+                        Disposition::Resumes | Disposition::Continues
+                    ))
+                // A terminal the update carries can take input
+                // at any time; until its program has it, the
+                // update waits rather than refuse. Waiting stops
+                // nothing, so it needs no new answer.
+                || (previous.kind == SessionKind::Terminal
+                    && previous.disposition == Disposition::Continues
+                    && current.settles_terminal_input())
+                // The interruption the person chose, once the
+                // background agents it waited for have ended.
+                || (self.policy == Policy::Interrupt
+                    && previous.disposition == Disposition::WaitsForIdle
+                    && previous.reason == SessionCause::BackgroundUnstoppable
+                    && current.disposition == Disposition::Interrupted)
+                // Interrupting authorizes stopping a turn that
+                // ends before the update or starts after the
+                // review, to resume after it: the same
+                // conversation, with no background task beyond
+                // those reviewed and no new warning above.
+                || (self.policy == Policy::Interrupt
+                    && matches!(
+                        (previous.disposition, current.disposition),
+                        (Disposition::Interrupted, Disposition::Resumes)
+                            | (Disposition::Resumes, Disposition::Interrupted)
+                    ))
+                // Once confirmed, a conversation the update
+                // would interrupt can be left with background
+                // agents nothing it sends stops: its turn ended
+                // first, or the source suspends the agent's run
+                // it held. The update waits for them instead,
+                // as the review would have said, and nothing
+                // more is stopped than the person agreed to.
+                || (stage == Stage::Confirmed
+                    && self.policy == Policy::Interrupt
+                    && matches!(
+                        previous.disposition,
+                        Disposition::Interrupted | Disposition::Resumes
+                    )
+                    && current.disposition == Disposition::WaitsForIdle
+                    && current.reason == SessionCause::BackgroundUnstoppable);
+            if previous.identity != current.identity {
+                Some(format!("{title} is no longer the process reviewed"))
+            } else if !(previous.permits_agent_run_warning(current, self.policy)
+                || suspends_after_wait)
+            {
+                Some(format!(
+                    "{title}'s warning changed from \"{}\" to \"{}\"",
+                    previous.reason, current.reason
+                ))
+            } else if !(stops_with_turn
+                || current
+                    .interrupted_subagents
+                    .iter()
+                    .all(|id| permitted.contains(id.as_str())))
+            {
+                Some(format!(
+                    "{title} has background tasks beyond those reviewed"
+                ))
+            } else if !permitted_disposition {
+                Some(format!(
+                    "{title} went from \"{}\" to \"{}\": {}",
+                    previous.disposition.label(),
+                    current.disposition.label(),
+                    current.reason
+                ))
+            } else {
+                None
+            }
+        })
     }
+}
+
+/// How many conversations a summary of a waiting update names; the rest are
+/// counted.
+const FINISHING_NAMED: usize = 3;
+
+/// Something a confirmed update still waits for, named as the review names
+/// it.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Waiting {
+    pub id: TerminalId,
+    pub name: String,
+    /// A terminal whose input has yet to reach its program, rather than a
+    /// conversation's turn.
+    pub terminal: bool,
+}
+
+/// "1 turn still finishing", "2 terminals still delivering input", or
+/// both, joined: what a confirmed update waits for, counted. `None` when it
+/// waits for nothing.
+pub fn waiting_label(turns: usize, terminals: usize) -> Option<String> {
+    let turns = match turns {
+        0 => None,
+        1 => Some("1 turn still finishing".to_owned()),
+        count => Some(format!("{count} turns still finishing")),
+    };
+    let terminals = match terminals {
+        0 => None,
+        1 => Some("1 terminal still delivering input".to_owned()),
+        count => Some(format!("{count} terminals still delivering input")),
+    };
+    match (turns, terminals) {
+        (Some(turns), Some(terminals)) => Some(format!("{turns} and {terminals}")),
+        (turns, terminals) => turns.or(terminals),
+    }
+}
+
+/// "1 turn still finishing: Fix login", "4 turns still finishing: A, B, C
+/// and 1 more", for what a confirmed update waits for, in order, counted as
+/// [`waiting_label`] counts it. `None` when there is nothing.
+pub fn finishing_summary<'a>(waiting: impl IntoIterator<Item = &'a Waiting>) -> Option<String> {
+    let waiting: Vec<_> = waiting.into_iter().collect();
+    let terminals = waiting.iter().filter(|item| item.terminal).count();
+    let label = waiting_label(waiting.len() - terminals, terminals)?;
+    let mut named = waiting
+        .iter()
+        .take(FINISHING_NAMED)
+        .map(|item| item.name.as_str())
+        .collect::<Vec<_>>()
+        .join(", ");
+    if waiting.len() > FINISHING_NAMED {
+        named.push_str(&format!(" and {} more", waiting.len() - FINISHING_NAMED));
+    }
+    Some(format!("{label}: {named}"))
 }
 
 /// Why a reviewed update was not installed: what its preview said had to be
@@ -525,6 +908,22 @@ impl Refusal {
     }
 }
 
+/// "its background task" or "its 3 background tasks", as a review says what
+/// an interruption stops.
+pub(crate) fn its_background_tasks(tasks: usize) -> String {
+    match tasks {
+        1 => "its background task".into(),
+        tasks => format!("its {tasks} background tasks"),
+    }
+}
+
+fn capitalized(text: &str) -> String {
+    let mut chars = text.chars();
+    chars.next().map_or_else(String::new, |first| {
+        first.to_uppercase().chain(chars).collect()
+    })
+}
+
 #[cfg(test)]
 pub(super) mod tests {
     use super::*;
@@ -536,17 +935,41 @@ pub(super) mod tests {
             (QUEUED_MESSAGES, SessionCause::PendingDelivery),
             (PROVIDER_ENDED, SessionCause::ProviderEnded),
             (STOPPED_WITH_UNSETTLED_WORK, SessionCause::UnsettledProvider),
+            (BACKGROUND_UNSTOPPABLE, SessionCause::BackgroundUnstoppable),
             (
                 AGENT_RUN_UNCONFIRMED,
                 SessionCause::AgentRunUnconfirmed {
-                    queued_prompts: false,
+                    queued_prompts: QueuedPrompts::None,
                 },
             ),
             (
                 AGENT_RUN_UNCONFIRMED_WITH_QUEUE,
                 SessionCause::AgentRunUnconfirmed {
-                    queued_prompts: true,
+                    queued_prompts: QueuedPrompts::Withdrawable,
                 },
+            ),
+            (
+                AGENT_RUN_SUSPENDED_WITH_QUEUE,
+                SessionCause::AgentRunUnconfirmed {
+                    queued_prompts: QueuedPrompts::Kept,
+                },
+            ),
+            (
+                AGENT_RUN_CONTINUES,
+                SessionCause::AgentRunUnconfirmed {
+                    queued_prompts: QueuedPrompts::Continues,
+                },
+            ),
+            (
+                AGENT_RUN_CONTINUES_WITH_QUEUE,
+                SessionCause::AgentRunUnconfirmed {
+                    queued_prompts: QueuedPrompts::ContinuesWithQueue,
+                },
+            ),
+            (TERMINAL_INPUT_SETTLING, SessionCause::TerminalInputSettling),
+            (
+                DETACHED_WORK_CANNOT_CARRY,
+                SessionCause::DetachedWorkCannotCarry,
             ),
             (
                 "an old diagnostic",
@@ -596,6 +1019,113 @@ pub(super) mod tests {
             }],
             blockers: vec![],
         }
+    }
+
+    fn carried_terminal() -> DaemonImpact {
+        let mut impact = waiting();
+        impact.policy = Policy::Interrupt;
+        impact.sessions[0].kind = SessionKind::Terminal;
+        impact.sessions[0].title = "zsh".into();
+        impact.sessions[0].disposition = Disposition::Continues;
+        impact.sessions[0].reason = "The terminal and its running processes stay alive.".into();
+        impact
+    }
+
+    #[test]
+    fn a_carried_terminal_waits_for_its_input_without_a_new_answer_and_then_continues() {
+        let confirmed = carried_terminal();
+        let mut settling = confirmed.clone();
+        settling.sessions[0].disposition = Disposition::WaitsForIdle;
+        settling.sessions[0].reason = SessionCause::TerminalInputSettling;
+        // Waiting stops nothing, so neither the open review nor the
+        // confirmed update has to be answered again.
+        assert!(confirmed.preserves_consent(&settling));
+        assert!(confirmed.covers(&settling));
+        assert!(settling.settling_terminal_input());
+        assert!(!settling.ready() && !settling.blocked());
+        assert_eq!(
+            settling.sessions[0].wait_reason(),
+            Some(WaitReason::TerminalInput)
+        );
+        let review = settling.sessions[0].review();
+        assert!(
+            review.reason.contains("hasn't reached its program yet"),
+            "{}",
+            review.reason
+        );
+        assert!(
+            review.reason.contains("Cancel the update"),
+            "{}",
+            review.reason
+        );
+        assert!(!review.warns_about_agent_run);
+        // Once its program has read the input, it continues as reviewed.
+        assert!(settling.covers(&confirmed) && settling.preserves_consent(&confirmed));
+        assert!(confirmed.ready());
+        // Nothing else stands in for that wait.
+        let mut stopped = settling.clone();
+        stopped.sessions[0].disposition = Disposition::Blocked;
+        assert!(!confirmed.preserves_consent(&stopped) && !confirmed.covers(&stopped));
+        let mut detail = settling.clone();
+        detail.sessions[0].reason = "Something an older source says".into();
+        assert!(!confirmed.preserves_consent(&detail) && !confirmed.covers(&detail));
+        assert!(!detail.settling_terminal_input());
+        let mut owner = settling.clone();
+        owner.sessions[0].identity = "another-terminal".into();
+        assert!(!confirmed.covers(&owner));
+        let mut blocked = settling.clone();
+        blocked
+            .blockers
+            .push("Wait for starting sessions to finish opening.".into());
+        assert!(!blocked.settling_terminal_input());
+    }
+
+    #[test]
+    fn only_a_terminal_waits_for_its_input() {
+        let mut confirmed = carried_terminal();
+        confirmed.sessions[0].kind = SessionKind::NativeChat;
+        let mut settling = confirmed.clone();
+        settling.sessions[0].disposition = Disposition::WaitsForIdle;
+        settling.sessions[0].reason = SessionCause::TerminalInputSettling;
+        assert!(!confirmed.preserves_consent(&settling) && !confirmed.covers(&settling));
+        assert!(!settling.settling_terminal_input());
+        assert_eq!(
+            settling.sessions[0].wait_reason(),
+            Some(WaitReason::FinishingTurn)
+        );
+    }
+
+    #[test]
+    fn a_waiting_summary_counts_terminals_apart_from_turns() {
+        let item = |name: &str, terminal| Waiting {
+            id: TerminalId::new(),
+            name: name.into(),
+            terminal,
+        };
+        assert_eq!(finishing_summary(&[]), None);
+        assert_eq!(
+            finishing_summary(&[item("Fix login", false)]).unwrap(),
+            "1 turn still finishing: Fix login"
+        );
+        assert_eq!(
+            finishing_summary(&[item("zsh", true)]).unwrap(),
+            "1 terminal still delivering input: zsh"
+        );
+        assert_eq!(
+            finishing_summary(&[
+                item("A", false),
+                item("B", false),
+                item("zsh", true),
+                item("C", false)
+            ])
+            .unwrap(),
+            "3 turns still finishing and 1 terminal still delivering input: A, B, zsh and 1 more"
+        );
+        assert_eq!(
+            waiting_label(0, 2).unwrap(),
+            "2 terminals still delivering input"
+        );
+        assert_eq!(waiting_label(0, 0), None);
     }
 
     #[test]
@@ -664,6 +1194,99 @@ pub(super) mod tests {
             .interrupted_subagents
             .push("third".into());
         assert!(!confirmed.preserves_consent(&current));
+        assert!(
+            confirmed.covers(&current),
+            "once confirmed, the interrupted turn takes the tasks it started with it"
+        );
+        current.sessions[0].identity.push_str(" replacement owner");
+        assert!(!confirmed.covers(&current));
+    }
+
+    /// Only an interruption takes a conversation's later background tasks
+    /// along; a wait, or a conversation the review left alone, does not.
+    #[test]
+    fn confirmed_interruption_covers_new_background_tasks_only_where_it_interrupts() {
+        let mut confirmed = waiting();
+        confirmed.policy = Policy::Interrupt;
+        confirmed.sessions[0].disposition = Disposition::Resumes;
+        let mut current = confirmed.clone();
+        current.sessions[0].disposition = Disposition::Interrupted;
+        current.sessions[0].interrupted_subagents = vec!["late".into()];
+        assert!(!confirmed.preserves_consent(&current));
+        assert!(
+            confirmed.covers(&current),
+            "a turn its provider started after confirmation is stopped with its tasks"
+        );
+        current.sessions[0].disposition = Disposition::WaitsForIdle;
+        assert!(!confirmed.covers(&current));
+        let mut waits = confirmed.clone();
+        waits.policy = Policy::WhenIdle;
+        waits.sessions[0].disposition = Disposition::WaitsForIdle;
+        let mut interrupted = waits.clone();
+        interrupted.sessions[0].disposition = Disposition::Interrupted;
+        interrupted.sessions[0].interrupted_subagents = vec!["late".into()];
+        assert!(!waits.covers(&interrupted));
+    }
+
+    /// A conversation reviewed as waiting because nothing can stop its
+    /// background tasks is interrupted once they end, as the person chose.
+    #[test]
+    fn an_unstoppable_wait_may_become_the_chosen_interruption() {
+        let mut confirmed = waiting();
+        confirmed.policy = Policy::Interrupt;
+        confirmed.sessions[0].reason = SessionCause::BackgroundUnstoppable;
+        let mut current = confirmed.clone();
+        current.sessions[0].disposition = Disposition::Interrupted;
+        assert!(confirmed.preserves_consent(&current));
+        assert!(confirmed.covers(&current));
+        confirmed.policy = Policy::WhenIdle;
+        current.policy = Policy::WhenIdle;
+        assert!(!confirmed.preserves_consent(&current));
+        assert!(!confirmed.covers(&current));
+    }
+
+    /// After confirmation, an interrupted conversation whose turn ended
+    /// before its background tasks did, where nothing the update sends stops
+    /// them, is waited for instead of refusing the update. Before it, the
+    /// review must say so; and a wait never stands in for any other cause.
+    #[test]
+    fn a_confirmed_interruption_may_become_a_wait_for_unstoppable_background_tasks() {
+        let mut confirmed = waiting();
+        confirmed.policy = Policy::Interrupt;
+        let mut current = confirmed.clone();
+        current.sessions[0].disposition = Disposition::WaitsForIdle;
+        current.sessions[0].reason = SessionCause::BackgroundUnstoppable;
+        for reviewed in [Disposition::Interrupted, Disposition::Resumes] {
+            confirmed.sessions[0].disposition = reviewed;
+            confirmed.sessions[0].reason = SessionCause::AgentRunUnconfirmed {
+                queued_prompts: QueuedPrompts::Kept,
+            };
+            assert!(confirmed.covers(&current), "{reviewed:?}");
+            assert!(!confirmed.preserves_consent(&current), "{reviewed:?}");
+            let mut other = current.clone();
+            other.sessions[0].reason = SessionCause::PendingDelivery;
+            assert!(!confirmed.covers(&other), "{reviewed:?}");
+            let mut replaced = current.clone();
+            replaced.sessions[0].identity.push_str(" replacement owner");
+            assert!(!confirmed.covers(&replaced), "{reviewed:?}");
+            // Once the tasks end, the run it suspends is warned about again,
+            // never with a harsher warning about its queue.
+            for (queued_prompts, covered) in [
+                (QueuedPrompts::Continues, true),
+                (QueuedPrompts::ContinuesWithQueue, true),
+                (QueuedPrompts::Kept, true),
+                (QueuedPrompts::None, true),
+                (QueuedPrompts::Withdrawable, false),
+            ] {
+                let mut back = confirmed.clone();
+                back.sessions[0].reason = SessionCause::AgentRunUnconfirmed { queued_prompts };
+                assert_eq!(current.covers(&back), covered, "{queued_prompts:?}");
+                assert!(!current.preserves_consent(&back), "{queued_prompts:?}");
+            }
+        }
+        confirmed.policy = Policy::WhenIdle;
+        current.policy = Policy::WhenIdle;
+        assert!(!confirmed.covers(&current));
     }
 
     #[test]
@@ -675,11 +1298,18 @@ pub(super) mod tests {
         settled.sessions[0].disposition = Disposition::Resumes;
         assert!(confirmed.preserves_consent(&settled));
         assert!(
-            !settled.preserves_consent(&confirmed),
-            "a new turn needs consent"
+            settled.preserves_consent(&confirmed),
+            "a turn the same conversation starts after the review is stopped to resume too"
+        );
+        let mut tasks = confirmed.clone();
+        tasks.sessions[0].interrupted_subagents = vec!["background".into()];
+        assert!(
+            !settled.preserves_consent(&tasks),
+            "a late turn's background tasks were never reviewed"
         );
         settled.sessions[0].identity.push_str(" replacement owner");
         assert!(!confirmed.preserves_consent(&settled));
+        assert!(!settled.preserves_consent(&confirmed));
     }
 
     #[test]
@@ -689,20 +1319,53 @@ pub(super) mod tests {
         ordinary.sessions[0].disposition = Disposition::Interrupted;
         let mut run = ordinary.clone();
         run.sessions[0].reason = SessionCause::AgentRunUnconfirmed {
-            queued_prompts: false,
+            queued_prompts: QueuedPrompts::None,
         };
         let mut queued = run.clone();
         queued.sessions[0].reason = SessionCause::AgentRunUnconfirmed {
-            queued_prompts: true,
+            queued_prompts: QueuedPrompts::Withdrawable,
+        };
+
+        let mut kept = run.clone();
+        kept.sessions[0].reason = SessionCause::AgentRunUnconfirmed {
+            queued_prompts: QueuedPrompts::Kept,
+        };
+
+        let mut continues = run.clone();
+        continues.sessions[0].reason = SessionCause::AgentRunUnconfirmed {
+            queued_prompts: QueuedPrompts::Continues,
         };
 
         let ordinary = preview_with_daemon(ordinary);
         let run = preview_with_daemon(run);
+        let kept = preview_with_daemon(kept);
+        let continues = preview_with_daemon(continues);
+        let mut continues_with_queue = continues.clone();
+        continues_with_queue.daemon.as_mut().unwrap().sessions[0].reason =
+            SessionCause::AgentRunUnconfirmed {
+                queued_prompts: QueuedPrompts::ContinuesWithQueue,
+            };
+        // A run that carries on after the update still had its turn stopped,
+        // and is no cover for one that ends as stopped, nor, without a queue,
+        // for a queue.
+        assert!(!ordinary.preserves_consent(&continues));
+        assert!(!continues.preserves_consent(&run));
+        assert!(run.preserves_consent(&continues));
+        assert!(kept.preserves_consent(&continues));
+        assert!(!continues.preserves_consent(&continues_with_queue));
+        assert!(continues_with_queue.preserves_consent(&continues));
+        assert!(!continues_with_queue.preserves_consent(&run));
         let mut queued = preview_with_daemon(queued);
         assert!(!ordinary.preserves_consent(&run));
         assert!(!run.preserves_consent(&queued));
         assert!(queued.preserves_consent(&run));
         assert!(run.preserves_consent(&ordinary));
+        // A kept queue is news to someone warned only about the run, and no
+        // cover for prompts the update could withdraw.
+        assert!(!run.preserves_consent(&kept));
+        assert!(kept.preserves_consent(&run));
+        assert!(!kept.preserves_consent(&queued));
+        assert!(queued.preserves_consent(&kept));
 
         // A person who chose to wait can keep waiting after a prompt queues.
         let mut still_working = run;
@@ -930,6 +1593,32 @@ pub(super) mod tests {
         assert!(!preview.preserves_consent(&changed));
     }
 
+    /// A source that cannot prepare any update says so in the words the
+    /// review shows, rather than asking the person to retry what retrying
+    /// never clears.
+    #[test]
+    fn a_source_that_cannot_prepare_any_update_says_only_a_service_stop_installs() {
+        let mut daemon = blocked();
+        daemon.blockers = vec![
+            UNRESOLVED_CHECKPOINT.into(),
+            PRESERVATION_UNAVAILABLE.into(),
+        ];
+        let notices = daemon.review_notices();
+        assert_eq!(notices.len(), 2, "{notices:?}");
+        assert!(
+            notices
+                .iter()
+                .all(|notice| notice.contains("waiting will not")
+                    && notice.ends_with(
+                        "means stopping the terminal service and the work running in it."
+                    )),
+            "{notices:?}"
+        );
+        assert!(daemon.needs_service_stop_to_install());
+        daemon.blockers = vec!["Wait for starting sessions to finish opening.".into()];
+        assert!(!daemon.needs_service_stop_to_install());
+    }
+
     /// A waiting conversation, one that needs attention, one the update
     /// carries, and agent launches still settling.
     pub(in crate::update) fn blocked() -> DaemonImpact {
@@ -1093,7 +1782,7 @@ impl Preview {
                 .iter()
                 .filter(|session| session.disposition == Disposition::Blocked)
                 .map(|session| {
-                    let review = session.review();
+                    let review = self.session_review(session);
                     RefusedSession {
                         title: self
                             .labels
@@ -1110,24 +1799,35 @@ impl Preview {
         })
     }
 
-    /// The conversations an idle wait still waits for, each named as the
-    /// review names it, in the review's order.
-    pub fn waiting_for_idle(&self) -> Vec<(TerminalId, String)> {
+    /// `session`'s review, naming the background tasks it stops.
+    pub fn session_review(&self, session: &SessionImpact) -> SessionReview {
+        session.review_naming(self.labels.subagents.get(&session.id))
+    }
+
+    /// What an idle wait still waits for, each named as the review names
+    /// it, in the review's order.
+    pub fn waiting_for_idle(&self) -> Vec<Waiting> {
         self.daemon
             .iter()
             .flat_map(|daemon| &daemon.sessions)
             .filter(|session| session.disposition == Disposition::WaitsForIdle)
-            .map(|session| {
-                (
-                    session.id,
-                    self.labels
-                        .names
-                        .get(&session.id)
-                        .unwrap_or(&session.title)
-                        .clone(),
-                )
+            .map(|session| Waiting {
+                id: session.id,
+                name: self
+                    .labels
+                    .names
+                    .get(&session.id)
+                    .unwrap_or(&session.title)
+                    .clone(),
+                terminal: session.wait_reason() == Some(WaitReason::TerminalInput),
             })
             .collect()
+    }
+
+    /// What a confirmed update still waits for, at a glance: "2 turns still
+    /// finishing: Fix login, Audit the parser". `None` once nothing is left.
+    pub fn finishing_summary(&self) -> Option<String> {
+        finishing_summary(&self.waiting_for_idle())
     }
 
     pub(super) fn with_inspection(
@@ -1154,6 +1854,25 @@ impl Preview {
     }
 
     pub fn preserves_consent(&self, observed: &Self) -> bool {
+        self.consents(observed, Stage::Review)
+    }
+
+    /// See [`DaemonImpact::keeping_waits`].
+    pub fn keeping_waits(&self, mut observed: Self) -> Self {
+        if let Some(reviewed) = &self.daemon
+            && let Some(daemon) = observed.daemon.take()
+        {
+            observed.daemon = Some(reviewed.keeping_waits(daemon));
+        }
+        observed
+    }
+
+    /// See [`DaemonImpact::covers`].
+    pub fn covers(&self, observed: &Self) -> bool {
+        self.consents(observed, Stage::Confirmed)
+    }
+
+    fn consents(&self, observed: &Self, stage: Stage) -> bool {
         if !super::source_inspection::SourceInspection::same_outcomes(
             &self.stopped,
             &self.stopped_windows,
@@ -1165,7 +1884,7 @@ impl Preview {
             || self.replaces_daemon != observed.replaces_daemon
             || !match (&self.daemon, &observed.daemon) {
                 (None, None) => true,
-                (Some(previous), Some(current)) => previous.preserves_consent(current),
+                (Some(previous), Some(current)) => previous.consents(current, stage),
                 _ => false,
             }
         {
@@ -1176,6 +1895,11 @@ impl Preview {
         // Editor census entries describe independent companions; their protocol
         // preflight remains separate from consent to this update's consequences.
         settled.editors.clone_from(&observed.editors);
+        // Names only label the tasks the daemon comparison bound by ID.
+        settled
+            .labels
+            .subagents
+            .clone_from(&observed.labels.subagents);
         if let (Some(previous), Some(current)) = (&mut settled.daemon, &observed.daemon) {
             for session in &mut previous.sessions {
                 let Some(now) = current
@@ -1192,9 +1916,17 @@ impl Preview {
                 session.disposition = now.disposition;
                 // A wait doesn't approve interruption. For work that will
                 // cross the handoff now, the daemon already rejected a wider warning.
+                // Nor does the wait for background tasks nothing stops, which
+                // stands in place of the interruption the daemon permitted.
                 if now.reason.unconfirmed_agent_run()
                     || (session.reason.unconfirmed_agent_run()
                         && now.reason != SessionCause::PendingDelivery)
+                    || now.reason == SessionCause::BackgroundUnstoppable
+                    || session.reason == SessionCause::BackgroundUnstoppable
+                    // Nor does a terminal's wait for its input, which only
+                    // delays carrying it.
+                    || now.reason == SessionCause::TerminalInputSettling
+                    || session.reason == SessionCause::TerminalInputSettling
                 {
                     session.reason.clone_from(&now.reason);
                 }

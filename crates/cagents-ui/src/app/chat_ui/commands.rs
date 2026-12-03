@@ -134,6 +134,11 @@ impl PendingCommand {
         }
     }
 
+    /// Whether this command moves the transcript window to an item.
+    pub(super) fn seeks(&self) -> bool {
+        matches!(self.repeat, Some(Command::Seek { .. }))
+    }
+
     /// Marks this command as carrying the held follow-ups `ids`, which
     /// together make `message`.
     pub(super) fn carry_followups(&mut self, ids: Vec<u64>, message: Outgoing) {
@@ -631,6 +636,13 @@ impl Commands {
         self.in_flight.take()
     }
 
+    /// The window could not anchor this dispatch to the live transcript.
+    pub(super) fn forget_draft_position(&mut self) {
+        if let Some(pending) = &mut self.in_flight {
+            pending.sent_after = SentAfter::Unseen;
+        }
+    }
+
     /// Whether a message the provider took has yet to start the turn it
     /// asks for.
     pub(super) fn turn_coming(&self, snapshot: &Snapshot) -> bool {
@@ -675,6 +687,19 @@ impl Commands {
                 }
             }
             let (mut pending, command) = self.waiting.pop_front()?;
+            if let Some(sent) = &pending.sent {
+                // Anchor the draft when it actually goes. A preceding send
+                // with the same text may still arrive first.
+                let repeat = self
+                    .accepted()
+                    .chain(self.unconfirmed.iter().map(|message| &message.outgoing))
+                    .any(|outgoing| outgoing.prompt.text().trim() == sent.trim());
+                pending.sent_after = if repeat {
+                    SentAfter::Unseen
+                } else {
+                    super::sent_after(snapshot, sent)
+                };
+            }
             if let Some(outgoing) = &mut pending.outgoing {
                 outgoing.leaves_after(snapshot);
             }
@@ -949,18 +974,29 @@ impl Commands {
             .filter(|outgoing| !outgoing.arrived)
     }
 
-    /// What the reader had said before the first message the provider has
-    /// not accepted, which tells that message apart once it arrives.
-    pub(super) fn first_unsent_after(&self) -> SentAfter {
-        self.iter()
-            .find(|pending| {
-                pending
-                    .outgoing
-                    .as_ref()
-                    .is_some_and(|outgoing| !outgoing.arrived)
-            })
-            .map(|pending| pending.sent_after.clone())
-            .unwrap_or_default()
+    /// The restored draft's leading message whose delivery is uncertain.
+    /// Commands still waiting locally cannot have reached the provider.
+    pub(super) fn sending_draft(&self, include_first: bool) -> Option<(&str, &SentAfter)> {
+        let pending = self.in_flight.as_ref()?;
+        if pending
+            .outgoing
+            .as_ref()
+            .is_some_and(|outgoing| !outgoing.arrived)
+            || (include_first && pending.queued == Some(QueuedStep::Prompt))
+        {
+            Some((pending.sent.as_deref()?, &pending.sent_after))
+        } else {
+            None
+        }
+    }
+
+    /// The anchor for a send `abandon` puts back in the composer. A retry
+    /// instead goes back to the unconfirmed messages.
+    pub(super) fn reconnecting_draft_position(&self) -> Option<SentAfter> {
+        if self.in_flight.as_ref()?.sent_again() {
+            return None;
+        }
+        self.sending_draft(false).map(|(_, after)| after.clone())
     }
 
     /// The choice of a model, or else of a permission mode, given last,
@@ -1017,7 +1053,7 @@ impl Runtime {
         unconfirmed.retry
             && !self.disconnected
             && self.queued.is_none()
-            && !self.snapshot.exited
+            && !self.provider_stopped()
             && self.snapshot.read_only_reason.is_none()
             && self.handle().is_some_and(|handle| {
                 std::ptr::eq(Arc::as_ptr(handle), unconfirmed.connection.as_ptr())
@@ -1250,7 +1286,7 @@ mod tests {
                 let card = live_chat(&mut app, Some(KNOWN_THREAD));
                 let target = sending(&mut app, card, "outgoing message");
                 let runtime = app.chat_runtime_mut(target).unwrap();
-                runtime.history = vec!["earlier prompt".into()];
+                runtime.history.seed_texts(&["earlier prompt"]);
                 runtime.replace_draft(text_editor::Content::with_text("newer unsent draft"));
                 if echoed {
                     let mut snapshot = (*runtime.snapshot).clone();
@@ -1299,13 +1335,13 @@ mod tests {
             let card = live_chat(&mut app, Some(KNOWN_THREAD));
             let target = sending(&mut app, card, "earlier prompt");
             let runtime = app.chat_runtime_mut(target).unwrap();
-            runtime.history = vec!["earlier prompt".into()];
+            runtime.history.seed_texts(&["earlier prompt"]);
             runtime.replace_draft(text_editor::Content::with_text("newer unsent draft"));
             drop(app.update(Message::ChatUi(Action::HistoryOlder(target))));
             settle(&mut app, card, Ok(()));
             let runtime = chat_runtime(&app, card);
             assert_eq!(runtime.unsent_text(), "newer unsent draft");
-            assert_eq!(runtime.history, ["earlier prompt"]);
+            assert_eq!(runtime.history.texts(), ["earlier prompt"]);
             drop(app.update(Message::ChatUi(Action::HistoryNewer(target))));
             assert_eq!(
                 chat_runtime(&app, card).composer.text(),
@@ -1340,7 +1376,7 @@ mod tests {
                         image.reference.as_ref().unwrap().token()
                     );
                     let runtime = app.chat_runtime_mut(target).unwrap();
-                    runtime.history = vec!["earlier prompt".into()];
+                    runtime.history.seed_texts(&["earlier prompt"]);
                     runtime.replace_draft(text_editor::Content::with_text(&draft));
                     runtime.replace_attachments(vec![image.clone()]);
                     let cursor = runtime.composer.cursor();
@@ -1384,35 +1420,28 @@ mod tests {
             let target = chat_runtime(app, card).target;
             let runtime = app.chat_runtime_mut(target).unwrap();
             runtime.show(true);
-            runtime.history = vec!["earlier prompt".into()];
+            runtime.history.seed_texts(&["earlier prompt"]);
             runtime.replace_draft(text_editor::Content::with_text(draft));
             runtime.replace_attachments(attachments);
             drop(app.update(Message::ChatUi(Action::HistoryOlder(target))));
             let runtime = chat_runtime(app, card);
             assert_eq!(runtime.composer.text(), "earlier prompt");
             assert_eq!(runtime.unsent_text(), draft);
-            assert_eq!(runtime.history_cursor, Some(0));
-            assert!(runtime.history_stash.is_some());
+            assert_eq!(runtime.history.index(), Some(0));
             target
         }
 
         fn assert_restored_draft(runtime: &Runtime, draft: &str, attachments: &[Attachment]) {
             assert_eq!(runtime.attachments.as_slice(), attachments);
             assert_eq!(runtime.composer.text(), draft);
-            assert!(runtime.history_cursor.is_none());
-            assert!(runtime.history_stash.is_none());
+            assert!(!runtime.history.is_browsing());
         }
 
         fn send_recalled_prompt(draft: &str, attachments: Vec<Attachment>) {
             let mut app = crate::app::tests::context_inspector_test_app(false);
             let card = live_chat(&mut app, Some(KNOWN_THREAD));
             let target = recall_prompt(&mut app, card, draft, attachments.clone());
-            let cursor = chat_runtime(&app, card)
-                .history_stash
-                .as_ref()
-                .unwrap()
-                .composer
-                .cursor();
+            let cursor = chat_runtime(&app, card).unsent_composer().cursor();
 
             drop(app.update(Message::ChatUi(Action::Submit(target, PromptMode::Send))));
             let runtime = chat_runtime(&app, card);
@@ -1430,12 +1459,12 @@ mod tests {
             settle(&mut app, card, Ok(()));
             let runtime = chat_runtime(&app, card);
             assert_restored_draft(runtime, draft, &attachments);
-            assert_eq!(runtime.history, ["earlier prompt"]);
+            assert_eq!(runtime.history.texts(), ["earlier prompt"]);
             assert_eq!(app.persistent_workspace().chat_drafts[&card], draft);
 
             drop(app.update(Message::ChatUi(Action::HistoryOlder(target))));
             assert_eq!(chat_runtime(&app, card).composer.text(), "earlier prompt");
-            assert_eq!(chat_runtime(&app, card).history_cursor, Some(0));
+            assert_eq!(chat_runtime(&app, card).history.index(), Some(0));
             drop(app.update(Message::ChatUi(Action::HistoryNewer(target))));
             let runtime = chat_runtime(&app, card);
             assert_restored_draft(runtime, draft, &attachments);
@@ -1506,7 +1535,7 @@ mod tests {
                 "earlier prompt\ndraft before recall"
             );
             assert_eq!(runtime.attachments, [file]);
-            assert!(runtime.history_cursor.is_none());
+            assert!(!runtime.history.is_browsing());
             assert_eq!(runtime.error.as_deref(), Some("Codex is not answering"));
         }
 
@@ -1525,8 +1554,8 @@ mod tests {
                 );
                 let recalled = Attachment::file("/tmp/recalled.rs");
                 let runtime = app.chat_runtime_mut(target).unwrap();
-                runtime.history = vec!["earlier prompt".into()];
-                runtime.history_images = vec![vec![recalled.clone()]];
+                runtime.history = Default::default();
+                runtime.remember_with_attachments("earlier prompt".into(), vec![recalled.clone()]);
                 runtime.replace_draft(text_editor::Content::with_text(&draft));
                 runtime.replace_attachments(vec![image.clone()]);
                 drop(app.update(Message::ChatUi(Action::HistoryOlder(target))));
@@ -1539,7 +1568,7 @@ mod tests {
                     format!("outgoing message\n{draft}")
                 );
                 assert_eq!(runtime.attachments, [image.clone()]);
-                assert!(runtime.history_cursor.is_none());
+                assert!(!runtime.history.is_browsing());
             });
         }
 
@@ -1574,12 +1603,12 @@ mod tests {
             let runtime = chat_runtime(&app, card);
             assert_restored_draft(runtime, draft, &[]);
             assert!(runtime.followups.is_empty());
-            assert_eq!(runtime.history, ["earlier prompt"]);
+            assert_eq!(runtime.history.texts(), ["earlier prompt"]);
             assert_eq!(app.persistent_workspace().chat_drafts[&card], draft);
 
             drop(app.update(Message::ChatUi(Action::HistoryOlder(target))));
             assert_eq!(chat_runtime(&app, card).composer.text(), "earlier prompt");
-            assert_eq!(chat_runtime(&app, card).history_cursor, Some(0));
+            assert_eq!(chat_runtime(&app, card).history.index(), Some(0));
             drop(app.update(Message::ChatUi(Action::HistoryNewer(target))));
             let runtime = chat_runtime(&app, card);
             assert_restored_draft(runtime, draft, &[]);
@@ -1704,6 +1733,15 @@ mod tests {
         );
 
         settle(&mut app, card, Ok(()));
+        let runtime = app.chat_runtime_mut(target).unwrap();
+        assert!(!runtime.snapshot.exited);
+        runtime.resume_failed = true;
+        drop(app.update(Message::ChatUi(Action::RetryUnconfirmed(target, key))));
+        let runtime = app.chat_runtime_mut(target).unwrap();
+        assert!(runtime.commands.find_unconfirmed(key).is_some());
+        assert!(runtime.commands.in_flight().is_none());
+        runtime.resume_failed = false;
+
         drop(app.update(Message::ChatUi(Action::RetryUnconfirmed(target, key))));
         let runtime = chat_runtime(&app, card);
         assert!(runtime.commands.unconfirmed().is_empty());
@@ -1828,6 +1866,15 @@ mod tests {
                 assert!(send(&mut commands, 1, outgoing("Later"), prompt("Later")).is_some());
             }
             let _ = send(&mut commands, 2, again, command);
+            if !waiting {
+                // Closing keeps this retry with the draft. Reconnecting
+                // leaves it with the unconfirmed messages instead.
+                assert_eq!(
+                    commands.sending_draft(false),
+                    Some(("Only once", &SentAfter::Different))
+                );
+                assert!(commands.reconnecting_draft_position().is_none());
+            }
             let unsent = commands.abandon();
             assert_eq!(
                 unsent

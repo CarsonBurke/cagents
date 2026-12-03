@@ -11,9 +11,10 @@ use crate::{
 #[cfg(not(feature = "std"))]
 use alloc::{format, vec, vec::Vec};
 
-use alloc::collections::VecDeque;
+use alloc::{boxed::Box, collections::VecDeque, sync::Arc};
 use core::cmp::{max, min};
 use core::fmt;
+use core::iter::Peekable;
 use core::mem;
 use core::ops::Range;
 
@@ -153,6 +154,7 @@ fn shape_fallback(
     assert_eq!(rtl, span_rtl);
 
     let attrs = attrs_list.get_span(start_run);
+    let has_spans = !attrs_list.spans.is_empty();
     let mut rb_font_features = Vec::new();
 
     // Convert attrs::Feature to harfrust::Feature
@@ -212,7 +214,13 @@ fn shape_fallback(
             missing.push(start_glyph);
         }
 
-        let attrs = attrs_list.get_span(start_glyph);
+        let glyph_attrs;
+        let attrs = if has_spans {
+            glyph_attrs = attrs_list.get_span(start_glyph);
+            &glyph_attrs
+        } else {
+            &attrs
+        };
         let x_advance = pos.x_advance as f32 / font_scale
             + attrs.letter_spacing_opt.map_or(0.0, |spacing| spacing.0);
         let y_advance = pos.y_advance as f32 / font_scale;
@@ -235,7 +243,7 @@ fn shape_fallback(
             //TODO: color should not be related to shaping
             color_opt: attrs.color_opt,
             metadata: attrs.metadata,
-            cache_key_flags: override_fake_italic(attrs.cache_key_flags, font, &attrs),
+            cache_key_flags: override_fake_italic(attrs.cache_key_flags, font, attrs),
             metrics_opt: attrs.metrics_opt.map(Into::into),
         });
     }
@@ -286,18 +294,22 @@ fn shape_run(
         scripts.clear();
         scripts
     };
-    for c in line[start_run..end_run].chars() {
-        match c.script() {
-            Script::Common | Script::Inherited | Script::Latin | Script::Unknown => (),
-            script => {
-                if !scripts.contains(&script) {
-                    scripts.push(script);
+    let run = &line[start_run..end_run];
+    // ASCII scripts are Common or Latin, neither of which guides fallback.
+    if !run.is_ascii() {
+        for c in run.chars() {
+            match c.script() {
+                Script::Common | Script::Inherited | Script::Latin | Script::Unknown => (),
+                script => {
+                    if !scripts.contains(&script) {
+                        scripts.push(script);
+                    }
                 }
             }
         }
     }
 
-    log::trace!("      Run {:?}: '{}'", &scripts, &line[start_run..end_run],);
+    log::trace!("      Run {:?}: '{}'", &scripts, run);
 
     let attrs = attrs_list.get_span(start_run);
 
@@ -309,7 +321,7 @@ fn shape_run(
         &fonts,
         &default_families,
         &scripts,
-        &line[start_run..end_run],
+        run,
         attrs.weight,
     );
 
@@ -909,6 +921,67 @@ pub struct ShapeSpan {
     pub decoration_spans: Vec<(Range<usize>, GlyphDecorationData)>,
 }
 
+/// The prefix and suffix of a paragraph that still match its previous shape.
+#[derive(Clone, Copy, Debug)]
+struct UnchangedText {
+    old_len: usize,
+    prefix: usize,
+    suffix: usize,
+}
+
+impl UnchangedText {
+    fn original_range(self, new_len: usize, range: &Range<usize>) -> Option<Range<usize>> {
+        if range.end <= self.prefix {
+            Some(range.clone())
+        } else if range.start >= new_len - self.suffix {
+            Some(self.old_len - (new_len - range.start)..self.old_len - (new_len - range.end))
+        } else {
+            None
+        }
+    }
+}
+
+struct PreviousWords {
+    unchanged: UnchangedText,
+    words: Peekable<alloc::vec::IntoIter<ShapeWord>>,
+}
+
+impl PreviousWords {
+    fn take_matching(
+        &mut self,
+        new_len: usize,
+        range: &Range<usize>,
+        blank: bool,
+        spare: &mut Vec<ShapeWord>,
+    ) -> Option<ShapeWord> {
+        let original = self.unchanged.original_range(new_len, range)?;
+        while self.words.peek().is_some_and(|word| {
+            word.glyphs
+                .first()
+                .is_none_or(|first| first.start < original.start)
+        }) {
+            spare.extend(self.words.next());
+        }
+
+        let next = self.words.peek()?;
+        if next.blank != blank
+            || next.glyphs.first()?.start != original.start
+            || next.glyphs.last()?.end != original.end
+        {
+            return None;
+        }
+
+        let mut word = self.words.next()?;
+        if range.start != original.start {
+            for glyph in &mut word.glyphs {
+                glyph.start = range.start + (glyph.start - original.start);
+                glyph.end = range.start + (glyph.end - original.start);
+            }
+        }
+        Some(word)
+    }
+}
+
 impl ShapeSpan {
     /// Creates an empty span.
     ///
@@ -957,6 +1030,29 @@ impl ShapeSpan {
         level: unicode_bidi::Level,
         shaping: Shaping,
     ) {
+        self.build_with_previous_words(
+            font_system,
+            line,
+            attrs_list,
+            span_range,
+            line_rtl,
+            level,
+            shaping,
+            None,
+        );
+    }
+
+    fn build_with_previous_words(
+        &mut self,
+        font_system: &mut FontSystem,
+        line: &str,
+        attrs_list: &AttrsList,
+        span_range: Range<usize>,
+        line_rtl: bool,
+        level: unicode_bidi::Level,
+        shaping: Shaping,
+        unchanged: Option<UnchangedText>,
+    ) {
         let span = &line[span_range.start..span_range.end];
 
         log::trace!(
@@ -970,12 +1066,34 @@ impl ShapeSpan {
         // Cache the shape words in reverse order so they can be popped for reuse in the same order.
         let mut cached_words = mem::take(&mut font_system.shape_buffer.words);
         cached_words.clear();
-        if line_rtl != level.is_rtl() {
+        let mut previous = if let Some(unchanged) = unchanged
+            .filter(|unchanged| words.len() > 1 && (unchanged.prefix > 0 || unchanged.suffix > 0))
+        {
+            let old_len = words.len();
+            let old_words = mem::replace(&mut words, Vec::with_capacity(old_len));
+            Some(PreviousWords {
+                unchanged,
+                words: old_words.into_iter().peekable(),
+            })
+        } else if line_rtl != level.is_rtl() {
             // Un-reverse previous words so the internal glyph counts match accurately when rewriting memory.
             cached_words.append(&mut words);
+            None
         } else {
             cached_words.extend(words.drain(..).rev());
-        }
+            None
+        };
+
+        let mut build_word = |font_system: &mut FontSystem, range: Range<usize>, blank| {
+            if let Some(word) = previous.as_mut().and_then(|previous| {
+                previous.take_matching(line.len(), &range, blank, &mut cached_words)
+            }) {
+                return word;
+            }
+            let mut word = cached_words.pop().unwrap_or_else(ShapeWord::empty);
+            word.build(font_system, line, attrs_list, range, level, blank, shaping);
+            word
+        };
 
         let mut start_word = 0;
         for (end_lb, _) in unicode_linebreak::linebreaks(span) {
@@ -1059,33 +1177,21 @@ impl ShapeSpan {
                 }
             }
             if start_word < start_lb {
-                let mut word = cached_words.pop().unwrap_or_else(ShapeWord::empty);
-                word.build(
+                words.push(build_word(
                     font_system,
-                    line,
-                    attrs_list,
                     (span_range.start + start_word)..(span_range.start + start_lb),
-                    level,
                     false,
-                    shaping,
-                );
-                words.push(word);
+                ));
             }
             if start_lb < end_lb {
                 for (i, c) in span[start_lb..end_lb].char_indices() {
                     // assert!(c.is_whitespace());
-                    let mut word = cached_words.pop().unwrap_or_else(ShapeWord::empty);
-                    word.build(
+                    words.push(build_word(
                         font_system,
-                        line,
-                        attrs_list,
                         (span_range.start + start_lb + i)
                             ..(span_range.start + start_lb + i + c.len_utf8()),
-                        level,
                         true,
-                        shaping,
-                    );
-                    words.push(word);
+                    ));
                 }
             }
             start_word = end_lb;
@@ -1199,6 +1305,14 @@ impl ShapeSpan {
     }
 }
 
+const MIN_WORD_REUSE_BYTES: usize = 16 * 1024;
+
+#[derive(Clone, Debug)]
+struct WordReuse {
+    font_revision: Arc<()>,
+    unchanged: UnchangedText,
+}
+
 /// A shaped line (or paragraph)
 #[derive(Clone, Debug)]
 pub struct ShapeLine {
@@ -1215,6 +1329,7 @@ pub struct ShapeLine {
     /// moved off the pitch of the lines around it.
     strut: Option<(f32, f32)>,
     ellipsis_span: Option<ShapeSpan>,
+    word_reuse: Option<Box<WordReuse>>,
 }
 
 #[derive(Copy, Clone, Debug, Default, PartialEq, Eq)]
@@ -1376,6 +1491,7 @@ impl ShapeLine {
             metrics_opt: None,
             strut: None,
             ellipsis_span: None,
+            word_reuse: None,
         }
     }
 
@@ -1412,6 +1528,40 @@ impl ShapeLine {
         shaping: Shaping,
         tab_width: u16,
     ) {
+        self.build_impl(font_system, line, attrs_list, shaping, tab_width, false);
+    }
+
+    pub(crate) fn build_in_buffer_line(
+        &mut self,
+        font_system: &mut FontSystem,
+        line: &str,
+        attrs_list: &AttrsList,
+        shaping: Shaping,
+        tab_width: u16,
+    ) {
+        self.build_impl(font_system, line, attrs_list, shaping, tab_width, true);
+    }
+
+    pub(crate) fn record_uniform_edit(&mut self, current_len: usize, range: &Range<usize>) {
+        if let Some(reuse) = &mut self.word_reuse {
+            reuse.unchanged.prefix = reuse.unchanged.prefix.min(range.start);
+            reuse.unchanged.suffix = reuse.unchanged.suffix.min(current_len - range.end);
+        }
+    }
+
+    pub(crate) fn discard_word_reuse(&mut self) {
+        self.word_reuse = None;
+    }
+
+    fn build_impl(
+        &mut self,
+        font_system: &mut FontSystem,
+        line: &str,
+        attrs_list: &AttrsList,
+        shaping: Shaping,
+        tab_width: u16,
+        remember_words: bool,
+    ) {
         // Clear stale ellipsis span so it gets recomputed with the current attrs.
         // Without this, reusing a ShapeLine from a previous text (via Cached::Unused)
         // would keep an ellipsis shaped with the old attrs.
@@ -1424,60 +1574,97 @@ impl ShapeLine {
         cached_spans.clear();
         cached_spans.extend(spans.drain(..).rev());
 
-        let bidi = unicode_bidi::BidiInfo::new(line, None);
-        let rtl = if bidi.paragraphs.is_empty() {
-            false
-        } else {
-            bidi.paragraphs[0].level.is_rtl()
-        };
+        // Printable ASCII and horizontal tabs form a single LTR run. With
+        // no RTL character or directional control, numbers and neutrals
+        // resolve to the same level as the paragraph.
+        let needs_bidi = line
+            .bytes()
+            .any(|byte| !matches!(byte, b'\t' | b' '..=b'~'));
+        // Reuse only words whose glyphs are shaped independently of their
+        // neighbors and position. Tabs and inline padding modify advances
+        // after shaping, and bidi can change the direction of untouched text.
+        let can_remember = remember_words
+            && !needs_bidi
+            && line.len() >= MIN_WORD_REUSE_BYTES
+            && attrs_list.spans.is_empty()
+            && attrs_list.defaults().inline_padding_opt.is_none()
+            && !line.as_bytes().contains(&b'\t');
+        let unchanged = self
+            .word_reuse
+            .as_ref()
+            .filter(|reuse| {
+                can_remember && Arc::ptr_eq(&reuse.font_revision, &font_system.shape_revision)
+            })
+            .map(|reuse| reuse.unchanged);
+
+        let bidi = needs_bidi.then(|| unicode_bidi::BidiInfo::new(line, None));
+        let rtl = bidi
+            .as_ref()
+            .and_then(|bidi| bidi.paragraphs.first())
+            .is_some_and(|paragraph| paragraph.level.is_rtl());
 
         log::trace!("Line {}: '{}'", if rtl { "RTL" } else { "LTR" }, line);
 
-        for para_info in &bidi.paragraphs {
-            let line_rtl = para_info.level.is_rtl();
-            assert_eq!(line_rtl, rtl);
+        if let Some(bidi) = &bidi {
+            for para_info in &bidi.paragraphs {
+                let line_rtl = para_info.level.is_rtl();
+                assert_eq!(line_rtl, rtl);
 
-            let line_range = para_info.range.clone();
-            let levels = Self::adjust_levels(&unicode_bidi::Paragraph::new(&bidi, para_info));
+                let line_range = para_info.range.clone();
+                let levels = Self::adjust_levels(&unicode_bidi::Paragraph::new(bidi, para_info));
 
-            // Find consecutive level runs. We use this to create Spans.
-            // Each span is a set of characters with equal levels.
-            let mut start = line_range.start;
-            let mut run_level = levels[start];
-            spans.reserve(line_range.end - start + 1);
+                // Find consecutive level runs. We use this to create Spans.
+                // Each span is a set of characters with equal levels.
+                let mut start = line_range.start;
+                let mut run_level = levels[start];
+                spans.reserve(line_range.end - start + 1);
 
-            for (i, &new_level) in levels
-                .iter()
-                .enumerate()
-                .take(line_range.end)
-                .skip(start + 1)
-            {
-                if new_level != run_level {
-                    // End of the previous run, start of a new one.
-                    let mut span = cached_spans.pop().unwrap_or_else(ShapeSpan::empty);
-                    span.build(
-                        font_system,
-                        line,
-                        attrs_list,
-                        start..i,
-                        line_rtl,
-                        run_level,
-                        shaping,
-                    );
-                    spans.push(span);
-                    start = i;
-                    run_level = new_level;
+                for (i, &new_level) in levels
+                    .iter()
+                    .enumerate()
+                    .take(line_range.end)
+                    .skip(start + 1)
+                {
+                    if new_level != run_level {
+                        // End of the previous run, start of a new one.
+                        let mut span = cached_spans.pop().unwrap_or_else(ShapeSpan::empty);
+                        span.build(
+                            font_system,
+                            line,
+                            attrs_list,
+                            start..i,
+                            line_rtl,
+                            run_level,
+                            shaping,
+                        );
+                        spans.push(span);
+                        start = i;
+                        run_level = new_level;
+                    }
                 }
+                let mut span = cached_spans.pop().unwrap_or_else(ShapeSpan::empty);
+                span.build(
+                    font_system,
+                    line,
+                    attrs_list,
+                    start..line_range.end,
+                    line_rtl,
+                    run_level,
+                    shaping,
+                );
+                spans.push(span);
             }
+        } else if !line.is_empty() {
             let mut span = cached_spans.pop().unwrap_or_else(ShapeSpan::empty);
-            span.build(
+            span.build_with_previous_words(
                 font_system,
                 line,
                 attrs_list,
-                start..line_range.end,
-                line_rtl,
-                run_level,
+                0..line.len(),
+                false,
+                unicode_bidi::Level::ltr(),
                 shaping,
+                unchanged,
             );
             spans.push(span);
         }
@@ -1485,19 +1672,39 @@ impl ShapeLine {
         Self::pad_span_edges(&mut spans, attrs_list);
 
         // Adjust for tabs
-        let mut x = 0.0;
-        for span in &mut spans {
-            for word in &mut span.words {
-                for glyph in &mut word.glyphs {
-                    if line.get(glyph.start..glyph.end) == Some("\t") {
-                        // Tabs are shaped as spaces, so they will always have the x_advance of a space.
-                        let tab_x_advance = f32::from(tab_width) * glyph.x_advance;
-                        let tab_stop = (math::floorf(x / tab_x_advance) + 1.0) * tab_x_advance;
-                        glyph.x_advance = tab_stop - x;
+        if !can_remember {
+            let mut x = 0.0;
+            for span in &mut spans {
+                for word in &mut span.words {
+                    for glyph in &mut word.glyphs {
+                        if line.get(glyph.start..glyph.end) == Some("\t") {
+                            // Tabs are shaped as spaces and start with the same advance.
+                            let tab_x_advance = f32::from(tab_width) * glyph.x_advance;
+                            let tab_stop = (math::floorf(x / tab_x_advance) + 1.0) * tab_x_advance;
+                            glyph.x_advance = tab_stop - x;
+                        }
+                        x += glyph.x_advance;
                     }
-                    x += glyph.x_advance;
                 }
             }
+        }
+
+        if can_remember {
+            let next = WordReuse {
+                font_revision: Arc::clone(&font_system.shape_revision),
+                unchanged: UnchangedText {
+                    old_len: line.len(),
+                    prefix: line.len(),
+                    suffix: line.len(),
+                },
+            };
+            if let Some(reuse) = &mut self.word_reuse {
+                **reuse = next;
+            } else {
+                self.word_reuse = Some(Box::new(next));
+            }
+        } else {
+            self.discard_word_reuse();
         }
 
         self.rtl = rtl;
@@ -2818,7 +3025,10 @@ impl ShapeLine {
                                         font_size,
                                         Some(SpanWordGlyphPos::with_wordglyph(
                                             span_index,
-                                            WordGlyphPos::new(if word.blank { i + 1 } else { i }, 0),
+                                            WordGlyphPos::new(
+                                                if word.blank { i + 1 } else { i },
+                                                0,
+                                            ),
                                         )),
                                         width_opt,
                                         ellipsize,

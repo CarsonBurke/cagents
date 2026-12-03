@@ -9,8 +9,7 @@ use crate::worktrees_ui::{Action, Agent, AgentState, Agents, Effect};
 impl Cagents {
     /// Shows the Work pane on its checkouts, where the user is.
     pub(super) fn open_worktrees(&mut self) -> Task<Message> {
-        self.work_ui.show(true);
-        self.open_utility_card(CardKind::Work)
+        self.open_work(true)
     }
 
     pub(super) fn update_worktrees_ui(&mut self, action: Action) -> Task<Message> {
@@ -18,6 +17,9 @@ impl Cagents {
             return Task::none();
         };
         match effect {
+            Effect::Focus(opener) => {
+                crate::ui_controls::return_focus(opener).map(cosmic::Action::App)
+            }
             Effect::Layout(layout) => self.update_work_ui(crate::work_ui::Action::Layout(layout)),
             Effect::Sidebar(action) => self.dispatch(Message::Sidebar(action)),
             Effect::FocusPane(card) => self.focus_attention_card(card),
@@ -423,7 +425,9 @@ mod tests {
     #[test]
     fn a_dialog_refuses_the_views_actions_but_not_closing_its_menu() {
         assert!(super::super::user_workspace_message_blocked_while_modal(
-            &Message::WorktreesUi(Action::Query("x".into()))
+            &Message::WorktreesUi(Action::Filter(
+                crate::ui_controls::search_toggle::Event::Input("x".into())
+            ))
         ));
         assert!(!super::super::user_workspace_message_blocked_while_modal(
             &Message::WorktreesUi(Action::Menu(None))

@@ -36,6 +36,12 @@ impl State {
         self.query.is_some() || self.recording.is_some() || self.filtering_key
     }
 
+    /// What is typed into the open palette's field, while it has one.
+    #[cfg(feature = "integrated-browser")]
+    pub(super) fn query(&self) -> Option<&str> {
+        self.query.as_deref()
+    }
+
     /// The results the query matches, best first.
     fn results(&self) -> impl ExactSizeIterator<Item = &Entry> + '_ {
         self.matches.iter().map(|index| &self.entries[*index])
@@ -69,12 +75,39 @@ struct Entry {
 }
 
 /// What a result shows beside its label.
-#[derive(Debug, PartialEq)]
+#[derive(Debug, Clone, PartialEq)]
 enum Detail {
     Text(String),
+    /// The chords that run the command, drawn as key caps, and as written,
+    /// for a search to read.
+    Shortcut {
+        chords: Vec<String>,
+        text: String,
+    },
     /// A pane's activity, read when the row is drawn: it changes as agents
     /// work, without a projection.
     PaneStatus(CardId),
+}
+
+impl Detail {
+    fn shortcut(chords: &[String]) -> Self {
+        Self::Shortcut {
+            chords: chords.to_vec(),
+            text: cagents::settings::format_chords(chords),
+        }
+    }
+}
+
+impl From<String> for Detail {
+    fn from(text: String) -> Self {
+        Self::Text(text)
+    }
+}
+
+impl From<&str> for Detail {
+    fn from(text: &str) -> Self {
+        Self::Text(text.to_owned())
+    }
 }
 #[derive(Debug, Clone)]
 pub enum Action {
@@ -185,6 +218,9 @@ impl EntryIdentity {
 }
 
 const ROW_HEIGHT: f32 = 40.0;
+/// The widths of the palette and of the shortcut recorder it becomes.
+const PALETTE_WIDTH: f32 = 560.0;
+const RECORDER_WIDTH: f32 = 480.0;
 const ROW_SPACING: f32 = space::XXS;
 const REASSIGN_BUTTON: &str = "palette.recording.reassign";
 
@@ -351,7 +387,7 @@ impl Cagents {
                 }
                 let binding = settings::parse_shortcut(&chord).expect("recorded chord");
                 let mut next = self.settings.clone();
-                let drafts = self.settings_draft.keyboard_shortcuts.shortcut_values();
+                let drafts = self.settings_draft.shortcut_values();
                 let owner_action = SettingsField::SHORTCUTS[owner]
                     .shortcut_action()
                     .expect("shortcut action");
@@ -737,7 +773,6 @@ impl Cagents {
         let action = field.shortcut_action().expect("shortcut field");
         let value = self
             .settings_draft
-            .keyboard_shortcuts
             .shortcut_values()
             .into_iter()
             .find(|(candidate, _)| *candidate == action)
@@ -841,7 +876,7 @@ impl Cagents {
 
     fn palette_entry(
         &self,
-        (label, detail, message): (String, String, Message),
+        (label, detail, message): (String, Detail, Message),
         moving: bool,
         live_status: bool,
     ) -> Entry {
@@ -866,7 +901,7 @@ impl Cagents {
                 Message::Palette(Action::FocusPane(card)) if live_status => {
                     Detail::PaneStatus(card)
                 }
-                _ => Detail::Text(detail),
+                _ => detail,
             },
             identity: EntryIdentity::capture(&message),
             category: entry_category(&message),
@@ -899,8 +934,46 @@ impl Cagents {
 
     fn palette_detail<'a>(&self, detail: &'a Detail) -> &'a str {
         match detail {
-            Detail::Text(text) => text,
+            Detail::Text(text) | Detail::Shortcut { text, .. } => text,
             Detail::PaneStatus(card) => self.palette_pane_status(*card),
+        }
+    }
+
+    /// How wide the palette or rename open over the window is drawn.
+    #[cfg(feature = "integrated-browser")]
+    pub(super) fn window_overlay_width(&self) -> f32 {
+        if self.palette.recording.is_some() || self.palette.filtering_key {
+            RECORDER_WIDTH
+        } else if self.palette.query.is_some() {
+            PALETTE_WIDTH
+        } else {
+            super::chrome_ui::RENAME_WIDTH
+        }
+    }
+
+    /// Puts the keyboard back where the palette or rename open over the
+    /// window had it: their surface, opening, had none to take it.
+    #[cfg(feature = "integrated-browser")]
+    pub(super) fn refocus_window_overlay(&self) -> Task<Message> {
+        if self.palette.query.is_some() {
+            return iced::widget::operation::focus(widget::Id::new("palette.query"))
+                .map(cosmic::Action::App)
+                .chain(self.reveal_palette_selection());
+        }
+        if self.palette.is_open() {
+            // A shortcut being recorded is read from every key, not a field.
+            return Task::none();
+        }
+        let rename = widget::Id::new(super::chrome_ui::RENAME_INPUT);
+        let focus = iced::widget::operation::focus(rename.clone());
+        // The title it opens with is selected to be typed over, once:
+        // shown again, it keeps the draft as the reader left it.
+        if self.window_overlay_was_shown() {
+            focus.map(cosmic::Action::App)
+        } else {
+            focus
+                .chain(iced::widget::operation::select_all(rename))
+                .map(cosmic::Action::App)
         }
     }
 
@@ -916,7 +989,7 @@ impl Cagents {
             })
     }
 
-    fn palette_pane_entries(&self) -> Vec<(String, String, Message)> {
+    fn palette_pane_entries(&self) -> Vec<(String, Detail, Message)> {
         // All lookups live for this immutable entry build. Preserve each
         // resolver's first match without scanning memberships for every pane.
         let mut cards = HashMap::new();
@@ -1057,6 +1130,10 @@ impl Cagents {
                 "◌ Waiting for permission · Unread"
             }
             Some(crate::agent::ActivityState::Approval) => "◌ Waiting for permission",
+            Some(crate::agent::ActivityState::Plan) if unread => {
+                "◌ Waiting for you to review a plan · Unread"
+            }
+            Some(crate::agent::ActivityState::Plan) => "◌ Waiting for you to review a plan",
             Some(crate::agent::ActivityState::Question) if unread => {
                 "◌ Waiting for an answer · Unread"
             }
@@ -1075,7 +1152,7 @@ impl Cagents {
     }
 
     /// Everything the palette can offer, unranked.
-    fn palette_candidates(&self) -> Vec<(String, String, Message)> {
+    fn palette_candidates(&self) -> Vec<(String, Detail, Message)> {
         // The projection oracle's own full projection builds them too.
         #[cfg(test)]
         if !super::projection_oracle::verifying() {
@@ -1091,10 +1168,10 @@ impl Cagents {
             .map(|descriptor| {
                 (
                     descriptor.label.to_owned(),
-                    workspace_widget::shortcut_chords(
+                    Detail::shortcut(workspace_widget::shortcut_keys(
                         descriptor.action,
                         &self.settings.keyboard_shortcuts,
-                    ),
+                    )),
                     Message::RunCommand(descriptor.action),
                 )
             })
@@ -1108,7 +1185,7 @@ impl Cagents {
             ] {
                 entries.push((
                     label.into(),
-                    chord.into(),
+                    Detail::shortcut(&[chord.to_owned()]),
                     Message::Repository(RepositoryAction::Language {
                         card,
                         action: repository_widget::EditorLspAction::Diagnostic(forward),
@@ -1136,7 +1213,7 @@ impl Cagents {
             if project.kind == ProjectKind::Folder {
                 entries.push((
                     format!("Open workspace: {}", project.name),
-                    String::new(),
+                    String::new().into(),
                     Message::Sidebar(SidebarAction::OpenRepository {
                         project_id: project.id,
                         repository: project.repository.clone(),
@@ -1146,7 +1223,7 @@ impl Cagents {
             for channel in &project.channels {
                 entries.push((
                     format!("Open channel: {} · {}", channel.title, project.name),
-                    String::new(),
+                    String::new().into(),
                     Message::Sidebar(SidebarAction::OpenChannel {
                         channel_id: channel.id,
                     }),
@@ -1155,7 +1232,7 @@ impl Cagents {
             for worktree in &project.worktrees {
                 entries.push((
                     format!("Open workspace: {} · {}", worktree.label(), project.name),
-                    String::new(),
+                    String::new().into(),
                     Message::Sidebar(SidebarAction::OpenWorktree {
                         project_id: project.id,
                         worktree_id: worktree.id,
@@ -1167,7 +1244,7 @@ impl Cagents {
         entries
     }
 
-    fn pane_move_palette_entries(&self, card: CardId) -> Vec<(String, String, Message)> {
+    fn pane_move_palette_entries(&self, card: CardId) -> Vec<(String, Detail, Message)> {
         self.pane_move_destinations(card)
             .into_iter()
             .map(|channel| {
@@ -1176,7 +1253,7 @@ impl Cagents {
                         "Move pane to channel: {}",
                         self.pane_move_destination_label(channel)
                     ),
-                    String::new(),
+                    String::new().into(),
                     Message::MovePaneToChannel {
                         card,
                         channel: channel.id,
@@ -1188,7 +1265,7 @@ impl Cagents {
 
     fn filter_palette_entries(
         &self,
-        entries: Vec<(String, String, Message)>,
+        entries: Vec<(String, Detail, Message)>,
     ) -> Vec<(String, String, Message)> {
         let moving = self.palette.move_pane.is_some();
         let entries: Vec<_> = entries
@@ -1209,8 +1286,15 @@ impl Cagents {
 
     pub(super) fn palette_surface(&self) -> Option<Element<'_, Message>> {
         if self.palette.recording.is_some() || self.palette.filtering_key {
-            let mut children: Vec<Element<'_, Message>> =
-                vec![design::body("Press a shortcut · Escape cancels").into()];
+            let mut children: Vec<Element<'_, Message>> = vec![
+                widget::row::with_children(vec![
+                    design::body("Press a shortcut").width(Length::Fill).into(),
+                    crate::interaction::key_hints([(&["Escape"][..], "cancel")]),
+                ])
+                .spacing(space::M)
+                .align_y(Alignment::Center)
+                .into(),
+            ];
             if let Some(reason) = &self.palette.recording_error {
                 children.push(
                     design::body(reason)
@@ -1233,7 +1317,7 @@ impl Cagents {
                 widget::container(widget::column::with_children(children).spacing(space::S))
                     .class(cosmic::theme::Container::Card)
                     .padding(20)
-                    .width(480)
+                    .width(RECORDER_WIDTH)
                     .into(),
             );
         }
@@ -1258,11 +1342,19 @@ impl Cagents {
             .filter_map(|(index, entry)| {
                 let identity = entry.identity.clone()?;
                 let label = entry.label.as_str();
-                let row = widget::row::with_children(vec![
-                    highlighted_label(label, needle, moving),
-                    design::caption(self.palette_detail(&entry.detail))
+                let detail: Element<'_, Message> = match &entry.detail {
+                    Detail::Shortcut { chords, .. } => crate::interaction::chords_caps(
+                        chords
+                            .iter()
+                            .map(|chord| crate::interaction::KeyChord::new(chord.as_str())),
+                    ),
+                    detail => design::caption(self.palette_detail(detail))
                         .wrapping(iced::widget::text::Wrapping::None)
                         .into(),
+                };
+                let row = widget::row::with_children(vec![
+                    highlighted_label(label, needle, moving),
+                    detail,
                 ])
                 .spacing(space::M)
                 .align_y(Alignment::Center);
@@ -1310,12 +1402,16 @@ impl Cagents {
                     ))
                     .max_height(360)
                     .into(),
-                    design::caption("↑ ↓ choose · Enter run · Escape close").into(),
+                    crate::interaction::key_hints([
+                        (&["Up", "Down"][..], "choose"),
+                        (&["Enter"][..], "run"),
+                        (&["Escape"][..], "close"),
+                    ]),
                 ])
                 .spacing(space::S),
             )
             .padding(space::M)
-            .width(560)
+            .width(PALETTE_WIDTH)
             .class(cosmic::theme::Container::Card)
             .into(),
         )
@@ -1329,10 +1425,18 @@ impl Cagents {
             .iter()
             .position(|(card, _)| card.id == id)
         else {
-            return Task::none();
+            return self
+                .kept_chat_entry(id)
+                .map_or_else(Task::none, |entry| self.reopen_kept_chat(entry));
         };
         let scope = self.active_workspace_destination();
         let (card, saved_scope) = self.recently_closed[index].clone();
+        if let Some(entry) = self.kept_chat_entry(id)
+            && !crate::device::is_remote()
+            && !entry.session.launch.recipe.working_directory.is_dir()
+        {
+            return self.reopen_kept_chat(entry);
+        }
         // A conversation still stopping, or whose stop was refused, reopens
         // through its stop even before its provider named it.
         if let CardKind::Chat(session) = &card.kind
@@ -1394,6 +1498,40 @@ impl Cagents {
         Task::batch([scope, reopened, abandoned])
     }
 
+    fn can_reopen_kept_chat_here(
+        &self,
+        entry: &crate::persistence::SavedConversation,
+        scope: Option<WorkspaceDestination>,
+    ) -> bool {
+        if let Some(returned) = self.durable.kept_chat_drafts[&entry.card].returned_terminal
+            && self.durable.cards.iter().any(|card| {
+                card.existence.is_open()
+                    && matches!(&card.kind, CardKind::Terminal(terminal) if terminal.id == returned)
+            })
+        {
+            return false;
+        }
+        let directory = &entry.session.launch.recipe.working_directory;
+        if !crate::device::is_remote() && !directory.is_dir() {
+            return true;
+        }
+        use channel_ui::ClosedCardHome;
+        match self.closed_card_home(entry.card) {
+            Some(ClosedCardHome::Channel(id) | ClosedCardHome::Pending(id)) => {
+                scope == Some(WorkspaceDestination::Channel(id))
+            }
+            Some(ClosedCardHome::Retired(id)) => self.closed_channel_reopens_from(id, scope),
+            Some(ClosedCardHome::Strip) | None => {
+                self.active_workspace.as_deref().is_none_or(|path| {
+                    path == self
+                        .worktree_scope_for(directory)
+                        .as_deref()
+                        .unwrap_or(directory)
+                })
+            }
+        }
+    }
+
     pub(super) fn run_workspace_command(
         &mut self,
         command: Command,
@@ -1408,6 +1546,14 @@ impl Cagents {
             }
             Command::Dictate => self.dictate_focused(None),
             Command::ToggleProjects => self.update_chrome(chrome_ui::Action::ToggleProjects),
+            Command::FilterAttention => self.toggle_attention_filter(),
+            Command::ToggleCheckouts if self.sidebar_model.projects.is_empty() => Task::none(),
+            Command::ToggleCheckouts => {
+                self.dispatch(Message::Sidebar(SidebarAction::ToggleCheckouts))
+            }
+            Command::OpenProject => {
+                self.dispatch(Message::Sidebar(SidebarAction::OpenRepositoryPicker))
+            }
             Command::RenamePane => self.workspace.focused().map_or_else(Task::none, |id| {
                 self.update_chrome(chrome_ui::Action::Rename(id))
             }),
@@ -1428,6 +1574,14 @@ impl Cagents {
                 if self.settings_card_focused() {
                     return iced::widget::operation::focus(crate::settings_widgets::search_id())
                         .map(cosmic::Action::App);
+                }
+                if self.work_card_focused() {
+                    let open = crate::ui_controls::search_toggle::Event::Open;
+                    return if self.work_ui.shows_worktrees() {
+                        self.update_worktrees_ui(crate::worktrees_ui::Action::Filter(open))
+                    } else {
+                        self.update_work_ui(crate::work_ui::Action::Filter(open))
+                    };
                 }
                 match self.focused_editable_repository_card() {
                     Some(card) => {
@@ -1476,14 +1630,29 @@ impl Cagents {
                 let scope = self.active_workspace_destination();
                 // The latest pane closed here, or in a channel that retired
                 // when it closed, which reopening brings back.
-                let Some(index) = self.recently_closed.iter().rposition(|(_, saved_scope)| {
+                let recent = self.recently_closed.iter().rfind(|(_, saved_scope)| {
                     *saved_scope == scope
                         || matches!(saved_scope, Some(WorkspaceDestination::Channel(id))
                             if self.closed_channel_reopens_from(*id, scope))
-                }) else {
-                    return Task::none();
-                };
-                self.reopen_closed_pane(self.recently_closed[index].0.id)
+                });
+                let candidate = recent
+                    .map(|(card, _)| match &card.kind {
+                        CardKind::Terminal(terminal) => self
+                            .terminal_return_draft(terminal.id, None)
+                            .filter(|origin| self.kept_chat_entry(*origin).is_some())
+                            .unwrap_or(card.id),
+                        _ => card.id,
+                    })
+                    .or_else(|| {
+                        self.durable
+                            .kept_chat_drafts
+                            .keys()
+                            .filter_map(|id| self.kept_chat_entry(*id))
+                            .filter(|entry| self.can_reopen_kept_chat_here(entry, scope))
+                            .max_by_key(|entry| (entry.updated_at_unix_ms, entry.card))
+                            .map(|entry| entry.card)
+                    });
+                candidate.map_or_else(Task::none, |card| self.reopen_closed_pane(card))
             }
             Command::FocusPane1
             | Command::FocusPane2
@@ -1539,132 +1708,20 @@ impl Cagents {
     }
 }
 
-impl SettingsField {
-    pub(super) fn shortcut_action(self) -> Option<Command> {
-        match self {
-            Self::ShortcutToggleProjects => Some(Command::ToggleProjects),
-            Self::ShortcutRenamePane => Some(Command::RenamePane),
-            Self::ShortcutNewTerminal => Some(Command::NewTerminal),
-            Self::ShortcutNewChannel => Some(Command::NewChannel),
-            Self::ShortcutClonePane => Some(Command::ClonePane),
-            Self::ShortcutCloseFocusedColumn => Some(Command::CloseFocusedCard),
-            Self::ShortcutSearchProjects => Some(Command::FocusProjectSearch),
-            Self::ShortcutFindInPane => Some(Command::FindInPane),
-            Self::ShortcutPreviousColumn => Some(Command::FocusAdjacent(
-                crate::workspace::FocusDirection::Left,
-            )),
-            Self::ShortcutNextColumn => Some(Command::FocusAdjacent(
-                crate::workspace::FocusDirection::Right,
-            )),
-            Self::ShortcutCyclePaneWidth => Some(Command::CyclePaneWidth),
-            Self::ShortcutPreviousWorkspace => Some(Command::CycleWorkspace(
-                crate::workspace::FocusDirection::Left,
-            )),
-            Self::ShortcutNextWorkspace => Some(Command::CycleWorkspace(
-                crate::workspace::FocusDirection::Right,
-            )),
-            Self::ShortcutReviewToggleViewed => Some(Command::ReviewToggleViewed),
-            Self::ShortcutReviewNextFile => Some(Command::ReviewNextFile),
-            Self::ShortcutReviewPreviousFile => Some(Command::ReviewPreviousFile),
-            Self::ShortcutReviewNextUnviewed => Some(Command::ReviewNextUnviewed),
-            Self::ShortcutReviewNextChange => Some(Command::ReviewNextChange),
-            Self::ShortcutReviewPreviousChange => Some(Command::ReviewPreviousChange),
-            Self::ShortcutCommandPalette => Some(Command::CommandPalette),
-            Self::ShortcutNewThread => Some(Command::NewThread),
-            Self::ShortcutChatPermissions => Some(Command::ChatPermissions),
-            Self::ShortcutChatModel => Some(Command::ChatModel),
-            Self::ShortcutChatAccount => Some(Command::ChatAccount),
-            Self::ShortcutDictate => Some(Command::Dictate),
-            Self::ShortcutToggleInspector => Some(Command::ToggleInspector),
-            Self::ShortcutOpenSettings => Some(Command::OpenSettings),
-            Self::ShortcutOpenWorktrees => Some(Command::OpenWorktrees),
-            Self::ShortcutMovePaneLeft => Some(Command::MovePaneLeft),
-            Self::ShortcutMovePaneRight => Some(Command::MovePaneRight),
-            Self::ShortcutReopenPane => Some(Command::ReopenPane),
-            Self::ShortcutFocusPane1 => Some(Command::FocusPane1),
-            Self::ShortcutFocusPane2 => Some(Command::FocusPane2),
-            Self::ShortcutFocusPane3 => Some(Command::FocusPane3),
-            Self::ShortcutFocusPane4 => Some(Command::FocusPane4),
-            Self::ShortcutFocusPane5 => Some(Command::FocusPane5),
-            Self::ShortcutFocusPane6 => Some(Command::FocusPane6),
-            Self::ShortcutFocusPane7 => Some(Command::FocusPane7),
-            Self::ShortcutFocusPane8 => Some(Command::FocusPane8),
-            Self::ShortcutFocusPane9 => Some(Command::FocusPane9),
-            _ => None,
+impl Cagents {
+    /// What the sidebar's attention filter does when pressed: narrows the
+    /// list to the projects needing attention, or shows them all again.
+    /// Without projects the sidebar offers no filter, so neither does its
+    /// shortcut.
+    fn toggle_attention_filter(&mut self) -> Task<Message> {
+        if self.sidebar_model.projects.is_empty() {
+            return Task::none();
         }
-    }
-}
-impl ShortcutDraft {
-    pub(super) fn shortcut_values(&self) -> Vec<(Command, &str)> {
-        vec![
-            (Command::ToggleProjects, self.toggle_projects.as_str()),
-            (Command::RenamePane, self.rename_pane.as_str()),
-            (Command::NewTerminal, self.new_terminal.as_str()),
-            (Command::NewChannel, self.new_channel.as_str()),
-            (Command::ClonePane, self.clone_pane.as_str()),
-            (
-                Command::CloseFocusedCard,
-                self.close_focused_column.as_str(),
-            ),
-            (Command::FocusProjectSearch, self.search_projects.as_str()),
-            (Command::FindInPane, self.find_in_pane.as_str()),
-            (
-                Command::FocusAdjacent(crate::workspace::FocusDirection::Left),
-                self.previous_column.as_str(),
-            ),
-            (
-                Command::FocusAdjacent(crate::workspace::FocusDirection::Right),
-                self.next_column.as_str(),
-            ),
-            (Command::CyclePaneWidth, self.cycle_pane_width.as_str()),
-            (
-                Command::CycleWorkspace(crate::workspace::FocusDirection::Left),
-                self.previous_workspace.as_str(),
-            ),
-            (
-                Command::CycleWorkspace(crate::workspace::FocusDirection::Right),
-                self.next_workspace.as_str(),
-            ),
-            (
-                Command::ReviewToggleViewed,
-                self.review_toggle_viewed.as_str(),
-            ),
-            (Command::ReviewNextFile, self.review_next_file.as_str()),
-            (
-                Command::ReviewPreviousFile,
-                self.review_previous_file.as_str(),
-            ),
-            (
-                Command::ReviewNextUnviewed,
-                self.review_next_unviewed.as_str(),
-            ),
-            (Command::ReviewNextChange, self.review_next_change.as_str()),
-            (
-                Command::ReviewPreviousChange,
-                self.review_previous_change.as_str(),
-            ),
-            (Command::CommandPalette, self.command_palette.as_str()),
-            (Command::NewThread, self.new_native_thread.as_str()),
-            (Command::ChatPermissions, self.chat_permissions.as_str()),
-            (Command::ChatModel, self.chat_model.as_str()),
-            (Command::ChatAccount, self.chat_account.as_str()),
-            (Command::Dictate, self.dictate.as_str()),
-            (Command::ToggleInspector, self.toggle_inspector.as_str()),
-            (Command::OpenSettings, self.open_settings.as_str()),
-            (Command::OpenWorktrees, self.open_worktrees.as_str()),
-            (Command::MovePaneLeft, self.move_pane_left.as_str()),
-            (Command::MovePaneRight, self.move_pane_right.as_str()),
-            (Command::ReopenPane, self.reopen_pane.as_str()),
-            (Command::FocusPane1, self.focus_pane_1.as_str()),
-            (Command::FocusPane2, self.focus_pane_2.as_str()),
-            (Command::FocusPane3, self.focus_pane_3.as_str()),
-            (Command::FocusPane4, self.focus_pane_4.as_str()),
-            (Command::FocusPane5, self.focus_pane_5.as_str()),
-            (Command::FocusPane6, self.focus_pane_6.as_str()),
-            (Command::FocusPane7, self.focus_pane_7.as_str()),
-            (Command::FocusPane8, self.focus_pane_8.as_str()),
-            (Command::FocusPane9, self.focus_pane_9.as_str()),
-        ]
+        let next = match self.sidebar_state.filter() {
+            sidebar::SidebarFilter::Attention => sidebar::SidebarFilter::All,
+            _ => sidebar::SidebarFilter::Attention,
+        };
+        self.dispatch(Message::Sidebar(SidebarAction::SetFilter(next)))
     }
 }
 
@@ -2056,15 +2113,17 @@ mod tests {
         let mut app = super::super::tests::context_inspector_test_app(true);
         let before = app
             .settings_draft
-            .keyboard_shortcuts
-            .command_palette
-            .clone();
+            .shortcut_value(Command::CommandPalette)
+            .unwrap()
+            .to_owned();
         let _ = app.update_palette(Action::Record(SettingsField::ShortcutCommandPalette));
         assert!(app.palette.is_open());
         let _ = app.update_palette(Action::Close);
         assert!(!app.palette.is_open());
         assert_eq!(
-            app.settings_draft.keyboard_shortcuts.command_palette,
+            app.settings_draft
+                .shortcut_value(Command::CommandPalette)
+                .unwrap(),
             before
         );
     }
@@ -2118,7 +2177,7 @@ mod tests {
         let entry = |label: &str| {
             (
                 label.into(),
-                String::new(),
+                String::new().into(),
                 Message::RunCommand(Command::OpenSettings),
             )
         };
@@ -2168,7 +2227,7 @@ mod tests {
         let other = CardId::new();
         let channel = crate::model::ChannelId::new();
         let other_channel = crate::model::ChannelId::new();
-        let entry = |label: &str, message| (label.to_owned(), String::new(), message);
+        let entry = |label: &str, message| (label.to_owned(), String::new().into(), message);
         let entries = vec![
             entry("Settings", Message::RunCommand(Command::OpenSettings)),
             entry("Settings", Message::RunCommand(Command::ToggleInspector)),
@@ -2247,7 +2306,14 @@ mod tests {
                 });
                 assert_eq!(
                     identities(app.filter_palette_entries(entries.clone())),
-                    identities(expected),
+                    identities(
+                        expected
+                            .into_iter()
+                            .map(|(label, hint, message)| {
+                                (label, app.palette_detail(&hint).to_owned(), message)
+                            })
+                            .collect()
+                    ),
                     "query {raw_query:?}, moving {moving}"
                 );
             }
@@ -2536,7 +2602,7 @@ mod tests {
         let entry = |label: &str, channel| {
             (
                 format!("Move pane to channel: {label}"),
-                String::new(),
+                String::new().into(),
                 Message::MovePaneToChannel { card, channel },
             )
         };
@@ -3137,10 +3203,7 @@ mod tests {
     }
 
     fn diagnostic_cursor(app: &Cagents, card: CardId) -> Option<crate::lsp::LspPosition> {
-        let Some(CardRuntime::Repository(runtime)) = app.cards.get(&card) else {
-            panic!("fixture editor is retained")
-        };
-        runtime.cursor_position()
+        crate::app::tests::repository_runtime(app, card).cursor_position()
     }
 
     fn click_diagnostic_palette_row(app: &Cagents, card: CardId, forward: bool) -> Message {
@@ -3343,9 +3406,9 @@ mod settings_recorder_tests {
             let settings = app.settings.clone();
             let draft = app
                 .settings_draft
-                .keyboard_shortcuts
-                .toggle_projects
-                .clone();
+                .shortcut_value(Command::ToggleProjects)
+                .unwrap()
+                .to_owned();
             app.device_ui.open = true;
             let event = keyboard::Event::KeyPressed {
                 key: keyboard::Key::Named(keyboard::key::Named::F8),
@@ -3365,7 +3428,12 @@ mod settings_recorder_tests {
             assert_eq!(app.palette.recording, (!filtering).then_some(field));
             assert!(app.palette.recording_error.is_none());
             assert_eq!(app.settings, settings);
-            assert_eq!(app.settings_draft.keyboard_shortcuts.toggle_projects, draft);
+            assert_eq!(
+                app.settings_draft
+                    .shortcut_value(Command::ToggleProjects)
+                    .unwrap(),
+                draft
+            );
             assert!(app.settings_search.is_empty());
             drop(app.update(Message::KeyEvent {
                 event: keyboard::Event::KeyPressed {
@@ -3491,9 +3559,9 @@ mod settings_recorder_tests {
         let field = SettingsField::ShortcutToggleProjects;
         let original = app
             .settings_draft
-            .keyboard_shortcuts
-            .toggle_projects
-            .clone();
+            .shortcut_value(Command::ToggleProjects)
+            .unwrap()
+            .to_owned();
         let primary = settings::ModifierNames::CURRENT.primary;
         for (chord, reason) in [
             ("Ctrl+C".to_owned(), "interrupts"),
@@ -3511,7 +3579,9 @@ mod settings_recorder_tests {
             );
             assert_eq!(app.palette.recording, Some(field));
             assert_eq!(
-                app.settings_draft.keyboard_shortcuts.toggle_projects,
+                app.settings_draft
+                    .shortcut_value(Command::ToggleProjects)
+                    .unwrap(),
                 original
             );
         }

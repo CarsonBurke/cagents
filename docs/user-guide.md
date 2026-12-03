@@ -47,9 +47,8 @@ Launch **cagents** from the application menu, or run `cagents ui`.
   opened while it was selected, and its row shows how many when there is more
   than one.
 - Editor tabs use the ceditor mark; recognized agent terminals and native chats
-  use their provider's mark. Antigravity (`agy`) runs as a native chat too;
-  Muse terminals are recognized, but run only in a terminal: cagents has no
-  native chat for Muse yet.
+  use their provider's mark. Antigravity (`agy`) and Muse run as native chats
+  too.
 - Drag a tab title to reorder panes. The
   insertion line previews its new position; releasing the mouse saves the
   order without changing the active pane. Scroll the wheel while dragging to
@@ -87,13 +86,16 @@ Launch **cagents** from the application menu, or run `cagents ui`.
 | --- | --- |
 | New terminal | `Ctrl+Shift+T` |
 | New native thread tab | `Ctrl+T` or `Ctrl+Shift+N` |
-| Choose native chat account | `Ctrl+Shift+A` |
+| Choose native chat account | `Ctrl+A` in a chat, unless a text field or a message being written takes it as Select All |
 | Choose native chat model | `Ctrl+M` |
 | Choose native chat permission mode | `Ctrl+O` |
 | Command palette | `Ctrl+Shift+P` |
 | Open settings | `Ctrl+Comma` |
 | Open worktrees | `Ctrl+Shift+E` |
-| Toggle Projects / inspector | `Ctrl+Shift+B` / `Ctrl+Shift+I` |
+| New project | `Ctrl+Shift+O` |
+| Show projects needing attention / all projects | `Alt+A` |
+| Show or hide checkouts in the sidebar | Unbound |
+| Toggle Projects / inspector | `Ctrl+Shift+B` / `Alt+I` |
 | Rename focused pane | `F2` |
 | Move pane left / right | `Alt+Shift+Left` / `Alt+Shift+Right` |
 | Reopen closed pane | `Ctrl+Shift+Z` |
@@ -101,9 +103,9 @@ Launch **cagents** from the application menu, or run `cagents ui`.
 | New channel | `Ctrl+Shift+G` |
 | Clone focused pane | `Ctrl+Shift+D` |
 | Close focused pane | `Ctrl+W` |
-| Find in the focused pane / search projects | `Ctrl+F` |
+| Find in the focused pane / search projects | `Ctrl+F` / `Ctrl+Shift+F` |
 | Previous / next pane | `Alt+Q` / `Alt+R`, or `Ctrl+PageUp` / `Ctrl+PageDown` |
-| Cycle pane width | `Alt+Shift+R` |
+| Cycle pane width | `Alt+W` |
 | Previous / next workspace | `Alt+Shift+Tab` / `Alt+Tab`, or `Ctrl+Alt+PageUp` / `Ctrl+Alt+PageDown` |
 | Mark review file viewed | `Alt+V` |
 | Next / previous review file | `Alt+Down` / `Alt+Up` |
@@ -116,25 +118,25 @@ Workspace, native chat, and review shortcuts are configurable; see
 
 The chat selection shortcuts apply to the focused native chat. Use Up/Down or
 Tab/Shift+Tab to choose an account or permission mode, Enter to select, and Escape
-to close. The model picker supports search and Enter to select a result. Account
+to close. The model picker, and an account picker listing more than three
+accounts, open on a search field: type to filter and press Enter to select the
+first result. Account
 selection is available before starting a conversation; provider capabilities
 determine which models and permission modes are available.
 
 - Workspace shortcuts work while a terminal has focus: **Ctrl+W** closes
   its pane, **Alt+Q** and **Alt+R** move to the previous and next pane,
-  **Alt+Shift+R** cycles its width, and **Ctrl+T** creates a native thread
-  tab. These chords are withheld from the terminal program. Other shell keys
-  reach the program unless you bind them to workspace actions.
+  **Alt+W** cycles its width, **Alt+I** toggles its inspector, and **Ctrl+T**
+  creates a native thread tab. These chords are withheld from the terminal
+  program. Other shell keys reach the program unless you bind them to
+  workspace actions.
   **Ctrl+F** finds in the focused terminal,
   chat transcript or editor, and otherwise searches projects. The
   review chords act in pull request and local diff panes.
   `Ctrl+PageUp`/`Ctrl+PageDown` and configured `Ctrl+Shift` letters
   also belong to the workspace.
-- Earlier versions changed close and width cycling to `Ctrl+Shift+W` and
-  `Ctrl+Shift+R`. Close has returned to **Ctrl+W**. Pane navigation now also
-  answers to **Alt+Q** and **Alt+R**, so width cycling moved to
-  **Alt+Shift+R**; customized shortcuts are kept. Older navigation and creation defaults also
-  upgrade where they remain unchanged. See
+- Settings from an older version move to the current defaults wherever they
+  still hold an old default; shortcuts you changed are kept. See
   [Upgrading older settings files](configuration.md#upgrading-older-settings-files).
 
 - Hold the pane shortcuts to move repeatedly. Navigation scrolls only far
@@ -144,7 +146,7 @@ determine which models and permission modes are available.
 - Use the command palette to search commands, panes, channels and workspaces.
   Keyboard settings let you record a chord, remove it, or reset a command;
   conflicts name the command that already uses the chord.
-- **Alt+Shift+R** cycles the focused pane through **1/3, 1/2, 2/3, and full**
+- **Alt+W** cycles the focused pane through **1/3, 1/2, 2/3, and full**
   viewport width, repeating while held. Widths stay relative to the viewport
   when the window is resized. New panes default to half the viewport.
 - Mouse-wheel and trackpad scrolling stay inside pane content; they do not pan
@@ -1081,6 +1083,40 @@ daemon was held back for recovery, or an update or shutdown interrupted its
 resume, the next daemon of that boot runs it, and it never reopens a
 conversation that boot already ran.
 
+### Keep and back up conversation history
+
+Cagents keeps saved conversation descriptors and leaves Claude and Codex
+history in the provider home where it was written, with no age or count limit
+on either. The same policy applies to system, linked and managed
+homes, including conversations started outside Cagents. A provider's own
+settings and actions still govern its files. A saved descriptor can identify a
+conversation after its provider history has gone, but cannot recreate it.
+
+Use **Resume conversation** to inspect the saved conversations Cagents can
+identify. For a session available to `cagents transcript`, `--json --full
+--tools` exports a page of messages and tool output. Follow `--before` with the
+returned `earlier` cursor to export older pages. For a backup of the original
+history, copy the provider files from the account that ran the conversation
+after its writers have stopped. Keep their paths relative to that home.
+
+- Claude keeps `projects/<project-key>/<session-id>.jsonl` and may keep
+  subagent history under `projects/<project-key>/<session-id>/subagents/`.
+  Use `CLAUDE_CONFIG_DIR` for the account, or `~/.claude` for the default home.
+- Codex keeps rollouts in `sessions/<year>/<month>/<day>/` and moves archived
+  ones to `archived_sessions/`. Keep `session_index.jsonl`, when present, for
+  conversation names. Use `CODEX_HOME` for the account, or `~/.codex` for the
+  default home.
+
+To back up saved session descriptors, use SQLite's `.backup` command on the
+primary `sessions.sqlite3`, the `workspace-model.sqlite3` beside it, and each
+named-window `sessions.sqlite3` you use. `.backup` includes committed data from
+SQLite's write-ahead log. Keep `daemon-upgrade/` with the backup when an update
+is unresolved or a stopped conversation relies on a captured transcript. Copy
+that directory while no upgrade is writing to it. Copy only the history files
+you intend to keep from provider homes, which also hold credentials. Store the
+backup privately.
+[Cagents store paths](configuration.md#files-and-directories)
+
 ### Image references and local image storage
 
 Pasted and selected images receive stable **Image N** labels. Their inline
@@ -1238,9 +1274,9 @@ protection keeps its environment until it restarts.
 
 #### Antigravity's sign-in
 
-Every Antigravity process that cagents starts keeps its sign-in in a file,
-`~/.gemini/antigravity-cli/antigravity-oauth-token`, rather than in the desktop
-keyring. That covers conversations, resumed and upgraded conversations, account
+Every Antigravity process that cagents starts keeps its sign-in in
+`antigravity-cli/antigravity-oauth-token` under its account home. The system
+account uses `~/.gemini`. That covers conversations, resumed and upgraded conversations, account
 checks, sign-ins and every cagents terminal. Agents then keep working after a
 boot with no graphical login, which leaves the keyring locked. Cagents does
 this by setting `AGY_CLI_FORCE_FILE_TOKEN_STORAGE=1`, which overrides whatever
@@ -1254,6 +1290,17 @@ unlocked keyring, which signs agents out, so set it wherever you run `agy`
 yourself. See
 [Antigravity's sign-in](account-configuration.md#antigravitys-sign-in) for
 details and the security tradeoff.
+
+Antigravity 1.5.22 and later support separate account homes. Link an existing
+home with `cagents account link agy /absolute/antigravity-home`. On a remote
+device, use `--device NAME` and a path on that device. Sign-in uses a Google
+authorization code that you paste into the sign-in terminal. Resuming a chat
+uses its saved account home.
+
+To change Google's use of interaction data, open `/config` in Antigravity for
+the intended Google account and turn off **Enable Telemetry**. See the
+[Antigravity sign-in guide](account-configuration.md#telemetry-and-interaction-data)
+for opening settings in a separate home.
 
 The Accounts pane flags a row whose home is not a login of its own: **Login
 changed** when a managed or linked home reports a different login than the one
@@ -1297,10 +1344,58 @@ already-running conversation. If a terminal later exports an excluded variable,
 switching it to native chat refuses before stopping the CLI. Recovery retains
 the recorded account selection; choose **System default** to inherit credentials.
 
+### Updating provider CLIs
+
+Run `cagents provider status` to see the executable and version the daemon
+finds for each provider, how it was installed, and any update results. Add
+`--json` for executable paths.
+
+To have cagents maintain Claude Code, run `cagents provider manage claude`.
+This installs a separate copy from Anthropic's signed releases. It requires
+`curl` and `gpgv` on the daemon's PATH. Put the directory printed by the
+command first on your login shell's PATH, then check `cagents provider status`
+for **managed by Cagents**. Claude Code uses your existing account configuration.
+
+The daemon checks at startup and every four hours. Run
+`cagents provider update claude` to check immediately, or set
+`update_providers_automatically = false` in
+[`settings.toml`](configuration.md#settings-file) to turn off scheduled checks.
+Claude Code's channel, update opt-outs, and version limits also apply. Each
+new launch reads the selected version. Published versions stay available to
+running sessions, saved launch recipes, and commands pinned to a version path.
+
+Run `cagents provider storage claude` on the device that holds the
+installation to see published versions and the storage limit. The command
+works with the daemon stopped. Add `--clean` to remove abandoned downloads
+and other private staging files. The daemon keeps every published path because launch recipes,
+shell scripts, and symlinks can refer to it outside this instance. Interrupted
+activation can leave a version published without making it the current one.
+
+A new version that would exceed the storage limit is deferred before the
+binary downloads. To allow more space, raise `provider_cli_storage_limit_mib`
+in [`settings.toml`](configuration.md#settings-file), then retry the update.
+
+On x86-64 Linux with glibc, `cagents provider manage omp` installs a
+separate stable Oh My Pi from Stencil's official release service. It requires
+`curl` on the daemon's PATH. Put the printed directory first on your login
+shell's PATH to select the managed copy. Each launch uses the native resources
+for its selected version. Native resource caches stay with their versions. A
+new native conversation reads its model list from the version it starts.
+
+Run `cagents provider update omp` to check immediately. Scheduled updates also
+require `update.auto: true` in Oh My Pi's global settings. Managed updates
+support the stable channel and the default configuration. Use Oh My Pi's
+installer for canary releases, custom build sources, and pinned external
+installs. `cagents provider storage omp` lists retained versions and accepts
+`--clean` for abandoned staging.
+
+Use the original installer or package manager for other provider installations,
+including the Claude Code and Oh My Pi copies you installed separately.
+
 ### Switching between terminal and chat
 
-Supported OMP, Claude, Codex and Antigravity terminal sessions offer **Switch
-to chat**,
+Supported OMP, Claude, Codex, Antigravity and Muse terminal sessions offer
+**Switch to chat**,
 and the New tab menu starts a native conversation without a terminal.
 The focused tab has a switch button next to its close control; the same action
 is in its context menu. **Return to terminal** resumes an existing conversation
@@ -1332,6 +1427,8 @@ automatically.
   sign of which conversation it is in. Antigravity has no accounts of its own
   in cagents: chats use the Google sign-in `agy` keeps in `~/.gemini`, and
   **Sign in** in the Accounts pane runs `agy acp --login`.
+- **Muse** uses the same stop-and-resume handoff. Before returning to the
+  terminal, choose a permission mode in chat that Muse's terminal also has.
 - **Codex** threads use a cagents-owned local server, so native and CLI views
   attach to the same thread, even mid-response, and switching keeps drafts,
   attachments, and pending native commands. Existing sessions on a shared Unix

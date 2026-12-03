@@ -47,6 +47,13 @@ pub trait Editor: Sized + Default {
     /// Performs an [`Action`] on the [`Editor`].
     fn perform(&mut self, action: Action);
 
+    /// Performs an edit and returns the native text operations in order.
+    /// An editor without change tracking returns `None` after the edit.
+    fn perform_edit(&mut self, edit: Edit) -> Option<Vec<EditChange>> {
+        self.perform(Action::Edit(edit));
+        None
+    }
+
     /// Moves the cursor to the given position.
     fn move_to(&mut self, cursor: Cursor);
 
@@ -247,6 +254,19 @@ pub struct Position {
     pub line: usize,
     /// The column in the line.
     pub column: usize,
+}
+
+/// One insertion or deletion as applied by the editor.
+#[derive(Debug)]
+pub struct EditChange {
+    /// Where the operation started, in native line and byte coordinates.
+    pub start: Position,
+    /// The text inserted or removed.
+    pub text: String,
+    /// Byte offsets immediately after native line endings in the text.
+    pub breaks: Vec<usize>,
+    /// Whether the text was inserted.
+    pub insert: bool,
 }
 
 /// A line of an [`Editor`].

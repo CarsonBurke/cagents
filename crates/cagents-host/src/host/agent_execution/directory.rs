@@ -1,6 +1,11 @@
 //! Answers directory reads from the live hosted sessions and the durable
 //! delegation records. Reading confers no authority over any listed session.
 
+mod hosted;
+
+use hosted::hosted_sessions;
+pub(in crate::host) use hosted::{Live, live_sessions};
+
 use super::{SharedHost, caller, registry};
 use crate::workspace_model::views::Scope as ViewScope;
 use crate::{
@@ -9,8 +14,8 @@ use crate::{
     agent_execution::{
         Authority, Lineage, Origin,
         directory::{
-            Delegation, Directory, Entry, Member, Members, Owner, Relation, Scope, SessionAccount,
-            Sessions, Surface, UsageLimit,
+            ContextUsage, Delegation, Directory, Entry, Member, Members, Owner, Relation, Scope,
+            SessionAccount, Sessions, Surface, UsageLimit,
         },
     },
     model::{ChannelId, TerminalId},
@@ -21,21 +26,6 @@ use std::{
     collections::{BTreeMap, HashMap, HashSet},
     path::{Path, PathBuf},
 };
-
-/// What the host lock yields; everything slower happens after releasing it.
-pub(in crate::host) struct Live {
-    pub(in crate::host) id: TerminalId,
-    pub(super) surface: Surface,
-    pub(in crate::host) provider: Option<Provider>,
-    pub(in crate::host) title: Option<String>,
-    pub(in crate::host) state: ActivityState,
-    pub(in crate::host) directory: PathBuf,
-    /// A chat whose provider exited; only channel listings include one.
-    pub(in crate::host) exited: bool,
-    pub(in crate::host) failure: Option<String>,
-    /// A chat's runtime, for what a listing reads after releasing the host.
-    pub(in crate::host) chat: Option<crate::chat::runtime::Handle>,
-}
 
 /// A failure is context in a listing, not a diagnostic dump.
 const FAILURE_BYTES: usize = 300;
@@ -56,6 +46,7 @@ pub(super) struct Listing {
     /// The launch of each listed chat that only a saved pane holds, which
     /// locates its provider history.
     pub(super) saved: HashMap<TerminalId, crate::chat::Launch>,
+    pub(super) placement: BTreeMap<TerminalId, crate::agent_execution::directory::PanePlacement>,
 }
 
 impl Listing {
@@ -101,13 +92,29 @@ pub(super) fn sessions(
     })
 }
 
+pub(super) fn sessions_with_placement(
+    host: &SharedHost,
+    authority: &Authority,
+    scope: Scope,
+) -> Result<crate::agent_execution::directory::SessionsWithPlacement, String> {
+    let mut listing = list(host, authority, Wanted::Scope(scope), false, true)?;
+    let placement = std::mem::take(&mut listing.placement);
+    Ok(crate::agent_execution::directory::SessionsWithPlacement {
+        context: listing_context(listing),
+        placement,
+    })
+}
+
 pub(super) fn context(
     host: &SharedHost,
     authority: &Authority,
     scope: Scope,
     standing: bool,
 ) -> Result<crate::agent_execution::directory::Context, String> {
-    let listing = list(host, authority, Wanted::Scope(scope), false, standing)?;
+    list(host, authority, Wanted::Scope(scope), false, standing).map(listing_context)
+}
+
+fn listing_context(listing: Listing) -> crate::agent_execution::directory::Context {
     let Wanted::Scope(scope) = listing.served else {
         unreachable!("a context read serves a scope");
     };
@@ -115,14 +122,14 @@ pub(super) fn context(
         .caller
         .as_ref()
         .and_then(|caller| caller.session.lineage_channel.clone());
-    Ok(crate::agent_execution::directory::Context {
+    crate::agent_execution::directory::Context {
         sessions: Sessions {
             caller: listing.caller,
             scope,
             sessions: listing.sessions,
         },
         lineage_channel,
-    })
+    }
 }
 
 /// The sessions in a channel, including chats whose provider exited.
@@ -155,6 +162,16 @@ pub(super) fn channel(
     })
 }
 
+#[cfg(test)]
+thread_local! {
+    static FULL_LISTINGS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
+
+#[cfg(test)]
+pub(super) fn full_listing_count() -> usize {
+    FULL_LISTINGS.get()
+}
+
 /// The listing behind every directory read. A view of individual members, as
 /// of one channel or one session's history, also includes chats whose
 /// provider exited, and names each session only by its own title: the
@@ -168,92 +185,102 @@ pub(super) fn list(
     members: bool,
     standing: bool,
 ) -> Result<Listing, String> {
+    #[cfg(test)]
+    FULL_LISTINGS.set(FULL_LISTINGS.get() + 1);
     // Reading confers nothing, so a capability whose session has ended reads
     // as a caller outside cagents rather than failing the whole listing.
     let (caller_origin, caller) = caller(host, authority).unwrap_or((Origin::User, None));
-    let mut live = live_sessions(host);
+    let mut live = hosted_sessions(host, members);
+    use crate::agent_execution::directory::PanePlacement;
     let mut saved = HashMap::new();
-    if members {
-        live.extend(exited_chats(host));
-    }
+    let mut placement = BTreeMap::new();
     let (model, scopes, delegations, lineages, succession, channel_history) = {
         let registry = registry(host)?;
         let registry = registry.lock().unwrap_or_else(|p| p.into_inner());
-        let model = registry.model()?;
-        if members {
-            // A named channel's listing needs only that channel's panes.
-            let only = match &wanted {
-                Wanted::Channel(Some(channel)) => Some(ViewScope::Channel(*channel)),
-                _ => None,
-            };
-            for (entry, launch) in saved_chats(&model, only.as_ref(), &live) {
-                saved.insert(entry.id, launch);
-                live.push(entry);
+        registry.with_model_snapshot(|model| {
+            if members {
+                // A named channel's listing needs only that channel's panes.
+                let only = match &wanted {
+                    Wanted::Channel(Some(channel)) => Some(ViewScope::Channel(*channel)),
+                    _ => None,
+                };
+                for (entry, launch) in saved_chats(&model, only.as_ref(), &live) {
+                    saved.insert(entry.id, launch);
+                    live.push(entry);
+                }
             }
-        }
-        let lineages = registry.session_lineages(live.iter().map(|entry| entry.id))?;
-        // Only the caller's lineage is followed: it is what an agent the
-        // caller starts falls back to.
-        let succession = match caller {
-            Some(caller) => registry
-                .lineage_succession(lineages.get(&caller).copied().unwrap_or(Lineage(caller)))?,
-            None => Vec::new(),
-        };
-        let channel_history = registry.session_channels(&succession)?;
-        let mut delegations = BTreeMap::new();
-        // Only a live session's delegation is listed, so only its latest run
-        // is read.
-        for agent in &model.agents {
-            let Some(session) = &agent.session else {
-                continue;
+            let lineages = registry.session_lineages(live.iter().map(|entry| entry.id))?;
+            // Only the caller's lineage is followed: it is what an agent the
+            // caller starts falls back to.
+            let succession = match caller {
+                Some(caller) => registry.lineage_succession(
+                    lineages.get(&caller).copied().unwrap_or(Lineage(caller)),
+                )?,
+                None => Vec::new(),
             };
-            if !live.iter().any(|entry| entry.id == session.id()) {
-                continue;
-            }
-            let run = registry.latest_agent_run(agent.id)?;
-            delegations.insert(
-                session.id(),
-                (
-                    Delegation {
-                        agent: agent.id,
-                        owner: Owner::from(&agent.origin),
-                        run: Some(run.id),
-                        run_state: Some(run.state),
-                    },
-                    agent.placement.clone(),
-                ),
-            );
-        }
-        let mut scopes = session_scopes(&model);
-        // A general listing can locate a live successor through an older
-        // pane. Member listings keep their exact rows for saved histories.
-        if !members {
-            for entry in &live {
-                if entry.surface != Surface::Chat || scopes.contains_key(&entry.id) {
+            let channel_history = registry.session_channels(&succession)?;
+            let mut delegations = BTreeMap::new();
+            // Only a live session's delegation is listed, so only its latest run
+            // is read.
+            for agent in &model.agents {
+                let Some(session) = &agent.session else {
+                    continue;
+                };
+                if !live.iter().any(|entry| entry.id == session.id()) {
                     continue;
                 }
-                let panes = registry.predecessor_panes(entry.id)?;
-                if panes.is_empty() {
-                    continue;
-                }
-                let mut showing = model
-                    .views
-                    .iter()
-                    .filter(|view| view.panes.iter().any(|pane| panes.contains(&pane.id)));
-                if let Some(view) = showing.next() {
-                    let scope = showing.next().is_none().then(|| view.scope.clone());
-                    scopes.insert(entry.id, scope);
+                let run = registry.latest_agent_run(agent.id)?;
+                delegations.insert(
+                    session.id(),
+                    (
+                        Delegation {
+                            agent: agent.id,
+                            owner: Owner::from(&agent.origin),
+                            run: Some(run.id),
+                            run_state: Some(run.state),
+                        },
+                        agent.placement.clone(),
+                    ),
+                );
+            }
+            let mut scopes = session_scopes(&model);
+            // A general listing can locate a live successor through an older
+            // pane. Member listings keep their exact rows for saved histories.
+            if !members {
+                for entry in &live {
+                    if entry.surface != Surface::Chat || entry.exited {
+                        continue;
+                    }
+                    let saved = registry.chat_placement(entry.id)?;
+                    match saved.panes.len() {
+                        0 if !delegations.contains_key(&entry.id) => {
+                            placement.insert(entry.id, PanePlacement::Unshown);
+                        }
+                        2.. => {
+                            placement.insert(entry.id, PanePlacement::Ambiguous);
+                        }
+                        _ => {}
+                    }
+                    if saved.predecessor && !saved.panes.is_empty() {
+                        let mut showing = model.views.iter().filter(|view| {
+                            view.panes.iter().any(|pane| saved.panes.contains(&pane.id))
+                        });
+                        if let Some(view) = showing.next() {
+                            let scope = showing.next().is_none().then(|| view.scope.clone());
+                            scopes.insert(entry.id, scope);
+                        }
+                    }
                 }
             }
-        }
-        (
-            model,
-            scopes,
-            delegations,
-            lineages,
-            succession,
-            channel_history,
-        )
+            Ok((
+                model,
+                scopes,
+                delegations,
+                lineages,
+                succession,
+                channel_history,
+            ))
+        })?
     };
     let lineage = |id: TerminalId| lineages.get(&id).copied().unwrap_or(Lineage(id));
     // A plain shell is listed only where it matters: as the caller, or as the
@@ -358,6 +385,7 @@ pub(super) fn list(
         };
         let related = relation != Relation::Peer;
         if !related && wanted.is_some() && project != wanted {
+            placement.remove(&live.id);
             continue;
         }
         let entry = Entry {
@@ -397,9 +425,7 @@ pub(super) fn list(
             .as_ref()
             .zip(live.chat.as_ref())
             .zip(live.provider)
-            .and_then(|((accounts, chat), provider)| {
-                accounts.of(provider, &chat.execution_environment().0)
-            });
+            .and_then(|((accounts, chat), provider)| accounts.of(provider, chat));
         let limit = live
             .provider
             .filter(|_| standing && !live.exited)
@@ -438,6 +464,11 @@ pub(super) fn list(
             limit,
             account,
             cache,
+            context: live
+                .chat
+                .as_ref()
+                .filter(|_| standing)
+                .and_then(|chat| ContextUsage::from_usage(&chat.usage())),
             failure: live.failure.map(|failure| {
                 let mut failure = match live.provider {
                     Some(provider) => {
@@ -485,7 +516,10 @@ pub(super) fn list(
                 Relation::Myself | Relation::Peer => 2,
             },
             match entry.state {
-                ActivityState::Waiting | ActivityState::Approval | ActivityState::Question => 0,
+                ActivityState::Waiting
+                | ActivityState::Approval
+                | ActivityState::Question
+                | ActivityState::Plan => 0,
                 ActivityState::Working => 1,
                 ActivityState::Idle => 2,
                 ActivityState::Unknown => 3,
@@ -511,6 +545,7 @@ pub(super) fn list(
         sessions,
         served,
         saved,
+        placement,
     })
 }
 
@@ -535,75 +570,6 @@ pub(in crate::host) fn named(projects: &[ModelProject], name: &Path) -> Result<P
                 .join(", ")
         )),
     }
-}
-
-/// Live provider conversations and terminals; the caller decides which
-/// plain shells matter.
-pub(in crate::host) fn live_sessions(host: &SharedHost) -> Vec<Live> {
-    let state = host.lock().unwrap_or_else(|p| p.into_inner());
-    let mut live = Vec::new();
-    for (id, record) in &state.chats {
-        if record.handle.is_completed() {
-            continue;
-        }
-        live.push(Live {
-            id: *id,
-            surface: Surface::Chat,
-            provider: Some(record.session.launch.provider),
-            // Resident metadata only; a directory read never loads a transcript.
-            title: record.handle.title(),
-            state: record.handle.activity(),
-            directory: record.session.launch.recipe.working_directory.clone(),
-            exited: false,
-            failure: record.handle.failure(),
-            chat: Some(record.handle.clone()),
-        });
-    }
-    for (id, record) in &state.terminals {
-        // A chat's own terminal view and an agent's console present a
-        // conversation already listed as a chat.
-        if record.handle.is_completed()
-            || state.chats.contains_key(id)
-            || crate::agent_execution::console_agent(&record.session.launch).is_some()
-        {
-            continue;
-        }
-        let activity = record.handle.agent_activity();
-        live.push(Live {
-            id: *id,
-            surface: Surface::Terminal,
-            provider: activity.map(|activity| activity.provider),
-            title: record.conversation_title().map(str::to_owned),
-            state: activity.map_or(ActivityState::Unknown, |activity| activity.state),
-            directory: record.current_directory().to_path_buf(),
-            exited: false,
-            failure: None,
-            chat: None,
-        });
-    }
-    live
-}
-
-/// Chats whose provider exited but whose pane remains, so their
-/// conversation can still be read.
-fn exited_chats(host: &SharedHost) -> Vec<Live> {
-    let state = host.lock().unwrap_or_else(|p| p.into_inner());
-    state
-        .chats
-        .iter()
-        .filter(|(_, record)| record.handle.is_completed())
-        .map(|(id, record)| Live {
-            id: *id,
-            surface: Surface::Chat,
-            provider: Some(record.session.launch.provider),
-            title: record.handle.title(),
-            state: ActivityState::Idle,
-            directory: record.session.launch.recipe.working_directory.clone(),
-            exited: true,
-            failure: record.handle.failure(),
-            chat: Some(record.handle.clone()),
-        })
-        .collect()
 }
 
 /// Chats a pane still shows that this daemon is not hosting, such as one
@@ -885,6 +851,7 @@ mod tests {
             observed_at,
             source: UsageSource::Live,
             plan: None,
+            codex_plan_observed_at: None,
             plan_display_name: None,
             rate_limit_tier: None,
             detail: None,

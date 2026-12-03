@@ -281,8 +281,12 @@ pub(super) fn extract(
         skipped: 0,
         undecryptable: 0,
     };
-    let mut decryptor = profile.browser.keyring().map(Decryptor::new);
+    let mut decryptor = profile
+        .browser
+        .keyring()
+        .map(|keyring| Decryptor::new(keyring, cancel));
     let mut unsupported = 0;
+    let mut keyring_error = None;
     let mut count = 0;
     let mut imported_bytes = 0usize;
     while let Some(row) = rows.next().map_err(sql)? {
@@ -316,6 +320,17 @@ pub(super) fn extract(
             batch.skipped += 1;
             continue;
         }
+        let same_site = match site {
+            0 if secure => SameSite::None,
+            1 => SameSite::Lax,
+            2 => SameSite::Strict,
+            // Keep the existing skip for unset and unknown values and for
+            // insecure None cookies whose source browser may discard them.
+            _ => {
+                batch.skipped += 1;
+                continue;
+            }
+        };
         let path: String = row.get(1).map_err(sql)?;
         let name: String = row.get(2).map_err(sql)?;
         let encrypted = Zeroizing::new(row.get::<_, Vec<u8>>(4).map_err(sql)?);
@@ -327,8 +342,13 @@ pub(super) fn extract(
             };
             match decryptor.decrypt(&encrypted, &raw_host, version, keys) {
                 Ok(value) => value,
-                // One value written under an older key, or in a scheme this
-                // importer can't read, must not cost the rest of the profile.
+                // A later cookie may still be readable with an available key
+                // or without the keyring, even after a denied lookup.
+                Err(error @ (Error::KeyringDenied | Error::KeyMissing)) => {
+                    batch.undecryptable += 1;
+                    keyring_error.get_or_insert(error);
+                    continue;
+                }
                 Err(error @ (Error::Decryption | Error::UnsupportedEncryption)) => {
                     batch.undecryptable += 1;
                     unsupported += usize::from(error == Error::UnsupportedEncryption);
@@ -353,7 +373,6 @@ pub(super) fn extract(
         if imported_bytes > 16 * 1024 * 1024 || batch.cookies.len() >= 20_000 {
             return Err(Error::TooManySelected);
         }
-        let same_site = same_site_scope(site, secure);
         batch.cookies.push(Cookie {
             host,
             domain: raw_host.starts_with('.'),
@@ -366,31 +385,17 @@ pub(super) fn extract(
             expires_unix,
         });
     }
-    // If nothing selected could be decrypted, the key is wrong for the whole
-    // profile: say so instead of reporting an empty import.
+    // If nothing can be imported, report the most actionable failure.
     if batch.cookies.is_empty() && batch.undecryptable > 0 {
-        return Err(if unsupported == batch.undecryptable {
-            Error::UnsupportedEncryption
-        } else {
-            Error::Decryption
-        });
+        return Err(
+            keyring_error.unwrap_or(if unsupported == batch.undecryptable {
+                Error::UnsupportedEncryption
+            } else {
+                Error::Decryption
+            }),
+        );
     }
     Ok(batch)
-}
-
-/// The engine's `SameSite` for a source record, never broader than the
-/// source browser's. The engine enforces `Lax` and `Strict`, but it treats a
-/// cookie with no attribute as unrestricted, while Chromium treats one as `Lax`
-/// (`-1`, unspecified) and Firefox repairs `None` without `Secure` to unset on
-/// load (and stores unset as `256`). Those, and values this importer doesn't
-/// know, import as `Lax`. Only `None` with `Secure` imports as `None`; the
-/// engine rejects `None` without it.
-fn same_site_scope(source: i64, secure: bool) -> SameSite {
-    match source {
-        0 if secure => SameSite::None,
-        2 => SameSite::Strict,
-        _ => SameSite::Lax,
-    }
 }
 
 fn valid_host(raw: &str) -> Option<String> {
@@ -477,6 +482,7 @@ mod tests {
                 ("strict", 2, (now + 60) * factor, 0),
                 ("unspecified", -1, (now + 60) * factor, 0),
                 ("firefox-unset", 256, (now + 60) * factor, 0),
+                ("unknown", 3, (now + 60) * factor, 0),
             ] {
                 source.execute("INSERT INTO moz_cookies VALUES('example.test','/',?1,'fixture',1,1,?2,?3,'',?4)", rusqlite::params![name, same_site, expiry, partition]).unwrap();
             }
@@ -486,16 +492,12 @@ mod tests {
                 .iter()
                 .map(|cookie| (cookie.name.as_str(), cookie.same_site))
                 .collect();
-            // Restricted cookies keep their scope, and unknown or unset
-            // values never import broader than Lax.
             assert_eq!(
                 imported,
                 [
                     ("allowed", SameSite::None),
                     ("lax", SameSite::Lax),
                     ("strict", SameSite::Strict),
-                    ("unspecified", SameSite::Lax),
-                    ("firefox-unset", SameSite::Lax),
                 ],
                 "schema {version}"
             );
@@ -505,7 +507,7 @@ mod tests {
                     .iter()
                     .all(|cookie| cookie.expires_unix == Some(now + 60))
             );
-            assert_eq!(batch.skipped, 3);
+            assert_eq!(batch.skipped, 6);
         }
         for unknown in [-1, 0, 18] {
             source.pragma_update(None, "user_version", unknown).unwrap();
@@ -521,7 +523,7 @@ mod tests {
     }
 
     #[test]
-    fn insecure_none_cookies_import_as_lax() {
+    fn insecure_none_cookies_are_not_broadened_into_the_engine() {
         let directory = tempfile::tempdir().unwrap();
         let cancel = AtomicBool::new(false);
         let selected = BTreeSet::from(["example.test".into()]);
@@ -539,26 +541,12 @@ mod tests {
                 source.execute_batch("PRAGMA user_version=17; CREATE TABLE moz_cookies(host TEXT,path TEXT,name TEXT,value TEXT,isSecure INTEGER,isHttpOnly INTEGER,sameSite INTEGER,expiry INTEGER); INSERT INTO moz_cookies VALUES('example.test','/','insecure','fixture',0,1,0,2000000000000),('example.test','/','secure','fixture',1,1,0,2000000000000);").unwrap();
             }
             let batch = extract(&profile, &selected, &mut NoKeys, &cancel, 1_700_000_000).unwrap();
-            // SameSite=None without Secure imports as Lax, which the engine
-            // enforces, instead of being sent cross-site.
-            let imported: Vec<_> = batch
-                .cookies
-                .iter()
-                .map(|cookie| (cookie.secure, cookie.same_site))
-                .collect();
-            assert_eq!(
-                imported,
-                [(false, SameSite::Lax), (true, SameSite::None)],
-                "{browser:?}"
-            );
-            assert_eq!(batch.skipped, 0);
+            assert_eq!(batch.cookies.len(), 1, "{browser:?}");
+            assert!(batch.cookies[0].secure);
+            assert_eq!(batch.cookies[0].same_site, SameSite::None);
+            assert_eq!(batch.skipped, 1);
             if browser.chromium() {
-                assert!(
-                    batch
-                        .cookies
-                        .iter()
-                        .all(|cookie| cookie.expires_unix.is_none())
-                );
+                assert_eq!(batch.cookies[0].expires_unix, None);
             }
         }
     }
@@ -729,7 +717,14 @@ mod tests {
             database: directory.path().join("Cookies"),
         };
         let source = Connection::open(&profile.database).unwrap();
-        source.execute_batch("CREATE TABLE meta(key TEXT,value TEXT); INSERT INTO meta VALUES('version','24'); CREATE TABLE cookies(host_key TEXT,path TEXT,name TEXT,value TEXT,encrypted_value BLOB,is_secure INTEGER,is_httponly INTEGER,samesite INTEGER,expires_utc INTEGER,top_frame_site_key TEXT); INSERT INTO cookies VALUES('example.test','/','session','',X'763131010203',1,1,0,0,'');").unwrap();
+        source.execute_batch("CREATE TABLE meta(key TEXT,value TEXT); INSERT INTO meta VALUES('version','24'); CREATE TABLE cookies(host_key TEXT,path TEXT,name TEXT,value TEXT,encrypted_value BLOB,is_secure INTEGER,is_httponly INTEGER,samesite INTEGER,expires_utc INTEGER,top_frame_site_key TEXT);").unwrap();
+        let encrypted = crate::chromium::tests::encrypt(b"v11", b"denied", "example.test", 24);
+        source
+            .execute(
+                "INSERT INTO cookies VALUES('example.test','/','session','',?1,1,1,0,0,'')",
+                [encrypted],
+            )
+            .unwrap();
         let cancel = AtomicBool::new(false);
         assert_eq!(scan(&profile, &cancel).unwrap().len(), 1);
         assert!(
@@ -815,5 +810,84 @@ mod tests {
             extract(&profile, &selected, &mut keys, &cancel, 0).err(),
             Some(Error::UnsupportedEncryption)
         );
+    }
+
+    #[test]
+    fn chromium_import_continues_after_stale_and_denied_keyring_sources() {
+        struct StagedKeys {
+            current: bool,
+            available: usize,
+            deferred: Vec<usize>,
+        }
+        impl StagedKeys {
+            fn new(current: bool) -> Self {
+                Self {
+                    current,
+                    available: 0,
+                    deferred: Vec::new(),
+                }
+            }
+        }
+        impl Keys for StagedKeys {
+            fn passwords(&mut self, keyring: Keyring) -> Result<Vec<Zeroizing<Vec<u8>>>, Error> {
+                assert_eq!(keyring, Keyring::Chromium);
+                self.available += 1;
+                Ok(vec![Zeroizing::new(b"available-but-stale".to_vec())])
+            }
+
+            fn deferred_passwords(
+                &mut self,
+                keyring: Keyring,
+                source: usize,
+            ) -> Option<Result<Vec<Zeroizing<Vec<u8>>>, Error>> {
+                assert_eq!(keyring, Keyring::Chromium);
+                self.deferred.push(source);
+                match source {
+                    0 => Some(Err(Error::KeyringDenied)),
+                    1 if self.current => Some(Ok(vec![Zeroizing::new(b"current".to_vec())])),
+                    1 => None,
+                    _ => panic!("queried another source after a password verified"),
+                }
+            }
+        }
+        let directory = tempfile::tempdir().unwrap();
+        let profile = Profile {
+            browser: Browser::Chromium,
+            install: Install::System,
+            name: "Fixture".into(),
+            database: directory.path().join("Cookies"),
+        };
+        let source = Connection::open(&profile.database).unwrap();
+        source.execute_batch("CREATE TABLE meta(key TEXT,value TEXT); INSERT INTO meta VALUES('version','24'); CREATE TABLE cookies(host_key TEXT,path TEXT,name TEXT,value TEXT,encrypted_value BLOB,is_secure INTEGER,is_httponly INTEGER,samesite INTEGER,expires_utc INTEGER);").unwrap();
+        let insert = |name, password: &[u8]| {
+            let encrypted = crate::chromium::tests::encrypt(b"v11", password, "example.test", 24);
+            source
+                .execute(
+                    "INSERT INTO cookies VALUES('example.test','/',?1,'',?2,1,1,0,0)",
+                    rusqlite::params![name, encrypted],
+                )
+                .unwrap();
+        };
+        insert("first", b"current");
+        insert("second", b"current");
+        let selected = BTreeSet::from(["example.test".into()]);
+        let cancel = AtomicBool::new(false);
+        let mut keys = StagedKeys::new(true);
+        let batch = extract(&profile, &selected, &mut keys, &cancel, 0).unwrap();
+        assert_eq!(batch.cookies.len(), 2);
+        assert_eq!(batch.undecryptable, 0);
+        assert_eq!(keys.available, 1);
+        assert_eq!(keys.deferred, [0, 1]);
+
+        assert_eq!(
+            extract(&profile, &selected, &mut StagedKeys::new(false), &cancel, 0).err(),
+            Some(Error::KeyringDenied)
+        );
+        insert("empty-fallback", b"");
+        let mut keys = StagedKeys::new(false);
+        let batch = extract(&profile, &selected, &mut keys, &cancel, 0).unwrap();
+        assert_eq!(batch.cookies.len(), 1);
+        assert_eq!(batch.undecryptable, 2);
+        assert_eq!(keys.deferred, [0, 1]);
     }
 }

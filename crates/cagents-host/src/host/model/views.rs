@@ -1,6 +1,6 @@
 use super::*;
 use crate::workspace_model::{
-    delta::{EditEffects, ViewRevision},
+    delta::{ChatTransferSource, EditEffects, ViewRevision},
     views::{Change, Scope, View},
 };
 
@@ -8,6 +8,7 @@ pub(in crate::host::model) mod bindings;
 mod compaction;
 mod foreign_proof;
 mod resumed_pane;
+pub(super) use resumed_pane::migrate_chat_pane_successions;
 pub(in crate::host::model) mod store;
 pub(super) use store::{all, occupied, occupied_for_start, operation_seen, read};
 
@@ -20,6 +21,7 @@ pub(super) struct Recorder {
     closed: Vec<crate::model::CardId>,
     channels: Vec<ChannelId>,
     agents: Vec<crate::model::AgentId>,
+    chat_transfer_source: Option<Box<ChatTransferSource>>,
 }
 
 impl Recorder {
@@ -85,6 +87,7 @@ impl Recorder {
             closed,
             channels,
             agents,
+            chat_transfer_source: self.chat_transfer_source,
             ..Default::default()
         })
     }
@@ -280,6 +283,9 @@ pub(super) fn refusal(
         return Ok((matches!(scope, Scope::Worktree { .. })
             && !read(db, scope)?.panes.iter().any(|held| held.id == pane.id))
         .then(|| WORKTREE_VIEW_CLOSED.into()));
+    }
+    if let Change::Update { pane, .. } | Change::UpdateTerminalSource { pane, .. } = change {
+        return super::browser_owners::refused_update(db, pane);
     }
     let Change::Transfer {
         id, destination, ..
@@ -596,7 +602,7 @@ pub(super) fn retire_agent(
 
 #[cfg(test)]
 fn apply(transaction: &rusqlite::Transaction<'_>, edit: &ModelEdit) -> Result<bool, String> {
-    apply_recorded(transaction, edit, &mut Recorder::default(), None)
+    apply_recorded(transaction, edit, &mut Recorder::default(), None).map_err(String::from)
 }
 
 pub(super) fn apply_recorded(
@@ -604,10 +610,20 @@ pub(super) fn apply_recorded(
     edit: &ModelEdit,
     recorder: &mut Recorder,
     serving: Option<&crate::model::HostSessionProof>,
-) -> Result<bool, String> {
+) -> Result<bool, EditError> {
+    apply_with_resumed_chat(transaction, edit, recorder, serving, None)
+}
+
+pub(super) fn apply_with_resumed_chat(
+    transaction: &rusqlite::Transaction<'_>,
+    edit: &ModelEdit,
+    recorder: &mut Recorder,
+    serving: Option<&crate::model::HostSessionProof>,
+    resumed: Option<&crate::chat::Session>,
+) -> Result<bool, EditError> {
     let scope = match edit {
         ModelEdit::SeedView { scope, .. } | ModelEdit::ChangeView { scope, .. } => scope,
-        _ => return Err("expected a workspace view edit".into()),
+        _ => return Err(EditError::Store("expected a workspace view edit".into())),
     };
     if !exists(transaction, scope)? {
         if matches!(
@@ -617,18 +633,19 @@ pub(super) fn apply_recorded(
                 ..
             }
         ) {
-            return Err(if matches!(
-                edit,
-                ModelEdit::ChangeView {
-                    change: Change::RemoveSource { .. },
-                    ..
-                }
-            ) {
-                Registry::VIEW_REMOVAL_CONFLICT
-            } else {
-                "The source view is no longer open"
-            }
-            .into());
+            return Err(
+                if matches!(
+                    edit,
+                    ModelEdit::ChangeView {
+                        change: Change::RemoveSource { .. },
+                        ..
+                    }
+                ) {
+                    EditError::RemovalConflict
+                } else {
+                    EditError::ChangeRefused("The source view is no longer open".into())
+                },
+            );
         }
         return Ok(false);
     }
@@ -651,10 +668,15 @@ pub(super) fn apply_recorded(
                 }
             }
             for pane in panes {
-                if view.panes.iter().any(|existing| {
-                    existing.id != pane.id
-                        && crate::workspace_model::views::same_resource(&existing.kind, &pane.kind)
-                }) || resource_owner(transaction, pane)?.is_some()
+                if store::is_retired(transaction, pane.id)?
+                    || view.panes.iter().any(|existing| {
+                        existing.id != pane.id
+                            && crate::workspace_model::views::same_resource(
+                                &existing.kind,
+                                &pane.kind,
+                            )
+                    })
+                    || resource_owner(transaction, pane)?.is_some()
                     || owner(transaction, pane.id)?.is_some_and(|owner| &owner != scope)
                 {
                     continue;
@@ -686,21 +708,21 @@ pub(super) fn apply_recorded(
                     || identity != registry.to_string()
                     || project(transaction, scope)? != *repository
                 {
-                    return Err(Registry::VIEW_REMOVAL_CONFLICT.into());
+                    return Err(EditError::RemovalConflict);
                 }
             }
             if operation_seen(transaction, *operation)? {
                 return Ok(false);
             }
             if view.revision != *expected_revision {
-                return Err(Registry::VIEW_REVISION_CONFLICT.into());
+                return Err(EditError::RevisionConflict);
             }
             if let Change::UpdateTerminalSource { before, worker, .. } = change
                 && bindings::read(transaction, before.id)?
                     .and_then(|b| b.basis)
                     .is_some_and(|original| &original != worker)
             {
-                return Err(Registry::VIEW_REMOVAL_CONFLICT.into());
+                return Err(EditError::RemovalConflict);
             }
             changed = match change {
                 Change::Transfer {
@@ -709,17 +731,30 @@ pub(super) fn apply_recorded(
                     before,
                 } => {
                     if let Some(reason) = refusal(transaction, scope, change)? {
-                        return Err(reason);
+                        return Err(EditError::ChangeRefused(reason));
                     }
-                    let pane = view
+                    let current = view
                         .panes
-                        .iter()
+                        .iter_mut()
                         .find(|pane| pane.id == *id)
-                        .cloned()
                         .ok_or_else(|| format!("Pane {id} is not in the source view"))?;
+                    if let Some(session) = resumed {
+                        let crate::model::CardKind::Chat(previous) = &current.kind else {
+                            return Err(EditError::RevisionConflict);
+                        };
+                        let old = previous.id;
+                        *current =
+                            resumed_pane::for_transfer(transaction, current, session, serving)?;
+                        resumed_pane::record_transfer(transaction, *id, old, session.id)?;
+                        recorder.chat_transfer_source = Some(Box::new(ChatTransferSource {
+                            previous: old,
+                            current: session.clone(),
+                        }));
+                    }
+                    let pane = current.clone();
                     let repository = project(transaction, scope)?;
                     if destination == scope {
-                        false
+                        resumed.is_some()
                     } else {
                         let destination_existed =
                             store::scope_id(transaction, destination)?.is_some();
@@ -737,21 +772,28 @@ pub(super) fn apply_recorded(
                         deferred_target = Some((target_before, target, destination_existed));
                         transfer_agent(transaction, &pane, destination, &repository, recorder)?;
                         // The row moves, so what hangs off the pane moves with it.
-                        store::move_pane(transaction, *id, destination_row)?;
+                        if resumed.is_some() {
+                            store::move_pane_with_source(transaction, &pane, destination_row)?;
+                        } else {
+                            store::move_pane(transaction, *id, destination_row)?;
+                        }
                         view.apply(&Change::Remove { id: *id })?
                     }
                 }
                 Change::Insert { pane, .. } | Change::InsertIfEmpty { pane } => {
                     if let Some(reason) = refusal(transaction, scope, change)? {
-                        return Err(reason);
+                        return Err(EditError::ChangeRefused(reason));
                     }
-                    if resource_owner(transaction, pane)?.is_some() {
+                    if store::is_retired(transaction, pane.id)?
+                        || resource_owner(transaction, pane)?.is_some()
+                    {
                         false
                     } else {
                         if owner(transaction, pane.id)?.is_some_and(|owner| &owner != scope) {
-                            return Err("pane already belongs to another view; use an atomic \
-                                        transfer"
-                                .into());
+                            return Err(EditError::Store(
+                                "pane already belongs to another view; use an atomic transfer"
+                                    .into(),
+                            ));
                         }
                         view.apply(change)?
                     }
@@ -762,7 +804,10 @@ pub(super) fn apply_recorded(
                     // the client can refuse source intent and retry presentation
                     // separately against the authoritative pane.
                     if view.source_update_conflicts(before, pane) {
-                        return Err(Registry::VIEW_SOURCE_CONFLICT.into());
+                        return Err(EditError::SourceConflict);
+                    }
+                    if let Some(reason) = refusal(transaction, scope, change)? {
+                        return Err(EditError::ChangeRefused(reason));
                     }
                     if resource_owner(transaction, pane)?.is_some() {
                         false
@@ -796,23 +841,29 @@ pub(super) fn apply_recorded(
                     changed
                 }
                 Change::RemoveSource {
-                    before, capture, ..
+                    before,
+                    terminal,
+                    capture,
+                    ..
                 } => {
                     if matches!(before.kind, crate::model::CardKind::Terminal(_))
                         && capture.is_none()
                     {
-                        return Err(Registry::VIEW_REMOVAL_CONFLICT.into());
+                        return Err(EditError::RemovalConflict);
                     }
                     if let Some(capture) = capture {
                         if capture.scope != *scope || *capture.before != *before {
-                            return Err(Registry::VIEW_REMOVAL_CONFLICT.into());
+                            return Err(EditError::RemovalConflict);
                         }
-                        bindings::captured(transaction, capture, None)?;
+                        if before.pending_terminal_start && terminal.is_some() {
+                            return Err(EditError::RemovalConflict);
+                        }
+                        bindings::captured_for_removal(transaction, capture)?;
                     }
                     if owner(transaction, before.id)?.as_ref() != Some(scope) {
-                        return Err(Registry::VIEW_REMOVAL_CONFLICT.into());
+                        return Err(EditError::RemovalConflict);
                     }
-                    let changed = view.apply(change)?;
+                    let changed = view.apply(change).map_err(|_| EditError::RemovalConflict)?;
                     if changed {
                         recorder.closed.push(before.id);
                     }
@@ -843,7 +894,7 @@ pub(super) fn apply_recorded(
                             if old.id == chat.id && old.proof.as_ref() == Some(proof))
                 })
             {
-                return Err(Registry::VIEW_FOREIGN_CHAT_PROOF.into());
+                return Err(EditError::ForeignChatProof);
             }
         }
     }
@@ -862,8 +913,7 @@ pub(super) fn apply_recorded(
             ..
         } = edit
         {
-            let binding =
-                bindings::read(transaction, pane.id)?.ok_or(Registry::VIEW_SOURCE_CONFLICT)?;
+            let binding = bindings::read(transaction, pane.id)?.ok_or(EditError::SourceConflict)?;
             bindings::write(
                 transaction,
                 pane,
@@ -931,7 +981,9 @@ impl Registry {
         crate::workspace_model::views::REMOVAL_SOURCE_CONFLICT;
     pub(crate) const VIEW_FOREIGN_CHAT_PROOF: &str =
         "A workspace edit tried to write a chat pane with another daemon's proof";
-    pub(crate) const VIEW_SOURCE_CONFLICT: &'static str = "The pane source changed; refuse stale source intent and rebase presentation on the current pane";
+    /// Clients rebase on the current pane when they see this; where one shows
+    /// it to the reader, it has to read as what happened, not how.
+    pub(crate) const VIEW_SOURCE_CONFLICT: &'static str = "This pane changed elsewhere first, so this did not take effect. Try again with the pane as it is now.";
 
     pub(crate) fn view_change_refusal(
         &self,
@@ -958,21 +1010,46 @@ impl Registry {
         Ok((view, sequence))
     }
 
-    pub(in crate::host) fn predecessor_panes(
+    pub(in crate::host) fn chat_placement(
         &self,
         session: crate::model::TerminalId,
-    ) -> Result<std::collections::BTreeSet<crate::model::CardId>, String> {
-        store::predecessor_panes(&self.db, session)
+    ) -> Result<store::ChatPlacement, String> {
+        Self::chat_placement_in(&self.db, session)
+    }
+
+    pub(in crate::host) fn chat_placement_in(
+        db: &Connection,
+        session: crate::model::TerminalId,
+    ) -> Result<store::ChatPlacement, String> {
+        store::chat_placement(db, session)
+    }
+
+    pub(in crate::host) fn guard_resumed_chat_move(
+        db: &Connection,
+        session: crate::model::TerminalId,
+        id: crate::model::CardId,
+        selected: bool,
+    ) -> Result<(), EditError> {
+        let placement = store::chat_placement(db, session)?;
+        if placement.predecessor
+            && placement.panes.contains(&id)
+            && (selected || placement.panes.len() == 1)
+        {
+            Ok(())
+        } else {
+            Err(EditError::RevisionConflict)
+        }
     }
 
     pub(in crate::host) fn guard_paneless_chat_insert(
         db: &Connection,
         session: crate::model::TerminalId,
-    ) -> Result<(), String> {
-        if store::terminal_pane_exists(db, session)?
-            || !store::predecessor_panes(db, session)?.is_empty()
-        {
-            return Err(Self::CHAT_PANE_ALREADY_SAVED.into());
+    ) -> Result<(), EditError> {
+        if store::terminal_pane_exists(db, session)? {
+            return Err(EditError::ChatPaneAlreadySaved);
+        }
+        if !store::predecessor_panes(db, session)?.is_empty() {
+            return Err(EditError::RevisionConflict);
         }
         Ok(())
     }
@@ -1049,24 +1126,12 @@ pub(super) fn chat_pane_session(
     db: &Connection,
     id: crate::model::TerminalId,
 ) -> Result<Option<crate::chat::Session>, String> {
-    let Some(pane) = store::chat_pane(db, id)? else {
-        return Ok(None);
-    };
-    let Some(scope) = owner(db, pane)? else {
-        return Ok(None);
-    };
-    let view = read(db, &scope)?;
-    if view.retired.contains(&pane) {
-        return Ok(None);
-    }
-    Ok(view
-        .panes
-        .into_iter()
-        .find(|candidate| candidate.id == pane)
-        .and_then(|candidate| match candidate.kind {
+    Ok(
+        store::saved_chat_pane(db, id)?.and_then(|pane| match pane.kind {
             crate::model::CardKind::Chat(session) => Some(session),
             _ => None,
-        }))
+        }),
+    )
 }
 
 /// Saves the provider-confirmed conversation ID to the pane presenting
@@ -1104,7 +1169,7 @@ pub(super) fn learn_saved_chat_pane_identity(
         return Ok(false);
     }
     match chat_pane_session(db, saved.id)? {
-        Some(current) if crate::chat::is_first_codex_identity_update(&current, saved) => {
+        Some(current) if crate::chat::is_first_stable_identity_update(&current, saved) => {
             learn_chat_pane_identity(db, &current, saved)
         }
         _ => Ok(false),
@@ -1122,7 +1187,7 @@ pub(super) fn learn_saved_chat_pane_identity(
 /// the rest of the write still applies, and a refused seed or insert would
 /// leave the agent with no pane at all. Only panes `view` changes from
 /// `stored` are checked, and only the exact identity-learning shape is
-/// restored ([`crate::chat::is_first_codex_identity_update`]); a write that
+/// restored ([`crate::chat::is_first_stable_identity_update`]); a write that
 /// changes the chat, its proof or its launch is not this and stands. Returns
 /// whether any pane kept its ID.
 fn keep_confirmed_chat_identities(
@@ -1159,7 +1224,7 @@ fn keep_confirmed_chat_identities(
             }),
         };
         if let Some(saved) = saved
-            && crate::chat::is_first_codex_identity_update(next, &saved)
+            && crate::chat::is_first_stable_identity_update(next, &saved)
         {
             pane.kind = CardKind::Chat(saved);
             kept = true;
@@ -1287,11 +1352,9 @@ pub(super) fn rebind_agent_pane(
     agent: crate::model::AgentId,
     predecessor: &crate::agent_execution::HostedSession,
     successor: &crate::agent_execution::HostedSession,
+    handoff: bool,
 ) -> Result<bool, String> {
     use crate::{agent_execution::HostedSession, model::CardKind};
-    let HostedSession::Chat(next) = successor else {
-        return Ok(false);
-    };
     let id = crate::model::CardId::from_uuid(agent.as_uuid());
     let Some(scope) = owner(db, id)? else {
         return Ok(false);
@@ -1304,20 +1367,54 @@ pub(super) fn rebind_agent_pane(
     let Some(pane) = view.panes.iter_mut().find(|pane| pane.id == id) else {
         return Ok(false);
     };
-    match &pane.kind {
-        CardKind::Chat(current)
-            if HostedSession::Chat(current.clone()).same_process(predecessor) => {}
-        _ => return Ok(false),
+    if handoff
+        && matches!((&pane.kind, successor), (CardKind::Terminal(current), HostedSession::Terminal(next))
+            if crate::agent_execution::same_terminal_process(current, next))
+    {
+        return Ok(false);
+    }
+    let exact = match (&pane.kind, predecessor) {
+        (CardKind::Chat(current), HostedSession::Chat(source)) => {
+            crate::agent_execution::same_chat_process(current, source)
+        }
+        (CardKind::Terminal(current), HostedSession::Terminal(source)) => {
+            crate::agent_execution::same_terminal_process(current, source)
+                || (handoff
+                    && ended_terminal(current)
+                    && terminal_source(db, id)?.is_some_and(|(previous, ended)| {
+                        ended == *current
+                            && crate::agent_execution::same_terminal_process(&previous, source)
+                    }))
+        }
+        _ => false,
+    };
+    if !exact {
+        return if handoff {
+            Err("The agent's pane changed during its view switch".into())
+        } else {
+            Ok(false)
+        };
     }
     let rebound = crate::workspace_model::views::Pane {
-        kind: CardKind::Chat(next.clone()),
+        kind: match successor {
+            HostedSession::Chat(next) => CardKind::Chat(next.clone()),
+            HostedSession::Terminal(next) => CardKind::Terminal(next.clone()),
+        },
         ..pane.clone()
     };
     if store::resource_holder(db, &rebound)?.is_some() {
-        return Ok(false);
+        return if handoff {
+            Err("The replacement is already displayed in another pane".into())
+        } else {
+            Ok(false)
+        };
     }
+    update_terminal_source(db, id, &pane.kind, Some(&pane.kind), Some(&rebound.kind))?;
     *pane = rebound;
     view.revision = store::next_revision(db)?;
+    if handoff {
+        terminal_retention::sync_view_pins(db, &view.panes)?;
+    }
     store::store(db, &view)?;
     bindings::sync(db, &before, &view)?;
     Ok(true)
@@ -1481,7 +1578,7 @@ mod tests {
                 .apply(&ModelEdit::CreateChannel {
                     id,
                     repository: "/repo".into(),
-                    title: "view".into(),
+                    title: String::new(),
                     title_source: Default::default(),
                     checkout: None,
                 })
@@ -2812,6 +2909,52 @@ mod tests {
         r.apply(&removal).unwrap();
         seed(&mut r, a, vec![p]);
         assert!(read(&r.db, &Scope::Channel(a)).unwrap().panes.is_empty());
+    }
+    #[test]
+    fn retirement_fences_seeds_and_inserts_in_another_scope_after_restart() {
+        let (mut registry, directory, source, destination) = setup();
+        let closed = pane();
+        seed(&mut registry, source, vec![closed.clone()]);
+        let remove = edit(&mut registry, source, Change::Remove { id: closed.id });
+        registry.apply(&remove).unwrap();
+        drop(registry);
+
+        // The predecessor schema already holds the tombstone. Upgrading
+        // indexes it without changing its scope or losing the retirement.
+        let path = directory.path().join("model.sqlite3");
+        assert_eq!(schema::downgrade(&path, 35).unwrap(), Some(SCHEMA_VERSION));
+        let mut registry = Registry::at(&path).unwrap();
+        assert_eq!(registry.subscriber_snapshot().unwrap().1, vec![closed.id]);
+        seed(&mut registry, destination, vec![closed.clone()]);
+        let scope = Scope::Channel(destination);
+        let baseline = read(&registry.db, &scope).unwrap();
+        assert!(baseline.panes.is_empty());
+        for change in [
+            Change::Insert {
+                pane: closed.clone(),
+                before: None,
+            },
+            Change::InsertIfEmpty {
+                pane: closed.clone(),
+            },
+        ] {
+            let insert = edit(&mut registry, destination, change);
+            let applied = registry.apply(&insert).unwrap();
+            assert!(!applied.changed);
+            assert!(applied.effects.is_empty());
+            assert_eq!(read(&registry.db, &scope).unwrap(), baseline);
+        }
+        // Opening the same resource in a newly allocated pane is allowed.
+        let reopened = pane_with_kind(&closed);
+        let insert = edit(
+            &mut registry,
+            destination,
+            Change::InsertIfEmpty {
+                pane: reopened.clone(),
+            },
+        );
+        assert!(registry.apply(&insert).unwrap().changed);
+        assert_eq!(read(&registry.db, &scope).unwrap().panes, vec![reopened]);
     }
     #[test]
     fn transfer_is_atomic_unique_and_reversible() {

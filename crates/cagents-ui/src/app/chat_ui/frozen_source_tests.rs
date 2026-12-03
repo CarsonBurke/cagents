@@ -2,18 +2,13 @@
 //! Keep one already-presented window, without retaining the old client body,
 //! raw logical-message owners or read subscriptions. Hidden rendering is warm
 //! only within the ordinary cache budget; cooling keeps the frozen source.
+use super::tests::chat_runtime as runtime;
 use super::*;
+use crate::app::chat_ui::test_support::said;
 
 const THREAD: &str = "6f1f6f1e-4a4b-4c4d-8e8f-909192939495";
 const DRAFT: &str = "Keep this unsent draft.";
 const REFUSAL: &str = "The exact saved conversation could not be resumed";
-
-fn runtime(app: &Cagents, card: CardId) -> &Runtime {
-    match app.cards.get(&card) {
-        Some(CardRuntime::Chat(runtime)) => runtime,
-        _ => panic!("the conversation must keep its runtime"),
-    }
-}
 
 fn source(
     partial: bool,
@@ -135,9 +130,11 @@ fn in_place_resume_keeps_one_frozen_projection_without_old_source_owners() {
                     );
                 }
                 let state = app.chat_runtime_mut(target).unwrap();
-                state.history = vec!["inactive recall body".repeat(4096)];
-                state.history_images = vec![vec![Attachment::file("inactive-history-image.png")]];
-                state.history_cursor = None;
+                state.history = Default::default();
+                state.remember_with_attachments(
+                    "inactive recall body".repeat(4096),
+                    vec![Attachment::file("inactive-history-image.png")],
+                );
                 // Exercise repeated hiding even when presentation caches are
                 // already empty; logical-only owners must be released too.
                 for _ in 0..3 {
@@ -151,8 +148,7 @@ fn in_place_resume_keeps_one_frozen_projection_without_old_source_owners() {
                     assert!(state.child_cache.is_empty());
                     assert!(state.selection_document.borrow().is_empty());
                     assert!(state.failure_ui.incidents.is_empty());
-                    assert!(state.history.is_empty());
-                    assert!(state.history_images.is_empty());
+                    assert!(state.history.entries().is_empty());
                     assert_eq!(state.snapshot.items, frozen.items);
                     assert_eq!(state.snapshot.error, frozen.error);
                     assert_eq!(format!("{:?}", state.source_clock), clock);
@@ -275,8 +271,11 @@ fn a_frozen_window_preserves_active_recall_until_the_draft_is_restored() {
     drop(app.start_chat(card, session, chat::Intent::Resume, None, false));
     let state = app.chat_runtime_mut(target).unwrap();
     state.set_visible(false).unwrap();
-    assert_eq!(state.history, ["Previously accepted prompt"]);
-    assert_eq!(state.history_images.len(), 1);
+    assert_eq!(state.history.texts(), ["Previously accepted prompt"]);
+    assert_eq!(
+        state.history.entries()[0].attachments,
+        [Attachment::file("recalled-note.txt")],
+    );
     state.set_visible(true).unwrap();
     state.recall(false);
     assert_eq!(state.composer.text(), DRAFT);
@@ -284,8 +283,7 @@ fn a_frozen_window_preserves_active_recall_until_the_draft_is_restored() {
     state.set_visible(false).unwrap();
     assert!(state.warm_stamp().is_some());
     state.cool();
-    assert!(state.history.is_empty());
-    assert!(state.history_images.is_empty());
+    assert!(state.history.entries().is_empty());
 }
 
 /// Apply the real app budget after each newer hide, as channel switches do.
@@ -306,17 +304,11 @@ fn hide_newer_chats_and_trim(app: &mut Cagents) {
         let snapshot = Snapshot {
             generation: 1,
             ready: true,
-            items: vec![Arc::new(chat::Item {
-                id: format!("newer-{index}"),
-                role: chat::Role::Assistant,
-                content: ItemContent::Text {
-                    text: "A newer ordinary warm conversation.".into(),
-                    thinking: false,
-                    phase: chat::Phase::Final,
-                },
-                at: None,
-                started_at: None,
-            })],
+            items: vec![Arc::new(said(
+                &format!("newer-{index}"),
+                chat::Role::Assistant,
+                "A newer ordinary warm conversation.",
+            ))],
             ..Snapshot::default()
         };
         let handle = Arc::new(ClientHandle::fixture(session.clone(), snapshot));
@@ -376,8 +368,11 @@ fn the_warm_budget_cools_frozen_resume_rendering_without_losing_the_source() {
             drop(app.start_chat(card, session, chat::Intent::Resume, None, false));
             let attempt = tests::chat_runtime_attempt(&app, card);
             let state = app.chat_runtime_mut(target).unwrap();
-            state.history = vec!["inactive recall".repeat(4096)];
-            state.history_images = vec![vec![Attachment::file("old-history-image.png")]];
+            state.history = Default::default();
+            state.remember_with_attachments(
+                "inactive recall".repeat(4096),
+                vec![Attachment::file("old-history-image.png")],
+            );
             // Hide the workspace as a covering surface does.
             app.set_workspace_surfaces_visible(false);
             let state = app.chat_runtime_mut(target).unwrap();
@@ -394,17 +389,11 @@ fn the_warm_budget_cools_frozen_resume_rendering_without_losing_the_source() {
                 ready: true,
                 exited: true,
                 session_id: Some(THREAD.into()),
-                items: vec![Arc::new(chat::Item {
-                    id: "answer".into(),
-                    role: chat::Role::Assistant,
-                    content: ItemContent::Text {
-                        text: "A late old-source body must not be retained.".into(),
-                        thinking: false,
-                        phase: chat::Phase::Final,
-                    },
-                    at: None,
-                    started_at: None,
-                })],
+                items: vec![Arc::new(said(
+                    "answer",
+                    chat::Role::Assistant,
+                    "A late old-source body must not be retained.",
+                ))],
                 ..Snapshot::default()
             });
             state.refresh();
@@ -421,8 +410,7 @@ fn the_warm_budget_cools_frozen_resume_rendering_without_losing_the_source() {
             assert!(state.child_cache.is_empty());
             assert!(state.selection_document.borrow().is_empty());
             assert!(state.failure_ui.incidents.is_empty());
-            assert!(state.history.is_empty());
-            assert!(state.history_images.is_empty());
+            assert!(state.history.entries().is_empty());
             assert_frozen_window(state, &frozen, &clock, &old);
 
             tests::answer_start(
@@ -713,17 +701,11 @@ fn an_ordinary_cold_hidden_chat_reveals_its_dead_clients_final_publication() {
     )
     .unwrap();
     session.launch.session_id = Some(THREAD.into());
-    let item = Arc::new(chat::Item {
-        id: "ordinary-final-answer".into(),
-        role: chat::Role::Assistant,
-        content: ItemContent::Text {
-            text: "The final answer arrived while this ordinary card was hidden.".into(),
-            thinking: false,
-            phase: chat::Phase::Final,
-        },
-        at: None,
-        started_at: None,
-    });
+    let item = Arc::new(said(
+        "ordinary-final-answer",
+        chat::Role::Assistant,
+        "The final answer arrived while this ordinary card was hidden.",
+    ));
     let final_item = Arc::downgrade(&item);
     let handle = Arc::new(ClientHandle::fixture(
         session.clone(),

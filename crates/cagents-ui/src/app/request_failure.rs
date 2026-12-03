@@ -11,6 +11,9 @@ pub(super) enum Activity {
     ViewLifecycle,
     ViewWork,
     PinWork,
+    /// Taking over or returning an agent's browser page, or opening its
+    /// page's popup beside it.
+    ControlBrowser,
 }
 
 impl Activity {
@@ -43,6 +46,7 @@ impl Activity {
             Self::ViewLifecycle => "view this automation's history",
             Self::ViewWork => "view Work",
             Self::PinWork => "change Work",
+            Self::ControlBrowser => "hand over browser pages",
         }
     }
 
@@ -100,7 +104,8 @@ impl Failure {
             let message = match activity {
                 Activity::ViewAutomations
                 | Activity::ChangeAutomations
-                | Activity::ViewLifecycle => error.reason(),
+                | Activity::ViewLifecycle
+                | Activity::ControlBrowser => error.reason(),
                 _ => error.to_string(),
             };
             Self {

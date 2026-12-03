@@ -63,7 +63,7 @@ pub fn search<'a, Message: Clone + 'static>(
 /// grows to fit its trailing icon, so attaching it made a search field jump
 /// in height on the first keystroke. This one fits inside the line box.
 pub fn clear<'a, Message: Clone + 'a>(on_clear: Message) -> Element<'a, Message> {
-    widget::button::custom(
+    let control = widget::button::custom(
         widget::container(widget::icon(Icon::Clear.handle()).size(design::COMPACT_ICON_SIZE))
             .class(design::transparent())
             .center(Length::Fill),
@@ -73,8 +73,8 @@ pub fn clear<'a, Message: Clone + 'a>(on_clear: Message) -> Element<'a, Message>
     .width(LINE_HEIGHT)
     .height(LINE_HEIGHT)
     .padding(0)
-    .on_press(on_clear)
-    .into()
+    .on_press(on_clear);
+    crate::interaction::tooltip(control, "Clear")
 }
 
 /// A choice among a few named options, at the shell's type size.

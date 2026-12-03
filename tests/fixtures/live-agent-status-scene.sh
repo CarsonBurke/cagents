@@ -7,6 +7,9 @@
 # CAGENTS_EVIDENCE_NARROW_WIDTH=900 to capture ordinary states at both widths
 # within one session. Tooltip captures stay at the initial wide width.
 set -euo pipefail
+. "$(dirname -- "$(readlink -f -- "${BASH_SOURCE[0]}")")/lib/fixture-home.sh"
+require_fixture_home HOME "${CAGENTS_EVIDENCE_TASK:+$CAGENTS_EVIDENCE_TASK/fixture/home}"
+require_fixture_home CLAUDE_CONFIG_DIR "$CAGENTS_EVIDENCE_TASK/fixture/home/.claude"
 here=$(cd "$(dirname "$0")" && pwd)
 ne=${CAGENTS_EVIDENCE_COMMAND:-$here/../../scripts/native-evidence}
 : "${CAGENTS_EVIDENCE_TASK:?name the native-evidence task}"
@@ -91,7 +94,7 @@ search=$(locate 'titles')
 "$ne" drive key Return
 "$ne" drive wait 'archived' --timeout 30
 # Keep the task focused on the transcript at both viewport widths.
-"$ne" drive key ctrl+shift+i
+"$ne" drive key alt+i
 sleep 2
 # The loaded history is part of the evidence, before a new prompt confirms
 # the live phase. An unknown historical run must not look live forever.

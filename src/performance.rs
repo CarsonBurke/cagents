@@ -101,12 +101,13 @@ impl NoopRecorder {
 pub type InteractionLatency = NoopRecorder;
 #[cfg(feature = "latency-harness")]
 pub use recording::Recorder as InteractionLatency;
-// Workloads that are not the UI fixture - the terminal scroll workload in
-// `terminal::worker` - drive the recorder directly from a test build.
-#[cfg(any(feature = "latency-harness", test))]
+// Workloads that are not the UI fixture - the terminal worker's scroll
+// workload - drive the recorder directly from a test build; `test-support`
+// gives that build to tests outside this crate.
+#[cfg(any(feature = "latency-harness", test, feature = "test-support"))]
 pub use recording::{Outcome, Recorder, Sample};
 
-#[cfg(any(feature = "latency-harness", test))]
+#[cfg(any(feature = "latency-harness", test, feature = "test-support"))]
 mod recording {
     use super::*;
     use std::collections::VecDeque;

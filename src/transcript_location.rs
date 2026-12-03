@@ -123,11 +123,7 @@ fn open_in(
 }
 
 #[cfg(feature = "host")]
-pub(crate) fn capture(
-    terminal: TerminalId,
-    path: &Path,
-    writer: &File,
-) -> Option<ValidatedTranscript> {
+pub fn capture(terminal: TerminalId, path: &Path, writer: &File) -> Option<ValidatedTranscript> {
     capture_in(&root().ok()?, terminal, path, writer)
 }
 
@@ -195,7 +191,7 @@ fn open_with_receipt(
 
 impl ValidatedTranscript {
     #[cfg(any(feature = "host", test))]
-    pub(crate) fn receipt(&self) -> TranscriptLocationReceipt {
+    pub fn receipt(&self) -> TranscriptLocationReceipt {
         self.receipt
     }
     #[cfg(feature = "ui")]

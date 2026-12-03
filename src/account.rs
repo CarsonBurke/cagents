@@ -35,6 +35,7 @@ pub mod home;
 pub mod info;
 #[cfg(any(feature = "ui", feature = "host"))]
 pub mod login;
+pub mod observations;
 pub mod omp;
 pub mod preferences;
 pub mod resets;
@@ -74,8 +75,8 @@ fn fraction(value: f64) -> f32 {
 /// home cagents selected for the launch cagents was started from, which is
 /// that account's and never the system's (see [`inherited_selections`]). It
 /// is never moved or rewritten. A managed home is a directory cagents created for a
-/// further login of the same provider; the CLI is pointed at it through the
-/// same variable, so two accounts never share a credential store.
+/// further login of the same provider. The CLI selects it through its own
+/// home variable or option.
 ///
 /// A managed home is named by the key cagents gave it, and its path is kept
 /// beside the key only so nothing has to recompute it: the key alone decides
@@ -238,8 +239,6 @@ pub fn home_variable(provider: Provider) -> Option<&'static str> {
     match provider {
         Provider::Claude => Some("CLAUDE_CONFIG_DIR"),
         Provider::Codex => Some("CODEX_HOME"),
-        // None of these has a home variable of its own: cagents uses only
-        // their system account.
         Provider::Omp | Provider::Antigravity | Provider::Muse => None,
     }
 }
@@ -247,7 +246,34 @@ pub fn home_variable(provider: Provider) -> Option<&'static str> {
 /// Whether a provider reports its accounts' usage limits. One that does not
 /// has limits all the same; cagents just cannot show them.
 pub fn reports_usage_limits(provider: Provider) -> bool {
-    !matches!(provider, Provider::Antigravity | Provider::Muse)
+    provider != Provider::Muse
+}
+
+/// Whether every signed-in account of a provider that reports its limits
+/// has some, so an answer without any means they could not be read rather
+/// than that there are none. Antigravity gives each pool of its models an
+/// allowance; a Claude or Codex login can have none to report.
+pub fn limits_expected(provider: Provider) -> bool {
+    provider == Provider::Antigravity
+}
+
+/// The pool of models an Antigravity window's allowance belongs to, such as
+/// "Gemini Models": its label is the pool's name, then the window's.
+pub fn model_pool(window: &UsageWindow) -> Option<&str> {
+    window
+        .key
+        .starts_with("agy:")
+        .then(|| window.label.rsplit_once(" · ").map(|(pool, _)| pool))
+        .flatten()
+}
+
+/// `window`'s own name within its model pool, such as "5-hour", or its
+/// whole label for a window that belongs to no pool.
+pub fn window_name(window: &UsageWindow) -> &str {
+    model_pool(window)
+        .and_then(|pool| window.label.strip_prefix(pool))
+        .and_then(|rest| rest.strip_prefix(" · "))
+        .unwrap_or(&window.label)
 }
 
 /// Documented process credentials and provider selectors that outrank a CLI's
@@ -279,9 +305,14 @@ pub fn credential_overrides(provider: Provider) -> &'static [&'static str] {
             "OPENAI_IDENTITY_TOKEN_FILE",
             "OPENAI_WORKLOAD_IDENTITY_CONTEXT",
         ],
-        // Only their system account exists, so no credential outranks one
-        // cagents selected.
-        Provider::Omp | Provider::Antigravity | Provider::Muse => &[],
+        Provider::Antigravity => &[
+            "GEMINI_API_KEY",
+            "GOOGLE_API_KEY",
+            "GOOGLE_APPLICATION_CREDENTIALS",
+            "GOOGLE_CLOUD_PROJECT",
+            "GOOGLE_CLOUD_LOCATION",
+        ],
+        Provider::Omp | Provider::Muse => &[],
     }
 }
 
@@ -330,23 +361,31 @@ pub fn pin_credential_storage(
     }
 }
 
-/// Whether two environments a process was or would be started with differ
-/// only in [`credential_storage`] variables. Every process cagents starts
-/// has its provider's pinned, and a terminal every provider's, so one a
-/// daemon started before cagents pinned them resumes the same as one
-/// started since.
-pub fn same_but_credential_storage(
+/// Whether two environments a process was or would be started with run it
+/// with the same settings, telling apart neither [`credential_storage`] nor
+/// the graphical session's variables.
+///
+/// Every process cagents starts has its provider's credential storage pinned,
+/// and a terminal every provider's, so one a daemon started before cagents
+/// pinned them resumes the same as one started since. The display, desktop
+/// and agent variables ([`crate::instance::GRAPHICAL_SESSION_VARIABLES`])
+/// belong to the login a process runs in, not to its account or
+/// configuration: a successor takes the login current when it starts.
+pub fn same_execution_settings(
     left: &std::collections::BTreeMap<String, String>,
     right: &std::collections::BTreeMap<String, String>,
 ) -> bool {
-    let pinned = |environment: &std::collections::BTreeMap<String, String>| {
+    let settings = |environment: &std::collections::BTreeMap<String, String>| {
         let mut environment = environment.clone();
+        environment.retain(|name, _| {
+            !crate::instance::GRAPHICAL_SESSION_VARIABLES.contains(&name.as_str())
+        });
         for (name, value) in all_credential_storage() {
             environment.insert(name.to_owned(), value.to_owned());
         }
         environment
     };
-    pinned(left) == pinned(right)
+    settings(left) == settings(right)
 }
 
 /// Recognize only the canonical home namespace owned by this installation.
@@ -517,17 +556,27 @@ pub fn launch_credential_overrides(
     recipe: &crate::model::LaunchRecipe,
 ) -> std::collections::BTreeSet<String> {
     let mut names = recipe.unset_environment.clone();
+    if Provider::from_program(&recipe.program) == Some(Provider::Antigravity)
+        && crate::agent::antigravity::selected_home(&recipe.arguments)
+            .is_ok_and(|home| home.is_some())
+    {
+        names.extend(
+            credential_overrides(Provider::Antigravity)
+                .iter()
+                .map(|name| (*name).into()),
+        );
+    }
     if let Some(dirs) = crate::instance::project_dirs() {
         let root = dirs.data_dir().join("accounts");
         for provider in Account::PROVIDERS {
-            if recipe
-                .environment
-                .get(home_variable(provider).unwrap())
-                .is_some_and(|home| {
-                    managed_home_identity(&root, Path::new(home))
-                        .is_some_and(|(owner, _)| owner == provider)
-                })
-            {
+            // Antigravity's home is an argument, handled above.
+            let Some(variable) = home_variable(provider) else {
+                continue;
+            };
+            if recipe.environment.get(variable).is_some_and(|home| {
+                managed_home_identity(&root, Path::new(home))
+                    .is_some_and(|(owner, _)| owner == provider)
+            }) {
                 names.extend(
                     credential_overrides(provider)
                         .iter()
@@ -588,7 +637,7 @@ impl Account {
     /// The system accounts, which every installation reports on whether or
     /// not it added any account of its own. Omp brokers its own accounts,
     /// which are found in its usage record rather than listed here.
-    /// Antigravity and Muse have only their system sign-ins.
+    /// Muse has only its system sign-in.
     pub fn system_accounts() -> [Self; 4] {
         [
             Self::system(Provider::Claude),
@@ -598,9 +647,10 @@ impl Account {
         ]
     }
 
-    /// The providers cagents can add accounts for, in the order they are
-    /// listed.
-    pub const PROVIDERS: [Provider; 2] = [Provider::Claude, Provider::Codex];
+    /// The providers with additional sign-ins, each in a home of its own:
+    /// Claude and Codex name theirs in an environment variable, Antigravity
+    /// on its command line (`--gemini_dir`).
+    pub const PROVIDERS: [Provider; 3] = [Provider::Claude, Provider::Codex, Provider::Antigravity];
 
     /// The providers whose usage is reported, in the order they are listed.
     pub const REPORTED: [Provider; 5] = [
@@ -637,6 +687,15 @@ impl Account {
 
     pub fn is_linked(&self) -> bool {
         matches!(self.home, AccountHome::Linked { .. })
+    }
+
+    /// Whether cagents can stop listing this account while keeping its home.
+    /// A linked home can always be forgotten; of the managed ones, only an
+    /// Antigravity home, which the registry releases and leaves in place.
+    pub fn can_forget(&self) -> bool {
+        self.is_linked()
+            || (self.provider == Provider::Antigravity
+                && matches!(self.home, AccountHome::Managed { .. }))
     }
 
     pub fn is_system(&self) -> bool {
@@ -720,8 +779,8 @@ impl Account {
     }
 
     /// The home a conversation, terminal or sign-in on this account exports
-    /// through its provider's home variable, or `None` when it exports none
-    /// and the CLI resolves its own default.
+    /// through its provider's home variable or option, or `None` when the
+    /// CLI should resolve its own default.
     ///
     /// A managed, linked or selected device's home is always exported, as is
     /// the system account's when cagents itself was started with one, unless
@@ -740,6 +799,9 @@ impl Account {
 
     /// [`Self::launch_home`] against `environment`.
     pub fn launch_home_in(&self, environment: &dyn Fn(&str) -> Option<String>) -> Option<PathBuf> {
+        if self.provider == Provider::Antigravity && self.is_system() {
+            return None;
+        }
         let home = self.home_directory(environment)?;
         if !matches!(self.home, AccountHome::System) || self.provider != Provider::Claude {
             return Some(home);
@@ -751,7 +813,8 @@ impl Account {
     }
 
     /// Binds `recipe`'s provider home to this account, replacing whatever
-    /// binding it had: exports [`Self::launch_home`], or, where that is
+    /// binding it had. Antigravity uses an argument and leaves the process
+    /// home alone. For environment-based bindings, exports [`Self::launch_home`], or, where that is
     /// `None` for the system Claude login, unsets the variable, so the CLI
     /// resolves its default as the reader's own `claude` and this account's
     /// probe do, whatever the process that spawns it inherited. A daemon
@@ -768,6 +831,13 @@ impl Account {
         recipe: &mut crate::model::LaunchRecipe,
         environment: &dyn Fn(&str) -> Option<String>,
     ) -> Result<(), String> {
+        if self.provider == Provider::Antigravity {
+            return crate::agent::antigravity::bind_home(
+                &mut recipe.arguments,
+                self.launch_home_in(environment).as_deref(),
+            )
+            .map_err(str::to_owned);
+        }
         let Some(variable) = home_variable(self.provider) else {
             return Ok(());
         };
@@ -1007,7 +1077,7 @@ pub enum WindowKind {
     Session,
     /// A weekly allowance shared by everything the account does.
     Weekly,
-    /// A weekly allowance for one model or surface.
+    /// An allowance for one model, model pool or surface.
     Scoped,
     /// A limit the provider reported under a name cagents does not know. It
     /// is still shown, under the provider's own words, rather than dropped.
@@ -1192,6 +1262,9 @@ pub struct UsageSnapshot {
     pub source: UsageSource,
     /// The plan the usage response named, where it named one.
     pub plan: Option<String>,
+    /// When Codex named this plan, independently of its usage figures.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub codex_plan_observed_at: Option<u64>,
     /// The provider's literal display name, kept separate from legacy labels.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub plan_display_name: Option<String>,
@@ -1218,6 +1291,7 @@ impl UsageSnapshot {
             observed_at,
             source: UsageSource::Probe,
             plan: None,
+            codex_plan_observed_at: None,
             plan_display_name: None,
             rate_limit_tier: None,
             detail: Some(detail.into()),
@@ -1300,35 +1374,45 @@ impl LiveReport {
 
     /// Folds the figures this report carries into `current`, the reading the
     /// account already has from a probe or the cache, observed at
-    /// `observed_at`, and says whether it took them.
+    /// `observed_at`, and says whether it took any usage figures.
     ///
-    /// A report only refines a reading: it carries the windows the CLI
-    /// happened to stream, not the plan, the credits or every model's window,
-    /// so an account without one waits for its probe. A report older than
-    /// `current` is dropped rather than rewinding a newer reading, unless
-    /// `current` is stamped further ahead of `now` than a clock can drift - a
-    /// stamp from before the clock was set back. A login report carries no
-    /// figures and is never taken.
+    /// An account without a reading waits for its probe. Within a reading,
+    /// newer figures take precedence unless the clock was set back. Codex
+    /// plans are ordered separately from usage figures.
     pub fn apply(self, current: &mut UsageSnapshot, observed_at: u64, now: u64) -> bool {
-        if current.observed_at > observed_at
-            && current.observed_at <= now.saturating_add(schedule::CLOCK_SLACK)
-        {
-            return false;
-        }
+        self.apply_with_inventory(current, observed_at, now, None)
+    }
+
+    /// When the last complete inventory is known, let Claude's tracked
+    /// reset windows advance independently of unrelated live account figures.
+    pub fn apply_with_inventory(
+        self,
+        current: &mut UsageSnapshot,
+        observed_at: u64,
+        now: u64,
+        inventory_observed_at: Option<u64>,
+    ) -> bool {
         match self {
-            Self::Claude(update) => {
-                if claude::merge_live(current, update, observed_at) {
-                    current.observed_at = observed_at;
+            Self::Claude(mut update) => {
+                let inventory_at = inventory_observed_at
+                    .filter(|at| *at != 0)
+                    .unwrap_or(current.observed_at);
+                let keep_account_status =
+                    update.discard_older_evidence(current, inventory_at, observed_at, now);
+                if update.windows.is_empty() && update.status.is_none() {
+                    return false;
                 }
-            }
-            Self::CodexLimits(update) => {
-                if codex::merge_update(current, update, observed_at) {
+                let previous_status = current.status;
+                if claude::merge_live_at(current, update, observed_at, now) {
                     current.observed_at = observed_at;
+                } else if keep_account_status {
+                    current.status = previous_status;
                 }
+                true
             }
-            Self::CodexLogin(_) => return false,
+            Self::CodexLimits(update) => codex::merge_update(current, update, observed_at, now),
+            Self::CodexLogin(_) => false,
         }
-        true
     }
 }
 
@@ -1351,7 +1435,7 @@ pub fn tightest<'a>(windows: impl IntoIterator<Item = &'a UsageWindow>) -> Optio
 /// The status a set of windows describes.
 ///
 /// Only a window the whole account depends on makes it Limited: one model's
-/// weekly allowance running out leaves every other model usable, which is a
+/// allowance running out leaves other models usable, which is a
 /// warning about that model rather than an account that cannot work.
 pub fn status_for(
     windows: &[UsageWindow],
@@ -1565,18 +1649,36 @@ mod tests {
         let mut pinned = recorded.clone();
         pin_credential_storage(Provider::Antigravity, &mut pinned, &mut Default::default());
         assert_ne!(pinned, recorded);
-        assert!(same_but_credential_storage(&recorded, &pinned));
+        assert!(same_execution_settings(&recorded, &pinned));
         // A recipe that turned it off is overruled, so it resumes pinned too.
         let mut refused = recorded.clone();
         refused.insert(
             crate::agent::antigravity::FILE_TOKEN_STORAGE.into(),
             "0".into(),
         );
-        assert!(same_but_credential_storage(&refused, &pinned));
+        assert!(same_execution_settings(&refused, &pinned));
         // Anything else still counts.
         let mut changed = pinned.clone();
         changed.insert("AGY_SETTING".into(), "other".into());
-        assert!(!same_but_credential_storage(&recorded, &changed));
+        assert!(!same_execution_settings(&recorded, &changed));
+    }
+
+    #[test]
+    fn a_successor_takes_the_login_current_when_it_starts() {
+        let recorded: std::collections::BTreeMap<String, String> = [
+            ("AGY_SETTING".to_owned(), "chosen".to_owned()),
+            ("XDG_SESSION_TYPE".to_owned(), "wayland".to_owned()),
+            (
+                "NIRI_SOCKET".to_owned(),
+                "/run/user/1000/niri.1.sock".to_owned(),
+            ),
+        ]
+        .into();
+        // A daemon started at boot has no session; a later login another socket.
+        let mut restored = recorded.clone();
+        restored.remove("XDG_SESSION_TYPE");
+        restored.insert("NIRI_SOCKET".into(), "/run/user/1000/niri.2.sock".into());
+        assert!(same_execution_settings(&recorded, &restored));
     }
 
     #[test]
@@ -1693,6 +1795,7 @@ mod tests {
             observed_at: 0,
             source: UsageSource::Probe,
             plan: None,
+            codex_plan_observed_at: None,
             plan_display_name: None,
             rate_limit_tier: None,
             detail: None,
@@ -1782,6 +1885,23 @@ mod tests {
     }
 
     #[test]
+    fn an_antigravity_window_names_its_model_pool() {
+        let mut pooled = window("agy:Gemini Models:gemini-5h", WindowKind::Scoped, 0.2, None);
+        pooled.label = "Gemini Models · 5-hour".into();
+        assert_eq!(model_pool(&pooled), Some("Gemini Models"));
+        assert_eq!(window_name(&pooled), "5-hour");
+        // Claude's model allowances name their period first, and no pool.
+        let mut fable = window("weekly_scoped:fable", WindowKind::Scoped, 0.2, None);
+        fable.label = "Weekly · Fable".into();
+        assert_eq!(model_pool(&fable), None);
+        assert_eq!(window_name(&fable), "Weekly · Fable");
+        assert!(reports_usage_limits(Provider::Antigravity));
+        assert!(!reports_usage_limits(Provider::Muse));
+        assert!(limits_expected(Provider::Antigravity));
+        assert!(!limits_expected(Provider::Claude));
+    }
+
+    #[test]
     fn system_homes_resolve_like_the_clis_resolve_them() {
         let environment = |pairs: &'static [(&'static str, &'static str)]| {
             move |name: &str| {
@@ -1816,11 +1936,10 @@ mod tests {
             antigravity.home_directory(&environment(&[("HOME", "/home/a")])),
             Some(PathBuf::from("/home/a/.gemini"))
         );
-        // Its launches resolve that home on their own; with no variable to
-        // export, binding a recipe to it leaves the recipe unchanged.
+        // Its system launches resolve that home without a selector.
         assert_eq!(
             antigravity.launch_home_in(&environment(&[("HOME", "/home/a")])),
-            Some(PathBuf::from("/home/a/.gemini"))
+            None
         );
         // Muse keeps its login in its XDG configuration, which it too
         // resolves on its own.
@@ -2412,6 +2531,7 @@ mod tests {
             observed_at,
             source: UsageSource::Probe,
             plan: Some("max".into()),
+            codex_plan_observed_at: None,
             plan_display_name: None,
             rate_limit_tier: None,
             detail: None,

@@ -1,31 +1,37 @@
 use std::{
     io::{self, Read},
     net::Shutdown,
-    os::unix::net::UnixStream,
+    os::{fd::AsRawFd, unix::net::UnixStream},
     sync::{Arc, TryLockError},
     thread,
     time::{Duration, Instant},
 };
 
 use crate::{
-    model::HostSessionProof,
+    model::{HostSessionProof, TerminalId},
     terminal_ipc::{
         ClientEnvelope, ClientRequest, FrameCodec, FrameError, LIST_PAGE_BYTES,
         MAX_CLIENT_FRAME_BYTES, MAX_FRAME_BYTES, MAX_INPUT_BYTES, MAX_RESUME_TERMINALS,
         PROTOCOL_VERSION, ProtocolError, ProtocolErrorCode, ResumeCursor, SHUTDOWN_VERSION,
-        ServerEnvelope, ServerMessage, ServerResponse, ShutdownOperation, ShutdownOutcome,
-        TerminalDescriptor, TerminalScroll, TerminalSnapshot, TerminalVisibility,
-        WireTerminalEvent, is_cli_peer, older_client, read_frame_with_limit, validate_proof,
+        ServerEnvelope, ServerEnvelopeRef, ServerMessage, ServerResponse, ShutdownOperation,
+        ShutdownOutcome, TerminalDescriptor, TerminalScroll, TerminalSnapshot, TerminalVisibility,
+        WireTerminalEvent, read_frame_with_limit, validate_proof,
     },
 };
 
 use super::{
-    control_gate::{self, ControlGate, Exclusive, Shared},
+    control_gate::{self, ControlGate, Exclusive, Shared, WaitFailure},
     delivery::DeliveryQueue,
-    state::{ClientId, SharedHost, send_error, spawn_terminal},
+    state::{ClientId, HostState, SharedHost, send_error, spawn_terminal},
 };
 
+pub(super) mod older_clients;
+use older_clients::{is_cli_peer, older_client};
+
 mod project_sessions;
+#[cfg(any(test, feature = "development"))]
+mod reply_fixture;
+mod terminal_retained_close;
 
 #[cfg(test)]
 mod automation_authority_tests;
@@ -105,38 +111,61 @@ impl Drop for Registration {
     }
 }
 
-/// Keep an actual terminal or native chat Close's result queueable until its handler has
-/// removed custody and serve_with has enqueued the correlated reply. This is
-/// not a remote ACK: existing close_after_drain settles the actual writer.
-struct CheckedCloseReply {
+/// Keep a startup or checked Close reply queueable until its handler
+/// returns and the connection enqueues the result. The normal delivery drain
+/// finishes the writer before the daemon exits.
+struct CustodyReply {
     host: SharedHost,
     client_id: ClientId,
 }
-impl CheckedCloseReply {
+impl CustodyReply {
     fn new(host: &SharedHost, client_id: ClientId) -> Result<Self, ProtocolError> {
         host.lock()
             .unwrap_or_else(|p| p.into_inner())
-            .begin_checked_close_reply(client_id)?;
+            .begin_custody_reply(client_id)?;
         Ok(Self {
             host: Arc::clone(host),
             client_id,
         })
     }
 }
-impl Drop for CheckedCloseReply {
+impl Drop for CustodyReply {
     fn drop(&mut self) {
         self.host
             .lock()
             .unwrap_or_else(|p| p.into_inner())
-            .finish_checked_close_reply(self.client_id);
+            .finish_custody_reply(self.client_id);
     }
 }
 
-type RequestHandler<R> =
-    fn(&SharedHost, ClientId, ClientRequest) -> Result<RequestOutcome<R>, ProtocolError>;
+enum WireFailure {
+    Refused(ProtocolError),
+    Abandoned,
+}
+
+impl From<ProtocolError> for WireFailure {
+    fn from(error: ProtocolError) -> Self {
+        Self::Refused(error)
+    }
+}
+
+impl WireFailure {
+    fn reply(self) -> ProtocolError {
+        match self {
+            Self::Refused(error) => error,
+            Self::Abandoned => ProtocolError::new(
+                ProtocolErrorCode::NotAdmitted,
+                "The client withdrew the request while it was waiting for the daemon",
+                false,
+            ),
+        }
+    }
+}
 
 pub(crate) fn serve(stream: UnixStream, client_id: ClientId, host: SharedHost) {
-    serve_with(stream, client_id, host, process_wire_request);
+    serve_connection(stream, client_id, host, |host, client, request, stream| {
+        process_wire_request(host, client, request, Some(stream))
+    });
 }
 
 /// Lifecycle parks without a timer, so a request that removes a retention
@@ -149,6 +178,9 @@ fn may_release_retention(request: &ClientRequest) -> bool {
         request,
         ClientRequest::List
             | ClientRequest::ListPage { .. }
+            | ClientRequest::ReadTerminalLineage { .. }
+            | ClientRequest::ReserveTerminalIds
+            | ClientRequest::Browser(crate::browser_agent::Request::List)
             | ClientRequest::ListResidentTerminals
             | ClientRequest::Input { .. }
             | ClientRequest::Key { .. }
@@ -170,8 +202,12 @@ fn may_release_retention(request: &ClientRequest) -> bool {
             | ClientRequest::ChatRead { .. }
             | ClientRequest::ChatAcknowledge { .. }
             | ClientRequest::ChatList
+            | ClientRequest::ReadChatClose { .. }
+            | ClientRequest::ChatListPage { .. }
+            | ClientRequest::VerifyChatTerminalHandoff { .. }
             | ClientRequest::ChatReadExitedQueuePage { .. }
             | ClientRequest::ChatReadExitedQueue { .. }
+            | ClientRequest::ChatReadRetiredQueueAttestation { .. }
             | ClientRequest::ReadWorkspaceModel
             | ClientRequest::ReadWorkspaceView { .. }
             | ClientRequest::ReadWorkspaceSnapshot
@@ -180,6 +216,8 @@ fn may_release_retention(request: &ClientRequest) -> bool {
             | ClientRequest::ReadCapturedTerminalRemovalBasis { .. }
             | ClientRequest::ReadNotifications
             | ClientRequest::WatchMobile { .. }
+            | ClientRequest::RegisterMobileBridge(_)
+            | ClientRequest::ReadMobileBridges { .. }
             | ClientRequest::WatchDeviceStats
             | ClientRequest::ProviderStatus
     )
@@ -192,11 +230,75 @@ fn peer_runs_cli(pid: u32) -> bool {
         .is_ok_and(|(executable, command_line)| is_cli_peer(&executable, &command_line))
 }
 
+#[cfg(test)]
 fn serve_with<R: Into<crate::terminal_ipc::PreparedResponse>>(
     stream: UnixStream,
     client_id: ClientId,
     host: SharedHost,
-    handle: RequestHandler<R>,
+    handle: fn(&SharedHost, ClientId, ClientRequest) -> Result<RequestOutcome<R>, ProtocolError>,
+) {
+    serve_connection(stream, client_id, host, |host, client, request, _| {
+        handle(host, client, request).map_err(WireFailure::from)
+    });
+}
+
+fn serve_connection<R: Into<crate::terminal_ipc::PreparedResponse>>(
+    stream: UnixStream,
+    client_id: ClientId,
+    host: SharedHost,
+    handle: impl Fn(
+        &SharedHost,
+        ClientId,
+        ClientRequest,
+        &UnixStream,
+    ) -> Result<RequestOutcome<R>, WireFailure>,
+) {
+    serve_connection_inner(
+        stream,
+        client_id,
+        host,
+        handle,
+        #[cfg(test)]
+        |_| false,
+    );
+}
+
+/// Serve a stream owned by an in-process unit test's private fixture. The
+/// kernel peer must be the test process itself to act as the synthetic user.
+#[cfg(test)]
+pub(super) fn serve_fixture_user(stream: UnixStream, client_id: ClientId, host: SharedHost) {
+    serve_with_fixture_user(stream, client_id, host, |peer| {
+        peer.pid == std::process::id()
+    });
+}
+
+#[cfg(test)]
+pub(super) fn serve_with_fixture_user(
+    stream: UnixStream,
+    client_id: ClientId,
+    host: SharedHost,
+    fixture_user: impl Fn(crate::daemon::PeerCredentials) -> bool,
+) {
+    serve_connection_inner(
+        stream,
+        client_id,
+        host,
+        |host, client, request, reader| process_wire_request(host, client, request, Some(reader)),
+        fixture_user,
+    );
+}
+
+fn serve_connection_inner<R: Into<crate::terminal_ipc::PreparedResponse>>(
+    stream: UnixStream,
+    client_id: ClientId,
+    host: SharedHost,
+    handle: impl Fn(
+        &SharedHost,
+        ClientId,
+        ClientRequest,
+        &UnixStream,
+    ) -> Result<RequestOutcome<R>, WireFailure>,
+    #[cfg(test)] fixture_user: impl Fn(crate::daemon::PeerCredentials) -> bool,
 ) {
     let registration = Registration::new(Arc::clone(&host), client_id);
     let delivery = Arc::clone(&registration.delivery);
@@ -230,6 +332,8 @@ fn serve_with<R: Into<crate::terminal_ipc::PreparedResponse>>(
     // an update. Any other older client is refused as before.
     let mut protocol = None;
     let mut older = None;
+    #[cfg(feature = "development")]
+    let mut fixture_peer = None;
     loop {
         let frame = if connected {
             // An older CLI's requests are read as it encoded them; see
@@ -250,9 +354,18 @@ fn serve_with<R: Into<crate::terminal_ipc::PreparedResponse>>(
             let peer = crate::daemon::peer_credentials(&reader)
                 .ok()
                 .filter(|peer| peer.uid == crate::daemon::current_uid() && peer.pid > 0);
-            let requires_session_authority = peer
-                .is_none_or(|peer| crate::daemon::peer_requires_session_authority(&reader, peer));
+            let requires_session_authority = peer.is_none_or(|peer| {
+                #[cfg(test)]
+                if fixture_user(peer) {
+                    return false;
+                }
+                crate::daemon::peer_requires_session_authority(&reader, peer)
+            });
             let pid = peer.map(|peer| peer.pid);
+            #[cfg(feature = "development")]
+            {
+                fixture_peer = pid;
+            }
             host.lock()
                 .unwrap_or_else(|p| p.into_inner())
                 .record_client_peer(client_id, pid, requires_session_authority);
@@ -320,10 +433,15 @@ fn serve_with<R: Into<crate::terminal_ipc::PreparedResponse>>(
                 break;
             }
             connected = true;
-            // A resumed terminal's live events follow its handshake and replay.
-            // Held messages are not coalesced, so hold only to resume.
-            let hold = (!resume.is_empty()).then(|| delivery.hold_broadcasts());
-            let (resumed, replay) = match prepare_resume(&host, client_id, resume) {
+            let hold = (!resume.is_empty()).then(|| delivery.replay_hold());
+            let (resumed, replay) = match prepare_resume(
+                &host,
+                client_id,
+                resume,
+                &proof,
+                envelope.request_id,
+                envelope.version,
+            ) {
                 Ok(prepared) => prepared,
                 Err(error) => {
                     let _ = push_error(&delivery, &host, envelope.request_id, error);
@@ -372,32 +490,49 @@ fn serve_with<R: Into<crate::terminal_ipc::PreparedResponse>>(
         // than the connection. The panic hook has already recorded it.
         let request = envelope.request;
         let releases_retention = may_release_retention(&request);
-        // An attached terminal's live events follow its reply and replay.
-        let hold =
-            matches!(request, ClientRequest::Attach { .. }).then(|| delivery.hold_broadcasts());
+        #[cfg(feature = "development")]
+        let manual_run = matches!(
+            request,
+            ClientRequest::Automation {
+                operation: crate::automations::Request::RunNow { .. },
+                ..
+            }
+        );
+        let hold = matches!(request, ClientRequest::Attach { .. }).then(|| delivery.replay_hold());
         // Register even before ordinary exit starts: its writer can enter
         // after process_request releases control, before this reply is queued.
         // The final HostMutex seal closes acquisition before any handler effect.
-        let _close_reply = if matches!(
+        let _custody_reply = if matches!(
             &request,
-            ClientRequest::CloseTerminalChecked { .. }
+            ClientRequest::ChatStart { .. }
+                | ClientRequest::ChatStartInPane { .. }
+                | ClientRequest::ChatStartSelected { .. }
+                | ClientRequest::ChatResumeDirect { .. }
+                | ClientRequest::CloseTerminalChecked { .. }
                 | ClientRequest::CloseTerminalSource { .. }
                 | ClientRequest::ReleaseCompletedTerminal { .. }
                 | ClientRequest::ShutdownTerminal { .. }
                 | ClientRequest::ChatClose { .. }
                 | ClientRequest::ChatCloseRetained { .. }
                 | ClientRequest::DeviceOperation {
-                    operation: crate::device_service::Operation::CloseSessions(_),
+                    operation: crate::device_service::Operation::CloseSessions(_)
+                        | crate::device_service::Operation::CloseTerminalRetained(_)
+                        | crate::device_service::Operation::Git {
+                            operation:
+                                crate::device_service::GitOperation::CloseAndRemoveWorktree { .. },
+                            ..
+                        },
                 }
                 | ClientRequest::Agent {
-                    operation: crate::agent_execution::Operation::Close(_),
+                    operation: crate::agent_execution::Operation::Close(_)
+                        | crate::agent_execution::Operation::CloseInterrupted { .. },
                     ..
                 }
         ) || matches!(
             &request,
             ClientRequest::ChatLostProcesses { end, .. } if !end.is_empty()
         ) {
-            match CheckedCloseReply::new(&host, client_id) {
+            match CustodyReply::new(&host, client_id) {
                 Ok(reply) => Some(reply),
                 Err(error) => {
                     let _ = push_error(&delivery, &host, envelope.request_id, error);
@@ -408,21 +543,49 @@ fn serve_with<R: Into<crate::terminal_ipc::PreparedResponse>>(
             None
         };
         let outcome = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-            handle(&host, client_id, request)
+            handle(&host, client_id, request, &reader)
         }))
         .unwrap_or_else(|_| {
             Err(ProtocolError::new(
                 ProtocolErrorCode::Internal,
                 "the daemon failed while handling this request",
                 false,
-            ))
+            )
+            .into())
         });
         if releases_retention {
             crate::daemon::wake();
         }
         match outcome {
             Ok((response, extras, shutdown)) => {
+                #[cfg(feature = "development")]
+                if manual_run && fixture_peer.is_some_and(reply_fixture::drop_run_now_reply) {
+                    // The accepted run is durable. End only this client's
+                    // stream before its acknowledgement is queued.
+                    break;
+                }
                 let proof = current_proof(&host);
+                let response = match response.into() {
+                    crate::terminal_ipc::PreparedResponse::Decoded(
+                        ServerResponse::ChatListed { sessions },
+                    ) => match super::chat::inventory::reply(
+                        &host,
+                        client_id,
+                        envelope.version,
+                        &proof,
+                        request_id,
+                        sessions,
+                    ) {
+                        Ok(response) => response.into(),
+                        Err(error) => {
+                            if push_error(&delivery, &host, request_id, error).is_err() {
+                                break;
+                            }
+                            continue;
+                        }
+                    },
+                    response => response,
+                };
                 let response_failed =
                     push_response(&delivery, &proof, request_id, response).is_err();
                 if shutdown {
@@ -450,8 +613,12 @@ fn serve_with<R: Into<crate::terminal_ipc::PreparedResponse>>(
                     }
                 }
             }
-            Err(error) => {
-                if push_error(&delivery, &host, request_id, error).is_err() {
+            Err(failure) => {
+                let abandoned = matches!(failure, WireFailure::Abandoned);
+                let queued = push_error(&delivery, &host, request_id, failure.reply());
+                // A write-half close can still receive the refusal. Once
+                // abandoned, no more requests on this connection may run.
+                if abandoned || queued.is_err() {
                     break;
                 }
             }
@@ -470,75 +637,65 @@ fn control_gate(host: &SharedHost) -> Arc<ControlGate> {
 
 pub(super) fn ensure_control_open(host: &SharedHost) -> Result<(), ProtocolError> {
     if host.lock().unwrap_or_else(|p| p.into_inner()).shutting_down {
-        return Err(ProtocolError::new(
-            ProtocolErrorCode::TerminalUnavailable,
-            "Daemon upgrade/shutdown is committed; no further control mutations are accepted",
-            false,
-        ));
+        return Err(ProtocolError::daemon_shutdown_committed());
     }
     Ok(())
 }
 
-/// Fresh read-only clients must still complete their Connect handshake while
-/// the ordinary exit caller retains original child tickets. This is not the
-/// general mutation gate used by account/worktree/provider operations.
-fn ensure_inspection_open(host: &SharedHost) -> Result<(), ProtocolError> {
-    if host
-        .lock()
-        .unwrap_or_else(|p| p.into_inner())
-        .ordinary_exit_cleanup_pending()
-    {
-        Ok(())
-    } else {
-        ensure_control_open(host)
-    }
+/// These requests observe host state under its mutex or authenticate their
+/// own connection. Neither needs to retain admission across shutdown.
+fn exit_inspection_request(request: &ClientRequest) -> bool {
+    matches!(
+        request,
+        ClientRequest::BuildInfo
+            | ClientRequest::StartupState
+            | ClientRequest::List
+            | ClientRequest::ListPage { .. }
+            | ClientRequest::ReadTerminalLineage { .. }
+            | ClientRequest::ListResidentTerminals
+            | ClientRequest::Authenticate { .. }
+    )
 }
 
 fn chat_startup_request(request: &ClientRequest) -> bool {
     matches!(
         request,
         ClientRequest::ChatStart { .. }
+            | ClientRequest::ChatResumeDirect { .. }
             | ClientRequest::ChatStartSelected { .. }
             | ClientRequest::ChatAttach { .. }
             | ClientRequest::ChatList
+            | ClientRequest::ChatListPage { .. }
             | ClientRequest::ResolveUpgradeChat { .. }
             | ClientRequest::ChatPrepareResume { .. }
             | ClientRequest::ChatPrepareResumeWithQueue { .. }
             | ClientRequest::ChatReadExitedQueuePage { .. }
             | ClientRequest::ChatReadExitedQueue { .. }
+            | ClientRequest::ChatReadRetiredQueueAttestation { .. }
     )
 }
 
 fn ensure_request_open(host: &SharedHost, request: &ClientRequest) -> Result<(), ProtocolError> {
-    if !host
-        .lock()
-        .unwrap_or_else(|p| p.into_inner())
-        .ordinary_exit_cleanup_pending()
+    let state = host.lock().unwrap_or_else(|p| p.into_inner());
+    if !state.shutting_down || (state.ordinary_exit_admitted() && exit_inspection_request(request))
     {
-        return ensure_control_open(host).map_err(|mut failure| {
-            // This refused startup admitted no provider work. The same card
-            // may reconnect after shutdown finishes; other command policies
-            // retain their existing retry/replay contract.
-            if chat_startup_request(request) {
-                failure.retryable = true;
-            }
-            failure
-        });
+        return Ok(());
+    }
+    if !state.ordinary_exit_cleanup_pending() {
+        let mut failure = ProtocolError::daemon_shutdown_committed();
+        // This refused startup admitted no provider work. The same card may
+        // reconnect after shutdown finishes.
+        failure.retryable = chat_startup_request(request);
+        return Err(failure);
     }
     if matches!(
         request,
-        ClientRequest::BuildInfo
-            | ClientRequest::StartupState
-            | ClientRequest::List
-            | ClientRequest::ListPage { .. }
-            | ClientRequest::ListResidentTerminals
-            | ClientRequest::Attach { .. }
+        ClientRequest::Attach { .. }
             | ClientRequest::Detach { .. }
             | ClientRequest::Snapshot { .. }
             | ClientRequest::TerminalAcknowledge { .. }
             | ClientRequest::AcknowledgeRedraw { .. }
             | ClientRequest::WatchTerminals
-            | ClientRequest::Authenticate { .. }
             | ClientRequest::CloseTerminalChecked { .. }
             | ClientRequest::CloseTerminalSource { .. }
     ) {
@@ -563,10 +720,11 @@ fn ensure_request_open(host: &SharedHost, request: &ClientRequest) -> Result<(),
 fn disconnect_client(host: &SharedHost, client_id: ClientId) {
     {
         let gate = control_gate(host);
-        let _control = gate.shared();
+        let control = gate.shared_or_exit();
         let (handles, held_followups) = {
             let mut state = host.lock().unwrap_or_else(|p| p.into_inner());
-            if state.shutting_down && !state.ordinary_exit_cleanup_pending() {
+            if control.is_none() || (state.shutting_down && !state.ordinary_exit_cleanup_pending())
+            {
                 // Shutdown owns the remaining session state. Removing delivery is
                 // safe, but unregistering would enqueue visibility/redraw effects
                 // after the upgrade's terminal snapshots have been committed.
@@ -596,6 +754,7 @@ fn disconnect_client(host: &SharedHost, client_id: ClientId) {
         (state.work.clone(), state.device_stats.clone())
     };
     device_stats.unwatch(client_id);
+    crate::device_service::image_upload::forget_connection(client_id);
     if let Some(work) = work {
         work.unwatch(client_id);
         work.unwatch_conversation(client_id);
@@ -614,7 +773,7 @@ fn ensure_startup_recovery_request(
 }
 
 /// The encoded `Listed` reply a frame still holds with room for its envelope.
-const LIST_REPLY_LIMIT: usize = MAX_FRAME_BYTES - 64 * 1024;
+pub(super) const LIST_REPLY_LIMIT: usize = MAX_FRAME_BYTES - 64 * 1024;
 
 /// The whole inventory as one `Listed` reply, which only an older CLI still
 /// asks for, or a refusal once it passes `limit`: past a frame, the writer
@@ -927,7 +1086,7 @@ fn reserve_terminal_close(
 
 fn source_cleanup_conflict() -> ProtocolError {
     ProtocolError::new(
-        ProtocolErrorCode::InvalidRequest,
+        ProtocolErrorCode::TerminalCloseSourceConflict,
         crate::terminal_ipc::TERMINAL_CLOSE_SOURCE_CONFLICT,
         false,
     )
@@ -978,10 +1137,11 @@ fn finish_terminal_close(
     host: &SharedHost,
     close: TerminalCloseRetirement,
 ) -> Result<(), ProtocolError> {
-    let result = match close
-        .handle
-        .completed_retirement(&close.source, &close.proof)
-    {
+    let retirement =
+        close
+            .handle
+            .completed_retirement_until(&close.source, &close.proof, close.deadline);
+    let result = match retirement {
         crate::terminal::TerminalRetirement::Released => Ok(()),
         crate::terminal::TerminalRetirement::Pending => {
             Err("Terminal worker retirement is still pending".into())
@@ -1117,7 +1277,8 @@ pub(super) fn process_request(
     client_id: ClientId,
     request: ClientRequest,
 ) -> Result<RequestOutcome, ProtocolError> {
-    let (response, extras, shutdown) = process_wire_request(host, client_id, request)?;
+    let (response, extras, shutdown) =
+        process_wire_request(host, client_id, request, None).map_err(WireFailure::reply)?;
     Ok((
         response
             .decode()
@@ -1133,8 +1294,8 @@ pub(super) fn process_request(
 const MERGED_WORKTREE_REMOVAL_PATIENCE: Duration = Duration::from_secs(10);
 
 /// The requests that hold the control gate exclusively, and how long each waits
-/// for it: half of what its client allows for the reply. The daemon then never
-/// runs one its client has given up on, and the admitted work has the other half.
+/// for it: half of what its client allows for the reply, leaving the other
+/// half for admitted work.
 fn exclusive_patience(request: &ClientRequest) -> Option<Duration> {
     match request {
         // `ControlClient::request_strict` waits five seconds for the reply.
@@ -1183,15 +1344,13 @@ fn terminal_io_request(request: &ClientRequest) -> bool {
     )
 }
 
-/// An account operation's failure as the daemon's reply. Both refusals left
-/// everything as it was and say so with `retryable`, so a client tells the
-/// person to wait and retry rather than reporting a failed operation. Only a
-/// busy control gate is the daemon's own busy sentence.
+/// The gate and account locks can refuse a lifecycle operation before it
+/// changes anything.
 pub(super) fn lifecycle_refusal(error: crate::account::remote::LifecycleError) -> ProtocolError {
     match error {
         crate::account::remote::LifecycleError::Busy => control_gate::busy(),
         crate::account::remote::LifecycleError::ListHeld(held) => {
-            ProtocolError::new(ProtocolErrorCode::InvalidRequest, held.to_string(), true)
+            ProtocolError::account_list_held(held)
         }
         crate::account::remote::LifecycleError::Failed(message) => {
             ProtocolError::new(ProtocolErrorCode::InvalidRequest, message, false)
@@ -1223,11 +1382,98 @@ fn admission(
     })
 }
 
+/// Inspect the connection without consuming a pipelined frame. A full
+/// hangup can accompany readable input. For an automatic switch only, EOF
+/// also withdraws the pending request. Its caller can close the write half
+/// and keep reading for the correlated refusal.
+fn request_abandoned(stream: &UnixStream, cancel_on_eof: bool) -> bool {
+    #[cfg(target_os = "linux")]
+    let eof_event = libc::POLLRDHUP;
+    #[cfg(not(target_os = "linux"))]
+    let eof_event = libc::POLLIN;
+    let read_events = if cancel_on_eof { eof_event } else { 0 };
+    let mut socket = libc::pollfd {
+        fd: stream.as_raw_fd(),
+        // Darwin needs a requested event to watch the descriptor for hangup.
+        events: libc::POLLOUT | read_events,
+        revents: 0,
+    };
+    loop {
+        // SAFETY: socket describes the borrowed stream and poll has no wait.
+        let ready = unsafe { libc::poll(&mut socket, 1, 0) };
+        if ready >= 0 {
+            break;
+        }
+        if io::Error::last_os_error().kind() != io::ErrorKind::Interrupted {
+            return true;
+        }
+    }
+    if socket.revents & (libc::POLLHUP | libc::POLLERR | libc::POLLNVAL) != 0 {
+        return true;
+    }
+    if socket.revents & read_events == 0 {
+        return false;
+    }
+    #[cfg(target_os = "linux")]
+    {
+        true
+    }
+    #[cfg(not(target_os = "linux"))]
+    {
+        let mut byte = 0_u8;
+        loop {
+            // SAFETY: the descriptor belongs to stream and byte is writable.
+            // MSG_PEEK leaves any queued data for the connection reader.
+            let read = unsafe {
+                libc::recv(
+                    socket.fd,
+                    (&mut byte as *mut u8).cast(),
+                    1,
+                    libc::MSG_PEEK | libc::MSG_DONTWAIT,
+                )
+            };
+            if read >= 0 {
+                return read == 0;
+            }
+            match io::Error::last_os_error().kind() {
+                io::ErrorKind::Interrupted => continue,
+                io::ErrorKind::WouldBlock => return false,
+                _ => return true,
+            }
+        }
+    }
+}
+
+/// Proves a device window's terminal gone here, where its recovery lease,
+/// holder registry and process table are. The window cannot read any of them,
+/// and what they would show on its own computer says nothing about this one.
+fn close_terminal_proof(
+    request: crate::close_proof::CloseProofRequest,
+) -> Result<crate::device_service::Reply, ProtocolError> {
+    let paths = crate::daemon::RuntimePaths::discover().map_err(|error| {
+        ProtocolError::new(ProtocolErrorCode::Internal, error.to_string(), false)
+    })?;
+    let proc_root = std::path::PathBuf::from("/proc");
+    #[cfg(debug_assertions)]
+    let proc_root = super::fixture_startup_recovery::close_process_table().unwrap_or(proc_root);
+    let reply = crate::close_proof::answer(
+        request,
+        crate::close_proof::Evidence {
+            socket: &paths.socket,
+            proc_root: &proc_root,
+            holder: crate::close_proof::registered_holder,
+            lease_wait: crate::close_proof::LEASE_WAIT,
+        },
+    );
+    Ok(crate::device_service::Reply::TerminalCloseProof(reply))
+}
+
 fn process_wire_request(
     host: &SharedHost,
     client_id: ClientId,
     request: ClientRequest,
-) -> Result<RequestOutcome<crate::terminal_ipc::PreparedResponse>, ProtocolError> {
+    stream: Option<&UnixStream>,
+) -> Result<RequestOutcome<crate::terminal_ipc::PreparedResponse>, WireFailure> {
     admission(&request, || {
         ensure_request_open(host, &request)?;
         ensure_startup_recovery_request(host, &request)
@@ -1274,25 +1520,60 @@ fn process_wire_request(
             false,
         ));
     }
+    // The proof reads this daemon through its own socket, as a window on this
+    // computer does, so it must not hold admission while it does: an ordinary
+    // request taken inside another's admission can deadlock behind a queued
+    // exclusive one. It is admitted like any request, then runs on this
+    // connection's thread with nothing held, and each read it makes is
+    // admitted on its own.
+    if let ClientRequest::DeviceOperation {
+        operation: crate::device_service::Operation::CloseTerminalProof(proof),
+    } = &request
+    {
+        {
+            let _shared = gate.shared();
+            ensure_request_open(host, &request)?;
+            ensure_startup_recovery_request(host, &request)?;
+            super::agent_execution::terminals::admit(host, client_id, &request)?;
+        }
+        if stream.is_some_and(|stream| request_abandoned(stream, true)) {
+            return Err(WireFailure::Abandoned);
+        }
+        let reply = close_terminal_proof((**proof).clone())?;
+        if stream.is_some_and(|stream| request_abandoned(stream, true)) {
+            return Err(WireFailure::Abandoned);
+        }
+        return Ok((
+            ServerResponse::DeviceOperation { reply }.into(),
+            Vec::new(),
+            false,
+        ));
+    }
     // Install only the physical token under a short writer. Provider and
     // registry work runs outside global admission while related starts refuse.
     if let ClientRequest::DeviceOperation {
         operation: crate::device_service::Operation::AccountLifecycle { operation },
     } = &request
     {
+        use crate::account::remote::Operation;
         {
             let _shared = gate.shared();
             ensure_control_open(host)?;
+            ensure_startup_recovery_request(host, &request)?;
             super::agent_execution::terminals::admit(host, client_id, &request)?;
         }
-        let reservation = match operation {
-            crate::account::remote::Operation::Restore { .. } => {
-                super::account_lifecycle::reserve_restore(host, operation)?
-            }
-            _ => super::account_lifecycle::Reservation::for_operation(host, operation)?,
-        };
-        let value = crate::account::remote::execute_reserved(operation.clone(), &reservation)
-            .map_err(lifecycle_refusal)?;
+        let value = if let Operation::RemovalPlan { id } = operation {
+            crate::account::remote::removal_plan(id)
+        } else {
+            let reservation = match operation {
+                Operation::Restore { .. } => {
+                    super::account_lifecycle::reserve_restore(host, operation)?
+                }
+                _ => super::account_lifecycle::Reservation::for_operation(host, operation)?,
+            };
+            crate::account::remote::execute_reserved(operation.clone(), &reservation)
+        }
+        .map_err(lifecycle_refusal)?;
         return Ok((
             ServerResponse::DeviceOperation {
                 reply: crate::device_service::Reply::AccountLifecycle(value),
@@ -1301,6 +1582,36 @@ fn process_wire_request(
             Vec::new(),
             false,
         ));
+    }
+    use crate::device_service::Operation::{AccountsRead, AccountsRefresh};
+    if let ClientRequest::DeviceOperation {
+        operation: operation @ (AccountsRead | AccountsRefresh),
+    } = &request
+    {
+        let refresh = matches!(operation, AccountsRefresh);
+        if refresh || !crate::account::probe::shell_asked() {
+            {
+                let _shared = gate.shared();
+                ensure_request_open(host, &request)?;
+                ensure_startup_recovery_request(host, &request)?;
+                super::agent_execution::terminals::admit(host, client_id, &request)?;
+            }
+            // Shell startup can take seconds. The normal admission below
+            // checks again before reading and sweeping the on-disk registry.
+            let runtime = tokio::runtime::Builder::new_current_thread()
+                .enable_all()
+                .build()
+                .map_err(|error| {
+                    ProtocolError::new(ProtocolErrorCode::Internal, error.to_string(), false)
+                })?;
+            runtime.block_on(async {
+                if refresh {
+                    crate::account::probe::refresh_search_path().await;
+                } else {
+                    crate::account::probe::search_path().await;
+                }
+            });
+        }
     }
     // Compiled only into debug builds, and inert outside a native-evidence
     // fixture that asks for it.
@@ -1317,19 +1628,52 @@ fn process_wire_request(
     // Inventory decisions and commit must wait for all previously admitted
     // effects, including provider closes that finish outside HostState.
     let (_exclusive, _shared) = match exclusive_patience(&request) {
-        Some(patience) => (
-            Some(
-                gate.exclusive_until(Instant::now() + patience)
-                    .ok_or_else(control_gate::busy)?,
-            ),
-            None,
-        ),
+        Some(patience) => {
+            let deadline = Instant::now() + patience;
+            let exclusive = if let Some(stream) = stream {
+                let automatic_switch = matches!(
+                    request,
+                    ClientRequest::ChatRecoverAccount {
+                        idle_generation: Some(_),
+                        ..
+                    }
+                );
+                gate.exclusive_until_while_connected(deadline, || {
+                    request_abandoned(stream, automatic_switch)
+                })
+                .map_err(|failure| match failure {
+                    WaitFailure::Busy => control_gate::busy().into(),
+                    WaitFailure::Abandoned => WireFailure::Abandoned,
+                })?
+            } else {
+                gate.exclusive_until(deadline)
+                    .ok_or_else(control_gate::busy)?
+            };
+            (Some(exclusive), None)
+        }
+        None if exit_inspection_request(&request) => (None, gate.shared_or_exit()),
         // A snapshot waits for the worker's next frame, which can take
         // seconds. It is admitted as terminal I/O only while its read is
         // queued (`state::client_snapshot`), so it neither holds back the
         // input behind it on its connection nor keeps the gate shared.
         None if matches!(request, ClientRequest::Snapshot { .. }) => (None, None),
         None if terminal_io_request(&request) => (None, Some(gate.terminal_io())),
+        // A pane close acknowledges quickly or refuses before it is admitted.
+        // Its request must never sit behind a writer and gain custody after a
+        // restarted window has read the receipt as missing.
+        None if matches!(
+            request,
+            ClientRequest::BeginChatClose { .. }
+                | ClientRequest::DeviceOperation {
+                    operation: crate::device_service::Operation::CloseTerminalRetained(_),
+                }
+        ) =>
+        {
+            (
+                None,
+                Some(gate.try_shared().ok_or_else(control_gate::busy)?),
+            )
+        }
         None => (None, Some(gate.shared())),
     };
     admission(&request, || {
@@ -1346,12 +1690,17 @@ fn process_wire_request(
     let shutdown_admission = matches!(&request, ClientRequest::Shutdown)
         || matches!(&request, ClientRequest::ShutdownV1 { version, .. }
             if *version == SHUTDOWN_VERSION);
-    if shutdown_admission && crate::daemon::child_reaper::has_retained_ownership() {
+    // An update's review refuses too: preparing the update it confirms
+    // would, after the update interrupted every running turn.
+    if (shutdown_admission || matches!(&request, ClientRequest::UpgradeImpact { .. }))
+        && crate::daemon::child_reaper::has_retained_ownership()
+    {
         return Err(ProtocolError::new(
             ProtocolErrorCode::TerminalUnavailable,
             super::state::RETAINED_CHILD_CLEANUP_MESSAGE,
             true,
-        ));
+        )
+        .into());
     }
     if shutdown_admission
         || matches!(
@@ -1362,6 +1711,14 @@ fn process_wire_request(
         )
     {
         let state = host.lock().unwrap_or_else(|p| p.into_inner());
+        if state.has_local_startup_cleanup() {
+            return Err(ProtocolError::new(
+                ProtocolErrorCode::TerminalUnavailable,
+                super::state::LOCAL_STARTUP_CLEANUP_MESSAGE,
+                true,
+            )
+            .into());
+        }
         if !state.terminal_retirements.is_empty() {
             let failed = state
                 .terminal_retirements
@@ -1375,8 +1732,32 @@ fn process_wire_request(
                     "Terminal retirement is pending; retry shutdown or upgrade after cleanup settles"
                 },
                 true,
-            ));
+            )
+            .into());
         }
+    }
+    if matches!(request, ClientRequest::ChatCloseRetained { .. })
+        && stream.is_some_and(|stream| request_abandoned(stream, true))
+    {
+        return Err(WireFailure::Abandoned);
+    }
+    if let ClientRequest::DeviceOperation {
+        operation: crate::device_service::Operation::CloseTerminalRetained(close),
+    } = &request
+    {
+        let abandoned = || stream.is_some_and(|stream| request_abandoned(stream, true));
+        if abandoned() {
+            return Err(WireFailure::Abandoned);
+        }
+        terminal_retained_close::close(host, close, abandoned)?;
+        return Ok((
+            ServerResponse::DeviceOperation {
+                reply: crate::device_service::Reply::TerminalRetainedClosed,
+            }
+            .into(),
+            Vec::new(),
+            false,
+        ));
     }
     if let ClientRequest::ChatRead {
         chat_id,
@@ -1384,10 +1765,11 @@ fn process_wire_request(
     } = request
     {
         return super::chat::read_presentation(host, client_id, chat_id, after_generation)
-            .map(|response| (response, Vec::new(), false));
+            .map(|response| (response, Vec::new(), false))
+            .map_err(WireFailure::from);
     }
     let (response, extras, shutdown) =
-        process_admitted_request(host, client_id, request, _shared, false)?;
+        process_admitted_request(host, client_id, request, _shared, false, stream)?;
     Ok((response.into(), extras, shutdown))
 }
 
@@ -1401,7 +1783,7 @@ fn validate_cleanup_source(
     if let Some((source, basis)) = expected {
         if !state.terminals.contains_key(&source.id) {
             return Err(ProtocolError::new(
-                ProtocolErrorCode::TerminalNotFound,
+                ProtocolErrorCode::TerminalCloseSourceAbsent,
                 crate::terminal_ipc::TERMINAL_CLOSE_SOURCE_ABSENT,
                 false,
             ));
@@ -1425,14 +1807,36 @@ fn validate_cleanup_source(
             _ => false,
         };
         if !valid {
-            return Err(ProtocolError::new(
-                ProtocolErrorCode::InvalidRequest,
-                crate::terminal_ipc::TERMINAL_CLOSE_SOURCE_CONFLICT,
-                false,
-            ));
+            return Err(source_cleanup_conflict());
         }
     }
     Ok(())
+}
+
+/// The socket a window's browser relay sends after its request, in a
+/// descriptor frame of its own.
+fn take_relay_socket(stream: Option<&UnixStream>) -> Result<UnixStream, ProtocolError> {
+    let refused =
+        |message: String| ProtocolError::new(ProtocolErrorCode::InvalidRequest, message, false);
+    let stream = stream
+        .ok_or_else(|| refused("A browser relay is handed over on a local connection".into()))?;
+    let ((), descriptors) = crate::descriptor_frame::receive_json_with_fds_until::<()>(
+        stream,
+        std::time::Instant::now() + std::time::Duration::from_secs(5),
+        crate::browser_agent::RELAY_FRAME,
+        1,
+        crate::descriptor_frame::FrameByteOrder::LittleEndian,
+    )
+    .map_err(|error| {
+        refused(format!(
+            "The browser relay's socket did not arrive: {error}"
+        ))
+    })?;
+    let socket = descriptors
+        .into_iter()
+        .next()
+        .ok_or_else(|| refused("The browser relay sent no socket".into()))?;
+    Ok(UnixStream::from(socket))
 }
 
 fn process_admitted_request(
@@ -1441,6 +1845,7 @@ fn process_admitted_request(
     request: ClientRequest,
     _shared: Option<Shared<'_>>,
     inventory_close: bool,
+    stream: Option<&UnixStream>,
 ) -> Result<RequestOutcome, ProtocolError> {
     // Adapt the additive request to the established close paths. Its original
     // source is checked under the same lock that selects the resident handle;
@@ -1472,6 +1877,28 @@ fn process_admitted_request(
     };
     let notification_watch = matches!(&request, ClientRequest::WatchNotifications { .. });
     match request {
+        ClientRequest::DeviceOperation {
+            operation:
+                crate::device_service::Operation::Git {
+                    root,
+                    operation:
+                        operation @ (crate::device_service::GitOperation::RemoveWorktree { .. }
+                        | crate::device_service::GitOperation::CloseAndRemoveWorktree {
+                            ..
+                        }),
+                },
+        } => {
+            use crate::device_service::GitOperation;
+            drop(_shared);
+            let (name, close_sessions) = match operation {
+                GitOperation::RemoveWorktree { name } => (name, false),
+                GitOperation::CloseAndRemoveWorktree { name } => (name, true),
+                _ => unreachable!("only device worktree removal was matched"),
+            };
+            let reply =
+                project_sessions::remove_worktree(host, client_id, root, &name, close_sessions)?;
+            Ok((ServerResponse::DeviceOperation { reply }, Vec::new(), false))
+        }
         ClientRequest::DeviceOperation {
             operation: crate::device_service::Operation::CloseSessions(scope),
         } => {
@@ -1561,9 +1988,28 @@ fn process_admitted_request(
                     registry,
                 } => crate::device_service::update_accounts(expected_revision, registry)
                     .map_err(lifecycle_refusal)?,
-                operation => crate::device_service::execute(operation).map_err(|message| {
-                    ProtocolError::new(ProtocolErrorCode::InvalidRequest, message, false)
-                })?,
+                crate::device_service::Operation::StageImagePart(part) => {
+                    crate::device_service::image_upload::receive(client_id, part).map_err(
+                        |message| {
+                            ProtocolError::new(ProtocolErrorCode::InvalidRequest, message, false)
+                        },
+                    )?
+                }
+                operation => {
+                    use crate::device_service::{self, Operation};
+                    let reply = match operation {
+                        Operation::AccountsRead | Operation::AccountsRefresh => {
+                            device_service::accounts(|| drop(_shared))
+                        }
+                        Operation::Repository(request) => {
+                            cagents_source_control::device::execute(request)
+                        }
+                        operation => device_service::execute(operation),
+                    };
+                    reply.map_err(|message| {
+                        ProtocolError::new(ProtocolErrorCode::InvalidRequest, message, false)
+                    })?
+                }
             };
             Ok((ServerResponse::DeviceOperation { reply }, Vec::new(), false))
         }
@@ -1612,6 +2058,24 @@ fn process_admitted_request(
         ClientRequest::ProviderStatus => {
             drop(_shared);
             let providers = super::provider_status::snapshot()?;
+            Ok((ServerResponse::ProviderStatus(providers), Vec::new(), false))
+        }
+        ClientRequest::ProviderUpdate { provider } => {
+            drop(_shared);
+            let providers = super::provider_update::request(
+                host,
+                provider,
+                super::provider_update::Operation::Update,
+            )?;
+            Ok((ServerResponse::ProviderStatus(providers), Vec::new(), false))
+        }
+        ClientRequest::ProviderManage { provider } => {
+            drop(_shared);
+            let providers = super::provider_update::request(
+                host,
+                provider,
+                super::provider_update::Operation::Manage,
+            )?;
             Ok((ServerResponse::ProviderStatus(providers), Vec::new(), false))
         }
         ClientRequest::Work(request) => {
@@ -1703,9 +2167,8 @@ fn process_admitted_request(
             let work = work.ok_or_else(|| unavailable("The Work board is unavailable"))?;
             let delivery =
                 delivery.ok_or_else(|| unavailable("This connection cannot be sent updates"))?;
-            let (revision, pull_requests) = work
-                .watch_conversation(host, client_id, conversation, delivery)
-                .map_err(|message| unavailable(&message))?;
+            let (revision, pull_requests) =
+                work.watch_conversation(host, client_id, conversation, delivery)?;
             Ok((
                 ServerResponse::Work(crate::work::Response::WatchingConversation {
                     revision,
@@ -1746,6 +2209,13 @@ fn process_admitted_request(
                     }
                     crate::agent_execution::AcceptanceError::StoreBusy(message) => {
                         ProtocolError::new(ProtocolErrorCode::StoreBusy, message, true)
+                    }
+                    crate::agent_execution::AcceptanceError::UpdateInProgress => {
+                        ProtocolError::new(
+                            ProtocolErrorCode::TerminalUnavailable,
+                            error.to_string(),
+                            true,
+                        )
                     }
                     crate::agent_execution::AcceptanceError::MailboxFull(message) => {
                         ProtocolError::new(ProtocolErrorCode::QueueFull, message, true)
@@ -1915,8 +2385,9 @@ fn process_admitted_request(
                 .notifications
                 .as_ref()
                 .map(|notifications| notifications.test());
-            // Waited for here, on this connection's own thread and without the
-            // host lock, so only the person who asked waits on the desktop.
+            // Admission covers enqueueing the test. Only this connection
+            // waits for the desktop to report its outcome.
+            drop(_shared);
             let outcome = match answer {
                 None => crate::notifications::TestOutcome::Unavailable(
                     "this daemon has no notification service".into(),
@@ -1932,6 +2403,38 @@ fn process_admitted_request(
                         )
                     }
                 },
+            };
+            Ok((
+                ServerResponse::NotificationTest { outcome },
+                Vec::new(),
+                false,
+            ))
+        }
+        ClientRequest::SendTestMobileNotification => {
+            let relay = host
+                .lock()
+                .unwrap_or_else(|p| p.into_inner())
+                .mobile_relay
+                .clone();
+            let answer = relay
+                .ok_or("The mobile notification worker is unavailable")
+                .and_then(|relay| relay.test());
+            // Only this caller waits for the test. A slow relay cannot hold
+            // admission for shutdown, upgrades or exclusive workspace work.
+            drop(_shared);
+            let outcome = match answer {
+                Ok(answer) => match answer.recv_timeout(crate::notifications::TEST_TIMEOUT) {
+                    Ok(outcome) => outcome,
+                    Err(std::sync::mpsc::RecvTimeoutError::Timeout) => {
+                        crate::notifications::TestOutcome::TimedOut
+                    }
+                    Err(std::sync::mpsc::RecvTimeoutError::Disconnected) => {
+                        crate::notifications::TestOutcome::Unavailable(
+                            "The mobile notification worker stopped".into(),
+                        )
+                    }
+                },
+                Err(message) => crate::notifications::TestOutcome::Unavailable(message.into()),
             };
             Ok((
                 ServerResponse::NotificationTest { outcome },
@@ -1983,7 +2486,47 @@ fn process_admitted_request(
             impact,
             relaunch_agents,
         } => {
-            let current = super::state::update::inspect(host, impact.policy, true)?;
+            let (current, unsettled) =
+                super::state::update::inspect_fenced(host, impact.policy, true)?;
+            // A provider still taking in work it accepted, as the last output
+            // of a turn the update just interrupted, settles in moments.
+            // Nothing is prepared yet: busy asks the update to try again, as
+            // it does for any busy source, rather than refuse after it
+            // interrupted that turn. Whatever else changed is still refused.
+            if !unsettled.is_empty() && impact.preserves_consent(&current) {
+                tracing::info!(
+                    ?unsettled,
+                    "update preparation waits for providers to settle"
+                );
+                return Err(ProtocolError::daemon_busy());
+            }
+            let mut current = current;
+            current.blockers.extend(unsettled);
+            // A carried terminal given input since the update last looked
+            // settles it in moments, or when the person lets its program
+            // read it. Nothing is prepared yet: busy asks the update to try
+            // again, as it does for any busy source, rather than refuse.
+            if impact.preserves_consent(&current) && current.settling_terminal_input() {
+                tracing::info!("update preparation waits for terminal input to settle");
+                let terminals = current
+                    .sessions
+                    .iter()
+                    .filter(|session| {
+                        session.wait_reason()
+                            == Some(crate::update::impact::WaitReason::TerminalInput)
+                    })
+                    .map(|session| session.title.as_str())
+                    .collect::<Vec<_>>();
+                let programs = if terminals.len() == 1 {
+                    "its program"
+                } else {
+                    "their programs"
+                };
+                return Err(super::state::terminal_input_busy(format!(
+                    "Input sent to {} has not reached {programs} yet",
+                    terminals.join(", ")
+                )));
+            }
             if !impact.preserves_consent(&current) || !current.ready() {
                 return Err(ProtocolError::new(
                     ProtocolErrorCode::InvalidRequest,
@@ -1991,11 +2534,13 @@ fn process_admitted_request(
                     false,
                 ));
             }
-            let (terminals, chats) = super::state::prepare_preserving_upgrade(
-                host,
-                current.capability,
-                relaunch_agents,
-            )?;
+            let carried = super::state::update::mark_carried_agent_runs(host, &current)?;
+            let (terminals, chats) =
+                super::state::prepare_preserving_upgrade(host, current.capability, relaunch_agents)
+                    .map_err(super::state::confirmed_preparation_refusal)
+                    .inspect_err(|_| {
+                        super::state::update::clear_carried_agent_runs(host, &carried)
+                    })?;
             Ok((
                 ServerResponse::UpgradePrepared { terminals, chats },
                 Vec::new(),
@@ -2026,6 +2571,31 @@ fn process_admitted_request(
                 false,
             ))
         }
+        ClientRequest::BeginChatClose { receipt, session } => {
+            let journal = super::chat::background_close::journal(host)?;
+            let admission = _shared
+                .as_ref()
+                .expect("chat close has shared admission")
+                .retain(control_gate(host));
+            journal.begin(host, receipt, session, admission, || {
+                stream.is_some_and(|stream| request_abandoned(stream, true))
+            })?;
+            Ok((ServerResponse::Accepted, Vec::new(), false))
+        }
+        ClientRequest::ReadChatClose { receipt } => {
+            drop(_shared);
+            let journal = super::chat::background_close::journal(host)?;
+            Ok((
+                ServerResponse::ChatCloseOutcome(journal.read(receipt)?),
+                Vec::new(),
+                false,
+            ))
+        }
+        ClientRequest::AcknowledgeChatClose { receipt } => {
+            let journal = super::chat::background_close::journal(host)?;
+            journal.acknowledge(receipt)?;
+            Ok((ServerResponse::Accepted, Vec::new(), false))
+        }
         ClientRequest::ChatCloseRetained { session } => {
             super::chat::close_retained_from_pane(host, &session).map_err(|message| {
                 ProtocolError::new(ProtocolErrorCode::TerminalUnavailable, message, true)
@@ -2045,11 +2615,13 @@ fn process_admitted_request(
         }
         request @ (ClientRequest::ChatStart { .. }
         | ClientRequest::ChatStartInPane { .. }
+        | ClientRequest::ChatResumeDirect { .. }
         | ClientRequest::ChatPrepareResume { .. }
         | ClientRequest::ChatPrepareResumeWithQueue { .. }
         | ClientRequest::ChatQueueRecipientScope { .. }
         | ClientRequest::ChatReadExitedQueuePage { .. }
         | ClientRequest::ChatReadExitedQueue { .. }
+        | ClientRequest::ChatReadRetiredQueueAttestation { .. }
         | ClientRequest::ChatCommitExitedQueue { .. }
         | ClientRequest::ChatRecoverAccount { .. }
         | ClientRequest::ChatPreview { .. }
@@ -2066,7 +2638,9 @@ fn process_admitted_request(
         | ClientRequest::ChatClose { .. }
         | ClientRequest::ChatReturnTerminal { .. }
         | ClientRequest::ChatCommitTerminal { .. }
+        | ClientRequest::VerifyChatTerminalHandoff { .. }
         | ClientRequest::ChatList
+        | ClientRequest::ChatListPage { .. }
         | ClientRequest::ChatCapacityInspect
         | ClientRequest::ChatCapacitySet { .. }
         | ClientRequest::ChatReleaseInspect { .. }
@@ -2104,7 +2678,7 @@ fn process_admitted_request(
             let (terminals, complete) = host
                 .lock()
                 .unwrap_or_else(|poisoned| poisoned.into_inner())
-                .list_page(client_id, after, LIST_PAGE_BYTES);
+                .next_terminal_page(client_id, after, LIST_PAGE_BYTES)?;
             Ok((
                 ServerResponse::ListedPage {
                     terminals,
@@ -2113,6 +2687,13 @@ fn process_admitted_request(
                 Vec::new(),
                 false,
             ))
+        }
+        ClientRequest::ReadTerminalLineage { lineage, source } => {
+            let evidence = host
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner())
+                .terminal_lineage(lineage, &source)?;
+            Ok((ServerResponse::TerminalLineage(evidence), Vec::new(), false))
         }
         ClientRequest::ListResidentTerminals => {
             let (terminals, transcripts) = host
@@ -2136,6 +2717,23 @@ fn process_admitted_request(
                 .unwrap_or_else(|p| p.into_inner())
                 .watch_mobile(client_id, topic)?;
             Ok((ServerResponse::Accepted, Vec::new(), false))
+        }
+        ClientRequest::RegisterMobileBridge(endpoints) => {
+            host.lock()
+                .unwrap_or_else(|p| p.into_inner())
+                .register_mobile_bridge(client_id, endpoints);
+            Ok((ServerResponse::Accepted, Vec::new(), false))
+        }
+        ClientRequest::ReadMobileBridges { include_endpoints } => {
+            let (count, endpoints) = host
+                .lock()
+                .unwrap_or_else(|p| p.into_inner())
+                .mobile_bridges(client_id, include_endpoints);
+            Ok((
+                ServerResponse::MobileBridges { count, endpoints },
+                Vec::new(),
+                false,
+            ))
         }
         ClientRequest::WatchTerminals => {
             host.lock()
@@ -2170,14 +2768,7 @@ fn process_admitted_request(
             let basis = host
                 .lock()
                 .unwrap_or_else(|p| p.into_inner())
-                .terminal_removal_basis(source)
-                .map_err(|error| {
-                    if error.message == super::model::Registry::VIEW_REMOVAL_CONFLICT {
-                        source_cleanup_conflict()
-                    } else {
-                        error
-                    }
-                })?;
+                .terminal_removal_basis_for(source, source_cleanup_conflict)?;
             Ok((
                 ServerResponse::TerminalRemovalBasis(basis),
                 Vec::new(),
@@ -2196,7 +2787,7 @@ fn process_admitted_request(
             ))
         }
         ClientRequest::ReadWorkspaceMetadata { query } => {
-            let metadata = super::workspace::metadata(host, query)?;
+            let metadata = super::workspace::metadata(host, Some(client_id), query)?;
             Ok((
                 ServerResponse::WorkspaceMetadata(metadata),
                 Vec::new(),
@@ -2233,14 +2824,52 @@ fn process_admitted_request(
             crate::daemon::wake();
             Ok((ServerResponse::PaneMoved(moved), Vec::new(), false))
         }
+        ClientRequest::Browser(crate::browser_agent::Request::Relay) => {
+            let socket = take_relay_socket(stream)?;
+            super::browser_cdp::relay(host, socket)
+                .map_err(|error| ProtocolError::new(ProtocolErrorCode::Internal, error, true))?;
+            Ok((
+                ServerResponse::Browser(crate::browser_agent::Reply::Relaying),
+                Vec::new(),
+                false,
+            ))
+        }
+        ClientRequest::Browser(request) => {
+            let reply = super::workspace::browser(host, client_id, request)?;
+            crate::daemon::wake();
+            Ok((ServerResponse::Browser(reply), Vec::new(), false))
+        }
         ClientRequest::EditWorkspaceModel { edit } => {
             let model = super::workspace::edit(host, client_id, edit)?;
             crate::daemon::wake();
             Ok((ServerResponse::WorkspaceModel { model }, Vec::new(), false))
         }
-        ClientRequest::Spawn { session, options } => {
-            super::agent_execution::terminals::adopt(host, client_id, session.id)?;
-            let terminal = spawn_terminal(host, client_id, session, options)?;
+        ClientRequest::ReserveTerminalIds => {
+            let internal = |error| ProtocolError::new(ProtocolErrorCode::Internal, error, true);
+            let registry = super::agent_execution::registry(host).map_err(internal)?;
+            let ids = registry
+                .lock()
+                .unwrap_or_else(|p| p.into_inner())
+                .reserve_terminal_ids()
+                .map_err(internal)?;
+            Ok((ServerResponse::TerminalIdsReserved(ids), Vec::new(), false))
+        }
+        request @ (ClientRequest::Spawn { .. } | ClientRequest::SpawnTerminalRetry { .. }) => {
+            let (session, options, retry) = match request {
+                ClientRequest::Spawn { session, options } => (session, options, None),
+                ClientRequest::SpawnTerminalRetry {
+                    capture,
+                    session,
+                    options,
+                } => (session, options, Some(capture)),
+                _ => unreachable!(),
+            };
+            tracing::debug!(target: "cagents::pane_open", stage = "spawn_received", terminal = %session.id);
+            let terminal = if let Some(capture) = retry {
+                super::state::spawn_terminal_retry(host, client_id, session, options, &capture)?
+            } else {
+                spawn_terminal(host, client_id, session, options)?
+            };
             {
                 let state = host.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
                 // Every other observer learns that this terminal exists here,
@@ -2261,6 +2890,7 @@ fn process_admitted_request(
                 generation: terminal.generation,
                 event_sequence: terminal.event_sequence,
             });
+            tracing::debug!(target: "cagents::pane_open", stage = "spawn_reply_ready", terminal = %terminal.session.id);
             Ok((ServerResponse::Spawned { terminal }, extras, false))
         }
         ClientRequest::RetryPendingTerminalSave { pane, terminal_id } => {
@@ -2272,6 +2902,7 @@ fn process_admitted_request(
             terminal_id,
             options,
         } => {
+            tracing::debug!(target: "cagents::pane_open", stage = "spawn_received", terminal = %terminal_id);
             let terminal =
                 super::state::spawn_pending_terminal(host, client_id, pane, terminal_id, options)?;
             {
@@ -2303,7 +2934,7 @@ fn process_admitted_request(
         } => {
             let (terminal, events, worker) = {
                 let mut state = host.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
-                let terminal = state.attach(client_id, terminal_id)?;
+                let terminal = attach_for_replay(&mut state, client_id, terminal_id)?;
                 state.resume_presentation(client_id, terminal_id, after_generation);
                 let events = state.replay_events(terminal_id, after_event_sequence)?;
                 let worker = state.worker_marker(terminal_id)?;
@@ -2629,14 +3260,20 @@ fn process_admitted_request(
             session,
             allow_active,
         } => {
-            if !matches!(
+            let reported_end = matches!(
                 session.continuity,
                 crate::model::TerminalContinuity::Exited { .. }
                     | crate::model::TerminalContinuity::RelaunchAvailable {
                         last_exit: Some(_),
                         ..
                     }
-            ) {
+            );
+            // A failed shared pane can still name its previously observed
+            // worker even though it never received an exit status. Allow
+            // that exact source to recheck a status-less cleanup.
+            let captured_recheck =
+                !allow_active && cleanup_source.is_some() && cleanup_capture.is_some();
+            if !reported_end && !captured_recheck {
                 return Err(ProtocolError::new(
                     ProtocolErrorCode::InvalidRequest,
                     "Only an ended terminal result may be retired",
@@ -2657,7 +3294,13 @@ fn process_admitted_request(
                     }
                     Some(record)
                         if record.session.launch == session.launch
-                            && record.handle.is_completed() =>
+                            && if reported_end {
+                                record.handle.awaiting_natural_cleanup()
+                                    || record.handle.is_completed()
+                            } else {
+                                session.continuity.can_resume_live(state.proof())
+                                    && record.handle.observed_exit_without_status()
+                            } =>
                     {
                         record.handle.clone()
                     }
@@ -2706,6 +3349,18 @@ fn process_admitted_request(
                 pin,
                 cleanup_capture.as_ref(),
             )?;
+            // A pane can record its root's exit before terminal cleanup is
+            // confirmed. Recheck that exact result before touching its actor.
+            if let Err(detail) = handle.confirm_retained_cleanup(close.deadline) {
+                return Ok((
+                    ServerResponse::TerminalCloseChecked {
+                        terminal_id: session.id,
+                        outcome: crate::terminal_ipc::TerminalCloseResult::Unknown(detail),
+                    },
+                    Vec::new(),
+                    false,
+                ));
+            }
             if let Some(paired) = paired {
                 super::chat::close_terminal_actor(host, session.id, &paired)?;
             }
@@ -2852,10 +3507,35 @@ fn process_admitted_request(
     }
 }
 
+fn oversized_resume() -> ProtocolError {
+    ProtocolError::new(
+        ProtocolErrorCode::InvalidRequest,
+        "The terminal resume reply exceeds a frame; reconnect and attach terminals separately",
+        false,
+    )
+}
+
+/// Start the hold at the attachment's replay cut, after admission and while
+/// publishers still cannot observe the new subscription.
+fn attach_for_replay(
+    state: &mut HostState,
+    client_id: ClientId,
+    terminal_id: TerminalId,
+) -> Result<TerminalDescriptor, ProtocolError> {
+    let terminal = state.attach(client_id, terminal_id)?;
+    if let Some(delivery) = state.clients.get(&client_id) {
+        delivery.hold_terminal(terminal_id);
+    }
+    Ok(terminal)
+}
+
 fn prepare_resume(
     host: &SharedHost,
     client_id: ClientId,
     cursors: Vec<ResumeCursor>,
+    proof: &HostSessionProof,
+    request_id: u64,
+    version: u16,
 ) -> Result<
     (
         Vec<crate::terminal_ipc::TerminalDescriptor>,
@@ -2864,25 +3544,76 @@ fn prepare_resume(
     ProtocolError,
 > {
     let gate = control_gate(host);
-    let _control = gate.shared();
-    ensure_inspection_open(host).map_err(|mut failure| {
-        // A refused Connect has admitted no mutations or uncertain writes.
-        // Only this shutdown gate is retryable; expected-host/proof validation
-        // below retains its permanent identity refusal.
-        failure.retryable = true;
-        failure
-    })?;
+    // A plain handshake publishes only the already authenticated host proof.
+    // Resume still waits for admitted mutations so it can attach safely.
+    let _control = if cursors.is_empty() {
+        gate.shared_or_exit()
+    } else {
+        Some(gate.shared())
+    };
+    {
+        let state = host.lock().unwrap_or_else(|p| p.into_inner());
+        let allowed_during_exit = state.ordinary_exit_cleanup_pending()
+            || (cursors.is_empty() && state.ordinary_exit_admitted());
+        if state.shutting_down && !allowed_during_exit {
+            // A refused Connect has admitted no mutations or uncertain writes.
+            // The exact proof validation retains its permanent identity refusal.
+            let mut failure = ProtocolError::daemon_shutdown_committed();
+            failure.retryable = true;
+            return Err(failure);
+        }
+    }
+    #[cfg(target_os = "macos")]
+    if !cursors.is_empty()
+        && host
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .has_parked_update()
+    {
+        // An empty handshake can inspect StartupState. A resume attaches to
+        // the terminal and can change presentation, so it waits for promotion.
+        return Err(super::recovery_admission::restoring_terminals());
+    }
     let mut resumed = Vec::new();
     let mut replay = Vec::new();
+    // Measure both copies of the proof and the actual request ID. A large
+    // single descriptor must still be resumable whenever its frame fits.
+    let envelope = ServerEnvelopeRef {
+        version,
+        request_id: Some(request_id),
+        proof,
+        message: &ServerMessage::Response {
+            response: ServerResponse::Connected {
+                proof: proof.clone(),
+                resumed: Vec::new(),
+            },
+        },
+    };
+    let mut remaining = postcard::experimental::serialized_size(&envelope)
+        .ok()
+        .and_then(|size| MAX_FRAME_BYTES.checked_sub(size))
+        .ok_or_else(oversized_resume)?;
     for cursor in cursors {
         if super::account_lifecycle::ensure_terminal(host, cursor.terminal_id).is_err() {
             continue;
         }
         let (terminal, events, worker) = {
             let mut state = host.lock().unwrap_or_else(|p| p.into_inner());
-            let Ok(terminal) = state.attach(client_id, cursor.terminal_id) else {
+            let Ok(terminal) = attach_for_replay(&mut state, client_id, cursor.terminal_id) else {
                 continue;
             };
+            let size = crate::terminal_ipc::encoding_for(version, || {
+                postcard::experimental::serialized_size(&terminal)
+            })
+            .map_err(|_| oversized_resume())?;
+            // The empty encoding already paid one byte for the vector length.
+            let count_extra = postcard::experimental::serialized_size(&(resumed.len() + 1))
+                .map_err(|_| oversized_resume())?
+                - 1;
+            remaining = remaining
+                .checked_sub(size)
+                .filter(|remaining| *remaining >= count_extra)
+                .ok_or_else(oversized_resume)?;
             state.resume_presentation(client_id, cursor.terminal_id, cursor.generation);
             let events = state
                 .replay_events(cursor.terminal_id, cursor.event_sequence)
@@ -2980,34 +3711,11 @@ fn writer_loop(mut stream: UnixStream, delivery: Arc<DeliveryQueue>) {
         if let Err(error) = message.write(&mut codec, &mut stream) {
             // Queued frames cannot be delivered, so there is nothing to drain
             // and the peer only sees the EOF below; `abort` records why.
-            delivery.abort(write_failure(&error));
+            delivery.abort(error);
             break;
         }
     }
     let _ = stream.shutdown(Shutdown::Both);
-}
-
-/// Why a frame never reached the client, in the words the daemon log uses.
-fn write_failure(error: &FrameError) -> String {
-    match error {
-        FrameError::Io(error)
-            if matches!(
-                error.kind(),
-                io::ErrorKind::WouldBlock | io::ErrorKind::TimedOut
-            ) =>
-        {
-            "the client socket could not be written within its send timeout".to_owned()
-        }
-        FrameError::Io(error)
-            if matches!(
-                error.kind(),
-                io::ErrorKind::BrokenPipe | io::ErrorKind::ConnectionReset
-            ) =>
-        {
-            "the client closed its connection".to_owned()
-        }
-        error => format!("a frame could not be written to the client: {error}"),
-    }
 }
 
 #[cfg(test)]

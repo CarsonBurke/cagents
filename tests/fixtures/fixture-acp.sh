@@ -21,11 +21,17 @@
 # allowance, and `acp/agy/hang-probe` makes the account probe's session
 # never answer, as one that times out. `acp/AGENT/background-seconds` holds
 # how long a `background` prompt's command runs, and `acp/AGENT/cancel-seconds`
-# how long a stopped turn takes to end.
+# how long a stopped turn takes to end, and `acp/AGENT/long-steps` how many
+# rounds a `long` prompt's turn runs.
+#
+# `acp/muse/initial-model` sets the model Muse reports when opening a session.
+# `acp/muse/spark-low-reasoning` adds Low as Spark's default, alongside XHigh.
 #
 # Every frame the agent receives goes to acp/AGENT/frames.log, so a check can
 # read which settings and prompts cagents sent.
 set -eu
+. "$(dirname -- "$(readlink -f -- "$0")")/lib/fixture-home.sh"
+require_fixture_home HOME
 here=$(CDPATH= cd -- "$(dirname -- "$0")" && pwd)
 fixture=${here%/bin}
 case ${0##*/} in
@@ -42,10 +48,16 @@ case ${HOME:-} in
 esac
 # The turn tests/fixtures/conversation-work.py prepares, for a `work` prompt.
 export FAKE_ACP_WORK="${FAKE_ACP_WORK:-$fixture/home/.claude/fixture-frames.jsonl}"
+require_fixture_home FAKE_ACP_STATE
+require_fixture_home FAKE_ACP_LOG
 mkdir -p -- "$FAKE_ACP_STATE"
 if [ -z "${FAKE_ACP_BACKGROUND_SECONDS:-}" ] && [ -s "$FAKE_ACP_STATE/background-seconds" ]; then
     FAKE_ACP_BACKGROUND_SECONDS=$(cat -- "$FAKE_ACP_STATE/background-seconds")
     export FAKE_ACP_BACKGROUND_SECONDS
+fi
+if [ -z "${FAKE_ACP_LONG_STEPS:-}" ] && [ -s "$FAKE_ACP_STATE/long-steps" ]; then
+    FAKE_ACP_LONG_STEPS=$(cat -- "$FAKE_ACP_STATE/long-steps")
+    export FAKE_ACP_LONG_STEPS
 fi
 if [ -z "${FAKE_ACP_CANCEL_SECONDS:-}" ] && [ -s "$FAKE_ACP_STATE/cancel-seconds" ]; then
     FAKE_ACP_CANCEL_SECONDS=$(cat -- "$FAKE_ACP_STATE/cancel-seconds")
@@ -55,6 +67,13 @@ if [ "$shape" = muse ]; then
     export FAKE_ACP_AUTH_FILE="$fixture/config/muse/auth.json"
 fi
 if [ "$shape" = agy ]; then
+    for argument in "$@"; do
+        case "$argument" in
+            --gemini_dir|--gemini-dir|--gemini_dir=*|--gemini-dir=*)
+                exec python3 "$fixture/libexec/acp/fake-acp-agent.py" "$@"
+                ;;
+        esac
+    done
     for argument in "$@"; do
         if [ "$argument" = --login ]; then
             rm -f -- "$FAKE_ACP_STATE/signed-out"

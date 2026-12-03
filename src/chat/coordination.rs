@@ -1,11 +1,14 @@
-//! What an agent did to work with other agents, read off the step it took.
+//! What an agent did to work with other agents, or with the person, read off
+//! the step it took.
 //!
 //! What arrives in a conversation from another agent already has a typed
 //! item of its own, [`super::ItemContent::Delivery`]. What leaves it did not:
 //! a message sent with `cagents send` was a shell command whose message was a
 //! quoted argument, and a subagent started with Claude's `Agent` tool was a
 //! tool call whose prompt was a JSON string. A reader asking "what did it tell
-//! the other session?" had to read it out of an argv.
+//! the other session?" had to read it out of an argv. A plan Claude proposed
+//! for the person to approve was a tool call too, whose plan was a JSON
+//! string and whose result was written for the model.
 //!
 //! Recognition happens here, at presentation, rather than in the adapters:
 //! the command an agent typed is the same whichever provider ran it, and a
@@ -41,6 +44,8 @@ pub enum Kind {
     Message(Outbound),
     /// Agents started on a prompt.
     Spawn(Spawn),
+    /// A plan proposed for the person to approve.
+    Plan(Plan),
     /// Anything else, which a step's one line describes.
     Act(Act),
 }
@@ -107,6 +112,71 @@ pub struct Spawn {
     pub placement: Option<crate::agent_execution::Placement>,
     /// Whether the step holds the turn until the agents finish.
     pub waits: bool,
+}
+
+/// A plan an agent proposed, and how the person answered it.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct Plan {
+    /// The plan's Markdown, empty where the step doesn't carry it.
+    pub text: String,
+    /// The plan's first heading, which names it.
+    pub title: String,
+    /// How the person answered, where the step records that.
+    pub answer: Option<PlanAnswer>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum PlanAnswer {
+    /// Approved, carried out as the label says, where it is known.
+    Approved(Option<String>),
+    /// Sent back with what should change, which may be nothing.
+    KeptPlanning(String),
+}
+
+impl Plan {
+    fn of(text: &str, output: &str) -> Self {
+        use super::plan::Outcome;
+        Self {
+            text: text.to_owned(),
+            title: Self::heading(text)
+                .map(|(_, title)| title.to_owned())
+                .unwrap_or_default(),
+            answer: Outcome::read(output).map(|outcome| match outcome {
+                Outcome::Approved(how) => PlanAnswer::Approved(how.map(str::to_owned)),
+                Outcome::KeptPlanning(feedback) => PlanAnswer::KeptPlanning(feedback.to_owned()),
+            }),
+        }
+    }
+
+    /// The plan's first ATX heading with words in it, as the byte range of
+    /// its line and its words.
+    fn heading(text: &str) -> Option<(std::ops::Range<usize>, &str)> {
+        let mut start = 0;
+        for line in text.split_inclusive('\n') {
+            let range = start..start + line.len();
+            start = range.end;
+            let Some(heading) = line.trim_start().strip_prefix('#') else {
+                continue;
+            };
+            let heading = heading.trim_start_matches('#');
+            if !heading.starts_with([' ', '\t']) {
+                continue;
+            }
+            let title = heading.trim().trim_end_matches('#').trim();
+            if !title.is_empty() {
+                return Some((range, title));
+            }
+        }
+        None
+    }
+
+    /// The plan without the heading that is its title.
+    pub fn untitled(&self) -> String {
+        match Self::heading(&self.text) {
+            Some((range, _)) => [&self.text[..range.start], &self.text[range.end..]].concat(),
+            None => self.text.clone(),
+        }
+    }
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -256,6 +326,7 @@ pub fn may_recognize(item: &Item, provider: Provider) -> bool {
                     | "TaskStop"
                     | "KillShell"
                     | "TaskOutput"
+                    | "ExitPlanMode"
             ),
             Provider::Codex => matches!(
                 name.as_str(),
@@ -309,7 +380,7 @@ impl Coordination {
     /// Whether the step is drawn as a card of its own, for the words it
     /// carries, rather than as one line among the others.
     pub fn is_card(&self) -> bool {
-        matches!(self.kind, Kind::Message(_) | Kind::Spawn(_))
+        matches!(self.kind, Kind::Message(_) | Kind::Spawn(_) | Kind::Plan(_))
     }
 
     /// Whether the step's output is the provider's record of the agents it
@@ -354,14 +425,15 @@ impl Coordination {
     pub fn involves_agents(&self) -> bool {
         !matches!(
             self.kind,
-            Kind::Act(
-                Act::Sessions
-                    | Act::Whoami
-                    | Act::Stop { .. }
-                    | Act::Output { .. }
-                    | Act::Linear { .. }
-                    | Act::Cli(_)
-            )
+            Kind::Plan(_)
+                | Kind::Act(
+                    Act::Sessions
+                        | Act::Whoami
+                        | Act::Stop { .. }
+                        | Act::Output { .. }
+                        | Act::Linear { .. }
+                        | Act::Cli(_)
+                )
         )
     }
 }
@@ -880,6 +952,9 @@ fn claude(id: &str, name: &str, input: &str, output: &str) -> Option<Coordinatio
                 subagents.extend((!task.is_empty()).then(|| task.clone()));
                 Kind::Act(Act::Output { task })
             }
+            // The daemon gives an answered plan the plan it proposed, where
+            // the model's call left it out, and how it was answered.
+            "ExitPlanMode" => Kind::Plan(Plan::of(field(&input, "plan"), output)),
             _ => return None,
         };
     Some(Coordination {
@@ -1116,6 +1191,59 @@ fn antigravity(id: &str, name: &str, input: &str) -> Option<Coordination> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_proposed_plan_reads_its_plan_title_and_answer() {
+        let plan = |input: &str, output: &str| match claude("call", "ExitPlanMode", input, output)
+            .map(|reading| (reading.is_card(), reading.involves_agents(), reading.kind))
+        {
+            Some((true, false, Kind::Plan(plan))) => plan,
+            other => panic!("{other:?}"),
+        };
+        let input =
+            serde_json::json!({"plan": "Some context\n\n## Retry failed uploads ##\n\n1. Retry"})
+                .to_string();
+        assert_eq!(
+            plan(&input, "Approved · auto-accept edits"),
+            Plan {
+                text: "Some context\n\n## Retry failed uploads ##\n\n1. Retry".into(),
+                title: "Retry failed uploads".into(),
+                answer: Some(PlanAnswer::Approved(Some("auto-accept edits".into()))),
+            }
+        );
+        assert_eq!(
+            plan(&input, "Kept planning\n\nSmaller steps").answer,
+            Some(PlanAnswer::KeptPlanning("Smaller steps".into()))
+        );
+        // Waiting, or with Claude's own result, it is unanswered; a `#tag`
+        // is no heading.
+        let waiting = plan("{}", "");
+        assert_eq!(waiting, Plan::default());
+        assert_eq!(plan(&input, "User has approved your plan.").answer, None);
+        assert_eq!(plan(&input, "").untitled(), "Some context\n\n\n1. Retry");
+        assert_eq!(
+            plan(
+                &serde_json::json!({"plan": "#tag\n# \nNo title"}).to_string(),
+                ""
+            )
+            .title,
+            ""
+        );
+        let item = Item {
+            id: "call".into(),
+            role: super::super::Role::Assistant,
+            content: ItemContent::Tool {
+                name: "ExitPlanMode".into(),
+                input: "{}".into(),
+                output: String::new(),
+                status: ToolStatus::Running,
+            },
+            started_at: None,
+            at: None,
+        };
+        assert!(may_recognize(&item, Provider::Claude));
+        assert!(!may_recognize(&item, Provider::Codex));
+    }
 
     #[test]
     fn json_cli_failures_cannot_hide_behind_a_successful_shell_pipeline() {

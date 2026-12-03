@@ -51,7 +51,7 @@ struct Entry {
 
 #[derive(Debug, Default)]
 pub(super) struct State {
-    entries: HashMap<CardId, Entry>,
+    entries: crate::revision::Revisioned<HashMap<CardId, Entry>>,
     focus_after_save: Option<(CardId, TerminalId)>,
 }
 
@@ -66,6 +66,12 @@ pub enum Action {
         result: Result<Box<crate::workspace_model::WorkspaceModel>, SaveError>,
     },
     CopyDetails(CardId, TerminalId),
+}
+
+impl State {
+    pub(super) fn revision(&self) -> u64 {
+        crate::revision::Revisioned::revision(&self.entries)
+    }
 }
 
 /// A storage or revision failure is a partial success only after the same
@@ -542,6 +548,7 @@ mod tests {
             revision: 1,
             panes: vec![pane],
             retired: vec![],
+            chat_pane_successions: Vec::new(),
         });
         app.shared_views.attached.insert(card);
         app.initialize_terminal_save_test_scope(scope);
@@ -678,6 +685,37 @@ mod tests {
             matches!(app.cards.get(&card), Some(CardRuntime::Terminal(handle)) if handle.terminal_id() == terminal)
         );
         assert!(app.pending_terminal_reservation(card).is_none());
+    }
+
+    #[test]
+    fn a_delayed_save_result_keeps_its_notice_and_the_replacement_registry() {
+        use crate::app::workspace_model_sync::ModelUpdate;
+
+        let (mut app, card, terminal, _directory) = fixture();
+        let (operation, proof) = retry(&mut app, card, terminal);
+        let saved_on_old_registry = saved_model(&app, card);
+        let mut replacement = app.workspace_model.clone();
+        replacement.identity = uuid::Uuid::new_v4();
+        let identity = replacement.identity;
+        drop(
+            app.apply_workspace_model_update(ModelUpdate::ConnectedClosed {
+                model: replacement,
+                closed: vec![],
+            }),
+        );
+        assert_eq!(app.terminal_save.entries[&card].retry, Some(operation));
+
+        drop(app.update(Message::TerminalSave(Action::Finished {
+            card,
+            terminal,
+            proof,
+            operation,
+            result: Ok(Box::new(saved_on_old_registry)),
+        })));
+        assert_eq!(app.workspace_model.identity, identity);
+        assert!(app.notice_stands(NoticeKey::TerminalSave(card, terminal)));
+        assert_eq!(app.terminal_save.entries[&card].retry, None);
+        assert!(app.pending_terminal_reservation(card).is_some());
     }
 
     #[test]

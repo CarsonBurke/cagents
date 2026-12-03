@@ -12,8 +12,8 @@ use std::{
 
 pub use crate::pinned_process::PinnedChild;
 
-#[cfg(test)]
-pub(crate) use tests::TestService;
+#[cfg(any(test, feature = "test-support"))]
+pub use test_service::TestService;
 
 const CAPACITY: usize = 4096;
 static SERVICE: ServiceInitializer = ServiceInitializer::new();
@@ -247,11 +247,7 @@ impl Reservation {
     /// Only a registered terminal holder retained after unconfirmed ordinary
     /// shutdown may outlive this daemon without blocking its exit. Its recovery
     /// record remains authoritative; the reaper still owns the exact child.
-    pub(crate) fn retain_recoverable(
-        self,
-        child: Child,
-        pin: PinnedChild,
-    ) -> Result<(), RetainError> {
+    pub fn retain_recoverable(self, child: Child, pin: PinnedChild) -> Result<(), RetainError> {
         self.retain_with_recovery(child, pin, true)
     }
 
@@ -465,7 +461,7 @@ struct Service {
     event: crate::descriptor::Wake,
     state: Mutex<State>,
     progress: Condvar,
-    #[cfg(test)]
+    #[cfg(any(test, feature = "test-support"))]
     fail_wake: std::sync::atomic::AtomicBool,
 }
 impl Service {
@@ -543,7 +539,7 @@ impl Service {
                 progress_epoch: 0,
             }),
             progress: Condvar::new(),
-            #[cfg(test)]
+            #[cfg(any(test, feature = "test-support"))]
             fail_wake: std::sync::atomic::AtomicBool::new(false),
         });
         let owner = service.clone();
@@ -649,7 +645,7 @@ impl Service {
     }
 
     fn wake(&self) -> io::Result<()> {
-        #[cfg(test)]
+        #[cfg(any(test, feature = "test-support"))]
         if self.fail_wake.load(std::sync::atomic::Ordering::Acquire) {
             return Err(io::Error::other("injected exact-child wake failure"));
         }
@@ -869,31 +865,30 @@ fn validate(child: &Child, pin: &PinnedChild) -> io::Result<()> {
     Ok(())
 }
 
-#[cfg(test)]
-mod tests {
+#[cfg(any(test, feature = "test-support"))]
+mod test_service {
     use super::*;
     use std::{
-        process::Stdio,
         sync::atomic::Ordering,
         time::{Duration, Instant},
     };
 
-    pub(crate) struct TestService {
-        service: Arc<Service>,
-        worker: Option<JoinHandle<()>>,
+    pub struct TestService {
+        pub(super) service: Arc<Service>,
+        pub(super) worker: Option<JoinHandle<()>>,
     }
     impl TestService {
-        pub(crate) fn new(capacity: usize) -> Self {
+        pub fn new(capacity: usize) -> Self {
             let (service, worker) = Service::start(capacity).unwrap();
             Self {
                 service,
                 worker: Some(worker),
             }
         }
-        pub(crate) fn free(&self) -> usize {
+        pub fn free(&self) -> usize {
             self.service.state.lock().unwrap().free.len()
         }
-        pub(crate) fn await_free(&self, expected: usize) {
+        pub fn await_free(&self, expected: usize) {
             let deadline = Instant::now() + Duration::from_secs(5);
             while self.free() != expected {
                 assert!(
@@ -905,19 +900,19 @@ mod tests {
         }
     }
     impl TestService {
-        pub(crate) fn reserve(&self) -> io::Result<Reservation> {
+        pub fn reserve(&self) -> io::Result<Reservation> {
             self.service.reserve()
         }
-        pub(crate) fn begin_exit_drain(&self) -> ExitDrain {
+        pub fn begin_exit_drain(&self) -> ExitDrain {
             self.service.close_admission();
             ExitDrain {
                 service: Some(self.service.clone()),
             }
         }
-        pub(crate) fn fail_wake(&self, fail: bool) {
+        pub fn fail_wake(&self, fail: bool) {
             self.service.fail_wake.store(fail, Ordering::Release);
         }
-        pub(crate) fn is_suspended(&self, pid: u32) -> bool {
+        pub fn is_suspended(&self, pid: u32) -> bool {
             self.service
                 .state
                 .lock()
@@ -927,13 +922,13 @@ mod tests {
                 .flatten()
                 .any(|entry| entry.child.id() == pid && entry.suspended)
         }
-        pub(crate) fn retry_preserved(&self) -> io::Result<RetryReport> {
+        pub fn retry_preserved(&self) -> io::Result<RetryReport> {
             self.service.retry_preserved()
         }
-        pub(crate) fn retained_custody_error(&self) -> Option<String> {
+        pub fn retained_custody_error(&self) -> Option<String> {
             self.service.retained_custody_error()
         }
-        pub(crate) fn has_suspended_custody(&self) -> bool {
+        pub fn has_suspended_custody(&self) -> bool {
             self.service.has_suspended_custody()
         }
     }
@@ -972,6 +967,12 @@ mod tests {
             }
         }
     }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::{process::Stdio, sync::atomic::Ordering, time::Duration};
 
     struct Probe {
         child: Option<Child>,

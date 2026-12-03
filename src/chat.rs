@@ -4,11 +4,13 @@ use crate::agent::{ActivityState, Provider};
 use crate::model::LaunchRecipe;
 use serde::{Deserialize, Serialize};
 pub mod acp_levels;
-#[cfg(feature = "ui")]
+#[cfg(any(test, feature = "ui", feature = "test-support"))]
 pub mod coordination;
 pub mod failure;
-pub(crate) mod fresh;
+pub mod fresh;
 pub mod notification;
+#[cfg(any(test, feature = "ui", feature = "host", feature = "test-support"))]
+pub mod plan;
 pub mod presentation;
 pub mod pricing;
 pub mod prompt_cache;
@@ -16,33 +18,27 @@ pub mod prompt_cache;
 pub mod readable;
 
 /// Grace periods shared with clients that must wait for confirmed teardown.
-pub(crate) const INTERRUPT_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(30);
-pub(crate) const TERMINATE_GRACE: std::time::Duration = std::time::Duration::from_secs(2);
+pub const INTERRUPT_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(30);
+pub const TERMINATE_GRACE: std::time::Duration = std::time::Duration::from_secs(2);
 
-#[cfg(feature = "host")]
-pub(crate) mod claude_metadata;
+/// Time for each frame of a native holder's startup exchange.
+#[cfg(any(feature = "host", target_os = "macos", test))]
+pub const NATIVE_HOLDER_START_IO_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(30);
+
 #[cfg(any(
     feature = "ui",
     all(any(test, feature = "test-support"), feature = "host")
 ))]
 pub mod client;
-#[cfg(feature = "host")]
-pub mod native_holder;
-#[cfg(feature = "host")]
-pub mod protocol;
-#[cfg(feature = "host")]
-pub mod runtime;
 #[cfg(any(feature = "ui", feature = "host"))]
 pub mod skills;
-#[cfg(any(feature = "ui", feature = "host"))]
 mod work_hold;
-#[cfg(any(feature = "ui", feature = "host"))]
-pub use work_hold::{Held, HeldSubagent, WorkHold};
+pub use work_hold::{BackgroundStops, Held, HeldSubagent, WorkHold};
 
 /// Whether answering a request with `action` turns its work down rather than
 /// authorizing it.
 #[cfg(feature = "host")]
-pub(crate) fn declines(action: &str) -> bool {
+pub fn declines(action: &str) -> bool {
     matches!(action, "deny" | "decline" | "reject" | "cancel" | "abort")
 }
 
@@ -230,11 +226,26 @@ mod acp_permission_tests {
             ["--model", "m", "--mode", "plan", "--conversation", "c"]
         );
         assert_eq!(provider.resume_id(&resume.arguments), Some("c"));
-        // A mode the agent does not have changes nothing.
-        assert!(!apply_acp_permission_mode(
+        // Approving everything is a switch, not a mode, and replaces any mode.
+        assert!(apply_acp_permission_mode(
             &mut launch,
             provider,
             "bypassPermissions"
+        ));
+        assert_eq!(
+            launch.arguments,
+            ["--model", "m", "--dangerously-skip-permissions"]
+        );
+        assert_eq!(
+            acp_permission_mode(&launch, provider).as_deref(),
+            Some("bypassPermissions")
+        );
+        // A mode the agent does not have changes nothing.
+        launch.arguments = ["--model", "m"].map(String::from).to_vec();
+        assert!(!apply_acp_permission_mode(
+            &mut launch,
+            provider,
+            "nonsense"
         ));
         assert_eq!(launch.arguments, ["--model", "m"]);
         assert!(!apply_acp_permission_mode(
@@ -245,24 +256,476 @@ mod acp_permission_tests {
         assert_eq!(acp_permission_mode(&launch, Provider::Codex), None);
     }
 
+    /// A recipe that runs as the person whose home is `home`.
+    #[cfg(any(feature = "host", feature = "ui"))]
+    fn recipe_at(home: &std::path::Path, arguments: &[&str]) -> LaunchRecipe {
+        let mut launch = recipe(arguments);
+        launch
+            .environment
+            .insert("HOME".into(), home.to_string_lossy().into_owned());
+        launch
+    }
+
+    #[cfg(any(feature = "host", feature = "ui"))]
+    fn save_settings(home: &std::path::Path, settings: &str) {
+        let path = crate::agent::antigravity::settings_path(None, home);
+        std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+        std::fs::write(path, settings).unwrap();
+    }
+
+    #[test]
+    #[cfg(any(feature = "host", feature = "ui"))]
+    fn an_account_home_replaces_the_users_for_antigravity_settings() {
+        let user = tempfile::tempdir().unwrap();
+        let account = tempfile::tempdir().unwrap();
+        save_settings(user.path(), r#"{"toolPermission":"always-proceed"}"#);
+        let account_arguments = ["--gemini_dir", account.path().to_str().unwrap()];
+        // The user's own settings are not the account's.
+        let launch = recipe_at(user.path(), &account_arguments);
+        assert!(!antigravity_configured_bypass(&launch));
+        let path = crate::agent::antigravity::settings_path(Some(account.path()), user.path());
+        std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+        std::fs::write(&path, r#"{"toolPermission":"always-proceed"}"#).unwrap();
+        assert!(antigravity_configured_bypass(&launch));
+        // An account home that cannot be read keeps asking.
+        let relative = recipe_at(user.path(), &["--gemini_dir", "relative"]);
+        assert!(!antigravity_configured_bypass(&relative));
+    }
+
+    #[test]
+    #[cfg(any(feature = "host", feature = "ui"))]
+    fn a_launch_that_names_nothing_follows_the_persons_antigravity_settings() {
+        let home = tempfile::tempdir().unwrap();
+        let unnamed = recipe_at(home.path(), &["--model", "m"]);
+        // No settings file asks.
+        assert!(!antigravity_configured_bypass(&unnamed));
+        for (settings, bypass) in [
+            (r#"{"toolPermission":"always-proceed"}"#, true),
+            (r#"{"toolPermission":"request-review"}"#, false),
+            (r#"{"toolPermission":"strict"}"#, false),
+            (r#"{"toolPermission":"proceed-in-sandbox"}"#, false),
+            (r#"{"toolPermission":"someday"}"#, false),
+            (r#"{"toolPermission":"always-proceed""#, false),
+            (r#"{"agentMode":"accept-edits"}"#, false),
+        ] {
+            save_settings(home.path(), settings);
+            assert_eq!(
+                antigravity_configured_bypass(&unnamed),
+                bypass,
+                "{settings}"
+            );
+        }
+        save_settings(home.path(), r#"{"toolPermission":"always-proceed"}"#);
+        // What the launch names wins: a mode, whichever it is, or the switch.
+        for explicit in [
+            &["--mode", "default"][..],
+            &["--mode=plan"],
+            &["--mode", "accept-edits", "--model", "m"],
+        ] {
+            let named = recipe_at(home.path(), explicit);
+            assert!(antigravity_names_permissions(&named), "{explicit:?}");
+            assert!(!antigravity_configured_bypass(&named), "{explicit:?}");
+        }
+        let switched = recipe_at(home.path(), &["--dangerously-skip-permissions"]);
+        assert!(antigravity_bypasses(&switched));
+        assert!(antigravity_names_permissions(&switched));
+        // Another account's home is that account's settings, and a home that
+        // is not an absolute path is none.
+        let mut elsewhere = unnamed.clone();
+        elsewhere
+            .environment
+            .insert("HOME".into(), "relative".into());
+        assert!(!antigravity_configured_bypass(&elsewhere));
+        let other = tempfile::tempdir().unwrap();
+        elsewhere
+            .environment
+            .insert("HOME".into(), other.path().to_string_lossy().into_owned());
+        assert!(!antigravity_configured_bypass(&elsewhere));
+    }
+
+    #[test]
+    fn a_native_launch_names_the_default_the_terminal_leaves_out() {
+        let provider = Provider::Antigravity;
+        let mut launch = recipe(&["--model", "m", "--conversation", "c"]);
+        // Choosing to ask, over settings that would not.
+        assert!(apply_native_permission_mode(
+            &mut launch,
+            provider,
+            "default"
+        ));
+        assert_eq!(
+            launch.arguments,
+            ["--model", "m", "--mode", "default", "--conversation", "c"]
+        );
+        assert_eq!(
+            acp_permission_mode(&launch, provider).as_deref(),
+            Some("default")
+        );
+        // Choosing to ask nothing names the switch and no mode.
+        assert!(apply_native_permission_mode(
+            &mut launch,
+            provider,
+            "bypassPermissions"
+        ));
+        assert_eq!(
+            launch.arguments,
+            [
+                "--model",
+                "m",
+                "--dangerously-skip-permissions",
+                "--conversation",
+                "c"
+            ]
+        );
+        assert!(antigravity_bypasses(&launch));
+        // Asking is again explicit, and the switch is gone.
+        assert!(apply_native_permission_mode(
+            &mut launch,
+            provider,
+            "default"
+        ));
+        assert!(!antigravity_bypasses(&launch));
+        assert_eq!(
+            launch.arguments,
+            ["--model", "m", "--mode", "default", "--conversation", "c"]
+        );
+        // A mode that is not the default is its own explicit choice.
+        assert!(apply_native_permission_mode(&mut launch, provider, "plan"));
+        assert_eq!(
+            launch.arguments,
+            ["--model", "m", "--mode", "plan", "--conversation", "c"]
+        );
+        // The TUI takes the default mode through a settings override.
+        let mut asking = recipe(&["--model", "m"]);
+        assert!(apply_native_permission_mode(
+            &mut asking,
+            provider,
+            "default"
+        ));
+        let native = Launch {
+            provider,
+            recipe: asking,
+            session_id: Some("98608bab-5eb6-4cf5-8f9b-46019bf29df7".into()),
+            draft_model: None,
+        };
+        let terminal = native.terminal_recipe_with_permission_mode(None).unwrap();
+        assert!(
+            !terminal
+                .arguments
+                .iter()
+                .any(|argument| argument == "--mode")
+        );
+        let mut bypassing = recipe(&["--model", "m"]);
+        assert!(apply_native_permission_mode(
+            &mut bypassing,
+            provider,
+            "bypassPermissions"
+        ));
+        let native = Launch {
+            recipe: bypassing,
+            ..native
+        };
+        let terminal = native
+            .terminal_recipe_with_permission_mode(Some("bypassPermissions"))
+            .unwrap();
+        assert!(antigravity_bypasses(&terminal), "{terminal:?}");
+        assert!(native.resumes_in_terminal(&terminal));
+        // Other agents have no such switch.
+        assert!(!apply_native_permission_mode(
+            &mut launch,
+            Provider::Codex,
+            "bypassPermissions"
+        ));
+    }
+
+    #[test]
+    fn antigravity_permission_rewrites_preserve_option_values_and_the_prompt() {
+        use crate::agent::antigravity::BYPASS_SWITCH;
+        let provider = Provider::Antigravity;
+        let mut launch = recipe(&[
+            "--log-file",
+            BYPASS_SWITCH,
+            "--agent",
+            "--mode",
+            "--",
+            BYPASS_SWITCH,
+        ]);
+        assert!(!antigravity_bypasses(&launch));
+        assert_eq!(
+            acp_permission_mode(&launch, provider).as_deref(),
+            Some("default")
+        );
+        assert!(apply_native_permission_mode(
+            &mut launch,
+            provider,
+            ANTIGRAVITY_BYPASS
+        ));
+        assert_eq!(
+            launch.arguments,
+            [
+                "--log-file",
+                BYPASS_SWITCH,
+                "--agent",
+                "--mode",
+                BYPASS_SWITCH,
+                "--",
+                BYPASS_SWITCH
+            ]
+        );
+        assert!(antigravity_bypasses(&launch));
+        assert!(apply_native_permission_mode(&mut launch, provider, "plan"));
+        assert_eq!(
+            launch.arguments,
+            [
+                "--log-file",
+                BYPASS_SWITCH,
+                "--agent",
+                "--mode",
+                "--mode",
+                "plan",
+                "--",
+                BYPASS_SWITCH
+            ]
+        );
+        assert!(!antigravity_bypasses(&launch));
+        assert_eq!(
+            acp_permission_mode(&launch, provider).as_deref(),
+            Some("plan")
+        );
+    }
+
     #[test]
     fn a_conversation_returned_to_its_terminal_in_any_mode_is_recognized() {
+        use crate::agent::antigravity::{
+            TERMINAL_REVIEW_SETTINGS, TERMINAL_STRICT_SETTINGS, terminal_permission_override,
+        };
+
         let launch = Launch {
             provider: Provider::Antigravity,
             recipe: recipe(&["--mode", "plan", "--model", "m"]),
             session_id: Some("98608bab-5eb6-4cf5-8f9b-46019bf29df7".into()),
             draft_model: None,
         };
-        for mode in [None, Some("default"), Some("acceptEdits"), Some("plan")] {
+        for (mode, expected) in [
+            (None, "plan"),
+            (Some("default"), "default"),
+            (Some("acceptEdits"), "acceptEdits"),
+            (Some("plan"), "plan"),
+            (Some("auto"), "auto"),
+        ] {
             let terminal = launch.terminal_recipe_with_permission_mode(mode).unwrap();
             assert_eq!(
                 Provider::Antigravity.resume_id(&terminal.arguments),
                 launch.session_id.as_deref(),
                 "{mode:?}"
             );
+            assert_eq!(
+                acp_permission_mode(&terminal, Provider::Antigravity).as_deref(),
+                Some(expected),
+            );
             assert!(launch.resumes_in_terminal(&terminal), "{mode:?}");
+            let range = terminal_permission_override(&terminal.arguments).unwrap();
+            assert_eq!(
+                terminal.arguments[range.clone()],
+                ["--settings", TERMINAL_REVIEW_SETTINGS]
+            );
+            let mut strict = terminal.clone();
+            strict.arguments[range.end - 1] = TERMINAL_STRICT_SETTINGS.into();
+            assert!(launch.resumes_in_terminal(&strict), "{mode:?}");
+
+            if expected != "default" {
+                let mut legacy = terminal;
+                legacy.arguments.drain(range);
+                assert!(launch.resumes_in_terminal(&legacy), "{mode:?}");
+            }
         }
         assert!(!launch.resumes_in_terminal(&recipe(&["--model", "m"])));
+    }
+    #[test]
+    fn an_antigravity_terminal_resume_keeps_ask_over_the_account_settings() {
+        use crate::agent::antigravity::{TERMINAL_REVIEW_SETTINGS, TERMINAL_STRICT_SETTINGS};
+
+        let launch = Launch {
+            provider: Provider::Antigravity,
+            recipe: recipe(&["--mode", "default", "--model", "m"]),
+            session_id: Some("98608bab-5eb6-4cf5-8f9b-46019bf29df7".into()),
+            draft_model: None,
+        };
+        for mode in [None, Some("provider-specific"), Some("default")] {
+            let terminal = launch.terminal_recipe_with_permission_mode(mode).unwrap();
+            assert_eq!(
+                terminal.arguments,
+                [
+                    "--model",
+                    "m",
+                    "--settings",
+                    TERMINAL_REVIEW_SETTINGS,
+                    "--conversation",
+                    launch.session_id.as_deref().unwrap()
+                ]
+            );
+            assert!(launch.resumes_in_terminal(&terminal));
+            let mut strict = terminal.clone();
+            strict.arguments[3] = TERMINAL_STRICT_SETTINGS.into();
+            assert!(launch.resumes_in_terminal(&strict));
+            let mut permissive = terminal;
+            permissive.arguments[3] =
+                r#"{"agentMode":"","toolPermission":"always-proceed"}"#.into();
+            assert!(!launch.resumes_in_terminal(&permissive));
+        }
+
+        let mut before_ask = launch.clone();
+        before_ask.recipe.arguments = recipe(&["--dangerously-skip-permissions"]).arguments;
+        let asking = before_ask
+            .terminal_recipe_with_permission_mode(Some("default"))
+            .unwrap();
+        assert!(!antigravity_bypasses(&asking));
+        assert!(before_ask.resumes_in_terminal(&asking));
+    }
+
+    #[test]
+    fn changing_a_returned_antigravity_chats_mode_replaces_only_the_ask_override() {
+        use crate::agent::antigravity::TERMINAL_REVIEW_SETTINGS;
+
+        let mut returned = recipe(&["--settings", TERMINAL_REVIEW_SETTINGS, "--model", "m"]);
+        assert!(apply_native_permission_mode(
+            &mut returned,
+            Provider::Antigravity,
+            "plan"
+        ));
+        assert_eq!(returned.arguments, ["--model", "m", "--mode", "plan"]);
+
+        let mut custom = recipe(&["--settings", "/custom.json"]);
+        assert!(
+            apply_terminal_permission_mode(&mut custom, Provider::Antigravity, Some("default"))
+                .is_err()
+        );
+        assert_eq!(custom.arguments, ["--settings", "/custom.json"]);
+    }
+
+    #[test]
+    fn choosing_muses_default_pins_it_in_the_launch_recipe() {
+        let mut launch = recipe(&["--approval-mode=never", "--disable-write"]);
+        launch.program = "muse".into();
+        assert!(apply_acp_permission_mode(
+            &mut launch,
+            Provider::Muse,
+            "auto"
+        ));
+        assert_eq!(
+            launch.arguments,
+            ["--disable-write", "--approval-mode", "on-request"]
+        );
+    }
+
+    #[test]
+    fn muse_terminal_handoff_requires_a_representable_approval_mode() {
+        let id = "98608bab-5eb6-4cf5-8f9b-46019bf29df7";
+        let mut launch = Launch {
+            provider: Provider::Muse,
+            recipe: recipe(&["--approval-mode=dontAsk", "--disable-write", "--model", "m"]),
+            session_id: Some(id.into()),
+            draft_model: None,
+        };
+        launch.recipe.program = "/bin/muse-upstream".into();
+
+        let mut bare = launch.clone();
+        bare.recipe.arguments.clear();
+        let terminal = bare
+            .terminal_recipe_with_permission_mode(Some("manual"))
+            .unwrap();
+        assert_eq!(
+            terminal.arguments,
+            ["resume", id, "--approval-mode", "untrusted"]
+        );
+        assert!(bare.resumes_in_terminal(&terminal));
+
+        let mut issued_by_older_daemon = terminal;
+        issued_by_older_daemon.arguments = ["--approval-mode", "untrusted", "resume", id]
+            .map(str::to_owned)
+            .into();
+        assert!(bare.resumes_in_terminal(&issued_by_older_daemon));
+
+        for mode in [None, Some("dontAsk"), Some("denyUnmatched")] {
+            let failure = launch
+                .terminal_recipe_with_permission_mode(mode)
+                .unwrap_err();
+            assert!(failure.contains("no equivalent for Deny unmatched actions"));
+        }
+        // Native resume keeps its recorded mode. A terminal cannot use it.
+        assert!(!launch.resumes_in_terminal(&launch.terminal_recipe().unwrap()));
+
+        for (mode, approval) in [
+            ("manual", "untrusted"),
+            ("auto", "on-request"),
+            ("bypassPermissions", "never"),
+        ] {
+            let terminal = launch
+                .terminal_recipe_with_permission_mode(Some(mode))
+                .unwrap();
+            assert_eq!(terminal.program, launch.recipe.program);
+            assert_eq!(
+                terminal.arguments,
+                [
+                    "resume",
+                    id,
+                    "--disable-write",
+                    "--model",
+                    "m",
+                    "--approval-mode",
+                    approval
+                ]
+            );
+            assert!(launch.resumes_in_terminal(&terminal));
+        }
+        let mut issued_by_older_daemon = launch.terminal_recipe().unwrap();
+        issued_by_older_daemon.arguments = ["resume", id, "--disable-write", "--model", "m"]
+            .map(str::to_owned)
+            .into();
+        assert!(launch.resumes_in_terminal(&issued_by_older_daemon));
+        issued_by_older_daemon
+            .arguments
+            .push("--disable-shell".into());
+        assert!(!launch.resumes_in_terminal(&issued_by_older_daemon));
+
+        launch.recipe.arguments[0] = "--approval-mode=untrusted".into();
+        let mut issued_by_older_daemon = launch.terminal_recipe().unwrap();
+        assert!(apply_acp_permission_mode(
+            &mut issued_by_older_daemon,
+            Provider::Muse,
+            "manual"
+        ));
+        assert!(launch.resumes_in_terminal(&issued_by_older_daemon));
+
+        // The live policy can also be stricter than the original launch.
+        launch.recipe.arguments[0] = "--approval-mode=never".into();
+        assert!(
+            launch
+                .terminal_recipe_with_permission_mode(Some("dontAsk"))
+                .is_err()
+        );
+        assert!(
+            launch.terminal_recipe_with_permission_mode(None).is_ok(),
+            "an existing terminal spelling is valid before the chat reports a mode"
+        );
+
+        launch
+            .recipe
+            .arguments
+            .insert(0, "--approval-mode=dontAsk".into());
+        let terminal = launch.terminal_recipe_with_permission_mode(None).unwrap();
+        assert_eq!(
+            terminal.arguments,
+            [
+                "resume",
+                id,
+                "--disable-write",
+                "--model",
+                "m",
+                "--approval-mode",
+                "never"
+            ]
+        );
     }
 }
 
@@ -411,6 +874,17 @@ impl<'de> Deserialize<'de> for Launch {
 }
 
 impl Launch {
+    /// Whether the Muse launch names an approval policy in its arguments.
+    #[cfg(feature = "ui")]
+    pub fn has_explicit_muse_approval_mode(&self) -> bool {
+        self.provider == Provider::Muse
+            && self.provider.acp().is_some_and(|acp| {
+                named_acp_permission_modes(&self.recipe, acp)
+                    .next()
+                    .is_some()
+            })
+    }
+
     /// Claude's exact saved transcript remains readable after its working
     /// directory is removed, without starting a provider in another directory.
     pub fn needs_read_only_history(&self) -> bool {
@@ -429,19 +903,17 @@ impl Launch {
             && matches!(std::fs::metadata(&self.recipe.working_directory), Err(error) if error.kind() == std::io::ErrorKind::NotFound)
     }
 
-    /// Resume with the last provider-confirmed Claude policy. A permission
-    /// change is session state, so an original CLI bypass must not restore it
-    /// when the user returns from native chat.
-    pub fn terminal_recipe_with_permission_mode(&self, mode: Option<&str>) -> Option<LaunchRecipe> {
-        let mut recipe = self.terminal_recipe()?;
-        if let Some(mode) = mode {
-            if self.provider == Provider::Claude {
-                apply_claude_permission_mode(&mut recipe, mode);
-            } else {
-                apply_acp_permission_mode(&mut recipe, self.provider, mode);
-            }
-        }
-        Some(recipe)
+    /// Resume with the last provider-confirmed policy, when the terminal
+    /// can express it. The original launch only supplies an unreported mode.
+    pub fn terminal_recipe_with_permission_mode(
+        &self,
+        mode: Option<&str>,
+    ) -> Result<LaunchRecipe, &'static str> {
+        let mut recipe = self.terminal_recipe().ok_or(
+            "Cannot form a safe terminal resume command for this conversation's exact ID.",
+        )?;
+        apply_terminal_permission_mode(&mut recipe, self.provider, mode)?;
+        Ok(recipe)
     }
 
     /// Whether `recipe` is a terminal this conversation may hand off to: its
@@ -451,9 +923,8 @@ impl Launch {
     /// the resume by nothing else.
     pub fn resumes_in_terminal(&self, recipe: &LaunchRecipe) -> bool {
         let mode = if self.provider.speaks_acp() {
-            // Its default mode goes unnamed, and any other comes before the
-            // conversation it resumes.
-            if self.terminal_recipe().as_ref() == Some(recipe) {
+            // An exact resume can leave its original mode unnamed.
+            if self.terminal_recipe_with_permission_mode(None).as_ref() == Ok(recipe) {
                 return true;
             }
             acp_permission_mode(recipe, self.provider)
@@ -463,21 +934,71 @@ impl Launch {
                 _ => None,
             }
         };
-        self.terminal_recipe_with_permission_mode(mode.as_deref())
-            .as_ref()
-            == Some(recipe)
+        let confirmed = self.terminal_recipe_with_permission_mode(mode.as_deref());
+        if confirmed.as_ref() == Ok(recipe) {
+            return true;
+        }
+        if self.provider == Provider::Antigravity {
+            if let Some(range) =
+                crate::agent::antigravity::terminal_permission_override(&recipe.arguments)
+            {
+                // The terminal worker keeps a strict home strict. Recognize the
+                // observed process without reading mutable account settings here.
+                let mut observed = recipe.clone();
+                observed.arguments.splice(
+                    range,
+                    [
+                        "--settings".into(),
+                        crate::agent::antigravity::TERMINAL_REVIEW_SETTINGS.into(),
+                    ],
+                );
+                return confirmed.as_ref() == Ok(&observed);
+            }
+            // Older daemons issued exact receipts with only the non-default
+            // mode option. Recognize those relationships in saved workspaces
+            // while preparing the protected recipe for new handoffs.
+            return mode.as_deref().is_some_and(|mode| {
+                mode != "default"
+                    && self.provider.permission_modes().contains(&mode)
+                    && self.terminal_recipe().is_some_and(|mut legacy| {
+                        if legacy != *recipe {
+                            apply_acp_permission_mode(&mut legacy, self.provider, mode);
+                        }
+                        legacy == *recipe
+                    })
+            });
+        }
+        if self.provider != Provider::Muse {
+            return false;
+        }
+        // Older daemons left on-request unnamed and placed a non-default
+        // mode before a bare resume subcommand. Recognize exact receipts
+        // already issued that way while emitting the corrected argv.
+        if mode.as_deref() == Some("auto") {
+            return self.terminal_recipe().is_some_and(|mut legacy| {
+                let acp = self.provider.acp().expect("Muse has an ACP adapter");
+                write_acp_permission_mode(&mut legacy, self.provider, acp, None);
+                legacy == *recipe
+            });
+        }
+        confirmed.is_ok_and(|mut legacy| {
+            if legacy.arguments.len() != 4 {
+                return false;
+            }
+            legacy.arguments.rotate_right(2);
+            legacy == *recipe
+        })
     }
 
     /// Return to the CLI using the current provider-confirmed identity, not a
     /// stale ID from the original argv before a native /clear or session switch.
+    /// Native resumes also use this shape. To start a terminal from a chat,
+    /// validate its approval mode with `terminal_recipe_with_permission_mode`.
     pub fn terminal_recipe(&self) -> Option<LaunchRecipe> {
         let id = self.session_id.as_deref()?;
         if id.len() != 36
             || uuid::Uuid::parse_str(id).is_err()
-            || std::path::Path::new(&self.recipe.program)
-                .file_name()?
-                .to_str()?
-                != self.provider.executable()
+            || Provider::from_program(&self.recipe.program) != Some(self.provider)
         {
             return None;
         }
@@ -496,6 +1017,11 @@ impl Launch {
                 }
             } else {
                 arguments.push(argument.clone());
+                if inline.is_none()
+                    && (self.provider.is_cwd_option(flag) || self.provider.is_value_option(flag))
+                {
+                    arguments.push(original.next()?.clone());
+                }
             }
         }
         self.provider.append_resume(&mut arguments, id.into());
@@ -529,6 +1055,100 @@ pub fn apply_claude_permission_mode(recipe: &mut LaunchRecipe, mode: &str) -> bo
     true
 }
 
+/// Apply a native chat's mode to a terminal launch, or check the recorded
+/// mode when the chat has yet to report one.
+pub fn apply_terminal_permission_mode(
+    recipe: &mut LaunchRecipe,
+    provider: Provider,
+    mode: Option<&str>,
+) -> Result<(), &'static str> {
+    if provider == Provider::Muse {
+        let acp = provider.acp().expect("Muse has an ACP adapter");
+        let confirmed = mode.is_some();
+        let Some(mode) = mode.or_else(|| named_acp_permission_modes(recipe, acp).last()) else {
+            return Ok(());
+        };
+        let Some(meaning) = crate::agent::muse::approval_meaning(mode) else {
+            return Err(
+                "Muse's approval mode is unknown. Choose a supported mode in chat before switching to terminal.",
+            );
+        };
+        let terminal = acp.own_mode(meaning);
+        if terminal == "dontAsk" {
+            return Err(
+                "Muse's terminal has no equivalent for Deny unmatched actions. Change the permission mode in chat before switching to terminal.",
+            );
+        }
+        // A confirmed mode must be explicit even when it is the default.
+        // Muse can otherwise take its policy from configuration or switches.
+        if confirmed || !named_acp_permission_modes(recipe, acp).eq([terminal]) {
+            write_acp_permission_mode(recipe, provider, acp, Some(terminal));
+        }
+    } else if provider == Provider::Claude {
+        if let Some(mode) = mode {
+            apply_claude_permission_mode(recipe, mode);
+        }
+    } else if provider == Provider::Antigravity {
+        apply_antigravity_terminal_permission_mode(recipe, mode)?;
+    }
+    Ok(())
+}
+
+fn apply_antigravity_terminal_permission_mode(
+    recipe: &mut LaunchRecipe,
+    mode: Option<&str>,
+) -> Result<(), &'static str> {
+    use crate::agent::antigravity::{
+        TERMINAL_REVIEW_SETTINGS, is_terminal_permission_override, permission_insertion_index,
+        remove_bypass_options, terminal_permission_override, terminal_settings_options,
+    };
+
+    let provider = Provider::Antigravity;
+    let acp = provider.acp().expect("Antigravity has an ACP adapter");
+    let chosen = mode
+        .filter(|mode| *mode == ANTIGRAVITY_BYPASS || provider.permission_modes().contains(mode))
+        .map(|mode| acp.own_mode(mode));
+    let recorded = || {
+        if antigravity_bypasses(recipe) {
+            Some(ANTIGRAVITY_BYPASS)
+        } else {
+            let named = antigravity_mode(recipe)?;
+            acp.modes
+                .iter()
+                .find_map(|(own, _)| (*own == named).then_some(*own))
+        }
+    };
+    let Some(mode) = chosen.or_else(recorded) else {
+        return Ok(());
+    };
+    if mode == ANTIGRAVITY_BYPASS {
+        apply_native_permission_mode(recipe, provider, ANTIGRAVITY_BYPASS);
+        return Ok(());
+    }
+
+    // Arbitrary session settings can override permissions and may refer to
+    // an external file. Unlike the exact cagents setting, they cannot be
+    // converted or silently replaced.
+    if terminal_settings_options(&recipe.arguments)
+        .any(|(_, value)| !value.is_some_and(is_terminal_permission_override))
+    {
+        return Err(
+            "Antigravity's custom session settings cannot keep the chat's permission mode in a terminal. Remove the custom settings before switching.",
+        );
+    }
+    let terminal_mode = (mode != acp.default_mode).then_some(mode);
+    write_acp_permission_mode(recipe, provider, acp, terminal_mode);
+    remove_bypass_options(&mut recipe.arguments);
+    if terminal_permission_override(&recipe.arguments).is_none() {
+        let position = permission_insertion_index(&recipe.arguments);
+        recipe.arguments.splice(
+            position..position,
+            ["--settings".into(), TERMINAL_REVIEW_SETTINGS.into()],
+        );
+    }
+    Ok(())
+}
+
 /// Names the cagents permission mode `meaning` on an ACP agent's terminal
 /// command line, in the agent's own words, in place of any mode it named.
 /// Returns whether `provider` serves ACP and has such a mode.
@@ -540,9 +1160,90 @@ pub fn apply_acp_permission_mode(
     let Some(acp) = provider.acp() else {
         return false;
     };
-    let own = acp.own_mode(meaning);
-    if !acp.modes.iter().any(|(mode, _)| *mode == own) {
+    // Antigravity approves everything with a switch beside its modes, which
+    // then name nothing the conversation does differently.
+    if provider == Provider::Antigravity && meaning == ANTIGRAVITY_BYPASS {
+        write_acp_permission_mode(recipe, provider, acp, None);
+        if !antigravity_bypasses(recipe) {
+            let at = crate::agent::antigravity::permission_insertion_index(&recipe.arguments);
+            recipe
+                .arguments
+                .insert(at, crate::agent::antigravity::BYPASS_SWITCH.into());
+        }
+        return true;
+    }
+    let own = if provider == Provider::Muse {
+        let Some(meaning) = crate::agent::muse::approval_meaning(meaning) else {
+            return false;
+        };
+        acp.own_mode(meaning)
+    } else {
+        let own = acp.own_mode(meaning);
+        if !acp.modes.iter().any(|(mode, _)| *mode == own) {
+            return false;
+        }
+        own
+    };
+    // Muse accepts an explicit default, which pins the chosen policy over
+    // configuration and switches. Antigravity's CLI requires it to be omitted.
+    let mode = (provider == Provider::Muse || own != acp.default_mode).then_some(own);
+    write_acp_permission_mode(recipe, provider, acp, mode);
+    true
+}
+
+/// The cagents mode of Antigravity's `--dangerously-skip-permissions`.
+pub const ANTIGRAVITY_BYPASS: &str = "bypassPermissions";
+
+/// Apply the mode a person chose for a native conversation, or one it last
+/// confirmed, so that nothing else decides it. This is
+/// [`apply_acp_permission_mode`], except that Antigravity's default is named
+/// (`--mode default`, which only its ACP server takes) rather than left out:
+/// a launch that names nothing follows the person's Antigravity settings, as
+/// its terminal does, which could say to ask nothing. A mode other than
+/// bypass also drops the switch, which a mode does not override.
+pub fn apply_native_permission_mode(
+    recipe: &mut LaunchRecipe,
+    provider: Provider,
+    meaning: &str,
+) -> bool {
+    if !apply_acp_permission_mode(recipe, provider, meaning) {
         return false;
+    }
+    if provider == Provider::Antigravity {
+        crate::agent::antigravity::remove_terminal_permission_overrides(&mut recipe.arguments);
+    }
+    if provider == Provider::Antigravity && meaning != ANTIGRAVITY_BYPASS {
+        crate::agent::antigravity::remove_bypass_options(&mut recipe.arguments);
+        if let Some(acp) = provider.acp()
+            && antigravity_mode(recipe).is_none()
+        {
+            write_acp_permission_mode(recipe, provider, acp, Some(acp.default_mode));
+        }
+    }
+    true
+}
+
+fn write_acp_permission_mode(
+    recipe: &mut LaunchRecipe,
+    provider: Provider,
+    acp: crate::agent::Acp,
+    mode: Option<&str>,
+) {
+    if provider == Provider::Antigravity {
+        use crate::agent::antigravity::{mode_options, permission_insertion_index};
+        let ranges = mode_options(&recipe.arguments)
+            .map(|(range, _)| range)
+            .collect::<Vec<_>>();
+        for range in ranges.into_iter().rev() {
+            recipe.arguments.drain(range);
+        }
+        if let Some(mode) = mode {
+            let at = permission_insertion_index(&recipe.arguments);
+            recipe
+                .arguments
+                .splice(at..at, [acp.mode_option.into(), mode.into()]);
+        }
+        return;
     }
     let mut arguments = Vec::with_capacity(recipe.arguments.len() + 2);
     let mut original = std::mem::take(&mut recipe.arguments).into_iter();
@@ -554,38 +1255,61 @@ pub fn apply_acp_permission_mode(
             arguments.push(argument);
         }
     }
-    // The agent's terminal may not accept its default by name. The mode goes
-    // before a conversation the command resumes, which is read only at the
-    // end of the command.
-    if own != acp.default_mode {
+    // Keep the provider's selector at the end when its CLI expects it there.
+    // Muse places the resume subcommand and ID before its options.
+    if let Some(mode) = mode {
         let at = match arguments.as_slice() {
-            [.., flag, _] if flag == provider.resume_flag() => arguments.len() - 2,
+            [.., flag, _]
+                if !provider.resume_precedes_options() && flag == provider.resume_flag() =>
+            {
+                arguments.len() - 2
+            }
             _ => arguments.len(),
         };
-        arguments.splice(at..at, [acp.mode_option.into(), own.into()]);
+        arguments.splice(at..at, [acp.mode_option.into(), mode.into()]);
     }
     recipe.arguments = arguments;
-    true
 }
 
 /// The cagents permission mode an ACP agent's terminal command line starts
 /// it in, for a provider that serves ACP.
 pub fn acp_permission_mode(recipe: &LaunchRecipe, provider: Provider) -> Option<String> {
     let acp = provider.acp()?;
-    let inline = format!("{}=", acp.mode_option);
-    let mut named = None;
-    let mut arguments = recipe.arguments.iter();
-    while let Some(argument) = arguments.next() {
-        if argument == acp.mode_option {
-            named = arguments.next().map(String::as_str);
-        } else if let Some(mode) = argument.strip_prefix(&inline) {
-            named = Some(mode);
+    let mode = if provider == Provider::Antigravity {
+        if antigravity_bypasses(recipe) {
+            return Some(ANTIGRAVITY_BYPASS.to_owned());
         }
+        antigravity_mode(recipe)
+    } else {
+        named_acp_permission_modes(recipe, acp).last()
     }
-    Some(
-        acp.mode_meaning(named.unwrap_or(acp.default_mode))
-            .to_owned(),
-    )
+    .unwrap_or(acp.default_mode);
+    Some(acp.mode_meaning(mode).to_owned())
+}
+
+fn antigravity_mode(recipe: &LaunchRecipe) -> Option<&str> {
+    crate::agent::antigravity::mode_options(&recipe.arguments)
+        .filter_map(|(_, value)| value)
+        .last()
+}
+
+fn named_acp_permission_modes(
+    recipe: &LaunchRecipe,
+    acp: crate::agent::Acp,
+) -> impl Iterator<Item = &str> {
+    let inline = format!("{}=", acp.mode_option);
+    let mut arguments = recipe.arguments.iter();
+    std::iter::from_fn(move || {
+        while let Some(argument) = arguments.next() {
+            if argument == acp.mode_option {
+                return arguments.next().map(String::as_str);
+            }
+            if let Some(mode) = argument.strip_prefix(&inline) {
+                return Some(mode);
+            }
+        }
+        None
+    })
 }
 
 /// What a card is asking the daemon to do with a conversation.
@@ -657,6 +1381,11 @@ pub enum Recovery {
     /// ([`crate::terminal_ipc::ProtocolErrorCode::NotAdmitted`]). As with
     /// [`Self::Busy`], the conversation it would have moved is untouched.
     NotAdmitted,
+    /// The original actor stopped before account history publication failed.
+    /// Its exact conversation can be resumed without sending the draft.
+    AccountSwitchSourceClosed,
+    /// Terminal handoff closed the source, which can be resumed explicitly.
+    TerminalHandoffSourceClosed,
     /// The daemon refused this start and reported that repeating it cannot help.
     /// Keep the saved conversation and diagnostic without offering a retry.
     Blocked,
@@ -711,14 +1440,12 @@ impl Recovery {
 
 /// The daemon's refusal of a retained Claude conversation whose earlier
 /// process ended without recording its close. Only a later boot proves that
-/// process gone, so a client reads this exact sentence as
-/// [`Recovery::AfterRestart`]. The protocol has no code of its own for it.
+/// process gone.
 pub const UNPROVEN_OWNER_REFUSAL: &str = "This conversation's earlier Claude process ended without recording its close, and cagents cannot prove that nothing else still holds the conversation, so nothing was started in its place. It can be reopened after you restart this computer.";
 
 /// How the daemon's refusal begins for a conversation whose restart after an
 /// update failed and was stopped again. Nothing of it runs and nothing was
-/// resent, so an ordinary start of its saved conversation reopens it; a client
-/// may read this prefix to offer that instead of treating the card as blocked.
+/// resent, so an ordinary start of its saved conversation reopens it.
 pub const UPDATE_RESTART_STOPPED: &str =
     "This conversation could not be restarted after the update";
 
@@ -730,9 +1457,7 @@ pub fn update_restart_stopped(reason: &str) -> String {
 }
 
 /// How the daemon's refusal under startup recovery's hold on original
-/// ownership begins. The protocol has no code of its own for it, so a client
-/// recognises a non-retryable `TerminalUnavailable` that starts with this
-/// sentence, and can confirm the hold by asking for the startup state.
+/// ownership begins.
 pub const STARTUP_RECOVERY_REFUSAL: &str = "Startup recovery retained original ownership";
 
 impl StartFailure {
@@ -950,7 +1675,10 @@ pub const MAX_INLINE_IMAGE_URL_BYTES: usize = (MAX_INLINE_IMAGE_BYTES.div_ceil(3
 /// into a conversation's private cache (`chat-<uuid>/image-<sha256>.<ext>`).
 /// Such a file lives only as long as that cache, so it is no path to hand to
 /// anyone else.
-#[cfg(any(feature = "ui", all(test, feature = "host")))]
+#[cfg(any(
+    feature = "ui",
+    all(any(test, feature = "test-support"), feature = "host")
+))]
 pub fn is_cached_inline_image(path: &std::path::Path) -> bool {
     let name = |part: Option<&std::ffi::OsStr>, prefix: &str| {
         part.and_then(|part| part.to_str())
@@ -1032,9 +1760,6 @@ pub fn is_account_recovery(source: &Session, replacement: &Session) -> bool {
     {
         return false;
     }
-    let Some(home) = crate::account::home_variable(source.launch.provider) else {
-        return false;
-    };
     let names = crate::account::credential_overrides(source.launch.provider);
     if replacement
         .launch
@@ -1051,13 +1776,34 @@ pub fn is_account_recovery(source: &Session, replacement: &Session) -> bool {
     candidate.reset_owned_codex_listener();
     let original = &mut original.launch.recipe;
     let candidate = &mut candidate.launch.recipe;
-    if original.environment.get(home) == candidate.environment.get(home) {
+    if source.launch.provider == Provider::Antigravity {
+        use crate::agent::antigravity::{bind_home, selected_home};
+
+        let (Ok(old_home), Ok(new_home)) = (
+            selected_home(&original.arguments),
+            selected_home(&candidate.arguments),
+        ) else {
+            return false;
+        };
+        if old_home == new_home
+            || bind_home(&mut original.arguments, None).is_err()
+            || bind_home(&mut candidate.arguments, None).is_err()
+        {
+            return false;
+        }
+    } else if let Some(home) = crate::account::home_variable(source.launch.provider) {
+        if original.environment.get(home) == candidate.environment.get(home) {
+            return false;
+        }
+        for recipe in [&mut *original, &mut *candidate] {
+            recipe.environment.remove(home);
+            // The system Claude login binds its home by leaving it unset.
+            recipe.unset_environment.remove(home);
+        }
+    } else {
         return false;
     }
     for recipe in [&mut *original, &mut *candidate] {
-        recipe.environment.remove(home);
-        // The system Claude login binds its home by leaving it unset.
-        recipe.unset_environment.remove(home);
         recipe
             .environment
             .retain(|name, _| !names.contains(&name.as_str()));
@@ -1232,27 +1978,42 @@ pub fn is_unstarted_resume_successor(session: &Session) -> bool {
         && session.launch.session_id.is_some()
 }
 
+/// The opaque conversation ID accepted by ACP's session/load.
+pub fn valid_acp_session_id(id: &str) -> bool {
+    !id.is_empty() && id.len() <= 256 && !id.contains(char::is_control)
+}
+
 /// An identity-only projection: `replacement` is `source` with nothing changed
-/// but the conversation ID and native continuity its provider confirmed. It
-/// covers retained Claude helpers and daemon-hosted Codex threads on their own
-/// listener, the two actors whose first identity arrives after the descriptor
-/// was saved. This shape grants no authority: callers must authenticate the
-/// exact source lineage (the hosted actor, the helper's census, or the
-/// daemon's own saved agent record) before updating a saved agent or pane.
+/// but the conversation ID and native continuity its provider confirmed.
+/// Callers must authenticate the exact source lineage before updating an
+/// agent or pane.
 pub fn is_confirmed_identity_update(source: &Session, replacement: &Session) -> bool {
+    let Some(id) = replacement.launch.session_id.as_deref() else {
+        return false;
+    };
     let learns = match source.launch.provider {
-        Provider::Claude => matches!(
-            source.native_continuity,
-            NativeContinuity::RetainedClaudeActor { protocol: 2 }
-        ),
-        // A begun Codex thread never changes identity, and only a thread on
-        // its own listener belongs to this one hosted conversation.
+        Provider::Claude => {
+            uuid::Uuid::parse_str(id).is_ok()
+                && matches!(
+                    source.native_continuity,
+                    NativeContinuity::RetainedClaudeActor { protocol: 2 }
+                )
+        }
+        // Only a thread on its own listener belongs to this hosted chat.
         Provider::Codex => {
-            source.launch.session_id.is_none()
+            uuid::Uuid::parse_str(id).is_ok()
+                && source.launch.session_id.is_none()
                 && source.owns_codex_listener()
                 && source.native_continuity == NativeContinuity::ReconnectOnly
         }
-        _ => false,
+        // An ACP connection serves one conversation for its entire lifetime.
+        Provider::Antigravity | Provider::Muse => {
+            valid_acp_session_id(id)
+                && source.launch.session_id.is_none()
+                && source.owned_codex_listener.is_none()
+                && source.native_continuity == NativeContinuity::ReconnectOnly
+        }
+        Provider::Omp => false,
     };
     if !learns
         || !source.has_valid_native_continuity()
@@ -1261,11 +2022,6 @@ pub fn is_confirmed_identity_update(source: &Session, replacement: &Session) -> 
             .proof
             .as_ref()
             .is_some_and(|proof| proof.is_complete())
-        || replacement
-            .launch
-            .session_id
-            .as_ref()
-            .is_none_or(|id| uuid::Uuid::parse_str(id).is_err())
     {
         return false;
     }
@@ -1282,15 +2038,14 @@ pub fn is_confirmed_identity_update(source: &Session, replacement: &Session) -> 
     projected == *replacement
 }
 
-/// [`is_confirmed_identity_update`] for a daemon-hosted Codex thread only: the
-/// first ID its provider confirmed for a thread that had none. A Codex thread
-/// never changes identity once begun, so a saved copy holding this ID is never
-/// outdated by the copy without it, and either may be restored from the other.
-/// A Claude conversation can be cleared or replaced under the same process, so
-/// copying a saved Claude ID onto a descriptor that lacks one could revive a
-/// conversation the person left; callers that restore an ID use this instead.
-pub fn is_first_codex_identity_update(source: &Session, replacement: &Session) -> bool {
-    source.launch.provider == Provider::Codex && is_confirmed_identity_update(source, replacement)
+/// First identity for a daemon-owned Codex thread or an ACP conversation.
+/// Their adapters keep the same conversation throughout each actor's lifetime,
+/// so a stale copy without an ID can safely learn it from the saved copy.
+pub fn is_first_stable_identity_update(source: &Session, replacement: &Session) -> bool {
+    matches!(
+        source.launch.provider,
+        Provider::Codex | Provider::Antigravity | Provider::Muse
+    ) && is_confirmed_identity_update(source, replacement)
 }
 
 /// A formerly hosted pane may never have observed its first provider identity.
@@ -1795,6 +2550,11 @@ pub struct Snapshot {
     /// and autonomous turns, even when publications coalesce the idle state.
     #[serde(default)]
     pub turn_generation: u64,
+    /// Whether that generation still has an unsettled parent turn.
+    #[cfg(feature = "host")]
+    #[serde(skip)]
+    #[doc(hidden)]
+    pub parent_turn_active: bool,
     /// Daemon wall-clock time when a provider-confirmed turn and its delegated
     /// work finished. Historical imports without an observed turn have no time.
     #[serde(default)]
@@ -1898,28 +2658,47 @@ pub struct Snapshot {
     #[serde(default)]
     pub file_changes: std::sync::Arc<FileChangesSummary>,
     /// How a request to hand the queued messages to the running turn stands.
-    /// Last, so that a client or source from before it reads the rest.
     #[serde(
         default,
         skip_serializing_if = "crate::terminal_ipc::before_send_queued_now"
     )]
     pub send_now: Option<SendNow>,
+    /// ACP reasoning reports, stamped when received by the actor. Models
+    /// without a stamp have yet to report their levels in this conversation.
+    #[serde(
+        default,
+        skip_serializing_if = "crate::terminal_ipc::before_acp_reasoning_observations"
+    )]
+    pub reasoning_observed_at: Option<std::sync::Arc<std::collections::BTreeMap<String, u64>>>,
+    /// Where the presented window sits in the whole conversation.
+    #[serde(
+        default,
+        skip_serializing_if = "crate::terminal_ipc::before_history_extents"
+    )]
+    pub history: HistoryExtent,
 }
 
-/// As derived, except that a client from before [`SendNow`] is sent the
-/// fields it decodes: see [`Snapshot::send_now`].
 impl Serialize for Snapshot {
     fn serialize<S: serde::Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
         Self::serialize(self, serializer)
     }
 }
 
-/// As derived, except that one from a source before [`SendNow`] has no
-/// request to read and stands for none.
 impl<'de> Deserialize<'de> for Snapshot {
     fn deserialize<D: serde::Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
-        if crate::terminal_ipc::decoding_before(crate::terminal_ipc::SEND_QUEUED_NOW) {
-            return Self::deserialize(crate::terminal_ipc::WithoutTrailing::new(deserializer, 1));
+        use crate::terminal_ipc::{
+            ACP_REASONING_OBSERVATIONS, HISTORY_EXTENTS, SEND_QUEUED_NOW, WithoutTrailing,
+            decoding_before,
+        };
+
+        if decoding_before(SEND_QUEUED_NOW) {
+            return Self::deserialize(WithoutTrailing::new(deserializer, 3));
+        }
+        if decoding_before(ACP_REASONING_OBSERVATIONS) {
+            return Self::deserialize(WithoutTrailing::new(deserializer, 2));
+        }
+        if decoding_before(HISTORY_EXTENTS) {
+            return Self::deserialize(WithoutTrailing::new(deserializer, 1));
         }
         Self::deserialize(deserializer)
     }
@@ -1948,6 +2727,34 @@ impl SendNow {
     /// only repeat it.
     pub fn in_flight(self) -> bool {
         self != Self::Declined
+    }
+}
+
+/// How many transcript items lie on each side of the presented window.
+///
+/// An item the window shows only some parts of counts as inside it.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct HistoryExtent {
+    /// Cached items before the window.
+    pub before: u64,
+    /// Cached items after the window.
+    pub after: u64,
+    /// Items before the cached ones that the provider has not handed over,
+    /// as it reported them: `None` when it cannot tell how many, although
+    /// `has_earlier` then still says that there are some.
+    pub unfetched: Option<u64>,
+}
+
+impl HistoryExtent {
+    /// How many items the whole cached conversation holds, given how many
+    /// the window holds. That is items, not rows: a long message the window
+    /// shows as several parts is one item.
+    pub fn total(self, window_items: usize) -> u64 {
+        self.before + window_items as u64 + self.after
+    }
+    /// How many items, cached or not, are known to come before the window.
+    pub fn earlier(self) -> u64 {
+        self.before + self.unfetched.unwrap_or(0)
     }
 }
 
@@ -2115,7 +2922,28 @@ pub fn codex_agent_task(path: &str) -> Option<String> {
 /// status changes aren't subscribed. It travels in the existing detail field.
 pub const UNLOADED_CHILD_RUNNING: &str = "Last seen running · transcript not loaded";
 
+/// As [`UNLOADED_CHILD_RUNNING`], for a child the listing reported not to be
+/// running. Nothing has read how its last turn ended.
+pub const UNLOADED_CHILD: &str = "Transcript not loaded";
+
 impl Subagent {
+    /// What stands in for the state of a child known only from its provider's
+    /// thread listing, whose transcript this connection doesn't follow. A
+    /// failure is an outcome the listing itself reports, so it is shown.
+    pub fn unloaded(&self) -> Option<&'static str> {
+        match self.status {
+            ToolStatus::Running => self.last_seen_running().then_some(UNLOADED_CHILD_RUNNING),
+            ToolStatus::Failed => None,
+            _ => self.listed_only().then_some(UNLOADED_CHILD),
+        }
+    }
+
+    /// Whether the child is known only from its provider's thread listing.
+    pub fn listed_only(&self) -> bool {
+        self.last_seen_running()
+            || self.status != ToolStatus::Running && self.detail == UNLOADED_CHILD
+    }
+
     pub fn last_seen_running(&self) -> bool {
         self.status == ToolStatus::Running && self.detail == UNLOADED_CHILD_RUNNING
     }
@@ -2141,7 +2969,7 @@ impl Subagent {
 /// Route transcript content without letting child status, identity or usage
 /// overwrite the parent conversation. Adapters keep independent child state.
 #[cfg(feature = "host")]
-pub(crate) fn child_events(id: &str, events: Vec<Event>) -> Vec<Event> {
+pub fn child_events(id: &str, events: Vec<Event>) -> Vec<Event> {
     events
         .into_iter()
         .flat_map(|event| match event {
@@ -2254,19 +3082,24 @@ impl Snapshot {
     pub fn stopping(&self) -> bool {
         self.busy && self.detail == TURN_STOPPING
     }
-    /// Parent prompt controls use `busy`; card activity includes delegated work.
+    /// Parent prompt controls use `busy`; card activity includes delegated
+    /// work. A subagent waiting on its own background work, such as a test
+    /// run or a server it started, is still at work: it reports back when
+    /// that work ends, so the conversation it serves has not finished.
     pub fn is_working(&self) -> bool {
-        self.busy || self.subagents.iter().any(Subagent::is_running)
+        self.busy || self.subagents.iter().any(Subagent::is_live)
     }
     pub fn activity(&self) -> ActivityState {
         if self.exited {
             ActivityState::Unknown
         } else if let Some(state) = self.requests.iter().map(Request::wait).max_by_key(|state| {
             // A permission holds the agent up mid-action, so it outranks a
-            // question asked between them, which says more than a wait
+            // plan, which holds it up before it acts; either outranks a
+            // question asked between actions, which says more than a wait
             // that is neither.
             match state {
-                ActivityState::Approval => 2,
+                ActivityState::Approval => 3,
+                ActivityState::Plan => 2,
                 ActivityState::Question => 1,
                 _ => 0,
             }
@@ -2473,7 +3306,11 @@ impl Command {
             | Self::ReadTextCopy { .. }
             // The messages it hurries gave their work when they were queued,
             // and asking twice changes nothing.
-            | Self::SendQueuedNow => false,
+            | Self::Seek { .. }
+            | Self::SendQueuedNow
+            // A side question is answered beside the conversation: no turn
+            // starts, and nothing the provider does on it lasts.
+            | Self::SideQuestion(_) => false,
         }
     }
 
@@ -2506,7 +3343,9 @@ impl Command {
             | Self::ListBranches
             | Self::LoadLater
             | Self::ReadTextCopy { .. }
-            | Self::SendQueuedNow => false,
+            | Self::Seek { .. }
+            | Self::SendQueuedNow
+            | Self::SideQuestion(_) => false,
         }
     }
 }
@@ -2600,6 +3439,165 @@ pub enum Command {
     /// [`Capabilities::send_queued_now`] says so; [`Snapshot::send_now`]
     /// says how it went.
     SendQueuedNow,
+    /// Present the cached window around the item at `index`, counted from the
+    /// start of the cached conversation; never asks the provider for history.
+    Seek {
+        index: u64,
+    },
+    /// Asks a question beside the conversation, answered from its context
+    /// without tools and kept out of its history: see [`SideQuestion`]. It
+    /// neither waits for nor interrupts a running turn. Carried only where
+    /// [`Capabilities::side_questions`] says so; the answer arrives as an
+    /// [`Event::SideAnswer`] under the same `id`.
+    SideQuestion(SideQuestion),
+}
+
+/// A question asked beside a conversation, the way Claude Code's `/btw` asks
+/// one: the provider answers it from the conversation's context in a single
+/// reply, uses no tools, and records neither the question nor the answer.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SideQuestion {
+    /// The asker's name for this question, which its answer carries back.
+    pub id: String,
+    pub question: String,
+    /// The side questions asked before this one in the same thread, oldest
+    /// first, so a follow-up can refer to them.
+    pub history: Vec<SideExchange>,
+}
+
+/// One side question and the answer it got.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SideExchange {
+    pub question: String,
+    pub answer: String,
+}
+
+impl SideQuestion {
+    /// Whether `provider` has a native way to answer one at all; whether
+    /// this conversation's version of it does is in its
+    /// [capabilities](Capabilities::side_questions).
+    pub fn native(provider: crate::agent::Provider) -> bool {
+        use crate::agent::Provider;
+        match provider {
+            Provider::Claude | Provider::Codex => true,
+            Provider::Antigravity | Provider::Muse | Provider::Omp => false,
+        }
+    }
+
+    /// Why `provider` can't answer one here, for a person who asked.
+    pub fn unavailable(provider: crate::agent::Provider) -> String {
+        use crate::agent::Provider;
+        let label = provider.label();
+        match provider {
+            _ if !Self::native(provider) => format!("{label} doesn't support side questions."),
+            Provider::Claude => format!(
+                "This version of {label} can't answer side questions. Update it to 2.1.268 or later."
+            ),
+            _ => format!("{label} can't answer side questions in this conversation."),
+        }
+    }
+
+    /// `provider` refused one for `reason`, said as one sentence. A failure
+    /// cagents recognises, such as a usage limit, is said as the transcript
+    /// says it; any other reason is the provider's own first sentence, in
+    /// its own words.
+    pub fn refused(provider: crate::agent::Provider, reason: &str) -> String {
+        if let Some(failure) = failure::Failure::parse(provider, reason) {
+            return format!("{}.", failure.summary);
+        }
+        let label = provider.label();
+        let headline = failure::headline(reason);
+        let first = headline
+            .find(". ")
+            .map_or(headline, |end| &headline[..end])
+            .trim()
+            .trim_end_matches(['.', '!', ':'])
+            .trim_end();
+        if first.is_empty() {
+            format!("{label} couldn't answer this side question.")
+        } else {
+            format!("{label} couldn't answer ({first}).")
+        }
+    }
+
+    /// The longest question, in bytes, the composer sends.
+    pub const MAX_QUESTION: usize = 16 * 1024;
+    /// How many earlier exchanges a follow-up carries.
+    pub const MAX_HISTORY: usize = 8;
+    /// The most bytes of earlier exchanges a follow-up carries.
+    pub const MAX_HISTORY_BYTES: usize = 256 * 1024;
+
+    /// Refuses a question no provider should be sent.
+    pub fn validate(&self) -> Result<(), &'static str> {
+        if self.id.is_empty() || self.id.len() > 128 {
+            return Err("Malformed side question identifier");
+        }
+        if self.question.trim().is_empty() {
+            return Err("Write a question after /btw");
+        }
+        if self.question.len() > Self::MAX_QUESTION {
+            return Err("This side question is too long");
+        }
+        let bytes: usize = self
+            .history
+            .iter()
+            .map(|exchange| exchange.question.len() + exchange.answer.len())
+            .sum();
+        if self.history.len() > Self::MAX_HISTORY || bytes > Self::MAX_HISTORY_BYTES {
+            return Err("This side question carries too much earlier conversation");
+        }
+        Ok(())
+    }
+}
+
+/// What became of a [`SideQuestion`]. It is shown beside the conversation and
+/// never enters its transcript, snapshot or history.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SideAnswer {
+    /// The [`SideQuestion::id`] it answers.
+    pub id: String,
+    pub outcome: SideOutcome,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub enum SideOutcome {
+    /// The provider's answer, as Markdown.
+    Answered(String),
+    /// Why there is no answer, in words for the person who asked.
+    Failed(String),
+}
+
+impl SideAnswer {
+    const MAX_TEXT_BYTES: usize = 256 * 1024;
+
+    pub fn answered(id: impl Into<String>, text: impl Into<String>) -> Self {
+        Self {
+            id: id.into(),
+            outcome: SideOutcome::Answered(text.into()),
+        }
+        .bounded()
+    }
+
+    pub fn failed(id: impl Into<String>, reason: impl Into<String>) -> Self {
+        Self {
+            id: id.into(),
+            outcome: SideOutcome::Failed(reason.into()),
+        }
+        .bounded()
+    }
+
+    pub fn bounded(mut self) -> Self {
+        self.outcome = match self.outcome {
+            SideOutcome::Answered(text) if text.len() > Self::MAX_TEXT_BYTES => {
+                SideOutcome::Failed("This side answer exceeds the size limit.".into())
+            }
+            SideOutcome::Failed(reason) if reason.len() > Self::MAX_TEXT_BYTES => {
+                SideOutcome::Failed("The provider's explanation exceeds the size limit.".into())
+            }
+            outcome => outcome,
+        };
+        self
+    }
 }
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Answer {
@@ -2699,9 +3697,10 @@ pub enum ToolStatus {
     /// work that started it, or cut short because its provider stopped.
     Stopped,
     /// A delegated agent that stopped with background work of its own still
-    /// running. It's alive and what it has reported may be interim, but it
-    /// isn't doing anything itself and may never report again, so it neither
-    /// counts as working nor as finished. A later notice settles it, any sign
+    /// running. It's alive and what it has reported may be interim: it
+    /// reports again when that work ends, which, for a server it started,
+    /// may be never. Its conversation reads as working, not finished, though
+    /// nothing is asked of the person. A later notice settles it, any sign
     /// of life returns it to `Running`, and a Stop or the provider exiting
     /// ends it as `Stopped`. Its parent's turn ending doesn't change it.
     Waiting,
@@ -2827,6 +3826,23 @@ pub struct FileChange {
     /// or source, which said nothing about it.
     #[serde(default)]
     pub lines: LineOrigin,
+}
+
+#[cfg(feature = "host")]
+impl FileChange {
+    pub fn confirm(&mut self, updated: bool, diff: Option<String>) -> bool {
+        let kind_changed = updated && self.kind != ChangeKind::Updated;
+        if kind_changed {
+            self.kind = ChangeKind::Updated;
+        }
+        let patch_changed = diff.is_some_and(|diff| {
+            let changed = self.lines != LineOrigin::File || self.diff != diff;
+            self.diff = diff;
+            self.lines = LineOrigin::File;
+            changed
+        });
+        kind_changed || patch_changed
+    }
 }
 
 /// As derived, except that a client from before [`LineOrigin`] is sent the
@@ -3161,6 +4177,54 @@ pub fn stopped_notice(id: String) -> Item {
     }
 }
 
+/// What the daemon asks a conversation, in place of a run's own prompt, to
+/// carry on the turn a cagents update stopped. The provider records it in
+/// the user's slot, as it records any prompt.
+pub const CONTINUE_AFTER_UPDATE: &str = "cagents was updated while you were working on this, and the update stopped your turn before it finished. Check what you had already done, then carry on with the task from where you left off.";
+
+/// The summary of the notice that stands for [`CONTINUE_AFTER_UPDATE`].
+pub const CONTINUED_AFTER_UPDATE_NOTICE: &str = "Carried on after the cagents update";
+
+/// A prompt cagents itself sent a conversation, as the notice a reader sees
+/// in its place: the person did not write it, so it must not read as their
+/// message. Its words stay in the notice's body for whoever opens it.
+///
+/// Messages between agents are the courier's, which seals them, so this
+/// recognizes only prompts that name no sender. A person who types one of
+/// these prompts word for word sees it as cagents' own, which claims
+/// nothing about anyone else.
+pub fn internal_prompt(item: &Item) -> Option<ItemContent> {
+    let ItemContent::Text {
+        text,
+        thinking: false,
+        ..
+    } = &item.content
+    else {
+        return None;
+    };
+    if item.role != Role::User || text.trim() != CONTINUE_AFTER_UPDATE {
+        return None;
+    }
+    Some(ItemContent::Delivery {
+        kind: DeliveryKind::Notice,
+        from: String::new(),
+        sender: String::new(),
+        summary: CONTINUED_AFTER_UPDATE_NOTICE.into(),
+        body: CONTINUE_AFTER_UPDATE.into(),
+    })
+}
+
+/// As [`internal_prompt`], in place. Whether `item` was one.
+pub fn recognize_internal_prompt(item: &mut Item) -> bool {
+    match internal_prompt(item) {
+        Some(content) => {
+            item.content = content;
+            true
+        }
+        None => false,
+    }
+}
+
 /// Whether `content` is the marker [`stopped_notice`] makes.
 pub fn is_stopped_notice(content: &ItemContent) -> bool {
     matches!(
@@ -3329,6 +4393,97 @@ impl Item {
         TranscriptPart::parse(&self.id).is_some()
     }
 
+    /// Settle an existing tool row using the authoritative parts of its result.
+    #[cfg(feature = "host")]
+    pub fn settle_tool(
+        &mut self,
+        status: ToolStatus,
+        exit_code: Option<i32>,
+        detail: Option<ToolSettlementDetail>,
+        at: Option<u64>,
+    ) -> bool {
+        let Some(current) = self.content.status_mut() else {
+            return false;
+        };
+        let mut changed = *current != status;
+        *current = status;
+        if let ItemContent::Command {
+            exit_code: current, ..
+        } = &mut self.content
+            && exit_code.is_some()
+            && *current != exit_code
+        {
+            *current = exit_code;
+            changed = true;
+        }
+        changed |= match (detail, &mut self.content) {
+            (
+                Some(ToolSettlementDetail::Output(output)),
+                ItemContent::Command {
+                    output: current, ..
+                }
+                | ItemContent::Tool {
+                    output: current, ..
+                },
+            ) if *current != output => {
+                *current = output;
+                true
+            }
+            (
+                Some(ToolSettlementDetail::CommandSummary(summary)),
+                ItemContent::Command {
+                    action: CommandAction::Run,
+                    output,
+                    ..
+                },
+            ) if output.is_empty() && !summary.is_empty() => {
+                *output = summary;
+                true
+            }
+            (
+                Some(ToolSettlementDetail::EditApplied { updated, diff }),
+                ItemContent::Changes { changes, .. },
+            ) => {
+                if let [change] = changes.as_mut_slice() {
+                    change.confirm(updated, diff)
+                } else {
+                    false
+                }
+            }
+            (
+                Some(ToolSettlementDetail::EditFailed {
+                    name,
+                    input,
+                    output,
+                }),
+                content @ ItemContent::Changes { .. },
+            ) => {
+                let input = input.unwrap_or_else(|| {
+                    let ItemContent::Changes { changes, .. } = content else {
+                        unreachable!();
+                    };
+                    serde_json::json!({
+                        "file_path": changes.first().map(|change| change.path.as_str())
+                    })
+                    .to_string()
+                });
+                *content = ItemContent::Tool {
+                    name,
+                    input,
+                    output,
+                    status,
+                };
+                true
+            }
+            _ => false,
+        };
+        if changed {
+            self.started_at = self.started_at.or(self.at).or(at);
+            self.at = at;
+        }
+        changed
+    }
+
     /// Bodies whose complete canonical bytes can be copied through the owned
     /// transcript source. Provider context uses the same field as ordinary
     /// prose; other deliveries retain their existing presentation copy rules.
@@ -3351,6 +4506,7 @@ pub struct Choice {
     pub description: String,
 }
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(remote = "Self")]
 pub struct Field {
     pub id: String,
     pub label: String,
@@ -3359,9 +4515,34 @@ pub struct Field {
     pub multiple: bool,
     pub secret: bool,
     pub initial: String,
+    /// The answer is one of `choices` (or, when `multiple`, some of them)
+    /// and nothing else, so the reader is offered no box to type one in.
+    /// A field without choices takes typed text whatever this says.
+    #[serde(
+        default,
+        skip_serializing_if = "crate::terminal_ipc::before_choices_only"
+    )]
+    pub choices_only: bool,
+}
+
+/// Omit the choices-only flag from a client before the protocol that added it.
+impl Serialize for Field {
+    fn serialize<S: serde::Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+        Self::serialize(self, serializer)
+    }
+}
+
+/// A field from a source before the choices-only flag takes typed text.
+impl<'de> Deserialize<'de> for Field {
+    fn deserialize<D: serde::Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        if crate::terminal_ipc::decoding_before(crate::terminal_ipc::CHOICES_ONLY) {
+            return Self::deserialize(crate::terminal_ipc::WithoutTrailing::new(deserializer, 1));
+        }
+        Self::deserialize(deserializer)
+    }
 }
 /// What the provider is asking the reader to do, independent of its RPC envelope.
-#[derive(Debug, Default, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Default, Clone, Copy, PartialEq, Eq, Deserialize)]
 pub enum RequestKind {
     /// Authorize a tool action or additional permissions. Never submit on Enter.
     #[default]
@@ -3370,6 +4551,48 @@ pub enum RequestKind {
     Question,
     /// Provider-managed elicitation or consent. Explicit decisions remain required.
     Consent,
+    /// Review the plan the agent made in plan mode before it carries it out.
+    /// The description is the plan, in Markdown. Approving it lets the agent
+    /// act, in the permission mode its action names (see
+    /// [`plan_approval_mode`]), so it grants as an approval does; the one
+    /// declining action keeps the agent planning.
+    Plan,
+}
+
+/// As derived, except that a client from before plan requests is sent a plan
+/// as the approval it is, which that client answers the same way.
+impl Serialize for RequestKind {
+    fn serialize<S: serde::Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+        let kind = match self {
+            Self::Plan
+                if crate::terminal_ipc::encoding_before(crate::terminal_ipc::PLAN_REQUESTS) =>
+            {
+                Self::Approval
+            }
+            kind => *kind,
+        };
+        let name = match kind {
+            Self::Approval => "Approval",
+            Self::Question => "Question",
+            Self::Consent => "Consent",
+            Self::Plan => "Plan",
+        };
+        serializer.serialize_unit_variant("RequestKind", kind as u32, name)
+    }
+}
+
+/// The prefix of a [plan request](RequestKind::Plan)'s approving actions,
+/// which name the permission mode the agent carries the plan out in, as
+/// `approve:acceptEdits`.
+pub const PLAN_APPROVAL: &str = "approve:";
+
+/// The permission mode a plan request's `action` approves the plan in, as
+/// the provider's mode picker names it, or `None` for an action that does
+/// not approve it.
+pub fn plan_approval_mode(action: &str) -> Option<&str> {
+    action
+        .strip_prefix(PLAN_APPROVAL)
+        .filter(|mode| !mode.is_empty())
 }
 
 impl Request {
@@ -3377,6 +4600,7 @@ impl Request {
     pub fn wait(&self) -> ActivityState {
         match self.kind {
             RequestKind::Approval => ActivityState::Approval,
+            RequestKind::Plan => ActivityState::Plan,
             RequestKind::Question => ActivityState::Question,
             // Mostly a server's form to fill in (an MCP elicitation): input,
             // not a permission, so it is not named as either.
@@ -3624,6 +4848,14 @@ pub struct Capabilities {
         skip_serializing_if = "crate::terminal_ipc::before_queue_holds"
     )]
     pub queue_holds: bool,
+    /// Whether [`Command::SideQuestion`] is carried: the provider can answer
+    /// a question from the conversation's context beside it, without tools
+    /// and without recording it.
+    #[serde(
+        default,
+        skip_serializing_if = "crate::terminal_ipc::before_side_questions"
+    )]
+    pub side_questions: bool,
 }
 
 /// Omit capabilities appended after the recipient's protocol version.
@@ -3637,9 +4869,12 @@ impl Serialize for Capabilities {
 impl<'de> Deserialize<'de> for Capabilities {
     fn deserialize<D: serde::Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
         if crate::terminal_ipc::decoding_before(crate::terminal_ipc::SEND_QUEUED_NOW) {
-            return Self::deserialize(crate::terminal_ipc::WithoutTrailing::new(deserializer, 2));
+            return Self::deserialize(crate::terminal_ipc::WithoutTrailing::new(deserializer, 3));
         }
         if crate::terminal_ipc::decoding_before(crate::terminal_ipc::QUEUE_HOLDS) {
+            return Self::deserialize(crate::terminal_ipc::WithoutTrailing::new(deserializer, 2));
+        }
+        if crate::terminal_ipc::decoding_before(crate::terminal_ipc::SIDE_QUESTIONS) {
             return Self::deserialize(crate::terminal_ipc::WithoutTrailing::new(deserializer, 1));
         }
         Self::deserialize(deserializer)
@@ -3852,6 +5087,9 @@ pub enum Event {
         models: Vec<Model>,
         selected: Option<String>,
         reasoning: Option<String>,
+        /// For ACP, the models whose levels this update directly reports.
+        #[serde(default)]
+        acp_reasoning_observed: Option<Vec<String>>,
     },
     ActiveModel(Option<ActiveModel>),
     FastMode(FastMode),
@@ -3903,6 +5141,12 @@ pub enum Event {
     History {
         items: Vec<Item>,
         has_earlier: bool,
+        /// How many items the provider holds before this page and has not
+        /// handed over: exact when it knows its length, an estimate when it
+        /// can only tell roughly, and `None` when it cannot tell at all.
+        /// Meaningless once `has_earlier` is false, when there are none.
+        #[serde(default)]
+        unfetched: Option<u64>,
     },
     TextDelta {
         id: String,
@@ -3994,6 +5238,9 @@ pub enum Event {
     LatestHistory {
         items: Vec<Item>,
         has_earlier: bool,
+        /// See [`Event::History`].
+        #[serde(default)]
+        unfetched: Option<u64>,
     },
     /// Establish the cached/live boundary before an asynchronous newest-page
     /// request. Its response may arrive after newer live items.
@@ -4022,6 +5269,49 @@ pub enum Event {
     ProviderTitleCleared {
         id: String,
     },
+    /// The model changed and its context window and compaction limit are unknown.
+    #[cfg(feature = "host")]
+    #[serde(skip)]
+    ContextBudgetInvalidated,
+    /// Transfer an Antigravity child's provisional tool steps to its invocation.
+    #[cfg(feature = "host")]
+    #[serde(skip)]
+    SubagentMerged {
+        from: String,
+        into: String,
+    },
+    /// Settle a scoped tool whose optional adapter body is unavailable.
+    /// The actor applies this to its transcript before publishing a snapshot.
+    #[cfg(feature = "host")]
+    #[serde(skip)]
+    ToolSettlement {
+        parent: Option<String>,
+        id: String,
+        status: ToolStatus,
+        exit_code: Option<i32>,
+        detail: Option<ToolSettlementDetail>,
+    },
+    /// The answer to a [`Command::SideQuestion`]. The runtime hands it to the
+    /// surfaces and keeps it out of the snapshot and the store, so it is
+    /// never serialized.
+    #[serde(skip)]
+    SideAnswer(SideAnswer),
+}
+
+#[cfg(feature = "host")]
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum ToolSettlementDetail {
+    Output(String),
+    CommandSummary(String),
+    EditApplied {
+        updated: bool,
+        diff: Option<String>,
+    },
+    EditFailed {
+        name: String,
+        input: Option<String>,
+        output: String,
+    },
 }
 
 #[cfg(feature = "host")]
@@ -4047,9 +5337,10 @@ impl OpeningTitle {
         !matches!(self, Self::Prompt(_))
     }
 
-    pub(crate) fn from_text(text: &str) -> Option<Self> {
+    pub fn from_text(text: &str) -> Option<Self> {
         let text = text.trim();
-        if text.is_empty() || mailbox_prompt(text) {
+        // What cagents or another agent sent names nothing the person asked.
+        if text.is_empty() || mailbox_prompt(text) || text == CONTINUE_AFTER_UPDATE {
             return None;
         }
         let title = crate::workspace_model::channel_title_from_prompt(text)
@@ -4064,7 +5355,7 @@ impl OpeningTitle {
         Some(title)
     }
 
-    pub(crate) fn observe(current: &mut Option<Self>, item: &Item) {
+    pub fn observe(current: &mut Option<Self>, item: &Item) {
         if item.role != Role::User || current.as_ref().is_some_and(|title| !title.provisional()) {
             return;
         }
@@ -4087,14 +5378,7 @@ impl OpeningTitle {
 
 #[cfg(feature = "host")]
 fn mailbox_prompt(text: &str) -> bool {
-    // This filters title candidates on replay. A seal grants no authority
-    // here. Only the daemon's recognizer can turn a prompt into a delivery.
-    text.starts_with("[cagents ")
-        && crate::agent_execution::mailbox::open_all(
-            text,
-            &crate::agent_execution::mailbox::SealShaped,
-        )
-        .is_some()
+    crate::agent_execution::mailbox::looks_like_delivery(text)
 }
 
 #[cfg(test)]
@@ -4323,6 +5607,155 @@ mod retained_native_pair_tests {
 
 #[cfg(test)]
 mod tests {
+    /// A conversation is never named by the prompt cagents sent to carry
+    /// on after an update, even while only a provisional name stands.
+    #[cfg(feature = "host")]
+    #[test]
+    fn the_prompt_cagents_sent_never_names_its_conversation() {
+        assert_eq!(super::OpeningTitle::from_text(CONTINUE_AFTER_UPDATE), None);
+        assert!(super::OpeningTitle::from_text("Tidy the settings loader").is_some());
+    }
+
+    /// The prompt the daemon sends to carry on a turn an update stopped
+    /// reads as cagents' note, its words on demand, and nothing else does.
+    #[test]
+    fn only_the_prompt_cagents_sent_reads_as_its_note() {
+        use super::{
+            CONTINUE_AFTER_UPDATE, CONTINUED_AFTER_UPDATE_NOTICE, DeliveryKind, Item, ItemContent,
+            Phase, Role, internal_prompt, recognize_internal_prompt,
+        };
+        let item = |role, text: &str, thinking| Item {
+            id: "prompt".into(),
+            role,
+            content: ItemContent::Text {
+                text: text.into(),
+                thinking,
+                phase: Phase::default(),
+            },
+            started_at: None,
+            at: Some(7),
+        };
+        let mut sent = item(Role::User, &format!("{CONTINUE_AFTER_UPDATE}\n"), false);
+        assert!(recognize_internal_prompt(&mut sent));
+        assert_eq!(
+            sent.content,
+            ItemContent::Delivery {
+                kind: DeliveryKind::Notice,
+                from: String::new(),
+                sender: String::new(),
+                summary: CONTINUED_AFTER_UPDATE_NOTICE.into(),
+                body: CONTINUE_AFTER_UPDATE.into(),
+            }
+        );
+        assert_eq!(
+            (sent.id.as_str(), sent.role, sent.at),
+            ("prompt", Role::User, Some(7))
+        );
+        // Recognizing it again changes nothing.
+        assert!(!recognize_internal_prompt(&mut sent));
+        for other in [
+            item(Role::Assistant, CONTINUE_AFTER_UPDATE, false),
+            item(Role::User, CONTINUE_AFTER_UPDATE, true),
+            item(
+                Role::User,
+                &format!("Quote: {CONTINUE_AFTER_UPDATE}"),
+                false,
+            ),
+            item(Role::User, "Carry on", false),
+        ] {
+            assert_eq!(internal_prompt(&other), None, "{other:?}");
+        }
+    }
+
+    #[test]
+    fn a_side_answer_is_bounded_before_publication() {
+        use super::{SideAnswer, SideOutcome};
+        let text = "é".repeat(SideAnswer::MAX_TEXT_BYTES / 2);
+        assert_eq!(
+            SideAnswer::answered("at-limit", &text).outcome,
+            SideOutcome::Answered(text.clone())
+        );
+        let oversized = format!("{text}a");
+        for reply in [
+            SideAnswer::answered("oversized", &oversized),
+            SideAnswer::failed("oversized", &oversized),
+            SideAnswer {
+                id: "oversized".into(),
+                outcome: SideOutcome::Answered(oversized.clone()),
+            }
+            .bounded(),
+        ] {
+            assert_eq!(reply.id, "oversized");
+            assert!(matches!(reply.outcome, SideOutcome::Failed(reason) if reason.len() < 100));
+        }
+    }
+
+    /// A refusal is one sentence in the provider's words: names keep their
+    /// capitals, and a long reason is cut at its first sentence.
+    #[test]
+    fn a_refused_side_question_says_why_in_one_sentence() {
+        use super::SideQuestion;
+        use crate::agent::Provider;
+        assert_eq!(
+            SideQuestion::refused(
+                Provider::Codex,
+                "OpenAI rejected the request. See https://status.example.com for details."
+            ),
+            "Codex couldn't answer (OpenAI rejected the request)."
+        );
+        assert_eq!(
+            SideQuestion::refused(Provider::Claude, "  "),
+            "Claude Code couldn't answer this side question."
+        );
+        // A failure the transcript recognises is said as it says it.
+        assert_eq!(
+            SideQuestion::refused(Provider::Claude, "The server is overloaded"),
+            "Claude is temporarily at capacity."
+        );
+    }
+
+    #[test]
+    fn a_side_question_is_refused_before_it_reaches_a_provider() {
+        use super::{Command, SideExchange, SideQuestion};
+        let question = |id: &str, text: &str, history: usize, answer: usize| SideQuestion {
+            id: id.into(),
+            question: text.into(),
+            history: (0..history)
+                .map(|_| SideExchange {
+                    question: "q".into(),
+                    answer: "a".repeat(answer),
+                })
+                .collect(),
+        };
+        assert!(
+            question("id", "why?", SideQuestion::MAX_HISTORY, 1)
+                .validate()
+                .is_ok()
+        );
+        assert!(question("", "why?", 0, 0).validate().is_err());
+        assert!(question(&"x".repeat(129), "why?", 0, 0).validate().is_err());
+        assert!(question("id", "   ", 0, 0).validate().is_err());
+        assert!(
+            question("id", &"x".repeat(SideQuestion::MAX_QUESTION + 1), 0, 0)
+                .validate()
+                .is_err()
+        );
+        assert!(
+            question("id", "why?", SideQuestion::MAX_HISTORY + 1, 1)
+                .validate()
+                .is_err()
+        );
+        assert!(
+            question("id", "why?", 2, SideQuestion::MAX_HISTORY_BYTES / 2)
+                .validate()
+                .is_err()
+        );
+        // Neither asking nor answering is work or a file query.
+        let command = Command::SideQuestion(question("id", "why?", 0, 0));
+        assert!(!command.gives_work());
+        assert!(!command.queries_file_changes());
+    }
+
     #[test]
     fn transcript_part_ids_round_trip_and_reject_partial_claims() {
         let part = super::TranscriptPart {
@@ -4357,6 +5790,7 @@ mod tests {
             super::RequestKind::Approval,
             super::RequestKind::Question,
             super::RequestKind::Consent,
+            super::RequestKind::Plan,
         ] {
             request.kind = kind;
             let bytes = postcard::to_stdvec(&request).unwrap();
@@ -4370,10 +5804,19 @@ mod tests {
                 request
             );
         }
+        // A client from before plan requests is sent a plan as an approval,
+        // with the same actions, which it answers the same way.
+        let older = crate::terminal_ipc::PLAN_REQUESTS - 1;
+        request.kind = super::RequestKind::Plan;
+        let sent =
+            crate::terminal_ipc::encoding_for(older, || postcard::to_stdvec(&request)).unwrap();
+        request.kind = super::RequestKind::Approval;
+        assert_eq!(sent, postcard::to_stdvec(&request).unwrap());
     }
 
     #[test]
-    fn an_agent_waiting_on_its_background_work_neither_works_nor_asks_for_the_user() {
+    fn an_agent_waiting_on_its_background_work_keeps_its_conversation_working_without_asking_for_the_user()
+     {
         let mut snapshot = Snapshot::default();
         snapshot.subagents.push(Subagent {
             id: "tool".into(),
@@ -4386,12 +5829,14 @@ mod tests {
             background: true,
             items: Vec::new(),
         });
-        assert!(!snapshot.is_working());
         // Closing the conversation would end it, so an update or a cleanup
         // that waits for idle waits for it too.
         assert!(snapshot.holds_work());
         // `Waiting` means the person is needed, and nothing here needs them.
-        assert_eq!(snapshot.activity(), crate::agent::ActivityState::Idle);
+        // Nor has the conversation finished: the agent reports back when its
+        // work ends, so its row, tab and card read as work under way.
+        assert!(snapshot.is_working());
+        assert_eq!(snapshot.activity(), crate::agent::ActivityState::Working);
         // An interrupt kills it, as recorded from Claude Code, so a person is
         // warned as for running work.
         let capabilities = Capabilities {
@@ -4399,6 +5844,9 @@ mod tests {
             ..Capabilities::default()
         };
         assert!(snapshot.subagents[0].stopped_by_interrupt(&capabilities));
+        // Its work ended and it reported back: the conversation has finished.
+        snapshot.subagents[0].status = ToolStatus::Succeeded;
+        assert_eq!(snapshot.activity(), crate::agent::ActivityState::Idle);
         snapshot.exited = true;
         assert_eq!(snapshot.activity(), crate::agent::ActivityState::Unknown);
     }
@@ -4436,6 +5884,15 @@ mod tests {
             ),
             (
                 vec![RequestKind::Approval, RequestKind::Question],
+                ActivityState::Approval,
+            ),
+            (vec![RequestKind::Plan], ActivityState::Plan),
+            (
+                vec![RequestKind::Question, RequestKind::Plan],
+                ActivityState::Plan,
+            ),
+            (
+                vec![RequestKind::Plan, RequestKind::Approval],
                 ActivityState::Approval,
             ),
         ] {
@@ -4556,7 +6013,7 @@ mod tests {
                 .any(|argument| argument == "--dangerously-skip-permissions")
         );
         assert_eq!(
-            launch.terminal_recipe_with_permission_mode(None),
+            launch.terminal_recipe_with_permission_mode(None).ok(),
             launch.terminal_recipe()
         );
     }
@@ -4648,6 +6105,31 @@ mod tests {
         assert!(is_account_recovery(&on_linked, &moved(&on_linked, &system)));
         // Staying on the same home changes no account.
         assert!(!is_account_recovery(&source, &moved(&source, &system)));
+    }
+
+    #[test]
+    #[cfg(any(feature = "host", feature = "ui"))]
+    fn antigravity_recovery_changes_only_the_selected_home() {
+        let provider = Provider::Antigravity;
+        let account = crate::account::Account::system(provider);
+        let mut source = fresh_session(
+            provider,
+            crate::model::TerminalId::new(),
+            "/work".into(),
+            &account,
+        )
+        .unwrap();
+        source.launch.session_id = Some(uuid::Uuid::new_v4().to_string());
+        source.launch.recipe.arguments = vec!["--model".into(), "gemini".into()];
+        let mut replacement = source.clone();
+        replacement.id = crate::model::TerminalId::new();
+        let account =
+            crate::account::Account::linked(provider, uuid::Uuid::new_v4(), "/linked".into());
+        account.bind_home(&mut replacement.launch.recipe).unwrap();
+        assert!(is_account_recovery(&source, &replacement));
+        assert!(is_account_recovery(&replacement, &source));
+        replacement.launch.recipe.arguments.push("--sandbox".into());
+        assert!(!is_account_recovery(&source, &replacement));
     }
 
     /// A conversation on the system login exports the home its sign-in
@@ -5185,6 +6667,8 @@ pub fn fresh_session(
             }
         }
         // An ACP agent opens a new session with no option of its own.
+        // Antigravity's conversation follows the person's own settings when
+        // its daemon starts it, on the machine that runs the agent.
         Provider::Antigravity | Provider::Muse => {
             if !provider.has_native_chat() {
                 return Err(provider.native_chat_refusal());
@@ -5204,6 +6688,53 @@ pub fn fresh_session(
         proof: None,
         terminal: None,
     })
+}
+
+/// Whether an Antigravity launch's command line names the mode it runs in, or
+/// the switch that has it ask nothing: its own choice, which its settings do
+/// not override. Antigravity's terminal has no spelling for its default, so a
+/// native launch names that one as `--mode default` (see
+/// [`apply_native_permission_mode`]).
+#[cfg(any(feature = "host", feature = "ui"))]
+pub fn antigravity_names_permissions(recipe: &LaunchRecipe) -> bool {
+    antigravity_bypasses(recipe)
+        || antigravity_mode(recipe).is_some()
+        || crate::agent::antigravity::terminal_permission_override(&recipe.arguments).is_some()
+}
+
+/// Whether an Antigravity launch's command line has it approve everything.
+pub fn antigravity_bypasses(recipe: &LaunchRecipe) -> bool {
+    crate::agent::antigravity::bypass_options(&recipe.arguments)
+        .next()
+        .is_some()
+}
+
+/// Whether the person's own Antigravity settings, which a launch that names no
+/// permission choice follows as `agy` does, say to ask nothing
+/// (`toolPermission: always-proceed`). The settings are those of the machine
+/// that runs the agent, which is where this runs for a conversation's daemon;
+/// a window that shows a conversation of another device cannot read them.
+/// A project's or an administrator's own choice is not read: Antigravity
+/// documents no file for either that sets `toolPermission`.
+#[cfg(any(feature = "host", feature = "ui"))]
+pub fn antigravity_configured_bypass(recipe: &LaunchRecipe) -> bool {
+    if antigravity_names_permissions(recipe) {
+        return false;
+    }
+    // An account's home, when the launch selects one, replaces the user's;
+    // one that cannot be read asks.
+    let Ok(selected) = crate::agent::antigravity::selected_home(&recipe.arguments) else {
+        return false;
+    };
+    let home = launch_variable(recipe, "HOME")
+        .map(std::path::PathBuf::from)
+        .filter(|home| home.is_absolute());
+    let Some(home) = home.as_deref().or(selected) else {
+        return false;
+    };
+    crate::agent::antigravity::settings_proceed_without_asking(
+        &crate::agent::antigravity::settings_path(selected, home),
+    )
 }
 
 #[cfg(any(feature = "host", feature = "ui"))]
@@ -5263,7 +6794,7 @@ fn claude_configured_default_mode_in(
         .ok_or(())
     }
 
-    if claude_launch_variable(recipe, "CLAUDE_CODE_PERMISSION_MODE").is_some() {
+    if launch_variable(recipe, "CLAUDE_CODE_PERMISSION_MODE").is_some() {
         // An explicit environment choice outranks settings.
         return None;
     }
@@ -5307,7 +6838,7 @@ fn claude_configured_default_mode_in(
 }
 
 #[cfg(any(feature = "host", feature = "ui"))]
-fn claude_launch_variable(recipe: &LaunchRecipe, name: &str) -> Option<String> {
+fn launch_variable(recipe: &LaunchRecipe, name: &str) -> Option<String> {
     (!recipe.unset_environment.contains(name))
         .then(|| {
             recipe
@@ -5331,10 +6862,10 @@ fn claude_launch_homes(
             recipe.working_directory.join(path)
         }
     };
-    let user_home = claude_launch_variable(recipe, "HOME")
+    let user_home = launch_variable(recipe, "HOME")
         .map(std::path::PathBuf::from)
         .map(resolve);
-    let root = claude_launch_variable(recipe, "CLAUDE_CONFIG_DIR")
+    let root = launch_variable(recipe, "CLAUDE_CONFIG_DIR")
         .map(std::path::PathBuf::from)
         .map(resolve)
         .or_else(|| user_home.as_ref().map(|home| home.join(".claude")))?;
@@ -5377,7 +6908,7 @@ fn claude_project_setting(
 }
 
 #[cfg(feature = "host")]
-fn managed_claude_attribution(
+pub fn managed_claude_attribution(
     recipe: &LaunchRecipe,
     homes: &crate::account::home::Homes,
     system_home: &std::path::Path,

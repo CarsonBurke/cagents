@@ -45,6 +45,8 @@ use row_interaction::RowInteraction;
 mod attention;
 pub use attention::{State as AttentionState, Summary as AttentionSummary};
 
+mod attention_inputs;
+
 mod members;
 pub use members::{
     Ground as MembersGround, Member as ChannelMember, MemberState as ChannelMemberState,
@@ -53,8 +55,7 @@ pub use members::{
 
 mod rail;
 
-mod revisioned;
-pub use revisioned::Revisioned;
+pub use crate::revision::Revisioned;
 
 mod selection;
 pub use selection::{Intent as SelectionIntent, Row as SelectionRow};
@@ -102,22 +103,15 @@ const ROW_TEXT_LINE: f32 = 21.0;
 /// spacing, because `row_interaction`'s pointer regions and the rail's
 /// row width are derived from it and neither of those can ask a theme.
 const ROW_GUTTER: f32 = space::XS;
-/// The live-indicator slot, reserved whether or not the row has an indicator
-/// this frame. A spinner, a state's mark, and a one-figure unread or chat
-/// count all fit in it, so a label cannot reflow when an agent starts working
-/// or a chat opens. A count of ten or more, or an unread count beside a more
-/// urgent mark, widens the slot towards the label rather than drawing over it.
+/// The column a live indicator takes at a row's end while it has one. A
+/// spinner, a state's mark, and a one-figure unread or chat count all fit
+/// in it, so indicators line up down the list; a count of ten or more, or
+/// an unread count beside a more urgent mark, widens it towards the title.
+/// A row with no indicator keeps no room for one: its title runs to the
+/// row's end, and an indicator that arrives ends the title's visible text
+/// earlier without moving anything else in the row.
 const ROW_STATUS_WIDTH: f32 = design::ROW_ICON_SIZE as f32;
 const _: () = assert!(ROW_STATUS_WIDTH >= crate::ui_controls::COUNT_BADGE_HEIGHT);
-/// The status slot of a channel row, whose hover reveals a delete control
-/// over its end, where the slot is. The control is laid over the row
-/// without moving anything, so the slot is reserved at rest as wide as the
-/// control reaches past the row's inset and the gutter before the slot: the
-/// control then covers the slot and never the title beside it. The
-/// indicator keeps its own column at the slot's end, in line with every
-/// other row's.
-const ROW_DELETE_STATUS_WIDTH: f32 = ICON_CONTROL_SIZE - 2.0 * ROW_GUTTER;
-const _: () = assert!(ROW_DELETE_STATUS_WIDTH >= ROW_STATUS_WIDTH);
 /// The project header's hover-revealed commands: disclose, new channel, new
 /// worktree. Reserved inside the header row so a long project name fades
 /// instead of running under them, and read by `row_interaction::header_at` so
@@ -271,24 +265,30 @@ impl SidebarModel {
     /// with a project it does not hold after every one it does, by path (see
     /// [`crate::workspace_model::project_rank`]). Whether anything moved; an
     /// order already in place leaves the list, and its revision, untouched.
-    pub fn apply_shared_project_order(&mut self, order: &[PathBuf]) -> bool {
+    pub fn apply_shared_project_order(&mut self, ranks: &HashMap<&Path, usize>) -> bool {
         fn key<'a>(
-            order: &[PathBuf],
+            ranks: &HashMap<&Path, usize>,
             project: &'a SidebarProject,
-        ) -> ((usize, &'a Path), ProjectId) {
+        ) -> (usize, &'a Path, ProjectId) {
             (
-                crate::workspace_model::project_rank(order, &project.repository),
+                ranks
+                    .get(project.repository.as_path())
+                    .copied()
+                    .unwrap_or(usize::MAX),
+                &project.repository,
                 project.id,
             )
         }
         if self
             .projects
-            .is_sorted_by(|left, right| key(order, left) <= key(order, right))
+            .iter()
+            .map(|project| key(ranks, project))
+            .is_sorted()
         {
             return false;
         }
         self.projects
-            .sort_by(|left, right| key(order, left).cmp(&key(order, right)));
+            .sort_by(|left, right| key(ranks, left).cmp(&key(ranks, right)));
         true
     }
 
@@ -683,6 +683,7 @@ impl SidebarChannel {
             working: self.members.agents_in(ChannelMemberState::Working),
             waiting: [
                 ChannelMemberState::Approval,
+                ChannelMemberState::Plan,
                 ChannelMemberState::Question,
                 ChannelMemberState::Waiting,
             ]
@@ -690,6 +691,7 @@ impl SidebarChannel {
             .iter()
             .sum(),
             approval: self.members.agents_in(ChannelMemberState::Approval),
+            plan: self.members.agents_in(ChannelMemberState::Plan),
             question: self.members.agents_in(ChannelMemberState::Question),
             limited: self.members.agents_in(ChannelMemberState::Limited),
             ..AttentionSummary::default()
@@ -892,6 +894,26 @@ impl SidebarProject {
         self
     }
 
+    /// The folder a person knows this project by, to show and copy in place
+    /// of its key, which for a Git project is its common Git directory.
+    ///
+    /// An ordinary checkout's key ends in `.git` and names its folder; see
+    /// [`crate::workspace_model::primary_checkout`]. A submodule's or a
+    /// `--separate-git-dir` checkout's key is a Git directory kept elsewhere,
+    /// which names none of its rows, so the main checkout is the first row,
+    /// as `git worktree list` names it first. A bare repository lists itself
+    /// there, and a folder, or a project whose rows aren't read yet, is its
+    /// own key.
+    pub fn folder(&self) -> &Path {
+        let checkout = crate::workspace_model::primary_checkout(&self.repository);
+        if self.kind == ProjectKind::Folder || checkout != self.repository {
+            return checkout;
+        }
+        self.worktrees
+            .first()
+            .map_or(checkout, |worktree| worktree.path.as_path())
+    }
+
     /// The folder browser reuses the existing directory binding key without
     /// manufacturing a Git worktree row or durable WorktreeState.
     pub fn folder_key(&self) -> Option<ActiveWorktreeKey> {
@@ -916,13 +938,20 @@ impl SidebarProject {
 
     pub fn apply_review_requests(
         &mut self,
-        requested: &std::collections::BTreeMap<
-            u64,
-            crate::github::review_requests::scan::Requested,
-        >,
+        snapshot: Option<(
+            &crate::github::GitHubRepoKey,
+            &crate::pull_request_review::request_ui::Snapshot,
+        )>,
     ) {
-        let flags = |number: u64| {
-            let request = requested.get(&number);
+        let flags = |row: &SidebarPullRequest| {
+            // A replacement watch can report while this row still shows the
+            // previous repository. PR numbers only identify rows within a repo.
+            let request = snapshot.and_then(|(repository, snapshot)| {
+                snapshot.requested.get(&row.number).filter(|_| {
+                    crate::github::pull_request_number(&row.url, repository)
+                        .is_ok_and(|number| number == row.number)
+                })
+            });
             (
                 request.is_some(),
                 request.is_some_and(|request| {
@@ -931,11 +960,11 @@ impl SidebarProject {
             )
         };
         for row in &mut self.pull_requests {
-            (row.needs_review, row.review_requested_again) = flags(row.number);
+            (row.needs_review, row.review_requested_again) = flags(row);
         }
         if let Some(cached) = &mut self.cached_display {
             for row in &mut cached.rows {
-                (row.needs_review, row.review_requested_again) = flags(row.number);
+                (row.needs_review, row.review_requested_again) = flags(row);
             }
         }
         // Discovery reapplies the same requests on nearly every pass, and a
@@ -945,37 +974,22 @@ impl SidebarProject {
             let Some(row) = worktree.pull_request() else {
                 continue;
             };
-            let flags = flags(row.number);
+            let flags = flags(row);
             if flags != (row.needs_review, row.review_requested_again) {
                 let mut row = row.clone();
                 (row.needs_review, row.review_requested_again) = flags;
-                worktree.set_pull_request(row);
+                worktree.set_worktree_pull_request(row, worktree.archived_pull_request);
             }
         }
     }
 
+    /// Replace the listing. Worktree associations are reconciled with local Git separately.
     pub fn replace_pull_requests(&mut self, pull_requests: Vec<SidebarPullRequest>) {
         if self.display_pull_requests() != pull_requests.as_slice() {
             self.pull_requests_revision = Revision::next();
         }
         self.pull_requests = pull_requests;
         self.cached_display = None;
-        self.refresh_worktree_pull_requests();
-    }
-
-    pub fn refresh_worktree_pull_requests(&mut self) {
-        for row in &mut self.worktrees {
-            if let Some(pr) = matching_pull_request(row, &self.pull_requests) {
-                row.set_pull_request(pr.clone());
-            } else if row.pull_request().is_some_and(|pr| {
-                !matches!(
-                    pr.state,
-                    Some(WorktreePullRequestState::Merged | WorktreePullRequestState::Closed)
-                )
-            }) {
-                row.clear_pull_request();
-            }
-        }
     }
 
     /// Changes when [`Self::replace_pull_requests`] changes which pull
@@ -985,6 +999,29 @@ impl SidebarProject {
     /// request flags, which no index reads, leave it alone.
     pub fn pull_requests_revision(&self) -> u64 {
         self.pull_requests_revision.0
+    }
+
+    /// Shows each pull request, in the list and on worktrees, as the newest
+    /// read of it has it, whichever reader made it.
+    pub fn show_newest_pull_requests(
+        &mut self,
+        seen: &crate::pull_request_observations::Observations,
+    ) {
+        let cached = self.cached_display.as_mut().map(|cached| &mut cached.rows);
+        let rows = cached.unwrap_or(&mut self.pull_requests);
+        let changed = rows
+            .iter_mut()
+            .fold(false, |changed, row| seen.show_sidebar(row) | changed);
+        if changed {
+            self.pull_requests_revision = Revision::next();
+        }
+        for worktree in &mut self.worktrees {
+            if let Some(mut row) = worktree.pull_request().cloned()
+                && seen.show_sidebar(&mut row)
+            {
+                worktree.set_worktree_pull_request(row, worktree.archived_pull_request);
+            }
+        }
     }
 
     pub fn display_pull_requests(&self) -> &[SidebarPullRequest] {
@@ -1108,6 +1145,7 @@ pub struct SidebarWorktree {
     pub behind: Option<u64>,
     pub created_at_unix_ms: Option<i64>,
     pub pull_request_state: Option<WorktreePullRequestState>,
+    archived_pull_request: bool,
     /// Held by the application rather than read from the checkout, and
     /// reapplied whenever a read replaces the row.
     pub deletion: Option<RowDeletion>,
@@ -1169,6 +1207,7 @@ impl SidebarWorktree {
             created_at_unix_ms: None,
             head_repository: None,
             pull_request_state: None,
+            archived_pull_request: false,
             deletion: None,
             chrome,
         }
@@ -1213,8 +1252,14 @@ impl SidebarWorktree {
         row
     }
 
-    /// Apply each authoritative read, including the transition back to clean.
-    pub fn apply_repository(&mut self, record: &WorktreeRecord, status: Option<&StatusSnapshot>) {
+    /// Apply the repository read. The inspected checkout can supply a full
+    /// change count while the repository read supplies tracking information.
+    pub fn apply_repository(
+        &mut self,
+        record: &WorktreeRecord,
+        status: Option<&StatusSnapshot>,
+        inspected: Option<&StatusSnapshot>,
+    ) {
         let branch = record.branch.as_deref().map(|branch| {
             branch
                 .strip_prefix("refs/heads/")
@@ -1230,26 +1275,33 @@ impl SidebarWorktree {
         self.locked = record.lock.locked;
         self.created_at_unix_ms = record.created_at_unix_ms;
         if let Some(status) = status {
-            self.apply_status(status);
+            let changes = inspected
+                .filter(|inspected| status.untracked_omitted && !inspected.untracked_omitted)
+                .unwrap_or(status);
+            self.apply_status_parts(status, changes);
         }
         self.refresh_status_chrome();
     }
 
     /// Apply each authoritative read, including the transition back to clean.
     pub fn apply_status(&mut self, status: &StatusSnapshot) {
+        self.apply_status_parts(status, status);
+    }
+
+    fn apply_status_parts(&mut self, status: &StatusSnapshot, changes: &StatusSnapshot) {
         let (ahead, behind) = match &status.tracking {
             TrackingState::Compared { ahead, behind, .. } => (Some(*ahead), Some(*behind)),
             _ => (None, None),
         };
-        if self.untracked_omitted == status.untracked_omitted
-            && self.dirty.as_ref() == Some(&status.dirty)
+        if self.untracked_omitted == changes.untracked_omitted
+            && self.dirty.as_ref() == Some(&changes.dirty)
             && self.ahead == ahead
             && self.behind == behind
         {
             return;
         }
-        self.dirty = Some(status.dirty.clone());
-        self.untracked_omitted = status.untracked_omitted;
+        self.dirty = Some(changes.dirty.clone());
+        self.untracked_omitted = changes.untracked_omitted;
         self.ahead = ahead;
         self.behind = behind;
         self.refresh_status_chrome();
@@ -1289,6 +1341,19 @@ impl SidebarWorktree {
     }
 
     pub fn set_pull_request(&mut self, pull_request: SidebarPullRequest) {
+        self.set_worktree_pull_request(pull_request, false);
+    }
+
+    pub fn set_archived_pull_request(&mut self, pull_request: SidebarPullRequest) {
+        self.set_worktree_pull_request(pull_request, true);
+    }
+
+    pub fn archived_pull_request(&self) -> Option<&SidebarPullRequest> {
+        self.pull_request().filter(|_| self.archived_pull_request)
+    }
+
+    fn set_worktree_pull_request(&mut self, pull_request: SidebarPullRequest, archived: bool) {
+        self.archived_pull_request = archived;
         self.chrome.folded_pr_title = Some(fold(&pull_request.title));
         self.pull_request_state = pull_request.state;
         self.chrome.pull_request = Some(pull_request);
@@ -1303,6 +1368,7 @@ impl SidebarWorktree {
         let changed =
             self.pull_request_state.take().is_some() || self.chrome.pull_request.is_some();
         self.chrome.pull_request = None;
+        self.archived_pull_request = false;
         self.chrome.folded_pr_title = None;
         if changed {
             self.refresh_status_chrome();
@@ -1386,23 +1452,14 @@ pub fn worktree_display_name(path: &Path, branch: Option<&str>, detached: bool) 
 /// Branch names are case-sensitive and only attached worktrees can own a PR.
 /// A project's PR list includes other forks. Match source repository as well
 /// as branch, and refuse ambiguous associations instead of using list order.
-fn matching_pull_request<'a>(
+pub fn matching_pull_request<'a>(
     worktree: &SidebarWorktree,
     pull_requests: &'a [SidebarPullRequest],
 ) -> Option<&'a SidebarPullRequest> {
-    if worktree.detached {
-        return None;
-    }
-    let branch = worktree.branch.as_deref()?;
-    let repository = worktree.head_repository.as_ref()?;
     let matching = || {
-        pull_requests.iter().filter(|pr| {
-            pr.head_ref == branch
-                && pr
-                    .head_repository
-                    .as_ref()
-                    .is_some_and(|head| head.same_repository(repository))
-        })
+        pull_requests
+            .iter()
+            .filter(|pr| pr.matches_worktree(worktree))
     };
     let is_open = |pr: &SidebarPullRequest| {
         matches!(
@@ -1506,9 +1563,19 @@ pub struct SidebarPullRequest {
     pub needs_review: bool,
     pub review_requested_again: bool,
     pub head_oid: Option<String>,
+    /// Whose credentials read it, when known.
+    pub reader: Option<u64>,
 }
 
 impl SidebarPullRequest {
+    /// Read with the credentials of `read`.
+    pub fn read_by(self, read: Option<crate::work::Read>) -> Self {
+        Self {
+            reader: read.map(|read| read.reader),
+            ..self
+        }
+    }
+
     #[allow(clippy::too_many_arguments)]
     pub fn new(
         _project_id: ProjectId,
@@ -1533,6 +1600,7 @@ impl SidebarPullRequest {
             needs_review: false,
             review_requested_again: false,
             head_oid: None,
+            reader: None,
         }
     }
 
@@ -1566,7 +1634,18 @@ impl SidebarPullRequest {
         row
     }
 
-    fn is_terminal(&self) -> bool {
+    pub fn matches_worktree(&self, worktree: &SidebarWorktree) -> bool {
+        !worktree.detached
+            && worktree.branch.as_deref() == Some(self.head_ref.as_str())
+            && self.head_repository.as_ref().is_some_and(|head| {
+                worktree
+                    .head_repository
+                    .as_ref()
+                    .is_some_and(|repository| head.same_repository(repository))
+            })
+    }
+
+    pub fn is_terminal(&self) -> bool {
         matches!(
             self.state,
             Some(WorktreePullRequestState::Merged | WorktreePullRequestState::Closed)
@@ -2032,13 +2111,6 @@ impl ChangeRow {
             .conflict
             .map(conflict_label)
             .unwrap_or_else(|| change_kind_label(entry.kind));
-        // Which end of the label the row may let fade, decided once.
-        //
-        // A repository path fades at its front, because its tail is the
-        // file and `src/lib.rs` still names one; so is a rename, whose tail
-        // is the name the file now has. A file in the worktree root is nothing
-        // but its name and has no head to spare.
-        let fade_start = entry.old_path.is_some() || label.contains('/');
         let chrome = ChangeRowChrome {
             accessible_name: if counts.is_empty() {
                 format!("{status} {label}")
@@ -2059,7 +2131,6 @@ impl ChangeRow {
             status: status.into_boxed_str(),
             counts_split: counts.find(' '),
             counts: counts.into_boxed_str(),
-            fade_start,
             stage_id: stable_id(format!("panel.change.stage.{key}")),
             unstage_id: stable_id(format!("panel.change.unstage.{key}")),
             discard_id: stable_id(format!("panel.change.discard.{key}")),
@@ -2090,9 +2161,6 @@ struct ChangeRowChrome {
     status: Box<str>,
     counts: Box<str>,
     counts_split: Option<usize>,
-    /// True when the label's tail is what identifies it; see
-    /// [`ChangeRow::new`].
-    fade_start: bool,
     stage_id: Id,
     unstage_id: Id,
     discard_id: Id,
@@ -3468,6 +3536,14 @@ fn attention_roots(project: &SidebarProject) -> impl Iterator<Item = (WorktreeId
         )))
 }
 
+/// The pane rows the Attention list keeps after their read.
+fn retained_cards(retained: &BTreeMap<SelectionRow, Listing>) -> impl Iterator<Item = CardId> + '_ {
+    retained.keys().filter_map(|row| match row {
+        SelectionRow::Card(card) => Some(*card),
+        _ => None,
+    })
+}
+
 /// A pane with a row of its own: the first open chat or terminal card of one
 /// conversation that no channel holds. The Attention list names those with
 /// something to show; hidden checkouts give way to every one.
@@ -3490,7 +3566,14 @@ struct AttentionProjection {
     /// conversation in [`Self::cards`]: aliases of one conversation share
     /// their first card's row.
     card_rows: BTreeMap<CardId, CardId>,
+    /// The workspace last found to hold [`Self::inputs`]: while it is the
+    /// current one, nothing need be compared.
     source: std::sync::Weak<crate::model::WorkspaceState>,
+    /// What the fold read of the workspace. Any other edit keeps the fold.
+    inputs: attention_inputs::Inputs,
+    /// The pane rows kept after their read when the fold ran. A kept pane
+    /// with nothing to show is still placed where it was listed.
+    retained_cards: Vec<CardId>,
     inventory: Vec<(ProjectId, Vec<(WorktreeId, PathBuf)>)>,
     folders: BTreeSet<ProjectId>,
     projects: BTreeMap<ProjectId, AttentionSummary>,
@@ -3509,6 +3592,37 @@ impl PartialEq for AttentionProjection {
     }
 }
 impl Eq for AttentionProjection {}
+
+impl AttentionProjection {
+    fn reuse_workspace_inputs(&mut self, durable: &Arc<crate::model::WorkspaceState>) -> bool {
+        if self.source.as_ptr() == Arc::as_ptr(durable) {
+            return true;
+        }
+        if !self.inputs.describes(durable) {
+            return false;
+        }
+        self.source = Arc::downgrade(durable);
+        true
+    }
+
+    /// Whether the fold ran over exactly these projects' roots, in order,
+    /// with the same projects being folders.
+    fn lists(&self, projects: &[SidebarProject]) -> bool {
+        self.inventory.len() == projects.len()
+            && self
+                .inventory
+                .iter()
+                .zip(projects)
+                .all(|((id, roots), project)| {
+                    *id == project.id
+                        && self.folders.contains(id) == (project.kind == ProjectKind::Folder)
+                        && roots
+                            .iter()
+                            .map(|(id, path)| (*id, path.as_path()))
+                            .eq(attention_roots(project))
+                })
+    }
+}
 
 #[derive(Debug, Clone, PartialEq, Eq, Default)]
 pub struct SidebarState {
@@ -3575,6 +3689,9 @@ pub struct SidebarState {
     /// with a row does not pull it, and often its whole project, out from
     /// under the pointer. Never holds [`Listing::Live`].
     retained_attention: BTreeMap<SelectionRow, Listing>,
+    /// What the list showed when the pointer came over it, kept while the
+    /// pointer stays; see [`ListHold`].
+    list_hold: crate::interaction::hover_hold::Hold<ListHold>,
     agent_activity: BTreeMap<CardId, PaneActivity>,
     /// Worktrees holding at least one open pane. Derived by the application
     /// after its updates, never while drawing, so each row's read is one
@@ -3670,7 +3787,9 @@ impl SidebarState {
     fn draws_pane(&self, project: &SidebarProject, card: &SidebarCard) -> bool {
         self.lists_panes(project)
             || (self.filter == SidebarFilter::Attention
-                && (self.lists_card(card) || card.attention.only_working()))
+                && (self.lists_card(card)
+                    || card.attention.only_working()
+                    || self.held_in_progress(SelectionRow::Card(card.id))))
     }
 
     /// Whether the list gives `project`'s open panes rows of their own in
@@ -3799,7 +3918,76 @@ impl SidebarState {
     /// were dealt with under Attention go.
     fn set_filter(&mut self, filter: SidebarFilter) {
         self.retained_attention.clear();
+        self.list_hold.release();
         self.filter = filter;
+    }
+
+    /// Answers the list's [`crate::interaction::hover_region`]: the pointer
+    /// coming over the list holds which rows it shows, and where, and its
+    /// leaving lets the list settle.
+    pub fn hover_list(&mut self, model: &SidebarModel, compact: bool, over: bool) {
+        if !over {
+            self.list_hold.release();
+        } else if !self.list_hold.is_held() && !model.projects.is_empty() {
+            // A list still loading holds nothing worth keeping; the pointer's
+            // next move over the loaded list takes the hold.
+            let hold = ListHold::capture(model, self, compact);
+            self.list_hold.take(hold);
+        }
+    }
+
+    /// Grows the hold with the In progress rows that arrived since it was
+    /// taken, in the order they arrived, so each keeps its slot as later
+    /// ones come and go. The application runs this at the tail of every
+    /// update.
+    pub fn follow_list(&mut self, model: &SidebarModel, compact: bool) {
+        if !self.list_hold.is_held() {
+            return;
+        }
+        let rows: Vec<_> = self
+            .held_progress_rows(model, compact)
+            .map(InProgressRow::row)
+            .collect();
+        // What the rail drew since stays drawn as well.
+        let rail: Vec<_> = if compact {
+            ListHold::rail_rows(model, self).collect()
+        } else {
+            Vec::new()
+        };
+        if let Some(hold) = self.list_hold.get_mut() {
+            hold.in_progress.extend(rows);
+            hold.rail.extend(rail);
+        }
+    }
+
+    /// Whether the pointer holds the list still.
+    pub fn list_held(&self) -> bool {
+        self.list_hold.is_held()
+    }
+
+    /// Lets the list settle without the pointer leaving it, as when it is
+    /// hidden or replaced: a list no longer drawn hears no pointer leave.
+    pub fn release_list_hold(&mut self) {
+        self.list_hold.release();
+    }
+
+    /// Whether the held list kept `row` in its In progress section.
+    fn held_in_progress(&self, row: SelectionRow) -> bool {
+        self.list_hold
+            .get()
+            .is_some_and(|hold| hold.in_progress.contains(&row))
+    }
+
+    /// Only the expanded section has visible child positions to hold.
+    fn held_progress_rows<'a>(
+        &self,
+        model: &'a SidebarModel,
+        compact: bool,
+    ) -> impl Iterator<Item = InProgressRow<'a>> {
+        (!self.in_progress_collapsed)
+            .then(|| in_progress_rows(model, self, compact))
+            .into_iter()
+            .flatten()
     }
 
     pub fn saved_view(&self) -> SidebarView {
@@ -4073,12 +4261,36 @@ impl SidebarState {
     /// Whether the Attention list's main section lists `card`: it needs the
     /// user, or was dealt with there and is kept until hidden.
     fn lists_card(&self, card: &SidebarCard) -> bool {
-        card.attention.needs_attention() || self.retained_in_attention(SelectionRow::Card(card.id))
+        let row = SelectionRow::Card(card.id);
+        self.held_in_list(
+            row,
+            card.attention.needs_attention() || self.retained_in_attention(row),
+        )
     }
 
     /// Whether the Attention list's main section lists `channel`.
     fn lists_channel(&self, channel: &SidebarChannel) -> bool {
-        channel.needs_attention() || self.retained_in_attention(SelectionRow::Channel(channel.id))
+        let row = SelectionRow::Channel(channel.id);
+        self.held_in_list(
+            row,
+            channel.needs_attention() || self.retained_in_attention(row),
+        )
+    }
+
+    /// Whether the Attention list's main section lists `row`, which `live`
+    /// says it would now. While the pointer holds the list, a row it listed
+    /// stays, and one held in In progress keeps its slot there, whatever its
+    /// agent has done since. Anything else that needs the user joins at
+    /// once: a new approval or question must not wait for the pointer.
+    fn held_in_list(&self, row: SelectionRow, live: bool) -> bool {
+        match self.list_hold.get() {
+            // A folded In progress section shows no slot to keep.
+            Some(hold) => {
+                hold.listed.contains(&row)
+                    || (live && (self.in_progress_collapsed || !hold.in_progress.contains(&row)))
+            }
+            None => live,
+        }
     }
 
     pub fn unread_updates(&self) -> &BTreeMap<CardId, Option<(ProjectId, WorktreeId)>> {
@@ -4464,33 +4676,56 @@ impl SidebarState {
 
     /// Fold open conversation metadata when attention or filing changes.
     /// Drawing reads counters; it never scans transcripts or saved history.
+    ///
+    /// The fold is kept until attention changes, the projects' roots change,
+    /// the kept pane rows change, or the workspace's open cards, their
+    /// conversations and scopes, or channel membership change. An edit to
+    /// anything else in the workspace, such as focus, a title or a draft,
+    /// gives it a new address but costs only a comparison of those inputs.
     pub fn refresh_attention_projection(
         &mut self,
         durable: &Arc<crate::model::WorkspaceState>,
         projects: &[SidebarProject],
     ) {
-        if self.attention_projection.as_ref().is_some_and(|cache| {
-            !cache.dirty
-                && cache
-                    .source
-                    .upgrade()
-                    .is_some_and(|old| Arc::ptr_eq(&old, durable))
-                && cache.inventory.len() == projects.len()
-                && cache
-                    .inventory
-                    .iter()
-                    .zip(projects)
-                    .all(|((id, roots), project)| {
-                        *id == project.id
-                            && cache.folders.contains(id) == (project.kind == ProjectKind::Folder)
-                            && roots
-                                .iter()
-                                .map(|(id, path)| (*id, path.as_path()))
-                                .eq(attention_roots(project))
-                    })
-        }) {
+        if let Some(cache) = &mut self.attention_projection
+            && !cache.dirty
+            && cache.lists(projects)
+            && cache
+                .retained_cards
+                .iter()
+                .copied()
+                .eq(retained_cards(&self.retained_attention))
+            && cache.reuse_workspace_inputs(durable)
+        {
+            #[cfg(all(test, debug_assertions))]
+            self.assert_attention_projection_current(durable, projects);
             return;
         }
+        self.fold_attention(durable, attention_inputs::Inputs::read(durable), projects);
+    }
+
+    /// Fails unless folding attention again would give what the cache holds:
+    /// its key leaves out nothing the fold reads.
+    #[cfg(all(test, debug_assertions))]
+    fn assert_attention_projection_current(
+        &self,
+        durable: &Arc<crate::model::WorkspaceState>,
+        projects: &[SidebarProject],
+    ) {
+        let mut fresh = self.clone();
+        fresh.fold_attention(durable, attention_inputs::Inputs::read(durable), projects);
+        assert_eq!(
+            fresh.attention_projection, self.attention_projection,
+            "the attention cache kept a fold its inputs no longer give"
+        );
+    }
+
+    fn fold_attention(
+        &mut self,
+        durable: &Arc<crate::model::WorkspaceState>,
+        inputs: attention_inputs::Inputs,
+        projects: &[SidebarProject],
+    ) {
         let inventory: Vec<_> = projects
             .iter()
             .map(|project| {
@@ -4538,18 +4773,16 @@ impl SidebarState {
             .map(|card| (card.card, (card.project, card.worktree)))
             .collect();
         let mut channels = BTreeMap::new();
-        for channel in &durable.channels {
-            for card in &channel.cards {
-                let owner = (channel.project_id, channel.id);
-                channels
-                    .entry(*card)
-                    .and_modify(|old| {
-                        if *old != Some(owner) {
-                            *old = None;
-                        }
-                    })
-                    .or_insert(Some(owner));
-            }
+        for &(card, project, channel) in &inputs.members {
+            let owner = (project, channel);
+            channels
+                .entry(card)
+                .and_modify(|old| {
+                    if *old != Some(owner) {
+                        *old = None;
+                    }
+                })
+                .or_insert(Some(owner));
         }
         // Shared native/console recipes can have one logical Session UUID.
         // Count it once, and refuse conflicting project attribution.
@@ -4571,17 +4804,8 @@ impl SidebarState {
         // Conversations with news that no loaded project could own. A quiet
         // card of one must not give it a row the news could not.
         let mut unowned = BTreeSet::new();
-        for (position, card) in durable
-            .cards
-            .iter()
-            .filter(|card| card.existence.is_open())
-            .enumerate()
-        {
-            let resource = match &card.kind {
-                crate::model::CardKind::Chat(session) => (0, session.id.as_uuid()),
-                crate::model::CardKind::Terminal(session) => (0, session.id.as_uuid()),
-                _ => (1, card.id.as_uuid()),
-            };
+        for (position, card) in inputs.cards.iter().enumerate() {
+            let resource = card.conversation;
             let summary = self.card_attention(card.id);
             // Inventory-only draft aliases carry no attention evidence. They
             // cannot veto the canonical card selected by journal attribution.
@@ -4596,7 +4820,7 @@ impl SidebarState {
             }
             let owner = if let Some(channel) = channels.get(&card.id) {
                 channel.map(|owner| owner.0)
-            } else if let Some(scope) = durable.card_scopes.get(&card.id) {
+            } else if let Some(scope) = &card.scope {
                 roots
                     .get(scope.as_path())
                     .copied()
@@ -4617,7 +4841,7 @@ impl SidebarState {
             // left a bell there that nothing under it could clear.
             let worktree = if channels.contains_key(&card.id) {
                 None
-            } else if let Some(scope) = durable.card_scopes.get(&card.id) {
+            } else if let Some(scope) = &card.scope {
                 roots.get(scope.as_path()).copied().flatten()
             } else {
                 self.attention_owner(card.id).or_else(|| {
@@ -4631,16 +4855,8 @@ impl SidebarState {
             card_resources.insert(card.id, resource);
             if channels.contains_key(&card.id) {
                 channeled.insert(resource);
-            } else if let crate::model::CardKind::Chat(_) | crate::model::CardKind::Terminal(_) =
-                &card.kind
-                && seen.insert(resource)
-            {
-                panes.push((
-                    position,
-                    resource,
-                    card.id,
-                    matches!(card.kind, crate::model::CardKind::Terminal(_)),
-                ));
+            } else if card.pane.is_pane() && seen.insert(resource) {
+                panes.push((position, resource, card.id, card.pane.is_terminal()));
             }
             conversations
                 .entry(resource)
@@ -4672,13 +4888,10 @@ impl SidebarState {
                 channeled.insert(resource);
                 continue;
             }
-            if !matches!(
-                card.kind,
-                crate::model::CardKind::Chat(_) | crate::model::CardKind::Terminal(_)
-            ) {
+            if !card.pane.is_pane() {
                 continue;
             }
-            let placed = match durable.card_scopes.get(&card.id) {
+            let placed = match &card.scope {
                 Some(scope) => roots.get(scope.as_path()).copied().flatten(),
                 None => self.pane_checkouts.get(&card.id).copied(),
             };
@@ -4698,12 +4911,7 @@ impl SidebarState {
                 })
                 .or_insert(Some((owner, Some(worktree))));
             if seen.insert(resource) {
-                panes.push((
-                    position,
-                    resource,
-                    card.id,
-                    matches!(card.kind, crate::model::CardKind::Terminal(_)),
-                ));
+                panes.push((position, resource, card.id, card.pane.is_terminal()));
             }
         }
         panes.sort_by_key(|(position, ..)| *position);
@@ -4759,6 +4967,8 @@ impl SidebarState {
             cards,
             card_rows,
             source: Arc::downgrade(durable),
+            inputs,
+            retained_cards: retained_cards(&self.retained_attention).collect(),
             inventory,
             folders: projects
                 .iter()
@@ -4828,7 +5038,7 @@ impl SidebarState {
     /// their probes interleave.
     pub fn toggle_in_progress(&mut self) -> bool {
         if self.in_progress_collapsed {
-            self.in_progress_collapsed = false;
+            self.unfold_in_progress();
         } else {
             self.in_progress_fold_pending = !self.in_progress_fold_pending;
         }
@@ -4839,7 +5049,12 @@ impl SidebarState {
     /// whether there was one: a later press may have taken it back.
     pub fn fold_in_progress(&mut self) -> bool {
         let pending = std::mem::take(&mut self.in_progress_fold_pending);
-        self.in_progress_collapsed |= pending;
+        if pending {
+            self.in_progress_collapsed = true;
+            if let Some(hold) = self.list_hold.get_mut() {
+                hold.in_progress = Default::default();
+            }
+        }
         pending
     }
 
@@ -5140,20 +5355,45 @@ impl SidebarState {
     /// opening a worktree, staging, or pushing remain for the application.
     pub fn apply(&mut self, action: &SidebarAction) {
         match action {
-            SidebarAction::SearchChanged(query) => self.query.clone_from(query),
+            SidebarAction::SearchChanged(query) => {
+                // A search lists its matches as they are, not as they were.
+                self.list_hold.release();
+                self.query.clone_from(query);
+            }
             SidebarAction::SetFilter(filter) => self.set_filter(*filter),
-            SidebarAction::HideReadAttention => self.retained_attention.clear(),
+            SidebarAction::HideReadAttention => {
+                // Asked for by the pointer resting on the list: the rows
+                // it hides go now.
+                self.list_hold.release();
+                self.retained_attention.clear();
+            }
+            // Taking a hold needs the model; see `hover_list`.
+            SidebarAction::ListHover(over) => {
+                if !over {
+                    self.list_hold.release();
+                }
+            }
             SidebarAction::ToggleInProgress => {
-                self.in_progress_collapsed = !self.in_progress_collapsed;
-                self.in_progress_fold_pending = false;
+                if self.in_progress_collapsed {
+                    self.unfold_in_progress();
+                } else {
+                    self.in_progress_fold_pending = true;
+                    self.fold_in_progress();
+                }
             }
             SidebarAction::ToggleControls => {
+                self.list_hold.release();
                 self.controls_expanded = !self.controls_expanded;
                 // Hiding the search controls ends the search: a query nobody
                 // can see would keep hiding rows.
                 if !self.controls_expanded {
                     self.query.clear();
                 }
+            }
+            SidebarAction::CloseControls => {
+                self.release_list_hold();
+                self.controls_expanded = false;
+                self.query.clear();
             }
             SidebarAction::ToggleWorktrees(project_id) => {
                 toggle_membership(&mut self.expanded_worktree_groups, *project_id);
@@ -5531,9 +5771,17 @@ pub enum SidebarAction {
     /// Drops the rows the Attention list keeps only because they were dealt
     /// with there.
     HideReadAttention,
+    /// The pointer came over the project list, or left it. See
+    /// [`SidebarState::hover_list`].
+    ListHover(bool),
     /// Folds or unfolds the Attention list's "In progress" section.
     ToggleInProgress,
+    /// Shows or hides the search controls. Hiding them returns the keyboard
+    /// to the search toggle.
     ToggleControls,
+    /// A press outside the compact search popover hid it, leaving the
+    /// keyboard wherever the press put it.
+    CloseControls,
     ToggleProject(ProjectId),
     ToggleWorktrees(ProjectId),
     SetWorktreeDisplay {
@@ -5938,6 +6186,7 @@ struct NavigationSnapshot {
     hide_worktree_changes_icons: bool,
     agent_updates: BTreeMap<CardId, Option<(ProjectId, WorktreeId)>>,
     retained_attention: BTreeMap<SelectionRow, Listing>,
+    list_hold: crate::interaction::hover_hold::Hold<ListHold>,
     failed_updates: BTreeSet<CardId>,
     project_attention: BTreeMap<ProjectId, AttentionSummary>,
     worktree_attention: BTreeMap<(ProjectId, WorktreeId), AttentionSummary>,
@@ -5970,6 +6219,7 @@ impl NavigationSnapshot {
             && self.hide_worktree_changes_icons == state.hide_worktree_changes_icons
             && self.agent_updates == state.agent_updates
             && self.retained_attention == state.retained_attention
+            && self.list_hold == state.list_hold
             && self.failed_updates == state.failed_updates
             && self.project_attention == *state.project_attention_map()
             && self.worktree_attention == *state.worktree_attention_map()
@@ -6000,6 +6250,7 @@ impl NavigationSnapshot {
             hide_worktree_changes_icons: state.hide_worktree_changes_icons,
             agent_updates: state.agent_updates.clone(),
             retained_attention: state.retained_attention.clone(),
+            list_hold: state.list_hold.clone(),
             failed_updates: state.failed_updates.clone(),
             project_attention: state.project_attention_map().clone(),
             worktree_attention: state.worktree_attention_map().clone(),
@@ -6578,7 +6829,8 @@ fn view_inner<'a>(
         );
     }
 
-    content = content.push(
+    // Rows hold still while the pointer rests on the list; see `ListHold`.
+    content = content.push(crate::interaction::hover_region(
         widget::container(
             if let Some(cache) = cache
                 && !model.projects.is_empty()
@@ -6594,7 +6846,9 @@ fn view_inner<'a>(
         )
         .width(Length::Fill)
         .height(Length::Fill),
-    );
+        state.list_held(),
+        SidebarAction::ListHover,
+    ));
     content = content.width(Length::Fill).height(Length::Fill);
 
     widget::container(crate::interaction::layer(
@@ -6653,13 +6907,19 @@ fn header<'a>(
                     )),
                 attention,
             ),
-            if attention {
-                "Show all projects"
-            } else {
-                "Show projects needing attention"
-            },
+            // One chord turns the filter on and off, so it shows with
+            // either name.
+            crate::workspace_widget::shortcut_tooltip_named(
+                crate::workspace_widget::GlobalShortcut::FilterAttention,
+                shortcuts,
+                if attention {
+                    "Show all projects"
+                } else {
+                    "Show projects needing attention"
+                },
+            ),
         ));
-        actions.push(checkouts_toggle(state, modal_open));
+        actions.push(checkouts_toggle(state, modal_open, shortcuts));
         let selected = search_toggle_lit(state);
         let search_button = crate::interaction::tooltip(
             crate::interaction::pressed(
@@ -6673,12 +6933,13 @@ fn header<'a>(
             ),
             // Closing the controls also ends the search, so say so.
             if state.controls_expanded && state.has_search_query() {
-                "Close and clear search".to_owned()
+                crate::interaction::TipBody::from("Close and clear search")
             } else {
                 crate::workspace_widget::shortcut_tooltip(
                     crate::workspace_widget::GlobalShortcut::FocusProjectSearch,
                     shortcuts,
                 )
+                .into()
             },
         );
         if compact {
@@ -6690,7 +6951,12 @@ fn header<'a>(
                         .into()
                 }),
                 widget::popover::Position::Point(cosmic::iced::Point::new(COMPACT_WIDTH, 0.0)),
-                SidebarAction::ToggleControls,
+                // Escape hides it as the toggle does, back on the toggle.
+                crate::ui_controls::Close::new(
+                    SidebarAction::CloseControls,
+                    search_toggle_focus_id(),
+                    |_| SidebarAction::ToggleControls,
+                ),
             ));
         } else {
             actions.push(search_button);
@@ -6698,7 +6964,10 @@ fn header<'a>(
     }
     actions.push(icon_action(
         Icon::Plus,
-        "New project",
+        crate::workspace_widget::shortcut_tooltip(
+            crate::workspace_widget::GlobalShortcut::OpenProject,
+            shortcuts,
+        ),
         gated(SidebarAction::OpenRepositoryPicker, modal_open),
         stable_id("open-repository"),
     ));
@@ -6752,7 +7021,11 @@ const CHECKOUTS_TOGGLE_NAME: &str = "Show checkouts";
 /// Only the All view lists checkouts: Attention names panes instead. The
 /// setting persists, so the toggle stays live elsewhere and its tooltip
 /// names the view it changes.
-fn checkouts_toggle(state: &SidebarState, modal_open: bool) -> Element<'static, SidebarAction> {
+fn checkouts_toggle(
+    state: &SidebarState,
+    modal_open: bool,
+    shortcuts: &crate::settings::KeyboardShortcuts,
+) -> Element<'static, SidebarAction> {
     let shown = state.sidebar_worktrees.shows_checkouts();
     crate::interaction::tooltip(
         crate::interaction::pressed(
@@ -6764,7 +7037,11 @@ fn checkouts_toggle(state: &SidebarState, modal_open: bool) -> Element<'static, 
                 .on_press_maybe(gated(SidebarAction::ToggleCheckouts, modal_open)),
             shown,
         ),
-        checkouts_toggle_tooltip(state),
+        crate::workspace_widget::shortcut_tooltip_named(
+            crate::workspace_widget::GlobalShortcut::ToggleCheckouts,
+            shortcuts,
+            checkouts_toggle_tooltip(state),
+        ),
     )
 }
 
@@ -6909,12 +7186,13 @@ fn utility_controls<'a>(
     shortcuts: Option<&crate::settings::KeyboardShortcuts>,
 ) -> [Element<'a, SidebarAction>; 3] {
     let label = shortcuts.map_or_else(
-        || "Settings".to_owned(),
+        || crate::interaction::TipBody::from("Settings"),
         |shortcuts| {
             crate::workspace_widget::shortcut_tooltip(
                 crate::workspace_widget::GlobalShortcut::OpenSettings,
                 shortcuts,
             )
+            .into()
         },
     );
     let settings: Element<'a, SidebarAction> =
@@ -7062,7 +7340,13 @@ fn project_list<'a>(
         !modal_open && !compact,
         sticky_viewport.clone(),
     );
-    if lists_kept_attention_rows(&projects) {
+    // Under the pointer, the control neither comes nor goes: it would move
+    // the In progress rows below it.
+    if state
+        .list_hold
+        .get()
+        .map_or(lists_kept_attention_rows(&projects), |hold| hold.hide_read)
+    {
         column =
             widget::column::with_children(vec![column, hide_read_attention(compact, modal_open)])
                 .spacing(space::XS)
@@ -7301,9 +7585,6 @@ struct RowGrid {
     /// The rail renders one centred glyph per row, with its status pinned to
     /// the glyph's corners; see [`rail`].
     compact: bool,
-    /// The row's hover reveals a delete control over its end; see
-    /// [`ROW_DELETE_STATUS_WIDTH`].
-    deletable: bool,
 }
 
 /// One row's content while its slots are being filled.
@@ -7314,7 +7595,6 @@ impl RowGrid {
         Self {
             kind: RowKind::Project,
             compact,
-            deletable: false,
         }
     }
 
@@ -7322,15 +7602,6 @@ impl RowGrid {
         Self {
             kind: RowKind::Child,
             compact,
-            deletable: false,
-        }
-    }
-
-    /// The same grid for a row whose end a hover-revealed delete covers.
-    const fn deletable(self) -> Self {
-        Self {
-            deletable: true,
-            ..self
         }
     }
 
@@ -7365,12 +7636,13 @@ impl RowGrid {
         })
     }
 
-    /// Leading icon slot, label slot, and the reserved indicator slot.
+    /// Leading icon slot, then the label across the rest of the row, ended
+    /// by the live indicator while there is one.
     ///
     /// Durable badges - primary, detached, locked, dirty, checks - are pushed
     /// after this and inherit the gutter: they are facts about a worktree
-    /// rather than live activity, so they neither compete for the reserved
-    /// slot nor move when an agent wakes up.
+    /// rather than live activity, so they neither compete with the indicator
+    /// nor move when an agent wakes up.
     fn content<'a>(
         self,
         icon: impl Into<Element<'a, SidebarAction>>,
@@ -7386,15 +7658,26 @@ impl RowGrid {
                     .center_x(Length::Fixed(ROW_ICON_WIDTH))
                     .center_y(Length::Fill),
             );
-        if let Some(label) = label {
-            content = content.push(label);
-        }
-        if matches!(self.kind, RowKind::Child) {
-            let mut status = at_least(slot(status), ROW_STATUS_WIDTH, Alignment::Center);
-            if self.deletable {
-                status = at_least(status, ROW_DELETE_STATUS_WIDTH, Alignment::End);
+        match (label, self.kind) {
+            (Some(label), RowKind::Child) => {
+                // The indicator's column is laid out only while it has
+                // something in it, so an idle row's label reaches its end.
+                let width = if status.is_some() {
+                    ROW_STATUS_WIDTH
+                } else {
+                    0.0
+                };
+                let status = at_least(slot(status), width, Alignment::Center);
+                content = content.push(
+                    widget::container(
+                        crate::ui_controls::row_end(label, Some(status)).gap(self.gutter()),
+                    )
+                    .width(Length::Fill)
+                    .center_y(Length::Fill),
+                );
             }
-            content = content.push(widget::container(status).center_y(Length::Fill));
+            (Some(label), RowKind::Project) => content = content.push(label),
+            (None, _) => {}
         }
         content
     }
@@ -7512,7 +7795,7 @@ fn project_identity_row(
     let tip: Cow<'static, str> = if compact {
         Cow::Owned(chrome.compact_open_name.to_string())
     } else {
-        Cow::Owned(project.repository.display().to_string())
+        Cow::Owned(project.folder().display().to_string())
     };
     grid.mount(crate::interaction::tooltip(control, tip))
 }
@@ -8263,9 +8546,7 @@ fn project_view<'a>(
 }
 
 pub fn is_primary_worktree(repository: &Path, worktree: &Path) -> bool {
-    repository == worktree
-        || (repository.file_name().is_some_and(|name| name == ".git")
-            && repository.parent() == Some(worktree))
+    crate::workspace_model::primary_checkout(repository) == worktree
 }
 
 /// Stable identity independent of process hashes, theme, load order, and IDs.
@@ -8380,11 +8661,7 @@ fn compact_project_identity(
     }
     if let Some(state) = activity.filter(|state| state.waits_on_user()) {
         description.push_str("\nAn agent is ");
-        description.push_str(match state {
-            crate::agent::ActivityState::Approval => "waiting for your permission",
-            crate::agent::ActivityState::Question => "waiting for your answer",
-            _ => "waiting for input",
-        });
+        description.push_str(agent_wait_name(state));
     }
     // The tooltip names the project and says what is going on in it; the
     // per-worktree breakdown is for a screen reader, which cannot glance at
@@ -8887,12 +9164,14 @@ pub fn status_glyph<'a, Message: Clone + 'a>(glyph: Icon, size: u16) -> Element<
 }
 
 /// What a row's accessible name says of an agent waiting on the user, by
-/// what it waits for.
-fn agent_wait_name(state: crate::agent::ActivityState) -> &'static str {
+/// what it waits for: the words its mark's tooltip says, inside a sentence
+/// (see [`AttentionState::in_sentence`]).
+pub(crate) fn agent_wait_name(state: crate::agent::ActivityState) -> &'static str {
     match state {
-        crate::agent::ActivityState::Approval => "needs your permission",
-        crate::agent::ActivityState::Question => "has a question for you",
-        _ => "needs input",
+        crate::agent::ActivityState::Approval => "waiting for your permission",
+        crate::agent::ActivityState::Plan => "waiting for you to review a plan",
+        crate::agent::ActivityState::Question => "waiting for your answer",
+        _ => "waiting for your input",
     }
 }
 
@@ -8996,11 +9275,18 @@ fn rail_deletion_badges(
 
 /// A row's tooltip. The rail has no room for the expanded row's "Deleting…"
 /// caption or its failure badge, so its tooltip says what they would.
-fn rail_tooltip(tooltip: &str, deletion: Option<&RowDeletion>, compact: bool) -> String {
+fn rail_tooltip(
+    tooltip: &str,
+    deletion: Option<&RowDeletion>,
+    compact: bool,
+) -> crate::interaction::TipBody<'static> {
+    let tip = crate::interaction::RichTip::new(tooltip.to_owned());
     match deletion.filter(|_| compact) {
-        Some(RowDeletion::Deleting) => format!("{tooltip}\nDeleting…"),
-        Some(RowDeletion::Failed(reason)) => format!("{tooltip}\nCould not delete: {reason}"),
-        None => tooltip.to_owned(),
+        Some(RowDeletion::Deleting) => tip.note("Deleting…").into(),
+        Some(RowDeletion::Failed(reason)) => {
+            tip.error(format!("Could not delete: {reason}")).into()
+        }
+        None => tooltip.to_owned().into(),
     }
 }
 
@@ -9078,7 +9364,7 @@ fn channel_view(
     selection_count: Option<usize>,
     query: &str,
 ) -> Element<'static, SidebarAction> {
-    let grid = RowGrid::child(compact).deletable();
+    let grid = RowGrid::child(compact);
     let deletion = channel.deletion.as_ref();
     let deleting = deletion == Some(&RowDeletion::Deleting);
     let ink = channel_ink(channel, listing);
@@ -9529,32 +9815,48 @@ fn row_quick_delete(
         .id(id)
         .name(label.to_owned())
         .on_press_maybe(action);
+    let width = quick_delete_width(covers) + QUICK_DELETE_LEAD;
     let ground = widget::container(crate::interaction::tooltip(control, label.to_owned()))
-        .align_right(quick_delete_width(covers))
+        .align_right(width)
         .height(WORKTREE_ROW_HEIGHT)
-        .class(hovered_row_end(selected));
+        .class(hovered_row_end(selected, width, QUICK_DELETE_LEAD));
     let controls = widget::container(ground).align_right(Length::Fill).into();
     RowInteraction::actions(content, controls, 0.0)
 }
 
-/// How far in from a row's end [`row_quick_delete`]'s fill reaches over a
-/// status `covers` wide at the end of the row's content.
+/// How far [`row_quick_delete`]'s fill fades in over the title before the
+/// part of it that covers: as far as a title that runs out of room fades.
+const QUICK_DELETE_LEAD: f32 = crate::interaction::OVERFLOW_FADE;
+
+/// How far in from a row's end [`row_quick_delete`]'s opaque fill reaches
+/// over a status `covers` wide at the end of the row's content.
 fn quick_delete_width(covers: f32) -> f32 {
     ICON_CONTROL_SIZE.max(ROW_GUTTER + covers).ceil()
 }
 
 /// The opaque fill of a hovered row's trailing end: the row's hovered fill
-/// laid over the sidebar's ground, rounded on the right as the row is.
-fn hovered_row_end(selected: bool) -> theme::Container<'static> {
+/// laid over the sidebar's ground, rounded on the right as the row is. Its
+/// first `lead` pixels of `width` fade in over the title beneath, so the
+/// title gives way to the control rather than being cut at its edge.
+fn hovered_row_end(selected: bool, width: f32, lead: f32) -> theme::Container<'static> {
     theme::Container::custom(move |theme| {
         let ground: cosmic::iced::Color = theme.cosmic().primary(false).base.into();
-        let ink: cosmic::iced::Color = theme.current_container().on.into();
-        let alpha = HOVERED_ROW_ALPHA + if selected { SELECTED_ROW_ALPHA } else { 0.0 };
+        let fill = opaque_row_fill(theme, ground, HOVERED_ROW_ALPHA, selected);
         let radius = theme.cosmic().corner_radii.radius_s;
+        let opaque = (lead / width).clamp(0.0, 1.0);
         cosmic::iced::widget::container::Style {
-            background: Some(cosmic::iced::Background::Color(design::mix(
-                ground, ink, alpha,
-            ))),
+            // iced points 0 rad upwards; a quarter turn runs the fill from
+            // clear at the start towards its opaque end.
+            background: Some(cosmic::iced::Background::Gradient(
+                cosmic::iced::Gradient::Linear(
+                    cosmic::iced::gradient::Linear::new(cosmic::iced::Radians(
+                        std::f32::consts::FRAC_PI_2,
+                    ))
+                    .add_stop(0.0, cosmic::iced::Color { a: 0.0, ..fill })
+                    .add_stop(opaque, fill)
+                    .add_stop(1.0, fill),
+                ),
+            )),
             border: cosmic::iced::Border {
                 radius: [0.0, radius[1], radius[2], 0.0].into(),
                 ..Default::default()
@@ -9562,6 +9864,21 @@ fn hovered_row_end(selected: bool) -> theme::Container<'static> {
             ..Default::default()
         }
     })
+}
+
+/// The fill a row in [`sidebar_button_style`] shows over `ground`, made
+/// opaque: what a control laid over the row's end paints so the row runs
+/// on beneath it unseen. `pointer` is how much the pointer deepens it:
+/// nothing, [`HOVERED_ROW_ALPHA`] or [`PRESSED_ROW_ALPHA`].
+pub fn opaque_row_fill(
+    theme: &cosmic::Theme,
+    ground: cosmic::iced::Color,
+    pointer: f32,
+    selected: bool,
+) -> cosmic::iced::Color {
+    let ink: cosmic::iced::Color = theme.current_container().on.into();
+    let alpha = pointer + if selected { SELECTED_ROW_ALPHA } else { 0.0 };
+    design::mix(ground, ink, alpha)
 }
 
 /// The commands a channel row offers on right-click.
@@ -9669,6 +9986,7 @@ fn worktree_accessible_name(
         working: 0,
         waiting: 0,
         approval: 0,
+        plan: 0,
         question: 0,
         ..attention
     }
@@ -9744,9 +10062,8 @@ fn worktree_view(
         && worktree
             .pull_request()
             .is_some_and(|pr| pr.state == Some(WorktreePullRequestState::Merged));
-    // Unlike a channel row's, the grid keeps its usual status slot: a
-    // worktree's badges follow the slot, so the delete covers them rather
-    // than the slot, and widening it would cost the name room for nothing.
+    // A worktree's badges follow its status, so the delete covers them as
+    // well as the end of its name.
     let grid = RowGrid::child(compact);
     let deletion = worktree.deletion.as_ref();
     let deleting = deletion == Some(&RowDeletion::Deleting);
@@ -9797,12 +10114,12 @@ fn worktree_view(
             None => {}
         }
     }
-    // Durable attributes, after the reserved slot: each is a fact about the
+    // Durable attributes, after the live status: each is a fact about the
     // worktree rather than live activity, so none of them moves while an agent
     // starts or stops working. The rail has no room for any of them, and a
     // worktree on its way out has no use for them.
-    // A badge after the slot ends the row instead, and the delete covers it
-    // as it always has.
+    // A badge after the status ends the row instead, and the delete covers
+    // it as it always has.
     if !compact && !deleting {
         let indicators = worktree_indicators(worktree);
         if show_changes_icons && let Some(label) = indicators.dirty {
@@ -9813,32 +10130,21 @@ fn worktree_view(
             ));
             status_width = 0.0;
         }
-        if indicators
-            .pull_request
-            .is_some_and(SidebarPullRequest::review_requested)
-        {
+        if let Some(pr) = indicators.pull_request.filter(|pr| pr.review_requested()) {
+            content = content.push(crate::interaction::tooltip(
+                design::caption(if pr.review_requested_again {
+                    "Review again"
+                } else {
+                    "Review"
+                }),
+                if pr.review_requested_again {
+                    "Your review was requested again"
+                } else {
+                    "Your review is requested"
+                },
+            ));
             status_width = 0.0;
-        } else {
-            // The review slot follows the status even when empty, so the
-            // status ends a gutter further in from the row's end.
-            status_width += ROW_GUTTER;
         }
-        content = content.push(slot(indicators.pull_request.and_then(|pr| {
-            pr.review_requested().then(|| {
-                crate::interaction::tooltip(
-                    design::caption(if pr.review_requested_again {
-                        "Review again"
-                    } else {
-                        "Review"
-                    }),
-                    if pr.review_requested_again {
-                        "Your review was requested again"
-                    } else {
-                        "Your review is requested"
-                    },
-                )
-            })
-        })));
         if let Some(checks) = indicators
             .pull_request
             .and_then(SidebarPullRequest::active_checks)
@@ -11583,7 +11889,7 @@ fn files_section<'a>(
                 widget::container(file_icon)
                     .center_x(Length::Fixed(ROW_ICON_WIDTH))
                     .into(),
-                crate::ui_controls::fade_text(if flat || page > 0 {
+                crate::ui_controls::file_label(if flat || page > 0 {
                     row.path.display()
                 } else {
                     Cow::Borrowed(&*chrome.label)
@@ -12220,7 +12526,9 @@ fn branch_changes_section<'a>(
                     file.depth,
                     widget::row::with_children(vec![
                         crate::file_icon::folder(!folded).into(),
-                        design::body(&*file.chrome.label).into(),
+                        crate::ui_controls::file_label(&*file.chrome.label)
+                            .width(Length::Fill)
+                            .into(),
                     ])
                     .spacing(space::XS)
                     .align_y(Alignment::Center),
@@ -12255,12 +12563,11 @@ fn branch_changes_section<'a>(
                 if flat { 0 } else { file.depth },
                 widget::row::with_children(vec![
                     crate::file_icon::icon(row.entry.path.as_path()).into(),
-                    crate::ui_controls::fade_text(if !flat && row.entry.old_path.is_none() {
+                    crate::ui_controls::file_label(if !flat && row.entry.old_path.is_none() {
                         row.entry.path.file_name()
                     } else {
                         Cow::Borrowed(&*row.label)
                     })
-                    .edge(crate::ui_controls::FadeEdge::Start)
                     .width(Length::Fill)
                     .into(),
                     semantic_caption(&*row.status, tone),
@@ -12325,7 +12632,9 @@ fn change_group_view<'a>(
                     file.depth,
                     widget::row::with_children(vec![
                         crate::file_icon::folder(!folded).into(),
-                        design::body(&*file.chrome.label).into(),
+                        crate::ui_controls::file_label(&*file.chrome.label)
+                            .width(Length::Fill)
+                            .into(),
                     ])
                     .spacing(space::XS)
                     .align_y(Alignment::Center),
@@ -12434,15 +12743,10 @@ fn change_row_view<'a>(
             widget::container(crate::file_icon::icon(row.entry.path.as_path()))
                 .center_x(Length::Fixed(ROW_ICON_WIDTH))
                 .into(),
-            crate::ui_controls::fade_text(if tree && row.entry.old_path.is_none() {
+            crate::ui_controls::file_label(if tree && row.entry.old_path.is_none() {
                 row.entry.path.file_name()
             } else {
                 Cow::Borrowed(&*chrome.label)
-            })
-            .edge(if chrome.fade_start {
-                crate::ui_controls::FadeEdge::Start
-            } else {
-                crate::ui_controls::FadeEdge::End
             })
             .width(Length::Fill)
             .into(),
@@ -13058,6 +13362,12 @@ fn changes_footer<'a>(
     } else {
         commit_label
     };
+    // The subject and description fields commit on the platform's command
+    // modifier with Enter.
+    let commit_chord = crate::interaction::KeyChord::new(format!(
+        "{}+Enter",
+        cagents::settings::ModifierNames::CURRENT.primary
+    ));
     let commit = crate::interaction::tooltip(
         // Ticking Amend relabels Commit in place, as a rebase does.
         crate::ui_controls::button::primary(if continuing {
@@ -13067,10 +13377,11 @@ fn changes_footer<'a>(
         })
         .instead("Amend commit", amending)
         .icon(Icon::Commit)
-        .name(format!("{commit_label} (Ctrl+Enter)"))
+        .name(commit_label)
+        .description(format!("Shortcut: {commit_chord}"))
         .id(chrome.commit_id.clone())
         .on_press_maybe(can_commit.then_some(commit_action)),
-        format!("{commit_hint} (Ctrl+Enter)"),
+        crate::interaction::RichTip::new(commit_hint).shortcut(commit_chord),
     );
 
     if has_subject {
@@ -13260,9 +13571,7 @@ fn commit_changes_section<'a>(
                     0,
                     widget::row::with_children(vec![
                         crate::file_icon::icon(entry.path.as_path()).into(),
-                        crate::ui_controls::fade_text(label)
-                            .edge(crate::ui_controls::FadeEdge::Start)
-                            .width(Length::Fill)
+                        crate::ui_controls::file_label(label).width(Length::Fill)
                             .into(),
                         semantic_caption(change_kind_label(entry.kind), tone),
                         design::caption(crate::repository::line_change_counts(
@@ -13677,7 +13986,9 @@ pub fn navigation_row_style(selected: bool) -> theme::Button {
 /// How strongly a selected navigation row is tinted with the text color.
 pub const SELECTED_ROW_ALPHA: f32 = 0.10;
 /// How much more strongly a hovered sidebar row is.
-const HOVERED_ROW_ALPHA: f32 = 0.06;
+pub(crate) const HOVERED_ROW_ALPHA: f32 = 0.06;
+/// How much more strongly a sidebar row held down by the pointer is.
+pub(crate) const PRESSED_ROW_ALPHA: f32 = 0.10;
 
 /// Inset navigation fills use the theme radius; project labels remain plain on hover.
 fn row_button_style<const HOVER: bool>(selected: bool) -> theme::Button {
@@ -13734,7 +14045,7 @@ fn row_button_style<const HOVER: bool>(selected: bool) -> theme::Button {
                     theme,
                     focused,
                     SELECTED,
-                    if HOVER { 0.1 } else { 0.0 },
+                    if HOVER { PRESSED_ROW_ALPHA } else { 0.0 },
                     false,
                 )
             }),
@@ -13823,7 +14134,7 @@ fn centered_icon_handle_button<'a>(
 /// One icon command in shared workspace chrome.
 fn icon_action<'a>(
     icon_name: Icon,
-    label: impl Into<Cow<'a, str>>,
+    label: impl Into<crate::interaction::TipBody<'a>>,
     action: Option<SidebarAction>,
     id: Id,
 ) -> Element<'a, SidebarAction> {
@@ -13975,7 +14286,10 @@ pub fn status_icon<'a, Message: Clone + 'a>(
     label: impl Into<Cow<'a, str>> + 'a,
     tone: BadgeTone,
 ) -> Element<'a, Message> {
-    crate::interaction::tooltip(toned_icon(icon_name, tone), label)
+    crate::interaction::tooltip(
+        toned_icon(icon_name, tone),
+        crate::interaction::TipBody::Text(label.into()),
+    )
 }
 
 pub fn check_indicator<Message: Clone + 'static>(status: CheckStatus) -> Element<'static, Message> {
@@ -14119,6 +14433,17 @@ fn compact_rail_shows_channel(state: &SidebarState, channel: &SidebarChannel) ->
         || channel.activity.is_some()
         || channel.deletion.is_some()
         || state.retained_in_attention(SelectionRow::Channel(channel.id))
+        || held_on_rail(state, SelectionRow::Channel(channel.id))
+}
+
+/// Whether the rail keeps `row` because the pointer holds it: a row it drew
+/// stays drawn until the pointer leaves, though what put it there is over.
+fn held_on_rail(state: &SidebarState, row: SelectionRow) -> bool {
+    !compact_rail_searching(state)
+        && state
+            .list_hold
+            .get()
+            .is_some_and(|hold| hold.rail.contains(&row))
 }
 
 /// [`compact_rail_shows_channel`], for a worktree. A worktree with open panes
@@ -14138,6 +14463,7 @@ fn compact_rail_shows_worktree(
         || state.worktree_has_panes(project, worktree.id)
         || state.agent_activity(project, worktree.id).is_some()
         || worktree.deletion.is_some()
+        || held_on_rail(state, SelectionRow::Worktree(project, worktree.id))
 }
 
 /// The rail searches only while its popover holds the query.
@@ -14446,6 +14772,90 @@ fn cards_in_display_order<'a>(
     cards
 }
 
+/// Which rows the list showed, and where, when the pointer came over it.
+///
+/// Agents start, finish and come to need the user all the time, and each
+/// change moved rows between the Attention list's sections, or in and out of
+/// the compact rail, under a resting pointer. While the pointer stays, each
+/// row stays where it was and shows its new state: a row kept in the main
+/// list stays there, an In progress row keeps its slot even once its agent
+/// finishes or asks something, and a rail row stays drawn. Work that starts
+/// meanwhile joins In progress after the held rows. Anything else waits for
+/// the pointer to leave; the header's attention control still counts it.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+struct ListHold {
+    /// The rows the Attention list's main section listed.
+    listed: BTreeSet<SelectionRow>,
+    /// The In progress section's rows, in order.
+    in_progress: crate::interaction::hover_hold::Held<SelectionRow>,
+    /// The channel and worktree rows the compact rail drew.
+    rail: BTreeSet<SelectionRow>,
+    /// Whether the list closed with its "Hide read" control.
+    hide_read: bool,
+}
+
+impl ListHold {
+    /// What `state`, holding nothing, shows of `model` now.
+    fn capture(model: &SidebarModel, state: &SidebarState, compact: bool) -> Self {
+        let projects = filtered_projects(model, state, compact);
+        let mut hold = Self {
+            in_progress: crate::interaction::hover_hold::Held::new(
+                state
+                    .held_progress_rows(model, compact)
+                    .map(InProgressRow::row),
+            ),
+            hide_read: lists_kept_attention_rows(&projects),
+            ..Self::default()
+        };
+        if compact {
+            hold.rail = Self::rail_rows(model, state).collect();
+        }
+        for project in projects {
+            hold.listed.extend(
+                project
+                    .channels
+                    .iter()
+                    .filter(|channel| state.lists_channel(channel))
+                    .map(|channel| SelectionRow::Channel(channel.id)),
+            );
+            hold.listed.extend(
+                project
+                    .cards
+                    .iter()
+                    .filter(|card| state.lists_card(card))
+                    .map(|card| SelectionRow::Card(card.id)),
+            );
+        }
+        hold
+    }
+
+    /// The channel and worktree rows the compact rail draws now.
+    fn rail_rows<'a>(
+        model: &'a SidebarModel,
+        state: &'a SidebarState,
+    ) -> impl Iterator<Item = SelectionRow> + 'a {
+        model
+            .projects
+            .iter()
+            .filter(|project| project.unreachable.is_none())
+            .flat_map(move |project| {
+                let channels = project
+                    .channels
+                    .iter()
+                    .filter(move |channel| compact_rail_shows_channel(state, channel))
+                    .map(|channel| SelectionRow::Channel(channel.id));
+                let worktrees = project
+                    .worktrees
+                    .iter()
+                    .filter(move |worktree| {
+                        compact_rail_shows_worktree(state, project.id, worktree)
+                    })
+                    .map(move |worktree| SelectionRow::Worktree(project.id, worktree.id));
+                channels.chain(worktrees)
+            })
+    }
+}
+
 /// One row of the Attention list's "In progress" section: a channel or a
 /// pane whose agents are working and that needs nothing from the user.
 #[derive(Debug, Clone, Copy)]
@@ -14529,7 +14939,7 @@ pub fn pane_row_place(
 /// one holds whatever needs the user or was dealt with there.
 fn in_progress_rows<'a>(
     model: &'a SidebarModel,
-    state: &'a SidebarState,
+    state: &SidebarState,
     compact: bool,
 ) -> Vec<InProgressRow<'a>> {
     if state.filter != SidebarFilter::Attention {
@@ -14541,11 +14951,11 @@ fn in_progress_rows<'a>(
         fold(state.query.trim())
     };
     let mut rows = Vec::new();
-    for project in model
+    let reachable = model
         .projects
         .iter()
-        .filter(|project| project.unreachable.is_none())
-    {
+        .filter(|project| project.unreachable.is_none());
+    for project in reachable.clone() {
         let project_matches = query.is_empty() || project.matches(query.as_ref());
         let matches =
             |title: &str| project_matches || search_score(title, query.as_ref()).is_some();
@@ -14579,7 +14989,43 @@ fn in_progress_rows<'a>(
             }),
         );
     }
-    rows
+    let Some(hold) = state
+        .list_hold
+        .get()
+        .filter(|_| !state.in_progress_collapsed)
+    else {
+        return rows;
+    };
+    // Held rows keep their slots whatever their agents have done since;
+    // only a row that went, or is going, gives its slot up. One pass finds
+    // them all, however many rows are held.
+    let mut held = BTreeMap::new();
+    for project in reachable {
+        for channel in &project.channels {
+            let row = SelectionRow::Channel(channel.id);
+            if channel.deletion != Some(RowDeletion::Deleting) && hold.in_progress.contains(&row) {
+                let item = InProgressItem::Channel(channel);
+                held.insert(row, InProgressRow { project, item });
+            }
+        }
+        for card in &project.panes {
+            let row = SelectionRow::Card(card.id);
+            if hold.in_progress.contains(&row) {
+                let item = InProgressItem::Card(card);
+                held.insert(row, InProgressRow { project, item });
+            }
+        }
+    }
+    let live: Vec<_> = rows.into_iter().map(|row| (row.row(), row)).collect();
+    hold.in_progress
+        .arrange(
+            |row| held.remove(row).map(|found| (*row, found)),
+            live,
+            |(row, _)| row,
+        )
+        .into_iter()
+        .map(|(_, row)| row)
+        .collect()
 }
 
 /// Every top-level destination the sidebar lists -- each project's worktrees

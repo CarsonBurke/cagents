@@ -1,7 +1,7 @@
 //! The terminal and its tests render the same reviewed outcome record.
 
 use super::{
-    impact::{Disposition, Preview, SessionKind, SessionReview},
+    impact::{Disposition, Preview, SessionKind, SessionReview, WaitReason},
     source_inspection::SavedOutcome,
 };
 use std::{
@@ -30,6 +30,8 @@ enum Outcome {
     KeepsRunning,
     Resumes,
     Working,
+    /// A terminal whose input has yet to reach its program.
+    Delivering,
     Interrupted,
     Paused,
     Unchanged,
@@ -42,7 +44,7 @@ fn items(preview: &Preview) -> Vec<Item> {
         .daemon
         .iter()
         .flat_map(|daemon| &daemon.sessions)
-        .map(|session| (session.id, session.review()))
+        .map(|session| (session.id, preview.session_review(session)))
         .collect();
     let stopped: BTreeMap<_, _> = preview
         .stopped
@@ -62,6 +64,13 @@ fn items(preview: &Preview) -> Vec<Item> {
         .daemon
         .as_ref()
         .is_some_and(super::floor::needs_service_stop);
+    let delivering: BTreeSet<_> = preview
+        .daemon
+        .iter()
+        .flat_map(|daemon| &daemon.sessions)
+        .filter(|session| session.settles_terminal_input())
+        .map(|session| session.id)
+        .collect();
     let mut items: Vec<_> = ids
         .into_iter()
         .map(|id| {
@@ -92,6 +101,7 @@ fn items(preview: &Preview) -> Vec<Item> {
                 .map(|session| match session.disposition {
                     Disposition::Continues => Outcome::KeepsRunning,
                     Disposition::Resumes => Outcome::Resumes,
+                    Disposition::WaitsForIdle if delivering.contains(&id) => Outcome::Delivering,
                     Disposition::WaitsForIdle => Outcome::Working,
                     Disposition::Interrupted => Outcome::Interrupted,
                     Disposition::ResumePicker => Outcome::Paused,
@@ -116,7 +126,10 @@ fn items(preview: &Preview) -> Vec<Item> {
             if !detail.is_empty()
                 && (matches!(
                     outcome,
-                    Outcome::Working | Outcome::Interrupted | Outcome::Attention
+                    Outcome::Working
+                        | Outcome::Delivering
+                        | Outcome::Interrupted
+                        | Outcome::Attention
                 ) || run_warning)
                 && let Some(live) = live
             {
@@ -131,7 +144,10 @@ fn items(preview: &Preview) -> Vec<Item> {
                     outcome = Outcome::Paused;
                     let interruption = live.map(live_fact).unwrap_or_default();
                     detail = format!("{interruption}; after the update: {recovery}");
-                } else if matches!(outcome, Outcome::Working | Outcome::Attention) {
+                } else if matches!(
+                    outcome,
+                    Outcome::Working | Outcome::Delivering | Outcome::Attention
+                ) {
                     let reason = live.map(live_fact).unwrap_or_default();
                     detail = format!("{reason}; after the update: {recovery}");
                 } else {
@@ -148,7 +164,10 @@ fn items(preview: &Preview) -> Vec<Item> {
                     detail = recovery_detail(&live_fact(live), CHAT_RECOVERY);
                 } else if matches!(
                     outcome,
-                    Outcome::Attention | Outcome::Working | Outcome::Interrupted
+                    Outcome::Attention
+                        | Outcome::Working
+                        | Outcome::Delivering
+                        | Outcome::Interrupted
                 ) || run_warning
                 {
                     detail = live_fact(live);
@@ -221,7 +240,7 @@ impl From<&Preview> for Review {
             daemon
                 .sessions
                 .iter()
-                .map(|session| session.review())
+                .map(|session| preview.session_review(session))
                 .collect()
         } else {
             Vec::new()
@@ -275,7 +294,12 @@ pub fn render_review(preview: &Preview) -> String {
         (
             Outcome::Working,
             "Working now",
-            "finishing a turn; the update waits".into(),
+            "finishing their work; the update waits".into(),
+        ),
+        (
+            Outcome::Delivering,
+            "Input on its way",
+            "the update waits until their programs read it".into(),
         ),
         (
             Outcome::Interrupted,
@@ -316,6 +340,7 @@ pub fn render_review(preview: &Preview) -> String {
         let expanded = matches!(
             outcome,
             Outcome::Working
+                | Outcome::Delivering
                 | Outcome::Interrupted
                 | Outcome::Paused
                 | Outcome::Attention
@@ -352,9 +377,7 @@ pub(super) fn interruption_review(preview: &Preview) -> Preview {
     if let Some(daemon) = &mut selected.daemon {
         daemon.policy = super::impact::Policy::Interrupt;
         for session in &mut daemon.sessions {
-            if session.disposition == Disposition::WaitsForIdle
-                && session.reason != super::impact::SessionCause::PendingDelivery
-            {
+            if session.wait_reason() == Some(WaitReason::FinishingTurn) {
                 session.disposition = Disposition::Interrupted;
             }
         }
@@ -416,6 +439,9 @@ pub(super) fn render_review_changes(previous: &Preview, current: &Preview) -> St
                 Outcome::KeepsRunning => "keeps working",
                 Outcome::Resumes => "restarts on its recorded conversation",
                 Outcome::Working => "finishing its turn; the update waits",
+                Outcome::Delivering => {
+                    "input sent to it has yet to reach its program; the update waits"
+                }
                 Outcome::Interrupted => "its current turn will be interrupted",
                 Outcome::Paused => "comes back paused",
                 Outcome::Unchanged => "stays as it is",
@@ -707,11 +733,42 @@ mod tests {
     }
 
     #[test]
+    fn a_mixed_review_distinguishes_a_delivery_from_an_interruptible_turn() {
+        let mut preview = preview();
+        let mut delivery = session("Delivery", Disposition::WaitsForIdle, "");
+        delivery.reason = crate::update::impact::SessionCause::PendingDelivery;
+        let turn = session("Working", Disposition::WaitsForIdle, "Finishing its turn");
+        preview.daemon.as_mut().unwrap().sessions = vec![delivery, turn];
+
+        let activity = |preview: &Preview| {
+            Review::from(preview)
+                .sessions
+                .into_iter()
+                .map(|session| (session.disposition, session.wait_reason))
+                .collect::<Vec<_>>()
+        };
+        assert_eq!(
+            activity(&preview),
+            [
+                (Disposition::WaitsForIdle, Some(WaitReason::PendingDelivery)),
+                (Disposition::WaitsForIdle, Some(WaitReason::FinishingTurn)),
+            ]
+        );
+        assert_eq!(
+            activity(&interruption_review(&preview)),
+            [
+                (Disposition::WaitsForIdle, Some(WaitReason::PendingDelivery)),
+                (Disposition::Interrupted, None),
+            ]
+        );
+    }
+
+    #[test]
     fn a_running_conversation_still_discloses_the_managed_run_risk() {
         let mut preview = preview();
         let mut retained = session("Running conversation", Disposition::Continues, "");
         retained.reason = crate::update::impact::SessionCause::AgentRunUnconfirmed {
-            queued_prompts: true,
+            queued_prompts: crate::update::impact::QueuedPrompts::Withdrawable,
         };
         retained.id = saved(
             &mut preview,
@@ -732,8 +789,42 @@ mod tests {
             output.contains("Running conversation: its conversation keeps running"),
             "{output}"
         );
-        assert!(output.contains("without a confirmed result"), "{output}");
-        assert!(output.contains("queued prompts unsent"), "{output}");
+        assert!(
+            output.contains("ends this agent’s current run as stopped"),
+            "{output}"
+        );
+        assert!(
+            output.contains("can withdraw the prompts queued behind it, unsent"),
+            "{output}"
+        );
+
+        // A source that suspends the run for the update keeps its queue.
+        preview.daemon.as_mut().unwrap().sessions[0].reason =
+            crate::update::impact::SessionCause::AgentRunUnconfirmed {
+                queued_prompts: crate::update::impact::QueuedPrompts::Kept,
+            };
+        let output = render_review(&preview);
+        assert!(
+            output.contains(
+                "the prompts queued behind it are kept and sent after the update, in order"
+            ),
+            "{output}"
+        );
+        assert!(!output.contains("withdraw"), "{output}");
+
+        // A current source carries the stopped turn on after the update.
+        preview.daemon.as_mut().unwrap().sessions[0].reason =
+            crate::update::impact::SessionCause::AgentRunUnconfirmed {
+                queued_prompts: crate::update::impact::QueuedPrompts::ContinuesWithQueue,
+            };
+        let output = render_review(&preview);
+        assert!(
+            output.contains(
+                "stops this agent’s current turn; after the update it carries on from where it stopped, where its conversation can, then takes the prompts queued behind it, in order"
+            ),
+            "{output}"
+        );
+        assert!(!output.contains("as stopped"), "{output}");
     }
 
     #[test]
@@ -861,7 +952,7 @@ mod tests {
         preview.daemon.as_mut().unwrap().sessions.push(working);
         let output = render_review(&preview);
         assert!(
-            output.contains("interrupting now also stops 1 background task"),
+            output.contains("interrupting now also stops its background task;"),
             "{output}"
         );
         assert!(
@@ -888,7 +979,7 @@ mod tests {
         );
         assert!(review.contains("  Unchanged (2)           ended conversations, drafts and inactive panes stay as they are\n"), "{review}");
         assert!(
-            review.contains("  Working now (1)         finishing a turn; the update waits\n"),
+            review.contains("  Working now (1)         finishing their work; the update waits\n"),
             "{review}"
         );
         assert!(
@@ -1028,6 +1119,7 @@ mod tests {
                 item.outcome,
                 Outcome::Paused
                     | Outcome::Working
+                    | Outcome::Delivering
                     | Outcome::Interrupted
                     | Outcome::Attention
                     | Outcome::Stops
@@ -1111,7 +1203,7 @@ mod tests {
             let review = render_review(&preview);
             assert!(review.contains("Come back paused (1)"), "{review}");
             if tasks > 0 {
-                assert!(review.contains("its current turn and 2 background tasks stop; background work will not resume automatically; after the update:"), "{review}");
+                assert!(review.contains("its current turn and its 2 background tasks stop; background work will not resume automatically; after the update:"), "{review}");
             } else {
                 assert!(
                     review.contains("its current turn is interrupted; after the update:"),
@@ -1123,6 +1215,77 @@ mod tests {
                 "{review}"
             );
             assert!(!review.contains("Interrupted and resumed"), "{review}");
+        }
+    }
+
+    /// The review names the background tasks an interruption stops, as
+    /// their tabs do, wherever the update knows them.
+    #[test]
+    fn an_interruption_names_the_background_tasks_it_stops() {
+        let mut preview = preview();
+        let mut live = session(
+            "interrupted · alpha",
+            Disposition::Interrupted,
+            "The active turn will be interrupted; the saved conversation will resume.",
+        );
+        live.interrupted_subagents = vec!["toolu_1".into(), "toolu_2".into()];
+        let held = |name: &str, waiting| crate::chat::HeldSubagent {
+            name: name.into(),
+            waiting,
+        };
+        preview.labels.subagents.insert(
+            live.id,
+            BTreeMap::from([
+                ("toolu_1".into(), held("Audit the parser", false)),
+                ("toolu_2".into(), held("Run the dev server", true)),
+                ("toolu_3".into(), held("Ended since", false)),
+            ]),
+        );
+        preview.daemon.as_mut().unwrap().sessions.push(live);
+        let review = render_review(&preview);
+        assert!(
+            review.contains("its current turn and its 2 background tasks (\u{201c}Audit the parser\u{201d} and \u{201c}Run the dev server\u{201d}) stop; background work will not resume automatically"),
+            "{review}"
+        );
+        assert!(!review.contains("Ended since"), "{review}");
+    }
+
+    /// A wait for background tasks the update cannot stop names them, and
+    /// says what happens once they finish.
+    #[test]
+    fn a_wait_for_unstoppable_background_tasks_names_them_and_what_follows() {
+        let held = |name: &str| crate::chat::HeldSubagent {
+            name: name.into(),
+            waiting: false,
+        };
+        for (names, expected) in [
+            (
+                vec![("toolu_1", "Index the docs")],
+                "its background task (\u{201c}Index the docs\u{201d}) keeps running; the update waits for it to finish, then interrupts its turn if it is still running",
+            ),
+            (
+                vec![("toolu_1", "Index the docs"), ("toolu_2", "Lint")],
+                "its 2 background tasks (\u{201c}Index the docs\u{201d} and \u{201c}Lint\u{201d}) keep running",
+            ),
+            (Vec::new(), "its background tasks keep running"),
+        ] {
+            let mut preview = preview();
+            preview.daemon.as_mut().unwrap().policy = Policy::Interrupt;
+            let mut waiting = session("waiting · alpha", Disposition::WaitsForIdle, "");
+            waiting.reason = crate::update::impact::SessionCause::BackgroundUnstoppable;
+            if !names.is_empty() {
+                preview.labels.subagents.insert(
+                    waiting.id,
+                    names
+                        .iter()
+                        .map(|(id, name)| (id.to_string(), held(name)))
+                        .collect(),
+                );
+            }
+            preview.daemon.as_mut().unwrap().sessions.push(waiting);
+            let review = render_review(&preview);
+            assert!(review.contains(expected), "{review}");
+            assert!(review.contains("then interrupts its turn"), "{review}");
         }
     }
 

@@ -27,7 +27,8 @@ use std::cell::Cell;
 /// Conservative per-node allowance beyond the document's text. The parse
 /// and its document share raw runs but keep their own items, text cells,
 /// metadata and outline. Keep headroom for complex nodes; the cooling census
-/// in `frame_cost::what_a_warm_hidden_chat_holds` measures the retained graph.
+/// in `frame_cost::measurements::what_a_warm_hidden_chat_holds` measures the
+/// retained graph.
 pub(super) const NODE_BYTES: usize = 2 << 10;
 /// What a prepared item holds whatever its content: its cached state, flow
 /// cache and reader memory. Measured the same way, about 10 KiB an item in a
@@ -337,12 +338,9 @@ mod tests {
     fn a_warm_chat_that_reads_while_hidden_goes_cold_instead_of_preparing() {
         let (mut runtime, handle) = shown(items());
         // A local follow-up keeps the client reading while the chat is hidden.
-        runtime.followups.push(Followup {
-            id: 0,
-            text: "Then this".into(),
-            preview: "Then this".into(),
-            attachments: Vec::new(),
-        });
+        runtime
+            .followups
+            .push(Followup::new(0, "Then this".into(), Vec::new(), None));
         runtime.set_visible(false).unwrap();
         assert!(runtime.warm_stamp().is_some());
         runtime.refresh();

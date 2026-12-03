@@ -13,16 +13,18 @@ use serde::{Deserialize, Serialize};
 use std::{
     fs,
     io::{Read, Write},
-    os::unix::fs::OpenOptionsExt,
+    os::unix::fs::{FileTypeExt, MetadataExt, OpenOptionsExt},
 };
 
 #[derive(Serialize, Deserialize)]
 struct Receipt {
     record: Record,
     sources: Vec<[u8; 32]>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    history: Option<crate::upgrade::handoff::TerminalHistory>,
 }
 
-fn digest(source: &TerminalSession) -> Result<[u8; 32], String> {
+pub(super) fn digest(source: &TerminalSession) -> Result<[u8; 32], String> {
     use sha2::{Digest, Sha256};
     let mut source = source.clone();
     let proof = source
@@ -42,7 +44,7 @@ fn digest(source: &TerminalSession) -> Result<[u8; 32], String> {
     Ok(Sha256::digest(serde_json::to_vec(&source).map_err(|e| e.to_string())?).into())
 }
 
-pub(crate) fn publish(record: &Record, recovery: &Recovery) -> Result<(), String> {
+pub fn publish(record: &Record, recovery: &Recovery) -> Result<(), String> {
     if record.root.is_current() {
         return Err("Terminal root has not been reaped".into());
     }
@@ -55,6 +57,7 @@ pub(crate) fn publish(record: &Record, recovery: &Recovery) -> Result<(), String
             .chain(std::iter::once(&recovery.source))
             .map(digest)
             .collect::<Result<_, _>>()?,
+        history: recovery.archived_history.clone(),
     };
     let directory = super::directory()?;
     let destination = directory.join(format!(
@@ -85,7 +88,7 @@ pub(crate) fn publish(record: &Record, recovery: &Recovery) -> Result<(), String
     result
 }
 
-pub(crate) fn authorize(proof: &HostSessionProof) -> Result<(), String> {
+pub fn authorize(proof: &HostSessionProof) -> Result<(), String> {
     let paths = crate::daemon::RuntimePaths::discover().map_err(|e| e.to_string())?;
     if crate::daemon::lease_owner(&paths.lock, proof).map_err(|e| e.to_string())?
         != std::process::id()
@@ -93,6 +96,50 @@ pub(crate) fn authorize(proof: &HostSessionProof) -> Result<(), String> {
         return Err("Terminal cleanup caller does not own the daemon lease".into());
     }
     Ok(())
+}
+
+/// The resident worker proved the exact holder and its terminal family gone.
+/// Remove its discovery under the current lease, leaving any replacement's
+/// socket and record alone. This produces no durable close receipt.
+pub fn retire_lost_discovery(expected: &Record, proof: &HostSessionProof) -> Result<(), String> {
+    use crate::daemon::holder_registry as registry;
+    authorize(proof)?;
+    let directory = super::directory()?;
+    let socket = super::socket(&directory, expected.terminal);
+    let record = || registry::execution_record(&socket).map_err(|error| error.to_string());
+    let changed = || "The terminal holder's discovery changed during cleanup".to_owned();
+    match record()? {
+        None => return Ok(()),
+        Some(current) if &current == expected => {}
+        _ => return Err(changed()),
+    }
+    match fs::symlink_metadata(&socket) {
+        Ok(entry) if entry.file_type().is_socket() => {
+            let live = registry::with_socket_address(&socket, |address| {
+                match crate::agent::observe::socket::connect(address, entry.dev(), entry.ino()) {
+                    Ok(_) => Ok(true),
+                    Err(error) if error.not_listening => Ok(false),
+                    Err(error) => Err(std::io::Error::other(String::from(error))),
+                }
+            })
+            .map_err(|error| error.to_string())?;
+            if live
+                || record()?.as_ref() != Some(expected)
+                || !fs::symlink_metadata(&socket).is_ok_and(|current| {
+                    current.dev() == entry.dev() && current.ino() == entry.ino()
+                })
+            {
+                return Err(changed());
+            }
+            fs::remove_file(&socket).map_err(|error| error.to_string())?;
+        }
+        Ok(_) => return Err(changed()),
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
+        Err(error) => return Err(error.to_string()),
+    }
+    expected
+        .remove_record(&directory)
+        .map_err(|error| error.to_string())
 }
 
 /// Absence is not a receipt. A new daemon must present an exact authenticated
@@ -173,15 +220,45 @@ fn confirmed_receipt(
         return Err("Terminal close receipt is oversized".into());
     }
     let receipt: Receipt = serde_json::from_slice(&bytes).map_err(|e| e.to_string())?;
-    Ok(receipt.record == *expected
+    let released = receipt.record == *expected
         && receipt.record.kind == Kind::Terminal
         && matches!(receipt.record.version, 4 | 5)
         && (receipt.record.application == crate::instance::APPLICATION_ID
             || role.is_some_and(|role| role.matches(&receipt.record, proof)))
         && receipt.record.boot == proof.boot_id
         && holder_exited(&receipt.record.holder)?
-        && !receipt.record.root.is_current()
-        && source.is_none_or(|digest| receipt.sources.contains(&digest)))
+        && !receipt.record.root.is_current();
+    if !released {
+        return Ok(false);
+    }
+    let Some(source) = source else {
+        return Ok(true);
+    };
+    if receipt.sources.contains(&source) {
+        return Ok(true);
+    }
+    let history = match receipt.history {
+        Some(history) => Some(history),
+        None => match receipt.sources.last() {
+            Some(&owner) => {
+                crate::upgrade::handoff::Store::read_holder_lineage_binding(expected, owner)?
+                    .flatten()
+            }
+            None => None,
+        },
+    };
+    let Some(history) = history else {
+        return Ok(false);
+    };
+    let store = crate::upgrade::handoff::Store::observe_existing()?
+        .ok_or("The terminal close receipt's lineage store is missing")?;
+    let (issued, _) = store.read_terminal_history(&history)?;
+    for descriptor in issued {
+        if descriptor.id == expected.terminal && digest(&descriptor)? == source {
+            return Ok(true);
+        }
+    }
+    Ok(false)
 }
 
 /// An orphan holder may remain a zombie until its new parent reaps it. Its
@@ -346,6 +423,7 @@ mod tests {
             options: crate::terminal::TerminalSpawnOptions::default(),
             execution_environment: None,
             execution_recipe: None,
+            archived_history: None,
         };
         let mut root = Held::start();
         let mut holder = Held::start();

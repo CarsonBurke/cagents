@@ -4,12 +4,18 @@
 //! `cagents send --file notes.md peer` exactly as the command did, flags,
 //! aliases and all, and stops recognizing a form the moment the CLI does.
 
-use super::*;
+use super::{
+    grammar::{agents::PromptArgs, messages::MessageArgs, *},
+    transcript_output,
+};
 use crate::chat::coordination::{
     Act, Delegate, Kind, Outbound, OutboundKind, Outcome, Spawn, Text,
 };
 use clap::{CommandFactory, FromArgMatches};
+use serde::Deserialize;
+use serde_json::Value;
 use std::cell::RefCell;
+use std::path::PathBuf;
 
 thread_local! {
     /// The grammar, built once: building it is most of what a parse costs,
@@ -57,7 +63,7 @@ pub(crate) fn coordination(argv: &[String], stdin: Text) -> Option<Kind> {
         (None, Some(path)) => Text::File(path.display().to_string()),
         (None, None) => Text::Unseen,
     };
-    let message = |kind, to: String, body: messages::MessageArgs, waits| {
+    let message = |kind, to: String, body: MessageArgs, waits| {
         Kind::Message(Outbound {
             kind,
             to,
@@ -66,7 +72,7 @@ pub(crate) fn coordination(argv: &[String], stdin: Text) -> Option<Kind> {
             waits,
         })
     };
-    let prompt = |prompt: agents::PromptArgs| match prompt.flag {
+    let prompt = |prompt: PromptArgs| match prompt.flag {
         Some(flag) => Text::Inline(flag),
         None => text(prompt.text, prompt.prompt_file),
     };
@@ -170,7 +176,7 @@ pub(crate) fn outcome(kind: &Kind, output: &str) -> Outcome {
         error: output
             .lines()
             .rev()
-            .filter(|line| messages::read_sent_line(line).is_none())
+            .filter(|line| transcript_output::read_sent_line(line).is_none())
             .filter_map(|line| line.strip_prefix("cagents: "))
             .find(|line| {
                 ![
@@ -284,6 +290,13 @@ fn json_outcome(kind: &Kind, output: &str) -> Option<Outcome> {
         .flatten()
         .map(|sent| {
             use crate::chat::coordination::{Arrival, Receipt};
+            let recipient = &data["recipient"];
+            let live = recipient
+                .get("id")
+                .and_then(Value::as_str)
+                .and_then(|id| id.parse().ok())
+                .filter(|_| recipient["exited"].as_bool() != Some(true))
+                .map(|id| (id, recipient["title"].as_str()));
             // How an agent recipient took it; absent from older output.
             let agent = data
                 .get("agent")
@@ -297,8 +310,18 @@ fn json_outcome(kind: &Kind, output: &str) -> Option<Outcome> {
                 .flatten();
             Receipt {
                 message: crate::agent_execution::mailbox::short(sent.message.id),
-                recipient: sent.message.to.label(),
-                arrival: Arrival::of(&sent, agent.as_ref()),
+                recipient: transcript_output::receipt_recipient_label(&sent, live),
+                arrival: Arrival::of(
+                    &sent,
+                    agent.as_ref(),
+                    recipient
+                        .get("state")
+                        .and_then(|state| serde_json::from_value(state.clone()).ok()),
+                    // Absent from older output.
+                    data.get("taken")
+                        .and_then(|taken| serde_json::from_value(taken.clone()).ok())
+                        .flatten(),
+                ),
             }
         });
     let messages = data
@@ -368,29 +391,29 @@ fn read(kind: &Kind, output: &str) -> Outcome {
             ..
         })
         | Kind::Spawn(_) => Outcome {
-            run: agents::read_run(output.trim_start()),
+            run: transcript_output::read_run(output.trim_start()),
             messages: arrived(output),
             ..Outcome::default()
         },
         Kind::Message(_) => Outcome {
-            receipt: output.lines().find_map(messages::read_sent_line),
-            messages: messages::read_messages(output),
+            receipt: output.lines().find_map(transcript_output::read_sent_line),
+            messages: transcript_output::read_messages(output),
             ..Outcome::default()
         },
         Kind::Act(Act::Status { .. }) => Outcome {
-            run: agents::read_run(output.trim_start()),
+            run: transcript_output::read_run(output.trim_start()),
             ..Outcome::default()
         },
         Kind::Act(Act::Wait { .. }) => Outcome {
-            run: agents::read_run(output.trim_start()),
+            run: transcript_output::read_run(output.trim_start()),
             messages: arrived(output),
             ..Outcome::default()
         },
         Kind::Act(Act::Inbox { .. }) => Outcome {
-            messages: messages::read_messages(output),
+            messages: transcript_output::read_messages(output),
             ..Outcome::default()
         },
-        Kind::Act(_) => Outcome::default(),
+        Kind::Act(_) | Kind::Plan(_) => Outcome::default(),
     }
 }
 
@@ -398,8 +421,10 @@ fn read(kind: &Kind, output: &str) -> Outcome {
 /// otherwise be mistaken for.
 fn arrived(output: &str) -> Vec<crate::chat::coordination::Received> {
     output
-        .split_once(agents::ARRIVED)
-        .map_or_else(Vec::new, |(_, arrived)| messages::read_messages(arrived))
+        .split_once(transcript_output::ARRIVED)
+        .map_or_else(Vec::new, |(_, arrived)| {
+            transcript_output::read_messages(arrived)
+        })
 }
 
 /// The leading subcommand words of `argv`, such as `terminal list`.
@@ -645,19 +670,17 @@ mod tests {
     fn json_run_reads_a_record_without_launch_environments() {
         let status = parse("cagents --json agent status reviewer", None).unwrap();
         let mut reply = json_run("agent.status", Some("gpt-6-luna"));
-        let mut agent = super::super::tests::agent_with_credentials();
+        let mut agent =
+            crate::agent_execution::Agent::fixture_placed_in(crate::model::ChannelId::new());
         agent.id = reply["data"]["agent"]["id"]
             .as_str()
             .unwrap()
             .parse()
             .unwrap();
         reply["data"]["agent"] = serde_json::to_value(&agent).unwrap();
-        super::super::withhold_launch_environments(&mut reply);
-        assert!(
-            reply["data"]["agent"]["session"]["Chat"]["launch"]["recipe"]
-                .get("environment")
-                .is_none()
-        );
+        reply["data"]["agent"]["session"] = serde_json::json!({"Chat": {"launch": {"recipe": {
+            "program": "claude", "arguments": [], "working_directory": "/repo"
+        }}}});
         let run = super::outcome(&status, &reply.to_string()).run.unwrap();
         assert_eq!(run.provider, "claude");
         assert_eq!(run.result, "Reviewed.");
@@ -707,6 +730,113 @@ mod tests {
         reply["command"] = "agent.spawn".into();
         reply["data"]["run"]["agent"] = serde_json::json!(crate::model::AgentId::new());
         assert!(super::outcome(&spawn, &reply.to_string()).run.is_none());
+    }
+
+    #[test]
+    fn json_receipts_name_the_live_successor_and_fall_back_to_the_message_address() {
+        use crate::chat::coordination::Arrival;
+        use serde_json::{Value, json};
+
+        let send = parse("cagents --json send d7f07b0d hi", None).unwrap();
+        let mut output = json!({
+            "ok": true,
+            "command": "send",
+            "data": {
+                "message": {
+                    "id": "45d4828a-0000-4000-8000-000000000000",
+                    "from": {"lineage": null, "session": null, "title": null},
+                    "to": {
+                        "lineage": "7ced022f-0000-4000-8000-000000000000",
+                        "session": null,
+                        "title": "Previous title"
+                    },
+                    "reply_to": null,
+                    "body": "hi",
+                    "wait_until_ms": null,
+                    "state": "Pending",
+                    "created_ms": 0
+                },
+                "reach": "Conversation",
+                "recipient": {
+                    "id": "d7f07b0d-0000-4000-8000-000000000000",
+                    "title": "Fix login",
+                    "state": "Limited"
+                }
+            }
+        });
+        let read = |output: &Value| super::outcome(&send, &output.to_string()).receipt.unwrap();
+        let receipt = read(&output);
+        assert_eq!(receipt.recipient, r#"session d7f07b0d "Fix login""#);
+        assert_eq!(receipt.message, "45d4828a");
+        assert_eq!(receipt.arrival, Arrival::WhenIdle);
+
+        let address = r#"session 7ced022f "Previous title""#;
+        output["data"]["recipient"]["title"] = Value::Null;
+        assert_eq!(
+            read(&output).recipient,
+            r#"session d7f07b0d "Previous title""#
+        );
+        output["data"]["recipient"]["exited"] = json!(true);
+        assert_eq!(read(&output).recipient, address);
+        output["data"]["recipient"]["exited"] = json!(false);
+        output["data"]["reach"] = json!("Offline");
+        let receipt = read(&output);
+        assert_eq!(receipt.recipient, address);
+        assert_eq!(receipt.arrival, Arrival::NextSession);
+
+        output["data"]["reach"] = json!("Conversation");
+        output["data"]["recipient"]["id"] = json!("invalid");
+        assert_eq!(read(&output).recipient, address);
+        output["data"].as_object_mut().unwrap().remove("recipient");
+        assert_eq!(read(&output).recipient, address);
+    }
+
+    #[test]
+    fn json_receipts_say_how_a_conversation_already_received_a_message() {
+        use crate::chat::coordination::Arrival;
+        use serde_json::json;
+
+        let send = parse("cagents --json send d7f07b0d hi", None).unwrap();
+        let mut output = json!({
+            "ok": true,
+            "command": "send",
+            "data": {
+                "message": {
+                    "id": "45d4828a-0000-4000-8000-000000000000",
+                    "from": {"lineage": null, "session": null, "title": null},
+                    "to": {
+                        "lineage": "d7f07b0d-0000-4000-8000-000000000000",
+                        "session": "d7f07b0d-0000-4000-8000-000000000000",
+                        "title": "Fix login"
+                    },
+                    "reply_to": null,
+                    "body": "hi",
+                    "wait_until_ms": null,
+                    "state": "Delivered",
+                    "created_ms": 0
+                },
+                "reach": "Conversation",
+                "recipient": {
+                    "id": "d7f07b0d-0000-4000-8000-000000000000",
+                    "title": "Fix login",
+                    "state": "Working"
+                }
+            }
+        });
+        let arrival = |output: &serde_json::Value| {
+            super::outcome(&send, &output.to_string())
+                .receipt
+                .unwrap()
+                .arrival
+        };
+        assert_eq!(arrival(&output), Arrival::Steered);
+        output["data"]["recipient"]["state"] = json!("Idle");
+        assert_eq!(arrival(&output), Arrival::Prompted);
+        // Older output names no state; the conversation has it all the same.
+        output["data"].as_object_mut().unwrap().remove("recipient");
+        assert_eq!(arrival(&output), Arrival::Prompted);
+        output["data"]["message"]["state"] = json!("Pending");
+        assert_eq!(arrival(&output), Arrival::WhenIdle);
     }
 
     #[test]

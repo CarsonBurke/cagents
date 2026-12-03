@@ -10,6 +10,15 @@ use crate::{
 use rusqlite::{Connection, OptionalExtension, Transaction, params};
 use std::collections::BTreeMap;
 
+pub(super) fn lineage_recorded_in(db: &Connection, id: TerminalId) -> Result<bool, String> {
+    db.query_row(
+        "SELECT EXISTS(SELECT 1 FROM session_lineages WHERE session_id = ?1 OR lineage = ?1)",
+        [id.to_string()],
+        |row| row.get(0),
+    )
+    .map_err(|error| error.to_string())
+}
+
 /// Keep a session's channel after its pane is removed or rebound to a successor.
 /// The authoritative pane writer records moves in the same transaction; reads
 /// and ambiguous/missing membership never erase that history.
@@ -251,13 +260,7 @@ impl Registry {
 
     /// Whether `id` was registered as a session or names a lineage.
     pub(crate) fn lineage_recorded(&self, id: TerminalId) -> Result<bool, String> {
-        self.db
-            .query_row(
-                "SELECT EXISTS(SELECT 1 FROM session_lineages WHERE session_id = ?1 OR lineage = ?1)",
-                [id.to_string()],
-                |row| row.get(0),
-            )
-            .map_err(|error| error.to_string())
+        lineage_recorded_in(&self.db, id)
     }
 
     /// Each session's lineage; one never registered is its own.
@@ -289,13 +292,18 @@ impl Registry {
     /// successor, so of two sessions that claim one lineage, the second sees
     /// the first among the members. `live` takes the host lock; that order,
     /// registry before host, is the one every caller uses.
+    ///
+    /// The successor becomes its pane's current allocation here, before it
+    /// starts. The returned [`Succession`](super::Succession) marks it starting
+    /// until the caller drops it.
     pub(crate) fn succeed(
         &mut self,
         successor: TerminalId,
         predecessor: TerminalId,
         root: Option<TerminalId>,
         mut live: impl FnMut(&[TerminalId]) -> bool,
-    ) -> Result<Lineage, String> {
+    ) -> Result<super::Succession, String> {
+        let mut succession = super::Succession::begin(successor, predecessor);
         if let Some(lineage) = self.session_lineage(successor)? {
             let tx = self
                 .db
@@ -303,7 +311,8 @@ impl Registry {
                 .map_err(|error| error.to_string())?;
             super::pane_chat_starts::advance(&tx, predecessor, successor)?;
             tx.commit().map_err(|error| error.to_string())?;
-            return Ok(lineage);
+            succession.lineage = lineage;
+            return Ok(succession);
         }
         // A failed prepared successor leaves its caller holding the original
         // source. A fresh retry may replace that preparation only while the
@@ -312,7 +321,8 @@ impl Registry {
         let pane_current = self.pane_chat_allocation(predecessor)?;
         let pane_predecessor = pane_current.unwrap_or(predecessor);
         if pane_predecessor != predecessor
-            && (live(&[pane_predecessor])
+            && (super::in_succession(pane_predecessor)
+                || live(&[pane_predecessor])
                 || super::pane_chat_starts::retained_owner(pane_predecessor)?)
         {
             return Err("This pane's newer conversation still owns work".into());
@@ -347,7 +357,8 @@ impl Registry {
             return Err("This pane changed while its successor was being prepared".into());
         }
         if pane_predecessor != predecessor
-            && (live(&[pane_predecessor])
+            && (super::in_succession(pane_predecessor)
+                || live(&[pane_predecessor])
                 || super::pane_chat_starts::retained_owner(pane_predecessor)?)
         {
             return Err("This pane's newer conversation still owns work".into());
@@ -371,12 +382,16 @@ impl Registry {
             )
             .map_err(|error| error.to_string())?;
         }
+        if pane_predecessor != predecessor {
+            succession.list(pane_predecessor);
+        }
         let advanced = super::pane_chat_starts::advance(&tx, pane_predecessor, successor)?;
         if pane_current.is_some() && advanced == 0 {
             return Err("This pane changed while its successor was being prepared".into());
         }
         tx.commit().map_err(|error| error.to_string())?;
-        Ok(lineage)
+        succession.lineage = lineage;
+        Ok(succession)
     }
 
     fn lineage_members(&self, lineage: Lineage) -> Result<Vec<TerminalId>, String> {
@@ -717,7 +732,10 @@ mod tests {
         assert_eq!(registry.notice_predecessors(older).unwrap(), [root].into());
         let exact = TerminalId::new();
         assert_eq!(
-            registry.succeed(exact, newer, None, |_| false).unwrap(),
+            registry
+                .succeed(exact, newer, None, |_| false)
+                .unwrap()
+                .lineage,
             Lineage(root)
         );
         assert_eq!(
@@ -752,7 +770,8 @@ mod tests {
                 assert_eq!(members, [first]);
                 false
             })
-            .unwrap();
+            .unwrap()
+            .lineage;
         assert_eq!(lineage, Lineage(first));
         let successor = registry
             .fresh_agent_authority(&terminal(second, Some(first)))
@@ -771,7 +790,8 @@ mod tests {
                 assert!(!members.contains(&rival));
                 true
             })
-            .unwrap();
+            .unwrap()
+            .lineage;
         assert_eq!(lineage, Lineage(rival));
         let rival_authority = registry
             .fresh_agent_authority(&terminal(rival, Some(first)))
@@ -782,7 +802,8 @@ mod tests {
         assert_eq!(
             registry
                 .succeed(second, rival, None, |_| unreachable!("already recorded"))
-                .unwrap(),
+                .unwrap()
+                .lineage,
             Lineage(first)
         );
         let restarted = registry
@@ -809,11 +830,11 @@ mod tests {
             .fresh_agent_authority(&terminal(first, None))
             .unwrap();
         let second = TerminalId::new();
-        registry.succeed(second, first, None, |_| false).unwrap();
+        drop(registry.succeed(second, first, None, |_| false).unwrap());
         let newest = TerminalId::new();
-        registry.succeed(newest, second, None, |_| false).unwrap();
+        drop(registry.succeed(newest, second, None, |_| false).unwrap());
         let unrelated = TerminalId::new();
-        registry.succeed(unrelated, first, None, |_| true).unwrap();
+        drop(registry.succeed(unrelated, first, None, |_| true).unwrap());
 
         assert_eq!(
             registry.notice_predecessors(newest).unwrap(),
@@ -842,7 +863,10 @@ mod tests {
             .unwrap();
         let rival = TerminalId::new();
         assert_eq!(
-            registry.succeed(rival, root, None, |_| true).unwrap(),
+            registry
+                .succeed(rival, root, None, |_| true)
+                .unwrap()
+                .lineage,
             Lineage(rival)
         );
         // Each relaunch below failed before the daemon recorded it.
@@ -853,14 +877,16 @@ mod tests {
                     assert!(members.contains(&root) && members.contains(&failed));
                     false
                 })
-                .unwrap(),
+                .unwrap()
+                .lineage,
             Lineage(root)
         );
         // A fork's own lineage is recorded, so its successors keep it.
         assert_eq!(
             registry
                 .succeed(TerminalId::new(), rival, Some(root), |_| false)
-                .unwrap(),
+                .unwrap()
+                .lineage,
             Lineage(rival)
         );
     }
@@ -878,8 +904,8 @@ mod tests {
             .fresh_agent_authority(&terminal(root, None))
             .unwrap();
         let (first, second) = (TerminalId::new(), TerminalId::new());
-        registry.succeed(first, root, None, |_| false).unwrap();
-        registry.succeed(second, first, None, |_| false).unwrap();
+        drop(registry.succeed(first, root, None, |_| false).unwrap());
+        drop(registry.succeed(second, first, None, |_| false).unwrap());
         assert_eq!(
             registry.lineage_succession(Lineage(root)).unwrap(),
             [second, first, root]

@@ -13,6 +13,11 @@ use std::{
     path::{Path, PathBuf},
 };
 
+#[cfg(feature = "host")]
+mod rollback;
+#[cfg(feature = "host")]
+pub use rollback::{preserve_for_downgrade, restore_after_downgrade};
+
 /// The durable limit of one source's stopped-pane record.
 pub(crate) const LIMIT: u64 = 8 * 1024 * 1024;
 
@@ -106,12 +111,52 @@ impl Record {
     }
 
     pub fn save(&self) -> Result<(), String> {
+        self.save_with_page_fallbacks(&[])
+    }
+
+    /// A frozen source can precede the provider's identity notification.
+    /// Only its exact captured page may supply the missing identity.
+    pub fn confirm_captured_identities(&mut self) -> Result<(), String> {
+        for saved in &mut self.snapshots {
+            let Some(identity) = saved
+                .snapshot
+                .session_id
+                .as_ref()
+                .filter(|_| saved.source.launch.session_id.is_none())
+            else {
+                continue;
+            };
+            let Some(source) = self
+                .chats
+                .iter_mut()
+                .find(|source| **source == saved.source)
+            else {
+                continue;
+            };
+            if identity.is_empty() || identity.len() > 1024 {
+                return Err("The captured conversation identity is invalid".into());
+            }
+            if !self.aliases.contains(source) {
+                self.aliases.push(source.clone());
+            }
+            source.launch.session_id = Some(identity.clone());
+            saved.source = source.clone();
+            if let Some(reason) = &mut saved.limitation {
+                *reason = reason.replace(START_NEW_CONVERSATION, CHECK_CONTINUATION);
+            }
+        }
+        Ok(())
+    }
+
+    /// Save recovery placeholders only when the ledger has no page for the
+    /// same exact source conversation.
+    pub fn save_with_page_fallbacks(&self, fallback_pages: &[TerminalId]) -> Result<(), String> {
         let directory = directory()?;
         crate::secure_file::prepare_private_directory(&directory).map_err(|e| e.to_string())?;
         let root = crate::fs_safety::Root::open(&directory).map_err(|e| e.to_string())?;
         let mut record = self.clone();
         if let Some(previous) = record_for_source(&record.source)? {
-            record.absorb(previous);
+            record.absorb(previous, fallback_pages);
         }
         if !record.source.is_complete()
             || record
@@ -126,21 +171,33 @@ impl Record {
     }
 
     /// Join evidence retained earlier for the same source, as saving does.
-    /// This record's own entries win over earlier ones for the same owner.
-    fn absorb(&mut self, previous: Record) {
+    /// This record's own entries win for each owner unless the page is a
+    /// recovery placeholder and the earlier page has the same exact source.
+    fn absorb(&mut self, previous: Record, fallback_pages: &[TerminalId]) {
         self.service_stopped |= previous.service_stopped;
+        if self.protocol == 0 {
+            self.protocol = previous.protocol;
+        }
         for alias in previous.aliases {
             if !self.aliases.contains(&alias) {
                 self.aliases.push(alias);
             }
         }
         for snapshot in previous.snapshots {
-            if !self
+            let current = self
                 .snapshots
-                .iter()
-                .any(|current| current.source.id == snapshot.source.id)
-            {
-                self.snapshots.push(snapshot);
+                .iter_mut()
+                .find(|current| current.source.id == snapshot.source.id);
+            match current {
+                Some(current)
+                    if fallback_pages.contains(&current.source.id)
+                        && current.source == snapshot.source
+                        && previous.chats.contains(&snapshot.source) =>
+                {
+                    *current = snapshot;
+                }
+                Some(_) => {}
+                None => self.snapshots.push(snapshot),
             }
         }
         for chat in previous.chats {
@@ -167,21 +224,32 @@ impl Record {
     /// The bytes this record needs once saved beside the evidence already
     /// retained for its source, with every transcript page empty. Saving
     /// shortens pages to fit around that evidence and never shortens it.
-    pub(crate) fn retained_identity_size(&self) -> Result<usize, String> {
+    pub(crate) fn retained_identity_size(
+        &self,
+        fallback_pages: &[TerminalId],
+    ) -> Result<usize, String> {
         let mut record = self.clone();
         if let Some(previous) = record_for_source(&record.source)? {
-            record.absorb(previous);
+            record.absorb(previous, fallback_pages);
         }
         record.identity_size()
     }
 
-    /// The encoded size with every page emptied, plus one byte per page: an
-    /// unshortened page may say `false` where the emptied one says `true`.
+    /// The encoded size with every page emptied. A page with entries reserves
+    /// an extra byte because it may keep them all and still say `false` where
+    /// the emptied one says `true`.
     fn identity_size(&self) -> Result<usize, String> {
         let mut minimal = self.clone();
-        minimal.snapshots.iter_mut().for_each(empty_page);
+        let mut nonempty = 0;
+        for saved in &mut minimal.snapshots {
+            retain_reader_fields(&mut saved.snapshot);
+            if !saved.snapshot.items.is_empty() {
+                empty_page(saved);
+                nonempty += 1;
+            }
+        }
         serde_json::to_vec(&minimal)
-            .map(|bytes| bytes.len() + minimal.snapshots.len())
+            .map(|bytes| bytes.len() + nonempty)
             .map_err(|error| error.to_string())
     }
 
@@ -199,11 +267,15 @@ impl Record {
 
     fn write_to(&self, root: &crate::fs_safety::Root) -> Result<(), String> {
         let bytes = self.clone().encode_capture()?;
+        self.write_encoded_to(root, &bytes)
+    }
+
+    fn write_encoded_to(&self, root: &crate::fs_safety::Root, bytes: &[u8]) -> Result<(), String> {
         let name = self.file_name()?;
         let (mut file, temporary) =
             crate::fs_safety::create_temporary_in(root, 0o600).map_err(|e| e.to_string())?;
         let result = (|| {
-            file.write_all(&bytes).map_err(|e| e.to_string())?;
+            file.write_all(bytes).map_err(|e| e.to_string())?;
             file.sync_all().map_err(|e| e.to_string())?;
             crate::fs_safety::rename_within(root, &temporary, OsStr::new(&name))
                 .map_err(|e| e.to_string())?;
@@ -222,10 +294,43 @@ impl Ledger {
             .find(|source| source.id == id)
     }
 
+    /// Locate stopped evidence for display or routing. Execution and attachment
+    /// use `resolve_resume_source` so projections cannot choose an owner.
     pub fn resume_source<'a>(&'a self, session: &'a Session) -> Option<&'a Session> {
-        // Prefer the exact issued descriptor when the same allocation has
-        // survived more than one source epoch. Directory enumeration order
-        // must not choose an older snapshot for a newer stopped reader.
+        self.issued_resume_source(session)
+            .or_else(|| self.history_projection_sources(session).next())
+            .or_else(|| self.stopped_service_source(session))
+    }
+
+    /// Resolve a stopped source for attachment or execution. An issued source
+    /// takes precedence over a display projection, which can omit ownership.
+    #[cfg(feature = "host")]
+    pub fn resolve_resume_source<'a>(
+        &'a self,
+        session: &'a Session,
+        mounted_source: impl FnOnce() -> Option<Session>,
+    ) -> Result<Option<&'a Session>, &'static str> {
+        if let Some(source) = self.issued_resume_source(session) {
+            return Ok(Some(source));
+        }
+        let mut projections = self.history_projection_sources(session);
+        let Some(first) = projections.next() else {
+            return Ok(self.stopped_service_source(session));
+        };
+        if let Some(mounted) = mounted_source() {
+            return std::iter::once(first)
+                .chain(projections)
+                .find(|source| **source == mounted)
+                .map(Some)
+                .ok_or("The saved source of this paused history has changed");
+        }
+        if projections.any(|source| source != first) {
+            return Err("More than one stopped update source matches this paused history");
+        }
+        Ok(Some(first))
+    }
+
+    fn issued_resume_source<'a>(&'a self, session: &Session) -> Option<&'a Session> {
         self.records
             .iter()
             .flat_map(|record| &record.chats)
@@ -247,20 +352,25 @@ impl Ledger {
                         .find(|source| record.earlier_form(source, session))
                 })
             })
-            .or_else(|| {
-                self.records
-                    .iter()
-                    .flat_map(|record| &record.chats)
-                    .find(|source| Self::is_history_replacement(source, session))
+    }
+
+    fn history_projection_sources<'a>(
+        &'a self,
+        session: &'a Session,
+    ) -> impl Iterator<Item = &'a Session> {
+        self.records
+            .iter()
+            .flat_map(|record| &record.chats)
+            .filter(move |source| {
+                source.id == session.id && Self::is_history_replacement(source, session)
             })
-            .or_else(|| {
-                self.records
-                    .iter()
-                    .any(|record| {
-                        record.service_stopped && session.proof.as_ref() == Some(&record.source)
-                    })
-                    .then_some(session)
-            })
+    }
+
+    fn stopped_service_source<'a>(&self, session: &'a Session) -> Option<&'a Session> {
+        self.records
+            .iter()
+            .any(|record| record.service_stopped && session.proof.as_ref() == Some(&record.source))
+            .then_some(session)
     }
 
     pub fn history_replacement(&self, source: &Session, replacement: &Session) -> bool {
@@ -360,26 +470,39 @@ fn prune_at(
     let Some(root) = open_directory(directory)? else {
         return Ok(());
     };
+    let mut removed = false;
     for path in record_paths(directory)? {
         let path = path?;
         let mut record = read_record(&root, &path, true)?;
         if keep_source(&record.source) {
             continue;
         }
-        record.prune_allocations(referenced);
+        let changed = record.prune_allocations(referenced);
         if record.chats.is_empty() && record.terminals.is_empty() {
             crate::fs_safety::unlink_within(&root, OsStr::new(&record.file_name()?))
                 .map_err(|error| error.to_string())?;
-        } else {
+            removed = true;
+        } else if changed {
             record.write_to(&root)?;
         }
     }
-    crate::fs_safety::sync_directory(&root).map_err(|error| error.to_string())
+    if removed {
+        crate::fs_safety::sync_directory(&root).map_err(|error| error.to_string())?;
+    }
+    Ok(())
 }
 
 impl Record {
     #[cfg(any(feature = "host", test))]
-    fn prune_allocations(&mut self, referenced: &std::collections::BTreeSet<TerminalId>) {
+    fn prune_allocations(&mut self, referenced: &std::collections::BTreeSet<TerminalId>) -> bool {
+        let entries = |record: &Self| {
+            record.chats.len()
+                + record.terminals.len()
+                + record.aliases.len()
+                + record.snapshots.len()
+                + record.presentations.len()
+        };
+        let before = entries(self);
         let pending: std::collections::BTreeSet<_> = self
             .presentations
             .iter()
@@ -397,7 +520,7 @@ impl Record {
         self.terminals.retain(|id| referenced.contains(id));
         // Broad service ownership is only needed while that source is still
         // installed. Retain the exact affected pane identities afterwards.
-        self.service_stopped = false;
+        std::mem::take(&mut self.service_stopped) || entries(self) != before
     }
 }
 
@@ -1119,6 +1242,19 @@ fn encode_record(record: &mut Record, limit: u64) -> Result<Vec<u8>, String> {
 pub(crate) const OLDER_HISTORY_OMITTED: &str =
     " Earlier messages were left out of this saved page to fit the update's size limit.";
 
+const START_NEW_CONVERSATION: &str =
+    "No conversation identity was recorded; start a new conversation explicitly to continue.";
+const CHECK_CONTINUATION: &str =
+    "Resume explicitly to inspect whether the recorded conversation can continue.";
+
+pub(crate) fn paused_continuation(source: &Session) -> &'static str {
+    if source.launch.session_id.is_some() {
+        CHECK_CONTINUATION
+    } else {
+        START_NEW_CONVERSATION
+    }
+}
+
 /// A paused page is read through `floor_history`, which shows its entries,
 /// title and conversation identity. Interaction state of a provider which no
 /// longer exists (commands, skills, models, open requests, queued messages,
@@ -1129,6 +1265,7 @@ pub(crate) fn retain_reader_fields(snapshot: &mut crate::chat::Snapshot) {
     take(&mut snapshot.text_copy_sources);
     take(&mut snapshot.requests);
     take(&mut snapshot.models);
+    take(&mut snapshot.reasoning_observed_at);
     take(&mut snapshot.permission_denials);
     take(&mut snapshot.commands);
     take(&mut snapshot.skills);
@@ -1194,6 +1331,9 @@ pub(crate) fn keep_fair_shares(
 
 /// The least a page can keep: no entries, saying older ones were omitted.
 pub(crate) fn empty_page(saved: &mut StoppedSnapshot) {
+    if saved.snapshot.items.is_empty() {
+        return;
+    }
     saved.snapshot.items.clear();
     saved.snapshot.has_earlier = true;
     mark_omitted(saved);
@@ -1256,6 +1396,22 @@ fn fair_shares(pages: &[Page], budget: usize) -> Vec<usize> {
 #[cfg(test)]
 mod compact_tests {
     use super::*;
+
+    #[test]
+    fn an_empty_page_needs_no_truncation_budget() {
+        let chat = tests::chat();
+        let mut record = Record::new(chat.proof.clone().unwrap(), vec![chat.clone()], Vec::new());
+        record.snapshots.push(StoppedSnapshot {
+            source: chat,
+            snapshot: crate::chat::Snapshot::default(),
+            limitation: Some("No transcript page was captured.".into()),
+        });
+        assert_eq!(
+            record.identity_size().unwrap(),
+            serde_json::to_vec(&record).unwrap().len()
+        );
+    }
+
     #[test]
     fn large_previews_keep_the_newest_tail_without_shrinking_identity_evidence() {
         let source = Session {

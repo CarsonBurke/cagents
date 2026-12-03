@@ -375,13 +375,157 @@ fn compact_attention_projection_counts_open_logical_conversations_once_and_reuse
 }
 
 #[test]
+fn attention_cache_survives_workspace_edits_the_fold_does_not_read() {
+    let projects = vec![project()];
+    let project = projects[0].id;
+    let first = projects[0].worktrees[0].clone();
+    let second = projects[0].worktrees[1].clone();
+    let card = compact_attention_terminal(CardId::new());
+    let other = compact_attention_terminal(CardId::new());
+    let third = compact_attention_terminal(CardId::new());
+    let mut durable = Arc::new(crate::model::WorkspaceState {
+        card_scopes: std::collections::HashMap::from([(card.id, first.path.clone())]).into(),
+        cards: vec![card.clone(), other.clone(), third.clone()].into(),
+        ..Default::default()
+    });
+    let mut state = SidebarState::default();
+    state.observe_card_update(card.id);
+    state.refresh_attention_projection(&durable, &projects);
+    assert_eq!(state.worktree_attention(project, first.id).unread, 1);
+    let rebuilt = state.attention_projection_rebuilds;
+
+    // Focus, titles, drafts and the active checkout are not attention's.
+    let edits: [fn(&mut crate::model::WorkspaceState, CardId); 4] = [
+        |durable, card| durable.focused = Some(card),
+        |durable, _| {
+            durable
+                .cards
+                .iter_mut()
+                .for_each(|card| card.title = "Renamed".into())
+        },
+        |durable, card| {
+            durable.chat_drafts.insert(card, "unsent".into());
+        },
+        |durable, _| durable.active_worktree = Some("/elsewhere".into()),
+    ];
+    for edit in edits {
+        let before = Arc::clone(&durable);
+        edit(Arc::make_mut(&mut durable), card.id);
+        assert!(
+            !Arc::ptr_eq(&before, &durable),
+            "the edit moves the workspace"
+        );
+        state.refresh_attention_projection(&durable, &projects);
+        assert_eq!(state.attention_projection_rebuilds, rebuilt);
+        assert_eq!(state.worktree_attention(project, first.id).unread, 1);
+    }
+
+    // A new scope files the card elsewhere.
+    Arc::make_mut(&mut durable)
+        .card_scopes
+        .insert(card.id, second.path.clone());
+    state.refresh_attention_projection(&durable, &projects);
+    assert_eq!(state.attention_projection_rebuilds, rebuilt + 1);
+    assert_eq!(state.worktree_attention(project, first.id).unread, 0);
+    assert_eq!(state.worktree_attention(project, second.id).unread, 1);
+
+    // Joining a channel takes the card off its checkout's row.
+    Arc::make_mut(&mut durable)
+        .channels
+        .push(crate::model::ProjectChannel {
+            title_source: Default::default(),
+            id: ChannelId::new(),
+            project_id: project,
+            title: "Channel".into(),
+            ordinal: 0,
+            checkout: None,
+            shared: false,
+            cards: vec![card.id],
+            focused: None,
+        });
+    state.refresh_attention_projection(&durable, &projects);
+    assert_eq!(state.attention_projection_rebuilds, rebuilt + 2);
+    assert_eq!(state.worktree_attention(project, second.id).unread, 0);
+    assert_eq!(state.project_attention(project).unread, 1);
+
+    // Reordering channels or their strips leaves filing intact.
+    let durable_edit = Arc::make_mut(&mut durable);
+    let mut second_channel = durable_edit.channels[0].clone();
+    second_channel.id = ChannelId::new();
+    second_channel.cards = vec![third.id];
+    durable_edit.channels.push(second_channel);
+    durable_edit.channels[0].cards.push(other.id);
+    state.refresh_attention_projection(&durable, &projects);
+    let rebuilt = state.attention_projection_rebuilds;
+    let durable_edit = Arc::make_mut(&mut durable);
+    durable_edit.channels[0].cards.reverse();
+    durable_edit.channels.reverse();
+    state.refresh_attention_projection(&durable, &projects);
+    assert_eq!(state.attention_projection_rebuilds, rebuilt);
+    assert_eq!(state.project_attention(project).unread, 1);
+
+    // A card that closes takes its attention with it.
+    Arc::make_mut(&mut durable).channels.clear();
+    state.refresh_attention_projection(&durable, &projects);
+    let rebuilt = state.attention_projection_rebuilds;
+    Arc::make_mut(&mut durable)
+        .cards
+        .iter_mut()
+        .for_each(|open| {
+            if open.id == card.id {
+                open.existence = crate::model::Existence::Closed {
+                    tombstone: crate::model::Tombstone {
+                        operation_id: None,
+                        closed_at_unix_ms: 0,
+                        reason: Some("closed".into()),
+                    },
+                };
+            }
+        });
+    state.refresh_attention_projection(&durable, &projects);
+    assert_eq!(state.attention_projection_rebuilds, rebuilt + 1);
+    assert_eq!(state.project_attention(project).unread, 0);
+}
+
+#[test]
+fn attention_cache_refolds_when_kept_pane_rows_go() {
+    let mut model = SidebarModel::ready(SidebarMode::Expanded, vec![project()]);
+    let project = model.projects[0].id;
+    let worktree = model.projects[0].worktrees[1].id;
+    let card = compact_attention_terminal(CardId::new());
+    let durable = Arc::new(crate::model::WorkspaceState {
+        cards: vec![card.clone()].into(),
+        ..Default::default()
+    });
+    let mut state = SidebarState::default();
+    state.apply(&SidebarAction::SetFilter(SidebarFilter::Attention));
+    state.observe_agent_update(card.id, project, worktree);
+    refresh_attention(&mut state, &mut model, &durable);
+    read(&mut state, &model, card.id, Vec::new());
+    refresh_attention(&mut state, &mut model, &durable);
+    assert_eq!(
+        state.pane_cards().collect::<Vec<_>>(),
+        vec![card.id],
+        "the read pane keeps its row"
+    );
+    // Leaving the filter forgets the kept row. Nothing else places a pane
+    // with no scope and nothing to show, so its row goes, though neither
+    // attention nor the workspace changed.
+    let rebuilt = state.attention_projection_rebuilds;
+    state.apply(&SidebarAction::SetFilter(SidebarFilter::All));
+    refresh_attention(&mut state, &mut model, &durable);
+    assert_eq!(state.attention_projection_rebuilds, rebuilt + 1);
+    assert_eq!(state.pane_cards().count(), 0);
+}
+
+#[test]
 fn attention_cache_refiles_unchanged_workspace_when_root_inventory_changes() {
     let mut projects = vec![project()];
     let project = projects[0].id;
     let original = projects[0].worktrees[1].clone();
     let card = compact_attention_terminal(CardId::new());
     let durable = Arc::new(crate::model::WorkspaceState {
-        card_scopes: std::collections::HashMap::from([(card.id, original.path.clone())]),
+        card_scopes: std::collections::HashMap::from([(card.id, original.path.clone())]).into(),
         cards: vec![card.clone()].into(),
         ..Default::default()
     });
@@ -447,7 +591,7 @@ fn attention_cache_tracks_folder_binding_without_a_new_workspace() {
     let root = folder.repository.clone();
     let card = compact_attention_terminal(CardId::new());
     let durable = Arc::new(crate::model::WorkspaceState {
-        card_scopes: std::collections::HashMap::from([(card.id, root.clone())]),
+        card_scopes: std::collections::HashMap::from([(card.id, root.clone())]).into(),
         cards: vec![card.clone()].into(),
         ..Default::default()
     });
@@ -507,7 +651,7 @@ fn channel_pane_attention_stays_off_the_worktree_it_runs_in() {
     let channel_only = Arc::new(crate::model::WorkspaceState {
         cards: vec![scoped.clone(), remembered.clone()].into(),
         channels: vec![channel.clone()],
-        card_scopes: std::collections::HashMap::from([(scoped.id, main.path.clone())]),
+        card_scopes: std::collections::HashMap::from([(scoped.id, main.path.clone())]).into(),
         ..Default::default()
     });
     let projects = vec![project.clone()];
@@ -525,7 +669,7 @@ fn channel_pane_attention_stays_off_the_worktree_it_runs_in() {
     // A pane in no channel is listed under its worktree, so it counts.
     let with_unchanneled = Arc::new(crate::model::WorkspaceState {
         cards: vec![scoped, remembered, unchanneled.clone()].into(),
-        card_scopes: std::collections::HashMap::from([(unchanneled.id, main.path.clone())]),
+        card_scopes: std::collections::HashMap::from([(unchanneled.id, main.path.clone())]).into(),
         channels: vec![channel],
         ..Default::default()
     });
@@ -916,7 +1060,7 @@ fn compact_project_identity_and_waiting_badge_are_deterministic() {
         names
             .iter()
             .any(|name| name.contains(&project.name)
-                && name.contains("agent is waiting for input")),
+                && name.contains("agent is waiting for your input")),
         "{names:?}"
     );
 }
@@ -1731,14 +1875,14 @@ fn worktree_display_rolls_up_strongest_attention_without_opening_group() {
         names
             .iter()
             .any(|name| name.starts_with("Expand Worktrees (1)")
-                && name.contains("waiting for input"))
+                && name.contains("waiting for your input"))
     );
     state.set_sidebar_worktrees(crate::settings::SidebarWorktrees::Hidden);
     let names = accessible_names(&renderer, project_list(&model, &state, false, false));
     assert!(
         names
             .iter()
-            .any(|name| name.contains("Cagents") && name.contains("agent needs input"))
+            .any(|name| name.contains("Cagents") && name.contains("agent waiting for your input"))
     );
 }
 
@@ -3123,27 +3267,88 @@ fn a_channels_tooltip_and_name_list_every_member() {
     assert!(names.iter().any(|name| name.contains(members)), "{names:?}");
 }
 
-/// The delete button a hover lays over a channel row's end covers only the
-/// slot the row keeps for it, never the title or the mark's badge.
+/// A channel's title runs to the row's end at rest: the row keeps no room
+/// for an indicator it does not have, nor for the delete control a hover
+/// lays over its end. That control covers the title's end, and nothing
+/// before it, such as the mark's badge.
 #[test]
-fn a_channel_rows_delete_button_covers_only_its_status_slot() {
+fn a_channel_title_reaches_the_row_end_under_its_delete() {
     for (channel, _) in badged_channels() {
         for width in (120..=360).step_by(2) {
             let width = width as f32;
+            let content_end = width - ROW_GUTTER;
+            let resting = channel_row_layout(&channel, width, false);
+            assert!(
+                (resting.title.x + resting.title.width - content_end).abs() < 0.5,
+                "{:?} at {width}px: {:?} stops short of {content_end}",
+                channel.title,
+                resting.title
+            );
             let row = channel_row_layout(&channel, width, true);
-            for bounds in row
-                .badge()
-                .map(|(_, bounds)| bounds)
-                .iter()
-                .chain([&row.title])
-            {
+            assert!(
+                row.delete.x < row.title.x + row.title.width,
+                "{:?} at {width}px: the delete {:?} is beside the title {:?}, not over it",
+                channel.title,
+                row.delete,
+                row.title
+            );
+            if let Some((_, badge)) = row.badge() {
                 assert!(
-                    bounds.x + bounds.width <= row.delete.x,
-                    "{:?} at {width}px: {bounds:?} runs under {:?}",
+                    badge.x + badge.width <= row.delete.x - QUICK_DELETE_LEAD,
+                    "{:?} at {width}px: the badge {badge:?} runs under {:?}",
                     channel.title,
                     row.delete
                 );
             }
+        }
+    }
+}
+
+/// An indicator ends a channel's title where it starts, a gutter before
+/// it, and the title takes the rest: whether the row is working or has
+/// unread news changes only how far the title reaches, never where the
+/// title or the indicator starts.
+#[test]
+fn an_indicator_ends_a_channel_title_without_moving_it() {
+    let title = "Investigate why switching channels stalls with many agents open";
+    let idle = SidebarChannel::new(
+        ChannelId::new(),
+        title.into(),
+        false,
+        None,
+        false,
+        1,
+        true,
+        1,
+    );
+    let working = SidebarChannel::new(
+        ChannelId::new(),
+        title.into(),
+        false,
+        Some(crate::agent::ActivityState::Working),
+        false,
+        1,
+        true,
+        1,
+    );
+    let mut unread = idle.clone();
+    unread.attention.unread = 3;
+    for width in [180.0, 260.0, 360.0] {
+        let resting = channel_row_layout(&idle, width, false).title;
+        for (case, channel) in [("working", &working), ("unread", &unread)] {
+            let row = channel_row_layout(channel, width, false);
+            assert_eq!(
+                (row.title.x, row.title.y),
+                (resting.x, resting.y),
+                "{case} at {width}px"
+            );
+            let indicator_start = width - ROW_GUTTER - ROW_STATUS_WIDTH;
+            assert!(
+                (row.title.x + row.title.width - (indicator_start - ROW_GUTTER)).abs() < 0.5,
+                "{case} at {width}px: the title {:?} ends a gutter before the indicator \
+                 at {indicator_start}",
+                row.title
+            );
         }
     }
 }
@@ -3856,7 +4061,21 @@ fn navigation_rows(
         .first()
         .is_some_and(|slot| (slot.width - ROW_ICON_WIDTH).abs() < 0.5)
     {
-        rows.push((layout.bounds(), slots));
+        // A child row's label and indicator share one `row_end` in the
+        // label's slot: read them out as the label slot and the indicator
+        // slot after it, then whatever follows.
+        let mut grid = Vec::with_capacity(slots.len() + 1);
+        for (index, child) in layout.children().enumerate() {
+            let end = (index == 1)
+                .then(|| child.children().next())
+                .flatten()
+                .filter(|end| end.children().count() == 3);
+            match end {
+                Some(end) => grid.extend(end.children().take(2).map(|part| part.bounds())),
+                None => grid.push(child.bounds()),
+            }
+        }
+        rows.push((layout.bounds(), grid));
         return;
     }
     for child in layout.children() {
@@ -4337,8 +4556,12 @@ fn a_paneless_worktree_says_so_to_assistive_technology() {
     assert!(!worktree_accessible_name(&row, with_panes).contains("no open panes"));
 }
 
+/// A row with no indicator keeps no room for one, so its label reaches the
+/// row's end. An indicator ends the label sooner but moves nothing: the
+/// label starts where it did, and every one-column indicator ends the
+/// label at the same place.
 #[test]
-fn row_indicators_share_one_reserved_slot() {
+fn row_indicators_end_the_label_without_moving_it() {
     let renderer = headless_renderer();
     let channel = |activity, unread, chats| {
         SidebarChannel::new(
@@ -4386,12 +4609,19 @@ fn row_indicators_share_one_reserved_slot() {
         ("a chat count", channel(None, false, 4)),
     ] {
         let slot = label_slot(&row);
+        assert_eq!(slot.x, plain.x, "{state} moved the label");
         assert_eq!(
-            (slot.x, slot.width),
-            (plain.x, plain.width),
-            "{state} reflowed the label",
+            slot.width,
+            plain.width - ROW_STATUS_WIDTH - ROW_GUTTER,
+            "{state} ends the label a gutter before its column",
         );
     }
+    let content_end = design::NAVIGATION_DEFAULT_WIDTH - ROW_GUTTER;
+    assert_eq!(
+        plain.x + plain.width,
+        content_end,
+        "an idle row's label runs to its end"
+    );
 }
 
 /// Unread news is one accent count badge. A more urgent state keeps its mark
@@ -4575,9 +4805,11 @@ fn a_merged_worktrees_wide_status_hides_under_its_delete() {
         // whose figures sit inside its 5 px inset. A font drawing the status
         // as wide as its bound must still be covered, so the fill reaches
         // the bound back from that end, not just the figures drawn here.
+        // The fill fades in over the title before it is opaque.
+        let opaque = fill.x + QUICK_DELETE_LEAD;
         let status_end = badge.x + badge.width + 5.0 + ATTENTION_COUNT_GAP + ROW_STATUS_WIDTH;
         assert!(
-            status_end - bound >= fill.x - 0.5,
+            status_end - bound >= opaque - 0.5,
             "at {width}px a status {bound}px wide ending at {status_end} peeks past the \
              delete fill {fill:?}"
         );
@@ -8054,7 +8286,7 @@ fn attention_keeps_a_waiting_pane_visible_beside_a_working_pane() {
     let names = accessible_names(&headless_renderer(), collapsed);
     assert!(
         names.contains(&format!(
-            "{}, agent needs input",
+            "{}, agent waiting for your input",
             model.projects[0].chrome.open_name
         )),
         "the collapsed project button describes its waiting indicator: {names:?}"
@@ -8238,7 +8470,7 @@ fn attention_lists_working_rows_last_under_in_progress() {
     }
     let names = accessible_names(&renderer, project_list(&model, &state, false, false));
     for name in [
-        "Open pane Agent in main, 1 waiting for input",
+        "Open pane Agent in main, 1 waiting for your input",
         "Collapse In progress, 2 agents working",
         "Open channel Investigate in Cagents, 1 working",
         "Open pane Agent in Cagents › fix-sidebar, 1 working",
@@ -8521,8 +8753,15 @@ fn in_progress_rows_say_where_they_are() {
         label.contains(count.center()) && count.x + count.width <= status.x,
         "the count follows the label, as the Worktrees header's does: {count:?} in {label:?}"
     );
+    // The header has no indicator while unfolded and keeps no room for
+    // one; its rows' spinners end where every row's indicator does.
     for (_, slots) in &grid[1..] {
-        assert_eq!(slots[2].x, status.x, "one indicator column");
+        assert_eq!(
+            slots[2].x + slots[2].width,
+            status.x + status.width,
+            "one indicator column"
+        );
+        assert_eq!(slots[2].width, ROW_STATUS_WIDTH);
     }
     assert!(draws_work_spinner(&section()));
 
@@ -8933,9 +9172,14 @@ fn projects_header_keeps_its_title_and_controls_within_the_minimum_width() {
         for child in node.children() {
             assert!(child.bounds().x + child.bounds().width <= width);
         }
+        // The tooltip's title names the control; its shortcut describes it.
         assert!(
-            accessible_names(&renderer, utilities(false, false, &shortcuts, None))
-                .contains(&"Toggle Projects sidebar — Alt+B".to_owned())
+            accessible_descriptions(&renderer, utilities(false, false, &shortcuts, None)).contains(
+                &(
+                    "Toggle Projects sidebar".to_owned(),
+                    "Shortcut: Alt+B".to_owned()
+                )
+            )
         );
     }
 }
@@ -8943,8 +9187,20 @@ fn projects_header_keeps_its_title_and_controls_within_the_minimum_width() {
 /// The accessible names an element publishes, in tree order.
 fn accessible_names(
     renderer: &cosmic::Renderer,
-    mut element: Element<'_, SidebarAction>,
+    element: Element<'_, SidebarAction>,
 ) -> Vec<String> {
+    accessible_descriptions(renderer, element)
+        .into_iter()
+        .map(|(name, _)| name)
+        .collect()
+}
+
+/// Each accessible name an element publishes with its description, empty
+/// when it has none, in tree order.
+fn accessible_descriptions(
+    renderer: &cosmic::Renderer,
+    mut element: Element<'_, SidebarAction>,
+) -> Vec<(String, String)> {
     use cosmic::iced::advanced::mouse;
 
     let mut tree = Tree::new(element.as_widget());
@@ -8961,7 +9217,15 @@ fn accessible_names(
         .root()
         .iter()
         .chain(nodes.children())
-        .filter_map(|node| node.node().label().map(ToOwned::to_owned))
+        .filter_map(|node| {
+            let node = node.node();
+            node.label().map(|label| {
+                (
+                    label.to_owned(),
+                    node.description().unwrap_or_default().to_owned(),
+                )
+            })
+        })
         .collect()
 }
 
@@ -10547,7 +10811,7 @@ fn folder_root_panes_list_as_pane_rows_in_attention() {
     let durable = Arc::new(crate::model::WorkspaceState {
         cards: vec![root.clone(), child.clone()].into(),
         channels: vec![channel.clone()],
-        card_scopes: std::collections::HashMap::from([(root.id, folder.repository.clone())]),
+        card_scopes: std::collections::HashMap::from([(root.id, folder.repository.clone())]).into(),
         ..Default::default()
     });
     *sidebar.model.projects = vec![folder.clone()];
@@ -10623,7 +10887,7 @@ fn folder_root_panes_list_as_pane_rows_in_attention() {
     let (rows, _) = sidebar.attention_frame();
     assert!(
         rows.iter()
-            .any(|(name, _)| name == &format!("{plain}, agent needs input")),
+            .any(|(name, _)| name == &format!("{plain}, agent waiting for your input")),
         "the collapsed header aggregates the child's outstanding wait"
     );
     assert!(
@@ -10636,7 +10900,7 @@ fn folder_root_panes_list_as_pane_rows_in_attention() {
         body(&sidebar.model, &sidebar.state, true, false),
     );
     assert!(compact.iter().any(|name| name.starts_with(&folder.name)
-        && name.contains("An agent is waiting for input")
+        && name.contains("An agent is waiting for your input")
         && !name.ends_with(", read")));
     sidebar
         .state
@@ -10769,7 +11033,7 @@ fn folder_root_attention_is_rendered_and_filtered_without_a_child_worktree() {
     let terminal = compact_attention_terminal(CardId::new());
     let card = terminal.id;
     let durable = Arc::new(crate::model::WorkspaceState {
-        card_scopes: std::collections::HashMap::from([(card, folder.repository.clone())]),
+        card_scopes: std::collections::HashMap::from([(card, folder.repository.clone())]).into(),
         cards: vec![terminal].into(),
         ..Default::default()
     });
@@ -10849,7 +11113,7 @@ fn folder_root_attention_is_rendered_and_filtered_without_a_child_worktree() {
     let (rows, _) = sidebar.attention_frame();
     assert!(
         rows.iter()
-            .any(|(name, _)| name == "Open pane Agent, 1 waiting for input")
+            .any(|(name, _)| name == "Open pane Agent, 1 waiting for your input")
     );
     let compact_names = accessible_names(
         &sidebar.renderer,
@@ -10861,7 +11125,7 @@ fn folder_root_attention_is_rendered_and_filtered_without_a_child_worktree() {
             .any(|name| name.starts_with(&sidebar.model.projects[0].name))
             && compact_names
                 .iter()
-                .any(|name| name == "Open pane Agent, 1 waiting for input"),
+                .any(|name| name == "Open pane Agent, 1 waiting for your input"),
         "the compact rail lists the Folder and its waiting pane: {compact_names:?}"
     );
     sidebar.state.apply(&SidebarAction::ToggleControls);
@@ -11092,7 +11356,7 @@ fn folder_root_attention_does_not_duplicate_children_or_change_git_headers() {
     let durable = Arc::new(crate::model::WorkspaceState {
         cards: vec![root.clone(), child.clone()].into(),
         channels: vec![channel],
-        card_scopes: std::collections::HashMap::from([(root.id, folder.repository.clone())]),
+        card_scopes: std::collections::HashMap::from([(root.id, folder.repository.clone())]).into(),
         ..Default::default()
     });
     *sidebar.model.projects = vec![folder.clone()];
@@ -11137,7 +11401,7 @@ fn folder_root_attention_does_not_duplicate_children_or_change_git_headers() {
     assert!(
         !rows
             .iter()
-            .any(|(name, _)| name == &format!("{plain}, agent needs input")),
+            .any(|(name, _)| name == &format!("{plain}, agent waiting for your input")),
         "expanded root does not repeat the child's aggregate wait"
     );
     assert!(
@@ -11180,7 +11444,7 @@ fn folder_root_attention_does_not_duplicate_children_or_change_git_headers() {
     let (rows, _) = sidebar.attention_frame();
     assert!(
         rows.iter()
-            .any(|(name, _)| name == &format!("{plain}, agent needs input")),
+            .any(|(name, _)| name == &format!("{plain}, agent waiting for your input")),
         "collapsed header retains the existing full-project aggregate"
     );
     // The same header policy for Git is unchanged: expanded worktree rows
@@ -11189,7 +11453,7 @@ fn folder_root_attention_does_not_duplicate_children_or_change_git_headers() {
     let (rows, _) = sidebar.attention_frame();
     assert!(
         rows.iter()
-            .any(|(name, _)| name == &format!("{plain}, agent needs input"))
+            .any(|(name, _)| name == &format!("{plain}, agent waiting for your input"))
     );
     sidebar
         .state
@@ -11971,6 +12235,70 @@ fn sidebar_width_uses_compact_rail_and_clamped_persisted_expansion() {
     );
 }
 
+/// #5703: a project is shown and copied as the folder a person knows it by,
+/// whatever Git directory keys it.
+#[test]
+fn a_project_folder_is_its_checkout_whatever_git_directory_keys_it() {
+    let row = |path: &str| SidebarWorktree::from_durable(WorktreeId::new(), path.into(), None);
+    let project = |key: &str, kind, rows: Vec<SidebarWorktree>| {
+        SidebarProject::new(
+            project_id(1),
+            RepositoryId(Uuid::from_u128(10)),
+            "lib".into(),
+            key.into(),
+            rows,
+            vec![],
+        )
+        .with_kind(kind)
+    };
+    for (key, kind, rows, folder) in [
+        // An ordinary checkout, with its rows read or not.
+        ("/src/api/.git", ProjectKind::Git, vec![], "/src/api"),
+        (
+            "/src/api/.git",
+            ProjectKind::Git,
+            vec![row("/src/api-fix"), row("/src/api")],
+            "/src/api",
+        ),
+        // A submodule's Git directory names none of its rows, so the main
+        // checkout is the first row `git worktree list` gives.
+        (
+            "/src/app/.git/modules/lib",
+            ProjectKind::Git,
+            vec![row("/src/app/vendor/lib"), row("/src/lib-fix")],
+            "/src/app/vendor/lib",
+        ),
+        // Git 2.56 lists the Git directory itself there, which shows the
+        // key (#5810), as it does before the rows are read.
+        (
+            "/src/app/.git/modules/lib",
+            ProjectKind::Git,
+            vec![row("/src/app/.git/modules/lib"), row("/src/lib-fix")],
+            "/src/app/.git/modules/lib",
+        ),
+        (
+            "/src/app/.git/modules/lib",
+            ProjectKind::Git,
+            vec![],
+            "/src/app/.git/modules/lib",
+        ),
+        // A bare repository lists itself first, and is its own folder.
+        (
+            "/src/mirror.git",
+            ProjectKind::Git,
+            vec![row("/src/mirror.git"), row("/src/mirror-fix")],
+            "/src/mirror.git",
+        ),
+        ("/src/notes", ProjectKind::Folder, vec![], "/src/notes"),
+    ] {
+        assert_eq!(
+            project(key, kind, rows).folder(),
+            Path::new(folder),
+            "{key}"
+        );
+    }
+}
+
 #[test]
 fn primary_worktree_matches_repository_root_or_git_directory() {
     let root = Path::new("/repo/cagents");
@@ -11980,6 +12308,10 @@ fn primary_worktree_matches_repository_root_or_git_directory() {
         &root.join(".git"),
         Path::new("/repo/cagents-worktree")
     ));
+    // A bare repository has no checkout of its own to be the primary one.
+    let bare = Path::new("/repo/mirror.git");
+    assert!(is_primary_worktree(bare, bare));
+    assert!(!is_primary_worktree(bare, Path::new("/repo")));
 }
 
 #[test]
@@ -13561,7 +13893,7 @@ fn a_clean_worktree_draws_no_commit_box() {
     let mut state = panel_state(&model);
     state.changes_tab = ChangesTab::Changes;
     let names = accessible_names(&renderer, git_panel(&model, &state, 380.0, false));
-    for absent in ["Commit subject", "Commit (Ctrl+Enter)", "Amend"] {
+    for absent in ["Commit subject", "Commit", "Amend"] {
         assert!(
             !names.iter().any(|name| name == absent),
             "{absent} drawn over a clean worktree: {names:?}"
@@ -14405,4 +14737,267 @@ fn a_rebase_with_nothing_staged_continues_without_a_message() {
             .any(|text| text.contains("Stage or discard the unstaged changes")),
         "{texts:?}"
     );
+}
+
+/// While the pointer rests on the Attention list, rows stay where they were
+/// as their agents change state, and settle once it leaves.
+#[test]
+fn attention_rows_hold_still_under_the_pointer() {
+    use crate::agent::{Activity, ActivityState, Provider};
+    let mut model = SidebarModel::ready(SidebarMode::Expanded, vec![project()]);
+    let project = project_id(1);
+    let main = model.projects[0].worktrees[0].clone();
+    let feature = model.projects[0].worktrees[1].clone();
+    let working = CardId::from_uuid(Uuid::from_u128(81));
+    let waiting = CardId::from_uuid(Uuid::from_u128(82));
+    let asking = CardId::from_uuid(Uuid::from_u128(83));
+    let durable = pane_workspace(&[
+        (working, &feature.path),
+        (waiting, &main.path),
+        (asking, &main.path),
+    ]);
+    let activity = |state| Activity {
+        provider: Provider::Codex,
+        state,
+    };
+    let mut state = expanded_worktree_state();
+    state.apply(&SidebarAction::SetFilter(SidebarFilter::Attention));
+    state.set_agent_activity(
+        working,
+        project,
+        feature.id,
+        activity(ActivityState::Working),
+    );
+    state.set_agent_activity(waiting, project, main.id, activity(ActivityState::Waiting));
+    refresh_attention(&mut state, &mut model, &durable);
+    let before = vec![
+        SelectionRow::Project(project),
+        SelectionRow::Card(waiting),
+        SelectionRow::Card(working),
+    ];
+    assert_eq!(visible_selection_rows(&model, &state, false), before);
+
+    let cache = NavigationCache::default();
+    let settled = cache.generation(&model, &state);
+    state.hover_list(&model, false, true);
+    assert!(state.list_held());
+    assert_ne!(settled, cache.generation(&model, &state), "holding redraws");
+    // The working agent comes to need the user, and the waiting one carries
+    // on: neither row moves between the sections while the pointer stays.
+    state.set_agent_activity(
+        working,
+        project,
+        feature.id,
+        activity(ActivityState::Waiting),
+    );
+    state.set_agent_activity(waiting, project, main.id, activity(ActivityState::Working));
+    refresh_attention(&mut state, &mut model, &durable);
+    assert_eq!(visible_selection_rows(&model, &state, false), before);
+    // Once the agents are idle the rows still keep their places.
+    state.set_agent_activity(working, project, feature.id, activity(ActivityState::Idle));
+    refresh_attention(&mut state, &mut model, &durable);
+    assert_eq!(visible_selection_rows(&model, &state, false), before);
+
+    // A second report while held keeps the hold the pointer arrived to.
+    state.hover_list(&model, false, true);
+    assert_eq!(visible_selection_rows(&model, &state, false), before);
+    // A question does not wait for the pointer to leave.
+    state.set_agent_activity(asking, project, main.id, activity(ActivityState::Question));
+    refresh_attention(&mut state, &mut model, &durable);
+    assert!(visible_selection_rows(&model, &state, false).contains(&SelectionRow::Card(asking)));
+    state.hover_list(&model, false, false);
+    assert!(!state.list_held());
+    // Settled: the waiting card now works, under In progress, last.
+    assert_eq!(
+        visible_selection_rows(&model, &state, false).last(),
+        Some(&SelectionRow::Card(waiting))
+    );
+
+    // Typing a search lists its matches as they are.
+    state.hover_list(&model, false, true);
+    state.apply(&SidebarAction::SearchChanged("agent".into()));
+    assert!(!state.list_held());
+}
+
+/// Work that starts while the pointer is on the list joins In progress after
+/// the rows held there.
+#[test]
+fn work_starting_under_the_pointer_joins_in_progress_after_held_rows() {
+    use crate::agent::{Activity, ActivityState, Provider};
+    let mut model = SidebarModel::ready(SidebarMode::Expanded, vec![project()]);
+    let project = project_id(1);
+    let main = model.projects[0].worktrees[0].clone();
+    let feature = model.projects[0].worktrees[1].clone();
+    let first = CardId::from_uuid(Uuid::from_u128(91));
+    let second = CardId::from_uuid(Uuid::from_u128(92));
+    let third = CardId::from_uuid(Uuid::from_u128(93));
+    // Settled, the third pane, in the feature checkout, sorts first.
+    let durable = pane_workspace(&[
+        (first, &main.path),
+        (second, &main.path),
+        (third, &feature.path),
+    ]);
+    let activity = |state| Activity {
+        provider: Provider::Codex,
+        state,
+    };
+    let mut state = expanded_worktree_state();
+    state.apply(&SidebarAction::SetFilter(SidebarFilter::Attention));
+    state.set_agent_activity(first, project, main.id, activity(ActivityState::Working));
+    refresh_attention(&mut state, &mut model, &durable);
+    let rows = |model: &SidebarModel, state: &SidebarState| {
+        in_progress_rows(model, state, false)
+            .iter()
+            .map(|row| row.row())
+            .collect::<Vec<_>>()
+    };
+    assert_eq!(rows(&model, &state), [SelectionRow::Card(first)]);
+    state.hover_list(&model, false, true);
+    let start = |state: &mut SidebarState, model: &mut SidebarModel, card, worktree| {
+        state.set_agent_activity(card, project, worktree, activity(ActivityState::Working));
+        refresh_attention(state, model, &durable);
+        state.follow_list(model, false);
+    };
+    start(&mut state, &mut model, second, main.id);
+    assert_eq!(
+        rows(&model, &state),
+        [SelectionRow::Card(first), SelectionRow::Card(second)],
+        "the newcomer follows the held row"
+    );
+    // A later newcomer that sorts first does not move the earlier one.
+    start(&mut state, &mut model, third, feature.id);
+    assert_eq!(
+        rows(&model, &state),
+        [
+            SelectionRow::Card(first),
+            SelectionRow::Card(second),
+            SelectionRow::Card(third)
+        ],
+    );
+    state.hover_list(&model, false, false);
+    assert_eq!(
+        rows(&model, &state),
+        [
+            SelectionRow::Card(third),
+            SelectionRow::Card(first),
+            SelectionRow::Card(second)
+        ],
+        "and they take their own places once the pointer leaves"
+    );
+}
+
+/// The compact rail keeps the rows it drew while the pointer is on it.
+#[test]
+fn compact_rail_rows_hold_still_under_the_pointer() {
+    let mut model = SidebarModel::ready(SidebarMode::Compact, vec![project()]);
+    let channel_id = ChannelId::from_uuid(Uuid::from_u128(95));
+    model.projects[0].channels.push(SidebarChannel::new(
+        channel_id,
+        "Investigate".into(),
+        false,
+        Some(crate::agent::ActivityState::Working),
+        false,
+        1,
+        true,
+        1,
+    ));
+    let mut state = SidebarState::default();
+    let shows = |model: &SidebarModel, state: &SidebarState| {
+        compact_rail_shows_channel(state, &model.projects[0].channels[0])
+    };
+    assert!(shows(&model, &state));
+    state.hover_list(&model, true, true);
+    model.projects[0].channels[0].activity = None;
+    assert!(shows(&model, &state), "a row whose work ended stays drawn");
+    state.release_list_hold();
+    assert!(!shows(&model, &state), "and goes once released");
+    // Work starting under the pointer shows at once, and stays drawn once
+    // it ends while the pointer is still there.
+    state.hover_list(&model, true, true);
+    model.projects[0].channels[0].activity = Some(crate::agent::ActivityState::Working);
+    assert!(shows(&model, &state));
+    state.follow_list(&model, true);
+    model.projects[0].channels[0].activity = None;
+    assert!(shows(&model, &state));
+    state.hover_list(&model, true, false);
+    assert!(!shows(&model, &state));
+}
+
+fn progress_hold_fixture() -> (SidebarModel, SidebarState, SelectionRow) {
+    let mut model = SidebarModel::ready(SidebarMode::Expanded, vec![project()]);
+    let id = CardId::from_uuid(Uuid::from_u128(96));
+    model.projects[0].panes.push(SidebarCard::new(
+        id,
+        "Working pane".into(),
+        false,
+        None,
+        AttentionSummary {
+            working: 1,
+            ..AttentionSummary::default()
+        },
+    ));
+    let mut state = expanded_worktree_state();
+    state.apply(&SidebarAction::SetFilter(SidebarFilter::Attention));
+    (model, state, SelectionRow::Card(id))
+}
+
+#[test]
+fn an_unreachable_project_loses_its_held_progress_rows() {
+    let (mut model, mut state, row) = progress_hold_fixture();
+    state.hover_list(&model, false, true);
+    assert!(visible_selection_rows(&model, &state, false).contains(&row));
+
+    model.projects[0].unreachable = Some("Device did not answer".into());
+    assert!(!visible_selection_rows(&model, &state, false).contains(&row));
+    assert!(in_progress_rows(&model, &state, false).is_empty());
+}
+
+#[test]
+fn folding_in_progress_releases_its_rows_and_the_folded_section_does_not_hold_them() {
+    let (mut model, mut state, row) = progress_hold_fixture();
+    state.hover_list(&model, false, true);
+    assert!(state.held_in_progress(row));
+
+    assert!(state.toggle_in_progress());
+    assert!(state.fold_in_progress());
+    assert!(state.list_held(), "the untouched sections keep their holds");
+    state.follow_list(&model, false);
+    assert!(!state.held_in_progress(row));
+
+    model.projects[0].panes[0].attention = AttentionSummary::default();
+    assert!(in_progress_rows(&model, &state, false).is_empty());
+    assert!(!state.toggle_in_progress(), "unfolds immediately");
+    assert!(state.list_held());
+    assert!(!visible_selection_rows(&model, &state, false).contains(&row));
+}
+
+#[test]
+fn sidebar_hover_preserves_hide_read_visibility_and_releases_when_search_closes() {
+    let (mut model, mut state, _) = progress_hold_fixture();
+    let id = CardId::from_uuid(Uuid::from_u128(97));
+    model.projects[0].panes.push(SidebarCard::new(
+        id,
+        "Already read".into(),
+        false,
+        None,
+        AttentionSummary::default(),
+    ));
+    state
+        .retained_attention
+        .insert(SelectionRow::Card(id), Listing::Read);
+    assert!(lists_kept_attention_rows(&filtered_projects(
+        &model, &state, true
+    )));
+
+    state.apply(&SidebarAction::ToggleControls);
+    state.apply(&SidebarAction::SearchChanged("Working pane".into()));
+    assert!(!lists_kept_attention_rows(&filtered_projects(
+        &model, &state, true
+    )));
+    state.hover_list(&model, true, true);
+    let hold = state.list_hold.get().unwrap();
+    assert!(!hold.hide_read);
+    assert!(!hold.listed.contains(&SelectionRow::Card(id)));
+    state.apply(&SidebarAction::CloseControls);
+    assert!(!state.list_held());
 }

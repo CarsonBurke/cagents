@@ -6,6 +6,10 @@ use serde::{Deserialize, Serialize};
 
 use crate::agent::Provider;
 
+pub mod managed;
+#[cfg(feature = "host")]
+pub mod omp_policy;
+
 #[cfg(feature = "host")]
 mod inspection;
 #[cfg(feature = "host")]
@@ -25,6 +29,7 @@ pub enum ProviderInstallMethod {
     },
     Standalone,
     Unknown,
+    CagentsManaged,
 }
 
 impl ProviderInstallMethod {
@@ -37,6 +42,7 @@ impl ProviderInstallMethod {
             Self::Npm { .. } => "npm global package",
             Self::Standalone => "standalone binary",
             Self::Unknown => "unknown install method",
+            Self::CagentsManaged => "managed by Cagents",
         }
     }
 }
@@ -65,4 +71,23 @@ pub struct ProviderStatus {
     pub last_checked_at: Option<u64>,
     pub last_result: Option<ProviderUpdateResult>,
     pub error: Option<String>,
+}
+
+/// Storage for one provider installation. Each published version can have
+/// references that the daemon cannot enumerate.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ProviderStorage {
+    #[serde(with = "crate::selected_file_path::required")]
+    pub root: PathBuf,
+    pub published: Vec<PublishedProviderVersion>,
+    pub limit_bytes: u64,
+    pub staging_directories: u64,
+    pub removed_staging_directories: u64,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct PublishedProviderVersion {
+    pub version: String,
+    pub bytes: u64,
+    pub selected: bool,
 }

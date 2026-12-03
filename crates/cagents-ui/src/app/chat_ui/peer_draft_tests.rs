@@ -2,6 +2,7 @@
 //! message has to end up attached to that conversation, not left on a draft
 //! that offers to start it again.
 use super::*;
+use crate::app::workspace_model_sync::{ModelUpdate, test_server};
 use crate::workspace_model::views::{Change, Pane, Scope, View};
 
 struct Peer {
@@ -380,13 +381,16 @@ fn a_start_given_up_before_the_update_lands_returns_the_window_to_the_draft() {
     view.panes[0].kind = CardKind::Chat(peer.draft.clone());
     model.sequence += 1;
 
-    drop(peer.app.refuse_conflicting_view_update(
-        Scope::Channel(peer.channel),
-        operation,
-        change,
-        model,
-        "The workspace view changed".into(),
-    ));
+    drop(
+        peer.app
+            .apply_workspace_model_update(test_server::conflicted_view(
+                Scope::Channel(peer.channel),
+                operation,
+                change,
+                &model,
+                "The workspace view changed",
+            )),
+    );
 
     assert_back_on_the_draft(&peer);
 }
@@ -471,11 +475,8 @@ fn a_file_choice_holds_the_draft_until_it_ends_and_then_attaches() {
         let Some(CardRuntime::Chat(runtime)) = peer.app.cards.get_mut(&peer.card) else {
             panic!("expected a chat runtime");
         };
-        let ticket = runtime.begin_attachment_insert();
-        runtime.attachment_chooser_pending = Some(ticket.id);
-        ticket
+        runtime.begin_attachment_choice().unwrap()
     };
-    let target = draft_runtime(&peer.app, peer.card).target;
     let accepted = started(&peer.draft);
     drop(project(
         &mut peer.app,
@@ -485,10 +486,7 @@ fn a_file_choice_holds_the_draft_until_it_ends_and_then_attaches() {
     ));
     assert!(peer.app.chat_is_draft(peer.card));
 
-    drop(
-        peer.app
-            .handle_chat_ui(Action::Attached(target, ticket, Ok(None))),
-    );
+    drop(peer.app.handle_chat_ui(Action::Attached(ticket, Ok(None))));
 
     assert!(peer.app.chat_start_matches(peer.card, &accepted));
     assert!(peer.app.chat_ui.retiring.is_empty());
@@ -503,11 +501,8 @@ fn a_refused_file_choice_is_told_after_the_draft_attaches_elsewhere() {
         let Some(CardRuntime::Chat(runtime)) = peer.app.cards.get_mut(&peer.card) else {
             panic!("expected a chat runtime");
         };
-        let ticket = runtime.begin_attachment_insert();
-        runtime.attachment_chooser_pending = Some(ticket.id);
-        ticket
+        runtime.begin_attachment_choice().unwrap()
     };
-    let target = draft_runtime(&peer.app, peer.card).target;
     let mut accepted = started(&peer.draft);
     accepted.launch.provider = Provider::Codex;
     drop(project(
@@ -522,7 +517,7 @@ fn a_refused_file_choice_is_told_after_the_draft_attaches_elsewhere() {
 
     drop(
         peer.app
-            .handle_chat_ui(Action::Attached(target, ticket, Ok(Some(vec![notes])))),
+            .handle_chat_ui(Action::Attached(ticket, Ok(Some(vec![notes])))),
     );
 
     assert!(peer.app.chat_start_matches(peer.card, &accepted));
@@ -541,9 +536,8 @@ fn a_paste_holds_the_draft_until_it_ends_and_then_attaches() {
         let Some(CardRuntime::Chat(runtime)) = peer.app.cards.get_mut(&peer.card) else {
             panic!("expected a chat runtime");
         };
-        runtime.begin_attachment_insert()
+        runtime.begin_text_paste()
     };
-    let target = draft_runtime(&peer.app, peer.card).target;
     let accepted = started(&peer.draft);
     drop(project(
         &mut peer.app,
@@ -553,11 +547,10 @@ fn a_paste_holds_the_draft_until_it_ends_and_then_attaches() {
     ));
     assert!(peer.app.chat_is_draft(peer.card));
 
-    drop(peer.app.handle_chat_ui(Action::PastedText(
-        target,
-        ticket,
-        Some("pasted".to_string()),
-    )));
+    drop(
+        peer.app
+            .handle_chat_ui(Action::PastedText(ticket, Some("pasted".to_string()))),
+    );
 
     assert!(peer.app.chat_start_matches(peer.card, &accepted));
     assert!(
@@ -640,18 +633,26 @@ fn session_update_under_title(
         .find(|view| view.scope == scope)
         .unwrap();
     view.revision += 1;
+    let matches_session = matches!(&change, Change::Update { pane, .. }
+        if pane.kind == CardKind::Chat(current.clone()));
     view.panes = vec![Pane {
         title: current_title.into(),
         ..pane(CardKind::Chat(current))
     }];
     model.sequence += 1;
-    drop(peer.app.refuse_conflicting_view_update(
+    let update = test_server::conflicted_view(
         scope,
         operation,
         change,
-        model,
-        "The workspace view changed".into(),
-    ));
+        &model,
+        "The workspace view changed",
+    );
+    if matches_session {
+        assert!(matches!(update, ModelUpdate::Committed { .. }));
+    } else {
+        assert!(matches!(update, ModelUpdate::ScopeConflicted { .. }));
+    }
+    drop(peer.app.apply_workspace_model_update(update));
     operation
 }
 
@@ -736,12 +737,36 @@ fn losing_a_race_after_the_conversation_was_named_stays_quiet() {
 /// A refused edit that changed no session can be a lost name or width, so it
 /// is not mistaken for a session update another window already made.
 #[test]
-fn losing_a_race_with_no_session_change_still_warns() {
+fn a_refusal_with_no_session_change_still_warns() {
     let mut peer = peer();
-    let unchanged = peer.draft.clone();
+    let scope = Scope::Channel(peer.channel);
+    let pane = peer
+        .app
+        .workspace_model
+        .views
+        .iter()
+        .find(|view| view.scope == scope)
+        .unwrap()
+        .panes[0]
+        .clone();
+    let change = Change::Update {
+        before: pane.clone(),
+        pane,
+    };
+    let operation = uuid::Uuid::new_v4();
+    peer.app
+        .shared_views
+        .pending
+        .push((operation, scope.clone(), change.clone()));
 
-    session_update(&mut peer, unchanged.clone(), unchanged);
-
+    // Exercise the reducer's defensive classification. The publisher retries
+    // a revision conflict when the edit itself changes no source.
+    drop(peer.app.refuse_conflicting_view_change(
+        scope,
+        operation,
+        change,
+        "The workspace view changed".into(),
+    ));
     assert!(warned_of_refused_update(&peer));
 }
 
@@ -1363,11 +1388,8 @@ fn a_file_chosen_while_another_window_sends_comes_along() {
         let Some(CardRuntime::Chat(runtime)) = peer.app.cards.get_mut(&peer.card) else {
             panic!("expected a chat runtime");
         };
-        let ticket = runtime.begin_attachment_insert();
-        runtime.attachment_chooser_pending = Some(ticket.id);
-        ticket
+        runtime.begin_attachment_choice().unwrap()
     };
-    let target = draft_runtime(&peer.app, peer.card).target;
     let mut candidate = peer.draft.clone();
     candidate.id = TerminalId::new();
     let accepted = started(&candidate);
@@ -1383,16 +1405,21 @@ fn a_file_chosen_while_another_window_sends_comes_along() {
     );
 
     drop(peer.app.handle_chat_ui(Action::Attached(
-        target,
-        ticket.clone(),
+        ticket,
         Ok(Some(vec![std::path::PathBuf::from(FILE)])),
     )));
     assert!(
         peer.app.chat_is_draft(peer.card),
         "the file is still loading"
     );
+    let ticket = attachment_inserts::Work::from_pending(
+        draft_runtime(&peer.app, peer.card)
+            .attachment_inserts
+            .admission
+            .pending_files()
+            .unwrap(),
+    );
     drop(peer.app.handle_chat_ui(Action::AttachmentsPrepared(
-        target,
         ticket,
         Ok(vec![Attachment::file(FILE)]),
     )));
@@ -1639,13 +1666,16 @@ fn a_refused_first_start_catches_up_after_the_winner_is_proven() {
             .find(|pane| pane.id == peer.card)
             .unwrap()
             .kind = CardKind::Chat(winner.clone());
-        drop(peer.app.refuse_conflicting_view_update(
-            scope,
-            operation,
-            change,
-            model,
-            "The workspace view changed".into(),
-        ));
+        drop(
+            peer.app
+                .apply_workspace_model_update(test_server::conflicted_view(
+                    scope,
+                    operation,
+                    change,
+                    &model,
+                    "The workspace view changed",
+                )),
+        );
         assert!(
             !peer
                 .app
@@ -1766,4 +1796,257 @@ fn a_permission_change_keeps_a_model_another_window_chose_meanwhile() {
         .acknowledge_view_edit(Scope::Channel(peer.channel), Some(operation));
     assert!(peer.app.shared_views.pending.is_empty());
     shows_both(&peer.app);
+}
+
+/// Sends the draft `peer` shows.
+fn send(peer: &mut Peer) -> Task<Message> {
+    let target = draft_runtime(&peer.app, peer.card).target;
+    peer.app
+        .handle_chat_ui(Action::Submit(target, PromptMode::Send))
+}
+
+/// Gives the card `kind` behind its composer's back.
+fn store(peer: &mut Peer, kind: CardKind) {
+    peer.app.card_state_mut(peer.card).unwrap().kind = kind;
+}
+
+/// Asserts that the composer holds `text` and says why it was not sent.
+fn kept(peer: &Peer, text: &str) {
+    let runtime = draft_runtime(&peer.app, peer.card);
+    assert_eq!(runtime.composer.text().trim_end(), text);
+    assert!(
+        runtime.composer_note.is_some(),
+        "a Send that does nothing says why"
+    );
+    assert!(!peer.app.chat_start_pending(peer.card));
+}
+
+#[test]
+fn sending_a_draft_left_on_another_conversation_moves_it_onto_its_cards() {
+    let mut peer = peer();
+    write(&mut peer.app, peer.card, "first prompt");
+    let mut replacement = peer.draft.clone();
+    replacement.id = TerminalId::new();
+    store(&mut peer, CardKind::Chat(replacement.clone()));
+
+    drop(send(&mut peer));
+
+    kept(&peer, "first prompt");
+    assert_eq!(draft_runtime(&peer.app, peer.card).session, replacement);
+}
+
+#[test]
+fn sending_a_draft_with_other_launch_options_adopts_its_cards() {
+    let mut peer = peer();
+    write(&mut peer.app, peer.card, "first prompt");
+    let mut changed = peer.draft.clone();
+    changed
+        .launch
+        .recipe
+        .environment
+        .insert("CLAUDE_CONFIG_DIR".into(), "/elsewhere".into());
+    store(&mut peer, CardKind::Chat(changed.clone()));
+
+    drop(send(&mut peer));
+
+    kept(&peer, "first prompt");
+    assert_eq!(draft_runtime(&peer.app, peer.card).session, changed);
+}
+
+#[test]
+fn sending_a_draft_another_window_started_attaches_it_with_its_message() {
+    let mut peer = peer();
+    write(&mut peer.app, peer.card, "first prompt");
+    let accepted = started(&peer.draft);
+    store(&mut peer, CardKind::Chat(accepted.clone()));
+    let view = &mut peer.app.workspace_model.views[0];
+    view.panes[0].kind = CardKind::Chat(accepted.clone());
+
+    drop(send(&mut peer));
+
+    assert!(peer.app.chat_start_matches(peer.card, &accepted));
+    assert_eq!(
+        peer.app.chat_ui.drafts.get(&peer.card).map(String::as_str),
+        Some("first prompt")
+    );
+    assert!(
+        peer.app.status.is_some(),
+        "the composer that held the reason is gone"
+    );
+}
+
+#[test]
+fn sending_a_draft_whose_pane_moves_says_so() {
+    let mut peer = peer();
+    write(&mut peer.app, peer.card, "first prompt");
+    peer.app.mark_pane_moving(peer.card);
+
+    drop(send(&mut peer));
+
+    kept(&peer, "first prompt");
+}
+
+#[test]
+fn sending_a_draft_under_its_file_chooser_says_so() {
+    let mut peer = peer();
+    write(&mut peer.app, peer.card, "first prompt");
+    let Some(CardRuntime::Chat(runtime)) = peer.app.cards.get_mut(&peer.card) else {
+        unreachable!()
+    };
+    let _chooser = runtime.begin_attachment_choice().unwrap();
+
+    drop(send(&mut peer));
+
+    kept(&peer, "first prompt");
+}
+
+#[test]
+fn sending_a_draft_whose_pane_holds_no_chat_says_so() {
+    let mut peer = peer();
+    write(&mut peer.app, peer.card, "first prompt");
+    store(&mut peer, CardKind::Work);
+
+    drop(send(&mut peer));
+
+    kept(&peer, "first prompt");
+}
+
+#[test]
+fn sending_a_draft_started_out_of_view_does_not_offer_another_send() {
+    let mut peer = peer();
+    write(&mut peer.app, peer.card, "first prompt");
+    let accepted = started(&peer.draft);
+    store(&mut peer, CardKind::Chat(accepted));
+
+    drop(send(&mut peer));
+
+    kept(&peer, "first prompt");
+    let note = draft_runtime(&peer.app, peer.card).composer_note.as_deref();
+    assert_eq!(note, Some(ALREADY_STARTED));
+}
+
+/// Sends the draft `peer` shows as its Send control does, through the window.
+fn send_through_window(peer: &mut Peer) {
+    let target = draft_runtime(&peer.app, peer.card).target;
+    drop(cosmic::Application::update(
+        &mut peer.app,
+        Message::ChatUi(Action::SubmitControl(target, PromptMode::Send)),
+    ));
+}
+
+#[test]
+fn a_menu_left_open_does_not_swallow_a_send() {
+    let mut peer = peer();
+    write(&mut peer.app, peer.card, "first prompt");
+    let _ = peer
+        .app
+        .open_chrome_popup(crate::app::chrome_ui::Popup::Device);
+    assert!(peer.app.chrome_ui.is_open());
+    // The composer's own gate answers once the menu lets the message by.
+    peer.app.mark_pane_moving(peer.card);
+
+    send_through_window(&mut peer);
+
+    assert!(!peer.app.chrome_ui.is_open());
+    kept(&peer, "first prompt");
+}
+
+#[test]
+fn a_send_while_an_update_is_prepared_says_so() {
+    let mut peer = peer();
+    write(&mut peer.app, peer.card, "first prompt");
+    peer.app.update_prepared = true;
+
+    send_through_window(&mut peer);
+
+    kept(&peer, "first prompt");
+}
+
+#[test]
+fn a_rename_left_open_does_not_swallow_a_send() {
+    let mut peer = peer();
+    write(&mut peer.app, peer.card, "first prompt");
+    let rename = crate::app::chrome_ui::Action::Rename(peer.card);
+    drop(cosmic::Application::update(
+        &mut peer.app,
+        Message::ChromeUi(rename),
+    ));
+    assert!(peer.app.chrome_ui.is_open());
+    peer.app.mark_pane_moving(peer.card);
+
+    send_through_window(&mut peer);
+
+    assert!(
+        peer.app.chrome_ui.is_open(),
+        "the rename keeps what it holds"
+    );
+    kept(&peer, "first prompt");
+}
+
+#[test]
+fn a_send_past_a_menu_reaches_the_start() {
+    let mut peer = peer();
+    write(&mut peer.app, peer.card, "first prompt");
+    let _ = peer
+        .app
+        .open_chrome_popup(crate::app::chrome_ui::Popup::Device);
+
+    send_through_window(&mut peer);
+
+    assert!(!peer.app.chrome_ui.is_open());
+    assert!(
+        peer.app.chat_start_pending(peer.card)
+            || draft_runtime(&peer.app, peer.card).error.is_some(),
+        "the Send reaches storage, which answers it"
+    );
+}
+
+#[test]
+fn a_send_under_a_dialog_says_so() {
+    let mut peer = peer();
+    write(&mut peer.app, peer.card, "first prompt");
+    peer.app.settings_reset_confirm = true;
+    assert!(peer.app.modal_is_open());
+
+    send_through_window(&mut peer);
+
+    kept(&peer, "first prompt");
+}
+
+#[test]
+fn a_moving_pane_keeps_its_cards_conversation_under_account_routing() {
+    let mut peer = peer();
+    write(&mut peer.app, peer.card, "first prompt");
+    let mut replacement = peer.draft.clone();
+    replacement.id = TerminalId::new();
+    store(&mut peer, CardKind::Chat(replacement.clone()));
+    peer.app.mark_pane_moving(peer.card);
+
+    drop(send(&mut peer));
+
+    kept(&peer, "first prompt");
+    let note = draft_runtime(&peer.app, peer.card).composer_note.as_deref();
+    assert_eq!(note, Some(PANE_MOVING));
+    assert!(matches!(
+        peer.app.card_state(peer.card).map(|state| &state.kind),
+        Some(CardKind::Chat(stored)) if stored == &replacement
+    ));
+}
+
+#[test]
+fn a_turned_away_send_says_its_message_was_kept_once_the_conversation_attaches() {
+    let mut peer = peer();
+    write(&mut peer.app, peer.card, "first prompt");
+    let accepted = started(&peer.draft);
+    store(&mut peer, CardKind::Chat(accepted.clone()));
+    drop(send(&mut peer));
+    assert!(peer.app.status.is_none());
+
+    // The shared view catches up later, as when a paste had held it back.
+    assert!(
+        peer.app
+            .release_draft_started_elsewhere(peer.card, &accepted)
+    );
+
+    assert!(peer.app.status.is_some());
 }

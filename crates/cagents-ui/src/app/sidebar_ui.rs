@@ -21,7 +21,12 @@ impl Cagents {
         // `SidebarAction`s that arrive right here, so refusing
         // everything while it is up would strand it with no way out - a
         // worse fault than the one this guard exists for.
-        if self.modal_is_open() && !answers_discard_confirmation(&action) {
+        // The pointer's coming and going is reported whatever is open, so a
+        // hold does not outlast the dialog.
+        if self.modal_is_open()
+            && !answers_discard_confirmation(&action)
+            && !matches!(action, SidebarAction::ListHover(_))
+        {
             return ControlFlow::Break(Task::none());
         }
         if matches!(
@@ -43,6 +48,12 @@ impl Cagents {
                 if self.source_control_is_bound(key)
         ) {
             self.device_source_activity(false);
+        }
+        if let SidebarAction::ListHover(over) = action {
+            let compact = self.projects_sidebar_mode() == SidebarMode::Compact;
+            self.sidebar_state
+                .hover_list(&self.sidebar_model, compact, over);
+            return ControlFlow::Break(Task::none());
         }
         // Folding takes the rows, and any keyboard focus on one, out
         // of the tree; ask the tree drawn now before it does.
@@ -280,7 +291,19 @@ impl Cagents {
             SidebarAction::RefreshProject {
                 project_id,
                 repository,
-            } => self.repository_load_task(repository, Some(project_id), false),
+            } => {
+                // The row says it is trying again until the read answers,
+                // and a device read that fails again then says why.
+                if let Some(project) = self
+                    .sidebar_model
+                    .projects
+                    .iter_mut()
+                    .find(|project| project.id == project_id)
+                {
+                    project.reloading = true;
+                }
+                self.repository_load_task(repository, Some(project_id), false)
+            }
             SidebarAction::CreatePullRequest {
                 project_id,
                 worktree,
@@ -379,10 +402,7 @@ impl Cagents {
             }
             SidebarAction::OpenSettings => self.open_utility_card(CardKind::Settings),
             SidebarAction::OpenAutomations => self.open_automations(),
-            SidebarAction::OpenWork => {
-                self.work_ui.show(false);
-                self.open_utility_card(CardKind::Work)
-            }
+            SidebarAction::OpenWork => self.open_work(false),
             // The handle clamps to its own rendered bounds, and the
             // settings file accepts a narrower range, so the width is
             // clamped again before it can reach a rejected save.
@@ -664,6 +684,7 @@ impl Cagents {
                 }
                 Self::source_control_history_task(self.history_ui.next_page_request(), key, self.sidebar_model.source_control.as_ref().and_then(|source| source.head_oid.as_deref()).and_then(|oid| crate::repository::Oid::parse_object(oid).ok()), page)
             }
+            SidebarAction::CloseControls => Task::none(),
             SidebarAction::ToggleControls => {
                 let target = if self.sidebar_state.controls_expanded() {
                     sidebar::search_focus_id()
@@ -717,6 +738,7 @@ impl Cagents {
             | SidebarAction::ToggleProject(_)
             | SidebarAction::ToggleWorktrees(_)
             | SidebarAction::ToggleInProgress
+            | SidebarAction::ListHover(_)
             => Task::none(),
             // The settings page edits the same default, so this goes
             // through its path: the page's draft, the save and the

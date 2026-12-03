@@ -8,7 +8,7 @@ import copy
 import hashlib
 import json
 import fcntl
-from contextlib import closing, contextmanager, redirect_stdout
+from contextlib import closing, contextmanager, nullcontext, redirect_stdout
 import os
 from pathlib import Path
 import sqlite3
@@ -24,7 +24,8 @@ import termios
 import threading
 import shutil
 import unittest
-from unittest.mock import patch
+from types import SimpleNamespace
+from unittest.mock import Mock, patch
 
 REPOSITORY = Path(__file__).resolve().parent.parent
 SCRIPT = REPOSITORY / "scripts/rehearse-update"
@@ -486,8 +487,23 @@ class Comparison(unittest.TestCase):
             {**identity,'event':'notification','method':'turn/completed','status':'interrupted','time':3}]
         self.assertTrue(records.confirmed_interruption(before,after,'agent'))
         self.assertFalse(any(row['regression'] for row in records.compare(before,after)))
+        # A yes to the review of an update that interrupts by default (#5589).
+        by_default = copy.deepcopy(after)
+        by_default['target'].update(working='',interrupt_consented=['named'])
+        self.assertTrue(records.confirmed_interruption(before,by_default,'agent'))
+        # A window card saved before Codex named its thread (#5607): the
+        # daemon's record of the chat names it.
+        unnamed = copy.deepcopy(before)
+        cards = unnamed['stores']['windows/main/sessions.sqlite3']['rows']['cards']
+        cards[1]['content'] = copy.deepcopy(cards[1]['content'])
+        cards[1]['content']['launch']['session_id'] = None
+        self.assertTrue(records.confirmed_interruption(unnamed,after,'agent'))
+        unnamed['agents']['agent']['agent']['session']['Chat']['launch']['session_id'] = None
+        self.assertFalse(records.confirmed_interruption(unnamed,after,'agent'))
         for name, mutate in {
             'enter':lambda a:a['target'].update(working=''),
+            'waited':lambda a:a['target'].update(working='',interrupt_consented=[]),
+            'another-agent':lambda a:a['target'].update(working='',interrupt_consented=['other']),
             'new-run':lambda a:a['agents']['agent'].update(run='other'),
             'no-receipt':lambda a:a['fixture_events'].pop(),
             'child-only':lambda a:a['fixture_events'][3].update(parent=False),
@@ -507,7 +523,7 @@ class Comparison(unittest.TestCase):
     def test_recovery_capture_keeps_raw_digest_and_requires_fresh_verifier(self):
         before, after = self.paused_replacement()
         evidence = after["recovery"]
-        with tempfile.TemporaryDirectory(prefix="rehearse-receipt-") as temporary:
+        with tempfile.TemporaryDirectory(prefix="rehearse-receipt-", dir="/var/tmp") as temporary:
             root = Path(temporary)
             state = root / "home/.local/share/cagents-install/.update"
             out = root / "records/after"
@@ -549,7 +565,7 @@ class Comparison(unittest.TestCase):
                 records.prepare_recovery(root, out)
 
     def test_recovery_evidence_rejects_public_oversized_and_linked_inputs(self):
-        with tempfile.TemporaryDirectory(prefix="rehearse-private-") as temporary:
+        with tempfile.TemporaryDirectory(prefix="rehearse-private-", dir="/var/tmp") as temporary:
             path = Path(temporary) / "receipt.json"
             path.write_text("{}")
             path.chmod(0o644)
@@ -593,7 +609,7 @@ class Comparison(unittest.TestCase):
                            "before was recorded without a desktop and after with one")
                 self.assertEqual(records.compare(before, after), [
                     {"kind": "evidence", "id": "desktop", "change": message, "regression": True}])
-        with tempfile.TemporaryDirectory(prefix="rehearse-old-snapshot-") as temporary:
+        with tempfile.TemporaryDirectory(prefix="rehearse-old-snapshot-", dir="/var/tmp") as temporary:
             path = Path(temporary) / "snapshot.json"
             path.write_text(records.dump(snapshot()))
             old = records.load_snapshot(path)
@@ -609,7 +625,7 @@ class Comparison(unittest.TestCase):
         return out
 
     def test_a_no_desktop_record_expects_no_windows_or_stores(self):
-        with tempfile.TemporaryDirectory(prefix="rehearse-no-desktop-") as temporary:
+        with tempfile.TemporaryDirectory(prefix="rehearse-no-desktop-", dir="/var/tmp") as temporary:
             root = Path(temporary)
             out = self.empty_record_directory(root)
             captured = records.record(root, out, None, desktop=False)
@@ -623,7 +639,7 @@ class Comparison(unittest.TestCase):
                 records.record(root, out, out / "windows.json", desktop=False)
 
     def test_a_desktop_record_still_reports_missing_windows_and_stores(self):
-        with tempfile.TemporaryDirectory(prefix="rehearse-desktop-") as temporary:
+        with tempfile.TemporaryDirectory(prefix="rehearse-desktop-", dir="/var/tmp") as temporary:
             root = Path(temporary)
             out = self.empty_record_directory(root)
             windows = out / "windows.json"
@@ -634,7 +650,7 @@ class Comparison(unittest.TestCase):
             self.assertIs(captured["desktop"], True)
 
     def test_a_no_desktop_record_still_reads_an_existing_store(self):
-        with tempfile.TemporaryDirectory(prefix="rehearse-no-desktop-store-") as temporary:
+        with tempfile.TemporaryDirectory(prefix="rehearse-no-desktop-store-", dir="/var/tmp") as temporary:
             root = Path(temporary)
             out = self.empty_record_directory(root)
             database = root / "home/.local/share/cagents/sessions.sqlite3"
@@ -651,7 +667,7 @@ class Comparison(unittest.TestCase):
 
     def test_a_no_desktop_record_still_reports_store_errors(self):
         for corrupt in (False, True):
-            with self.subTest(corrupt=corrupt), tempfile.TemporaryDirectory(prefix="rehearse-bad-store-") as temporary:
+            with self.subTest(corrupt=corrupt), tempfile.TemporaryDirectory(prefix="rehearse-bad-store-", dir="/var/tmp") as temporary:
                 root = Path(temporary)
                 out = self.empty_record_directory(root)
                 database = root / "home/.local/share/cagents/sessions.sqlite3"
@@ -667,7 +683,7 @@ class Comparison(unittest.TestCase):
                 self.assertEqual(captured["errors"], [message])
 
     def test_record_cli_refuses_windows_with_no_desktop(self):
-        with tempfile.TemporaryDirectory(prefix="rehearse-record-arguments-") as temporary:
+        with tempfile.TemporaryDirectory(prefix="rehearse-record-arguments-", dir="/var/tmp") as temporary:
             root = Path(temporary)
             command = [sys.executable, "-I", "-B", str(REPOSITORY / "scripts/rehearse_update_records.py"),
                        "record", str(root), str(root / "records/before"),
@@ -678,7 +694,7 @@ class Comparison(unittest.TestCase):
             self.assertFalse((root / "records/before").exists())
 
     def test_record_reads_old_cli_envelopes_and_main_window_database(self):
-        with tempfile.TemporaryDirectory(prefix="rehearse-old-") as temporary:
+        with tempfile.TemporaryDirectory(prefix="rehearse-old-", dir="/var/tmp") as temporary:
             root = Path(temporary)
             out = root / "records/before"
             out.mkdir(parents=True)
@@ -715,7 +731,7 @@ class Comparison(unittest.TestCase):
                   "running": [{"id": record["id"], "name": "codex-alpha", "state": "running", "run": "r"}]}
         captured = {}
         for shape, rows in listed.items():
-            with self.subTest(shape=shape), tempfile.TemporaryDirectory(prefix="rehearse-compact-") as temporary:
+            with self.subTest(shape=shape), tempfile.TemporaryDirectory(prefix="rehearse-compact-", dir="/var/tmp") as temporary:
                 root = Path(temporary)
                 out = root / "records/before"
                 out.mkdir(parents=True)
@@ -736,7 +752,7 @@ class Comparison(unittest.TestCase):
         self.assertEqual(captured["Running"]["agents"], captured["running"]["agents"])
         self.assertFalse([change for change in records.compare(captured["Running"], captured["running"])
                           if change["kind"] == "agents"])
-        with tempfile.TemporaryDirectory(prefix="rehearse-compact-") as temporary:
+        with tempfile.TemporaryDirectory(prefix="rehearse-compact-", dir="/var/tmp") as temporary:
             out = Path(temporary)
             (out / "agents.json").write_text(records.dump({"ok": True, "data": {"agents": listed["running"]}}))
             (out / "agents").mkdir()
@@ -749,7 +765,7 @@ class Comparison(unittest.TestCase):
             self.assertIn("no such agent", errors[0])
 
     def test_child_pid_file_tracks_identity_without_terminal_environment(self):
-        with tempfile.TemporaryDirectory(prefix="rehearse-process-") as temporary:
+        with tempfile.TemporaryDirectory(prefix="rehearse-process-", dir="/var/tmp") as temporary:
             root = Path(temporary)
             peer = subprocess.Popen(["sleep", "86400"], env={**os.environ, "HOME": str(root / "home")})
             try:
@@ -770,7 +786,7 @@ class Comparison(unittest.TestCase):
                 peer.wait()
 
     def test_process_executable_is_kernel_image_even_when_argv_claims_other_daemon(self):
-        with tempfile.TemporaryDirectory(prefix="rehearse-exe-") as temporary:
+        with tempfile.TemporaryDirectory(prefix="rehearse-exe-", dir="/var/tmp") as temporary:
             root = Path(temporary)
             sleep_image = str(Path(shutil.which("sleep")).resolve())
             peer = subprocess.Popen(["bash", "-c", 'exec -a /fake/old-version/bin/cagentsd sleep ' + HELPER_LIFETIME],
@@ -791,7 +807,7 @@ class Comparison(unittest.TestCase):
                 peer.wait(timeout=HANG_GUARD)
 
     def test_cli_accepts_record_directories_and_returns_failure(self):
-        with tempfile.TemporaryDirectory(prefix="rehearse-record-") as temporary:
+        with tempfile.TemporaryDirectory(prefix="rehearse-record-", dir="/var/tmp") as temporary:
             root = Path(temporary)
             for name in ("before", "after"):
                 (root / name).mkdir()
@@ -807,7 +823,7 @@ class Comparison(unittest.TestCase):
             self.assertIn("terminals terminal: disappeared", result.stdout)
 
     def test_database_capture_reads_wal_and_does_not_mutate_database(self):
-        with tempfile.TemporaryDirectory(prefix="rehearse-store-") as temporary:
+        with tempfile.TemporaryDirectory(prefix="rehearse-store-", dir="/var/tmp") as temporary:
             home = Path(temporary)
             path = home / ".local/share/cagents/windows/main/sessions.sqlite3"
             path.parent.mkdir(parents=True)
@@ -856,6 +872,171 @@ class ReopenedWindows(unittest.TestCase):
                                   ('launch', 'second'), ('wait', ['main','second'])])
 
 
+class BundledCeditor(unittest.TestCase):
+    def test_public_launcher_must_open_the_matched_editor_and_leave_its_daemon_serving(self):
+        spec = importlib.util.spec_from_file_location('bundled_ceditor_rehearsal',
+                                                     REPOSITORY/'scripts/rehearse_update_run.py')
+        scenario = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(scenario)
+        with tempfile.TemporaryDirectory(prefix='ru-ceditor-') as temporary:
+            root = Path(temporary).resolve()
+            (root/'.rehearse-update').write_text(f'{root}\n')
+            prefix = root/'home/.local/share/cagents-install'
+            bin_dir = prefix/'versions/new/bin'
+            bin_dir.mkdir(parents=True)
+            (prefix/'.cagents-install-root').write_text('cagents install root\n')
+            (prefix/'current').symlink_to('versions/new')
+            public = root/'home/.local/bin'
+            public.mkdir()
+            (public/'cagents').symlink_to(prefix/'current/bin/cagents')
+            (bin_dir/'cagents').touch()
+            (root/'records/after').mkdir(parents=True)
+            window = {'id': 3, 'pid': 30}
+            observation = {'window': window, 'painted': True, 'frame': '/private/editor.png'}
+
+            for failure in ('', 'stale editor version', 'stale editor process', 'unpainted window',
+                            'replaced daemon', 'wrong daemon image', 'wrong daemon version'):
+                with self.subTest(failure=failure or 'matched release'):
+                    rehearsal = scenario.Rehearsal(root, str(SCRIPT))
+                    status = {'data': {'running': True,
+                                       'daemon_version': 'old' if failure == 'wrong daemon version' else 'new'}}
+                    cli = 'cagents new\n'
+                    editor = 'ceditor old\n' if failure == 'stale editor version' else 'ceditor new\n'
+                    old_bin = prefix/'versions/old/bin'
+                    images = [
+                        (old_bin if failure == 'stale editor process' else bin_dir)/'ceditor',
+                        (old_bin if failure == 'wrong daemon image' else bin_dir)/'cagentsd',
+                    ]
+                    owners = [(40, 2), (41, 3) if failure == 'replaced daemon' else (40, 2)]
+                    observed = {**observation, 'painted': failure != 'unpainted window'}
+                    with patch.object(rehearsal, 'call', side_effect=[(0, cli), (0, editor), (0, ''), (0, '')]) as call, \
+                            patch.object(rehearsal, 'mapped', return_value={'ceditor': window}), \
+                            patch.object(rehearsal, 'observe_window', return_value=observed), \
+                            patch.object(rehearsal, 'cli', return_value=(0, status)), \
+                            patch.object(scenario, 'daemon_owner', side_effect=owners), \
+                            patch.object(Path, 'readlink', side_effect=images):
+                        if failure:
+                            with self.assertRaises(RuntimeError):
+                                rehearsal.verify_bundled_ceditor('new')
+                        else:
+                            rehearsal.verify_bundled_ceditor('new')
+                            self.assertEqual([entry.args for entry in call.call_args_list], [
+                                ('env', public/'cagents', '--version'), ('env', public/'ceditor', '--version'),
+                                ('ceditor', 'start-installed'), ('shot', 'after-ceditor',
+                                                                '--frame', observation['frame']),
+                            ])
+            evidence = json.loads((root/'records/after/bundled-ceditor.json').read_text())
+            self.assertEqual(evidence['ceditor_executable'], str(bin_dir/'ceditor'))
+            self.assertEqual(evidence['daemon_executable'], str(bin_dir/'cagentsd'))
+            self.assertEqual(evidence['window'], observation)
+
+
+class SeedEvidence(unittest.TestCase):
+    def test_ended_provider_requires_exact_exit_and_preserved_agent(self):
+        import rehearse_update_run as scenario
+
+        before = {'agent':'a','id':'chat','run':'run','state':'idle','run_state':'succeeded'}
+        exited = {**before,'state':'exited'}
+        owner = {'agent':{'id':'a','name':'codex-ended','session':{'Chat':{'id':'chat'}}},
+                 'run':{'id':'run','state':'Succeeded'}}
+        for label, rows, code, status, live, passed in (
+            ('absent', [], 0, owner, False, True),
+            ('exited', [exited], 0, owner, False, True),
+            ('failed inventory', [], 1, owner, False, False),
+            ('malformed inventory', None, 0, owner, False, False),
+            ('session without identity', [{}], 0, owner, False, False),
+            ('duplicate session identities', [exited,exited], 0, owner, False, False),
+            ('still idle', [before], 0, owner, False, False),
+            ('provider still live', [], 0, owner, True, False),
+            ('replaced chat', [{**exited,'id':'other'}], 0, owner, False, False),
+            ('replaced run', [], 0, {**owner,'run':{'id':'other','state':'Succeeded'}}, False, False),
+        ):
+            with self.subTest(label=label), tempfile.TemporaryDirectory(prefix='ru-ended-',dir='/var/tmp') as directory:
+                root = Path(directory)
+                registry = root/'rt/cagents/native-holders'
+                registry.mkdir(parents=True)
+                (registry/'chat.json').write_text(json.dumps({
+                    'terminal':'chat','holder':{'pid':200,'start':20},'root':{'pid':300,'start':30},
+                }))
+                rehearsal = scenario.Rehearsal(root,SCRIPT)
+                killed = False
+                def kill(*_args):
+                    nonlocal killed
+                    killed = True
+                def identity(pid):
+                    return (pid,pid//10) if not killed or live else None
+                def cli(*args, **_kwargs):
+                    if args==('--no-start','sessions','--all'):
+                        return (code if killed else 0), {'data':{'sessions':rows if killed else [before]}}
+                    self.assertEqual(args,('--no-start','agent','status','a'))
+                    return 0, {'data':status}
+                ticks = iter(range(200))
+                with patch.object(rehearsal,'cli',side_effect=cli), \
+                        patch.object(Path,'read_bytes',return_value=f'HOME={root}/home\0'.encode()), \
+                        patch.object(scenario,'process_identity',side_effect=identity), \
+                        patch.object(scenario.os,'getpgid',return_value=300), \
+                        patch.object(scenario.os,'killpg') as kill_group, \
+                        patch.object(scenario.os,'kill',side_effect=kill) as kill_holder, \
+                        patch.object(scenario.time,'monotonic',side_effect=lambda:next(ticks)), \
+                        patch.object(scenario.time,'sleep'):
+                    evidence = rehearsal.end_provider('codex-ended','a')
+                kill_group.assert_called_once_with(300,signal.SIGKILL)
+                kill_holder.assert_called_once_with(200,signal.SIGKILL)
+                self.assertEqual(evidence['exit']==0,passed)
+                self.assertEqual(not rehearsal.errors,passed)
+                if passed:
+                    self.assertEqual(evidence['after'],rows[0] if rows else None)
+                    self.assertEqual(evidence['killed_identities'],[(200,20),(300,30)])
+
+    def test_seed_accepts_the_prompt_derived_title_and_preserves_the_exact_chat(self):
+        import argparse
+        import rehearse_update_run as scenario
+
+        parser = argparse.ArgumentParser()
+        scenario.seed_options(parser)
+        args = parser.parse_args(['--untitled','1','--no-console','--no-child','--ended-provider'])
+        with tempfile.TemporaryDirectory(prefix='ru-seed-',dir='/var/tmp') as directory:
+            root = Path(directory)
+            rehearsal = scenario.Rehearsal(root,SCRIPT)
+            agents = {'chat-alpha':'claude','codex-alpha':'codex','codex-ended':'ended',
+                      'Untitled conversation 1':'untitled'}
+            initial = {'id':'untitled-chat','agent':'untitled','channel':'channel',
+                       'title':'Untitled conversation 1','state':'working','run_state':'running'}
+            renamed = {**initial,'title':'Provider title'}
+            sessions = [renamed, *({'id':f'{name}-chat','agent':name} for name in ('claude','codex','ended'))]
+            listed = [{'id':agent,'name':name,'state':'succeeded'} for name,agent in agents.items()]
+            untitled_observations = []
+            def cli(*argv, **_kwargs):
+                if argv[:2]==('agent','spawn'):
+                    name = argv[argv.index('--name')+1] if '--name' in argv else argv[-1]
+                    return 0, {'data':{'agent':{'id':agents[name]}}}
+                if argv[:2]==('channel','spawn'):
+                    return 0, {'data':{'channel':{'id':'channel'}}}
+                if argv==('--no-start','sessions','--all'):
+                    untitled_observations.append(initial)
+                    return 0, {'data':{'sessions':[initial]}}
+                if argv==('sessions','--all'):
+                    return 0, {'data':{'sessions':sessions}}
+                return 0, {'data':{argv[0]+'s':[]}}
+            def agent_record(agent_id, **_kwargs):
+                return {'agent':{'id':agent_id,'session':{'Chat':{'id':f'{agent_id}-chat'}}}}
+            def end_provider(name, agent_id):
+                self.assertEqual((name,agent_id),('codex-ended','ended'))
+                self.assertEqual(untitled_observations,[initial])
+                return {'state':'ended-provider','exit':0}
+            with patch.object(rehearsal,'require_fixture_state'), \
+                    patch.object(rehearsal,'cli',side_effect=cli), \
+                    patch.object(rehearsal,'listed_agents',return_value=listed), \
+                    patch.object(rehearsal,'agent_record',side_effect=agent_record), \
+                    patch.object(rehearsal,'end_provider',side_effect=end_provider), \
+                    patch.object(scenario.time,'sleep'), redirect_stdout(io.StringIO()):
+                self.assertFalse(rehearsal.seed(args))
+            seeds = json.loads((root/'seeds.json').read_text())
+            evidence = next(row for row in seeds['items'] if row['state']=='untitled-chat-1')
+            self.assertEqual(evidence['seeded_chat'],initial)
+            self.assertEqual(evidence['verified_chats'],[renamed])
+
+
 class ScaleSeed(unittest.TestCase):
     def module(self):
         spec = importlib.util.spec_from_file_location('rehearsal_scale', REPOSITORY/'scripts/rehearse_update_run.py')
@@ -882,8 +1063,9 @@ class ScaleSeed(unittest.TestCase):
 
     def scale_seed(self, row):
         scenario = self.module()
-        with tempfile.TemporaryDirectory(prefix='ru-scale-') as temporary:
+        with tempfile.TemporaryDirectory(prefix='ru-scale-', dir="/var/tmp") as temporary:
             root = Path(temporary)
+            (root / ".cagents-fixture-root").touch()
             claude = root/'home/.claude'
             claude.mkdir(parents=True)
             original = json.dumps({'pause': 6}, sort_keys=True)+'\n'
@@ -924,6 +1106,333 @@ class ScaleSeed(unittest.TestCase):
             self.assertFalse((claude/'fixture-first-turn-seconds').exists())
             self.assertEqual((root/'codex-fixture.json').read_text(), original)
             self.assertEqual(json.loads((root/'scale-seed.json').read_text())['codex'], 2)
+
+
+class QueuedWork(unittest.TestCase):
+    """Work queued behind a running turn, measured from the fake's own records."""
+    NEW = "0.2.6+local.bbbbbbbbb"
+    OLD = "0.2.6+local.aaaaaaaaa"
+
+    def setUp(self):
+        import rehearse_update_queued as queued
+        self.queued = queued
+
+    def daemon(self, version):
+        return [{"pid": 7, "executable": "/usr/bin/bash"},
+                {"pid": 5, "executable": f"/r/home/.local/share/cagents-install/versions/{version}/bin/cagentsd"}]
+
+    def work(self, *kinds):
+        return {"agent": "chat-alpha", "agent_id": "agent", "items": [
+            {"kind": kind, "token": f"T{index}", "run": f"run-{index}"} for index, kind in enumerate(kinds)]}
+
+    def turn(self, at, token, version, *, pid=40, turn=2, event="started"):
+        return {"event": event, "time": at, "pid": pid, "turn": turn, "session": "s",
+                "ancestors": self.daemon(version), "prompts": [f"Queued prompt: {token}"] if token else []}
+
+    PHASES = [{"time": 0, "phase": "AwaitingConfirmation"}, {"time": 10, "phase": "WaitingForIdle"},
+              {"time": 20, "phase": "ClosingWindows"}, {"time": 40, "phase": "Complete"}]
+
+    def test_only_a_report_of_loss_counts_as_lost(self):
+        lost = self.queued.LOST
+        for line in ("2 prompts were lost", "Not sent: Earlier message: x", "UNVERIFIED_BEHIND chat"):
+            self.assertTrue(lost.search(line), line)
+        for line in ("It was kept running; nothing was lost. Run `cagents daemon status`, then retry.",
+                     "Nothing is lost", "no work was lost", "closed 3 conversations"):
+            self.assertFalse(self.queued.reports_loss(line), line)
+        self.assertTrue(self.queued.reports_loss("nothing was lost, but 2 prompts were lost"))
+
+    def assess(self, work, turns, phases=PHASES, **options):
+        counts = {item["token"]: sum(item["token"] in p for row in turns if row["event"] == "started"
+                                     for p in row["prompts"]) for item in work["items"]}
+        outcomes = {item["run"]: "succeeded" for item in work["items"]}
+        return self.queued.assess(work, turns, counts, phases, new_version=self.NEW,
+                                  outcomes=outcomes, **options)
+
+    def test_the_message_goes_after_the_first_prompt(self):
+        self.assertEqual(self.queued.queue_order(3), [("prompt", 1), ("message", 1), ("prompt", 2), ("prompt", 3)])
+        self.assertEqual(self.queued.queue_order(0), [("message", 1)])
+
+    def test_run_ids_come_from_an_agent_send_or_a_message_handed_as_a_run(self):
+        self.assertEqual(self.queued.run_id({"data": {"run": {"id": "r1"}, "start": {"Queued": {"behind": "r0"}}}}), "r1")
+        self.assertEqual(self.queued.run_id({"data": {"agent": {"Run": {"agent": "a", "run": "r2", "start": {}}}}}), "r2")
+        self.assertIsNone(self.queued.run_id({"data": {"agent": {"Waiting": {"agent": "a", "behind": None}}}}))
+
+    def test_work_delivered_once_in_order_on_new_passes(self):
+        work = self.work("prompt", "message", "prompt")
+        turns = [self.turn(30 + n, f"T{n}", self.NEW, turn=n + 2) for n in range(3)]
+        result, errors = self.assess(work, turns)
+        self.assertEqual(errors, [])
+        self.assertTrue(result["in_order"])
+        self.assertEqual((result["on_new"], result["before_confirmation"], result["drain_seconds"]), (3, 0, 10))
+
+    def test_prompts_one_turn_takes_together_keep_their_order(self):
+        # Tokens sorted as text would put T10 before T9.
+        work = {"agent": "chat-alpha", "agent_id": "agent", "items": [
+            {"kind": "prompt", "token": token, "run": f"run-{token}"} for token in ("T9", "T10")]}
+        turn = self.turn(30, None, self.NEW)
+        turn["prompts"] = ["Queued prompt: T9", "Queued prompt: T10"]
+        result, errors = self.assess(work, [turn])
+        self.assertEqual(errors, [])
+        self.assertTrue(result["in_order"])
+        turn["prompts"].reverse()
+        result, errors = self.assess(work, [turn])
+        self.assertFalse(result["in_order"])
+
+    def test_a_duplicate_a_missing_item_or_a_reordering_fails(self):
+        work = self.work("prompt", "message", "prompt")
+        turns = [self.turn(30, "T1", self.NEW), self.turn(31, "T0", self.NEW), self.turn(32, "T0", self.NEW)]
+        _, errors = self.assess(work, turns)
+        text = "\n".join(errors)
+        self.assertIn("T0 (prompt) started 2 times", text)
+        self.assertIn("T2 (prompt) never reached the provider", text)
+        self.assertIn("appears in 2 transcript prompts", text)
+        work = self.work("prompt", "message")
+        _, errors = self.assess(work, [self.turn(30, "T1", self.NEW), self.turn(31, "T0", self.NEW)])
+        self.assertTrue(any("out of order" in error for error in errors), errors)
+
+    def test_work_started_on_old_after_confirmation_or_a_failed_run_fails(self):
+        work = self.work("prompt")
+        _, errors = self.assess(work, [self.turn(12, "T0", self.OLD)])
+        self.assertTrue(any(f"on {self.OLD}, not on NEW" in error for error in errors), errors)
+        # Before confirmation, OLD may take queued work as usual.
+        _, errors = self.assess(work, [self.turn(5, "T0", self.OLD)])
+        self.assertEqual(errors, [])
+        turns = [self.turn(30, "T0", self.NEW)]
+        counts = {"T0": 1}
+        _, errors = self.queued.assess(work, turns, counts, self.PHASES, new_version=self.NEW,
+                                       outcomes={"run-0": "cancelled"})
+        self.assertIn("ended cancelled, not succeeded", errors[0])
+
+    def owners(self, old_until):
+        old = f"/r/home/.local/share/cagents-install/versions/{self.OLD}/bin/cagentsd"
+        new = f"/r/home/.local/share/cagents-install/versions/{self.NEW}/bin/cagentsd"
+        return [{"pid": 5, "start_ticks": 1, "executable": old, "first_seen": 0, "last_seen": old_until},
+                {"pid": None, "start_ticks": None, "executable": None, "first_seen": old_until + .02,
+                 "last_seen": old_until + .03},
+                {"pid": 8, "start_ticks": 2, "executable": new, "first_seen": old_until + .05, "last_seen": 60}]
+
+    def test_a_carried_provider_counts_as_new_only_once_the_old_daemon_is_gone(self):
+        # A retained Claude actor keeps OLD's holder above the provider.
+        work = self.work("prompt", "message")
+        turns = [self.turn(30, "T0", self.OLD), self.turn(31, "T1", self.OLD)]
+        result, errors = self.assess(work, turns, owners=self.owners(25))
+        self.assertEqual(errors, [])
+        self.assertEqual([(row["served_by"], row["carried"]) for row in result["items"]],
+                         [("NEW", True), ("NEW", True)])
+        self.assertEqual(result["on_new"], 2)
+        # Started after confirmation while OLD still held the lock: not held.
+        result, errors = self.assess(work, turns, owners=self.owners(30.5))
+        self.assertEqual(len(errors), 1, errors)
+        self.assertIn("T0 started after the update was confirmed while the old daemon still held", errors[0])
+        # A record that never saw OLD, or NEW after it, cannot place anything.
+        _, errors = self.assess(work, turns, owners=self.owners(25)[1:])
+        self.assertIn("old daemon was never seen holding the daemon lock", "\n".join(errors))
+        _, errors = self.assess(work, turns, owners=self.owners(25)[:2])
+        self.assertIn("was never seen holding the daemon lock after OLD", "\n".join(errors))
+        # Between OLD's last sighting and NEW's first, nobody is known to serve.
+        result, errors = self.assess(work, [self.turn(25.04, "T0", self.OLD), self.turn(31, "T1", self.OLD)],
+                                     owners=self.owners(25))
+        self.assertEqual(result["items"][0]["served_by"], "handover")
+        self.assertIn("while no daemon was seen holding the daemon lock", "\n".join(errors))
+
+    def test_a_confirmation_in_advance_still_counts(self):
+        # --yes: the job goes straight to WaitingForIdle.
+        phases = [{"time": 0, "phase": "Verifying"}, *self.PHASES[1:]]
+        self.assertEqual(self.queued.phase_times(phases), (10, 20))
+
+    def test_the_turn_queued_behind_must_end_by_itself(self):
+        work = {**self.work("prompt"), "original_run": "first"}
+        turns = [self.turn(2, None, self.OLD, turn=1), self.turn(12, None, self.OLD, turn=1, event="interrupted"),
+                 self.turn(30, "T0", self.NEW)]
+        _, errors = self.assess(work, turns, original_outcome="Cancelled")
+        text = "\n".join(errors)
+        self.assertIn("logged 1 interrupted turn", text)
+        self.assertIn("first, ended Cancelled, not succeeded", text)
+        _, errors = self.assess(work, turns[2:], original_outcome="Succeeded")
+        self.assertEqual(errors, [])
+
+    def codex(self, turn, started, completed=None, *, parent=True):
+        events = [{"event": "notification", "method": "turn/started", "time": started, "turn_id": turn,
+                   "parent": parent}]
+        if completed is not None:
+            events.append({"event": "notification", "method": "turn/completed", "time": completed,
+                           "turn_id": turn, "parent": parent})
+        return events
+
+    def test_the_drain_lasts_only_as_long_as_the_codex_turn_it_waits_for(self):
+        work = self.work("prompt")
+        slow = [*self.PHASES[:2], {"time": 60, "phase": "ClosingWindows"}]
+        turns = [self.turn(70, "T0", self.NEW)]
+        # A Claude turn, however long, is carried, not waited for.
+        _, errors = self.assess(work, turns, slow, turn_seconds=60, wait_for_idle=True)
+        self.assertTrue(any("drained for 50s" in error for error in errors), errors)
+        # A turn that ended before confirmation, or a child's, is not waited for either.
+        events = [*self.codex("early", 1, 5), *self.codex("child", 5, 58, parent=False)]
+        _, errors = self.assess(work, turns, slow, turn_seconds=20, wait_for_idle=True, codex_events=events)
+        self.assertTrue(any("drained for 50s" in error for error in errors), errors)
+        events += self.codex("parent", 5, 50)
+        result, errors = self.assess(work, turns, slow, turn_seconds=20, wait_for_idle=True, codex_events=events)
+        self.assertEqual(errors, [])
+        self.assertEqual(result["drain_limit_seconds"], 55)
+        self.assertEqual(result["codex_running_at_confirmation"], [{"turn": "parent", "remaining_seconds": 40}])
+        _, errors = self.assess(work, turns, slow, turn_seconds=20, wait_for_idle=True,
+                                codex_events=self.codex("parent", 5, 20))
+        self.assertTrue(any("drained for 50s" in error for error in errors), errors)
+        _, errors = self.assess(work, turns, slow, turn_seconds=20, wait_for_idle=True,
+                                codex_events=self.codex("parent", 5))
+        self.assertIn("never completed", "\n".join(errors))
+        # Only a prompt sent during the drain on NEW leaves the case invalid.
+        work = self.work("prompt", "held")
+        turns = [self.turn(5, "T0", self.OLD), self.turn(70, "T1", self.NEW)]
+        _, errors = self.assess(work, turns, slow, turn_seconds=20, wait_for_idle=True, codex_events=events)
+        self.assertTrue(any("case-invalid" in error for error in errors), errors)
+
+    def test_a_lock_holder_of_unknown_executable_is_not_old(self):
+        owners = [*self.owners(25)[:2],
+                  {"pid": 8, "start_ticks": 2, "executable": None, "first_seen": 25.05, "last_seen": 60}]
+        self.assertEqual(self.queued.handover(owners, self.NEW)[0], 25)
+
+    def test_a_confirmation_counts_only_after_the_job_began(self):
+        self.assertEqual(self.queued.phase_times([{"time": 0, "phase": "Complete"}, *self.PHASES]), (10, 20))
+
+    def test_the_review_names_the_interruptions_a_yes_consents_to(self):
+        from rehearse_update_run import interruptions_consented
+        review = (
+            "  Keep running (8)        4 terminals, 4 agents; work continues\n"
+            "    console-alpha · Seeded console · alpha: keeps working\n"
+            "  Interrupted and resumed (1)   stop their current turn, then restart on the same conversation\n"
+            "    codex-alpha · Offline Codex rehearsal · Codex rehearsal · alpha: its current turn stops\n"
+            "Update now? [Y/n] \n")
+        self.assertEqual(list(interruptions_consented(review + "[rehearsal prompt='Update now? [Y/n]' answer='yes']\n")),
+                         ["codex-alpha"])
+        self.assertEqual(list(interruptions_consented(review + "[rehearsal prompt='Update now? [Y/n]' answer='n']\n")), [])
+        self.assertEqual(list(interruptions_consented(review)), [])
+        self.assertEqual(list(interruptions_consented(review, approved=True)), ["codex-alpha"])
+        # Enter confirms as yes does; the stop list's [y/N] is not this question.
+        self.assertEqual(list(interruptions_consented(review + "[rehearsal prompt='Update now? [Y/n]' answer='']\n")),
+                         ["codex-alpha"])
+        self.assertEqual(list(interruptions_consented(review + "[rehearsal prompt='Stop them? [y/N]' answer='y']\n")), [])
+        # The PTY's line endings are not part of the label.
+        self.assertEqual(list(interruptions_consented(
+            review.replace("\n", "\r\n") + "[rehearsal prompt='Update now? [Y/n]' answer='y']\r\n")), ["codex-alpha"])
+        # A review that changes while open is shown again as only its changes.
+        changed = ("Update review changed:\n"
+                   "  codex-alpha · Offline Codex rehearsal · alpha: finishing its turn; the update waits\n"
+                   "  codex-beta · Second Codex · alpha: its current turn will be interrupted\n"
+                   "Update now? [Y/n] \n[rehearsal prompt='Update now? [Y/n]' answer='yes']\n")
+        self.assertEqual(list(interruptions_consented(review + changed)), ["codex-beta"])
+        # The first yes was refused for the change, so only the second stands.
+        refused = review + "[rehearsal prompt='Update now? [Y/n]' answer='yes']\n" + changed
+        self.assertEqual(list(interruptions_consented(refused)), ["codex-beta"])
+        # A later review starts afresh; what an earlier yes consented to stays consented.
+        again = ("Update cagents 0.2.7 -> 0.2.8\n"
+                 "  Keep running (1)        1 agent; work continues\n"
+                 "    codex-alpha · Offline Codex rehearsal · alpha: keeps working\n"
+                 "Update now? [Y/n] \n[rehearsal prompt='Update now? [Y/n]' answer='yes']\n")
+        self.assertEqual(list(interruptions_consented(
+            review + "[rehearsal prompt='Update now? [Y/n]' answer='yes']\n" + again)), ["codex-alpha"])
+        self.assertEqual(list(interruptions_consented("Update cagents 0.2.7 -> 0.2.8\n" + review + "x\n" + again)), [])
+
+    def test_a_held_send_starts_no_daemon_and_a_fenced_one_leaves_the_case_invalid(self):
+        class Rehearsal:
+            def __init__(self, root, code, response):
+                self.root, self.errors, self.calls, self.reply = root, [], [], (code, response)
+
+            def cli(self, *args, check=True, timeout=90):
+                self.calls.append(args)
+                return self.reply
+
+        accepted = {"data": {"run": {"id": "r1"}, "start": {"Queued": {"behind": "r0"}}}}
+        fenced = {"ok": False, "error": {"message": "An update is in progress. Try sending the prompt again when it finishes."}}
+        with tempfile.TemporaryDirectory(prefix="ru-held-", dir="/var/tmp") as temporary:
+            work = {"agent": "chat-alpha", "nonce": "n", "items": []}
+            rehearsal = Rehearsal(Path(temporary), 0, accepted)
+            item = self.queued.send_item(rehearsal, work, "prompt", 1, held=True)
+            self.assertEqual(rehearsal.calls[0][:3], ("--no-start", "agent", "send"))
+            self.assertEqual((item["kind"], item["run"], rehearsal.errors), ("held", "r1", []))
+            self.queued.send_item(rehearsal, work, "prompt", 2)
+            self.assertEqual(rehearsal.calls[1][:2], ("agent", "send"))
+            rehearsal = Rehearsal(Path(temporary), 1, fenced)
+            self.queued.send_item(rehearsal, work, "prompt", 3, held=True)
+            self.assertIn("case-invalid", "\n".join(rehearsal.errors))
+            rehearsal = Rehearsal(Path(temporary), 1, fenced)
+            self.queued.send_item(rehearsal, work, "prompt", 4)
+            self.assertIn("exited 1", "\n".join(rehearsal.errors))
+            rehearsal = Rehearsal(Path(temporary), 0, {"data": {}})
+            self.queued.send_item(rehearsal, work, "message", 1)
+            self.assertIn("accepted without a run", "\n".join(rehearsal.errors))
+
+    def test_the_queue_leaves_room_for_the_message_and_the_held_prompt(self):
+        import rehearse_update_run as scenario
+        base = ['script', '/var/tmp/unused', str(SCRIPT), 'run', '--old-dir', 'old', '--old-version', 'old', '--old-installer', 'old/install.sh',
+                '--new-dir', 'new', '--new-version', 'new', '--new-installer', 'new/install.sh', '--turn-seconds', '30']
+        for flags, message in ((['--queue-behind', '8'], 'at most 7'),
+                               (['--queue-behind', '7', '--send-while-draining'], 'at most 6'),
+                               (['--queue-behind', '3', '--fail-new-daemon'], 'cannot be combined'),
+                               (['--queue-behind', '3', '--expect-refusal', 'interrupt'], 'cannot be combined')):
+            with self.subTest(flags=flags), patch.object(sys, 'argv', base + flags), \
+                    patch('sys.stderr', new=io.StringIO()) as stderr:
+                with self.assertRaises(SystemExit) as error:
+                    scenario.main()
+                self.assertEqual(error.exception.code, 2)
+                self.assertIn(message, stderr.getvalue())
+
+    def test_wait_for_idle_must_leave_work_for_new_and_drain_within_one_turn(self):
+        work = self.work("prompt", "prompt", "held")
+        running = [self.turn(2, None, self.OLD, pid=9, turn=1),
+                   self.turn(18, None, self.OLD, pid=9, turn=1, event="succeeded")]
+        turns = running + [self.turn(30, "T0", self.NEW), self.turn(31, "T1", self.NEW), self.turn(32, "T2", self.NEW)]
+        result, errors = self.assess(work, turns, turn_seconds=20, wait_for_idle=True)
+        self.assertEqual(errors, [])
+        self.assertEqual(result["running_at_confirmation"],
+                         [{"session": "s", "turn": 1, "pid": 9, "ended": "succeeded", "remaining_seconds": 8}])
+        # A drain past one turn and the update's own work fails.
+        slow = [*self.PHASES[:2], {"time": 50, "phase": "ClosingWindows"}]
+        _, errors = self.assess(work, turns, slow, turn_seconds=20, wait_for_idle=True)
+        self.assertTrue(any("drained for 40s" in error for error in errors), errors)
+        # Everything but the prompt sent during the drain ran before it.
+        early = running + [self.turn(3, "T0", self.OLD), self.turn(5, "T1", self.OLD), self.turn(30, "T2", self.NEW)]
+        _, errors = self.assess(work, early, turn_seconds=20, wait_for_idle=True)
+        self.assertTrue(any("case-invalid" in error for error in errors), errors)
+
+    def test_transcripts_must_stay_unchanged_prefixes(self):
+        with tempfile.TemporaryDirectory(prefix="ru-transcripts-", dir="/var/tmp") as temporary:
+            root = Path(temporary)
+            base = root / "home/.claude/projects/p"
+            base.mkdir(parents=True)
+            (base / "kept.jsonl").write_text("a\n")
+            (base / "rewritten.jsonl").write_text("b\n")
+            (base / "removed.jsonl").write_text("c\n")
+            before = self.queued.snapshot_transcripts(root, root / "before.json")
+            (base / "kept.jsonl").write_text("a\nmore\n")
+            (base / "rewritten.jsonl").write_text("B\n")
+            (base / "removed.jsonl").unlink()
+            rows, errors = self.queued.verify_transcripts(root, before, root / "after.json")
+            self.assertTrue(rows["p/kept.jsonl"]["prefix_intact"])
+            self.assertEqual(sorted(errors), ["transcript p/removed.jsonl disappeared after the update",
+                                              "transcript p/rewritten.jsonl changed what it held before the update"])
+
+    def test_comparison_accepts_an_agent_going_on_to_its_queued_runs_only(self):
+        before, after = snapshot(), snapshot()
+        before["agents"]["agent"]["run"] = "original"
+        after["agents"]["agent"]["run"] = "run-1"
+        after["queued_work"] = {"agent_id": "agent", "items": [{"run": "run-1"}]}
+        changes = [c for c in records.compare(before, after) if c["kind"] == "agents" and c["change"] == "run"]
+        self.assertEqual([(c["regression"], c.get("disposition")) for c in changes],
+                         [(False, "queued work the agent took")])
+        after["agents"]["agent"]["run"] = "elsewhere"
+        changes = [c for c in records.compare(before, after) if c["kind"] == "agents" and c["change"] == "run"]
+        self.assertTrue(changes[0]["regression"])
+
+    def test_queue_options_reach_the_seed_command(self):
+        import argparse
+        spec = importlib.util.spec_from_file_location('rehearsal_queue', REPOSITORY/'scripts/rehearse_update_run.py')
+        scenario = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(scenario)
+        parser = argparse.ArgumentParser()
+        scenario.seed_options(parser)
+        args = parser.parse_args(['--queue-behind', '3', '--turn-seconds', '20'])
+        self.assertEqual(parser.parse_args(scenario.seed_flags(args)), args)
 
 
 class AgentRecords(unittest.TestCase):
@@ -973,9 +1482,59 @@ class ChatViews(unittest.TestCase):
         with self.assertRaisesRegex(RuntimeError,'no unique sidebar reference'):
             scenario.sidebar_channel_ref(observation,'Codex rehearsal')
 
+    def test_channel_navigation_reobserves_after_a_row_moves_under_the_click(self):
+        scenario = self.module()
+        with tempfile.TemporaryDirectory(prefix='ru-sidebar-',dir='/var/tmp') as directory:
+            root = Path(directory)
+            database = scenario.window_store(root,'main')
+            database.parent.mkdir(parents=True)
+            key = 'workspace:workspace:navigation:active_thread'
+            with closing(sqlite3.connect(database)) as db, db:
+                db.executescript('CREATE TABLE workspaces(workspace_id TEXT,focused_card_id TEXT);'
+                                 'CREATE TABLE cards(card_id TEXT,workspace_id TEXT,existence_json TEXT);'
+                                 'CREATE TABLE metadata(key TEXT,value TEXT);')
+                db.execute('INSERT INTO workspaces VALUES (?,?)', ('workspace','console-card'))
+                db.execute('INSERT INTO cards VALUES (?,?,?)', ('claude-card','workspace','"open"'))
+                db.execute('INSERT INTO metadata VALUES (?,?)', (key,'"console-channel"'))
+            rehearsal = scenario.Rehearsal(root,SCRIPT)
+            window = {'id':2,'focused':True}
+            title = 'Release Details: rollout'
+            observations = iter([{'window':window,'runs':[{'ref':ref,'text':title,'x':33,'y':y}]}
+                                 for ref,y in [('expired',198),('before-shift',198),('after-shift',230)]])
+            clicks = []
+            now = 0
+            def call(*arguments, **_kwargs):
+                nonlocal now
+                if arguments==('drive','--json','observe'):
+                    return 0,json.dumps(next(observations))
+                if arguments==('drive','--json','observe','--no-text'):
+                    if clicks[-1]=='after-shift':
+                        # This observation finishes after the deadline, but
+                        # the final read still sees the correct saved card.
+                        now += 20
+                        with closing(sqlite3.connect(database)) as db, db:
+                            db.execute('UPDATE workspaces SET focused_card_id=?', ('claude-card',))
+                            db.execute('UPDATE metadata SET value=? WHERE key=?', ('"claude-channel"',key))
+                    else:
+                        now += 1
+                    return 0,json.dumps({'window':window})
+                if arguments[:2]==('drive','click'):
+                    reference = arguments[3]
+                    clicks.append(reference)
+                    if reference=='expired':
+                        return 1,"no such reference 'expired'; re-run observe"
+                    # The before-shift click leaves the console selected.
+                return 0,''
+            with patch.object(rehearsal,'call',side_effect=call), \
+                    patch.object(scenario.time,'monotonic',side_effect=lambda:now), \
+                    patch.object(scenario.time,'sleep',side_effect=AssertionError('navigation slept')):
+                self.assertTrue(rehearsal.focus_seeded_card('main',window,title,'claude-card','claude-channel'))
+            self.assertEqual(clicks,['expired','before-shift','after-shift'])
+            self.assertFalse(scenario.focused_card_in_channel(root,'main','claude-card','console-channel'))
+
     def test_paused_capture_requires_connected_history_and_only_clicks_reconnect(self):
         scenario = self.module()
-        with tempfile.TemporaryDirectory(prefix='ru-history-') as directory:
+        with tempfile.TemporaryDirectory(prefix='ru-history-', dir="/var/tmp") as directory:
             root = Path(directory)
             (root/'logs').mkdir()
             rehearsal = scenario.Rehearsal(root,str(SCRIPT))
@@ -1004,7 +1563,7 @@ class ChatViews(unittest.TestCase):
 
     def test_expected_refusal_requires_bound_old_processes_install_and_inventory(self):
         scenario = self.module()
-        with tempfile.TemporaryDirectory(prefix='ru-refusal-') as directory:
+        with tempfile.TemporaryDirectory(prefix='ru-refusal-', dir="/var/tmp") as directory:
             root = Path(directory)
             prefix = root/'home/.local/share/cagents-install'
             (prefix/'versions/old').mkdir(parents=True)
@@ -1058,6 +1617,16 @@ class ChatViews(unittest.TestCase):
             write(after,{**status,'phase':'Cancelled'})
             self.assertTrue(scenario.expected_refusal(root,'cancel','old'))
 
+            window_failure = {**status,'message':'cagents new could not present its first window frame'}
+            write(cancelled, window_failure)
+            self.assertEqual(scenario.expected_refusal(root,'window-startup','old'),[])
+            write(after, window_failure)
+            self.assertIn('window-startup refusal sent an interrupt request',
+                          scenario.expected_refusal(root,'window-startup','old'))
+            write(cancelled, status)
+            self.assertIn('update did not report the candidate first-frame failure',
+                          scenario.expected_refusal(root,'window-startup','old'))
+
             # The current installer's --stage-only selects the candidate before the
             # update; a refusal must keep that staged current and its deferred owner.
             (prefix/'versions/new').mkdir()
@@ -1100,7 +1669,7 @@ class ChatViews(unittest.TestCase):
 
     def test_selection_requires_exact_card_channel_provider_and_thread(self):
         scenario = self.module()
-        with tempfile.TemporaryDirectory(prefix='ru-selection-') as temporary:
+        with tempfile.TemporaryDirectory(prefix='ru-selection-', dir="/var/tmp") as temporary:
             root = Path(temporary)
             path = root/'home/.local/share/cagents/sessions.sqlite3'
             path.parent.mkdir(parents=True)
@@ -1156,9 +1725,92 @@ class ChatViews(unittest.TestCase):
                 db.commit()
                 self.assertIsNone(scenario.selected_chat(root,'main','exact-card','exact-channel',descriptor))
 
+    def test_known_sources_can_use_the_exact_codex_thread_from_the_shared_pane(self):
+        scenario = self.module()
+        with tempfile.TemporaryDirectory(prefix='ru-shared-thread-',dir='/var/tmp') as directory:
+            root = Path(directory)
+            local = scenario.window_store(root,'main')
+            local.parent.mkdir(parents=True)
+            expected = {'id':'chat','proof':{'host_session_id':'source','boot_id':'boot','host_incarnation':'host'},
+                        'launch':{'provider':'Codex','session_id':'known-thread','recipe':{'program':'codex'}}}
+            local_chat = {**expected,'launch':{**expected['launch'],'session_id':None}}
+            with closing(sqlite3.connect(local)) as db, db:
+                db.executescript('CREATE TABLE workspaces(workspace_id TEXT,focused_card_id TEXT);'
+                                 'CREATE TABLE cards(card_id TEXT,workspace_id TEXT,kind_tag TEXT,content_json TEXT,existence_json TEXT);'
+                                 'CREATE TABLE metadata(key TEXT,value TEXT);')
+                db.execute('INSERT INTO workspaces VALUES (?,?)', ('workspace','agent'))
+                db.execute('INSERT INTO cards VALUES (?,?,?,?,?)',
+                           ('agent','workspace','chat',json.dumps(local_chat),'"open"'))
+                db.execute('INSERT INTO metadata VALUES (?,?)',
+                           ('workspace:workspace:navigation:active_thread','"channel"'))
+            def selected(required_thread=None, *, source_version='0.2.4', agent=expected):
+                return scenario.selected_chat(root,'main','agent','channel',agent,required_thread,
+                                              source_version=source_version)
+            for version in ('0.2.4', '0.2.7'):
+                self.assertIsNone(selected(source_version=version))
+            shared = local.with_name('workspace-model.sqlite3')
+            with closing(sqlite3.connect(shared)) as db, db:
+                db.executescript('CREATE TABLE view_scopes(id INTEGER,channel TEXT);'
+                                 'CREATE TABLE panes(id TEXT,scope INTEGER,kind TEXT,descriptor_format INTEGER,descriptor TEXT);')
+                db.execute('INSERT INTO view_scopes VALUES (?,?)', (1,'channel'))
+                db.execute('INSERT INTO panes VALUES (?,?,?,?,?)',
+                           ('agent',1,'chat',1,json.dumps({'kind':'chat',**expected})))
+            for version in ('0.2.4', '0.2.7', '0.2.7+local.9b007edb2'):
+                with self.subTest(source_version=version):
+                    bound = selected('known-thread', source_version=version)
+                    self.assertEqual(bound['session'],expected)
+                    self.assertEqual(bound['thread_source'],'workspace-model.sqlite3')
+                    self.assertIsNone(selected('different-thread', source_version=version))
+            for source_version in (None, '0.2.3', '0.2.6', '0.2.6+local.aaaaaaaaa', '0.2.8'):
+                with self.subTest(source_version=source_version):
+                    self.assertIsNone(selected('known-thread', source_version=source_version))
+            with closing(sqlite3.connect(local)) as db:
+                # The shared pane cannot repair a foreign local chat or proof.
+                for foreign in ({**local_chat,'id':'other'},
+                                {**local_chat,'proof':{**expected['proof'],'boot_id':'other'}},
+                                {**local_chat,'launch':{**local_chat['launch'],'provider':'Claude'}},
+                                {**local_chat,'launch':{**local_chat['launch'],'session_id':'another-thread'}}):
+                    with db:
+                        db.execute('UPDATE cards SET content_json=?', (json.dumps(foreign),))
+                    self.assertIsNone(selected('known-thread'))
+                with db:
+                    db.execute('UPDATE cards SET content_json=?', (json.dumps(local_chat),))
+                with closing(sqlite3.connect(shared)) as db_shared, db_shared:
+                    db_shared.execute('UPDATE panes SET descriptor=?',
+                                      (json.dumps({'kind':'chat',**expected,'proof':{**expected['proof'],'boot_id':'other'}}),))
+                self.assertIsNone(selected())
+                # The restored view and agent must both name the old thread.
+                with db:
+                    db.execute('UPDATE cards SET content_json=?', (json.dumps(expected),))
+                self.assertEqual(selected('known-thread', source_version=None)['thread_source'],'sessions.sqlite3')
+                self.assertIsNone(selected('different-thread', source_version=None))
+                self.assertIsNone(selected('known-thread', source_version=None, agent=local_chat))
+
+    def test_codex_resume_requires_a_post_update_ack_for_the_original_parent_thread(self):
+        scenario = self.module()
+        source = {'launch':{'session_id':'original-thread'}}
+        restored = {'owned_codex_listener':{'socket':'/codex.sock'}}
+        ack = {'event':'request','method':'thread/resume','thread_id':'original-thread',
+               'socket':'/codex.sock','parent':True,'errors':[],'time':20,'pid':200}
+        before = {'fixture_events':[{**ack,'time':8,'pid':100}]}
+        after = {'root':'/private','target':{'started':10},'processes':[
+            {'pid':200,'state':'S','argv':['/private/libexec/codex/rehearsal-codex.py','unix:///codex.sock']}]}
+        def verify(*events):
+            observed = {**after,'fixture_events':before['fixture_events']+list(events)}
+            scenario.verify_codex_resume(before,observed,source,restored)
+        verify(ack)
+        for wrong in ({'time':9},{'pid':100},{'thread_id':'fresh-thread'},{'socket':'/other.sock'},
+                      {'parent':False},{'errors':[{'message':'thread not found'}]}):
+            with self.subTest(wrong=wrong), self.assertRaisesRegex(RuntimeError,'did not confirm resuming'):
+                verify({**ack,**wrong})
+        with self.assertRaisesRegex(RuntimeError,'started a new Codex thread'):
+            verify(ack,{**ack,'method':'thread/start'})
+        with self.assertRaisesRegex(RuntimeError,'evidence was replaced or truncated'):
+            scenario.verify_codex_resume(before,{**after,'fixture_events':[ack]},source,restored)
+
     def test_capture_uses_seed_ids_and_labels_only_to_navigate(self):
         scenario = self.module()
-        with tempfile.TemporaryDirectory(prefix='ru-chat-view-') as temporary:
+        with tempfile.TemporaryDirectory(prefix='ru-chat-view-', dir="/var/tmp") as temporary:
             root = Path(temporary)
             seed = {'id':'seed-agent','name':'old-name','placement':{'Channel':'seed-channel'},
                     'spec':{'provider':'Claude','target':{'repository':'/private/alpha/.git'}}}
@@ -1176,31 +1828,118 @@ class ChatViews(unittest.TestCase):
                 # The seeded agent is read by its ID, never found by its name.
                 self.assertEqual(args,('--no-start','agent','status','seed-agent'))
                 return 0, {'data':{'agent':current,'run':{'id':'seed-run','state':'Succeeded'}}}
-            window = {'id':42}
+            window = {'id':42,'focused':True}
             def call(*args,**kwargs):
                 calls.append(args)
-                return 0, json.dumps({'window':window,'painted':True,'runs':[
+                return 0, json.dumps({'window':window,'painted':True,'frame':'/private/frame.png','runs':[
                     {'ref':'sidebar-row','text':'Visible canonical channel','x':33,'y':134}]})
             with patch.object(rehearsal,'cli',side_effect=cli), \
                     patch.object(rehearsal,'call',side_effect=call), \
                     patch.object(rehearsal,'mapped',return_value={'main':window,'second':window}), \
+                    patch.object(scenario,'focused_card_in_channel',return_value=True), \
                     patch.object(scenario,'selected_chat',return_value={'session':chat}) as selected:
-                evidence = rehearsal.capture_chats('before')
+                evidence = rehearsal.capture_chats('before',source_version='0.2.4')
             self.assertEqual(len(evidence),2)
             self.assertTrue(all(item['agent']=='seed-agent' for item in evidence))
             for selection_call in selected.call_args_list:
                 self.assertEqual(selection_call.args[2:4],('seed-agent','seed-channel'))
-            self.assertIn(('drive','click','--stale-ok','sidebar-row'),calls)
+                self.assertEqual(selection_call.kwargs,{'source_version':'0.2.4'})
+            self.assertIn(('drive','click','--stale-ok','sidebar-row','--settle','0'),calls)
+            self.assertIn(('shot','before-claude-main','--frame','/private/frame.png'),calls)
             self.assertFalse(any('spawn' in call for call in calls))
             chat['launch']['session_id'] = None
-            def conflicting_view(root,slot,*args):
+            def conflicting_view(root,slot,*args,**kwargs):
                 return {'session':{**chat,'launch':{**chat['launch'],'session_id':f'thread-{slot}'}}}
             with patch.object(rehearsal,'cli',side_effect=cli), \
                     patch.object(rehearsal,'call',side_effect=call), \
                     patch.object(rehearsal,'mapped',return_value={'main':window,'second':window}), \
+                    patch.object(scenario,'focused_card_in_channel',return_value=True), \
                     patch.object(scenario,'selected_chat',side_effect=conflicting_view):
                 with self.assertRaisesRegex(RuntimeError,'two windows disagree'):
                     rehearsal.capture_chats('before')
+
+
+class HeaderDriver(unittest.TestCase):
+    def test_tile_cache_reuses_exact_input_and_geometry(self):
+        import rehearse_update_driver as driver
+
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            engine = SimpleNamespace(_ocr_tile=Mock(
+                side_effect=[[{'text': 'original'}], [{'text': 'moved'}], [{'text': 'changed'}], [], []]))
+            read = engine._ocr_tile
+            driver.cache_ocr_tiles(engine, root/'cache')
+
+            def recognize(name, pixels, x=0):
+                tile = root/name
+                tile.write_bytes(pixels)
+                return engine._ocr_tile((str(tile), x, 0, 45.0))
+
+            self.assertEqual(recognize('first', b'header'), [{'text': 'original'}])
+            self.assertEqual(recognize('repeat', b'header'), [{'text': 'original'}])
+            self.assertFalse((root/'repeat').exists())
+            self.assertEqual(recognize('shifted', b'header', x=1), [{'text': 'moved'}])
+            self.assertEqual(recognize('changed', b'Header'), [{'text': 'changed'}])
+            self.assertEqual(recognize('empty', b'blank'), [])
+            self.assertEqual(recognize('empty-again', b'blank'), [])
+            self.assertEqual(read.call_count, 5)
+
+    def test_only_focused_painted_frames_supply_new_or_cached_text(self):
+        import rehearse_update_driver as driver
+
+        frame = Mock(width=1280, height=800)
+        frame.convert.return_value.tobytes.return_value = b'captured pixels'
+        key = driver.frame_key(frame)
+        harness = Mock()
+        harness.session_awake.return_value = nullcontext()
+        harness.wait_stable.return_value = frame
+        harness.frame_stats.return_value = (0.2, (1280, 800))
+        harness.PAINTED_MIN_VARIETY = 0.02
+        harness.ocr_runs.return_value = [SimpleNamespace(text="Update failed")]
+        harness.a11y_runs.return_value = (None, None)
+        session = Mock()
+        session.niri_json.return_value = {"id": 1}
+
+        with patch.object(driver.time, 'sleep') as wait:
+            changed = driver.hover_observe(harness, session, 1, 1160, 21, ())
+            cached = driver.hover_observe(harness, session, 1, 1136, 21, (key,))
+            session.niri_json.side_effect = [{"id": 1}, {"id": 2}]
+            wrong = driver.hover_observe(harness, session, 1, 1112, 21, (key,))
+
+        self.assertEqual(changed, {"frame_key": key, "source": "ocr", "runs": [{"text": "Update failed"}]})
+        self.assertEqual(cached, {"frame_key": key})
+        self.assertIsNone(wrong)
+        self.assertEqual(wait.call_count, 3)
+        harness.ocr_runs.assert_called_once_with(frame)
+        self.assertEqual(harness.wait_stable.call_count, 3)
+        harness.wait_stable.assert_called_with(session, settle=driver.FRAME_SETTLE_SECONDS)
+
+    def test_a_cached_frame_still_reads_newly_available_accessibility(self):
+        import rehearse_update_driver as driver
+
+        frame = Mock(mode="RGB", width=1280, height=800)
+        frame.tobytes.return_value = b"identical pixels"
+        key = driver.frame_key(frame)
+        declared = SimpleNamespace(text="Update failed")
+        recognized = SimpleNamespace(text="Channels")
+        harness = Mock()
+        harness.session_awake.return_value = nullcontext()
+        harness.wait_stable.return_value = frame
+        harness.ocr_runs.return_value = [recognized]
+        harness.a11y_runs.side_effect = [(None, None), ([declared], None)]
+        harness.merge_sources.return_value = [declared, recognized]
+        session = Mock()
+        session.niri_json.return_value = {"id": 1}
+
+        with patch.object(driver.time, "sleep"):
+            cached = driver.hover_observe(harness, session, 1, 1160, 21, (key,))
+            current = driver.hover_observe(harness, session, 1, 1136, 21, (key,))
+
+        self.assertEqual(cached, {"frame_key": key})
+        self.assertEqual(current, {"frame_key": key, "source": "a11y+ocr",
+                                   "runs": [vars(declared), vars(recognized)]})
+        harness.ocr_runs.assert_called_once_with(frame)
+        harness.merge_sources.assert_called_once_with([declared], [recognized])
 
 
 class UpdateCompleted(unittest.TestCase):
@@ -1264,8 +2003,7 @@ class ShownUpdateOutcome(unittest.TestCase):
         state = root / "home/.local/share/cagents-install/.update"
         state.mkdir(parents=True)
         (state / "status.json").write_text(json.dumps(status))
-        rehearsal = run.Rehearsal.__new__(run.Rehearsal)
-        rehearsal.root, rehearsal.errors = root, []
+        rehearsal = run.Rehearsal(root, "fixture")
         rehearsal.update_worker_running = lambda: False
         rehearsal.mapped = lambda: {"main": {"id": 1}}
         rehearsal.actions = []
@@ -1282,7 +2020,8 @@ class ShownUpdateOutcome(unittest.TestCase):
                 text = tooltips.get(pointer["x"], shown or "Channels")
                 if pointer["popover"]:
                     text = "Application notices " + tooltips.get("popover", "")
-                return 0, json.dumps({"window": {"id": 1, "size": [1280, 800]}, "runs": [{"text": text}]})
+                return 0, json.dumps({"window": {"id": 1, "size": [1280, 800], "focused": True},
+                                      "runs": [{"text": text}]})
             return 0, ""
         rehearsal.call = call
         return rehearsal
@@ -1307,7 +2046,7 @@ class ShownUpdateOutcome(unittest.TestCase):
             with patch.object(run.time, "sleep"):
                 failed, updated = rehearsal.watch_shown_update("2.0.0", settle=0)
             self.assertEqual((failed, updated, rehearsal.errors), ({}, ["main"], []))
-            self.assertIn(("drive", "key", "Escape"), rehearsal.actions)
+            self.assertIn(("drive", "key", "Escape", "--settle", "0"), rehearsal.actions)
 
     def test_the_header_scan_must_find_the_offered_update_before_it_counts(self):
         with tempfile.TemporaryDirectory() as directory:
@@ -1319,6 +2058,147 @@ class ShownUpdateOutcome(unittest.TestCase):
             rehearsal = self.rehearsal(Path(directory), {"phase": "Starting", "version": "2.0.0"}, {})
             self.assertIsNone(rehearsal.header_offers_update("2.0.0"))
             self.assertIn("would prove nothing", rehearsal.errors[0])
+
+    def test_header_scan_reuses_only_identical_ocr_frames_from_the_focused_window(self):
+        import rehearse_update_run as run
+        rehearsal = run.Rehearsal("/private", "fixture")
+        window = {"id": 1, "size": [1280, 800], "focused": True}
+        initial = {"window": window, "frame": "initial", "source": "ocr", "runs": []}
+        tooltip = {"window": window, "frame": "tooltip", "source": "ocr",
+                   "runs": [{"text": "Update failed: fixture"}]}
+        tooltip["frame_key"] = "changed"
+        with patch.object(rehearsal, "image_key", return_value="initial") as pixels, \
+                patch.object(rehearsal, "run_step", side_effect=[
+                    (0, '{"frame_key": "initial"}'), (0, json.dumps(tooltip)),
+                    (0, '{"frame_key": "initial"}'), (0, 'null'),
+                ]) as call:
+            scan = rehearsal.header_observations(window, initial, 21, (1160, 1136, 1112, 1088))
+            self.assertEqual(next(scan), (1160, initial))
+            self.assertEqual(next(scan), (1136, tooltip))
+            self.assertEqual(list(scan), [(1112, initial), (1088, None)])
+
+        pixels.assert_called_once_with("initial")
+        self.assertEqual([step.args for step in call.call_args_list], [
+            ("__native-observe", "header-hover", 1, 1160, 21, "initial"),
+            ("__native-observe", "header-hover", 1, 1136, 21, "initial"),
+            ("__native-observe", "header-hover", 1, 1112, 21, "initial", "changed"),
+            ("__native-observe", "header-hover", 1, 1088, 21, "initial", "changed"),
+        ])
+
+    def test_an_older_driver_falls_back_to_the_focused_cli_observation(self):
+        import rehearse_update_run as run
+        rehearsal = run.Rehearsal("/private", "fixture")
+        window = {"id": 1, "size": [1280, 800], "focused": True}
+        initial = {"window": window, "frame": "initial", "source": "ocr", "runs": []}
+        current = initial | {"source": "a11y+ocr", "runs": [{"text": "Update failed: fixture"}]}
+        wrong = current | {"window": window | {"id": 2}}
+        with patch.object(rehearsal, "image_key", return_value="same"), \
+                patch.object(rehearsal, "run_step", side_effect=[
+                    (run.UNSUPPORTED, ""), (0, ""), (0, json.dumps(current)), (0, ""), (0, json.dumps(wrong)),
+                ]) as call:
+            self.assertEqual(list(rehearsal.header_observations(window, initial, 21, (1160, 1136))),
+                             [(1160, current), (1136, None)])
+        self.assertEqual([step.args for step in call.call_args_list], [
+            ("__native-observe", "header-hover", 1, 1160, 21, "same"),
+            ("drive", "hover", "1160,21"), ("drive", "--json", "observe"),
+            ("drive", "hover", "1136,21"), ("drive", "--json", "observe"),
+        ])
+
+    def test_header_scan_prefers_fresh_accessibility_to_cached_ocr(self):
+        import rehearse_update_run as run
+
+        rehearsal = run.Rehearsal("/private", "fixture")
+        window = {"id": 1, "size": [1280, 800], "focused": True}
+        initial = {"window": window, "frame_key": "same", "source": "ocr", "runs": []}
+        current = {"frame_key": "same", "source": "a11y+ocr", "runs": [{"text": "Update failed"}]}
+        with patch.object(rehearsal, "run_step", return_value=(0, json.dumps(current))):
+            observed = list(rehearsal.header_observations(window, initial, 21, (1160,)))
+
+        self.assertEqual(observed, [(1160, current)])
+
+    def test_a_broken_native_observer_gets_a_full_budget_for_the_cli_retry(self):
+        import rehearse_update_run as run
+
+        cli = (0, '{"window": {"id": 1, "focused": true}, "runs": []}')
+        for attempt in ((124, "timed out"), (0, "{}"), (0, "invalid JSON")):
+            with self.subTest(attempt=attempt):
+                rehearsal = run.Rehearsal("/private", "fixture")
+                with patch.object(rehearsal, "run_step", side_effect=[attempt, cli, cli]) as step:
+                    self.assertEqual(rehearsal.call("drive", "--json", "observe", timeout=30), cli)
+                    self.assertEqual(rehearsal.call("drive", "--json", "observe", timeout=30), cli)
+                self.assertEqual([call.args for call in step.call_args_list],
+                                 [("__native-observe", "observe"), ("drive", "--json", "observe"),
+                                  ("drive", "--json", "observe")])
+                self.assertEqual([call.kwargs["timeout"] for call in step.call_args_list], [30, 30, 30])
+
+    def test_header_scan_reads_accessibility_observations_even_when_the_pixels_match(self):
+        import rehearse_update_run as run
+        rehearsal = run.Rehearsal("/private", "fixture")
+        window = {"id": 1, "size": [1280, 800], "focused": True}
+        initial = {"window": window, "frame": "same", "source": "a11y+ocr", "runs": []}
+        tooltip = initial | {"runs": [{"text": "Update failed: fixture"}]}
+        with patch.object(rehearsal, "image_key") as pixels, \
+                patch.object(rehearsal, "call", side_effect=[(0, ""), (0, json.dumps(tooltip))]) as call:
+            results = list(rehearsal.header_observations(window, initial, 21, (1160,)))
+
+        pixels.assert_not_called()
+        self.assertEqual(results, [(1160, tooltip)])
+        self.assertEqual([step.args for step in call.call_args_list], [
+            ("drive", "hover", "1160,21"), ("drive", "--json", "observe"),
+        ])
+
+    def test_the_deferred_header_positions_are_scanned_if_a_control_appears(self):
+        import rehearse_update_run as run
+
+        rehearsal = run.Rehearsal("/private", "fixture")
+        window = {"id": 1}
+        initial = {"window": window, "source": "ocr"}
+        final = initial | {"frame": "later.png", "runs": [{"text": "Update failed"}]}
+        with patch.object(rehearsal, "blank_header_positions", side_effect=[{1160, 1136}, {1160}]), \
+                patch.object(rehearsal, "park_pointer"), \
+                patch.object(rehearsal, "observe_focused_window", return_value=final), \
+                patch.object(rehearsal, "header_observations",
+                             side_effect=lambda window, observation, row, positions:
+                             ((x, observation) for x in positions)):
+            self.assertEqual(list(rehearsal.settled_header_observations(window, initial, 21, (1160, 1136, 1112))),
+                             [(1112, initial), (1160, final), (1136, final)])
+
+    def test_deferred_header_positions_get_scanned_when_accessibility_appears(self):
+        import rehearse_update_run as run
+
+        rehearsal = run.Rehearsal("/private", "fixture")
+        window = {"id": 1}
+        initial = {"window": window, "source": "ocr", "runs": []}
+        current = initial | {"source": "a11y+ocr", "runs": [{"text": "Update failed"}]}
+        with patch.object(rehearsal, "blank_header_positions", return_value={1160}), \
+                patch.object(rehearsal, "park_pointer"), \
+                patch.object(rehearsal, "observe_focused_window", return_value=current) as observe, \
+                patch.object(rehearsal, "header_observations",
+                             side_effect=lambda window, observation, row, positions:
+                             ((x, observation) for x in positions)):
+            self.assertEqual(list(rehearsal.settled_header_observations(window, initial, 21, (1160, 1136))),
+                             [(1136, initial), (1160, current)])
+        observe.assert_called_once_with(window)
+
+    def test_only_uniform_positions_in_a_painted_full_output_are_deferred(self):
+        import rehearse_update_run as run
+
+        observation = {"window": {"app_id": "dev.cagents.Cagents", "size": [1280, 800]},
+                       "output": {"scale": 1, "width": 1280, "height": 800},
+                       "painted": True, "frame": "fixture.png"}
+        image = Mock(size=(1280, 800), width=1280, height=800, mode="RGB")
+        image.crop.return_value.getextrema.side_effect = [
+            ((22, 22), (23, 24), (25, 25)), ((22, 22), (23, 23), (25, 25)),
+        ]
+        image_module = SimpleNamespace(open=lambda path: nullcontext(image))
+        with patch.dict(sys.modules, {"PIL": SimpleNamespace(Image=image_module)}):
+            blank = run.Rehearsal.blank_header_positions
+            self.assertEqual(blank(observation, 21, (1160, 1136)), {1136})
+            self.assertEqual(blank(observation | {"painted": False}, 21, (1160,)), set())
+            self.assertEqual(blank(observation | {"output": observation["output"] | {"scale": 2}},
+                                   21, (1160,)), set())
+            self.assertEqual(blank(observation | {"window": observation["window"] | {"size": [900, 650]}},
+                                   21, (1160,)), set())
 
     def test_a_notices_popover_that_does_not_open_is_an_unknown_outcome(self):
         import rehearse_update_run as run
@@ -1354,7 +2234,8 @@ class ShownUpdateOutcome(unittest.TestCase):
             shown = iter(["Channels", "Channels", "Update failed: protocol 203"])
             def call(*args, **_):
                 if args[:2] == ("drive", "--json"):
-                    return 0, json.dumps({"window": {"id": 1}, "runs": [{"text": next(shown, "Channels")}]})
+                    return 0, json.dumps({"window": {"id": 1, "focused": True},
+                                          "runs": [{"text": next(shown, "Channels")}]})
                 return 0, ""
             rehearsal.call = call
             with patch.object(run.time, "sleep"):
@@ -1389,7 +2270,8 @@ class ShownUpdateOutcome(unittest.TestCase):
                 order.append("launch")
                 windows["main"] = {"id": 1, "pid": 10 if same_window else 11}
             elif args[:2] == ("drive", "--json") and tooltips is None:
-                return 0, json.dumps({"window": {"id": 1, "size": [1280, 800]}, "runs": [{"text": shown}]})
+                return 0, json.dumps({"window": {"id": 1, "size": [1280, 800], "focused": True},
+                                      "runs": [{"text": shown}]})
             return watched(*args, **kwargs)
         rehearsal.call = call
         rehearsal.open_windows = lambda slots: [call("launch", slot) for slot in slots]
@@ -1506,11 +2388,12 @@ class CandidateNamespace(unittest.TestCase):
 
     def test_probe_extracts_only_a_verified_regular_cli_inside_the_private_root(self):
         scenario=self.module()
-        with tempfile.TemporaryDirectory(prefix='ru-namespace-') as temporary:
+        with tempfile.TemporaryDirectory(prefix='ru-namespace-', dir="/var/tmp") as temporary:
             base=Path(temporary)
             root,shared=base/'private',base/'shared'
             root.mkdir();shared.mkdir()
             (root/'.rehearse-update').write_text(str(root)+'\n')
+            (root / ".cagents-fixture-root").touch()
             archive=shared/'cagents-new-x86_64-unknown-linux-gnu.tar.gz'
             payload=b'#!/bin/sh\nexit 0\n'
             with tarfile.open(archive,'w:gz') as output:
@@ -1534,9 +2417,10 @@ class CandidateNamespace(unittest.TestCase):
 
     def test_probe_refuses_a_linked_archive_cli(self):
         scenario=self.module()
-        with tempfile.TemporaryDirectory(prefix='ru-namespace-link-') as temporary:
+        with tempfile.TemporaryDirectory(prefix='ru-namespace-link-', dir="/var/tmp") as temporary:
             root=Path(temporary)
             (root/'.rehearse-update').write_text(str(root)+'\n')
+            (root / ".cagents-fixture-root").touch()
             archive=root/'cagents-new-x86_64-unknown-linux-gnu.tar.gz'
             with tarfile.open(archive,'w:gz') as output:
                 info=tarfile.TarInfo('cagents-new/bin/cagents')
@@ -1548,9 +2432,10 @@ class CandidateNamespace(unittest.TestCase):
                 scenario.candidate_namespace_cli(root,root,'new')
 
     def test_headless_namespace_capture_does_not_claim_full_window_or_store_evidence(self):
-        with tempfile.TemporaryDirectory(prefix='ru-namespace-headless-') as temporary:
+        with tempfile.TemporaryDirectory(prefix='ru-namespace-headless-', dir="/var/tmp") as temporary:
             root=Path(temporary)
             (root/'.rehearse-update').write_text(str(root)+'\n')
+            (root / ".cagents-fixture-root").touch()
             proof={'host_session_id':'source','boot_id':'boot','host_incarnation':'original'}
             terminals=root/'baseline-terminals.json'
             terminals.write_text(json.dumps({'ok':True,'data':{'proof':proof,'terminals':[]}}))
@@ -1571,6 +2456,19 @@ class CandidateNamespace(unittest.TestCase):
 
 
 class NativeLockWaiter(unittest.TestCase):
+    def test_queued_admission_records_only_the_wait_for_the_slot(self):
+        import rehearse_update_run as run
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            (root / '.rehearse-update').write_text(f'{root}\n')
+            (root / 'desktop').mkdir()
+            output = io.StringIO()
+            with patch.object(run.native_slots, 'acquire', return_value=1), \
+                    patch.object(run.time, 'monotonic', side_effect=[100.25, 102.5]), redirect_stdout(output):
+                self.assertEqual(run.wait_native_lock(root, [4, 5], os.getppid(), queue=3), 0)
+            self.assertEqual(output.getvalue(), '1\n')
+            self.assertEqual((root / 'desktop/slot-wait-seconds').read_text(), '2.250\n')
+
     def waiting_child(self, peer):
         deadline=time.monotonic()+HANG_GUARD
         while time.monotonic()<deadline:
@@ -1605,6 +2503,7 @@ class NativeLockWaiter(unittest.TestCase):
         with tempfile.TemporaryDirectory(prefix='ru-native-lock-',dir='/var/tmp') as temporary:
             root=Path(temporary)
             (root/'.rehearse-update').write_text(str(root)+'\n')
+            (root / ".cagents-fixture-root").touch()
             (root/'desktop').mkdir()
             path=root/'native.lock'
             with path.open('w') as holder,path.open('w') as inherited,path.open('w') as probe:
@@ -1668,6 +2567,7 @@ class NativeLockWaiter(unittest.TestCase):
         with tempfile.TemporaryDirectory(prefix='ru-lock-parent-',dir='/var/tmp') as temporary:
             root=Path(temporary)
             (root/'.rehearse-update').write_text(str(root)+'\n')
+            (root / ".cagents-fixture-root").touch()
             with (root/'native.lock').open('w') as inherited:
                 result=subprocess.run([sys.executable,str(REPOSITORY/'scripts/rehearse_update_run.py'),str(root),str(SCRIPT),
                     'wait-native-lock','--fd',str(inherited.fileno()),'--parent-pid',str(os.getpid()+10000000)],
@@ -1678,6 +2578,7 @@ class NativeLockWaiter(unittest.TestCase):
         with tempfile.TemporaryDirectory(prefix='ru-lock-arm-',dir='/var/tmp') as temporary:
             root=Path(temporary)
             (root/'.rehearse-update').write_text(str(root)+'\n')
+            (root / ".cagents-fixture-root").touch()
             (root/'desktop').mkdir();(root/'bin').mkdir()
             ready,release=root/'ready',root/'release'
             real_setpriv=shutil.which('setpriv')
@@ -1738,6 +2639,7 @@ class WindowCloseTracing(unittest.TestCase):
         with tempfile.TemporaryDirectory(prefix='ru-window-trace-',dir='/var/tmp') as temporary:
             root=Path(temporary)
             (root/'.rehearse-update').write_text(str(root)+'\n')
+            (root / ".cagents-fixture-root").touch()
             (root/'rt').mkdir()
             executable=root/'home/.local/share/cagents-install/versions/fixture/bin/cagents-ui'
             executable.parent.mkdir(parents=True)
@@ -2109,7 +3011,7 @@ class NativeTerminalAfterRestore(unittest.TestCase):
 
     def test_shortcut_is_read_from_the_actual_private_settings_without_a_default(self):
         scenario=self.module()
-        with tempfile.TemporaryDirectory(prefix='ru-action-key-') as temporary:
+        with tempfile.TemporaryDirectory(prefix='ru-action-key-', dir="/var/tmp") as temporary:
             root=Path(temporary)
             path=root/'home/.config/cagents/settings.toml';path.parent.mkdir(parents=True)
             path.write_text('[keyboard_shortcuts]\nnew_terminal=["Ctrl+Shift+N"]\n')
@@ -2132,7 +3034,7 @@ class NativeTerminalAfterRestore(unittest.TestCase):
 
     def test_native_probe_submits_the_same_command_with_a_separate_return(self):
         scenario=self.module()
-        with tempfile.TemporaryDirectory(prefix='ru-input-') as temporary:
+        with tempfile.TemporaryDirectory(prefix='ru-input-', dir="/var/tmp") as temporary:
             root=Path(temporary)
             rehearsal=scenario.Rehearsal(root,str(SCRIPT))
             receipt=root/'typed-output.txt'
@@ -2174,7 +3076,7 @@ class NativeTerminalAfterRestore(unittest.TestCase):
 
     def test_native_probe_failure_preserves_command_and_exact_terminal_evidence(self):
         scenario=self.module()
-        with tempfile.TemporaryDirectory(prefix='ru-input-failure-') as temporary:
+        with tempfile.TemporaryDirectory(prefix='ru-input-failure-', dir="/var/tmp") as temporary:
             root=Path(temporary)
             rehearsal=scenario.Rehearsal(root,str(SCRIPT))
             receipt=root/'typed-output.txt'
@@ -2201,7 +3103,7 @@ class NativeTerminalAfterRestore(unittest.TestCase):
 
     def test_successful_native_input_without_shell_output_still_fails_with_evidence(self):
         scenario=self.module()
-        with tempfile.TemporaryDirectory(prefix='ru-input-no-output-') as temporary:
+        with tempfile.TemporaryDirectory(prefix='ru-input-no-output-', dir="/var/tmp") as temporary:
             root=Path(temporary)
             rehearsal=scenario.Rehearsal(root,str(SCRIPT))
             receipt=root/'typed-output.txt'
@@ -2220,7 +3122,7 @@ class NativeTerminalAfterRestore(unittest.TestCase):
 
     def test_terminal_card_is_bound_through_normalized_recipe_and_live_proof(self):
         scenario=self.module()
-        with tempfile.TemporaryDirectory(prefix='ru-action-card-') as temporary:
+        with tempfile.TemporaryDirectory(prefix='ru-action-card-', dir="/var/tmp") as temporary:
             root=Path(temporary)
             database=root/'home/.local/share/cagents/sessions.sqlite3'
             database.parent.mkdir(parents=True)
@@ -2250,9 +3152,10 @@ class NativeTerminalAfterRestore(unittest.TestCase):
                 self.assertEqual(error.exception.code,2)
 
     def test_ended_original_child_is_allowed_only_after_the_deliberate_stop(self):
-        with tempfile.TemporaryDirectory(prefix='ru-action-ended-child-') as temporary:
+        with tempfile.TemporaryDirectory(prefix='ru-action-ended-child-', dir="/var/tmp") as temporary:
             root=Path(temporary)
             (root/'.rehearse-update').write_text(str(root)+'\n')
+            (root / ".cagents-fixture-root").touch()
             (root/'child.pid').write_text(str(int(Path('/proc/sys/kernel/pid_max').read_text())+1))
             strict=records.private_process_snapshot(root)
             self.assertTrue(any('child.pid' in error for error in strict['errors']))
@@ -2322,7 +3225,7 @@ class ExistingOnlyReopen(unittest.TestCase):
 
     def test_launch_counters_distinguish_probes_from_conversation_resume(self):
         scenario=self.module()
-        with tempfile.TemporaryDirectory(prefix='ru-provider-counts-') as temporary:
+        with tempfile.TemporaryDirectory(prefix='ru-provider-counts-', dir="/var/tmp") as temporary:
             root=Path(temporary)
             (root/'home/.claude').mkdir(parents=True);(root/'logs').mkdir()
             (root/'home/.claude/fixture-launches').write_text('new\nresumed-thread\n')
@@ -2356,7 +3259,7 @@ class ExistingOnlyReopen(unittest.TestCase):
             self.assertEqual(scenario.provider_activity(root)['claude_user_prompts'],3)
 
     def test_option_refuses_failure_or_missing_codex_before_actions(self):
-        with tempfile.TemporaryDirectory(prefix='ru-policy-args-') as temporary:
+        with tempfile.TemporaryDirectory(prefix='ru-policy-args-', dir="/var/tmp") as temporary:
             root=Path(temporary)/'absent'
             command=[sys.executable,str(REPOSITORY/'scripts/rehearse_update_run.py'),str(root),str(SCRIPT),'run',
                      '--old-dir','/unused','--old-version','old','--old-installer','/unused/install.sh',
@@ -2434,7 +3337,7 @@ class Pty(unittest.TestCase):
         self.assertEqual(result.returncode, 7, result.stdout + result.stderr)
 
     def test_timeout_allows_peer_to_finish_sigterm_handler_before_pty_closes(self):
-        with tempfile.TemporaryDirectory(prefix="ru-pty-") as temporary:
+        with tempfile.TemporaryDirectory(prefix="ru-pty-", dir="/var/tmp") as temporary:
             marker = Path(temporary) / "terminated"
             # The peer starts with SIGTERM blocked and unblocks it once its
             # handler exists, so a slow interpreter start cannot let the .3 s
@@ -2482,6 +3385,7 @@ class Arguments(unittest.TestCase):
             with self.subTest(fault=fault), tempfile.TemporaryDirectory(prefix="ru-stop-", dir="/var/tmp") as temporary:
                 root = Path(temporary)
                 (root / ".rehearse-update").write_text(str(root)+"\n")
+                (root / ".cagents-fixture-root").touch()
                 saved = root / "rt/cagents/holders.rehearsal-saved"
                 saved.mkdir(parents=True)
                 (saved / "private.json").write_text("private registry bytes")
@@ -2594,6 +3498,7 @@ else:sys.exit(2)
         self.assertEqual(result.returncode, 0, result.stderr)
         marker = self.root / ".rehearse-update"
         self.assertEqual(marker.read_text(), str(self.root)+"\n")
+        self.assertTrue((self.root / ".cagents-fixture-root").is_file())
         for kind in ("mismatch", "symlink"):
             with self.subTest(kind=kind):
                 marker.unlink()
@@ -2607,6 +3512,27 @@ else:sys.exit(2)
                 self.assertNotEqual(result.returncode, 0)
                 self.assertIn("matching root marker", result.stderr)
                 self.assertTrue(self.root.exists())
+
+    def test_an_existing_rehearsal_gains_the_shared_fixture_marker(self):
+        self.assertEqual(self.call("init").returncode, 0)
+        marker = self.root / ".cagents-fixture-root"
+        marker.unlink()
+        result = self.call("env", "test", "-f", str(marker))
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertTrue(marker.is_file())
+
+    def test_reinitializing_refuses_a_curl_wrapper_linked_outside_the_fixture(self):
+        self.assertEqual(self.call("init").returncode, 0)
+        with tempfile.TemporaryDirectory(prefix="rehearsal-account-", dir="/var/tmp") as outside:
+            account = Path(outside) / "account.json"
+            account.write_text("invented account")
+            curl = self.root / "bin/curl"
+            curl.unlink()
+            curl.symlink_to(account)
+            result = self.call("init")
+            self.assertNotEqual(result.returncode, 0)
+            self.assertIn("fixture-home: refusing", result.stderr)
+            self.assertEqual(account.read_text(), "invented account")
 
     def test_update_refuses_existing_noncurrent_version(self):
         self.assertEqual(self.call("init").returncode, 0)
@@ -2741,13 +3667,8 @@ else:sys.exit(2)
         (desktop/'home').mkdir(parents=True)
         (desktop/'pid').write_text(str(os.getpid()))
         (desktop/'ready').touch()
-        (desktop/'env').write_text('WAYLAND_DISPLAY=fixture-wayland\n'
-                                  'DBUS_SESSION_BUS_ADDRESS=unix:path=/fixture\n'
-                                  f'XDG_RUNTIME_DIR={desktop}/rt\n')
-        tools=self.root/'caller-tools';tools.mkdir()
-        harness=tools/'niri-harness'
-        harness.write_text('#!/bin/sh\nprintf "%s\\n" "export WAYLAND_DISPLAY=fixture-wayland"\n')
-        harness.chmod(0o755)
+        (desktop/'app-env').write_text('WAYLAND_DISPLAY=fixture-wayland\n'
+                                      f'NIRI_SOCKET={desktop}/rt/niri.sock\n')
         prefix=self.root/'home/.local/share/cagents-install'
         binary=prefix/'versions/new/bin/cagents-ui'
         binary.parent.mkdir(parents=True)
@@ -2759,10 +3680,13 @@ else:sys.exit(2)
         cli=self.root/'home/.local/bin/cagents'
         cli.write_text('#!/bin/sh\nexit 91\n');cli.chmod(0o755)
         result=self.call('launch','--restore-existing-only','second',
-            env={**os.environ,'PATH':str(tools)+':'+os.environ['PATH'],'PRIVATE_SECRET':'must-not-pass'})
+            env={**os.environ,'PRIVATE_SECRET':'must-not-pass'})
         self.assertEqual(result.returncode,0,result.stdout+result.stderr)
         deadline=time.monotonic()+HANG_GUARD
+        log=self.root/'logs/ui-second.log'
         while not output.exists():
+            if log.is_file():
+                self.assertEqual(log.read_text(),'')
             self.assertLess(time.monotonic(),deadline)
             time.sleep(.01)
         value=json.loads(output.read_text())
@@ -2826,7 +3750,7 @@ else:sys.exit(2)
                 pass
             peer.communicate(timeout=HANG_GUARD)
 
-    def test_drive_and_display_query_only_receive_allowlisted_environment(self):
+    def test_drive_and_app_receive_only_their_private_environments(self):
         self.assertEqual(self.call("init").returncode, 0)
         desktop = self.root / "desktop"
         (desktop / "home").mkdir(parents=True)
@@ -2836,30 +3760,35 @@ else:sys.exit(2)
                                      "DBUS_SESSION_BUS_ADDRESS=unix:path=/fixture\n"
                                      f"XDG_RUNTIME_DIR={desktop}/rt\n"
                                      "PRIVATE_SECRET=must-not-pass\n")
+        (desktop / "app-env").write_text("WAYLAND_DISPLAY='nested-wayland'\n"
+                                         f"NIRI_SOCKET='{desktop}/rt/niri.sock'\n"
+                                         "HOME=/real-home\nPATH=/real-bin\nCODEX_HOME=/real-provider\n"
+                                         "/unexpected-command\n")
         tools = self.root / "caller-tools"
         tools.mkdir()
         harness = tools / "niri-harness"
-        harness.write_text("#!/usr/bin/python3\nimport json,os,sys,pathlib\n"
-                           "value=json.dumps(dict(os.environ))\n"
-                           "if sys.argv[-1:]==['env']:\n"
-                           " pathlib.Path(os.environ['HOME'],'seen.json').write_text(value)\n"
-                           " print(\"export WAYLAND_DISPLAY='fixture-wayland'\")\n"
-                           "else: print(value)\n")
+        harness.write_text("#!/usr/bin/python3\nimport json,os\nprint(json.dumps(dict(os.environ)))\n")
         harness.chmod(0o755)
         caller = {**os.environ, "PATH": str(tools)+":"+os.environ["PATH"],
                   "PRIVATE_SECRET": "caller-secret", "CODEX_HOME": "/real-provider"}
         result = self.call("drive", "observe", env=caller)
         self.assertEqual(result.returncode, 0, result.stderr)
-        environments = [json.loads(result.stdout)]
-        result = self.call("app", "/usr/bin/true", env=caller)
+        environment = json.loads(result.stdout)
+        result = self.call("app", "/usr/bin/python3", "-c", "import json,os; print(json.dumps(dict(os.environ)))",
+                           env=caller)
         self.assertEqual(result.returncode, 0, result.stderr)
-        environments.append(json.loads((desktop / "home/seen.json").read_text()))
-        for environment in environments:
-            self.assertEqual(set(environment) - {"LC_CTYPE"},
-                             {"HOME", "PATH", "LANG", "TERM", "WAYLAND_DISPLAY",
-                              "DBUS_SESSION_BUS_ADDRESS", "XDG_RUNTIME_DIR"})
-            self.assertEqual(environment["HOME"], str(desktop / "home"))
-            self.assertEqual(environment["PATH"], str(desktop / "tools")+":/usr/local/bin:/usr/bin:/bin")
+        app = json.loads(result.stdout)
+        self.assertEqual(app["WAYLAND_DISPLAY"], str(desktop / "rt/nested-wayland"))
+        self.assertEqual(app["NIRI_SOCKET"], str(desktop / "rt/niri.sock"))
+        self.assertEqual(app["HOME"], str(self.root / "home"))
+        self.assertEqual(app["CODEX_HOME"], str(self.root / "home/.codex"))
+        self.assertTrue(app["PATH"].startswith(str(self.root / "bin")+":"))
+        self.assertNotIn("PRIVATE_SECRET", app)
+        self.assertEqual(set(environment) - {"LC_CTYPE"},
+                         {"HOME", "PATH", "LANG", "TERM", "WAYLAND_DISPLAY",
+                          "DBUS_SESSION_BUS_ADDRESS", "XDG_RUNTIME_DIR"})
+        self.assertEqual(environment["HOME"], str(desktop / "home"))
+        self.assertEqual(environment["PATH"], str(desktop / "tools")+":/usr/local/bin:/usr/bin:/bin")
 
 
 class RefusalIdentity(unittest.TestCase):
@@ -2867,7 +3796,7 @@ class RefusalIdentity(unittest.TestCase):
         spec = importlib.util.spec_from_file_location("rehearsal_run", REPOSITORY / "scripts/rehearse_update_run.py")
         scenario = importlib.util.module_from_spec(spec)
         spec.loader.exec_module(scenario)
-        with tempfile.TemporaryDirectory(prefix="ru-refusal-") as temporary:
+        with tempfile.TemporaryDirectory(prefix="ru-refusal-", dir="/var/tmp") as temporary:
             records = Path(temporary)
             proof = {'host_session_id':'original','host_incarnation':'first','boot_id':'boot'}
             processes = [{'pid':42,'start_ticks':100,'argv':['/private/bin/cagents-ui']},
@@ -2896,12 +3825,13 @@ class StartupFault(unittest.TestCase):
 
     def test_fault_archive_is_verified_before_staging_without_changing_shared_build(self):
         fault = self.module()
-        with tempfile.TemporaryDirectory(prefix='ru-fault-archive-') as temporary:
+        with tempfile.TemporaryDirectory(prefix='ru-fault-archive-', dir="/var/tmp") as temporary:
             base = Path(temporary)
             root, shared = base/'private', base/'shared'
             root.mkdir()
             shared.mkdir()
             (root/'.rehearse-update').write_text(str(root)+'\n')
+            (root / ".cagents-fixture-root").touch()
             (root/'logs').mkdir()
             candidate = base/'tree/cagents-new'
             (candidate/'bin').mkdir(parents=True)
@@ -2944,12 +3874,13 @@ class StartupFault(unittest.TestCase):
 
     def test_fault_archive_refuses_unverified_or_escaping_members(self):
         fault = self.module()
-        with tempfile.TemporaryDirectory(prefix='ru-fault-escape-') as temporary:
+        with tempfile.TemporaryDirectory(prefix='ru-fault-escape-', dir="/var/tmp") as temporary:
             base = Path(temporary)
             root, shared = base/'private', base/'shared'
             root.mkdir()
             shared.mkdir()
             (root/'.rehearse-update').write_text(str(root)+'\n')
+            (root / ".cagents-fixture-root").touch()
             (root/'logs').mkdir()
             name = 'cagents-new-x86_64-unknown-linux-gnu.tar.gz'
             archive = shared/name
@@ -2971,8 +3902,9 @@ class StartupFault(unittest.TestCase):
         spec = importlib.util.spec_from_file_location("rehearsal_fault", REPOSITORY / "scripts/rehearse_update_fault.py")
         fault = importlib.util.module_from_spec(spec)
         spec.loader.exec_module(fault)
-        with tempfile.TemporaryDirectory(prefix="ru-fault-") as temporary:
+        with tempfile.TemporaryDirectory(prefix="ru-fault-", dir="/var/tmp") as temporary:
             root = Path(temporary)
+            (root / ".cagents-fixture-root").touch()
             prefix = root / 'home/.local/share/cagents-install'
             candidate = prefix / 'versions/new'
             (candidate / 'bin').mkdir(parents=True)
@@ -3006,7 +3938,7 @@ class FailedInitialization(unittest.TestCase):
         spec = importlib.util.spec_from_file_location("rehearsal_run", REPOSITORY / "scripts/rehearse_update_run.py")
         scenario = importlib.util.module_from_spec(spec)
         spec.loader.exec_module(scenario)
-        with tempfile.TemporaryDirectory(prefix="ru-run-") as temporary:
+        with tempfile.TemporaryDirectory(prefix="ru-run-", dir="/var/tmp") as temporary:
             root = Path(temporary) / "fresh"
             rehearsal = scenario.Rehearsal(root, str(SCRIPT))
             commands = []
@@ -3016,7 +3948,8 @@ class FailedInitialization(unittest.TestCase):
                     root.mkdir()
                     raise RuntimeError("partly failed init")
                 return 1, "not initialized"
-            args = type("Args", (), dict(old_version="old", new_version="new", ceditor=None))()
+            args = type("Args", (), dict(old_version="old", new_version="new", ceditor=None,
+                                         bundled_ceditor=False))()
             printed = io.StringIO()
             with patch.object(rehearsal, "call", side_effect=call), redirect_stdout(printed):
                 self.assertEqual(rehearsal.run(args), 1)
@@ -3094,6 +4027,88 @@ time.sleep(float(hold))
             self.assertTrue(event['stopped_under_lock'], event)
             self.assertEqual(records.WindowCloseMonitor.flock_holder(lock), writer.pid)
             self.assertFalse(records.WindowCloseMonitor.diagnostics_unlocked(lock))
+
+
+class CarriedWork(unittest.TestCase):
+    """What an update carries on from busy work."""
+
+    def setUp(self):
+        import rehearse_update_carried as carried
+        self.carried = carried
+
+    def test_a_stopped_run_must_carry_on_as_itself(self):
+        events = [{"event": "request", "method": "turn/interrupt", "parent": True, "time": 12},
+                  {"event": "request", "method": "turn/start", "parent": True, "time": 5},
+                  {"event": "request", "method": "turn/start", "parent": False, "time": 30}]
+        _, errors = self.carried.continuation("run", "Cancelled", events, 10)
+        text = "\n".join(errors)
+        self.assertIn("ended Cancelled", text)
+        self.assertIn("started no turn after", text)
+        events.append({"event": "request", "method": "turn/start", "parent": True, "time": 31})
+        # Settled as the update stopped it, its continuation under another run.
+        _, errors = self.carried.continuation("run", "Succeeded", events, 10, 12)
+        self.assertIn("not after the turn that continued it", "\n".join(errors))
+        evidence, errors = self.carried.continuation("run", "Succeeded", events, 10, 40)
+        self.assertEqual(errors, [])
+        self.assertEqual((evidence["interrupted_at"], evidence["turns_started_after_confirmation"]), ([12], [31]))
+        _, errors = self.carried.continuation(None, None, events, 10)
+        self.assertIn("case-invalid", "\n".join(errors))
+
+    def test_background_agents_need_a_review_line_and_no_late_refusal(self):
+        started = {"event": "started", "pid": 4, "prompts": ["Seeded subagents chat"], "time": 1}
+        carried_on = ("  Keep running (2)        1 terminal, 1 agent; work continues\n"
+                      "    chat-subagents · Seeded subagents chat · beta: keeps working\nUpdate now? [Y/n]\n")
+        evidence, errors = self.carried.background_review(carried_on, [started], ("run", "Running"), ("run", "Running"))
+        self.assertEqual(errors, [])
+        self.assertEqual(evidence["review_lines"], ["chat-subagents · Seeded subagents chat · beta: keeps working"])
+        # Saying it keeps working proves nothing once its run is gone.
+        _, errors = self.carried.background_review(carried_on, [started], ("run", "Running"), ("run", "Failed"))
+        self.assertIn("neither carried", "\n".join(errors))
+        waits = "    chat-subagents · beta: finishing its turn; the update waits for its background task\n"
+        self.assertEqual(self.carried.background_review(waits, [started])[1], [])
+        interrupted = [started, {"event": "interrupted", "pid": 4, "time": 9}]
+        _, errors = self.carried.background_review(carried_on, interrupted)
+        self.assertIn("did not say it would stop", "\n".join(errors))
+        stops = ("    chat-subagents · Seeded subagents chat · beta: its current turn and its 2 background tasks "
+                 "(\u201cMap the submission pipeline\u201d and \u201cPlan a retry that fits the time limit\u201d) stop\n")
+        evidence, errors = self.carried.background_review(stops, interrupted)
+        self.assertEqual(errors, [])
+        self.assertEqual(len(evidence["tasks_named"]), 2)
+        refused = carried_on + "This source cannot safely interrupt this conversation without also stopping...\n"
+        self.assertIn("the update refused", "\n".join(self.carried.background_review(refused, [started])[1]))
+        self.assertIn("never named", "\n".join(self.carried.background_review("", [started])[1]))
+        self.assertIn("case-invalid", "\n".join(self.carried.background_review(carried_on, [])[1]))
+
+    def test_a_carried_chat_may_be_counted_rather_than_named(self):
+        started = {"event": "started", "pid": 4, "prompts": ["Seeded subagents chat"], "time": 1}
+        counted = "  Keep running (9)        4 terminals, 5 agents; work continues\nUpdate now? [Y/n]\n"
+        evidence, errors = self.carried.background_review(counted, [started], ("run", "Running"), ("run", "Running"))
+        self.assertEqual(errors, [])
+        self.assertTrue(evidence["carried_on"])
+        for after in (("run", "Cancelled"), ("other", "Running"), None):
+            _, errors = self.carried.background_review(counted, [started], ("run", "Running"), after)
+            self.assertIn("neither carried", "\n".join(errors))
+        _, errors = self.carried.background_review("Update now? [Y/n]\n", [started], ("run", "Running"),
+                                                   ("run", "Running"))
+        self.assertIn("never named", "\n".join(errors))
+        interrupted = [started, {"event": "interrupted", "pid": 4, "time": 9}]
+        _, errors = self.carried.background_review(counted, interrupted, ("run", "Running"), ("run", "Running"))
+        self.assertIn("did not say it would stop", "\n".join(errors))
+
+    def test_vi_is_told_by_its_tilde_lines(self):
+        screen = {"data": {"snapshot": {"text": "\n~\n~\n~\n\"x\" [New]"}}}
+        self.assertTrue(self.carried.held_tui_running(self.carried.strings(screen)))
+        self.assertFalse(self.carried.held_tui_running("marvin@fw16 ~> \n~/src>\n"))
+
+    def test_consent_reads_a_changed_review_of_an_agent_that_carries_on(self):
+        from rehearse_update_run import interruptions_consented
+        changed = ("Update cagents 0.2.7 -> 0.2.8\nUpdate review changed:\n"
+                   "  codex-alpha · Codex rehearsal · alpha: its current turn is interrupted. Updating stops this agent\u2019s "
+                   "current turn; after the update it carries on from where it stopped, where its conversation can\n"
+                   "  chat-subagents · beta: its current turn and its 2 background tasks (\u201cA\u201d and \u201cB\u201d) stop; "
+                   "background work will not resume automatically\n"
+                   "[rehearsal prompt='Update now? [Y/n]' answer='']\n")
+        self.assertEqual(list(interruptions_consented(changed)), ["chat-subagents", "codex-alpha"])
 
 
 if __name__ == "__main__":

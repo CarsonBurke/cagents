@@ -1,4 +1,5 @@
 use super::*;
+use crate::app::chat_ui::test_support::{operated, texts};
 use iced::advanced::{
     Layout, Shell, clipboard, layout, mouse,
     widget::{Operation, Tree, operation::Focusable},
@@ -90,10 +91,7 @@ fn click_prompt(renderer: &cosmic::Renderer, runtime: &Runtime, item: &chat::Ite
         renderer,
         &layout::Limits::new(Size::ZERO, viewport.size()),
     );
-    let mut prompt = Prompt::default();
-    element
-        .as_widget_mut()
-        .operate(&mut tree, Layout::new(&node), renderer, &mut prompt);
+    let prompt = operated(&mut element, &mut tree, &node, renderer, Prompt::default());
     // The preview button hugs its rendered image. The message-copy footer is
     // a compact icon button, smaller than any fixture image.
     let previews: Vec<_> = prompt
@@ -126,10 +124,10 @@ fn click_prompt(renderer: &cosmic::Renderer, runtime: &Runtime, item: &chat::Ite
         .iter()
         .map(|message| match message {
             Message::ChatUi(Action::OpenImage(target, id)) => {
-                format!("OpenImage({target:?}, {id})")
+                format!("OpenImage({target:?}, {})", id.id)
             }
             Message::ChatUi(Action::LoadImage(target, id)) => {
-                format!("LoadImage({target:?}, {id})")
+                format!("LoadImage({target:?}, {})", id.id)
             }
             message => format!("{message:?}"),
         })
@@ -171,7 +169,7 @@ fn restored_user_image_opens_viewer_from_its_rendered_preview() {
     );
     assert!(matches!(messages.as_slice(),
         [Message::ChatUi(Action::OpenImage(target, id))]
-            if *target == runtime.target && id == &item.id));
+            if *target == runtime.target && id.id == item.id));
     let Message::ChatUi(open) = messages.into_iter().next().unwrap() else {
         unreachable!()
     };
@@ -314,7 +312,7 @@ fn selected_child_user_image_uses_its_own_preview_despite_parent_id_collision() 
         "{texts:?}"
     );
     assert!(matches!(messages.as_slice(),
-        [Message::ChatUi(Action::OpenImage(found, id))] if *found == target && id == &child.id));
+        [Message::ChatUi(Action::OpenImage(found, id))] if *found == target && id.id == child.id));
     let Message::ChatUi(open) = messages.into_iter().next().unwrap() else {
         unreachable!()
     };
@@ -389,7 +387,7 @@ fn a_wide_short_attachment_hugs_its_picture_with_no_caption_beneath() {
     );
     assert!(matches!(messages.as_slice(),
         [Message::ChatUi(Action::OpenImage(target, id))]
-            if *target == runtime.target && id == &item.id));
+            if *target == runtime.target && id.id == item.id));
 }
 
 #[test]
@@ -486,26 +484,10 @@ fn an_image_attachment_is_named_by_its_reference_and_its_source() {
     assert_eq!(attachment_title(&file), "notes.txt");
     assert_eq!(attachment_source(&file), None);
 
-    struct Texts(Vec<String>);
-    impl Operation for Texts {
-        fn traverse(&mut self, visit: &mut dyn FnMut(&mut dyn Operation)) {
-            visit(self);
-        }
-        fn text(&mut self, _: Option<&widget::Id>, _: Rectangle, value: &str) {
-            self.0.push(value.to_owned());
-        }
-    }
-    let renderer = crate::app::tests::headless_renderer();
     let attachments = [pasted, file];
     let mut row = queue_row(QueueTiming::NextTurn, "".into(), &attachments, Vec::new());
-    let mut tree = Tree::new(row.as_widget());
-    let node = row.as_widget_mut().layout(
-        &mut tree,
-        &renderer,
-        &layout::Limits::new(Size::ZERO, Size::new(600.0, 200.0)),
+    assert_eq!(
+        texts(&mut row, Size::new(600.0, 200.0)),
+        ["Image 243, notes.txt"]
     );
-    let mut texts = Texts(Vec::new());
-    row.as_widget_mut()
-        .operate(&mut tree, Layout::new(&node), &renderer, &mut texts);
-    assert_eq!(texts.0, ["Image 243, notes.txt"]);
 }

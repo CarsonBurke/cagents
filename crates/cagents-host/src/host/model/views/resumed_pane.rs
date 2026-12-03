@@ -36,6 +36,18 @@ impl Registry {
             .db
             .transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)
             .map_err(|error| error.to_string())?;
+        if super::super::pane_chat_starts::allocation_in(&tx, stopped.id)?
+            .is_some_and(|allocation| allocation != started.id)
+        {
+            return Ok(false);
+        }
+        // A daemon proof identifies the host, not an allocation on it.
+        if started.id != stopped.id
+            && started.proof == stopped.proof
+            && !Self::predecessors_in(&tx, started.id)?.contains(&stopped.id)
+        {
+            return Ok(false);
+        }
         let Some(id) = store::chat_pane(&tx, stopped.id)? else {
             return Ok(false);
         };
@@ -52,7 +64,15 @@ impl Registry {
         let CardKind::Chat(current) = &pane.kind else {
             return Ok(false);
         };
-        if !crate::agent_execution::same_chat_process(current, stopped) {
+        if !crate::agent_execution::same_chat_process(current, stopped)
+            || current.terminal != stopped.terminal
+            || current
+                .launch
+                .session_id
+                .as_ref()
+                .is_some_and(|id| Some(id) != started.launch.session_id.as_ref())
+            || current == started
+        {
             return Ok(false);
         }
         let actor = crate::agent_execution::HostedSession::Chat(started.clone());
@@ -88,10 +108,131 @@ impl Registry {
     }
 }
 
+pub(in crate::host::model) fn migrate_chat_pane_successions(
+    tx: &rusqlite::Transaction<'_>,
+) -> Result<(), String> {
+    tx.execute_batch(
+        "CREATE TABLE chat_pane_successions(
+            pane TEXT NOT NULL REFERENCES panes(id) ON DELETE CASCADE,
+            previous TEXT NOT NULL,
+            current TEXT NOT NULL,
+            PRIMARY KEY(pane, previous)
+        ) STRICT;",
+    )
+    .map_err(|error| error.to_string())
+}
+
+pub(super) fn chat_pane_successions(
+    db: &Connection,
+    scope: Option<i64>,
+) -> Result<Vec<(i64, crate::workspace_model::views::ChatPaneSuccession)>, String> {
+    let query = if scope.is_some() {
+        "SELECT p.scope,s.pane,s.previous,s.current FROM panes p
+         JOIN chat_pane_successions s ON s.pane=p.id AND s.current=p.resource
+         WHERE p.scope=?1 AND p.kind='chat' ORDER BY s.pane,s.previous"
+    } else {
+        "SELECT p.scope,s.pane,s.previous,s.current FROM chat_pane_successions s
+         JOIN panes p ON p.id=s.pane AND p.resource=s.current AND p.kind='chat'
+         ORDER BY s.pane,s.previous"
+    };
+    db.prepare_cached(query)
+        .and_then(|mut statement| {
+            statement
+                .query_map(rusqlite::params_from_iter(scope), |row| {
+                    Ok((
+                        row.get::<_, i64>(0)?,
+                        row.get::<_, String>(1)?,
+                        row.get::<_, String>(2)?,
+                        row.get::<_, String>(3)?,
+                    ))
+                })?
+                .collect::<rusqlite::Result<Vec<_>>>()
+        })
+        .map_err(|error| error.to_string())?
+        .into_iter()
+        .map(|(scope, pane, previous, current)| {
+            let invalid = |error| format!("Stored chat pane succession is invalid: {error}");
+            Ok((
+                scope,
+                crate::workspace_model::views::ChatPaneSuccession {
+                    pane: pane.parse().map_err(invalid)?,
+                    previous: previous.parse().map_err(invalid)?,
+                    current: current.parse().map_err(invalid)?,
+                },
+            ))
+        })
+        .collect()
+}
+
+pub(super) fn record_transfer(
+    db: &Connection,
+    pane: crate::model::CardId,
+    previous: crate::model::TerminalId,
+    current: crate::model::TerminalId,
+) -> Result<(), String> {
+    let pane = pane.to_string();
+    let previous = previous.to_string();
+    let current = current.to_string();
+    db.execute(
+        "DELETE FROM chat_pane_successions WHERE pane=?1 AND current<>?2",
+        params![pane, previous],
+    )
+    .map_err(|error| error.to_string())?;
+    db.execute(
+        "UPDATE chat_pane_successions SET current=?3 WHERE pane=?1 AND current=?2",
+        params![pane, previous, current],
+    )
+    .map_err(|error| error.to_string())?;
+    db.execute(
+        "INSERT INTO chat_pane_successions(pane,previous,current) VALUES(?1,?2,?3)
+         ON CONFLICT(pane,previous) DO UPDATE SET current=excluded.current",
+        params![pane, previous, current],
+    )
+    .map_err(|error| error.to_string())?;
+    Ok(())
+}
+
+/// Prepare the pane's new source inside the transfer transaction. The caller
+/// has already fenced the placement and the resident successor.
+pub(super) fn for_transfer(
+    db: &Connection,
+    pane: &crate::workspace_model::views::Pane,
+    started: &Session,
+    serving: Option<&crate::model::HostSessionProof>,
+) -> Result<crate::workspace_model::views::Pane, EditError> {
+    let CardKind::Chat(stopped) = &pane.kind else {
+        return Err(EditError::RevisionConflict);
+    };
+    if started.proof.as_ref() != serving || !shows_resumed(stopped, started) {
+        return Err(EditError::ChangeRefused(
+            "The saved pane and live session no longer describe the same conversation".into(),
+        ));
+    }
+    let adopted = crate::workspace_model::views::Pane {
+        kind: CardKind::Chat(started.clone()),
+        ..pane.clone()
+    };
+    adopted.validate()?;
+    // A managed pane may belong to the agent already adopted by the
+    // successor. A different agent still holding the old source owns it.
+    let current = pane_agent(db, &adopted)?;
+    let previous = pane_agent(db, pane)?;
+    if current
+        .as_ref()
+        .is_some_and(|agent| !current_agent_process(agent, &adopted))
+        || previous.is_some_and(|previous| current.is_none_or(|agent| agent.id != previous.id))
+    {
+        return Err(EditError::ChangeRefused(
+            "The saved pane still belongs to another agent process".into(),
+        ));
+    }
+    Ok(adopted)
+}
+
 /// Whether `started` can stand for `stopped` in its pane: the same provider
-/// conversation, provider and directory, started under a complete proof with
-/// no terminal of its own, either in place or under a new ID. How it runs,
-/// such as the Codex listener it was given, is the start's to decide.
+/// conversation, provider and directory, started under a complete proof.
+/// In-place recovery can keep its proof. A restored terminal must belong
+/// to the new attachment and its daemon.
 pub(super) fn shows_resumed(stopped: &Session, started: &Session) -> bool {
     let conversation = |session: &Session| {
         session
@@ -105,9 +246,10 @@ pub(super) fn shows_resumed(stopped: &Session, started: &Session) -> bool {
         .proof
         .as_ref()
         .is_some_and(crate::model::HostSessionProof::is_complete)
-        && started.proof != stopped.proof
-        && started.terminal.is_none()
-        && stopped.terminal.is_none()
+        && started != stopped
+        && started.terminal.as_ref().is_none_or(|terminal| {
+            terminal.id == started.id && terminal.continuity.live_proof() == started.proof
+        })
         && started.launch.provider == stopped.launch.provider
         && started.launch.recipe.working_directory == stopped.launch.recipe.working_directory
         && conversation(started).is_some()
@@ -154,6 +296,86 @@ mod tests {
             owned_codex_listener: None,
             native_continuity: Default::default(),
         }
+    }
+
+    #[test]
+    fn adoption_on_the_same_daemon_requires_the_current_successor() {
+        use crate::{agent_execution::Placement, workspace_model::ModelEdit};
+
+        let directory = tempfile::tempdir().unwrap();
+        let root = directory.path().to_path_buf();
+        let mut registry = Registry::at(&root.join("model.sqlite3")).unwrap();
+        registry
+            .apply(&ModelEdit::OpenProject {
+                repository: root.clone(),
+                name: "Resume fixture".into(),
+                kind: crate::model::ProjectKind::Folder,
+            })
+            .unwrap();
+        let mut stopped = session(TerminalId::new(), proof("same", "daemon"));
+        stopped.launch.recipe.working_directory = root.clone();
+        let card = crate::model::CardId::new();
+        registry
+            .apply(&ModelEdit::SeedView {
+                scope: Placement::Worktree {
+                    repository: root.clone(),
+                    path: root.clone(),
+                },
+                closed: vec![],
+                panes: vec![crate::workspace_model::views::Pane {
+                    id: card,
+                    title: "Codex".into(),
+                    user_title: None,
+                    pending_terminal_start: false,
+                    width_fraction: 1.0,
+                    kind: CardKind::Chat(stopped.clone()),
+                    scope: Some(root),
+                }],
+            })
+            .unwrap();
+        assert_eq!(
+            registry.chat_pane_descriptor(stopped.id).unwrap(),
+            Some(stopped.clone())
+        );
+        let started = Session {
+            id: TerminalId::new(),
+            ..stopped.clone()
+        };
+        assert!(
+            !registry
+                .adopt_resumed_chat_pane(&stopped, &started)
+                .unwrap()
+        );
+
+        assert!(registry.bind_pane_chat_start(card, None, &stopped).unwrap());
+        drop(
+            registry
+                .succeed(started.id, stopped.id, None, |_| false)
+                .unwrap(),
+        );
+        let newer = Session {
+            id: TerminalId::new(),
+            ..started.clone()
+        };
+        drop(
+            registry
+                .succeed(newer.id, started.id, None, |_| false)
+                .unwrap(),
+        );
+        assert!(
+            !registry
+                .adopt_resumed_chat_pane(&stopped, &started)
+                .unwrap()
+        );
+        assert_eq!(
+            registry.chat_pane_descriptor(stopped.id).unwrap(),
+            Some(stopped.clone())
+        );
+        assert!(registry.adopt_resumed_chat_pane(&stopped, &newer).unwrap());
+        assert_eq!(
+            registry.chat_pane_descriptor(newer.id).unwrap(),
+            Some(newer)
+        );
     }
 
     #[test]

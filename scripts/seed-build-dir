@@ -26,6 +26,7 @@
 set -eu
 
 program=seed-build-dir
+layout=$(dirname -- "$(readlink -f -- "$0")")/cargo_build_layout.py
 note() {
     printf '%s: %s\n' "$program" "$*" >&2
 }
@@ -53,14 +54,14 @@ EOF
 
 # The lock file of the workspace holding the working directory, as Cargo finds it.
 lock_file() {
-    root=$(cargo metadata --format-version 1 --no-deps 2>/dev/null |
-        sed -n 's/.*"workspace_root":"\([^"]*\)".*/\1/p')
+    metadata=$(cargo metadata --format-version 1 --no-deps 2>/dev/null) || return 1
+    root=$(printf '%s\n' "$metadata" | /usr/bin/python3 -I -B "$layout" metadata workspace) || return 1
     [ -n "$root" ] && [ -f "$root/Cargo.lock" ] || return 1
     printf '%s\n' "$root/Cargo.lock"
 }
 
-# The path packages of lock file $1, the ones with no `source`, as alternatives
-# of a regular expression. Fails when there are none: every workspace has one,
+# The path packages of lock file $1, the ones with no `source`, separated by
+# pipes. Fails when there are none: every workspace has one,
 # so that lock file was not understood.
 local_packages() {
     packages=$(awk '
@@ -75,55 +76,17 @@ local_packages() {
     printf '%s\n' "$packages" | paste -s -d '|' -
 }
 
-# Cargo has kept a profile's fingerprints in two layouts. Up to 1.99 they are in
-# <profile>/.fingerprint/<package>-<hash>, beside deps/ and build/. From 1.100
-# each unit has its own <profile>/build/<package>/<hash>, holding its
-# fingerprint/, its out/ and what its build script ran.
-
-# Whether $1 is a profile Cargo has compiled in, in either layout.
-compiled() {
-    [ -d "$1/.fingerprint" ] && return 0
-    # A unit is named by a 16-digit hash, as forget_local requires too.
-    x='[0-9a-f]'
-    for unit in "$1"/build/*/$x$x$x$x$x$x$x$x$x$x$x$x$x$x$x$x/fingerprint; do
-        [ -d "$unit" ] && return 0
-    done
-    return 1
-}
-
-# Removes the fingerprints of the packages matching $1 from build directory $2,
-# in every profile however deep: Cargo adds a directory for a target triple.
-# Without a fingerprint Cargo rebuilds a package, and then whatever depends on
-# it; in the newer layout the package's units go whole. A directory holding no
-# fingerprints but Cargo's intermediate crates, named <crate>-<hash>, is in a
-# layout this does not know, and fails, as does one that can't be searched or
-# cleaned. One holding neither has nothing stale, such as a target whose
-# intermediates are in a separate build directory: the crates Cargo copies up
-# into it carry no hash.
+# Select all invalidation paths before changing an explicitly copied build.
+# The adapter reports the first path Cargo needs for each local unit.
 forget_local() {
-    found=$(find "$2/" -regextype posix-extended -type d \( -name .fingerprint -prune -print -o \
-        -regex '.*/build/[^/]+/[0-9a-f]{16}/fingerprint' -prune -print \)) || return 1
-    if [ -z "$found" ]; then
-        compiled=$(find "$2/" -regextype posix-extended -type f \
-            -regex '.*/lib[^/]*-[0-9a-f]{16}\.(rlib|rmeta)' -print -quit) || return 1
-        if [ -n "$compiled" ]; then
-            note "$2 holds compiled crates but no fingerprints this understands"
-            return 1
-        fi
-        note "no fingerprints in $2, so nothing to forget"
-        return 0
-    fi
-    # Each .fingerprint holds <package>-<hash>, and each build/ <package>/<hash>.
-    printf '%s\n' "$found" | sed 's|/[^/]*/[^/]*/fingerprint$||' | sort -u |
-        while IFS= read -r directory; do
-            # A package can begin with another's name.
-            case $directory in
-                */.fingerprint) named="($1)-[0-9a-f]+" ;;
-                *) named="($1)" ;;
-            esac
-            find "$directory" -mindepth 1 -maxdepth 1 -type d -regextype posix-extended \
-                -regex ".*/$named" -exec rm -rf -- {} + || exit 1
-        done
+    status=0
+    paths=$(/usr/bin/python3 -I -B "$layout" copied-fingerprints "$2" "$1") || status=$?
+    case $status in
+        0) ;;
+        3) note "no fingerprints in $2, so nothing to forget"; return 0 ;;
+        *) return 1 ;;
+    esac
+    [ -z "$paths" ] || printf '%s\n' "$paths" | xargs -d '\n' -r rm -rf --
 }
 
 from=
@@ -149,20 +112,12 @@ done
 # The build directory Cargo uses for the workspace in $1, from its own
 # configuration. Empty when that is not a Cargo workspace.
 build_dir_of() {
-    metadata=$(cd "$1" && cargo metadata --format-version 1 --no-deps 2>/dev/null) || metadata=
-    build_dir=$(printf '%s\n' "$metadata" | sed -n 's/.*"build_directory":"\([^"]*\)".*/\1/p')
-    # A Cargo that reports no build directory builds in the target.
-    [ -n "$build_dir" ] || build_dir=$(printf '%s\n' "$metadata" |
-        sed -n 's/.*"target_directory":"\([^"]*\)".*/\1/p')
-    printf '%s\n' "$build_dir"
+    metadata=$(cd "$1" && cargo metadata --format-version 1 --no-deps 2>/dev/null) || return 1
+    printf '%s\n' "$metadata" | /usr/bin/python3 -I -B "$layout" metadata build
 }
 
-# A build directory with any compiled profile has been built in or seeded.
-built() {
-    for profile in "$1"/*/; do
-        compiled "${profile%/}" && return 0
-    done
-    return 1
+seed_profiles() {
+    /usr/bin/python3 -I -B "$layout" seed-profiles "$1"
 }
 
 # Cargo tags only a build directory it creates, and pruners such as
@@ -179,10 +134,11 @@ tag() {
 }
 
 if [ -z "$to" ]; then
-    to=$(build_dir_of .)
+    to=$(build_dir_of .) || exit 0
     [ -n "$to" ] || exit 0
 fi
-if built "$to"; then
+destination_profiles=$(seed_profiles "$to") || exit 0
+if [ -n "$destination_profiles" ]; then
     [ ! -e "$to/.seed-lock" ] || tag "$to"
     exit 0
 fi
@@ -190,24 +146,30 @@ if [ -z "$from" ]; then
     common=$(git rev-parse --path-format=absolute --git-common-dir 2>/dev/null) || exit 0
     main=$(dirname -- "$common")
     [ -f "$main/Cargo.toml" ] || exit 0
-    from=$(build_dir_of "$main")
+    from=$(build_dir_of "$main") || exit 0
     [ -n "$from" ] || exit 0
 fi
 
 # An unbuilt source has nothing to copy, and a built one is not the empty
 # destination.
-built "$from" || exit 0
+source_profiles=$(seed_profiles "$from") || exit 0
+# Seed host profiles. A build for an explicit target keeps its own cache.
+source_profiles=$(printf '%s\n' "$source_profiles" | sed '\|/|d')
+[ -n "$source_profiles" ] || exit 0
 if ! lock=$(lock_file) || ! packages=$(local_packages "$lock"); then
     note "not seeding $to: no Cargo.lock names this checkout's own crates"
     exit 0
 fi
+probe=$(/usr/bin/python3 -I -B "$layout" seed-probe "$from") || exit 0
+[ -n "$probe" ] || exit 0
 
 mkdir -p -- "$to"
 tag "$to"
 # One seeder per destination; a second waits, then finds it seeded.
 exec 9>>"$to/.seed-lock"
 flock 9
-! built "$to" || exit 0
+destination_profiles=$(seed_profiles "$to") || exit 0
+[ -z "$destination_profiles" ] || exit 0
 # Left by a seeder that was killed outright.
 rm -rf -- "$to"/.seeding.*
 
@@ -224,8 +186,6 @@ case $(lsattr -d -- "$from" 2>/dev/null | cut -d' ' -f1) in
 esac
 
 # Each failed clone costs a pass over every file, so try one first.
-probe=$(find "$from" \( -path '*/deps/*' -o -path '*/build/*/out/*' \) -type f -print -quit)
-[ -n "$probe" ] || exit 0
 if ! cp --reflink=always -- "$probe" "$stage/.probe" 2>/dev/null; then
     note "not seeding $to: this file system cannot reflink from $from"
     exit 0
@@ -252,19 +212,23 @@ holding_cargo_locks() {
     return 75
 }
 
-profiles=
-for source in "$from"/*/; do
-    source=${source%/}
-    compiled "$source" || continue
-    profile=${source##*/}
-    mkdir -- "$stage/$profile"
+# The adapter checks the source again under its locks before selecting the
+# intermediate directories. Cargo can change layouts between builds.
+copy_profile='
+    layout=$1 source=$2 destination=$3
+    parts=$(/usr/bin/python3 -I -B "$layout" seed-parts "$source") || exit 1
     set --
-    for part in deps build .fingerprint; do
-        [ ! -d "$source/$part" ] || set -- "$@" "$source/$part"
+    for part in $parts; do
+        set -- "$@" "$source/$part"
     done
+    [ "$#" -gt 0 ] && exec cp -a --reflink=always -- "$@" "$destination/"
+'
+while IFS= read -r profile; do
+    source=$from/$profile
+    mkdir -- "$stage/$profile"
     status=0
     holding_cargo_locks "$source" \
-        cp -a --reflink=always -- "$@" "$stage/$profile/" 2>"$stage/.errors" ||
+        sh -ec "$copy_profile" copy-profile "$layout" "$source" "$stage/$profile" 2>"$stage/.errors" ||
         status=$?
     case $status in
         0) ;;
@@ -275,13 +239,17 @@ for source in "$from"/*/; do
             exit 0
             ;;
     esac
-    profiles="$profiles $profile"
-done
+done <<EOF
+$source_profiles
+EOF
 
-forget_local "$packages" "$stage"
-for profile in $profiles; do
+forget_local "$packages" "$stage" || { note "not seeding $to: could not forget this checkout's crates"; exit 0; }
+while IFS= read -r profile; do
     # Replaces only a missing or empty profile directory, so a build that
     # started meanwhile keeps its own.
     mv -T -- "$stage/$profile" "$to/$profile" 2>/dev/null || :
-done
+done <<EOF
+$source_profiles
+EOF
+profiles=$(printf '%s\n' "$source_profiles" | paste -s -d ' ' -)
 note "seeded $to from $from ($profiles ) in $(($(date +%s) - started))s"

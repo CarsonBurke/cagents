@@ -19,12 +19,20 @@ mod composer_popover;
 pub use composer_popover::composer_popover;
 mod footed;
 pub use footed::footed;
+pub mod hover_hold;
+pub use hover_hold::hover_region;
 mod context_menu;
 mod keyed_list;
 mod list_navigation;
 pub use list_navigation::{reveal_list_selection, selection_offset};
 mod reveal_focus;
 pub use reveal_focus::{focus_group, reveal_focus};
+mod keycap;
+pub use keycap::{CHORD_GAP, KeyChord, chords_caps, key_caps, key_hints};
+mod rich_tip;
+pub use rich_tip::{RichTip, TipBody, TipRow, TipTone, find as find_tips};
+mod surface_tip;
+pub use surface_tip::{SurfaceTip, TipSide, tip_host, tip_surface};
 
 use crate::design::space;
 
@@ -95,6 +103,37 @@ pub fn focused_key<'a, Message: 'a>(
     .into()
 }
 
+/// The text a key press types, or `None` for a chord with Ctrl, Alt or
+/// Super, a control key, or a blank: Space presses the focused row.
+pub fn typed_text(event: &cosmic::iced::keyboard::Event) -> Option<&str> {
+    match event {
+        cosmic::iced::keyboard::Event::KeyPressed {
+            text: Some(text),
+            modifiers,
+            ..
+        } if !(modifiers.control() || modifiers.alt() || modifiers.logo())
+            && !text.chars().any(char::is_control)
+            && !text.trim().is_empty() =>
+        {
+            Some(text)
+        }
+        _ => None,
+    }
+}
+
+/// A picker's result rows, on which typing goes on searching: a letter typed
+/// while a row has focus becomes `on_type(letter)`, for the picker to add to
+/// its search field's query, as a palette does. Keep the field itself outside
+/// `rows`, so it edits its own query where its cursor is.
+pub fn type_to_search<'a, Message: 'a>(
+    rows: impl Into<Element<'a, Message>>,
+    on_type: impl Fn(String) -> Message + 'a,
+) -> Element<'a, Message> {
+    focused_key(rows, move |event| {
+        typed_text(event).map(|text| on_type(text.to_owned()))
+    })
+}
+
 /// Answer a key that nothing inside `content` claimed, wherever focus is. An
 /// open context menu claims the Escape that closes it, for example, so only a
 /// second Escape reaches the surface around it. Unlike an application-wide key
@@ -159,7 +198,15 @@ pub fn keyboard_list_row<'a, Message: 'a>(
 pub fn keyed_list_rows<'a, Message: 'a>(
     rows: Vec<([u8; 32], Element<'a, Message>)>,
 ) -> Element<'a, Message> {
-    keyed_list::view(rows)
+    keyed_list_rows_with_spacing(rows, 0.0)
+}
+
+/// Keyed rows with the requested spacing between children.
+pub fn keyed_list_rows_with_spacing<'a, Message: 'a>(
+    rows: Vec<([u8; 32], Element<'a, Message>)>,
+    spacing: f32,
+) -> Element<'a, Message> {
+    keyed_list::view(rows, spacing)
 }
 
 /// Keyed horizontal controls retain native focus when their order changes.
@@ -341,23 +388,37 @@ pub fn reserve_tab_history<'a, Message: 'a>(
 /// Soft full-bounds hover feedback, including when a child captures the event.
 /// The native animation clock requests frames only until its target is reached.
 pub fn hover<'a, Message: 'a>(content: impl Into<Element<'a, Message>>) -> Element<'a, Message> {
-    hover_with_radius(content, false)
+    hover_with_radius(content, false, true)
+}
+
+/// [`hover`] for a control that comes and goes as enabled: without feedback
+/// while it isn't. Left unwrapped instead, its state, keyboard focus included,
+/// would be lost each time.
+pub fn hover_while<'a, Message: 'a>(
+    content: impl Into<Element<'a, Message>>,
+    enabled: bool,
+) -> Element<'a, Message> {
+    hover_with_radius(content, false, enabled)
 }
 
 /// Hover feedback matching the theme radius used by sidebar row controls.
 pub fn hover_with_theme_radius<'a, Message: 'a>(
     content: impl Into<Element<'a, Message>>,
 ) -> Element<'a, Message> {
-    hover_with_radius(content, true)
+    hover_with_radius(content, true, true)
 }
 
 fn hover_with_radius<'a, Message: 'a>(
     content: impl Into<Element<'a, Message>>,
     themed_radius: bool,
+    enabled: bool,
 ) -> Element<'a, Message> {
     Effect {
         content: content.into(),
-        kind: Kind::Hover { themed_radius },
+        kind: Kind::Hover {
+            themed_radius,
+            enabled,
+        },
         tip: None,
         on_focused_key: None,
     }
@@ -429,6 +490,25 @@ pub fn overflow_fade_x<'a, Message: 'a>(
         axis: Axis::Horizontal,
         fill: Box::new(crate::design::base),
         headers: false,
+        labels: false,
+    })
+}
+
+/// As [`overflow_fade_x`], for a strip of bare labels with no surface of
+/// their own, such as quiet tabs: where an edge cuts a label, what still
+/// shows of it fades out with it, so the edge never leaves a readable tail of
+/// letters, such as the "er 1" of a "Worker 1" scrolled past. A label is the
+/// run of focusable controls laid edge to edge, as a tab and its own Stop
+/// control are.
+pub fn overflow_fade_x_labels<'a, Message: 'a>(
+    content: impl Into<Element<'a, Message>>,
+) -> Element<'a, Message> {
+    Element::new(OverflowFade {
+        content: content.into(),
+        axis: Axis::Horizontal,
+        fill: Box::new(crate::design::base),
+        headers: false,
+        labels: true,
     })
 }
 
@@ -443,6 +523,7 @@ pub fn overflow_fade_x_over<'a, Message: 'a>(
         axis: Axis::Horizontal,
         fill: Box::new(fill),
         headers: false,
+        labels: false,
     })
 }
 
@@ -470,6 +551,7 @@ pub fn overflow_fade_y<'a, Message: 'a>(
         axis: Axis::Vertical,
         fill: Box::new(fill),
         headers: false,
+        labels: false,
     })
 }
 
@@ -491,6 +573,7 @@ pub fn overflow_fade_y_under_headers<'a, Message: 'a>(
         axis: Axis::Vertical,
         fill: Box::new(fill),
         headers: true,
+        labels: false,
     })
 }
 
@@ -535,6 +618,12 @@ pub(crate) fn capture_top_fades(draw: impl FnOnce()) -> Vec<f32> {
 /// meets the header.
 pub(crate) fn fade_below_header(renderer: &mut Renderer, area: Rectangle, color: Color) {
     fill_overflow_fade(renderer, area, Edge::Top, color);
+}
+
+/// Fades what lies under `area` into `color` towards its end: clear at its
+/// start, `color` at its end, where an opaque fill of `color` goes on.
+pub(crate) fn fade_into_end(renderer: &mut Renderer, area: Rectangle, color: Color) {
+    fill_overflow_fade(renderer, area, Edge::Right, color);
 }
 
 /// Fades what reaches the top and the bottom of `area` into `color`: opaque
@@ -678,7 +767,7 @@ pub fn fade<'a, Message: 'a>(
 /// follows the control, not its label, so live status text cannot postpone it.
 pub fn tooltip<'a, Message: 'a>(
     content: impl Into<Element<'a, Message>>,
-    label: impl Into<Cow<'a, str>>,
+    label: impl Into<TipBody<'a>>,
 ) -> Element<'a, Message> {
     tooltip_positioned(content, label, TipPlacement::Below)
 }
@@ -686,7 +775,7 @@ pub fn tooltip<'a, Message: 'a>(
 /// Keep a tooltip above chrome whose native child surface covers the area below.
 pub fn tooltip_above<'a, Message: 'a>(
     content: impl Into<Element<'a, Message>>,
-    label: impl Into<Cow<'a, str>>,
+    label: impl Into<TipBody<'a>>,
 ) -> Element<'a, Message> {
     tooltip_positioned(content, label, TipPlacement::Above)
 }
@@ -697,7 +786,7 @@ pub fn tooltip_above<'a, Message: 'a>(
 /// beside its middle when no pointer opened it.
 pub fn tooltip_beside<'a, Message: 'a>(
     content: impl Into<Element<'a, Message>>,
-    label: impl Into<Cow<'a, str>>,
+    label: impl Into<TipBody<'a>>,
 ) -> Element<'a, Message> {
     tooltip_positioned(content, label, TipPlacement::Beside)
 }
@@ -717,7 +806,7 @@ pub fn disabled_tooltip<'a, Message: 'a>(
         content: content.into(),
         kind: Kind::Tooltip,
         tip: Some(Tip {
-            label: reason.into(),
+            label: TipBody::Text(reason.into()),
             placement: TipPlacement::Below,
             explains_disabled: true,
             content: None,
@@ -739,7 +828,7 @@ enum TipPlacement {
 
 fn tooltip_positioned<'a, Message: 'a>(
     content: impl Into<Element<'a, Message>>,
-    label: impl Into<Cow<'a, str>>,
+    label: impl Into<TipBody<'a>>,
     placement: TipPlacement,
 ) -> Element<'a, Message> {
     Effect {
@@ -1699,6 +1788,9 @@ struct OverflowFade<'a, Message> {
     fill: Box<dyn Fn(&Theme) -> Color + 'a>,
     /// Whether the content is a list whose headers pin to its leading edge.
     headers: bool,
+    /// Whether the content is a strip of bare labels; see
+    /// [`overflow_fade_x_labels`].
+    labels: bool,
 }
 
 /// How far the fade reaches at the start and the end of the strip.
@@ -1709,6 +1801,10 @@ struct OverflowState {
     /// How far the start's edge lies from the nearest group of a list whose
     /// headers pin there, when it has any: none while one spans the edge.
     header_room: Option<f32>,
+    /// How much of a label cut by each edge the fade covers in full before
+    /// its ramp begins; see [`label_cuts`].
+    start_solid: f32,
+    end_solid: f32,
 }
 
 struct OverflowProbe {
@@ -1717,6 +1813,12 @@ struct OverflowProbe {
     found: bool,
     /// Whether to look inside the scrollable for [`PinnedHeaders`].
     headers: bool,
+    /// The extents of the strip's focusable controls, in its content's
+    /// coordinates, when it is a strip of bare labels.
+    labels: Option<Vec<(f32, f32)>>,
+    /// Where the strip's content starts, how far it is scrolled, and how wide
+    /// its viewport is.
+    strip: (f32, f32, f32),
     /// The strip's start, where the scrollable lays its content out.
     edge: f32,
     /// How far below the scrollable, or once inside the list below it, the
@@ -1739,12 +1841,14 @@ enum Seek {
 }
 
 impl OverflowProbe {
-    fn new(axis: Axis, headers: bool) -> Self {
+    fn new(axis: Axis, headers: bool, labels: bool) -> Self {
         Self {
             axis,
             state: OverflowState::default(),
             found: false,
             headers,
+            labels: labels.then(Vec::new),
+            strip: (0.0, 0.0, 0.0),
             edge: 0.0,
             depth: 0,
             seek: Seek::Looking,
@@ -1756,7 +1860,7 @@ impl<T> Operation<T> for OverflowProbe {
     fn traverse(&mut self, operate: &mut dyn FnMut(&mut dyn Operation<T>)) {
         // The strip is found near the root; every row beneath it would
         // otherwise be walked on each event and layout for nothing.
-        if !self.found {
+        if !self.found || self.labels.is_some() {
             operate(self);
             return;
         }
@@ -1783,6 +1887,20 @@ impl<T> Operation<T> for OverflowProbe {
             Seek::Group => self.seek = Seek::Groups,
             Seek::Groups => descend(self, PINNED_GROUP_DEPTH),
             Seek::Done => {}
+        }
+    }
+
+    fn focusable(
+        &mut self,
+        _id: Option<&Id>,
+        bounds: Rectangle,
+        _state: &mut dyn operation::Focusable,
+    ) {
+        if self.found
+            && let Some(labels) = self.labels.as_mut()
+        {
+            let start = bounds.x - self.strip.0;
+            labels.push((start, start + bounds.width));
         }
     }
 
@@ -1823,6 +1941,7 @@ impl<T> Operation<T> for OverflowProbe {
         // The content is laid out from the viewport's start and drawn
         // shifted back by the scroll.
         self.edge = bounds.y + translation.y;
+        self.strip = (content_bounds.x, translation.x, bounds.width);
         let (start, end) = match self.axis {
             Axis::Horizontal => overflow_fades(translation.x, bounds.width, content_bounds.width),
             Axis::Vertical => overflow_fades(translation.y, bounds.height, content_bounds.height),
@@ -1830,24 +1949,73 @@ impl<T> Operation<T> for OverflowProbe {
         self.state = OverflowState {
             start,
             end,
-            header_room: None,
+            ..OverflowState::default()
         };
     }
 }
 
 fn read_overflow<Message>(
     axis: Axis,
-    headers: bool,
+    (headers, labels): (bool, bool),
     content: &mut Element<'_, Message>,
     tree: &mut Tree,
     layout: Layout<'_>,
     renderer: &Renderer,
 ) -> OverflowState {
-    let mut probe = OverflowProbe::new(axis, headers);
+    let mut probe = OverflowProbe::new(axis, headers, labels);
     content
         .as_widget_mut()
         .operate(tree, layout, renderer, &mut probe);
-    probe.state
+    let mut state = probe.state;
+    if let Some(mut labels) = probe.labels {
+        let (_, offset, viewport) = probe.strip;
+        (state.start_solid, state.end_solid) = label_cuts(&mut labels, offset, viewport);
+    }
+    state
+}
+
+/// The most of a cut label an overflow fade covers in full: about the width
+/// of a short name. Past it, the rest of a long name shows on through the
+/// fade's ramp, where it reads as a sentence cut off rather than as stray
+/// letters.
+const LABEL_CUT_HIDE: f32 = 3.0 * OVERFLOW_FADE;
+
+/// How much of the label cut by each edge of a strip of bare labels the
+/// fade covers in full, given each control's extent, how far the strip has
+/// scrolled and how wide its viewport is. Controls laid edge to edge make one
+/// label.
+///
+/// It is what still shows of the label, up to [`LABEL_CUT_HIDE`], and never
+/// more than the label has lost past the edge, so the cover grows from
+/// nothing as the edge starts to cut a label rather than blanking a whole
+/// one the moment the strip moves.
+fn label_cuts(controls: &mut [(f32, f32)], offset: f32, viewport: f32) -> (f32, f32) {
+    controls.sort_by(|a, b| a.0.total_cmp(&b.0));
+    let mut labels: Vec<(f32, f32)> = Vec::with_capacity(controls.len());
+    for &(start, end) in controls.iter() {
+        match labels.last_mut() {
+            Some(label) if start <= label.1 + 0.5 => label.1 = label.1.max(end),
+            _ => labels.push((start, end)),
+        }
+    }
+    let cover = |shown: f32, lost: f32| shown.min(lost).clamp(0.0, LABEL_CUT_HIDE);
+    let edge = offset + viewport;
+    let cut = |at: f32| labels.iter().find(|(start, end)| *start < at && *end > at);
+    (
+        cut(offset).map_or(0.0, |(start, end)| cover(end - offset, offset - start)),
+        cut(edge).map_or(0.0, |(start, end)| cover(edge - start, end - edge)),
+    )
+}
+
+/// The pointer as the strip's content sees it: lifted off it where the fade
+/// covers a cut label in full, which hides that label and so must not take
+/// its hover or press either.
+fn uncovered(state: &OverflowState, bounds: Rectangle, cursor: mouse::Cursor) -> mouse::Cursor {
+    let covered = cursor.position_over(bounds).is_some_and(|point| {
+        point.x < bounds.x + state.start_solid
+            || point.x > bounds.x + bounds.width - state.end_solid
+    });
+    if covered { cursor.levitate() } else { cursor }
 }
 
 impl<Message> Widget<Message, Theme, Renderer> for OverflowFade<'_, Message> {
@@ -1887,7 +2055,7 @@ impl<Message> Widget<Message, Theme, Renderer> for OverflowFade<'_, Message> {
             .layout(&mut tree.children[0], renderer, limits);
         let overflow = read_overflow(
             self.axis,
-            self.headers,
+            (self.headers, self.labels),
             &mut self.content,
             &mut tree.children[0],
             Layout::new(&node),
@@ -1922,6 +2090,12 @@ impl<Message> Widget<Message, Theme, Renderer> for OverflowFade<'_, Message> {
         viewport: &Rectangle,
     ) {
         let child_layout = layout.with_virtual_offset(layout.virtual_offset());
+        // A wheel there still scrolls the strip, to bring the label back.
+        let cursor = if matches!(event, Event::Mouse(mouse::Event::WheelScrolled { .. })) {
+            cursor
+        } else {
+            uncovered(tree.state.downcast_ref(), layout.bounds(), cursor)
+        };
         self.content.as_widget_mut().update(
             &mut tree.children[0],
             event,
@@ -1934,7 +2108,7 @@ impl<Message> Widget<Message, Theme, Renderer> for OverflowFade<'_, Message> {
         );
         let overflow = read_overflow(
             self.axis,
-            self.headers,
+            (self.headers, self.labels),
             &mut self.content,
             &mut tree.children[0],
             child_layout,
@@ -1957,7 +2131,7 @@ impl<Message> Widget<Message, Theme, Renderer> for OverflowFade<'_, Message> {
         self.content.as_widget().mouse_interaction(
             &tree.children[0],
             layout.with_virtual_offset(layout.virtual_offset()),
-            cursor,
+            uncovered(tree.state.downcast_ref(), layout.bounds(), cursor),
             viewport,
             renderer,
         )
@@ -1978,7 +2152,7 @@ impl<Message> Widget<Message, Theme, Renderer> for OverflowFade<'_, Message> {
             theme,
             style,
             layout.with_virtual_offset(layout.virtual_offset()),
-            cursor,
+            uncovered(tree.state.downcast_ref(), layout.bounds(), cursor),
             viewport,
         );
         let mut state = *tree.state.downcast_ref::<OverflowState>();
@@ -2009,19 +2183,19 @@ impl<Message> Widget<Message, Theme, Renderer> for OverflowFade<'_, Message> {
             Axis::Horizontal => {
                 if state.start > 0.0 {
                     let fade = Rectangle {
-                        width: state.start.min(bounds.width),
+                        width: (state.start + state.start_solid).min(bounds.width),
                         ..bounds
                     };
-                    fill_overflow_fade(renderer, fade, Edge::Left, color);
+                    fill_solid_overflow_fade(renderer, fade, Edge::Left, color, state.start_solid);
                 }
                 if state.end > 0.0 {
-                    let width = state.end.min(bounds.width);
+                    let width = (state.end + state.end_solid).min(bounds.width);
                     let fade = Rectangle {
                         x: bounds.x + bounds.width - width,
                         width,
                         ..bounds
                     };
-                    fill_overflow_fade(renderer, fade, Edge::Right, color);
+                    fill_solid_overflow_fade(renderer, fade, Edge::Right, color, state.end_solid);
                 }
             }
             Axis::Vertical => {
@@ -2327,7 +2501,28 @@ fn overflow_fade_quad(fade: Rectangle, edge: Edge) -> (Rectangle, Radians, f32) 
 }
 
 fn fill_overflow_fade(renderer: &mut Renderer, fade: Rectangle, edge: Edge, color: Color) {
+    fill_solid_overflow_fade(renderer, fade, edge, color, 0.0);
+}
+
+/// [`fill_overflow_fade`], at full strength over the last `solid` of `fade`
+/// before its edge.
+fn fill_solid_overflow_fade(
+    renderer: &mut Renderer,
+    fade: Rectangle,
+    edge: Edge,
+    color: Color,
+    solid: f32,
+) {
     let (bounds, angle, opaque) = overflow_fade_quad(fade, edge);
+    let depth = match edge {
+        Edge::Left | Edge::Right => fade.width,
+        Edge::Top | Edge::Bottom => fade.height,
+    };
+    let opaque = if depth > 0.0 {
+        opaque * ((depth - solid) / depth).clamp(0.0, 1.0)
+    } else {
+        opaque
+    };
     renderer.fill_quad(
         renderer::Quad {
             bounds,
@@ -2354,6 +2549,7 @@ enum Kind {
     TabHistory(bool),
     Hover {
         themed_radius: bool,
+        enabled: bool,
     },
     ContextMenu,
     Fade(f32),
@@ -2379,7 +2575,7 @@ struct Effect<'a, Message> {
 }
 
 struct Tip<'a, Message> {
-    label: Cow<'a, str>,
+    label: TipBody<'a>,
     placement: TipPlacement,
     /// Whether the label says why the control is disabled, so it shows while
     /// the control is; see [`disabled_tooltip`].
@@ -2392,13 +2588,20 @@ struct Tip<'a, Message> {
 
 impl<'a, Message: 'a> Tip<'a, Message> {
     fn content(&mut self) -> &mut Element<'a, Message> {
-        self.content
-            .get_or_insert_with(|| tip_surface(self.label.clone()))
+        self.content.get_or_insert_with(|| tip_content(&self.label))
+    }
+}
+
+/// What a tip's surface holds for `label`.
+fn tip_content<'a, Message: 'a>(label: &TipBody<'a>) -> Element<'a, Message> {
+    match label {
+        TipBody::Text(label) => tip_label_surface(label.clone()),
+        TipBody::Rich(tip) => rich_tip::surface(tip.clone()),
     }
 }
 
 /// What a tooltip's surface holds: its label, padded and wrapped.
-fn tip_surface<'a, Message: 'a>(label: Cow<'a, str>) -> Element<'a, Message> {
+fn tip_label_surface<'a, Message: 'a>(label: Cow<'a, str>) -> Element<'a, Message> {
     // The shell's type scale owns this size. Tooltip text is the whole
     // content of its surface rather than secondary metadata beside something
     // else, so it takes the body role; `design::caption` also mutes its
@@ -2424,7 +2627,7 @@ pub struct PartTip<Message> {
 
 impl<Message: 'static> PartTip<Message> {
     pub fn new(label: Arc<str>, hovered: Instant) -> Self {
-        let content = tip_surface(Cow::Owned(label.to_string()));
+        let content = tip_label_surface(Cow::Owned(label.to_string()));
         let tree = Tree::new(&content);
         Self {
             label,
@@ -2527,6 +2730,189 @@ impl PressSuppression {
     }
 }
 
+/// How long after a navigation key focus that reaches a control is still
+/// the key's doing: the key's message moves focus in a task, which finishes
+/// a frame or so after the key itself.
+const FOCUS_SETTLE: Duration = Duration::from_millis(200);
+/// How long keyboard focus rests on a control before its tip opens. Longer
+/// than a resting pointer's wait, so tabbing along a toolbar flashes nothing.
+const FOCUS_TIP_DELAY: Duration = Duration::from_millis(600);
+/// How far the pointer moves before it takes over from the keyboard; a
+/// pointer entering the window reports where it already was.
+const POINTER_TAKEOVER: f32 = 4.0;
+
+/// Whether a tip follows keyboard focus on its control.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum FocusTip {
+    /// No key brought focus here, or focus is elsewhere.
+    Off,
+    /// A navigation key brought focus here at this time.
+    Since(Instant),
+    /// A key, the pointer or a press put the tip away until focus leaves.
+    Dismissed,
+}
+
+/// Keyboard focus on a control with a tooltip. Focus a navigation key moves
+/// onto the control opens its tip after a delay, as a resting pointer does.
+/// Focus a click, a task or Escape gives it opens nothing: the pointer is
+/// already there, or nobody asked to look.
+#[derive(Clone, Copy, Debug)]
+struct FocusTracker {
+    /// Whether the control had focus when last asked.
+    focused: bool,
+    tip: FocusTip,
+    /// When a navigation key last arrived.
+    key_at: Option<Instant>,
+    /// Where the pointer was when the tip began following focus.
+    pointer: Option<Point>,
+}
+
+impl Default for FocusTracker {
+    fn default() -> Self {
+        Self {
+            focused: false,
+            tip: FocusTip::Off,
+            key_at: None,
+            pointer: None,
+        }
+    }
+}
+
+impl FocusTracker {
+    /// Keys that move focus between controls.
+    fn navigates(key: &cosmic::iced::keyboard::Key) -> bool {
+        use cosmic::iced::keyboard::{Key, key::Named};
+        matches!(
+            key,
+            Key::Named(
+                Named::Tab
+                    | Named::ArrowUp
+                    | Named::ArrowDown
+                    | Named::ArrowLeft
+                    | Named::ArrowRight
+                    | Named::Home
+                    | Named::End
+                    | Named::PageUp
+                    | Named::PageDown
+            )
+        )
+    }
+
+    fn settling(&self, now: Instant) -> bool {
+        self.key_at
+            .is_some_and(|key| now.saturating_duration_since(key) < FOCUS_SETTLE)
+    }
+
+    /// Whether `event` asks where focus is. Keys that may move focus ask,
+    /// and every key while the control has focus; so do frames while a key
+    /// settles or the tip follows focus. Typed text elsewhere costs a view's
+    /// many tooltips nothing.
+    fn asks(&self, event: &Event) -> bool {
+        match event {
+            Event::Keyboard(
+                cosmic::iced::keyboard::Event::KeyPressed { key, .. }
+                | cosmic::iced::keyboard::Event::KeyReleased { key, .. },
+            ) => self.focused || Self::navigates(key),
+            Event::Window(window::Event::RedrawRequested(at)) => {
+                self.settling(*at) || matches!(self.tip, FocusTip::Since(_))
+            }
+            _ => false,
+        }
+    }
+
+    /// Takes the answer to where focus is. Returns whether the tip changed.
+    fn observe(&mut self, focused: bool, now: Instant, pointer: Option<Point>) -> bool {
+        let before = self.tip;
+        let arrived = focused && !self.focused;
+        self.focused = focused;
+        if !focused {
+            self.tip = FocusTip::Off;
+        } else if arrived && self.settling(now) {
+            self.tip = FocusTip::Since(now);
+            self.pointer = pointer;
+        }
+        self.tip != before
+    }
+
+    /// A key reaching the control, after `observe` read where focus was
+    /// before it. Acting on the focused control puts its tip away; any key
+    /// but a navigation one ends the time in which focus is a key's doing.
+    fn key(&mut self, event: &Event, now: Instant) -> bool {
+        use cosmic::iced::keyboard::{Event as Keyboard, Key, key::Named};
+        let before = self.tip;
+        match event {
+            Event::Keyboard(
+                Keyboard::KeyPressed { key, .. } | Keyboard::KeyReleased { key, .. },
+            ) if Self::navigates(key) => {
+                self.key_at = Some(now);
+            }
+            Event::Keyboard(Keyboard::KeyPressed { key, .. }) => {
+                self.key_at = None;
+                let modifier = matches!(
+                    key,
+                    Key::Named(
+                        Named::Shift
+                            | Named::Control
+                            | Named::Alt
+                            | Named::AltGraph
+                            | Named::Super
+                            | Named::Meta
+                            | Named::Hyper
+                            | Named::Fn
+                            | Named::CapsLock
+                            | Named::NumLock
+                    )
+                );
+                if !modifier && matches!(self.tip, FocusTip::Since(_)) {
+                    self.tip = FocusTip::Dismissed;
+                }
+            }
+            _ => {}
+        }
+        self.tip != before
+    }
+
+    /// The pointer takes over from the keyboard when it moves or presses.
+    /// Returns whether the tip changed.
+    fn pointer(&mut self, event: &Event) -> bool {
+        if !matches!(self.tip, FocusTip::Since(_)) {
+            return false;
+        }
+        let takes_over = match event {
+            Event::Mouse(mouse::Event::ButtonPressed(_))
+            | Event::Touch(cosmic::iced::touch::Event::FingerPressed { .. }) => true,
+            Event::Mouse(mouse::Event::CursorMoved { position }) => match self.pointer {
+                Some(from) => from.distance(*position) > POINTER_TAKEOVER,
+                None => {
+                    self.pointer = Some(*position);
+                    false
+                }
+            },
+            _ => false,
+        };
+        if takes_over {
+            self.tip = FocusTip::Dismissed;
+        }
+        takes_over
+    }
+
+    /// The window regained focus: a following tip waits its delay again,
+    /// as one the pointer opened does.
+    fn window_focused(&mut self, now: Instant) {
+        if let FocusTip::Since(since) = &mut self.tip {
+            *since = now;
+        }
+    }
+
+    /// When the tip opens, while it follows focus.
+    fn opens_at(&self) -> Option<Instant> {
+        match self.tip {
+            FocusTip::Since(since) => Some(since + FOCUS_TIP_DELAY),
+            _ => None,
+        }
+    }
+}
+
 struct State {
     hover: Animation<bool>,
     tooltip: Animation<bool>,
@@ -2538,6 +2924,8 @@ struct State {
     /// Set by a press on the control; its tooltip stays hidden until the
     /// pointer really leaves.
     tip_suppressed: Option<PressSuppression>,
+    /// Keyboard focus on the control, and the tip that follows it.
+    focus: FocusTracker,
     inspect_control: bool,
     disabled: bool,
     focused: bool,
@@ -2554,12 +2942,66 @@ impl Default for State {
             tip_open: false,
             tip_pointer: None,
             tip_suppressed: None,
+            focus: FocusTracker::default(),
             inspect_control: true,
             disabled: false,
             focused: true,
             now: Instant::now(),
             faded: RefCell::new(None),
         }
+    }
+}
+
+impl<Message> Effect<'_, Message> {
+    /// Whether a control inside has keyboard focus.
+    fn child_focused(&mut self, tree: &mut Tree, layout: Layout<'_>, renderer: &Renderer) -> bool {
+        let mut focus = ChildFocus::default();
+        self.content
+            .as_widget_mut()
+            .operate(&mut tree.children[0], layout, renderer, &mut focus);
+        focus.0
+    }
+}
+
+impl<'a, Message: 'a> Effect<'a, Message> {
+    /// Tells the host this tooltip is in that its tip is open: see
+    /// [`tip_host`].
+    fn claim_surface_tip(&mut self, tree: &mut Tree, layout: Layout<'_>, renderer: &Renderer) {
+        let Some(tip) = self.tip.as_mut() else {
+            return;
+        };
+        // A scrollable lays its content out where it would be unscrolled,
+        // and surfaces are placed in the window's coordinates.
+        let bounds = layout.bounds() - layout.virtual_offset();
+        let pointer = tree.state.downcast_ref::<State>().tip_pointer;
+        let (anchor, side) = match tip.placement {
+            // Above the window's native child surfaces, a tip kept above
+            // them opens below its control as any other does.
+            TipPlacement::Below | TipPlacement::Above => (bounds, TipSide::Below),
+            TipPlacement::Beside => {
+                let level = pointer.map_or(bounds.center_y(), |pointer| bounds.y + pointer.y);
+                (
+                    Rectangle::new(Point::new(bounds.x, level), Size::new(bounds.width, 0.0)),
+                    TipSide::Leading,
+                )
+            }
+        };
+        let Tip { label, content, .. } = tip;
+        let label: &TipBody<'a> = label;
+        surface_tip::claim(anchor, side, label, || {
+            let content = content.get_or_insert_with(|| tip_content(label));
+            if tree.children.len() < 2 {
+                tree.children.push(Tree::new(&*content));
+            }
+            content
+                .as_widget_mut()
+                .layout(
+                    &mut tree.children[1],
+                    renderer,
+                    &layout::Limits::new(Size::ZERO, Size::INFINITE),
+                )
+                .size()
+        });
     }
 }
 
@@ -2863,6 +3305,30 @@ impl<'a, Message: 'a> Widget<Message, Theme, Renderer> for Effect<'a, Message> {
             shell.capture_event();
             return;
         }
+        // Where focus was before a key acts on it: focus a click or a task
+        // gave the control is not the key's doing, and a key acting on the
+        // focused control puts its tip away.
+        let mut focus_changed = false;
+        if matches!(self.kind, Kind::Tooltip) && matches!(event, Event::Keyboard(_)) {
+            let now = Instant::now();
+            let focused = tree
+                .state
+                .downcast_ref::<State>()
+                .focus
+                .asks(event)
+                .then(|| self.child_focused(tree, layout, renderer));
+            let focus = &mut tree.state.downcast_mut::<State>().focus;
+            if let Some(focused) = focused {
+                focus_changed |= focus.observe(focused, now, cursor.position());
+            }
+            focus_changed |= focus.key(event, now);
+            if focus.key_at == Some(now) {
+                // Frames that find where the key moved focus: the next one,
+                // and one later in case the key's task finishes after it.
+                shell.request_redraw();
+                shell.request_redraw_at(now + FOCUS_SETTLE / 2);
+            }
+        }
         self.content.as_widget_mut().update(
             &mut tree.children[0],
             event,
@@ -2966,8 +3432,11 @@ impl<'a, Message: 'a> Widget<Message, Theme, Renderer> for Effect<'a, Message> {
             return;
         }
         if matches!(self.kind, Kind::Opaque) {
-            if matches!(event, Event::Mouse(mouse::Event::ButtonPressed(_)))
-                && cursor.is_over(layout.bounds())
+            if matches!(
+                event,
+                Event::Mouse(mouse::Event::ButtonPressed(_))
+                    | Event::Touch(cosmic::iced::touch::Event::FingerPressed { .. })
+            ) && cursor.is_over(layout.bounds())
             {
                 shell.capture_event();
             }
@@ -2982,6 +3451,14 @@ impl<'a, Message: 'a> Widget<Message, Theme, Renderer> for Effect<'a, Message> {
         if matches!(self.kind, Kind::Fade(_)) {
             return;
         }
+        // A navigation key moves focus through the task its message starts,
+        // which runs after the key's events: a press and release delivered
+        // together both come before it. So frames shortly after the key ask
+        // where focus went; a key itself asked before it acted.
+        let focused = (matches!(self.kind, Kind::Tooltip)
+            && !matches!(event, Event::Keyboard(_))
+            && tree.state.downcast_ref::<State>().focus.asks(event))
+        .then(|| self.child_focused(tree, layout, renderer));
         let state = tree.state.downcast_mut::<State>();
         let now = match event {
             Event::Window(window::Event::RedrawRequested(at)) => *at,
@@ -2992,6 +3469,18 @@ impl<'a, Message: 'a> Widget<Message, Theme, Renderer> for Effect<'a, Message> {
             Event::Window(window::Event::Focused) => state.focused = true,
             Event::Window(window::Event::Unfocused) => state.focused = false,
             _ => {}
+        }
+        if matches!(self.kind, Kind::Tooltip) {
+            if let Some(focused) = focused {
+                focus_changed |= state.focus.observe(focused, now, cursor.position());
+            }
+            if matches!(event, Event::Window(window::Event::Focused)) {
+                state.focus.window_focused(now);
+            }
+            focus_changed |= state.focus.pointer(event);
+            if focus_changed {
+                shell.request_redraw();
+            }
         }
         let mut inside = state.focused
             && !matches!(event, Event::Mouse(mouse::Event::CursorLeft))
@@ -3063,34 +3552,58 @@ impl<'a, Message: 'a> Widget<Message, Theme, Renderer> for Effect<'a, Message> {
         match self.kind {
             Kind::Hover { .. } if state.hover.is_animating(now) => shell.request_redraw(),
             Kind::Tooltip => {
-                let mut visible = false;
+                let mut pointed = false;
                 if let Some(entered) = state
                     .entered
                     .filter(|_| inside && state.tip_suppressed.is_none())
                 {
                     let deadline = entered + TOOLTIP_DELAY;
-                    visible = now >= deadline;
-                    if !visible {
+                    pointed = now >= deadline;
+                    if !pointed {
                         shell.request_redraw_at(deadline);
                     }
                 }
+                // Focus a key brings is on an enabled control, or on a
+                // disabled one kept a Tab stop, whose tip says why. A tip
+                // whose control scrolled out of view waits until it is back.
+                let mut focused = false;
+                if let Some(deadline) = state
+                    .focus
+                    .opens_at()
+                    .filter(|_| state.focused && layout.bounds().intersects(viewport))
+                {
+                    focused = now >= deadline;
+                    if !focused {
+                        shell.request_redraw_at(deadline);
+                    }
+                }
+                let visible = pointed || focused;
                 if state.tooltip.value() != visible {
                     state.tooltip.go_mut(visible, now);
                     if visible && !state.tip_open {
                         state.tip_open = true;
+                        // A tip focus opened sits beside the control, not
+                        // wherever the pointer happens to be.
                         state.tip_pointer = cursor
                             .position_in(layout.bounds())
+                            .filter(|_| pointed)
                             .map(|point| Vector::new(point.x, point.y));
                         shell.invalidate_layout();
                     }
                     shell.request_redraw();
                 }
-                if state.tooltip.is_animating(now) {
+                // A hosted tip's surface fades it in itself, and goes as
+                // the tip starts to fade out.
+                let hosted = surface_tip::hosted();
+                if state.tooltip.is_animating(now) && !hosted {
                     shell.request_redraw();
                 } else if !visible && state.tip_open {
                     state.tip_open = false;
                     shell.invalidate_layout();
                     shell.request_redraw();
+                }
+                if hosted && visible && state.tip_open {
+                    self.claim_surface_tip(tree, layout, renderer);
                 }
             }
             _ => {}
@@ -3189,7 +3702,11 @@ impl<'a, Message: 'a> Widget<Message, Theme, Renderer> for Effect<'a, Message> {
             cursor,
             viewport,
         );
-        if let Kind::Hover { themed_radius } = self.kind {
+        if let Kind::Hover {
+            themed_radius,
+            enabled: true,
+        } = self.kind
+        {
             // Keep low-emphasis rows legible against neutral surfaces without
             // turning hover feedback into a selected-state fill.
             let alpha = state.hover.interpolate(0.0, 0.10, state.now);
@@ -3231,7 +3748,8 @@ impl<'a, Message: 'a> Widget<Message, Theme, Renderer> for Effect<'a, Message> {
         if matches!(self.kind, Kind::RevealWidth { progress, .. } if progress < 1.0) {
             return None;
         }
-        let tip_open = tree.state.downcast_ref::<State>().tip_open;
+        // A host's tips are shown on surfaces of their own.
+        let tip_open = tree.state.downcast_ref::<State>().tip_open && !surface_tip::hosted();
         if let Some(tip) = self.tip.as_mut().filter(|_| tip_open)
             && tree.children.len() < 2
         {
@@ -3246,9 +3764,7 @@ impl<'a, Message: 'a> Widget<Message, Theme, Renderer> for Effect<'a, Message> {
             translation,
         );
         let state = tree.state.downcast_ref::<State>();
-        if state.tip_open
-            && let Some(tip) = &mut self.tip
-        {
+        if tip_open && let Some(tip) = &mut self.tip {
             let placement = tip.placement;
             let tip = overlay::Element::new(Box::new(TipOverlay {
                 content: tip.content(),
@@ -3385,43 +3901,68 @@ impl<Message> overlay::Overlay<Message, Theme, Renderer> for TipOverlay<'_, '_, 
         layout: Layout<'_>,
         cursor: mouse::Cursor,
     ) {
-        if self.progress <= 0.0 {
-            return;
-        }
-        // The same surface as every other floating element
-        // (`design::elevated`), faded as two primitives rather than by
-        // deriving and serializing an entire theme per frame.
-        let component = &theme.current_container().component;
-        let fade = |color: Color| Color {
-            a: color.a * self.progress,
-            ..color
-        };
-        let mut style = *style;
-        style.text_color = fade(component.on.into());
-        renderer.with_layer(layout.bounds(), |renderer| {
-            renderer.fill_quad(
-                renderer::Quad {
-                    bounds: layout.bounds(),
-                    border: cosmic::iced::Border {
-                        color: fade(crate::design::component_rule(theme)),
-                        width: crate::design::BORDER_WIDTH,
-                        radius: crate::design::RADIUS_S.into(),
-                    },
-                    ..Default::default()
-                },
-                fade(component.base.into()),
-            );
-            self.content.as_widget().draw(
-                self.tree,
-                renderer,
-                theme,
-                &style,
-                layout,
-                cursor,
-                &layout.bounds(),
-            );
-        });
+        draw_tip(
+            self.content,
+            self.tree,
+            renderer,
+            theme,
+            style,
+            layout,
+            cursor,
+            self.progress,
+        );
     }
+}
+
+/// Draws a tip's `content`, laid out at `layout`, on its surface, faded in
+/// to `progress`.
+#[allow(clippy::too_many_arguments)]
+fn draw_tip<Message>(
+    content: &Element<'_, Message>,
+    tree: &Tree,
+    renderer: &mut Renderer,
+    theme: &Theme,
+    style: &renderer::Style,
+    layout: Layout<'_>,
+    cursor: mouse::Cursor,
+    progress: f32,
+) {
+    if progress <= 0.0 {
+        return;
+    }
+    // The same surface as every other floating element
+    // (`design::elevated`), faded as two primitives rather than by
+    // deriving and serializing an entire theme per frame.
+    let component = &theme.current_container().component;
+    let fade = |color: Color| Color {
+        a: color.a * progress,
+        ..color
+    };
+    let mut style = *style;
+    style.text_color = fade(component.on.into());
+    renderer.with_layer(layout.bounds(), |renderer| {
+        renderer.fill_quad(
+            renderer::Quad {
+                bounds: layout.bounds(),
+                border: cosmic::iced::Border {
+                    color: fade(crate::design::component_rule(theme)),
+                    width: crate::design::BORDER_WIDTH,
+                    radius: crate::design::RADIUS_S.into(),
+                },
+                ..Default::default()
+            },
+            fade(component.base.into()),
+        );
+        content.as_widget().draw(
+            tree,
+            renderer,
+            theme,
+            &style,
+            layout,
+            cursor,
+            &layout.bounds(),
+        );
+    });
 }
 
 struct FadedTheme {
@@ -3623,6 +4164,29 @@ mod tests {
             ),
             None
         );
+    }
+
+    /// A menu's hint is the text form of the key caps a tooltip draws for
+    /// the same chord, so the two read as one shortcut.
+    #[test]
+    fn menu_hints_name_keys_as_their_key_caps_do() {
+        let primary = cagents::settings::ModifierNames::CURRENT.primary;
+        for chord in [
+            format!("{primary}+Shift+T"),
+            format!("{primary}+Comma"),
+            "Ctrl+Alt+F5".to_owned(),
+            "Alt+Shift+Left".to_owned(),
+            format!("{primary}+PageDown"),
+            "Ctrl+Tab".to_owned(),
+            format!("{primary}+Shift+Space"),
+        ] {
+            let bind = crate::workspace_widget::menu_keybind(&chord).expect("a menu chord");
+            assert_eq!(
+                bind.to_string(),
+                KeyChord::new(chord.as_str()).label(),
+                "{chord}"
+            );
+        }
     }
 
     #[test]
@@ -3850,6 +4414,281 @@ mod tests {
         assert!(
             state.tip_open,
             "returning to the control after leaving its region shows the tooltip"
+        );
+    }
+
+    /// Gives or takes keyboard focus from every control an operation reaches.
+    struct SetFocus(bool);
+
+    impl Operation for SetFocus {
+        fn traverse(&mut self, operate: &mut dyn FnMut(&mut dyn Operation)) {
+            operate(self);
+        }
+        fn focusable(
+            &mut self,
+            _id: Option<&Id>,
+            _bounds: Rectangle,
+            state: &mut dyn operation::Focusable,
+        ) {
+            if self.0 {
+                state.focus();
+            } else {
+                state.unfocus();
+            }
+        }
+    }
+
+    /// What a focus tip's control goes through, in order.
+    #[derive(Clone)]
+    enum Step {
+        /// Focus arrives or leaves without a key, as a click or a task gives it.
+        Focus(bool),
+        /// A key is pressed and released, after focus has moved.
+        Key(cosmic::iced::keyboard::key::Named),
+        /// A key that types this text is pressed and released.
+        Text(&'static str),
+        /// The pointer moves this far, away from the control.
+        Pointer(f32),
+        /// The window gains or loses focus.
+        Window(bool),
+        /// The view scrolls the control out of sight, or back.
+        Scrolled(bool),
+        /// The pointer presses the control.
+        Press,
+        /// A frame this long after the test started.
+        Frame(Duration),
+    }
+
+    /// Whether a settings button's tip is open after `steps`.
+    fn focus_tip(steps: &[Step]) -> bool {
+        use cosmic::iced::advanced::clipboard;
+        use cosmic::iced::keyboard::{self, Key, Location, Modifiers};
+        let renderer = crate::ui_controls::accessibility_probe::headless_renderer();
+        let mut element: Element<'_, u8> = tooltip(
+            cosmic::widget::button::text("Settings").on_press(1u8),
+            "Open settings",
+        );
+        let mut tree = Tree::new(&element);
+        let node = element.as_widget_mut().layout(
+            &mut tree,
+            &renderer,
+            &layout::Limits::new(Size::ZERO, Size::new(300.0, 100.0)),
+        );
+        let mut bounds = Rectangle::with_size(Size::new(300.0, 100.0));
+        let start = Instant::now();
+        let mut messages = Vec::new();
+        // The pointer is elsewhere in the window throughout.
+        let cursor = mouse::Cursor::Available(Point::new(600.0, 600.0));
+        for step in steps {
+            let events = match step {
+                Step::Focus(focused) => {
+                    element.as_widget_mut().operate(
+                        &mut tree,
+                        Layout::new(&node),
+                        &renderer,
+                        &mut SetFocus(*focused),
+                    );
+                    Vec::new()
+                }
+                Step::Key(_) | Step::Text(_) => {
+                    let key = match step {
+                        Step::Key(named) => Key::Named(*named),
+                        Step::Text(text) => Key::Character((*text).into()),
+                        _ => unreachable!(),
+                    };
+                    vec![
+                        Event::Keyboard(keyboard::Event::KeyPressed {
+                            key: key.clone(),
+                            modified_key: key.clone(),
+                            physical_key: keyboard::key::Physical::Unidentified(
+                                keyboard::key::NativeCode::Unidentified,
+                            ),
+                            location: Location::Standard,
+                            modifiers: Modifiers::empty(),
+                            text: None,
+                            repeat: false,
+                        }),
+                        Event::Keyboard(keyboard::Event::KeyReleased {
+                            key: key.clone(),
+                            modified_key: key,
+                            physical_key: keyboard::key::Physical::Unidentified(
+                                keyboard::key::NativeCode::Unidentified,
+                            ),
+                            location: Location::Standard,
+                            modifiers: Modifiers::empty(),
+                        }),
+                    ]
+                }
+                Step::Press => {
+                    let on = mouse::Cursor::Available(node.bounds().center());
+                    for event in [
+                        Event::Mouse(mouse::Event::ButtonPressed(mouse::Button::Left)),
+                        Event::Mouse(mouse::Event::ButtonReleased(mouse::Button::Left)),
+                    ] {
+                        element.as_widget_mut().update(
+                            &mut tree,
+                            &event,
+                            Layout::new(&node),
+                            on,
+                            &renderer,
+                            &mut clipboard::Null,
+                            &mut Shell::new(&mut messages),
+                            &bounds,
+                        );
+                    }
+                    Vec::new()
+                }
+                Step::Pointer(distance) => vec![Event::Mouse(mouse::Event::CursorMoved {
+                    position: Point::new(600.0 + distance, 600.0),
+                })],
+                Step::Scrolled(away) => {
+                    bounds.y = if *away { 500.0 } else { 0.0 };
+                    vec![Event::Mouse(mouse::Event::WheelScrolled {
+                        delta: mouse::ScrollDelta::Lines { x: 0.0, y: -1.0 },
+                    })]
+                }
+                Step::Window(focused) => vec![Event::Window(if *focused {
+                    window::Event::Focused
+                } else {
+                    window::Event::Unfocused
+                })],
+                Step::Frame(after) => {
+                    vec![Event::Window(window::Event::RedrawRequested(
+                        start + *after,
+                    ))]
+                }
+            };
+            for event in events {
+                element.as_widget_mut().update(
+                    &mut tree,
+                    &event,
+                    Layout::new(&node),
+                    cursor,
+                    &renderer,
+                    &mut clipboard::Null,
+                    &mut Shell::new(&mut messages),
+                    &bounds,
+                );
+            }
+        }
+        tree.state.downcast_ref::<State>().tip_open
+    }
+
+    /// Tab onto a control shows its tooltip after a delay; focus no key
+    /// brought, a key acting on the control, Escape, the pointer and focus
+    /// leaving each keep or put it away (#5771).
+    #[test]
+    fn keyboard_focus_shows_a_controls_tooltip() {
+        use Step::{Focus, Frame, Key, Pointer, Window};
+        use cosmic::iced::keyboard::key::Named;
+        let settled = || Frame(Duration::ZERO);
+        let late = || Frame(2 * FOCUS_TIP_DELAY);
+        let later = || Frame(4 * FOCUS_TIP_DELAY);
+        // libcosmic moves focus in a task after both of Tab's events.
+        let tabbed = || [Key(Named::Tab), Focus(true), Frame(Duration::ZERO)];
+        let after_tab = |rest: Vec<Step>| focus_tip(&[tabbed().into(), rest].concat());
+
+        assert!(after_tab(vec![late()]), "Tab onto a control shows its tip");
+        assert!(
+            !after_tab(vec![Frame(TOOLTIP_DELAY * 3 / 2)]),
+            "the tip waits longer than a resting pointer's"
+        );
+        assert!(
+            !focus_tip(&[Focus(true), late()]),
+            "focus a task gave shows nothing"
+        );
+        assert!(
+            !focus_tip(&[Focus(true), Key(Named::ArrowDown), settled(), late()]),
+            "a key after focus a task gave shows nothing"
+        );
+        assert!(
+            !focus_tip(&[Step::Press, Focus(true), Key(Named::Tab), settled(), late()]),
+            "a key after a click on the control shows nothing"
+        );
+        assert!(
+            !focus_tip(&[Key(Named::Escape), Focus(true), settled(), late()]),
+            "Escape that returns focus here shows nothing"
+        );
+        assert!(
+            !after_tab(vec![Key(Named::Tab), Focus(false), settled(), late()]),
+            "focus passing through never flashes the tip"
+        );
+        for (name, key) in [
+            ("Enter", Key(Named::Enter)),
+            ("Escape", Key(Named::Escape)),
+            ("Space", Step::Text(" ")),
+            ("typing", Step::Text("a")),
+        ] {
+            assert!(
+                !after_tab(vec![late(), key, later()]),
+                "{name} on the focused control puts the tip away"
+            );
+        }
+        assert!(
+            after_tab(vec![Key(Named::Shift), late()]),
+            "a modifier alone keeps the tip"
+        );
+        assert!(
+            after_tab(vec![Pointer(2.0), late()]),
+            "a pointer that barely moves keeps the tip"
+        );
+        assert!(
+            !after_tab(vec![late(), Pointer(40.0), later()]),
+            "the pointer takes over"
+        );
+        assert!(
+            !after_tab(vec![late(), Key(Named::Tab), Focus(false), later()]),
+            "focus a key moves away closes the tip"
+        );
+        assert!(
+            !after_tab(vec![
+                late(),
+                Focus(false),
+                later(),
+                Frame(5 * FOCUS_TIP_DELAY)
+            ]),
+            "focus a task moves away closes the tip, on the frames that follow"
+        );
+        assert!(
+            !after_tab(vec![late(), Step::Scrolled(true), later()]),
+            "a control scrolled out of sight hides its tip"
+        );
+        assert!(
+            after_tab(vec![
+                late(),
+                Step::Scrolled(true),
+                later(),
+                Step::Scrolled(false),
+                later()
+            ]),
+            "the tip returns with its control"
+        );
+        assert!(
+            !after_tab(vec![late(), Window(false), later()]),
+            "the window losing focus hides the tip"
+        );
+        assert!(
+            after_tab(vec![
+                late(),
+                Window(false),
+                later(),
+                Window(true),
+                Frame(8 * FOCUS_TIP_DELAY)
+            ]),
+            "the window regaining focus shows the tip again"
+        );
+        assert!(
+            after_tab(vec![
+                Key(Named::Escape),
+                Key(Named::Tab),
+                Focus(false),
+                settled(),
+                Key(Named::Tab),
+                Focus(true),
+                Frame(Duration::ZERO),
+                late(),
+            ]),
+            "focus returning by key shows the tip again"
         );
     }
 
@@ -4409,6 +5248,83 @@ mod tests {
         );
     }
 
+    /// A letter typed while a picker's row has focus goes on searching, and
+    /// a chord, a control key or Space (which presses the row) does not.
+    #[test]
+    fn typing_on_a_focused_result_row_goes_to_the_search() {
+        use cosmic::iced::{advanced::clipboard, keyboard};
+        let renderer = crate::ui_controls::accessibility_probe::headless_renderer();
+        let row = Id::from("picker.row");
+        let mut element: Element<'_, String> = type_to_search(
+            widget::column::with_children(vec![
+                widget::button::custom(widget::text("First"))
+                    .id(row.clone())
+                    .on_press("pressed".to_owned())
+                    .into(),
+            ]),
+            |text| format!("typed {text}"),
+        );
+        let mut tree = Tree::new(&element);
+        let bounds = Rectangle::with_size(Size::new(260.0, 120.0));
+        let node = element.as_widget_mut().layout(
+            &mut tree,
+            &renderer,
+            &layout::Limits::new(Size::ZERO, bounds.size()),
+        );
+        let mut published = Vec::new();
+        let mut press = |element: &mut Element<'_, String>,
+                         tree: &mut Tree,
+                         text: &str,
+                         modifiers: keyboard::Modifiers| {
+            let key = keyboard::Key::Character(text.into());
+            element.as_widget_mut().update(
+                tree,
+                &Event::Keyboard(keyboard::Event::KeyPressed {
+                    key: key.clone(),
+                    modified_key: key,
+                    physical_key: keyboard::key::Physical::Unidentified(
+                        keyboard::key::NativeCode::Unidentified,
+                    ),
+                    location: keyboard::Location::Standard,
+                    modifiers,
+                    text: Some(text.into()),
+                    repeat: false,
+                }),
+                Layout::new(&node),
+                mouse::Cursor::Unavailable,
+                &renderer,
+                &mut clipboard::Null,
+                &mut Shell::new(&mut published),
+                &bounds,
+            );
+        };
+        // Nothing is focused yet, so a letter is not the list's.
+        press(&mut element, &mut tree, "w", keyboard::Modifiers::empty());
+
+        element.as_widget_mut().operate(
+            &mut tree,
+            Layout::new(&node),
+            &renderer,
+            &mut operation::focusable::focus::<()>(row),
+        );
+        for (text, modifiers) in [
+            ("w", keyboard::Modifiers::empty()),
+            ("O", keyboard::Modifiers::SHIFT),
+            ("a", keyboard::Modifiers::CTRL),
+            ("x", keyboard::Modifiers::ALT),
+            (" ", keyboard::Modifiers::empty()),
+            ("\u{8}", keyboard::Modifiers::empty()),
+        ] {
+            press(&mut element, &mut tree, text, modifiers);
+        }
+        // Space is left to the row it would press.
+        let typed: Vec<_> = published
+            .iter()
+            .filter(|message| message.starts_with("typed"))
+            .collect();
+        assert_eq!(typed, ["typed w", "typed O"]);
+    }
+
     #[test]
     fn a_vertical_wheel_becomes_horizontal_pixels() {
         let Event::Mouse(mouse::Event::WheelScrolled { delta }) =
@@ -4651,6 +5567,51 @@ mod tests {
         assert!((bottom_end(quad) - quad.height * opaque - fade.y).abs() < 1e-4);
     }
 
+    /// #5712: where an edge cuts a bare label, the fade covers what still
+    /// shows of it, growing from nothing as the cut begins, up to a short
+    /// name's width; a tab and its own Stop control cut together.
+    #[test]
+    fn a_label_an_edge_cuts_fades_out_with_it() {
+        let strip = || vec![(0.0, 60.0), (64.0, 124.0), (128.0, 148.0), (148.0, 168.0)];
+        assert_eq!(label_cuts(&mut strip(), 0.0, 200.0), (0.0, 0.0));
+        // "Worker 1" scrolled 40 past: its last 20 would show; the tab and
+        // Stop at the far edge lose 28 and show 12.
+        assert_eq!(label_cuts(&mut strip(), 40.0, 100.0), (20.0, 12.0));
+        assert_eq!(label_cuts(&mut strip(), 2.0, 100.0).0, 2.0);
+        // Between labels, nothing is cut.
+        assert_eq!(label_cuts(&mut strip(), 62.0, 64.0), (0.0, 0.0));
+        let mut long = vec![(0.0, 400.0)];
+        assert_eq!(label_cuts(&mut long, 300.0, 50.0), (LABEL_CUT_HIDE, 50.0));
+    }
+
+    /// What the fade covers in full takes no pointer: the hidden label under
+    /// it can be neither hovered nor pressed there, only beside it.
+    #[test]
+    fn a_covered_label_takes_no_pointer() {
+        let state = OverflowState {
+            start: OVERFLOW_FADE,
+            end: OVERFLOW_FADE,
+            start_solid: 20.0,
+            end_solid: 12.0,
+            ..OverflowState::default()
+        };
+        let bounds = Rectangle::new(Point::new(100.0, 0.0), Size::new(200.0, 20.0));
+        let at = |x: f32| {
+            uncovered(
+                &state,
+                bounds,
+                mouse::Cursor::Available(Point::new(x, 10.0)),
+            )
+        };
+        assert!(at(110.0).is_levitating());
+        assert!(at(295.0).is_levitating());
+        assert!(!at(125.0).is_levitating());
+        assert!(!at(280.0).is_levitating());
+        let clear = OverflowState::default();
+        let cursor = mouse::Cursor::Available(Point::new(101.0, 10.0));
+        assert!(!uncovered(&clear, bounds, cursor).is_levitating());
+    }
+
     #[test]
     fn overflow_fades_are_clear_when_content_fits() {
         assert_eq!(overflow_fades(0.0, 200.0, 180.0), (0.0, 0.0));
@@ -4696,7 +5657,7 @@ mod tests {
                 == OverflowState {
                     start: 0.0,
                     end: OVERFLOW_FADE,
-                    header_room: None,
+                    ..OverflowState::default()
                 }
         );
         let bounds = node.bounds();
@@ -4719,7 +5680,7 @@ mod tests {
                 == OverflowState {
                     start: OVERFLOW_FADE,
                     end: OVERFLOW_FADE,
-                    header_room: None,
+                    ..OverflowState::default()
                 }
         );
     }

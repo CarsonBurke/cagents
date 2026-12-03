@@ -16,7 +16,7 @@
 
 use super::transcript::{self, Found};
 use crate::{
-    chat::{CommandAction, DeliveryKind, Item, ItemContent, Role, ToolStatus, runtime::Unread},
+    chat::{DeliveryKind, Item, ItemContent, Role, ToolStatus, runtime::Unread},
     pull_request_signals::{self, Signal},
     work::TranscriptCoverage,
 };
@@ -112,36 +112,8 @@ fn signals(item: &Item, writing: bool) -> Option<Vec<Signal>> {
             Role::User | Role::Assistant => transcript::prose(text),
             _ => Vec::new(),
         },
-        ItemContent::Command {
-            command,
-            working_directory,
-            action,
-            status,
-            exit_code,
-            output,
-            ..
-        } => {
-            if !settled(status) {
-                return None;
-            }
-            // Reads, searches and listings name files, not work.
-            if *action != CommandAction::Run {
-                return Some(Vec::new());
-            }
-            let script = if working_directory.is_empty() {
-                command.clone()
-            } else {
-                format!(
-                    "cd {} && {command}",
-                    transcript::shell_quote(working_directory)
-                )
-            };
-            let succeeded = match status {
-                ToolStatus::Succeeded => Some(exit_code.is_none_or(|code| code == 0)),
-                ToolStatus::Failed => Some(false),
-                _ => exit_code.map(|code| code == 0),
-            };
-            pull_request_signals::command(&script, output, succeeded)
+        ItemContent::Command { .. } | ItemContent::Tool { .. } => {
+            return pull_request_signals::call(&item.content);
         }
         ItemContent::Changes { changes, status } => {
             if !settled(status) {
@@ -159,17 +131,6 @@ fn signals(item: &Item, writing: bool) -> Option<Vec<Signal>> {
             signals.dedup();
             signals
         }
-        ItemContent::Tool {
-            name,
-            input,
-            output,
-            status,
-        } => {
-            if !settled(status) {
-                return None;
-            }
-            pull_request_signals::tool(name, input, output)
-        }
         // What another agent reported or wrote to this conversation names
         // the pull requests it worked on; a harness notice does not.
         ItemContent::Delivery { kind, body, .. } => match kind {
@@ -184,7 +145,7 @@ fn signals(item: &Item, writing: bool) -> Option<Vec<Signal>> {
 mod tests {
     use super::*;
     use crate::{
-        chat::{ChangeKind, FileChange, Phase},
+        chat::{ChangeKind, CommandAction, FileChange, Phase},
         pull_request_signals::{PullRequestKeyOrd, Reference, RepoKeyOrd},
         work::Relation,
     };

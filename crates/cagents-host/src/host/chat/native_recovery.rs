@@ -4,6 +4,36 @@ use super::*;
 use crate::daemon::holder_registry::{self as registry, Kind};
 use chat::protocol::SetupError;
 
+pub(super) fn workspace_defers_adoption(host: &SharedHost, client: ClientId) -> bool {
+    #[cfg(target_os = "linux")]
+    {
+        client == 0
+            && host
+                .lock()
+                .unwrap_or_else(|p| p.into_inner())
+                .workspace_reopening
+    }
+    #[cfg(not(target_os = "linux"))]
+    {
+        let _ = (host, client);
+        false
+    }
+}
+
+fn read_retained_workspace<T>(
+    registry: Option<&super::super::agent_execution::SharedRegistry>,
+    read: impl FnOnce(&super::super::model::Registry) -> Result<T, String>,
+) -> Result<T, SetupError> {
+    match registry {
+        Some(registry) => read(&registry.lock().unwrap_or_else(|p| p.into_inner())),
+        #[cfg(target_os = "linux")]
+        None => super::super::model::Registry::read_reopening_workspace(read),
+        #[cfg(not(target_os = "linux"))]
+        None => Err("The agent execution registry is unavailable".into()),
+    }
+    .map_err(SetupError::Unavailable)
+}
+
 #[cfg(test)]
 mod paired_projection_tests;
 #[cfg(test)]
@@ -293,6 +323,7 @@ fn restore_with_policy_for_start(
         if state.shutting_down
             || (state.chat_spawning.contains_key(&source.id) && admission.is_none())
             || state.native_closing.contains_key(&source.id)
+            || retained_actor::local_startup_conflicts(&state, source, None)
         {
             return Err(retryable_unavailable(
                 "Native holder adoption is unavailable while another transition is pending",
@@ -357,48 +388,84 @@ fn restore_reserved(
         &registry::socket(&directory, source.id),
         Kind::Native,
     ).map_err(SetupError::Unavailable)?
-    .ok_or_else(|| SetupError::Unavailable(
-        // The update's restore stopped this conversation's failed restart:
-        // say so rather than suggest a holder may yet appear.
-        super::super::state::stopped_upgrade_reason(host, source).map_or_else(
-            || "The durable native holder is unavailable; this conversation was not restarted or resent".into(),
-            |reason| chat::update_restart_stopped(&reason),
-        ),
-    ))?;
+    .ok_or_else(|| {
+        if let Some(reason) = super::super::state::stopped_upgrade_reason(host, source) {
+            SetupError::Refused(ProtocolError::new(
+                ProtocolErrorCode::UpdateRestartStopped,
+                chat::update_restart_stopped(&reason),
+                true,
+            ))
+        } else {
+            SetupError::Unavailable(
+                "The durable native holder is unavailable; this conversation was not restarted or resent".into(),
+            )
+        }
+    })?;
     if Handle::is_remote_record(&record) {
         return super::retained_actor::restore_for_start(host, client, source, proof, record);
     }
     if source.launch.provider == Provider::Claude {
         return Err("The retained Claude owner uses an unsupported private protocol; its owner and evidence were preserved".into());
     }
+    let execution_registry = if workspace_defers_adoption(host, client) {
+        None
+    } else {
+        Some(super::super::agent_execution::registry(host).map_err(SetupError::Unavailable)?)
+    };
+    let mut requested = vec![source.clone()];
+    let retained = read_retained_workspace(execution_registry.as_ref(), |registry| {
+        registry.retained_agent_sources(source.id)
+    })?;
+    for retained in retained {
+        if let crate::agent_execution::HostedSession::Chat(session) = retained
+            && !requested.contains(&session)
+        {
+            requested.push(session);
+        }
+    }
     // This private RPC still exposes operational failures as strings. Keep
     // Retry conservatively; the explicit descriptor/holder checks below are
     // permanent refusals and no failure authorizes a replacement provider.
-    let (recovery, exited) =
-        chat::native_holder::inspect(&record, proof).map_err(SetupError::Unavailable)?;
+    let (recovery, exited) = chat::native_holder::inspect_sources(&record, proof, &requested)
+        .map_err(SetupError::Unavailable)?;
     if exited {
         return Err("The retained native server exited; explicitly resume the conversation to start another server".into());
     }
-    if &recovery.source != source && !recovery.previous_sources.contains(source) {
+    if !recovery.recognizes(source) {
         return Err("Native holder does not recognize this exact issued descriptor".into());
     }
-    // Only the authenticated holder's complete issued descriptors can retrieve
-    // this failure. An unrecognized caller cannot replace another card's reason.
-    let sources = recovery
-        .previous_sources
-        .iter()
-        .chain(std::iter::once(&recovery.source))
-        .filter_map(AdoptionFailures::source_key)
-        .collect();
-    let result = restore_authenticated(host, client, source, proof, record, recovery);
+    let result = restore_authenticated(
+        host,
+        client,
+        source,
+        proof,
+        &record,
+        &recovery,
+        execution_registry.as_ref(),
+    );
+    let failure_sources = result.as_ref().err().map(|_| {
+        // A failure should remain visible to panes that hold any exact issued
+        // alias. Read that list only after a refusal, as it can be large.
+        let all = chat::native_holder::inspect(&record, proof)
+            .ok()
+            .map(|(all, _)| all)
+            .filter(|all| all.recognizes(source));
+        let issued = all.as_ref().unwrap_or(&recovery);
+        issued
+            .previous_sources
+            .iter()
+            .chain(std::iter::once(&issued.source))
+            .filter_map(AdoptionFailures::source_key)
+            .collect()
+    });
     let mut state = host.lock().unwrap_or_else(|p| p.into_inner());
     match &result {
         Ok(_) => state.native_adoption_failures.clear(source.id),
-        Err(reason) => {
-            state
-                .native_adoption_failures
-                .remember(source.id, sources, &reason.to_string())
-        }
+        Err(reason) => state.native_adoption_failures.remember(
+            source.id,
+            failure_sources.unwrap_or_default(),
+            &reason.to_string(),
+        ),
     }
     drop(state);
     if result.is_ok() {
@@ -412,8 +479,9 @@ fn restore_authenticated(
     client: ClientId,
     source: &Session,
     proof: &HostSessionProof,
-    record: registry::Record,
-    recovery: chat::native_holder::Recovery,
+    record: &registry::Record,
+    recovery: &chat::native_holder::Recovery,
+    execution_registry: Option<&super::super::agent_execution::SharedRegistry>,
 ) -> Result<ServerResponse, SetupError> {
     let mut retained: Vec<_> = recovery
         .previous_sources
@@ -422,28 +490,23 @@ fn restore_authenticated(
         .chain(std::iter::once(recovery.source.clone()))
         .map(crate::agent_execution::HostedSession::Chat)
         .collect();
-    let execution_registry =
-        super::super::agent_execution::registry(host).map_err(SetupError::Unavailable)?;
-    let directory = execution_registry
-        .lock()
-        .unwrap_or_else(|p| p.into_inner())
-        .retained_agent_directory(&retained)
-        .map_err(SetupError::Unavailable)?;
-    let (mut spec, mut adapter) = chat::protocol::codex::create_restored_for_start(&recovery)?;
+    // Even while the workspace writer reopens, the attached provider keeps
+    // the original directory policy checked against its authenticated aliases.
+    let directory = read_retained_workspace(execution_registry, |registry| {
+        registry.retained_agent_directory(&retained)
+    })?;
+    let (mut spec, mut adapter) = chat::protocol::codex::create_restored_for_start(recovery)?;
     spec.environment = recovery.execution_environment.0.clone();
     spec.execution =
         directory.map(|identity| Arc::new(chat::protocol::ExecutionContext::restored(identity)));
-    spec.messages = host
-        .lock()
-        .unwrap_or_else(|p| p.into_inner())
-        .mailbox_seal
-        .as_ref()
-        .map(|seal| Arc::new(seal.recognizer()));
+    spec.messages = crate::host::agent_execution::mailbox::recognizer(host, recovery.source.id);
     let execution_context = spec.execution.clone();
     let mut initial = adapter.initialize_for_start()?;
     let store = chat::runtime::preflight_retained_for_start(&spec, &mut initial)?;
+    // Import the full authenticated lineage once for publication. Some aliases
+    // can be newer than the last recovered checkpoint after a daemon crash.
     let (holder, recovery) =
-        chat::native_holder::adopt(&record, source, proof).map_err(SetupError::Unavailable)?;
+        chat::native_holder::adopt(record, source, proof).map_err(SetupError::Unavailable)?;
     let mut session = recovery.source.clone();
     let execution_console = recovery.execution_console.clone();
     let paired_holder = recovery.paired_holder.clone();
@@ -512,6 +575,7 @@ fn restore_authenticated(
         return Err(match error {
             SetupError::Invalid(_) => SetupError::Invalid(message),
             SetupError::Unavailable(_) => SetupError::Unavailable(message),
+            SetupError::Refused(error) => SetupError::Refused(ProtocolError { message, ..error }),
         });
     }
     let paired = (|| {
@@ -555,13 +619,15 @@ fn restore_authenticated(
             .cloned()
             .map(crate::agent_execution::HostedSession::Chat),
     );
-    let adopted = execution_registry
-        .lock()
-        .unwrap_or_else(|p| p.into_inner())
-        .adopt_authenticated_agent_session(
-            &retained,
-            &crate::agent_execution::HostedSession::Chat(session.clone()),
-        );
+    let adopted = execution_registry.map_or(Ok(false), |registry| {
+        registry
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .adopt_authenticated_agent_session(
+                &retained,
+                &crate::agent_execution::HostedSession::Chat(session.clone()),
+            )
+    });
     let adopted = match adopted {
         Ok(adopted) => adopted,
         Err(error) => {
@@ -660,14 +726,20 @@ fn restore_authenticated(
         context.installed();
     }
     state.upgrade_chats.insert(id, previous_sources);
+    #[cfg(target_os = "linux")]
+    if execution_registry.is_none() {
+        state
+            .workspace_deferred_native
+            .insert(id, execution_instance);
+    }
     state.inventory_changed();
     drop(state);
     drop(retired);
     // The agent's record, and possibly its pane, now name the successor, which
     // is installed; watching windows learn it from the edge. A refusal above
     // leaves the change for the next announcement.
-    if adopted {
-        super::super::agent_execution::announce(host, &execution_registry);
+    if adopted && let Some(registry) = execution_registry {
+        super::super::agent_execution::announce(host, registry);
     }
     Ok(response)
 }
@@ -698,6 +770,164 @@ pub(super) fn retained_upgrade_sources(
             source,
         })
         .collect()
+}
+
+/// Restore database authority only for attachments that this process adopted
+/// while the workspace was unavailable. A new owner of the same pane ID
+/// must go through its own normal registration.
+#[cfg(target_os = "linux")]
+pub(in crate::host) fn reconcile_reopened_authority(host: &SharedHost) -> Result<(), String> {
+    use crate::agent_execution::HostedSession;
+
+    let registry = super::super::agent_execution::registry(host)?;
+    let (pending, gate) = {
+        let state = host.lock().unwrap_or_else(|p| p.into_inner());
+        (
+            state.workspace_deferred_native.clone(),
+            Arc::clone(&state.control_gate),
+        )
+    };
+    let mut failure = None;
+    for (id, instance) in pending {
+        if crate::daemon::termination_requested() {
+            break;
+        }
+        // Keep the exact attachment through the database commit without
+        // blocking shutdown if another request owns control admission.
+        let Some(_admission) = gate.try_shared() else {
+            return Err(
+                "Control admission is busy; native authority has not finished reopening".into(),
+            );
+        };
+        let owner = {
+            let state = host.lock().unwrap_or_else(|p| p.into_inner());
+            if state.shutting_down {
+                break;
+            }
+            state
+                .chats
+                .get(&id)
+                .filter(|record| {
+                    record.execution_instance == instance
+                        && record.handle.owns_work()
+                        && record.session.proof.as_ref() == Some(state.proof())
+                })
+                .map(|record| {
+                    let retained = state
+                        .upgrade_chats
+                        .get(&id)
+                        .into_iter()
+                        .flatten()
+                        .map(|alias| HostedSession::Chat(alias.source.clone()))
+                        .collect::<Vec<_>>();
+                    (record.session.clone(), record.handle.clone(), retained)
+                })
+        };
+        if let Some((source, handle, retained)) = owner {
+            if let Err(error) =
+                publish_reopened_owner(host, &registry, instance, &source, &handle, &retained)
+            {
+                tracing::warn!(%id, %error, "cannot reopen native execution authority");
+                failure.get_or_insert(error);
+                continue;
+            }
+            if let Some(recognizer) = crate::host::agent_execution::mailbox::recognizer(host, id) {
+                handle.open_retained_mailbox(recognizer);
+            }
+            handle.wake_retained_outcomes();
+        } else {
+            clear_deferred_owner(
+                &mut host.lock().unwrap_or_else(|p| p.into_inner()),
+                id,
+                instance,
+            );
+        }
+    }
+    failure.map_or(Ok(()), Err)
+}
+
+#[cfg(target_os = "linux")]
+fn publish_reopened_owner(
+    host: &SharedHost,
+    registry: &super::super::agent_execution::SharedRegistry,
+    instance: uuid::Uuid,
+    source: &Session,
+    handle: &Handle,
+    retained: &[HostedSession],
+) -> Result<(), String> {
+    use std::sync::TryLockError;
+
+    let id = source.id;
+    let agent = registry
+        .lock()
+        .unwrap_or_else(|p| p.into_inner())
+        .agent_for_session(id)?
+        .map(|agent| agent.id);
+    let gate = agent.map(|agent| super::super::agent_execution::agent_gate(host, agent));
+    // Automatic cleanup uses this gate, so it cannot see a rebound agent
+    // before its pending interactive claim is applied or remains protected.
+    let guard = gate
+        .as_ref()
+        .map(|gate| match gate.try_lock() {
+            Ok(guard) => Ok(guard),
+            Err(TryLockError::Poisoned(error)) => Ok(error.into_inner()),
+            Err(TryLockError::WouldBlock) => Err("The native agent's control is busy"),
+        })
+        .transpose()?;
+    let successor = HostedSession::Chat(source.clone());
+    let adopted = if handle.actor_identity().is_some() {
+        super::retained_actor::publish_reopened_authority(handle, source, registry)?
+    } else {
+        registry
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .adopt_authenticated_agent_session(retained, &successor)?
+    };
+    let mut state = host.lock().unwrap_or_else(|p| p.into_inner());
+    let claims = state.workspace_deferred_interaction.get(&id) == Some(&instance)
+        && state.chats.get(&id).is_some_and(|record| {
+            record.execution_instance == instance
+                && record.handle.same_attachment(handle)
+                && record.handle.owns_work()
+        });
+    if claims {
+        drop(state);
+        let mut writer = registry.lock().unwrap_or_else(|p| p.into_inner());
+        match (agent, writer.agent_for_session(id)?) {
+            (Some(expected), Some(bound))
+                if bound.id == expected
+                    && bound
+                        .session
+                        .as_ref()
+                        .is_some_and(|bound| bound.same_process(&successor)) =>
+            {
+                writer.claim_agent_interaction(expected, None)?;
+            }
+            (None, None) => {}
+            _ => {
+                return Err("The native agent changed before restoring interactive control".into());
+            }
+        }
+        drop(writer);
+        state = host.lock().unwrap_or_else(|p| p.into_inner());
+    }
+    // Inspecting an absent claim and removing deferred admission is atomic
+    // with respect to an arriving user command recording that claim.
+    clear_deferred_owner(&mut state, id, instance);
+    drop(state);
+    drop(guard);
+    if adopted || agent.is_some() {
+        super::super::agent_execution::announce(host, registry);
+    }
+    Ok(())
+}
+
+#[cfg(target_os = "linux")]
+fn clear_deferred_owner(state: &mut HostState, id: TerminalId, instance: uuid::Uuid) {
+    if state.workspace_deferred_native.get(&id) == Some(&instance) {
+        state.workspace_deferred_native.remove(&id);
+        state.workspace_deferred_interaction.remove(&id);
+    }
 }
 
 /// `refused` names conversations whose reattachment this startup already
@@ -760,7 +990,7 @@ pub(in crate::host) fn restore_orphaned_native_preserving(
                 )
             })
         } else {
-            chat::native_holder::inspect(&record, &proof).and_then(|(recovery, _)| {
+            chat::native_holder::inspect_sources(&record, &proof, &[]).and_then(|(recovery, _)| {
                 restore_with_policy(
                     host,
                     0,

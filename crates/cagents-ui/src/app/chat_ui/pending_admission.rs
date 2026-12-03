@@ -26,7 +26,8 @@ pub(super) enum PendingPane {
 }
 
 pub(in crate::app) const RETAINED_COPY_TITLE: &str = "A copy of your unsent message";
-pub(in crate::app) const RETAINED_COPY_EXPLANATION: &str = "This conversation changed before you sent this, so cagents kept your text here. The conversation continues in its own pane. Copy what you still need, then close this copy. Closing it doesn't stop any agent.";
+const RETAINED_COPY_EXPLANATION: &str =
+    "Copy any text you still need, then close this copy. Closing it doesn't stop any agent.";
 
 impl Runtime {
     pub(super) fn awaiting_admission(&self) -> bool {
@@ -160,17 +161,20 @@ impl Cagents {
         matches!(self.cards.get(&card), Some(CardRuntime::Chat(runtime)) if runtime.awaiting_admission())
     }
 
-    /// A copy of an unsent draft kept beside the pane that holds its
-    /// conversation now: this window's own, and never admitted, so nothing
-    /// waits for it. A kept pane whose view retired it has no such pane
-    /// beside it, and stays what it is.
+    /// A local-only pane holding its exact saved source is an inert draft.
+    /// Its custody survives the pane that originally held the conversation.
     pub(in crate::app) fn is_retained_chat_copy(&self, card: CardId) -> bool {
         self.durable.local_only_cards.contains(&card)
             && self
                 .durable
                 .pending_chat_admissions
                 .get(&card)
-                .is_some_and(|source| self.shared_pane_holds_chat(card, source.id))
+                .is_some_and(|source| {
+                    self.card_state(card).is_some_and(|state| {
+                        state.existence.is_open()
+                            && matches!(&state.kind, CardKind::Chat(session) if session == source)
+                    })
+                })
     }
 
     /// Whether a shared pane other than `card` holds chat `chat`.
@@ -184,19 +188,20 @@ impl Cagents {
     }
 
     pub(super) fn pending_pane(&self, card: CardId) -> PendingPane {
-        let duplicate = || {
-            matches!(
+        if self.is_retained_chat_copy(card) {
+            PendingPane::Copy
+        } else if self.shared_views.quarantined.contains(&card) {
+            let duplicate = matches!(
                 self.card_state(card).map(|state| &state.kind),
                 Some(CardKind::Chat(session)) if self.shared_pane_holds_chat(card, session.id)
-            )
-        };
-        if self.shared_views.quarantined.contains(&card) && !duplicate() {
-            PendingPane::Fenced
-        } else if self.is_retained_chat_copy(card) || self.shared_views.quarantined.contains(&card)
-        {
+            );
             // A fenced alias of a pane that holds its conversation is a copy
             // of it in all but name.
-            PendingPane::Copy
+            if duplicate {
+                PendingPane::Copy
+            } else {
+                PendingPane::Fenced
+            }
         } else {
             PendingPane::Waiting {
                 held: self.channel_pane_view_hold(card),
@@ -419,7 +424,23 @@ impl Cagents {
             return (Task::none(), None);
         };
         assert!(runtime.awaiting_admission());
+        // The canonical pane may already belong to a close. Admit it
+        // through that lifecycle before considering any upgrade attachment.
+        let close = match &pane.kind {
+            CardKind::Chat(canonical) if listed => self.shared_chat_close(pane.id, canonical),
+            _ => None,
+        };
+        let mut presentation = if listed
+            && let Some(source) = self.durable.pending_chat_pane_removals.get(&pane.id)
+            && !matches!(&pane.kind, CardKind::Chat(canonical)
+                if background_close::returned_pane_source_matches(source, canonical))
+        {
+            self.release_reused_pane_removal(pane.id)
+        } else {
+            Task::none()
+        };
         if resolve_upgrade
+            && close.is_none()
             && let CardKind::Chat(canonical) = &pane.kind
             && chat::client::UpgradeRecovery::is_candidate(&runtime.session, canonical)
         {
@@ -433,7 +454,10 @@ impl Cagents {
                 card.kind = pane.kind.clone();
             }
             return (
-                self.start_shared_chat_upgrade(pane.id, source, canonical.clone()),
+                Task::batch([
+                    presentation,
+                    self.start_shared_chat_upgrade(pane.id, source, canonical.clone()),
+                ]),
                 None,
             );
         }
@@ -441,7 +465,6 @@ impl Cagents {
             .pending_chat_admissions
             .remove(&pane.id);
         let mut saved_copy = None;
-        let mut presentation = Task::none();
         // Card IDs are presentation identity, not proof that a replacement
         // conversation owns the old draft. Keep an incompatible source beside
         // the current pane, with its original descriptor and content intact.
@@ -451,7 +474,8 @@ impl Cagents {
         // when it relaunched it after a reboot, still owns this draft.
         let same_conversation = listed
             && !same_source
-            && matches!(&pane.kind, CardKind::Chat(session) if same_conversation(session, &runtime.session));
+            && matches!(&pane.kind, CardKind::Chat(session) if same_conversation(session, &runtime.session)
+                || self.workspace_model.chat_pane_keeps_draft(pane.id, &runtime.session, session));
         // The copy can only be read and copied, so only text and attachments
         // earn one. A model choice alone stays bound to its own draft and is
         // not offered to the replacement, and whitespace is not text.
@@ -487,7 +511,10 @@ impl Cagents {
             self.set_presence(retained, self.exposure(pane.id), Residency::Hot);
             self.retain_local_pane(retained);
             self.cards.insert(retained, CardRuntime::Chat(runtime));
-            presentation = self.checkpoint_retained_chat_copy(pane.id, retained);
+            presentation = Task::batch([
+                presentation,
+                self.checkpoint_retained_chat_copy(pane.id, retained),
+            ]);
             saved_copy = Some(retained);
             let position = self.workspace.order().position(|id| id == pane.id);
             if let Some(index) = position {
@@ -528,10 +555,15 @@ impl Cagents {
         if let Some(card) = self.card_state_mut(pane.id) {
             card.kind = pane.kind.clone();
         }
-        if !resolve_upgrade {
+        if !resolve_upgrade
+            && !matches!(
+                close,
+                Some(background_close::SharedChatClose::RemoveReturned)
+            )
+        {
             // Failed exact lineage is not permission to restart either actor.
             // Keep the source copy inert and leave the canonical pane's retry
-            // explicit instead of falling through to ordinary resume/start.
+            // explicit. A returned pane already due to close can still go.
             let kept_here = self
                 .chat_ui
                 .drafts
@@ -560,7 +592,7 @@ impl Cagents {
                 // A conversation still stopping after its pane closed, or
                 // whose stop was refused, attaches as any pane a view shows
                 // it on does: after the stop, or to what still runs.
-                self.attach_shared_chat(pane.id, session.clone())
+                self.attach_shared_chat_with_close(pane.id, session.clone(), close)
             }
             _ => Task::none(),
         };

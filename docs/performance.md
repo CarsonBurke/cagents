@@ -14,6 +14,7 @@
 - [Idle Codex app-servers](#idle-codex-app-servers)
 - [Work board polling](#work-board-polling)
 - [Git watcher during builds](#git-watcher-during-builds)
+- [Saved Codex transcript pages](#saved-codex-transcript-pages)
 - [Reference results](#reference-results)
 
 These workloads are opt-in, local, and non-gating. Never compare unoptimized
@@ -237,7 +238,8 @@ the workspace each pane's share by kind, such as `pane chat` or
 and `bars and overlays`, and `subscription` into the application's domain
 subscriptions, such as `chat` or `conversation pull request`. Each call that
 takes 50 ms or more is logged as it returns, as `ui-trace slow PHASE LABEL MS`.
-A nested `update` counts toward the outermost one. Overlays' own layout and
+A nested `update` counts toward the outermost one. The `dispatch` lines show
+each forwarded handler's inclusive share of that time. Overlays' own layout and
 drawing, the libcosmic chrome around the application view, and the renderer's
 presentation run outside the measured root, so the thread's CPU time exceeds
 the traced total.
@@ -352,8 +354,9 @@ the same optimized instrumentable binary with the variable unset and set.
 Keep source, provider rate, selected scope, focus preparation, observer actions
 and process identity receipts fixed. Record sampler overhead and ambient
 pressure; repeat controls separately when needed to measure variance. Source
-tests and headless `frame_cost` workloads do not replace native measurements,
-selection/Copy/accessibility validation, or complete history preservation.
+tests and headless `frame_cost::measurements` workloads do not replace native
+measurements, selection/Copy/accessibility validation, or complete history
+preservation.
 
 The focused recorder tests require the UI lane; include `development` for
 output-custody tests:
@@ -375,10 +378,23 @@ RUST_LOG=cagents::pane_open=trace scripts/run-development --browserless --debug 
 The `cagents::pane_open` target timestamps one pane's way onto the screen in
 the explicitly captured local debug log, keyed by card: `requested` when the card is created,
 `start_dispatched` when its terminal start is handed to the daemon,
-`recovered` and `attached` on the blocking start, `started` when the UI holds
-the terminal surface, and `visibility` for each change of mounting class.
+`recovered`, `daemon_ready` and `attached` on the blocking start, `started`
+when the UI holds the terminal surface, and `visibility` for each change of
+mounting class.
 `wake` (trace level) marks every terminal frame the UI drains, so the first one
 after `started` is the first content and the last one is the settled prompt.
+
+For a plain terminal, start native evidence with
+`--daemon-trace cagents::pane_open=trace,warn` and join the UI and daemon logs
+on the terminal ID. `recovered` to `daemon_ready` covers the readiness check.
+From there to `spawn_received` covers the worker connection and the daemon's
+request gates. The Spawn handler logs `spawn_received` after those gates.
+From there to `worker_admitted` covers the reservation, authority registration
+and entry into the PTY worker.
+`holder_start` to `holder_ready` covers holder creation, scope enrollment on
+Linux and the PTY handoff. From `holder_ready` to `spawn_reply_ready` covers
+worker activation, publication and reply preparation. From there to
+`attached` covers delivery and the UI attachment waiter.
 
 A new pane mounts in the update that creates it, at its final width, and is
 revealed through its animating slot; nothing waits for the layout transition.
@@ -446,6 +462,34 @@ continue without credit, dirty state is retained, and EOF publishes final
 contents. Idle terminals do not request a continuous redraw loop. Long-lived
 hosted and daemon IPC connections reuse frame buffers.
 
+### Idle scrollback memory
+
+The worker starts incremental Ghostty compression after two seconds of quiet
+scrollback activity. It spaces pending steps by 25 ms and clears the deadline
+when the pass is complete. Hibernation still runs a full compression pass.
+
+On fw16, a browserless `dev-runtime` session loaded the same 15,996-line colorized
+Git diff into each of 20 interactive shells, then waited 12 seconds after all
+shells finished writing. The `714eb64d3` baseline and `77fc43cd7` candidate used
+the same UI and CLI executables with the same viewport and fixture. The daemon
+measurements came from `/proc/PID/smaps_rollup`.
+
+| Daemon measurement | Before | With idle compression |
+| --- | ---: | ---: |
+| Empty RSS | 70.4 MiB | 70.4 MiB |
+| Empty anonymous PSS | 11.9 MiB | 12.0 MiB |
+| Loaded RSS | 320.0 MiB | 128.3 MiB |
+| Loaded anonymous PSS | 254.6 MiB | 63.7 MiB |
+| Loaded threads | 90 | 90 |
+
+In a visible pane, Shift+Home reached the retained history and Shift+End
+restored the final marker after narrowing the terminal from 103 to 47 columns.
+On the candidate, daemon RSS one second after resize was 136.5 MiB, up from
+129.6 MiB immediately before it. The candidate daemon's peak RSS over the whole
+run was 189.3 MiB, including scrollback loading and resize.
+
+### Pipeline tracing
+
 Opt-in `cagents::terminal_pipeline=trace` records parse/capture, encode/decode,
 UI apply, and draw stages where exercised; tracing overhead is excluded from
 release throughput claims. The daemon also records `redraw_host_lock`: how long
@@ -468,7 +512,7 @@ colors, and `q` exits.
 ## Terminal search
 
 ```sh
-cargo test --release --locked --no-default-features --features host --lib \
+cargo test --release --locked --no-default-features -p cagents-terminal-host --lib \
   benchmark_ -- --ignored --nocapture --test-threads=1
 ```
 
@@ -647,7 +691,8 @@ from the shared views' projection (`reconcile_shared_views`). The structural
 projection is split in turn, from `shared_topology` to `shared_postlude`, so
 its admission, overlay, per-view projection, save and release stages show
 apart. The ignored `changing_edge_timing` workload in
-`channel_open_workload.rs` reports these stages offline for edges that each
+`channel_open_workload/measurements.rs`, built with the `cagents-ui`
+`measurements` feature, reports these stages offline for edges that each
 rename one agent in the large workspace. An edge that
 changes nothing the window holds, such as the observer's copy of this window's
 own receipt, skips the reconciliation and the projection after it. At
@@ -675,13 +720,14 @@ qualifications; historical #2573 results are not measurements of this branch.
 ## Native chat viewport
 
 Run the headless viewport contract with optimized application code, separately
-from native application measurements:
+from native application measurements. Like the other timing workloads, it
+compiles only with the `measurements` feature:
 
 ```sh
-CARGO_BUILD_JOBS=2 cargo test --locked -p cagents-ui \
+scripts/cargo-gate test --locked -p cagents-ui --features measurements \
   --profile dev-runtime --config 'profile.dev-runtime.opt-level=2' \
   --config 'profile.dev-runtime.debug-assertions=false' --lib \
-  chat_ui::view::frame_cost::viewport_cost_with_a_megabyte_answer_and_three_hundred_tools \
+  chat_ui::view::frame_cost::measurements::viewport_cost_with_a_megabyte_answer_and_three_hundred_tools \
   -- --ignored --nocapture --test-threads=1
 ```
 
@@ -711,7 +757,7 @@ the 1 MiB answer has a 150 MB RSS growth budget. Switching away keeps the
 most recently hidden chats warm (`crates/cagents-ui/src/app/chat_ui/warm.rs`): at most 8, within
 an estimated 96 MiB of heap together, and none over 32 MiB, which goes cold as
 it hides. The estimate is calibrated against the heap cooling frees, measured
-by `frame_cost::what_a_warm_hidden_chat_holds`. After switching away from a
+by `frame_cost::measurements::what_a_warm_hidden_chat_holds`. After switching away from a
 chat that goes cold, the UI must return within 30 MB of its prior baseline;
 while chats are warm, within 30 MB of that baseline plus their estimate. Record
 RSS for 1, 4, 8 and 9 hidden chats, the ninth sending the first cold. Freed
@@ -931,7 +977,8 @@ every app-server watches `/etc`. Opens of files such as `/etc/ld.so.cache`
 then wake each server even with no turn in progress. Codex discards these
 events after its watcher has received them. [Upstream Codex issue #49881](https://github.com/openai/codex/issues/49881)
 
-`mise run doctor` flags a missing local `/etc/codex` when Codex is on PATH.
+`mise run doctor` checks that local `/etc/codex` resolves to a directory when
+Codex is on PATH.
 On a machine you administer, create the directory if it is absent:
 
 ```sh
@@ -1108,6 +1155,39 @@ one per touch (0.41/s).
 
 A live daemon with 8,715 watches across several large projects showed the same
 pattern. A 60 s replica of its watch set saw 714 events/s, 701 of them opens.
+
+## Saved Codex transcript pages
+
+The opt-in host test measures the saved-history reader and page builder used
+by `cagents transcript`. It creates a private Codex home for each process.
+The fixture has 900 turns, about 16 MB of JSONL, and a mix of raw tool calls
+and calls with richer completion records.
+
+```sh
+scratch=$(mktemp -d /var/tmp/cagents-transcript.XXXXXX)
+python3 tests/fixtures/codex-transcript-benchmark.py "$scratch"
+for scenario in latest near-tail deep append warm-deep; do
+    CAGENTS_BUILD_REMOTE=local TMPDIR="$scratch" \
+        CAGENTS_TRANSCRIPT_FIXTURE="$scratch" CAGENTS_TRANSCRIPT_SCENARIO="$scenario" \
+        mise run test:host -- --lib \
+        host::agent_execution::transcript::tests::measure_rollout_page -- --ignored --exact --nocapture
+done
+```
+
+Each process reports page-building time, logical bytes read (`/proc/self/io`
+`rchar`), process peak RSS, and a digest of the entries and earlier cursor.
+Latest, near-tail (turn 890), and deep (turn 60) start with an empty daemon
+cache. Append primes the cache with a latest read, then adds one turn.
+Warm-deep repeats the same deep query.
+Process peak RSS includes any priming read. The fixture copy can warm the
+filesystem page cache.
+
+To count records decoded during replay, run a separate sample with `CAGENTS_LOCAL_DEBUG=1`
+and `RUST_LOG=cagents_chat_host::chat::protocol::codex::rollout=trace`. Sum the batch
+`records` values after the `measuring` marker. For an uncached revision, the
+turn index scans the whole file and validates candidate turn markers. Its
+record count is the fixture's line count, including the appended turn when
+applicable.
 
 ## Reference results
 

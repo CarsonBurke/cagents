@@ -1,13 +1,18 @@
 mod account_lifecycle;
 #[cfg(test)]
 mod account_remote_tests;
+#[cfg(all(test, target_os = "linux"))]
+mod account_removal_contract_tests;
 #[cfg(test)]
 mod account_restore_tests;
 #[cfg(test)]
 pub(crate) use account_lifecycle::Reservation as AccountReservation;
 mod activity;
+#[cfg(all(test, target_os = "linux"))]
+mod agent_console_capacity_contract;
 mod agent_execution;
 mod automations;
+mod browser_cdp;
 mod chat;
 mod client;
 mod control_gate;
@@ -16,12 +21,15 @@ mod device_stats;
 mod device_trust;
 #[cfg(all(test, target_os = "linux"))]
 mod exit_drain_tests;
+mod file_revision;
 #[cfg(debug_assertions)]
 mod fixture_close_refusal;
 #[cfg(debug_assertions)]
 mod fixture_hold;
 #[cfg(debug_assertions)]
 mod fixture_startup_recovery;
+#[cfg(test)]
+mod fixture_test;
 mod lifecycle;
 mod lock;
 mod model;
@@ -29,12 +37,23 @@ mod notifications;
 #[cfg(all(test, target_os = "linux"))]
 mod provider_shutdown_tests;
 mod provider_status;
+mod provider_update;
+#[cfg(all(
+    test,
+    target_os = "linux",
+    target_env = "gnu",
+    any(target_arch = "x86_64", target_arch = "aarch64")
+))]
+mod provider_update_contract;
 mod recovery_admission;
 mod service;
 #[cfg(all(test, target_os = "linux"))]
 mod shutdown_tests;
 mod state;
 mod update_recovery;
+#[cfg(all(test, target_os = "linux"))]
+#[path = "../../../../tests/support/user_fixture.rs"]
+mod user_fixture;
 mod work;
 mod workspace;
 mod worktree_removal;
@@ -45,7 +64,7 @@ use std::{
     os::unix::fs::PermissionsExt,
     os::unix::net::{UnixListener, UnixStream},
     sync::{
-        Arc,
+        Arc, Mutex,
         atomic::{AtomicU64, AtomicUsize, Ordering},
     },
     thread::{self, JoinHandle},
@@ -182,6 +201,65 @@ fn refuse_at_capacity(host: &SharedHost, mut stream: UnixStream, capacity: &Clie
     let _ = stream.shutdown(Shutdown::Both);
 }
 
+fn accept_client(
+    listener: &UnixListener,
+    host: &SharedHost,
+    next_client_id: &AtomicU64,
+    capacity: &ClientCapacity,
+    clients: &mut Vec<JoinHandle<()>>,
+    #[cfg(all(test, target_os = "linux"))] fixture_user: Option<&FixtureUser>,
+) -> io::Result<()> {
+    let (stream, _peer_address) = crate::descriptor::accept(listener)?;
+    match daemon::peer_uid(&stream) {
+        Ok(uid) if uid == daemon::current_uid() => {}
+        Ok(uid) => {
+            tracing::warn!(peer_uid = uid, "rejected cagents daemon peer");
+            let _ = stream.shutdown(Shutdown::Both);
+            return Ok(());
+        }
+        Err(error) => {
+            tracing::warn!(%error, "could not authenticate cagents daemon peer");
+            let _ = stream.shutdown(Shutdown::Both);
+            return Ok(());
+        }
+    }
+    let Some(permit) = capacity.try_acquire() else {
+        refuse_at_capacity(host, stream, capacity);
+        return Ok(());
+    };
+    let client_id = next_client_id.fetch_add(1, Ordering::Relaxed);
+    let client_host = Arc::clone(host);
+    #[cfg(all(test, target_os = "linux"))]
+    let same_process_fixture = exit_drain_tests::take_fixture_client(&_peer_address);
+    #[cfg(all(test, target_os = "linux"))]
+    let fixture_user = fixture_user.cloned();
+    match thread::Builder::new()
+        .name(format!("cagentsd-client-{client_id}"))
+        .spawn(move || {
+            #[cfg(all(test, target_os = "linux"))]
+            match fixture_user {
+                _ if same_process_fixture => {
+                    client::serve_fixture_user(stream, client_id, client_host)
+                }
+                Some(admits) => {
+                    client::serve_with_fixture_user(stream, client_id, client_host, |peer| {
+                        admits(peer)
+                    });
+                }
+                None => client::serve(stream, client_id, client_host),
+            }
+            #[cfg(not(all(test, target_os = "linux")))]
+            client::serve(stream, client_id, client_host);
+            // Free the slot before the wake, so its next peer can be admitted.
+            drop(permit);
+            daemon::wake();
+        }) {
+        Ok(client) => clients.push(client),
+        Err(error) => tracing::warn!(%error, "could not start cagents daemon client"),
+    }
+    Ok(())
+}
+
 #[derive(Debug, Error)]
 pub enum HostError {
     #[error("cagents daemon platform setup failed: {0}")]
@@ -201,7 +279,7 @@ impl From<PlatformError> for HostError {
 
 /// Private retained-provider owner mode. Invoke before ordinary daemon setup;
 /// its captured account context and cleanup status belong to the launch owner.
-pub fn run_retained_actor_helper() -> Option<Result<(), String>> {
+pub fn run_retained_actor_helper() -> Option<Result<std::process::ExitCode, String>> {
     crate::chat::runtime::run_retained_helper_if_requested()
 }
 
@@ -232,12 +310,21 @@ pub fn run_upgrade_inspection_helper() -> Option<Result<(), String>> {
     upgrade_inspect::entry()
 }
 
+#[cfg(all(test, target_os = "linux"))]
+type FixtureUser = Arc<dyn Fn(daemon::PeerCredentials) -> bool + Send + Sync>;
+
 /// Holds launch exclusion until the daemon listener is ready.
 pub struct DaemonAdmission {
     _guard: crate::instance::DaemonAdmissionGuard,
     lease: Option<std::fs::File>,
     retirement_owned_by_updater: bool,
+    #[cfg(target_os = "linux")]
+    workspace_candidate: Option<std::path::PathBuf>,
     standby: Option<daemon::standby::Activated>,
+    #[cfg(all(test, target_os = "linux"))]
+    fixture_user: Option<FixtureUser>,
+    #[cfg(test)]
+    fixture_provider_scheduler: bool,
 }
 
 #[cfg(any(target_os = "linux", target_os = "macos"))]
@@ -271,10 +358,13 @@ fn publish_restored_selection(host: &SharedHost, pending: &mut Option<StartupPub
     let publication = pending.take().unwrap();
     // Linux keeps its established matched inspection route for retained work.
     #[cfg(target_os = "linux")]
+    let mut refresh_editor_mime = None;
+    #[cfg(target_os = "linux")]
     let result = publication
         .publication
         .expect("Linux publication requires a prepared selector")
         .publish()
+        .map(|refresh| refresh_editor_mime = refresh)
         .map_err(|error| error.to_string());
     #[cfg(target_os = "macos")]
     let result = (|| {
@@ -284,7 +374,7 @@ fn publish_restored_selection(host: &SharedHost, pending: &mut Option<StartupPub
         let recovered = publication
             .recovered
             .ok_or("The replacement did not settle the original checkpoint")?;
-        let terminals = state.list(0);
+        let terminals = state.list_with_lineage(0);
         match &recovered {
             InstalledRestoration::Prepared(record) => {
                 let chats = update_recovery::live_chat_descriptors(&state);
@@ -302,14 +392,19 @@ fn publish_restored_selection(host: &SharedHost, pending: &mut Option<StartupPub
                 }) {
                     return Err("An original conversation has not finished resuming".into());
                 }
-                admission.verify_live_inventory(state.proof(), &terminals, &chats)?;
+                admission.verify_live_inventory(
+                    state.proof(),
+                    &terminals,
+                    &chats,
+                    &Default::default(),
+                )?;
                 let digest = restored.checkpoint_digest_for_removal();
                 if admission.is_held_return() {
                     admission.finish_held_return(
                         digest.ok_or("The held return did not restore the exact checkpoint")?,
                     )
                 } else {
-                    admission.remember_cutover(state.proof(), digest)
+                    admission.remember_cutover(state.proof(), digest, false)
                 }
             }
         }?;
@@ -335,6 +430,116 @@ fn publish_restored_selection(host: &SharedHost, pending: &mut Option<StartupPub
         tracing::error!(%detail, "restored startup owners were kept");
     }
     state.publishing_startup = false;
+    state.recheck_history_readers();
+    #[cfg(target_os = "linux")]
+    {
+        drop(state);
+        drop(publication._admission);
+        if let Some(refresh) = refresh_editor_mime
+            && let Err(error) = std::thread::Builder::new()
+                .name("cagents-editor-mime".into())
+                .spawn(refresh)
+        {
+            tracing::warn!(%error, "Could not schedule Ceditor file association refresh");
+        }
+    }
+}
+
+#[cfg(target_os = "macos")]
+fn select_parked_terminals(
+    host: &SharedHost,
+    admission: &crate::upgrade::recovery::ReadyAdmission,
+    publication: crate::update::LocalPublication,
+    checkpoint: &crate::upgrade::handoff::Checkpoint,
+) -> Result<(), String> {
+    let (terminals, proof) = {
+        let state = host.lock().unwrap_or_else(|p| p.into_inner());
+        (state.parked_update_inventory()?, state.proof().clone())
+    };
+    admission.verify_parked_terminals(&terminals)?;
+    if !state::parked_native_roster_matches(checkpoint, &proof)? {
+        return Err("An original retained conversation lost custody before selection".into());
+    }
+    if daemon::termination_requested() {
+        return Err("The daemon was stopped before selecting the installed update".into());
+    }
+    admission.remember_cutover(admission.successor(), None, true)?;
+    if daemon::termination_requested() {
+        return Err("The daemon was stopped before selecting the installed update".into());
+    }
+    publication.publish().map_err(|error| error.to_string())
+}
+
+#[cfg(target_os = "macos")]
+fn activate_parked_terminals(
+    host: &SharedHost,
+    admission: Option<&crate::upgrade::recovery::ReadyAdmission>,
+    mut installed: update_recovery::ParkedInstalledReady,
+    mut serve_status: impl FnMut(std::time::Instant) -> io::Result<()>,
+) -> Result<(), String> {
+    if let Some(admission) = admission {
+        admission
+            .begin_workspace_restore()
+            .map_err(|error| error.to_string())?;
+    }
+    host.lock()
+        .unwrap_or_else(|p| p.into_inner())
+        .grant_parked_update()?;
+    let wait_budget = std::time::Duration::from_secs(10);
+    let mut await_receipt = |deadline| {
+        if daemon::termination_requested() || std::time::Instant::now() >= deadline {
+            return Err("Original terminal promotion or final screen remains unconfirmed".into());
+        }
+        // Promotion and completed-screen receipts wake the daemon.
+        serve_status(deadline).map_err(|error| error.to_string())
+    };
+    let deadline = std::time::Instant::now() + wait_budget;
+    loop {
+        let settled = {
+            let mut state = host.lock().unwrap_or_else(|p| p.into_inner());
+            state.parked_update_promotions_confirmed()?
+                && state.parked_terminal_results()?.is_some()
+        };
+        if settled {
+            break;
+        }
+        await_receipt(deadline)?;
+    }
+    update_recovery::finish_parked_ready(host, installed.capture, &installed.checkpoint)?;
+    save_abandoned_identities(host);
+    workspace::adopt_foreign_panes(host);
+    save_agent_pane_identities(host);
+    let deadline = std::time::Instant::now() + wait_budget;
+    let (mut state, terminals, completed) = loop {
+        let state = host.lock().unwrap_or_else(|p| p.into_inner());
+        let terminals = state.list_with_lineage(0);
+        if let Some(completed) = state.parked_terminal_results()? {
+            break (state, terminals, completed);
+        }
+        drop(state);
+        await_receipt(deadline)?;
+    };
+    let chats = chat::chat_list_inventory(&state);
+    if chats.iter().any(|session| {
+        state
+            .chats
+            .get(&session.id)
+            .is_none_or(|record| record.handle.is_completed() || !record.handle.owns_work())
+    }) {
+        return Err("An original retained conversation is not ready".into());
+    }
+    if let Some(admission) = admission {
+        admission.verify_live_inventory(state.proof(), &terminals, &chats, &completed)?;
+    } else {
+        crate::update::verify_selected_parked_inventory(
+            state.proof(),
+            &terminals,
+            &chats,
+            &completed,
+        )
+        .map_err(|error| error.to_string())?;
+    }
+    installed.restored.finish_locked(&mut state)
 }
 
 fn acknowledge_standby(standby: Option<daemon::standby::Activated>) {
@@ -376,10 +581,15 @@ pub unsafe fn prepare_daemon_admission(
     let retirement_owned_by_updater = std::env::var_os(crate::instance::INSTALL_GUARD_ENV)
         .is_some()
         || crate::upgrade::recovery::has_inherited_receipt()?;
+    #[cfg(target_os = "linux")]
+    let workspace_candidate =
+        std::env::var_os(crate::install_guard::INSTALL_CANDIDATE_DAEMON_ENV).map(Into::into);
     // SAFETY: the caller guarantees that no other thread accesses environment.
     unsafe {
         std::env::remove_var(crate::instance::DAEMON_FENCE_ENV);
         std::env::remove_var(crate::instance::INSTALL_GUARD_ENV);
+        #[cfg(target_os = "linux")]
+        std::env::remove_var(crate::install_guard::INSTALL_CANDIDATE_DAEMON_ENV);
         crate::instance::take_daemon_at_boot_marker();
     }
     // SAFETY: this is still the single-threaded entry point.
@@ -388,7 +598,13 @@ pub unsafe fn prepare_daemon_admission(
         _guard: admission,
         lease,
         retirement_owned_by_updater,
+        #[cfg(target_os = "linux")]
+        workspace_candidate,
         standby: None,
+        #[cfg(all(test, target_os = "linux"))]
+        fixture_user: None,
+        #[cfg(test)]
+        fixture_provider_scheduler: false,
     })
 }
 
@@ -416,17 +632,29 @@ fn start_scope_collection() -> io::Result<()> {
     .map(drop)
 }
 
+/// The runtime collector is detached. Keep its destructive archive pass
+/// inside the saved-state claim even if an ordinary daemon exit races it.
+struct RecoveredArchiveCollection(Arc<Mutex<bool>>);
+
+impl Drop for RecoveredArchiveCollection {
+    fn drop(&mut self) {
+        *self.0.lock().unwrap_or_else(|p| p.into_inner()) = false;
+    }
+}
+
 /// Runs background storage collection until the daemon is gone.
 fn start_runtime_collection(
     host: std::sync::Weak<state::HostLock>,
     root: std::path::PathBuf,
-    model: Option<model::Registry>,
+    recovered_archives: Option<Arc<Mutex<bool>>>,
 ) -> io::Result<()> {
-    let mut next_upgrade_collection = std::time::Instant::now();
+    let mut next_daily_collection = std::time::Instant::now();
+    let mut closed_session_attention = notifications::orphaned::Scan::default();
+    let mut model = None;
     runtime_collector(host, RUNTIME_COLLECT_INTERVAL, move |host, first| {
         let now = std::time::Instant::now();
-        if now >= next_upgrade_collection {
-            next_upgrade_collection = now + std::time::Duration::from_secs(24 * 60 * 60);
+        if now >= next_daily_collection {
+            next_daily_collection = now + std::time::Duration::from_secs(24 * 60 * 60);
             let serving = host
                 .lock()
                 .unwrap_or_else(|poison| poison.into_inner())
@@ -439,8 +667,42 @@ fn start_runtime_collection(
                 Ok(files) => tracing::info!(files, "removed expired upgrade evidence"),
                 Err(error) => tracing::warn!(%error, "upgrade evidence collection did not finish"),
             }
+            if let Some(allowed) = recovered_archives
+                .as_ref()
+                .map(|gate| gate.lock().unwrap_or_else(|p| p.into_inner()))
+                && *allowed
+            {
+                let store = host
+                    .lock()
+                    .unwrap_or_else(|p| p.into_inner())
+                    .upgrade_evidence
+                    .clone();
+                if let Some(store) = store
+                    && let Err(error) = service::attempt("recovered conversation archive collection", || {
+                        store.collect_recovered_archives()
+                    })
+                {
+                    tracing::warn!(%error, "superseded conversation proof archives were not fully swept");
+                }
+            }
+            if let Err(error) = service::attempt("account history staging cleanup", || {
+                crate::account::handoff::sweep_codex().map_err(|error| error.to_string())
+            }) {
+                tracing::warn!(%error, "abandoned Codex account history copies were not fully swept");
+            }
         }
-        collect_runtime_directory(host, &root, model.as_ref(), first)
+        if model.is_none() {
+            let writer = host.lock().unwrap_or_else(|p| p.into_inner()).workspace_registry.clone();
+            if let Some(writer) = writer {
+                model = writer
+                    .lock()
+                    .unwrap_or_else(|p| p.into_inner())
+                    .execution_connection()
+                    .inspect_err(|error| tracing::warn!(%error, "cannot open workspace maintenance connection"))
+                    .ok();
+            }
+        }
+        collect_runtime_directory(host, &root, model.as_ref(), &mut closed_session_attention, first)
     })
     .map(drop)
 }
@@ -468,6 +730,7 @@ fn collect_runtime_directory(
     host: SharedHost,
     root: &std::path::Path,
     model: Option<&model::Registry>,
+    closed_session_attention: &mut notifications::orphaned::Scan,
     first: bool,
 ) {
     if !first {
@@ -496,7 +759,7 @@ fn collect_runtime_directory(
     // the workspace writer and host locks.
     if let Some(model) = model {
         match service::attempt("closed-session notice collection", || {
-            notifications::orphaned::collect(&host, model)
+            notifications::orphaned::collect(&host, model, closed_session_attention)
         }) {
             Ok(0) => {}
             Ok(notices) => tracing::debug!(notices, "acknowledged attention for closed sessions"),
@@ -608,7 +871,13 @@ pub fn stored_schema() -> Result<Option<u32>, String> {
 /// Refuses while a daemon runs. Returns the schema it converted from, or
 /// `None` if there was nothing to do.
 pub fn downgrade_store(target: u32) -> Result<Option<u32>, String> {
-    with_store_stopped(|| model::Registry::downgrade(target))
+    with_store_stopped(|| {
+        crate::upgrade::floor::preserve_for_downgrade().map_err(|error| {
+            format!("Cannot protect captured chat history before downgrade: {error}")
+        })?;
+        crate::chat::native_holder::export_close_receipts_for_downgrade()?;
+        model::Registry::downgrade(target)
+    })
 }
 
 #[cfg(all(test, target_os = "linux"))]
@@ -758,6 +1027,134 @@ fn open_chat_deliveries(
     Ok((Some(deliveries), false))
 }
 
+#[cfg(target_os = "linux")]
+mod workspace_reopen;
+
+fn workspace_reopening(_host: &SharedHost) -> bool {
+    #[cfg(target_os = "linux")]
+    {
+        _host
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .workspace_reopening
+    }
+    #[cfg(not(target_os = "linux"))]
+    false
+}
+
+/// Prepare the registry and its independent writers before publishing any of
+/// them. Linux updates need usable writers. Darwin also validates the effects
+/// of the strict workspace initialization used by its cutover.
+fn open_workspace(
+    require_durable_workspace: bool,
+    managed_candidate: bool,
+) -> io::Result<(state::WorkspaceConnections, bool)> {
+    let mut registry = model::Registry::open().map_err(|error| {
+        io::Error::other(format!("Cannot reopen the shared workspace model: {error}"))
+    })?;
+    match crate::agent_execution::concurrency::Setting::configured() {
+        Ok(setting) => registry.use_concurrency(setting),
+        Err(error) => tracing::warn!(
+            %error,
+            "the agent concurrency limits cannot be configured; the defaults apply"
+        ),
+    }
+    // A failed best-effort repair leaves the old strips readable. Only the
+    // strict Darwin cutover requires this repair as part of its publication.
+    let repaired = match registry.adopt_worktree_views() {
+        Ok(adopted) => {
+            if adopted.strips > 0 {
+                tracing::info!(
+                    strips = adopted.strips,
+                    panes = adopted.panes,
+                    channels = adopted.created_channels,
+                    kept = adopted.kept,
+                    failed = adopted.failed,
+                    "moved worktree strips into their checkouts' channels"
+                );
+            }
+            adopted.failed == 0
+        }
+        Err(error) if require_durable_workspace => {
+            return Err(io::Error::other(format!(
+                "Cannot reopen saved workspace views: {error}"
+            )));
+        }
+        Err(error) => {
+            tracing::error!(%error, "worktree strips were not moved into their checkouts; they still open as strips");
+            false
+        }
+    };
+    let workspace = state::WorkspaceConnections::open(registry);
+    let durable = repaired && workspace.durable();
+    if (require_durable_workspace && !durable)
+        || (managed_candidate && !workspace.writers_available())
+    {
+        return Err(io::Error::other(
+            "Cannot reopen every required workspace writer",
+        ));
+    }
+    Ok((workspace, durable))
+}
+
+#[cfg(target_os = "linux")]
+fn adopt_workspace_after_reopen(
+    host: &SharedHost,
+    mut workspace: state::WorkspaceConnections,
+    cancelled: &std::sync::atomic::AtomicBool,
+) -> bool {
+    let stopping = || cancelled.load(Ordering::Acquire) || daemon::termination_requested();
+    if stopping() {
+        return true;
+    }
+    let control_gate = Arc::clone(&host.lock().unwrap_or_else(|p| p.into_inner()).control_gate);
+    let Some(admission) = control_gate.try_shared() else {
+        return false;
+    };
+    let recover_model_effects = {
+        let state = host.lock().unwrap_or_else(|p| p.into_inner());
+        if state.is_shutting_down() {
+            return true;
+        }
+        state.startup_recovery().is_none()
+    };
+    // Do the startup model work that needed a writer before admitting new
+    // durable work. Existing terminal and chat I/O uses its own custody.
+    if recover_model_effects
+        && let Some(writer) = workspace.execution_writer()
+        && let Err(error) = update_recovery::settle_reopened_model(host, writer)
+    {
+        tracing::warn!(%error, "cannot reconcile previous workspace runs");
+    }
+    {
+        let mut state = host.lock().unwrap_or_else(|p| p.into_inner());
+        if stopping() || state.is_shutting_down() {
+            return true;
+        }
+        state.install_workspace(workspace);
+        state.workspace_reopening = false;
+    }
+    drop(admission);
+    workspace::titles::install(host);
+    tracing::info!("the shared workspace and its writers are available again");
+    daemon::wake();
+    if recover_model_effects && !stopping() {
+        if let Err(error) = model::floor::restore_presentations(None) {
+            tracing::warn!(%error, "cannot restore deferred update presentations");
+        }
+        if let Err(error) = chat::retained_actor::reconcile_startup_losses(host) {
+            tracing::warn!(%error, "cannot reconcile deferred retained actor outcomes");
+        }
+        if let Err(error) = model::floor::restore_rollback_history(host) {
+            tracing::warn!(%error, "cannot restore protected chat history after reopening the workspace");
+        }
+        save_abandoned_identities(host);
+        workspace::adopt_foreign_panes(host);
+        save_agent_pane_identities(host);
+    }
+    true
+}
+
 /// Initialize the serving daemon under its runtime and saved-data leases.
 /// The returned services stay owned by the daemon until its main loop exits.
 fn initialize_serving_host(
@@ -765,6 +1162,8 @@ fn initialize_serving_host(
     paths: &RuntimePaths,
     first_this_boot: bool,
     require_durable_workspace: bool,
+    managed_candidate: bool,
+    notification_application: crate::notifications::Application,
 ) -> Result<(Option<notifications::Broker>, activity::Monitor, bool), HostError> {
     // Before anything is launched, so the epoch precedes every launch.
     let proof = host
@@ -803,6 +1202,7 @@ fn initialize_serving_host(
         state.chat_deliveries = chat_deliveries;
         state.prompt_cache = prompt_cache;
         state.enable_holder_recovery();
+        state.recovery_socket = Some(paths.socket.clone());
     }
     // A daemon that cannot open the shared-model store still hosts terminals.
     // The model is reported unavailable to the clients that ask for it, which is
@@ -810,72 +1210,25 @@ fn initialize_serving_host(
     // and donating its state over and over.
     #[cfg(all(test, target_os = "linux"))]
     observe_fixture_startup("opening workspace model", None);
-    let durable_model = match model::Registry::open() {
-        Ok(mut registry) => {
-            match crate::agent_execution::concurrency::Setting::configured() {
-                Ok(setting) => registry.use_concurrency(setting),
-                Err(error) => tracing::warn!(
-                    %error,
-                    "the agent concurrency limits cannot be configured; the defaults apply"
-                ),
+    let durable_model = match open_workspace(require_durable_workspace, managed_candidate) {
+        Ok((workspace, durable)) => {
+            let mut state = host.lock().unwrap_or_else(|p| p.into_inner());
+            state.install_workspace(workspace);
+            #[cfg(target_os = "linux")]
+            {
+                state.workspace_reopening = false;
             }
-            // Before any client reads the model: a window must never see a
-            // worktree's panes outside its checkout's channel.
-            let adopted = match registry.adopt_worktree_views() {
-                Ok(adopted) => {
-                    if adopted.strips > 0 {
-                        tracing::info!(
-                            strips = adopted.strips,
-                            panes = adopted.panes,
-                            channels = adopted.created_channels,
-                            kept = adopted.kept,
-                            failed = adopted.failed,
-                            "moved worktree strips into their checkouts' channels"
-                        );
-                    }
-                    adopted.failed == 0
-                }
-                Err(error) if require_durable_workspace => {
-                    return Err(io::Error::other(format!(
-                        "Cannot reopen saved workspace views: {error}"
-                    ))
-                    .into());
-                }
-                Err(error) => {
-                    tracing::error!(%error, "worktree strips were not moved into their checkouts; they still open as strips");
-                    false
-                }
-            };
-            let writers_available = host
-                .lock()
-                .unwrap_or_else(|p| p.into_inner())
-                .install_model(registry);
-            if require_durable_workspace && !(adopted && writers_available) {
-                return Err(
-                    io::Error::other("Cannot reopen every required workspace writer").into(),
-                );
-            }
-            adopted && writers_available
+            durable
         }
-        Err(error) if require_durable_workspace => {
-            return Err(io::Error::other(format!(
-                "Cannot reopen the shared workspace model: {error}"
-            ))
-            .into());
-        }
+        Err(error) if require_durable_workspace => return Err(error.into()),
         Err(error) => {
-            tracing::error!(%error, "the shared workspace model is unavailable; channels will not be shared between windows");
+            tracing::error!(%error, "the shared workspace is unavailable; the daemon can still host sessions");
             false
         }
     };
     workspace::titles::install(host);
     #[cfg(all(test, target_os = "linux"))]
     observe_fixture_startup("workspace model opened", None);
-    let notification_application = crate::instance::notification_daemon_application(
-        &crate::process::current_executable()?,
-        std::env::args_os()
-            .any(|argument| argument == crate::instance::CEDITOR_NOTIFICATION_ARGUMENT),
-    )?;
     let notification_broker = match notifications::Broker::start(host, notification_application) {
         Ok(broker) => Some(broker),
         Err(error) => {
@@ -884,7 +1237,9 @@ fn initialize_serving_host(
         }
     };
     if let Some(broker) = &notification_broker {
-        host.lock().unwrap_or_else(|p| p.into_inner()).notifications = Some(broker.handle());
+        let mut state = host.lock().unwrap_or_else(|p| p.into_inner());
+        state.notifications = Some(broker.handle());
+        state.mobile_relay = broker.mobile_relay();
     }
     // Cache sweeps preserve unretired helper journals and live Store leases.
     if let Err(error) = crate::transcript_cache::sweep(&paths.directory) {
@@ -914,6 +1269,15 @@ fn initialize_serving_host(
 pub fn run(mut admission: DaemonAdmission) -> Result<(), HostError> {
     #[cfg(all(test, target_os = "linux"))]
     observe_fixture_startup("host run entered", None);
+    let executable = crate::process::current_executable()?;
+    let editor_requested =
+        std::env::args_os().any(|arg| arg == crate::instance::CEDITOR_NOTIFICATION_ARGUMENT);
+    // Admission holds the launch fence through startup.
+    if editor_requested {
+        crate::instance::validate_editor_daemon_version(&executable)?;
+    }
+    let notification_application =
+        crate::instance::notification_daemon_application(&executable, editor_requested)?;
     daemon::install_signal_handlers()?;
     crate::descriptor_limit::raise();
     // Holders start from this image; pin it before an update replaces the
@@ -923,6 +1287,12 @@ pub fn run(mut admission: DaemonAdmission) -> Result<(), HostError> {
     }
     let paths = RuntimePaths::discover()?;
     let retirement_owned_by_updater = admission.retirement_owned_by_updater;
+    #[cfg(all(test, target_os = "linux"))]
+    let fixture_user = admission.fixture_user.take();
+    #[cfg(test)]
+    let provider_scheduler_enabled = admission.fixture_provider_scheduler;
+    #[cfg(not(test))]
+    let provider_scheduler_enabled = true;
     let mut standby = admission.standby.take();
     #[cfg(target_os = "macos")]
     let mut ready_admission = standby
@@ -951,6 +1321,16 @@ pub fn run(mut admission: DaemonAdmission) -> Result<(), HostError> {
         }
         HostLease::acquire_with_handoff(&paths, &proof, inherited)
     };
+    #[cfg(target_os = "linux")]
+    let inherited_update = admission.lease.is_some() && admission._guard.inherited_launch_fence();
+    #[cfg(target_os = "linux")]
+    let managed_candidate = standby.is_some()
+        || inherited_update
+        || (admission._guard.inherited_launch_fence()
+            && admission
+                .workspace_candidate
+                .as_ref()
+                .is_some_and(|path| path.canonicalize().is_ok_and(|path| path == executable)));
     let _lease = acquire_runtime(admission.lease.take())?;
     // The lease excludes daemons only in this runtime directory. Before this
     // daemon restores, publishes or saves anything, it also claims the saved
@@ -969,10 +1349,12 @@ pub fn run(mut admission: DaemonAdmission) -> Result<(), HostError> {
         .map_or_else(claim_state, |ready| ready.claim_saved_state(&paths.lock));
     #[cfg(not(target_os = "macos"))]
     let state = claim_state();
-    let _state = match state {
+    let saved_state_claim = match state {
         Ok(claim) => Some(claim),
         Err(error) => match crate::instance::state_claim::state_in_use(&error) {
             Some(refusal) => return Err(HostError::StateInUse(refusal.clone())),
+            #[cfg(target_os = "linux")]
+            None if managed_candidate => return Err(error.into()),
             #[cfg(target_os = "macos")]
             None if ready_admission.is_some()
                 || !crate::instance::IS_DEVELOPMENT
@@ -986,40 +1368,80 @@ pub fn run(mut admission: DaemonAdmission) -> Result<(), HostError> {
             }
         },
     };
+    // Drop before saved_state_claim so a successor cannot publish into the
+    // shared directory while this daemon is still reclaiming it.
+    let recovered_archives = saved_state_claim
+        .is_some()
+        .then(|| RecoveredArchiveCollection(Arc::new(Mutex::new(true))));
     #[cfg(all(test, target_os = "linux"))]
     observe_fixture_startup("daemon lease acquired", None);
-    #[cfg(target_os = "macos")]
-    let reserved_listener = if let Some(ready) = &ready_admission {
-        // A bind failure leaves this attempt eligible for the pre-effects
-        // retry. The lease cleans up the socket if later admission fails.
-        let listener = reserve_serving_listener(&paths)?;
-        ready.begin_workspace_effects()?;
-        Some(listener)
+    #[cfg(target_os = "linux")]
+    let accepted_ready = if inherited_update {
+        match crate::update::accept_linux_update_handoff(&proof) {
+            Ok(ready) => ready,
+            Err(error) => {
+                tracing::warn!(%error, "could not accept completion of the interrupted update");
+                None
+            }
+        }
     } else {
         None
     };
+    // A close outcome belongs to the saved window even across a daemon
+    // restart. Only the daemon that holds the saved-state claim may write it.
+    let receipt_root = saved_state_claim
+        .as_ref()
+        .and_then(|_| crate::instance::project_dirs())
+        .map_or_else(
+            || paths.directory.clone(),
+            |dirs| dirs.data_dir().to_path_buf(),
+        );
+    let mut state = HostState::new(proof);
+    #[cfg(not(target_os = "linux"))]
+    let managed_candidate = false;
+    #[cfg(target_os = "linux")]
+    {
+        state.workspace_reopening = managed_candidate;
+    }
+    let (close_journal, _close_write_retry) = chat::background_close::Journal::start(
+        receipt_root.join("chat-close-receipts"),
+        Arc::clone(&state.control_gate),
+    );
+    state.background_chat_closes = Some(close_journal);
+    let host: SharedHost = Arc::new(crate::host::state::HostLock::new(state));
+    #[cfg(target_os = "macos")]
+    let mut local_publication = standby
+        .as_mut()
+        .and_then(daemon::standby::Activated::take_local_publication);
+    // Inherited Ready custody must reserve its listener before selecting a
+    // staged build or claiming permission to change the workspace.
+    #[cfg(target_os = "macos")]
+    let reserved_listener = ready_admission
+        .as_ref()
+        .map(|_| reserve_serving_listener(&paths))
+        .transpose()?;
     #[cfg(not(target_os = "macos"))]
     let reserved_listener = None;
-    let host: SharedHost = Arc::new(crate::host::state::HostLock::new(HostState::new(proof)));
     #[cfg(target_os = "macos")]
-    let require_durable_workspace = match &ready_admission {
-        Some(ready) => {
-            ready.begin_workspace_initialization()?;
-            ready.requires_durable_workspace()
-        }
-        None => false,
+    let mut parked_installed = if let Some(ready) = &ready_admission
+        && local_publication.is_some()
+        && let Some(parked) =
+            update_recovery::park_installed_ready(&host, ready).map_err(io::Error::other)?
+    {
+        select_parked_terminals(
+            &host,
+            ready,
+            local_publication.take().unwrap(),
+            &parked.checkpoint,
+        )
+        .map_err(io::Error::other)?;
+        host.lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .publishing_startup = true;
+        Some(parked)
+    } else {
+        None
     };
-    #[cfg(not(target_os = "macos"))]
-    let require_durable_workspace = false;
-    let (_notification_broker, _agent_activity, _durable_workspace) =
-        initialize_serving_host(&host, &paths, first_this_boot, require_durable_workspace)?;
-    #[cfg(target_os = "macos")]
-    if _durable_workspace && let Some(ready) = &ready_admission {
-        ready.finish_workspace_initialization()?;
-    }
-    let mut recovered_prepared = false;
-    #[cfg(target_os = "macos")]
-    let mut installed_restoration = None;
     #[cfg(target_os = "macos")]
     let mut cutover_checkpoint = {
         if standby.is_none()
@@ -1027,9 +1449,85 @@ pub fn run(mut admission: DaemonAdmission) -> Result<(), HostError> {
         {
             tracing::warn!(%error, "could not retire the selected daemon's verified checkpoint");
         }
-        Some(crate::update::cutover_startup_checkpoint())
+        Some(if parked_installed.is_some() {
+            crate::update::CutoverStartupCheckpoint::Unsettled
+        } else {
+            crate::update::cutover_startup_checkpoint().map_err(io::Error::other)?
+        })
     };
+    #[cfg(target_os = "macos")]
+    if let Some(crate::update::CutoverStartupCheckpoint::ParkedReady { digest, .. }) =
+        &cutover_checkpoint
+    {
+        let parked = update_recovery::park_carried_ready(&host, digest)
+            .map_err(io::Error::other)?
+            .ok_or_else(|| {
+                io::Error::other("The selected checkpoint lost its exact terminal roster")
+            })?;
+        host.lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .publishing_startup = true;
+        parked_installed = Some(parked);
+    }
+    #[cfg(target_os = "macos")]
+    let require_durable_workspace = match &ready_admission {
+        Some(ready) => {
+            ready.begin_workspace_effects()?;
+            ready.begin_workspace_initialization()?;
+            ready.requires_durable_workspace() || parked_installed.is_some()
+        }
+        None => matches!(
+            cutover_checkpoint,
+            Some(crate::update::CutoverStartupCheckpoint::ParkedReady { .. })
+        ),
+    };
+    #[cfg(not(target_os = "macos"))]
+    let require_durable_workspace = false;
+    let (_notification_broker, _agent_activity, _durable_workspace) = initialize_serving_host(
+        &host,
+        &paths,
+        first_this_boot,
+        require_durable_workspace,
+        managed_candidate,
+        notification_application,
+    )?;
+    #[cfg(target_os = "linux")]
+    let mut workspace_retry = if workspace_reopening(&host) {
+        // Allocate the worker before adopting owners. It does not open or
+        // publish a model until synchronous restoration is complete.
+        Some(workspace_reopen::Retry::new(&host)?)
+    } else {
+        None
+    };
+    #[cfg(target_os = "linux")]
+    let mut start_reopened_services = workspace_retry.is_some();
+    #[cfg(target_os = "macos")]
+    if _durable_workspace && let Some(ready) = &ready_admission {
+        ready.finish_workspace_initialization()?;
+    }
+    // A Ready candidate must first record its workspace effects. Before
+    // that fence the updater may return to a source that reads flat receipts.
+    let receipt_proof = host
+        .lock()
+        .unwrap_or_else(|p| p.into_inner())
+        .proof()
+        .clone();
+    if let Err(error) = crate::chat::native_holder::maintain_close_receipts(&receipt_proof) {
+        tracing::warn!(%error, "could not compact native close receipts");
+    }
+    if saved_state_claim.is_some()
+        && let Err(error) = model::floor::restore_rollback_history(&host)
+    {
+        tracing::warn!(%error, "Cannot restore protected chat history after downgrade");
+    }
+    let mut recovered_prepared = false;
+    #[cfg(target_os = "macos")]
+    let mut installed_restoration = None;
     let listener = listener_before_restore(&paths, reserved_listener, || {
+        #[cfg(target_os = "macos")]
+        if parked_installed.is_some() {
+            return Ok(());
+        }
         #[cfg(all(test, target_os = "linux"))]
         observe_fixture_startup("restore inherited recovery", None);
         let restored = (|| -> io::Result<()> {
@@ -1063,12 +1561,17 @@ pub fn run(mut admission: DaemonAdmission) -> Result<(), HostError> {
             #[cfg(target_os = "macos")]
             let ordinary = cutover_checkpoint
                 .as_ref()
-                .and_then(|entry| entry.restoring_digest())
+                .and_then(|entry| entry.saved_digest())
                 .map_or_else(
                     || update_recovery::restore_ordinary(&host),
                     |digest| update_recovery::restore_observed_adoption(&host, digest),
                 );
-            #[cfg(not(target_os = "macos"))]
+            #[cfg(target_os = "linux")]
+            let ordinary = accepted_ready.as_deref().map_or_else(
+                || update_recovery::restore_ordinary(&host),
+                |digest| update_recovery::restore_observed_adoption(&host, digest),
+            );
+            #[cfg(not(any(target_os = "linux", target_os = "macos")))]
             let ordinary = update_recovery::restore_ordinary(&host);
             ordinary.map_err(io::Error::other)?;
             #[cfg(target_os = "macos")]
@@ -1117,10 +1620,49 @@ pub fn run(mut admission: DaemonAdmission) -> Result<(), HostError> {
             }
         }
     })?;
+    let next_client_id = AtomicU64::new(1);
+    let client_capacity = ClientCapacity::new(MAX_ACTIVE_CLIENTS);
+    let mut clients = Vec::new();
+    #[cfg(target_os = "macos")]
+    if let Some(parked) = parked_installed {
+        let ready = ready_admission.take();
+        let activated = activate_parked_terminals(&host, ready.as_ref(), parked, |deadline| {
+            reap_finished(&mut clients);
+            match accept_client(
+                &listener,
+                &host,
+                &next_client_id,
+                &client_capacity,
+                &mut clients,
+                #[cfg(all(test, target_os = "linux"))]
+                fixture_user.as_ref(),
+            ) {
+                Err(error) if error.kind() == io::ErrorKind::WouldBlock => {
+                    daemon::wait_for_activity_until(&listener, Some(deadline), &[])
+                }
+                Err(error) if error.kind() == io::ErrorKind::Interrupted => Ok(()),
+                result => result,
+            }
+        });
+        let confirmed = activated.is_ok();
+        {
+            let mut state = host.lock().unwrap_or_else(|p| p.into_inner());
+            if let Err(error) = activated {
+                let detail = format!("Could not finish activating the selected terminals: {error}");
+                state.retain_startup_recovery(detail.clone());
+                tracing::error!(%detail, "retained original terminal custody and checkpoint");
+            }
+            state.end_parked_update();
+            state.publishing_startup = false;
+        }
+        if confirmed {
+            update_recovery::publish_archived_proof(&host);
+        }
+    }
     #[cfg(all(test, target_os = "linux"))]
     observe_fixture_startup("restore complete; release admission", None);
-    #[cfg(any(target_os = "linux", target_os = "macos"))]
-    let publication = standby
+    #[cfg(target_os = "linux")]
+    let local_publication = standby
         .as_mut()
         .and_then(daemon::standby::Activated::take_local_publication);
     #[cfg(target_os = "macos")]
@@ -1130,12 +1672,12 @@ pub fn run(mut admission: DaemonAdmission) -> Result<(), HostError> {
     #[cfg(target_os = "linux")]
     let returning = false;
     #[cfg(any(target_os = "linux", target_os = "macos"))]
-    let mut pending_publication = if publication.is_some() || returning {
+    let mut pending_publication = if local_publication.is_some() || returning {
         host.lock()
             .unwrap_or_else(|p| p.into_inner())
             .publishing_startup = true;
         Some(StartupPublication {
-            publication,
+            publication: local_publication,
             _admission: admission,
             #[cfg(target_os = "macos")]
             recovered: installed_restoration,
@@ -1162,15 +1704,6 @@ pub fn run(mut admission: DaemonAdmission) -> Result<(), HostError> {
             tracing::warn!(%error, "could not record that this daemon started at boot; a daemon replacing it will keep its own environment")
         }
     }
-    // An older worker may record the update that started this daemon as
-    // failed; once it finishes, this daemon's own receipt settles that.
-    #[cfg(not(target_os = "macos"))]
-    crate::update::settle_as_successor(
-        host.lock()
-            .unwrap_or_else(|p| p.into_inner())
-            .proof()
-            .clone(),
-    );
     // After restore, so the first pass covers every conversation it carried.
     if let Err(error) = chat::keep_legacy_codex_listeners_fresh(&host) {
         tracing::warn!(%error, "Codex listeners in the temporary directory will not be kept fresh");
@@ -1197,24 +1730,28 @@ pub fn run(mut admission: DaemonAdmission) -> Result<(), HostError> {
     if !recovery_only {
         let collect_host = Arc::downgrade(&host);
         let runtime_root = paths.directory.clone();
-        let collect_model = host
-            .lock()
-            .unwrap_or_else(|p| p.into_inner())
-            .independent_model()
-            .and_then(|connection| match connection {
-                Ok(connection) => Some(connection),
-                Err(error) => {
-                    tracing::warn!(%error, "workspace view maintenance will not run periodically");
-                    None
-                }
-            });
-        if let Err(error) = start_runtime_collection(collect_host, runtime_root, collect_model) {
+        if let Err(error) = start_runtime_collection(
+            collect_host,
+            runtime_root,
+            recovered_archives.as_ref().map(|scope| scope.0.clone()),
+        ) {
             tracing::warn!(%error, "runtime directory caches will be reclaimed only at startup");
         }
     }
     #[cfg(all(test, target_os = "linux"))]
     observe_fixture_startup("starting automation broker", None);
-    let mut automation_broker = if recovery_only {
+    let _provider_update_scheduler = if !provider_scheduler_enabled || recovery_only {
+        None
+    } else {
+        match provider_update::Scheduler::start(Arc::downgrade(&host)) {
+            Ok(scheduler) => Some(scheduler),
+            Err(error) => {
+                tracing::warn!(%error, "scheduled provider updates are unavailable");
+                None
+            }
+        }
+    };
+    let mut automation_broker = if recovery_only || workspace_reopening(&host) {
         None
     } else {
         match automations::start(&host) {
@@ -1243,7 +1780,7 @@ pub fn run(mut admission: DaemonAdmission) -> Result<(), HostError> {
     };
     #[cfg(all(test, target_os = "linux"))]
     observe_fixture_startup("starting mailbox courier", None);
-    let mut courier = if recovery_only {
+    let mut courier = if recovery_only || workspace_reopening(&host) {
         None
     } else {
         match agent_execution::mailbox::Courier::start_with_update_fence(&host) {
@@ -1269,6 +1806,9 @@ pub fn run(mut admission: DaemonAdmission) -> Result<(), HostError> {
     }
     #[cfg(all(test, target_os = "linux"))]
     observe_fixture_startup("startup services started", None);
+    if let Err(error) = chat::history_retirement::start(&host) {
+        tracing::warn!(%error, "Automatic history reader retirement is unavailable");
+    }
     // Restoring a checkpoint above may hold the host for as long as its
     // inventory takes; from here on a hold that long is a deadlock.
     let mut stall_watch = match host.watch(lock::STALL_LIMIT) {
@@ -1279,12 +1819,15 @@ pub fn run(mut admission: DaemonAdmission) -> Result<(), HostError> {
         }
     };
 
-    let next_client_id = AtomicU64::new(1);
-    let client_capacity = ClientCapacity::new(MAX_ACTIVE_CLIENTS);
-    let mut clients = Vec::new();
+    #[cfg(target_os = "linux")]
+    if let Some(retry) = &mut workspace_retry {
+        retry.begin();
+    }
+
     let mut runtime_error = None;
     let mut ordinary_exit_drain: Option<crate::daemon::child_reaper::ExitDrain> = None;
-    let mut ordinary_cleanup_started = false;
+    let mut ordinary_cleanup = None;
+    let mut ordinary_cleanup_finished = false;
     let mut sealed_deliveries = None;
     let mut lifecycle = lifecycle::Lifecycle::new();
     tracing::info!(
@@ -1314,6 +1857,15 @@ pub fn run(mut admission: DaemonAdmission) -> Result<(), HostError> {
     }
     #[cfg(target_os = "linux")]
     acknowledge_standby(standby.take());
+    // The settlement thread authenticates the serving socket. Start it only
+    // when synchronous startup work is done and the accept loop can answer.
+    #[cfg(not(target_os = "macos"))]
+    crate::update::settle_as_successor(
+        host.lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .proof()
+            .clone(),
+    );
     loop {
         #[cfg(any(target_os = "linux", target_os = "macos"))]
         publish_restored_selection(&host, &mut pending_publication);
@@ -1336,7 +1888,8 @@ pub fn run(mut admission: DaemonAdmission) -> Result<(), HostError> {
                         })
                     });
                     crate::update::CutoverLiveInventory {
-                        terminals: state.list(0),
+                        completed: state.retained_terminal_results(),
+                        terminals: state.list_with_lineage(0),
                         chats,
                         adopted_sources: state.upgrade_chats.clone(),
                     }
@@ -1354,17 +1907,82 @@ pub fn run(mut admission: DaemonAdmission) -> Result<(), HostError> {
         let progress_epoch = ordinary_exit_drain
             .as_ref()
             .map(|drain| drain.progress_epoch());
+        let exit_requested = host
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .is_shutting_down();
+        #[cfg(target_os = "linux")]
+        if start_reopened_services && !workspace_reopening(&host) && !exit_requested {
+            start_reopened_services = false;
+            if !recovery_only
+                && host
+                    .lock()
+                    .unwrap_or_else(|p| p.into_inner())
+                    .startup_recovery()
+                    .is_none()
+            {
+                automation_broker = automations::start(&host)
+                    .inspect_err(
+                        |error| tracing::warn!(%error, "scheduled automations are unavailable"),
+                    )
+                    .ok();
+                courier = agent_execution::mailbox::Courier::start_with_update_fence(&host)
+                    .inspect_err(
+                        |error| tracing::warn!(%error, "messages between sessions are unavailable"),
+                    )
+                    .ok();
+            }
+        }
         if let Some(drain) = &ordinary_exit_drain {
-            if !ordinary_cleanup_started {
-                ordinary_cleanup_started = finish_shutdown_owners(&host, &mut runtime_error, false);
+            if let Some(receive) = &ordinary_cleanup {
+                match std::sync::mpsc::Receiver::try_recv(receive) {
+                    Ok((finished, result)) => {
+                        ordinary_cleanup = None;
+                        ordinary_cleanup_finished = finished;
+                        if let Some(error) = result {
+                            runtime_error = Some(error);
+                        }
+                    }
+                    Err(std::sync::mpsc::TryRecvError::Empty) => {}
+                    Err(std::sync::mpsc::TryRecvError::Disconnected) => {
+                        runtime_error = Some(io::Error::other("Ordinary owner cleanup stopped"));
+                    }
+                }
+            }
+            if !ordinary_cleanup_finished
+                && ordinary_cleanup.is_none()
+                && !host
+                    .lock()
+                    .unwrap_or_else(|p| p.into_inner())
+                    .ordinary_exit_cleanup_blocked()
+            {
+                let owner = Arc::clone(&host);
+                let (send, receive) = std::sync::mpsc::sync_channel(1);
+                match thread::Builder::new()
+                    .name("cagents-shutdown-owners".into())
+                    .spawn(move || {
+                        chat::retained_actor::settle_startups_for_exit(&owner);
+                        let mut error = None;
+                        let finished = finish_shutdown_owners(&owner, &mut error, false);
+                        let _ = send.send((finished, error));
+                        daemon::wake();
+                    }) {
+                    Ok(_) => ordinary_cleanup = Some(receive),
+                    Err(error) => {
+                        runtime_error = Some(error);
+                        thread::sleep(std::time::Duration::from_millis(100));
+                        continue;
+                    }
+                }
             }
             // Restored originals can lack a local reaper credit. Their
             // independent parent/startup proof must settle before either
             // ordinary teardown or the terminal-child absence seal authorizes
             // returning from the daemon.
             let mut state = host.lock().unwrap_or_else(|p| p.into_inner());
-            if ordinary_cleanup_started
+            if ordinary_cleanup_finished
                 && !state.ordinary_exit_cleanup_blocked()
+                && chat::retained_actor::startups_settled_for_exit(&state)
                 && drain.try_seal_absence()
             {
                 // The startup/reply guard, core seal and registration/reply
@@ -1372,32 +1990,36 @@ pub fn run(mut admission: DaemonAdmission) -> Result<(), HostError> {
                 sealed_deliveries = Some(state.close_ordinary_exit_registration());
                 break;
             }
-        } else if host
-            .lock()
-            .unwrap_or_else(|p| p.into_inner())
-            .is_shutting_down()
-        {
-            let Some(drain) = begin_ordinary_exit(&host) else {
-                break; // saved committed-successor decision, before teardown
-            };
-            ordinary_exit_drain = Some(drain);
+        } else if exit_requested {
+            match begin_ordinary_exit(&host, runtime_error.is_none()) {
+                OrdinaryExit::WaitingForControl => {}
+                OrdinaryExit::CommittedUpgrade => break,
+                OrdinaryExit::Draining(drain) => {
+                    ordinary_exit_drain = Some(drain);
 
-            // Stop autonomous producers once, then use the original ordinary
-            // cleanup paths. No producer/reaper waits while holding control.
-            drop(stall_watch.take());
-            drop(automation_broker.take());
-            drop(courier.take());
-            host.lock().unwrap_or_else(|p| p.into_inner()).work = None;
-            drop(work_board.take());
-            ordinary_cleanup_started = finish_shutdown_owners(&host, &mut runtime_error, false);
-            tracing::info!(pending = %ordinary_exit_drain.as_ref().unwrap().pending_description(),
-                "ordinary daemon exit retains its listener and lease until exact child absence is sealed");
-            continue;
+                    // Stop autonomous producers once, then use the original
+                    // cleanup paths, outside control admission.
+                    #[cfg(target_os = "linux")]
+                    drop(workspace_retry.take());
+                    drop(stall_watch.take());
+                    drop(automation_broker.take());
+                    drop(courier.take());
+                    host.lock().unwrap_or_else(|p| p.into_inner()).work = None;
+                    drop(work_board.take());
+                    tracing::info!(pending = %ordinary_exit_drain.as_ref().unwrap().pending_description(),
+                        "ordinary daemon exit retains its listener and lease until exact child absence is sealed");
+                    continue;
+                }
+            }
         }
 
-        let deadline =
-            lifecycle.maintain(&host, client_capacity.active.load(Ordering::Acquire) != 0);
-        if ordinary_exit_drain.is_none()
+        let waiting_for_control = exit_requested && ordinary_exit_drain.is_none();
+        let deadline = if waiting_for_control {
+            None
+        } else {
+            lifecycle.maintain(&host, client_capacity.active.load(Ordering::Acquire) != 0)
+        };
+        if !exit_requested
             && host
                 .lock()
                 .unwrap_or_else(|p| p.into_inner())
@@ -1405,62 +2027,41 @@ pub fn run(mut admission: DaemonAdmission) -> Result<(), HostError> {
         {
             #[cfg(all(test, target_os = "linux"))]
             exit_drain_tests::lifecycle_retention_tests::observe_lifecycle_idle_shutdown();
-            // Lifecycle idle uses the same begin/seal path as requested exit.
-            // A pending drain must keep accepting inspection and checked Close.
+            // A newly requested idle exit must try the writer before waiting
+            // for new socket activity.
             continue;
         }
-        let fatal = match crate::descriptor::accept(&listener) {
-            Ok((stream, _address)) => {
-                match daemon::peer_uid(&stream) {
-                    Ok(uid) if uid == daemon::current_uid() => {}
-                    Ok(uid) => {
-                        tracing::warn!(peer_uid = uid, "rejected cagents daemon peer");
-                        let _ = stream.shutdown(Shutdown::Both);
-                        continue;
-                    }
-                    Err(error) => {
-                        tracing::warn!(%error, "could not authenticate cagents daemon peer");
-                        let _ = stream.shutdown(Shutdown::Both);
-                        continue;
-                    }
-                }
-                let Some(permit) = client_capacity.try_acquire() else {
-                    refuse_at_capacity(&host, stream, &client_capacity);
-                    continue;
-                };
-                let client_id = next_client_id.fetch_add(1, Ordering::Relaxed);
-                let client_host = Arc::clone(&host);
-                match thread::Builder::new()
-                    .name(format!("cagentsd-client-{client_id}"))
-                    .spawn(move || {
-                        client::serve(stream, client_id, client_host);
-                        // Free the slot before the wakeup byte, so the loop this
-                        // wakes cannot refuse the connection the wakeup exists to
-                        // admit, and can reap this thread without a timer.
-                        drop(permit);
-                        daemon::wake();
-                    }) {
-                    Ok(client) => clients.push(client),
-                    Err(error) => tracing::warn!(%error, "could not start cagents daemon client"),
-                }
-                None
-            }
+        let fatal = match accept_client(
+            &listener,
+            &host,
+            &next_client_id,
+            &client_capacity,
+            &mut clients,
+            #[cfg(all(test, target_os = "linux"))]
+            fixture_user.as_ref(),
+        ) {
+            Ok(()) => None,
             // Nothing is pending. Park until a peer connects, a client thread
             // exits, a holder exits, a signal arrives, or a real retention/development
             // idle deadline expires. There is no periodic polling timer.
             Err(error) if error.kind() == io::ErrorKind::WouldBlock => {
-                daemon::wait_for_activity_until(&listener, deadline, lifecycle.waiting_holders())
-                    .err()
+                let holders = if waiting_for_control {
+                    &[]
+                } else {
+                    lifecycle.waiting_holders()
+                };
+                daemon::wait_for_activity_until(&listener, deadline, holders).err()
             }
             Err(error) if error.kind() == io::ErrorKind::Interrupted => None,
             Err(error) => Some(error),
         };
         if let Some(error) = fatal {
-            if host
-                .lock()
-                .unwrap_or_else(|p| p.into_inner())
-                .ordinary_exit_cleanup_blocked()
-            {
+            let cleanup_blocked = {
+                let state = host.lock().unwrap_or_else(|p| p.into_inner());
+                state.ordinary_exit_cleanup_blocked()
+                    || (ordinary_exit_drain.is_some() && !ordinary_cleanup_finished)
+            };
+            if cleanup_blocked {
                 // Preserve 1204's same-listener recovery on a broken socket.
                 // A restored owner may have no reaper epoch to wait for.
                 tracing::error!(%error, "recovery listener failed while original ownership remains retained");
@@ -1485,6 +2086,8 @@ pub fn run(mut admission: DaemonAdmission) -> Result<(), HostError> {
         }
     }
 
+    #[cfg(target_os = "linux")]
+    drop(workspace_retry.take());
     tracing::info!("cagents daemon is shutting down");
     if ordinary_exit_drain.is_some() {
         // Already fenced atomically with the final startup/core absence check.
@@ -1517,26 +2120,32 @@ pub fn run(mut admission: DaemonAdmission) -> Result<(), HostError> {
     }
 }
 
-/// The ordinary exit caller owns the permit. Keep reservation closure and
-/// public quiescence under the existing writer, then release both locks before
-/// invoking any producer Drop, provider cleanup, child wait or client work.
-fn begin_ordinary_exit(host: &SharedHost) -> Option<crate::daemon::child_reaper::ExitDrain> {
-    let gate = Arc::clone(&host.lock().unwrap_or_else(|p| p.into_inner()).control_gate);
-    let _control = gate.exclusive();
-    // Save intentional successor transfer BEFORE finish_upgrade takes its
-    // state. Such a handoff is not a claim of original-child absence.
-    if host
-        .lock()
-        .unwrap_or_else(|p| p.into_inner())
-        .has_committed_upgrade()
-    {
-        return None;
-    }
+enum OrdinaryExit {
+    WaitingForControl,
+    CommittedUpgrade,
+    Draining(crate::daemon::child_reaper::ExitDrain),
+}
+
+/// The shutdown latch and an upgrade's final admission share HostState.
+/// Keep inspection open while previously admitted operations still finish.
+fn begin_ordinary_exit(host: &SharedHost, listener_available: bool) -> OrdinaryExit {
+    let gate = {
+        let mut state = host.lock().unwrap_or_else(|p| p.into_inner());
+        if state.has_committed_upgrade() {
+            return OrdinaryExit::CommittedUpgrade;
+        }
+        state.begin_ordinary_exit_control();
+        chat::retained_actor::cancel_startups_for_exit(&state);
+        Arc::clone(&state.control_gate)
+    };
+    let Some(_control) = gate.exit_exclusive(listener_available) else {
+        return OrdinaryExit::WaitingForControl;
+    };
     let drain = crate::daemon::child_reaper::begin_exit_drain();
     host.lock()
         .unwrap_or_else(|p| p.into_inner())
         .begin_ordinary_exit_cleanup();
-    Some(drain)
+    OrdinaryExit::Draining(drain)
 }
 
 fn close_shutdown_deliveries(host: &SharedHost, deliveries: &[Arc<delivery::DeliveryQueue>]) {
@@ -1591,17 +2200,31 @@ fn finish_shutdown_owners(
 fn finish_terminal_shutdown(
     handles: &[crate::terminal::TerminalHandle],
 ) -> Vec<Result<(), crate::terminal::TerminalSendError>> {
+    finish_terminal_shutdown_at(
+        handles,
+        std::time::Instant::now(),
+        crate::terminal::TerminalHandle::shutdown_until,
+    )
+}
+
+fn finish_terminal_shutdown_at(
+    handles: &[crate::terminal::TerminalHandle],
+    started: std::time::Instant,
+    wait: impl Fn(
+        &crate::terminal::TerminalHandle,
+        std::time::Instant,
+    ) -> Result<(), crate::terminal::TerminalSendError>,
+) -> Vec<Result<(), crate::terminal::TerminalSendError>> {
     // Request and register every original before waiting on any one worker.
     // Every join budget counts from this one instant, so the batch, including
     // pending joins, ends within the longest budget: an unfinished owner
     // cannot consume another join budget per sibling.
-    let started = std::time::Instant::now();
     for handle in handles {
         handle.request_shutdown();
     }
     handles
         .iter()
-        .map(|handle| handle.shutdown_until(started + handle.shutdown_join_budget()))
+        .map(|handle| wait(handle, started + handle.shutdown_join_budget()))
         .collect()
 }
 
@@ -1619,6 +2242,10 @@ fn finish_chat_shutdown(host: &SharedHost) -> Result<(), String> {
     };
     let mut result = state::finish_upgrade(host);
     for (session, chat) in chats {
+        #[cfg(target_os = "linux")]
+        let mut workspace_commit_deferred = false;
+        #[cfg(not(target_os = "linux"))]
+        let workspace_commit_deferred = false;
         // A committed upgrade transfers ownership, including when the final
         // checkpoint write fails. Explicit Stop/Close still tears down the
         // provider; exiting the upgrading daemon must not undo preservation.
@@ -1633,8 +2260,17 @@ fn finish_chat_shutdown(host: &SharedHost) -> Result<(), String> {
                     // Preserve that ownership on failure, before retiring the
                     // delegated session record below. A paired CLI view closes
                     // first, with the proof its resume requires.
-                    chat::retained_actor::close_paired_view(host, session.id)
-                        .and_then(|()| chat::retained_actor::finish_close(host, &chat, &session))
+                    chat::retained_actor::close_paired_view(host, session.id)?;
+                    #[cfg(target_os = "linux")]
+                    {
+                        workspace_commit_deferred =
+                            chat::retained_actor::defer_proved_shutdown(host, &chat, &session)?;
+                    }
+                    if workspace_commit_deferred {
+                        Ok(())
+                    } else {
+                        chat::retained_actor::finish_close(host, &chat, &session)
+                    }
                 } else {
                     Ok(())
                 }
@@ -1659,7 +2295,9 @@ fn finish_chat_shutdown(host: &SharedHost) -> Result<(), String> {
                 // delegated authority and runs before a new daemon can resume
                 // the UI descriptor with another proof; absence alone cannot do
                 // this. The agent, pane and channel stay so it resumes in place.
-                if let Err(error) = agent_execution::stopped(host, &session) {
+                if !workspace_commit_deferred
+                    && let Err(error) = agent_execution::stopped(host, &session)
+                {
                     tracing::warn!(%error, "delegated provider stop was not saved");
                     if result.is_ok() {
                         result = Err(error);
@@ -1684,6 +2322,32 @@ fn finish_chat_shutdown(host: &SharedHost) -> Result<(), String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn archive_collection_stops_before_the_saved_state_claim_is_released() {
+        let allowed = Arc::new(Mutex::new(true));
+        let collection = RecoveredArchiveCollection(allowed.clone());
+        let active_pass = allowed.lock().unwrap();
+        let (stopping, started) = std::sync::mpsc::channel();
+        let (released, finished) = std::sync::mpsc::channel();
+        thread::scope(|scope| {
+            scope.spawn(move || {
+                stopping.send(()).unwrap();
+                drop(collection);
+                released.send(()).unwrap();
+            });
+            started
+                .recv_timeout(std::time::Duration::from_secs(5))
+                .unwrap();
+            let premature = finished.recv_timeout(std::time::Duration::from_millis(100));
+            drop(active_pass);
+            assert_eq!(premature, Err(std::sync::mpsc::RecvTimeoutError::Timeout));
+            finished
+                .recv_timeout(std::time::Duration::from_secs(5))
+                .unwrap();
+        });
+        assert!(!*allowed.lock().unwrap());
+    }
 
     /// A panicking pass must not end collection: the next pass still runs,
     /// and the collector stops only once the host is gone.

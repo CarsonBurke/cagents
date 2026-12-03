@@ -14,6 +14,15 @@ fn key(number: u64) -> Reference {
     })
 }
 
+/// A bare `#number` in prose whose message names `message`.
+fn bare(number: u64, message: &[RepoKeyOrd]) -> Reference {
+    Reference::Bare {
+        number,
+        message: message.into(),
+        numbered: false,
+    }
+}
+
 fn read(format: Format, subagent: bool, lines: &[Value]) -> Vec<(Reference, Relation, bool)> {
     let mut reader = Reader::new(format, subagent);
     let mut found = Vec::new();
@@ -62,7 +71,7 @@ fn a_claude_command_is_read_with_its_result() {
     assert_eq!(
         found,
         vec![
-            (Reference::Number(7), Relation::Mentioned, false),
+            (bare(7, &[]), Relation::Mentioned, false),
             (key(12), Relation::Created, false),
         ]
     );
@@ -120,10 +129,7 @@ fn harness_text_and_reads_are_not_mentions() {
             claude_result("t2", json!("https://github.com/o/r/pull/10"), false),
         ],
     );
-    assert_eq!(
-        found,
-        vec![(Reference::Number(6), Relation::Mentioned, false)]
-    );
+    assert_eq!(found, vec![(bare(6, &[]), Relation::Mentioned, false)]);
 }
 
 #[test]
@@ -165,7 +171,7 @@ fn subagent_lines_and_reports_are_marked_as_such() {
     assert_eq!(
         report,
         vec![
-            (Reference::Number(5), Relation::Mentioned, false),
+            (bare(5, &[]), Relation::Mentioned, false),
             (key(5), Relation::Mentioned, false),
         ]
     );
@@ -198,7 +204,7 @@ fn codex_commands_outputs_and_patches_are_read() {
     assert_eq!(
         found,
         vec![
-            (Reference::Number(2), Relation::Mentioned, false),
+            (bare(2, &[]), Relation::Mentioned, false),
             (
                 Reference::Branch {
                     repository: Some(RepoKeyOrd {
@@ -278,7 +284,10 @@ fn the_conversation_work_fixture_reads_as_its_documented_work() {
         found,
         vec![
             (pull_request(12), Relation::Mentioned),
-            (Reference::Number(29), Relation::Mentioned),
+            (
+                bare(29, std::slice::from_ref(&repository)),
+                Relation::Mentioned
+            ),
             (edited("cache-key/src"), Relation::Edited),
             (pull_request(41), Relation::Created),
             (pushed("fix/cache-key"), Relation::Pushed),

@@ -28,6 +28,17 @@ Code, it publishes the conversation it holds in `sessions/PID.json`, so
 cagents' recovery hint follows `/clear`. Any other line is a prompt that
 gets an invented reply in the transcript.
 
+`claude PROMPT` starts on that prompt. When `fixture-terminal-turns.json` in
+the config directory holds a turn for it, the terminal takes the turn's
+`title`, as Claude Code names it after its task, and the pane draws its tool
+calls, diffs and prose, then either a working spinner or, for a turn with a
+`permission` entry, a permission prompt. The turn holds until the process
+ends, and `sessions/PID.json` reports it busy, then waiting at the prompt, as
+Claude Code's `claude agents --json` census does; the fixture answers that
+census too, which is how cagents reads a Claude terminal's working and
+waiting state. The [website scene](fixtures.md#the-website-scene) uses this
+for its `terminals` capture.
+
 From a shell without a desktop session, such as plain SSH,
 [`scripts/native-evidence`](development.md#native-evidence) sets up this environment;
 you still open the project and start the conversation. From a session cagents
@@ -41,7 +52,8 @@ checkout being validated:
 ```sh
 fixture_root="$PWD/.worktrees/chat-composer-fixture"
 fixture_runtime=$(mktemp -d "$XDG_RUNTIME_DIR/composer.XXXXXX")
-mkdir -p "$fixture_root"/{home,data,config,cache,bin,project}
+mkdir -p "$fixture_root"/{home/.claude,home/.codex,data,config,cache,state,bin,project}
+touch "$fixture_root/.cagents-fixture-root"
 ln -s "$PWD/tests/fixtures/chat-composer-claude.sh" "$fixture_root/bin/claude"
 git init --initial-branch=main "$fixture_root/project"
 ```
@@ -55,8 +67,9 @@ fixture_env() {
     printf '%s\n' 'This fixture requires a genuine User shell; inherited agent authority was not modified.' >&2
     return 77
   fi
-  env -u CLAUDE_CONFIG_DIR \
-    HOME="$fixture_root/home" XDG_RUNTIME_DIR="$fixture_runtime" \
+  env HOME="$fixture_root/home" XDG_RUNTIME_DIR="$fixture_runtime" \
+    CLAUDE_CONFIG_DIR="$fixture_root/home/.claude" CODEX_HOME="$fixture_root/home/.codex" \
+    XDG_STATE_HOME="$fixture_root/state" \
     XDG_DATA_HOME="$fixture_root/data" XDG_CONFIG_HOME="$fixture_root/config" \
     XDG_CACHE_HOME="$fixture_root/cache" PATH="$fixture_root/bin:$PATH" \
     CARGO_HOME="${CARGO_HOME:-$HOME/.cargo}" \
@@ -122,6 +135,13 @@ To check how an answer renders, copy a Markdown file to `fixture-reply.md`.
 Each later turn answers with that file's contents instead of the default
 sentence, so replacing the file changes the next answer. A few turns with a
 long file give a transcript long enough to scroll.
+
+`/btw` side questions are answered at once, during a turn too, and never
+written to the transcript. The default answer repeats the question and counts
+the earlier side questions sent with it. `fixture-side-answer.md` replaces it
+with that file's Markdown, `fixture-side-error` has Claude refuse with the
+file's text, and `fixture-side-seconds`, holding a whole number such as `5`,
+delays the answer that long so the waiting card can be seen.
 
 Create `fixture-stream-reply` to send that answer in text deltas before its
 final record. Its first line may hold the delay between deltas in seconds
@@ -200,6 +220,22 @@ To see a resume that fails, create `fixture-fail-resume` too: the next
 resumed start exits before it answers, and the card offers **Try again**. The
 file is removed first, so pressing it resumes normally.
 
+With `fixture-stop-without-record`, the fixture acknowledges Stop and ends the
+turn with a success result. Its saved transcript contains no stop record.
+
+Claude Code 2.1.325 can fold a message steered into a turn (priority `next`)
+into that turn as it is stopped, without saying the message started; only its
+answer to the Stop, which no longer lists the message as queued, says so. To
+reproduce this, create `fixture-stop-takes-steers`: a Stop that cuts a turn
+short records each `next` message it holds in the history, ahead of the stop
+record. To have the answer come late, write seconds, such as `4`, to
+`fixture-stop-answer-seconds`: the stop record comes first, the answer that
+long after it, then the turn's result. Nothing else is read meanwhile. The
+file is read when a Stop cuts a turn short, and anything but seconds then
+makes the provider exit with status 2. The courier
+scene's `stopped` case uses both to show a peer message going in above the
+"You stopped this turn" notice after the notice has appeared.
+
 Claude Code 2.1 reports `session_state_changed` `idle` once a turn has
 settled. Create `fixture-session-idle` to send that frame after a main
 turn's reply or stop settles it. A turn stopped with **Stop** must
@@ -240,10 +276,10 @@ For subagent tab checks, create `fixture-subagents` before spawning the agent
 (`touch "$fixture_root/home/.claude/fixture-subagents"`). Each turn starts
 five Agent calls before its answer: Scout keeps working in the background,
 Planner hits a rate limit in the background and says so on its tab, Builder
-fails, and two unnamed Explore agents finish. The tabs beside Conversation must read Scout,
-Planner, Builder, Explore and Explore 2, in that order, each with its state's
-mark; hovering a tab shows its state and task. A selected agent's Stop ends
-just that agent.
+fails, and two unnamed Explore agents finish. The tabs beside Main must read
+Scout, Planner and Builder, in that order, each with its state's mark, and the
+two Explore agents fold into "2 finished"; hovering a tab shows its state and
+task. A selected agent's Stop ends just that agent.
 
 Select Builder and focus its tab. The first turn stays busy, so stop it
 before sending another prompt: because Stop also ends Scout and Planner, the
@@ -274,6 +310,29 @@ line, as `{"name":"Bash","input":{"command":"cargo test","description":"Run
 the tests"},"result":"error[E0308]: mismatched types","is_error":true}`.
 Every turn emits each call and its result in order, before its answer, and
 records them in the synthetic history like the other behaviors.
+
+To show a call Claude Code's permission check blocked, give its line
+`"denied"` with the reason, as `{"name":"Bash","input":{"command":"git
+push"},"denied":"Pushing needs your approval"}`. The call then fails with that
+reason in place of any `"result"`, and Claude Code's `permission_denied`
+advisory reports it before the result, as auto mode's classifier does. The
+footer shows "Bash blocked" with the control that resolves blocked
+permissions, which opens the permission picker on its Blocked page. Like
+other system frames, the advisory is live only: the synthetic history records
+the call and its failure, not the advisory.
+
+To show a plan waiting for approval, write the plan's Markdown to
+`fixture-plan.md`. Every turn then plans the way Claude Code does: unless the
+session is already in plan mode, it calls `EnterPlanMode`, which Claude Code
+allows without asking, and reports plan mode. It writes the plan to the config
+directory's `plans/` with `Write`, then calls `ExitPlanMode` with an empty
+input, as the model often does, and asks for the answer only a person may give
+with the plan Claude Code read from that file. Approving it reports the mode
+the answer names, returns Claude Code's approval text with the plan, and
+starts on it. Keeping it planning returns the message as a refused tool
+result, rewrites the plan with what was asked for under `## Revised`, and
+proposes it again in the same turn; the turn's result lists each refused
+proposal in `permission_denials`.
 
 To replay a provider stream exactly, write `fixture-frames.jsonl`: one
 stream-json frame per line, emitted in order on every turn before its answer.
@@ -315,7 +374,10 @@ initialize response and each turn's `init` omit the active model while keeping
 the catalog and normal turn activity. Remove it to report the resolved model
 on the next turn. To give the account check figures, write a
 `get_usage` control response's inner `response` to `fixture-usage.json`; the
-account check and each conversation read it whenever they ask. For reset
+account check and each conversation read it whenever they ask. To see the
+app while a check runs, write a number of seconds, such as `5`, to
+`fixture-usage-seconds` as well: the fixture answers that much later, reading
+nothing else meanwhile. For reset
 consumption evidence, use the [usage reset scene](fixtures.md#usage-reset-evidence),
 which keeps these reports and subsequent turn frames in step with its fake
 reset state. A live usage change is a
@@ -328,8 +390,8 @@ Pro plan; to report another, such as one in an organization, write it to
 For multiple synthetic accounts, put an `auth status --json` response in each
 account's `fixture-auth-status.json`, such as
 `{"loggedIn":true,"email":"account-one@example.test","subscriptionType":"pro"}`.
-The fixture reads it from `CLAUDE_CONFIG_DIR`, or `HOME/.claude` when no config
-directory is selected. Give each account a distinct email so the app treats
+The fixture reads it from the marked home named by `CLAUDE_CONFIG_DIR`.
+Give each account a distinct email so the app treats
 the homes as separate sign-ins, and put its usage response in that home's
 `fixture-usage.json`. Without an auth file, the fixture keeps its default
 `fixture@example.test` identity. Keep all these homes inside the isolated fixture;
@@ -342,6 +404,14 @@ anything: the number of seconds on the file's first line, such as `1.5`, or
 starting state, or to check what the app does when a prompt is sent before
 the provider answers.
 
+To have the provider acknowledge a message sent during a turn late, as a
+stalled one does, write seconds, such as `12`, to
+`home/.claude/fixture-queue-seconds`. The provider then says it queued each
+such message only that long after it arrives, reading nothing meanwhile.
+Anything else makes it exit with status 2. The courier scene's
+`COURIER_SCENE_QUEUE_SECONDS` uses this to show a sender's receipt for a
+steer it stopped waiting for.
+
 To have the first turn finish by itself, as real work does, write a whole
 number of seconds, such as `8`, to `home/.claude/fixture-first-turn-seconds`.
 The first turn then stays busy that long, unless it is interrupted first, and
@@ -349,6 +419,28 @@ ends successfully, and the next turn then starts every message queued during
 it, as Claude Code does. Anything else makes the provider exit with status 2
 and say so. Use this to check what happens to prompts and messages that wait
 behind an agent's run once that run ends.
+
+Create `fixture-stop-before-queued-turn` to pause after a timed turn ends
+with messages queued. A Stop in that gap is acknowledged with the messages
+still queued. The fixture then starts the queued turn and keeps it running
+so a second Stop can end it.
+
+To have every turn take time, the first included, write a whole number of
+seconds to `home/.claude/fixture-turn-seconds`. Each turn then stays busy that
+long, unless it is interrupted first, and ends successfully, so prompts queued
+behind an agent keep it working. The exception is the turn that takes the
+messages the provider itself received during a turn (after a Send now, for
+example): it answers them at once. Prompts the daemon holds behind a run reach
+the provider one at a time after the run ends, so each of their turns takes
+the full time. Anything else makes the provider exit with
+status 2 and say so.
+
+While `home/.claude/fixture-turns.jsonl` exists, each turn appends a line when
+it starts and one when it ends (`started`, `succeeded` or `interrupted`). Each
+line holds the time, the provider's process ID, the executables of the
+processes above it, the conversation, the turn number and the prompts it took.
+A check can tell from them which daemon ran a prompt, and when. The file must
+exist when the provider starts.
 
 To run a real command, write it as the first line of
 `home/.claude/fixture-run-command`, such as `sleep 6001`. Every turn then runs

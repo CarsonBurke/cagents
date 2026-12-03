@@ -113,20 +113,58 @@ Its lockfile and `target/` directory are local test output.
 
 ## The per-batch resize request stays out of subscriptions (#3644)
 
-On Wayland the shell appends a synthetic `RequestResize` to every window's
-event batch so autosized widgets report their size. `src/lib.rs` no longer
-broadcasts that event to subscriptions: none reads it, and it took a slot in
-every listener's queue on every batch. Widgets still receive it. Resize
-requests from a surface configure are broadcast as before. The vendored
-`iced_futures` makes those queues keep every event; see
+On Wayland the shell appends a synthetic `RequestResize` to window event
+batches by default so autosized widgets report their size. Cagents disables
+this for its regular windows through `Settings::request_resize_events`.
+Model messages can then rebuild the view without a preceding widget event
+and overlay walk. Windows already marked for content-driven sizing keep
+the probe. The synthetic event stays out of subscriptions, while resize
+requests from a surface configure reach them. See
 `vendor/iced-futures/README.cagents.md`.
 
-The SCTK thread stops once its Wayland connection is lost. A failed connection
-fails every later dispatch at once, so the upstream loop spun at full speed and
-logged a flush error and a dispatch error on each pass (about 60,000 pairs in
-the two seconds an application took to shut down after its compositor exited).
-After a dispatch error the thread flushes the connection; anything but
-`WouldBlock` means the connection is gone, and the thread logs one line and
-returns. Surfaces dropped after that no longer panic on the closed action
-channel. Remove this backport when the pinned dependency stops on a lost
-connection.
+## SCTK dispatch and socket backpressure (#3732, #3753)
+
+The SCTK thread uses Winit's shared flush helper to retry buffered requests
+when the Wayland socket becomes writable. On a fatal dispatch error the thread
+logs the error and stops. A failed Wayland connection fails every later
+dispatch immediately, so retrying would spin and flood the log while the app
+shuts down. A queue error on a healthy connection still allows dispatch to
+continue. Surfaces can still be dropped after the action channel closes.
+
+A surface that sizes itself to its widgets, as libcosmic's `autosize` asks,
+is now asked for its size in physical pixels, rounded up from the widgets'
+own, on every update as on the Wayland surface paths. The pinned shell asked
+in logical pixels truncated to whole ones there, which a popup takes as the
+compositor's logical pixels and so without the application's scale factor.
+At an interface scale other than 1 the two requests disagreed, and the
+surface was resized back and forth on every event, which held the UI thread
+reconfiguring it. Remove this backport when the pinned dependency sizes the
+surface the same way on both paths.
+
+The shell moved and resized popups with `xdg_popup.reposition`, and marked a
+replaced popup's positioner reactive, both of which came with version 3 of
+xdg_wm_base, whatever version it had bound. On an older compositor either
+request is a protocol error, which ends the connection. The shell now records
+the bound version and sends them only when it is 3 or later. Elsewhere a
+`Reposition` action does nothing, and a resized popup takes its new size where
+it was first placed, without being slid or flipped again;
+`platform_specific::popups_reposition` tells the application so, so it can
+close a popup it would have moved. Remove this backport when the pinned
+dependency checks the version itself.
+
+## Popups that take their toplevel's keys without a grab
+
+While a grabbing popup is open, keys delivered to its toplevel go to the
+popup (`keyboard_grab.rs`), since compositors move the keyboard focus to it
+late or not at all. A popup can now ask for the same routing without a
+compositor grab, through `SctkPopupSettings::takes_keyboard` (see
+`vendor/iced-runtime/README.cagents.md`). A grab needs the serial of a press
+still held or of a key, and a button acts as its press is let go of, so a
+popup a button opens can't grab reliably; cagents' chrome popups take the
+keyboard this way instead. The toplevel keeps the keyboard focus and still
+sees modifier changes. `popup::Action::TakeKeyboard` (`commands::popup::take_keyboard`)
+starts the routing for a popup created without it: cagents' dialogs, whose
+copy in the toplevel holds the focus until the popup has opened and the
+focus has moved to it, so no key typed meanwhile is lost. `platform_specific::popups_available` tells the
+application whether the shell bound xdg_wm_base, and so can show popups at
+all. Remove this when the pinned dependency offers equivalent routing.

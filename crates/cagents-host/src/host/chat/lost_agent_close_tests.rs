@@ -848,6 +848,80 @@ fn register_owner(host: &SharedHost, source: &Session, home: &std::path::Path) {
         .unwrap();
 }
 
+// Called from the stopped update flow's isolated process, where saving its
+// floor record cannot touch another test's ledger or a real installation.
+pub(super) fn stopped_update_resume_keeps_the_prior_boot_account() {
+    let host = host();
+    let mut fixture = retained_source(&host, "earlier-boot");
+    let original_home = fixture.directory.path().join("claude");
+    let other_home = fixture.directory.path().join("other-home");
+    std::fs::create_dir(&other_home).unwrap();
+    let account = fixture.directory.path().join("linked-account");
+    std::os::unix::fs::symlink(&original_home, &account).unwrap();
+    fixture
+        .source
+        .launch
+        .recipe
+        .environment
+        .insert("CLAUDE_CONFIG_DIR".into(), account.to_str().unwrap().into());
+    let source = &fixture.source;
+    let accepted = lost_agent(&host, fixture.directory.path(), source);
+    register_owner(&host, source, &original_home);
+    crate::upgrade::floor::Record::new(
+        source.proof.clone().unwrap(),
+        vec![source.clone()],
+        Vec::new(),
+    )
+    .save()
+    .unwrap();
+
+    let saved_history = fixture.history();
+    let mut reader = current(&host, source);
+    reader.native_continuity = chat::NativeContinuity::ReconnectOnly;
+    let prepare = || {
+        let ServerResponse::ChatResumePreparedWithQueue {
+            source: reply_source,
+            queued: None,
+            prepared,
+        } = process_inner(
+            &host,
+            0,
+            ClientRequest::ChatPrepareResumeWithQueue {
+                source: reader.clone(),
+            },
+        )
+        .unwrap()
+        else {
+            panic!("expected the stopped history Resume preparation");
+        };
+        assert_eq!(reply_source, source.id);
+        prepared
+    };
+    std::fs::remove_file(&account).unwrap();
+    std::os::unix::fs::symlink(&other_home, &account).unwrap();
+    let refusal = prepare().expect_err("the floor reader resumed under another account home");
+    assert_eq!(refusal.code, ProtocolErrorCode::InvalidRequest);
+    assert_eq!(refusal.message, retained_resume::PRIOR_BOOT_ACCOUNT_CHANGED);
+    {
+        let registry = registry(&host);
+        let registry = registry.lock().unwrap();
+        assert!(!registry.agent_process_ended(accepted.agent.id).unwrap());
+        assert_eq!(
+            registry.agent(accepted.agent.id).unwrap().session,
+            Some(HostedSession::Chat(source.clone()))
+        );
+    }
+    assert_eq!(fixture.history(), saved_history);
+    assert!(!fixture.marker.exists());
+
+    std::fs::remove_file(&account).unwrap();
+    std::os::unix::fs::symlink(&original_home, &account).unwrap();
+    let successor = prepare().unwrap();
+    assert_ne!(successor.id, source.id);
+    assert_eq!(successor.launch.session_id, source.launch.session_id);
+    assert!(!fixture.marker.exists(), "preparation started the provider");
+}
+
 #[test]
 fn an_earlier_boot_resume_keeps_the_account_home_it_ran_under() {
     let host = host();
@@ -1077,6 +1151,8 @@ fn a_claimed_allocation_or_paired_terminal_refuses_lost_close() {
                         state.native_actor_startups.insert(
                             source.id,
                             super::retained_actor::Startup {
+                                local: false,
+                                owned_codex: None,
                                 source: requested.clone(),
                                 requested,
                                 context: Arc::new(

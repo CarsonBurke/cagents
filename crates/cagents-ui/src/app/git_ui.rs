@@ -30,6 +30,7 @@ const READ_RETRY_INTERVAL: Duration = Duration::from_secs(10);
 pub struct Snapshot {
     repository: RepositoryInfo,
     worktrees: Vec<(WorktreeRecord, Option<StatusSnapshot>)>,
+    unavailable_checkouts: BTreeSet<PathBuf>,
     status_reads: HashMap<WorktreeId, git_watch::StatusRead>,
     heads: HashMap<WorktreeId, GitHubRepoKey>,
     /// The commit pair each worktree's recorded ahead/behind counts were
@@ -66,6 +67,58 @@ struct ArchivedPrs {
     revision: u64,
 }
 
+pub(super) struct InitialArchivedPrs {
+    pub(super) associations: Vec<ArchivedWorktreePr>,
+    pub(super) unanswered_only: bool,
+}
+
+struct PendingInitialArchivedPrs {
+    repository: GitHubRepoKey,
+    /// No periodic refresh has completed while this lookup is pending.
+    gaps: Option<HashMap<WorktreeId, ArchivedPrLookup>>,
+    recent: HashMap<u64, (crate::github::PullRequest, Option<crate::work::Read>)>,
+}
+
+impl PendingInitialArchivedPrs {
+    fn new(repository: GitHubRepoKey) -> Self {
+        Self {
+            repository,
+            gaps: None,
+            recent: HashMap::new(),
+        }
+    }
+}
+
+fn retain_archived_pr(
+    old: &ArchivedWorktreePr,
+    repository: &GitHubRepoKey,
+    lookup: &ArchivedPrLookup,
+    latest: Option<(&crate::github::PullRequest, Option<crate::work::Read>)>,
+) -> Option<ArchivedWorktreePr> {
+    let pr = &old.pull_request;
+    if crate::github::pull_request_number(&pr.url, repository).ok() != Some(pr.number)
+        || !pr.belongs_to_head(&lookup.source)
+        || pr.head_ref_name != lookup.branch
+    {
+        return None;
+    }
+    // A recent listing can update this PR even when the branch lookup
+    // could not prove which PR belongs to the checkout.
+    let (pull_request, read) = latest.unwrap_or((pr, old.read));
+    if pull_request.head_ref_oid != pr.head_ref_oid
+        || pull_request.head_ref_name != lookup.branch
+        || !pull_request.belongs_to_head(&lookup.source)
+    {
+        return None;
+    }
+    Some(ArchivedWorktreePr {
+        pull_request: pull_request.clone(),
+        worktree: old.worktree,
+        validated_head: old.validated_head.clone(),
+        read,
+    })
+}
+
 /// The head and upstream commits one recorded comparison was counted
 /// between, with the counts it produced.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -78,9 +131,9 @@ struct TrackedPair {
 
 struct Entry {
     snapshot: Snapshot,
+    pending_initial_archive: Option<PendingInitialArchivedPrs>,
     generation: u64,
     plan: Option<Arc<git_watch::Project>>,
-    remote_started: bool,
     cancellation: Option<CancellationToken>,
     pending: git_watch::Change,
     fallback: Option<String>,
@@ -112,12 +165,94 @@ impl Entry {
         self.blind() || !self.unwatched.is_empty()
     }
 
+    fn replace_archived(&mut self, associations: Vec<ArchivedWorktreePr>) {
+        self.snapshot.archived = Arc::new(ArchivedPrs {
+            associations,
+            revision: self.snapshot.archived.revision + 1,
+        });
+    }
+
+    fn refresh_archived(
+        &mut self,
+        refresh: &ArchivedPrRefresh,
+        repository: &GitHubRepoKey,
+        recent: &[(
+            crate::github::PullRequest,
+            Vec<crate::github::PullRequestCheck>,
+        )],
+        read: Option<crate::work::Read>,
+    ) {
+        self.remember_unanswered_initial(refresh, repository, recent, read);
+        let mut associations = refresh.associations.clone();
+        associations.extend(
+            self.snapshot
+                .archived
+                .associations
+                .iter()
+                .filter_map(|old| {
+                    let lookup = refresh.unanswered.get(&old.worktree)?;
+                    let latest = recent
+                        .iter()
+                        .map(|(latest, _)| (latest, read))
+                        .find(|(latest, _)| latest.number == old.pull_request.number);
+                    retain_archived_pr(old, repository, lookup, latest)
+                }),
+        );
+        associations.sort_by(|a, b| a.sort_key().cmp(&b.sort_key()));
+        self.replace_archived(associations);
+    }
+
+    fn remember_unanswered_initial(
+        &mut self,
+        refresh: &ArchivedPrRefresh,
+        repository: &GitHubRepoKey,
+        recent: &[(
+            crate::github::PullRequest,
+            Vec<crate::github::PullRequestCheck>,
+        )],
+        read: Option<crate::work::Read>,
+    ) {
+        let Some(mut pending) = self.pending_initial_archive.take() else {
+            return;
+        };
+        if !pending.repository.same_repository(repository) {
+            return;
+        }
+        let mut lookups = refresh.unanswered.clone();
+        lookups.retain(|id, query| {
+            // A newer answer stays authoritative even if a subsequent
+            // refresh fails. An exact match in the recent listing answers
+            // this checkout, including when multiple matches make it ambiguous.
+            pending.gaps.as_ref().is_none_or(|previous| {
+                previous.get(id).is_some_and(|old| {
+                    old.source.same_repository(&query.source)
+                        && old.branch == query.branch
+                        && old.head == query.head
+                })
+            }) && !recent.iter().any(|(pr, _)| {
+                pr.head_ref_name == query.branch
+                    && pr.head_ref_oid == query.head
+                    && pr.belongs_to_head(&query.source)
+            })
+        });
+        if lookups.is_empty() {
+            return;
+        }
+        // Retain by number, including PRs whose head moved away while the
+        // original lookup was pending. That newer answer revokes the proof.
+        pending
+            .recent
+            .extend(recent.iter().map(|(pr, _)| (pr.number, (pr.clone(), read))));
+        pending.gaps = Some(lookups);
+        self.pending_initial_archive = Some(pending);
+    }
+
     fn new(snapshot: Snapshot, generation: u64, fallback: Option<String>) -> Self {
         Self {
             snapshot,
+            pending_initial_archive: None,
             generation,
             plan: None,
-            remote_started: false,
             cancellation: None,
             pending: git_watch::Change::default(),
             fallback,
@@ -314,22 +449,68 @@ impl State {
         self.newly_shown = stale;
     }
 
-    pub(super) fn remember_archived(
+    /// Initial enrichment can supply checkouts that all newer refreshes
+    /// left unanswered, while their repository, branch and tip still match.
+    pub(super) fn remember_initial_archived(
         &mut self,
         project: ProjectId,
         generation: u64,
         archived: &[ArchivedWorktreePr],
-    ) {
-        if let Some(entry) = self
+    ) -> Option<InitialArchivedPrs> {
+        let entry = self
             .entries
             .get_mut(&project)
-            .filter(|entry| entry.generation == generation && !entry.remote_started)
-        {
-            let saved = Arc::make_mut(&mut entry.snapshot.archived);
-            saved.associations = archived.to_vec();
-            saved.revision += 1;
-            self.revalidate_archived(project);
+            .filter(|entry| entry.generation == generation)?;
+        let pending = entry.pending_initial_archive.take()?;
+        let unanswered_only = pending.gaps.is_some();
+        let associations = if let Some(gaps) = pending.gaps {
+            let snapshot = &entry.snapshot;
+            archived
+                .iter()
+                .filter_map(|association| {
+                    let lookup = gaps.get(&association.worktree)?;
+                    let head_repository = snapshot.heads.get(&association.worktree)?;
+                    let (record, _) = snapshot
+                        .worktrees
+                        .iter()
+                        .find(|(record, _)| record.id == association.worktree)?;
+                    if lookup.head != association.validated_head
+                        || record.head_oid.as_deref() != Some(lookup.head.as_str())
+                        || !association.matches(record, head_repository)
+                        || snapshot
+                            .archived
+                            .associations
+                            .iter()
+                            .any(|current| current.worktree == association.worktree)
+                    {
+                        return None;
+                    }
+                    retain_archived_pr(
+                        association,
+                        &pending.repository,
+                        lookup,
+                        pending
+                            .recent
+                            .get(&association.pull_request.number)
+                            .map(|(latest, read)| (latest, *read)),
+                    )
+                })
+                .collect::<Vec<_>>()
+        } else {
+            archived.to_vec()
+        };
+        if unanswered_only && associations.is_empty() {
+            return None;
         }
+        let mut combined = entry.snapshot.archived.associations.clone();
+        combined.extend(associations.iter().cloned());
+        combined.sort_by(|a, b| a.sort_key().cmp(&b.sort_key()));
+        entry.replace_archived(combined);
+        self.revalidate_archived(project);
+        Some(InitialArchivedPrs {
+            associations,
+            unanswered_only,
+        })
     }
 
     /// A late remote result may have been proved against an earlier local
@@ -570,7 +751,7 @@ pub enum Action {
     Remote {
         project: ProjectId,
         generation: u64,
-        result: Result<(GitHubAvailability, Vec<ArchivedWorktreePr>), String>,
+        result: Result<RemoteRead, String>,
     },
     Changed,
     Read {
@@ -578,6 +759,13 @@ pub enum Action {
         generation: u64,
         result: Result<LocalRead, String>,
     },
+}
+
+#[derive(Debug, Clone)]
+pub struct RemoteRead {
+    pub(super) availability: GitHubAvailability,
+    pub(super) archived: ArchivedPrRefresh,
+    pub(super) binding: Option<Box<review_request_ui::RepositoryBinding>>,
 }
 
 #[derive(Debug, Clone)]
@@ -625,21 +813,24 @@ impl Cagents {
         } else {
             None
         };
-        state.entries.insert(
-            project,
-            Entry::new(
-                Snapshot {
-                    repository: repository.clone(),
-                    worktrees: loaded.worktrees.clone(),
-                    status_reads: HashMap::new(),
-                    heads: loaded.head_repositories.clone(),
-                    tracks: HashMap::new(),
-                    archived: Arc::default(),
-                },
-                generation,
-                failure,
-            ),
+        let mut entry = Entry::new(
+            Snapshot {
+                repository: repository.clone(),
+                worktrees: loaded.worktrees.clone(),
+                unavailable_checkouts: BTreeSet::new(),
+                status_reads: HashMap::new(),
+                heads: loaded.head_repositories.clone(),
+                tracks: HashMap::new(),
+                archived: Arc::default(),
+            },
+            generation,
+            failure,
         );
+        if let GitHubAvailability::Ready { repository_key, .. } = &loaded.github {
+            entry.pending_initial_archive =
+                Some(PendingInitialArchivedPrs::new(repository_key.clone()));
+        }
+        state.entries.insert(project, entry);
         state.changed(
             project,
             git_watch::Change {
@@ -874,17 +1065,44 @@ impl Cagents {
                     return Task::none();
                 }
                 self.refresh_ui.projects.remove(&project);
-                let (availability, archived) = result
-                    .unwrap_or_else(|detail| (GitHubAvailability::Failed { detail }, Vec::new()));
+                let RemoteRead {
+                    availability,
+                    archived,
+                    binding,
+                } = result.unwrap_or_else(|detail| RemoteRead {
+                    availability: GitHubAvailability::Failed { detail },
+                    archived: ArchivedPrRefresh::default(),
+                    binding: None,
+                });
                 self.refresh_ui
                     .finished(project, availability.refresh_succeeded());
-                if matches!(availability, GitHubAvailability::Ready { .. })
+                if matches!(availability, GitHubAvailability::Ready { .. }) {
+                    self.refresh_ui.listed(project);
+                }
+                if let GitHubAvailability::Ready {
+                    repository_key,
+                    pull_requests,
+                    read,
+                } = &availability
                     && let Some(entry) = self.refresh_ui.git.entries.get_mut(&project)
                 {
-                    let saved = Arc::make_mut(&mut entry.snapshot.archived);
-                    saved.associations = archived.clone();
-                    saved.revision += 1;
+                    entry.refresh_archived(&archived, repository_key, pull_requests, *read);
                     self.refresh_ui.git.revalidate_archived(project);
+                } else if let Some(entry) = self.refresh_ui.git.entries.get_mut(&project)
+                    && entry
+                        .pending_initial_archive
+                        .as_ref()
+                        .is_some_and(|pending| {
+                            matches!(availability, GitHubAvailability::NotAssociated)
+                                || binding
+                                    .as_ref()
+                                    .and_then(|binding| binding.resolved.as_ref())
+                                    .is_some_and(|resolved| {
+                                        !pending.repository.same_repository(&resolved.key)
+                                    })
+                        })
+                {
+                    entry.pending_initial_archive = None;
                 }
                 let Some(row) = self
                     .sidebar_model
@@ -894,43 +1112,50 @@ impl Cagents {
                 else {
                     return Task::none();
                 };
-                if let GitHubAvailability::Ready { pull_requests, .. } = &availability {
+                row.github_ready = availability.repository_key().is_some();
+                if let GitHubAvailability::Ready {
+                    pull_requests,
+                    read,
+                    ..
+                } = &availability
+                {
                     row.replace_pull_requests(
                         pull_requests
                             .iter()
                             .map(|(pr, checks)| {
-                                SidebarPullRequest::from_github(project, pr, checks)
+                                SidebarPullRequest::from_github(project, pr, checks).read_by(*read)
                             })
                             .collect(),
                     );
                     if let Some(entry) = self.refresh_ui.git.entries.get(&project) {
-                        // A proof from before a local commit waits for the
-                        // queued read instead of clearing a valid PR first.
-                        let settled = entry
-                            .snapshot
-                            .worktrees
-                            .iter()
-                            .filter(|(record, _)| !entry.snapshot.awaits_archived_proof(record))
-                            .cloned()
-                            .collect::<Vec<_>>();
+                        let snapshot = &entry.snapshot;
                         apply_attached_worktree_prs(
                             row,
-                            &settled,
-                            &pull_requests
-                                .iter()
-                                .map(|(pr, _)| pr.clone())
-                                .collect::<Vec<_>>(),
-                            &archived,
+                            &snapshot.worktrees,
+                            &snapshot.archived.associations,
                         );
                     }
                 }
-                row.github_ready = availability.repository_key().is_some();
                 if !row.github_ready {
                     row.revoke_github();
                 }
                 row.github_status = availability.label().into();
+                self.observe_pull_requests(|seen| seen.take_listed(archived.seen()));
+                self.show_listed_pull_requests(project, &availability);
+                self.update_review_binding(project, &availability, binding.map(|binding| *binding));
+                let cleanup = match &availability {
+                    GitHubAvailability::Ready { pull_requests, .. } => self
+                        .cleanup_merged_worktree_task(
+                            project,
+                            None,
+                            pull_requests.iter().map(|(pr, _)| pr),
+                            &archived.associations,
+                        ),
+                    _ => Task::none(),
+                };
                 self.github_availability.insert(project, availability);
                 return Task::batch([
+                    cleanup,
                     self.open_pending_pull_requests(project),
                     self.update_review_requests(review_request_ui::Action::Tick),
                     self.start_git_reads(),
@@ -944,6 +1169,10 @@ impl Cagents {
                 generation,
                 result,
             } => {
+                let panel = self.sidebar_model.source_control.as_ref().filter(|_| {
+                    self.workspace_view_shown().is_some()
+                        && self.sidebar_state.section_expanded(PanelSection::Untracked)
+                });
                 let Some(entry) = self
                     .refresh_ui
                     .git
@@ -1001,7 +1230,6 @@ impl Cagents {
                         let full_catalog = !entry.catalog_requested
                             || entry.plan.is_none()
                             || entry.read_full_scan;
-                        let archived = snapshot.archived.associations.clone();
                         if let Some(mut plan) = plan {
                             // A reload needs a baseline even when registration
                             // keeps all the previous generation's watches.
@@ -1017,57 +1245,13 @@ impl Cagents {
                             self.refresh_ui.git.forget(project);
                             return Task::none();
                         };
-                        apply_local(row, &snapshot);
-                        if row.github_ready {
-                            row.refresh_worktree_pull_requests();
-                        }
-                        // A newer remote proof from before this read's HEAD
-                        // waits for the queued recheck rather than clearing
-                        // a still-valid PR in between.
-                        let settled = snapshot
-                            .worktrees
-                            .iter()
-                            .filter(|(record, _)| !snapshot.awaits_archived_proof(record))
-                            .cloned()
-                            .collect::<Vec<_>>();
-                        if let Some(GitHubAvailability::Ready { pull_requests, .. }) =
-                            self.github_availability.get(&project)
-                        {
-                            apply_attached_worktree_prs(
-                                row,
-                                &settled,
-                                &pull_requests
-                                    .iter()
-                                    .map(|(pr, _)| pr.clone())
-                                    .collect::<Vec<_>>(),
-                                &archived,
-                            );
-                        } else {
-                            // Local Git still revokes an archived proof when
-                            // GitHub is unavailable. Leave unrelated cached
-                            // recent PR presentation alone.
-                            let old_archived = previous
-                                .archived
-                                .associations
-                                .iter()
-                                .map(|association| association.pull_request.number)
-                                .collect::<HashSet<_>>();
-                            let attached = row
-                                .worktrees
-                                .iter()
-                                .filter(|worktree| {
-                                    worktree
-                                        .pull_request()
-                                        .is_some_and(|pr| old_archived.contains(&pr.number))
-                                })
-                                .map(|worktree| worktree.id)
-                                .collect::<HashSet<_>>();
-                            let worktrees = settled
-                                .into_iter()
-                                .filter(|(record, _)| attached.contains(&record.id))
-                                .collect::<Vec<_>>();
-                            apply_attached_worktree_prs(row, &worktrees, &[], &archived);
-                        }
+                        apply_local(row, &snapshot, panel);
+                        apply_attached_worktree_prs(
+                            row,
+                            &snapshot.worktrees,
+                            &snapshot.archived.associations,
+                        );
+                        row.show_newest_pull_requests(&self.pull_request_observations);
                         if let Some(session) = &self.session {
                             let records = catalog_changes(
                                 project,
@@ -1238,11 +1422,23 @@ fn read_local_snapshot(
             .into_iter()
             .map(|(record, status)| (record.id, (record, status)))
             .collect::<HashMap<_, _>>();
+        let mut unavailable_checkouts = BTreeSet::new();
         snapshot.worktrees = git
             .list_worktrees(&snapshot.repository.common_dir, &cancellation)
             .map_err(|error| error.to_string())?
             .into_iter()
-            .filter(|record| record.bare || worktree_ui::worktree_directory_available(&record.path))
+            .enumerate()
+            .filter_map(|(index, record)| {
+                // A missing linked marker can make Git discover the primary
+                // repository above the directory and return its status.
+                let available = record.bare
+                    || worktree_ui::worktree_directory_available(&record.path)
+                        && (index == 0 || !checkout_removed(&record.path));
+                if !available {
+                    unavailable_checkouts.insert(record.path.clone());
+                }
+                available.then_some(record)
+            })
             .map(|record| {
                 let status = previous
                     .remove(&record.id)
@@ -1256,6 +1452,7 @@ fn read_local_snapshot(
                 (record, status)
             })
             .collect();
+        snapshot.unavailable_checkouts = unavailable_checkouts;
     }
     // A shared-ref change can only move a worktree's head or its upstream
     // comparison. One ref read for the whole repository says which, so below
@@ -1336,6 +1533,7 @@ fn read_local_snapshot(
             // checkout must not fail its siblings.
             Err(_) if checkout_removed(&record.path) => {
                 vanished.insert(record.id);
+                snapshot.unavailable_checkouts.insert(record.path.clone());
                 continue;
             }
             Err(failure) => {
@@ -1452,6 +1650,7 @@ fn read_local_snapshot(
                         .unwrap_or(git_watch::Interest::Metadata)
                 },
             )
+            .map(|plan| plan.with_unavailable_checkouts(snapshot.unavailable_checkouts.clone()))
         })
         .transpose()
         .unwrap_or_else(|failure| {
@@ -1647,7 +1846,15 @@ fn catalog_changes(
     removed
 }
 
-fn apply_local(project: &mut SidebarProject, snapshot: &Snapshot) {
+fn apply_local(
+    project: &mut SidebarProject,
+    snapshot: &Snapshot,
+    panel: Option<&SourceControlModel>,
+) {
+    // The shown panel owns its checkout's count once it has read untracked
+    // files. A partial sidebar read cannot replace that measurement, or
+    // combine newer tracked counts with files that may since have been staged.
+    let panel = panel.filter(|source| source.key.project_id == project.id);
     let mut previous = std::mem::take(&mut project.worktrees)
         .into_iter()
         .map(|row| (row.id, row))
@@ -1656,10 +1863,16 @@ fn apply_local(project: &mut SidebarProject, snapshot: &Snapshot) {
         .worktrees
         .iter()
         .map(|(record, status)| {
+            let inspected = panel
+                .filter(|source| {
+                    record.id == source.key.worktree_id && record.path == source.key.canonical_path
+                })
+                .and_then(SourceControlModel::source_snapshot)
+                .map(|snapshot| &snapshot.status);
             let mut row = previous
                 .remove(&record.id)
                 .unwrap_or_else(|| SidebarWorktree::from_repository(record, status.as_ref()));
-            row.apply_repository(record, status.as_ref());
+            row.apply_repository(record, status.as_ref(), inspected);
             let head = snapshot.heads.get(&record.id).cloned();
             if row.head_repository != head {
                 row.clear_pull_request();
@@ -1715,7 +1928,6 @@ impl Cagents {
                     self.repository_load_task(path, Some(project), false)
                 });
         };
-        entry.remote_started = true;
         let snapshot = entry.snapshot.clone();
         let generation = entry.generation;
         let cancellation = CancellationToken::default();
@@ -1725,8 +1937,9 @@ impl Cagents {
         self.refresh_ui.started(project);
         cosmic::task::future(async move {
             let result = tokio::task::spawn_blocking(move || {
-                let availability =
-                    load_repository_github(&snapshot.repository, true, &cancellation);
+                let github = GitHubService::system("gh");
+                let (availability, binding) =
+                    load_repository_github(&snapshot.repository, &github, true, &cancellation);
                 let archived = if let GitHubAvailability::Ready {
                     repository_key,
                     pull_requests,
@@ -1738,7 +1951,7 @@ impl Cagents {
                         .map(|(pr, _)| pr.clone())
                         .collect::<Vec<_>>();
                     attached_worktree_pull_requests(
-                        &GitHubService::system("gh"),
+                        &github,
                         repository_key,
                         &snapshot.worktrees,
                         &recent,
@@ -1746,9 +1959,13 @@ impl Cagents {
                         &cancellation,
                     )
                 } else {
-                    Vec::new()
+                    ArchivedPrRefresh::default()
                 };
-                (availability, archived)
+                RemoteRead {
+                    availability,
+                    archived,
+                    binding: binding.map(Box::new),
+                }
             })
             .await
             .map_err(|error| error.to_string());
@@ -1821,11 +2038,84 @@ mod tests {
         Snapshot {
             repository,
             worktrees,
+            unavailable_checkouts: BTreeSet::new(),
             status_reads,
             heads: HashMap::new(),
             tracks: HashMap::new(),
             archived: Arc::default(),
         }
+    }
+
+    #[test]
+    fn hidden_checkout_keeps_its_recovery_watch() {
+        let directory = tempfile::tempdir().unwrap();
+        let root = directory.path().join("repo");
+        let snapshot = fixture(&root);
+        let other_parent = root.join("nested/worktrees");
+        fs::create_dir_all(&other_parent).unwrap();
+        let topic = other_parent.join("topic");
+        git(
+            &root,
+            &["worktree", "add", "-b", "topic", topic.to_str().unwrap()],
+        );
+        let topic = topic.canonicalize().unwrap();
+        let project = ProjectId::new();
+        let topology = || git_watch::Change {
+            topology: true,
+            ..Default::default()
+        };
+        let cancellation = CancellationToken::new();
+        let (present, _) = read_local(project, snapshot, topology(), cancellation.clone()).unwrap();
+        assert!(
+            present
+                .worktrees
+                .iter()
+                .any(|(record, _)| record.path == topic)
+        );
+
+        let away = topic.with_file_name("temporarily-away");
+        fs::rename(&topic, &away).unwrap();
+        let (absent, plan) =
+            read_local(project, present, topology(), cancellation.clone()).unwrap();
+        assert!(
+            !absent
+                .worktrees
+                .iter()
+                .any(|(record, _)| record.path == topic)
+        );
+        let (wake, changed) = std::sync::mpsc::sync_channel(1);
+        let monitor = git_watch::Monitor::start(move || {
+            let _ = wake.try_send(());
+        })
+        .unwrap();
+        let next = || {
+            changed.recv_timeout(Duration::from_secs(5)).unwrap();
+            monitor.drain().remove(&project).unwrap()
+        };
+        monitor.configure(vec![Arc::new(plan.unwrap())]);
+        assert!(next().coverage.is_some());
+        fs::create_dir(&topic).unwrap();
+        let change = next();
+        assert!(change.topology && change.membership);
+        let (empty, plan) = read_local(project, absent, change, cancellation.clone()).unwrap();
+        assert!(
+            !empty
+                .worktrees
+                .iter()
+                .any(|(record, _)| record.path == topic)
+        );
+        monitor.configure(vec![Arc::new(plan.unwrap())]);
+        assert!(next().coverage.is_some());
+        fs::rename(away.join(".git"), topic.join(".git")).unwrap();
+        let change = next();
+        assert!(change.topology && change.membership);
+        let (restored, _) = read_local(project, empty, change, cancellation).unwrap();
+        let (record, _) = restored
+            .worktrees
+            .iter()
+            .find(|(record, _)| record.path == topic)
+            .unwrap();
+        assert_eq!(record.branch.as_deref(), Some("refs/heads/topic"));
     }
 
     #[test]
@@ -1865,6 +2155,7 @@ mod tests {
                 .map(|(record, _)| (record.id, head.clone()))
                 .collect(),
             worktrees: records,
+            unavailable_checkouts: BTreeSet::new(),
             status_reads: HashMap::new(),
             tracks: HashMap::new(),
             archived: Arc::default(),
@@ -2118,6 +2409,7 @@ mod tests {
             Snapshot {
                 repository,
                 worktrees,
+                unavailable_checkouts: BTreeSet::new(),
                 status_reads,
                 heads: HashMap::new(),
                 tracks: HashMap::new(),
@@ -2311,7 +2603,7 @@ mod tests {
         project.github_status = "Remote authority unchanged".into();
         project.github_ready = true;
         snapshot.worktrees[0].0.branch = Some("refs/heads/changed".into());
-        apply_local(&mut project, &snapshot);
+        apply_local(&mut project, &snapshot, None);
         assert_eq!(project.name, "Stable project");
         assert_eq!(project.github_status, "Remote authority unchanged");
         assert!(project.github_ready);
@@ -2320,6 +2612,71 @@ mod tests {
             Some(sidebar::RowDeletion::Deleting)
         );
         assert_eq!(project.worktrees[0].branch.as_deref(), Some("changed"));
+    }
+
+    #[test]
+    fn sidebar_status_does_not_replace_the_open_panels_change_count() {
+        let directory = tempfile::tempdir().unwrap();
+        let mut snapshot = fixture(&directory.path().join("repo"));
+        let mut app = super::super::tests::context_inspector_test_app(true);
+        let project = install_git_project(&mut app, &snapshot).id;
+        let card = app.workspace.focused().unwrap();
+        app.active_workspace = Some(snapshot.worktrees[0].0.path.clone());
+        app.open_pane_inspector_now(card);
+        app.context_sections
+            .set_open(context_sections::Section::Workspace, true);
+        drop(app.project_workspace(false));
+        assert!(app.workspace_view_shown().is_some());
+        let key = app.sidebar_state.active_worktree().unwrap().clone();
+        let mut panel = sidebar::test_support::snapshot();
+        let deliver_panel = |app: &mut Cagents, panel: &crate::repository::RepositorySnapshot| {
+            drop(app.update(Message::SourceControlLoaded {
+                key: key.clone(),
+                request: app.refresh_ui.source_generation,
+                result: Ok(source_control_ui::source_control_read(
+                    key.clone(),
+                    None,
+                    panel.clone(),
+                    None,
+                    FileTree::Deferred,
+                )),
+            }));
+        };
+        deliver_panel(&mut app, &panel);
+        assert_eq!(app.context_rail_indicators().dirty_count, Some(4));
+
+        let status = snapshot.worktrees[0].1.as_mut().unwrap();
+        assert!(status.untracked_omitted);
+        status.dirty.unstaged = 3;
+        status.tracking = TrackingState::Compared {
+            upstream: "refs/remotes/origin/main".into(),
+            ahead: 5,
+            behind: 1,
+        };
+        let deliver_sidebar = |app: &mut Cagents| {
+            drop(app.update(Message::GitUi(Action::Read {
+                project,
+                generation: 1,
+                result: Ok((snapshot.clone(), None).into()),
+            })));
+        };
+        deliver_sidebar(&mut app);
+        assert_eq!(app.context_rail_indicators().dirty_count, Some(4));
+        let row = &app.sidebar_model.project(project).unwrap().worktrees[0];
+        assert_eq!((row.ahead, row.behind), (Some(5), Some(1)));
+
+        // A complete read can clear the count once the checkout is clean.
+        panel.status = StatusSnapshot::default();
+        deliver_panel(&mut app, &panel);
+        deliver_sidebar(&mut app);
+        assert_eq!(app.context_rail_indicators().dirty_count, None);
+
+        drop(app.update(Message::Sidebar(SidebarAction::ToggleSection {
+            key: key.clone(),
+            section: PanelSection::Untracked,
+        })));
+        deliver_sidebar(&mut app);
+        assert_eq!(app.context_rail_indicators().dirty_count, Some(3));
     }
 
     #[test]
@@ -2788,6 +3145,49 @@ mod tests {
         );
     }
 
+    #[test]
+    fn projection_moves_untracked_interest_with_the_panel_binding() {
+        use git_watch::Interest::Inspected;
+
+        let mut app = super::super::tests::context_inspector_test_app(true);
+        let card = app.workspace.focused().unwrap();
+        app.sidebar_model = sidebar::test_support::panel_model();
+        app.sidebar_state = sidebar::test_support::panel_state(&app.sidebar_model);
+        let main = app.sidebar_state.active_worktree().unwrap().clone();
+        let linked = app
+            .sidebar_model
+            .worktree_at(Path::new("/repo/fix-sidebar"))
+            .unwrap();
+        app.active_workspace = Some(main.canonical_path.clone());
+        app.open_pane_inspector_now(card);
+        app.context_sections
+            .set_open(context_sections::Section::Workspace, true);
+        let interest = |app: &Cagents, key: &ActiveWorktreeKey| {
+            app.refresh_ui
+                .git
+                .work
+                .get(&(key.project_id, key.worktree_id))
+                .copied()
+        };
+        drop(app.project_workspace(false));
+        assert_eq!(interest(&app, &main), Some(Inspected));
+
+        app.active_workspace = Some(linked.canonical_path.clone());
+        drop(app.project_workspace(false));
+        assert_eq!(app.sidebar_state.active_worktree(), Some(&linked));
+        assert_eq!(interest(&app, &linked), Some(Inspected));
+        assert_ne!(interest(&app, &main), Some(Inspected));
+
+        drop(app.update(Message::Sidebar(SidebarAction::ToggleSection {
+            key: linked.clone(),
+            section: PanelSection::Untracked,
+        })));
+        assert_ne!(interest(&app, &linked), Some(Inspected));
+        app.active_workspace = Some(main.canonical_path.clone());
+        drop(app.project_workspace(false));
+        assert_eq!(interest(&app, &main), Some(Inspected));
+    }
+
     /// Panes come into and out of view all the time; that re-plans watches
     /// only when it can change which checkouts' files are watched.
     #[test]
@@ -2999,7 +3399,7 @@ mod tests {
             GitHubAvailability::Ready {
                 repository_key: key,
                 pull_requests: Vec::new(),
-                refreshed_at: 0,
+                read: None,
             },
         );
         snapshot.archived = Arc::new(ArchivedPrs {
@@ -3007,6 +3407,7 @@ mod tests {
                 pull_request: pr,
                 worktree: snapshot.worktrees[0].0.id,
                 validated_head: snapshot.worktrees[0].0.head_oid.clone().unwrap(),
+                read: None,
             }],
             revision: 0,
         });
@@ -3074,7 +3475,7 @@ mod tests {
         );
     }
 
-    fn catalog_app(snapshot: &Snapshot) -> (Cagents, ProjectState) {
+    fn install_git_project(app: &mut Cagents, snapshot: &Snapshot) -> ProjectState {
         let project = ProjectState {
             id: ProjectId::new(),
             generation: 0,
@@ -3083,7 +3484,6 @@ mod tests {
             kind: ProjectKind::Git,
             existence: Existence::Open,
         };
-        let mut app = super::super::tests::context_inspector_test_app(false);
         app.sidebar_model.projects.push(SidebarProject::new(
             project.id,
             snapshot.repository.id,
@@ -3101,6 +3501,12 @@ mod tests {
             .git
             .entries
             .insert(project.id, Entry::new(snapshot.clone(), 1, None));
+        project
+    }
+
+    fn catalog_app(snapshot: &Snapshot) -> (Cagents, ProjectState) {
+        let mut app = super::super::tests::context_inspector_test_app(false);
+        let project = install_git_project(&mut app, snapshot);
         (app, project)
     }
 
@@ -3168,20 +3574,21 @@ mod tests {
             &snapshot.heads,
             &CancellationToken::default(),
         );
-        assert_eq!(archived.len(), 1);
+        assert_eq!(archived.associations.len(), 1);
         let (mut app, project) = catalog_app(&snapshot);
         app.sidebar_model.projects[0].worktrees[0].head_repository = Some(key.clone());
         drop(app.update_git(Action::Remote {
             project: project.id,
             generation: 1,
-            result: Ok((
-                GitHubAvailability::Ready {
+            result: Ok(RemoteRead {
+                availability: GitHubAvailability::Ready {
                     repository_key: key,
                     pull_requests: Vec::new(),
-                    refreshed_at: 0,
+                    read: None,
                 },
                 archived,
-            )),
+                binding: None,
+            }),
         }));
         assert_eq!(
             app.sidebar_model.projects[0].worktrees[0]
@@ -3263,8 +3670,18 @@ mod tests {
                 pull_request: pr,
                 worktree,
                 validated_head: oid,
+                read: None,
             },
         )
+    }
+
+    fn start_initial_archive(app: &mut Cagents, project: ProjectId, key: &GitHubRepoKey) {
+        app.refresh_ui
+            .git
+            .entries
+            .get_mut(&project)
+            .unwrap()
+            .pending_initial_archive = Some(PendingInitialArchivedPrs::new(key.clone()));
     }
 
     fn archived_remote(
@@ -3273,18 +3690,74 @@ mod tests {
         key: &GitHubRepoKey,
         archived: Vec<ArchivedWorktreePr>,
     ) {
-        drop(app.update_git(Action::Remote {
+        drop(archived_remote_result(
+            app,
+            project,
+            key,
+            ArchivedPrRefresh {
+                associations: archived,
+                ..Default::default()
+            },
+        ));
+    }
+
+    fn archived_remote_result(
+        app: &mut Cagents,
+        project: ProjectId,
+        key: &GitHubRepoKey,
+        archived: ArchivedPrRefresh,
+    ) -> Task<Message> {
+        app.update_git(Action::Remote {
             project,
             generation: 1,
-            result: Ok((
-                GitHubAvailability::Ready {
+            result: Ok(RemoteRead {
+                availability: GitHubAvailability::Ready {
                     repository_key: key.clone(),
                     pull_requests: Vec::new(),
-                    refreshed_at: 0,
+                    read: None,
                 },
                 archived,
-            )),
-        }));
+                binding: None,
+            }),
+        })
+    }
+
+    #[test]
+    fn a_branch_s_pull_request_shows_its_newest_read() {
+        use crate::{sidebar::WorktreePullRequestState as Shown, work::Read};
+        let directory = tempfile::tempdir().unwrap();
+        let (snapshot, key, merged) = archived_fixture(directory.path());
+        let shown = |account: &str| {
+            let (mut app, project) = catalog_app(&snapshot);
+            apply_local(&mut app.sidebar_model.projects[0], &snapshot, None);
+            // An earlier poll listed it open; the branch's own read finds it
+            // merged once newer pull requests push it out of the listing.
+            let mut open = merged.pull_request.clone();
+            open.state.0 = "OPEN".into();
+            open.updated_at = "2025-12-31T00:00:00Z".into();
+            app.observe_pull_requests(|seen| seen.take_listed([(&open, Some(Read::new("me", 1)))]));
+            let archived = ArchivedWorktreePr {
+                read: Some(Read::new(account, 2)),
+                ..merged.clone()
+            };
+            archived_remote(&mut app, project.id, &key, vec![archived]);
+            let badge = |app: &Cagents| {
+                let row = &app.sidebar_model.projects[0].worktrees[0];
+                row.pull_request().and_then(|row| row.state)
+            };
+            let found = badge(&app);
+            // It reopens, as the daemon sees before any poll.
+            let mut reopened = merged.pull_request.clone();
+            reopened.state.0 = "OPEN".into();
+            reopened.updated_at = "2026-01-02T00:00:00Z".into();
+            app.observe_pull_requests(|seen| {
+                seen.take_listed([(&reopened, Some(Read::new("me", 3)))])
+            });
+            [found, badge(&app)]
+        };
+        assert_eq!(shown("me"), [Some(Shown::Merged), Some(Shown::Open)]);
+        // Another account's read is its own.
+        assert_eq!(shown("other"), [Some(Shown::Merged); 2]);
     }
 
     #[test]
@@ -3292,7 +3765,7 @@ mod tests {
         let directory = tempfile::tempdir().unwrap();
         let (snapshot, key, archived) = archived_fixture(directory.path());
         let (mut app, project) = catalog_app(&snapshot);
-        apply_local(&mut app.sidebar_model.projects[0], &snapshot);
+        apply_local(&mut app.sidebar_model.projects[0], &snapshot, None);
         archived_remote(&mut app, project.id, &key, vec![archived]);
         git(
             directory.path(),
@@ -3346,13 +3819,19 @@ mod tests {
     }
 
     #[test]
-    fn leaving_and_returning_to_proved_head_restores_archived_pr() {
+    fn leaving_and_returning_to_proved_head_restores_open_archive_offline() {
         let directory = tempfile::tempdir().unwrap();
-        let (snapshot, key, archived) = archived_fixture(directory.path());
+        let (snapshot, key, mut archived) = archived_fixture(directory.path());
+        archived.pull_request.state.0 = "OPEN".into();
         let (mut app, project) = catalog_app(&snapshot);
-        apply_local(&mut app.sidebar_model.projects[0], &snapshot);
+        apply_local(&mut app.sidebar_model.projects[0], &snapshot, None);
         archived_remote(&mut app, project.id, &key, vec![archived]);
         assert_eq!(attached_number(&app), Some(7));
+        drop(app.update_git(Action::Remote {
+            project: project.id,
+            generation: 1,
+            result: Err("fixture remote unavailable".into()),
+        }));
         for (step, expected) in [
             (&["checkout", "main"][..], None),
             (&["checkout", "feature"][..], Some(7)),
@@ -3371,9 +3850,10 @@ mod tests {
     #[test]
     fn remote_proof_from_before_local_commit_keeps_pr_until_recheck() {
         let directory = tempfile::tempdir().unwrap();
-        let (snapshot, key, archived) = archived_fixture(directory.path());
+        let (snapshot, key, mut archived) = archived_fixture(directory.path());
+        archived.pull_request.state.0 = "OPEN".into();
         let (mut app, project) = catalog_app(&snapshot);
-        apply_local(&mut app.sidebar_model.projects[0], &snapshot);
+        apply_local(&mut app.sidebar_model.projects[0], &snapshot, None);
         archived_remote(&mut app, project.id, &key, vec![archived.clone()]);
         git(
             directory.path(),
@@ -3401,9 +3881,10 @@ mod tests {
     #[test]
     fn older_remote_proof_during_local_read_keeps_pr_until_recheck() {
         let directory = tempfile::tempdir().unwrap();
-        let (snapshot, key, archived) = archived_fixture(directory.path());
+        let (snapshot, key, mut archived) = archived_fixture(directory.path());
+        archived.pull_request.state.0 = "OPEN".into();
         let (mut app, project) = catalog_app(&snapshot);
-        apply_local(&mut app.sidebar_model.projects[0], &snapshot);
+        apply_local(&mut app.sidebar_model.projects[0], &snapshot, None);
         archived_remote(&mut app, project.id, &key, vec![archived.clone()]);
         git(
             directory.path(),
@@ -3504,7 +3985,8 @@ mod tests {
         let directory = tempfile::tempdir().unwrap();
         let (snapshot, key, archived) = archived_fixture(directory.path());
         let (mut app, project) = catalog_app(&snapshot);
-        apply_local(&mut app.sidebar_model.projects[0], &snapshot);
+        start_initial_archive(&mut app, project.id, &key);
+        apply_local(&mut app.sidebar_model.projects[0], &snapshot, None);
         git(directory.path(), &["reset", "--hard", "main"]);
         let (reset, plan) = read_local(
             project.id,
@@ -3564,11 +4046,477 @@ mod tests {
     }
 
     #[test]
+    fn initial_archive_yields_only_to_successful_remote_refresh() {
+        for refreshed in [false, true] {
+            let directory = tempfile::tempdir().unwrap();
+            let (snapshot, key, mut archived) = archived_fixture(directory.path());
+            archived.pull_request.state.0 = "OPEN".into();
+            let (mut app, project) = catalog_app(&snapshot);
+            start_initial_archive(&mut app, project.id, &key);
+            apply_local(&mut app.sidebar_model.projects[0], &snapshot, None);
+            // The future is never polled. Deliver its result explicitly.
+            drop(app.github_read_task(project.id));
+            if refreshed {
+                archived_remote(&mut app, project.id, &key, Vec::new());
+            }
+            drop(app.update(Message::AttachedWorktreePrsResolved {
+                project_id: project.id,
+                generation: 1,
+                worktrees: snapshot.worktrees.clone(),
+                recent: Vec::new(),
+                archived: vec![archived],
+                expected: [(snapshot.worktrees[0].0.id, None)].into_iter().collect(),
+            }));
+            let expected = (!refreshed).then_some(7);
+            assert_eq!(attached_number(&app), expected);
+            if !refreshed {
+                drop(app.update_git(Action::Remote {
+                    project: project.id,
+                    generation: 1,
+                    result: Err("fixture remote unavailable".into()),
+                }));
+            }
+            let read = read_worktree(&app, project.id);
+            drop(app.update_git(Action::Read {
+                project: project.id,
+                generation: 1,
+                result: Ok(read.into()),
+            }));
+            assert_eq!(attached_number(&app), expected);
+        }
+    }
+
+    #[test]
+    fn late_initial_archive_fills_only_an_unanswered_exact_checkout() {
+        #[derive(PartialEq)]
+        enum Case {
+            Unanswered,
+            OtherHead,
+            OtherSource,
+            OtherTarget,
+            Answered,
+            RemovedTarget,
+            TransientFailure,
+            NoInitialLookup,
+        }
+        for case in [
+            Case::Unanswered,
+            Case::OtherHead,
+            Case::OtherSource,
+            Case::OtherTarget,
+            Case::Answered,
+            Case::RemovedTarget,
+            Case::TransientFailure,
+            Case::NoInitialLookup,
+        ] {
+            let directory = tempfile::tempdir().unwrap();
+            let (snapshot, key, mut archived) = archived_fixture(directory.path());
+            let other = GitHubRepoKey::new("github.com", None, "acme", "other").unwrap();
+            archived.pull_request.state.0 = "OPEN".into();
+            let (mut app, project) = catalog_app(&snapshot);
+            if case != Case::NoInitialLookup {
+                start_initial_archive(&mut app, project.id, &key);
+            }
+            apply_local(&mut app.sidebar_model.projects[0], &snapshot, None);
+            if case == Case::Answered {
+                archived_remote(&mut app, project.id, &key, Vec::new());
+            }
+            let head = if case == Case::OtherHead {
+                "f".repeat(40)
+            } else {
+                archived.validated_head.clone()
+            };
+            let read = ArchivedPrRefresh {
+                associations: Vec::new(),
+                unanswered: [(
+                    archived.worktree,
+                    ArchivedPrLookup {
+                        source: if case == Case::OtherSource {
+                            other.clone()
+                        } else {
+                            key.clone()
+                        },
+                        branch: "feature".into(),
+                        head,
+                    },
+                )]
+                .into(),
+            };
+            let target = if case == Case::OtherTarget {
+                &other
+            } else {
+                &key
+            };
+            drop(archived_remote_result(&mut app, project.id, target, read));
+            assert_eq!(attached_number(&app), None);
+            let failure = match case {
+                Case::RemovedTarget => Some(Ok(RemoteRead {
+                    availability: GitHubAvailability::NotAssociated,
+                    archived: ArchivedPrRefresh::default(),
+                    binding: None,
+                })),
+                Case::TransientFailure => Some(Err("fixture remote unavailable".into())),
+                _ => None,
+            };
+            if let Some(result) = failure {
+                drop(app.update_git(Action::Remote {
+                    project: project.id,
+                    generation: 1,
+                    result,
+                }));
+            }
+
+            drop(app.update(Message::AttachedWorktreePrsResolved {
+                project_id: project.id,
+                generation: 1,
+                worktrees: snapshot.worktrees,
+                recent: Vec::new(),
+                expected: [(archived.worktree, None)].into(),
+                archived: vec![archived],
+            }));
+            let expected = matches!(case, Case::Unanswered | Case::TransientFailure).then_some(7);
+            assert_eq!(attached_number(&app), expected);
+            let read = read_worktree(&app, project.id);
+            drop(app.update_git(Action::Read {
+                project: project.id,
+                generation: 1,
+                result: Ok(read.into()),
+            }));
+            assert_eq!(attached_number(&app), expected);
+        }
+    }
+
+    #[test]
+    fn periodic_archive_refresh_keeps_only_unanswered_proofs() {
+        let directory = tempfile::tempdir().unwrap();
+        let root = directory.path().join("repo");
+        let (snapshot, key, archived) = archived_fixture(&root);
+        let other = directory.path().join("other");
+        git(
+            &root,
+            &[
+                "worktree",
+                "add",
+                "-b",
+                "other",
+                other.to_str().unwrap(),
+                "main",
+            ],
+        );
+        let (snapshot, _) = read_local(
+            ProjectId::new(),
+            snapshot,
+            git_watch::Change {
+                topology: true,
+                ..Default::default()
+            },
+            CancellationToken::default(),
+        )
+        .unwrap();
+        let other = snapshot
+            .worktrees
+            .iter()
+            .find(|(record, _)| record.path == other)
+            .unwrap();
+        let mut removed = archived.clone();
+        removed.worktree = other.0.id;
+        removed.validated_head = other.0.head_oid.clone().unwrap();
+        removed.pull_request.number = 8;
+        removed.pull_request.head_ref_name = "other".into();
+        removed.pull_request.head_ref_oid = removed.validated_head.clone();
+        removed.pull_request.url = "https://github.com/acme/repo/pull/8".parse().unwrap();
+
+        let executable = directory.path().join("gh");
+        fs::write(
+            &executable,
+            r#"#!/bin/sh
+for arg do
+    if [ "$arg" = feature ]; then
+        result="$(dirname "$0")/feature.json"
+        if [ -f "$result" ]; then
+            exec cat "$result"
+        fi
+        printf 'fixture branch lookup failed\n' >&2
+        exit 1
+    fi
+done
+printf '[]\n'
+"#,
+        )
+        .unwrap();
+        fs::set_permissions(&executable, fs::Permissions::from_mode(0o700)).unwrap();
+        let resolve = || {
+            attached_worktree_pull_requests(
+                &GitHubService::system(&executable),
+                &key,
+                &snapshot.worktrees,
+                &[],
+                &snapshot.heads,
+                &CancellationToken::default(),
+            )
+        };
+        let (mut app, project) = catalog_app(&snapshot);
+        apply_local(&mut app.sidebar_model.projects[0], &snapshot, None);
+        archived_remote(&mut app, project.id, &key, vec![archived.clone(), removed]);
+        let attached = |app: &Cagents| {
+            app.sidebar_model.projects[0]
+                .worktrees
+                .iter()
+                .filter_map(|row| row.pull_request().map(|pr| pr.number))
+                .collect::<BTreeSet<_>>()
+        };
+        assert_eq!(attached(&app), [7, 8].into());
+
+        let partial = resolve();
+        assert_eq!(
+            partial.unanswered.keys().copied().collect::<Vec<_>>(),
+            [archived.worktree]
+        );
+        drop(archived_remote_result(&mut app, project.id, &key, partial));
+        assert_eq!(attached(&app), [7].into());
+
+        let mut ambiguous = archived.pull_request.clone();
+        ambiguous.number = 9;
+        ambiguous.url = "https://github.com/acme/repo/pull/9".parse().unwrap();
+        fs::write(
+            directory.path().join("feature.json"),
+            serde_json::to_vec(&[archived.pull_request, ambiguous]).unwrap(),
+        )
+        .unwrap();
+        drop(archived_remote_result(
+            &mut app,
+            project.id,
+            &key,
+            resolve(),
+        ));
+        assert!(attached(&app).is_empty());
+    }
+
+    #[test]
+    fn periodic_merge_notice_survives_a_late_initial_archive_result() {
+        let directory = tempfile::tempdir().unwrap();
+        let root = directory.path().join("repo");
+        let (snapshot, key, mut archived) = archived_fixture(&root);
+        let linked = directory.path().join("linked");
+        git(&root, &["switch", "main"]);
+        git(
+            &root,
+            &["worktree", "add", linked.to_str().unwrap(), "feature"],
+        );
+        let (snapshot, _) = read_local(
+            ProjectId::new(),
+            snapshot,
+            git_watch::Change {
+                topology: true,
+                ..Default::default()
+            },
+            CancellationToken::default(),
+        )
+        .unwrap();
+        archived.worktree = snapshot
+            .worktrees
+            .iter()
+            .find(|(record, _)| record.path == linked)
+            .unwrap()
+            .0
+            .id;
+        let (mut app, project) = catalog_app(&snapshot);
+        start_initial_archive(&mut app, project.id, &key);
+        apply_local(&mut app.sidebar_model.projects[0], &snapshot, None);
+        let (session, _) = SessionRuntime::open(
+            directory.path().join("window.sqlite3"),
+            crate::model::BootId::new("periodic-merge-notice"),
+        )
+        .unwrap();
+        app.session = Some(session);
+        app.settings.auto_delete_merged_worktrees = true;
+        app.review_repositories.insert(project.id, key.clone());
+
+        archived_remote(&mut app, project.id, &key, vec![archived.clone()]);
+        let completion = project_ui::tests::pending_merged_notice(&app, archived.worktree).unwrap();
+        let initial_worktree = archived.worktree;
+        archived.pull_request.state.0 = "OPEN".into();
+        drop(app.update(Message::AttachedWorktreePrsResolved {
+            project_id: project.id,
+            generation: 1,
+            worktrees: snapshot.worktrees,
+            recent: Vec::new(),
+            archived: vec![archived],
+            expected: [(initial_worktree, None)].into(),
+        }));
+        let row = app.sidebar_model.projects[0]
+            .worktrees
+            .iter()
+            .find(|row| row.id == initial_worktree)
+            .unwrap();
+        assert!(row.pull_request().unwrap().is_terminal());
+        assert!(project_ui::tests::pending_merged_notice(&app, initial_worktree).is_some());
+
+        git(
+            &linked,
+            &["commit", "--allow-empty", "-m", "more local work"],
+        );
+        let entry = &app.refresh_ui.git.entries[&project.id];
+        let (advanced, plan) = read_local(
+            project.id,
+            entry.snapshot.clone(),
+            git_watch::Change {
+                worktrees: [initial_worktree].into(),
+                ..Default::default()
+            },
+            CancellationToken::default(),
+        )
+        .unwrap();
+        drop(app.update_git(Action::Read {
+            project: project.id,
+            generation: 1,
+            result: Ok((advanced, plan).into()),
+        }));
+        let before = app.status.as_ref().map(|status| status.message.clone());
+        drop(app.handle_project_action(completion));
+        assert_eq!(
+            app.status.as_ref().map(|status| status.message.clone()),
+            before
+        );
+    }
+
+    #[test]
+    fn a_late_archive_preserves_other_merge_notices_and_respects_ambiguity() {
+        for (ambiguous, lose_listing) in [(false, false), (true, false), (true, true)] {
+            let directory = tempfile::tempdir().unwrap();
+            let root = directory.path().join("repo");
+            let (snapshot, key, mut merged) = archived_fixture(&root);
+            let feature = directory.path().join("feature");
+            let other = directory.path().join("other");
+            git(&root, &["switch", "main"]);
+            git(
+                &root,
+                &["worktree", "add", feature.to_str().unwrap(), "feature"],
+            );
+            git(
+                &root,
+                &[
+                    "worktree",
+                    "add",
+                    "-b",
+                    "other",
+                    other.to_str().unwrap(),
+                    "main",
+                ],
+            );
+            let (snapshot, _) = read_local(
+                ProjectId::new(),
+                snapshot,
+                git_watch::Change {
+                    topology: true,
+                    ..Default::default()
+                },
+                CancellationToken::default(),
+            )
+            .unwrap();
+            let record = |path| {
+                &snapshot
+                    .worktrees
+                    .iter()
+                    .find(|(record, _)| record.path == path)
+                    .unwrap()
+                    .0
+            };
+            merged.worktree = record(feature).id;
+            let other = record(other);
+            let mut late = merged.clone();
+            late.worktree = other.id;
+            late.validated_head = other.head_oid.clone().unwrap();
+            late.pull_request.number = 8;
+            late.pull_request.head_ref_name = "other".into();
+            late.pull_request.head_ref_oid = late.validated_head.clone();
+            late.pull_request.url = "https://github.com/acme/repo/pull/8".parse().unwrap();
+            let mut recent = Vec::new();
+            if ambiguous {
+                let mut duplicate = late.pull_request.clone();
+                duplicate.number = 9;
+                duplicate.url = "https://github.com/acme/repo/pull/9".parse().unwrap();
+                recent.extend([
+                    (late.pull_request.clone(), Vec::new()),
+                    (duplicate, Vec::new()),
+                ]);
+            }
+            let (mut app, project) = catalog_app(&snapshot);
+            start_initial_archive(&mut app, project.id, &key);
+            apply_local(&mut app.sidebar_model.projects[0], &snapshot, None);
+            let (session, _) = SessionRuntime::open(
+                directory.path().join("window.sqlite3"),
+                crate::model::BootId::new("late-merge-notice"),
+            )
+            .unwrap();
+            app.session = Some(session);
+            app.settings.auto_delete_merged_worktrees = true;
+            app.review_repositories.insert(project.id, key.clone());
+
+            drop(
+                app.update_git(Action::Remote {
+                    project: project.id,
+                    generation: 1,
+                    result: Ok(RemoteRead {
+                        availability: GitHubAvailability::Ready {
+                            repository_key: key.clone(),
+                            pull_requests: recent,
+                            read: None,
+                        },
+                        archived: ArchivedPrRefresh {
+                            associations: vec![merged.clone()],
+                            unanswered: [(
+                                late.worktree,
+                                ArchivedPrLookup {
+                                    source: key,
+                                    branch: "other".into(),
+                                    head: late.validated_head.clone(),
+                                },
+                            )]
+                            .into(),
+                        },
+                        binding: None,
+                    }),
+                }),
+            );
+            assert!(project_ui::tests::pending_merged_notice(&app, merged.worktree).is_some());
+            if lose_listing {
+                drop(app.update_git(Action::Remote {
+                    project: project.id,
+                    generation: 1,
+                    result: Err("fixture remote unavailable".into()),
+                }));
+            }
+            let late_id = late.worktree;
+            drop(app.update(Message::AttachedWorktreePrsResolved {
+                project_id: project.id,
+                generation: 1,
+                worktrees: snapshot.worktrees,
+                recent: Vec::new(),
+                archived: vec![late],
+                expected: [(late_id, None)].into(),
+            }));
+            let late_badge = app.sidebar_model.projects[0]
+                .worktrees
+                .iter()
+                .find(|row| row.id == late_id)
+                .unwrap()
+                .pull_request();
+            assert_eq!(late_badge.map(|pr| pr.number), (!ambiguous).then_some(8));
+            assert_eq!(
+                project_ui::tests::pending_merged_notice(&app, late_id).is_some(),
+                !ambiguous
+            );
+            assert!(project_ui::tests::pending_merged_notice(&app, merged.worktree).is_some());
+        }
+    }
+
+    #[test]
     fn local_completion_preserves_newer_remote_archive_candidates_and_metadata() {
         let directory = tempfile::tempdir().unwrap();
         let (snapshot, key, archived) = archived_fixture(directory.path());
         let (mut app, project) = catalog_app(&snapshot);
-        apply_local(&mut app.sidebar_model.projects[0], &snapshot);
+        apply_local(&mut app.sidebar_model.projects[0], &snapshot, None);
         archived_remote(&mut app, project.id, &key, vec![archived.clone()]);
         let old_read = read_local(
             project.id,
@@ -3613,11 +4561,12 @@ mod tests {
     }
 
     #[test]
-    fn failed_remote_refresh_keeps_valid_archive_but_local_reset_revokes_it() {
+    fn failed_remote_refresh_keeps_open_archive_until_local_reset() {
         let directory = tempfile::tempdir().unwrap();
-        let (snapshot, key, archived) = archived_fixture(directory.path());
+        let (snapshot, key, mut archived) = archived_fixture(directory.path());
+        archived.pull_request.state.0 = "OPEN".into();
         let (mut app, project) = catalog_app(&snapshot);
-        apply_local(&mut app.sidebar_model.projects[0], &snapshot);
+        apply_local(&mut app.sidebar_model.projects[0], &snapshot, None);
         archived_remote(&mut app, project.id, &key, vec![archived.clone()]);
         let mut recent = archived.pull_request;
         recent.number = 8;
@@ -3987,7 +4936,7 @@ mod tests {
     }
 
     #[test]
-    fn a_full_scan_read_reasserts_unchanged_catalog_rows() {
+    fn a_full_scan_repairs_the_catalog_without_rewriting_matching_rows() {
         let directory = tempfile::tempdir().unwrap();
         let snapshot = fixture(&directory.path().join("repo"));
         let (mut app, project) = catalog_app(&snapshot);
@@ -4012,21 +4961,40 @@ mod tests {
             .unwrap();
         let baseline = store.load_worktree(id).unwrap().unwrap();
 
-        let entry = app.refresh_ui.git.entries.get_mut(&project.id).unwrap();
-        entry.read_full_scan = true;
-        entry.cancellation = Some(CancellationToken::default());
-        let plan = catalog_plan(project.id, &snapshot);
-        drop(app.update_git(Action::Read {
-            project: project.id,
-            generation: 1,
-            result: Ok((snapshot, Some(plan)).into()),
-        }));
-        app.session
-            .as_ref()
-            .unwrap()
-            .flush(Duration::from_secs(5))
+        let rescan = |app: &mut Cagents| {
+            let entry = app.refresh_ui.git.entries.get_mut(&project.id).unwrap();
+            entry.read_full_scan = true;
+            entry.cancellation = Some(CancellationToken::default());
+            let plan = catalog_plan(project.id, &snapshot);
+            drop(app.update_git(Action::Read {
+                project: project.id,
+                generation: 1,
+                result: Ok((snapshot.clone(), Some(plan)).into()),
+            }));
+            app.session
+                .as_ref()
+                .unwrap()
+                .flush(Duration::from_secs(5))
+                .unwrap();
+        };
+        rescan(&mut app);
+        assert_eq!(store.load_worktree(id).unwrap().unwrap(), baseline);
+
+        let closed = store
+            .save_worktree(&WorktreeState {
+                existence: worktree_ui::removed_outside(),
+                ..baseline.clone()
+            })
             .unwrap();
-        assert!(store.load_worktree(id).unwrap().unwrap().generation > baseline.generation);
+        rescan(&mut app);
+        let reopened = store.load_worktree(id).unwrap().unwrap();
+        assert_eq!(
+            reopened,
+            WorktreeState {
+                generation: closed + 1,
+                ..baseline
+            }
+        );
     }
 
     #[test]
@@ -4159,6 +5127,7 @@ mod tests {
         let snapshot = Snapshot {
             repository: loaded.repository.unwrap(),
             worktrees: loaded.worktrees,
+            unavailable_checkouts: BTreeSet::new(),
             status_reads: HashMap::new(),
             heads: loaded.head_repositories,
             tracks: HashMap::new(),

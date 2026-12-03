@@ -1,5 +1,6 @@
 //! Private retained Claude fixtures and automatic retirement contracts.
 use super::*;
+use crate::{host::fixture_test, process::CommandSpec};
 
 const MODE: &str = "CAGENTS_RETAINED_AUTOMATION_TEST";
 const SCOPE: &str = "CAGENTS_RETAINED_AUTOMATION_AUTHORITY_PRESENCE";
@@ -13,47 +14,41 @@ fn wait_until(mut condition: impl FnMut() -> bool, reason: &str) {
 }
 
 pub(super) fn isolated_retained() -> bool {
+    isolated_retained_case(false)
+}
+
+pub(super) fn isolated_retained_with_console() -> bool {
+    isolated_retained_case(true)
+}
+
+fn isolated_retained_case(console_cli: bool) -> bool {
     if crate::retained_fixture::run_isolated() {
         return true;
     }
     if std::env::var(MODE).as_deref() != Ok("fixture") {
-        let directory = tempfile::tempdir_in("/var/tmp").unwrap();
+        let directory = fixture_test::root(".tmp", std::path::Path::new("/var/tmp"));
         let root = directory.path();
-        for path in [
-            "bin",
-            "home/.claude",
-            "data",
-            "config",
-            "cache",
-            "tmp",
-            "run",
-            "project",
-        ] {
+        for path in ["bin", "home/.claude", "tmp", "project"] {
             std::fs::create_dir_all(root.join(path)).unwrap();
         }
         install_claude(&root.join("bin/claude"));
         let helper = std::path::PathBuf::from(
-            std::env::var_os("CAGENTS_TEST_RETAINED_ACTOR_HELPER")
+            std::env::var_os(fixture_test::MATCHED_HELPER)
                 .expect("retained automation requires the same-head cagentsd executable"),
         );
         assert!(helper.is_absolute());
-        let mut command = std::process::Command::new(std::env::current_exe().unwrap());
-        // Keep opaque delegation and the selected helper by normal inheritance;
-        // every remaining input belongs to this private fixture.
-        for (name, _) in std::env::vars_os() {
-            if name != std::ffi::OsStr::new(crate::agent_execution::AUTHORITY_ENV)
-                && name != std::ffi::OsStr::new("CAGENTS_TEST_RETAINED_ACTOR_HELPER")
-            {
-                command.env_remove(name);
-            }
-        }
-        let output = command
-            .args([
-                "--exact",
-                std::thread::current().name().unwrap(),
-                "--nocapture",
-            ])
-            .envs(crate::retained_fixture::owner_env())
+        let thread = std::thread::current();
+        let exact = thread.name().unwrap();
+        let command =
+            fixture_test::exact(CommandSpec::new(std::env::current_exe().unwrap()), exact);
+        let command = if console_cli {
+            std::fs::create_dir(root.join("console")).unwrap();
+            command.env("CAGENTS_TEST_CONSOLE_CLI", root.join("console/cagents"))
+        } else {
+            command
+        };
+        let command = fixture_test::retain_env(command, fixture_test::RETAINED_ENV);
+        let command = fixture_test::private_paths(command, root, &root.join("run"))
             .env(MODE, "fixture")
             .env(
                 SCOPE,
@@ -65,25 +60,15 @@ pub(super) fn isolated_retained() -> bool {
             )
             .env("CAGENTS_RETAINED_ACTOR_FIXTURE", "1")
             .env("CAGENTS_EXECUTION_FIXTURE", root)
-            .env("HOME", root.join("home"))
             .env("CLAUDE_CONFIG_DIR", root.join("home/.claude"))
-            .env("XDG_DATA_HOME", root.join("data"))
-            .env("XDG_CONFIG_HOME", root.join("config"))
-            .env("XDG_CACHE_HOME", root.join("cache"))
             .env("TMPDIR", root.join("tmp"))
-            .env("XDG_RUNTIME_DIR", root.join("run"))
             .env(
                 "PATH",
                 format!("{}:/usr/bin:/bin", root.join("bin").display()),
             )
-            .output()
-            .unwrap();
-        assert!(
-            output.status.success(),
-            "isolated retained automation failed:\n{}\n{}",
-            String::from_utf8_lossy(&output.stdout),
-            String::from_utf8_lossy(&output.stderr),
-        );
+            .timeout(Duration::from_secs(120));
+        fixture_test::run_logged(&command, root, "test.stdout", "test.stderr")
+            .assert_passed(&command);
         return true;
     }
 

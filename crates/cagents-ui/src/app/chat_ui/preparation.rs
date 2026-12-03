@@ -703,12 +703,28 @@ impl State {
         self.deferred = None;
         self.last_deferred = false;
     }
+    #[cfg(test)]
     pub(super) fn context(
         &mut self,
         target: Target,
         session: Option<&str>,
         selected: Option<&str>,
         items: &[Arc<chat::Item>],
+    ) -> bool {
+        self.sync_context(
+            target,
+            session,
+            selected,
+            items.iter().map(|item| item.id.as_str()).collect(),
+        )
+    }
+
+    pub(super) fn sync_context(
+        &mut self,
+        target: Target,
+        session: Option<&str>,
+        selected: Option<&str>,
+        ids: HashSet<&str>,
     ) -> bool {
         let context = (
             target,
@@ -729,7 +745,6 @@ impl State {
             }
             self.context = Some(context);
         }
-        let ids: HashSet<_> = items.iter().map(|item| item.id.as_str()).collect();
         self.entries.retain(|id, entry| {
             let retain = ids.contains(id.as_str());
             if !retain {
@@ -844,7 +859,7 @@ impl State {
         theme: crate::settings::EditorSyntaxTheme,
         append: impl Fn(&Arc<chat::Item>, &Arc<chat::Item>) -> bool,
     ) -> bool {
-        self.stage_reusing(item, growing, theme, append, HashMap::new)
+        self.stage_reusing((&item.id, item), growing, theme, append, HashMap::new)
     }
 
     /// `append` is proof from the immutable source publication, not a tail
@@ -852,7 +867,7 @@ impl State {
     /// new lineage and cancels both queued and currently parsing old input.
     pub(super) fn stage_reusing(
         &mut self,
-        item: &Arc<chat::Item>,
+        (key, item): (&str, &Arc<chat::Item>),
         growing: bool,
         theme: crate::settings::EditorSyntaxTheme,
         append: impl Fn(&Arc<chat::Item>, &Arc<chat::Item>) -> bool,
@@ -864,21 +879,21 @@ impl State {
         };
         if self
             .errors
-            .get(&item.id)
+            .get(key)
             .is_some_and(|(old, _)| old.as_ptr() == Arc::as_ptr(item))
         {
             return false;
         }
-        self.errors.remove(&item.id);
+        self.errors.remove(key);
         if bytes > QUEUED_BYTES
             || (bytes > SOURCE_BYTES && CachedItem::prose(&item.content).is_some())
         {
-            if let Some(entry) = self.entries.get(&item.id) {
+            if let Some(entry) = self.entries.get(key) {
                 entry.shared.cancel();
             }
-            self.remove(&item.id);
+            self.remove(key);
             self.errors.insert(
-                item.id.clone(),
+                key.to_owned(),
                 (
                     Arc::downgrade(item),
                     "This message is too large to display.".into(),
@@ -886,7 +901,7 @@ impl State {
             );
             return true;
         }
-        if let Some(entry) = self.entries.get_mut(&item.id) {
+        if let Some(entry) = self.entries.get_mut(key) {
             let mut latest = entry
                 .shared
                 .latest
@@ -924,7 +939,7 @@ impl State {
             }
             entry.shared.cancel();
         }
-        self.remove(&item.id);
+        self.remove(key);
         let lease = Arc::new(Lease::default());
         if self
             .entries
@@ -939,7 +954,7 @@ impl State {
             return true;
         }
         self.entries.insert(
-            item.id.clone(),
+            key.to_owned(),
             Entry {
                 run: next_attempt(),
                 running: true,
@@ -1317,7 +1332,10 @@ impl Prepared {
         }
         // Move the old owned parser containers out before replacing them:
         // their destructors may visit thousands of blocks and free code.
-        cached.document = Some(prose_document::Document::new(self.document));
+        cached.document = Some(prose_document::Document::new(
+            self.document,
+            retire_document,
+        ));
         cached.reasoning = self.reasoning;
         cached.literal = self.literal.map(literal_content::Prepared::install);
         drop(previous_literal);
@@ -1871,11 +1889,11 @@ impl Pool {
     /// Two parsers. Ranking, not parallelism, is what shows the reader's rows
     /// sooner: more parsers only finish off-screen history sooner, while each
     /// holds its message's working set and installs more outputs before one
-    /// frame (`frame_cost::a_cold_open_parses_what_is_read_first`).
+    /// frame (`frame_cost::measurements::a_cold_open_parses_what_is_read_first`).
     const PARSERS: usize = 2;
 
     fn sized() -> Self {
-        #[cfg(test)]
+        #[cfg(all(test, feature = "measurements"))]
         if let Some((capacity, ranked)) = POLICY.get() {
             return Self {
                 ranked,
@@ -2055,7 +2073,7 @@ impl Pool {
         })
     }
 }
-#[cfg(test)]
+#[cfg(all(test, feature = "measurements"))]
 thread_local! {
     /// The parser count and whether ranks apply, for pools this thread
     /// creates from now on; measurements compare policies on fresh threads.
@@ -2332,7 +2350,7 @@ pub(super) fn drain_fixture_within(runtime: &mut Runtime, limit: usize) {
 /// list them. Results are installed on this thread in UI updates: each takes
 /// every result that arrived since the last, then `frame` draws, as the
 /// event loop handles all queued messages before a redraw.
-#[cfg(test)]
+#[cfg(all(test, feature = "measurements"))]
 pub(super) fn drain_concurrently<T>(
     owner: &mut T,
     runtime: impl Fn(&mut T) -> &mut Runtime,
@@ -2396,13 +2414,13 @@ pub(super) fn drain_concurrently<T>(
 
 /// What [`drain_concurrently`] saw: when each output was installed, and each
 /// UI update that installed some.
-#[cfg(test)]
+#[cfg(all(test, feature = "measurements"))]
 #[derive(Default)]
 pub(super) struct Drained {
     pub(super) installed: Vec<(String, std::time::Duration)>,
     pub(super) updates: Vec<Update>,
 }
-#[cfg(test)]
+#[cfg(all(test, feature = "measurements"))]
 pub(super) struct Update {
     pub(super) outputs: usize,
     pub(super) installing: std::time::Duration,
@@ -2442,10 +2460,19 @@ fn parse_publication(
         }
         parsed.markdown.set_labels(labels.clone());
     }
+    // A message that goes on to name another repository can change what an
+    // earlier `#N` in it means.
+    if parsed.markdown.rescope(body, growing) {
+        let scope = parsed.markdown.scope().clone();
+        *parsed = Parsed::default();
+        parsed.markdown.set_labels(labels.clone());
+        parsed.markdown.set_scope(scope);
+    }
     match parsed.source.advance_append(body, growing) {
         markdown_source::Step::Append(text) => parsed.markdown.push_str(&text),
         markdown_source::Step::Restart(text) => {
-            parsed.markdown = markdown::Content::parse_labelled(&text, labels.clone());
+            let scope = parsed.markdown.scope().clone();
+            parsed.markdown = markdown::Content::parse_scoped(&text, labels.clone(), scope);
         }
     }
     if cancelled.load(Ordering::Relaxed) {

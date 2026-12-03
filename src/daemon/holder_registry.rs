@@ -15,7 +15,7 @@ use crate::model::{BootId, TerminalId};
 #[cfg(feature = "host")]
 mod connection;
 #[cfg(feature = "host")]
-pub(crate) use connection::connect_until;
+pub use connection::connect_until;
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub enum Kind {
@@ -84,7 +84,7 @@ impl Process {
     /// [`Self::is_current`] still counts. A process that cannot be inspected
     /// counts as exited.
     #[cfg(all(feature = "host", target_os = "linux"))]
-    pub(crate) fn exited(&self) -> bool {
+    pub fn exited(&self) -> bool {
         let Ok(stat) = fs::read(format!("/proc/{}/stat", self.pid)) else {
             return true;
         };
@@ -101,7 +101,7 @@ impl Process {
     /// As on Linux. A pin refuses a process that has already exited, a zombie
     /// included, and the start ticks tell a later process holding the pid.
     #[cfg(all(feature = "host", target_os = "macos"))]
-    pub(crate) fn exited(&self) -> bool {
+    pub fn exited(&self) -> bool {
         u32::try_from(self.pid)
             .ok()
             .and_then(|pid| crate::pinned_process::PinnedProcess::open(pid).ok())
@@ -271,7 +271,7 @@ impl OriginalRole {
         }))
     }
 
-    pub(crate) fn matches(&self, record: &Record, proof: &crate::model::HostSessionProof) -> bool {
+    pub fn matches(&self, record: &Record, proof: &crate::model::HostSessionProof) -> bool {
         self.application == crate::instance::APPLICATION_ID && self.matches_original(record, proof)
     }
 
@@ -311,12 +311,12 @@ pub fn bind(path: &Path) -> io::Result<std::os::unix::net::UnixListener> {
 }
 
 #[cfg(feature = "host")]
-pub(crate) fn connect(path: &Path) -> io::Result<std::os::unix::net::UnixStream> {
+pub fn connect(path: &Path) -> io::Result<std::os::unix::net::UnixStream> {
     with_socket_address(path, crate::descriptor::connect)
 }
 
 impl Record {
-    pub(crate) fn is_outdated(&self) -> bool {
+    pub fn is_outdated(&self) -> bool {
         self.build.as_ref().is_none_or(|build| {
             build.version != crate::version()
                 || (self.kind == Kind::Native
@@ -329,7 +329,7 @@ impl Record {
 
     /// A diagnostic snapshot, never process-control authority. Verify the
     /// holder's start identity both before and after scanning its direct children.
-    pub(crate) fn zombie_children(&self) -> io::Result<usize> {
+    pub fn zombie_children(&self) -> io::Result<usize> {
         if !self.holder.is_current() {
             return Err(io::Error::other("holder process identity changed"));
         }
@@ -507,7 +507,15 @@ fn read_checked(
 /// It never grants adoption authority or turns unsafe evidence into absence.
 #[cfg(feature = "host")]
 pub fn retirement_pending(expected: &Record) -> io::Result<bool> {
-    let path = expected.path(&directory(expected.kind).map_err(io::Error::other)?);
+    retirement_pending_in(
+        &directory(expected.kind).map_err(io::Error::other)?,
+        expected,
+    )
+}
+
+#[cfg(feature = "host")]
+pub fn retirement_pending_in(directory: &Path, expected: &Record) -> io::Result<bool> {
+    let path = expected.path(directory);
     let file = match OpenOptions::new()
         .read(true)
         .custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK | libc::O_CLOEXEC)
@@ -573,10 +581,64 @@ fn evidence_inner(socket: &Path, kind: Kind, recovery: bool) -> Result<Option<Re
 /// never creates directories, removes stale files, or contacts a helper.
 pub(crate) fn observed(kind: Kind) -> io::Result<Vec<Record>> {
     let directory = directory(kind).map_err(io::Error::other)?;
-    crate::secure_file::reject_symlink_components(&directory)?;
-    let metadata = match fs::symlink_metadata(&directory) {
+    let Some(entries) = observed_directory(&directory)? else {
+        return Ok(Vec::new());
+    };
+    let boot = crate::daemon::read_boot_id()?;
+    observe_records(&directory, entries, kind, &boot, |record| {
+        record.supported_version()
+            && record.application == crate::instance::APPLICATION_ID
+            && record.holder.is_current()
+    })
+}
+
+/// Same-boot account owners, including surviving work whose holder is gone.
+#[cfg(feature = "host")]
+pub fn observe_account_owners(kind: Kind, boot: &BootId) -> io::Result<Vec<Record>> {
+    let directory = directory(kind).map_err(io::Error::other)?;
+    let Some(entries) = observed_directory(&directory)? else {
+        return Ok(Vec::new());
+    };
+    observe_records(&directory, entries, kind, boot, |record| {
+        (record.application == crate::instance::APPLICATION_ID
+            || recovery_role(&record.application))
+            && (record.holder.is_current()
+                || record.root.is_current()
+                || !ended_with_holder(record))
+    })
+}
+
+/// Same-boot holder evidence for selecting a carried-terminal update. A
+/// native provider can still own work after its holder dies on Darwin, so
+/// include those records when deciding whether this is a terminal-only batch.
+#[cfg(all(feature = "host", target_os = "macos"))]
+pub fn observe_update_roster(kind: Kind, boot: &BootId) -> io::Result<Vec<Record>> {
+    let directory = directory(kind).map_err(io::Error::other)?;
+    let Some(entries) = observed_directory(&directory)? else {
+        return Ok(Vec::new());
+    };
+    observe_update_records(&directory, entries, kind, boot)
+}
+
+#[cfg(all(feature = "host", any(test, target_os = "macos")))]
+fn observe_update_records(
+    directory: &Path,
+    entries: fs::ReadDir,
+    kind: Kind,
+    boot: &BootId,
+) -> io::Result<Vec<Record>> {
+    observe_records(directory, entries, kind, boot, |record| {
+        (record.application == crate::instance::APPLICATION_ID
+            || recovery_role(&record.application))
+            && (kind == Kind::Native || record.holder.is_current() || record.root.is_current())
+    })
+}
+
+fn observed_directory(directory: &Path) -> io::Result<Option<fs::ReadDir>> {
+    crate::secure_file::reject_symlink_components(directory)?;
+    let metadata = match fs::symlink_metadata(directory) {
         Ok(metadata) => metadata,
-        Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(Vec::new()),
+        Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(None),
         Err(error) => return Err(error),
     };
     if !metadata.is_dir()
@@ -588,23 +650,45 @@ pub(crate) fn observed(kind: Kind) -> io::Result<Vec<Record>> {
             "unsafe holder directory",
         ));
     }
-    let boot = crate::daemon::read_boot_id()?;
+    fs::read_dir(directory).map(Some)
+}
+
+const MAX_DISCOVERY_RECORDS: usize = 8192;
+
+/// A filename for discovery or absence observation. Even an unreadable
+/// record counts as a candidate until its contents can be checked.
+pub fn is_discovery_record(name: &std::ffi::OsStr) -> bool {
+    Path::new(name).extension().is_some_and(|ext| ext == "json")
+}
+
+/// Only discovery records count toward the inventory scan limit. Sockets,
+/// retained close receipts and temporary files may share this directory.
+fn discovery_paths(entries: fs::ReadDir) -> impl Iterator<Item = io::Result<PathBuf>> {
+    entries.filter_map(|entry| match entry {
+        Ok(entry) if is_discovery_record(&entry.file_name()) => Some(Ok(entry.path())),
+        Ok(_) => None,
+        Err(error) => Some(Err(error)),
+    })
+}
+
+fn observe_records(
+    directory: &Path,
+    entries: fs::ReadDir,
+    kind: Kind,
+    boot: &BootId,
+    admits: impl Fn(&Record) -> bool,
+) -> io::Result<Vec<Record>> {
     let mut records = Vec::new();
-    for (index, entry) in fs::read_dir(&directory)?.enumerate() {
-        if index >= 8192 {
+    for (index, path) in discovery_paths(entries).enumerate() {
+        if index >= MAX_DISCOVERY_RECORDS {
             return Err(io::Error::other("holder discovery limit exceeded"));
         }
-        let path = entry?.path();
-        if path.extension().is_none_or(|extension| extension != "json") {
-            continue;
-        }
+        let path = path?;
         let record = read(&path)?;
         if record.kind == kind
-            && record.supported_version()
-            && record.application == crate::instance::APPLICATION_ID
-            && record.boot == boot
-            && record.path(&directory) == path
-            && record.holder.is_current()
+            && &record.boot == boot
+            && record.path(directory) == path
+            && admits(&record)
         {
             records.push(record);
         }
@@ -618,14 +702,14 @@ pub(crate) fn observed(kind: Kind) -> io::Result<Vec<Record>> {
 /// this record is the only evidence of one. Any live record counts: a holder of
 /// another version, application or kind can't be adopted, but it is still alive.
 /// A record that can't be read is an error, not an absence.
-#[cfg(feature = "ui")]
+#[cfg(any(feature = "ui", feature = "host"))]
 pub fn holding_process(terminal: TerminalId, kind: Kind) -> io::Result<Option<i32>> {
     let directory = directory(kind).map_err(io::Error::other)?;
     crate::secure_file::reject_symlink_components(&directory)?;
     holding_process_in(&directory, terminal)
 }
 
-#[cfg(feature = "ui")]
+#[cfg(any(feature = "ui", feature = "host"))]
 fn holding_process_in(directory: &Path, terminal: TerminalId) -> io::Result<Option<i32>> {
     match read(&socket(directory, terminal).with_extension("json")) {
         Ok(record) => Ok([record.holder, record.root]
@@ -677,18 +761,13 @@ fn discover_inner(
     recovery: bool,
 ) -> Result<Vec<Record>, String> {
     crate::secure_file::prepare_private_directory(directory).map_err(|error| error.to_string())?;
+    let entries = fs::read_dir(directory).map_err(|error| error.to_string())?;
     let mut records = Vec::new();
-    for (index, entry) in fs::read_dir(directory)
-        .map_err(|error| error.to_string())?
-        .enumerate()
-    {
-        if index >= 8192 {
+    for (index, path) in discovery_paths(entries).enumerate() {
+        if index >= MAX_DISCOVERY_RECORDS {
             return Err("holder directory exceeds discovery limit".into());
         }
-        let path = entry.map_err(|error| error.to_string())?.path();
-        if path.extension().is_none_or(|extension| extension != "json") {
-            continue;
-        }
+        let path = path.map_err(|error| error.to_string())?;
         let record = match read(&path) {
             Ok(record) => record,
             Err(error) => {
@@ -726,6 +805,91 @@ fn discover_inner(
 mod tests {
     use super::*;
     use std::os::unix::fs::PermissionsExt;
+
+    #[test]
+    fn retained_close_receipts_do_not_spend_the_discovery_budget() {
+        let root = crate::test_fixture::tempdir_with_prefix("holder-census-").unwrap();
+        let directory = root.path().join("holders");
+        crate::secure_file::prepare_private_directory(&directory).unwrap();
+        let live = Record {
+            build: Some(BuildIdentity::current(Kind::Native)),
+            kind: Kind::Native,
+            ..record()
+        };
+        live.create(&directory).unwrap();
+        for index in 0..MAX_DISCOVERY_RECORDS {
+            fs::File::create(directory.join(format!("old-{index}.closed"))).unwrap();
+        }
+
+        let observed = observe_records(
+            &directory,
+            observed_directory(&directory).unwrap().unwrap(),
+            Kind::Native,
+            &live.boot,
+            |_| true,
+        )
+        .unwrap();
+        assert_eq!(observed.as_slice(), std::slice::from_ref(&live));
+        #[cfg(feature = "host")]
+        assert_eq!(
+            discover(&directory, &live.boot, Kind::Native).unwrap(),
+            [live]
+        );
+        assert_eq!(
+            fs::read_dir(directory).unwrap().count(),
+            MAX_DISCOVERY_RECORDS + 1
+        );
+    }
+
+    #[cfg(feature = "host")]
+    #[test]
+    fn update_observation_preserves_absent_directories_and_stale_records() {
+        let root = tempfile::tempdir_in("/var/tmp").unwrap();
+        let directory = root.path().join("holders");
+        assert!(observed_directory(&directory).unwrap().is_none());
+        assert!(!directory.exists());
+
+        crate::secure_file::prepare_private_directory(&directory).unwrap();
+        let mut terminal = record();
+        terminal.holder.start += 1;
+        terminal.root.start += 1;
+        terminal.create(&directory).unwrap();
+        let terminal_path = terminal.path(&directory);
+        let terminal_bytes = fs::read(&terminal_path).unwrap();
+
+        let mut native = terminal.clone();
+        native.kind = Kind::Native;
+        native.terminal = TerminalId::new();
+        native.create(&directory).unwrap();
+        let native_path = native.path(&directory);
+        let native_bytes = fs::read(&native_path).unwrap();
+
+        let terminals = observe_update_records(
+            &directory,
+            observed_directory(&directory).unwrap().unwrap(),
+            Kind::Terminal,
+            &terminal.boot,
+        )
+        .unwrap();
+        assert!(terminals.is_empty());
+        let native_records = observe_update_records(
+            &directory,
+            observed_directory(&directory).unwrap().unwrap(),
+            Kind::Native,
+            &native.boot,
+        )
+        .unwrap();
+        assert_eq!(native_records, [native]);
+        assert_eq!(fs::read(&terminal_path).unwrap(), terminal_bytes);
+        assert_eq!(fs::read(&native_path).unwrap(), native_bytes);
+
+        fs::set_permissions(&directory, fs::Permissions::from_mode(0o750)).unwrap();
+        assert!(observed_directory(&directory).is_err());
+        assert_eq!(
+            fs::metadata(&directory).unwrap().permissions().mode() & 0o777,
+            0o750
+        );
+    }
 
     /// Linux only: Darwin has no stat file to hold open across the reap.
     #[cfg(target_os = "linux")]

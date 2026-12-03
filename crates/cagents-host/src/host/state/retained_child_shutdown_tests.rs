@@ -206,6 +206,10 @@ fn refuse_all(host: &SharedHost, capability: &ShutdownCapability) {
     let before = state_stamp(host);
     let operations = [
         ClientRequest::Shutdown,
+        // Preparing the update it reviews would refuse, after interrupting.
+        ClientRequest::UpgradeImpact {
+            policy: crate::update::impact::Policy::Interrupt,
+        },
         ClientRequest::ShutdownV1 {
             version: SHUTDOWN_VERSION,
             operation: ShutdownOperation::Preflight,

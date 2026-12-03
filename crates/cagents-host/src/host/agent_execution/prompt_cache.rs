@@ -14,7 +14,7 @@ use crate::agent_execution::directory::{PromptCache, SessionAccount, TtlBasis};
 use crate::chat::prompt_cache::{Activity, Observation};
 use serde::{Deserialize, Serialize};
 use std::{
-    io::{Read, Write},
+    io::{self, Read, Write},
     os::unix::fs::OpenOptionsExt,
     path::{Path, PathBuf},
     sync::Mutex,
@@ -97,10 +97,85 @@ struct Account {
 
 #[derive(Default)]
 struct Accounts {
-    /// Absent until first read from the file.
-    accounts: Option<Vec<Account>>,
+    accounts: Vec<Account>,
+    /// Until the first successful read, these observations are provisional.
+    loaded: bool,
     /// Something was learned that the file doesn't hold yet.
     unsaved: bool,
+}
+
+impl Accounts {
+    fn load(&mut self, path: Option<&Path>) -> io::Result<()> {
+        if self.loaded {
+            return Ok(());
+        }
+        let document = path.map(read_document).transpose()?.flatten();
+        let saved = document.map_or_else(Vec::new, |document| document.accounts);
+        let pending = std::mem::replace(&mut self.accounts, saved);
+        self.loaded = true;
+        self.unsaved = false;
+        for account in pending {
+            self.record(&account.provider, &account.account, account.observations);
+        }
+        // Match pending observations against the full saved history before
+        // evicting accounts, so an old replay cannot make an account new.
+        self.trim_accounts();
+        Ok(())
+    }
+
+    fn trim_accounts(&mut self) {
+        // Until we can compare against the saved document, up to ACCOUNTS
+        // provisional entries may turn out to be replays that teach nothing.
+        let limit = if self.loaded { ACCOUNTS } else { 2 * ACCOUNTS };
+        let excess = self.accounts.len().saturating_sub(limit);
+        self.accounts.drain(..excess);
+    }
+
+    fn record(
+        &mut self,
+        provider: &str,
+        account: &AccountId,
+        observations: Vec<Observation>,
+    ) -> &[Observation] {
+        let accounts = &mut self.accounts;
+        let index = accounts
+            .iter()
+            .position(|known| known.provider == provider && &known.account == account);
+        let mut known = match index {
+            Some(index) => accounts.remove(index),
+            None => Account {
+                provider: provider.to_owned(),
+                account: account.clone(),
+                observations: Vec::new(),
+            },
+        };
+        let before = known.observations.clone();
+        known.observations.extend(
+            observations
+                .into_iter()
+                .filter(|observation| !before.contains(observation)),
+        );
+        known.observations.sort_by_key(|observation| observation.at);
+        let excess = known.observations.len().saturating_sub(KEPT);
+        known.observations.drain(..excess);
+        // An observation already dropped as old comes back with every listing
+        // while its conversation runs; it teaches nothing.
+        let learned = known.observations != before;
+        self.unsaved |= learned;
+        match index {
+            Some(index) if !learned => {
+                accounts.insert(index, known);
+                &accounts[index].observations
+            }
+            None if known.observations.is_empty() => &[],
+            _ => {
+                // Most recently observed last, so the oldest is dropped first.
+                let index = accounts.len();
+                accounts.push(known);
+                &accounts[index].observations
+            }
+        }
+    }
 }
 
 /// Every account's observations, and where they are kept.
@@ -168,53 +243,11 @@ impl Calibration {
         account: &SessionAccount,
         observations: Vec<Observation>,
     ) -> Option<(u64, TtlBasis)> {
-        let name = provider.executable();
-        let id = account.id.clone();
         let mut state = self.accounts.lock().unwrap_or_else(|p| p.into_inner());
-        let Accounts { accounts, unsaved } = &mut *state;
-        let accounts = accounts.get_or_insert_with(|| {
-            self.path
-                .as_deref()
-                .and_then(read_document)
-                .map(|document| document.accounts)
-                .unwrap_or_default()
-        });
-        let index = accounts
-            .iter()
-            .position(|known| known.provider == name && known.account == id);
-        let mut known = match index {
-            Some(index) => accounts.remove(index),
-            None => Account {
-                provider: name.to_owned(),
-                account: id,
-                observations: Vec::new(),
-            },
-        };
-        let before = known.observations.clone();
-        known.observations.extend(
-            observations
-                .into_iter()
-                .filter(|observation| !before.contains(observation)),
-        );
-        known.observations.sort_by_key(|observation| observation.at);
-        let excess = known.observations.len().saturating_sub(KEPT);
-        known.observations.drain(..excess);
-        // An observation already dropped as old comes back with every listing
-        // while its conversation runs; it teaches nothing.
-        let learned = known.observations != before;
-        let estimated = estimate(assumed_ttl(provider), &known.observations);
-        match index {
-            // Most recently observed last, so the oldest is dropped first.
-            Some(_) if learned => accounts.push(known),
-            Some(index) => accounts.insert(index, known),
-            None if known.observations.is_empty() => {}
-            None => {
-                let excess = (accounts.len() + 1).saturating_sub(ACCOUNTS);
-                accounts.drain(..excess);
-                accounts.push(known);
-            }
-        }
-        *unsaved |= learned;
+        let _ = state.load(self.path.as_deref());
+        let observations = state.record(provider.executable(), &account.id, observations);
+        let estimated = estimate(assumed_ttl(provider), observations);
+        state.trim_accounts();
         estimated
     }
 
@@ -226,12 +259,19 @@ impl Calibration {
         let _saving = self.saving.lock().unwrap_or_else(|p| p.into_inner());
         let document = {
             let mut state = self.accounts.lock().unwrap_or_else(|p| p.into_inner());
+            if !state.unsaved {
+                return;
+            }
+            if let Err(error) = state.load(Some(path)) {
+                tracing::warn!(%error, "prompt cache observations could not be loaded before saving");
+                return;
+            }
             if !std::mem::take(&mut state.unsaved) {
                 return;
             }
             Document {
                 version: VERSION,
-                accounts: state.accounts.clone().unwrap_or_default(),
+                accounts: state.accounts.clone(),
             }
         };
         if let Err(error) = write_document(path, &document) {
@@ -245,20 +285,34 @@ impl Calibration {
     }
 }
 
-fn read_document(path: &Path) -> Option<Document> {
-    let file = std::fs::OpenOptions::new()
+fn read_document(path: &Path) -> io::Result<Option<Document>> {
+    let file = match std::fs::OpenOptions::new()
         .read(true)
         .custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK | libc::O_CLOEXEC)
         .open(path)
-        .ok()?;
-    let metadata = file.metadata().ok()?;
-    if !metadata.is_file() || metadata.len() > MAX_BYTES {
-        return None;
+    {
+        Ok(file) => file,
+        Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(None),
+        Err(error) => return Err(error),
+    };
+    let metadata = file.metadata()?;
+    if !metadata.is_file() {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidData,
+            "the calibration path is not a regular file",
+        ));
+    }
+    if metadata.len() > MAX_BYTES {
+        return Ok(None);
     }
     let mut bytes = Vec::with_capacity(metadata.len() as usize);
-    file.take(MAX_BYTES).read_to_end(&mut bytes).ok()?;
-    let document: Document = serde_json::from_slice(&bytes).ok()?;
-    (document.version == VERSION).then_some(document)
+    file.take(MAX_BYTES + 1).read_to_end(&mut bytes)?;
+    if bytes.len() as u64 > MAX_BYTES {
+        return Ok(None);
+    }
+    Ok(serde_json::from_slice::<Document>(&bytes)
+        .ok()
+        .filter(|document| document.version == VERSION))
 }
 
 fn write_document(path: &Path, document: &Document) -> std::io::Result<()> {
@@ -414,6 +468,87 @@ mod tests {
     }
 
     #[test]
+    fn a_failed_first_read_does_not_replace_recovered_observations() {
+        let directory = tempfile::tempdir().unwrap();
+        let path = directory.path().join(FILE_NAME);
+        let backup = directory.path().join("saved.json");
+        let account = account();
+        let old = observation(100, 9, true);
+        let new = observation(200, 12, true);
+        let saved = Calibration::kept_at(Some(backup.clone()));
+        saved.estimate(Provider::Codex, Some(&account), requested(vec![old]), 0);
+        saved.save();
+
+        std::fs::create_dir(&path).unwrap();
+        let calibration = Calibration::kept_at(Some(path.clone()));
+        calibration.estimate(Provider::Codex, Some(&account), requested(vec![new]), 0);
+        calibration.save();
+
+        std::fs::remove_dir(&path).unwrap();
+        std::fs::rename(backup, &path).unwrap();
+        calibration.save();
+
+        let document = read_document(&path).unwrap().unwrap();
+        assert_eq!(document.accounts[0].observations, [old, new]);
+    }
+
+    #[test]
+    fn replays_from_every_saved_account_do_not_evict_a_new_observation() {
+        let directory = tempfile::tempdir().unwrap();
+        let path = directory.path().join(FILE_NAME);
+        let old = observation(100, 9, true);
+        let replayed = observation(200, 12, true);
+        let saved = Document {
+            version: VERSION,
+            accounts: (0..ACCOUNTS)
+                .map(|index| Account {
+                    provider: "codex".into(),
+                    account: format!("codex/{}", uuid::Uuid::from_u128(index as u128))
+                        .parse()
+                        .unwrap(),
+                    observations: vec![old, replayed],
+                })
+                .collect(),
+        };
+        std::fs::create_dir(&path).unwrap();
+        let calibration = Calibration::kept_at(Some(path.clone()));
+        let newcomer = account();
+        let new_observation = observation(300, 15, true);
+        calibration.estimate(
+            Provider::Codex,
+            Some(&newcomer),
+            requested(vec![new_observation]),
+            0,
+        );
+        for saved_account in &saved.accounts {
+            let replay_account = SessionAccount {
+                id: saved_account.account.clone(),
+                ..account()
+            };
+            calibration.estimate(
+                Provider::Codex,
+                Some(&replay_account),
+                requested(vec![replayed]),
+                0,
+            );
+        }
+
+        std::fs::remove_dir(&path).unwrap();
+        write_document(&path, &saved).unwrap();
+        calibration.save();
+
+        let recovered = read_document(&path).unwrap().unwrap();
+        let mut expected = saved.accounts;
+        expected.remove(0);
+        expected.push(Account {
+            provider: "codex".into(),
+            account: newcomer.id,
+            observations: vec![new_observation],
+        });
+        assert_eq!(recovered.accounts, expected);
+    }
+
+    #[test]
     fn observations_are_collected_once_and_kept_across_restarts() {
         let directory = tempfile::tempdir().unwrap();
         let path = directory.path().join("cache").join(FILE_NAME);
@@ -444,7 +579,7 @@ mod tests {
             )
             .unwrap();
         assert_eq!(estimated.ttl_ms, 12 * MINUTE_MS);
-        let saved = read_document(&path).unwrap();
+        let saved = read_document(&path).unwrap().unwrap();
         assert_eq!(saved.accounts.len(), 1);
         assert_eq!(saved.accounts[0].observations.len(), 2);
     }

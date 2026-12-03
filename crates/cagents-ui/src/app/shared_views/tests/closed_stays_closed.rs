@@ -7,6 +7,90 @@ use crate::app::workspace_model_sync::ModelUpdate;
 
 const WAIT: Duration = Duration::from_secs(5);
 
+#[test]
+fn a_legacy_seed_closes_the_explicit_tombstone_and_keeps_the_snapshot_omission() {
+    use crate::model::Tombstone;
+    use cagents_window_store::{SnapshotBase, StateStore};
+
+    let (mut app, channel, _, omitted) = fixture();
+    let mut closed = omitted.clone();
+    closed.id = CardId::new();
+    let CardKind::Browser(browser) = &mut closed.kind else {
+        unreachable!("the fixture supplies a browser pane");
+    };
+    browser.id = BrowserId::new();
+
+    let directory = tempfile::tempdir().unwrap();
+    let store = StateStore::open(
+        directory.path().join("state.sqlite3"),
+        crate::model::BootId::new("seed-omission"),
+    )
+    .unwrap();
+    let mut state = app.durable.as_ref().clone();
+    for pane in [&omitted, &closed] {
+        state.cards.push(CardState {
+            id: pane.id,
+            generation: 0,
+            title: pane.title.clone(),
+            width_fraction: pane.width_fraction,
+            existence: Existence::Open,
+            kind: pane.kind.clone(),
+        });
+    }
+    let commit = store
+        .save_workspace(
+            &state,
+            SnapshotBase {
+                workspace: 0,
+                cards: &BTreeMap::new(),
+            },
+        )
+        .unwrap();
+    state.cards.retain(|card| card.id != omitted.id);
+    state.cards[0].existence = Existence::Closed {
+        tombstone: Tombstone {
+            operation_id: None,
+            closed_at_unix_ms: 1,
+            reason: Some("closed by user".into()),
+        },
+    };
+    store
+        .save_workspace(
+            &state,
+            SnapshotBase {
+                workspace: commit.generation,
+                cards: &commit.card_generations,
+            },
+        )
+        .unwrap();
+    app.durable = Arc::new(store.load_workspace(state.id, None).unwrap().unwrap());
+    assert!(app.durable.cards.iter().all(|card| {
+        matches!(&card.existence, Existence::Closed { tombstone } if tombstone.operation_id.is_none())
+    }));
+    assert_eq!(app.durable.cards.len(), 2);
+
+    let scope = Scope::Channel(channel);
+    let mut view = View::empty(scope.clone());
+    view.revision = 1;
+    view.panes = vec![omitted, closed.clone()];
+    app.workspace_model.views = vec![view];
+    app.shared_views.initialized.remove(&scope);
+    let (tx, rx) = test_model_channel();
+    app.workspace_model_tx = tx;
+    app.publish_view_changes();
+
+    let request = queued_seed_requests(&rx)
+        .remove(&scope)
+        .expect("the saved window publishes its first seed");
+    let ModelEdit::SeedView {
+        closed: retired, ..
+    } = request.edit
+    else {
+        unreachable!("the queued request is a seed");
+    };
+    assert_eq!(retired, [closed.id]);
+}
+
 /// Opens another chat, composes it so it is saved, and has storage refuse
 /// it: what storage holds for it is no longer the identity the window
 /// offers. A window barrier now fails; only that chat's own save is refused.
@@ -210,7 +294,10 @@ fn a_draft_closed_during_daemon_trouble_stays_closed_and_new_chats_start() {
         );
         assert_eq!(
             told,
-            vec![super::super::pane_closed_here_kept_elsewhere(Some(&shown))],
+            vec![
+                super::super::pane_closed_here_kept_elsewhere(Some(&shown)),
+                "Unsent chat work kept in this window. Use Reopen closed pane or Resume conversation to get it back.".into(),
+            ],
             "{refusal}"
         );
         app.persist();

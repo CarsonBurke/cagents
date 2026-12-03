@@ -7,26 +7,23 @@ use std::{
         unix::{ffi::OsStrExt, net::UnixStream, process::CommandExt},
     },
     path::Path,
-    process::{Command, Stdio},
+    process::{Child, Command, ExitStatus, Stdio},
     thread,
     time::{Duration, Instant},
 };
 
 mod manager;
 mod workload;
-pub(crate) use workload::ProviderScope;
+pub use workload::ProviderScope;
 
 const TIMEOUT: Duration = Duration::from_secs(2);
 const POLL: Duration = Duration::from_millis(10);
+const EARLY_MEMBERSHIP_POLL: Duration = Duration::from_millis(2);
+const EARLY_MEMBERSHIP_WINDOW: Duration = Duration::from_millis(30);
 const INVISIBLE_MANAGER: &str = "user manager peer is not visible and owned";
 
 fn cgroup(pid: u32) -> io::Result<String> {
-    let contents = fs::read_to_string(format!("/proc/{pid}/cgroup"))?;
-    contents
-        .lines()
-        .find_map(|line| line.strip_prefix("0::"))
-        .map(str::to_owned)
-        .ok_or_else(|| io::Error::other("unified cgroup membership unavailable"))
+    Procfs::open()?.cgroup(pid)
 }
 
 fn manager_runtime() -> std::path::PathBuf {
@@ -35,8 +32,12 @@ fn manager_runtime() -> std::path::PathBuf {
     std::path::PathBuf::from(format!("/run/user/{}", crate::daemon::current_uid()))
 }
 
+fn manager_socket() -> std::path::PathBuf {
+    manager_runtime().join("systemd/private")
+}
+
 pub(crate) fn manager_available() -> bool {
-    manager_runtime().join("systemd/private").exists()
+    manager_socket().exists()
 }
 
 /// Positive kernel proof about the fixed OS user manager, not its bus broker.
@@ -52,13 +53,17 @@ pub(crate) fn manager_available() -> bool {
 struct ManagerNamespace {
     _connection: UnixStream,
     peer: OwnedFd,
+    procfs: Procfs,
 }
 
 impl ManagerNamespace {
     fn connect() -> io::Result<Self> {
-        let path = manager_runtime().join("systemd/private");
-        crate::secure_file::reject_symlink_components(&path)?;
-        Self::from_connection(connect_nonblocking(&path)?, crate::daemon::current_uid())
+        Self::connect_at(&manager_socket())
+    }
+
+    fn connect_at(path: &Path) -> io::Result<Self> {
+        crate::secure_file::reject_symlink_components(path)?;
+        Self::from_connection(connect_nonblocking(path)?, crate::daemon::current_uid())
     }
 
     fn from_connection(connection: UnixStream, uid: u32) -> io::Result<Self> {
@@ -82,8 +87,17 @@ impl ManagerNamespace {
         }
         // SAFETY: getsockopt initialized the complete ucred above.
         let credentials = unsafe { credentials.assume_init() };
-        if credentials.pid <= 0 || credentials.uid != uid {
-            return Err(io::Error::other(INVISIBLE_MANAGER));
+        if credentials.pid <= 0 {
+            return Err(io::Error::new(
+                io::ErrorKind::Unsupported,
+                INVISIBLE_MANAGER,
+            ));
+        }
+        if credentials.uid != uid {
+            return Err(io::Error::new(
+                io::ErrorKind::PermissionDenied,
+                INVISIBLE_MANAGER,
+            ));
         }
         let mut descriptor = -1;
         let mut size = std::mem::size_of::<i32>() as libc::socklen_t;
@@ -111,14 +125,19 @@ impl ManagerNamespace {
         let procfs = Procfs::open()?;
         let own = procfs.read("self/status")?;
         let peer_info = procfs.read(&format!("self/fdinfo/{}", peer.as_raw_fd()))?;
-        if !same_namespace(&own, std::process::id(), &peer_info, credentials.pid)
-            || !peer_alive(&peer)
-        {
-            return Err(io::Error::other("user manager uses another PID namespace"));
+        if !peer_alive(&peer) {
+            return Err(io::Error::other("manager peer is no longer live"));
+        }
+        if !same_namespace(&own, std::process::id(), &peer_info, credentials.pid) {
+            return Err(io::Error::new(
+                io::ErrorKind::Unsupported,
+                "user manager PID namespace could not be proved",
+            ));
         }
         Ok(Self {
             _connection: connection,
             peer,
+            procfs,
         })
     }
 }
@@ -192,6 +211,14 @@ impl Procfs {
         io::Read::read_to_string(&mut file, &mut contents)?;
         Ok(contents)
     }
+
+    fn cgroup(&self, pid: u32) -> io::Result<String> {
+        self.read(&format!("{pid}/cgroup"))?
+            .lines()
+            .find_map(|line| line.strip_prefix("0::"))
+            .map(str::to_owned)
+            .ok_or_else(|| io::Error::other("unified cgroup membership unavailable"))
+    }
 }
 
 /// procfs lists NSpid from its own PID namespace down to the process's. One
@@ -264,12 +291,10 @@ fn connect_nonblocking(path: &Path) -> io::Result<UnixStream> {
     Ok(UnixStream::from(descriptor))
 }
 
-fn with_verified_manager(
+fn with_verified_manager<T>(
     proof: io::Result<ManagerNamespace>,
-    request: impl FnOnce() -> io::Result<()>,
-) -> io::Result<()> {
-    // An unproved manager receives no request. Its reason still reaches the
-    // caller, which keeps the existing launch and reports the lost isolation.
+    request: impl FnOnce(&ManagerNamespace) -> io::Result<T>,
+) -> io::Result<T> {
     let proof = proof.map_err(|error| {
         io::Error::new(error.kind(), format!("user manager proof failed: {error}"))
     })?;
@@ -283,20 +308,94 @@ fn with_verified_manager(
     // substitute a broker's credentials for the manager's, or support a
     // hostile same-UID replacement of the OS manager/service routing. Keep
     // its exact peer and namespace proof through the unchanged busctl call.
-    let result = request();
-    drop(proof);
-    result
+    request(&proof)
 }
 
-/// Failure keeps the existing launch path. No actor has started yet and no
-/// provider command, identity, environment or inherited descriptor is changed.
-pub(crate) fn enroll_current_process() -> io::Result<()> {
+/// A hosted launch for which scope membership is required. Retain the proof
+/// through enrollment so manager loss cannot turn a required launch into a
+/// fallback between the capability check and the scope request.
+pub struct HostedScope(ManagerNamespace);
+
+impl HostedScope {
+    pub fn for_launch() -> io::Result<Option<Self>> {
+        if !workload::unified_hierarchy()? {
+            return Ok(None);
+        }
+        Self::for_manager(&manager_socket())
+    }
+
+    fn for_manager(path: &Path) -> io::Result<Option<Self>> {
+        match path.symlink_metadata() {
+            Ok(_) => {}
+            Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(None),
+            Err(error) => return Err(error),
+        }
+        match ManagerNamespace::connect_at(path) {
+            Ok(manager) => Ok(Some(Self(manager))),
+            Err(error)
+                if error.kind() == io::ErrorKind::Unsupported
+                    || matches!(error.raw_os_error(), Some(libc::ENOPROTOOPT | libc::ENOSYS)) =>
+            {
+                Ok(None)
+            }
+            Err(error) => Err(error),
+        }
+    }
+
+    fn enroll(self, pid: u32, divide: bool) -> io::Result<Enrolled> {
+        with_verified_manager(Ok(self.0), |manager| {
+            enroll_proven_process(pid, divide, || manager.procfs.cgroup(pid))
+        })
+    }
+
+    /// Enroll a holder or the trusted stage of a direct provider. Splitting
+    /// the scope is for OOM isolation. It can fail as long as the process
+    /// still belongs to the confirmed session scope.
+    pub fn enroll_divided(self, pid: u32) -> io::Result<(String, Option<ProviderScope>)> {
+        let enrolled = self.enroll(pid, true)?;
+        let scope = &enrolled.membership;
+        let divided = if enrolled.delegated {
+            ProviderScope::divide(scope, pid)
+        } else {
+            ProviderScope::whole(scope).map(|whole| {
+                (
+                    whole,
+                    Some(io::Error::other("systemd did not delegate the scope")),
+                )
+            })
+        };
+        let prepared = match divided {
+            Ok((scope, unsplit)) => {
+                if let Some(error) = unsplit {
+                    tracing::warn!(%error, pid, "provider commands share its cgroup; a memory kill can end the provider with them");
+                }
+                Some(scope)
+            }
+            Err(error) => {
+                tracing::warn!(%error, pid, "cannot prepare provider OOM isolation");
+                None
+            }
+        };
+        confirm_session_scope(pid, scope)?;
+        Ok((enrolled.membership, prepared))
+    }
+}
+
+pub fn enroll_hosted_holder() -> io::Result<()> {
+    if let Some(scope) = HostedScope::for_launch()? {
+        scope.enroll(std::process::id(), false)?;
+    }
+    Ok(())
+}
+
+/// Optional isolation for the standby daemon, which launches no payload.
+pub fn enroll_current_process() -> io::Result<()> {
     if !manager_available() {
         return Ok(());
     }
     let pid = std::process::id();
-    with_verified_manager(ManagerNamespace::connect(), || {
-        enroll_proven_process(pid, false).map(drop)
+    with_verified_manager(ManagerNamespace::connect(), |manager| {
+        enroll_proven_process(pid, false, || manager.procfs.cgroup(pid)).map(drop)
     })
 }
 
@@ -311,58 +410,13 @@ struct Enrolled {
 /// the provider begins in the holder's leaf and its commands can be kept
 /// apart once it runs (see [`ProviderScope::keep_commands_apart`]). The
 /// existing launch stays when no user manager or division is available.
-pub(crate) fn enroll_dividing_holder() -> io::Result<Option<ProviderScope>> {
-    if !manager_available() {
+pub fn enroll_dividing_holder() -> io::Result<Option<ProviderScope>> {
+    let Some(scope) = HostedScope::for_launch()? else {
         return Ok(None);
-    }
-    let pid = std::process::id();
-    let mut enrolled = None;
-    with_verified_manager(ManagerNamespace::connect(), || {
-        enrolled = Some(enroll_proven_process(pid, true)?);
-        Ok(())
-    })?;
-    let enrolled = enrolled.ok_or_else(|| io::Error::other("scope membership unknown"))?;
-    // A holder has no tracing subscriber; its daemon reports shared scopes.
-    Ok(Some(if enrolled.delegated {
-        ProviderScope::divide(&enrolled.membership, pid)?.0
-    } else {
-        ProviderScope::whole(&enrolled.membership)?
-    }))
-}
-
-/// Enroll an unreaped owned provider before its first prompt is submitted,
-/// then keep the commands it starts in leaves of their own (see
-/// [`workload`]). The caller keeps the Child alive until this returns.
-///
-/// `Ok(None)` keeps the existing launch: no OS user manager. A scope that
-/// could not be split stays one leaf, and is still returned so a memory kill
-/// of the provider can be recognized. `wake` is written once whenever a
-/// command is stopped for memory.
-pub(crate) fn enroll_provider(
-    pid: u32,
-    wake: Option<UnixStream>,
-) -> io::Result<Option<ProviderScope>> {
-    if !manager_available() {
-        return Ok(None);
-    }
-    let mut enrolled = None;
-    with_verified_manager(ManagerNamespace::connect(), || {
-        enrolled = Some(enroll_proven_process(pid, true)?);
-        Ok(())
-    })?;
-    let enrolled = enrolled.ok_or_else(|| io::Error::other("scope membership unknown"))?;
-    let (scope, unsplit) = if enrolled.delegated {
-        ProviderScope::new(&enrolled.membership, pid, wake)?
-    } else {
-        (
-            ProviderScope::whole(&enrolled.membership)?,
-            Some(io::Error::other("systemd did not delegate the scope")),
-        )
     };
-    if let Some(error) = unsplit {
-        tracing::warn!(%error, pid, "provider commands share its cgroup; a memory kill can end the provider with them");
-    }
-    Ok(Some(scope))
+    scope
+        .enroll_divided(std::process::id())
+        .map(|(_, scope)| scope)
 }
 
 /// What a divided scope is requested with, most capable first. systemd
@@ -381,7 +435,11 @@ const DIVIDED_SCOPE: &[&[&str]] = &[
 /// Delegation lets the provider's owner divide the scope; systemd leaves the
 /// cgroups below a delegated unit to it. A divided scope is asked for in
 /// forms older systemd accepts too, down to the undelegated scope.
-fn enroll_proven_process(pid: u32, divide: bool) -> io::Result<Enrolled> {
+fn enroll_proven_process(
+    pid: u32,
+    divide: bool,
+    membership: impl Fn() -> io::Result<String>,
+) -> io::Result<Enrolled> {
     let requests: &[&[&str]] = if divide { DIVIDED_SCOPE } else { &[&[]] };
     first_accepted(requests, |properties| {
         let unit = format!("cagents-session-{}.scope", uuid::Uuid::new_v4());
@@ -391,13 +449,13 @@ fn enroll_proven_process(pid: u32, divide: bool) -> io::Result<Enrolled> {
             scope_request(&unit, pid, properties),
             &unit,
             TIMEOUT,
-            || cgroup(pid),
+            &membership,
         ) {
             // systemd may still run a request given up on, once the process
             // has exited or is exiting: the scope it starts holds nothing and
             // is never stopped. Settle it before the process goes on.
             Err(error) if error.kind() == io::ErrorKind::TimedOut => {
-                match manager::withdraw(&unit, || cgroup(pid)) {
+                match manager::withdraw(&unit, &membership) {
                     Ok(Some(membership)) => Ok(membership),
                     Ok(None) => Err(error),
                     Err(withdrawal) => Err(io::Error::new(
@@ -428,12 +486,9 @@ fn collect_empty_scopes_after(age: Duration) -> io::Result<usize> {
     if !manager_available() {
         return Ok(0);
     }
-    let mut stopped = 0;
-    with_verified_manager(ManagerNamespace::connect(), || {
-        stopped = manager::collect_empty_scopes(age)?;
-        Ok(())
-    })?;
-    Ok(stopped)
+    with_verified_manager(ManagerNamespace::connect(), |_| {
+        manager::collect_empty_scopes(age)
+    })
 }
 
 /// The membership from the first request systemd accepts. Only a refused
@@ -520,24 +575,40 @@ impl std::fmt::Display for Refused {
 
 impl std::error::Error for Refused {}
 
+/// Wait for the owned helper's exit notification, keeping the caller's
+/// deadline. Fall back to checking the child if its pidfd cannot be observed.
+fn wait_for_scope_call(child: &mut Child, deadline: Instant) -> io::Result<Option<ExitStatus>> {
+    if let Ok(pin) = crate::pinned_process::PinnedChild::of(child)
+        && let Ok(true) = pin
+            .process()
+            .wait_for_exit(deadline.saturating_duration_since(Instant::now()))
+    {
+        return child.wait().map(Some);
+    }
+    loop {
+        let status = child.try_wait()?;
+        let remaining = deadline.saturating_duration_since(Instant::now());
+        if status.is_some() || remaining.is_zero() {
+            return Ok(status);
+        }
+        thread::sleep(POLL.min(remaining));
+    }
+}
+
 fn enroll_with(
     mut command: Command,
     unit: &str,
     timeout: Duration,
     mut membership: impl FnMut() -> io::Result<String>,
 ) -> io::Result<String> {
-    let started = Instant::now();
+    let deadline = Instant::now() + timeout;
     // Held until this function's final wait. A retained actor's orphan sweep
     // must not consume the status this scope request is waiting for.
     let (mut child, _registration) = crate::daemon::adopted_orphans::spawn_owned(&mut command)?;
-    loop {
-        if let Some(status) = child.try_wait()? {
-            if !status.success() {
-                return Err(io::Error::other(Refused(status)));
-            }
-            break;
-        }
-        if started.elapsed() >= timeout {
+    match wait_for_scope_call(&mut child, deadline)? {
+        Some(status) if status.success() => {}
+        Some(status) => return Err(io::Error::other(Refused(status))),
+        None => {
             let _ = child.kill();
             let _ = child.wait();
             return Err(io::Error::new(
@@ -545,22 +616,30 @@ fn enroll_with(
                 "user scope request timed out",
             ));
         }
-        thread::sleep(POLL.min(timeout.saturating_sub(started.elapsed())));
     }
     // StartTransientUnit acknowledges a queued job, not completed migration.
     // Verify the exact unique unit before any provider can inherit this scope.
+    // Check more closely just after the reply, when membership usually moves.
+    let early_until = Instant::now() + EARLY_MEMBERSHIP_WINDOW;
     loop {
         let current = membership()?;
         if current.rsplit('/').next() == Some(unit) {
             return Ok(current);
         }
-        if started.elapsed() >= timeout {
+        let now = Instant::now();
+        let remaining = deadline.saturating_duration_since(now);
+        if remaining.is_zero() {
             return Err(io::Error::new(
                 io::ErrorKind::TimedOut,
                 "user scope membership was not confirmed",
             ));
         }
-        thread::sleep(POLL.min(timeout.saturating_sub(started.elapsed())));
+        let interval = if now < early_until {
+            EARLY_MEMBERSHIP_POLL
+        } else {
+            POLL
+        };
+        thread::sleep(interval.min(remaining));
     }
 }
 
@@ -580,17 +659,32 @@ fn session_scope(membership: &str) -> Option<&str> {
         .then_some(scope)
 }
 
-pub(crate) fn in_session_scope(pid: u32) -> io::Result<bool> {
+pub fn in_session_scope(pid: u32) -> io::Result<bool> {
     Ok(fs::read_to_string(format!("/proc/{pid}/cgroup"))?
         .lines()
         .filter_map(|line| line.strip_prefix("0::"))
         .any(|membership| session_scope(membership).is_some()))
 }
 
-/// Holder constructors have no tracing subscriber. Their daemon logs degraded
-/// isolation after startup ACK instead; include the actual root to detect a
-/// manager migration that completed too late for the provider fork.
-pub(crate) fn warn_if_shared(holder: u32, root: u32) {
+pub fn confirm_session_scope(pid: u32, expected: &str) -> io::Result<()> {
+    let membership = cgroup(pid).map_err(|error| {
+        io::Error::new(
+            error.kind(),
+            format!("cannot read required user scope membership: {error}"),
+        )
+    })?;
+    if session_scope(&membership) != Some(expected) {
+        return Err(io::Error::other(
+            "required user scope membership was not confirmed",
+        ));
+    }
+    Ok(())
+}
+
+/// Holder constructors have no tracing subscriber. Their daemon checks the
+/// holder and payload after startup. A retained actor can own a direct
+/// provider in a separate session scope.
+pub fn warn_if_shared(holder: u32, root: u32) {
     if !manager_available() {
         return;
     }
@@ -598,7 +692,10 @@ pub(crate) fn warn_if_shared(holder: u32, root: u32) {
         let caller = cgroup(std::process::id())?;
         let owner = cgroup(holder)?;
         let provider = cgroup(root)?;
-        Ok::<_, io::Error>(owner != caller && provider == owner && session_scope(&owner).is_some())
+        let caller = session_scope(&caller);
+        let separate =
+            |membership: &str| session_scope(membership).is_some_and(|scope| Some(scope) != caller);
+        Ok::<_, io::Error>(separate(&owner) && separate(&provider))
     })();
     if !matches!(isolated, Ok(true)) {
         tracing::warn!(
@@ -609,58 +706,76 @@ pub(crate) fn warn_if_shared(holder: u32, root: u32) {
     }
 }
 
-/// Direct providers may create bootstrap helpers before their first prompt.
-/// Moving the unreaped root fences future forks; diagnose any already-created
-/// descendants rather than migrating unowned/reusable numeric PIDs.
-pub(crate) fn warn_if_bootstrap_shared(root: u32) {
-    if !manager_available() {
-        return;
+/// Scope outcomes for tests of the owners that enroll their processes.
+#[cfg(any(test, feature = "test-support"))]
+#[doc(hidden)]
+pub mod test_support {
+    use super::*;
+
+    pub fn rejected_scope_request() -> io::Result<()> {
+        enroll_with(
+            Command::new("false"),
+            "fixture.scope",
+            Duration::from_secs(1),
+            || panic!("failed request must not verify membership"),
+        )
+        .map(drop)
     }
-    let Some(expected) = cgroup(root)
-        .ok()
-        .and_then(|membership| session_scope(&membership).map(str::to_owned))
-    else {
-        return;
-    };
-    let mut seen = std::collections::BTreeSet::from([root]);
-    let mut pending = vec![root];
-    while let Some(pid) = pending.pop() {
-        let Ok(tasks) = fs::read_dir(format!("/proc/{pid}/task")) else {
-            continue;
+
+    pub fn assert_separate(holder: u32, root: u32) {
+        if HostedScope::for_launch().unwrap().is_none() {
+            eprintln!("scope isolation unqualified: no provable Linux user scope");
+            return;
+        }
+        let owner = cgroup(holder).unwrap();
+        assert_ne!(owner, cgroup(std::process::id()).unwrap());
+        assert_eq!(owner, cgroup(root).unwrap());
+        assert!(session_scope(&owner).is_some(), "{owner}");
+    }
+
+    /// Each process `root` started has left its divided provider leaf for a
+    /// command leaf of the same scope.
+    pub fn assert_commands_apart(root: u32) {
+        let provider = cgroup(root).unwrap();
+        let Some(scope) = provider.strip_suffix("/provider") else {
+            eprintln!("command cgroups unqualified: provider scope undivided ({provider})");
+            return;
         };
-        for task in tasks.flatten() {
-            let Ok(children) = fs::read_to_string(task.path().join("children")) else {
-                continue;
-            };
-            for child in children
+        let deadline = Instant::now() + Duration::from_secs(5);
+        let children = loop {
+            let children = std::fs::read_to_string(format!("/proc/{root}/task/{root}/children"))
+                .unwrap()
                 .split_whitespace()
-                .filter_map(|pid| pid.parse::<u32>().ok())
-            {
-                if !seen.insert(child) {
-                    continue;
-                }
-                // The provider's commands move to leaves of the same scope.
-                if cgroup(child)
-                    .is_ok_and(|membership| session_scope(&membership) != Some(expected.as_str()))
+                .map(|pid| pid.parse::<u32>().unwrap())
+                .collect::<Vec<_>>();
+            if !children.is_empty() {
+                break children;
+            }
+            assert!(Instant::now() < deadline, "the provider started no command");
+            std::thread::sleep(Duration::from_millis(20));
+        };
+        for child in children {
+            loop {
+                let leaf = cgroup(child).unwrap();
+                if leaf
+                    .strip_prefix(scope)
+                    .and_then(|name| name.strip_prefix("/command-"))
+                    .is_some()
                 {
-                    tracing::warn!(
-                        root,
-                        child,
-                        "provider bootstrap descendant remains outside its session scope"
-                    );
+                    break;
                 }
-                if seen.len() >= 4096 {
-                    tracing::warn!(root, "provider startup scope census exceeded its bound");
-                    return;
-                }
-                pending.push(child);
+                assert!(
+                    Instant::now() < deadline,
+                    "command {child} stayed in {leaf}"
+                );
+                std::thread::sleep(Duration::from_millis(20));
             }
         }
     }
 }
 
 #[cfg(test)]
-pub(crate) mod tests {
+mod tests {
     use super::*;
 
     thread_local! {
@@ -690,8 +805,11 @@ pub(crate) mod tests {
                         .arg(format!("0.0{}", index % 9 + 1))
                         .spawn()
                         .unwrap();
-                    let enrolled = with_verified_manager(ManagerNamespace::connect(), || {
-                        enroll_proven_process(child.id(), false).map(drop)
+                    let enrolled = with_verified_manager(ManagerNamespace::connect(), |manager| {
+                        enroll_proven_process(child.id(), false, || {
+                            manager.procfs.cgroup(child.id())
+                        })
+                        .map(drop)
                     });
                     // Reaped late, as a busy parent would.
                     thread::sleep(Duration::from_secs(3));
@@ -752,8 +870,8 @@ pub(crate) mod tests {
         }
         REQUESTED.with(|requested| requested.borrow_mut().clear());
         for divide in [false, true] {
-            let enrolled = with_verified_manager(ManagerNamespace::connect(), || {
-                enroll_proven_process(pid, divide).map(drop)
+            let enrolled = with_verified_manager(ManagerNamespace::connect(), |manager| {
+                enroll_proven_process(pid, divide, || manager.procfs.cgroup(pid)).map(drop)
             });
             assert!(enrolled.is_err(), "an exited process was enrolled");
         }
@@ -775,10 +893,11 @@ pub(crate) mod tests {
     #[test]
     fn unproved_manager_never_attempts_numeric_pid_enrollment() {
         for error in [libc::ENOPROTOOPT, libc::EPERM, libc::EACCES, libc::ENOENT] {
-            let refused = with_verified_manager(Err(io::Error::from_raw_os_error(error)), || {
-                panic!("unproved manager must not receive a scope request")
-            })
-            .unwrap_err();
+            let refused =
+                with_verified_manager::<()>(Err(io::Error::from_raw_os_error(error)), |_| {
+                    panic!("unproved manager must not receive a scope request")
+                })
+                .unwrap_err();
             assert!(
                 refused
                     .to_string()
@@ -799,8 +918,9 @@ pub(crate) mod tests {
         let proof = ManagerNamespace {
             _connection: UnixStream::pair().unwrap().0,
             peer,
+            procfs: Procfs::open().unwrap(),
         };
-        let refused = with_verified_manager(Ok(proof), || panic!("dead manager request"));
+        let refused = with_verified_manager::<()>(Ok(proof), |_| panic!("dead manager request"));
         assert_eq!(
             refused.unwrap_err().to_string(),
             "user manager proof failed: manager peer is no longer live"
@@ -950,7 +1070,7 @@ pub(crate) mod tests {
         let wrong_uid = crate::daemon::current_uid().wrapping_add(1);
         let proof = ManagerNamespace::from_connection(connection, wrong_uid);
         assert!(proof.is_err());
-        with_verified_manager(proof, || panic!("wrong peer must not receive a request"))
+        with_verified_manager::<()>(proof, |_| panic!("wrong peer must not receive a request"))
             .unwrap_err();
     }
 
@@ -963,7 +1083,7 @@ pub(crate) mod tests {
                 let peer = proof.peer.as_raw_fd();
                 let connection = proof._connection.as_raw_fd();
                 let mut requested = false;
-                let error = with_verified_manager(Ok(proof), || {
+                let error = with_verified_manager::<()>(Ok(proof), |_| {
                     for descriptor in [peer, connection] {
                         // SAFETY: the proof must retain all owned descriptors
                         // until the request returns; F_GETFD has no side effect.
@@ -984,7 +1104,8 @@ pub(crate) mod tests {
                 // Verify real refusal, not a fictional positive manager proof.
                 assert!(matches!(error.raw_os_error(), Some(libc::ENOPROTOOPT)));
                 eprintln!("kernel manager proof unavailable; no scope request: {error}");
-                with_verified_manager(Err(error), || panic!("unproved peer request")).unwrap_err();
+                with_verified_manager::<()>(Err(error), |_| panic!("unproved peer request"))
+                    .unwrap_err();
             }
         }
     }
@@ -1001,6 +1122,25 @@ pub(crate) mod tests {
         assert_ne!(flags, -1);
         assert_ne!(flags & libc::O_NONBLOCK, 0);
         assert!(connect_nonblocking(&directory.path().join("absent")).is_err());
+    }
+
+    #[test]
+    fn absent_manager_allows_launch_but_a_stale_manager_socket_fails() {
+        let directory = tempfile::tempdir().unwrap();
+        let path = directory.path().join("manager.sock");
+        assert!(HostedScope::for_manager(&path).unwrap().is_none());
+        let listener = crate::descriptor::bind(&path).unwrap();
+        // Leave the socket inode behind but disable listening even if a
+        // concurrent fork still holds a copy of the close-on-exec descriptor.
+        // SAFETY: the listener owns this live socket throughout shutdown.
+        assert_eq!(
+            unsafe { libc::shutdown(listener.as_raw_fd(), libc::SHUT_RDWR) },
+            0
+        );
+        let Err(error) = HostedScope::for_manager(&path) else {
+            panic!("an unreachable manager must not allow an unscoped launch");
+        };
+        assert_eq!(error.kind(), io::ErrorKind::ConnectionRefused);
     }
 
     #[test]
@@ -1061,18 +1201,9 @@ pub(crate) mod tests {
     }
 
     #[test]
-    fn rejected_scope_request_preserves_fallback() {
-        let error = rejected_scope_request().unwrap_err();
+    fn rejected_scope_request_provides_no_membership() {
+        let error = super::test_support::rejected_scope_request().unwrap_err();
         assert_eq!(error.kind(), io::ErrorKind::Other);
-    }
-    pub(crate) fn rejected_scope_request() -> io::Result<()> {
-        enroll_with(
-            Command::new("false"),
-            "fixture.scope",
-            Duration::from_secs(1),
-            || panic!("failed request must not verify membership"),
-        )
-        .map(drop)
     }
     #[test]
     fn successful_request_requires_exact_confirmed_membership() {
@@ -1110,66 +1241,19 @@ pub(crate) mod tests {
         );
         assert!(started.elapsed() < Duration::from_secs(1));
     }
-    pub(crate) fn assert_separate(holder: u32, root: u32) {
-        if !manager_available() {
-            eprintln!(
-                "scope isolation unqualified: OS user manager unavailable; existing launch fallback"
-            );
-            return;
-        }
-        let _proof = match ManagerNamespace::connect() {
-            Ok(proof) => proof,
-            Err(error) => {
-                eprintln!(
-                    "scope isolation unqualified: manager namespace proof unavailable; existing launch fallback: {error}"
-                );
-                return;
-            }
-        };
-        let owner = cgroup(holder).unwrap();
-        assert_ne!(owner, cgroup(std::process::id()).unwrap());
-        assert_eq!(owner, cgroup(root).unwrap());
-        assert!(session_scope(&owner).is_some(), "{owner}");
-    }
 
-    /// Each process `root` started has left its divided provider leaf for a
-    /// command leaf of the same scope.
-    pub(crate) fn assert_commands_apart(root: u32) {
-        let provider = cgroup(root).unwrap();
-        let Some(scope) = provider.strip_suffix("/provider") else {
-            eprintln!("command cgroups unqualified: provider scope undivided ({provider})");
-            return;
-        };
-        let deadline = Instant::now() + Duration::from_secs(5);
-        let children = loop {
-            let children = std::fs::read_to_string(format!("/proc/{root}/task/{root}/children"))
-                .unwrap()
-                .split_whitespace()
-                .map(|pid| pid.parse::<u32>().unwrap())
-                .collect::<Vec<_>>();
-            if !children.is_empty() {
-                break children;
-            }
-            assert!(Instant::now() < deadline, "the provider started no command");
-            std::thread::sleep(Duration::from_millis(20));
-        };
-        for child in children {
-            loop {
-                let leaf = cgroup(child).unwrap();
-                if leaf
-                    .strip_prefix(scope)
-                    .and_then(|name| name.strip_prefix("/command-"))
-                    .is_some()
-                {
-                    break;
-                }
-                assert!(
-                    Instant::now() < deadline,
-                    "command {child} stayed in {leaf}"
-                );
-                std::thread::sleep(Duration::from_millis(20));
-            }
-        }
+    #[test]
+    fn scope_call_wait_reaps_the_owned_helper_and_returns_its_status() {
+        let (mut child, _registration) = crate::daemon::adopted_orphans::spawn_owned(
+            Command::new("/bin/sh").args(["-c", "exit 23"]),
+        )
+        .unwrap();
+        let pid = child.id();
+        let status = wait_for_scope_call(&mut child, Instant::now() + Duration::from_secs(2))
+            .unwrap()
+            .expect("scope helper exited before the deadline");
+        assert_eq!(status.code(), Some(23));
+        assert!(crate::pinned_process::PinnedChild::of_pid(pid).is_err());
     }
 
     #[test]

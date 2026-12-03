@@ -3,13 +3,22 @@ use std::{
     time::Duration,
 };
 
+pub(super) use crate::close_proof::KeptPane;
+#[cfg(test)]
+use crate::close_proof::prove_not_hosted_with;
 #[cfg(test)]
 use crate::upgrade::ensure_no_surviving_process;
 use crate::{
+    close_proof::{
+        CloseProofReply, CloseProofRequest, Evidence, LEASE_WAIT, NOTHING_STARTED, STILL_HOSTED,
+        UNREACHABLE, holder_of_kind, registered_holder, survivor_refusal, unfinished_check_refusal,
+        unreadable_retry_refusal,
+    },
     control::ControlClient,
-    model::{HostSessionProof, TerminalSession},
+    model::{HostSessionProof, TerminalSession, agent_recovery::reopens_unconfirmed_conversation},
     terminal::{ReadyDaemon, connect_ready_daemon, ipc::TerminalDescriptor},
     upgrade::{ScanError, UnreadableProcess, exact_conversation},
+    workspace_model::views::TerminalRemovalBasis,
 };
 
 pub(super) struct RecoveredTerminal {
@@ -27,10 +36,17 @@ pub(super) struct RecoveredTerminal {
 
 /// Match the work represented by two terminal records within one proven
 /// recovery lineage. An agent needs an exact conversation; a plain terminal
-/// needs the same launch recipe. Conflicting direct and hinted agent IDs are
-/// never evidence for attachment.
+/// needs the same launch recipe. Recognition-only evidence can invalidate the
+/// launch's conversation, and conflicting exact IDs prevent attachment.
 pub(super) fn same_recovery_content(saved: &TerminalSession, hosted: &TerminalSession) -> bool {
     let identity = |session: &TerminalSession| {
+        if session
+            .resume_hint
+            .as_deref()
+            .is_some_and(|hint| reopens_unconfirmed_conversation(hint, &session.launch))
+        {
+            return Ok(None);
+        }
         let direct = exact_conversation(&session.launch);
         let resume = session
             .agent_resume_recipe()
@@ -228,6 +244,15 @@ pub(super) fn list_terminals(
     client.list().map_err(|error| error.to_string())
 }
 
+pub(super) fn list_terminals_for_source(
+    client: &mut ControlClient,
+    source: &TerminalSession,
+) -> Result<Vec<TerminalDescriptor>, String> {
+    client
+        .list_for_terminal_sources([source])
+        .map_err(|error| error.to_string())
+}
+
 /// What a shared pane attaches to: its terminal if the daemon hosts it, and
 /// otherwise what Retry will find, once an absence can be shown.
 pub(super) fn hosted_proving_absence(
@@ -422,7 +447,7 @@ fn reconcile_on<'a>(
     let mut client = connect()?;
     let client = client.client_mut();
     let proof = client.proof().clone();
-    let mut terminals = client.list().map_err(|error| error.to_string())?;
+    let mut terminals = list_terminals_for_source(client, &session)?;
     // A daemon still restoring lists and attaches, so a terminal it lists is
     // reached as before. One it doesn't list may be among those still being
     // restored, and the replacement a press would go on to ask for is refused
@@ -430,7 +455,7 @@ fn reconcile_on<'a>(
     // the daemon is ready.
     if explicit_retry && reached(&session, &expected, &proof, &terminals)?.is_none() {
         ensure_admitted(client)?;
-        terminals = client.list().map_err(|error| error.to_string())?;
+        terminals = list_terminals_for_source(client, &session)?;
     }
     match reached(&session, &expected, &proof, &terminals)? {
         Some(Reached::Live(terminal)) => {
@@ -607,30 +632,6 @@ fn reconcile_on<'a>(
     })
 }
 
-/// Why Close kept a pane, for the person who asked.
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub struct KeptPane {
-    pub(crate) reason: String,
-    /// When these are all that's in the way, the person may close the pane and
-    /// leave them running. Empty otherwise.
-    pub(crate) unreadable: Vec<UnreadableProcess>,
-}
-
-impl From<String> for KeptPane {
-    fn from(reason: String) -> Self {
-        Self {
-            reason,
-            unreadable: Vec::new(),
-        }
-    }
-}
-
-impl From<&str> for KeptPane {
-    fn from(reason: &str) -> Self {
-        reason.to_owned().into()
-    }
-}
-
 /// Decides whether Close may retire a saved pane whose terminal is gone, without
 /// starting or attaching to anything. `Err` is the reason to show the person,
 /// and always means the pane stays: unknown is not dead. `leave` names the
@@ -641,82 +642,128 @@ impl From<&str> for KeptPane {
 /// own conversation, which the daemon no longer hosts, is closed with that
 /// agent as the conversation's own Close would, and only once every check has
 /// let the pane go.
+///
+/// The proof reads the lease, holder registry and process table of the
+/// computer that runs the terminal. A window on a device shows another
+/// computer's terminals, so it asks that device's daemon, which runs this same
+/// proof there ([`crate::close_proof::answer`]).
 pub(super) fn prove_not_hosted_for(
     session: &TerminalSession,
     leave: &[UnreadableProcess],
     authority: &super::shared_views::TerminalCleanupAuthority,
 ) -> Result<super::shared_views::TerminalRemovalReceipt, KeptPane> {
-    // A remote or agent-scoped window sees neither this daemon's lease nor the
-    // processes behind it, so nothing it can read here would prove an absence.
-    if crate::device::is_remote()
-        || crate::agent_execution::Authority::from_environment()
-            .token()
-            .is_some()
-    {
+    prove_removal_where(
+        session,
+        leave,
+        authority,
+        Where {
+            remote: crate::device::is_remote(),
+            agent_scoped: crate::agent_execution::Authority::from_environment()
+                .token()
+                .is_some(),
+        },
+        || {
+            let socket = crate::terminal::ipc::daemon_socket_path().map_err(|_| UNREACHABLE)?;
+            let reply = crate::close_proof::answer(
+                CloseProofRequest {
+                    session: session.clone(),
+                    leave: leave.to_vec(),
+                    authority: authority.clone(),
+                },
+                Evidence {
+                    socket: &socket,
+                    proc_root: Path::new("/proc"),
+                    holder: registered_holder,
+                    lease_wait: LEASE_WAIT,
+                },
+            );
+            finish_terminal_close_proof(session, authority, reply)
+        },
+        |request| {
+            let reply = crate::device_service::prove_terminal_gone(request)?;
+            finish_terminal_close_proof(session, authority, reply).map(CloseProofReply::Proven)
+        },
+    )
+}
+
+/// A retained conversation is retired by a separate, checked request only
+/// when the proof reached the window and named the original terminal.
+fn finish_terminal_close_proof(
+    session: &TerminalSession,
+    authority: &super::shared_views::TerminalCleanupAuthority,
+    reply: CloseProofReply,
+) -> Result<TerminalRemovalBasis, KeptPane> {
+    use crate::close_proof::{RetainedCloseRequest, lost_agent_refusal};
+    let (basis, conversation) = match reply {
+        CloseProofReply::Proven(basis) => return Ok(basis),
+        CloseProofReply::Kept(kept) => return Err(kept),
+        CloseProofReply::Retained {
+            basis,
+            conversation,
+        } => (basis, conversation),
+    };
+    if conversation.id != session.id || !authority.permits_resolved(&basis) {
+        return Err(STILL_HOSTED.into());
+    }
+    crate::device_service::close_retained_terminal(RetainedCloseRequest {
+        source: session.clone(),
+        authority: authority.clone(),
+        basis: basis.clone(),
+        conversation,
+    })
+    .map_err(|reason| KeptPane::from(lost_agent_refusal(&reason)))?;
+    Ok(basis)
+}
+
+/// What a Close can tell about where it runs.
+#[derive(Clone, Copy)]
+struct Where {
+    /// A device window, whose daemon is another computer's.
+    remote: bool,
+    /// A session's own capability, which the daemon never lets prove anything.
+    agent_scoped: bool,
+}
+
+/// [`prove_not_hosted_for`] given the proof for each place it can run.
+fn prove_removal_where(
+    session: &TerminalSession,
+    leave: &[UnreadableProcess],
+    authority: &super::shared_views::TerminalCleanupAuthority,
+    place: Where,
+    here: impl FnOnce() -> Result<TerminalRemovalBasis, KeptPane>,
+    device: impl FnOnce(CloseProofRequest) -> Result<CloseProofReply, KeptPane>,
+) -> Result<super::shared_views::TerminalRemovalReceipt, KeptPane> {
+    // A session's window of its own reads neither the lease nor the processes
+    // behind it as the person would, and the daemon refuses it the proof.
+    if place.agent_scoped {
         return Err(
             "This window can't check whether the terminal is still running, so the pane was kept. Close it from a local Cagents window."
                 .into(),
         );
     }
-    let socket = crate::terminal::ipc::daemon_socket_path().map_err(|_| UNREACHABLE)?;
-    prove_not_hosted_with(
-        session,
-        &socket,
-        Path::new("/proc"),
-        registered_holder,
-        leave,
-        |client| {
-            let basis = authority
-                .read_basis(client, session)
-                .map_err(|_| KeptPane::from(STILL_HOSTED))?;
-            match basis {
-                crate::workspace_model::views::TerminalRemovalBasis::Absent { .. }
-                    if authority.permits_resolved(&basis) =>
-                {
-                    Ok(basis)
-                }
-                _ => Err(STILL_HOSTED.into()),
+    let basis = if place.remote {
+        match device(CloseProofRequest {
+            session: session.clone(),
+            leave: leave.to_vec(),
+            authority: authority.clone(),
+        })? {
+            // The device read this basis before it checked anything. Whatever
+            // answered, what Close may remove stays this window's to decide.
+            CloseProofReply::Proven(basis)
+                if matches!(basis, TerminalRemovalBasis::Absent { .. })
+                    && authority.permits_resolved(&basis) =>
+            {
+                basis
             }
-        },
-    )
-    .map(|basis| authority.receipt(basis))
-}
-
-const UNREACHABLE: &str = "Cagents can't reach its daemon, so this terminal may still be running. The pane was kept. Close it again once the daemon is back.";
-const STILL_HOSTED: &str = "The daemon still has this terminal, so the pane was kept. Use Retry or Reconnect on the pane to use it.";
-const CONTINUED: &str = "A running terminal continues this one, so the pane was kept. Use Retry or Reconnect on the pane if it offers them, or stop that terminal and close the pane again.";
-/// Retry holds the lease through attachment, so waiting longer than this would
-/// leave the pane looking unresponsive to a click on Close.
-const LEASE_WAIT: Duration = if cfg!(test) {
-    Duration::from_millis(50)
-} else {
-    Duration::from_secs(5)
-};
-
-fn holder_of_kind(
-    terminal: crate::model::TerminalId,
-    kind: crate::daemon::holder_registry::Kind,
-) -> Result<Option<i32>, String> {
-    crate::daemon::holder_registry::holding_process(terminal, kind)
-        .map_err(|error| error.to_string())
-}
-
-/// A holder that this daemon didn't adopt is alive, and unlisted, by design.
-fn registered_holder(terminal: crate::model::TerminalId) -> Result<Option<i32>, String> {
-    use crate::daemon::holder_registry::Kind;
-    for kind in [Kind::Terminal, Kind::Native] {
-        if let Some(pid) = holder_of_kind(terminal, kind)? {
-            return Ok(Some(pid));
+            CloseProofReply::Proven(_) | CloseProofReply::Retained { .. } => {
+                return Err(STILL_HOSTED.into());
+            }
+            CloseProofReply::Kept(kept) => return Err(kept),
         }
-    }
-    Ok(None)
-}
-
-/// Retry refuses too, so it isn't a way out of this one.
-fn unadopted_refusal(pid: i32) -> String {
-    format!(
-        "This terminal may still be running in process {pid}, which the daemon isn't showing, so the pane was kept. Retry can't reach that process. If you no longer need what it was running, stop it, then close the pane again. Otherwise leave the pane in place."
-    )
+    } else {
+        here()?
+    };
+    Ok(authority.receipt(basis))
 }
 
 #[cfg(test)]
@@ -727,381 +774,26 @@ fn prove_not_hosted_at(
     holder: impl FnOnce(crate::model::TerminalId) -> Result<Option<i32>, String>,
     leave: &[UnreadableProcess],
 ) -> Result<(), KeptPane> {
-    prove_not_hosted_with(session, socket, proc_root, holder, leave, |_| Ok(()))
-}
-
-fn prove_not_hosted_with<T>(
-    session: &TerminalSession,
-    socket: &Path,
-    proc_root: &Path,
-    holder: impl FnOnce(crate::model::TerminalId) -> Result<Option<i32>, String>,
-    leave: &[UnreadableProcess],
-    capture: impl FnOnce(&mut ControlClient) -> Result<T, KeptPane>,
-) -> Result<T, KeptPane> {
-    let completed = matches!(
-        session.continuity,
-        crate::model::TerminalContinuity::Exited { .. }
-            | crate::model::TerminalContinuity::RelaunchAvailable {
-                last_exit: Some(_),
-                ..
-            }
-    );
-    if !completed
-        && session
-            .continuity
-            .live_proof()
-            .filter(HostSessionProof::is_complete)
-            .is_none()
-    {
-        return Err("This pane's saved identity is incomplete, so Cagents can't confirm its terminal has stopped. The pane was kept, and there's no way to close it yet.".into());
-    }
-    // Retry holds this from discovery through attachment, so an absence read
-    // here cannot be a replacement another window is starting.
-    let _lease = crate::daemon::RecoveryLease::acquire(socket, LEASE_WAIT).map_err(|error| {
-        match error {
-            crate::daemon::PlatformError::Io(error)
-                if error.kind() == std::io::ErrorKind::TimedOut =>
-            {
-                "Another terminal is being recovered, so the pane was kept. Close it again in a moment."
-            }
-            _ => UNREACHABLE,
-        }
-    })?;
-    let mut client = ControlClient::connect(socket).map_err(|_| UNREACHABLE)?;
-    let current = client.proof().clone();
-    if !current.is_complete() {
-        return Err(UNREACHABLE.into());
-    }
-    // A daemon stuck in startup recovery still answers inventory reads, and that
-    // inventory can be partial. This request is refused until it admits work.
-    client.daemon_version().map_err(|_| UNREACHABLE)?;
-    let basis = capture(&mut client)?;
-    let terminals = client.list().map_err(|_| UNREACHABLE)?;
-    let chats = client.list_chats().map_err(|_| UNREACHABLE)?;
-    let (_, agents) = client.read_workspace_agents().map_err(|_| UNREACHABLE)?;
-    if terminals
-        .iter()
-        .any(|hosted| hosted.session.id == session.id)
-    {
-        return Err(STILL_HOSTED.into());
-    }
-    let origin = session.recovery_origin.unwrap_or(session.id);
-    if terminals.iter().any(|hosted| {
-        hosted
-            .upgrade_sources
-            .iter()
-            .any(|source| source.id == session.id)
-            || (hosted.session.recovery_origin == Some(origin)
-                && hosted.session.continuity.can_resume_live(&current))
-    }) {
-        return Err(CONTINUED.into());
-    }
-    if chats.iter().any(|chat| {
-        chat.id == session.id
-            || chat
-                .terminal
-                .as_ref()
-                .is_some_and(|terminal| terminal.id == session.id)
-    }) {
-        return Err("A conversation still uses this terminal, so the pane was kept. Close that conversation, then close this pane.".into());
-    }
-    // Removing the pane would leave an open agent with no way to show it,
-    // unless the pane is that agent's own conversation, whose provider is gone
-    // from the daemon: closing it is then a person closing that conversation,
-    // which ends its agent. It is closed last, once nothing below has kept the
-    // pane, so a refusal never leaves the agent closed with its pane still open.
-    let mut agent_conversation = None;
-    if let Some(agent) = agents
-        .iter()
-        .find(|agent| !agent.closed && agent_uses_terminal(agent, session.id))
-    {
-        let Some(conversation) = lost_conversation_of_pane(agent, session.id, &chats) else {
-            return Err(open_agent_refusal(agent, &chats, &current.boot_id).into());
-        };
-        agent_conversation = Some(conversation.clone());
-    }
-    // Authenticate the answer: reaching a socket that reports another identity
-    // is not evidence that the daemon holding the runtime's lease answered.
-    let owner = crate::daemon::replacement_owner(socket, &current).map_err(|_| UNREACHABLE)?;
-    let cannot_confirm = || {
-        "Cagents can't confirm this terminal has stopped, so the pane was kept. Try Close again in a moment. If this keeps happening, leave the pane in place.".to_owned()
-    };
-    if let Some(pid) = holder(session.id).map_err(|error| {
-        tracing::warn!(%error, terminal = %session.id, "could not read the holder record for Close");
-        cannot_confirm()
-    })? {
-        return Err(unadopted_refusal(pid).into());
-    }
-    // Check even when the saved boot is over. No process outlives its boot, but
-    // a replacement started on this one carries the saved terminal's lineage
-    // and stays unlisted if its daemon failed to adopt it.
-    if let Some(survivor) = crate::upgrade::surviving_process(session, owner, proc_root, leave)
-        .map_err(|error| {
-            tracing::warn!(%error, terminal = %session.id, "could not finish the process check for Close");
-            match error {
-                ScanError::Unreadable(processes) => {
-                    // Close anyway passes over a process only while it is the
-                    // same one, which takes knowing when it started.
-                    let can_leave = processes.iter().all(UnreadableProcess::identified);
-                    KeptPane {
-                        reason: unreadable_close_refusal(&processes, can_leave),
-                        unreadable: if can_leave { processes } else { Vec::new() },
-                    }
-                }
-                ScanError::Incomplete(_) => cannot_confirm().into(),
-            }
-        })?
-    {
-        return Err(survivor_refusal(&survivor, PANE_KEPT, "close the pane again").into());
-    }
-    if crate::daemon::replacement_owner(socket, &current).map_err(|_| UNREACHABLE)? != owner {
-        return Err(UNREACHABLE.into());
-    }
-    if let Some(conversation) = agent_conversation {
-        // The daemon settles it only once nothing of it can still run.
-        client
-            .close_retained_chat(conversation)
-            .map_err(|error| KeptPane::from(lost_agent_refusal(&error.reason())))?;
-        let (_, agents) = client.read_workspace_agents().map_err(|_| UNREACHABLE)?;
-        if let Some(agent) = agents
-            .iter()
-            .find(|agent| !agent.closed && agent_uses_terminal(agent, session.id))
-        {
-            return Err(open_agent_refusal(agent, &chats, &current.boot_id).into());
-        }
-    }
-    Ok(basis)
-}
-
-const NOTHING_STARTED: &str = "so nothing was started";
-const PANE_KEPT: &str = "so the pane was kept";
-
-/// "ssh-agent (PID 4242)", or "A process (PID 4242)" once it has gone.
-fn named_process(name: Option<&str>, pid: u32) -> String {
-    match name {
-        Some(name) => format!("{name} (PID {pid})"),
-        None => format!("A process (PID {pid})"),
-    }
-}
-
-/// These processes don't exit with a terminal session or a moment's wait, so the
-/// refusal names them and says what changes the answer, instead of "try again".
-/// Each is named once; later sentences say "it" or "them".
-fn unreadable_retry_refusal(processes: &[UnreadableProcess]) -> String {
-    let words = Pronouns::of(processes);
-    format!(
-        "Cagents can't check whether {} came from this terminal, {NOTHING_STARTED}. Retry works once {} {}. To stop waiting, use Close: it can close the pane and leave {} running.",
-        unreadable_list(processes),
-        words.subject,
-        words.exits,
-        words.object,
+    prove_not_hosted_with(
+        session,
+        socket,
+        proc_root,
+        holder,
+        leave,
+        TEST_LEASE_WAIT,
+        |_| Ok(()),
     )
+    .map(|_| ())
 }
 
-/// What Close says when only `processes` kept the pane. `can_leave` says the
-/// dialog offers Close anyway, so the text explains what that button does.
-fn unreadable_close_refusal(processes: &[UnreadableProcess], can_leave: bool) -> String {
-    let words = Pronouns::of(processes);
-    let checked = format!(
-        "Cagents can't check whether {} came from this terminal, {PANE_KEPT}.",
-        unreadable_list(processes)
-    );
-    if !can_leave {
-        return format!(
-            "{checked} Close the pane again once {} {}.",
-            words.subject, words.exits
-        );
-    }
-    let (
-        Pronouns {
-            subject, object, ..
-        },
-        keeps,
-    ) = (
-        words,
-        if processes.len() == 1 {
-            "keeps"
-        } else {
-            "keep"
-        },
-    );
-    format!(
-        "{checked} Close anyway removes the pane and leaves {object} running: Cagents won't stop or signal {object}. If {subject} did come from this terminal, {subject} {keeps} running with no pane to show {object}. To close the pane without leaving anything, end {object} first, then close it again."
-    )
-}
-
-struct Pronouns {
-    subject: &'static str,
-    object: &'static str,
-    exits: &'static str,
-}
-
-impl Pronouns {
-    fn of(processes: &[UnreadableProcess]) -> Self {
-        if processes.len() == 1 {
-            Self {
-                subject: "it",
-                object: "it",
-                exits: "exits",
-            }
-        } else {
-            Self {
-                subject: "they",
-                object: "them",
-                exits: "exit",
-            }
-        }
-    }
-}
-
-/// "ssh-agent (PID 1), gpg-agent (PID 2) and sshd-session (PID 3)".
-fn unreadable_list(processes: &[UnreadableProcess]) -> String {
-    let names: Vec<_> = processes
-        .iter()
-        .map(|process| named_process(process.name.as_deref(), process.pid))
-        .collect();
-    match names.as_slice() {
-        [] => "a process".into(),
-        [one] => one.clone(),
-        [rest @ .., last] => format!("{} and {last}", rest.join(", ")),
-    }
-}
-
-fn unfinished_check_refusal() -> String {
-    format!(
-        "Cagents couldn't check every running process, {NOTHING_STARTED}: this terminal may still be running. Try Retry again in a moment. If this keeps happening, leave the pane in place."
-    )
-}
+/// Long enough for a test's contender to be seen, short enough not to wait.
+#[cfg(test)]
+const TEST_LEASE_WAIT: Duration = Duration::from_millis(50);
 
 /// A refusal written for the reader. Any other start error is a raw backend
 /// string, which a failed pane doesn't show or copy.
 pub(super) fn is_retry_refusal(error: &str) -> bool {
     error.contains(NOTHING_STARTED)
-}
-
-fn survivor_refusal(
-    survivor: &crate::upgrade::SurvivingProcess,
-    outcome: &str,
-    next: &str,
-) -> String {
-    use crate::upgrade::SurvivorLink;
-    let process = named_process(survivor.name.as_deref(), survivor.pid);
-    match &survivor.link {
-        SurvivorLink::Lineage => format!(
-            "{process}, started by this terminal, is still running, {outcome}. Stop it, then {next}."
-        ),
-        SurvivorLink::Conversation => format!(
-            "{process} is still running this terminal's conversation, {outcome}. Stop it, then {next}."
-        ),
-        SurvivorLink::Unit(unit) => format!(
-            "{process} is running in {unit}, the systemd unit this terminal was launched in, {outcome}. If it came from this terminal, stop it, then {next}. Otherwise the pane stays until that process exits."
-        ),
-    }
-}
-
-/// The conversation of an open agent that this pane is, when the daemon no
-/// longer hosts it: what the pane's Close closes, as the conversation's own
-/// Close would. A scheduled agent is its automation's to end.
-fn lost_conversation_of_pane<'a>(
-    agent: &'a crate::agent_execution::Agent,
-    terminal: crate::model::TerminalId,
-    hosted: &[crate::chat::Session],
-) -> Option<&'a crate::chat::Session> {
-    use crate::agent_execution::{HostedSession, Origin};
-    match &agent.session {
-        Some(HostedSession::Chat(chat))
-            if chat.id == terminal
-                && !matches!(agent.origin, Origin::Automation { .. })
-                && !hosted.iter().any(|hosted| hosted.id == chat.id) =>
-        {
-            Some(chat)
-        }
-        _ => None,
-    }
-}
-
-/// Why closing the agent conversation this pane is was refused, in the
-/// daemon's words.
-fn lost_agent_refusal(reason: &str) -> String {
-    let reason = reason.trim_end_matches('.');
-    format!("This pane is an open agent's conversation, which Cagents couldn't close. {reason}.")
-}
-
-/// Never names a route the daemon is certain to refuse.
-fn open_agent_refusal(
-    agent: &crate::agent_execution::Agent,
-    hosted: &[crate::chat::Session],
-    boot: &crate::model::BootId,
-) -> String {
-    use crate::agent_execution::Origin;
-    if !agent_close_can_release(agent, hosted, boot) {
-        return "An open agent still uses this terminal and Cagents can't confirm it has stopped, so the pane was kept. There's no way to close this pane yet.".into();
-    }
-    // The daemon only lets an agent's owner close it. A person's own shell owns
-    // the agents a person started, but a shell in a Cagents terminal counts as
-    // that terminal's session and is refused.
-    match agent.origin {
-        Origin::User => format!(
-            "An open agent still uses this terminal, so the pane was kept. Close the agent first by running `cagents agent close {}` in a terminal outside Cagents, then close the pane again.",
-            agent.id
-        ),
-        Origin::Child { .. } | Origin::Automation { .. } => "An open agent started by another session or automation still uses this terminal, so the pane was kept. Only what started it can close it. Close this pane again after that.".into(),
-    }
-}
-
-/// Whether the daemon has a way to close this agent: something to stop its
-/// session with, or a changed kernel boot proving that session has gone. A
-/// launch still pending isn't visible from here, and neither is what the daemon
-/// checks before relying on the boot, so this can be optimistic.
-fn agent_close_can_release(
-    agent: &crate::agent_execution::Agent,
-    hosted: &[crate::chat::Session],
-    boot: &crate::model::BootId,
-) -> bool {
-    use crate::agent_execution::{HostedSession, Origin};
-    match &agent.session {
-        None => true,
-        Some(HostedSession::Terminal(_)) => false,
-        Some(HostedSession::Chat(session)) => {
-            session.closes_without_hosted_actor()
-                // The daemon closes a retained actor that died without its
-                // retirement once nothing of it can still run.
-                || matches!(
-                    session.native_continuity,
-                    crate::chat::NativeContinuity::RetainedClaudeActor { .. }
-                )
-                || hosted.iter().any(|chat| chat.id == session.id)
-                // A scheduled agent is its automation's to end, so the daemon
-                // doesn't take this route for one.
-                || (!matches!(agent.origin, Origin::Automation { .. })
-                    && session
-                        .proof
-                        .as_ref()
-                        .is_some_and(|saved| saved.is_complete() && saved.boot_id != *boot))
-        }
-    }
-}
-
-fn agent_uses_terminal(
-    agent: &crate::agent_execution::Agent,
-    terminal: crate::model::TerminalId,
-) -> bool {
-    use crate::agent_execution::HostedSession;
-    agent
-        .console
-        .as_ref()
-        .is_some_and(|console| console.id == terminal)
-        || match &agent.session {
-            Some(HostedSession::Terminal(session)) => session.id == terminal,
-            Some(HostedSession::Chat(chat)) => {
-                chat.id == terminal
-                    || chat
-                        .terminal
-                        .as_ref()
-                        .is_some_and(|source| source.id == terminal)
-            }
-            None => false,
-        }
 }
 
 fn recovery_terminal_id(
@@ -1120,6 +812,7 @@ fn recovery_terminal_id(
 mod tests {
     use super::*;
     use crate::{
+        close_proof::{CONTINUED, agent_close_can_release, open_agent_refusal, unadopted_refusal},
         model::{HostIncarnation, HostSessionId, LaunchRecipe, TerminalContinuity, TerminalId},
         terminal::ipc::{
             ClientEnvelope, ClientRequest, PROTOCOL_VERSION, ServerEnvelope, ServerMessage,
@@ -1601,6 +1294,38 @@ mod tests {
     }
 
     #[test]
+    fn recognition_only_hint_on_either_side_blocks_stale_resume_lineage() {
+        let directory = tempfile::tempdir().unwrap();
+        let old = proof("old");
+        let current = proof("current");
+        let mut saved = session(directory.path(), &old);
+        saved.launch.program = "claude".into();
+        let observed = saved.launch.clone();
+        let hint = crate::model::agent_recovery::observed_hint_from_launch(&observed).unwrap();
+        saved.launch.arguments = vec![
+            "--resume".into(),
+            "aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa".into(),
+        ];
+        let mut descendant = session(directory.path(), &current);
+        descendant.recovery_origin = Some(saved.id);
+        descendant.launch = saved.launch.clone();
+
+        for (saved_hint, hosted_hint) in [(true, false), (false, true)] {
+            saved.resume_hint = saved_hint.then(|| hint.clone());
+            descendant.resume_hint = hosted_hint.then(|| hint.clone());
+            let mut descriptor =
+                TerminalDescriptor::relaunchable(descendant.id, descendant.launch.clone(), None);
+            descriptor.session = descendant.clone();
+            let result =
+                adoptable_lineage(&saved, &old, &current, std::slice::from_ref(&descriptor));
+            assert!(
+                matches!(result, Err(detail) if detail.contains("shares this recovery lineage")),
+                "the unconfirmed conversation must preserve the live descendant: {result:?}"
+            );
+        }
+    }
+
+    #[test]
     fn saved_shell_adopts_a_live_descendant_after_multiple_handoffs() {
         let directory = tempfile::tempdir().unwrap();
         let socket = directory.path().join("daemon.sock");
@@ -2043,6 +1768,13 @@ mod tests {
 
         let directory = tempfile::tempdir().unwrap();
         let socket = directory.path().join("daemon.sock");
+        let executable = directory.path().join("codex");
+        fs::copy("/bin/bash", &executable).unwrap();
+        fs::write(
+            directory.path().join("resume"),
+            b"printf '%s\\n' \"$$\" > \"$2\"\nIFS= read -r barrier\n",
+        )
+        .unwrap();
         let marker = directory.path().join("writer.pid");
         let mut original = session(directory.path(), &proof("old"));
         let conversation = uuid::Uuid::new_v4().to_string();
@@ -2053,16 +1785,17 @@ mod tests {
         // writer outlive its short-lived launcher so it is outside that
         // replacement's process tree. Its inherited stdin owns its lifetime.
         let mut launcher = Command::new("/usr/bin/python3")
+            .current_dir(directory.path())
             .arg("-c")
             .arg(
                 r#"import os, sys
 if os.fork():
     os._exit(0)
 os.setsid()
-os.execl('/bin/sh', 'sh', '-c', 'printf "%s\n" "$$" > "$2"; IFS= read -r barrier',
-         'fixture', sys.argv[1], sys.argv[2])
+os.execl(sys.argv[1], 'codex', 'resume', sys.argv[2], sys.argv[3])
 "#,
             )
+            .arg(executable)
             .arg(conversation)
             .arg(&marker)
             .stdin(Stdio::piped())
@@ -2478,6 +2211,7 @@ os.execl('/bin/sh', 'sh', '-c', 'printf "%s\n" "$$" > "$2"; IFS= read -r barrier
             format!("omp\0--session\0/tmp/2026-09-09_{id}.jsonl\0"),
         )
         .unwrap();
+        std::os::unix::fs::symlink("/usr/bin/omp", process.join("exe")).unwrap();
         let result = ensure_no_surviving_process(&original, u32::MAX, directory.path());
         assert!(
             result
@@ -2493,7 +2227,7 @@ os.execl('/bin/sh', 'sh', '-c', 'printf "%s\n" "$$" > "$2"; IFS= read -r barrier
         terminals: Vec<TerminalDescriptor>,
         chats: Vec<crate::chat::Session>,
         agents: Vec<crate::agent_execution::Agent>,
-        /// A daemon in startup recovery answers inventory reads but not this.
+        /// Startup recovery is in progress, and inventory reads still succeed.
         recovery_only: bool,
         /// A daemon whose startup failed and kept original ownership, which
         /// waiting doesn't resolve.
@@ -2502,9 +2236,6 @@ os.execl('/bin/sh', 'sh', '-c', 'printf "%s\n" "$$" > "$2"; IFS= read -r barrier
         listed_once_ready: Option<Vec<TerminalDescriptor>>,
         /// Owner authentication connects once before and once after the scan.
         owner_probes: usize,
-        /// How a pane's Close of a conversation it hosts no longer is
-        /// answered: accepted, which closes its agents, or refused with this.
-        retained_close: Option<Result<(), String>>,
     }
 
     fn inventory(
@@ -2519,81 +2250,57 @@ os.execl('/bin/sh', 'sh', '-c', 'printf "%s\n" "$$" > "$2"; IFS= read -r barrier
                 .set_read_timeout(Some(std::time::Duration::from_secs(5)))
                 .unwrap();
             while let Some(request) = read_frame::<ClientEnvelope>(&mut stream).unwrap() {
-                let message = match request.request {
-                    ClientRequest::BuildInfo if inventory.recovery_only => {
-                        ServerMessage::Error(crate::terminal::ipc::ProtocolError::new(
-                            crate::terminal::ipc::ProtocolErrorCode::TerminalUnavailable,
-                            "Startup recovery retained original ownership",
-                            false,
-                        ))
-                    }
-                    ClientRequest::ChatCloseRetained { .. } => {
-                        match inventory
-                            .retained_close
-                            .take()
-                            .expect("a Close proof closed a conversation")
-                        {
-                            Ok(()) => {
-                                for agent in &mut inventory.agents {
-                                    agent.closed = true;
-                                }
-                                ServerMessage::Response {
-                                    response: ServerResponse::Accepted,
-                                }
-                            }
-                            Err(refusal) => {
-                                ServerMessage::Error(crate::terminal::ipc::ProtocolError::new(
-                                    crate::terminal::ipc::ProtocolErrorCode::TerminalUnavailable,
-                                    refusal,
-                                    true,
-                                ))
-                            }
-                        }
-                    }
-                    other => ServerMessage::Response {
-                        response: match other {
-                            ClientRequest::Connect { .. } => ServerResponse::Connected {
-                                proof: proof.clone(),
-                                resumed: Vec::new(),
-                            },
-                            ClientRequest::BuildInfo => ServerResponse::BuildInfo {
-                                version: "fixture".into(),
-                            },
-                            ClientRequest::StartupState => {
-                                use crate::terminal::ipc::StartupState;
-                                ServerResponse::StartupState(if inventory.recovery_only {
-                                    StartupState::Restoring { awaiting: 1 }
-                                } else if let Some(detail) = inventory.retained.clone() {
-                                    StartupState::Retained { detail }
-                                } else {
-                                    if let Some(listed) = inventory.listed_once_ready.take() {
-                                        inventory.terminals = listed;
-                                    }
-                                    StartupState::Ready
-                                })
-                            }
-                            // A daemon lists in identity order.
-                            ClientRequest::ListPage { after: None } => ServerResponse::ListedPage {
-                                terminals: {
-                                    let mut terminals = inventory.terminals.clone();
-                                    terminals.sort_by_key(|terminal| terminal.session.id);
-                                    terminals
-                                },
-                                complete: true,
-                            },
-                            ClientRequest::ChatList => ServerResponse::ChatListed {
-                                sessions: inventory.chats.clone(),
-                            },
-                            ClientRequest::ReadWorkspaceMetadata {
-                                query: crate::workspace_model::metadata::Query::Agents,
-                            } => ServerResponse::WorkspaceMetadata(
-                                crate::workspace_model::metadata::Reply::Agents {
-                                    identity: uuid::Uuid::nil(),
-                                    agents: inventory.agents.clone(),
-                                },
-                            ),
-                            other => panic!("a Close proof sent {other:?}"),
+                let message = ServerMessage::Response {
+                    response: match request.request {
+                        ClientRequest::Connect { .. } => ServerResponse::Connected {
+                            proof: proof.clone(),
+                            resumed: Vec::new(),
                         },
+                        ClientRequest::BuildInfo => ServerResponse::BuildInfo {
+                            version: "fixture".into(),
+                        },
+                        ClientRequest::StartupState => {
+                            use crate::terminal::ipc::StartupState;
+                            ServerResponse::StartupState(if inventory.recovery_only {
+                                StartupState::Restoring { awaiting: 1 }
+                            } else if let Some(detail) = inventory.retained.clone() {
+                                StartupState::Retained { detail }
+                            } else {
+                                if let Some(listed) = inventory.listed_once_ready.take() {
+                                    inventory.terminals = listed;
+                                }
+                                StartupState::Ready
+                            })
+                        }
+                        // A daemon lists in identity order.
+                        ClientRequest::ListPage { after: None } => ServerResponse::ListedPage {
+                            terminals: {
+                                let mut terminals = inventory.terminals.clone();
+                                terminals.sort_by_key(|terminal| terminal.session.id);
+                                terminals
+                            },
+                            complete: true,
+                        },
+                        ClientRequest::ReadTerminalRemovalBasis { .. }
+                        | ClientRequest::ReadCapturedTerminalRemovalBasis { .. } => {
+                            ServerResponse::TerminalRemovalBasis(TerminalRemovalBasis::Absent {
+                                owner: proof.clone(),
+                                latest_worker: None,
+                                history_epoch: 0,
+                            })
+                        }
+                        ClientRequest::ChatList => ServerResponse::ChatListed {
+                            sessions: inventory.chats.clone(),
+                        },
+                        ClientRequest::ReadWorkspaceMetadata {
+                            query: crate::workspace_model::metadata::Query::Agents,
+                        } => ServerResponse::WorkspaceMetadata(
+                            crate::workspace_model::metadata::Reply::Agents {
+                                identity: uuid::Uuid::nil(),
+                                agents: inventory.agents.clone(),
+                            },
+                        ),
+                        other => panic!("a Close proof sent {other:?}"),
                     },
                 };
                 write_frame(
@@ -2783,9 +2490,8 @@ os.execl('/bin/sh', 'sh', '-c', 'printf "%s\n" "$$" > "$2"; IFS= read -r barrier
 
     /// While the daemon restores, every path that would read its inventory or
     /// ask it to start something says so, rather than relaying its refusal of
-    /// the request or concluding from a partial inventory. A daemon that
-    /// refuses build information, as this one does while restoring, fails
-    /// these if a path asks for that instead of its startup state.
+    /// the request or concluding from a partial inventory. Build information
+    /// remains available during recovery, so these paths must check startup state.
     #[test]
     fn every_path_that_would_rely_on_a_restoring_daemon_says_it_is_restoring() {
         use super::super::terminal_failure::{TERMINAL_NOT_HOSTED, TERMINALS_RESTORING};
@@ -3038,6 +2744,59 @@ os.execl('/bin/sh', 'sh', '-c', 'printf "%s\n" "$$" > "$2"; IFS= read -r barrier
             .map_err(|kept| kept.reason);
         server.join().unwrap();
         result
+    }
+
+    #[test]
+    fn the_device_must_prove_the_terminal_named_by_the_capture() {
+        use crate::workspace_model::{
+            removal::TerminalCleanupAuthority,
+            views::{CapturedTerminalSource, Pane, Scope},
+        };
+        let directory = tempfile::tempdir().unwrap();
+        let root = directory.path();
+        let socket = root.join("daemon.sock");
+        let current = proof("current");
+        let _lease = lease(root, &current);
+        let source = session(root, &proof("old"));
+        let another = session(root, &proof("old"));
+        let authority = TerminalCleanupAuthority::Shared {
+            basis: None,
+            capture: Some(CapturedTerminalSource {
+                registry: uuid::Uuid::new_v4(),
+                repository: root.to_owned(),
+                scope: Scope::Worktree {
+                    repository: root.to_owned(),
+                    path: root.to_owned(),
+                },
+                view_revision: 1,
+                model_sequence: 1,
+                before: Box::new(Pane {
+                    id: crate::model::CardId::new(),
+                    title: "Another terminal".into(),
+                    user_title: None,
+                    width_fraction: 0.5,
+                    scope: None,
+                    pending_terminal_start: false,
+                    kind: crate::model::CardKind::Terminal(another),
+                }),
+            }),
+        };
+        let server = inventory(&socket, current, Inventory::default());
+        let reply = crate::close_proof::answer(
+            CloseProofRequest {
+                session: source,
+                leave: Vec::new(),
+                authority,
+            },
+            Evidence {
+                socket: &socket,
+                proc_root: root,
+                holder: |_| panic!("the supplied terminal did not match the captured source"),
+                lease_wait: TEST_LEASE_WAIT,
+            },
+        );
+        server.join().unwrap();
+        assert!(matches!(reply, CloseProofReply::Kept(_)));
     }
 
     #[test]
@@ -3301,14 +3060,20 @@ os.execl('/bin/sh', 'sh', '-c', 'printf "%s\n" "$$" > "$2"; IFS= read -r barrier
     fn a_daemon_in_startup_recovery_cannot_prove_an_absence() {
         let directory = tempfile::tempdir().unwrap();
         let saved = session(directory.path(), &other_boot("old"));
-        let served = Inventory {
-            recovery_only: true,
-            ..Default::default()
-        };
-        assert_eq!(
-            prove(&saved, proof("current"), served, directory.path()),
-            Err(UNREACHABLE.into())
-        );
+        for served in [
+            Inventory {
+                recovery_only: true,
+                ..Default::default()
+            },
+            Inventory {
+                retained: Some("holder did not answer".into()),
+                ..Default::default()
+            },
+        ] {
+            let refusal = prove(&saved, proof("current"), served, directory.path()).unwrap_err();
+            assert!(refusal.contains("Startup recovery"), "{refusal}");
+            assert!(refusal.contains("The pane was kept"), "{refusal}");
+        }
     }
 
     #[test]
@@ -3455,11 +3220,6 @@ os.execl('/bin/sh', 'sh', '-c', 'printf "%s\n" "$$" > "$2"; IFS= read -r barrier
             agent(Some(HostedSession::Terminal(saved.clone())), None, false),
             agent(None, Some(saved.clone()), false),
             agent(
-                Some(HostedSession::Chat(chat(saved.id, &saved.launch, None))),
-                None,
-                false,
-            ),
-            agent(
                 Some(HostedSession::Chat(chat(
                     TerminalId::new(),
                     &saved.launch,
@@ -3471,17 +3231,10 @@ os.execl('/bin/sh', 'sh', '-c', 'printf "%s\n" "$$" > "$2"; IFS= read -r barrier
         ] {
             let served = Inventory {
                 agents: vec![open],
-                // Only the pane that is the agent's conversation asks.
-                retained_close: Some(Err(
-                    "Cagents couldn't confirm this conversation stopped".into()
-                )),
                 ..Default::default()
             };
             let refusal = prove(&saved, proof("current"), served, directory.path()).unwrap_err();
-            assert!(
-                refusal.contains("was kept") || refusal.contains("which Cagents couldn't close"),
-                "{refusal}"
-            );
+            assert!(refusal.contains("was kept"), "{refusal}");
         }
         let served = Inventory {
             agents: vec![agent(
@@ -3499,11 +3252,10 @@ os.execl('/bin/sh', 'sh', '-c', 'printf "%s\n" "$$" > "$2"; IFS= read -r barrier
     }
 
     /// #2102: the pane is an open agent's conversation whose provider the
-    /// daemon no longer hosts. Its Close closes that conversation, and its
-    /// agent with it, as the conversation's own Close does; the daemon keeps
-    /// both when it can't prove nothing of it still runs, and says why.
+    /// daemon no longer hosts. Proof names the exact conversation for a
+    /// separate checked Close and does not retire it.
     #[test]
-    fn closing_a_lost_agents_own_pane_closes_its_conversation() {
+    fn a_lost_agents_pane_proof_names_the_retained_conversation_without_retiring_it() {
         use crate::agent_execution::{
             Agent, HostedSession, Origin, Placement, Spec, Surface, Target,
         };
@@ -3537,31 +3289,39 @@ os.execl('/bin/sh', 'sh', '-c', 'printf "%s\n" "$$" > "$2"; IFS= read -r barrier
             created_ms: 1,
             closed: false,
         };
-        let served = Inventory {
-            agents: vec![agent(Origin::User)],
-            retained_close: Some(Ok(())),
-            owner_probes: 2,
-            ..Default::default()
-        };
-        assert_eq!(
-            prove(&saved, proof("current"), served, directory.path()),
-            Ok(())
+        // The device's proof read may be abandoned even after the inventory
+        // request was accepted. It must never send a retained Close itself.
+        let runtime = tempfile::tempdir().unwrap();
+        let socket = runtime.path().join("daemon.sock");
+        let current = proof("current");
+        let _lease = lease(runtime.path(), &current);
+        let server = inventory(
+            &socket,
+            current,
+            Inventory {
+                agents: vec![agent(Origin::User)],
+                owner_probes: 2,
+                ..Default::default()
+            },
         );
-
-        let reason =
-            "Cagents couldn't confirm this conversation stopped. Its Cagents helper is gone";
-        let served = Inventory {
-            agents: vec![agent(Origin::User)],
-            retained_close: Some(Err(reason.into())),
-            owner_probes: 2,
-            ..Default::default()
-        };
-        let refusal = prove(&saved, proof("current"), served, directory.path()).unwrap_err();
+        let answer = crate::close_proof::answer(
+            CloseProofRequest {
+                session: saved.clone(),
+                leave: Vec::new(),
+                authority: super::super::shared_views::TerminalCleanupAuthority::Local,
+            },
+            Evidence {
+                socket: &socket,
+                proc_root: directory.path(),
+                holder: no_holder,
+                lease_wait: TEST_LEASE_WAIT,
+            },
+        );
+        server.join().unwrap();
         assert!(
-            refusal.contains("which Cagents couldn't close"),
-            "{refusal}"
+            matches!(answer, CloseProofReply::Retained { conversation, .. }
+            if conversation.id == saved.id)
         );
-        assert!(refusal.contains(reason), "{refusal}");
 
         // A scheduled agent is its automation's to end: nothing is asked.
         let served = Inventory {
@@ -3791,5 +3551,151 @@ os.execl('/bin/sh', 'sh', '-c', 'printf "%s\n" "$$" > "$2"; IFS= read -r barrier
         .unwrap_err()
         .reason;
         assert!(refusal.contains("incomplete"), "{refusal}");
+    }
+
+    fn absent_basis() -> TerminalRemovalBasis {
+        TerminalRemovalBasis::Absent {
+            owner: proof("current"),
+            latest_worker: None,
+            history_epoch: 0,
+        }
+    }
+
+    const HERE: Where = Where {
+        remote: false,
+        agent_scoped: false,
+    };
+    const ON_A_DEVICE: Where = Where {
+        remote: true,
+        agent_scoped: false,
+    };
+
+    fn unused_here() -> Result<TerminalRemovalBasis, KeptPane> {
+        panic!("this computer's lease, holders and processes say nothing of a device's terminal")
+    }
+
+    fn unused_device(_: CloseProofRequest) -> Result<CloseProofReply, KeptPane> {
+        panic!("a window on this computer asks no device")
+    }
+
+    #[test]
+    fn a_device_window_asks_its_devices_daemon_for_the_proof() {
+        let directory = tempfile::tempdir().unwrap();
+        let saved = session(directory.path(), &other_boot("old"));
+        let authority = super::super::shared_views::TerminalCleanupAuthority::Local;
+        let left = UnreadableProcess::fixture(7, 70, "ssh-agent");
+        let mut asked = None;
+        let receipt = prove_removal_where(
+            &saved,
+            std::slice::from_ref(&left),
+            &authority,
+            ON_A_DEVICE,
+            unused_here,
+            |request| {
+                asked = Some(request);
+                Ok(CloseProofReply::Proven(absent_basis()))
+            },
+        )
+        .expect("the device proved the terminal gone");
+        assert_eq!(receipt.basis, absent_basis());
+        let asked = asked.expect("the device was asked");
+        assert_eq!(asked.session, saved);
+        assert_eq!(asked.leave, [left]);
+        assert_eq!(asked.authority, authority);
+    }
+
+    #[test]
+    fn a_window_on_this_computer_proves_it_here_and_asks_no_device() {
+        let directory = tempfile::tempdir().unwrap();
+        let saved = session(directory.path(), &other_boot("old"));
+        let authority = super::super::shared_views::TerminalCleanupAuthority::Local;
+        let receipt = prove_removal_where(
+            &saved,
+            &[],
+            &authority,
+            HERE,
+            || Ok(absent_basis()),
+            unused_device,
+        )
+        .expect("proven here");
+        assert_eq!(receipt.basis, absent_basis());
+    }
+
+    #[test]
+    fn what_a_device_keeps_a_device_window_keeps_with_the_processes_to_leave() {
+        let directory = tempfile::tempdir().unwrap();
+        let saved = session(directory.path(), &other_boot("old"));
+        let authority = super::super::shared_views::TerminalCleanupAuthority::Local;
+        let kept = KeptPane {
+            reason: "Cagents can't check whether ssh-agent came from this terminal".into(),
+            unreadable: vec![UnreadableProcess::fixture(7, 70, "ssh-agent")],
+        };
+        let refusal =
+            prove_removal_where(&saved, &[], &authority, ON_A_DEVICE, unused_here, |_| {
+                Ok(CloseProofReply::Kept(kept.clone()))
+            })
+            .unwrap_err();
+        assert_eq!(refusal, kept, "Close anyway still names what to leave");
+        // The device couldn't be asked at all: the pane stays, in its words.
+        let refusal =
+            prove_removal_where(&saved, &[], &authority, ON_A_DEVICE, unused_here, |_| {
+                Err(KeptPane::from("Update that device."))
+            })
+            .unwrap_err();
+        assert_eq!(refusal.reason, "Update that device.");
+    }
+
+    /// The device read the basis before it checked anything, but removing the
+    /// pane is still this window's Close deciding.
+    #[test]
+    fn a_basis_the_closes_authority_does_not_permit_keeps_the_pane_even_if_a_device_proved_it() {
+        let directory = tempfile::tempdir().unwrap();
+        let saved = session(directory.path(), &other_boot("old"));
+        let authority = super::super::shared_views::TerminalCleanupAuthority::Shared {
+            basis: Some(TerminalRemovalBasis::Worker {
+                owner: proof("current"),
+                instance: uuid::Uuid::new_v4(),
+            }),
+            capture: None,
+        };
+        for reply in [
+            CloseProofReply::Proven(absent_basis()),
+            CloseProofReply::Proven(TerminalRemovalBasis::Worker {
+                owner: proof("current"),
+                instance: uuid::Uuid::new_v4(),
+            }),
+        ] {
+            let refusal =
+                prove_removal_where(&saved, &[], &authority, ON_A_DEVICE, unused_here, |_| {
+                    Ok(reply.clone())
+                })
+                .unwrap_err();
+            assert_eq!(refusal.reason, STILL_HOSTED);
+        }
+    }
+
+    #[test]
+    fn a_session_scoped_close_is_refused_before_anything_is_proven_or_asked() {
+        let directory = tempfile::tempdir().unwrap();
+        let saved = session(directory.path(), &other_boot("old"));
+        let authority = super::super::shared_views::TerminalCleanupAuthority::Local;
+        for remote in [false, true] {
+            let refusal = prove_removal_where(
+                &saved,
+                &[],
+                &authority,
+                Where {
+                    remote,
+                    agent_scoped: true,
+                },
+                unused_here,
+                unused_device,
+            )
+            .unwrap_err();
+            assert!(
+                refusal.reason.contains("can't check whether the terminal"),
+                "{refusal:?}"
+            );
+        }
     }
 }

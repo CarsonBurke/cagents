@@ -142,7 +142,7 @@ fn initial_canonical_upgrade_keeps_existing_only_for_the_authoritative_successor
         .push(crate::workspace_model::views::Pane::from_card(&authoritative, None).unwrap());
     app.startup_gate
         .initial_panes
-        .observe_initial_view(&view, &app.durable.cards);
+        .observe_initial_views([&view], &app.durable.cards);
     app.card_state_mut(card).unwrap().kind = CardKind::Chat(canonical.clone());
 
     drop(app.start_shared_chat_upgrade(card, source, canonical.clone()));

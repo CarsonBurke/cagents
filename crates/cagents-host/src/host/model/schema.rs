@@ -57,7 +57,7 @@ pub(super) fn require_published_snapshot(db: &Connection) -> Result<(), String> 
     require_open_layout(db, inspect(db)?.version)
 }
 
-fn prepare_file(path: &Path) -> Result<(), String> {
+pub(super) fn prepare_file(path: &Path) -> Result<(), String> {
     // POSIX close(any descriptor for an inode) releases the process's fcntl
     // locks, even if another SQLite connection owns them. Never open/close an
     // existing database outside SQLite. Serialize only the creation prelude so
@@ -238,6 +238,30 @@ pub(super) fn downgrade(path: &Path, target: u32) -> Result<Option<u32>, String>
     require_open_layout(&tx, version)?;
     for step in (target + 1..=version).rev() {
         match step {
+            // An older daemon would send a run waiting to carry on an
+            // update's stopped turn as its prompt again.
+            41 => super::execution::downgrade_update_resumptions(&tx)?,
+            // An older daemon reads an update's suspension of a run as the
+            // run it left running, and recovery settles it as interrupted.
+            40 => super::execution::downgrade_update_suspensions(&tx)?,
+            // An older daemon has no agent browser panes; their panes stay,
+            // the person's.
+            39 => tx
+                .execute_batch(super::browser_owners::DOWNGRADE)
+                .map_err(|error| error.to_string())?,
+            38 => {
+                tx.execute_batch("DROP INDEX agent_consoles_by_provider_id;")
+                    .map_err(|error| error.to_string())?;
+            }
+            37 => super::execution::downgrade_agent_continuations(&tx)?,
+            36 => {
+                tx.execute_batch("DROP INDEX retired_panes_by_id;")
+                    .map_err(|error| error.to_string())?;
+            }
+            35 => {
+                tx.execute_batch("DROP TABLE chat_pane_successions;")
+                    .map_err(|error| error.to_string())?;
+            }
             // An older daemon lists projects in each window's own order.
             34 => {
                 tx.execute_batch("DROP TABLE project_order;")
@@ -425,6 +449,13 @@ fn published_layouts(version: u32) -> Result<&'static (Layout, Layout), String> 
     static THIRTY_TWO: OnceLock<Result<(Layout, Layout), String>> = OnceLock::new();
     static THIRTY_THREE: OnceLock<Result<(Layout, Layout), String>> = OnceLock::new();
     static THIRTY_FOUR: OnceLock<Result<(Layout, Layout), String>> = OnceLock::new();
+    static THIRTY_FIVE: OnceLock<Result<(Layout, Layout), String>> = OnceLock::new();
+    static THIRTY_SIX: OnceLock<Result<(Layout, Layout), String>> = OnceLock::new();
+    static THIRTY_SEVEN: OnceLock<Result<(Layout, Layout), String>> = OnceLock::new();
+    static THIRTY_EIGHT: OnceLock<Result<(Layout, Layout), String>> = OnceLock::new();
+    static THIRTY_NINE: OnceLock<Result<(Layout, Layout), String>> = OnceLock::new();
+    static FORTY: OnceLock<Result<(Layout, Layout), String>> = OnceLock::new();
+    static FORTY_ONE: OnceLock<Result<(Layout, Layout), String>> = OnceLock::new();
     let published = match version {
         12 => &TWELVE,
         13 => &THIRTEEN,
@@ -449,6 +480,13 @@ fn published_layouts(version: u32) -> Result<&'static (Layout, Layout), String> 
         32 => &THIRTY_TWO,
         33 => &THIRTY_THREE,
         34 => &THIRTY_FOUR,
+        35 => &THIRTY_FIVE,
+        36 => &THIRTY_SIX,
+        37 => &THIRTY_SEVEN,
+        38 => &THIRTY_EIGHT,
+        39 => &THIRTY_NINE,
+        40 => &FORTY,
+        41 => &FORTY_ONE,
         _ => return Err(format!("unsupported published registry layout {version}")),
     };
     published
@@ -1394,6 +1432,11 @@ mod tests {
             // schema 30 records each channel's checkout, and schema 31 adds
             // indexes for mailbox run receipts and unfinished runs. Schema 32
             // keeps automation attention resolution outside the bounded audit.
+            // Schema 35 records later chat replacements in a separate table.
+            // Schema 38 indexes consoles by provider session ID, schema 39
+            // records agent browser panes, schema 40 records the agent
+            // runs an update stops or carries, and schema 41 those that
+            // carry on a turn an update stopped.
             // Admit only those known objects here; every predecessor object
             // and the exact lifecycle outbox assertion stay intact.
             let retention_names = [
@@ -1413,9 +1456,26 @@ mod tests {
                 "deleted_channels",
                 "agent_runs_by_message",
                 "agent_runs_unfinished_by_agent",
+                "agent_consoles_by_provider_id",
+                "agent_run_continuations",
+                "agent_run_update_suspensions",
+                "agent_run_update_suspension_ends",
+                "agent_run_update_resumptions",
+                "agent_run_update_resumption_ends",
+                "agent_run_update_forgone",
+                "agent_run_update_forgone_ends",
                 "automation_attention_resolution",
                 "session_lineage_predecessors",
                 "project_order",
+                "chat_pane_successions",
+                "browser_owners",
+                "browser_owners_by_lineage",
+                "browser_closes",
+                "browser_owners_end_closed_agent",
+                "browser_owners_end_rebound_agent",
+                "browser_owners_end_deleted_agent",
+                "browser_owners_end_left_lineage",
+                "browser_owners_keep_close",
             ];
             for name in retention_names {
                 let index = inventory
@@ -1436,6 +1496,13 @@ mod tests {
                 "pane_chat_starts",
                 "pane_chat_allocations",
                 "deleted_channels",
+                "chat_pane_successions",
+                "agent_run_continuations",
+                "browser_owners",
+                "browser_closes",
+                "agent_run_update_suspensions",
+                "agent_run_update_resumptions",
+                "agent_run_update_forgone",
             ] {
                 assert_eq!(
                     registry
@@ -1474,7 +1541,7 @@ mod tests {
             channels.3.drain(start..start + column.len());
             assert_eq!(
                 inventory, old_layout,
-                "only lifecycle/run outboxes, retention objects, source bindings, the console ledger, pane chat ownership, deleted channel identities and the exact history and checkout columns may be added, and only channel work removed"
+                "other schema objects must match the published predecessor exactly"
             );
             assert!(
                 registry
@@ -1806,7 +1873,7 @@ mod tests {
         let _clear = Clear;
         for step in [
             1, 2, 3, 4, 5, 6, 8, 9, 10, 11, 12, 13, 14, 15, 16, 17, 18, 19, 20, 21, 22, 23, 24, 25,
-            26, 27, 28, 29, 30, 31, 32, 33, 34,
+            26, 27, 28, 29, 30, 31, 32, 33, 34, 35, 36, 37, 38, 39, 40, 41,
         ] {
             let dir = fixture_dir();
             let path = dir.path().join("rollback.sqlite3");

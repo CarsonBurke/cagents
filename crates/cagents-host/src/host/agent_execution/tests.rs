@@ -1,4 +1,6 @@
+mod acp_mode;
 mod automation_removal;
+mod browser_panes;
 #[cfg(target_os = "linux")]
 mod owned_late_decision;
 mod pane_move;
@@ -23,9 +25,10 @@ pub(in crate::host) fn isolated(name: &str) -> Option<tempfile::TempDir> {
     isolated_child(name, false, false)
 }
 
-#[cfg(target_os = "linux")]
-fn isolated_with_process_namespace(name: &str, private_proc: bool) -> Option<tempfile::TempDir> {
-    isolated_child(name, private_proc, false)
+/// Give Linux census fixtures a real procfs containing only their own processes.
+/// Other platforms use the ordinary private fixture environment.
+pub(in crate::host) fn isolated_with_private_linux_proc(name: &str) -> Option<tempfile::TempDir> {
+    isolated_child(name, cfg!(target_os = "linux"), false)
 }
 
 /// Also points the matched console CLI at `console/cagents` in the fixture
@@ -44,7 +47,10 @@ fn isolated_child(name: &str, private_proc: bool, console_cli: bool) -> Option<t
             let outer = std::env::var_os(OUTER_PID_NAMESPACE)
                 .expect("process-census fixture requires its outer namespace receipt");
             let namespace = std::fs::read_link("/proc/self/ns/pid").unwrap();
-            assert_eq!(std::process::id(), 1, "fixture must be its namespace init");
+            assert!(
+                std::process::id() > 1,
+                "fixture must have a PID the daemon lease accepts"
+            );
             assert_ne!(namespace, std::path::PathBuf::from(outer));
             assert_eq!(
                 std::fs::read_link("/proc/1/ns/pid").unwrap(),
@@ -68,19 +74,14 @@ fn isolated_child(name: &str, private_proc: bool, console_cli: bool) -> Option<t
         }
         return None;
     }
-    let directory = tempfile::tempdir().unwrap();
-    // Ordinary fixture paths must agree with canonical project keys even when
-    // the caller's temporary directory has a symlinked parent.
-    let root = directory.path().canonicalize().unwrap();
+    use crate::{host::fixture_test, process::CommandSpec};
+    let directory = fixture_test::root(".tmp", &std::env::temp_dir());
+    let root = directory.path();
     for path in [
         "bin",
         "home/.claude",
         "home/.codex",
-        "data",
-        "config",
-        "cache",
         "tmp",
-        "run",
         "project",
         "console",
     ] {
@@ -88,53 +89,47 @@ fn isolated_child(name: &str, private_proc: bool, console_cli: bool) -> Option<t
     }
     install_claude(&root.join("bin/claude"));
     let executable = std::env::current_exe().unwrap();
-    let mut command = if private_proc {
-        // This fixture runs the real upgrade restore's process census. Keep
-        // other host tests and the developer's processes outside its procfs;
-        // an unreadable peer must still block recovery in the product.
-        let mut command = std::process::Command::new("/usr/bin/unshare");
-        command
+    let command = if private_proc {
+        // Keep other host tests and the developer's processes outside the
+        // fixture's procfs. Its own processes still supply real kernel evidence.
+        // The shell stays at PID 1 because daemon lease validation rejects it.
+        // When unshare is killed, killing that shell tears down the namespace.
+        CommandSpec::new("/usr/bin/unshare")
             .args([
                 "--user",
                 "--map-root-user",
                 "--pid",
                 "--fork",
+                "--kill-child",
                 "--mount-proc",
+                "/bin/sh",
+                "-c",
+                r#""$@"; exit "$?""#,
+                "fixture-init",
             ])
-            .arg(executable);
-        command
+            .arg(executable)
+            .env(
+                OUTER_PID_NAMESPACE,
+                std::fs::read_link("/proc/self/ns/pid").unwrap(),
+            )
     } else {
-        std::process::Command::new(executable)
+        CommandSpec::new(executable)
     };
-    // Keep the caller's delegation and optional matched helper inherited
-    // unchanged. Retained mode still requires its separate explicit opt-in;
-    // ordinary service fixtures continue using the local transport.
-    for (name, _) in std::env::vars_os() {
-        if name != std::ffi::OsStr::new(crate::agent_execution::AUTHORITY_ENV)
-            && name != std::ffi::OsStr::new("CAGENTS_TEST_RETAINED_ACTOR_HELPER")
-        {
-            command.env_remove(name);
-        }
-    }
-    if private_proc {
-        command.env(
-            OUTER_PID_NAMESPACE,
-            std::fs::read_link("/proc/self/ns/pid").unwrap(),
-        );
-    }
-    if console_cli {
-        command.env("CAGENTS_TEST_CONSOLE_CLI", root.join("console/cagents"));
-    }
-    let result = command
-        .args([
-            "--exact",
-            &if name.contains("::") {
-                name.to_owned()
-            } else {
-                format!("host::agent_execution::tests::{name}")
-            },
-            "--nocapture",
-        ])
+    let command = if console_cli {
+        command.env("CAGENTS_TEST_CONSOLE_CLI", root.join("console/cagents"))
+    } else {
+        command
+    };
+    // Retained mode still requires its separate explicit opt-in. Ordinary
+    // service fixtures continue using the local transport.
+    let command = fixture_test::retain_env(command, fixture_test::DELEGATED_ENV);
+    let selector = if name.contains("::") {
+        name.to_owned()
+    } else {
+        format!("host::agent_execution::tests::{name}")
+    };
+    let command = fixture_test::exact(command, &selector);
+    let command = fixture_test::private_paths(command, root, &root.join("run"))
         .env(CHILD, name)
         .env(
             INHERITED_SCOPE,
@@ -144,30 +139,29 @@ fn isolated_child(name: &str, private_proc: bool, console_cli: bool) -> Option<t
                 "absent"
             },
         )
-        .env("CAGENTS_EXECUTION_FIXTURE", &root)
-        .env("HOME", root.join("home"))
-        .env("XDG_DATA_HOME", root.join("data"))
-        .env("XDG_CONFIG_HOME", root.join("config"))
-        .env("XDG_CACHE_HOME", root.join("cache"))
+        .env("CAGENTS_EXECUTION_FIXTURE", root)
         .env("TMPDIR", root.join("tmp"))
-        .env("XDG_RUNTIME_DIR", root.join("run"))
         .env(
             "PATH",
             format!("{}:/usr/bin:/bin", root.join("bin").display()),
         )
-        .status()
-        .unwrap();
-    assert!(result.success(), "isolated service fixture failed");
+        .timeout(std::time::Duration::from_secs(120));
+    let output = fixture_test::run(&command);
+    print!("{}", String::from_utf8_lossy(&output.stdout));
+    eprint!("{}", String::from_utf8_lossy(&output.stderr));
     Some(directory)
 }
 
-fn install_claude(path: &Path) {
+pub(in crate::host) fn install_claude(path: &Path) {
     std::fs::write(path, r#"#!/bin/sh
 set -eu
 printf 'spawn\n' >> "$HOME/../spawns"
+# The latest provider, which a test can end as a crash ends it.
+printf '%s\n' "$$" > "$HOME/../provider-pid"
 pwd -P >> "$HOME/../directories"
 printf '%s\n' "$@" > "$HOME/../claude-arguments"
 n=0
+held=0
 session=aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa
 # Confirms the mode it was launched in, as Claude's initialize reply does.
 confirmed='{}'
@@ -182,6 +176,16 @@ done
 while IFS= read -r frame; do
   case "$frame" in
     *'"type":"control_request"'*)
+      case "$frame" in
+        *'"subtype":"interrupt"'*)
+          printf 'interrupt\n' >> "$HOME/../interrupts"
+          # A turn left open ends as Claude ends an interrupted one.
+          if [ "$held" = 1 ]; then
+            held=0
+            printf '{"type":"result","uuid":"interrupted-%s","subtype":"success","is_error":false,"terminal_reason":"aborted_streaming","session_id":"%s"}\n' "$n" "$session"
+          fi
+          ;;
+      esac
       id=${frame#*'"request_id":"'}
       id=${id%%'"'*}
       printf '{"type":"control_response","response":{"subtype":"success","request_id":"%s","response":%s}}\n' "$id" "$confirmed"
@@ -199,6 +203,11 @@ while IFS= read -r frame; do
           ;;
       esac
       case "$frame" in
+        # An approved plan names the mode the session goes on in.
+        *'"behavior":"allow"'*'"mode":"'*)
+          mode=${frame#*'"mode":"'}
+          printf 'allow %s\n' "${mode%%'"'*}" >> "$HOME/../decisions"
+          ;;
         *'"behavior":"allow"'*) printf 'allow\n' >> "$HOME/../decisions" ;;
         *) printf 'deny\n' >> "$HOME/../decisions" ;;
       esac
@@ -208,6 +217,19 @@ while IFS= read -r frame; do
     *'"type":"user"'*)
       n=$((n + 1))
       printf 'prompt\n' >> "$HOME/../prompts"
+      # Read the prompt, then exit cleanly without a result.
+      [ ! -e "$HOME/../exit-before-result" ] || exit 0
+      case "$frame" in
+        # Records the order queued work reaches the provider; carrying on
+        # a turn an update stopped comes first, as 0.
+        *QUEUE_ORDER_*)
+          order=${frame#*QUEUE_ORDER_}
+          printf '%s\n' "${order%%[!0-9]*}" >> "$HOME/../order"
+          ;;
+        *'carry on with the task from where you left off'*)
+          printf '0\n' >> "$HOME/../order"
+          ;;
+      esac
       case "$frame" in
         # Ends the provider mid-turn, as a usage limit does.
         *EXIT_NOW*) exit 3 ;;
@@ -218,6 +240,12 @@ while IFS= read -r frame; do
           ;;
       esac
       case "$frame" in
+        # Leaves the turn open until it is interrupted.
+        *HOLD_UNTIL_INTERRUPT*)
+          held=1
+          : > "$HOME/../turn-open"
+          continue
+          ;;
         *HOLD_CLEANUP_BUSY*)
           : > "$HOME/../cleanup-busy"
           attempts=0
@@ -251,9 +279,31 @@ while IFS= read -r frame; do
           printf '{"type":"control_request","request_id":"permission-%s","request":{"subtype":"can_use_tool","tool_name":"Bash","tool_use_id":"tool-%s","input":{"command":"true"}}}\n' "$n" "$n"
           continue
           ;;
+        *ASK_PLAN*)
+          printf '{"type":"control_request","request_id":"plan-%s","request":{"subtype":"can_use_tool","tool_name":"ExitPlanMode","tool_use_id":"tool-%s","requires_user_interaction":true,"input":{"plan":"1. Edit"}}}\n' "$n" "$n"
+          continue
+          ;;
       esac
       printf '{"type":"assistant","uuid":"message-%s","message":{"id":"message-%s","role":"assistant","content":[{"type":"text","text":"SERVICE_RESULT_%s"}],"usage":{"input_tokens":7,"output_tokens":3}}}\n' "$n" "$n" "$n"
       printf '{"type":"result","uuid":"result-%s","subtype":"success","is_error":false,"session_id":"%s","usage":{"input_tokens":7,"output_tokens":3}}\n' "$n" "$session"
+      case "$frame" in
+        *SELF_RESUMED_TURN*)
+          attempts=0
+          while [ ! -e "$HOME/../resume-turn" ]; do
+            attempts=$((attempts + 1))
+            [ "$attempts" -lt 1000 ] || exit 1
+            sleep 0.01
+          done
+          printf '{"type":"stream_event","uuid":"resumed-start","event":{"type":"message_start","message":{"id":"resumed-message","usage":{"input_tokens":7}}}}\n'
+          attempts=0
+          while [ ! -e "$HOME/../resume-result" ]; do
+            attempts=$((attempts + 1))
+            [ "$attempts" -lt 1000 ] || exit 1
+            sleep 0.01
+          done
+          printf '{"type":"result","uuid":"resumed-result","subtype":"success","is_error":false,"session_id":"%s","usage":{"input_tokens":7,"output_tokens":3}}\n' "$session"
+          ;;
+      esac
       ;;
   esac
 done
@@ -1082,7 +1132,7 @@ while IFS= read -r frame; do
       case "$frame" in
         *'"subtype":"interrupt"'*)
           printf 'interrupt\n' >> "$HOME/../interrupts"
-          printf '{"type":"result","uuid":"interrupted-result","is_error":false}\n'
+          printf '{"type":"result","uuid":"interrupted-result","subtype":"success","is_error":false,"terminal_reason":"aborted_streaming"}\n'
           ;;
       esac
       id=${frame#*'"request_id":"'}
@@ -1362,6 +1412,21 @@ fn interactive_work_claims_automation_agent_before_cleanup_or_reuse() {
     if isolated("interactive_work_claims_automation_agent_before_cleanup_or_reuse").is_some() {
         return;
     }
+    exercise_automation_takeover(false);
+}
+
+#[cfg(target_os = "linux")]
+#[test]
+fn deferred_interactive_work_keeps_the_automation_actor_and_never_replays_input() {
+    if isolated("deferred_interactive_work_keeps_the_automation_actor_and_never_replays_input")
+        .is_some()
+    {
+        return;
+    }
+    exercise_automation_takeover(true);
+}
+
+fn exercise_automation_takeover(deferred: bool) {
     let (host, request, path) = fixture();
     let Destination::New(spec) = request.destination.clone() else {
         unreachable!()
@@ -1426,8 +1491,24 @@ fn interactive_work_claims_automation_agent_before_cleanup_or_reuse() {
         Reconciliation::Idle,
         "presentation alone is not takeover"
     );
+    #[cfg(target_os = "linux")]
+    if deferred {
+        release_fixture(&host, &done);
+        // The host contract exercises actual lock/reopen and holder adoption.
+        // Keep this fixture focused on the adopted agent's deferred policy.
+        let mut state = host.lock().unwrap();
+        let instance = state.chats[&session.id].execution_instance;
+        state.workspace_deferred_native.insert(session.id, instance);
+        state.upgrade_chats.insert(
+            session.id,
+            vec![crate::upgrade::handoff::ChatSource {
+                launch: session.launch.clone(),
+                source: session.clone(),
+            }],
+        );
+    }
     let gate = agent_gate(&host, accepted.agent.id);
-    let held = gate.lock().unwrap();
+    let mut held = Some(gate.lock().unwrap());
     let other = host.clone();
     let (sent, received) = std::sync::mpsc::channel();
     let thread = std::thread::spawn(move || {
@@ -1445,15 +1526,18 @@ fn interactive_work_claims_automation_agent_before_cleanup_or_reuse() {
         ))
         .unwrap();
     });
-    assert!(
-        received.recv_timeout(Duration::from_millis(50)).is_err(),
-        "UI commands share the cleanup gate"
-    );
-    drop(held);
+    if !deferred {
+        assert!(
+            received.recv_timeout(Duration::from_millis(50)).is_err(),
+            "UI commands share the cleanup gate"
+        );
+        drop(held.take());
+    }
     received
         .recv_timeout(Duration::from_secs(10))
         .unwrap()
         .unwrap();
+    drop(held);
     thread.join().unwrap();
     let deadline = Instant::now() + Duration::from_secs(10);
     while std::fs::read_to_string(path.parent().unwrap().join("prompts")).unwrap()
@@ -1464,6 +1548,58 @@ fn interactive_work_claims_automation_agent_before_cleanup_or_reuse() {
             "interactive prompt was not received"
         );
         std::thread::sleep(Duration::from_millis(10));
+    }
+    #[cfg(target_os = "linux")]
+    if deferred {
+        let handle = host.lock().unwrap().chats[&session.id].handle.clone();
+        eventually(|| handle.is_idle(), "the interactive turn stayed busy");
+        assert!(
+            !registry(&host)
+                .unwrap()
+                .lock()
+                .unwrap()
+                .agent_is_interactive(accepted.agent.id)
+                .unwrap(),
+            "deferred input must not need the authority writer"
+        );
+        assert_eq!(
+            reconcile_agent_run(&host, &done, true).unwrap(),
+            Reconciliation::Busy,
+            "automatic cleanup must wait for the deferred takeover"
+        );
+        // The agent's current descriptor is already durably visible here,
+        // as when rebind succeeds before the interactive policy write.
+        let next = registry(&host)
+            .unwrap()
+            .lock()
+            .unwrap()
+            .claim_automation(
+                automation.id,
+                automation.execution_revision,
+                None,
+                crate::automations::Trigger::Manual {
+                    request: uuid::Uuid::new_v4(),
+                },
+                None,
+                true,
+                now(),
+            )
+            .unwrap()
+            .accepted
+            .unwrap();
+        assert_eq!(next.agent.id, accepted.agent.id);
+        dispatch_accepted(&host, next.clone()).unwrap();
+        let refused = settled(&host, next.run.id);
+        assert_eq!(refused.state, State::Failed);
+        assert!(
+            refused
+                .result
+                .diagnostic
+                .as_deref()
+                .is_some_and(|diagnostic| diagnostic.contains("automatic dispatch was cancelled")),
+            "{refused:?}"
+        );
+        super::super::chat::reconcile_reopened_authority(&host).unwrap();
     }
     assert_eq!(
         reconcile_agent_run(&host, &done, true).unwrap(),
@@ -1748,6 +1884,41 @@ fn only_an_unattended_agent_stops_its_detached_work_on_close() {
     );
     let automation = automation_fixture(&host, &request);
     let accepted = claim_fixture(&host, &automation);
+    let mut private = chat::fresh_session(
+        Provider::Claude,
+        TerminalId::new(),
+        accepted.agent.spec.target.directory.clone(),
+        &crate::account::Account::system(Provider::Claude),
+    )
+    .unwrap();
+    private.proof = Some(host.lock().unwrap().proof().clone());
+    let launch = (accepted.agent.id, HostedSession::Chat(private.clone()));
+    private.launch.session_id = Some(uuid::Uuid::new_v4().to_string());
+    private.native_continuity = chat::NativeContinuity::RetainedClaudeActor { protocol: 2 };
+    let projected = HostedSession::Chat(private);
+    {
+        let registry = registry(&host).unwrap();
+        registry
+            .lock()
+            .unwrap()
+            .reserve_agent_launch(launch.0, &launch.1)
+            .unwrap();
+        registry
+            .lock()
+            .unwrap()
+            .adopt_authenticated_agent_session(std::slice::from_ref(&launch.1), &projected)
+            .unwrap();
+        assert_eq!(
+            detached_work_on_startup_close(&host, launch.1.id(), Some(&launch)),
+            DetachedWork::Stop,
+            "the updated private launch still belongs to the unattended agent",
+        );
+        registry
+            .lock()
+            .unwrap()
+            .clear_quiescent_agent_launch(launch.0, &projected)
+            .unwrap();
+    }
     dispatch_accepted(&host, accepted.clone()).unwrap();
     settled(&host, accepted.run.id);
     let unattended = session(accepted.agent.id);
@@ -2611,6 +2782,48 @@ fn failed_shutdown_stop_keeps_process_authority_until_the_stop_can_be_saved() {
     );
 }
 
+fn fixture_with_codex_listener() -> (tempfile::TempDir, SharedHost, Submit, std::path::PathBuf) {
+    // Keep the Unix address short even when fixture data lives under a long TMPDIR.
+    let socket_root = tempfile::Builder::new()
+        .permissions(std::fs::Permissions::from_mode(0o700))
+        .tempdir_in("/var/tmp")
+        .unwrap();
+    let (host, request, path) = fixture();
+    host.lock().unwrap().codex_listeners =
+        crate::host::chat::CodexListenerRoots::at(socket_root.path().to_owned());
+    (socket_root, host, request, path)
+}
+
+#[test]
+fn fresh_codex_execution_survives_a_long_caller_tmpdir() {
+    let caller = tempfile::Builder::new()
+        .permissions(std::fs::Permissions::from_mode(0o700))
+        .tempdir()
+        .unwrap();
+    let long_tmpdir = caller
+        .path()
+        .join("a".repeat(crate::chat::protocol::codex::OWNED_LISTENER_PATH_CAPACITY));
+    std::fs::create_dir(&long_tmpdir).unwrap();
+    let case = concat!(
+        module_path!(),
+        "::fresh_codex_execution_uses_owned_listener_and_correlated_provider_result",
+    );
+    // libtest names omit the crate prefix.
+    let case = case.split_once("::").unwrap().1;
+    let output = std::process::Command::new(std::env::current_exe().unwrap())
+        .args(["--exact", case, "--nocapture"])
+        .env("TMPDIR", long_tmpdir)
+        .output()
+        .unwrap();
+    let stdout = String::from_utf8_lossy(&output.stdout);
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    let passed = format!("test {case} ... ok");
+    assert!(
+        output.status.success() && stdout.lines().any(|line| line == passed),
+        "Codex execution fixture {case} did not pass under a long TMPDIR\n{stdout}\n{stderr}"
+    );
+}
+
 #[test]
 fn fresh_codex_execution_uses_owned_listener_and_correlated_provider_result() {
     if isolated("fresh_codex_execution_uses_owned_listener_and_correlated_provider_result")
@@ -2619,7 +2832,7 @@ fn fresh_codex_execution_uses_owned_listener_and_correlated_provider_result() {
         return;
     }
     use serde_json::{Value, json};
-    let (host, mut request, path) = fixture();
+    let (socket_root, host, mut request, path) = fixture_with_codex_listener();
     let root = path.parent().unwrap().to_owned();
     let program = root.join("bin/codex");
     std::fs::write(&program, "#!/bin/sh\nset -eu\nprintf '%s\\n' \"$@\" > \"$HOME/../codex-arguments.partial\"\nmv \"$HOME/../codex-arguments.partial\" \"$HOME/../codex-arguments\"\nexec /bin/sleep 60\n").unwrap();
@@ -2737,7 +2950,8 @@ fn fresh_codex_execution_uses_owned_listener_and_correlated_provider_result() {
     let Some(HostedSession::Chat(session)) = agent.session else {
         panic!()
     };
-    assert!(session.owned_codex_listener.is_some());
+    let listener = session.owned_codex_listener.as_ref().unwrap();
+    assert!(listener.socket.starts_with(socket_root.path()));
     assert!(session.owns_codex_listener());
     assert!(
         session
@@ -2785,7 +2999,7 @@ fn undisplayed_codex_agent_saves_confirmed_thread_before_restart() {
     }
     use serde_json::{Value, json};
     const THREAD: &str = "bbbbbbbb-bbbb-4bbb-8bbb-bbbbbbbbbbbb";
-    let (host, mut request, path) = fixture();
+    let (_socket_root, host, mut request, path) = fixture_with_codex_listener();
     let root = path.parent().unwrap().to_owned();
     let program = root.join("bin/codex");
     std::fs::write(&program, "#!/bin/sh\nset -eu\nprintf '%s\\n' \"$@\" > \"$HOME/../codex-arguments.partial\"\nmv \"$HOME/../codex-arguments.partial\" \"$HOME/../codex-arguments\"\nexec /bin/sleep 60\n").unwrap();
@@ -2795,6 +3009,7 @@ fn undisplayed_codex_agent_saves_confirmed_thread_before_restart() {
     };
     spec.provider = Provider::Codex;
     let server_root = root.clone();
+    let (pane_saved, confirm_thread) = std::sync::mpsc::channel();
     let server = std::thread::spawn(move || {
         let deadline = Instant::now() + Duration::from_secs(20);
         let socket = loop {
@@ -2827,21 +3042,18 @@ fn undisplayed_codex_agent_saves_confirmed_thread_before_restart() {
                     json!({"userAgent":"codex/0.157.1", "codexHome":server_root.join("home/.codex")})
                 }
                 "thread/start" => {
+                    // Keep the provider's identity unconfirmed until the test
+                    // has saved the undisplayed pane.
+                    confirm_thread
+                        .recv_timeout(deadline.saturating_duration_since(Instant::now()))
+                        .expect("pane was not saved before confirming the thread");
                     json!({"thread":{"id":THREAD,"canAcceptDirectInput":true,"status":{"type":"idle"}}})
                 }
                 // The adapter reads Codex's effective configuration for where it compacts.
                 "config/read" => json!({"config":{}}),
                 "model/list" | "skills/list" => json!({"data":[]}),
                 "thread/queue/list" | "thread/list" => json!({"data":[],"nextCursor":null}),
-                "turn/start" => {
-                    // Hold the turn until the test has saved the pane, so the
-                    // run's outcome is what reports the confirmed thread.
-                    while !server_root.join("release-turn").exists() {
-                        assert!(Instant::now() < deadline, "turn was never released");
-                        std::thread::sleep(Duration::from_millis(10));
-                    }
-                    json!({"turn":{"id":"owned-turn"}})
-                }
+                "turn/start" => json!({"turn":{"id":"owned-turn"}}),
                 "thread/read" => json!({"thread":{"id":THREAD,"turns":[]}}),
                 method => panic!("unexpected Codex request {method}"),
             };
@@ -2900,7 +3112,7 @@ fn undisplayed_codex_agent_saves_confirmed_thread_before_restart() {
             }],
         })
         .unwrap();
-    std::fs::write(root.join("release-turn"), "").unwrap();
+    pane_saved.send(()).unwrap();
     let run = settled(&host, accepted.run.id);
     assert_eq!(run.state, State::Succeeded, "{run:?}");
     let db = rusqlite::Connection::open(&path).unwrap();
@@ -2930,6 +3142,223 @@ fn undisplayed_codex_agent_saves_confirmed_thread_before_restart() {
     server.join().unwrap();
 }
 
+/// The source runs the legacy local Claude transport. The successor uses the
+/// real retained helper and must recover the same agent and conversation.
+#[cfg(target_os = "linux")]
+#[test]
+fn updated_claude_agent_answers_through_its_relaunched_actor() {
+    claude_upgrade_relaunch(ClaudeUpgradeRelaunch::Confirm);
+}
+
+#[cfg(target_os = "linux")]
+#[test]
+fn rejected_claude_upgrade_relaunch_keeps_the_saved_agent() {
+    claude_upgrade_relaunch(ClaudeUpgradeRelaunch::Refuse);
+}
+
+#[cfg(target_os = "linux")]
+#[test]
+fn cancelled_claude_upgrade_relaunch_leaves_the_checkpoint_ready() {
+    claude_upgrade_relaunch(ClaudeUpgradeRelaunch::Cancel);
+}
+
+#[cfg(target_os = "linux")]
+enum ClaudeUpgradeRelaunch {
+    Confirm,
+    Refuse,
+    Cancel,
+}
+
+#[cfg(target_os = "linux")]
+fn claude_upgrade_relaunch(outcome: ClaudeUpgradeRelaunch) {
+    use crate::host::fixture_test;
+    use crate::process::CommandSpec;
+    use crate::upgrade::handoff::{Phase, Store};
+
+    if retained_automation::isolated_retained() {
+        return;
+    }
+    const SOURCE: &str = "CAGENTS_TEST_CLAUDE_RELAUNCH_SOURCE";
+    let root = std::path::PathBuf::from(std::env::var_os("CAGENTS_EXECUTION_FIXTURE").unwrap());
+    let paths = crate::daemon::RuntimePaths::discover().unwrap();
+    if std::env::var_os(SOURCE).is_some() {
+        let (host, request, path) = fixture();
+        let proof = host.lock().unwrap().proof().clone();
+        let _lease = crate::daemon::HostLease::acquire(&paths, &proof).unwrap();
+        let accepted = submit(&host, &Authority::default(), request).unwrap();
+        let run = settled(&host, accepted.run.id);
+        assert_eq!(run.state, State::Succeeded, "{run:?}");
+        resume::confirmed_conversation(&host, &path, &accepted);
+        let control_gate = host.lock().unwrap().control_gate.clone();
+        let control = control_gate.exclusive();
+        let capability = host
+            .lock()
+            .unwrap()
+            .shutdown_preflight(Instant::now())
+            .unwrap()
+            .capability;
+        crate::host::state::prepare_upgrade(&host, capability, false).unwrap();
+        drop(control);
+        let (terminals, _) = host.lock().unwrap().graceful_shutdown();
+        assert!(terminals.is_empty());
+        super::super::finish_chat_shutdown(&host).unwrap();
+        return;
+    }
+
+    let thread = std::thread::current();
+    let source = fixture_test::exact(
+        CommandSpec::new(std::env::current_exe().unwrap()),
+        thread.name().unwrap(),
+    )
+    .env(SOURCE, "1")
+    .env_remove("CAGENTS_RETAINED_ACTOR_FIXTURE")
+    .timeout(Duration::from_secs(60));
+    fixture_test::run(&source);
+
+    let checkpoint = Store::discover().unwrap().load().unwrap().unwrap();
+    assert_eq!(checkpoint.phase, Phase::Ready);
+    let [saved] = checkpoint.chats.as_slice() else {
+        panic!("expected one saved Claude conversation");
+    };
+    assert_eq!(
+        saved.source.native_continuity,
+        chat::NativeContinuity::ReconnectOnly
+    );
+    let model = Registry::at(&root.join("registry.sqlite3")).unwrap();
+    let agents = model.agents(None).unwrap();
+    let [agent] = agents.as_slice() else {
+        panic!("expected one saved agent");
+    };
+    let response = match outcome {
+        ClaudeUpgradeRelaunch::Confirm => None,
+        ClaudeUpgradeRelaunch::Refuse => Some("printf 'fixture refused to resume\\n' >&2\nexit 1"),
+        ClaudeUpgradeRelaunch::Cancel => Some("exec /bin/cat >/dev/null"),
+    };
+    if let Some(response) = response {
+        std::fs::write(
+            root.join("bin/claude"),
+            format!("#!/bin/sh\nprintf 'spawn\\n' >> \"$HOME/../spawns\"\n{response}\n"),
+        )
+        .unwrap();
+    }
+    let proof = HostSessionProof {
+        host_session_id: checkpoint.proof.host_session_id,
+        boot_id: checkpoint.proof.boot_id,
+        host_incarnation: HostIncarnation::new("claude-relaunch-successor"),
+    };
+    let _lease = crate::daemon::HostLease::acquire(&paths, &proof).unwrap();
+    let mut state = HostState::new(proof.clone());
+    state.install_model(model);
+    let host = Arc::new(crate::host::state::HostLock::new(state));
+    let notifications = crate::host::notifications::Broker::start(
+        &host,
+        crate::notifications::Application::Cagents,
+    )
+    .unwrap();
+    host.lock().unwrap().notifications = Some(notifications.handle());
+    // The source child has exited. No unrelated workstation processes belong
+    // to this fixture's recovery census.
+    let processes = root.join("processes");
+    std::fs::create_dir(&processes).unwrap();
+    let cancelled = matches!(outcome, ClaudeUpgradeRelaunch::Cancel);
+    let id = saved.source.id;
+    if cancelled {
+        crate::daemon::install_signal_handlers().unwrap();
+        let spawns = root.join("spawns");
+        crate::host::chat::BEFORE_RETAINED_UPGRADE_CONFIRMATION.set(Some(Box::new(move || {
+            crate::test_timing::eventually("the replacement Claude provider starting", || {
+                std::fs::read_to_string(&spawns).is_ok_and(|log| log == "spawn\nspawn\n")
+            });
+            // SAFETY: the handler is installed on this isolated successor
+            // process. The replacement is published and confirmation has
+            // not started, so it can observe the signal before any failure.
+            assert_eq!(unsafe { libc::raise(libc::SIGTERM) }, 0);
+            assert!(crate::daemon::termination_requested());
+        })));
+    }
+    let unattached =
+        crate::host::state::restore_upgrade_with_process_fixture(&host, &processes).unwrap();
+    if cancelled {
+        assert!(
+            crate::daemon::termination_requested(),
+            "the replacement did not reach retained upgrade confirmation"
+        );
+    }
+    assert_eq!(
+        std::fs::read_to_string(root.join("spawns")).unwrap(),
+        "spawn\nspawn\n"
+    );
+    let (adopted, _) = status(&host, &Authority::default(), agent.id).unwrap();
+    if !matches!(outcome, ClaudeUpgradeRelaunch::Confirm) {
+        if cancelled {
+            assert!(unattached.is_empty(), "{unattached:?}");
+            let ready = Store::discover().unwrap().load().unwrap().unwrap();
+            assert_eq!(ready.phase, Phase::Ready);
+        } else {
+            assert_eq!(unattached, vec![id]);
+        }
+        assert_eq!(&adopted, agent);
+        assert!(!host.lock().unwrap().chats.contains_key(&saved.source.id));
+        assert!(!crate::host::chat::has_native_owner(&saved.source).unwrap());
+        assert_eq!(
+            registry(&host)
+                .unwrap()
+                .lock()
+                .unwrap()
+                .retained_agent_authority_source(saved.source.id)
+                .unwrap(),
+            None
+        );
+        assert_eq!(
+            std::fs::read_to_string(root.join("prompts")).unwrap(),
+            "prompt\n"
+        );
+        return;
+    }
+    assert!(unattached.is_empty(), "{unattached:?}");
+    let Some(HostedSession::Chat(relaunched)) = adopted.session else {
+        panic!("the updated agent lost its hosted conversation");
+    };
+    assert_eq!(relaunched.id, saved.source.id);
+    assert_eq!(relaunched.proof.as_ref(), Some(&proof));
+    assert_eq!(relaunched.launch.session_id, saved.launch.session_id);
+    assert_eq!(
+        relaunched.native_continuity,
+        chat::NativeContinuity::RetainedClaudeActor { protocol: 2 }
+    );
+    assert!(
+        host.lock().unwrap().chats[&relaunched.id]
+            .handle
+            .actor_identity()
+            .is_some()
+    );
+
+    let (followup, _) = prompt(
+        &host,
+        &Authority::default(),
+        Submit {
+            name: None,
+            destination: Destination::Existing(agent.id),
+            prompt: "after the Claude upgrade".into(),
+            idempotency_key: "after-upgrade".into(),
+        },
+        false,
+    )
+    .unwrap();
+    let after = settled(&host, followup.run.id);
+    assert_eq!(after.state, State::Succeeded, "{after:?}");
+    assert_eq!(after.result.text, "SERVICE_RESULT_1");
+    close(&host, &Authority::default(), agent.id).unwrap();
+    assert_eq!(
+        std::fs::read_to_string(root.join("spawns")).unwrap(),
+        "spawn\nspawn\n"
+    );
+    assert_eq!(
+        std::fs::read_to_string(root.join("prompts")).unwrap(),
+        "prompt\nprompt\n"
+    );
+}
+
 /// An unverified Codex (ReconnectOnly) agent is not carried through an update:
 /// the successor daemon relaunches its server and resumes the saved thread.
 /// The agent must then follow its relaunched conversation instead of refusing
@@ -2938,11 +3367,8 @@ fn undisplayed_codex_agent_saves_confirmed_thread_before_restart() {
 #[cfg(target_os = "linux")]
 #[test]
 fn updated_codex_agent_answers_through_its_relaunched_server() {
-    if isolated_with_process_namespace(
-        "updated_codex_agent_answers_through_its_relaunched_server",
-        true,
-    )
-    .is_some()
+    if isolated_with_private_linux_proc("updated_codex_agent_answers_through_its_relaunched_server")
+        .is_some()
     {
         return;
     }
@@ -3535,7 +3961,7 @@ fn edges_through(
         while let Some(queued) = queue.pop() {
             if let crate::terminal_ipc::ServerMessage::WorkspaceModelEdited {
                 sequence, edit, ..
-            } = queued.message
+            } = queued.into_message()
                 && sender.send((sequence, edit)).is_err()
             {
                 return;
@@ -3617,7 +4043,7 @@ fn failed_dispatch_announces_its_settlement_exactly_once() {
     finish_failure(&host, accepted.run.id, State::Failed, "again".into());
     watcher.close_after_drain();
     let edges = std::iter::from_fn(|| watcher.pop())
-        .filter_map(|queued| match queued.message {
+        .filter_map(|queued| match queued.into_message() {
             crate::terminal_ipc::ServerMessage::WorkspaceModelEdited { sequence, edit, .. } => {
                 Some((sequence, edit))
             }
@@ -4248,6 +4674,39 @@ fn an_agent_gives_its_children_no_more_permission_than_its_own() {
         "deny\n"
     );
 
+    // Its child's plan may be approved only into a mode the agent could
+    // start that child in; keeping it planning is always open.
+    let planning = spawn(&agent, "planning", Provider::Claude, None, "ASK_PLAN").unwrap();
+    let [plan] = pending(&host, &agent, planning.agent.id)
+        .try_into()
+        .unwrap();
+    assert_eq!(plan.kind, chat::RequestKind::Plan);
+    let answer_plan = |action: &str| {
+        process(
+            &host,
+            agent.clone(),
+            Operation::Control {
+                agent: planning.agent.id,
+                command: Control::Answer {
+                    request_id: plan.id.clone(),
+                    action: action.into(),
+                    answers: Vec::new(),
+                },
+            },
+        )
+        .map(|_| ())
+    };
+    assert_eq!(
+        answer_plan("approve:acceptEdits").unwrap_err(),
+        "This agent runs in default mode, so it can't approve its child's plan with `approve:acceptEdits`. It can approve with `approve:manual`, or keep the child planning (`deny`). Or ask the person to answer it in the child's pane in cagents; the child stays yours."
+    );
+    answer_plan("approve:manual").unwrap();
+    assert_eq!(settled(&host, planning.run.id).state, State::Succeeded);
+    assert_eq!(
+        std::fs::read_to_string(root.join("decisions")).unwrap(),
+        "deny\nallow default\n"
+    );
+
     // Another provider's child gets the strictest mode of the parent's tier.
     let codex = spawn(&agent, "codex", Provider::Codex, None, "work").unwrap();
     assert_eq!(mode(&codex).as_deref(), Some("untrusted/workspace-write"));
@@ -4659,7 +5118,7 @@ while IFS= read -r frame; do
             printf 'received\n' > "$HOME/../idle-interrupt"
           else
             current=$id
-            printf '{"type":"result","uuid":"next-result","is_error":false}\n'
+            printf '{"type":"result","uuid":"next-result","subtype":"success","is_error":false,"terminal_reason":"aborted_streaming"}\n'
             printf '{"type":"control_response","response":{"subtype":"success","request_id":"%s","response":{}}}\n' "$old"
             # Observing this request proves the reader consumed the preceding
             # result and stale ACK; a filesystem marker alone would not.
@@ -5780,7 +6239,7 @@ fn a_usage_limited_session_lists_its_limit_and_holds_its_messages() {
     );
     // The fixture has no usage reading to date the reset by.
     assert_eq!(limit.resets_at, None);
-    assert_eq!(member.state_label(), "limited");
+    assert_eq!(member.state_label(), Some("limited"));
     // The read older CLIs make keeps its layout and reports no limit.
     let Reply::Directory(directory) = process(
         &host,
@@ -5834,7 +6293,7 @@ fn a_usage_limited_session_lists_its_limit_and_holds_its_messages() {
         std::thread::spawn(move || {
             while let Some(outbound) = queue.pop() {
                 if let crate::terminal_ipc::ServerMessage::ChatLimit { chat_id, limit } =
-                    outbound.message
+                    outbound.into_message()
                 {
                     limits.send((chat_id, limit)).unwrap();
                 }
@@ -5958,7 +6417,7 @@ fn sessions_message_their_parent_peers_and_the_user_and_replies_find_their_asker
         return;
     }
     let (host, request, _) = fixture();
-    let _courier = mailbox::Courier::start(&host).unwrap();
+    let courier = mailbox::Courier::start(&host).unwrap();
     let session_of = |agent: AgentId| {
         registry(&host)
             .unwrap()
@@ -6160,28 +6619,109 @@ fn sessions_message_their_parent_peers_and_the_user_and_replies_find_their_asker
         assert!(refused.is_err(), "{refused:?}");
     }
 
-    // A reply to a waiting asker is held for it, not given to its conversation.
+    // The reply command requests immediate delivery. An active ask still
+    // gets first access to its answer.
     let question = send(&child_authority, To::Parent, "Which branch?", Some(60_000)).unwrap();
     delivered(&question.message);
-    let answer = send(
-        &parent_authority,
-        To::Sender(question.message.id.to_string()),
-        "main",
-        None,
+    let Reply::Handed(answer) = process(
+        &host,
+        parent_authority.clone(),
+        Operation::Deliver(Outgoing {
+            to: To::Sender(question.message.id.to_string()),
+            body: "main".into(),
+            wait_ms: None,
+        }),
     )
-    .unwrap();
-    std::thread::sleep(Duration::from_millis(300));
-    assert_eq!(stored(&answer.message).state, Delivery::Pending);
+    .unwrap() else {
+        panic!("expected a handed receipt");
+    };
+    let answer = answer.delivery.sent.message;
+    courier.wake_and_wait_for_scan();
+    assert_eq!(stored(&answer).state, Delivery::Pending);
     assert!(read(&parent_authority, Some(question.message.id)).is_empty());
     let answers = read(&child_authority, Some(question.message.id));
     assert_eq!(
         answers.iter().map(|m| m.id).collect::<Vec<_>>(),
-        [answer.message.id]
+        [answer.id]
     );
-    assert_eq!(stored(&answer.message).state, Delivery::Read);
+    assert_eq!(stored(&answer).state, Delivery::Read);
 
     close(&host, &parent_authority, child.agent.id).unwrap();
     close(&host, &Authority::default(), parent.agent.id).unwrap();
+}
+
+#[test]
+fn mailbox_names_prefer_the_callers_open_agent_and_refuse_an_unowned_tie() {
+    use crate::agent_execution::{
+        Lineage,
+        mailbox::{Outgoing, Reach, To},
+    };
+    if isolated("mailbox_names_prefer_the_callers_open_agent_and_refuse_an_unowned_tie").is_some() {
+        return;
+    }
+    let (host, mut request, _) = fixture();
+    let user = Authority::default();
+    let start = |owner: &Authority, request: Submit| {
+        let accepted = submit(&host, owner, request).unwrap();
+        assert_eq!(settled(&host, accepted.run.id).state, State::Succeeded);
+        let registry = registry(&host).unwrap();
+        let store = registry.lock().unwrap();
+        let agent = store.agent(accepted.agent.id).unwrap();
+        let session = agent.session.unwrap().id();
+        (
+            agent.id,
+            session,
+            store.retained_agent_authority(session).unwrap(),
+        )
+    };
+    // Two characters are enough for an exact name.
+    request.name = Some("qa".into());
+    let (parent, parent_session, parent_authority) = start(&user, request.clone());
+    request.idempotency_key = "child".into();
+    let (child, child_session, child_authority) = start(&parent_authority, request);
+
+    let send = |authority: &Authority, handle: &str| {
+        process(
+            &host,
+            authority.clone(),
+            Operation::Send(Outgoing {
+                to: To::Session(handle.into()),
+                body: "Check the result".into(),
+                wait_ms: None,
+            }),
+        )
+    };
+    for (sender, session) in [(&user, parent_session), (&parent_authority, child_session)] {
+        let Reply::Delivered(delivery) = send(sender, " QA ").unwrap() else {
+            panic!("expected a delivery");
+        };
+        assert_eq!(delivery.sent.reach, Reach::Conversation);
+        let store = registry(&host).unwrap();
+        let message = store
+            .lock()
+            .unwrap()
+            .message(delivery.sent.message.id)
+            .unwrap()
+            .unwrap();
+        assert_eq!(message.to.lineage, Some(Lineage(session)));
+        assert_eq!(message.body, "Check the result");
+    }
+
+    let error = send(&child_authority, "qa").unwrap_err();
+    assert!(error.contains("ambiguous"), "{error}");
+    for id in [parent, child] {
+        assert!(error.contains(&id.to_string()), "{error}");
+    }
+    let Reply::Delivered(delivery) = send(&child_authority, &parent.to_string()).unwrap() else {
+        panic!("expected a delivery by the listed ID");
+    };
+    assert_eq!(
+        delivery.sent.message.to.lineage,
+        Some(Lineage(parent_session))
+    );
+
+    close(&host, &parent_authority, child).unwrap();
+    close(&host, &user, parent).unwrap();
 }
 
 #[test]
@@ -6508,8 +7048,86 @@ fn an_agents_connection_changes_only_the_terminals_its_lineage_controls() {
     // Full agents can still start and type into fresh terminals they own.
     let full_started = TerminalId::new();
     spawn_as(FULL, shell(full_started)).unwrap();
+    let store = registry(&host).unwrap();
+    {
+        let store = store.lock().unwrap();
+        assert_eq!(
+            store.terminal_owner(Lineage(full_started)).unwrap(),
+            Some(Lineage(full))
+        );
+        assert_eq!(
+            store.session_lineage(full_started).unwrap(),
+            Some(Lineage(full_started))
+        );
+        assert!(
+            store
+                .retained_agent_authority(full_started)
+                .unwrap()
+                .token()
+                .is_some()
+        );
+    }
     attach(FULL, full_started);
     input(FULL, full_started).unwrap();
+
+    // A concurrent scoped start can pass the unused-ID check while a
+    // person's start holds the in-memory reservation, before its SQL commit.
+    let racing = TerminalId::new();
+    let request = ClientRequest::Spawn {
+        session: shell(racing),
+        options: TerminalSpawnOptions::default(),
+    };
+    let competing_host = host.clone();
+    crate::host::state::AFTER_SPAWN_RESERVATION.with(|slot| {
+        *slot.borrow_mut() = Some(Box::new(move || {
+            let error = process_request(&competing_host, FULL, request).unwrap_err();
+            assert_eq!(error.code, ProtocolErrorCode::TerminalAlreadyExists);
+        }));
+    });
+    spawn_as(USER, shell(racing)).unwrap();
+    assert_eq!(
+        store
+            .lock()
+            .unwrap()
+            .terminal_owner(Lineage(racing))
+            .unwrap(),
+        None
+    );
+    assert_eq!(
+        spawn_as(FULL, shell(racing)).unwrap_err().code,
+        ProtocolErrorCode::TerminalAlreadyExists
+    );
+    denied(input(FULL, racing));
+
+    // The used-ID fence can also appear after admission. The transaction
+    // must preserve the committed capability and owner in that case.
+    let fenced = shell(TerminalId::new());
+    let fenced_id = fenced.id;
+    let prior_owner = Lineage(peer);
+    let fencing_store = store.clone();
+    crate::host::state::AFTER_SPAWN_RESERVATION.with(|slot| {
+        *slot.borrow_mut() = Some(Box::new(move || {
+            let mut store = fencing_store.lock().unwrap();
+            store
+                .register_agent_authority(&HostedSession::Terminal(fenced))
+                .unwrap();
+            store.own_terminal(Lineage(fenced_id), prior_owner).unwrap();
+        }));
+    });
+    assert_eq!(
+        spawn_as(FULL, shell(fenced_id)).unwrap_err().code,
+        ProtocolErrorCode::TerminalAlreadyExists
+    );
+    assert_eq!(
+        store
+            .lock()
+            .unwrap()
+            .terminal_owner(Lineage(fenced_id))
+            .unwrap(),
+        Some(prior_owner)
+    );
+    assert!(!host.lock().unwrap().is_live(&fenced_id));
+
     // A limited agent cannot type into the provider CLI it already owns.
     let mut provider = shell(TerminalId::new());
     provider.launch.program = root.join("bin/claude").display().to_string();
@@ -6534,14 +7152,30 @@ fn an_agents_connection_changes_only_the_terminals_its_lineage_controls() {
 
     // The user changes every terminal, and an agent's connection forgets
     // whom it acted for once it disconnects.
-    for terminal in [agent, peer, started, full_started, full, provider_id] {
+    for terminal in [
+        agent,
+        peer,
+        started,
+        full_started,
+        full,
+        provider_id,
+        racing,
+    ] {
         attach(USER, terminal);
         input(USER, terminal).unwrap();
     }
     host.lock().unwrap().unregister_client(AGENT);
     assert!(!host.lock().unwrap().agent_clients.contains_key(&AGENT));
     close(&host, &authority(agent), child.agent.id).unwrap();
-    for terminal in [agent, peer, started, full_started, full, provider_id] {
+    for terminal in [
+        agent,
+        peer,
+        started,
+        full_started,
+        full,
+        provider_id,
+        racing,
+    ] {
         request_as(
             USER,
             ClientRequest::ShutdownTerminal {
@@ -6571,7 +7205,7 @@ fn startup_readiness_retries_an_unanswered_snapshot_within_its_budget() {
     // asking until its own budget ends, then preserves ownership as before.
     let (handle, _) = chat::runtime::Handle::fixture_remote_attachment_pair();
     let start = Instant::now();
-    let result = await_provider_ready_until(&handle, start + Duration::from_millis(300));
+    let result = await_provider_ready_until(&handle, start + Duration::from_millis(300), || false);
     assert!(start.elapsed() >= Duration::from_millis(300));
     assert!(
         matches!(&result, Err((State::Interrupted, reason)) if reason.contains("ownership was preserved")),
@@ -6583,7 +7217,7 @@ fn startup_readiness_retries_an_unanswered_snapshot_within_its_budget() {
     // budget.
     let failed = chat::runtime::Handle::fixture_failed_remote();
     let start = Instant::now();
-    let result = await_provider_ready_until(&failed, start + Duration::from_secs(30));
+    let result = await_provider_ready_until(&failed, start + Duration::from_secs(30), || false);
     assert!(start.elapsed() < Duration::from_secs(5));
     assert!(
         matches!(&result, Err((State::Interrupted, _))),
@@ -7233,6 +7867,196 @@ fn prompts(root: &Path) -> usize {
         .count()
 }
 
+thread_local! {
+    static BEFORE_DISPATCH_INPUT: std::cell::RefCell<Option<Box<dyn FnOnce()>>> =
+        const { std::cell::RefCell::new(None) };
+}
+
+pub(super) fn before_dispatch_input() {
+    if let Some(action) = BEFORE_DISPATCH_INPUT.with(|slot| slot.borrow_mut().take()) {
+        action();
+    }
+}
+
+#[test]
+fn ordinary_shutdown_before_first_input_leaves_the_prompt_unsent() {
+    if isolated("ordinary_shutdown_before_first_input_leaves_the_prompt_unsent").is_some() {
+        return;
+    }
+    let (host, request, path) = fixture();
+    let registry = registry(&host).unwrap();
+    let accepted = {
+        let mut registry = registry.lock().unwrap();
+        let accepted = registry
+            .submit_agent(&Origin::User, &request, now())
+            .unwrap();
+        assert!(registry.claim_agent_dispatch(&accepted, now()).unwrap());
+        accepted
+    };
+    let shutdown = host.clone();
+    BEFORE_DISPATCH_INPUT.with(|slot| {
+        *slot.borrow_mut() = Some(Box::new(move || {
+            shutdown.lock().unwrap().request_shutdown()
+        }));
+    });
+    assert!(matches!(
+        dispatch(&host, &accepted, None),
+        Err((State::Interrupted, _))
+    ));
+    assert_eq!(prompts(path.parent().unwrap()), 0);
+    super::super::finish_chat_shutdown(&host).unwrap();
+}
+
+fn settled_agent_before_resume(
+    host: &SharedHost,
+    mut request: Submit,
+) -> (Run, chat::runtime::Handle) {
+    request.prompt = "SELF_RESUMED_TURN".into();
+    let accepted = submit(host, &Authority::default(), request).unwrap();
+    let first = settled(host, accepted.run.id);
+    assert_eq!(first.state, State::Succeeded);
+    let (agent, _) = status(host, &Authority::default(), first.agent).unwrap();
+    let Some(HostedSession::Chat(session)) = agent.session else {
+        panic!("expected the Claude actor");
+    };
+    let handle = live_chat(host, &session).unwrap();
+    eventually(|| handle.is_idle(), "first turn stayed busy");
+    (first, handle)
+}
+
+fn resume_provider_turn(root: &Path, handle: &chat::runtime::Handle) {
+    std::fs::write(root.join("resume-turn"), "").unwrap();
+    eventually(
+        || handle.parent_activity() == Some(State::Running),
+        "the provider's autonomous turn did not start",
+    );
+}
+
+#[test]
+fn agent_resumed_turn_is_visible_without_rewriting_the_completed_run() {
+    if isolated("agent_resumed_turn_is_visible_without_rewriting_the_completed_run").is_some() {
+        return;
+    }
+    let (host, request, path) = fixture();
+    let root = path.parent().unwrap();
+    let (first, handle) = settled_agent_before_resume(&host, request.clone());
+    let call = |operation| process(&host, Authority::default(), operation).unwrap();
+    let listed = |expected_run: RunId, expected_state: State| {
+        assert!(matches!(
+            call(Operation::List),
+            Reply::Listed(agents)
+                if agents.len() == 1 && agents[0].run == expected_run && agents[0].state == expected_state
+        ));
+    };
+    listed(first.id, State::Succeeded);
+    resume_provider_turn(root, &handle);
+    listed(first.id, State::Running);
+    assert!(matches!(call(Operation::Run(first.id)), Reply::Status { run, .. } if run == first));
+
+    let Reply::Prompted {
+        accepted,
+        start: Start::Queued { behind: None },
+    } = call(Operation::Prompt {
+        request: Submit {
+            destination: Destination::Existing(first.agent),
+            prompt: "Send after the resumed turn".into(),
+            idempotency_key: "after-resume".into(),
+            ..request
+        },
+        interrupt: false,
+    })
+    else {
+        panic!("the pending parent turn must queue the follow-up");
+    };
+    assert_eq!(prompts(root), 1);
+    let courier = mailbox::Courier::start(&host).unwrap();
+    std::fs::write(root.join("resume-result"), "").unwrap();
+    assert_eq!(settled(&host, accepted.run.id).state, State::Succeeded);
+    eventually(|| handle.is_idle(), "the follow-up turn stayed busy");
+    assert_eq!(prompts(root), 2);
+    listed(accepted.run.id, State::Succeeded);
+    drop(courier);
+    call(Operation::Close(first.agent));
+}
+
+#[test]
+fn agent_resumed_turn_between_readiness_and_dispatch_requeues_the_exact_run() {
+    if isolated("agent_resumed_turn_between_readiness_and_dispatch_requeues_the_exact_run")
+        .is_some()
+    {
+        return;
+    }
+    let (host, request, path) = fixture();
+    requeue_resumed_turn(&host, request, path.parent().unwrap(), false);
+}
+
+#[test]
+#[cfg_attr(
+    target_os = "macos",
+    ignore = "the retained fixture adopts escaped descendants as a subreaper, which Darwin lacks (#4045)"
+)]
+fn retained_agent_resumed_turn_between_readiness_and_dispatch_requeues_the_exact_run() {
+    if retained_automation::isolated_retained() {
+        return;
+    }
+    let (host, request, path) = fixture();
+    let proof = host.lock().unwrap().proof().clone();
+    let paths = crate::daemon::RuntimePaths::discover().unwrap();
+    let _lease = crate::daemon::HostLease::acquire(&paths, &proof).unwrap();
+    let notifications = crate::host::notifications::Broker::start(
+        &host,
+        crate::notifications::Application::Cagents,
+    )
+    .unwrap();
+    host.lock().unwrap().notifications = Some(notifications.handle());
+    requeue_resumed_turn(&host, request, path.parent().unwrap(), true);
+}
+
+fn requeue_resumed_turn(host: &SharedHost, request: Submit, root: &Path, retained: bool) {
+    let (first, handle) = settled_agent_before_resume(host, request.clone());
+    assert_eq!(handle.actor_identity().is_some(), retained);
+    let registry = registry(host).unwrap();
+    let accepted = {
+        let mut store = registry.lock().unwrap();
+        let accepted = store
+            .submit_agent(
+                &Origin::User,
+                &Submit {
+                    destination: Destination::Existing(first.agent),
+                    prompt: "Wait for the actor to take this".into(),
+                    idempotency_key: "dispatch-after-resume".into(),
+                    ..request
+                },
+                now(),
+            )
+            .unwrap();
+        assert!(store.claim_agent_dispatch(&accepted, now()).unwrap());
+        accepted
+    };
+
+    let trigger = root.to_owned();
+    BEFORE_DISPATCH_INPUT.with(|slot| {
+        *slot.borrow_mut() = Some(Box::new(move || resume_provider_turn(&trigger, &handle)));
+    });
+    dispatch(host, &accepted, None).unwrap();
+    assert!(
+        registry
+            .lock()
+            .unwrap()
+            .agent_run_is_queued(accepted.run.id)
+            .unwrap(),
+        "the provider refused before taking the prompt"
+    );
+    assert_eq!(prompts(root), 1);
+
+    let courier = mailbox::Courier::start(host).unwrap();
+    std::fs::write(root.join("resume-result"), "").unwrap();
+    assert_eq!(settled(host, accepted.run.id).state, State::Succeeded);
+    assert_eq!(prompts(root), 2);
+    drop(courier);
+    close(host, &Authority::default(), first.agent).unwrap();
+}
+
 /// Starts the agent's first run on a turn the fake provider holds until
 /// `cleanup-release` exists, and returns once the provider is in that turn.
 fn busy_agent(host: &SharedHost, mut request: Submit, root: &Path) -> Accepted {
@@ -7248,18 +8072,25 @@ fn busy_agent(host: &SharedHost, mut request: Submit, root: &Path) -> Accepted {
 #[test]
 fn a_message_to_a_settled_agent_starts_a_run_with_it() {
     use crate::agent_execution::{
-        Start,
+        Lineage, Start,
         mailbox::{Handoff, State as Delivery},
     };
     if isolated("a_message_to_a_settled_agent_starts_a_run_with_it").is_some() {
         return;
     }
-    let (host, request, path) = fixture();
+    let (host, mut request, path) = fixture();
     let root = path.parent().unwrap();
+    request.name = Some("reviewer".into());
     let first = submit(&host, &Authority::default(), request).unwrap();
     assert_eq!(settled(&host, first.run.id).state, State::Succeeded);
+    let (bound, _) = status(&host, &Authority::default(), first.agent.id).unwrap();
+    let session = bound.session.unwrap().id();
 
-    let handed = deliver(&host, first.agent.id.to_string(), "Review the result");
+    let handed = deliver(&host, "reviewer".into(), "Review the result");
+    assert_eq!(
+        handed.delivery.sent.message.to.lineage,
+        Some(Lineage(session))
+    );
     let Some(Handoff::Run {
         agent,
         run,
@@ -7291,6 +8122,106 @@ fn a_message_to_a_settled_agent_starts_a_run_with_it() {
             .count(),
         1,
         "the same provider took it"
+    );
+}
+
+#[test]
+fn an_update_keeps_a_sent_message_pending_until_delivery_can_resume() {
+    if isolated("an_update_keeps_a_sent_message_pending_until_delivery_can_resume").is_some() {
+        return;
+    }
+    assert_update_defers_delivery(true);
+}
+
+#[test]
+fn an_update_defers_direct_agent_work_without_a_courier() {
+    if isolated("an_update_defers_direct_agent_work_without_a_courier").is_some() {
+        return;
+    }
+    assert_update_defers_delivery(false);
+}
+
+fn assert_update_defers_delivery(start_courier: bool) {
+    use crate::{
+        agent_execution::mailbox::{Handoff, Outgoing, State as Delivery, To},
+        terminal_ipc::{ClientRequest, ProtocolErrorCode, ServerResponse},
+    };
+    let (host, request, path) = fixture();
+    let root = path.parent().unwrap();
+    let first = submit(&host, &Authority::default(), request.clone()).unwrap();
+    assert_eq!(settled(&host, first.run.id).state, State::Succeeded);
+    let courier = start_courier.then(|| mailbox::Courier::start_with_update_fence(&host).unwrap());
+    assert_eq!(host.lock().unwrap().mailbox.is_some(), start_courier);
+    let agent_request = |operation| {
+        crate::host::client::process_request(
+            &host,
+            0,
+            ClientRequest::Agent {
+                authority: Authority::default(),
+                operation,
+            },
+        )
+    };
+
+    let guard = crate::instance::UiUpdateGuard::acquire().unwrap();
+    let ServerResponse::Agent(Reply::Handed(handed)) =
+        agent_request(Operation::Deliver(Outgoing {
+            to: To::Session(first.agent.id.to_string()),
+            body: "Review the result after the update".into(),
+            wait_ms: None,
+        }))
+        .unwrap()
+        .0
+    else {
+        panic!("expected a sent message receipt");
+    };
+    assert!(matches!(handed.agent, Some(Handoff::Held { agent, .. }) if agent == first.agent.id));
+    let error = agent_request(Operation::Prompt {
+        request: Submit {
+            destination: Destination::Existing(first.agent.id),
+            prompt: "A direct follow-up".into(),
+            idempotency_key: "during-update".into(),
+            ..request
+        },
+        interrupt: false,
+    })
+    .expect_err("new agent work was accepted during the update");
+    assert_eq!(error.code, ProtocolErrorCode::TerminalUnavailable);
+    assert!(error.retryable);
+
+    let registry = registry(&host).unwrap();
+    let message = || {
+        registry
+            .lock()
+            .unwrap()
+            .message(handed.delivery.sent.message.id)
+            .unwrap()
+            .unwrap()
+    };
+    let latest = || {
+        status(&host, &Authority::default(), first.agent.id)
+            .unwrap()
+            .1
+    };
+    let courier =
+        courier.unwrap_or_else(|| mailbox::Courier::start_with_update_fence(&host).unwrap());
+    courier.wake_and_wait_for_scan();
+    assert_eq!(message().state, Delivery::Pending);
+    assert_eq!(latest().id, first.run.id);
+    assert_eq!(prompts(root), 1);
+
+    drop(guard);
+    eventually(
+        || latest().id != first.run.id,
+        "the saved message did not start a run",
+    );
+    assert_eq!(settled(&host, latest().id).state, State::Succeeded);
+    courier.wake_and_wait_for_scan();
+    assert_eq!(message().state, Delivery::Delivered);
+    assert_eq!(
+        prompts(root),
+        2,
+        "the saved message reached its provider once"
     );
 }
 
@@ -7592,6 +8523,71 @@ fn a_prompt_for_a_busy_agent_waits_unsent_and_runs_when_the_run_settles() {
 }
 
 #[test]
+fn a_late_follow_up_interrupt_leaves_the_already_dispatched_prompt_running() {
+    if isolated("a_late_follow_up_interrupt_leaves_the_already_dispatched_prompt_running").is_some()
+    {
+        return;
+    }
+    let (host, request, path) = fixture();
+    let root = path.parent().unwrap();
+    let first = busy_agent(&host, request.clone(), root);
+    let agent = first.agent.id;
+    let (next, decision) = accept(
+        &host,
+        &Authority::default(),
+        Submit {
+            destination: Destination::Existing(agent),
+            prompt: "ASK_PERMISSION for the next run".into(),
+            idempotency_key: "late-interrupt-follow-up".into(),
+            ..request
+        },
+        true,
+    )
+    .unwrap();
+    let (receipt, target) = decision.unwrap();
+    assert_eq!(
+        receipt,
+        Start::Queued {
+            behind: Some(first.run.id)
+        }
+    );
+    // The worker can finish the old turn and the courier can dispatch the
+    // queued prompt between its acceptance and admission of the interrupt.
+    std::fs::write(root.join("cleanup-release"), "").unwrap();
+    assert_eq!(settled(&host, first.run.id).state, State::Succeeded);
+    assert!(matches!(start(&host, &next).unwrap(), Start::Sent { .. }));
+    let asked = pending_requests(&host, agent);
+    let [asked] = asked.as_slice() else {
+        panic!("{asked:?}");
+    };
+
+    interrupt_ahead(
+        &host,
+        agent,
+        next.run.id,
+        Some(first.run.id),
+        target.unwrap(),
+    )
+    .unwrap();
+
+    process(
+        &host,
+        Authority::default(),
+        Operation::Control {
+            agent,
+            command: Control::Answer {
+                request_id: asked.id.clone(),
+                action: "allow".into(),
+                answers: Vec::new(),
+            },
+        },
+    )
+    .unwrap();
+    assert_eq!(settled(&host, next.run.id).state, State::Succeeded);
+    assert!(!root.join("interrupts").exists());
+}
+
+#[test]
 fn an_interrupt_withdraws_the_prompts_waiting_behind_the_run() {
     if isolated("an_interrupt_withdraws_the_prompts_waiting_behind_the_run").is_some() {
         return;
@@ -7695,6 +8691,689 @@ fn an_interrupt_keeps_the_messages_waiting_behind_the_run() {
     assert_eq!(message.state, Delivery::Delivered);
     assert_eq!(prompts(root), 2, "the message ran once, as its run");
     drop(courier);
+}
+
+/// Queues, behind `agent`'s current run, a prompt of the person's own for
+/// each odd `order` and a message for each even one, each saying its order.
+fn queue_in_order(
+    host: &SharedHost,
+    request: &Submit,
+    agent: AgentId,
+    orders: &[usize],
+) -> Vec<RunId> {
+    use crate::agent_execution::{Start, mailbox::Handoff};
+    orders
+        .iter()
+        .map(|order| {
+            let body = format!("QUEUE_ORDER_{order}");
+            if order % 2 == 1 {
+                let (accepted, start) = super::prompt(
+                    host,
+                    &Authority::default(),
+                    Submit {
+                        destination: Destination::Existing(agent),
+                        prompt: body,
+                        idempotency_key: format!("queued-{order}"),
+                        ..request.clone()
+                    },
+                    false,
+                )
+                .unwrap();
+                assert!(matches!(start, Start::Queued { .. }), "{start:?}");
+                accepted.run.id
+            } else {
+                let handed = deliver(host, agent.to_string(), &body);
+                let Some(Handoff::Run {
+                    run,
+                    start: Start::Queued { .. },
+                    ..
+                }) = handed.agent
+                else {
+                    panic!("a busy agent queues the message: {handed:?}");
+                };
+                run
+            }
+        })
+        .collect()
+}
+
+/// Before it suspends an agent's turn, an update stops the turn's background
+/// subagents on their own, through a plain chat command (#5793). That stop is
+/// the update's, not a person taking the agent over, so the run still carries
+/// on after the update. Without an update holding new turns, the same stop
+/// is a person's.
+#[test]
+fn an_updates_own_subagent_stop_takes_no_agent_over() {
+    if isolated("an_updates_own_subagent_stop_takes_no_agent_over").is_some() {
+        return;
+    }
+    use crate::terminal_ipc::{ClientRequest, ServerResponse};
+    let (host, mut request, path) = fixture();
+    let root = path.parent().unwrap();
+    request.prompt = "HOLD_UNTIL_INTERRUPT".into();
+    let first = submit(&host, &Authority::default(), request).unwrap();
+    eventually(
+        || root.join("turn-open").exists(),
+        "the provider never began its open turn",
+    );
+    let agent = first.agent.id;
+    let (status, _) = status(&host, &Authority::default(), agent).unwrap();
+    let Some(HostedSession::Chat(session)) = status.session else {
+        panic!("expected the agent's chat");
+    };
+    let chat = session.id;
+    super::super::chat::process(&host, 17, ClientRequest::ChatAttach { session }).unwrap();
+    let stop_subagent = || {
+        super::interactive(
+            &host,
+            17,
+            ClientRequest::ChatCommand {
+                chat_id: chat,
+                command: chat::Command::StopSubagent {
+                    id: "background-child".into(),
+                },
+            },
+            |_| Ok(ServerResponse::Accepted),
+        )
+        .unwrap()
+    };
+    let interactive = || {
+        registry(&host)
+            .unwrap()
+            .lock()
+            .unwrap()
+            .agent_is_interactive(agent)
+            .unwrap()
+    };
+
+    let drain = crate::instance::UpdateDrain::acquire().unwrap();
+    stop_subagent();
+    assert!(!interactive(), "the update's stop took the agent over");
+    drop(drain);
+    stop_subagent();
+    assert!(interactive());
+}
+
+/// The conversation `agent` runs in.
+fn chat_of(host: &SharedHost, agent: AgentId) -> TerminalId {
+    let (agent, _) = status(host, &Authority::default(), agent).unwrap();
+    let Some(HostedSession::Chat(session)) = agent.session else {
+        panic!("expected the agent's chat");
+    };
+    session.id
+}
+
+fn provider_order(root: &Path) -> Vec<usize> {
+    std::fs::read_to_string(root.join("order"))
+        .unwrap_or_default()
+        .lines()
+        .map(|line| line.parse().unwrap())
+        .collect()
+}
+
+/// Each run still waits, accepted and never started: nothing withdrew it,
+/// though the conversation may already hold it, unsent, for the update.
+fn assert_queued(host: &SharedHost, runs: &[RunId]) {
+    let registry = registry(host).unwrap();
+    let registry = registry.lock().unwrap();
+    for run in runs {
+        let run = registry.agent_run(*run).unwrap();
+        assert!(
+            run.state == State::Accepted && run.started_ms.is_none(),
+            "{run:?}"
+        );
+    }
+}
+
+/// An update stops the agent's run without withdrawing what waits behind
+/// it, as an owner's interrupt does. When the update then stops, as when it
+/// fails or the person cancels it, the same daemon goes on to the queue in
+/// order, each once, with no one acknowledging anything.
+#[test]
+fn an_update_suspension_keeps_the_queue_for_whichever_daemon_serves_next() {
+    if isolated("an_update_suspension_keeps_the_queue_for_whichever_daemon_serves_next").is_some() {
+        return;
+    }
+    let (host, mut request, path) = fixture();
+    let root = path.parent().unwrap();
+    request.prompt = "HOLD_UNTIL_INTERRUPT".into();
+    let first = submit(&host, &Authority::default(), request.clone()).unwrap();
+    eventually(
+        || root.join("turn-open").exists(),
+        "the provider never began its open turn",
+    );
+    let agent = first.agent.id;
+    let queued = queue_in_order(&host, &request, agent, &[1, 2, 3]);
+    let chat = chat_of(&host, agent);
+    let suspend = || {
+        process(
+            &host,
+            Authority::default(),
+            Operation::SuspendForUpdate { chat },
+        )
+    };
+
+    // Without a confirmed update holding new turns, nothing is stopped.
+    let refused = suspend().unwrap_err();
+    assert!(refused.contains("No confirmed update"), "{refused}");
+    assert!(!root.join("interrupts").exists());
+
+    let drain = crate::instance::UpdateDrain::acquire().unwrap();
+    assert!(matches!(suspend().unwrap(), Reply::Requests(requests) if requests.is_empty()));
+    let store = registry(&host).unwrap();
+    eventually(
+        || {
+            store
+                .lock()
+                .unwrap()
+                .agent_run_resumes_after_update(first.run.id)
+                .unwrap()
+        },
+        "the stopped run did not go back to carry on",
+    );
+    let stopped = store.lock().unwrap().agent_run(first.run.id).unwrap();
+    assert_eq!(stopped.state, State::Accepted, "{stopped:?}");
+    assert!(
+        !store
+            .lock()
+            .unwrap()
+            .agent_has_unverified_run(agent)
+            .unwrap(),
+        "the update's stop needs no acknowledgment"
+    );
+    assert_queued(&host, &queued);
+
+    // The update holds the run and its queue while it drains. The courier
+    // must watch the update's fence, as the daemon's does, to hold them.
+    let courier = mailbox::Courier::start_with_update_fence(&host).unwrap();
+    courier.wake_and_wait_for_scan();
+    assert_eq!(prompts(root), 1);
+    assert_eq!(
+        store.lock().unwrap().agent_run(first.run.id).unwrap(),
+        stopped
+    );
+    assert_queued(&host, &queued);
+
+    // The update stops short, and this daemon serves on: the run carries on
+    // its turn as the same run, then the queue follows.
+    drop(drain);
+    let carried_on = settled(&host, first.run.id);
+    assert_eq!(carried_on.state, State::Succeeded, "{carried_on:?}");
+    assert_eq!(carried_on.started_ms, stopped.started_ms);
+    for run in &queued {
+        let run = settled(&host, *run);
+        assert_eq!(run.state, State::Succeeded, "{run:?}");
+    }
+    courier.wake_and_wait_for_scan();
+    assert_eq!(provider_order(root), [0, 1, 2, 3]);
+    assert_eq!(
+        prompts(root),
+        5,
+        "the continuation and each queued prompt and message ran once"
+    );
+    assert_eq!(settled(&host, first.run.id), carried_on);
+    drop(courier);
+}
+
+/// A person takes the agent over while its run waits to carry on the turn
+/// an update stopped. Carrying it on is then theirs to decide, so the run
+/// ends as the update stopped it, saying why, and the turn stays stopped.
+#[test]
+fn a_takeover_ends_a_run_waiting_to_carry_on_an_update_stopped_turn() {
+    if isolated("a_takeover_ends_a_run_waiting_to_carry_on_an_update_stopped_turn").is_some() {
+        return;
+    }
+    let (host, mut request, path) = fixture();
+    let root = path.parent().unwrap();
+    request.prompt = "HOLD_UNTIL_INTERRUPT".into();
+    let first = submit(&host, &Authority::default(), request.clone()).unwrap();
+    eventually(
+        || root.join("turn-open").exists(),
+        "the provider never began its open turn",
+    );
+    let agent = first.agent.id;
+    let queued = queue_in_order(&host, &request, agent, &[1]);
+    let chat = chat_of(&host, agent);
+    let drain = crate::instance::UpdateDrain::acquire().unwrap();
+    process(
+        &host,
+        Authority::default(),
+        Operation::SuspendForUpdate { chat },
+    )
+    .unwrap();
+    let store = registry(&host).unwrap();
+    eventually(
+        || {
+            store
+                .lock()
+                .unwrap()
+                .agent_run_resumes_after_update(first.run.id)
+                .unwrap()
+        },
+        "the stopped run did not go back to carry on",
+    );
+    store
+        .lock()
+        .unwrap()
+        .claim_agent_interaction(agent, None)
+        .unwrap();
+    let courier = mailbox::Courier::start_with_update_fence(&host).unwrap();
+    drop(drain);
+    let ended = settled(&host, first.run.id);
+    assert_eq!(ended.state, State::Cancelled, "{ended:?}");
+    assert_eq!(
+        ended.result.diagnostic.as_deref(),
+        Some(
+            "Stopped by a cagents update, which could not continue it: a person took this agent over. Prompts queued behind it are sent after the update, in order"
+        ),
+        "{ended:?}"
+    );
+    settled(&host, queued[0]);
+    courier.wake_and_wait_for_scan();
+    assert_eq!(
+        provider_order(root),
+        [1],
+        "nothing carried the stopped turn on"
+    );
+    drop(courier);
+}
+
+/// A prompt that interrupts, sent while the agent's run waits to carry on
+/// the turn an update stopped, takes over from that turn: the run ends as
+/// the update stopped it, and the new prompt goes once the update ends, with
+/// nothing carrying the old turn on.
+#[test]
+fn an_interrupting_prompt_takes_over_from_a_run_waiting_to_carry_on() {
+    if isolated("an_interrupting_prompt_takes_over_from_a_run_waiting_to_carry_on").is_some() {
+        return;
+    }
+    let (host, mut request, path) = fixture();
+    let root = path.parent().unwrap();
+    request.prompt = "HOLD_UNTIL_INTERRUPT".into();
+    let first = submit(&host, &Authority::default(), request.clone()).unwrap();
+    eventually(
+        || root.join("turn-open").exists(),
+        "the provider never began its open turn",
+    );
+    let agent = first.agent.id;
+    let chat = chat_of(&host, agent);
+    let drain = crate::instance::UpdateDrain::acquire().unwrap();
+    process(
+        &host,
+        Authority::default(),
+        Operation::SuspendForUpdate { chat },
+    )
+    .unwrap();
+    let store = registry(&host).unwrap();
+    eventually(
+        || {
+            store
+                .lock()
+                .unwrap()
+                .agent_run_resumes_after_update(first.run.id)
+                .unwrap()
+        },
+        "the stopped run did not go back to carry on",
+    );
+    let (next, start) = super::prompt(
+        &host,
+        &Authority::default(),
+        Submit {
+            destination: Destination::Existing(agent),
+            prompt: "QUEUE_ORDER_5".into(),
+            idempotency_key: "takes-over".into(),
+            ..request.clone()
+        },
+        true,
+    )
+    .unwrap();
+    assert!(
+        matches!(
+            start,
+            crate::agent_execution::Start::Queued { behind: None }
+        ),
+        "{start:?}"
+    );
+    let ended = settled(&host, first.run.id);
+    assert_eq!(ended.state, State::Cancelled, "{ended:?}");
+    assert_eq!(
+        ended.result.diagnostic.as_deref(),
+        Some("Stopped by a cagents update"),
+        "{ended:?}"
+    );
+    let courier = mailbox::Courier::start_with_update_fence(&host).unwrap();
+    drop(drain);
+    assert_eq!(settled(&host, next.run.id).state, State::Succeeded);
+    courier.wake_and_wait_for_scan();
+    assert_eq!(
+        provider_order(root),
+        [5],
+        "nothing carried the stopped turn on"
+    );
+    drop(courier);
+}
+
+/// The daemon is lost after the update stopped the run but before anything
+/// recorded how the run ended. The daemon that serves next settles that run
+/// as the update's, so the queue behind it goes on in order, each once,
+/// with no one acknowledging an interruption.
+#[test]
+fn a_daemon_lost_before_an_update_suspended_run_ends_still_sends_the_queue() {
+    if isolated("a_daemon_lost_before_an_update_suspended_run_ends_still_sends_the_queue").is_some()
+    {
+        return;
+    }
+    let (host, request, path) = fixture();
+    let root = path.parent().unwrap();
+    let first = busy_agent(&host, request.clone(), root);
+    let agent = first.agent.id;
+    let queued = queue_in_order(&host, &request, agent, &[1, 2]);
+    let drain = crate::instance::UpdateDrain::acquire().unwrap();
+    let chat = chat_of(&host, agent);
+    process(
+        &host,
+        Authority::default(),
+        Operation::SuspendForUpdate { chat },
+    )
+    .unwrap();
+    // The provider holds its turn, so nothing records how the run ended.
+    let store = registry(&host).unwrap();
+    assert_eq!(
+        store.lock().unwrap().agent_run(first.run.id).unwrap().state,
+        State::Running
+    );
+
+    // The next daemon takes back at startup what the last one left running,
+    // to carry on its turn.
+    Registry::at(&path)
+        .unwrap()
+        .interrupt_unproven_agent_runs(now())
+        .unwrap();
+    let stopped = store.lock().unwrap().agent_run(first.run.id).unwrap();
+    assert_eq!(stopped.state, State::Accepted, "{stopped:?}");
+    assert!(
+        store
+            .lock()
+            .unwrap()
+            .agent_run_resumes_after_update(first.run.id)
+            .unwrap()
+    );
+    assert!(
+        !Registry::at(&path)
+            .unwrap()
+            .agent_has_unverified_run(agent)
+            .unwrap(),
+        "the update's stop needs no acknowledgment"
+    );
+    assert_queued(&host, &queued);
+    // The old turn's late outcome does not finish the run, which carries on
+    // its turn once the update no longer holds it; the queue follows.
+    std::fs::write(root.join("cleanup-release"), "").unwrap();
+    drop(drain);
+    let courier = mailbox::Courier::start(&host).unwrap();
+    let carried_on = settled(&host, first.run.id);
+    assert_eq!(carried_on.state, State::Succeeded, "{carried_on:?}");
+    for run in &queued {
+        let run = settled(&host, *run);
+        assert_eq!(run.state, State::Succeeded, "{run:?}");
+    }
+    courier.wake_and_wait_for_scan();
+    assert_eq!(provider_order(root), [0, 1, 2]);
+    assert_eq!(
+        store.lock().unwrap().agent_run(first.run.id).unwrap(),
+        carried_on
+    );
+}
+
+/// The update stops an agent whose dispatcher claimed a message's run but
+/// had not sent it yet, and the daemon is lost before anything says whether
+/// the provider got it. The next daemon puts the run back in its place in
+/// the queue, and the message arrives, once, when the update ends (#5760).
+#[test]
+fn a_message_an_update_stopped_before_it_was_sent_arrives_after_a_restart() {
+    use crate::agent_execution::{
+        Start,
+        mailbox::{Handoff, State as Delivery},
+    };
+    if isolated("a_message_an_update_stopped_before_it_was_sent_arrives_after_a_restart").is_some()
+    {
+        return;
+    }
+    let (host, request, path) = fixture();
+    let root = path.parent().unwrap();
+    let first = busy_agent(&host, request, root);
+    let agent = first.agent.id;
+    let chat = chat_of(&host, agent);
+    let handed = deliver(&host, agent.to_string(), "QUEUE_ORDER_7");
+    let Some(Handoff::Run {
+        run,
+        start: Start::Queued { .. },
+        ..
+    }) = handed.agent
+    else {
+        panic!("a busy agent queues the message as a run: {handed:?}");
+    };
+    let message = handed.delivery.sent.message.id;
+    // The update holds new turns, so once the run ahead ends the message's
+    // run waits, unsent.
+    let drain = crate::instance::UpdateDrain::acquire().unwrap();
+    std::fs::write(root.join("cleanup-release"), "").unwrap();
+    assert_eq!(settled(&host, first.run.id).state, State::Succeeded);
+    // A dispatcher claims it, and is lost before it sends anything.
+    let store = registry(&host).unwrap();
+    {
+        let mut store = store.lock().unwrap();
+        let claimed = Accepted {
+            agent: store.agent(agent).unwrap(),
+            run: store.agent_run(run).unwrap(),
+            created: true,
+        };
+        assert!(store.claim_agent_dispatch(&claimed, now()).unwrap());
+    }
+    process(
+        &host,
+        Authority::default(),
+        Operation::SuspendForUpdate { chat },
+    )
+    .unwrap();
+
+    // The next daemon settles what the last one left.
+    Registry::at(&path)
+        .unwrap()
+        .interrupt_unproven_agent_runs(now())
+        .unwrap();
+    let requeued = store.lock().unwrap().agent_run(run).unwrap();
+    assert_eq!(requeued.state, State::Accepted, "{requeued:?}");
+    assert!(
+        store.lock().unwrap().agent_run_is_queued(run).unwrap(),
+        "the run waits in its place, unsent"
+    );
+    assert_eq!(
+        store
+            .lock()
+            .unwrap()
+            .message(message)
+            .unwrap()
+            .unwrap()
+            .state,
+        Delivery::Delivered,
+        "the message stays with its run"
+    );
+    assert!(
+        !store
+            .lock()
+            .unwrap()
+            .agent_has_unverified_run(agent)
+            .unwrap(),
+        "the update's stop needs no acknowledgment"
+    );
+
+    // Once the update ends, the conversation gets the message.
+    let courier = mailbox::Courier::start_with_update_fence(&host).unwrap();
+    drop(drain);
+    eventually(
+        || provider_order(root) == [7],
+        "the message never reached the conversation after the update",
+    );
+    assert_eq!(settled(&host, run).state, State::Succeeded);
+    courier.wake_and_wait_for_scan();
+    assert_eq!(provider_order(root), [7], "it arrived once");
+    drop(courier);
+}
+
+/// The daemon is lost after the update's stop ended the run, while the
+/// conversation already holds the next prompt, unsent, for the update. The
+/// daemon that serves next must not take that prompt for lost work.
+#[test]
+fn a_daemon_lost_while_the_update_holds_the_next_prompt_keeps_the_queue() {
+    if isolated("a_daemon_lost_while_the_update_holds_the_next_prompt_keeps_the_queue").is_some() {
+        return;
+    }
+    let (host, mut request, path) = fixture();
+    let root = path.parent().unwrap();
+    request.prompt = "HOLD_UNTIL_INTERRUPT".into();
+    let first = submit(&host, &Authority::default(), request.clone()).unwrap();
+    eventually(
+        || root.join("turn-open").exists(),
+        "the provider never began its open turn",
+    );
+    let agent = first.agent.id;
+    let queued = queue_in_order(&host, &request, agent, &[1, 2]);
+    let chat = chat_of(&host, agent);
+    let _drain = crate::instance::UpdateDrain::acquire().unwrap();
+    process(
+        &host,
+        Authority::default(),
+        Operation::SuspendForUpdate { chat },
+    )
+    .unwrap();
+    let store = registry(&host).unwrap();
+    eventually(
+        || {
+            store
+                .lock()
+                .unwrap()
+                .agent_run_resumes_after_update(first.run.id)
+                .unwrap()
+        },
+        "the stopped run did not go back to carry on",
+    );
+    assert_queued(&host, &queued);
+
+    let mut next = Registry::at(&path).unwrap();
+    next.interrupt_unproven_agent_runs(now()).unwrap();
+    assert!(next.agent_run_resumes_after_update(first.run.id).unwrap());
+    assert_eq!(next.agent_run(first.run.id).unwrap().state, State::Accepted);
+    for run in &queued {
+        let claimed = !next.agent_run_is_queued(*run).unwrap();
+        let run = next.agent_run(*run).unwrap();
+        assert_eq!(run.state, State::Accepted, "claimed={claimed} {run:?}");
+    }
+    assert!(
+        !next.agent_has_unverified_run(agent).unwrap(),
+        "the update's stop needs no acknowledgment"
+    );
+}
+
+#[test]
+fn an_acknowledged_interruption_continues_as_an_owned_agent_run() {
+    if isolated("an_acknowledged_interruption_continues_as_an_owned_agent_run").is_some() {
+        return;
+    }
+    let (host, request, path) = fixture();
+    let authority = Authority::default();
+    let first = submit(&host, &authority, request.clone()).unwrap();
+    assert_eq!(settled(&host, first.run.id).state, State::Succeeded);
+
+    let agent = first.agent.id;
+    let store = registry(&host).unwrap();
+    let interrupted = {
+        let mut store = store.lock().unwrap();
+        let lost = store
+            .submit_agent(
+                &crate::agent_execution::Origin::User,
+                &Submit {
+                    destination: Destination::Existing(agent),
+                    prompt: "A prompt whose delivery cannot be proved".into(),
+                    idempotency_key: "lost-turn".into(),
+                    ..request.clone()
+                },
+                now(),
+            )
+            .unwrap();
+        assert!(store.claim_agent_dispatch(&lost, now()).unwrap());
+        store.interrupt_unproven_agent_runs(now()).unwrap();
+        store.agent_run(lost.run.id).unwrap()
+    };
+
+    let follow_up = Submit {
+        destination: Destination::Existing(agent),
+        prompt: "Continue from what I inspected".into(),
+        idempotency_key: "acknowledged-follow-up".into(),
+        ..request
+    };
+    let call = |operation| {
+        crate::host::client::process_request(
+            &host,
+            0,
+            crate::terminal_ipc::ClientRequest::Agent {
+                authority: authority.clone(),
+                operation,
+            },
+        )
+        .map(|reply| reply.0)
+    };
+    let refused = call(Operation::Prompt {
+        request: follow_up.clone(),
+        interrupt: false,
+    })
+    .unwrap_err();
+    assert_eq!(
+        refused.code,
+        crate::terminal_ipc::ProtocolErrorCode::InvalidRequest
+    );
+    assert!(
+        refused
+            .message
+            .contains(&format!("--acknowledge-interrupted {}", interrupted.id))
+    );
+    assert_eq!(prompts(path.parent().unwrap()), 1);
+
+    let continuation = Operation::ContinueInterrupted {
+        request: follow_up,
+        interrupted: interrupted.id,
+    };
+    let crate::terminal_ipc::ServerResponse::Agent(Reply::Prompted { accepted, .. }) =
+        call(continuation.clone()).unwrap()
+    else {
+        panic!("expected a tracked prompt receipt");
+    };
+    assert_eq!(accepted.agent.id, agent);
+    let continued = settled(&host, accepted.run.id);
+    assert_eq!(continued.state, State::Succeeded);
+    assert_ne!(continued.id, interrupted.id);
+    let crate::terminal_ipc::ServerResponse::Agent(Reply::Prompted {
+        accepted: retried, ..
+    }) = call(continuation).unwrap()
+    else {
+        panic!("expected the original tracked prompt receipt");
+    };
+    assert!(!retried.created);
+    assert_eq!(retried.run, continued);
+    let refused = call(Operation::CloseInterrupted {
+        agent,
+        interrupted: interrupted.id,
+    })
+    .unwrap_err();
+    assert!(refused.message.contains("no longer blocks this agent"));
+    let (current, run) = status(&host, &authority, agent).unwrap();
+    assert!(!current.closed);
+    assert_eq!(run, continued);
+    assert_eq!(
+        store.lock().unwrap().agent_run(interrupted.id).unwrap(),
+        interrupted
+    );
+    assert_eq!(prompts(path.parent().unwrap()), 2);
 }
 
 /// Retrying a follow-up whose run the agent received and that has since
@@ -7842,6 +9521,207 @@ fn a_message_to_a_stopped_agent_that_cannot_reopen_waits_and_says_why() {
     }
 }
 
+enum MailboxStart {
+    CrashBeforePrompt,
+    ExitBeforeResult,
+}
+
+/// Another starter takes the message's run while Send waits for the agent's
+/// start gate. When `read`, the agent reads it with Inbox --all before the
+/// competing run ends and Send reports how it was handed over.
+fn mailbox_start_receipt(start: MailboxStart, read: bool) -> MailboxStartReceipt {
+    use crate::agent_execution::mailbox::{Inbox, Outgoing, To};
+    let (host, request, path) = fixture();
+    let root = path.parent().unwrap();
+    let first = submit(&host, &Authority::default(), request).unwrap();
+    assert_eq!(settled(&host, first.run.id).state, State::Succeeded);
+    let agent = first.agent.id;
+    let session = chat_of(&host, agent);
+    let reader = registry(&host)
+        .unwrap()
+        .lock()
+        .unwrap()
+        .retained_agent_authority(session)
+        .unwrap();
+    // A starter that holds the agent's start gate goes first: the send's own
+    // start waits behind it.
+    let gate = start_gate(&host, agent);
+    let (handed, run, inbox) = std::thread::scope(|scope| {
+        let starting = gate.lock().unwrap();
+        let sending = scope.spawn(|| {
+            let Reply::Handed(handed) = process(
+                &host,
+                Authority::default(),
+                Operation::Deliver(Outgoing {
+                    to: To::Session(session.to_string()),
+                    body: "The checks passed; tag the release.".into(),
+                    wait_ms: None,
+                }),
+            )
+            .unwrap() else {
+                panic!("expected a handed receipt");
+            };
+            handed
+        });
+        let queued = || {
+            registry(&host)
+                .unwrap()
+                .lock()
+                .unwrap()
+                .queued_agent_runs()
+                .unwrap()
+                .into_iter()
+                .find(|accepted| accepted.agent.id == agent)
+        };
+        eventually(
+            || queued().is_some(),
+            "the send never gave the message to a run",
+        );
+        let accepted = queued().unwrap();
+        let mut inbox = None;
+        if read {
+            let Reply::Inbox(read) = process(
+                &host,
+                reader.clone(),
+                Operation::Inbox(Inbox {
+                    all: true,
+                    replies_to: None,
+                }),
+            )
+            .unwrap() else {
+                panic!("inbox reply");
+            };
+            assert_eq!(read.len(), 1, "{read:?}");
+            inbox = Some(read[0].id);
+        }
+        match start {
+            MailboxStart::CrashBeforePrompt => {
+                // Lose the provider before the competing dispatch writes.
+                let handle = host.lock().unwrap().chats[&session].handle.clone();
+                let pid: libc::pid_t = std::fs::read_to_string(root.join("provider-pid"))
+                    .unwrap()
+                    .trim()
+                    .parse()
+                    .unwrap();
+                // SAFETY: the PID names the fixture's own provider, which is
+                // still running until this signal ends it.
+                assert_eq!(unsafe { libc::kill(pid, libc::SIGKILL) }, 0);
+                eventually(|| handle.is_completed(), "the provider never exited");
+            }
+            MailboxStart::ExitBeforeResult => {
+                std::fs::write(root.join("exit-before-result"), "").unwrap();
+            }
+        }
+        dispatch_accepted(&host, accepted.clone()).unwrap();
+        let ended = settled(&host, accepted.run.id);
+        let (state, provider_key, prompt_count) = match start {
+            MailboxStart::CrashBeforePrompt => (State::Failed, false, 1),
+            MailboxStart::ExitBeforeResult => (State::Interrupted, true, 2),
+        };
+        assert_eq!(
+            (ended.state, ended.provider_key.is_some()),
+            (state, provider_key),
+            "{ended:?}"
+        );
+        assert_eq!(prompts(root), prompt_count);
+        drop(starting);
+        (sending.join().unwrap(), accepted.run.id, inbox)
+    });
+    let stored = registry(&host)
+        .unwrap()
+        .lock()
+        .unwrap()
+        .message(handed.delivery.sent.message.id)
+        .unwrap()
+        .unwrap();
+    close(&host, &Authority::default(), agent).unwrap();
+    MailboxStartReceipt {
+        handed,
+        run,
+        session,
+        inbox,
+        stored,
+    }
+}
+
+/// What [`mailbox_start_receipt`] observed: the send's receipt, the run it
+/// gave the message to, the agent's session, the message its inbox read and
+/// the message as stored once the send returned.
+struct MailboxStartReceipt {
+    handed: crate::agent_execution::mailbox::Handed,
+    run: RunId,
+    session: TerminalId,
+    inbox: Option<crate::model::MessageId>,
+    stored: crate::agent_execution::mailbox::Message,
+}
+
+/// A message read while the run it was given to failed before reaching the
+/// provider is not given back, so the send cannot confirm the run took it;
+/// the receipt says the agent read it, where it was given (#5861).
+#[test]
+fn a_message_read_before_its_run_fails_unsent_is_sent_as_read() {
+    use crate::agent_execution::mailbox::{Handoff, State as Delivery};
+    if isolated("a_message_read_before_its_run_fails_unsent_is_sent_as_read").is_some() {
+        return;
+    }
+    let MailboxStartReceipt {
+        handed,
+        run,
+        session,
+        inbox,
+        ..
+    } = mailbox_start_receipt(MailboxStart::CrashBeforePrompt, true);
+    assert!(
+        matches!(&handed.agent, Some(Handoff::Unknown { run: ended, .. }) if *ended == run),
+        "{handed:?}"
+    );
+    let sent = &handed.delivery.sent.message;
+    assert_eq!(Some(sent.id), inbox, "the receipt is for the message read");
+    assert_eq!(sent.state, Delivery::Read, "{handed:?}");
+    assert_eq!(sent.to.session, Some(session));
+}
+
+/// Unread, the same failed run gives the message back, to arrive as a
+/// message: the read is what leaves its outcome unknown above.
+#[test]
+fn an_unread_message_whose_run_fails_unsent_is_held_again() {
+    use crate::agent_execution::mailbox::{Handoff, State as Delivery};
+    if isolated("an_unread_message_whose_run_fails_unsent_is_held_again").is_some() {
+        return;
+    }
+    let MailboxStartReceipt { handed, stored, .. } =
+        mailbox_start_receipt(MailboxStart::CrashBeforePrompt, false);
+    assert!(
+        matches!(&handed.agent, Some(Handoff::Held { .. })),
+        "{handed:?}"
+    );
+    assert_eq!(stored.state, Delivery::Pending, "it waits to arrive again");
+}
+
+#[test]
+fn a_message_read_before_its_claude_run_is_interrupted_is_sent_as_read() {
+    use crate::agent_execution::mailbox::{Handoff, State as Delivery};
+    if isolated("a_message_read_before_its_claude_run_is_interrupted_is_sent_as_read").is_some() {
+        return;
+    }
+    let MailboxStartReceipt {
+        handed,
+        run,
+        session,
+        inbox,
+        stored,
+    } = mailbox_start_receipt(MailboxStart::ExitBeforeResult, true);
+    assert!(
+        matches!(&handed.agent, Some(Handoff::Unknown { run: ended, .. }) if *ended == run),
+        "{handed:?}"
+    );
+    let sent = &handed.delivery.sent.message;
+    assert_eq!(Some(sent.id), inbox, "the receipt is for the message read");
+    assert_eq!(sent.state, Delivery::Read, "{handed:?}");
+    assert_eq!(sent.to.session, Some(session));
+    assert_eq!(stored.state, Delivery::Read);
+}
+
 #[test]
 fn locked_mailbox_requests_are_retryable_without_accepting_or_consuming_mail() {
     use crate::{
@@ -7960,10 +9840,18 @@ fn an_acp_agent_s_launch_names_its_mode_in_its_own_words() {
             "low"
         ]
     );
-    // `agy --mode` does not take its default by name.
+    // This recipe feeds the native chat adapter, which names the default
+    // over ACP even though the stock terminal command cannot take it.
     assert_eq!(
         launch_options(&spec("default")),
-        ["--model", "gemini-3.8-flash", "--effort", "low"]
+        [
+            "--model",
+            "gemini-3.8-flash",
+            "--mode",
+            "default",
+            "--effort",
+            "low"
+        ]
     );
 }
 
@@ -7997,4 +9885,83 @@ fn a_codex_agent_s_launch_names_its_approval_and_sandbox() {
         launch_options(&spec("on-request")),
         ["--ask-for-approval", "on-request"]
     );
+}
+
+/// A session the person limits stops driving browser panes: its open CDP
+/// connection closes, though limiting its permission mode edits nothing the
+/// bridge would otherwise be woken by.
+#[test]
+fn limiting_a_sessions_permission_mode_closes_its_browser_connections() {
+    if isolated("limiting_a_sessions_permission_mode_closes_its_browser_connections").is_some() {
+        return;
+    }
+    use crate::{browser_agent, terminal_ipc::ClientRequest};
+    use tungstenite::{Message, client::IntoClientRequest};
+    let (host, mut request, _) = fixture();
+    let Destination::New(spec) = &mut request.destination else {
+        unreachable!()
+    };
+    spec.permission_mode = Some("bypassPermissions".into());
+    let accepted = submit(&host, &Authority::default(), request).unwrap();
+    assert_eq!(settled(&host, accepted.run.id).state, State::Succeeded);
+    let authority = agent_authority(&host, accepted.agent.id);
+    let client = 77;
+    terminals::authenticate(&host, client, &authority).unwrap();
+    let endpoint = ClientRequest::Browser(browser_agent::Request::Endpoint);
+    terminals::admit(&host, client, &endpoint).unwrap();
+    let browser_agent::Reply::Endpoint(url) =
+        crate::host::workspace::browser(&host, client, browser_agent::Request::Endpoint).unwrap()
+    else {
+        panic!("no endpoint");
+    };
+    let request = url.as_str().into_client_request().unwrap();
+    let address = format!(
+        "{}:{}",
+        request.uri().host().unwrap(),
+        request.uri().port_u16().unwrap()
+    );
+    let stream = std::net::TcpStream::connect(address).unwrap();
+    stream
+        .set_read_timeout(Some(Duration::from_secs(10)))
+        .unwrap();
+    let (mut socket, _) = tungstenite::client(request, stream).unwrap();
+    socket
+        .send(Message::text(r#"{"id":1,"method":"Target.getTargets"}"#))
+        .unwrap();
+    assert!(
+        socket
+            .read()
+            .unwrap()
+            .to_text()
+            .unwrap()
+            .contains("targetInfos")
+    );
+
+    // The person sets the session's mode as the app does.
+    let (agent, _) = status(&host, &Authority::default(), accepted.agent.id).unwrap();
+    let handle = host
+        .lock()
+        .unwrap()
+        .chats
+        .get(&agent.session.as_ref().unwrap().id())
+        .unwrap()
+        .handle
+        .clone();
+    let limited = Instant::now();
+    handle
+        .command(Command::SetPermissionMode {
+            mode: "manual".into(),
+        })
+        .unwrap();
+    let reason = loop {
+        match socket.read() {
+            Ok(Message::Close(frame)) => break frame.map(|frame| frame.reason.to_string()),
+            Ok(_) => continue,
+            Err(error) => panic!("the connection stayed open or broke: {error}"),
+        }
+    };
+    let reason = reason.unwrap_or_default();
+    assert!(reason.contains("approvals are now limited"), "{reason}");
+    assert!(limited.elapsed() < Duration::from_secs(5));
+    assert!(!terminals::may_drive_browsers(&host, &authority));
 }

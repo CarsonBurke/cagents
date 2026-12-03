@@ -311,6 +311,9 @@ impl Cagents {
         let CardKind::Browser(session) = &state.kind else {
             return None;
         };
+        // What the pane shows, which a pane standing in runs apart.
+        #[cfg(feature = "integrated-browser")]
+        let session = self.browser_stand_in(card).unwrap_or(session);
         Some((session.id, session.current_url.clone()))
     }
     pub(super) fn open_browser_in_system(&self, card: CardId) -> Task<Message> {

@@ -1,14 +1,14 @@
 //! Workspace SQL owns its own serialized connection. HostState is borrowed only
 //! for resident admission, subscription and publication, never for layout SQL.
 use super::{
-    model::{DeltaApplied, Registry},
+    model::{DeltaApplied, EditError, Registry},
     state::{ClientId, SharedHost},
 };
 use crate::{
     model::{CardId, CardKind, HostSessionProof, TerminalId, TerminalSession},
     terminal_ipc::{ProtocolError, ProtocolErrorCode},
     workspace_model::{
-        ModelEdit, WorkspaceModel,
+        ModelEdit, WORKSPACE_WRITER_UNAVAILABLE, WorkspaceModel,
         views::{Change, Pane, Scope},
     },
 };
@@ -17,6 +17,7 @@ use std::{
     time::Instant,
 };
 
+mod browser_panes;
 mod foreign_proof;
 mod pane_move;
 #[cfg(test)]
@@ -41,6 +42,11 @@ pub(super) fn pending_start_test_hook() {
 }
 
 #[cfg(test)]
+pub(super) use browser_panes::before_browser_edit;
+pub(super) use browser_panes::{
+    browser, browser_agents, close_browser_for, lineage_live, open_browser_for,
+};
+#[cfg(test)]
 pub(super) use pane_move::before_transfer;
 pub(super) use pane_move::move_pane;
 
@@ -56,6 +62,12 @@ struct TitleAdmission(ProtocolError);
 impl From<String> for TitleAdmission {
     fn from(error: String) -> Self {
         Self(unavailable(error))
+    }
+}
+
+impl From<EditError> for TitleAdmission {
+    fn from(error: EditError) -> Self {
+        Self::from(error.to_string())
     }
 }
 
@@ -89,16 +101,42 @@ pub(super) fn snapshot(
 }
 
 /// Initial closed-identity inventory is read in the model's WAL snapshot.
+/// Reopening can admit an observer from committed rows. An unsubscribed read
+/// is also the publisher's baseline and still waits for the writer.
 pub(super) fn subscriber_snapshot(
     host: &SharedHost,
     watcher: Option<ClientId>,
 ) -> Result<(WorkspaceModel, Vec<CardId>), ProtocolError> {
     let writer = {
         let mut state = host.lock().unwrap_or_else(|p| p.into_inner());
+        #[cfg(target_os = "linux")]
+        if let Some(watcher) = watcher
+            && state.workspace_reopening
+            && state.workspace_registry.is_none()
+        {
+            if !state.subscribe_reopening_model(watcher) {
+                return Err(unavailable(WORKSPACE_WRITER_UNAVAILABLE));
+            }
+            drop(state);
+            let result =
+                Registry::read_reopening_workspace(Registry::subscriber_snapshot_in_snapshot);
+            if result.is_err() {
+                host.lock()
+                    .unwrap_or_else(|p| p.into_inner())
+                    .forget_reopening_model(watcher);
+            }
+            return result.map_err(unavailable);
+        }
+        #[cfg(target_os = "linux")]
+        if watcher.is_some_and(|id| state.reopening_model_accepted(id)) {
+            // This connection has opted into the read-only snapshot. If the
+            // writer has returned, its next subscription belongs on a fresh connection.
+            return Err(unavailable(WORKSPACE_WRITER_UNAVAILABLE));
+        }
         let writer = state
             .workspace_registry
             .clone()
-            .ok_or_else(|| unavailable("The workspace model writer is unavailable"))?;
+            .ok_or_else(|| unavailable(WORKSPACE_WRITER_UNAVAILABLE))?;
         if let Some(watcher) = watcher {
             state.subscribe_model(watcher);
         }
@@ -113,9 +151,46 @@ pub(super) fn subscriber_snapshot(
 
 pub(super) fn metadata(
     host: &SharedHost,
+    client: Option<ClientId>,
     query: crate::workspace_model::metadata::Query,
 ) -> Result<crate::workspace_model::metadata::Reply, ProtocolError> {
-    let writer = writer(host)?;
+    #[cfg(not(target_os = "linux"))]
+    let _ = client;
+    let writer = {
+        let state = host.lock().unwrap_or_else(|p| p.into_inner());
+        #[cfg(target_os = "linux")]
+        {
+            let mut state = state;
+            if state.workspace_reopening {
+                use crate::workspace_model::metadata::Query;
+                if matches!(query, Query::Identity) {
+                    let message = if client.is_some_and(|id| state.accept_reopening_model(id)) {
+                        crate::workspace_model::REOPENING_WATCH_AVAILABLE
+                    } else {
+                        "The replacement is reopening the shared workspace and its writers"
+                    };
+                    return Err(ProtocolError::new(
+                        ProtocolErrorCode::StoreBusy,
+                        message,
+                        true,
+                    ));
+                }
+                if matches!(query, Query::AgentLabels)
+                    && client.is_some_and(|id| state.observing_reopening_model(id))
+                {
+                    drop(state);
+                    return Registry::read_reopening_workspace(|registry| {
+                        registry.metadata_in_snapshot(query)
+                    })
+                    .map_err(unavailable);
+                }
+            }
+            state.workspace_registry.clone()
+        }
+        #[cfg(not(target_os = "linux"))]
+        state.workspace_registry.clone()
+    }
+    .ok_or_else(|| unavailable(WORKSPACE_WRITER_UNAVAILABLE))?;
     let registry = writer.lock().unwrap_or_else(|p| p.into_inner());
     registry.metadata(query).map_err(unavailable)
 }
@@ -138,7 +213,7 @@ pub(super) fn edit_delta(
     origin: ClientId,
     edit: ModelEdit,
 ) -> Result<crate::workspace_model::delta::EditReceipt, ProtocolError> {
-    edit_then(host, origin, edit, |_| Ok(())).map(|(receipt, ())| receipt)
+    edit_then(host, origin, edit, |_| Ok(())).map(|(applied, ())| applied.receipt)
 }
 
 /// Commit and publish an edit, then run `then` before the writer is released,
@@ -148,17 +223,25 @@ fn edit_then<T>(
     origin: ClientId,
     edit: ModelEdit,
     then: impl FnOnce(&Registry) -> Result<T, ProtocolError>,
-) -> Result<(crate::workspace_model::delta::EditReceipt, T), ProtocolError> {
-    edit_then_guarded(host, origin, edit, |_, _| Ok(()), then)
+) -> Result<(DeltaApplied, T), ProtocolError> {
+    edit_then_guarded(
+        host,
+        origin,
+        edit,
+        None,
+        |_, _| Ok(()),
+        |registry, _| then(registry),
+    )
 }
 
-fn edit_then_guarded<T>(
+fn edit_then_guarded<T, G>(
     host: &SharedHost,
     origin: ClientId,
     edit: ModelEdit,
-    guard: impl FnOnce(bool, &rusqlite::Connection) -> Result<(), String>,
-    then: impl FnOnce(&Registry) -> Result<T, ProtocolError>,
-) -> Result<(crate::workspace_model::delta::EditReceipt, T), ProtocolError> {
+    resumed: Option<(&crate::workspace_model::views::Pane, &crate::chat::Session)>,
+    guard: impl FnOnce(bool, &rusqlite::Connection) -> Result<G, EditError>,
+    then: impl FnOnce(&mut Registry, &DeltaApplied) -> Result<T, ProtocolError>,
+) -> Result<(DeltaApplied, T), ProtocolError> {
     let edit = edit
         .canonicalized()
         .map_err(|error| ProtocolError::new(ProtocolErrorCode::InvalidRequest, error, false))?;
@@ -166,9 +249,34 @@ fn edit_then_guarded<T>(
     // Always acquire this mutex outside HostState. Retain it through
     // publication so concurrent layout requests publish in commit order.
     let mut registry = writer.lock().unwrap_or_else(|p| p.into_inner());
+    // Use the usual source-update admission for the chat the transfer will save.
+    let update = resumed.map(|(before, session)| {
+        let ModelEdit::ChangeView {
+            scope,
+            expected_revision,
+            operation,
+            ..
+        } = &edit
+        else {
+            unreachable!("resumed chat moves use a view change");
+        };
+        ModelEdit::ChangeView {
+            scope: scope.clone(),
+            expected_revision: *expected_revision,
+            operation: *operation,
+            change: Change::Update {
+                before: before.clone(),
+                pane: crate::workspace_model::views::Pane {
+                    kind: CardKind::Chat(session.clone()),
+                    ..before.clone()
+                },
+            },
+        }
+    });
+    let admission = update.as_ref().unwrap_or(&edit);
     let serving = {
         let state = host.lock().unwrap_or_else(|p| p.into_inner());
-        state.ensure_view_retention_available(&edit)?;
+        state.ensure_view_retention_available(admission)?;
         state.proof().clone()
     };
     let replay = match &edit {
@@ -178,8 +286,18 @@ fn edit_then_guarded<T>(
         _ => false,
     };
     // A replayed operation returns its original result without re-checking later pane ownership.
-    if !replay && super::chat::pane_start::requires_edit_check(&edit) {
-        super::chat::pane_start::validate_edit(host, &registry, &edit)?;
+    if !replay {
+        super::account_lifecycle::admit_pane_edit(host, admission)?;
+    }
+    // A stale source edit is checked by applying it, which refuses it as a
+    // conflict. A transfer's synthesized admission is not what applies, so it
+    // is always checked.
+    if !replay
+        && super::chat::pane_start::requires_edit_check(admission)
+        && (update.is_some()
+            || !super::chat::pane_start::stale_source_update(&registry, admission)?)
+    {
+        super::chat::pane_start::validate_edit(host, &registry, admission)?;
     }
     let applied = if matches!(&edit, ModelEdit::SuggestConversationTitle { .. }) {
         apply_title(host, &mut registry, &edit)?
@@ -190,12 +308,20 @@ fn edit_then_guarded<T>(
             ..
         }
     ) {
-        apply_delta_guarded(&mut registry, &edit, Some(&serving), |seen, sql| {
+        apply_delta_guarded(&mut registry, &edit, Some(&serving), None, |seen, sql| {
             if seen {
                 return Ok(None);
             }
             let state = host.lock().unwrap_or_else(|p| p.into_inner());
             state.validate_view_removal(&edit)?;
+            let recovery = state.try_absent_removal_lease(&edit)?;
+            if let ModelEdit::ChangeView {
+                change: Change::RemoveSource { before, .. },
+                ..
+            } = &edit
+            {
+                super::chat::pane_start::guard_predecessor_removal(sql, &state, before)?;
+            }
             if Registry::unbound_terminal_update(sql, &edit)? {
                 let ModelEdit::ChangeView {
                     change: Change::UpdateTerminalSource { before, worker, .. },
@@ -205,16 +331,22 @@ fn edit_then_guarded<T>(
                     unreachable!()
                 };
                 let CardKind::Terminal(source) = &before.kind else {
-                    return Err(Registry::VIEW_REMOVAL_CONFLICT.into());
+                    return Err(EditError::RemovalConflict);
                 };
                 if !state.current_metadata_worker(source.id, worker) {
-                    return Err(Registry::VIEW_REMOVAL_CONFLICT.into());
+                    return Err(EditError::RemovalConflict);
                 }
             }
-            Ok(Some(state))
+            Ok(Some((state, recovery)))
         })?
     } else {
-        apply_delta_guarded(&mut registry, &edit, Some(&serving), guard)?
+        apply_delta_guarded(
+            &mut registry,
+            &edit,
+            Some(&serving),
+            resumed.map(|(_, session)| session),
+            guard,
+        )?
     };
     if applied.changed {
         let waiting = Instant::now();
@@ -243,8 +375,8 @@ fn edit_then_guarded<T>(
             "Published a workspace model edit"
         );
     }
-    let then = then(&registry)?;
-    Ok((applied.receipt, then))
+    let then = then(&mut registry, &applied)?;
+    Ok((applied, then))
 }
 
 fn apply_title(
@@ -295,14 +427,15 @@ pub(super) fn apply_delta(
     registry: &mut Registry,
     edit: &ModelEdit,
 ) -> Result<DeltaApplied, ProtocolError> {
-    apply_delta_guarded(registry, edit, None, |_, _| Ok(()))
+    apply_delta_guarded(registry, edit, None, None, |_, _| Ok(()))
 }
 
 fn apply_delta_guarded<G>(
     registry: &mut Registry,
     edit: &ModelEdit,
     serving: Option<&HostSessionProof>,
-    guard: impl FnOnce(bool, &rusqlite::Connection) -> Result<G, String>,
+    resumed: Option<&crate::chat::Session>,
+    guard: impl FnOnce(bool, &rusqlite::Connection) -> Result<G, EditError>,
 ) -> Result<DeltaApplied, ProtocolError> {
     if let ModelEdit::ChangeView {
         scope,
@@ -344,21 +477,29 @@ fn apply_delta_guarded<G>(
         }
     }
     registry
-        .apply_delta_guarded(edit, serving, guard)
+        .apply_delta_guarded(edit, serving, resumed, guard)
         .map_err(|error| {
-            if error == Registry::VIEW_REMOVAL_CONFLICT
-                || error == Registry::VIEW_FOREIGN_CHAT_PROOF
-                || error == Registry::CHAT_PANE_ALREADY_SAVED
-            {
-                return ProtocolError::new(ProtocolErrorCode::InvalidRequest, error, false);
-            }
-            // Stale-precondition refusals the client resolves by reading again,
-            // the confirmed project close's channel set among them.
-            if error == Registry::VIEW_SOURCE_CONFLICT
-                || error == Registry::VIEW_REVISION_CONFLICT
-                || error == Registry::PROJECT_CHANNELS_CONFLICT
-            {
-                return ProtocolError::new(ProtocolErrorCode::ViewConflict, error, true);
+            match error {
+                EditError::RemovalConflict
+                | EditError::ForeignChatProof
+                | EditError::ChatPaneAlreadySaved
+                | EditError::ChangeRefused(_) => {
+                    return ProtocolError::new(
+                        ProtocolErrorCode::InvalidRequest,
+                        error.to_string(),
+                        false,
+                    );
+                }
+                EditError::SourceConflict
+                | EditError::RevisionConflict
+                | EditError::ProjectChannelsConflict => {
+                    return ProtocolError::new(
+                        ProtocolErrorCode::ViewConflict,
+                        error.to_string(),
+                        true,
+                    );
+                }
+                EditError::Store(_) => {}
             }
             // Execution retirement may close the scope after the preflight read.
             if let ModelEdit::ChangeView { scope, change, .. } = edit {
@@ -374,7 +515,7 @@ fn apply_delta_guarded<G>(
                     Ok(None) => {}
                 }
             }
-            unavailable(error)
+            unavailable(error.to_string())
         })
 }
 

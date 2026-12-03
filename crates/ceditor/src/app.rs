@@ -12,12 +12,12 @@ use cagents::{
     settings::{self, AppSettings, AppTheme},
     splitter::{self, Splitter},
 };
+use cagents_source_control::Index;
 use cagents_ui_kit::settings_widgets::{Setting, field as settings_field, group as settings_group};
 use cagents_ui_kit::{
     editor::language::DocumentLanguage,
-    lsp::{
-        LspDiagnostic, LspDocumentId, LspEvent, LspManager, LspPosition, LspRequestId, LspStatus,
-    },
+    editor_assistance::{self, AttachmentState, DocumentUpdate, OpenDocument, RoutedEvent},
+    lsp::{LspDocumentId, LspEvent, LspManager, LspPosition, LspStatus},
     pull_request_review::{self, ReviewSource},
     repository_widget::{
         self, ClipboardOp, CompletionTarget, EditorAction, EditorEdit, HunkStaging, LspIntent,
@@ -47,6 +47,8 @@ use std::{
 
 const QUICK_OPEN_ROW_HEIGHT: f32 = 40.0;
 const QUICK_OPEN_ROW_SPACING: f32 = 2.0;
+/// The toolbar control that opens the notices.
+const NOTICES_CONTROL_ID: &str = "ceditor.notices";
 
 mod checkout;
 mod notification_ui;
@@ -184,14 +186,7 @@ struct Tab {
     next_open: u64,
     files_loaded: bool,
     git: bool,
-    diagnostics: Vec<LspDiagnostic>,
-    /// The manager version these diagnostics currently describe. Exact local
-    /// edits rebase the standing set to the manager's new version; publishes
-    /// replace it only when their version still matches that manager state.
-    diagnostics_version: Option<i32>,
-    completions: Vec<CompletionTarget>,
-    completion_request: Option<(LspRequestId, LspPosition)>,
-    completion_intent: u64,
+    attachment: AttachmentState,
     hover: Option<String>,
     lsp_error: Option<String>,
     mutation: Option<MutationKind>,
@@ -204,11 +199,16 @@ struct Tab {
 }
 
 impl Tab {
-    /// The diagnostics list and native editor marks/navigation share one set.
-    fn set_diagnostics(&mut self, items: Vec<LspDiagnostic>, version: Option<i32>) {
-        self.runtime.set_editor_diagnostics(items.clone());
-        self.diagnostics = items;
-        self.diagnostics_version = version;
+    #[cfg(test)]
+    fn set_lsp_document(&mut self, document: Option<LspDocumentId>) {
+        self.attachment.document = document;
+        self.runtime.set_lsp_document(document);
+    }
+
+    /// Share the standing diagnostics with native editor marks and navigation.
+    fn refresh_editor_diagnostics(&mut self) {
+        self.runtime
+            .set_editor_diagnostics(self.attachment.results.diagnostics.clone());
     }
 }
 
@@ -325,7 +325,10 @@ pub enum Message {
     Jump(CardId, LspPosition),
     Key(keyboard::Event, bool),
     Notices,
+    /// A press outside closed the notices, leaving the keyboard where it is.
     CloseNotices,
+    /// Escape or Close closed the notices: focus goes back to `opener`.
+    DismissNotices(widget::Id),
     Dismiss,
     ToggleSidebar,
     NewTab,
@@ -381,6 +384,24 @@ pub(crate) enum EditorShortcut {
     ReviewPreviousChange,
 }
 impl crate::preferences::EditorShortcuts {
+    /// The chord bound to `action`, for a tooltip; `None` while unbound.
+    fn chord(&self, action: EditorShortcut) -> Option<String> {
+        let value = self.value(action).trim();
+        (!value.is_empty()).then(|| value.to_owned())
+    }
+
+    /// The chords the shared editor and review surfaces show for the
+    /// commands this editor binds.
+    fn chords(&self) -> cagents_ui_kit::shortcut_hints::EditorChords {
+        cagents_ui_kit::shortcut_hints::EditorChords {
+            save: self.chord(EditorShortcut::SaveFile),
+            toggle_viewed: self.chord(EditorShortcut::ReviewToggleViewed),
+            next_unviewed: self.chord(EditorShortcut::ReviewNextUnviewed),
+            next_change: self.chord(EditorShortcut::ReviewNextChange),
+            previous_change: self.chord(EditorShortcut::ReviewPreviousChange),
+        }
+    }
+
     fn set(&mut self, action: EditorShortcut, value: String) {
         match action {
             EditorShortcut::NewTab => self.new_tab = value,
@@ -1077,6 +1098,7 @@ fn create_new_file(path: &Path, text: &str) -> Result<(), String> {
 fn review_panel<'a>(
     review: &'a pull_request_review::State,
     modal_open: bool,
+    chords: &cagents_ui_kit::shortcut_hints::EditorChords,
 ) -> Element<'a, pull_request_review::Action> {
     if !review.is_open() {
         return review.browser(modal_open);
@@ -1086,7 +1108,7 @@ fn review_panel<'a>(
         design::horizontal_rule(),
         review.summary(modal_open),
         review.notice(modal_open),
-        review.file_list(modal_open),
+        review.file_list(modal_open, chords),
     ];
     widget::column::with_children(rows)
         .spacing(0)
@@ -1712,11 +1734,7 @@ impl Editor {
             next_open: 1,
             files_loaded: false,
             git,
-            diagnostics: Vec::new(),
-            diagnostics_version: None,
-            completions: Vec::new(),
-            completion_request: None,
-            completion_intent: 0,
+            attachment: AttachmentState::default(),
             hover: None,
             lsp_error: None,
             mutation,
@@ -2140,17 +2158,60 @@ impl Editor {
         cosmic::task::future(async move { Message::Lsp(generation, events.recv().await.ok()) })
     }
 
+    fn apply_lsp_event(&mut self, event: LspEvent) {
+        let document = event.document();
+        let Some(id) = self
+            .tabs
+            .iter()
+            .find(|tab| tab.attachment.document == Some(document))
+            .map(|tab| tab.id)
+        else {
+            return;
+        };
+        self.reconcile_completion_intent(id);
+        let Some(tab) = self.tabs.iter_mut().find(|tab| tab.id == id) else {
+            return;
+        };
+        let update = tab
+            .attachment
+            .apply_event(&self.lsp, event, || tab.runtime.cursor_position());
+        match update {
+            Some(DocumentUpdate::Diagnostics) => tab.refresh_editor_diagnostics(),
+            Some(DocumentUpdate::Completions(items)) => {
+                tab.runtime.set_editor_completion_list(items);
+                tab.attachment.results.completions = tab.runtime.editor_completion_targets(tab.id);
+            }
+            Some(DocumentUpdate::Other(event)) => match event {
+                LspEvent::Hover { markdown, .. } => tab.hover = markdown,
+                LspEvent::Status { status, .. } => {
+                    if let Some(error) = language_server_failure(status) {
+                        tab.lsp_error = Some(error);
+                    }
+                }
+                LspEvent::RequestFailed { error, .. }
+                    if !matches!(error, cagents_ui_kit::lsp::LspError::Cancelled) =>
+                {
+                    tab.lsp_error = Some(error.to_string())
+                }
+                LspEvent::DocumentDesynced { error, .. } => {
+                    tab.attachment.results.completions.clear();
+                    tab.hover = None;
+                    tab.attachment.clear_diagnostics();
+                    tab.refresh_editor_diagnostics();
+                    tab.lsp_error = Some(error.to_string());
+                }
+                _ => {}
+            },
+            None => {}
+        }
+    }
+
     fn reconcile_completion_intent(&mut self, id: CardId) {
         let pending = self.tab_mut(id).and_then(|tab| {
             let intent = tab.runtime.editor_completion_intent();
-            if tab.completion_intent == intent {
-                return None;
-            }
-            tab.completion_intent = intent;
-            tab.completions.clear();
-            tab.completion_request.take()
+            tab.attachment.reconcile_completion_intent(intent)
         });
-        if let Some((request, _)) = pending {
+        if let Some(request) = pending {
             self.lsp.cancel(request);
         }
     }
@@ -2160,8 +2221,7 @@ impl Editor {
         let Some(tab) = self.tab_mut(id) else {
             return Task::none();
         };
-        let intents = tab.runtime.take_lsp_intents();
-        let edits = tab.runtime.take_lsp_edits();
+        let (intents, edits) = editor_assistance::take_updates(&mut tab.runtime);
         let autosave = repository_task(tab.runtime.auto_save_task(id));
         let working_diff = repository_task(tab.runtime.working_diff_task(id));
         for intent in intents {
@@ -2181,27 +2241,18 @@ impl Editor {
                     if let Some(language) = self.lsp.language_for(&absolute_path) {
                         let doc = LspDocumentId(self.next_document);
                         self.next_document += 1;
-                        let status = match text {
-                            repository_widget::LspChangeText::Text(text) => self.lsp.open(
-                                doc,
-                                &absolute_path,
-                                &worktree,
-                                language,
-                                version,
-                                &text,
-                            ),
-                            repository_widget::LspChangeText::Snapshot(source) => {
-                                self.lsp.open_snapshot(
-                                    doc,
-                                    &absolute_path,
-                                    &worktree,
+                        if let Some(tab) = self.tabs.iter_mut().find(|tab| tab.id == id) {
+                            let status = tab.attachment.open_document(
+                                &mut self.lsp,
+                                OpenDocument {
+                                    id: doc,
+                                    path: &absolute_path,
+                                    worktree: &worktree,
                                     language,
                                     version,
-                                    source,
-                                )
-                            }
-                        };
-                        if let Some(tab) = self.tab_mut(id) {
+                                    text: &text,
+                                },
+                            );
                             tab.runtime.set_lsp_document(Some(doc));
                             if let Some(error) = language_server_failure(status) {
                                 tab.lsp_error = Some(error);
@@ -2210,49 +2261,20 @@ impl Editor {
                     }
                 }
                 LspIntent::Change { version, text } => {
-                    let previous_version = self
-                        .tab(id)
-                        .and_then(|tab| tab.runtime.lsp_document())
-                        .and_then(|doc| self.lsp.document_version(doc));
-                    if let Some(doc) = self.tab(id).and_then(|tab| tab.runtime.lsp_document()) {
-                        match text {
-                            cagents_ui_kit::repository_widget::LspChangeText::Text(text) => {
-                                self.lsp.change(doc, version, &edits, &text)
-                            }
-                            cagents_ui_kit::repository_widget::LspChangeText::Snapshot(source) => {
-                                self.lsp.change_snapshot(doc, version, &edits, source)
-                            }
-                        }
-                    }
-                    let synchronized_version = self
-                        .tab(id)
-                        .and_then(|tab| tab.runtime.lsp_document())
-                        .and_then(|doc| self.lsp.document_version(doc));
-                    let pending = if let Some(tab) = self.tab_mut(id) {
-                        tab.completions.clear();
+                    if let Some(tab) = self.tabs.iter_mut().find(|tab| tab.id == id) {
                         tab.hover = None;
-                        if !edits.is_empty()
-                            && previous_version.is_some()
-                            && tab.diagnostics_version == previous_version
-                        {
-                            cagents_ui_kit::lsp::shift_diagnostics(&mut tab.diagnostics, &edits);
-                            tab.set_diagnostics(tab.diagnostics.clone(), synchronized_version);
-                        } else {
-                            // Unknown ranges cannot preserve either current diagnostics
-                            // or the native marks used by F8 navigation.
-                            tab.set_diagnostics(Vec::new(), None);
+                        let pending =
+                            tab.attachment
+                                .synchronize_change(&mut self.lsp, version, &edits, text);
+                        tab.refresh_editor_diagnostics();
+                        if let Some(request) = pending {
+                            self.lsp.cancel(request);
                         }
-                        tab.completion_request.take()
-                    } else {
-                        None
-                    };
-                    if let Some((request, _)) = pending {
-                        self.lsp.cancel(request);
                     }
                 }
                 LspIntent::Save { text } => {
-                    if let Some(doc) = self.tab(id).and_then(|tab| tab.runtime.lsp_document()) {
-                        self.lsp.save(doc, &text);
+                    if let Some(tab) = self.tabs.iter().find(|tab| tab.id == id) {
+                        tab.attachment.save_document(&mut self.lsp, &text);
                     }
                 }
                 LspIntent::Close => self.close_document(id),
@@ -2262,14 +2284,11 @@ impl Editor {
     }
 
     fn close_document(&mut self, id: CardId) {
-        if let Some(doc) = self.tab(id).and_then(|tab| tab.runtime.lsp_document()) {
-            self.lsp.close(doc);
-        }
-        if let Some(tab) = self.tab_mut(id) {
+        if let Some(tab) = self.tabs.iter_mut().find(|tab| tab.id == id) {
+            tab.attachment.close_document(&mut self.lsp);
             tab.runtime.set_lsp_document(None);
-            tab.set_diagnostics(Vec::new(), None);
-            tab.completions.clear();
-            tab.completion_request = None;
+            tab.attachment.invalidate_answers();
+            tab.refresh_editor_diagnostics();
             tab.hover = None;
         }
     }
@@ -2284,15 +2303,11 @@ impl Editor {
         let Some(tab) = self.tab(id) else {
             return false;
         };
-        match (
-            tab.diagnostics_version,
-            tab.runtime
-                .lsp_document()
-                .and_then(|doc| self.lsp.document_version(doc)),
-        ) {
-            (Some(published), Some(current)) => published == current,
-            _ => false,
-        }
+        let document_version = tab
+            .attachment
+            .document
+            .and_then(|doc| self.lsp.document_version(doc));
+        tab.attachment.diagnostics_are_current(document_version)
     }
 
     /// The control a close prompt for `id` focuses, or nothing when the tab
@@ -2449,10 +2464,19 @@ impl Editor {
             return Task::none();
         }
         self.notices_open = false;
-        let focus = self.current().map_or_else(Task::none, |tab| {
-            tab.runtime.focus_editor(tab.id).map(cosmic::Action::App)
-        });
-        Task::batch([focus, self.resume_pending_files()])
+        self.resume_pending_files()
+    }
+
+    /// Closes the notices as Escape and their Close control do: back on the
+    /// control that opened them.
+    fn dismiss_notices(&mut self, opener: widget::Id) -> Task<Message> {
+        if !self.notices_open {
+            return Task::none();
+        }
+        Task::batch([
+            self.close_notices(),
+            cagents_ui_kit::ui_controls::return_focus(opener).map(cosmic::Action::App),
+        ])
     }
 
     fn notices_control(&self) -> Option<Element<'_, Message>> {
@@ -2473,6 +2497,7 @@ impl Editor {
                 "Notices"
             },
         )
+        .id(widget::Id::new(NOTICES_CONTROL_ID))
         .selected(self.notices_open)
         .on_press_maybe((self.notices_open || !self.modal_open()).then_some(Message::Notices));
         let content = self.notices_open.then(|| {
@@ -2505,8 +2530,9 @@ impl Editor {
             widget::column::with_children(vec![
                 widget::row::with_children(vec![
                     widget::text::title3("Notices").width(Length::Fill).into(),
-                    icon_button(Icon::Close, "Close notices (Escape)")
-                        .on_press(Message::CloseNotices)
+                    icon_button(Icon::Close, "Close notices")
+                        .chord(Some("Escape"))
+                        .on_press(Message::DismissNotices(widget::Id::new(NOTICES_CONTROL_ID)))
                         .id(widget::Id::new("ceditor.notices.close"))
                         .into(),
                 ])
@@ -2536,7 +2562,11 @@ impl Editor {
             anchor,
             content,
             widget::popover::Position::Bottom,
-            Message::CloseNotices,
+            cagents_ui_kit::ui_controls::Close::new(
+                Message::CloseNotices,
+                widget::Id::new(NOTICES_CONTROL_ID),
+                Message::DismissNotices,
+            ),
         ))
     }
 
@@ -3011,7 +3041,7 @@ impl Editor {
         }
         cosmic::task::future(async move {
             let result = tokio::task::spawn_blocking(move || {
-                RepositoryService::system("git")
+                Index::new(&RepositoryService::system("git"))
                     .apply_index_patch(&request, &CancellationToken::default())
             })
             .await
@@ -3104,7 +3134,7 @@ impl Editor {
                 let service = RepositoryService::system("git");
                 let token = CancellationToken::default();
                 if stage {
-                    service.stage(
+                    Index::new(&service).stage(
                         &StageRequest {
                             worktree: root,
                             selection,
@@ -3112,7 +3142,7 @@ impl Editor {
                         &token,
                     )
                 } else {
-                    service.unstage(
+                    Index::new(&service).unstage(
                         &UnstageRequest {
                             worktree: root,
                             selection,
@@ -3236,6 +3266,12 @@ fn tab_strip(editor: &Editor) -> Element<'_, Message> {
                                 title,
                             ),
                             icon_button(Icon::Close, "Close tab")
+                                // The shortcut closes the active tab.
+                                .chord(
+                                    selected
+                                        .then(|| editor.shortcuts.chord(EditorShortcut::CloseTab))
+                                        .flatten(),
+                                )
                                 .on_press_maybe(
                                     (!editor.modal_open()).then_some(Message::CloseTab(tab.id)),
                                 )
@@ -3273,7 +3309,8 @@ fn tab_strip(editor: &Editor) -> Element<'_, Message> {
     // Keep the tab strip on the same fixed baseline as the app header.
     let mut tab_row = tabs;
     tab_row.push(
-        icon_button(Icon::Plus, "New tab (Ctrl+T)")
+        icon_button(Icon::Plus, "New tab")
+            .chord(editor.shortcuts.chord(EditorShortcut::NewTab))
             .on_press_maybe((!editor.modal_open()).then_some(Message::NewTab))
             .id(widget::Id::new("ceditor.tabs.new"))
             .into(),
@@ -3291,6 +3328,8 @@ fn tab_strip(editor: &Editor) -> Element<'_, Message> {
             select: Box::new(Message::Select),
             dropped: Box::new(|card, before| Message::ReorderTab { card, before }),
         },
+        // Its tabs have one fixed width, which a close never changes.
+        None,
     )
 }
 
@@ -3538,7 +3577,7 @@ impl Application for Editor {
                     return self.update(Message::Sidebar(SidebarAction::CancelGitConfirmation));
                 }
                 if self.notices_open {
-                    return self.close_notices();
+                    return self.dismiss_notices(widget::Id::new(NOTICES_CONTROL_ID));
                 }
                 if self.file_dialog.is_some() {
                     return self.update(Message::CancelFileOperation);
@@ -4281,7 +4320,7 @@ impl Application for Editor {
                         SidebarAction::ConfirmStageConflictMarkers { key, selection } => {
                             let worktree = key.canonical_path;
                             self.git_command(id, MutationKind::Stage, move |service, _| {
-                                service.stage_with_conflict_markers(
+                                Index::new(service).stage_with_conflict_markers(
                                     &StageRequest {
                                         worktree,
                                         selection,
@@ -4330,7 +4369,7 @@ impl Application for Editor {
                                     cagents::repository::selection_pathspecs(&request.tracked);
                                 paths.extend(request.untracked.iter().cloned());
                                 let result = tokio::task::spawn_blocking(move || {
-                                    RepositoryService::system("git")
+                                    Index::new(&RepositoryService::system("git"))
                                         .discard(&request, &CancellationToken::default())
                                 })
                                 .await
@@ -4928,7 +4967,7 @@ impl Application for Editor {
                 }
                 Message::Notices => {
                     if self.notices_open {
-                        return self.close_notices();
+                        return self.dismiss_notices(widget::Id::new(NOTICES_CONTROL_ID));
                     }
                     if !self.modal_open() {
                         self.notices_open = true;
@@ -4940,100 +4979,41 @@ impl Application for Editor {
                     Task::none()
                 }
                 Message::CloseNotices => self.close_notices(),
+                Message::DismissNotices(opener) => self.dismiss_notices(opener),
                 Message::Dismiss => {
                     self.notice = None;
                     for tab in &mut self.tabs {
                         tab.lsp_error = None;
                     }
-                    self.close_notices()
+                    // With nothing left to show, the notices control goes
+                    // too, so the keyboard goes back to the editor.
+                    let focus = self.current().map_or_else(Task::none, |tab| {
+                        tab.runtime.focus_editor(tab.id).map(cosmic::Action::App)
+                    });
+                    Task::batch([self.close_notices(), focus])
                 }
                 Message::Lsp(generation, event) => {
                     if generation != self.lsp.generation() {
                         return Task::none();
                     }
-                    if let Some(event) = event {
-                        if !self.lsp.event_is_current(&event) {
-                            return self.lsp_next();
-                        }
-                        if let LspEvent::RootDiscovered { doc, ticket, root } = event {
-                            if let Some(status) = self.lsp.finish_discovery(doc, ticket, root)
-                                && let Some(error) = language_server_failure(status)
+                    let Some(event) = event else {
+                        return Task::none();
+                    };
+                    match editor_assistance::route_event(&mut self.lsp, event) {
+                        Some(RoutedEvent::Discovery { document, status }) => {
+                            if let Some(error) = language_server_failure(status)
                                 && let Some(tab) = self
                                     .tabs
                                     .iter_mut()
-                                    .find(|tab| tab.runtime.lsp_document() == Some(doc))
+                                    .find(|tab| tab.attachment.document == Some(document))
                             {
                                 tab.lsp_error = Some(error);
                             }
-                            return self.lsp_next();
                         }
-                        let doc = match &event {
-                            LspEvent::RootDiscovered { doc, .. }
-                            | LspEvent::Resources { doc }
-                            | LspEvent::Diagnostics { doc, .. }
-                            | LspEvent::Completion { doc, .. }
-                            | LspEvent::Hover { doc, .. }
-                            | LspEvent::Locations { doc, .. }
-                            | LspEvent::Status { doc, .. }
-                            | LspEvent::Progress { doc, .. }
-                            | LspEvent::RequestFailed { doc, .. }
-                            | LspEvent::DocumentDesynced { doc, .. } => *doc,
-                        };
-                        let current_version = self.lsp.document_version(doc);
-                        if let Some(id) = self
-                            .tabs
-                            .iter()
-                            .find(|tab| tab.runtime.lsp_document() == Some(doc))
-                            .map(|tab| tab.id)
-                        {
-                            self.reconcile_completion_intent(id);
-                        }
-                        if let Some(tab) = self
-                            .tabs
-                            .iter_mut()
-                            .find(|tab| tab.runtime.lsp_document() == Some(doc))
-                        {
-                            match event {
-                                LspEvent::Diagnostics { items, version, .. }
-                                    if current_version == Some(version) =>
-                                {
-                                    tab.set_diagnostics(items, Some(version));
-                                }
-                                LspEvent::Completion { request, items, .. } => {
-                                    if tab.completion_request.is_some_and(|(expected, at)| {
-                                        request == expected
-                                            && tab.runtime.cursor_position() == Some(at)
-                                    }) {
-                                        tab.completion_request = None;
-                                        tab.runtime.set_editor_completion_list(items);
-                                        tab.completions =
-                                            tab.runtime.editor_completion_targets(tab.id);
-                                    }
-                                }
-                                LspEvent::Hover { markdown, .. } => tab.hover = markdown,
-                                LspEvent::Status { status, .. } => {
-                                    if let Some(error) = language_server_failure(status) {
-                                        tab.lsp_error = Some(error);
-                                    }
-                                }
-                                LspEvent::RequestFailed { error, .. }
-                                    if !matches!(error, cagents_ui_kit::lsp::LspError::Cancelled) =>
-                                {
-                                    tab.lsp_error = Some(error.to_string())
-                                }
-                                LspEvent::DocumentDesynced { error, .. } => {
-                                    tab.completions.clear();
-                                    tab.hover = None;
-                                    tab.set_diagnostics(Vec::new(), None);
-                                    tab.lsp_error = Some(error.to_string());
-                                }
-                                _ => {}
-                            }
-                        }
-                        self.lsp_next()
-                    } else {
-                        Task::none()
+                        Some(RoutedEvent::Document(event)) => self.apply_lsp_event(event),
+                        None => {}
                     }
+                    self.lsp_next()
                 }
                 Message::Complete | Message::Hover => {
                     if self.modal_open() {
@@ -5042,7 +5022,7 @@ impl Application for Editor {
                     let target = self.current().and_then(|tab| {
                         Some((
                             tab.id,
-                            tab.runtime.lsp_document()?,
+                            tab.attachment.document?,
                             tab.runtime.cursor_position()?,
                         ))
                     });
@@ -5051,7 +5031,7 @@ impl Application for Editor {
                         if matches!(message, Message::Complete) {
                             let request = self.lsp.request_completion(doc, at);
                             if let Some(tab) = self.tab_mut(id) {
-                                tab.completion_request = Some((request, at));
+                                tab.attachment.completion_requested(request, at);
                             }
                         } else {
                             self.lsp.request_hover(doc, at);
@@ -5064,10 +5044,10 @@ impl Application for Editor {
                         return Task::none();
                     }
                     if let Some(tab) = self.tab_mut(id)
-                        && tab.completions.get(index) == Some(&target)
+                        && tab.attachment.results.completions.get(index) == Some(&target)
                         && tab.runtime.apply_completion_target(id, &target)
                     {
-                        tab.completions.clear();
+                        tab.attachment.results.completions.clear();
                         let focus = tab.runtime.focus_editor(id).map(cosmic::Action::App);
                         return Task::batch([self.drain(id), focus]);
                     }
@@ -5152,14 +5132,15 @@ impl Application for Editor {
         } else {
             Task::none()
         };
-        let tabs_changed = previous_tabs != (self.active, self.tabs.len());
         let refresh =
             self.can_refresh_visible() && (previous_tabs.0 != self.active || !was_refresh_visible);
         Task::batch([
             task,
             self.notification_focus(),
             self.open_requested_review(),
-            if tabs_changed {
+            // Only a change of the active tab is revealed: closing another
+            // tab leaves the strip where the pointer had it.
+            if previous_tabs.0 != self.active {
                 self.reveal_active_tab()
             } else {
                 Task::none()
@@ -5243,13 +5224,16 @@ impl Application for Editor {
                     "Show sidebar"
                 },
             )
+            .chord(self.shortcuts.chord(EditorShortcut::ToggleSidebar))
             .selected(self.sidebar_open)
             .on_press_maybe((!self.modal_open()).then_some(Message::ToggleSidebar))
             .into(),
-            icon_button(Icon::OpenFile, "Open file (Ctrl+O)")
+            icon_button(Icon::OpenFile, "Open file")
+                .chord(self.shortcuts.chord(EditorShortcut::OpenFile))
                 .on_press_maybe((!self.modal_open()).then_some(Message::Choose(false)))
                 .into(),
-            icon_button(Icon::OpenFolder, "Open folder (Ctrl+Shift+O)")
+            icon_button(Icon::OpenFolder, "Open folder")
+                .chord(self.shortcuts.chord(EditorShortcut::OpenFolder))
                 .on_press_maybe((!self.modal_open()).then_some(Message::Choose(true)))
                 .into(),
         ]
@@ -5285,9 +5269,11 @@ impl Application for Editor {
                         .map(move |action| Message::PullRequestReview(tab.id, action)),
                 );
             }
-            if tab.runtime.lsp_document().is_some() {
+            if tab.attachment.document.is_some() {
                 toolbar_controls.push(toolbar_actions(vec![
-                    icon_button(Icon::InsertText, "Complete (Ctrl+Space)")
+                    // Completion is a fixed chord; see `is_completion_chord`.
+                    icon_button(Icon::InsertText, "Complete")
+                        .chord(Some("Ctrl+Space"))
                         .on_press_maybe((!self.modal_open()).then_some(Message::Complete))
                         .into(),
                     icon_button(Icon::Info, "Show symbol information")
@@ -5296,7 +5282,8 @@ impl Application for Editor {
                 ]));
             }
             toolbar_controls.push(
-                icon_button(Icon::Search, "Find in file (Ctrl+F)")
+                icon_button(Icon::Search, "Find in file")
+                    .chord(self.shortcuts.chord(EditorShortcut::FindInFile))
                     .selected(tab.runtime.find_is_open())
                     .on_press_maybe((!self.modal_open()).then_some(Message::FindInFile))
                     .into(),
@@ -5311,6 +5298,7 @@ impl Application for Editor {
                 tab.id,
                 &tab.runtime,
                 Some(trailing),
+                &self.shortcuts.chords(),
                 Message::Repository,
             ) {
                 editor.push(toolbar);
@@ -5324,9 +5312,12 @@ impl Application for Editor {
                 )
                 .map(Message::Repository),
             );
-            if !tab.completions.is_empty() || !tab.diagnostics.is_empty() || tab.hover.is_some() {
+            if !tab.attachment.results.completions.is_empty()
+                || !tab.attachment.results.diagnostics.is_empty()
+                || tab.hover.is_some()
+            {
                 let mut results = Vec::new();
-                for index in 0..tab.completions.len() {
+                for index in 0..tab.attachment.results.completions.len() {
                     if let Some(row) = completion_row(tab, index) {
                         results.push(row);
                     }
@@ -5335,7 +5326,7 @@ impl Application for Editor {
                     results.push(widget::text::body(hover).into());
                 }
                 let presented = cagents_ui_kit::inspector::diagnostic_rows(
-                    &tab.diagnostics,
+                    &tab.attachment.results.diagnostics,
                     cagents_ui_kit::inspector::LSP_ROW_LIMIT,
                 );
                 let stale = !presented.rows.is_empty() && !self.diagnostics_are_current(tab.id);
@@ -5416,7 +5407,7 @@ impl Application for Editor {
                         self.modal_open(),
                         panel,
                         tab.git,
-                        review_panel(&tab.review, self.modal_open())
+                        review_panel(&tab.review, self.modal_open(), &self.shortcuts.chords())
                             .map(move |action| Message::PullRequestReview(id, action)),
                         self.settings_footer(),
                         Message::Sidebar,
@@ -6004,7 +5995,7 @@ impl Editor {
 }
 
 fn completion_row(tab: &Tab, index: usize) -> Option<Element<'_, Message>> {
-    let target = tab.completions.get(index)?;
+    let target = tab.attachment.results.completions.get(index)?;
     let row = widget::button::text(&target.item().label).on_press(Message::Completion(
         tab.id,
         index,
@@ -6020,7 +6011,10 @@ fn completion_row(tab: &Tab, index: usize) -> Option<Element<'_, Message>> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use cagents_ui_kit::repository_widget::AsyncIdentity;
+    use cagents_ui_kit::{
+        lsp::{LspDiagnostic, LspRequestId},
+        repository_widget::AsyncIdentity,
+    };
 
     // Kept byte-identical to the separately pinned native Find fixture by its
     // offline preflight. This is tracked test data, never an external include.
@@ -6131,12 +6125,12 @@ mod tests {
             };
             let install = |app: &mut Editor, item| {
                 let tab = app.tab_mut(id).unwrap();
-                tab.runtime.set_lsp_document(Some(LspDocumentId(41)));
+                tab.set_lsp_document(Some(LspDocumentId(41)));
                 tab.runtime.set_editor_completion_list(vec![item]);
-                tab.completions = tab.runtime.editor_completion_targets(id);
+                tab.attachment.results.completions = tab.runtime.editor_completion_targets(id);
             };
             install(&mut app, item.clone());
-            let held = app.tab(id).unwrap().completions[0].clone();
+            let held = app.tab(id).unwrap().attachment.results.completions[0].clone();
             let row = completion_row(app.tab(id).unwrap(), 0).unwrap();
             let mut tree = Tree::new(row.as_widget());
             drop(row);
@@ -6198,7 +6192,14 @@ mod tests {
                     "old\n"
                 })
             );
-            assert!(app.tab(id).unwrap().completions.is_empty());
+            assert!(
+                app.tab(id)
+                    .unwrap()
+                    .attachment
+                    .results
+                    .completions
+                    .is_empty()
+            );
         }
     }
 
@@ -7929,7 +7930,11 @@ mod tests {
 
     fn request_completion_for_find(app: &mut Editor, card: CardId) -> (LspRequestId, LspPosition) {
         drop(app.update(Message::Complete));
-        app.tab(card).unwrap().completion_request.unwrap()
+        app.tab(card)
+            .unwrap()
+            .attachment
+            .completion_request()
+            .unwrap()
     }
 
     fn completion_reply_for_find(
@@ -7986,11 +7991,14 @@ mod tests {
         drop(app.update(Message::Select(card)));
         let request = request_completion_for_find(&mut app, card);
         completion_reply_for_find(&mut app, doc, request.0, "queued");
-        let target = app.tab(card).unwrap().completions[0].clone();
+        let target = app.tab(card).unwrap().attachment.results.completions[0].clone();
         let version = app.lsp.document_version(doc);
         drop(app.update(Message::Select(other)));
         assert_eq!(app.active, Some(other));
-        assert_eq!(app.tab(card).unwrap().completions, vec![target.clone()]);
+        assert_eq!(
+            app.tab(card).unwrap().attachment.results.completions,
+            vec![target.clone()]
+        );
         drop(app.update(Message::Completion(card, 0, target.clone())));
         assert_eq!(app.active, Some(other));
         assert_eq!(
@@ -8004,13 +8012,16 @@ mod tests {
         assert!(!app.tab(card).unwrap().runtime.is_dirty());
         assert!(!app.tab(other).unwrap().runtime.is_dirty());
         assert_eq!(app.lsp.document_version(doc), version);
-        assert_eq!(app.tab(card).unwrap().completions, vec![target]);
+        assert_eq!(
+            app.tab(card).unwrap().attachment.results.completions,
+            vec![target]
+        );
 
         // Returning to A and requesting a fresh answer still applies normally.
         drop(app.update(Message::Select(card)));
         let fresh = request_completion_for_find(&mut app, card);
         completion_reply_for_find(&mut app, doc, fresh.0, "fresh");
-        let target = app.tab(card).unwrap().completions[0].clone();
+        let target = app.tab(card).unwrap().attachment.results.completions[0].clone();
         drop(app.update(Message::Completion(card, 0, target)));
         assert_eq!(app.active, Some(card));
         assert_eq!(
@@ -8040,7 +8051,7 @@ mod tests {
         );
         let shown = request_completion_for_find(&mut app, card);
         completion_reply_for_find(&mut app, doc, shown.0, "shown");
-        let target = app.tab(card).unwrap().completions[0].clone();
+        let target = app.tab(card).unwrap().attachment.results.completions[0].clone();
         let old = request_completion_for_find(&mut app, card);
         let version = app.lsp.document_version(doc);
         navigate_find_key(&mut app, false);
@@ -8048,8 +8059,21 @@ mod tests {
             app.tab(card).unwrap().runtime.cursor_position(),
             Some(old.1)
         );
-        assert!(app.tab(card).unwrap().completion_request.is_none());
-        assert!(app.tab(card).unwrap().completions.is_empty());
+        assert!(
+            app.tab(card)
+                .unwrap()
+                .attachment
+                .completion_request()
+                .is_none()
+        );
+        assert!(
+            app.tab(card)
+                .unwrap()
+                .attachment
+                .results
+                .completions
+                .is_empty()
+        );
         navigate_find_key(&mut app, true);
         assert_eq!(
             app.tab(card).unwrap().runtime.cursor_position(),
@@ -8062,28 +8086,44 @@ mod tests {
             app.tab(card).unwrap().runtime.editor_text().as_deref(),
             Some("tail tail\n")
         );
-        assert!(app.tab(card).unwrap().completions.is_empty());
+        assert!(
+            app.tab(card)
+                .unwrap()
+                .attachment
+                .results
+                .completions
+                .is_empty()
+        );
 
         let superseded = request_completion_for_find(&mut app, card);
         let fresh = request_completion_for_find(&mut app, card);
         completion_reply_for_find(&mut app, doc, superseded.0, "older");
-        assert_eq!(app.tab(card).unwrap().completion_request, Some(fresh));
+        assert_eq!(
+            app.tab(card).unwrap().attachment.completion_request(),
+            Some(fresh)
+        );
         drop(
             app.update(Message::Repository(RepositoryAction::EditorAction {
                 card,
                 action: EditorAction::Scroll { lines: 2 },
             })),
         );
-        assert_eq!(app.tab(card).unwrap().completion_request, Some(fresh));
+        assert_eq!(
+            app.tab(card).unwrap().attachment.completion_request(),
+            Some(fresh)
+        );
         completion_reply_for_find(&mut app, doc, fresh.0, "fresh");
-        let target = app.tab(card).unwrap().completions[0].clone();
+        let target = app.tab(card).unwrap().attachment.results.completions[0].clone();
         drop(
             app.update(Message::Repository(RepositoryAction::EditorAction {
                 card,
                 action: EditorAction::Scroll { lines: 2 },
             })),
         );
-        assert_eq!(app.tab(card).unwrap().completions, vec![target.clone()]);
+        assert_eq!(
+            app.tab(card).unwrap().attachment.results.completions,
+            vec![target.clone()]
+        );
         drop(app.update(Message::Completion(card, 0, target)));
         assert_eq!(
             app.tab(card).unwrap().runtime.editor_text().as_deref(),
@@ -8146,9 +8186,16 @@ mod tests {
             assert_eq!(tab.runtime.is_dirty(), dirty);
             assert_eq!(tab.runtime.editor_completion_intent(), intent);
             assert!(app.lsp.document_version(doc) > version);
-            assert!(tab.completion_request.is_none());
+            assert!(tab.attachment.completion_request().is_none());
             drop(app.update(queued));
-            assert!(app.tab(card).unwrap().completions.is_empty());
+            assert!(
+                app.tab(card)
+                    .unwrap()
+                    .attachment
+                    .results
+                    .completions
+                    .is_empty()
+            );
             assert_eq!(
                 app.tab(card).unwrap().runtime.editor_text().as_deref(),
                 Some(text)
@@ -8156,7 +8203,7 @@ mod tests {
         }
         let fresh = request_completion_for_find(&mut app, card);
         completion_reply_for_find(&mut app, doc, fresh.0, "fresh");
-        let target = app.tab(card).unwrap().completions[0].clone();
+        let target = app.tab(card).unwrap().attachment.results.completions[0].clone();
         drop(app.update(Message::Completion(card, 0, target)));
         assert_eq!(
             app.tab(card).unwrap().runtime.editor_text().as_deref(),
@@ -8185,14 +8232,23 @@ mod tests {
             );
             let shown = request_completion_for_find(&mut app, card);
             completion_reply_for_find(&mut app, doc, shown.0, "shown");
-            let targets = app.tab(card).unwrap().completions.clone();
+            let targets = app
+                .tab(card)
+                .unwrap()
+                .attachment
+                .results
+                .completions
+                .clone();
             let pending = request_completion_for_find(&mut app, card);
             let version = app.lsp.document_version(doc);
             app.settings_open = true;
             assert!(app.modal_open());
             drop(app.update(Message::Repository(RepositoryAction::FindNext { card })));
             app.settings_open = false;
-            assert_eq!(app.tab(card).unwrap().completion_request, Some(pending));
+            assert_eq!(
+                app.tab(card).unwrap().attachment.completion_request(),
+                Some(pending)
+            );
             let task =
                 app.tab_mut(card)
                     .unwrap()
@@ -8231,8 +8287,14 @@ mod tests {
             };
             *foreign_card = CardId::new();
             drop(app.update(Message::Repository(foreign)));
-            assert_eq!(app.tab(card).unwrap().completions, targets);
-            assert_eq!(app.tab(card).unwrap().completion_request, Some(pending));
+            assert_eq!(
+                app.tab(card).unwrap().attachment.results.completions,
+                targets
+            );
+            assert_eq!(
+                app.tab(card).unwrap().attachment.completion_request(),
+                Some(pending)
+            );
             if hidden {
                 drop(app.tab_mut(card).unwrap().runtime.update(
                     RepositoryAction::ApplyMarkdownMode {
@@ -8259,17 +8321,43 @@ mod tests {
                     app.tab(card).unwrap().runtime.cursor_position(),
                     Some(pending.1)
                 );
-                assert_eq!(app.tab(card).unwrap().completion_request, Some(pending));
-                assert_eq!(app.tab(card).unwrap().completions, targets);
+                assert_eq!(
+                    app.tab(card).unwrap().attachment.completion_request(),
+                    Some(pending)
+                );
+                assert_eq!(
+                    app.tab(card).unwrap().attachment.results.completions,
+                    targets
+                );
             } else {
                 assert_ne!(
                     app.tab(card).unwrap().runtime.cursor_position(),
                     Some(pending.1)
                 );
-                assert!(app.tab(card).unwrap().completion_request.is_none());
-                assert!(app.tab(card).unwrap().completions.is_empty());
+                assert!(
+                    app.tab(card)
+                        .unwrap()
+                        .attachment
+                        .completion_request()
+                        .is_none()
+                );
+                assert!(
+                    app.tab(card)
+                        .unwrap()
+                        .attachment
+                        .results
+                        .completions
+                        .is_empty()
+                );
                 completion_reply_for_find(&mut app, doc, pending.0, "late");
-                assert!(app.tab(card).unwrap().completions.is_empty());
+                assert!(
+                    app.tab(card)
+                        .unwrap()
+                        .attachment
+                        .results
+                        .completions
+                        .is_empty()
+                );
             }
         }
     }
@@ -8370,6 +8458,63 @@ mod tests {
         app.settings_open = false;
         drop(app.update(Message::Select(id)));
         assert!(app.tab(id).unwrap().pending_fragment.is_none());
+    }
+
+    /// Escape or Close closes the notices back on their control, rather
+    /// than leaving the keyboard nowhere; a press outside leaves it where
+    /// the press put it.
+    #[test]
+    fn dismissing_the_notices_returns_to_their_control() {
+        use iced::advanced::widget::operation::{Focusable, Outcome};
+        use iced::futures::{FutureExt, StreamExt};
+        struct Control(bool);
+        impl Focusable for Control {
+            fn is_focused(&self) -> bool {
+                self.0
+            }
+            fn focus(&mut self) {
+                self.0 = true;
+            }
+            fn unfocus(&mut self) {
+                self.0 = false;
+            }
+        }
+        let control = widget::Id::new(NOTICES_CONTROL_ID);
+        let focuses = |task: Task<Message>| {
+            let Some(mut stream) = iced::runtime::task::into_stream(task) else {
+                return false;
+            };
+            let mut asked = Control(false);
+            while let Some(Some(action)) = stream.next().now_or_never() {
+                let iced::runtime::Action::Widget(mut operation) = action else {
+                    continue;
+                };
+                loop {
+                    operation.focusable(Some(&control), iced::Rectangle::default(), &mut asked);
+                    match operation.finish() {
+                        Outcome::Chain(next) => operation = next,
+                        _ => break,
+                    }
+                }
+            }
+            asked.0
+        };
+
+        let mut app = editor();
+        app.notice = Some("boom".into());
+        drop(app.update(Message::Notices));
+        assert!(app.notices_open);
+        assert!(focuses(
+            app.update(Message::DismissNotices(control.clone()))
+        ));
+        assert!(!app.notices_open);
+        assert!(!focuses(app.update(Message::DismissNotices(control.clone()))));
+
+        drop(app.update(Message::Notices));
+        assert!(focuses(app.update(Message::Notices)), "its control again");
+        drop(app.update(Message::Notices));
+        assert!(!focuses(app.update(Message::CloseNotices)), "outside");
+        assert!(!app.notices_open);
     }
 
     #[test]
@@ -8782,7 +8927,9 @@ mod tests {
         );
         assert_eq!(app.lsp.document_version(doc), Some(2));
         assert_eq!(
-            app.tab(id).unwrap().diagnostics[0].range.start,
+            app.tab(id).unwrap().attachment.results.diagnostics[0]
+                .range
+                .start,
             LspPosition::new(3, 0)
         );
         drop(app.update(next()));
@@ -8793,7 +8940,9 @@ mod tests {
 
         drop(app.update(publish(1, 0)));
         assert_eq!(
-            app.tab(id).unwrap().diagnostics[0].range.start,
+            app.tab(id).unwrap().attachment.results.diagnostics[0]
+                .range
+                .start,
             LspPosition::new(3, 0)
         );
         drop(app.update(publish(2, 1)));
@@ -8810,7 +8959,14 @@ mod tests {
                 error: LspError::InconsistentEdits,
             }),
         )));
-        assert!(app.tab(id).unwrap().diagnostics.is_empty());
+        assert!(
+            app.tab(id)
+                .unwrap()
+                .attachment
+                .results
+                .diagnostics
+                .is_empty()
+        );
         assert!(
             !app.tab(id)
                 .unwrap()
@@ -8825,7 +8981,14 @@ mod tests {
                 .diagnostic_navigation_available()
         );
         app.close_document(id);
-        assert!(app.tab(id).unwrap().diagnostics.is_empty());
+        assert!(
+            app.tab(id)
+                .unwrap()
+                .attachment
+                .results
+                .diagnostics
+                .is_empty()
+        );
         assert!(
             !app.tab(id)
                 .unwrap()
@@ -8873,7 +9036,12 @@ mod tests {
                 )
             };
             drop(app.update(publish(1)));
-            app.tab_mut(id).unwrap().diagnostics_version = Some(published_version);
+            let attachment = &mut app.tab_mut(id).unwrap().attachment;
+            assert!(attachment.accept_diagnostics(
+                attachment.results.diagnostics.clone(),
+                published_version,
+                Some(published_version),
+            ));
             app.tab_mut(id)
                 .unwrap()
                 .runtime
@@ -8887,14 +9055,24 @@ mod tests {
                 })),
             );
             assert_eq!(app.lsp.document_version(doc), Some(2));
-            assert_eq!(app.tab(id).unwrap().diagnostics.is_empty(), !preserves);
             assert_eq!(
-                app.tab(id).unwrap().diagnostics_version,
+                app.tab(id)
+                    .unwrap()
+                    .attachment
+                    .results
+                    .diagnostics
+                    .is_empty(),
+                !preserves
+            );
+            assert_eq!(
+                app.tab(id).unwrap().attachment.diagnostics_version(),
                 preserves.then_some(2)
             );
             if preserves {
                 assert_eq!(
-                    app.tab(id).unwrap().diagnostics[0].range.start,
+                    app.tab(id).unwrap().attachment.results.diagnostics[0]
+                        .range
+                        .start,
                     LspPosition::new(2, 0)
                 );
             }
@@ -8906,7 +9084,15 @@ mod tests {
                 preserves
             );
             drop(app.update(publish(1)));
-            assert_eq!(app.tab(id).unwrap().diagnostics.is_empty(), !preserves);
+            assert_eq!(
+                app.tab(id)
+                    .unwrap()
+                    .attachment
+                    .results
+                    .diagnostics
+                    .is_empty(),
+                !preserves
+            );
             drop(app.update(publish(2)));
             assert!(
                 app.tab(id)
@@ -8924,9 +9110,13 @@ mod tests {
         let id = add(&mut app, "/workspace", Some("a.rs"));
         app.tab_mut(id)
             .unwrap()
-            .runtime
             .set_lsp_document(Some(LspDocumentId(1)));
-        app.tab_mut(id).unwrap().diagnostics_version = Some(3);
+        assert!(
+            app.tab_mut(id)
+                .unwrap()
+                .attachment
+                .accept_diagnostics(Vec::new(), 3, Some(3))
+        );
         // The manager holds no version for that document, so nothing on
         // screen can be vouched for and the caret must not move.
         assert!(!app.diagnostics_are_current(id));
@@ -9102,7 +9292,7 @@ mod tests {
         let mut app = editor();
         let id = add(&mut app, "/workspace", Some("a.rs"));
         let doc = LspDocumentId(1);
-        app.tab_mut(id).unwrap().runtime.set_lsp_document(Some(doc));
+        app.tab_mut(id).unwrap().set_lsp_document(Some(doc));
         app.lsp = LspManager::new(cagents::settings::AppSettings::default().language_servers);
         let language = app.lsp.language_for(Path::new("/workspace/a.rs")).unwrap();
         // With no async runtime, the real manager refuses registration. Its

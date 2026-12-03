@@ -5,7 +5,7 @@
 //! The daemon owns the board and pushes each changed one; this state only
 //! filters and presents it. A pin is shown at once and confirmed by the next
 //! board, so a card moves the moment it is moved.
-use std::{path::PathBuf, sync::Arc};
+use std::{collections::HashMap, path::PathBuf, sync::Arc};
 
 use cosmic::{
     Element, Theme,
@@ -16,8 +16,11 @@ use cosmic::{
 use crate::{
     agent::ActivityState,
     design::{self, space},
-    model::TerminalId,
-    ui_controls::{Icon, icon_button, placeholder, popover, popover_item},
+    model::{HostSessionProof, TerminalId},
+    ui_controls::{
+        Close, Icon, icon_button, owned, placeholder, popover, popover_item,
+        search_toggle::{Event as SearchEvent, Ids as SearchIds, SearchToggle},
+    },
     work::{ActivitySource, Board, Column, Forge, Item, ItemKey, PullRequestState},
 };
 
@@ -80,7 +83,28 @@ impl CardRef {
     fn names(&self, item: &Item) -> bool {
         item.project == self.project && item.key == self.key
     }
+
+    /// One of this card's controls, by `role`, for focus to return to.
+    fn control_id(&self, role: &str) -> widget::Id {
+        widget::Id::new(format!(
+            "work.card.{:016x}.{role}",
+            card_key(&self.project, &self.key)
+        ))
+    }
 }
+
+/// The scope picker's control.
+pub const SCOPE_CONTROL_ID: &str = "work.scope";
+/// The control that opens what the board could not read.
+pub const PROBLEMS_CONTROL_ID: &str = "work.problems";
+/// The search button the card filter opens from, and returns to.
+pub const FILTER_TOGGLE_ID: &str = "work.filter.toggle";
+/// The card filter's field, while it is open.
+pub const FILTER_ID: &str = "work.filter";
+const FILTER: SearchIds = SearchIds {
+    button: FILTER_TOGGLE_ID,
+    field: FILTER_ID,
+};
 
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 pub enum Layout {
@@ -102,13 +126,26 @@ impl Layout {
     }
 }
 
+/// A revision belongs to one daemon incarnation.
+#[derive(Debug, Clone)]
+pub struct BoardVersion {
+    pub daemon: Arc<HostSessionProof>,
+    pub revision: u64,
+}
+
+impl BoardVersion {
+    fn supersedes(&self, old: &Self) -> bool {
+        self.daemon != old.daemon || self.revision > old.revision
+    }
+}
+
 /// What the board subscription reports.
 #[derive(Debug, Clone)]
 pub enum Watch {
     /// A board, and whether it is the first of its connection, whose
     /// revisions start where that daemon's do.
     Board {
-        revision: u64,
+        version: BoardVersion,
         board: Arc<Board>,
         first: bool,
     },
@@ -116,32 +153,83 @@ pub enum Watch {
     Lost(String),
 }
 
+/// The destination on the rendered row, which can change under the same card key.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum Destination {
+    Worktree(PathBuf),
+    PullRequest { number: u64, url: String },
+}
+
+fn worktree_destination(item: &Item) -> Option<Destination> {
+    Some(Destination::Worktree(item.worktree.as_ref()?.path.clone()))
+}
+
+fn pr_destination(item: &Item) -> Option<Destination> {
+    let pr = item.pull_request.as_ref()?;
+    Some(Destination::PullRequest {
+        number: pr.number,
+        url: pr.url.clone(),
+    })
+}
+
+fn primary_destination(item: &Item) -> Option<Destination> {
+    worktree_destination(item).or_else(|| pr_destination(item))
+}
+
+#[derive(Debug, Clone)]
+pub struct PinTicket {
+    pane: u64,
+    card: CardRef,
+    operation: uuid::Uuid,
+}
+
+#[derive(Debug)]
+struct Pin {
+    pane: u64,
+    operation: uuid::Uuid,
+    /// What the daemon is currently being asked to save.
+    submitted: Option<Column>,
+    /// The latest placement chosen by the user.
+    desired: Option<Column>,
+    /// A later click can choose the same column again after another choice.
+    queued: bool,
+    /// Wait for a board after a successful reply to reconcile with the daemon.
+    accepted: Option<BoardVersion>,
+}
+
 #[derive(Debug, Clone)]
 pub enum Action {
-    Watched(Watch),
+    Watched(u64, Watch),
+    Rendered(u64, Box<Action>),
     /// The clock moved: relative times are redrawn.
     Tick,
     ScopeMenu(bool),
     /// Opens or closes the details of what the board could not read.
     Problems(bool),
+    /// Escape or a Close control closed the open popover: focus goes back
+    /// to the control that opened it.
+    Dismiss(widget::Id),
     /// Shows one project, by repository, or all of them.
     Scope(Option<PathBuf>),
-    Query(String),
+    /// The card filter; [`SearchEvent::Open`] is also Find in pane.
+    Filter(SearchEvent),
     Layout(Layout),
     /// Rescans every project and polls GitHub now.
     Refresh,
-    Refreshed(Result<(), String>),
+    Refreshed(uuid::Uuid, Result<(), String>),
     /// The card's main action: its worktree, else its pull request.
-    Open(CardRef),
-    Menu(Option<CardRef>),
-    OpenWorktree(CardRef),
-    OpenPullRequest(CardRef),
-    OpenUrl(String),
-    FocusSession(TerminalId),
-    Copy(String),
+    Open(CardRef, Option<Destination>),
+    /// Opens a card's actions from its actions control, or closes them.
+    Menu(CardRef, bool),
+    /// Opens a card's actions from a right click on the card itself.
+    CardMenu(CardRef),
+    OpenDestination(CardRef, Destination),
+    OpenUrl(CardRef, String),
+    FocusSession(CardRef, TerminalId),
+    Copy(CardRef, String),
     /// Pins a card to a column, or unpins it with `None`.
     Pin(CardRef, Option<Column>),
-    Pinned(Result<(), String>),
+    Pinned(PinTicket, Result<BoardVersion, String>),
 }
 
 impl Action {
@@ -150,7 +238,7 @@ impl Action {
     pub fn background(&self) -> bool {
         matches!(
             self,
-            Self::Watched(_) | Self::Tick | Self::Refreshed(_) | Self::Pinned(_)
+            Self::Watched(..) | Self::Tick | Self::Refreshed(..) | Self::Pinned(..)
         )
     }
 }
@@ -158,10 +246,13 @@ impl Action {
 /// What only the application can do for this pane.
 #[derive(Debug, Clone)]
 pub enum Effect {
-    Refresh,
+    Refresh(uuid::Uuid),
+    /// Return the keyboard to this control.
+    Focus(widget::Id),
     Pin {
+        ticket: PinTicket,
         project: PathBuf,
-        item: String,
+        item: ItemKey,
         column: Option<Column>,
     },
     OpenWorktree {
@@ -180,43 +271,85 @@ pub enum Effect {
 
 #[derive(Debug, Default)]
 pub struct State {
+    pane: u64,
     /// The board shown: the daemon's, with the pins not yet confirmed.
     board: Option<Arc<Board>>,
+    /// The newest the window has seen of each pull request, which the cards
+    /// show.
+    pull_requests: Arc<crate::pull_request_observations::Observations>,
     /// The daemon's last board, which a refused pin reverts to.
     confirmed: Option<Arc<Board>>,
     /// Each card's searchable text, lowercase, in board order.
     search: Vec<String>,
-    revision: u64,
+    /// The cards in the order shown, as indexes into the board's: the
+    /// daemon's newest-activity-first order as of the last sort, which
+    /// [`settled_order`] keeps until cards come or go or a minute passes.
+    order: Vec<usize>,
+    /// The board time the cards were last sorted at.
+    sorted_at_unix_ms: Option<u64>,
+    version: Option<BoardVersion>,
     /// Why the subscription is down, while it is retried.
     lost: Option<String>,
     scope: Option<PathBuf>,
     scope_menu: bool,
     /// Whether the details of what the board could not read are open.
     problems_open: bool,
-    query: String,
+    filter: SearchToggle,
     layout: Layout,
     /// The board layout last shown, which the board returns to from
     /// [`Layout::Worktrees`].
     board_layout: Layout,
     menu: Option<CardRef>,
-    refreshing: bool,
+    /// Whether the card's menu opened from a right click on the card,
+    /// rather than from its actions control.
+    menu_from_card: bool,
+    refreshing: Option<uuid::Uuid>,
+    pins: HashMap<CardRef, Pin>,
     /// The last refresh or pin that failed.
     error: Option<String>,
     now_unix_ms: u64,
 }
 
 impl State {
+    /// The control `card`'s menu returns the keyboard to when dismissed:
+    /// the card a right click opened it on, or the card's actions control.
+    fn menu_opener(&self, card: &CardRef) -> widget::Id {
+        card.control_id(if self.menu_from_card && self.menu.as_ref() == Some(card) {
+            "open"
+        } else {
+            "actions"
+        })
+    }
+
     /// Forgets the board when the pane closes, so a reopened pane never
     /// shows a board from before it was closed.
     pub fn reset(&mut self) {
         let scope = self.scope.take();
         let (layout, board_layout) = (self.layout, self.board_layout);
+        let mut pins = std::mem::take(&mut self.pins);
+        // Closing the pane retires its presentation. A sent write still
+        // owns its card's transport lane until its reply arrives.
+        pins.retain(|_, pin| pin.accepted.is_none());
+        let pull_requests = std::mem::take(&mut self.pull_requests);
         *self = Self {
+            pull_requests,
+            pins,
+            pane: self.pane + 1,
             scope,
             layout,
             board_layout,
             ..Self::default()
         };
+    }
+
+    pub fn pane(&self) -> u64 {
+        self.pane
+    }
+
+    /// The board shown.
+    #[cfg(any(test, feature = "test-support"))]
+    pub fn board(&self) -> Option<&Board> {
+        self.board.as_deref()
     }
 
     pub fn layout(&self) -> Layout {
@@ -238,21 +371,53 @@ impl State {
         self.menu = None;
         self.scope_menu = false;
         self.problems_open = false;
+        self.fold_filter_off_board();
+    }
+
+    /// An empty filter left open loses its field when the checkouts replace
+    /// the board, and with it the blur that would fold it, so fold it here.
+    fn fold_filter_off_board(&mut self) {
+        if !self.layout.is_board() {
+            self.filter.fold();
+        }
     }
 
     pub fn update(&mut self, action: Action) -> Option<Effect> {
         match action {
-            Action::Watched(Watch::Board {
-                revision,
-                board,
-                first,
-            }) => {
+            Action::Rendered(pane, action) if pane == self.pane && self.layout.is_board() => {
+                self.update(*action)
+            }
+            Action::Watched(
+                pane,
+                Watch::Board {
+                    version,
+                    board,
+                    first,
+                },
+            ) if pane == self.pane => {
                 // A board pushed while the subscription was answered can
                 // arrive before the answer; the newer one stands.
-                if first || revision > self.revision {
-                    self.revision = revision;
+                if self
+                    .version
+                    .as_ref()
+                    .is_none_or(|old| version.supersedes(old))
+                {
+                    self.pins.retain(|_, pin| {
+                        pin.accepted
+                            .as_ref()
+                            .is_none_or(|through| !version.supersedes(through))
+                    });
+                    self.version = Some(version);
                     self.now_unix_ms = board.generated_at_unix_ms.max(now_unix_ms());
-                    self.search = board.items.iter().map(search_text).collect();
+                    let (order, sorted_at) = settled_order(
+                        self.confirmed
+                            .as_deref()
+                            .map(|shown| (shown, self.order.as_slice())),
+                        self.sorted_at_unix_ms,
+                        &board,
+                    );
+                    self.order = order;
+                    self.sorted_at_unix_ms = Some(sorted_at);
                     if self
                         .scope
                         .as_ref()
@@ -273,13 +438,15 @@ impl State {
                     if self.problems_open && problems(&board, self.scope.as_deref()).is_empty() {
                         self.problems_open = false;
                     }
-                    self.confirmed = Some(board.clone());
-                    self.board = Some(board);
+                    self.confirmed = Some(board);
+                    self.apply_pins();
+                    self.lost = None;
+                } else if first {
                     self.lost = None;
                 }
                 None
             }
-            Action::Watched(Watch::Lost(error)) => {
+            Action::Watched(pane, Watch::Lost(error)) if pane == self.pane => {
                 self.lost = Some(error);
                 None
             }
@@ -304,15 +471,48 @@ impl State {
                 }
                 None
             }
+            Action::Dismiss(opener) => {
+                if self.scope_menu && opener == widget::Id::new(SCOPE_CONTROL_ID) {
+                    self.scope_menu = false;
+                } else if self.problems_open && opener == widget::Id::new(PROBLEMS_CONTROL_ID) {
+                    self.problems_open = false;
+                } else if self
+                    .menu
+                    .as_ref()
+                    .is_some_and(|card| self.menu_opener(card) == opener)
+                {
+                    self.menu = None;
+                } else {
+                    return None;
+                }
+                Some(Effect::Focus(opener))
+            }
             Action::Scope(scope) => {
+                if let Some(repository) = &scope
+                    && !self.board.as_ref().is_some_and(|board| {
+                        board
+                            .projects
+                            .iter()
+                            .any(|project| project.repository == *repository)
+                    })
+                {
+                    return None;
+                }
                 self.scope = scope;
                 self.scope_menu = false;
                 self.problems_open = false;
                 None
             }
-            Action::Query(query) => {
-                self.query = query;
-                None
+            Action::Filter(event) => {
+                if event == SearchEvent::Open {
+                    // As the button is, Find is inert until there are cards
+                    // to filter, and the filter takes over from any menu.
+                    self.board.as_ref()?;
+                    self.menu = None;
+                    self.scope_menu = false;
+                    self.problems_open = false;
+                }
+                self.filter.update(event, FILTER).map(Effect::Focus)
             }
             Action::Layout(layout) => {
                 self.layout = layout;
@@ -322,87 +522,228 @@ impl State {
                 self.menu = None;
                 self.scope_menu = false;
                 self.problems_open = false;
+                self.fold_filter_off_board();
                 None
             }
             Action::Refresh => {
-                if self.refreshing {
+                if self.refreshing.is_some() {
                     return None;
                 }
-                self.refreshing = true;
+                let operation = uuid::Uuid::new_v4();
+                self.refreshing = Some(operation);
                 self.error = None;
-                Some(Effect::Refresh)
+                Some(Effect::Refresh(operation))
             }
-            Action::Refreshed(result) => {
-                self.refreshing = false;
-                self.error = result.err();
-                None
-            }
-            Action::Open(card) => {
-                let item = self.item(&card)?;
-                if item.worktree.is_some() {
-                    self.update(Action::OpenWorktree(card))
-                } else {
-                    self.update(Action::OpenPullRequest(card))
-                }
-            }
-            Action::Menu(menu) => {
-                if menu.is_some() {
-                    self.scope_menu = false;
-                    self.problems_open = false;
-                }
-                self.menu = menu;
-                None
-            }
-            Action::OpenWorktree(card) => {
-                self.menu = None;
-                let item = self.item(&card)?;
-                Some(Effect::OpenWorktree {
-                    project: item.project.clone(),
-                    path: item.worktree.as_ref()?.path.clone(),
-                })
-            }
-            Action::OpenPullRequest(card) => {
-                self.menu = None;
-                let item = self.item(&card)?;
-                let pull_request = item.pull_request.as_ref()?;
-                Some(Effect::OpenPullRequest {
-                    project: item.project.clone(),
-                    number: pull_request.number,
-                    url: pull_request.url.clone(),
-                })
-            }
-            Action::OpenUrl(url) => {
-                self.menu = None;
-                Some(Effect::OpenUrl(url))
-            }
-            Action::FocusSession(id) => {
-                self.menu = None;
-                Some(Effect::FocusSession(id))
-            }
-            Action::Copy(text) => {
-                self.menu = None;
-                Some(Effect::Copy(text))
-            }
-            Action::Pin(card, column) => {
-                self.menu = None;
-                let board = Arc::make_mut(self.board.as_mut()?);
-                let stale_after_days = board.stale_after_days;
-                let item = board.items.iter_mut().find(|item| card.names(item))?;
-                crate::work::place(item, column, self.now_unix_ms, stale_after_days);
-                Some(Effect::Pin {
-                    project: card.project,
-                    item: card.key.storage_key(),
-                    column,
-                })
-            }
-            Action::Pinned(result) => {
-                // A pin the daemon took arrives with its next board; one it
-                // refused changed nothing there, so no board will undo it.
+            Action::Refreshed(operation, result) if self.refreshing == Some(operation) => {
+                self.refreshing = None;
                 if let Err(error) = result {
-                    self.board = self.confirmed.clone();
                     self.error = Some(error);
                 }
                 None
+            }
+            Action::Open(card, destination) => {
+                if primary_destination(self.item(&card)?) != destination {
+                    return None;
+                }
+                self.update(Action::OpenDestination(card, destination?))
+            }
+            Action::Menu(card, open) => {
+                if open {
+                    self.item(&card)?;
+                    self.scope_menu = false;
+                    self.problems_open = false;
+                    self.menu = Some(card);
+                    self.menu_from_card = false;
+                } else {
+                    self.close_card_menu(&card);
+                }
+                None
+            }
+            Action::CardMenu(card) => {
+                self.item(&card)?;
+                self.update(Action::Menu(card, true));
+                self.menu_from_card = true;
+                None
+            }
+            Action::OpenDestination(card, destination) => {
+                let item = self.item(&card)?;
+                let current = match &destination {
+                    Destination::Worktree(_) => worktree_destination(item),
+                    Destination::PullRequest { .. } => pr_destination(item),
+                };
+                if current.as_ref() != Some(&destination) {
+                    return None;
+                }
+                self.close_card_menu(&card);
+                match destination {
+                    Destination::Worktree(path) => Some(Effect::OpenWorktree {
+                        project: card.project,
+                        path,
+                    }),
+                    Destination::PullRequest { number, url } => Some(Effect::OpenPullRequest {
+                        project: card.project,
+                        number,
+                        url,
+                    }),
+                }
+            }
+            Action::OpenUrl(card, url) => {
+                if self.item(&card)?.linear.as_ref()?.url.as_ref() != Some(&url) {
+                    return None;
+                }
+                self.close_card_menu(&card);
+                Some(Effect::OpenUrl(url))
+            }
+            Action::FocusSession(card, id) => {
+                if !self
+                    .item(&card)?
+                    .sessions
+                    .iter()
+                    .any(|session| session.id == id)
+                {
+                    return None;
+                }
+                self.close_card_menu(&card);
+                Some(Effect::FocusSession(id))
+            }
+            Action::Copy(card, text) => {
+                if copy_branch(self.item(&card)?) != Some(&text) {
+                    return None;
+                }
+                self.close_card_menu(&card);
+                Some(Effect::Copy(text))
+            }
+            Action::Pin(card, column) => {
+                self.item(&card)?;
+                self.close_card_menu(&card);
+                let effect = if let Some(pin) = self
+                    .pins
+                    .get_mut(&card)
+                    .filter(|pin| pin.accepted.is_none())
+                {
+                    // Submit one write per card at a time. Later choices remain
+                    // optimistic and coalesce to the last choice.
+                    pin.pane = self.pane;
+                    pin.desired = column;
+                    pin.queued = true;
+                    None
+                } else {
+                    Some(self.submit_pin(card, column))
+                };
+                self.apply_pins();
+                effect
+            }
+            Action::Pinned(ticket, result) => {
+                let card = ticket.card;
+                let pin = self
+                    .pins
+                    .get(&card)
+                    .filter(|pin| pin.operation == ticket.operation && pin.accepted.is_none())?;
+                if pin.pane != self.pane {
+                    self.pins.remove(&card);
+                    return None;
+                }
+                let desired = pin.desired;
+                let current = self
+                    .confirmed
+                    .as_ref()
+                    .and_then(|board| board.items.iter().find(|item| card.names(item)));
+                let effect = if current.is_some()
+                    && (ticket.pane != self.pane
+                        || pin.submitted != desired
+                        || (pin.queued && result.is_err()))
+                {
+                    Some(self.submit_pin(card, desired))
+                } else {
+                    match (current, result) {
+                        (Some(_), Ok(through))
+                            if self
+                                .version
+                                .as_ref()
+                                .is_none_or(|head| !head.supersedes(&through)) =>
+                        {
+                            self.pins.get_mut(&card).expect("validated pin").accepted =
+                                Some(through);
+                        }
+                        (Some(_), Err(error)) => {
+                            self.pins.remove(&card);
+                            self.error = Some(error);
+                        }
+                        _ => {
+                            self.pins.remove(&card);
+                        }
+                    }
+                    None
+                };
+                self.apply_pins();
+                effect
+            }
+            Action::Rendered(..) | Action::Watched(..) | Action::Refreshed(..) => None,
+        }
+    }
+
+    fn close_card_menu(&mut self, card: &CardRef) {
+        if self.menu.as_ref() == Some(card) {
+            self.menu = None;
+        }
+    }
+
+    fn submit_pin(&mut self, card: CardRef, column: Option<Column>) -> Effect {
+        let operation = uuid::Uuid::new_v4();
+        self.pins.insert(
+            card.clone(),
+            Pin {
+                pane: self.pane,
+                operation,
+                submitted: column,
+                desired: column,
+                queued: false,
+                accepted: None,
+            },
+        );
+        Effect::Pin {
+            project: card.project.clone(),
+            item: card.key.clone(),
+            ticket: PinTicket {
+                pane: self.pane,
+                card,
+                operation,
+            },
+            column,
+        }
+    }
+
+    /// Shows each card's pull request as the newest read the window has seen.
+    pub fn show_pull_requests(
+        &mut self,
+        seen: &Arc<crate::pull_request_observations::Observations>,
+    ) {
+        self.pull_requests.clone_from(seen);
+        self.apply_pins();
+    }
+
+    fn apply_pins(&mut self) {
+        self.board = self
+            .confirmed
+            .as_ref()
+            .map(|board| self.pull_requests.show_board(board, self.now_unix_ms));
+        if let Some(board) = &self.board {
+            self.search = board.items.iter().map(search_text).collect();
+        }
+        let mut active = self
+            .pins
+            .iter()
+            .filter(|(_, pin)| pin.pane == self.pane)
+            .peekable();
+        if active.peek().is_none() {
+            return;
+        }
+        let Some(board) = self.board.as_mut().map(Arc::make_mut) else {
+            return;
+        };
+        for (card, pin) in active {
+            if let Some(item) = board.items.iter_mut().find(|item| card.names(item)) {
+                crate::work::place(item, pin.desired, self.now_unix_ms, board.stale_after_days);
             }
         }
     }
@@ -415,12 +756,17 @@ impl State {
             .find(|item| card.names(item))
     }
 
-    /// The cards in scope that match the query, newest activity first.
+    /// The cards in scope that match the query, newest activity first as of
+    /// the last sort.
     fn visible(&self) -> impl Iterator<Item = &Item> {
-        let query = self.query.trim().to_lowercase();
+        let query = self.filter.query().trim().to_lowercase();
         self.board
             .iter()
-            .flat_map(|board| board.items.iter().zip(&self.search))
+            .flat_map(|board| {
+                self.order
+                    .iter()
+                    .filter_map(|index| Some((board.items.get(*index)?, self.search.get(*index)?)))
+            })
             .filter(move |(item, _)| {
                 self.scope
                     .as_ref()
@@ -430,12 +776,34 @@ impl State {
             .map(|(item, _)| item)
     }
 
-    pub fn view(&self) -> Element<'_, Action> {
-        crate::ui_controls::responsive(move |size| self.layout_view(size.width)).into()
+    /// Whether the card filter shows as a field rather than its button:
+    /// while the user has it open, and whenever it holds text, so a filter
+    /// hiding cards is never out of sight.
+    pub fn filter_shown(&self) -> bool {
+        self.filter.shown()
     }
 
-    fn layout_view(&self, width: f32) -> Element<'_, Action> {
-        let header = self.header();
+    /// The pane. `shortcuts` name the chord that opens the card filter.
+    pub fn view<'a>(
+        &'a self,
+        shortcuts: &'a crate::settings::KeyboardShortcuts,
+    ) -> Element<'a, Action> {
+        let view: Element<'a, Action> =
+            crate::ui_controls::responsive(move |size| self.layout_view(size.width, shortcuts))
+                .into();
+        let pane = self.pane;
+        owned(
+            pane,
+            view.map(move |action| Action::Rendered(pane, Box::new(action))),
+        )
+    }
+
+    fn layout_view<'a>(
+        &'a self,
+        width: f32,
+        shortcuts: &'a crate::settings::KeyboardShortcuts,
+    ) -> Element<'a, Action> {
+        let header = self.header(shortcuts);
         let body = match &self.board {
             None => self.waiting(),
             Some(board) if board.projects.is_empty() => placeholder("No Git projects are open")
@@ -477,9 +845,12 @@ impl State {
         }
     }
 
-    fn header(&self) -> Element<'_, Action> {
+    fn header<'a>(
+        &'a self,
+        shortcuts: &'a crate::settings::KeyboardShortcuts,
+    ) -> Element<'a, Action> {
         let layout = layout_switch(self.layout);
-        let refresh: Element<'_, Action> = if self.refreshing {
+        let refresh: Element<'_, Action> = if self.refreshing.is_some() {
             crate::interaction::tooltip(
                 widget::container(crate::ui_controls::activity_spinner(
                     14.0,
@@ -493,22 +864,19 @@ impl State {
                 .on_press_maybe(self.board.is_some().then_some(Action::Refresh))
                 .into()
         };
-        let mut search = crate::ui_controls::field::search("Filter cards", &self.query)
-            .on_input(Action::Query)
-            .width(Length::Fill);
-        if !self.query.is_empty() {
-            search = search.trailing_icon(crate::ui_controls::field::clear(Action::Query(
-                String::new(),
-            )));
-        }
+        // The filter is the toolbar's one flexible element, between the
+        // picker and the layout switch.
+        let filter = self.filter.view(
+            FILTER,
+            "Filter cards",
+            self.board.is_some(),
+            shortcuts,
+            Action::Filter,
+        );
         let toolbar = widget::row::with_children(vec![
             design::title("Work").into(),
             self.scope_picker(),
-            widget::container(search)
-                .max_width(360)
-                .width(Length::Fill)
-                .into(),
-            widget::Space::new().width(Length::Fill).into(),
+            filter,
             layout,
             refresh,
         ])
@@ -549,38 +917,39 @@ impl State {
             .align_y(Alignment::Center),
         )
         .name("Choose project")
+        .id(widget::Id::new(SCOPE_CONTROL_ID))
         .class(crate::ui_controls::control_style(self.scope_menu, None))
         .padding([space::XS, space::S])
         .on_press_maybe((!projects.is_empty()).then_some(Action::ScopeMenu(!self.scope_menu)));
+        let anchor = crate::interaction::tooltip(anchor, "Choose project");
         let content = self.scope_menu.then(|| {
-            let count = |scope: Option<&PathBuf>| {
-                self.board.as_ref().map_or(0, |board| {
-                    board
-                        .items
-                        .iter()
-                        .filter(|item| scope.is_none_or(|scope| item.project == *scope))
-                        .count()
-                })
-            };
-            let mut items = vec![
+            let board = self.board.as_deref();
+            let mut counts = HashMap::new();
+            for item in board.into_iter().flat_map(|board| &board.items) {
+                *counts.entry(&item.project).or_insert(0) += 1;
+            }
+            let mut items = vec![owned(
+                None::<PathBuf>,
                 popover_item(
                     Icon::Grid.handle(),
                     "All projects",
-                    cards(count(None)),
+                    cards(board.map_or(0, |board| board.items.len())),
                     Action::Scope(None),
                 )
-                .selected(self.scope.is_none())
-                .into(),
-            ];
+                .selected(self.scope.is_none()),
+            )];
             items.extend(projects.iter().map(|project| {
-                popover_item(
-                    Icon::Folder.handle(),
-                    project.name.as_str(),
-                    cards(count(Some(&project.repository))),
-                    Action::Scope(Some(project.repository.clone())),
+                let repository = project.repository.clone();
+                owned(
+                    Some(repository.clone()),
+                    popover_item(
+                        Icon::Folder.handle(),
+                        project.name.as_str(),
+                        cards(counts.get(&repository).copied().unwrap_or_default()),
+                        Action::Scope(Some(repository)),
+                    )
+                    .selected(self.scope.as_ref() == Some(&project.repository)),
                 )
-                .selected(self.scope.as_ref() == Some(&project.repository))
-                .into()
             }));
             widget::scrollable(widget::column::with_children(items).width(SCOPE_MENU_WIDTH))
                 .height(Length::Shrink)
@@ -590,7 +959,11 @@ impl State {
             anchor,
             content,
             widget::popover::Position::Bottom,
-            Action::ScopeMenu(false),
+            Close::new(
+                Action::ScopeMenu(false),
+                widget::Id::new(SCOPE_CONTROL_ID),
+                Action::Dismiss,
+            ),
         )
     }
 
@@ -708,9 +1081,20 @@ impl State {
                 .align_y(Alignment::Center),
         )
         .name(name)
+        .id(widget::Id::new(PROBLEMS_CONTROL_ID))
         .class(crate::ui_controls::control_style(open, None))
         .padding([space::XXS, space::XS])
         .on_press(Action::Problems(!open));
+        // The summary fades where the toolbar runs out of room, so the
+        // tooltip says what pressing it shows.
+        let anchor = crate::interaction::tooltip(
+            anchor,
+            if open {
+                "Hide problems"
+            } else {
+                "Show problems"
+            },
+        );
         let content = open.then(|| {
             let mut sections = Vec::with_capacity(problems.len() * 2);
             for (index, problem) in problems.iter().enumerate() {
@@ -732,7 +1116,11 @@ impl State {
             anchor,
             content,
             widget::popover::Position::Bottom,
-            Action::Problems(false),
+            Close::new(
+                Action::Problems(false),
+                widget::Id::new(PROBLEMS_CONTROL_ID),
+                Action::Dismiss,
+            ),
         ))
     }
 
@@ -887,7 +1275,7 @@ impl State {
     }
 
     fn no_match(&self) -> Element<'_, Action> {
-        if self.query.trim().is_empty() {
+        if self.filter.query().trim().is_empty() {
             placeholder("No work in progress")
                 .icon(Icon::Branch.handle())
                 .detail("Worktrees, branches with commits and your open pull requests appear here.")
@@ -897,7 +1285,7 @@ impl State {
                 .icon(Icon::Search.handle())
                 .detail(format!(
                     "Nothing in scope mentions “{}”.",
-                    self.query.trim()
+                    self.filter.query().trim()
                 ))
                 .into()
         }
@@ -908,6 +1296,7 @@ impl State {
     /// moved. It says what a list row says, stacked to the lane's width.
     fn card<'a>(&'a self, item: &'a Item) -> Element<'a, Action> {
         let card = CardRef::of(item);
+        let destination = primary_destination(item);
         let mut top = vec![
             status_glyph(item),
             design::heading(title(item))
@@ -959,13 +1348,16 @@ impl State {
         let selected = self.menu.as_ref() == Some(&card);
         let button = widget::button::custom(content)
             .name(open_name(item))
+            .id(card.control_id("open"))
             .class(card_style(selected))
             .padding(space::S)
             .width(Length::Fill)
-            .on_press(Action::Open(card.clone()));
-        widget::mouse_area(crate::interaction::hover(button))
-            .on_right_press(Action::Menu(Some(card)))
-            .into()
+            .on_press(Action::Open(card.clone(), destination.clone()));
+        owned(
+            (card.clone(), destination),
+            widget::mouse_area(crate::interaction::hover(button))
+                .on_right_press(Action::CardMenu(card)),
+        )
     }
 
     /// A list row: its pull request's title, or its branch when it has
@@ -975,6 +1367,7 @@ impl State {
     /// age leave it unsaid.
     fn row<'a>(&'a self, item: &'a Item) -> Element<'a, Action> {
         let card = CardRef::of(item);
+        let destination = primary_destination(item);
         let mut title = vec![
             status_glyph(item),
             crate::ui_controls::FadeText::heading(title(item))
@@ -1022,13 +1415,16 @@ impl State {
         let button =
             widget::button::custom(widget::column::with_children(lines).spacing(space::XXS))
                 .name(open_name(item))
+                .id(card.control_id("open"))
                 .class(card_style(selected))
                 .padding([space::XS + space::XXS, space::S])
                 .width(Length::Fill)
-                .on_press(Action::Open(card.clone()));
-        widget::mouse_area(crate::interaction::hover(button))
-            .on_right_press(Action::Menu(Some(card)))
-            .into()
+                .on_press(Action::Open(card.clone(), destination.clone()));
+        owned(
+            (card.clone(), destination),
+            widget::mouse_area(crate::interaction::hover(button))
+                .on_right_press(Action::CardMenu(card)),
+        )
     }
 
     /// How long ago the card's last activity was, in a column of its own so
@@ -1187,11 +1583,14 @@ impl State {
             _ => format!("{lead}; {}", members.description()),
         };
         Some(crate::interaction::tooltip(
-            widget::button::custom(mark)
-                .name(name)
-                .class(crate::ui_controls::control_style(false, None))
-                .padding([space::XXS, space::XS])
-                .on_press(Action::FocusSession(first.id)),
+            owned(
+                first.id,
+                widget::button::custom(mark)
+                    .name(name)
+                    .class(crate::ui_controls::control_style(false, None))
+                    .padding([space::XXS, space::XS])
+                    .on_press(Action::FocusSession(CardRef::of(item), first.id)),
+            ),
             tip.join("\n"),
         ))
     }
@@ -1201,8 +1600,9 @@ impl State {
         let open = self.menu.as_ref() == Some(card);
         let anchor = icon_button(Icon::More, "Card actions")
             .compact()
+            .id(card.control_id("actions"))
             .selected(open)
-            .on_press(Action::Menu((!open).then(|| card.clone())));
+            .on_press(Action::Menu(card.clone(), !open));
         let content = open.then(|| {
             let mut items: Vec<Element<'a, Action>> = Vec::new();
             // Getting to an agent that waits comes first.
@@ -1214,71 +1614,84 @@ impl State {
                 );
                 let label = format!("Focus {}", session_label(session));
                 let state = session_state(session.state);
-                items.push(
-                    popover_item(icon, label.clone(), state, Action::FocusSession(session.id))
-                        .name(format!("{label}, {state}"))
-                        .into(),
-                );
+                items.push(owned(
+                    MenuTarget::Session(session.id),
+                    popover_item(
+                        icon,
+                        label.clone(),
+                        state,
+                        Action::FocusSession(card.clone(), session.id),
+                    )
+                    .name(format!("{label}, {state}")),
+                ));
             }
             // The rest are in the worktree, the least urgent of them.
             let more = urgent.len().saturating_sub(MENU_AGENTS);
             if let Some(worktree) = &item.worktree {
-                items.push(
+                let path = &worktree.path;
+                let destination = Destination::Worktree(path.clone());
+                items.push(owned(
+                    MenuTarget::Destination(destination.clone()),
                     popover_item(
                         Icon::OpenFolder.handle(),
                         "Open worktree",
                         match more {
-                            0 => crate::ui_controls::display_path(&worktree.path).to_string(),
+                            0 => crate::ui_controls::display_path(path).to_string(),
                             more => format!(
                                 "{more} more {} there · {}",
                                 if more == 1 { "session" } else { "sessions" },
-                                crate::ui_controls::display_path(&worktree.path)
+                                crate::ui_controls::display_path(path)
                             ),
                         },
-                        Action::OpenWorktree(card.clone()),
-                    )
-                    .into(),
-                );
+                        Action::OpenDestination(card.clone(), destination.clone()),
+                    ),
+                ));
             }
-            if let Some(pull_request) = &item.pull_request {
-                items.push(
+            if let Some(destination @ Destination::PullRequest { number, .. }) =
+                pr_destination(item)
+            {
+                items.push(owned(
+                    MenuTarget::Destination(destination.clone()),
                     popover_item(
                         Icon::PullRequest.handle(),
                         "Open pull request",
-                        format!("#{}", pull_request.number),
-                        Action::OpenPullRequest(card.clone()),
-                    )
-                    .into(),
-                );
+                        format!("#{number}"),
+                        Action::OpenDestination(card.clone(), destination),
+                    ),
+                ));
             }
             if let Some(ticket) = &item.linear
                 && let Some(url) = &ticket.url
             {
-                items.push(
+                items.push(owned(
+                    MenuTarget::Url(url.clone()),
                     popover_item(
                         Icon::Browser.handle(),
                         "Open Linear issue",
                         ticket.identifier.clone().unwrap_or_default(),
-                        Action::OpenUrl(url.clone()),
-                    )
-                    .into(),
-                );
+                        Action::OpenUrl(card.clone(), url.clone()),
+                    ),
+                ));
             }
             if let Some(branch) = &item.branch {
-                let action = copy_branch_action(item);
+                let action =
+                    copy_branch(item).map(|branch| Action::Copy(card.clone(), branch.clone()));
                 let enabled = action.is_some();
                 let control = popover_item(
                     Icon::Copy.handle(),
                     "Copy branch name",
                     branch.as_str(),
-                    Action::Copy(branch.clone()),
+                    Action::Copy(card.clone(), branch.clone()),
                 )
                 .on_press_maybe(action);
-                items.push(if enabled {
-                    control.into()
-                } else {
-                    crate::interaction::tooltip(control, "This branch name is not valid UTF-8")
-                });
+                items.push(owned(
+                    MenuTarget::Copy(branch.clone()),
+                    if enabled {
+                        control.into()
+                    } else {
+                        crate::interaction::tooltip(control, "This branch name is not valid UTF-8")
+                    },
+                ));
             }
             items.push(design::horizontal_rule());
             for column in Column::ALL {
@@ -1290,7 +1703,8 @@ impl State {
                 } else {
                     "Pin here"
                 };
-                items.push(
+                items.push(owned(
+                    MenuTarget::Pin(Some(column)),
                     popover_item(
                         if current {
                             Icon::Check.handle()
@@ -1301,32 +1715,47 @@ impl State {
                         description,
                         Action::Pin(card.clone(), Some(column)),
                     )
-                    .on_press_maybe((!current).then(|| Action::Pin(card.clone(), Some(column))))
-                    .into(),
-                );
+                    .on_press_maybe((!current).then(|| Action::Pin(card.clone(), Some(column)))),
+                ));
             }
             if item.pinned {
-                items.push(
+                items.push(owned(
+                    MenuTarget::Pin(None),
                     popover_item(
                         Icon::Undo.handle(),
                         "Unpin",
                         format!("Return to {}", item.derived.label()),
                         Action::Pin(card.clone(), None),
-                    )
-                    .into(),
-                );
+                    ),
+                ));
             }
             widget::column::with_children(items)
                 .width(CARD_MENU_WIDTH)
                 .into()
         });
-        popover(
-            anchor,
-            content,
-            widget::popover::Position::Bottom,
-            Action::Menu(None),
+        owned(
+            card.clone(),
+            popover(
+                anchor,
+                content,
+                widget::popover::Position::Bottom,
+                Close::new(
+                    Action::Menu(card.clone(), false),
+                    self.menu_opener(card),
+                    Action::Dismiss,
+                ),
+            ),
         )
     }
+}
+
+#[derive(Clone, PartialEq, Eq)]
+enum MenuTarget {
+    Session(TerminalId),
+    Destination(Destination),
+    Url(String),
+    Copy(String),
+    Pin(Option<Column>),
 }
 
 /// The pane's views: the board's two layouts and the project checkouts.
@@ -1348,13 +1777,13 @@ pub fn layout_switch<'a>(current: Layout) -> Element<'a, Action> {
 }
 
 /// Clipboard text cannot preserve an invalid branch name's raw bytes.
-fn copy_branch_action(item: &Item) -> Option<Action> {
+fn copy_branch(item: &Item) -> Option<&String> {
     if let ItemKey::Branch(identity) = &item.key
         && crate::work::branch_name(identity).to_str().is_none()
     {
         return None;
     }
-    item.branch.clone().map(Action::Copy)
+    item.branch.as_ref()
 }
 
 /// Whether `query`, already lowercase, appears in anything the card shows.
@@ -1381,6 +1810,53 @@ fn search_text(item: &Item) -> String {
         fields.extend(ticket.title.clone());
     }
     fields.join("\n").to_lowercase()
+}
+
+/// How long the cards keep their order once sorted. Each edit an agent makes
+/// renews its card's activity, so two agents at work would otherwise swap
+/// their cards on every board.
+const RESORT_AFTER_MS: u64 = 60 * 1000;
+
+/// The order to show `board`'s cards in, and when it was sorted. The
+/// daemon's order is newest activity first; it is taken when cards come or
+/// go, and once [`RESORT_AFTER_MS`] has passed since `sorted_at_unix_ms`.
+/// Until then each card keeps its place in `shown`, the board before and its
+/// order, so a card the user is about to press holds still while its
+/// activity changes.
+fn settled_order(
+    shown: Option<(&Board, &[usize])>,
+    sorted_at_unix_ms: Option<u64>,
+    board: &Board,
+) -> (Vec<usize>, u64) {
+    let now = board.generated_at_unix_ms;
+    let sorted = || ((0..board.items.len()).collect(), now);
+    let Some((shown, order)) = shown else {
+        return sorted();
+    };
+    if sorted_at_unix_ms.is_none_or(|at| now.saturating_sub(at) >= RESORT_AFTER_MS)
+        || shown.items.len() != board.items.len()
+        || order.len() != board.items.len()
+    {
+        return sorted();
+    }
+    let at: std::collections::HashMap<(&std::path::Path, &ItemKey), usize> = board
+        .items
+        .iter()
+        .enumerate()
+        .map(|(index, item)| ((item.project.as_path(), &item.key), index))
+        .collect();
+    let kept: Option<Vec<usize>> = order
+        .iter()
+        .map(|index| {
+            let item = shown.items.get(*index)?;
+            at.get(&(item.project.as_path(), &item.key)).copied()
+        })
+        .collect();
+    match kept {
+        Some(kept) => (kept, sorted_at_unix_ms.unwrap_or(now)),
+        // A card left and another came: the board is a different one.
+        None => sorted(),
+    }
 }
 
 fn column_index(column: Column) -> usize {
@@ -1518,13 +1994,7 @@ fn session_label(session: &crate::work::Session) -> &str {
 }
 
 fn session_state(state: ActivityState) -> &'static str {
-    match state {
-        ActivityState::Idle | ActivityState::Unknown => "Idle",
-        ActivityState::Waiting => "Waiting for your input",
-        ActivityState::Approval => "Waiting for your permission",
-        ActivityState::Question => "Waiting for your answer",
-        ActivityState::Working => "Working",
-    }
+    crate::sidebar::AttentionState::of_activity(state).map_or("Idle", |state| state.look().label)
 }
 
 fn status_glyph<'a>(item: &Item) -> Element<'a, Action> {
@@ -1558,12 +2028,9 @@ fn spoken_label(item: &Item) -> String {
 /// What a card's leading glyph says, and the column it is in: `Draft pull
 /// request · In review`. Its tooltip, and part of its accessible name.
 fn status_words(item: &Item) -> String {
-    use crate::sidebar::AttentionState;
     let glyph = match Leading::of(item) {
         Leading::Working => "An agent is working".to_owned(),
-        Leading::Waiting(AttentionState::Approval) => "An agent needs your permission".to_owned(),
-        Leading::Waiting(AttentionState::Question) => "An agent asked you a question".to_owned(),
-        Leading::Waiting(_) => "An agent is waiting for you".to_owned(),
+        Leading::Waiting(state) => format!("An agent is {}", state.in_sentence()),
         Leading::PullRequest(pull_request) => format!(
             "{} pull request",
             crate::sidebar::WorktreePullRequestState::from_work(pull_request).label()
@@ -1788,6 +2255,21 @@ fn resets_later(a: &str, b: &str) -> bool {
     }
 }
 
+/// Whether two failures give the same reason, apart from what identifies one
+/// request, such as the ID or the time GitHub names in an error, or the port
+/// a connection used.
+fn same_reason(a: &str, b: &str) -> bool {
+    fn lasting(reason: &str) -> impl Iterator<Item = &str> {
+        reason.split_whitespace().map(|word| {
+            let identifies = word.len() >= 8
+                && !word.contains('/')
+                && word.contains(|c: char| c.is_ascii_digit());
+            if identifies { "" } else { word }
+        })
+    }
+    a == b || lasting(a).eq(lasting(b))
+}
+
 /// What the board could not read about the projects in `scope`, one entry
 /// per reason, those affecting the most projects first. A forge reason
 /// shared by projects GitHub answered before and projects it never has is
@@ -1800,7 +2282,7 @@ fn problems<'a>(board: &'a Board, scope: Option<&std::path::Path>) -> Vec<Proble
         let same = |problem: &&mut Problem<'a>| {
             let reason_matches = match (reset, rate_limit_reset(problem.reason)) {
                 (Some(_), Some(_)) => true,
-                _ => problem.reason == reason,
+                _ => same_reason(problem.reason, reason),
             };
             reason_matches && (problem.kind == kind || (problem.kind.forge() && kind.forge()))
         };
@@ -2102,20 +2584,37 @@ mod tests {
         })
     }
 
-    fn watched(state: &mut State, revision: u64, board: Arc<Board>) {
-        state.update(Action::Watched(Watch::Board {
+    fn version(revision: u64) -> BoardVersion {
+        BoardVersion {
+            daemon: Arc::new(HostSessionProof {
+                host_session_id: crate::model::HostSessionId::from("board-test"),
+                boot_id: crate::model::BootId::from("board-test"),
+                host_incarnation: crate::model::HostIncarnation::from("board-test"),
+            }),
             revision,
-            board,
-            first: false,
-        }));
+        }
+    }
+
+    fn watched(state: &mut State, revision: u64, board: Arc<Board>) {
+        state.update(Action::Watched(
+            state.pane(),
+            Watch::Board {
+                version: version(revision),
+                board,
+                first: false,
+            },
+        ));
     }
 
     fn connected(state: &mut State, revision: u64, board: Arc<Board>) {
-        state.update(Action::Watched(Watch::Board {
-            revision,
-            board,
-            first: true,
-        }));
+        state.update(Action::Watched(
+            state.pane(),
+            Watch::Board {
+                version: version(revision),
+                board,
+                first: true,
+            },
+        ));
     }
 
     const RATE_LIMIT: &str = "GitHub rate limit reached. Retrying at 18:42 UTC";
@@ -2186,6 +2685,23 @@ mod tests {
             .into_iter()
             .map(|(text, _)| text)
             .collect()
+    }
+
+    #[test]
+    fn one_outage_s_request_details_do_not_make_it_many_problems() {
+        assert!(same_reason(
+            "gh: Something went wrong. Include `A1B2:3C4D:5E6F` when reporting this issue.",
+            "gh: Something went wrong. Include `F9E8:7D6C:5B4A` when reporting this issue.",
+        ));
+        assert!(same_reason(
+            "read tcp 10.0.0.2:54321->140.82.112.6:443: connection reset by peer",
+            "read tcp 10.0.0.2:54399->140.82.112.6:443: connection reset by peer",
+        ));
+        assert!(!same_reason("gh: HTTP 502", "gh: HTTP 404"));
+        assert!(!same_reason(
+            "Could not resolve to a Repository with the name 'me/one12345'.",
+            "Could not resolve to a Repository with the name 'me/two12345'.",
+        ));
     }
 
     #[test]
@@ -2347,12 +2863,17 @@ mod tests {
     fn in_a_narrow_window_the_count_keeps_its_room() {
         let mut state = State::default();
         connected(&mut state, 1, rate_limited(16));
-        state.update(Action::Watched(Watch::Lost(
-            "the daemon closed the socket".into(),
-        )));
-        state.update(Action::Refreshed(Err(
-            "GitHub did not answer the refresh".into()
-        )));
+        state.update(Action::Watched(
+            state.pane(),
+            Watch::Lost("the daemon closed the socket".into()),
+        ));
+        let Some(Effect::Refresh(operation)) = state.update(Action::Refresh) else {
+            panic!("refresh")
+        };
+        state.update(Action::Refreshed(
+            operation,
+            Err("GitHub did not answer the refresh".into()),
+        ));
         let laid_out = laid_out(state.status().unwrap(), 400.0);
         let bounds = |wanted: &str| {
             laid_out
@@ -2410,7 +2931,25 @@ mod tests {
         );
         // A new daemon starts its revisions over, whether or not this pane
         // saw the old connection fail.
-        connected(&mut state, 1, board(vec![item("restarted", "cagents")]));
+        connected(
+            &mut state,
+            1,
+            board(vec![item("stale reconnect", "cagents")]),
+        );
+        assert_eq!(
+            state.visible().map(Item::label).collect::<Vec<_>>(),
+            ["new"]
+        );
+        let mut restarted = version(1);
+        Arc::make_mut(&mut restarted.daemon).host_incarnation = "new daemon".into();
+        state.update(Action::Watched(
+            state.pane(),
+            Watch::Board {
+                version: restarted,
+                board: board(vec![item("restarted", "cagents")]),
+                first: true,
+            },
+        ));
         assert_eq!(
             state.visible().map(Item::label).collect::<Vec<_>>(),
             ["restarted"]
@@ -2432,20 +2971,21 @@ mod tests {
             checks: None,
             review: None,
             updated_at: String::new(),
+            read: None,
         });
         watched(
             &mut state,
             1,
             board(vec![item("feat/board", "cagents"), reviewed]),
         );
-        state.update(Action::Query("REDIRECT".into()));
+        state.update(Action::Filter(SearchEvent::Input("REDIRECT".into())));
         assert_eq!(
             state.visible().map(Item::label).collect::<Vec<_>>(),
             ["fix/login"]
         );
-        state.update(Action::Query("#42".into()));
+        state.update(Action::Filter(SearchEvent::Input("#42".into())));
         assert_eq!(state.visible().count(), 1);
-        state.update(Action::Query(String::new()));
+        state.update(Action::Filter(SearchEvent::Input(String::new())));
         state.update(Action::Scope(Some(PathBuf::from("/repos/cagents/.git"))));
         assert_eq!(
             state.visible().map(Item::label).collect::<Vec<_>>(),
@@ -2453,6 +2993,183 @@ mod tests {
         );
         watched(&mut state, 2, board(vec![item("fix/login", "redact")]));
         assert_eq!(state.scope, None);
+    }
+
+    /// Each focusable control the header lays out `width` wide, by id.
+    fn header_controls(state: &State, width: f32) -> HashMap<String, iced::Rectangle> {
+        let shortcuts = crate::settings::KeyboardShortcuts::default();
+        crate::ui_controls::accessibility_probe::focusable_bounds(
+            state.header(&shortcuts),
+            width,
+            &[FILTER_ID, FILTER_TOGGLE_ID, SCOPE_CONTROL_ID],
+        )
+    }
+
+    #[test]
+    fn the_card_filter_opens_from_its_button_and_folds_away_only_when_empty() {
+        let focuses = |effect: Option<Effect>, name: &'static str| matches!(effect, Some(Effect::Focus(id)) if id == widget::Id::new(name));
+        let mut state = State::default();
+        // Before there are cards, the shortcut is as inert as the button.
+        assert!(state.update(Action::Filter(SearchEvent::Open)).is_none());
+        assert!(!state.filter_shown());
+        watched(
+            &mut state,
+            1,
+            board(vec![
+                item("feat/board", "cagents"),
+                item("fix/login", "redact"),
+            ]),
+        );
+        // At rest it is a button, not a field taking the header's room.
+        let controls = header_controls(&state, 1200.0);
+        assert!(controls.contains_key(FILTER_TOGGLE_ID));
+        assert!(!controls.contains_key(FILTER_ID));
+
+        // Opening it gives the field the keyboard; leaving it empty folds it.
+        assert!(focuses(
+            state.update(Action::Filter(SearchEvent::Open)),
+            FILTER_ID
+        ));
+        let controls = header_controls(&state, 1200.0);
+        assert!(controls.contains_key(FILTER_ID));
+        assert!(!controls.contains_key(FILTER_TOGGLE_ID));
+        assert!(state.update(Action::Filter(SearchEvent::Left)).is_none());
+        assert!(!header_controls(&state, 1200.0).contains_key(FILTER_ID));
+
+        // Text keeps it open after the keyboard leaves, so a filter hiding
+        // cards never hides itself.
+        state.update(Action::Filter(SearchEvent::Open));
+        state.update(Action::Filter(SearchEvent::Input("login".into())));
+        state.update(Action::Filter(SearchEvent::Left));
+        assert!(header_controls(&state, 1200.0).contains_key(FILTER_ID));
+        assert_eq!(
+            state.visible().map(Item::label).collect::<Vec<_>>(),
+            ["fix/login"]
+        );
+        // Emptied by its clear control, it stays open and takes the
+        // keyboard, so the control does not vanish from under the pointer
+        // with the focus.
+        assert!(focuses(
+            state.update(Action::Filter(SearchEvent::Clear)),
+            FILTER_ID
+        ));
+        assert!(state.filter.query().is_empty());
+        assert!(header_controls(&state, 1200.0).contains_key(FILTER_ID));
+        state.update(Action::Filter(SearchEvent::Left));
+        assert!(header_controls(&state, 1200.0).contains_key(FILTER_TOGGLE_ID));
+
+        // An empty field the checkouts replaced, with no blur to fold it, is
+        // folded on the way back to the board.
+        state.update(Action::Filter(SearchEvent::Open));
+        state.update(Action::Layout(Layout::Worktrees));
+        state.update(Action::Layout(Layout::Board));
+        assert!(!state.filter_shown());
+        state.update(Action::Filter(SearchEvent::Open));
+        state.show(true);
+        state.show(false);
+        assert!(!state.filter_shown());
+
+        // Escape clears and folds it, and the keyboard returns to its button.
+        state.update(Action::Filter(SearchEvent::Open));
+        state.update(Action::Filter(SearchEvent::Input("board".into())));
+        assert!(focuses(
+            state.update(Action::Filter(SearchEvent::Close)),
+            FILTER_TOGGLE_ID
+        ));
+        assert!(state.filter.query().is_empty());
+        assert_eq!(state.visible().count(), 2);
+        assert!(header_controls(&state, 1200.0).contains_key(FILTER_TOGGLE_ID));
+        // A second Escape, with nothing open, moves nothing.
+        assert!(state.update(Action::Filter(SearchEvent::Close)).is_none());
+    }
+
+    /// Folded, the filter is a button that stays in the toolbar, after the
+    /// picker, down to the narrowest pane.
+    #[test]
+    fn the_folded_filter_stays_in_any_pane() {
+        let mut state = State::default();
+        watched(&mut state, 1, board(vec![item("feat/board", "cagents")]));
+        for width in [1600.0, 720.0, 560.0, 540.0, 360.0] {
+            let controls = header_controls(&state, width);
+            let button = controls[FILTER_TOGGLE_ID];
+            let picker = controls[SCOPE_CONTROL_ID];
+            assert!(
+                button.x >= picker.x + picker.width && button.x + button.width <= width,
+                "{width}: the button stays in the pane after the picker: {button:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn the_open_filter_takes_only_its_width_beside_the_picker_in_any_pane() {
+        let mut state = State::default();
+        watched(&mut state, 1, board(vec![item("feat/board", "cagents")]));
+        state.update(Action::Filter(SearchEvent::Open));
+        // Down to the narrowest pane a card is given.
+        for width in [1600.0, 720.0, 540.0, 360.0] {
+            let controls = header_controls(&state, width);
+            let field = controls[FILTER_ID];
+            let picker = controls[SCOPE_CONTROL_ID];
+            assert!(
+                field.width <= crate::ui_controls::search_toggle::WIDTH + 0.5,
+                "{width}: the field stays a filter's width: {field:?}"
+            );
+            assert!(
+                width < 540.0 || field.width >= 96.0,
+                "{width}: the field keeps room to type in: {field:?}"
+            );
+            assert!(
+                field.x >= picker.x + picker.width,
+                "{width}: the field follows the picker: {field:?} {picker:?}"
+            );
+            assert!(
+                field.x + field.width <= width,
+                "{width}: the field stays in the pane: {field:?}"
+            );
+        }
+        // Wide, it ends where the button it opened from ended.
+        state.update(Action::Filter(SearchEvent::Left));
+        let button = header_controls(&state, 1600.0)[FILTER_TOGGLE_ID];
+        state.update(Action::Filter(SearchEvent::Open));
+        let field = header_controls(&state, 1600.0)[FILTER_ID];
+        assert!(
+            (field.x + field.width - (button.x + button.width)).abs() < 0.5,
+            "{field:?} ends where {button:?} did"
+        );
+    }
+
+    /// The daemon sends each board newest activity first. While agents edit
+    /// two cards by turns, the cards hold still until a minute has passed
+    /// since they were sorted, or a card comes or goes.
+    #[test]
+    fn cards_hold_their_order_between_sorts() {
+        const MINUTE: u64 = 60 * 1000;
+        let at = |names: &[&str], now: u64| {
+            let mut board = board(names.iter().map(|name| item(name, "cagents")).collect());
+            Arc::make_mut(&mut board).generated_at_unix_ms = now;
+            board
+        };
+        let shown = |state: &State| {
+            state
+                .visible()
+                .map(|item| item.branch.clone().unwrap())
+                .collect::<Vec<_>>()
+        };
+        let mut state = State::default();
+        connected(&mut state, 1, at(&["a", "b"], 10 * MINUTE));
+        assert_eq!(shown(&state), ["a", "b"]);
+        watched(&mut state, 2, at(&["b", "a"], 10 * MINUTE + 1_000));
+        assert_eq!(shown(&state), ["a", "b"], "held within the minute");
+        // A pin changes the card in place, not the order.
+        let card = CardRef::of(state.visible().next().unwrap());
+        state.update(Action::Pin(card, Some(Column::Stale)));
+        assert_eq!(shown(&state), ["a", "b"]);
+        watched(&mut state, 3, at(&["b", "a"], 11 * MINUTE));
+        assert_eq!(shown(&state), ["b", "a"], "sorted again after it");
+        watched(&mut state, 4, at(&["a", "b"], 11 * MINUTE + 1_000));
+        assert_eq!(shown(&state), ["b", "a"]);
+        watched(&mut state, 5, at(&["c", "a", "b"], 11 * MINUTE + 2_000));
+        assert_eq!(shown(&state), ["c", "a", "b"], "a new card sorts them");
     }
 
     #[test]
@@ -2463,7 +3180,7 @@ mod tests {
         let effect = state.update(Action::Pin(card.clone(), Some(Column::Stale)));
         assert!(matches!(
             effect,
-            Some(Effect::Pin { ref item, column: Some(Column::Stale), .. }) if item == "branch:feat/board"
+            Some(Effect::Pin { ref item, column: Some(Column::Stale), .. }) if item.storage_key() == "branch:feat/board"
         ));
         let shown = state.item(&card).unwrap();
         assert_eq!((shown.column, shown.pinned), (Column::Stale, true));
@@ -2477,16 +3194,16 @@ mod tests {
     fn non_utf8_branch_copy_is_disabled_without_affecting_the_literal_label() {
         let mut invalid = item(r"legacy-\xFF", "cagents");
         invalid.key = ItemKey::Branch(":6c65676163792dff".into());
-        assert!(copy_branch_action(&invalid).is_none());
+        assert!(copy_branch(&invalid).is_none());
 
         let literal = item("legacy-\u{fffd}", "cagents");
         assert!(matches!(
-            copy_branch_action(&literal),
-            Some(Action::Copy(name)) if name == "legacy-\u{fffd}"
+            copy_branch(&literal),
+            Some(name) if name == "legacy-\u{fffd}"
         ));
 
         invalid.key = ItemKey::Branch(":6c65676163792dff:second-checkout".into());
-        assert!(copy_branch_action(&invalid).is_none());
+        assert!(copy_branch(&invalid).is_none());
 
         let worktree_path = PathBuf::from("/repos/cagents/.worktrees/legacy-raw");
         invalid.worktree = Some(crate::work::Worktree {
@@ -2501,9 +3218,12 @@ mod tests {
         assert!(matches!(
             effect,
             Some(Effect::Pin { item, column: Some(Column::Stale), .. })
-                if item == "branch::6c65676163792dff:second-checkout"
+                if item.storage_key() == "branch::6c65676163792dff:second-checkout"
         ));
-        let effect = state.update(Action::OpenWorktree(CardRef::of(&invalid)));
+        let effect = state.update(Action::OpenDestination(
+            CardRef::of(&invalid),
+            Destination::Worktree(worktree_path.clone()),
+        ));
         assert!(matches!(
             effect,
             Some(Effect::OpenWorktree { project, path })
@@ -2516,10 +3236,15 @@ mod tests {
         let mut state = State::default();
         watched(&mut state, 1, board(vec![item("feat/board", "cagents")]));
         let card = CardRef::of(&state.board.as_ref().unwrap().items[0]);
-        state.update(Action::Pin(card.clone(), Some(Column::Stale)));
-        state.update(Action::Pinned(Err(
-            "the Work board store is unavailable".into()
-        )));
+        let Some(Effect::Pin { ticket, .. }) =
+            state.update(Action::Pin(card.clone(), Some(Column::Stale)))
+        else {
+            panic!("pin")
+        };
+        state.update(Action::Pinned(
+            ticket,
+            Err("the Work board store is unavailable".into()),
+        ));
         let shown = state.item(&card).unwrap();
         assert_eq!((shown.column, shown.pinned), (Column::InProgress, false));
         assert!(state.error.is_some());
@@ -2535,7 +3260,11 @@ mod tests {
         let confirmed = state.confirmed.clone().unwrap();
         let card = CardRef::of(&confirmed.items[0]);
 
-        state.update(Action::Pin(card.clone(), Some(Column::InReview)));
+        let Some(Effect::Pin { ticket, .. }) =
+            state.update(Action::Pin(card.clone(), Some(Column::InReview)))
+        else {
+            panic!("pin")
+        };
         let shown = state.item(&card).unwrap();
         assert_eq!(
             (shown.column, shown.pinned, shown.derived),
@@ -2548,7 +3277,7 @@ mod tests {
             (Column::Stale, true, Column::InProgress)
         );
 
-        state.update(Action::Pinned(Err("Permission denied".into())));
+        state.update(Action::Pinned(ticket, Err("Permission denied".into())));
         let shown = state.item(&card).unwrap();
         assert_eq!(
             (shown.column, shown.pinned, shown.derived),
@@ -2560,11 +3289,159 @@ mod tests {
     }
 
     #[test]
+    fn pin_replies_respect_card_pane_and_publication_order() {
+        let mut state = State::default();
+        let a = item("fix", "app");
+        let b = item("fix", "docs");
+        let card = CardRef::of(&a);
+        let other = CardRef::of(&b);
+        let listing = board(vec![a.clone(), b]);
+        connected(&mut state, 1, listing.clone());
+        let Some(Effect::Pin { ticket: old, .. }) =
+            state.update(Action::Pin(card.clone(), Some(Column::Stale)))
+        else {
+            panic!("pin")
+        };
+        let Some(Effect::Pin {
+            ticket: unrelated, ..
+        }) = state.update(Action::Pin(other, Some(Column::InReview)))
+        else {
+            panic!("other pin")
+        };
+        state.update(Action::Pinned(
+            unrelated,
+            Err("other project refused".into()),
+        ));
+        assert_eq!(state.item(&card).unwrap().column, Column::Stale);
+
+        state.reset();
+        connected(&mut state, 1, listing.clone());
+        assert!(!state.item(&card).unwrap().pinned);
+        assert!(
+            state
+                .update(Action::Pin(card.clone(), Some(Column::InReview)))
+                .is_none(),
+            "the reopened pane waits for its earlier write to finish"
+        );
+        let Some(Effect::Pin {
+            ticket: current,
+            column: Some(Column::InReview),
+            ..
+        }) = state.update(Action::Pinned(old.clone(), Err("old pane".into())))
+        else {
+            panic!("latest pin")
+        };
+        assert!(state.error.is_none());
+        assert!(
+            state
+                .update(Action::Pinned(old, Err("duplicate".into())))
+                .is_none()
+        );
+        state.update(Action::Pinned(current, Ok(version(2))));
+        watched(&mut state, 2, listing);
+        assert_eq!(
+            state.item(&card).unwrap().column,
+            Column::InReview,
+            "an older publication can arrive after the write reply"
+        );
+        // A newer board is authoritative, even when another window has pinned it since.
+        let mut external = a;
+        external.column = Column::Stale;
+        external.pinned = true;
+        watched(&mut state, 3, board(vec![external]));
+        assert_eq!(state.item(&card).unwrap().column, Column::Stale);
+    }
+
+    #[test]
+    fn an_old_failure_cannot_settle_a_new_selection_of_the_same_column() {
+        let mut state = State::default();
+        let item = item("fix", "app");
+        let card = CardRef::of(&item);
+        connected(&mut state, 1, board(vec![item]));
+        let Some(Effect::Pin { ticket, .. }) =
+            state.update(Action::Pin(card.clone(), Some(Column::Stale)))
+        else {
+            panic!("pin")
+        };
+        state.update(Action::Pin(card.clone(), Some(Column::InReview)));
+        state.update(Action::Pin(card.clone(), Some(Column::Stale)));
+        assert!(matches!(
+            state.update(Action::Pinned(ticket, Err("first write failed".into()))),
+            Some(Effect::Pin {
+                column: Some(Column::Stale),
+                ..
+            })
+        ));
+        assert_eq!(state.item(&card).unwrap().column, Column::Stale);
+        assert!(state.error.is_none());
+    }
+
+    #[test]
+    fn stale_work_actions_cannot_retarget_a_destination_or_reopened_pane() {
+        let mut state = State::default();
+        let mut a = item("fix", "app");
+        let b = item("fix", "docs");
+        let old_path = PathBuf::from("/repos/old");
+        a.worktree = Some(crate::work::Worktree {
+            path: old_path.clone(),
+            primary: false,
+            locked: false,
+            created_at_unix_ms: None,
+        });
+        let card = CardRef::of(&a);
+        let other = CardRef::of(&b);
+        let original = board(vec![a.clone(), b.clone()]);
+        connected(&mut state, 1, original.clone());
+        let pane = state.pane();
+        let Some(Effect::Refresh(refresh)) = state.update(Action::Refresh) else {
+            panic!("refresh")
+        };
+        a.worktree.as_mut().unwrap().path = "/repos/replacement".into();
+        watched(&mut state, 2, board(vec![a, b.clone()]));
+        assert!(
+            state
+                .update(Action::Open(
+                    card.clone(),
+                    Some(Destination::Worktree(old_path))
+                ))
+                .is_none()
+        );
+        state.update(Action::Menu(other.clone(), true));
+        state.update(Action::Menu(card.clone(), false));
+        state.update(Action::Dismiss(card.control_id("actions")));
+        assert_eq!(state.menu.as_ref(), Some(&other));
+
+        state.reset();
+        connected(&mut state, 1, board(vec![b]));
+        let Some(Effect::Refresh(current)) = state.update(Action::Refresh) else {
+            panic!("new refresh")
+        };
+        state.update(Action::Watched(
+            pane,
+            Watch::Board {
+                version: version(100),
+                board: original,
+                first: true,
+            },
+        ));
+        state.update(Action::Refreshed(refresh, Err("old refresh".into())));
+        state.update(Action::Rendered(
+            pane,
+            Box::new(Action::Scope(Some(other.project.clone()))),
+        ));
+        state.update(Action::Scope(Some(card.project)));
+        assert_eq!(state.refreshing, Some(current));
+        assert!(state.scope.is_none());
+        assert!(state.error.is_none());
+        assert_eq!(state.visible().count(), 1);
+    }
+
+    #[test]
     fn a_card_menu_closes_when_its_card_leaves_the_board() {
         let mut state = State::default();
         watched(&mut state, 1, board(vec![item("feat/board", "cagents")]));
         let card = CardRef::of(&state.board.as_ref().unwrap().items[0]);
-        state.update(Action::Menu(Some(card.clone())));
+        state.update(Action::Menu(card.clone(), true));
         watched(&mut state, 2, board(vec![item("feat/board", "cagents")]));
         assert_eq!(state.menu.as_ref(), Some(&card));
         watched(&mut state, 3, board(vec![item("feat/other", "cagents")]));
@@ -2593,6 +3470,7 @@ mod tests {
             }),
             review: Some(crate::work::Review::ChangesRequested),
             updated_at: String::new(),
+            read: None,
         };
         let renderer = crate::ui_controls::accessibility_probe::headless_renderer();
         let described = |pull_request: &PullRequest| {
@@ -2753,6 +3631,7 @@ mod tests {
             checks: None,
             review: None,
             updated_at: String::new(),
+            read: None,
         });
         card.column = Column::InReview;
         card.derived = Column::InReview;
@@ -2851,9 +3730,9 @@ mod tests {
                 .unwrap()
                 .starts_with("Detached HEAD at 4af0965\n")
         );
-        state.update(Action::Query("detached".into()));
+        state.update(Action::Filter(SearchEvent::Input("detached".into())));
         assert_eq!(state.visible().count(), 1);
-        state.update(Action::Query("207".into()));
+        state.update(Action::Filter(SearchEvent::Input("207".into())));
         assert_eq!(state.visible().count(), 1);
         // With an agent at work its glyph says so, and its name still says
         // it is detached.
@@ -2890,6 +3769,7 @@ mod tests {
             checks: None,
             review: None,
             updated_at: String::new(),
+            read: None,
         });
         connected(&mut state, 1, board(vec![card.clone()]));
         let (texts, _) = card_words(&state, &card);
@@ -2930,7 +3810,7 @@ mod tests {
                 .collect::<Vec<_>>(),
             [terminal(4), terminal(3), terminal(1), terminal(2)]
         );
-        assert!(status_words(&card).starts_with("An agent needs your permission"));
+        assert!(status_words(&card).starts_with("An agent is waiting for your permission"));
         let (texts, names) = card_words(&state, &card);
         // One mark and its count, not a glyph per agent.
         assert_eq!(
@@ -3009,6 +3889,7 @@ mod tests {
             None,
         ];
         let millis = |took: Duration| took.as_secs_f64() * 1e3;
+        let shortcuts = crate::settings::KeyboardShortcuts::default();
         let mut renderer = crate::ui_controls::accessibility_probe::headless_renderer();
         let theme = cosmic::Theme::dark();
         let style = iced::advanced::renderer::Style::default();
@@ -3033,6 +3914,7 @@ mod tests {
                         }),
                         review: reviews[index % reviews.len()],
                         updated_at: String::new(),
+                        read: None,
                     });
                     item
                 })
@@ -3054,7 +3936,7 @@ mod tests {
                 for frame in 0..WARMUP + FRAMES {
                     let clock = Instant::now();
                     let mut ui = UserInterface::build(
-                        state.view(),
+                        state.view(&shortcuts),
                         SCREEN,
                         std::mem::replace(&mut cache, Cache::new()),
                         &mut renderer,
@@ -3077,7 +3959,7 @@ mod tests {
                 }
                 let [build, draw] = stages.map(|stage| millis(stage) / FRAMES as f64);
 
-                let view = state.view();
+                let view = state.view(&shortcuts);
                 let mut ui = UserInterface::build(view, SCREEN, cache, &mut renderer);
                 let cursor = iced::mouse::Cursor::Available(pointer);
                 ui.draw(&mut renderer, &theme, &style, cursor);
@@ -3177,10 +4059,11 @@ mod tests {
             .collect();
         let mut state = State::default();
         connected(&mut state, 1, board(items));
+        let shortcuts = crate::settings::KeyboardShortcuts::default();
         let mut renderer = crate::ui_controls::accessibility_probe::headless_renderer();
         // Too narrow for every lane, so the board scrolls sideways.
         let mut ui = UserInterface::build(
-            state.view(),
+            state.view(&shortcuts),
             iced::Size::new(1000.0, 700.0),
             Cache::new(),
             &mut renderer,
@@ -3229,5 +4112,40 @@ mod tests {
             age(30 * 24 * 60 * minute, 27 * 24 * 60 * minute, false),
             "3d"
         );
+    }
+
+    /// Escape returns the keyboard to what opened a popover: the scope or
+    /// problems control, a card's actions control, or the card a right
+    /// click opened its menu on.
+    #[test]
+    fn dismissing_a_popover_returns_to_what_opened_it() {
+        let item = item("fix", "cagents");
+        let card = CardRef::of(&item);
+        let mut state = State::default();
+        connected(&mut state, 1, board(vec![item]));
+        let dismissed = |state: &mut State, opener: widget::Id| {
+            assert!(matches!(
+                state.update(Action::Dismiss(opener.clone())),
+                Some(Effect::Focus(to)) if to == opener
+            ));
+            assert!(!state.scope_menu && !state.problems_open && state.menu.is_none());
+            assert!(
+                state.update(Action::Dismiss(opener)).is_none(),
+                "nothing open, nothing to return from"
+            );
+        };
+        state.scope_menu = true;
+        dismissed(&mut state, widget::Id::new(SCOPE_CONTROL_ID));
+        state.problems_open = true;
+        dismissed(&mut state, widget::Id::new(PROBLEMS_CONTROL_ID));
+        for (open, role) in [
+            (Action::Menu(card.clone(), true), "actions"),
+            (Action::CardMenu(card.clone()), "open"),
+        ] {
+            state.update(open);
+            let opener = state.menu_opener(&card);
+            assert_eq!(opener, card.control_id(role));
+            dismissed(&mut state, opener);
+        }
     }
 }

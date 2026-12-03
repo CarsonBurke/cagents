@@ -87,7 +87,7 @@ fn validate_bytes(
     if digest(&bytes) != settled.witness.checkpoint_hash {
         return Err("The actual Prepared checkpoint or archive changed".into());
     }
-    super::super::handoff::validate_checkpoint_bytes(&bytes)?;
+    super::super::handoff::validate_checkpoint_at(checkpoint, &bytes)?;
     let issued: IssuedCheckpoint =
         serde_json::from_slice(&bytes).map_err(|error| error.to_string())?;
     if issued.phase != super::super::handoff::Phase::Prepared || issued.proof != settled.source {
@@ -345,11 +345,14 @@ pub(super) mod tests {
     }
 
     pub(super) fn private_root() -> tempfile::TempDir {
-        tempfile::Builder::new()
-            .prefix("cagents-recovery-proof-")
-            .permissions(fs::Permissions::from_mode(0o700))
-            .tempdir_in("/var/tmp")
-            .unwrap()
+        crate::test_fixture::tempdir_with_prefix("proof-").unwrap()
+    }
+
+    #[test]
+    fn proof_fixture_uses_the_selected_temp_root() {
+        let fixture = private_root();
+        let selected = std::env::temp_dir().canonicalize().unwrap();
+        assert_eq!(fixture.path().parent(), Some(selected.as_path()));
     }
 
     pub(super) fn write_private(path: &Path, bytes: &[u8]) {
@@ -511,7 +514,7 @@ pub(super) mod tests {
                 }),
                 source: proof("source"),
                 checkpoint_hash: Some(digest(&bytes)),
-                census: census.clone(),
+                census: census.clone().into(),
                 windows: vec![],
             };
             write_private(
@@ -520,6 +523,7 @@ pub(super) mod tests {
             );
             let record = RecoveryRecord {
                 version: 2,
+                terminal_histories: Default::default(),
                 origin: Origin::AcknowledgedPrepare,
                 job,
                 request_identity: digest(&serde_json::to_vec(&reviewed).unwrap()),
@@ -528,7 +532,7 @@ pub(super) mod tests {
                 windows: vec![],
                 source: proof("source"),
                 checkpoint_hash: digest(&bytes),
-                census,
+                census: census.into(),
                 adopted_terminals: vec![original_terminal.session.id],
                 adopted_chats: if adopted { vec![source.id] } else { vec![] },
                 adopted_chat_descriptors: if adopted {

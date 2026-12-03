@@ -1,12 +1,16 @@
-//! The daemon's open-descriptor limit: raised for the daemon, never for the
-//! processes it starts.
+//! The open-descriptor limit of a process that holds many daemon connections,
+//! raised for that process and, where it starts them, never for its children.
 //!
 //! Each terminal costs the daemon about fifteen descriptors - its PTY, its
 //! holder's socket and pidfds, and the pipes that wake its threads - so the
 //! customary soft limit of 1024 would cap a daemon at a few dozen terminals.
-//! Only the daemon needs the room. Programs that still use `select` break on
-//! descriptors past 1024, and some size tables or close loops by the limit,
-//! so every child starts with the limit the daemon itself was given.
+//! A process connected to a device pays about ten for each daemon connection,
+//! because every one is its own SSH stream - the client and accepted sockets,
+//! the SSH child's pipes and the stream's wakeups - where a local connection
+//! costs one; a device window holding its cards and chats reaches 1024 at
+//! about ninety. Programs that still use `select` break on descriptors past
+//! 1024, and some size tables or close loops by the limit, so the daemon
+//! starts every child with the limit it was itself given.
 
 use std::{
     io,
@@ -18,7 +22,7 @@ use std::{
     },
 };
 
-/// The limit this daemon was started with, recorded only if it was raised.
+/// The limit this process was started with, recorded only if it was raised.
 static INHERITED: OnceLock<libc::rlimit> = OnceLock::new();
 
 /// The soft limit this process raised itself to, or 0 if it never raised it.
@@ -52,7 +56,7 @@ pub fn raise() {
         tracing::warn!(
             error = %io::Error::last_os_error(),
             limit = inherited.rlim_cur,
-            "cannot raise the open-descriptor limit; the daemon holds fewer terminals"
+            "cannot raise the open-descriptor limit; this process holds fewer daemon connections"
         );
         return;
     }
@@ -95,7 +99,17 @@ fn ceiling(hard: libc::rlim_t) -> libc::rlim_t {
     }
 }
 
-/// Starts `command` with the limit this daemon was started with.
+/// A command for one of cagents' own executables, which starts with the
+/// limit this process was started with: another window or a daemon it
+/// starts then raises its own limit from there, and a daemon keeps it for its
+/// terminals.
+pub fn companion(program: impl AsRef<std::ffi::OsStr>) -> Command {
+    let mut command = Command::new(program);
+    inherit(&mut command);
+    command
+}
+
+/// Starts `command` with the limit this process was started with.
 pub fn inherit(command: &mut Command) {
     let Some(&limit) = INHERITED.get() else {
         return;
@@ -121,13 +135,15 @@ fn current() -> Option<libc::rlimit> {
     (unsafe { libc::getrlimit(libc::RLIMIT_NOFILE, &mut limit) } == 0).then_some(limit)
 }
 
-#[cfg(test)]
-pub(crate) mod tests {
+/// Descriptor-limit assertions for tests of the processes the daemon starts.
+#[cfg(any(test, feature = "test-support"))]
+#[doc(hidden)]
+pub mod test_support {
     use super::*;
 
     /// Call only in a private subprocess: both the limit and INHERITED belong
     /// to the process, rather than to the current test thread.
-    pub(crate) fn raise_with_fixture_limit() -> libc::rlimit {
+    pub fn raise_with_fixture_limit() -> libc::rlimit {
         let mut limit = current().unwrap();
         assert!(
             limit.rlim_max > 64,
@@ -141,7 +157,7 @@ pub(crate) mod tests {
         limit
     }
 
-    pub(crate) fn assert_daemon_limit_remains_raised(original: &libc::rlimit) {
+    pub fn assert_daemon_limit_remains_raised(original: &libc::rlimit) {
         let raised = current().unwrap();
         assert_eq!(raised.rlim_cur, ceiling(original.rlim_max));
         assert_eq!(libc::rlim_t::try_from(highest()).unwrap(), raised.rlim_cur);
@@ -149,7 +165,7 @@ pub(crate) mod tests {
     }
 
     #[cfg(target_os = "linux")]
-    pub(crate) fn assert_process_limit(pid: u32, expected: &libc::rlimit) {
+    pub fn assert_process_limit(pid: u32, expected: &libc::rlimit) {
         let limits = std::fs::read_to_string(format!("/proc/{pid}/limits")).unwrap();
         let mut fields = limits
             .lines()
@@ -174,6 +190,12 @@ pub(crate) mod tests {
             "process {pid} must retain the incoming hard descriptor limit"
         );
     }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::test_support::*;
+    use super::*;
 
     #[test]
     fn children_start_with_the_limit_the_daemon_was_given() {

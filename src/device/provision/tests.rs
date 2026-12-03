@@ -10,6 +10,10 @@ impl Build for Fake {
     fn version(&self) -> &str {
         self.version
     }
+    fn can_send_linux(&self) -> bool {
+        true
+    }
+
     fn required_glibc(&self) -> io::Result<Option<(Vec<u32>, String)>> {
         Ok(self
             .glibc
@@ -51,6 +55,7 @@ fn installed(current: &str) -> Remote {
             wanted_staged_beside: None,
         }),
         protocol: Some(PROTOCOL_VERSION - 2),
+        signed_release_updates: false,
     }
 }
 
@@ -68,6 +73,112 @@ fn refusal(local: &Fake, remote: &Remote, daemon: &Daemon) -> String {
     plan(&device("cagents"), local, remote, daemon)
         .unwrap_err()
         .to_string()
+}
+
+#[test]
+fn apple_silicon_uses_the_verified_release_route_or_the_installer() {
+    let mut remote = Remote::parse(concat!(
+        "os=Darwin\narch=arm64\nhome=/Users/user\n",
+        "prefix=/Users/user/Library/Application Support/cagents-install\n",
+        "marked=1\ncurrent=0.2.3\nsigned_release_updates=1",
+    ));
+    let desired = Fake {
+        version: "0.2.4",
+        glibc: Some(vec![2, 41]),
+    };
+    let plan_mac =
+        |remote: &Remote, state: &Daemon| plan(&device("cagents"), &desired, remote, state);
+    assert_eq!(
+        plan_mac(&remote, &older()).unwrap().action,
+        Action::MacRelease {
+            cli: "/Users/user/Library/Application Support/cagents-install/current/bin/cagents"
+                .into(),
+        }
+    );
+    assert_eq!(
+        plan_mac(&remote, &Daemon::Compatible(())).unwrap().action,
+        Action::Nothing
+    );
+    assert!(plan_mac(&remote, &Daemon::Speaks(PROTOCOL_VERSION + 1)).is_err());
+    remote.signed_release_updates = false;
+    assert_eq!(
+        plan_mac(&remote, &older()).unwrap().action,
+        Action::MacInstaller
+    );
+    remote.installation.as_mut().unwrap().current = Some("0.2.5".into());
+    assert!(
+        plan_mac(&remote, &older())
+            .unwrap_err()
+            .to_string()
+            .contains("already selects cagents 0.2.5")
+    );
+    remote.arch = "x86_64".into();
+    assert!(
+        plan_mac(&remote, &older())
+            .unwrap_err()
+            .to_string()
+            .contains("Darwin x86_64")
+    );
+}
+
+#[test]
+fn macos_shell_follows_installer_links_without_gnu_readlink() {
+    let home = tempfile::tempdir().unwrap();
+    let prefix = home
+        .path()
+        .join("Library/Application Support/cagents-install");
+    let cli = prefix.join("versions/0.2.3/bin/cagents");
+    let shim = home.path().join(".local/bin");
+    fs::create_dir_all(cli.parent().unwrap()).unwrap();
+    fs::create_dir_all(&shim).unwrap();
+    let script = |path: &Path, contents: &str| {
+        fs::write(path, contents).unwrap();
+        fs::set_permissions(path, fs::Permissions::from_mode(0o755)).unwrap();
+    };
+    script(
+        &shim.join("uname"),
+        r#"#!/bin/sh
+case "$1" in -s) echo Darwin;; -m) echo arm64;; esac
+"#,
+    );
+    script(
+        &shim.join("readlink"),
+        r#"#!/bin/sh
+[ "$1" != -f ] && exec /usr/bin/readlink "$@"
+"#,
+    );
+    script(
+        &cli,
+        r#"#!/bin/sh
+case "$*" in
+    'daemon protocol-version') echo 208;;
+    'daemon upgrade --help') echo --require-release;;
+esac
+"#,
+    );
+    fs::write(prefix.join(".cagents-install-root"), "").unwrap();
+    symlink("versions/0.2.3", prefix.join("current")).unwrap();
+    symlink(
+        "../../Library/Application Support/cagents-install/current/bin/cagents",
+        shim.join("cagents"),
+    )
+    .unwrap();
+
+    let output = Command::new("sh")
+        .args(["-c", &probe_script("cagents", "0.2.4")])
+        .env_clear()
+        .env("HOME", home.path())
+        .env("PATH", format!("{}:/usr/bin:/bin", shim.display()))
+        .output()
+        .unwrap();
+    assert!(output.status.success());
+    let remote = Remote::parse(&String::from_utf8(output.stdout).unwrap());
+    assert_eq!(
+        remote.resolved.as_deref(),
+        cli.canonicalize().unwrap().to_str()
+    );
+    assert_eq!(remote.protocol, Some(208));
+    assert!(remote.signed_release_updates);
 }
 
 #[test]
@@ -117,28 +228,10 @@ fn a_build_already_on_the_device_is_not_sent_again() {
 #[test]
 fn a_compatible_device_is_left_alone() {
     let remote = installed("0.2.4+local.old");
-    assert_eq!(action(&remote, &Daemon::Compatible), Action::Nothing);
+    assert_eq!(action(&remote, &Daemon::Compatible(())), Action::Nothing);
     let mut stopped = remote;
     stopped.protocol = Some(PROTOCOL_VERSION);
     assert_eq!(action(&stopped, &Daemon::Stopped), Action::Nothing);
-    // Sending the build again cannot help reach a daemon this computer could
-    // not; the note says what might.
-    stopped.off_path = true;
-    let unreachable = plan(
-        &device("cagents"),
-        &OURS,
-        &stopped,
-        &Daemon::Unknown("not found".into()),
-    )
-    .unwrap();
-    assert_eq!(unreachable.action, Action::Nothing);
-    assert!(
-        unreachable
-            .note
-            .unwrap()
-            .contains("/home/user/.local/bin/cagents")
-    );
-    stopped.off_path = false;
     stopped.protocol = Some(PROTOCOL_VERSION - 1);
     assert!(matches!(
         action(&stopped, &Daemon::Stopped),
@@ -160,8 +253,16 @@ fn a_device_without_cagents_gets_a_first_install() {
             upgrade: false,
         }
     );
+    assert_eq!(first.note, None);
+    let custom = plan(
+        &device("/opt/cagents/bin/cagents"),
+        &OURS,
+        &bare,
+        &Daemon::Stopped,
+    )
+    .unwrap();
     assert!(
-        first
+        custom
             .note
             .unwrap()
             .contains("/home/user/.local/bin/cagents")
@@ -186,11 +287,16 @@ fn a_mismatch_says_which_side_to_update() {
         }
         .to_string()
     };
-    let older = message(PROTOCOL_VERSION - 1);
+    let qualified = crate::update::source::RELEASED_SOURCES[0].protocol;
+    let older = message(qualified);
     assert!(
         older.contains("`cagents device update build-host`"),
         "{older}"
     );
+    let retired = message(263);
+    assert!(retired.contains("stop its cagents daemon"), "{retired}");
+    assert!(!retired.contains("device update"), "{retired}");
+    assert!(!retired.contains("keep running"), "{retired}");
     let newer = message(PROTOCOL_VERSION + 1);
     assert!(newer.contains("Update cagents on this computer"), "{newer}");
     assert!(!newer.contains("device update"), "{newer}");
@@ -268,7 +374,7 @@ fn the_device_shell_reports_its_installation() {
     let cli = prefix.join("versions/0.2.4+local.old/bin/cagents");
     fs::write(
         &cli,
-        "#!/bin/sh\n[ \"$*\" = 'daemon protocol-version' ] && echo 208\n",
+        format!("#!/bin/sh\n[ \"$*\" = 'daemon protocol-version' ] && echo {PROTOCOL_VERSION}\n"),
     )
     .unwrap();
     fs::set_permissions(&cli, fs::Permissions::from_mode(0o755)).unwrap();
@@ -286,13 +392,12 @@ fn the_device_shell_reports_its_installation() {
             .stdout(Stdio::piped())
             .spawn()
             .unwrap();
-        write!(
-            child.stdin.take().unwrap(),
-            "exe={}\nwanted={}\nmarker={STAGED_MARKER}\n{PROBE}",
-            quote(executable),
-            quote(wanted)
-        )
-        .unwrap();
+        child
+            .stdin
+            .take()
+            .unwrap()
+            .write_all(probe_script(executable, wanted).as_bytes())
+            .unwrap();
         let output = child.wait_with_output().unwrap();
         assert!(output.status.success());
         Remote::parse(&String::from_utf8(output.stdout).unwrap())
@@ -311,7 +416,7 @@ fn the_device_shell_reports_its_installation() {
         )
     );
     assert!(!remote.off_path);
-    assert_eq!(remote.protocol, Some(208));
+    assert_eq!(remote.protocol, Some(PROTOCOL_VERSION));
     assert_eq!(
         remote.installation,
         Some(Installation {
@@ -322,14 +427,36 @@ fn the_device_shell_reports_its_installation() {
             wanted_staged_beside: Some("0.2.4+local.old".into()),
         })
     );
-    // SSH commands often lack ~/.local/bin; the installer's tree is found anyway.
+    // The default executable can reach the same link with a restricted SSH PATH.
+    let installed = probe("cagents", system);
+    assert!(!installed.off_path);
+    assert_eq!(installed.installation, remote.installation);
+    let current = "0.2.4+local.old";
+    verify_selected_installation(&device("cagents"), current, installed).unwrap();
+    fs::remove_file(bin.join("cagents")).unwrap();
     let off_path = probe("cagents", system);
     assert!(off_path.off_path);
     assert_eq!(off_path.installation, remote.installation);
     // So is a configured executable that is not there.
-    let moved = probe("/opt/cagents/bin/cagents", system);
+    let missing_cli = home.path().join("missing/cagents");
+    let missing_cli = missing_cli.to_str().unwrap();
+    let moved = probe(missing_cli, system);
     assert!(moved.off_path);
     assert_eq!(moved.installation, remote.installation);
+    for (executable, report) in [("cagents", off_path), (missing_cli, moved)] {
+        let device = device(executable);
+        assert_eq!(report.protocol, Some(PROTOCOL_VERSION));
+        for daemon in [Daemon::Stopped, Daemon::Unknown("not found".into())] {
+            let error = plan(&device, &OURS, &report, &daemon)
+                .unwrap_err()
+                .to_string();
+            assert!(
+                error.contains(prefix.join("current/bin/cagents").to_str().unwrap()),
+                "{error}"
+            );
+        }
+        assert!(verify_selected_installation(&device, current, report).is_err());
+    }
     // Nothing installed at all.
     fs::remove_file(prefix.join("current")).unwrap();
     let missing = probe("/nonexistent/cagents", system);
@@ -439,23 +566,46 @@ fn the_installer_accepts_the_archive() {
     pack(root.path(), top, &mut packed, &mut |_| ()).unwrap();
     fs::write(&archive, packed).unwrap();
 
-    let between = |start: &str, end: &str| {
-        let from = INSTALLER.find(start).expect(start);
-        let to = from + INSTALLER[from..].find(end).expect(end) + end.len();
-        &INSTALLER[from..to]
+    let installer_function = |name: &str| {
+        let start = format!("\n{name}() {{\n");
+        let (_, contents) = INSTALLER.split_once(&start).expect(name);
+        let (body, _) = contents.split_once("\n}\n").expect(name);
+        format!("{name}() {{\n{body}\n}}")
     };
-    let entry_types = between(
-        "awk '\n    {\n        type = substr($1, 1, 1)",
-        "' \"$ARCHIVE_VERBOSE\"",
-    );
-    let members = between("validate_version_members() {\n", "\n}\n");
+    let inventory = installer_function("write_archive_inventory");
+    let members = installer_function("validate_version_members");
+    let marker_assignments = [
+        "PREPARED_MARKER",
+        "LOCAL_CANDIDATE_MARKER",
+        "LOCAL_SOURCE_MARKER",
+        "RETAINED_MARKER",
+        "LOCAL_STAGE_ARCHIVE_MARKER",
+        "LOCAL_FIRST_INSTALL_MARKER",
+    ]
+    .map(|name| {
+        INSTALLER
+            .lines()
+            .find(|line| line.split_once('=').is_some_and(|(key, _)| key == name))
+            .expect(name)
+    })
+    .join("\n");
     let check = format!(
-        "set -e\nARCHIVE_VERBOSE=/dev/stdin\nPREPARED_MARKER=p LOCAL_CANDIDATE_MARKER={STAGED_MARKER} LOCAL_SOURCE_MARKER=s RETAINED_MARKER=r\n{members}\nLC_ALL=C tar -tvzf \"$1\" | {entry_types}\nLC_ALL=C tar -tzf \"$1\" | validate_version_members {top} 0\n",
-        entry_types = entry_types.trim_end_matches(" \"$ARCHIVE_VERBOSE\"")
+        r#"set -eu
+unset TAR_OPTIONS
+fail() {{ printf '%s\n' "$*" >&2; exit 1; }}
+{marker_assignments}
+{inventory}
+{members}
+write_archive_inventory "$1" "$2" "$3"
+validate_version_members "$4" 0 < "$2"
+"#
     );
     let output = Command::new("sh")
         .args(["-c", &check, "sh"])
         .arg(&archive)
+        .arg(root.path().join("archive.list"))
+        .arg(root.path().join("archive.verbose"))
+        .arg(top)
         .output()
         .unwrap();
     assert!(
@@ -477,4 +627,135 @@ fn glibc_requirements_come_from_an_executables_version_needs() {
     assert!(glibc_versions(script.path()).unwrap().is_empty());
     assert_eq!(parse_version("2.41"), Some(vec![2, 41]));
     assert!(vec![2, 9] < vec![2, 41]);
+}
+
+#[test]
+fn compatible_preflight_needs_only_the_handshake_even_when_build_info_fails() {
+    use crate::{
+        model::{BootId, HostIncarnation, HostSessionId, HostSessionProof},
+        terminal_ipc::{
+            ClientEnvelope, ClientRequest, ProtocolError, ProtocolErrorCode, ServerEnvelope,
+            ServerMessage, ServerResponse, read_frame, write_frame,
+        },
+    };
+    use std::{os::unix::net::UnixListener, thread, time::Duration};
+
+    let root = tempfile::tempdir().unwrap();
+    let socket = root.path().join("daemon.sock");
+    let listener = UnixListener::bind(&socket).unwrap();
+    let peer = thread::spawn(move || {
+        for verify in [false, true] {
+            let (mut stream, _) = listener.accept().unwrap();
+            stream
+                .set_read_timeout(Some(Duration::from_secs(5)))
+                .unwrap();
+            let hello: ClientEnvelope = read_frame(&mut stream).unwrap().unwrap();
+            assert!(matches!(hello.request, ClientRequest::Connect { .. }));
+            let proof = HostSessionProof {
+                host_session_id: HostSessionId::new("session"),
+                boot_id: BootId::new("boot"),
+                host_incarnation: HostIncarnation::new("incarnation"),
+            };
+            write_frame(
+                &mut stream,
+                &ServerEnvelope {
+                    version: PROTOCOL_VERSION,
+                    request_id: Some(hello.request_id),
+                    proof: proof.clone(),
+                    message: ServerMessage::Response {
+                        response: ServerResponse::Connected {
+                            proof: proof.clone(),
+                            resumed: Vec::new(),
+                        },
+                    },
+                },
+            )
+            .unwrap();
+
+            let next: Option<ClientEnvelope> = read_frame(&mut stream).unwrap();
+            if verify {
+                let request = next.expect("post-handoff BuildInfo");
+                assert!(matches!(request.request, ClientRequest::BuildInfo));
+                write_frame(
+                    &mut stream,
+                    &ServerEnvelope {
+                        version: PROTOCOL_VERSION,
+                        request_id: Some(request.request_id),
+                        proof,
+                        message: ServerMessage::Error(ProtocolError::new(
+                            ProtocolErrorCode::Internal,
+                            "fixture build is unavailable",
+                            false,
+                        )),
+                    },
+                )
+                .unwrap();
+            } else {
+                assert!(next.is_none(), "preflight must close after the handshake");
+            }
+        }
+    });
+
+    let state = daemon_state(Ok(Some(socket.clone())));
+    let build = daemon_build(Ok(Some(socket)));
+    peer.join().unwrap();
+    // The configured CLI lags the running daemon. Losing the compatible
+    // state here would turn a no-op into a provisioning attempt.
+    let remote = installed("0.2.4+local.old");
+    assert_eq!(state, Daemon::Compatible(()));
+    assert_eq!(action(&remote, &state), Action::Nothing);
+    assert!(
+        matches!(build, Daemon::Unknown(ref error) if error.contains("fixture build is unavailable")),
+        "{build:?}"
+    );
+}
+
+#[test]
+fn update_verifies_the_exact_running_build_even_when_protocol_matches() {
+    let device = device("cagents");
+    let verify = |reported: &str| {
+        verify_update(
+            &device,
+            OURS.version,
+            Daemon::Compatible(reported.into()),
+            || panic!("a running daemon confirms its own version"),
+        )
+    };
+    assert!(verify(OURS.version).is_ok());
+    let error = verify("0.2.4+local.old").unwrap_err().to_string();
+    assert!(error.contains("0.2.4+local.old"), "{error}");
+    assert!(error.contains(OURS.version), "{error}");
+}
+
+#[test]
+fn a_stopped_updated_device_must_select_the_matching_installer_build() {
+    for (current, protocol, marked, pinned) in [
+        (OURS.version, PROTOCOL_VERSION, true, false),
+        ("0.2.4+local.old", PROTOCOL_VERSION, true, false),
+        (OURS.version, PROTOCOL_VERSION - 1, true, false),
+        (OURS.version, PROTOCOL_VERSION, false, false),
+        (OURS.version, PROTOCOL_VERSION, true, true),
+    ] {
+        let mut remote = installed(current);
+        remote.protocol = Some(protocol);
+        remote.installation.as_mut().unwrap().marked = marked;
+        if pinned {
+            remote.resolved = installed("0.2.4+local.old").resolved;
+        }
+        let expected = marked && !pinned && protocol == PROTOCOL_VERSION && current == OURS.version;
+        let result = verify_update(&device("cagents"), OURS.version, Daemon::Stopped, || {
+            Ok(remote)
+        });
+        assert_eq!(result.is_ok(), expected, "{result:?}");
+    }
+}
+
+/// A Mac's own CLI drives its release update, so it is asked to wait only
+/// once it has the choice; an older one would interrupt regardless.
+#[test]
+fn only_a_cli_with_the_choice_is_asked_to_wait_for_idle() {
+    assert!(!remote_waits_for_idle(&installed("0.2.6")));
+    assert!(remote_waits_for_idle(&installed("0.2.7")));
+    assert!(remote_waits_for_idle(&installed("0.3.0")));
+    assert!(!remote_waits_for_idle(&installed("not-a-version")));
 }

@@ -1,0 +1,431 @@
+use super::*;
+use cagents::account::info::{Query, Report};
+
+mod link;
+mod list;
+mod preferences;
+mod removal;
+mod reset;
+
+pub(super) fn hosted_refusal(command: &AccountCommand) -> Option<AppError> {
+    match command {
+        AccountCommand::Reset { yes: false, .. } => Some(AppError::new(
+            "confirmation",
+            "Using a reset from a hosted session requires --yes after the person asks you to spend it",
+        )),
+        AccountCommand::Link { .. }
+        | AccountCommand::Default { .. }
+        | AccountCommand::Remove { .. }
+        | AccountCommand::RemovalPlan { .. }
+        | AccountCommand::Archive { .. } => Some(AppError::new(
+            "permission_denied",
+            "Account changes require your own terminal. Cagents terminals are hosted sessions. A person must run this command from a system terminal outside cagents.",
+        )),
+        _ => None,
+    }
+}
+
+pub(super) fn execute(command: AccountCommand) -> Result<CommandOutput, AppError> {
+    let (query, listing) = match command {
+        AccountCommand::Reset {
+            account,
+            scope,
+            reset_id,
+            yes,
+            idempotency_key,
+        } => {
+            return reset::execute(account, scope, reset_id, yes, idempotency_key);
+        }
+        AccountCommand::Link { provider, home } => return link::execute(provider, home),
+        AccountCommand::Default {
+            provider,
+            selection,
+        } => return preferences::execute(provider, selection),
+        AccountCommand::Remove { account, yes } => return removal::execute(account, yes),
+        AccountCommand::RemovalPlan { account } => return removal::plan(account),
+        AccountCommand::Archive {
+            account,
+            move_to,
+            yes,
+        } => {
+            return removal::archive(account, move_to, yes);
+        }
+        AccountCommand::List { provider } => (list::query(provider), true),
+        AccountCommand::Info {
+            provider,
+            account,
+            refresh,
+        } => (
+            Query {
+                provider,
+                account,
+                refresh,
+            },
+            false,
+        ),
+    };
+    let mut client = control_daemon_client()?;
+    let report = read_report(&mut client, Authority::from_environment(), query)?;
+    if listing {
+        return Ok(list::output(&report));
+    }
+    Ok(CommandOutput {
+        command: "account.info",
+        human: human(&report),
+        data: serde_json::to_value(report).map_err(|e| AppError::new("account_info", e))?,
+    })
+}
+
+fn read_report(
+    client: &mut ControlClient,
+    authority: Authority,
+    query: Query,
+) -> Result<Report, AppError> {
+    let deadline = query
+        .refresh
+        .then(|| Instant::now() + Duration::from_secs(90));
+    let report = match client
+        .agent_before(
+            authority,
+            cagents::agent_execution::Operation::AccountInfo(query),
+            deadline,
+        )
+        .map_err(protocol_error)?
+    {
+        cagents::agent_execution::Reply::AccountInfo(report) => report,
+        _ => {
+            return Err(AppError::new(
+                "account_info",
+                "Unexpected account usage response",
+            ));
+        }
+    };
+    Ok(report)
+}
+
+fn human(report: &Report) -> String {
+    let mut lines = Vec::new();
+    if let Some(caller) = &report.caller {
+        lines.push(format!(
+            "Session {}  account {}",
+            caller.session,
+            caller
+                .account
+                .as_ref()
+                .map(ToString::to_string)
+                .unwrap_or_else(|| "unknown".into())
+        ));
+        lines.push(match (caller.context_tokens, caller.context_limit) {
+            (Some(used), Some(limit)) => format!(
+                "Context: {used}/{limit} tokens ({:.1}% used)",
+                used as f64 * 100.0 / limit as f64
+            ),
+            (Some(used), None) => format!("Context: {used} tokens; limit unknown"),
+            (None, Some(limit)) => {
+                format!("Context: occupancy unknown; reported limit {limit} tokens")
+            }
+            _ => "Context: unavailable from this provider session".into(),
+        });
+        if let Some(detail) = &caller.account_detail {
+            lines.push(detail.clone());
+        }
+    } else {
+        lines.push("Caller context: not running inside a live cagents session".into());
+    }
+    for account in &report.accounts {
+        let name = display_name(account);
+        lines.push(format!(
+            "\n{}  {}{}{}{}",
+            account.id,
+            name.as_deref().unwrap_or("identity unknown"),
+            if account.selected_by_caller {
+                " (current)"
+            } else {
+                ""
+            },
+            if account.archived { " (archived)" } else { "" },
+            if account.identity_conflict {
+                " — login identity conflict"
+            } else {
+                ""
+            }
+        ));
+        if let Some(usage) = &account.usage {
+            lines.push(format!(
+                "  {:?}; plan {}; source {:?}, observed {}{}",
+                usage.status,
+                usage.plan.as_deref().unwrap_or("unknown"),
+                usage.source,
+                usage.observed_at,
+                if account.stale { " (stale)" } else { "" }
+            ));
+            if let Some(tier) = &usage.rate_limit_tier {
+                lines.push(format!("  Reported tier: {tier}"));
+            }
+            for remaining in &account.remaining {
+                lines.push(format!(
+                    "  {}: {:.0}% remaining; resets {}{}",
+                    remaining.window.label,
+                    remaining.remaining_fraction * 100.0,
+                    remaining
+                        .window
+                        .resets_at
+                        .map(|at| at.to_string())
+                        .unwrap_or_else(|| "unknown".into()),
+                    if remaining.reset_elapsed {
+                        " (reset passed; refresh required)"
+                    } else {
+                        ""
+                    }
+                ));
+            }
+            let now_secs = i64::try_from(report.sampled_at / 1000).unwrap_or(i64::MAX);
+            lines.extend(
+                cagents::account::resets::inventory_lines(&usage.resets, now_secs)
+                    .into_iter()
+                    .map(|line| format!("  {line}")),
+            );
+            if let Some(credits) = &account.credits {
+                lines.push(format!("  Extra usage: {}", credits.summary()));
+                if let Some(remaining) = &account.credits_remaining {
+                    lines.push(format!(
+                        "  Extra usage remaining: {remaining} (limit minus used)"
+                    ));
+                }
+            }
+        } else {
+            lines.push("  Plan usage: unknown (no cached observation)".into());
+        }
+        if let Some(detail) = &account.detail {
+            lines.push(format!("  {detail}"));
+        }
+    }
+    lines.extend(
+        report
+            .diagnostics
+            .iter()
+            .map(|note| super::format::plain(note)),
+    );
+    lines.join("\n")
+}
+
+/// What the CLI calls an account beside its ID: its label, or else the
+/// email it is signed in with, the first that shows anything. `--json`
+/// gives it as it is.
+fn raw_name(account: &cagents::account::info::AccountInfo) -> Option<&str> {
+    fn email(identity: Option<&cagents::account::Identity>) -> Option<&str> {
+        identity?.email.as_deref()
+    }
+    [
+        account.label.as_deref(),
+        email(account.registered_identity.as_ref()),
+        email(account.observed_identity.as_ref()),
+    ]
+    .into_iter()
+    .flatten()
+    .find(|name| super::format::shown(name).is_some())
+}
+
+/// [`raw_name`] as [`super::format::visible`] shows it, so it can neither
+/// end a line nor pass for another account's name.
+fn display_name(account: &cagents::account::info::AccountInfo) -> Option<String> {
+    raw_name(account).and_then(super::format::shown)
+}
+
+/// A Claude account with only its ID known, for tests to fill in.
+#[cfg(test)]
+fn account_info(id: &str) -> cagents::account::info::AccountInfo {
+    cagents::account::info::AccountInfo {
+        id: id.parse().unwrap(),
+        provider: cagents::agent::Provider::Claude,
+        label: None,
+        registered_identity: None,
+        observed_identity: None,
+        identity_conflict: false,
+        selected_by_caller: false,
+        default_for_new_chats: false,
+        archived: false,
+        usage: None,
+        remaining: vec![],
+        credits: None,
+        credits_remaining_fraction: None,
+        credits_remaining: None,
+        age_ms: None,
+        stale: false,
+        detail: None,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    #[test]
+    fn account_info_defaults_to_cached_and_refresh_names_one_account() {
+        let parsed = Cli::try_parse_from(["cagents", "account", "info", "--json"]).unwrap();
+        assert!(parsed.global.json);
+        assert!(matches!(
+            parsed.command,
+            TopCommand::Account {
+                command: AccountCommand::Info {
+                    refresh: false,
+                    account: None,
+                    provider: None
+                }
+            }
+        ));
+        assert!(Cli::try_parse_from(["cagents", "account", "info", "--refresh"]).is_err());
+        assert!(
+            Cli::try_parse_from([
+                "cagents",
+                "account",
+                "info",
+                "--refresh",
+                "--account",
+                "codex/system"
+            ])
+            .is_ok()
+        );
+        assert!(
+            Cli::try_parse_from(["cagents", "account", "info", "--provider", "invalid"]).is_err()
+        );
+    }
+    #[test]
+    fn human_report_keeps_unknown_context_and_plan_distinct() {
+        let report = Report {
+            sampled_at: 0,
+            caller: Some(cagents::account::info::Caller::new(
+                TerminalId::new(),
+                Some(cagents::agent::Provider::Codex),
+                None,
+                None,
+                Some(Default::default()),
+            )),
+            accounts: vec![],
+            diagnostics: vec!["OMP has no recorded account usage".into()],
+        };
+        let output = human(&report);
+        assert!(output.contains("account unknown"));
+        assert!(output.contains("Context: unavailable"));
+        assert!(!output.contains("0%"));
+        assert!(output.contains("OMP has no recorded"));
+        let json = serde_json::to_value(report).unwrap();
+        assert!(json["caller"]["context_limit"].is_null());
+        assert!(json["caller"]["account"].is_null());
+    }
+
+    /// `account info` and `account list` name an account by its label or
+    /// email as a listing shows it, so a newline can't end its line and a
+    /// direction override can't turn what follows; `--json` keeps both
+    /// whole.
+    #[test]
+    fn an_account_is_named_by_what_its_label_or_email_reads_as() {
+        let account = |id: &str, label: Option<&str>, email: Option<&str>| {
+            cagents::account::info::AccountInfo {
+                label: label.map(str::to_owned),
+                registered_identity: email.map(|email| cagents::account::Identity {
+                    email: Some(email.into()),
+                    ..Default::default()
+                }),
+                ..account_info(id)
+            }
+        };
+        let report = Report {
+            sampled_at: 0,
+            caller: None,
+            accounts: vec![
+                account("claude/system", Some("team\nplan\u{202E}"), None),
+                account(
+                    "claude/a84362d7-c93d-4130-af49-34e6fd23b531",
+                    Some("\u{200B}"),
+                    Some("me@exam\u{200B}ple.invalid"),
+                ),
+                account("claude/b31315e3-0d3c-4b5e-9d6f-2f0c3f0e9a11", None, None),
+            ],
+            diagnostics: vec![],
+        };
+        let info = human(&report);
+        assert!(info.contains("\nclaude/system  team plan"), "{info}");
+        assert!(
+            info.contains("\nclaude/a84362d7-c93d-4130-af49-34e6fd23b531  me@example.invalid"),
+            "{info}"
+        );
+        assert!(
+            info.contains("\nclaude/b31315e3-0d3c-4b5e-9d6f-2f0c3f0e9a11  identity unknown"),
+            "{info}"
+        );
+        assert!(
+            !info.contains('\u{202E}') && !info.contains('\u{200B}'),
+            "{info}"
+        );
+
+        let list = list::output(&report);
+        let rows: Vec<&str> = list.human.lines().collect();
+        assert_eq!(rows.len(), 4, "{}", list.human);
+        assert!(rows[1].contains("  team plan  "), "{}", list.human);
+        assert!(rows[2].contains("  me@example.invalid  "), "{}", list.human);
+        assert!(rows[3].contains("  identity unknown  "), "{}", list.human);
+        assert_eq!(list.data["accounts"][0]["name"], "team\nplan\u{202E}");
+        // A label that shows nothing gives way to the email there too.
+        assert_eq!(
+            list.data["accounts"][1]["name"],
+            "me@exam\u{200B}ple.invalid"
+        );
+    }
+
+    /// The email an account is registered with comes before the one last
+    /// seen, which stands in when none is registered.
+    #[test]
+    fn a_registered_email_names_an_account_before_an_observed_one() {
+        let identity = |email: &str| {
+            Some(cagents::account::Identity {
+                email: Some(email.into()),
+                ..Default::default()
+            })
+        };
+        let mut account = account_info("claude/system");
+        account.observed_identity = identity("seen@example.invalid");
+        assert_eq!(
+            display_name(&account).as_deref(),
+            Some("seen@example.invalid")
+        );
+        account.registered_identity = identity("registered@example.invalid");
+        assert_eq!(
+            display_name(&account).as_deref(),
+            Some("registered@example.invalid")
+        );
+        account.label = Some("Work".into());
+        assert_eq!(display_name(&account).as_deref(), Some("Work"));
+    }
+}
+
+#[cfg(test)]
+mod hosted_tests {
+    use super::*;
+
+    #[test]
+    fn hosted_account_reset_requires_yes_without_allowing_lifecycle_changes() {
+        use clap::Parser;
+        for (args, expected) in [
+            (vec!["reset", "claude/system", "--yes"], None),
+            (vec!["reset", "claude/system"], Some("confirmation")),
+            (
+                vec!["link", "claude", "/fixture/home"],
+                Some("permission_denied"),
+            ),
+            (
+                vec!["default", "claude", "automatic"],
+                Some("permission_denied"),
+            ),
+            (
+                vec!["remove", "claude/system", "--yes"],
+                Some("permission_denied"),
+            ),
+        ] {
+            let cli = Cli::try_parse_from(["cagents", "account"].into_iter().chain(args)).unwrap();
+            let TopCommand::Account { command } = cli.command else {
+                panic!("expected account command");
+            };
+            assert_eq!(hosted_refusal(&command).map(|error| error.kind), expected);
+        }
+    }
+}

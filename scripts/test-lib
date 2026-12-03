@@ -5,7 +5,8 @@ Cargo starts the harness through this script, as its runner, wherever the gate
 runs the tests: on the build host, in the slot that built them, or here after a
 local build. There it lists the harness, resolves the selection to exact names
 and replaces itself with the harness, so tests find the checkout that Cargo's
-CARGO_MANIFEST_DIR names.
+CARGO_MANIFEST_DIR names. With --clippy, the lane's check follows the tests,
+in the same build host slot when there is one.
 """
 
 import argparse
@@ -24,26 +25,49 @@ import tomllib
 
 ROOT = Path(__file__).resolve().parents[1]
 # Each lane's library test harness: package, its manifest, and the features
-# that select the lane's graph. `host` is the daemon's crate; `shared-host` is
-# the shared library compiled for the daemon. `ui` is the application crate;
-# `ui-kit` the widgets and views it composes; `shared-ui` is the shared library
-# compiled for the UI; `browser` is the application with the integrated
+# that select the lane's graph. `cli` is the command-line crate; `shared-cli`
+# tests the shared library without UI or host features. `host` is the daemon's crate;
+# `chat-host` its native conversations; `terminal-host` its terminal worker;
+# `shared-host` is the shared library compiled for the daemon. `storage-host`
+# and `storage-ui` test the window store under each feature separately.
+# `ui` is the application crate; `ui-accounts` the usage probe owner;
+# `ui-kit` the widgets and views it composes; `ui-transcript` the chat pane's
+# rendering leaves beneath it; `shared-ui` is the shared library compiled for
+# the UI; `browser` is the application with the integrated
 # browser, whose `browser::` modules the other lanes compile out.
 LANES = {
-    "cli": ("cagents", ROOT / "Cargo.toml", ()),
+    "cli": ("cagents-cli", ROOT / "crates/cagents-cli/Cargo.toml", ()),
+    "shared-cli": ("cagents", ROOT / "Cargo.toml", ()),
     "host": ("cagents-host", ROOT / "crates/cagents-host/Cargo.toml", ()),
+    "chat-host": ("cagents-chat-host", ROOT / "crates/cagents-chat-host/Cargo.toml", ()),
+    "terminal-host": ("cagents-terminal-host", ROOT / "crates/cagents-terminal-host/Cargo.toml", ()),
     "shared-host": ("cagents", ROOT / "Cargo.toml", ("--features", "host")),
     "shared-ui": ("cagents", ROOT / "Cargo.toml", ("--features", "ui")),
+    "storage-host": ("cagents-window-store", ROOT / "crates/cagents-window-store/Cargo.toml",
+                     ("--features", "host")),
+    "storage-ui": ("cagents-window-store", ROOT / "crates/cagents-window-store/Cargo.toml",
+                   ("--features", "ui")),
     "ui": ("cagents-ui", ROOT / "crates/cagents-ui/Cargo.toml", ()),
+    "ui-accounts": ("cagents-ui-accounts", ROOT / "crates/cagents-ui-accounts/Cargo.toml", ()),
+    "ui-composer": ("cagents-ui-composer", ROOT / "crates/cagents-ui-composer/Cargo.toml", ()),
     "ui-kit": ("cagents-ui-kit", ROOT / "crates/cagents-ui-kit/Cargo.toml", ()),
+    "ui-settings": ("cagents-ui-settings", ROOT / "crates/cagents-ui-settings/Cargo.toml", ()),
+    "ui-transcript": ("cagents-ui-transcript", ROOT / "crates/cagents-ui-transcript/Cargo.toml", ()),
     "browser": ("cagents-ui", ROOT / "crates/cagents-ui/Cargo.toml",
                 ("--features", "browser-protocol-fixture")),
 }
-# The mise lane each is checked in: built only under cfg(test), an item only
-# tests use looks used, so once the tests pass the lane's library, binaries and
-# examples are checked as main's build check does. mise.toml's [vars] define
-# the lanes.
-CHECKED_AS = {"cli": "cli", "host": "host", "shared-host": "host", "shared-ui": "ui", "ui": "ui", "ui-kit": "ui",
+# The mise lane each is checked in with --clippy: built only under cfg(test),
+# an item only tests use looks used, so once the tests pass the lane's library,
+# binaries and examples are checked as main's build check does. The lane tasks
+# check the same before review, so an iteration need not. mise.toml's [vars] define
+# the lanes. The transcript's leaves are checked alone, as main's `transcript`
+# lane is, so an edit to them is not followed by a check of the application.
+CHECKED_AS = {"cli": "cli", "shared-cli": "cli", "host": "host", "chat-host": "host", "terminal-host": "host", "shared-host": "host", "shared-ui": "ui", "ui": "ui", "ui-kit": "ui",
+              "storage-host": "host", "storage-ui": "ui",
+              "ui-accounts": "accounts",
+              "ui-composer": "composer",
+              "ui-settings": "settings",
+              "ui-transcript": "transcript",
               "browser": "browser"}
 SIGNALS = (signal.SIGINT, signal.SIGTERM, signal.SIGHUP, signal.SIGQUIT)
 # The first argument Cargo gives this script when it runs it as the harness's
@@ -53,6 +77,8 @@ RUNNER = "--cargo-runner"
 # a runner configured for the exact target to this `cfg(all())` one; libtest
 # would then refuse this option rather than run the names as loose filters.
 SELECTION = "--test-lib-selection"
+# Set, by scripts/cargo-offload, in a command `cargo-gate exec --hold` runs.
+HELD = "CAGENTS_BUILD_OFFLOAD_HELD"
 
 
 def refuse(message):
@@ -105,6 +131,29 @@ def outside_admission():
         ancestor = next(int(line.split()[1]) for line in status.splitlines() if line.startswith("PPid:"))
 
 
+def hold_for_both():
+    """Replaces this process with itself under one held build slot when the
+    gate builds on a build host, so the tests' build and run and the check
+    after them wait for a slot there once, and the check finds the slot the
+    tests built in. Without a check there is nothing to share it with, and
+    the test command leases its own. Building here, the hold would
+    keep the build's memory shares through the tests, which run without
+    them."""
+    if os.environ.get(HELD):
+        return
+    try:
+        where = subprocess.run([str(ROOT / "scripts/cargo-offload"), "--host"],
+                               stdout=subprocess.DEVNULL, stdin=subprocess.DEVNULL)
+    except OSError:
+        return
+    if where.returncode:
+        return
+    sys.stdout.flush()
+    gate = str(ROOT / "scripts/cargo-gate")
+    os.execv(gate, [gate, "exec", "--hold", sys.executable, "-I", "-B", str(ROOT / "scripts/test-lib"),
+                     *sys.argv[1:]])
+
+
 def identity(path):
     info = path.stat()
     if not stat.S_ISREG(info.st_mode) or not os.access(path, os.X_OK):
@@ -145,6 +194,9 @@ def parser_for(runner):
         parser.add_argument(SELECTION, dest="selection", action="store_true")
     else:
         parser.add_argument("--profile", help="Cargo profile (default: Cargo's test profile)")
+        parser.add_argument("--clippy", action="store_true",
+                            help="once the tests pass, lint the lane's library, binaries and "
+                                 "examples, as main's build check does")
     parser.add_argument("--test-threads", type=int, metavar="N")
     return parser
 
@@ -155,6 +207,8 @@ def main():
     selection(parser, args)
     os.chdir(ROOT)
     outside_admission()
+    if args.clippy:
+        hold_for_both()
     package, _manifest, features = LANES[args.lane]
     # Cargo resolves the runner's relative path from its working directory,
     # this checkout's root here and its copy's root on the build host, and
@@ -180,7 +234,7 @@ def main():
     if args.test_threads is not None:
         command += ["--test-threads", str(args.test_threads)]
     status = supervise(command)
-    if status:
+    if status or not args.clippy:
         sys.exit(status)
     lane = tomllib.loads((ROOT / "mise.toml").read_text())["vars"][CHECKED_AS[args.lane]].split()
     sys.stdout.flush()
@@ -274,11 +328,13 @@ def supervise(command):
             if not os.WIFSTOPPED(waited):
                 break
             # The job was stopped from the terminal: stop with it, as the
-            # caller's shell expects. Continued in the foreground, as by `fg`,
+            # caller's shell expects, with everything else in its group,
+            # such as the gate and hold this runs under on a build host, or
+            # mise: the shell sees a job stop once all of it has. Continued in the foreground, as by `fg`,
             # give the group the terminal again; in the background, as by
             # `bg`, the shell keeps it.
             hand_over(tty, child.pid, os.getpgrp())
-            os.kill(os.getpid(), signal.SIGSTOP)
+            os.killpg(os.getpgrp(), signal.SIGSTOP)
             hand_over(tty, os.getpgrp(), child.pid)
             try:
                 os.killpg(child.pid, signal.SIGCONT)

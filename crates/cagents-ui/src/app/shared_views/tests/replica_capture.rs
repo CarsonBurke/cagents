@@ -89,6 +89,7 @@ fn presentation_replica_capture_updates_immediately_and_reopens_the_latest_sqlit
                 revision: 1,
                 panes: vec![Pane::from_card(&saved, Some(path.clone())).unwrap()],
                 retired: vec![],
+                chat_pane_successions: Vec::new(),
             });
             Arc::make_mut(&mut app.durable)
                 .card_scopes
@@ -102,13 +103,10 @@ fn presentation_replica_capture_updates_immediately_and_reopens_the_latest_sqlit
         }
         Arc::make_mut(&mut app.durable).cards.push(saved);
     }
-    while app.workspace_model.views.len() < 1_856 {
+    for index in app.workspace_model.views.len()..1_856 {
         app.workspace_model.views.push(View::empty(Scope::Worktree {
             repository: PathBuf::from("/repo/.git"),
-            path: PathBuf::from(format!(
-                "/repo/capture-history-{}",
-                app.workspace_model.views.len()
-            )),
+            path: PathBuf::from(format!("/repo/capture-history-{index}")),
         }));
     }
     let notices = managed
@@ -756,7 +754,7 @@ fn presentation_replica_capture_repository_reconciliation_is_a_structural_barrie
         repository: None,
         worktrees: vec![],
         github: GitHubAvailability::NotAssociated,
-        review_repository: None,
+        review_binding: None,
         head_repositories: HashMap::new(),
     };
     drop(app.update(Message::RepositoryLoaded {
@@ -870,6 +868,7 @@ fn presentation_replica_capture_repository_alias_adoption_keeps_draft_and_ordere
         revision: 17,
         panes: vec![alias_pane.clone()],
         retired: vec![],
+        chat_pane_successions: Vec::new(),
     });
     app.shared_views
         .initialize(Scope::Channel(alias_scope), vec![alias_pane.clone()]);
@@ -1064,6 +1063,7 @@ fn presentation_replica_capture_worktree_move_preserves_valid_source_focus() {
                         revision: 22,
                         panes: vec![moved],
                         retired: vec![],
+                        chat_pane_successions: Vec::new(),
                     },
                 );
                 app.shared_views.initialize(scope.clone(), vec![]);

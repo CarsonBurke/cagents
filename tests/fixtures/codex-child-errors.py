@@ -5,18 +5,27 @@ Use a private CAGENTS_CHILD_ERROR_FIXTURE_ROOT, CODEX_HOME beneath that root,
 and a private XDG_RUNTIME_DIR. Launch through the ordinary native development
 runner with this script as the isolated Codex executable. Default prompts emit
 false/null/missing-retry child diagnostics before an authentic failed turn;
-`failed-turn`, `retry`, `disconnect` and `closed-after-finish` select the
-neighboring cases. `large` adds a multi-page UTF-8 original; `unavailable`
+`failed-turn`, `retry`, `retry-failed`, `disconnect` and `closed-after-finish`
+select the neighboring cases. `large` adds a multi-page UTF-8 original; `unavailable`
 exceeds the per-original quota. This models protocol/UI behavior only, not
 provider execution or account recovery.
 One fixture process owns one synthetic parent conversation.
 """
+
+import sys
+from pathlib import Path
+
+sys.dont_write_bytecode = True
+for _fixture_parent in Path(__file__).resolve().parents:
+    if (_fixture_parent / "scripts/fixture_home.py").is_file():
+        sys.path.insert(0, str(_fixture_parent / "scripts"))
+        break
+from fixture_home import require_fixture_home
+
 import importlib.util
 import json
 import os
-from pathlib import Path
 import socket
-import sys
 import threading
 import uuid
 
@@ -83,7 +92,7 @@ class Scenario:
                     params["willRetry"] = flag
                 frames.append({"method": "error", "params": params})
             frames.append(notify("turn/completed", self.child,
-                                 turn=turn(self.child, "completed" if retry else "failed")))
+                                 turn=turn(self.child, "completed" if retry and "retry-failed" not in text else "failed")))
         # Parent and sibling settle by their own genuine lifecycle frames.
         for thread in (self.sibling, self.parent):
             frames.append(notify("turn/completed", thread, turn=turn(thread, "completed")))
@@ -155,6 +164,7 @@ def serve(connection, codex_home, scenario, request_lock):
 
 
 def main():
+    require_fixture_home("CODEX_HOME")
     if "--version" in sys.argv:
         print("codex-cli 0.162.0 (offline child-error fixture)")
         return

@@ -14,7 +14,7 @@ const MAX_HINT_BYTES: usize = 16 * 1024;
 const MAX_ARGV_BYTES: usize = 8 * 1024;
 #[cfg(feature = "host")]
 const MAX_OBSERVED_ARGV_BYTES: usize =
-    MAX_ARGV_BYTES + crate::chat::protocol::claude::MAX_INLINE_ATTRIBUTION + 16;
+    MAX_ARGV_BYTES + crate::agent::claude::attribution::MAX_INLINE_ATTRIBUTION + 16;
 
 /// Host-only activity evidence, separate from normalized recovery authority.
 #[cfg(feature = "host")]
@@ -48,7 +48,7 @@ impl AgentProcess {
 impl AgentProcessIdentity {
     /// Foreground departure alone says nothing about this provider's life.
     /// Only a kernel-confirmed exit or PID reuse can settle its request.
-    pub(crate) fn has_exited(self) -> bool {
+    pub fn has_exited(self) -> bool {
         let Ok(pid) = u32::try_from(self.pid) else {
             return false;
         };
@@ -266,6 +266,13 @@ fn interactive_recipe(launch: &LaunchRecipe, selector: Selector) -> Option<Launc
             return None;
         }
     }
+    if provider == Provider::Antigravity
+        && let Some(home) = crate::agent::antigravity::selected_home(&arguments)
+            .ok()?
+            .map(std::path::Path::to_path_buf)
+    {
+        crate::agent::antigravity::bind_home(&mut arguments, Some(&home)).ok()?;
+    }
     match selector {
         Selector::Fresh => {}
         Selector::Exact => provider.append_resume(&mut arguments, id?),
@@ -282,11 +289,11 @@ fn interactive_recipe(launch: &LaunchRecipe, selector: Selector) -> Option<Launc
 }
 
 #[cfg(feature = "host")]
-pub(crate) const CLAUDE_ATTRIBUTION_OVERLAY: &str = "CAGENTS_CLAUDE_ATTRIBUTION_OVERLAY";
+pub const CLAUDE_ATTRIBUTION_OVERLAY: &str = "CAGENTS_CLAUDE_ATTRIBUTION_OVERLAY";
 
 #[cfg(feature = "host")]
 #[derive(Debug, Serialize, Deserialize)]
-pub(crate) struct ClaudeAttributionOverlay {
+pub struct ClaudeAttributionOverlay {
     pub position: usize,
     pub argument: String,
     pub original: Vec<String>,
@@ -295,14 +302,15 @@ pub(crate) struct ClaudeAttributionOverlay {
 /// Resolve the managed preference at the spawn boundary and keep it out of
 /// the recipe used for the next restore. Explicit attribution wins.
 #[cfg(feature = "host")]
-pub(crate) fn claude_attribution_overlay(
-    launch: &LaunchRecipe,
-) -> Option<ClaudeAttributionOverlay> {
-    claude_attribution_overlay_with(launch, crate::chat::protocol::claude::managed_attribution)
+pub fn claude_attribution_overlay(launch: &LaunchRecipe) -> Option<ClaudeAttributionOverlay> {
+    claude_attribution_overlay_with(
+        launch,
+        crate::agent::claude::attribution::managed_attribution,
+    )
 }
 
 #[cfg(feature = "host")]
-pub(crate) fn claude_attribution_overlay_with(
+pub fn claude_attribution_overlay_with(
     launch: &LaunchRecipe,
     attribution: impl FnOnce(&LaunchRecipe, &str) -> Option<serde_json::Value>,
 ) -> Option<ClaudeAttributionOverlay> {
@@ -344,10 +352,10 @@ pub(crate) fn claude_attribution_overlay_with(
     if launch_argv_bytes(launch) > MAX_ARGV_BYTES {
         return None;
     }
-    let value = crate::chat::protocol::claude::launch_attribution_argument(
+    let value = crate::agent::claude::attribution::launch_attribution_argument(
         explicit.map(|(_, _, value)| value),
         || attribution(&recipe, sources),
-        crate::chat::protocol::claude::prepare_terminal_attribution_directory,
+        crate::agent::claude::attribution::prepare_terminal_attribution_directory,
     )?;
     Some(ClaudeAttributionOverlay {
         position,
@@ -389,7 +397,8 @@ fn restore_claude_attribution(launch: &mut LaunchRecipe, environment: &[u8]) {
         [flag, value] if flag == "--settings" => Some(value.as_str()),
         _ => return,
     };
-    let Some(value) = crate::chat::protocol::claude::decode_attribution_argument(&overlay.argument)
+    let Some(value) =
+        crate::agent::claude::attribution::decode_attribution_argument(&overlay.argument)
     else {
         return;
     };
@@ -399,7 +408,8 @@ fn restore_claude_attribution(launch: &mut LaunchRecipe, environment: &[u8]) {
     else {
         return;
     };
-    let expected = crate::chat::protocol::claude::attribution_settings(inline, || Some(generated));
+    let expected =
+        crate::agent::claude::attribution::attribution_settings(inline, || Some(generated));
     if expected.as_deref() == Some(value.as_str()) {
         // An interpreter, when present, owns argv[1]. The recorded
         // position is relative to the provider's own arguments.
@@ -519,7 +529,7 @@ pub fn process_identity(stat: &[u8]) -> Option<(i32, u64)> {
     Some((group, fields.nth(16)?.parse().ok()?))
 }
 
-pub(crate) fn process_stat_fields(stat: &[u8]) -> Option<std::str::SplitAsciiWhitespace<'_>> {
+pub fn process_stat_fields(stat: &[u8]) -> Option<std::str::SplitAsciiWhitespace<'_>> {
     // The command name can contain arbitrary bytes. The fields after it
     // contain the process identity.
     let name_end = stat.iter().rposition(|&byte| byte == b')')?;
@@ -534,7 +544,7 @@ pub(crate) fn process_stat_fields(stat: &[u8]) -> Option<std::str::SplitAsciiWhi
 /// or conversation evidence: exec can retain PID/start/group, so changed facts
 /// and recovery still require the full foreground observation.
 #[cfg(feature = "host")]
-pub(crate) fn process_in_foreground(process: &AgentProcess, group: i32) -> bool {
+pub fn process_in_foreground(process: &AgentProcess, group: i32) -> bool {
     process.pid > 0
         && group > 0
         && ProcessView::native(process.pid).identity() == Some((group, process.start))
@@ -996,6 +1006,7 @@ fn observation_environment_key(name: &str) -> bool {
 #[cfg(any(feature = "host", feature = "ui"))]
 pub(crate) fn native_runtime_environment_key(name: &str) -> bool {
     observation_environment_key(name)
+        || crate::instance::GRAPHICAL_SESSION_VARIABLES.contains(&name)
         || matches!(
             name,
             "LANG"
@@ -1021,15 +1032,12 @@ pub(crate) fn native_runtime_environment_key(name: &str) -> bool {
                 | "LC_IDENTIFICATION"
                 | "XDG_CONFIG_HOME"
                 | "XDG_RUNTIME_DIR"
-                | "DISPLAY"
-                | "WAYLAND_DISPLAY"
                 | "BUN_INSTALL"
                 | "SSL_CERT_FILE"
                 | "SSL_CERT_DIR"
                 | "NODE_EXTRA_CA_CERTS"
                 | "LD_LIBRARY_PATH"
                 | "DBUS_SESSION_BUS_ADDRESS"
-                | "SSH_AUTH_SOCK"
                 | "SSH_AGENT_PID"
         )
 }
@@ -1219,7 +1227,13 @@ pub fn fresh_environment_key(
     if !native_runtime_environment_key(name) && !provider_setting_environment_key(provider, name) {
         return false;
     }
-    !persistable || persistable_environment_entry(name, value)
+    // The login's display, desktop and agent are the process's, never the
+    // saved conversation's: a resumed one takes the login current then, and
+    // a saved value would outlive its socket and keep a terminal from
+    // following the user manager.
+    !persistable
+        || (!crate::instance::GRAPHICAL_SESSION_VARIABLES.contains(&name)
+            && persistable_environment_entry(name, value))
 }
 
 #[cfg(any(feature = "host", feature = "ui"))]
@@ -1356,9 +1370,10 @@ fn preserved_native_environment(
         {
             return Err("The source environment contains conflicting duplicate variables".into());
         }
-        if crate::agent::is_session_variable(name) {
-            // The source's parent session, or one an older recipe recorded;
-            // never the converted conversation's own.
+        if name == crate::agent_execution::AUTHORITY_ENV || crate::agent::is_session_variable(name)
+        {
+            // Each replacement receives its capability from the daemon.
+            // Provider session variables also belong to the old process.
             continue;
         }
         if native_runtime_environment_key(name) {
@@ -1416,12 +1431,13 @@ fn native_environment_parts(
         explicit
     };
     let execution = preserved_native_environment(bytes, provider, selected)?;
+    // What a recipe keeps: what its launch named, and otherwise only what a
+    // fresh conversation would save, never the login's session.
     let durable = execution
         .iter()
         .filter(|(name, value)| {
-            (explicit.get(*name) == Some(*value)
-                || fresh_environment_key(provider, name, value, false))
-                && persistable_environment_entry(name, value)
+            (explicit.get(*name) == Some(*value) && persistable_environment_entry(name, value))
+                || fresh_environment_key(provider, name, value, true)
         })
         .map(|(name, value)| (name.clone(), value.clone()))
         .collect();
@@ -1727,11 +1743,11 @@ fn foreground_group(pid: libc::pid_t) -> Option<i32> {
 /// Both kinds of foreground evidence, resolved from a single descent.
 #[cfg(feature = "host")]
 #[derive(Debug, Default)]
-pub(crate) struct ForegroundObservation {
+pub struct ForegroundObservation {
     /// Recovery authority for the foreground conversation, if it has any.
-    pub(crate) hint: Option<String>,
+    pub hint: Option<String>,
     /// Raw executable/script/account identity of the foreground agent.
-    pub(crate) agent: Option<AgentProcess>,
+    pub agent: Option<AgentProcess>,
 }
 
 /// Follow the actual PTY foreground group's launcher children once, answering
@@ -1742,10 +1758,7 @@ pub(crate) struct ForegroundObservation {
 /// `environ` and lists its children, so the second descent doubled the cost of
 /// an observation without being able to see anything the first could not.
 #[cfg(feature = "host")]
-pub(crate) fn foreground_observation(
-    pid: libc::pid_t,
-    base: &LaunchRecipe,
-) -> ForegroundObservation {
+pub fn foreground_observation(pid: libc::pid_t, base: &LaunchRecipe) -> ForegroundObservation {
     let Some(group) = foreground_group(pid) else {
         return ForegroundObservation::default();
     };
@@ -1768,8 +1781,8 @@ pub(crate) fn foreground_observation(
 /// Observe raw executable/script/account identity through the same bounded
 /// foreground walker as recovery, without resolving conversation authority.
 #[cfg(feature = "host")]
-pub(crate) fn foreground_agent(pid: libc::pid_t) -> Option<AgentProcess> {
-    #[cfg(test)]
+pub fn foreground_agent(pid: libc::pid_t) -> Option<AgentProcess> {
+    #[cfg(any(test, feature = "test-support"))]
     FOREGROUND_AGENT_OBSERVATIONS.with(|count| count.set(count.get() + 1));
     let group = foreground_group(pid)?;
     walk_foreground(
@@ -1788,10 +1801,10 @@ pub(crate) fn foreground_agent(pid: libc::pid_t) -> Option<AgentProcess> {
     .flatten()
 }
 
-#[cfg(all(test, feature = "host"))]
+#[cfg(all(any(test, feature = "test-support"), feature = "host"))]
 thread_local! {
     /// Owner-thread discovery count for the unchanged-observation regression.
-    pub(crate) static FOREGROUND_AGENT_OBSERVATIONS: std::cell::Cell<u64> = const { std::cell::Cell::new(0) };
+    pub static FOREGROUND_AGENT_OBSERVATIONS: std::cell::Cell<u64> = const { std::cell::Cell::new(0) };
 }
 
 #[cfg(all(test, feature = "host"))]
@@ -2112,6 +2125,45 @@ mod tests {
 
     #[cfg(feature = "host")]
     #[test]
+    fn native_agents_receive_the_graphical_session_terminals_do() {
+        // Chromium picks Wayland only from XDG_SESSION_TYPE; window tools
+        // reach niri through NIRI_SOCKET.
+        for name in crate::instance::GRAPHICAL_SESSION_VARIABLES {
+            for provider in Provider::ALL {
+                assert!(
+                    fresh_environment_key(provider, name, "/run/user/1000/x", false),
+                    "{provider:?} lacks {name}"
+                );
+                // Never saved: a resumed conversation takes the current login's.
+                assert!(
+                    !fresh_environment_key(provider, name, "/run/user/1000/x", true),
+                    "{provider:?} saves {name}"
+                );
+            }
+        }
+        // A terminal switched to native chat runs with its session too, but
+        // its recipe keeps none of it.
+        let (durable, execution) = native_environment_parts(
+            b"HOME=/h\0XDG_SESSION_TYPE=wayland\0NIRI_SOCKET=/run/user/1000/niri.sock\0XAUTHORITY=/run/user/1000/xauth\0",
+            Provider::Claude,
+            &BTreeMap::new(),
+            None,
+        )
+        .unwrap();
+        assert_eq!(
+            execution.get("XDG_SESSION_TYPE").map(String::as_str),
+            Some("wayland")
+        );
+        assert!(execution.contains_key("NIRI_SOCKET"));
+        assert!(execution.contains_key("XAUTHORITY"));
+        assert_eq!(
+            durable,
+            BTreeMap::from([("HOME".to_owned(), "/h".to_owned())])
+        );
+    }
+
+    #[cfg(feature = "host")]
+    #[test]
     fn a_parent_session_is_neither_recorded_nor_carried_into_a_native_conversation() {
         for provider in Provider::ALL {
             for name in [
@@ -2247,6 +2299,20 @@ mod tests {
         assert!(!unset.contains_key("ANTHROPIC_API_KEY"));
         assert!(!unset.contains_key("ANTHROPIC_BASE_URL"));
         assert!(!unset.contains_key("SSL_CERT_DIR"));
+        let retired = BTreeMap::from([(
+            crate::agent_execution::AUTHORITY_ENV.into(),
+            "retired-chat-authority".into(),
+        )]);
+        let (durable, execution) = native_environment_parts(
+            b"HOME=/source\0CAGENTS_AGENT_AUTHORITY=terminal-authority\0ANTHROPIC_API_KEY=explicit-key\0",
+            Provider::Claude,
+            &explicit,
+            Some(&retired),
+        )
+        .unwrap();
+        assert!(!durable.contains_key(crate::agent_execution::AUTHORITY_ENV));
+        assert!(!execution.contains_key(crate::agent_execution::AUTHORITY_ENV));
+        assert_eq!(execution["ANTHROPIC_API_KEY"], "explicit-key");
         let new_secret = preserved_native_environment(
             b"HOME=/source\0ANTHROPIC_API_KEY=new-shell-secret\0",
             Provider::Claude,
@@ -3469,6 +3535,8 @@ mod tests {
             ("claude", vec!["--resume", "search term"]),
             ("codex", vec!["--unknown", "resume", id]),
             ("agy", vec!["--conversation", id]),
+            ("agy", vec!["--resume", id]),
+            ("agy", vec!["-r", id]),
         ] {
             assert!(
                 names_conversation(&launch(program, &arguments)),

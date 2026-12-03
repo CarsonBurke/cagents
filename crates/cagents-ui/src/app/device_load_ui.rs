@@ -5,6 +5,7 @@
 //! moves, so a steady device redraws nothing.
 use super::*;
 use crate::device_stats::{CRITICAL_PERCENT, DeviceStats, WARNING_PERCENT};
+use crate::interaction::{RichTip, TipRow};
 use cosmic::iced::futures::SinkExt;
 
 /// What the window knows of its device's load.
@@ -52,11 +53,11 @@ impl Gauge {
         }
     }
 
+    /// The figure beside the ring, in ordinary ink: the ring's tone already
+    /// says a reading is high.
     fn text_class(&self) -> cosmic::theme::Text {
         match self.level() {
-            Level::Critical => cosmic::theme::Text::Custom(design::destructive_text),
-            Level::Warning => cosmic::theme::Text::Custom(design::warning_text),
-            Level::Normal => cosmic::theme::Text::Default,
+            Level::Critical | Level::Warning | Level::Normal => cosmic::theme::Text::Default,
             Level::Unknown => cosmic::theme::Text::Custom(design::muted_text),
         }
     }
@@ -100,44 +101,47 @@ fn size(bytes: u64) -> String {
     }
 }
 
-/// The hover text: what each figure measures, in full.
-pub(super) fn detail(load: &DeviceLoad, device: &str) -> String {
-    let device = match device {
-        "This device" => "this computer",
-        device => device,
+/// The hover text: what each figure measures, in full, under the device's
+/// name.
+pub(super) fn detail(load: &DeviceLoad, device: &str) -> RichTip<'static> {
+    let (title, device) = match device {
+        "This device" => ("This computer".to_owned(), "this computer"),
+        device => (device.to_owned(), device),
     };
     let stats = match load {
-        DeviceLoad::Waiting => return format!("Reading {device}'s load…"),
-        DeviceLoad::Unavailable(reason) => return reason.clone(),
+        DeviceLoad::Waiting => return RichTip::new(format!("Reading {device}'s load…")),
+        DeviceLoad::Unavailable(reason) => return RichTip::new(reason.clone()),
         DeviceLoad::Live(stats) => stats,
     };
-    let mut lines = Vec::with_capacity(4);
-    lines.push(match stats.cpu {
-        Some(cpu) => format!(
-            "CPU {}% · {} core{} · load average {:.1}",
-            cpu.percent,
-            cpu.cores,
-            if cpu.cores == 1 { "" } else { "s" },
-            f64::from(cpu.load_centi) / 100.0
-        ),
-        None => "CPU: measuring…".to_owned(),
-    });
-    lines.push(match stats.memory {
-        Some(memory) => {
-            let mut line = format!("Memory {} of {}", size(memory.used), size(memory.total));
-            if memory.swap_total > 0 {
-                line.push_str(&format!(" · swap {}", size(memory.swap_used)));
-            }
-            line
-        }
-        None => "Memory: unavailable".to_owned(),
-    });
-    lines.push(match stats.disk {
-        Some(disk) => format!("Home disk {} of {}", size(disk.used), size(disk.total)),
-        None => "Home disk: unavailable".to_owned(),
-    });
-    lines.push(format!("On {device}"));
-    lines.join("\n")
+    let missing = |label: &'static str, why: &'static str| TipRow::new(label, why).secondary();
+    RichTip::new(title).rows([
+        match stats.cpu {
+            Some(cpu) => TipRow::new("CPU", format!("{}%", cpu.percent)).detail(format!(
+                "{} core{} · load average {:.1}",
+                cpu.cores,
+                if cpu.cores == 1 { "" } else { "s" },
+                f64::from(cpu.load_centi) / 100.0
+            )),
+            None => missing("CPU", "measuring…"),
+        },
+        match stats.memory {
+            Some(memory) => TipRow::new(
+                "Memory",
+                format!("{} of {}", size(memory.used), size(memory.total)),
+            )
+            .detail_maybe(
+                (memory.swap_total > 0).then(|| format!("swap {}", size(memory.swap_used))),
+            ),
+            None => missing("Memory", "unavailable"),
+        },
+        match stats.disk {
+            Some(disk) => TipRow::new(
+                "Home disk",
+                format!("{} of {}", size(disk.used), size(disk.total)),
+            ),
+            None => missing("Home disk", "unavailable"),
+        },
+    ])
 }
 
 impl Cagents {
@@ -202,7 +206,7 @@ impl Cagents {
                         .align_y(Alignment::Center),
                 )
                 .padding(Padding::from([0.0, space::S])),
-                detail.clone(),
+                detail.plain(),
             ),
             detail,
         )
@@ -387,6 +391,16 @@ mod tests {
     }
 
     #[test]
+    fn a_device_reading_updates_the_bar_without_projecting_the_workspace() {
+        let mut app = crate::app::tests::context_inspector_test_app(false);
+        let before = crate::app::terminal_output_tests::projections();
+        let load = reading(35, 40, 25);
+        drop(app.update(Message::DeviceLoad(load.clone())));
+        assert_eq!(app.device_ui.load, load);
+        assert_eq!(crate::app::terminal_output_tests::projections(), before);
+    }
+
+    #[test]
     fn an_unknown_device_shows_no_figures() {
         for load in [DeviceLoad::Waiting, DeviceLoad::Unavailable("x".into())] {
             assert!(
@@ -399,7 +413,8 @@ mod tests {
             detail(
                 &DeviceLoad::Unavailable("fw16 isn't reporting".into()),
                 "fw16"
-            ),
+            )
+            .plain(),
             "fw16 isn't reporting"
         );
     }
@@ -420,12 +435,12 @@ mod tests {
             total: 1_982_200_000_000,
         });
         assert_eq!(
-            detail(&DeviceLoad::Live(stats), "This device"),
-            "CPU 12% · 16 cores · load average 1.9\nMemory 9.3 GB of 16.0 GB · swap 0.4 GB\n\
-             Home disk 238 GB of 1.98 TB\nOn this computer"
+            detail(&DeviceLoad::Live(stats), "This device").plain(),
+            "This computer\nCPU: 12%, 16 cores · load average 1.9\n\
+             Memory: 9.3 GB of 16.0 GB, swap 0.4 GB\nHome disk: 238 GB of 1.98 TB"
         );
         assert_eq!(
-            detail(&DeviceLoad::Waiting, "This device"),
+            detail(&DeviceLoad::Waiting, "This device").plain(),
             "Reading this computer's load…"
         );
     }

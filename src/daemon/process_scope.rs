@@ -1,15 +1,10 @@
 //! Give a process owner and its future descendants their own OOM selection unit.
-//! Holders enroll before spawning their provider/PTY root. Direct providers
-//! enroll before receiving their first prompt.
+//! On Linux, a verified user manager and unified cgroups let hosted launches
+//! require session scope membership before the payload execs. The scope gives
+//! detached descendants a hosted identity and an OOM selection boundary.
 //!
-//! The unit is optional isolation, never process ownership: every entry point
-//! leaves the existing launch in place when the system offers no such unit.
-//! On Linux the OS user manager gives one, a systemd scope. macOS has none: it
-//! has no systemd-oomd and its memory killer (jetsam) ends whole processes, so
-//! there is no cgroup to choose between a provider and its commands. There
-//! every enrollment answers that no scope exists, a provider and its commands
-//! share whatever a memory kill does to them, and no command is reported as
-//! stopped for memory.
+//! Where these facilities are unavailable, hosts retain their existing launch
+//! behavior. macOS has no cgroups and its memory killer ends whole processes.
 
 #[cfg(target_os = "linux")]
 mod linux;
@@ -21,20 +16,21 @@ mod unsupported;
 use unsupported as backend;
 
 pub use backend::collect_empty_scopes;
+#[cfg(any(test, feature = "test-support"))]
+#[doc(hidden)]
+pub use backend::test_support;
 #[cfg(target_os = "linux")]
-pub(crate) use backend::in_session_scope;
-#[cfg(test)]
-pub(crate) use backend::tests;
-pub(crate) use backend::{
-    ProviderScope, enroll_current_process, enroll_dividing_holder, enroll_provider,
-    warn_if_bootstrap_shared, warn_if_shared,
+pub use backend::{HostedScope, confirm_session_scope, in_session_scope};
+pub use backend::{
+    ProviderScope, enroll_current_process, enroll_dividing_holder, enroll_hosted_holder,
+    warn_if_shared,
 };
 
 /// What ended processes in a cgroup because memory ran out.
 // Only a Linux scope reports one; elsewhere callers still read the type.
 #[cfg_attr(target_os = "macos", allow(dead_code))]
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub(crate) enum Killer {
+#[derive(Debug, Clone, Copy, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+pub enum Killer {
     /// systemd-oomd, because the system's memory, swap or memory pressure
     /// passed its limits.
     Oomd,
@@ -44,9 +40,17 @@ pub(crate) enum Killer {
 
 /// A command that memory exhaustion stopped while its provider kept running.
 #[cfg_attr(target_os = "macos", allow(dead_code))]
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub(crate) struct CommandStop {
-    pub(crate) killer: Killer,
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+pub struct CommandStop {
+    pub killer: Killer,
     /// Processes ended, when the killer reports it.
-    pub(crate) processes: Option<u64>,
+    pub processes: Option<u64>,
+}
+
+/// Where the command sweeper reports each memory stop.
+pub enum CommandStopReporter {
+    /// Keep reports in this process and optionally wake its chat runtime.
+    Local(Option<std::os::unix::net::UnixStream>),
+    /// Give a separately owned chat the report without a control exchange.
+    Holder(std::os::unix::net::UnixDatagram),
 }

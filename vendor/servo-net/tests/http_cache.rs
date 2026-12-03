@@ -2,7 +2,7 @@
  * License, v. 2.0. If a copy of the MPL was not distributed with this
  * file, You can obtain one at https://mozilla.org/MPL/2.0/. */
 
-use http::header::{CONTENT_LENGTH, CONTENT_RANGE, EXPIRES, HeaderValue, RANGE};
+use http::header::{CONTENT_LENGTH, CONTENT_RANGE, COOKIE, EXPIRES, HeaderValue, RANGE};
 use http::{HeaderMap, StatusCode};
 use net::http_cache::{CacheKey, HttpCache, refresh};
 use net_traits::request::{Referrer, RequestBuilder};
@@ -56,6 +56,33 @@ async fn test_refreshing_resource_sets_done_chan_the_appropriate_value() {
             ResponseBody::Empty | ResponseBody::Done(_) => assert!(done_chan.is_none()),
         }
     }
+}
+
+#[tokio::test]
+async fn a_cached_response_requires_the_original_cookies() {
+    let url = ServoUrl::parse("https://example.test/").unwrap();
+    let request = RequestBuilder::new(None, url.clone(), Referrer::NoReferrer).build();
+    let mut signed_in = request.clone();
+    signed_in
+        .headers
+        .insert(COOKIE, HeaderValue::from_static("session=fixture"));
+
+    let timing = ResourceFetchTiming::new(ResourceTimingType::Navigation);
+    let mut response = Response::new(url, timing);
+    response.headers.insert(EXPIRES, HeaderValue::from_static("0"));
+    *response.body.lock() = ResponseBody::Done(b"fixture".to_vec());
+    let cache = HttpCache::default();
+    cache.store(&signed_in, &response).await;
+
+    let mut done_chan = None;
+    assert!(cache.construct_response(&request, &mut done_chan).await.is_none());
+    assert!(cache.construct_response(&signed_in, &mut done_chan).await.is_some());
+
+    response.status = StatusCode::NOT_MODIFIED.into();
+    let mut resources = cache.get_or_guard(CacheKey::new(&request)).await;
+    let resources = resources.try_as_mut().unwrap();
+    assert!(refresh(&request, response.clone(), &mut done_chan, resources).is_none());
+    assert!(refresh(&signed_in, response, &mut done_chan, resources).is_some());
 }
 
 #[tokio::test]

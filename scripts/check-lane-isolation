@@ -21,20 +21,40 @@ from pathlib import Path
 ROOT = Path(__file__).resolve().parents[1]
 
 # The packages each lane must never resolve, with what they stand for.
-GHOSTTY = {"libghostty-vt": "Ghostty"}
+GHOSTTY = {"ghostty-vt-sys": "Ghostty"}
 SERVO = {"servo": "Servo"}
 UI = {"libcosmic": "libcosmic"}
 SQLITE = {"rusqlite": "SQLite"}
 APPLICATION = {"cagents-ui": "the application"}
-DAEMON = {"cagents-host": "the daemon"}
+ACCOUNTS = {"cagents-ui-accounts": "the UI accounts owner"}
+RENDERERS = {"iced": "Iced", "iced_renderer": "Iced's renderer",
+             "iced_wgpu": "Iced's WGPU renderer", "iced_tiny_skia": "Iced's software renderer",
+             "wgpu": "WGPU"}
+TRANSCRIPT = {"cagents-ui-transcript": "the transcript"}
+DAEMON = {"cagents-host": "the daemon", "cagents-chat-host": "the daemon's native chat",
+          "cagents-terminal-host": "the daemon's terminal worker"}
+CLI = {"cagents-cli": "CLI execution"}
+GIT_WATCH = {"cagents-git-watch": "the repository watcher"}
+WINDOW_STORE = {"cagents-window-store": "the window database"}
+# Chromium's runtime links only into the CEF browser host; the application
+# talks to that host over a socket through the same crate without it.
+CEF = {"cef-dll-sys": "CEF"}
 FORBIDDEN = {
-    "cli": {**UI, **GHOSTTY, **SQLITE, **SERVO, **DAEMON},
-    "host": {**UI, **SERVO},
-    "ui": {**GHOSTTY, **SERVO, **DAEMON},
-    "browser": {**GHOSTTY, **DAEMON},
+    "cli": {**ACCOUNTS, **UI, **GHOSTTY, **SQLITE, **SERVO, **CEF, **DAEMON, **GIT_WATCH, **WINDOW_STORE},
+    "host": {**ACCOUNTS, **UI, **SERVO, **CEF, **CLI},
+    "ui": {**GHOSTTY, **SERVO, **CEF, **DAEMON, **CLI},
+    "browser": {**GHOSTTY, **CEF, **DAEMON, **CLI},
     # ceditor builds on the UI kit, never on the application above it.
-    "editor": {**GHOSTTY, **SERVO, **APPLICATION, **DAEMON},
-    "dictate": {**UI, **GHOSTTY, **SERVO, **DAEMON},
+    "editor": {**GHOSTTY, **SERVO, **CEF, **APPLICATION, **DAEMON, **CLI, **GIT_WATCH},
+    "accounts": {**GHOSTTY, **SERVO, **CEF, **UI, **RENDERERS, **APPLICATION, **TRANSCRIPT,
+                 **DAEMON, **CLI, **GIT_WATCH, "cagents-ui-kit": "the UI kit",
+                 "cagents-ui-composer": "the UI composer", "cagents-ui-settings": "UI settings"},
+    "composer": {**GHOSTTY, **SERVO, **CEF, **APPLICATION, **TRANSCRIPT, **DAEMON, **CLI, **GIT_WATCH},
+    "settings": {**GHOSTTY, **SERVO, **CEF, **APPLICATION, **DAEMON, **CLI, **GIT_WATCH, **WINDOW_STORE},
+    # The transcript's leaves build and test beneath the application.
+    "transcript": {**GHOSTTY, **SERVO, **CEF, **APPLICATION, **DAEMON, **CLI, **GIT_WATCH, **WINDOW_STORE},
+    "dictate": {**UI, **GHOSTTY, **SERVO, **CEF, **DAEMON, **CLI, **GIT_WATCH, **WINDOW_STORE},
+    "cef": {**UI, **GHOSTTY, **SERVO, **APPLICATION, **DAEMON, **CLI, **GIT_WATCH, **WINDOW_STORE},
 }
 
 

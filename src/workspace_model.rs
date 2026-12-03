@@ -11,6 +11,7 @@
 
 pub mod delta;
 pub mod metadata;
+pub mod removal;
 pub mod views;
 
 use std::path::{Path, PathBuf};
@@ -91,8 +92,8 @@ pub struct ModelChannel {
     /// `None` is the project's main checkout, which is what every channel
     /// created before channels had a checkout works in.
     ///
-    /// Fixed when the channel is created, and checked then to be a worktree of
-    /// [`Self::repository`] (see [`ModelEdit::canonicalized`]).
+    /// Fixed when the channel is created. If present on disk, it must be a
+    /// worktree of [`Self::repository`]. A recorded path can outlive its worktree.
     #[serde(default)]
     pub checkout: Option<PathBuf>,
 }
@@ -173,12 +174,18 @@ pub struct PaneMove {
     pub created: bool,
     /// The model sequence that includes the move.
     pub sequence: u64,
+    /// The request inserted a pane for a previously unshown chat.
+    #[serde(
+        default,
+        skip_serializing_if = "crate::terminal_ipc::before_resumed_pane_moves"
+    )]
+    pub opened: bool,
 }
 
 mod conversation_titles;
 #[cfg(feature = "host")]
 pub use conversation_titles::image_placeholder_prompt;
-pub use conversation_titles::{channel_title, channel_title_from_prompt};
+pub use conversation_titles::{channel_title, channel_title_from_prompt, first_title_line};
 
 /// The identity of a registry that has never been created.
 ///
@@ -193,6 +200,10 @@ pub const NO_REGISTRY: Uuid = Uuid::nil();
 /// for the model. Clients compare it to tell a daemon without a registry from
 /// one whose registry failed a single read.
 pub const REGISTRY_UNAVAILABLE: &str = "the shared workspace model store is unavailable";
+pub const WORKSPACE_WRITER_UNAVAILABLE: &str = "The workspace model writer is unavailable";
+/// An observer can repeat its rejected watch on this connection for a read-only snapshot.
+pub const REOPENING_WATCH_AVAILABLE: &str =
+    "The replacement is reopening the shared workspace and can serve a read-only observation";
 
 /// Stable identities in a project's manually arranged navigation list.
 #[derive(Clone, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]
@@ -374,6 +385,32 @@ pub struct WorkspaceModel {
         deserialize_with = "deserialize_project_order"
     )]
     pub project_order: Vec<PathBuf>,
+    /// Every browser pane an agent session opened that is still open, in the
+    /// order they opened, with who controls it: see [`crate::browser_agent`].
+    /// A pane the person opened has none. The window labels these panes and
+    /// gives each lineage its own browser profile.
+    ///
+    /// A client from before [`BROWSER_AGENTS`] is sent the model without it.
+    ///
+    /// [`BROWSER_AGENTS`]: crate::terminal_ipc::BROWSER_AGENTS
+    #[serde(
+        default,
+        skip_serializing_if = "crate::terminal_ipc::before_browser_agents",
+        deserialize_with = "deserialize_browser_agents"
+    )]
+    pub browser_agents: Vec<crate::browser_agent::BrowserAgent>,
+}
+
+fn deserialize_browser_agents<'de, D>(
+    deserializer: D,
+) -> Result<Vec<crate::browser_agent::BrowserAgent>, D::Error>
+where
+    D: serde::Deserializer<'de>,
+{
+    if crate::terminal_ipc::decoding_before(crate::terminal_ipc::BROWSER_AGENTS) {
+        return Ok(Vec::new());
+    }
+    Vec::deserialize(deserializer)
 }
 
 fn deserialize_project_order<'de, D>(deserializer: D) -> Result<Vec<PathBuf>, D::Error>
@@ -400,10 +437,48 @@ pub fn project_rank<'a>(order: &[PathBuf], repository: &'a Path) -> (usize, &'a 
 }
 
 impl WorkspaceModel {
+    /// A trusted shared projection can hand an unsent draft to the exact
+    /// successor committed for this card. Descriptor similarity by itself
+    /// cannot establish that custody.
+    pub fn chat_pane_keeps_draft(
+        &self,
+        pane: crate::model::CardId,
+        previous: &crate::chat::Session,
+        current: &crate::chat::Session,
+    ) -> bool {
+        previous.id != current.id
+            && previous.launch.provider == current.launch.provider
+            && previous.launch.recipe.working_directory == current.launch.recipe.working_directory
+            && previous
+                .launch
+                .session_id
+                .as_ref()
+                .filter(|thread| !thread.is_empty())
+                .is_none_or(|thread| Some(thread) == current.launch.session_id.as_ref())
+            && self.views.iter().any(|view| {
+                view.chat_pane_successions
+                    .contains(&views::ChatPaneSuccession {
+                        pane,
+                        previous: previous.id,
+                        current: current.id,
+                    })
+            })
+    }
+
     pub fn project(&self, repository: &Path) -> Option<&ModelProject> {
         self.projects
             .iter()
             .find(|project| project.repository == repository)
+    }
+
+    /// Channel membership for a stored key, using the same spelling as the registry.
+    pub fn project_channels<'a>(
+        &'a self,
+        repository: &'a Path,
+    ) -> impl Iterator<Item = &'a ModelChannel> {
+        self.channels
+            .iter()
+            .filter(move |channel| channel.repository.as_os_str() == repository.as_os_str())
     }
 
     /// The projects in the order every window lists them.
@@ -678,7 +753,8 @@ pub enum ModelEdit {
         expected_view_revision: u64,
     },
     /// [`ModelEdit::CloseProject`], applied only while the project's channels
-    /// are exactly `channels`: the ones the caller showed the user and had
+    /// are exactly `channels` under the given stored repository key: the ones
+    /// the caller showed the user and had
     /// confirmed. A channel created in, moved into or removed from the project
     /// since then refuses the whole close, so nothing is deleted that the user
     /// was not told about. Once it commits it is that close, and every other
@@ -745,13 +821,12 @@ impl ModelEdit {
             Self::CloseProject { repository } => Self::CloseProject {
                 repository: canonical_repository(&repository)?,
             },
-            Self::CloseConfirmedProject {
-                repository,
-                channels,
-            } => Self::CloseConfirmedProject {
-                repository: canonical_repository(&repository)?,
-                channels,
-            },
+            Self::CloseConfirmedProject { ref repository, .. } => {
+                // The confirmation is for this exact registry key. An old
+                // missing path can now resolve to another registered project.
+                require_absolute_repository(repository)?;
+                self
+            }
             Self::ReorderProjects {
                 source,
                 before,
@@ -775,7 +850,7 @@ impl ModelEdit {
             } => {
                 let repository = canonical_repository(&repository)?;
                 let checkout = match checkout {
-                    Some(checkout) => canonical_checkout(&repository, &checkout)?,
+                    Some(checkout) => canonical_channel_checkout(&repository, &checkout)?,
                     None => None,
                 };
                 Self::CreateChannel {
@@ -859,12 +934,7 @@ fn canonical_repositories(paths: Vec<PathBuf>) -> Result<Vec<PathBuf>, String> {
 /// directory has nothing to do with the client's, so resolving one against the
 /// other would invent a project somewhere nobody asked for.
 pub fn canonical_repository(path: &Path) -> Result<PathBuf, String> {
-    if !path.is_absolute() {
-        return Err(format!(
-            "a repository key must be absolute, but `{}` is relative",
-            path.display()
-        ));
-    }
+    require_absolute_repository(path)?;
     // A checkout that has been removed from disk cannot be resolved at all, and
     // still has to be closable and listable, so its own absolute path stands in
     // for itself rather than failing the edit that retires it.
@@ -872,6 +942,17 @@ pub fn canonical_repository(path: &Path) -> Result<PathBuf, String> {
         return Ok(path.to_path_buf());
     }
     Ok(std::fs::canonicalize(path).unwrap_or_else(|_| path.to_path_buf()))
+}
+
+fn require_absolute_repository(path: &Path) -> Result<(), String> {
+    if path.is_absolute() {
+        Ok(())
+    } else {
+        Err(format!(
+            "a repository key must be absolute, but `{}` is relative",
+            path.display()
+        ))
+    }
 }
 
 /// Resolves a channel's checkout against its canonical repository key: `None`
@@ -887,6 +968,23 @@ pub fn canonical_repository(path: &Path) -> Result<PathBuf, String> {
 /// writer, instead of a `git` process per edit, and it cannot accept a copied
 /// `.git` file or a worktree of another repository.
 pub fn canonical_checkout(repository: &Path, checkout: &Path) -> Result<Option<PathBuf>, String> {
+    resolve_checkout(repository, checkout, false)
+}
+
+/// Resolves a channel's checkout, retaining an absent path for a channel
+/// whose worktree was removed. An existing checkout must belong to the project.
+pub fn canonical_channel_checkout(
+    repository: &Path,
+    checkout: &Path,
+) -> Result<Option<PathBuf>, String> {
+    resolve_checkout(repository, checkout, true)
+}
+
+fn resolve_checkout(
+    repository: &Path,
+    checkout: &Path,
+    retain_missing: bool,
+) -> Result<Option<PathBuf>, String> {
     if !checkout.is_absolute() {
         return Err(format!(
             "a channel's checkout must be absolute, but `{}` is relative",
@@ -896,14 +994,30 @@ pub fn canonical_checkout(repository: &Path, checkout: &Path) -> Result<Option<P
     // As with the repository key, a remote device's daemon checks its own
     // files when the edit reaches it.
     if crate::device::is_remote() {
-        return Ok((checkout != repository).then(|| checkout.to_path_buf()));
+        return Ok((checkout != repository
+            && !(retain_missing && main_checkout_location(repository, checkout)))
+        .then(|| checkout.to_path_buf()));
     }
-    let checkout = std::fs::canonicalize(checkout).map_err(|error| {
-        format!(
-            "the checkout `{}` cannot be used for a channel: {error}",
-            checkout.display()
-        )
-    })?;
+    let checkout = match std::fs::canonicalize(checkout) {
+        Ok(path) => path,
+        Err(error)
+            if retain_missing
+                && matches!(
+                    error.kind(),
+                    std::io::ErrorKind::NotFound | std::io::ErrorKind::NotADirectory
+                ) =>
+        {
+            return Ok(
+                (!main_checkout_location(repository, checkout)).then(|| checkout.to_path_buf())
+            );
+        }
+        Err(error) => {
+            return Err(format!(
+                "the checkout `{}` cannot be used for a channel: {error}",
+                checkout.display()
+            ));
+        }
+    };
     let dot_git = checkout.join(".git");
     // A folder project is its own checkout, and a Git project's main checkout
     // holds the common directory itself or, as a submodule or a checkout made
@@ -937,6 +1051,13 @@ pub fn canonical_checkout(repository: &Path, checkout: &Path) -> Result<Option<P
     }
 }
 
+/// The main checkout of an ordinary Git project or folder, even when absent.
+pub fn main_checkout_location(repository: &Path, checkout: &Path) -> bool {
+    checkout == repository
+        || (repository.file_name().is_some_and(|name| name == ".git")
+            && repository.parent() == Some(checkout))
+}
+
 /// The branch checked out at `checkout`, a checkout of `repository` (its common
 /// Git directory), read from Git's own files. A worktree removed from disk
 /// keeps its administrative directory until `git worktree prune`, so its branch
@@ -951,22 +1072,29 @@ pub fn checkout_branch(repository: &Path, checkout: &Path) -> Option<String> {
     } else {
         gitdir_line(&dot_git)
     }
-    .or_else(|| {
-        // The checkout is gone: find the administrative directory whose
-        // `gitdir` still names it.
-        std::fs::read_dir(repository.join("worktrees"))
-            .ok()?
-            .filter_map(Result::ok)
-            .map(|entry| entry.path())
-            .find(|administrative| {
-                gitdir_line(&administrative.join("gitdir")).is_some_and(|named| named == dot_git)
-            })
-    })?;
+    .or_else(|| registered_linked_worktree(repository, checkout))?;
     let head = std::fs::read_to_string(administrative.join("HEAD")).ok()?;
     head.trim_end()
         .strip_prefix("ref: refs/heads/")
         .filter(|branch| !branch.is_empty())
         .map(str::to_owned)
+}
+
+/// A linked checkout can be absent while Git still holds its administrative
+/// directory. The back pointer identifies its exact location until Git prunes it.
+pub fn registered_linked_worktree(repository: &Path, checkout: &Path) -> Option<PathBuf> {
+    let marker = checkout.join(".git");
+    std::fs::read_dir(repository.join("worktrees"))
+        .ok()?
+        .filter_map(Result::ok)
+        .map(|entry| entry.path())
+        .find(|administrative| {
+            gitdir_line(&administrative.join("gitdir")).is_some_and(|named| {
+                named == marker
+                    || crate::project_location::canonicalize_with_missing_tail(&named)
+                        .is_ok_and(|path| path == marker)
+            })
+        })
 }
 
 /// The path a small Git pointer file names: a checkout's `.git` file
@@ -1004,13 +1132,8 @@ fn gitdir_line(file: &Path) -> Option<PathBuf> {
 /// the name, so a window opening the same repository replaces a CLI-supplied
 /// name with the one it derived itself.
 pub fn repository_display_name(repository: &Path) -> String {
-    let component = repository.file_name();
-    let checkout = if component.is_some_and(|name| name == ".git") {
-        repository.parent().and_then(Path::file_name)
-    } else {
-        component
-    };
-    checkout
+    primary_checkout(repository)
+        .file_name()
         .map(|name| name.to_string_lossy().into_owned())
         .unwrap_or_else(|| repository.display().to_string())
 }
@@ -1020,7 +1143,10 @@ pub fn repository_display_name(repository: &Path) -> String {
 /// `.git`, and otherwise the key itself, which is a folder project's own
 /// directory. A repository whose Git directory is elsewhere, such as a
 /// submodule's, is named by that directory, since only Git can say where its
-/// checkout is.
+/// checkout is. A bare repository has no checkout, so its key is the folder.
+///
+/// This is how a project is shown wherever a person reads its location; the
+/// key itself is identity, not a label.
 pub fn primary_checkout(repository: &Path) -> &Path {
     match repository.parent() {
         Some(parent) if repository.file_name().is_some_and(|name| name == ".git") => parent,
@@ -1082,6 +1208,27 @@ impl CheckoutFixture {
 mod tests {
     use super::*;
     use crate::model::ChannelTitleSource;
+
+    #[test]
+    fn creating_a_channel_keeps_a_removed_checkout_without_admitting_it_for_execution() {
+        let fixture = CheckoutFixture::new();
+        let edit = ModelEdit::CreateChannel {
+            id: ChannelId::new(),
+            repository: fixture.repository.clone(),
+            title: "feature".into(),
+            title_source: ChannelTitleSource::Manual,
+            checkout: Some(fixture.linked.clone()),
+        };
+        std::fs::remove_dir_all(&fixture.linked).unwrap();
+        assert!(canonical_checkout(&fixture.repository, &fixture.linked).is_err());
+        assert_eq!(edit.clone().canonicalized().unwrap(), edit);
+
+        std::fs::create_dir(&fixture.linked).unwrap();
+        assert!(
+            edit.canonicalized().is_err(),
+            "an unrelated directory is never a checkout"
+        );
+    }
 
     /// A channel's checkout is its repository's main checkout (`None`) or one
     /// of its linked worktrees, whatever spelling names it; anything else is
@@ -1349,9 +1496,10 @@ mod tests {
         let unarranged = postcard::to_allocvec(&model).unwrap();
         model.project_order = paths(&["a"]);
         let sent = encoding_for(PROJECT_ORDER - 1, || postcard::to_allocvec(&model)).unwrap();
+        // The empty project order and agent browser panes take a byte each.
         assert_eq!(
             sent.as_slice(),
-            &unarranged[..unarranged.len() - 1],
+            &unarranged[..unarranged.len() - 2],
             "the older layout ends where the project order would begin"
         );
         let sentinel = 42u8;
@@ -1365,6 +1513,7 @@ mod tests {
             older,
             WorkspaceModel {
                 project_order: Vec::new(),
+                browser_agents: Vec::new(),
                 ..model.clone()
             }
         );
@@ -1388,6 +1537,71 @@ mod tests {
             assert!(bytes[0] >= 16, "appended after every earlier edit");
             assert_eq!(postcard::from_bytes::<ModelEdit>(&bytes).unwrap(), edit);
         }
+    }
+
+    #[test]
+    fn an_older_client_is_sent_the_model_and_edges_without_agent_browser_panes() {
+        use crate::{
+            browser_agent::{BrowserAgent, BrowserControl},
+            terminal_ipc::{BROWSER_AGENTS, decoding_from, encoding_for},
+        };
+        let mut model = WorkspaceModel {
+            identity: Uuid::new_v4(),
+            sequence: 4,
+            project_order: paths(&["a"]),
+            ..WorkspaceModel::default()
+        };
+        let without = postcard::to_allocvec(&model).unwrap();
+        model.browser_agents = vec![BrowserAgent {
+            browser: crate::model::BrowserId::new(),
+            lineage: crate::agent_execution::Lineage(crate::model::TerminalId::new()),
+            name: "scout".into(),
+            control: BrowserControl::Person,
+        }];
+        let sent = encoding_for(BROWSER_AGENTS - 1, || postcard::to_allocvec(&model)).unwrap();
+        assert_eq!(
+            sent.as_slice(),
+            &without[..without.len() - 1],
+            "the older layout ends where the agent browser panes would begin"
+        );
+        let sentinel = 42u8;
+        let framed = encoding_for(BROWSER_AGENTS - 1, || {
+            postcard::to_allocvec(&(&model, sentinel))
+        })
+        .unwrap();
+        let (older, trailing): (WorkspaceModel, u8) =
+            decoding_from(BROWSER_AGENTS - 1, || postcard::from_bytes(&framed)).unwrap();
+        assert_eq!(
+            older,
+            WorkspaceModel {
+                browser_agents: Vec::new(),
+                ..model.clone()
+            }
+        );
+        assert_eq!(trailing, sentinel);
+        let bytes = postcard::to_allocvec(&model).unwrap();
+        assert_eq!(
+            postcard::from_bytes::<WorkspaceModel>(&bytes).unwrap(),
+            model
+        );
+
+        let effects = delta::EditEffects {
+            browser_agents: Some(model.browser_agents.clone()),
+            ..delta::EditEffects::default()
+        };
+        assert!(!effects.is_empty());
+        let plain = postcard::to_allocvec(&delta::EditEffects::default()).unwrap();
+        let sent = encoding_for(BROWSER_AGENTS - 1, || postcard::to_allocvec(&effects)).unwrap();
+        assert_eq!(
+            sent.as_slice(),
+            &plain[..plain.len() - 1],
+            "an older client's edge omits the agent browser panes"
+        );
+        let bytes = postcard::to_allocvec(&effects).unwrap();
+        assert_eq!(
+            postcard::from_bytes::<delta::EditEffects>(&bytes).unwrap(),
+            effects
+        );
     }
 
     #[test]
@@ -1651,6 +1865,10 @@ mod tests {
         );
         assert_eq!(
             channel_title_from_prompt("```rust\nlet context = 1;\n```\n- Fix history paging"),
+            Some("Fix history paging".into())
+        );
+        assert_eq!(
+            channel_title_from_prompt("**Steps:**\n1. **Fix history paging**"),
             Some("Fix history paging".into())
         );
         assert_eq!(

@@ -752,7 +752,7 @@ impl Cagents {
                     row,
                     directory: project.repository.clone(),
                     label: project.name.clone(),
-                    detail: project.repository.display().to_string(),
+                    detail: project.folder().display().to_string(),
                     blocker: self.selected_project_removal_blocker(id),
                     consent: None,
                 })

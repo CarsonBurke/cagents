@@ -69,15 +69,15 @@ runs:
         rustc --version
         cargo --version
 
-    - name: Install Zig 0.15.2
+    - name: Install Zig 0.17.1
       shell: bash
       env:
-        ZIG_SHA256: 02aa270f183da276e5b5920b1dac44a63f1a49e55050ebde3aecc9eb82f93239
-        ZIG_URL: https://ziglang.org/download/0.15.2/zig-x86_64-linux-0.15.2.tar.xz
+        ZIG_SHA256: 3581863e3cbcfd0fce0efc682ce7e9e93da96668a977791d356a26d2a7e9b17a
+        ZIG_URL: https://ziglang.org/download/0.17.1/zig-x86_64-linux-0.17.1.tar.xz
       run: |
         set -euo pipefail
-        archive="$RUNNER_TEMP/zig-0.15.2.tar.xz"
+        archive="$RUNNER_TEMP/zig-0.17.1.tar.xz"
         curl --proto '=https' --tlsv1.2 --fail --location "$ZIG_URL" --output "$archive"
         printf '%s  %s\n' "$ZIG_SHA256" "$archive" | sha256sum --check --strict
         tar -xJf "$archive" -C "$RUNNER_TEMP"
-        printf '%s\n' "$RUNNER_TEMP/zig-x86_64-linux-0.15.2" >> "$GITHUB_PATH"
+        printf '%s\n' "$RUNNER_TEMP/zig-x86_64-linux-0.17.1" >> "$GITHUB_PATH"

@@ -34,11 +34,13 @@ mod review_batches;
 mod review_refresh;
 pub mod review_requests;
 mod sidebar;
+mod work;
 pub use authored::AuthoredPullRequests;
 pub use conditional::{Revalidation, checks_settling};
 pub use review_batches::VIEWED_BATCH_SIZE;
 pub use review_refresh::ReviewRefresh;
-pub use sidebar::{SidebarProbe, SidebarValidator, append_recent_history};
+pub use sidebar::{SidebarListing, SidebarProbe, SidebarValidator, append_recent_history};
+pub use work::Reading;
 
 const PR_LIST_FIELDS: &str = "id,number,title,state,isDraft,headRefName,headRefOid,headRepository,headRepositoryOwner,baseRefName,baseRefOid,author,updatedAt,mergedAt,closedAt,url,mergeable,mergeStateStatus,reviewDecision,labels,statusCheckRollup";
 const PR_VIEW_FIELDS: &str = "id,number,title,body,state,isDraft,headRefName,headRefOid,headRepository,headRepositoryOwner,baseRefName,baseRefOid,author,createdAt,updatedAt,mergedAt,closedAt,url,mergeable,mergeStateStatus,reviewDecision,labels,additions,deletions,changedFiles,statusCheckRollup";
@@ -1386,6 +1388,8 @@ pub enum GitHubError {
         checks: Vec<PullRequestCheck>,
         process: ProcessOutput,
     },
+    #[error("Several pull requests match this checkout's branch and commit")]
+    AmbiguousBranchHead,
     #[error("{0}")]
     Inspection(String),
 }
@@ -1393,9 +1397,14 @@ pub enum GitHubError {
 impl GitHubError {
     /// What a surface reports about this failure: for a `gh` that exited
     /// non-zero, the line it wrote about why, rather than its exit status.
+    ///
+    /// One bounded line, without any credential `gh` may have quoted, since
+    /// it is shown, and kept in what the daemon sends its windows.
     pub fn reported_detail(&self) -> String {
         match self {
-            Self::Process(failure) => failure.reported_detail(),
+            Self::Process(failure) => {
+                crate::github_failure::without_credentials(&failure.reported_detail())
+            }
             other => other.to_string(),
         }
     }
@@ -1445,7 +1454,8 @@ pub enum GitHubAvailability {
     Ready {
         repository_key: GitHubRepoKey,
         pull_requests: Vec<(PullRequest, Vec<PullRequestCheck>)>,
-        refreshed_at: i64,
+        /// When and as whom they were read, when both are known.
+        read: Option<crate::work::Read>,
     },
     RateLimited {
         limit: polling::RateLimit,
@@ -2009,9 +2019,7 @@ impl<E: ProcessExecutor> GitHubService<E> {
         let mut exact = matching.iter().filter(|pr| pr.head_ref_oid == head_oid);
         let first = exact.next();
         if exact.next().is_some() {
-            return Err(GitHubError::Inspection(
-                "Several pull requests match this checkout's branch and commit".into(),
-            ));
+            return Err(GitHubError::AmbiguousBranchHead);
         }
         if let Some(first) = first {
             return Ok(Some(first.clone()));
@@ -2565,6 +2573,9 @@ impl<E: ProcessExecutor> GitHubService<E> {
             .env("NO_COLOR", "1")
             .env("GH_SPINNER_DISABLED", "1")
             .env("CAGENTS_GH_NONBLOCKING", "1")
+            // Its traces would come before the reason on stderr.
+            .env_remove("GH_DEBUG")
+            .env_remove("DEBUG")
             .env_remove("GH_FORCE_TTY")
             .env_remove("GH_REPO")
             .env_remove("GH_HOST")

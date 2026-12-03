@@ -43,6 +43,8 @@ pub enum MemberState {
     Working,
     /// Waiting for the user to allow or refuse an action.
     Approval,
+    /// Waiting for the user to review the plan it made.
+    Plan,
     /// Waiting for the user to answer a question.
     Question,
     /// Waiting on the user for something its provider does not name.
@@ -54,9 +56,10 @@ pub enum MemberState {
 }
 
 impl MemberState {
-    const ALL: [Self; 7] = [
+    const ALL: [Self; 8] = [
         Self::Working,
         Self::Approval,
+        Self::Plan,
         Self::Question,
         Self::Waiting,
         Self::Limited,
@@ -73,6 +76,7 @@ impl MemberState {
         match activity {
             ActivityState::Working => Self::Working,
             ActivityState::Approval => Self::Approval,
+            ActivityState::Plan => Self::Plan,
             ActivityState::Question => Self::Question,
             ActivityState::Waiting => Self::Waiting,
             ActivityState::Idle => Self::Idle,
@@ -83,9 +87,11 @@ impl MemberState {
     fn label(self) -> &'static str {
         match self {
             Self::Working => "working",
-            Self::Approval => "waiting for permission",
-            Self::Question => "waiting for an answer",
-            Self::Waiting => "waiting for input",
+            // As its mark's tooltip says them, inside a sentence.
+            Self::Approval => "waiting for your permission",
+            Self::Plan => "waiting for you to review a plan",
+            Self::Question => "waiting for your answer",
+            Self::Waiting => "waiting for your input",
             Self::Limited => "stopped by a usage limit",
             Self::Idle => "idle",
             Self::Running => "running",
@@ -602,6 +608,50 @@ mod tests {
     use super::*;
     use crate::agent::Provider::{Claude, Codex, Omp};
 
+    /// A row, a project's description and a mark's tooltip name a state in
+    /// the same words, so a person never reads two names for one state.
+    #[test]
+    fn every_surface_names_a_state_as_its_mark_does() {
+        use crate::agent::ActivityState;
+        use crate::sidebar::AttentionState;
+        for (member, activity, attention) in [
+            (
+                MemberState::Approval,
+                Some(ActivityState::Approval),
+                AttentionState::Approval,
+            ),
+            (
+                MemberState::Plan,
+                Some(ActivityState::Plan),
+                AttentionState::Plan,
+            ),
+            (
+                MemberState::Question,
+                Some(ActivityState::Question),
+                AttentionState::Question,
+            ),
+            (
+                MemberState::Waiting,
+                Some(ActivityState::Waiting),
+                AttentionState::Waiting,
+            ),
+            (
+                MemberState::Working,
+                Some(ActivityState::Working),
+                AttentionState::Working,
+            ),
+            (MemberState::Limited, None, AttentionState::Limited),
+        ] {
+            assert_eq!(member.label(), attention.in_sentence(), "{member:?}");
+            if let Some(activity) = activity.filter(|state| state.waits_on_user()) {
+                assert_eq!(
+                    crate::sidebar::agent_wait_name(activity),
+                    attention.in_sentence()
+                );
+            }
+        }
+    }
+
     fn members(agents: &[(Provider, MemberState)], terminals: usize) -> Members {
         let mut members = Members::default();
         for (provider, state) in agents {
@@ -829,7 +879,7 @@ mod tests {
         );
         assert_eq!(
             members(&[(Claude, MemberState::Approval)], 0).description(),
-            "Claude Code, waiting for permission"
+            "Claude Code, waiting for your permission"
         );
     }
 

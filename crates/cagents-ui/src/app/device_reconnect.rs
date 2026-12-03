@@ -156,7 +156,7 @@ fn open_here(device: &str, slot: &str) -> Result<(), String> {
         .map_err(|error| error.to_string())?;
     // Naming this computer skips the record, so it can go once the window
     // is on its way.
-    std::process::Command::new(launcher)
+    crate::descriptor_limit::companion(launcher)
         .args(["--device", "local", "ui", "--window"])
         .arg(origin.as_deref().unwrap_or(crate::instance::PRIMARY_WINDOW))
         .env_remove(crate::instance::UI_LAUNCH_HANDSHAKE_ENV)
@@ -240,7 +240,7 @@ impl cosmic::Application for Reconnect {
                 else {
                     return Task::none();
                 };
-                if matches!(need, Need::Newer(_)) || matches!(status, Some(RunStatus::Running(_))) {
+                if !need.sendable() || matches!(status, Some(RunStatus::Running(_))) {
                     return Task::none();
                 }
                 let device = self.request.device.clone();
@@ -369,7 +369,7 @@ impl cosmic::Application for Reconnect {
                 hosts_work = *need != Need::Install;
                 // Without an update to offer here, the fix is made on the
                 // device or this computer, and then tried again.
-                retry = blocked.is_some() || matches!(need, Need::Newer(_));
+                retry = blocked.is_some() || !need.sendable();
                 rows.push(design::title(self.failed_title()).into());
                 rows.push(strip(
                     device,

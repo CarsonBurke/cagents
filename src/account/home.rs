@@ -1,8 +1,8 @@
 //! The directories managed accounts keep their logins in.
 //!
 //! A managed account is a provider CLI pointed at a home cagents created for
-//! it, `<data dir>/accounts/<provider>/<key>`, through the CLI's own variable
-//! (`CLAUDE_CONFIG_DIR`, `CODEX_HOME`). The CLI owns everything inside: its
+//! it, `<data dir>/accounts/<provider>/<key>`, through the CLI's home selector
+//! (`CLAUDE_CONFIG_DIR`, `CODEX_HOME`, or Antigravity's `--gemini_dir`). The CLI owns everything inside: its
 //! login, its history, its caches. cagents creates the directory, links the
 //! reader's own instructions and extensions into it, and preserves it when
 //! a pending sign-in is abandoned. Managed account deletion is unsupported.
@@ -169,7 +169,6 @@ impl Homes {
             .join(key.hyphenated().to_string())
     }
 
-    #[cfg(any(feature = "host", test))]
     fn released_marker(&self, provider: Provider, key: Uuid) -> PathBuf {
         self.provider_directory(provider)
             .join(format!(".released-{}", key.hyphenated()))
@@ -183,23 +182,45 @@ impl Homes {
         use std::os::unix::fs::OpenOptionsExt;
 
         crate::secure_file::prepare_private_directory(&self.provider_directory(provider))?;
-        fs::OpenOptions::new()
+        let marker = self.released_marker(provider, key);
+        match fs::OpenOptions::new()
             .write(true)
-            .create(true)
-            // Not blocking keeps a FIFO by this name from stalling the daemon
-            // while it holds the account list.
-            .custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK)
+            // Never open an existing entry, even if it is a FIFO with a reader.
+            .create_new(true)
             .mode(0o600)
-            .open(self.released_marker(provider, key))?;
-        Ok(())
+            .open(&marker)
+        {
+            Ok(_) => Ok(()),
+            Err(error) if error.kind() == io::ErrorKind::AlreadyExists => {
+                if fs::symlink_metadata(&marker)?.is_file() {
+                    Ok(())
+                } else {
+                    Err(io::Error::new(
+                        io::ErrorKind::InvalidData,
+                        "expected a regular released-home marker",
+                    ))
+                }
+            }
+            Err(error) => Err(error),
+        }
     }
 
     /// Whether a regular marker beside the home records that its sign-in
     /// was given up, even if the account list was lost.
-    #[cfg(any(feature = "host", test))]
     pub fn is_released(&self, provider: Provider, key: Uuid) -> bool {
         fs::symlink_metadata(self.released_marker(provider, key))
             .is_ok_and(|metadata| metadata.is_file())
+    }
+
+    /// The list and the home marker can each establish that the sign-in
+    /// was given up. The marker survives a reset of the list.
+    pub fn sign_in_was_released(
+        &self,
+        registry: &super::registry::Registry,
+        provider: Provider,
+        key: Uuid,
+    ) -> bool {
+        registry.is_released(key) || self.is_released(provider, key)
     }
 
     /// Whether `key` names a home of `provider` that exists as this user's
@@ -220,6 +241,17 @@ impl Homes {
         key: Uuid,
     ) -> bool {
         !registry.contains_managed_home(self, provider, key) && self.is_kept(provider, key)
+    }
+
+    /// Whether a kept home may be added back to the account list.
+    pub fn is_restorable(
+        &self,
+        registry: &super::registry::Registry,
+        provider: Provider,
+        key: Uuid,
+    ) -> bool {
+        self.is_unregistered(registry, provider, key)
+            && !self.sign_in_was_released(registry, provider, key)
     }
 
     /// The managed homes `registry` does not name, oldest first, with when

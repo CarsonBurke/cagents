@@ -3,9 +3,12 @@
 use super::*;
 use crate::{
     control::{ControlClient, ControlError},
-    host::{client::serve, delivery::Outbound},
+    host::{
+        client::{older_clients::older_client, serve},
+        delivery::Outbound,
+    },
     model::{BrowserId, BrowserRestoreFidelity, BrowserSession, ChannelId},
-    terminal_ipc::{CANDIDATE_LINE_PROTOCOL, older_client},
+    terminal_ipc::CANDIDATE_LINE_PROTOCOL,
     workspace_model::{
         delta::{EditReceipt, Mirror},
         views::{Change, View},

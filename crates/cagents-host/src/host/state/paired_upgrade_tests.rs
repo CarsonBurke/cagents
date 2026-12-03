@@ -3,13 +3,13 @@ use super::*;
 use crate::{
     agent::Provider,
     chat::{Launch, NativeContinuity, Session},
+    host::fixture_test,
     model::{BootId, HostIncarnation, HostSessionId, LaunchRecipe},
     repository::{CancellationToken, CommandSpec, ProcessExecutor, SystemProcessExecutor},
     terminal_ipc::{ClientRequest, ServerResponse},
     upgrade::handoff::Store,
 };
 use std::{
-    os::unix::fs::PermissionsExt,
     path::Path,
     sync::atomic::{AtomicBool, Ordering},
 };
@@ -21,33 +21,26 @@ fn isolated() -> bool {
 }
 
 fn isolated_with_environment(environment: &[(&str, &str)]) -> bool {
+    // Failure evidence must outlive the build gate's next TMPDIR reset.
+    isolated_in(Path::new("/var/tmp"), environment)
+}
+
+fn isolated_in(parent: &Path, environment: &[(&str, &str)]) -> bool {
     const CHILD: &str = "CAGENTS_PAIRED_UPGRADE_CONTRACT";
     let exact = thread::current().name().unwrap().to_owned();
     if std::env::var(CHILD).as_deref() == Ok(exact.as_str()) {
         return false;
     }
-    let root = tempfile::Builder::new()
-        .prefix("cagents-paired-upgrade-")
-        .tempdir_in("/var/tmp")
-        .unwrap()
-        .keep();
-    for name in ["home", "run", "data", "config", "cache", "state"] {
-        fs::create_dir(root.join(name)).unwrap();
-        fs::set_permissions(root.join(name), fs::Permissions::from_mode(0o700)).unwrap();
+    let root = fixture_test::root("cagents-paired-upgrade-", parent).keep();
+    eprintln!("paired upgrade fixture evidence at {}", root.display());
+    for name in ["state", "tmp"] {
+        crate::secure_file::prepare_private_directory(&root.join(name)).unwrap();
     }
-    eprintln!(
-        "paired upgrade owning evidence retained at {}",
-        root.display()
-    );
-    let mut command = CommandSpec::new(std::env::current_exe().unwrap())
-        .args(["--exact", &exact, "--nocapture", "--test-threads=1"])
+    let command = fixture_test::exact(CommandSpec::new(std::env::current_exe().unwrap()), &exact);
+    let mut command = fixture_test::private_paths(command, &root, &root.join("run"))
         .env(CHILD, &exact)
-        .env("HOME", root.join("home"))
-        .env("XDG_RUNTIME_DIR", root.join("run"))
-        .env("XDG_DATA_HOME", root.join("data"))
-        .env("XDG_CONFIG_HOME", root.join("config"))
-        .env("XDG_CACHE_HOME", root.join("cache"))
         .env("XDG_STATE_HOME", root.join("state"))
+        .env("TMPDIR", root.join("tmp"))
         .env("PATH", "/usr/bin:/bin")
         .env_remove("CODEX_HOME")
         .env_remove("CLAUDE_CONFIG_DIR")
@@ -63,12 +56,16 @@ fn isolated_with_environment(environment: &[(&str, &str)]) -> bool {
     for (name, value) in environment {
         command = command.env(*name, *value);
     }
-    let output = SystemProcessExecutor
-        .execute(&command, &CancellationToken::new())
+    let result = SystemProcessExecutor.execute(&command, &CancellationToken::new());
+    let (stdout, stderr) = match &result {
+        Ok(output) => (&output.stdout, &output.stderr),
+        Err(failure) => (&failure.stdout, &failure.stderr),
+    };
+    fs::write(root.join("stdout.log"), stdout).unwrap();
+    fs::write(root.join("stderr.log"), stderr).unwrap();
+    let output = result
+        .and_then(|output| output.require_success(&command.program))
         .unwrap();
-    fs::write(root.join("stdout.log"), &output.stdout).unwrap();
-    fs::write(root.join("stderr.log"), &output.stderr).unwrap();
-    let output = output.require_success(&command.program).unwrap();
     let stdout = String::from_utf8_lossy(&output.stdout);
     assert!(
         stdout.lines().any(|line| line == "running 1 test")
@@ -81,7 +78,65 @@ fn isolated_with_environment(environment: &[(&str, &str)]) -> bool {
         "owning child did not execute its exact contract; evidence {}",
         root.display()
     );
+    // The passing child has stopped its paired workers and terminal owners.
+    fs::remove_dir_all(&root).unwrap_or_else(|error| {
+        panic!(
+            "could not remove paired fixture {}: {error}",
+            root.display()
+        )
+    });
     true
+}
+
+#[test]
+fn paired_upgrade_fixture_removes_passing_roots_and_preserves_failures() {
+    const OUTCOME: &str = "CAGENTS_PAIRED_UPGRADE_CLEANUP_CASE";
+    if let Ok(outcome) = std::env::var(OUTCOME) {
+        if isolated_in(&std::env::temp_dir(), &[]) {
+            return;
+        }
+        fs::write(std::env::temp_dir().join("receipt"), "fixture ran").unwrap();
+        assert_eq!(outcome, "pass", "deliberate fixture failure");
+        return;
+    }
+    let thread = thread::current();
+    let exact = thread.name().unwrap();
+    for outcome in ["pass", "fail"] {
+        let parent = tempfile::tempdir().unwrap();
+        let output = std::process::Command::new(std::env::current_exe().unwrap())
+            .args(["--exact", exact, "--nocapture"])
+            .env(OUTCOME, outcome)
+            .env("TMPDIR", parent.path())
+            .output()
+            .unwrap();
+        let roots: Vec<_> = fs::read_dir(parent.path())
+            .unwrap()
+            .map(|entry| entry.unwrap().path())
+            .collect();
+        if outcome == "pass" {
+            assert!(output.status.success(), "{output:?}");
+            assert!(
+                String::from_utf8_lossy(&output.stdout)
+                    .contains("test result: ok. 1 passed; 0 failed;"),
+                "{output:?}"
+            );
+            assert!(roots.is_empty(), "leaked passing fixture: {roots:?}");
+        } else {
+            assert!(!output.status.success(), "{output:?}");
+            let [root] = roots.as_slice() else {
+                panic!("expected a single failed fixture: {roots:?}");
+            };
+            assert_eq!(
+                fs::read_to_string(root.join("tmp/receipt")).unwrap(),
+                "fixture ran"
+            );
+            assert!(
+                fs::read_to_string(root.join("stderr.log"))
+                    .unwrap()
+                    .contains("deliberate fixture failure")
+            );
+        }
+    }
 }
 
 fn host(incarnation: &str) -> SharedHost {
@@ -192,7 +247,37 @@ fn executable(root: &Path) -> PathBuf {
     let executable = root.join("codex");
     // A real foreground native process accepts canonical provider argv and
     // waits on its PTY. The private Rust peer owns the exact shared thread.
-    fs::write(&source, "#include <unistd.h>\n#include <stdio.h>\n#include <stdlib.h>\n#include <string.h>\nint main(int argc, char **argv) { if (argc > 1 && strcmp(argv[1], \"resume\") == 0) { if (getenv(\"CODEX_API_KEY\")) return 3; puts(\"effective-recipe-ready\"); fflush(stdout); } char byte; while (read(0, &byte, 1) > 0) {} return 0; }\n").unwrap();
+    fs::write(
+        &source,
+        r#"
+#include <unistd.h>
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+#include <termios.h>
+
+int main(int argc, char **argv) {
+    if (argc > 1 && strcmp(argv[1], "resume") == 0) {
+        if (getenv("CODEX_API_KEY")) return 3;
+        puts("effective-recipe-ready");
+        fflush(stdout);
+    }
+    if (access("hold-input", F_OK) == 0) {
+        struct termios state;
+        if (tcgetattr(0, &state)) return 4;
+        cfmakeraw(&state);
+        if (tcsetattr(0, TCSANOW, &state)) return 4;
+        FILE *ready = fopen("input-ready", "w");
+        if (!ready || fclose(ready)) return 4;
+        while (access("read-gate", F_OK) != 0) usleep(10000);
+    }
+    char bytes[4096];
+    while (read(0, bytes, sizeof(bytes)) > 0) {}
+    return 0;
+}
+"#,
+    )
+    .unwrap();
     let command = CommandSpec::new("cc")
         .args([source.to_str().unwrap(), "-o", executable.to_str().unwrap()])
         .timeout(Duration::from_secs(10))
@@ -205,13 +290,30 @@ fn executable(root: &Path) -> PathBuf {
     executable
 }
 
-fn run_pair(mode: &str) {
+/// A live Codex terminal, opened as a native chat that shares its id, whose
+/// actor has confirmed the shared thread.
+struct PairedSource {
+    cwd: PathBuf,
+    peer: Peer,
+    fresh: LaunchRecipe,
+    host: SharedHost,
+    id: TerminalId,
+    terminal: crate::terminal::TerminalHandle,
+    actor: crate::chat::runtime::Handle,
+    saved: Session,
+}
+
+fn paired_source(mode: &str) -> PairedSource {
+    // The owning test process removes the shared root after this case passes.
     let root = tempfile::Builder::new()
         .prefix("paired-source-")
         .tempdir()
         .unwrap()
         .keep();
     let cwd = root.canonicalize().unwrap();
+    if mode == "settling-input" {
+        fs::write(cwd.join("hold-input"), b"").unwrap();
+    }
     let executable = executable(&cwd);
     let home = cwd.join("codex-home");
     fs::create_dir(&home).unwrap();
@@ -246,8 +348,22 @@ fn run_pair(mode: &str) {
     };
     let exact = crate::model::agent_recovery::bind_session(&fresh, ID).unwrap();
     let issued = match mode {
-        "exact" => exact.clone(),
+        "exact" | "settling-input" => exact.clone(),
         "fresh" | "fresh-chat" => fresh.clone(),
+        // The shell leaves a job behind that is no part of the agent's
+        // tree, then becomes the agent.
+        "unrelated-job" => LaunchRecipe {
+            program: "/bin/bash".into(),
+            arguments: vec![
+                "-c".into(),
+                format!(
+                    "(sleep 120 &); exec '{}' --remote 'unix://{}'",
+                    executable.display(),
+                    socket.display()
+                ),
+            ],
+            ..fresh.clone()
+        },
         "shell" | "shell-hint" => LaunchRecipe {
             program: "/bin/bash".into(),
             arguments: vec![
@@ -374,6 +490,39 @@ fn run_pair(mode: &str) {
         thread::sleep(Duration::from_millis(10));
     };
     assert_eq!(saved.launch.session_id.as_deref(), Some(ID));
+    PairedSource {
+        cwd,
+        peer,
+        fresh,
+        host: original,
+        id,
+        terminal,
+        actor,
+        saved,
+    }
+}
+
+fn run_pair(mode: &str) {
+    let PairedSource {
+        cwd,
+        peer,
+        fresh,
+        host: original,
+        id,
+        terminal,
+        actor,
+        saved,
+    } = paired_source(mode);
+    let expected_execution = saved.launch.terminal_recipe().unwrap();
+    // The review predicts this terminal restarts, as preparing finds below.
+    let impact =
+        super::update::inspect(&original, crate::update::impact::Policy::Interrupt, false).unwrap();
+    let reviewed = impact.sessions.iter().find(|session| session.id == id);
+    assert_eq!(
+        reviewed.map(|session| session.disposition),
+        Some(crate::update::impact::Disposition::Resumes),
+        "{reviewed:?}"
+    );
     let store_path = cwd.join("checkpoint");
     let capability = original
         .lock()
@@ -390,7 +539,6 @@ fn run_pair(mode: &str) {
     let mut checkpoint_source = prepared.terminals[0].source.clone();
     checkpoint_source.continuity = saved.terminal.as_ref().unwrap().continuity.clone();
     assert_eq!(checkpoint_source, **saved.terminal.as_ref().unwrap());
-    let expected_execution = saved.launch.terminal_recipe().unwrap();
     assert_eq!(prepared.terminals[0].recipe, expected_execution);
     if mode != "exact" {
         assert_ne!(prepared.terminals[0].source.launch, expected_execution);
@@ -551,10 +699,11 @@ fn run_pair(mode: &str) {
                 Store::open(&store_path)
             })
             .unwrap();
+            let prepared = Store::open(&store_path).unwrap().load().unwrap().unwrap();
+            assert!(prepared.chats[0].previous_sources.is_empty());
             finish_upgrade(&replacement).unwrap();
             assert!(current_terminal.is_completed());
             assert!(current_actor.is_completed());
-            source = resolved;
         } else {
             super::super::client::process_request(
                 &replacement,
@@ -566,12 +715,27 @@ fn run_pair(mode: &str) {
                 },
             )
             .unwrap();
-            super::super::client::process_request(
-                &replacement,
-                1,
-                ClientRequest::ShutdownTerminal { terminal_id: id },
-            )
-            .unwrap();
+            let close_deadline = Instant::now() + Duration::from_secs(5);
+            loop {
+                match super::super::client::process_request(
+                    &replacement,
+                    1,
+                    ClientRequest::ShutdownTerminal { terminal_id: id },
+                ) {
+                    Err(error)
+                        if error.retryable
+                            && error.message
+                                == "Terminal process family did not stabilize within the close inspection"
+                            && Instant::now() < close_deadline =>
+                    {
+                        thread::sleep(Duration::from_millis(10));
+                    }
+                    result => {
+                        result.unwrap();
+                        break;
+                    }
+                }
+            }
             let deadline = Instant::now() + Duration::from_secs(5);
             loop {
                 if current_terminal.is_completed()
@@ -762,6 +926,7 @@ fn run_effective_holder(failed_native: bool) {
         options: Default::default(),
         execution_environment: None,
         execution_recipe: Some(effective.clone()),
+        archived_history: None,
     };
     let refused = TerminalHandle::spawn(
         issued.clone(),
@@ -1037,4 +1202,145 @@ fn restore_missing_native_with_carried_scope(
             .unwrap();
     assert!(super::super::account_lifecycle::ensure_terminal(&restored, issued.id).is_err());
     drop(reserved);
+}
+
+/// A Codex terminal opened as a native chat is checkpointed from the chat, so
+/// a job it runs beside the agent is lost by the update. Preparing refuses
+/// that; the review has to say so before the update interrupts anything.
+#[test]
+fn a_paired_terminal_running_an_unrelated_job_blocks_the_review() {
+    if isolated() {
+        return;
+    }
+    let PairedSource {
+        cwd,
+        peer,
+        host,
+        id,
+        terminal,
+        actor,
+        ..
+    } = paired_source("unrelated-job");
+    let impact =
+        super::update::inspect(&host, crate::update::impact::Policy::Interrupt, false).unwrap();
+    let chat = impact
+        .sessions
+        .iter()
+        .find(|session| session.id == id)
+        .expect("the conversation is reviewed");
+    let prepared = prepare_preserving_upgrade(&host, impact.capability.clone(), false);
+    let refusal = prepared.expect_err("an unrelated job cannot be checkpointed");
+    assert!(
+        !impact.ready() && chat.disposition == crate::update::impact::Disposition::Blocked,
+        "the review missed what preparing refuses ({}): {chat:?}",
+        refusal.message
+    );
+    // The refusal left both owners running; closing the terminal ends both,
+    // with the job.
+    assert!(!terminal.is_completed() && !actor.is_completed());
+    host.lock()
+        .unwrap()
+        .install_model(crate::host::model::Registry::at(&cwd.join("model.sqlite3")).unwrap());
+    close_pair(&host, id, &terminal, &actor);
+    peer.finish();
+}
+
+#[test]
+fn settling_input_in_a_paired_terminal_asks_the_confirmed_update_to_retry() {
+    if isolated() {
+        return;
+    }
+    let PairedSource {
+        cwd,
+        peer,
+        host,
+        id,
+        terminal,
+        actor,
+        ..
+    } = paired_source("settling-input");
+    let confirmed =
+        super::update::inspect(&host, crate::update::impact::Policy::Interrupt, false).unwrap();
+    assert!(confirmed.ready());
+    crate::test_timing::eventually("the paired terminal to hold its input", || {
+        cwd.join("input-ready").is_file()
+    });
+    terminal
+        .paste(
+            "x".repeat(1024 * 1024),
+            crate::terminal::PasteOrigin::Clipboard,
+        )
+        .unwrap();
+    crate::test_timing::eventually("input to queue on the paired terminal", || {
+        terminal.input_settling().is_some()
+    });
+    let refusal = prepare_preserving_upgrade(&host, confirmed.capability, false)
+        .expect_err("preparation must leave unread input with its original terminal");
+    assert!(!terminal.is_completed() && !actor.is_completed());
+    fs::write(cwd.join("read-gate"), b"").unwrap();
+    crate::test_timing::eventually("the original paired terminal to read its input", || {
+        terminal.input_settling().is_none()
+    });
+    host.lock()
+        .unwrap()
+        .install_model(crate::host::model::Registry::at(&cwd.join("model.sqlite3")).unwrap());
+    close_pair(&host, id, &terminal, &actor);
+    peer.finish();
+    assert!(
+        refusal
+            .message
+            .contains("input it was sent is still pending"),
+        "{refusal:?}"
+    );
+    assert!(refusal.is_daemon_busy(), "{refusal:?}");
+}
+
+fn close_pair(
+    host: &SharedHost,
+    id: TerminalId,
+    terminal: &crate::terminal::TerminalHandle,
+    actor: &crate::chat::runtime::Handle,
+) {
+    super::super::client::process_request(
+        host,
+        1,
+        ClientRequest::Attach {
+            terminal_id: id,
+            after_generation: 0,
+            after_event_sequence: 0,
+        },
+    )
+    .unwrap();
+    let deadline = Instant::now() + Duration::from_secs(5);
+    loop {
+        match super::super::client::process_request(
+            host,
+            1,
+            ClientRequest::ShutdownTerminal { terminal_id: id },
+        ) {
+            Err(error)
+                if error.retryable
+                    && error.message
+                        == "Terminal process family did not stabilize within the close inspection"
+                    && Instant::now() < deadline =>
+            {
+                thread::sleep(Duration::from_millis(10));
+            }
+            result => {
+                result.unwrap();
+                break;
+            }
+        }
+    }
+    let deadline = Instant::now() + Duration::from_secs(5);
+    while !(terminal.is_completed()
+        && actor.is_completed()
+        && !host.lock().unwrap().terminals.contains_key(&id))
+    {
+        assert!(
+            Instant::now() < deadline,
+            "paired terminal close did not retire both workers and the terminal record"
+        );
+        thread::sleep(Duration::from_millis(10));
+    }
 }

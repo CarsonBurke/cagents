@@ -714,6 +714,9 @@ struct RawInput {
     groups: Vec<(String, Vec<RawItem>)>,
     provider: Provider,
     labels: Arc<pull_request_links::Labels>,
+    // A command's caption names its directory relative to this one. It changes
+    // only with the session, whose handle the stamp already holds.
+    directory: std::path::PathBuf,
     // Captured on the UI thread; the scan charges it from a worker.
     metadata: MetadataCapacity,
 }
@@ -930,8 +933,10 @@ fn raw_stamp(runtime: &Runtime) -> RawStamp {
                         .into_iter()
                         .filter_map(|(index, _)| items.get(index))
                         .map(|item| {
-                            let cached =
-                                runtime.presentation_cache().get(&item.id).filter(|cached| {
+                            let cached = runtime
+                                .presentation_cache()
+                                .get(runtime.cache_key(item))
+                                .filter(|cached| {
                                     cached
                                         .item
                                         .as_ref()
@@ -1033,10 +1038,7 @@ impl Runtime {
             .map(|(_, plans)| plans.clone())
             .unwrap_or_default();
         for plan in plans.iter() {
-            if self
-                .active_item(&plan.id)
-                .is_none_or(|item| plan.source.as_ptr() != Arc::as_ptr(item))
-            {
+            if self.find_plan_item(plan).is_none() {
                 continue;
             }
             if self.selected_subagent.is_some() {
@@ -1049,6 +1051,13 @@ impl Runtime {
         }
         self.find_anchor(key)
     }
+
+    fn find_plan_item(&self, plan: &ItemPlan) -> Option<&Arc<chat::Item>> {
+        self.active_items()?
+            .iter()
+            .find(|item| plan.source.as_ptr() == Arc::as_ptr(item))
+    }
+
     pub(super) fn apply_find_plan(&mut self, key: &str) {
         let plans = self
             .find_navigation
@@ -1072,17 +1081,26 @@ impl Runtime {
             if !in_group {
                 continue;
             }
-            let Some(item) = self
-                .active_item(&plan.id)
-                .cloned()
-                .filter(|item| plan.source.as_ptr() == Arc::as_ptr(item))
-            else {
+            let Some(item) = self.find_plan_item(plan).cloned() else {
                 continue;
             };
             if self.reveal_failure_for_find(&plan.id).is_some() {
                 continue;
             }
-            let changed = if let Some(child) = &child {
+            let changed = if requires_row_identity(&self.colliding_row_ids, &item.id) {
+                let row = self.row_target(&item);
+                for part in plan
+                    .parts
+                    .iter()
+                    .filter_map(|key| key.rsplit_once('#').map(|(_, part)| part))
+                {
+                    if !self.row_part_unfolded(&item, part) {
+                        self.find_unfolded_rows
+                            .insert((row.clone(), part.to_owned()));
+                    }
+                }
+                plan.expand && !self.row_expanded(&item) && self.find_expanded_rows.insert(row)
+            } else if let Some(child) = &child {
                 let disclosure = self.child_find_disclosure.entry(child.clone()).or_default();
                 for part in &plan.parts {
                     disclosure.part(part, self.child_unfolded.entry(child.clone()).or_default());
@@ -1110,24 +1128,26 @@ impl Runtime {
                 prepare_reports = true;
                 continue;
             }
+            let cache_key = self.cache_key(&item);
             if changed
                 && !self
                     .presentation_cache()
-                    .get(&plan.id)
+                    .get(cache_key)
                     .is_some_and(|cached| cached.preparing)
                 && (CachedItem::prose(&item.content).is_none()
                     || self
                         .presentation_cache()
-                        .get(&plan.id)
+                        .get(cache_key)
                         .is_some_and(|cached| cached.coordination.is_some()))
             {
                 let theme = self.syntax_theme;
+                let cache_key = cache_key.to_owned();
                 let cache = self.presentation_cache_mut();
-                let previous = cache.remove(&plan.id);
-                cache.insert(
-                    plan.id.clone(),
-                    CachedItem::updated(&item.content, theme, previous, true, false, None),
-                );
+                let previous = cache.remove(&cache_key);
+                let mut cached =
+                    CachedItem::updated(&item.content, theme, previous, true, false, None);
+                cached.item = Some(item);
+                cache.insert(cache_key, cached);
             }
         }
         if prepare_reports {
@@ -1199,7 +1219,7 @@ fn raw_scan_inner(
                 Some(read) => matches_checked(&read, &pattern, current),
                 None => Some(false),
             };
-            let matched = contains_checked(&item.content, &pattern, current)?
+            let matched = contains_checked(&item.content, &input.directory, &pattern, current)?
                 || match &item.content {
                     ItemContent::Text { text, .. } => labelled(text)?,
                     // A notice's body is drawn verbatim; other deliveries
@@ -1234,6 +1254,14 @@ fn raw_scan_inner(
                                 Some((format!("prompt-{index}"), agent.prompt.inline()?))
                             },
                         ));
+                    }
+                    Kind::Plan(plan) => {
+                        texts.push(("plan".into(), plan.text.as_str()));
+                        if let Some(chat::coordination::PlanAnswer::KeptPlanning(feedback)) =
+                            &plan.answer
+                        {
+                            texts.push(("feedback".into(), feedback.as_str()));
+                        }
                     }
                     Kind::Act(_) => {}
                 }
@@ -1342,9 +1370,13 @@ fn matches_checked(
 }
 fn contains_checked(
     content: &ItemContent,
+    directory: &std::path::Path,
     pattern: &find::Pattern,
     current: &impl Fn() -> bool,
 ) -> Option<bool> {
+    // A command's directory is matched as its caption reads, and not at all
+    // when the caption leaves it out.
+    let directory_shown;
     let mut texts: Vec<&str> = Vec::new();
     match content {
         ItemContent::Text { text, .. } => texts.push(text),
@@ -1354,12 +1386,11 @@ fn contains_checked(
             label,
             working_directory,
             ..
-        } => texts.extend([
-            command.as_str(),
-            output.as_str(),
-            label.as_str(),
-            working_directory.as_str(),
-        ]),
+        } => {
+            directory_shown = super::turn::command_directory(working_directory, directory);
+            texts.extend([command.as_str(), output.as_str(), label.as_str()]);
+            texts.extend(directory_shown.as_deref());
+        }
         ItemContent::Tool {
             name,
             input,
@@ -1855,12 +1886,15 @@ fn capture_raw(runtime: &Runtime) -> RawInput {
                     .into_iter()
                     .filter_map(|(index, raw_disclosure)| {
                         let item = all.get(index)?.clone();
-                        let cached = runtime.presentation_cache().get(&item.id).filter(|cached| {
-                            cached
-                                .item
-                                .as_ref()
-                                .is_some_and(|shown| Arc::ptr_eq(shown, &item))
-                        });
+                        let cached = runtime
+                            .presentation_cache()
+                            .get(runtime.cache_key(&item))
+                            .filter(|cached| {
+                                cached
+                                    .item
+                                    .as_ref()
+                                    .is_some_and(|shown| Arc::ptr_eq(shown, &item))
+                            });
                         let mut tools: Vec<_> = tools(cached)
                             .map(|tool| (tool.find_identity(), tool.text.clone()))
                             .collect();
@@ -1884,6 +1918,7 @@ fn capture_raw(runtime: &Runtime) -> RawInput {
         groups,
         provider: runtime.session.launch.provider,
         labels: runtime.pull_request_labels.clone(),
+        directory: runtime.session.launch.recipe.working_directory.clone(),
         metadata: metadata_capacity(),
     }
 }
@@ -1961,7 +1996,7 @@ fn small_raw_work(runtime: &Runtime) -> bool {
                     .saturating_mul(8),
             );
         }
-        let cached = runtime.presentation_cache().get(&item.id);
+        let cached = runtime.presentation_cache().get(runtime.cache_key(item));
         for tool in tools(cached) {
             work = work.saturating_add(tool.text.len()).saturating_add(query);
         }
@@ -2083,7 +2118,7 @@ mod tests {
         };
         let found = |query: &str| {
             let pattern = find::Pattern::prepare(query, &|| true).unwrap();
-            contains_checked(&tool, &pattern, &|| true).unwrap()
+            contains_checked(&tool, std::path::Path::new("/"), &pattern, &|| true).unwrap()
         };
         assert!(found(r#"67218a1b "lead"#));
         assert!(!found(r#"\"lead"#));
@@ -2632,6 +2667,7 @@ mod tests {
             query: "NEEDLE".into(),
             provider: Provider::Claude,
             labels: Arc::default(),
+            directory: std::path::PathBuf::new(),
             metadata: metadata_capacity(),
             groups: vec![(
                 "group".into(),
@@ -2667,6 +2703,7 @@ mod tests {
                 query: query.into(),
                 provider: Provider::Claude,
                 labels: Arc::default(),
+                directory: std::path::PathBuf::new(),
                 metadata: metadata_capacity(),
                 groups: vec![(
                     "group".into(),
@@ -2715,6 +2752,7 @@ mod tests {
                 query: query.into(),
                 provider: Provider::Claude,
                 labels,
+                directory: std::path::PathBuf::new(),
                 metadata: metadata_capacity(),
                 groups: vec![(
                     "group".into(),
@@ -2766,6 +2804,7 @@ mod tests {
                 query: "NEEDLE".into(),
                 provider: Provider::Claude,
                 labels: Arc::default(),
+                directory: std::path::PathBuf::new(),
                 metadata: metadata_capacity(),
                 groups: vec![(
                     "group".into(),

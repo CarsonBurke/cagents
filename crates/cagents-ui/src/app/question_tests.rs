@@ -338,45 +338,182 @@ fn existing_checkout_ids(app: &Cagents, card: CardId) -> (widget::Id, widget::Id
     pane.review.existing_checkout_ids()
 }
 
+fn stop_working_chat() -> Opened {
+    let mut app = tests::context_inspector_test_app(false);
+    let card = chat_ui::tests::working_chat(&mut app, "working");
+    let opening = app.update(Message::CloseCard(card));
+    opened(
+        app,
+        opening,
+        id("dialog.chat-close.cancel"),
+        id("dialog.chat-close.confirm"),
+    )
+}
+
+fn stop_first_message() -> Opened {
+    let mut app = tests::context_inspector_test_app(false);
+    let card = chat_ui::tests::chat_sending_its_first_message(&mut app);
+    // Losing the message is asked about even by someone who chose
+    // not to be asked before stopping a working chat.
+    app.settings
+        .set_asks(settings::Confirmation::StopWorkingChat, false);
+    let opening = app.update(Message::CloseCard(card));
+    opened(
+        app,
+        opening,
+        id("dialog.chat-close.cancel"),
+        id("dialog.chat-close.confirm"),
+    )
+}
+
+fn discard_unsent_message() -> Opened {
+    let (mut app, card) = chat_ui::blocked_recovery_tests::blocked_app(true, true, true);
+    let opening = app.update(Message::CloseCard(card));
+    opened(
+        app,
+        opening,
+        id("dialog.chat-close.cancel"),
+        id("dialog.chat-close.confirm"),
+    )
+}
+
+fn reset_settings() -> Opened {
+    let mut app = tests::context_inspector_test_app(true);
+    let opening = app.update(Message::ResetSettings);
+    opened(
+        app,
+        opening,
+        id("dialog.reset-settings.cancel"),
+        id("dialog.reset-settings.confirm"),
+    )
+}
+
+fn discard_changes() -> Opened {
+    let mut app = tests::context_inspector_test_app(false);
+    let opening = app.update(Message::Sidebar(SidebarAction::RequestDiscard {
+        key: tests::discard_key(),
+        request: tests::discard_request(false),
+    }));
+    opened(
+        app,
+        opening,
+        sidebar::discard_cancel_id(),
+        sidebar::discard_confirm_id(),
+    )
+}
+
+fn confirm_git_command() -> Opened {
+    // A Git confirmation is raised only for the worktree the panel
+    // is bound to.
+    let mut app = tests::context_inspector_test_app(false);
+    let worktree = std::path::PathBuf::from("/repo/main");
+    app.sidebar_model
+        .projects
+        .push(sidebar::SidebarProject::new(
+            crate::model::ProjectId::default(),
+            crate::repository::RepositoryId::new(),
+            "repo".into(),
+            "/repo".into(),
+            vec![sidebar::SidebarWorktree::from_durable(
+                crate::model::WorktreeId::new(),
+                worktree.clone(),
+                Some("main".into()),
+            )],
+            Vec::new(),
+        ));
+    assert!(app.sidebar_state.sync_active_worktree(
+        &app.sidebar_model,
+        &sidebar::SidebarFocus::Repository { worktree },
+    ));
+    let key = app.sidebar_state.active_worktree().unwrap().clone();
+    let opening = app.update(Message::Sidebar(SidebarAction::RequestAbortOperation {
+        key,
+        kind: crate::repository::OperationKind::Merge,
+    }));
+    opened(
+        app,
+        opening,
+        sidebar::git_confirmation_cancel_id(),
+        sidebar::git_confirmation_confirm_id(),
+    )
+}
+
+fn delete_sidebar_selection() -> Opened {
+    let (mut app, _, channels) = sidebar_selection_ui::tests::fixture();
+    sidebar_selection_ui::tests::select(&mut app, &channels[..2]);
+    let opening = app.begin_sidebar_group_delete();
+    opened(
+        app,
+        opening,
+        id("dialog.sidebar-selection.close"),
+        sidebar_selection_ui::focus_id(),
+    )
+}
+
+fn delete_channel() -> Opened {
+    let (mut app, channel, _, _) = channel_ui::tests::channel_with_a_conversation();
+    let opening = app.update(Message::ChannelUi(channel_ui::Action::Delete(channel)));
+    opened(
+        app,
+        opening,
+        id("dialog.channel.close"),
+        id("dialog.channel.confirm"),
+    )
+}
+
+fn close_with_unsaved_work() -> Opened {
+    let mut app = tests::context_inspector_test_app(true);
+    let window = window::Id::unique();
+    app.core.set_main_window_id(Some(window));
+    dirty_automation(&mut app);
+    let opening = app.update(Message::WindowCloseRequested(window));
+    opened(
+        app,
+        opening,
+        id(TRANSIENT_CLOSE_CANCEL),
+        id(TRANSIENT_CLOSE_DISCARD),
+    )
+}
+
+fn discard_automation_draft() -> Opened {
+    let mut app = tests::context_inspector_test_app(true);
+    dirty_automation(&mut app);
+    let opening = app.update(Message::AutomationUi(crate::automation_ui::Action::Select(
+        uuid::Uuid::new_v4(),
+    )));
+    opened(
+        app,
+        opening,
+        crate::automation_ui::draft_dialog_keep_id(),
+        crate::automation_ui::draft_dialog_discard_id(),
+    )
+}
+
+fn paste_multiple_lines() -> Opened {
+    let (mut app, card, peer) = terminal_output_tests::fixture();
+    app.settings.confirm_multiline_paste = true;
+    let opening = app.update(Message::TerminalFind(terminal_ui::Action::Paste(
+        card,
+        "make\nmake install".into(),
+    )));
+    Opened {
+        view: paste_dialog,
+        _keep: Box::new(peer),
+        ..opened(
+            app,
+            opening,
+            id("terminal-paste-cancel"),
+            id("terminal-paste-confirm"),
+        )
+    }
+}
+
 /// Opens `question` the way its user does.
 fn open(question: Question) -> Opened {
     match question {
-        Question::StopWorkingChat => {
-            let mut app = tests::context_inspector_test_app(false);
-            let card = chat_ui::tests::working_chat(&mut app, "working");
-            let opening = app.update(Message::CloseCard(card));
-            opened(
-                app,
-                opening,
-                id("dialog.chat-close.cancel"),
-                id("dialog.chat-close.confirm"),
-            )
-        }
-        Question::StopSendingFirstMessage => {
-            let mut app = tests::context_inspector_test_app(false);
-            let card = chat_ui::tests::chat_sending_its_first_message(&mut app);
-            // Losing the message is asked about even by someone who chose
-            // not to be asked before stopping a working chat.
-            app.settings
-                .set_asks(settings::Confirmation::StopWorkingChat, false);
-            let opening = app.update(Message::CloseCard(card));
-            opened(
-                app,
-                opening,
-                id("dialog.chat-close.cancel"),
-                id("dialog.chat-close.confirm"),
-            )
-        }
-        Question::DiscardUnsentMessage => {
-            let (mut app, card) = chat_ui::blocked_recovery_tests::blocked_app(true, true, true);
-            let opening = app.update(Message::CloseCard(card));
-            opened(
-                app,
-                opening,
-                id("dialog.chat-close.cancel"),
-                id("dialog.chat-close.confirm"),
-            )
-        }
+        Question::StopWorkingChat => stop_working_chat(),
+        Question::StopSendingFirstMessage => stop_first_message(),
+        Question::DiscardUnsentMessage => discard_unsent_message(),
         Question::CloseActiveTerminal => terminal_close(terminal_close::CloseOutcome::Active),
         Question::LeaveTerminalProcessesRunning => terminal_close(
             terminal_close::CloseOutcome::Kept(daemon_recovery::KeptPane {
@@ -391,131 +528,16 @@ fn open(question: Question) -> Opened {
         Question::TerminalPaneKept => terminal_close(terminal_close::CloseOutcome::Kept(
             "The terminal is still starting.".to_owned().into(),
         )),
-        Question::ResetSettings => {
-            let mut app = tests::context_inspector_test_app(true);
-            let opening = app.update(Message::ResetSettings);
-            opened(
-                app,
-                opening,
-                id("dialog.reset-settings.cancel"),
-                id("dialog.reset-settings.confirm"),
-            )
-        }
-        Question::DiscardChanges => {
-            let mut app = tests::context_inspector_test_app(false);
-            let opening = app.update(Message::Sidebar(SidebarAction::RequestDiscard {
-                key: tests::discard_key(),
-                request: tests::discard_request(false),
-            }));
-            opened(
-                app,
-                opening,
-                sidebar::discard_cancel_id(),
-                sidebar::discard_confirm_id(),
-            )
-        }
-        Question::ConfirmGitCommand => {
-            // A Git confirmation is raised only for the worktree the panel
-            // is bound to.
-            let mut app = tests::context_inspector_test_app(false);
-            let worktree = std::path::PathBuf::from("/repo/main");
-            app.sidebar_model
-                .projects
-                .push(sidebar::SidebarProject::new(
-                    crate::model::ProjectId::default(),
-                    crate::repository::RepositoryId::new(),
-                    "repo".into(),
-                    "/repo".into(),
-                    vec![sidebar::SidebarWorktree::from_durable(
-                        crate::model::WorktreeId::new(),
-                        worktree.clone(),
-                        Some("main".into()),
-                    )],
-                    Vec::new(),
-                ));
-            assert!(app.sidebar_state.sync_active_worktree(
-                &app.sidebar_model,
-                &sidebar::SidebarFocus::Repository { worktree },
-            ));
-            let key = app.sidebar_state.active_worktree().unwrap().clone();
-            let opening = app.update(Message::Sidebar(SidebarAction::RequestAbortOperation {
-                key,
-                kind: crate::repository::OperationKind::Merge,
-            }));
-            opened(
-                app,
-                opening,
-                sidebar::git_confirmation_cancel_id(),
-                sidebar::git_confirmation_confirm_id(),
-            )
-        }
-        Question::DeleteSidebarSelection => {
-            let (mut app, _, channels) = sidebar_selection_ui::tests::fixture();
-            sidebar_selection_ui::tests::select(&mut app, &channels[..2]);
-            let opening = app.begin_sidebar_group_delete();
-            opened(
-                app,
-                opening,
-                id("dialog.sidebar-selection.close"),
-                sidebar_selection_ui::focus_id(),
-            )
-        }
+        Question::ResetSettings => reset_settings(),
+        Question::DiscardChanges => discard_changes(),
+        Question::ConfirmGitCommand => confirm_git_command(),
+        Question::DeleteSidebarSelection => delete_sidebar_selection(),
         Question::RemoveProject => project_command(true),
         Question::DeleteWorktree => project_command(false),
-        Question::DeleteChannel => {
-            let (mut app, channel, _, _) = channel_ui::tests::channel_with_a_conversation();
-            let opening = app.update(Message::ChannelUi(channel_ui::Action::Delete(channel)));
-            opened(
-                app,
-                opening,
-                id("dialog.channel.close"),
-                id("dialog.channel.confirm"),
-            )
-        }
-        Question::CloseWithUnsavedWork => {
-            let mut app = tests::context_inspector_test_app(true);
-            let window = window::Id::unique();
-            app.core.set_main_window_id(Some(window));
-            dirty_automation(&mut app);
-            let opening = app.update(Message::WindowCloseRequested(window));
-            opened(
-                app,
-                opening,
-                id(TRANSIENT_CLOSE_CANCEL),
-                id(TRANSIENT_CLOSE_DISCARD),
-            )
-        }
-        Question::DiscardAutomationDraft => {
-            let mut app = tests::context_inspector_test_app(true);
-            dirty_automation(&mut app);
-            let opening = app.update(Message::AutomationUi(crate::automation_ui::Action::Select(
-                uuid::Uuid::new_v4(),
-            )));
-            opened(
-                app,
-                opening,
-                crate::automation_ui::draft_dialog_keep_id(),
-                crate::automation_ui::draft_dialog_discard_id(),
-            )
-        }
-        Question::PasteMultipleLines => {
-            let (mut app, card, peer) = terminal_output_tests::fixture();
-            app.settings.confirm_multiline_paste = true;
-            let opening = app.update(Message::TerminalFind(terminal_ui::Action::Paste(
-                card,
-                "make\nmake install".into(),
-            )));
-            Opened {
-                view: paste_dialog,
-                _keep: Box::new(peer),
-                ..opened(
-                    app,
-                    opening,
-                    id("terminal-paste-cancel"),
-                    id("terminal-paste-confirm"),
-                )
-            }
-        }
+        Question::DeleteChannel => delete_channel(),
+        Question::CloseWithUnsavedWork => close_with_unsaved_work(),
+        Question::DiscardAutomationDraft => discard_automation_draft(),
+        Question::PasteMultipleLines => paste_multiple_lines(),
         Question::RemoveAutomation => automation_question(crate::automation_ui::Action::Remove),
         Question::EnableAutomation => automation_question(crate::automation_ui::Action::Enable),
         Question::RunAutomationNow => automation_question(crate::automation_ui::Action::RunNow),
@@ -843,10 +865,12 @@ fn escape_in_another_pane_leaves_a_pane_question_asked() {
 #[test]
 fn a_popup_in_front_takes_escape_before_the_pane_question() {
     let Opened { mut app, _keep, .. } = open(Question::RemoveAutomation);
-    app.device_ui.menu_open = true;
+    app.settings.show_status_bar = true;
+    drop(app.update_device(super::device_ui::Action::Menu(true)));
+    assert!(app.device_menu_open());
     let task = app.update(escape());
     deliver(&mut app, task);
-    assert!(!app.device_ui.menu_open, "the first Escape closes the menu");
+    assert!(!app.device_menu_open(), "the first Escape closes the menu");
     assert_eq!(
         asked(automation_pane(&app)),
         Some(Question::RemoveAutomation),

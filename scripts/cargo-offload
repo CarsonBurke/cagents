@@ -36,6 +36,7 @@ import filecmp
 import hashlib
 import ipaddress
 import json
+import marshal
 import os
 import pwd
 import queue
@@ -47,17 +48,20 @@ import shlex
 import shutil
 import signal
 import socket
+import stat
 import subprocess
 import sys
 import tempfile
 import threading
 import time
+import zlib
 
 CLIENT_PARENT = os.getppid()
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 sys.dont_write_bytecode = True
 import offload_client
+from cargo_build_layout import CargoDirectories
 
 # The gate builds here: CAGENTS_BUILD_REMOTE is `local` or names this host.
 FALL_BACK = 75
@@ -130,6 +134,14 @@ LOOPBACK_SHELL = "CAGENTS_BUILD_REMOTE_LOOPBACK_SHELL"
 # changes between commits, so watching it costs build.rs no reruns.
 SUPPLIED = "CAGENTS_BUILD_METADATA_SUPPLIED"
 DIRECTORIES_MARKER = "cargo-offload-directories "
+
+
+def cargo_setting(name):
+    """Whether the checkout's file `name` is a manifest, lock file, Cargo
+    setting or toolchain pin: what `cargo metadata` describes."""
+    directory, _, base = name.rpartition(b"/")
+    return base in (b"Cargo.toml", b"Cargo.lock", b"rust-toolchain", b"rust-toolchain.toml") or (
+        base in (b"config", b"config.toml") and directory.rpartition(b"/")[2] == b".cargo")
 
 
 class Refusal(Exception):
@@ -350,7 +362,7 @@ def forwarded_environment(environment):
     for name, value in environment.items():
         if name.startswith(("RUST_", "CARGO_TERM_", "CARGO_PROFILE_")) or name in (
             "RUSTFLAGS", "RUSTDOCFLAGS", "CARGO_INCREMENTAL", "CARGO_ENCODED_RUSTFLAGS",
-            "CARGO_ENCODED_RUSTDOCFLAGS", "NEXTEST_PROFILE",
+            "CARGO_ENCODED_RUSTDOCFLAGS", "NEXTEST_PROFILE", "GHOSTTY_VT_OPTIMIZE",
         ):
             kept[name] = value
         elif name.startswith("CAGENTS_") and not name.startswith("CAGENTS_BUILD_") \
@@ -631,8 +643,10 @@ def real_cargo(environment):
 # What runs a build on the build host, sent with each command: build-host and
 # the helpers beside it, including the compiler wrapper of its probes. The host test helper and its artifact reader travel
 # when this checkout has them.
-TOOLS = ("build-host", "memory-capped", "cargo-gate-rustc-guard", "cargo-incremental-retry.py")
+TOOLS = ("build-host", "memory-capped", "cargo-gate-rustc-guard", "cargo-incremental-retry.py",
+         "cargo_lease_timing.py")
 OPTIONAL_TOOLS = ("cargo-host-test-helper.py", "cargo_artifacts.py")
+TIMED_LEASE = "test:2:run"
 
 
 LEASE_PROOF = r'''
@@ -663,9 +677,248 @@ def sources_sealed(slot, generation, operation):
 '''
 
 
-# The lease checks Git ancestry before the remote slot receives any files.
-REMOTE_AGENT = Path(__file__).resolve().with_name("git_ancestry.py").read_text(encoding="utf-8") + r'''
-import base64, fcntl, glob, hashlib, json, os, re, resource, select, shutil, signal, stat, subprocess, sys, threading, time
+# How both hosts identify a source file's copy, so that an unchanged file is
+# neither read on the build host nor sent there. Each side keeps the digests
+# it worked out, by what writing the file changes (`source_status`), and reads
+# a file again only once that differs. A digest is kept only for a file last
+# written well before it was read: within the timestamp granularity of a file
+# system, a second write can leave the same status behind it, as Git's index
+# also allows for.
+SOURCE_DIGESTS = r'''
+SETTLED_NS = 2 * 10**9
+
+def source_status(status):
+    return (status.st_dev, status.st_ino, status.st_size, status.st_mtime_ns,
+            status.st_ctime_ns, status.st_mode)
+
+def source_digest(path, status):
+    """What a copy of the file or link at `path`, whose lstat is `status`,
+    must match: its kind, its permissions and its content. None when it is
+    neither, or changed while it was read."""
+    if stat.S_ISLNK(status.st_mode):
+        return "l:" + hashlib.sha256(os.readlink(path)).hexdigest()[:32]
+    if not stat.S_ISREG(status.st_mode):
+        return None
+    digest = hashlib.sha256()
+    try:
+        descriptor = os.open(path, os.O_RDONLY | os.O_NOFOLLOW | os.O_CLOEXEC)
+    except OSError:
+        return None
+    with open(descriptor, "rb") as file:
+        if source_status(os.fstat(descriptor)) != source_status(status):
+            return None
+        while block := file.read(1 << 20):
+            digest.update(block)
+    if source_status(os.lstat(path)) != source_status(status):
+        return None
+    return f"{stat.S_IMODE(status.st_mode):o}:{digest.hexdigest()[:32]}"
+
+def source_digests(root, names, known):
+    """Each of `names` under `root` with its digest, or None for one that is
+    missing or under something other than a directory, and the digests worth
+    keeping: those of `known`, by name, whose status still matches, and those
+    worked out afresh of files written well before."""
+    now = time.time_ns()
+    directories = {}
+    found, keep = {}, {}
+
+    def real_directory(directory):
+        if not directory:
+            return True
+        if directory not in directories:
+            parent, _, _ = directory.rpartition(b"/")
+            try:
+                directories[directory] = real_directory(parent) and stat.S_ISDIR(
+                    os.lstat(os.path.join(root, directory)).st_mode)
+            except OSError:
+                directories[directory] = False
+        return directories[directory]
+
+    for name in names:
+        found[name] = None
+        if not real_directory(name.rpartition(b"/")[0]):
+            continue
+        path = os.path.join(root, name)
+        try:
+            status = os.lstat(path)
+        except OSError:
+            continue
+        current = source_status(status)
+        entry = known.get(name)
+        if isinstance(entry, tuple) and entry[:-1] == current and isinstance(entry[-1], str):
+            found[name] = keep[name] = entry
+            continue
+        try:
+            digest = source_digest(path, status)
+        except OSError:
+            digest = None
+        if digest is None:
+            continue
+        found[name] = entry = (*current, digest)
+        if max(status.st_mtime_ns, status.st_ctime_ns) < now - SETTLED_NS:
+            keep[name] = entry
+    return {name: entry and entry[-1] for name, entry in found.items()}, keep
+
+def load_digests(path):
+    try:
+        with open(path, "rb") as file:
+            known = marshal.load(file)
+    except (OSError, EOFError, ValueError, TypeError):
+        return {}
+    return known if isinstance(known, dict) else {}
+
+def save_digests(path, keep):
+    """Replaces the digests at `path`; two commands at once each write a
+    whole record, the last one kept."""
+    temporary = f"{path}.{os.getpid()}.{os.urandom(4).hex()}"
+    try:
+        with open(temporary, "xb") as file:
+            marshal.dump(keep, file)
+        os.replace(temporary, path)
+    except OSError:
+        try:
+            os.unlink(temporary)
+        except OSError:
+            pass
+'''
+exec(compile(SOURCE_DIGESTS, "cargo-offload", "exec"))
+
+
+# How far a slot's build output is from a checkout's sources: by the parts of
+# the sources that differ, or were written there since the slot last built
+# the same Cargo command, each weighed by how much a change in it makes Cargo
+# compile again. A slot of another checkout's whose sources are close, such as
+# one built near the same `main`, then serves a checkout whose own slot is
+# busy, rather than one leased least lately whatever it built.
+SOURCE_TREES = r'''
+TOOLCHAIN_FILES = (b"rust-toolchain", b"rust-toolchain.toml")
+TARGET_PARTS = (b"src", b"tests", b"benches", b"examples")
+
+def source_group(name, packages):
+    """What a change in source file `name` makes Cargo build again, given the
+    `packages`' directories: the toolchain, Cargo's settings or lockfile, or
+    a part (manifest, library and build script, tests, benches, examples or
+    other files) of the package whose directory holds it most closely."""
+    if name in TOOLCHAIN_FILES:
+        return "toolchain"
+    if name == b"Cargo.lock":
+        return "lockfile"
+    if name in (b".cargo/config", b".cargo/config.toml"):
+        return "settings"
+    package = name
+    while package:
+        package = package.rpartition(b"/")[0]
+        if package in packages:
+            break
+    else:
+        return "other:"
+    relative = name[len(package) + 1:] if package else name
+    first = relative.partition(b"/")[0]
+    if relative == b"Cargo.toml":
+        part = "manifest"
+    elif relative == b"build.rs" or first == b"src":
+        part = "src"
+    elif first in TARGET_PARTS and b"/" in relative:
+        part = first.decode()
+    else:
+        part = "other"
+    return f"{part}:{os.fsdecode(package)}"
+
+def group_members(digests):
+    """The names in `digests`, each source file's by name, that have one,
+    by the group `source_group` puts each in."""
+    packages = {name.rpartition(b"/")[0] for name in digests
+                if name == b"Cargo.toml" or name.endswith(b"/Cargo.toml")}
+    members = {}
+    for name, digest in digests.items():
+        if digest is not None:
+            members.setdefault(source_group(name, packages), []).append(name)
+    return members
+
+def source_groups(digests):
+    """`digests`, each source file's by name, as one digest for each group of
+    them `source_group` names; a file without a digest is left out."""
+    return {group: hashlib.sha256(b"".join(
+                sorted(name + b"\0" + digests[name].encode() + b"\0" for name in names))
+            ).hexdigest()[:16]
+            for group, names in group_members(digests).items()}
+
+def group_weight(group):
+    """Roughly how much Cargo compiles again for a change in `group`: a
+    package's library, build script or manifest rebuilds it and what depends
+    on it, much more for the root package and the vendored ones every other
+    builds on; its tests, benches and examples rebuild only those; other
+    files seldom anything. Only the order these give slots matters."""
+    part, _, package = group.partition(":")
+    if part == "toolchain":
+        return 10000
+    if part == "settings":
+        return 3000
+    if part == "lockfile":
+        return 1000
+    shared = package == "" or package.startswith("vendor/")
+    if part in ("src", "manifest"):
+        return 300 if shared else 100
+    if part in ("tests", "benches", "examples"):
+        return 20
+    return 1
+
+# Cargo judges these by what they say, through the dependency graph and
+# settings they make, and the rest by when they were written: a package's
+# files are stale once written after Cargo last built them.
+BY_CONTENT = ("toolchain", "settings", "lockfile", "manifest")
+# What a slot that never built the command, or not since its build output
+# went, compiles beyond what differs: about that command's own packages, as
+# much as a change to the lockfile or the shared library would make it.
+UNBUILT = 1500
+
+def tree_distance(mine, synced, built):
+    """How much a build of sources whose groups are `mine` compiles in a
+    slot whose sources are `synced`, each group's digest and when it was
+    written there, and which last started a successful build of the same
+    command at `built`, with the digests then of the groups Cargo judges by
+    content, or never, when that is None: each group of those that differs
+    from what that build had, and each other that differs from the slot's
+    or was written since that build, by its weight."""
+    started, content = built if built is not None else (
+        None, {group: entry[0] for group, entry in synced.items()})
+    def stale(group):
+        if group.partition(":")[0] in BY_CONTENT:
+            return mine.get(group) != content.get(group)
+        if group not in synced or mine.get(group) != synced[group][0]:
+            return True
+        return built is not None and synced[group][1] >= started
+    return (UNBUILT if built is None else 0) + sum(
+        group_weight(group) for group in mine.keys() | synced.keys() | content.keys() if stale(group))
+'''
+exec(compile(SOURCE_TREES, "cargo-offload", "exec"))
+# The local digests of a checkout's sources, in its Git directory.
+LOCAL_DIGESTS = "cagents-offload-digests"
+
+
+# Leases trim slots before any checkout or build tools arrive. Send their
+# read-only layout adapter with the agent, as with the Git ancestry check.
+_companion = Path(__file__).resolve().with_name
+_layout_source = _companion("cargo_build_layout.py").read_text(encoding="utf-8")
+_timing_source = _companion("cargo_lease_timing.py").read_text(encoding="utf-8")
+# Starts the agent and arguments `remote_command` encodes; the agent starts
+# itself this way too, so its source is AGENT_SOURCE.
+BOOTSTRAP_CODE = ("import base64, json, sys, zlib; AGENT_SOURCE, sys.argv[1:] = "
+                  "json.loads(zlib.decompress(base64.b64decode(sys.argv[1]))); "
+                  "exec(compile(AGENT_SOURCE, \"cargo-offload\", \"exec\"))")
+REMOTE_AGENT = _companion("git_ancestry.py").read_text(encoding="utf-8") + f'''
+import sys, types
+from pathlib import Path
+layout = types.ModuleType("cargo_build_layout")
+sys.modules[layout.__name__] = layout
+exec(compile({_layout_source!r}, "cargo_build_layout.py", "exec"), layout.__dict__)
+timing = types.ModuleType("cargo_lease_timing")
+sys.modules[timing.__name__] = timing
+exec(compile({_timing_source!r}, "cargo_lease_timing.py", "exec"), timing.__dict__)
+BOOTSTRAP_CODE = {BOOTSTRAP_CODE!r}
+TIMED_LEASE = {TIMED_LEASE!r}
+''' + r'''
+import base64, fcntl, glob, hashlib, json, marshal, os, pwd, re, resource, select, shutil, signal, stat, subprocess, sys, threading, time, zlib
 command, base = sys.argv[1], os.path.expanduser(sys.argv[2])
 DIRECTORIES_MARKER = "cargo-offload-directories "
 
@@ -682,34 +935,63 @@ def until_closed(then):
 def say(*words):
     print(*words, flush=True)
 
-def temporary_directory(slot):
-    """A short private directory for the slot's temporary files, or one in
-    the slot when the short one is unsafe. Tests bind Unix sockets several
-    levels under it, within 108 bytes, so the HOST fixtures want a base of at
-    most 28 bytes (docs/development.md). As in that document's recipe, it is
-    in the user's runtime directory, outside Git checkouts and the home
-    directory as recovery fixtures require. A host test lane leaves about
-    12 MB there, which the next command in the slot removes."""
-    # The variable is for tests standing in for the build host; ssh does not
-    # pass it on.
+def temporary_directory(slot, *, tests=False, create=True):
+    """Choose a slot's scratch directory. Test fixtures require a short,
+    physical path outside account/provider homes and Git checkouts."""
+    # The override is for tests standing in for the build host. SSH does not
+    # forward it.
     runtime = os.environ.get("XDG_RUNTIME_DIR") or f"/run/user/{os.getuid()}"
-    private = os.environ.get("CAGENTS_OFFLOAD_TEMPORARY_ROOT") or os.path.join(runtime, "cof")
-    try:
-        os.mkdir(private, 0o700)
-    except FileExistsError:
-        pass
-    except OSError:
-        return os.path.join(slot, "tmp")
-    status = os.lstat(private)
-    if not stat.S_ISDIR(status.st_mode) or status.st_uid != os.getuid() or status.st_mode & 0o077:
-        return os.path.join(slot, "tmp")
+    override = os.environ.get("CAGENTS_OFFLOAD_TEMPORARY_ROOT")
+    private = override or os.path.join(runtime, "cof")
     index = os.path.basename(slot).removeprefix("slot-")
     path = os.path.join(private, os.path.basename(os.path.dirname(slot)) + "-" + index)
-    if len(path) > 28:
-        # A long repository name: a short digest of the slot keeps the base
-        # within the fixtures' budget.
+    if len(os.fsencode(path)) > 28:
+        # Use a short digest of a long repository name.
         digest = hashlib.sha256(os.fsencode(slot)).hexdigest()[:6]
         path = os.path.join(private, f"{digest}-{index}")
+
+    try:
+        if tests:
+            if path != os.path.realpath(path):
+                raise ValueError("the path must be absolute and have no symlink components")
+            homes = [pwd.getpwuid(uid).pw_dir for uid in {os.getuid(), os.geteuid()}]
+            homes += [os.environ[name] for name in ("HOME", "CLAUDE_CONFIG_DIR", "CODEX_HOME")
+                      if os.environ.get(name)]
+            for home in homes:
+                resolved = os.path.realpath(home)
+                if os.path.commonpath([path, resolved]) == resolved:
+                    raise ValueError(f"the path is inside a protected home ({home})")
+            if not override:
+                status = os.stat(runtime)
+                if (not stat.S_ISDIR(status.st_mode) or status.st_uid != os.getuid()
+                        or stat.S_IMODE(status.st_mode) != 0o700):
+                    raise ValueError(f"{runtime} must be a private directory owned by this user")
+            if marker := enclosing_checkout(path):
+                raise ValueError(f"enclosing Git marker {marker}")
+            if len(os.fsencode(path)) > 28:
+                raise ValueError("the path exceeds the 28-byte fixture socket budget")
+        if create:
+            try:
+                os.mkdir(private, 0o700)
+            except FileExistsError:
+                pass
+        try:
+            status = os.lstat(private)
+        except FileNotFoundError:
+            if not create and os.path.isdir(os.path.dirname(private)):
+                return path
+            raise
+        if (not stat.S_ISDIR(status.st_mode) or status.st_uid != os.getuid()
+                or stat.S_IMODE(status.st_mode) != 0o700):
+            raise ValueError(f"{private} must be a private directory owned by this user")
+    except (KeyError, OSError, ValueError) as error:
+        if tests:
+            raise ValueError(
+                f"no safe temporary directory for offloaded tests at {path}: {error}; "
+                "provide a short, private XDG_RUNTIME_DIR on the build host "
+                "outside account/provider homes and Git checkouts"
+            ) from error
+        return os.path.join(slot, "tmp")
     return path
 
 
@@ -759,8 +1041,17 @@ GIB = 2**30
 # floor the host keeps free, before one is made. The variable is for tests
 # standing in for the build host; ssh does not pass it on.
 SLOT_DISK = int(os.environ.get("CAGENTS_OFFLOAD_SLOT_DISK_BYTES") or 50 * GIB)
-# The most the record of leases, leases.log in each repository's slots, holds.
+# The size at which the records rotate. Holds carry optional test phase data.
 LEASE_RECORD_BYTES = 1 << 20
+HOLD_RECORD_BYTES = 8 << 20
+# A lease whose checkout's own slot is busy, as with another of its commands,
+# waits for it while the time that command is expected still to take, by how
+# long the slots' recent leases lasted, is less than what a lease that moved
+# took longer than one that stayed. Until the record of how long leases last
+# has the measure, it does not wait.
+HOLDS_CONSIDERED = 400
+HOLDS_NEEDED = 10
+OWN_WAIT_MOST = 600
 # How long a new slot is taken to be filling to that size.
 SLOT_FILLS = 12 * 3600
 # The most incremental compilation state a slot keeps, unless its lease names
@@ -771,10 +1062,21 @@ SLOT_FILLS = 12 * 3600
 INCREMENTAL_BUDGET = 20 * GIB  # INCREMENTAL_GIB on the calling side
 # Below twice the floor, a slot keeps this share of it.
 PRESSED_SHARE = 4
+# With this much more free than its floor, a lease trims alongside the copy
+# of the sources rather than before it: more than one build adds. The
+# variable is for tests standing in for the build host; ssh does not pass it on.
+TRIM_ALONGSIDE = int(os.environ.get("CAGENTS_OFFLOAD_TRIM_ALONGSIDE_BYTES") or 16 * GIB)
 # A compiled unit whose fingerprint no build has read for this long is
 # removed, and Cargo builds it again if a build needs it: old versions and
 # feature sets otherwise stay for good. Not where access times are not kept.
 DEPENDENCY_IDLE = 3 * 86400
+# A workspace member's unit goes sooner: its sources change all the time, so
+# a build that needs it again mostly compiles it again anyway, from the
+# incremental session that stays, and every slot held tens of GiB of them.
+# Under relatime a read updates only an access time a day old, so one can lag
+# a day behind the last read: a unit that goes after this has gone unread
+# for at least a day, and a lane that builds daily keeps it.
+WORKSPACE_IDLE = 48 * 3600
 # How often a slot's compiled dependencies are looked through for those, unless
 # the disk is below twice the floor.
 DEPENDENCY_SWEEPS = 6 * 3600
@@ -792,19 +1094,6 @@ def pressure_floor(path, floor):
     keeps there by default, 5% of the file system and at most 64 GiB."""
     space = os.statvfs(path)
     return 2 * max(floor, min(64 * GIB, space.f_blocks * space.f_frsize // 20))
-
-
-def target_directories(slot, pattern):
-    build = os.path.join(os.path.realpath(slot), "src", "target")
-    return [path for path in profile_directories(build, pattern) if os.path.realpath(path) == path]
-
-
-def profile_directories(build, pattern):
-    """Each profile's `pattern` directory, with or without a target triple."""
-    build = glob.escape(build)
-    return sorted(path for depth in ("*", "*/*")
-                  for path in glob.glob(os.path.join(build, depth, pattern))
-                  if os.path.isdir(path))
 
 
 def tree_size(path, seen):
@@ -926,10 +1215,11 @@ def repair_incremental(slot, build, epoch):
     except FileNotFoundError:
         verified = False
     moved, safe = False, True
-    for incremental in profile_directories(build, "incremental"):
-        if os.path.realpath(incremental) != incremental:
-            safe = False
-            continue
+    try:
+        directories = layout.incremental_directories(build)
+    except (OSError, ValueError):
+        return False
+    for incremental in directories:
         for crate in os.scandir(incremental):
             if not crate.is_dir(follow_symlinks=False):
                 continue
@@ -954,12 +1244,12 @@ def repair_incremental(slot, build, epoch):
 
 
 def trim(slot, budget, pressed):
-    """Bounds the build output of `slot`, whose lease and `running` lock the
-    caller holds, so no build of its own runs there: keeps the incremental
-    sessions of the crates its builds compiled most recently until they
-    fill `budget` bytes, or a quarter of it when `pressed`, and moves out
-    the rest, and every few hours, or at once when `pressed`, compiled
-    units no build has looked at for days.
+    """Bounds the build output of `slot`, whose lease the caller holds and
+    whose next command starts Cargo only after this, under TRIMMING: keeps
+    the incremental sessions of the crates its builds compiled most recently
+    until they fill `budget` bytes, or a quarter of it when `pressed`, and
+    moves out the rest, and every few hours, or at once when `pressed`,
+    compiled units no build has looked at for days.
     Returns the bytes moved out. A crate whose session a rustc holds stays,
     whatever started it."""
     if pressed:
@@ -976,9 +1266,18 @@ def trim(slot, budget, pressed):
         known = {}
     measured, crates = {}, []
     moved = 0
-    for incremental in target_directories(slot, "incremental"):
-        for crate in os.scandir(incremental):
-            if not crate.is_dir(follow_symlinks=False):
+    build = Path(slot).resolve() / "src/target"
+    for incremental in layout.prunable_incremental_directories(build, require_fingerprints=False):
+        try:
+            with os.scandir(incremental) as entries:
+                candidates = list(entries)
+        except OSError:
+            continue
+        for crate in candidates:
+            try:
+                if not crate.is_dir(follow_symlinks=False):
+                    continue
+            except OSError:
                 continue
             # What rustc would remove at the crate's next compile goes first,
             # so the budget keeps sessions a compile can start from.
@@ -999,12 +1298,18 @@ def trim(slot, budget, pressed):
             except OSError:
                 pass
             size, last, seen = 0, 0.0, set()
-            for session in os.scandir(crate.path):
+            try:
+                with os.scandir(crate.path) as entries:
+                    sessions = list(entries)
+            except OSError:
+                continue
+            for session in sessions:
                 try:
-                    last = max(last, session.stat(follow_symlinks=False).st_mtime)
+                    status = session.stat(follow_symlinks=False)
                 except OSError:
                     continue
-                if not session.is_dir(follow_symlinks=False):
+                last = max(last, status.st_mtime)
+                if not stat.S_ISDIR(status.st_mode):
                     continue
                 key = os.path.relpath(session.path, slot)
                 if session.name.endswith("-working"):
@@ -1049,7 +1354,8 @@ def trim(slot, budget, pressed):
     # would look unread.
     if due and not os.statvfs(slot).f_flag & os.ST_NOATIME:
         try:
-            moved += sweep_dependencies(slot, time.time() - DEPENDENCY_IDLE)
+            moved += sweep_dependencies(slot, time.time() - DEPENDENCY_IDLE,
+                                        time.time() - WORKSPACE_IDLE)
             open(swept, "a").close()
             os.utime(swept)
         except OSError:
@@ -1073,100 +1379,96 @@ def newest_file(path):
     return newest, size
 
 
-def sweep_dependencies(slot, cutoff):
+def workspace_member(unit):
+    """Whether `unit` compiles a crate of the workspace, by the first source
+    its dependency list names: relative, and outside vendor/. Cargo names
+    those of other crates by absolute path, and vendored crates are as dear
+    to build again as any other dependency. Read without marking it read,
+    which would make the unit look used."""
+    for listed in unit.dependency_lists:
+        try:
+            descriptor = os.open(listed, os.O_RDONLY | getattr(os, "O_NOATIME", 0))
+        except OSError:
+            continue
+        with open(descriptor, "rb") as file:
+            line = file.readline(65536)
+        _, colon, sources = line.partition(b": ")
+        sources = sources.split()
+        if colon and sources:
+            return not sources[0].startswith((b"/", b"vendor/"))
+    return False
+
+
+def sweep_dependencies(slot, cutoff, workspace_cutoff=None):
     """Moves out of each profile of the slot's target the compiled units
-    that no build has looked at since `cutoff`, and returns the bytes moved.
+    that no build has looked at since `cutoff`, or since `workspace_cutoff`
+    for a workspace member's, and returns the bytes moved.
     Cargo reads the fingerprint of every unit in a build's graph, whether
     or not it compiles it, so a unit's fingerprint dates it: the rlib of a
     build dependency or a compiled build script is read only when it is
     built again, and judged by itself would look unused in a lane that
     builds daily. Cargo builds again whatever a build needs of what goes.
 
-    Cargo up to 1.99 keeps a unit's fingerprint in
-    `.fingerprint/<package>-<hash>`, beside the `deps/<crate>-<hash>` files
-    and `build/<package>-<hash>` directory sharing its hash. A stale unit
-    goes with its fingerprint first, so one moved out only in part is built
-    again, then with those. From 1.100 each unit is a directory of its own,
-    `build/<package>/<hash>`, holding its `fingerprint`, its `out`puts and a
-    build script's `run`, and goes whole, in one rename."""
+    An otherwise stale unit stays if any of its outputs were used more
+    recently. Evict the invalidation path first so Cargo will rebuild even
+    if a later rename fails. In the per-unit layout that rename moves the
+    entire unit.
+
+    So does a scratch directory a killed rustc left in deps/, which would
+    otherwise hide the whole profile from this sweep, and an example's output
+    whose unit has gone.
+    """
     moved = 0
-    for fingerprints in target_directories(slot, ".fingerprint"):
-        profile = os.path.dirname(fingerprints)
-        outputs = {}
-        for kind in ("deps", "build"):
+    build = Path(slot).resolve() / "src/target"
+    directories = layout.CargoDirectories(build, build)
+    for profile in directories.profiles(allow_unfingerprinted=True, skip_unsafe=True):
+        for scratch in profile.scratch:
             try:
-                entries = list(os.scandir(os.path.join(profile, kind)))
+                used, held = newest_file(scratch)
+                if max(used, scratch.lstat().st_mtime) < cutoff:
+                    evict(slot, scratch)
+                    moved += held
             except OSError:
                 continue
-            for entry in entries:
-                unit = entry.name.split(".", 1)[0].rpartition("-")[2]
-                outputs.setdefault(unit, []).append(entry)
-        for entry in os.scandir(fingerprints):
-            if not entry.is_dir(follow_symlinks=False):
+        for output in profile.unclaimed:
+            try:
+                status = output.lstat()
+                if max(status.st_atime, status.st_mtime) < cutoff:
+                    evict(slot, output)
+                    moved += status.st_blocks * 512
+            except OSError:
                 continue
-            unit = entry.name.rpartition("-")[2]
-            newest, size = newest_file(entry.path)
-            parts = [(entry.path, size)]
-            for output in outputs.get(unit, ()):
-                if output.is_dir(follow_symlinks=False):
-                    used, held = newest_file(output.path)
+        for unit in profile.units:
+            parts = []
+            newest = 0.0
+            for path in unit.parts:
+                try:
+                    status = path.lstat()
+                except OSError:
+                    break
+                if stat.S_ISDIR(status.st_mode):
+                    used, held = newest_file(path)
+                elif stat.S_ISREG(status.st_mode):
+                    # The copy Cargo links beside the target or in examples/
+                    # keeps an executable's blocks.
+                    used = max(status.st_atime, status.st_mtime)
+                    held = status.st_blocks * 512 if status.st_nlink == 1 else 0
                 else:
-                    try:
-                        status = output.stat(follow_symlinks=False)
-                    except OSError:
-                        continue
-                    used, held = max(status.st_atime, status.st_mtime), status.st_blocks * 512
+                    break
                 newest = max(newest, used)
-                parts.append((output.path, held))
-            if newest >= cutoff:
+                parts.append((path, held))
+            if len(parts) != len(unit.parts) or newest >= max(cutoff, workspace_cutoff or 0) or \
+                    newest >= cutoff and not workspace_member(unit):
                 continue
             for path, held in parts:
                 try:
                     evict(slot, path)
                 except OSError:
-                    if path == entry.path:
+                    if path == unit.invalidation_path:
                         break
                     continue
                 moved += held
-    for packages in target_directories(slot, "build"):
-        for unit in cargo_units(packages):
-            fingerprint = os.path.join(unit, "fingerprint")
-            if os.path.islink(fingerprint) or not os.path.isdir(fingerprint):
-                continue
-            newest, size = newest_file(unit)
-            if newest >= cutoff:
-                continue
-            try:
-                evict(slot, unit)
-            except OSError:
-                continue
-            moved += size
     return moved
-
-
-# The hash naming a unit's directory in Cargo's layout from 1.100.
-UNIT_HASH = re.compile(r"[0-9a-f]{16}")
-
-
-def cargo_units(packages):
-    """The unit directories, `<package>/<hash>`, in a profile's `build`
-    directory as Cargo lays it out from 1.100. Up to 1.99 that directory
-    holds `<package>-<hash>` directories of build-script output, none of
-    whose entries is named by a hash alone."""
-    try:
-        listed = list(os.scandir(packages))
-    except OSError:
-        return []
-    units = []
-    for package in listed:
-        if not package.is_dir(follow_symlinks=False):
-            continue
-        try:
-            units.extend(unit.path for unit in os.scandir(package.path)
-                         if UNIT_HASH.fullmatch(unit.name) and unit.is_dir(follow_symlinks=False))
-        except OSError:
-            continue
-    return sorted(units)
 
 
 # Removes what trim moved out of each slot named after its first argument
@@ -1229,6 +1531,19 @@ def evicted_left(slot):
         return False
 
 
+def start_agent(arguments):
+    """Starts this agent with `arguments` in a session of its own, which
+    outlives this one, at a lower priority than builds."""
+    encoded = base64.b64encode(zlib.compress(json.dumps(
+        [AGENT_SOURCE, [str(argument) for argument in arguments]]).encode(), 6)).decode()
+    lower = [shutil.which("nice") or "nice", "-n", "10"]
+    if shutil.which("ionice"):
+        lower += [shutil.which("ionice"), "-c2", "-n7"]
+    subprocess.Popen([*lower, sys.executable, "-c", BOOTSTRAP_CODE, encoded],
+                     cwd="/", stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL,
+                     stderr=subprocess.DEVNULL, start_new_session=True)
+
+
 def remove_evicted(slots, wait=False):
     """Removes what trim moved out of `slots` in a session of its own,
     waiting for it only when asked: then it removes everything left there,
@@ -1284,6 +1599,291 @@ def trim_free(base, budget, floor, mine=None):
     return trimmed
 
 
+def record_line(path, entry, limit=LEASE_RECORD_BYTES):
+    """Adds `entry` to the record at `path`, one line each, the older half
+    dropped past a bound."""
+    try:
+        if os.path.exists(path) and os.path.getsize(path) > limit:
+            with open(path) as file:
+                kept = file.readlines()
+            temporary = f"{path}.{os.getpid()}.new"
+            with open(temporary, "w") as file:
+                file.writelines(kept[len(kept) // 2:])
+            os.replace(temporary, path)
+        with open(path, "a") as file:
+            file.write(json.dumps(entry) + "\n")
+    except OSError:
+        pass
+
+
+def record_hold(base, entry):
+    path = os.path.join(base, "holds.log")
+    # Releases from different slots can otherwise race the file rotation.
+    try:
+        with open(path + ".lock", "a") as lock:
+            fcntl.flock(lock, fcntl.LOCK_EX)
+            record_line(path, entry, HOLD_RECORD_BYTES)
+    except OSError:
+        pass
+
+
+# What the slot's sources are, for how far its build output is from a
+# checkout's (see SOURCE_TREES): each file's digest, and each group's with
+# when a file of it was last written there, which is what Cargo compares
+# with when it built; and when the slot last built each Cargo command, at
+# most the BUILT_KEPT latest.
+SYNCED_FILES = "synced-files"
+# How the slot's last build ended: its lease, operation and status.
+LAST_BUILD = "last-build"
+# When the slot's last lease ended.
+RELEASED = "released"
+SYNCED_TREE = "synced-tree"
+BUILT_AT = "built-at"
+BUILT_KEPT = 64
+# Of another checkout's slots, those whose distance falls in the same band
+# go by when they were leased, least lately first. A slot leased within
+# ACTIVE_SECONDS counts ACTIVE_COST further: its checkout is likely to come
+# back for it, and then to build elsewhere. Of the leases that took another
+# checkout's slot, its checkout came back within ten minutes for 37-57% of
+# those leased within the 15 minutes before, and 7% of those idle longer.
+DISTANCE_BANDS = (30, 300, 1500, 5000)
+ACTIVE_SECONDS = 15 * 60
+ACTIVE_COST = 1000
+
+def distance_band(distance, idle):
+    """Where a slot `distance` from the sources, last leased `idle` seconds
+    ago, stands among another checkout's slots; past every band when its
+    distance cannot be told."""
+    if distance is None:
+        return len(DISTANCE_BANDS) + 1
+    cost = distance + (ACTIVE_COST if idle < ACTIVE_SECONDS else 0)
+    return sum(1 for bound in DISTANCE_BANDS if cost >= bound)
+
+def write_record(path, value):
+    temporary = f"{path}.{os.getpid()}.{os.urandom(4).hex()}"
+    try:
+        with open(temporary, "xb") as file:
+            marshal.dump(value, file)
+        os.replace(temporary, path)
+    except OSError:
+        try:
+            os.unlink(temporary)
+        except OSError:
+            pass
+
+def read_record(path):
+    try:
+        with open(path, "rb") as file:
+            value = marshal.load(file)
+    except (OSError, EOFError, ValueError, TypeError):
+        return None
+    return value if isinstance(value, dict) else None
+
+def synced_tree(slot):
+    """The slot's sources' groups, or None when it cannot be told: no gate
+    that keeps them compared them since a lease last took the slot, so that
+    one which does not, or a copy by modification time, may have written
+    there since."""
+    path = os.path.join(slot, SYNCED_TREE)
+    try:
+        if os.stat(path).st_mtime_ns < os.stat(os.path.join(slot, "owner")).st_mtime_ns:
+            return None
+    except OSError:
+        return None
+    tree = read_record(path)
+    if tree is None or not all(
+            isinstance(group, str) and isinstance(entry, tuple) and len(entry) == 2
+            and isinstance(entry[0], str) and isinstance(entry[1], float)
+            for group, entry in tree.items()):
+        return None
+    return tree
+
+def forget_synced(slot):
+    """Leaves the slot's sources unknown, as when they are about to change."""
+    for name in (SYNCED_TREE, SYNCED_FILES):
+        try:
+            os.unlink(os.path.join(slot, name))
+        except OSError:
+            pass
+
+def record_synced(slot, digests):
+    """Records the slot's sources as `digests`, each file's by name."""
+    root = os.fsencode(os.path.join(slot, "src"))
+    digests = {name: digest for name, digest in digests.items() if digest is not None}
+    tree = {}
+    for group, names in group_members(digests).items():
+        written = 0.0
+        for name in names:
+            try:
+                written = max(written, os.lstat(os.path.join(root, name)).st_mtime)
+            except OSError:
+                written = time.time()
+        tree[group] = written
+    groups = source_groups(digests)
+    write_record(os.path.join(slot, SYNCED_FILES), digests)
+    write_record(os.path.join(slot, SYNCED_TREE),
+                 {group: (groups[group], written) for group, written in tree.items()})
+
+def refresh_synced(slot, written):
+    """Records the slot's sources again after a command, with what it wrote
+    in their files, such as a lockfile Cargo updated, which the caller takes
+    back. A file it added is left out: the caller may ignore it, and the
+    next comparison of the sources counts it if not."""
+    files = read_record(os.path.join(slot, SYNCED_FILES)) if written else None
+    if files is None or synced_tree(slot) is None or not all(
+            isinstance(name, bytes) and isinstance(digest, str) for name, digest in files.items()):
+        return
+    root = os.fsencode(os.path.join(slot, "src"))
+    changed = False
+    for name in written:
+        if name not in files:
+            continue
+        path = os.path.join(root, name)
+        try:
+            digest = source_digest(path, os.lstat(path))
+        except OSError:
+            digest = None
+        if digest is None:
+            del files[name]
+        else:
+            files[name] = digest
+        changed = True
+    if changed:
+        record_synced(slot, files)
+
+TARGET_TOKEN = ".cagents-offload-built"
+
+def target_identity(slot, make=False):
+    """Which build output the slot has, by a token in its target directory:
+    once that is removed, as below the disk floor, what the slot recorded
+    built is gone. With `make`, a target without one is given one."""
+    path = os.path.join(slot, "src", "target", TARGET_TOKEN)
+    try:
+        with open(path) as file:
+            return file.read().strip() or None
+    except FileNotFoundError:
+        if not make or not os.path.isdir(os.path.dirname(path)):
+            return None
+    token = os.urandom(16).hex()
+    with open(path + ".new", "w") as file:
+        file.write(token)
+    os.replace(path + ".new", path)
+    return token
+
+def built_record(slot):
+    """When the slot last started each command that built, for its build
+    output as it is, within the time its unused dependencies are kept."""
+    record = read_record(os.path.join(slot, BUILT_AT)) or {}
+    identity = target_identity(slot)
+    if identity is None or record.get("target") != identity or not isinstance(record.get("built"), dict):
+        return {}
+    kept = time.time() - DEPENDENCY_IDLE
+    return {command: entry for command, entry in record["built"].items()
+            if isinstance(command, str) and isinstance(entry, tuple) and len(entry) == 2
+            and isinstance(entry[0], float) and entry[0] > kept and isinstance(entry[1], dict)
+            and all(isinstance(group, str) and isinstance(digest, str)
+                    for group, digest in entry[1].items())}
+
+def built_content(slot):
+    """The digests of the slot's groups Cargo judges by content, as a build
+    that ended now left them: each a single file, which Cargo may have
+    rewritten, as it does a lockfile. None when the slot's sources are not
+    known."""
+    files = read_record(os.path.join(slot, SYNCED_FILES))
+    if files is None:
+        return None
+    root = os.fsencode(os.path.join(slot, "src"))
+    digests = {}
+    for group, names in group_members(files).items():
+        if group.partition(":")[0] in BY_CONTENT:
+            for name in names:
+                path = os.path.join(root, name)
+                try:
+                    digests[name] = source_digest(path, os.lstat(path))
+                except OSError:
+                    pass
+    return {group: digest for group, digest in source_groups(digests).items()
+            if group.partition(":")[0] in BY_CONTENT}
+
+def record_built(slot, command, started, content):
+    """Records that a build of `command` that started at `started`, with
+    the groups Cargo judges by content as `content`, finished; with those
+    unknown, that what the slot built of it is."""
+    built = built_record(slot)
+    if content is None:
+        built.pop(command, None)
+    else:
+        built[command] = (started, content)
+    write_record(os.path.join(slot, BUILT_AT), {
+        "target": target_identity(slot, make=True),
+        "built": dict(sorted(built.items(), key=lambda entry: entry[1][0])[-BUILT_KEPT:])})
+
+def slot_distance(slot, tree, command):
+    """How far the slot's build output is from sources whose groups are
+    `tree`, for `command`; None when it cannot be told."""
+    synced = synced_tree(slot)
+    if synced is None:
+        return None
+    return tree_distance(tree, synced, built_record(slot).get(command))
+
+def recent_holds(base):
+    """How long the latest leases of the repository's slots were held, in
+    seconds, whether each was its checkout's own slot, and its kind."""
+    try:
+        with open(os.path.join(base, "holds.log"), "rb") as file:
+            end = file.seek(0, os.SEEK_END)
+            blocks, newlines = [], 0
+            while end > 0 and newlines <= HOLDS_CONSIDERED:
+                length = min(end, 64 * 1024)
+                end -= length
+                file.seek(end)
+                block = file.read(length)
+                blocks.append(block)
+                newlines += block.count(b"\n")
+            lines = b"".join(reversed(blocks)).splitlines()[-HOLDS_CONSIDERED:]
+    except OSError:
+        return []
+    holds = []
+    for line in lines:
+        try:
+            entry = json.loads(line)
+            holds.append((float(entry["held"]), bool(entry["own"]), str(entry.get("kind", ""))))
+        except (ValueError, KeyError, TypeError, AttributeError):
+            continue
+    return holds
+
+
+def median(values):
+    values = sorted(values)
+    return values[len(values) // 2] if values else None
+
+
+def worth_waiting(holds, kind):
+    """How much longer a lease of `kind` that moved to another checkout's
+    slot took than one that stayed in its own, by those of its kind when
+    there are enough, or None without enough of either."""
+    for alike in ([hold for hold in holds if hold[2] == kind], holds):
+        moved = [held for held, own, _ in alike if not own]
+        stayed = [held for held, own, _ in alike if own]
+        if len(moved) >= HOLDS_NEEDED and len(stayed) >= HOLDS_NEEDED:
+            return max(0.0, min(OWN_WAIT_MOST, median(moved) - median(stayed)))
+    return None
+
+
+def expected_rest(holds, held, kind=None, own=None):
+    """How much longer a lease of `kind`, in its checkout's own slot or not,
+    held for `held` seconds is expected to be held: by the recent ones like
+    it that lasted longer, those of its kind as much in their own slot, else
+    those of its kind, else those as much in their own, else all; None
+    without enough."""
+    for alike in (lambda hold: hold[2] == kind and hold[1] == own, lambda hold: hold[2] == kind,
+                  lambda hold: hold[1] == own, lambda hold: True):
+        longer = [length - held for length, *_ in filter(alike, holds) if length > held]
+        if len(longer) >= HOLDS_NEEDED:
+            return median(longer)
+    return None
+
+
 def read_claim(slot):
     try:
         with open(os.path.join(slot, "claim")) as file:
@@ -1292,7 +1892,99 @@ def read_claim(slot):
     except (OSError, ValueError):
         return {}
 
-''' + LEASE_PROOF + r'''
+''' + LEASE_PROOF + SOURCE_DIGESTS + SOURCE_TREES + r'''
+# The most descriptions of the checkout's workspace each slot keeps, and what
+# they hold; another gate's do not serve.
+METADATA_KEPT = 8
+METADATA_FORMAT = 1
+# Configuration files Cargo and rustup read in a directory and in each above it.
+SETTINGS_FILES = (".cargo/config", ".cargo/config.toml", "Cargo.toml",
+                  "rust-toolchain", "rust-toolchain.toml")
+
+
+def metadata_key(slot, cwd, command, environment, manifests):
+    """What `cargo metadata`, run as `command` in `cwd`, says depends on:
+    the checkout's manifests and Cargo settings, named by the caller, those
+    in the directories above, the toolchain and the environment. None
+    without the caller's names."""
+    if not isinstance(manifests, list) or not all(isinstance(name, str) for name in manifests):
+        return None
+    home = environment.get("HOME") or os.path.expanduser("~")
+    cargo_home = environment.get("CARGO_HOME") or os.path.join(home, ".cargo")
+    rustup_home = environment.get("RUSTUP_HOME") or os.path.join(home, ".rustup")
+    paths = [os.path.join(slot, "src", name) for name in sorted(manifests)]
+    directory = cwd
+    while True:
+        paths += [os.path.join(directory, name) for name in SETTINGS_FILES]
+        parent = os.path.dirname(directory)
+        if parent == directory:
+            break
+        directory = parent
+    paths += [os.path.join(cargo_home, "config"), os.path.join(cargo_home, "config.toml"),
+              os.path.join(rustup_home, "settings.toml"), os.path.join(rustup_home, "toolchains"),
+              shutil.which(command[0], path=environment.get("PATH")) or command[0]]
+    # Files the command names, such as a `--config` file, and the record
+    # rustup rewrites as it updates a toolchain in place.
+    paths += [word for word in command[1:] if os.path.isabs(word)]
+    try:
+        hashes = os.path.join(rustup_home, "update-hashes")
+        paths += [os.path.join(hashes, name) for name in sorted(os.listdir(hashes))]
+    except OSError:
+        pass
+    statuses = []
+    for path in paths:
+        try:
+            statuses.append(source_status(os.stat(path)))
+        except OSError:
+            statuses.append(None)
+    settings = sorted((name, value) for name, value in environment.items()
+                      if name.startswith(("CARGO_", "RUSTUP_", "RUSTC")) or name in ("PATH", "HOME"))
+    return hashlib.sha256(json.dumps([METADATA_FORMAT, cwd, command, settings, paths, statuses])
+                          .encode()).hexdigest()
+
+
+def cached_metadata(slot, key):
+    """The description of the workspace kept under `key`, or None."""
+    if key is None:
+        return None
+    try:
+        with open(os.path.join(slot, "metadata-cache")) as file:
+            entry = json.load(file).get(key)
+    except (OSError, ValueError, AttributeError):
+        return None
+    if not isinstance(entry, dict) or not isinstance(entry.get("target"), str) \
+            or not isinstance(entry.get("build"), str) or not isinstance(entry.get("members"), list):
+        return None
+    return entry
+
+
+def cache_metadata(slot, key, described):
+    """Keeps `described` under `key`, with the slot's latest others."""
+    if key is None:
+        return
+    path = os.path.join(slot, "metadata-cache")
+    try:
+        with open(path) as file:
+            kept = json.load(file)
+        if not isinstance(kept, dict):
+            kept = {}
+    except (OSError, ValueError):
+        kept = {}
+    kept.pop(key, None)
+    kept[key] = dict(described, used=time.time())
+    newest = sorted(kept.items(), key=lambda item: item[1].get("used", 0)
+                    if isinstance(item[1], dict) else 0)[-METADATA_KEPT:]
+    temporary = f"{path}.{os.getpid()}.{os.urandom(4).hex()}"
+    try:
+        with open(temporary, "x") as file:
+            json.dump(dict(newest), file)
+        os.replace(temporary, path)
+    except OSError:
+        try:
+            os.unlink(temporary)
+        except OSError:
+            pass
+
 def slot_indices(base):
     """The slots made so far, in order."""
     try:
@@ -1330,6 +2022,8 @@ SLOT_MARK = "CAGENTS_OFFLOAD_SLOT"
 
 
 CHECKOUT_BEFORE = "checkout-before.json"
+# Held while a lease trims its slot alongside the sources' copy; see "lease".
+TRIMMING = "trimming"
 
 def checkout_state(source, skip):
     """Each file and link of the slot's checkout outside the directories in
@@ -1383,11 +2077,28 @@ if command == "lease":
     build = sys.argv[7] if len(sys.argv) > 7 else ""
     # The most incremental compilation state the slot keeps, in GiB.
     budget = int(sys.argv[8]) * GIB if len(sys.argv) > 8 and sys.argv[8] else INCREMENTAL_BUDGET
+    # What kind of command it is, such as `check`, `test` or a `hold`, by
+    # which the record of leases says how long one like it takes.
+    kind = sys.argv[9] if len(sys.argv) > 9 else ""
+    # The Cargo command it compiles, whatever it runs, and its sources'
+    # groups (see SOURCE_TREES), by which another checkout's slot nearest
+    # them is taken when its own is busy.
+    compiles = sys.argv[10] if len(sys.argv) > 10 else ""
+    try:
+        tree = json.loads(zlib.decompress(base64.b64decode(sys.argv[11])))
+        if not (isinstance(tree, dict) and all(isinstance(value, str) for value in tree.values())):
+            tree = None
+    except (IndexError, ValueError, zlib.error):
+        tree = None
     os.makedirs(base, exist_ok=True)
     leases = []
     waiting_for = None
     proof_gate = threading.Lock()
     lease_proof = None
+    # When and how the slot was leased, for the record of how long it was held.
+    granted = None
+    generation = None
+    phase_log = None
     def release():
         # Revoke new admission before waiting for already-admitted work.
         # Keep proof_gate through exit so startup cannot publish afterwards.
@@ -1399,13 +2110,49 @@ if command == "lease":
         if leases:
             with open(os.path.join(leases[0], "running"), "a") as running:
                 fcntl.flock(running, fcntl.LOCK_EX)
+            # A hold's builds, which each record their own command, also
+            # stand for the hold's: from when its sources were last sealed,
+            # after which nothing was sent.
+            try:
+                open(os.path.join(leases[0], RELEASED), "a").close()
+                os.utime(os.path.join(leases[0], RELEASED))
+                sealed = os.path.join(leases[0], "sources-sealed")
+                with open(sealed) as file:
+                    operation = file.read().split()
+                with open(os.path.join(leases[0], LAST_BUILD)) as file:
+                    ended = file.read().split()
+                # Its last build, of the sources last sealed, succeeded.
+                built = kind.startswith("hold") and generation is not None and compiles \
+                    and operation[:1] == [generation] and ended == operation + ["0"]
+                if built:
+                    record_built(leases[0], compiles, os.stat(sealed).st_mtime,
+                                 built_content(leases[0]))
+            except Exception:
+                # A record is no reason to keep the slot.
+                pass
+            if granted is not None:
+                phases = timing.summarize(phase_log) if phase_log is not None else None
+                if phase_log is not None:
+                    try:
+                        phase_log.unlink(missing_ok=True)
+                    except OSError:
+                        pass
+                handoff = dict(granted, held=round(time.time() - granted["time"], 1))
+                if phases:
+                    handoff["phases"] = phases
+                record_hold(base, handoff)
+            try:
+                # Should this end between the trim and its removal.
+                remove_evicted(leases[:1])
+            except OSError:
+                pass
         os._exit(0)
     until_closed(release)
     # Waiters line up on a queue lock, and the one at its head takes the
     # first slot that frees.
     # Tests cannot run faithfully under a stray Git marker; the caller learns
     # of one before waiting for a slot.
-    marker = enclosing_checkout(temporary_directory(os.path.join(base, "slot-0")))
+    marker = enclosing_checkout(temporary_directory(os.path.join(base, "slot-0"), create=False))
     if marker:
         say("marker", json.dumps(marker))
     announced = False
@@ -1427,10 +2174,12 @@ if command == "lease":
         except OSError:
             return ""
     # This checkout's last slot, then one another checkout built in, whose
-    # compiled dependencies it shares, the one leased least lately first: its
-    # checkout is the least likely to come back for it, while a lowest-first
-    # order took the same few slots from checkouts still building in them.
-    # Then an empty one. Up to `slots` are
+    # compiled dependencies it shares: the one whose build output is nearest
+    # this checkout's sources for this command first, as it has least to
+    # compile again, and among those as near, or that cannot be told, the one
+    # leased least lately, as its checkout is the least likely to come back
+    # for it, while a lowest-first order took the same few slots from
+    # checkouts still building in them. Then an empty one. Up to `slots` are
     # made, each only while the disk holds another build's output beside the
     # floor; how many build at once is then down to their memory shares.
     def built(index):
@@ -1441,6 +2190,21 @@ if command == "lease":
             return os.stat(os.path.join(base, f"slot-{index}", "owner")).st_mtime_ns
         except OSError:
             return 0
+    def released_at(index):
+        # When its last lease ended, or else began.
+        slot = os.path.join(base, f"slot-{index}")
+        try:
+            return max(os.stat(os.path.join(slot, RELEASED)).st_mtime, leased_at(index) / 1e9)
+        except OSError:
+            return leased_at(index) / 1e9
+    def distance(index):
+        if tree is None:
+            return None
+        try:
+            return slot_distance(os.path.join(base, f"slot-{index}"), tree, compiles)
+        except Exception:
+            # A damaged record leaves the slot's distance unknown.
+            return None
     def free():
         stat = os.statvfs(base)
         return stat.f_bavail * stat.f_frsize
@@ -1471,22 +2235,66 @@ if command == "lease":
         def order(index):
             own, made = owner(index) == key, built(index)
             # This checkout's own slots, the one it used last first; another
-            # checkout's, the one leased least lately first; empty ones, and
-            # then a new one, in turn.
+            # checkout's, by distance band and then the one leased least
+            # lately first; empty ones, and then a new one, in turn.
             recency = -leased_at(index) if own else leased_at(index) if made else 0
-            return (not own, not made, recency, index)
+            band = distance_band(distance(index), time.time() - released_at(index)) \
+                if made and not own else 0
+            return (not own, not made, band, recency, index)
         return sorted(indices, key=order), None
+    # Whether this lease waits for its checkout's own slot, held by
+    # another of its commands, rather than take another checkout's: since
+    # when, and until when the record of leases says it is worth it.
+    own_wait = None
+    own_waited = None
+    def waiting_for_own(order):
+        """Whether to go on waiting for one of this checkout's own slots,
+        all busy, rather than take another checkout's: until the wait is
+        no longer worth it, or another checkout took the slot."""
+        global own_wait, own_waited
+        mine = [index for index in order if owner(index) == key]
+        now = time.time()
+        if own_wait is None:
+            if own_waited is not None or not mine:
+                return False
+            holds = recent_holds(base)
+            own_wait = (now, worth_waiting(holds, kind), holds)
+        since, worth, holds = own_wait
+        # The command holding one is expected to take as long again as the
+        # recent leases like it that lasted longer than it has so far.
+        def rest(index):
+            claim = read_claim(os.path.join(base, f"slot-{index}"))
+            return expected_rest(holds, now - leased_at(index) / 1e9,
+                                 claim.get("kind"), claim.get("own"))
+        left = min((rest(index) for index in mine),
+                   key=lambda left: float("inf") if left is None else left, default=None)
+        if worth is None or left is None or left >= worth or now - since >= worth:
+            own_waited = now - since
+            own_wait = None
+            return False
+        return True
     while True:
         order, why = candidates()
-        if why != "same" and queue.closed:
+        if own_wait is not None and not waiting_for_own(order):
+            # Given up: back in line, then on to another slot.
+            queue = join_queue()
+            order, why = candidates()
+        if why != "same" and queue.closed and own_wait is None:
             # The build it waited for has ended: back in line, behind the
             # builds that went on meanwhile.
             queue = join_queue()
             order, why = candidates()
         # A slot is taken only from the head of the queue: one that waited
-        # for the same build, once it ends, gets back in line first.
+        # for the same build, once it ends, gets back in line first. One
+        # waiting for its own, out of the queue, takes no other.
+        taken = False
         for index in order if why != "same" else ():
             slot = os.path.join(base, f"slot-{index}")
+            if owner(index) != key and (own_wait is not None or (
+                    # With nowhere else to go, it stays in line, its own
+                    # slots first.
+                    not (os.path.isdir(slot) and leased(slot)) and waiting_for_own(order))):
+                break
             if not os.path.isdir(slot):
                 os.makedirs(os.path.join(slot, "src"), exist_ok=True)
                 open(os.path.join(slot, "made"), "a").close()
@@ -1497,15 +2305,17 @@ if command == "lease":
             except BlockingIOError:
                 lock.close()
                 continue
+            taken = True
             break
-        else:
-            if why == "same":
+        if not taken:
+            if why == "same" or own_wait is not None:
                 # Out of the queue meanwhile, which other builds go on through.
                 queue.close()
-                if waiting_for != why:
-                    say("wait same")
+                reason = "same" if why == "same" else "own"
+                if waiting_for != reason:
+                    say("wait " + reason)
                     announced = True
-                    waiting_for = why
+                    waiting_for = reason
             elif not announced:
                 say("wait")
                 announced = True
@@ -1515,23 +2325,19 @@ if command == "lease":
     leases.append(slot)
     # Which leases found their checkout's own slot, the affinity the order
     # above is for: one line each, the older half dropped past a bound.
-    try:
-        record = os.path.join(base, "leases.log")
-        if os.path.exists(record) and os.path.getsize(record) > LEASE_RECORD_BYTES:
-            with open(record) as file:
-                kept = file.readlines()
-            with open(record + ".new", "w") as file:
-                file.writelines(kept[len(kept) // 2:])
-            os.replace(record + ".new", record)
-        with open(record, "a") as file:
-            file.write(json.dumps({"time": round(time.time()), "slot": index, "own": owner(index) == key,
-                                   "previous": owner(index), "key": key}) + "\n")
-    except OSError:
-        pass
+    own = owner(index) == key
+    near = distance(index) if built(index) else None
+    if own_wait is not None:
+        own_waited = time.time() - own_wait[0]
+    granted = {"time": time.time(), "slot": index, "key": key, "own": own, "kind": kind}
+    record_line(os.path.join(base, "leases.log"),
+                {"time": round(granted["time"]), "slot": index, "own": own,
+                 "previous": owner(index), "key": key, "waited": round(own_waited or 0, 1),
+                 "distance": near})
     # What this build is, at once, so that a request for the same build
     # waits for it rather than build it again elsewhere.
     with open(os.path.join(slot, "claim.new"), "w") as file:
-        json.dump({"build": build, "key": key}, file)
+        json.dump({"build": build, "key": key, "own": own, "kind": kind}, file)
     os.replace(os.path.join(slot, "claim.new"), os.path.join(slot, "claim"))
     queue.close()
     # A previous build's command or transfer may outlive its lease's
@@ -1548,21 +2354,53 @@ if command == "lease":
     # builds used last within its budget; below twice the floor, so does
     # every slot no lease holds. The removal itself goes on after.
     pressed = free() < pressure_floor(base, floor)
-    if not announced:
-        # Measuring sessions it has not seen before may take a while.
-        slow = threading.Timer(5, say, ("wait", "trim"))
-        slow.daemon = True
-        slow.start()
     trimmed = [slot]
-    try:
-        trim(slot, budget, pressed)
+    # The trim goes on while the caller sends the sources, which it leaves
+    # alone: it holds TRIMMING, and a command starts Cargo only once it has
+    # the lock too. Only near the floor, where whether this build fits
+    # depends on what it moves out, does the lease trim first.
+    trimming = open(os.path.join(slot, TRIMMING), "a")
+    fcntl.flock(trimming, fcntl.LOCK_EX)
+    def trim_mine():
+        # This slot's trim is all Cargo waits for.
+        try:
+            trim(slot, budget, pressed)
+        except OSError:
+            pass
+        finally:
+            fcntl.flock(trimming, fcntl.LOCK_UN)
+    if free() - floor >= TRIM_ALONGSIDE:
         if pressed:
-            trimmed += [other for other, _ in trim_free(base, budget, floor, mine=slot)]
-    except OSError:
-        pass
-    if not announced:
-        slow.cancel()
-        slow.join()
+            # In a session of its own, which passes over this slot: this
+            # lease may end, with a short build, well before every other
+            # slot is trimmed.
+            try:
+                start_agent(["trim-free", base, budget, floor])
+            except Exception:
+                pass  # The next lease trims them.
+        def trim_alongside():
+            try:
+                trim_mine()
+                remove_evicted([slot])
+            except Exception:
+                pass  # The next lease trims again.
+        threading.Thread(target=trim_alongside, daemon=True).start()
+        trimmed = []
+    else:
+        if not announced:
+            # Measuring sessions it has not seen before may take a while.
+            slow = threading.Timer(5, say, ("wait", "trim"))
+            slow.daemon = True
+            slow.start()
+        trim_mine()
+        if pressed:
+            try:
+                trimmed += [other for other, _ in trim_free(base, budget, floor, mine=slot)]
+            except OSError:
+                pass
+        if not announced:
+            slow.cancel()
+            slow.join()
     if free() < floor:
         # What it moved out may be enough.
         say("wait")
@@ -1607,14 +2445,16 @@ if command == "lease":
     epoch = incremental_epoch(slot)
     with open(owner, "w") as file:
         file.write(key + "\n")
+    # Held from here, as another lease reads its time from the owner.
+    granted["time"] = time.time()
     with open(marker, "w") as file:
         file.write(stamp() + "\n")
     with open(os.path.join(slot, "incremental-epoch"), "w") as file:
         file.write(f"{stamp()} {epoch}\n")
     # Files a command's settings name on the calling host, copied in beside
     # the checkout: from the checkout's ignored files, or its target.
-    for kind in ("checkout", "target"):
-        os.makedirs(os.path.join(slot, "inputs", kind), exist_ok=True)
+    for inputs in ("checkout", "target"):
+        os.makedirs(os.path.join(slot, "inputs", inputs), exist_ok=True)
     config = os.path.join(slot, ".cargo", "config.toml")
     os.makedirs(os.path.dirname(config), exist_ok=True)
     try:
@@ -1629,13 +2469,16 @@ if command == "lease":
     # drops its flock, even if it leaves the file behind.
     with proof_gate:
         generation = os.urandom(16).hex()
+        if kind == TIMED_LEASE:
+            phase_log = timing.open_lease(slot, generation)
         proof_path = os.path.join(slot, "lease-live")
         lease_proof = open(proof_path + ".new", "w")
         fcntl.flock(lease_proof, fcntl.LOCK_EX)
         lease_proof.write(generation)
         lease_proof.flush()
         os.replace(proof_path + ".new", proof_path)
-    say("slot", json.dumps({"index": index, "path": os.path.realpath(slot), "generation": generation}))
+    say("slot", json.dumps({"index": index, "path": os.path.realpath(slot), "generation": generation,
+                            "distance": near}))
     while True:
         time.sleep(3600)
 
@@ -1661,22 +2504,60 @@ elif command == "begin":
         active.write(f"{generation} {operation}")
     os.replace(path + ".new", path)
 
-elif command == "prune":
-    # Removes the slot checkout's files that are not in the list on standard
-    # input, keeping Cargo's target directory.
+elif command in ("prune", "sources"):
+    # `prune` removes the slot checkout's files that are not in the list on
+    # standard input, keeping Cargo's target directory. `sources` is given
+    # each file's digest beside its name, compressed, and first names those
+    # the checkout there lacks or has otherwise, which the caller then sends
+    # and prunes after; when there are none, it prunes at once.
     source = os.path.join(base, "src")
     listing = sys.stdin.buffer.read()
     if len(listing) != int(sys.argv[3]):
         sys.exit(255)  # The connection dropped; a partial list must not remove files.
-    keep = set(filter(None, listing.split(b"\0")))
+    if command == "sources":
+        try:
+            fields = zlib.decompress(listing).split(b"\0")
+        except zlib.error:
+            sys.exit(255)
+        if len(fields) % 2 != 1 or fields[-1]:
+            sys.exit(255)
+        wanted = dict(zip(fields[0:-1:2], (field.decode() for field in fields[1:-1:2])))
+        keep = set(wanted)
+    else:
+        keep = set(filter(None, listing.split(b"\0")))
     # A cancelled build's lease is released only after this ends, as after a
     # command, so the next build's copy cannot lose files to this walk.
     running = open(os.path.join(base, "running"), "a")
     fcntl.flock(running, fcntl.LOCK_EX)
     generation, operation = (sys.argv[4:] + [None, None])[:2]
     require_generation(base, generation, operation)
+    pruned = os.path.join(base, "sources-pruned")
+    if command == "sources" and generation is not None and sources_sealed(base, generation, operation):
+        # Sealed for this very build: a retry's, after the connection
+        # dropped, or one SSH delivered late. Nothing was sent since, as the
+        # seal refuses every upload; once the pruning finished, the command
+        # may have run and written in the checkout, which stays.
+        try:
+            with open(pruned) as file:
+                finished = file.read() == f"{generation} {operation or ''}"
+        except FileNotFoundError:
+            finished = False
+        if finished:
+            sys.stdout.buffer.write(b"sealed\n")
+            sys.exit(0)
+    elif command == "sources":
+        record = os.path.join(base, "source-digests")
+        have, known = source_digests(os.fsencode(source), wanted, load_digests(record))
+        save_digests(record, known)
+        needed = [name for name, digest in wanted.items() if have[name] != digest]
+        if needed:
+            forget_synced(base)
+            sys.stdout.buffer.write(b"needed\n" + b"".join(name + b"\0" for name in needed))
+            sys.exit(0)
+        # Whole, as about to be sealed: what the slot's sources are now.
+        record_synced(base, have)
     if generation is not None:
-        if sources_sealed(base, generation, operation):
+        if command == "prune" and sources_sealed(base, generation, operation):
             sys.exit(255)
         seal = os.path.join(base, "sources-sealed")
         # No upload for this build can start once pruning is admitted.
@@ -1705,6 +2586,12 @@ elif command == "prune":
     for directory, relative in reversed(directories):
         if relative not in keep_dirs and not os.listdir(directory):
             os.rmdir(directory)
+    if generation is not None:
+        with open(pruned + ".new", "w") as file:
+            file.write(f"{generation} {operation or ''}")
+        os.replace(pruned + ".new", pruned)
+    if command == "sources":
+        sys.stdout.buffer.write(b"sealed\n")
 
 elif command == "written":
     # What the last command wrote in the slot's checkout, once it and
@@ -1712,7 +2599,18 @@ elif command == "written":
     running = open(os.path.join(base, "running"), "a")
     fcntl.flock(running, fcntl.LOCK_EX)
     require_generation(base, *sys.argv[3:])
-    print(json.dumps(written_since(base)))
+    written = written_since(base)
+    try:
+        refresh_synced(base, [base64.b64decode(name) for name, _ in written])
+    except Exception:
+        pass
+    print(json.dumps(written))
+
+elif command == "trim-free":
+    # Trims the slots no lease holds under `base`, of one repository, and
+    # removes what it moved out: a lease far enough above the floor starts
+    # this alongside its build. Bytes, not GiB.
+    remove_evicted([slot for slot, _ in trim_free(base, int(sys.argv[3]), int(sys.argv[4]))])
 
 elif command == "trim":
     # Trims the slots no lease holds, of every repository under `base`, the
@@ -1807,16 +2705,33 @@ elif command in ("run", "run-client"):
     running = open(os.path.join(base, "running"), "a")
     fcntl.flock(running, fcntl.LOCK_EX)
     require_generation(base, request.get("generation"), request.get("operation"))
+    prepare_started = time.monotonic_ns()
+    # Its lease's trim of the build output ends before Cargo starts.
+    with open(os.path.join(base, TRIMMING), "a") as trimming:
+        fcntl.flock(trimming, fcntl.LOCK_SH)
     os.chdir(os.path.join(base, "src", directory))
     environment = dict(os.environ, **environment)
-    # Temporary files go in a directory of this slot's own, rather than in
-    # the host's /tmp, which others use: temporary_directory puts it in the
-    # runtime directory, which is memory on a systemd host such as fw16, or
-    # in the slot when that is unsafe or unavailable. The path stays short:
-    # tests bind Unix sockets under it, whose paths are limited to 108 bytes.
-    # The slot runs one command at a time, so whatever the last one left
-    # there is stale.
-    environment["TMPDIR"] = temporary = temporary_directory(base)
+    environment.pop(timing.ENV, None)
+    phase_log = None
+    sync_ms = request.get("phase_sync_ms")
+    if type(sync_ms) is int and not request.get("operation"):
+        try:
+            path = timing.path_for(base, request.get("generation"))
+            if path.is_file():
+                phase_log = path
+                timing.record(phase_log, "sync_ms", sync_ms)
+                environment[timing.ENV] = str(phase_log)
+        except (OSError, ValueError):
+            pass
+    # The slot runs one command at a time. Tests require scratch storage
+    # outside the account home with enough room for nested Unix sockets.
+    try:
+        environment["TMPDIR"] = temporary = temporary_directory(
+            base, tests=request.get("runs_tests", False))
+    except ValueError as error:
+        print(f"cargo-offload: {error}", file=sys.stderr, flush=True)
+        # The cancellation watcher can be blocked reading buffered stdin.
+        os._exit(78)
     # What the command starts is this build's, whichever session it moves to.
     environment[SLOT_MARK] = os.path.realpath(base)
     clear(temporary)
@@ -1842,34 +2757,48 @@ elif command in ("run", "run-client"):
         metadata_environment = dict(environment)
         if request.get("target_dir"):
             metadata_environment["CARGO_TARGET_DIR"] = request["target_dir"]
-        metadata_child = start(
-            [arguments[0], *cargo_options, "metadata", "--format-version", "1", "--no-deps",
-             "--offline", *metadata_options],
-            env=metadata_environment, stdin=subprocess.DEVNULL, stdout=subprocess.PIPE,
-            stderr=subprocess.DEVNULL)
-        metadata_output = metadata_child.stdout.read()
-        metadata_child.stdout.close()
-        # Keep the group leader unreaped until cancellation can no longer
-        # find it. An exited leader still reserves its PID and group number.
-        os.waitid(os.P_PID, metadata_child.pid, os.WEXITED | os.WNOWAIT)
-        with launch_gate:
-            metadata_child.wait()
-            child = None
-        try:
-            described = json.loads(metadata_output)
-            directories = {"target": described["target_directory"],
-                           "build": described.get("build_directory") or described["target_directory"]}
-        except (ValueError, KeyError, TypeError):
-            described = {}
+        metadata_command = [arguments[0], *cargo_options, "metadata", "--format-version", "1",
+                            "--no-deps", "--offline", *metadata_options]
+        # What Cargo says depends only on the manifests, the configuration
+        # and the toolchain, which each build seldom changes: kept by their
+        # files' status, a describing command runs only when one changed.
+        described_key = metadata_key(base, os.getcwd(), metadata_command, metadata_environment,
+                                     request.get("manifests"))
+        described = cached_metadata(base, described_key)
+        if described is None:
+            metadata_child = start(metadata_command,
+                env=metadata_environment, stdin=subprocess.DEVNULL, stdout=subprocess.PIPE,
+                stderr=subprocess.DEVNULL)
+            metadata_output = metadata_child.stdout.read()
+            metadata_child.stdout.close()
+            # Keep the group leader unreaped until cancellation can no longer
+            # find it. An exited leader still reserves its PID and group number.
+            os.waitid(os.P_PID, metadata_child.pid, os.WEXITED | os.WNOWAIT)
+            with launch_gate:
+                metadata_child.wait()
+                child = None
+            if metadata_child.returncode == 0:
+                try:
+                    workspace = json.loads(metadata_output)
+                except ValueError:
+                    workspace = {}
+                reported = layout.CargoDirectories.from_metadata(workspace)
+                if reported is not None:
+                    members = set(workspace.get("workspace_members", ()))
+                    described = {"target": str(reported.target_directory),
+                                 "build": str(reported.build_directory),
+                                 "members": [os.path.realpath(os.path.dirname(package["manifest_path"]))
+                                             for package in workspace.get("packages", ())
+                                             if package["id"] in members]}
+                    cache_metadata(base, described_key, described)
+        if described is not None:
+            directories = {"target": described["target"], "build": described["build"]}
         build_dir = os.path.realpath(directories["build"]) if directories else None
         if (build_dir and os.path.commonpath([os.path.realpath(base), build_dir])
                 == os.path.realpath(base)
                 and repair_incremental(base, build_dir, incremental_epoch(base))):
             environment["CAGENTS_BUILD_OFFLOAD_BUILD_DIR"] = build_dir
-            members = set(described.get("workspace_members", ()))
-            environment["CAGENTS_BUILD_OFFLOAD_WORKSPACE_DIRS"] = json.dumps([
-                os.path.realpath(os.path.dirname(package["manifest_path"]))
-                for package in described.get("packages", ()) if package["id"] in members])
+            environment["CAGENTS_BUILD_OFFLOAD_WORKSPACE_DIRS"] = json.dumps(described["members"])
         else:
             # The configured build directory may be shared with commands
             # outside this slot. Do not read or modify its incremental cache.
@@ -1905,10 +2834,13 @@ elif command in ("run", "run-client"):
     # could alias a later same-size source update within one timestamp tick.
     arguments = [sys.executable, "-I", "-B", os.path.join(tools, "build-host"), "cargo",
                  *admission, "--", *arguments]
+    timing.record(phase_log, "prepare_ms", (time.monotonic_ns() - prepare_started) // 1_000_000)
+    started = time.time()
     build = start(arguments, env=environment, stdin=subprocess.DEVNULL)
     if command != "run-client":
         until_closed(cancel)
     os.waitid(os.P_PID, build.pid, os.WEXITED | os.WNOWAIT)
+    timing.record(phase_log, "run_finished_ns", time.monotonic_ns())
     with launch_gate:
         # The exited supervisor still reserves its group number. End any
         # leftovers holding SSH open before reaping it and clearing the
@@ -1917,6 +2849,19 @@ elif command in ("run", "run-client"):
         signal_group(build, signal.SIGKILL)
         status = build.wait()
         child = None
+    timing.record(phase_log, "status", status)
+    try:
+        # How the build for this operation ended, for a hold's lease.
+        with open(os.path.join(base, LAST_BUILD + ".new"), "w") as file:
+            file.write(f"{request.get('generation')} {request.get('operation') or ''} {status}")
+        os.replace(os.path.join(base, LAST_BUILD + ".new"), os.path.join(base, LAST_BUILD))
+        if status == 0 and isinstance(request.get("compiles"), str) and request["compiles"]:
+            # What it built is the slot's, for slot_distance: Cargo then
+            # judges each file by whether it was written after its unit
+            # was built.
+            record_built(base, request["compiles"], started, built_content(base))
+    except Exception:
+        pass
     remove_evicted([base])
     os._exit(status if status >= 0 else 128 - status)
 '''
@@ -1926,14 +2871,19 @@ def remote_command(arguments):
     """The build host's command line for the agent with `arguments`. The
     host's login shell parses it, and may not be a POSIX shell (fish treats
     backslashes in quotes differently), so the agent and its arguments travel
-    as base64, which every shell leaves alone."""
+    as base64, which every shell leaves alone. Compressed, as the kernel takes
+    no single argument longer than 128 KiB: the agent alone is near that."""
     payload = json.dumps([REMOTE_AGENT, [str(argument) for argument in arguments]])
-    encoded = base64.b64encode(payload.encode()).decode()
+    encoded = base64.b64encode(zlib.compress(payload.encode(), 6)).decode()
     return ["python3", "-c", BOOTSTRAP, encoded]
 
 
-BOOTSTRAP = ("'import base64, json, sys; code, sys.argv[1:] = "
-             "json.loads(base64.b64decode(sys.argv[1])); exec(compile(code, \"cargo-offload\", \"exec\"))'")
+def remote_payload(encoded):
+    """The agent and arguments `remote_command` encoded as `encoded`."""
+    return json.loads(zlib.decompress(base64.b64decode(encoded)))
+
+
+BOOTSTRAP = f"'{BOOTSTRAP_CODE}'"
 
 
 # ssh binds a build's connection at ControlPath plus a 17-byte suffix while
@@ -2100,6 +3050,10 @@ class Offload:
         self.cancelled = 0
         # A Git marker above the slot's checkout, as its lease reported.
         self.marker = None
+        # Where this checkout keeps its sources' digests; see sync_sources.
+        self.git_directory = None
+        # The checkout's sources' groups the lease is given; see source_tree.
+        self.tree = None
 
     def connection(self, master=False):
         if self.loopback:
@@ -2215,24 +3169,27 @@ class Offload:
             [cargo, "metadata", "--format-version", "1", "--no-deps"],
             capture_output=True, text=True, env=self.environment,
         )
-        top = self.local_command(["git", "rev-parse", "--show-toplevel"],
-                                 capture_output=True, text=True)
-        if metadata.returncode or top.returncode:
+        # The checkout, the repository it belongs to and its own Git directory.
+        found = self.local_command(["git", "rev-parse", "--path-format=absolute", "--show-toplevel",
+                                    "--git-common-dir", "--git-dir"],
+                                   capture_output=True, text=True)
+        lines = found.stdout.splitlines()
+        if metadata.returncode or found.returncode or len(lines) != 3:
             raise Refusal("this is not a Cargo workspace in a Git checkout, which is "
                           f"what {self.host} builds")
         try:
             metadata = json.loads(metadata.stdout)
             workspace = os.path.realpath(metadata["workspace_root"])
-            metadata["target_directory"]
+            if CargoDirectories.from_metadata(metadata) is None:
+                raise ValueError("invalid Cargo directories")
         except (ValueError, KeyError, TypeError):
             raise Refusal(f"{cargo} metadata did not describe this workspace") from None
-        top = os.path.realpath(top.stdout.strip())
+        top, common, self.git_directory = lines
+        top = os.path.realpath(top)
         cwd = os.path.realpath(os.getcwd())
         if os.path.commonpath([top, workspace, cwd]) != top:
             raise Refusal("the workspace is outside its Git checkout, which is what "
                           f"{self.host} builds")
-        common = self.local_command(["git", "rev-parse", "--path-format=absolute", "--git-common-dir"],
-                                    capture_output=True, text=True).stdout.strip()
         repository = Path(common).parent.name or Path(top).name
         return top, workspace, cwd, metadata, f"~/.cache/cagents-offload/{repository}"
 
@@ -2277,6 +3234,7 @@ class Offload:
             top, workspace, cwd, metadata, base = self.local(self.locate, admitting=True)
         except Refusal as refusal:
             return self.refuse(str(refusal))
+        trace("located the checkout")
         if self.plan.fixes and not self.plan.flag("--allow-no-vcs"):
             dirty, staged = self.local(
                 lambda: uncommitted(top, workspace, self.environment, run=self.local_command),
@@ -2303,6 +3261,7 @@ class Offload:
             status, slot = self.lease_slot(base, top)
             if slot is None:
                 return status
+            trace("leased a slot")
             try:
                 return self.build(slot, top, workspace, cwd, metadata)
             except Refusal as refusal:
@@ -2399,7 +3358,7 @@ class Offload:
 
     def tests_there(self):
         """Whether the command runs tests on the build host."""
-        return self.plan.subcommand in ("test", "bench")
+        return self.plan.subcommand in ("test", "bench") and not self.plan.no_run
 
     def refuse_marker(self, marker):
         # Tests that check Git ancestry would fail there for a reason
@@ -2484,6 +3443,12 @@ class Offload:
         tests there, which a request for the same build should not wait out."""
         if self.plan.subcommand in ("test", "bench") and not self.plan.no_run:
             return ""
+        return self.compile_identity(directory)
+
+    def compile_identity(self, directory):
+        """What the Cargo command run from `directory` compiles, whether or not
+        it runs tests there: by which the build host judges how much of it a
+        slot has built."""
         options = [option for option in self.plan.options
                    if option[0] is not None or self.plan.subcommand not in ("test", "bench")]
         identity = json.dumps([self.plan.toolchain, self.plan.subcommand, directory, options,
@@ -2494,15 +3459,23 @@ class Offload:
                                                        "RUST_LOG"))])
         return hashlib.sha256(identity.encode()).hexdigest()[:24]
 
+    def lease_kind(self):
+        """What kind of command leases the slot, by which the build host
+        judges how long one like it holds a slot: Cargo's subcommand, its
+        lane's memory shares, and whether it runs tests there."""
+        runs = self.tests_there()
+        return f"{self.plan.subcommand}:{self.shares}{':run' if runs else ''}"
+
     def try_lease(self, base, top, deadline):
         """("slot", path); ("waiting", why) when the host cannot take the build
         now; ("expired", None) when the admission budget ran out; or
         ("status"/"cancelled", exit status) when the command ends."""
+        directory = os.path.relpath(os.path.realpath(os.getcwd()), top)
         lease = self.lease = self.spawn(
             self.remote("lease", base, self.slots, f"{os.uname().nodename}:{top}", self.floor,
                         profile_config(user_cargo_config(self.environment)),
-                        self.build_identity(os.path.relpath(os.path.realpath(os.getcwd()), top)),
-                        self.incremental),
+                        self.build_identity(directory), self.incremental, self.lease_kind(),
+                        self.compile_identity(directory), self.source_tree(top)),
             timeout=self.command_timeout, remote_long=True,
             stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL, text=True,
         )
@@ -2535,6 +3508,9 @@ class Offload:
                     told.add(reason)
                     if reason == "trim":
                         say(f"waiting while {self.host} trims old build output from this build's slot")
+                    elif reason == "own":
+                        say(f"waiting for this checkout's own build slot on {self.host}, which "
+                            f"another of its commands holds, rather than build again in another")
                     elif reason == "same":
                         say(f"waiting for the same build of this checkout on {self.host} to "
                             f"finish, which leaves this one little to compile")
@@ -2554,6 +3530,7 @@ class Offload:
         if words[:1] == ["slot"]:
             details = json.loads(line.removeprefix("slot "))
             self.slot_generation = details["generation"]
+            trace(f"leased slot {details['index']} at distance {details.get('distance')}")
             return "slot", details["path"]
         if words[:1] == ["refuse"]:
             self.stop(lease)
@@ -2655,8 +3632,9 @@ class Offload:
     def build(self, slot, top, workspace, cwd, metadata):
         plan = self.plan
         source = f"{slot}/src"
-        local_target = os.path.realpath(metadata["target_directory"])
-        local_build = os.path.realpath(metadata.get("build_directory") or local_target)
+        configured = CargoDirectories.from_metadata(metadata)
+        local_target = os.path.realpath(configured.target_directory)
+        local_build = os.path.realpath(configured.build_directory)
         remote_target = os.path.normpath(os.path.join(source, os.path.relpath(workspace, top), "target"))
         directories = {}
 
@@ -2701,9 +3679,11 @@ class Offload:
         root = next((package for package in metadata.get("packages", [])
                      if os.path.dirname(os.path.realpath(package["manifest_path"])) == workspace),
                     None)
+        sync_started = time.monotonic_ns()
         sent, inputs, stamp, status = self.local(
             self.sync_sources, slot, top, local_target, remote_target, shell,
             root["version"] if root else "", admitting=True)
+        sync_ms = (time.monotonic_ns() - sync_started) // 1_000_000
         if self.cancelled:
             return 128 + self.cancelled
         if status:
@@ -2728,13 +3708,20 @@ class Offload:
         mappings = mapped()
         request = {"environment": environment, "generation": self.slot_generation,
                    "operation": self.held_operation,
+                   "runs_tests": self.tests_there(),
                    "core_dumps": self.environment.get("CAGENTS_BUILD_REMOTE_CORE_DUMPS") == "1",
                    "metadata": [[plan.toolchain] if plan.toolchain else [], metadata_options],
+                   # The files, as sent, that what Cargo says of the workspace
+                   # depends on, by which the build host keeps what it said.
+                   "manifests": sorted(os.fsdecode(name) for name in sent if cargo_setting(name)),
                    "target_dir": remote_target if "--target-dir" in directories else None,
                    "report_directories": plan.captures,
                    # Build output in the checkout, which does not come back as written.
                    "outputs": sorted({remote_target, *(remote for remote, _ in directories.values())}),
-                   "tools": self.tools, "shares": self.shares}
+                   "tools": self.tools, "shares": self.shares,
+                   "compiles": self.compile_identity(os.path.relpath(os.path.realpath(os.getcwd()), top))}
+        if self.lease_kind() == TIMED_LEASE and self.held_operation is None:
+            request["phase_sync_ms"] = sync_ms
         command, status = self.start_command(slot, os.path.relpath(cwd, top), arguments, request)
         if command is None:
             return status
@@ -2777,6 +3764,7 @@ class Offload:
         status = command.wait()
         command.stdin.close()
         command.stdout.close()
+        trace("ran the command")
         if self.cancelled:
             return 128 + self.cancelled
         if status in (255, EXPIRED):
@@ -2786,6 +3774,7 @@ class Offload:
 
         back = self.local(self.take_results, slot, source, top, sent, shell, status,
                           remote_target, local_target, remote_build, directories, messages, mappings)
+        trace("took the results back")
         if self.cancelled:
             return 128 + self.cancelled
         if back:
@@ -2798,45 +3787,129 @@ class Offload:
 
     def sync_sources(self, slot, top, local_target, remote_target, shell, version):
         """Prepare the source listing and upload the checkout and inputs."""
+        # The version stamp's Git queries run while the sources are compared
+        # and sent, rather than after.
+        stamping = {}
+
+        def stamp_checkout():
+            try:
+                stamping["stamp"] = build_metadata(top, version, self.environment,
+                                                   run=self.local_command)
+            except BaseException as error:  # Raised again below, in this thread.
+                stamping["error"] = error
+
+        stamper = threading.Thread(target=stamp_checkout, daemon=True)
+        stamper.start()
+        try:
+            sent, inputs, status = self.send_sources(slot, top, local_target, remote_target, shell)
+        finally:
+            stamper.join()
+        if "error" in stamping and not status and not self.cancelled:
+            raise stamping["error"]
+        trace("stamped the version")
+        stamp = stamping["stamp"] if not status and not self.cancelled else None
+        return sent, inputs, stamp, status
+
+    def digest_sources(self, top):
+        """The checkout's source files, and each one's digest."""
         listing = self.local_command(
             ["git", "-C", top, "ls-files", "-z", "--cached", "--others", "--exclude-standard"],
             capture_output=True, check=True,
         ).stdout
+        trace("listed the sources")
         here = os.fsencode(top)
         files = [name for name in dict.fromkeys(listing.split(b"\0")) if name and (
             os.path.islink(os.path.join(here, name)) or os.path.isfile(os.path.join(here, name)))]
+        # Files are compared by content and a changed one is written with
+        # the time it arrives, so Cargo notices changes to path crates even
+        # when this worktree's copy is older than the one previously built.
+        # Both hosts compare by digests they keep by each file's status, so
+        # an unchanged file is not read again on either, and only the files
+        # whose content or permissions differ there are sent.
+        record = os.path.join(self.git_directory, LOCAL_DIGESTS) if self.git_directory else None
+        digests, known = source_digests(here, files, load_digests(record) if record else {})
+        if record:
+            save_digests(record, known)
+        trace("digested the sources")
+        # One removed since it was listed, such as an editor's swap file, is
+        # not sent; one that cannot be read here gets no digest, and rsync
+        # says why.
+        files = [name for name in files
+                 if digests[name] is not None or os.path.lexists(os.path.join(here, name))]
+        return files, digests
+
+    def source_tree(self, top):
+        """The checkout's sources' groups (see SOURCE_TREES), as the lease
+        takes them, or nothing when they cannot be told: the lease then
+        orders other checkouts' slots by when they were leased alone."""
+        if self.tree is None:
+            try:
+                _files, digests = self.digest_sources(top)
+                self.tree = base64.b64encode(zlib.compress(
+                    json.dumps(source_groups(digests)).encode(), 6)).decode()
+            except (OSError, subprocess.CalledProcessError):
+                self.tree = ""
+        return self.tree
+
+    def send_sources(self, slot, top, local_target, remote_target, shell):
+        """Sends what of the checkout the slot lacks, and the inputs; returns
+        each file's state as sent, the inputs' settings and the status."""
+        here = os.fsencode(top)
+        files, digests = self.digest_sources(top)
         listing = b"\0".join(files) + b"\0"
         inputs = self.inputs(slot, top, local_target, remote_target, shell,
                              {os.fsdecode(name) for name in files})
         # What each file was as sent, so that one edited here meanwhile keeps
         # that edit over what the command writes there.
         sent = {name: file_state(os.path.join(here, name)) for name in files}
-        # Files are compared by content and a changed one is written with
-        # the time it arrives, so Cargo notices changes to path crates even
-        # when this worktree's copy is older than the one previously built.
         source = f"{slot}/src"
+        offer = zlib.compress(b"".join(
+            name + b"\0" + (digests[name] or "unreadable").encode() + b"\0" for name in files), 1)
+
+        def compare():
+            """Names what the slot lacks, or prunes and seals its checkout."""
+            found = self.transfer(
+                self.remote("sources", slot, len(offer), *self.generation_arguments()),
+                data=offer, stdout=subprocess.PIPE,
+            )
+            reply, _, needed = (found.stdout or b"").partition(b"\n")
+            status = found.returncode or (0 if reply in (b"sealed", b"needed") else 255)
+            if status and not self.cancelled:
+                say(f"could not compare the sources with {self.host}'s (status {status})")
+            trace(f"compared the sources: {len(needed.split(bytes(1))) - 1} to send")
+            return status, reply == b"needed", needed
+
+        status, unsent, needed = compare()
+        if status or self.cancelled or not unsent:
+            return sent, inputs, status
         sync = self.transfer(
-            ["rsync", self.rsync_path(slot, upload=True), "-rlpgoD", "--checksum", "-z",
-             "--from0", "--files-from=-", "-e", shell,
+            # --force: a directory there that is a file here is replaced.
+            ["rsync", self.rsync_path(slot, upload=True), "-rlpgoD", "--ignore-times", "--force",
+             "-z", "--from0", "--files-from=-", "-e", shell,
              "./", f"{self.host}:{source}/"],
-            cwd=top, data=listing, stdout=subprocess.DEVNULL, rsync=True,
+            cwd=top, data=needed, stdout=subprocess.DEVNULL, rsync=True,
         )
         # 24: a file was removed while being copied; the next build copies
         # the checkout as it is then.
         status = 0 if sync.returncode in (0, 24) else sync.returncode
+        trace("sent the sources")
         if status and not self.cancelled:
             say(f"could not copy the sources to {self.host} (rsync exited {status})")
-        if not status and not self.cancelled:
+        if status or self.cancelled:
+            return sent, inputs, status
+        # Comparing again finds the copy whole and prunes the slot's other
+        # files. A file that still differs changed here while it was sent;
+        # the build takes what arrived, as the next one takes it as it is.
+        status, unsent, _ = compare()
+        if not status and not self.cancelled and unsent:
             status = self.transfer(
                 self.remote("prune", slot, len(listing), *self.generation_arguments()),
                 data=listing, retry=False,
             ).returncode
+            trace("pruned the sources")
             if status and not self.cancelled:
                 say(f"could not remove stale sources on {self.host} (status {status})")
-        stamp = None
-        if not status and not self.cancelled:
-            stamp = build_metadata(top, version, self.environment, run=self.local_command)
-        return sent, inputs, stamp, status
+        return sent, inputs, status
 
     def take_results(self, slot, source, top, sent, shell, status, remote_target, local_target,
                      remote_build, directories, messages, mappings):
@@ -3080,7 +4153,7 @@ class Hold(Offload):
     here, for a script of builds such as the development runner's: each
     gated Cargo command in it builds in that slot, one at a time, each taking
     its own memory shares there. The slot stays leased until the command
-    ends, so hold only for builds."""
+    ends, so hold only for what builds or runs tests there."""
 
     def __init__(self, host, command, environment, loopback=False):
         super().__init__(host, None, environment, loopback)
@@ -3088,6 +4161,20 @@ class Hold(Offload):
 
     def build_identity(self, directory):
         return ""
+
+    def compile_identity(self, directory):
+        # The hold's builds, by what it runs.
+        # A script is named by its file's name, as another checkout's
+        # copy of it lies elsewhere.
+        program = [os.path.basename(word) if os.path.isfile(word) else word for word in self.program]
+        return hashlib.sha256(json.dumps(["hold", directory, program]).encode()).hexdigest()[:24]
+
+    def lease_kind(self):
+        # By what it runs: the script an interpreter runs, such as
+        # test-lib, or else the program.
+        program = next((word for word in self.program[1:]
+                        if not word.startswith("-") and os.path.isfile(word)), self.program[0])
+        return "hold:" + os.path.basename(program)
 
     def tests_there(self):
         # The builds in it learn of the marker when they run tests.
@@ -3230,6 +4317,17 @@ def say(message):
     print(f"{program}: {message}", file=sys.stderr, flush=True)
 
 
+# CAGENTS_BUILD_TRACE=1 says when each phase of an offloaded command ends,
+# in seconds since this client started, to tell where its time goes.
+TRACING = os.environ.get("CAGENTS_BUILD_TRACE") == "1"
+STARTED = time.monotonic()
+
+
+def trace(phase):
+    if TRACING:
+        say(f"trace {time.monotonic() - STARTED:7.3f}s {phase}")
+
+
 def supervise_client(arguments, host, loopback):
     """An offload run launched directly has no enclosing cargo-gate."""
     script = Path(__file__).resolve()
@@ -3262,7 +4360,8 @@ def main(arguments):
         os.closerange(3, resource.getrlimit(resource.RLIMIT_NOFILE)[0])
         budget = positive(os.environ, "CAGENTS_BUILD_REMOTE_INCREMENTAL_GIB", INCREMENTAL_GIB, least=0)
         sys.argv = ["cargo-offload", "trim", root, str(budget), *arguments[1:]]
-        exec(compile(REMOTE_AGENT, "cargo-offload", "exec"), {"__name__": "cargo-offload-agent"})
+        exec(compile(REMOTE_AGENT, "cargo-offload", "exec"),
+             {"__name__": "cargo-offload-agent", "AGENT_SOURCE": REMOTE_AGENT})
         return 0
     # The gate passes on where it found builds go, so this cannot decide
     # otherwise, such as when a slow name lookup ends differently, and exit

@@ -62,6 +62,31 @@ pub struct EditEffects {
         skip_serializing_if = "crate::terminal_ipc::before_project_order"
     )]
     pub project_order: Option<Vec<std::path::PathBuf>>,
+    /// A resumed chat moves with its live descriptor on the same card.
+    #[serde(
+        default,
+        skip_serializing_if = "crate::terminal_ipc::before_resumed_pane_moves"
+    )]
+    pub chat_transfer_source: Option<Box<ChatTransferSource>>,
+    /// Every agent browser pane, as [`WorkspaceModel::browser_agents`], when
+    /// the edit opened, closed or handed over one. The list replaces the
+    /// window's. A client from before
+    /// [`BROWSER_AGENTS`](crate::terminal_ipc::BROWSER_AGENTS) is not sent it.
+    ///
+    /// [`WorkspaceModel::browser_agents`]: crate::workspace_model::WorkspaceModel::browser_agents
+    #[serde(
+        default,
+        skip_serializing_if = "crate::terminal_ipc::before_browser_agents"
+    )]
+    pub browser_agents: Option<Vec<crate::browser_agent::BrowserAgent>>,
+}
+
+/// The allocation a transfer replaced and the exact session that superseded
+/// it on the same card. Window drafts belong to that conversation.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct ChatTransferSource {
+    pub previous: crate::model::TerminalId,
+    pub current: crate::chat::Session,
 }
 
 impl EditEffects {
@@ -76,6 +101,8 @@ impl EditEffects {
             && self.removed_agents.is_empty()
             && self.agents.is_empty()
             && self.project_order.is_none()
+            && self.chat_transfer_source.is_none()
+            && self.browser_agents.is_none()
     }
 }
 
@@ -205,7 +232,7 @@ impl Mirror {
         }
         let derived = match edit {
             ModelEdit::ChangeView { scope, change, .. } => {
-                self.derive(scope, change, &changed, &effects.closed)
+                self.derive(scope, change, &changed, effects)
             }
             _ => None,
         };
@@ -235,7 +262,7 @@ impl Mirror {
         scope: &Scope,
         change: &Change,
         changed: &[(&ViewRevision, u64)],
-        closed: &[CardId],
+        effects: &EditEffects,
     ) -> Option<Vec<View>> {
         let held = |revision: &ViewRevision| -> Option<View> {
             match (revision.before, self.views.get(&revision.scope)) {
@@ -243,7 +270,37 @@ impl Mirror {
                 _ => None,
             }
         };
+        let transfer_pane = |view: &mut View, id: CardId| {
+            let pane = view.panes.iter_mut().find(|pane| pane.id == id)?;
+            if let Some(source) = &effects.chat_transfer_source {
+                if !matches!(&pane.kind, crate::model::CardKind::Chat(chat) if chat.id == source.previous)
+                {
+                    return None;
+                }
+                pane.kind = crate::model::CardKind::Chat(source.current.clone());
+                view.record_chat_pane_succession(views::ChatPaneSuccession {
+                    pane: id,
+                    previous: source.previous,
+                    current: source.current.id,
+                });
+            }
+            Some(())
+        };
         let views = match change {
+            Change::Transfer {
+                id, destination, ..
+            } if destination == scope => {
+                let [(revision, after)] = changed else {
+                    return None;
+                };
+                if &revision.scope != scope || effects.chat_transfer_source.is_none() {
+                    return None;
+                }
+                let mut view = held(revision)?;
+                transfer_pane(&mut view, *id)?;
+                view.revision = *after;
+                vec![view]
+            }
             Change::Transfer {
                 id,
                 destination,
@@ -267,9 +324,7 @@ impl Mirror {
                     _ => held(target.0)?,
                 };
                 let mut views = vec![held(source.0)?, target_view];
-                if !views[0].panes.iter().any(|pane| pane.id == *id) {
-                    return None;
-                }
+                transfer_pane(&mut views[0], *id)?;
                 views::transfer(&mut views, scope, *id, destination, *before).ok()?;
                 views[0].revision = source.1;
                 views[1].revision = target.1;
@@ -295,7 +350,7 @@ impl Mirror {
                 .all(|view| view.panes.iter().all(|pane| pane.id != *id))
                 && views.iter().any(|view| view.retired.contains(id))
         };
-        if !closed.iter().all(retired) {
+        if !effects.closed.iter().all(retired) {
             return None;
         }
         Some(views)

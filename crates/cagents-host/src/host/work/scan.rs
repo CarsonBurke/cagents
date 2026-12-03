@@ -19,12 +19,11 @@ use crate::{
     github::{GitHubRepoKey, remote_repository_key},
     linear::context::LinkedIssue,
     model::{ProjectId, WorktreeId},
-    repository::{
-        CancellationToken, Divergence, HeadState, RefTip, RepositoryService, StatusSnapshot,
-        WorktreeRecord,
-    },
+    repository::{CancellationToken, HeadState, RepositoryService, StatusSnapshot, WorktreeRecord},
     work::{Comparison, Dirty, Head, branch_identity, branch_name},
 };
+
+use super::census::{Census, Divergence, RefTip};
 
 /// Dirty paths whose modification time is read per scan. A worktree with more
 /// changes than this is being worked on, and the newest of a sample still dates
@@ -147,6 +146,7 @@ fn text(error: impl std::fmt::Display) -> String {
 
 pub(super) fn scan(input: Input<'_>) -> Result<Local, String> {
     let git = RepositoryService::system("git");
+    let census = Census::new(&git);
     let Input {
         id,
         repository,
@@ -169,7 +169,6 @@ pub(super) fn scan(input: Input<'_>) -> Result<Local, String> {
             git.list_worktrees(repository, cancellation)
                 .map_err(text)?
                 .into_iter()
-                .filter(|record| record.prunable_reason.is_none())
                 .collect::<Arc<[_]>>(),
         ),
     };
@@ -224,7 +223,7 @@ pub(super) fn scan(input: Input<'_>) -> Result<Local, String> {
                 patterns.push(base);
             }
             patterns.extend(tracking.values().flatten().map(String::as_str));
-            let tips = git
+            let tips = census
                 .ref_tips(repository, &patterns, cancellation)
                 .map_err(text)?
                 .into();
@@ -266,7 +265,10 @@ pub(super) fn scan(input: Input<'_>) -> Result<Local, String> {
     let mut worktrees = Vec::new();
     let mut status_reads = HashMap::with_capacity(records.len());
     let mut rescanned = BTreeSet::new();
-    for record in records.iter().filter(|record| !record.bare) {
+    for record in records
+        .iter()
+        .filter(|record| !record.bare && record.prunable_reason.is_none())
+    {
         let old = retained.get(&record.id).copied();
         let primary = primary_path.as_ref() == Some(&record.path);
         // Git may still list a linked worktree whose marker was removed.
@@ -281,7 +283,8 @@ pub(super) fn scan(input: Input<'_>) -> Result<Local, String> {
             .as_deref()
             .map(|branch| branch.strip_prefix("refs/heads/").unwrap_or(branch));
         let symbolic_branch = || {
-            git.symbolic_branch(&record.path, cancellation)
+            census
+                .symbolic_branch(&record.path, cancellation)
                 .map(|branch| branch.as_deref().map(branch_identity))
         };
         let listed_branch = if listed && listed_branch.is_some_and(|name| name.contains('\u{fffd}'))
@@ -357,7 +360,7 @@ pub(super) fn scan(input: Input<'_>) -> Result<Local, String> {
                 rescanned.insert(record.id);
             }
             match git_watch::StatusRead::read(&record.path, || {
-                git.activity_status(&record.path, cancellation)
+                census.activity_status(&record.path, cancellation)
             }) {
                 Ok((status, read)) => {
                     worktree.status_read_at = Some(read.completed_at);
@@ -439,7 +442,7 @@ pub(super) fn scan(input: Input<'_>) -> Result<Local, String> {
         missing_times.dedup();
         // A head Git cannot date (a shallow boundary, say) only loses its
         // commit time; the rest of the card stands.
-        let times = git
+        let times = census
             .commit_times(repository, &missing_times, cancellation)
             .unwrap_or_default();
         for head in worktrees
@@ -492,7 +495,7 @@ pub(super) fn scan(input: Input<'_>) -> Result<Local, String> {
         let measured = if unmeasured.is_empty() {
             BTreeMap::new()
         } else {
-            match git.divergence(repository, &base.oid, &unmeasured, cancellation) {
+            match census.divergence(repository, &base.oid, &unmeasured, cancellation) {
                 Ok(measured) => measured,
                 // `%(ahead-behind)` needs Git 2.41 and the documented floor
                 // is 2.36. The candidates are a handful, so each can be
@@ -502,7 +505,7 @@ pub(super) fn scan(input: Input<'_>) -> Result<Local, String> {
                     unmeasured
                         .iter()
                         .filter_map(|refname| {
-                            let counts = git
+                            let counts = census
                                 .revision_divergence(repository, &base.oid, refname, cancellation)
                                 .ok()?;
                             Some((refname.clone(), counts))
@@ -533,7 +536,8 @@ pub(super) fn scan(input: Input<'_>) -> Result<Local, String> {
                     behind: comparison.behind,
                 }),
                 None => cached(&head.oid).or_else(|| {
-                    git.revision_divergence(repository, &base.oid, &head.oid, cancellation)
+                    census
+                        .revision_divergence(repository, &base.oid, &head.oid, cancellation)
                         .ok()
                 }),
             };
@@ -571,7 +575,7 @@ pub(super) fn scan(input: Input<'_>) -> Result<Local, String> {
             unreadable.insert(descendant.to_owned());
             return None;
         }
-        match git.is_ancestor(repository, ancestor, descendant, cancellation) {
+        match census.is_ancestor(repository, ancestor, descendant, cancellation) {
             Ok(contained) => {
                 reachable.insert(key, contained);
                 Some(contained)
@@ -734,7 +738,17 @@ pub(super) fn scan(input: Input<'_>) -> Result<Local, String> {
             &changed,
             &interest,
         ) {
-            Ok(plan) => (Some(Arc::new(plan)), None),
+            Ok(plan) => {
+                let unavailable = records
+                    .iter()
+                    .filter(|record| !record.bare && !roots.contains_key(&record.id))
+                    .map(|record| record.path.clone())
+                    .collect();
+                (
+                    Some(Arc::new(plan.with_unavailable_checkouts(unavailable))),
+                    None,
+                )
+            }
             // Without a plan the project is polled; its cards still stand.
             Err(error) => {
                 plan_retry = changed;
@@ -921,6 +935,7 @@ fn checkout_removed(root: &Path) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::time::Duration;
 
     struct Fixture {
         _directory: tempfile::TempDir,
@@ -1723,6 +1738,72 @@ mod tests {
                 .any(|worktree| worktree.root == fixture.linked)
         );
         assert_eq!(plan.worktrees.len(), second.worktrees.len());
+    }
+
+    #[test]
+    fn worktree_still_listed_by_git_keeps_a_watch_for_its_return() {
+        use super::super::watch_recovery_tests::WatchFixture;
+        use notify::{
+            EventKind,
+            event::{CreateKind, ModifyKind, RenameMode},
+        };
+
+        let fixture = fixture();
+        let first = run(&fixture, None, &git_watch::Change::default());
+        let topic = fixture.linked.clone();
+        let away = topic.with_file_name("temporarily-away");
+        std::fs::rename(&topic, &away).unwrap();
+        let absent = run(
+            &fixture,
+            Some(&first),
+            &git_watch::Change {
+                topology: true,
+                ..Default::default()
+            },
+        );
+        assert!(absent.records.iter().any(|record| record.path == topic));
+        assert!(!absent.worktrees.iter().any(|row| row.path == topic));
+
+        let (wake, changed) = std::sync::mpsc::sync_channel(1);
+        let watcher = WatchFixture::default();
+        let monitor = watcher.start(move || {
+            let _ = wake.try_send(());
+        });
+        let plan = absent.plan.as_ref().unwrap();
+        let next = |phase| {
+            changed
+                .recv_timeout(Duration::from_secs(5))
+                .unwrap_or_else(|error| panic!("watch did not report {phase}: {error}"));
+            monitor
+                .drain()
+                .remove(&plan.id)
+                .unwrap_or_else(|| panic!("watch did not report {phase} for the project"))
+        };
+        monitor.configure(vec![plan.clone()]);
+        let registration = next("recovery anchor registration");
+        assert_eq!(registration.coverage, Some(true), "{registration:?}");
+        std::fs::create_dir(&topic).unwrap();
+        watcher.emit(EventKind::Create(CreateKind::Folder), topic.clone());
+        let change = next("the checkout directory returning");
+        assert!(change.topology && change.membership);
+        let empty = run(&fixture, Some(&absent), &change);
+        assert!(!empty.worktrees.iter().any(|row| row.path == topic));
+        let empty_plan = empty.plan.as_ref().unwrap();
+        assert_ne!(
+            plan, empty_plan,
+            "an empty checkout can now watch for its marker"
+        );
+
+        monitor.configure(vec![empty_plan.clone()]);
+        let registration = next("checkout directory registration");
+        assert_eq!(registration.coverage, Some(true), "{registration:?}");
+        let marker = topic.join(".git");
+        std::fs::rename(away.join(".git"), &marker).unwrap();
+        watcher.emit(EventKind::Modify(ModifyKind::Name(RenameMode::To)), marker);
+        let change = next("the checkout marker returning");
+        assert!(change.topology && change.membership);
+        let restored = run(&fixture, Some(&empty), &change);
+        assert!(restored.worktrees.iter().any(|row| row.path == topic));
     }
 
     #[test]

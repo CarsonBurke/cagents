@@ -30,6 +30,46 @@ pub fn resolve(
     discover(&from)
 }
 
+/// Resolve the existing part of an absolute path through the filesystem,
+/// retaining absent components. A `..` after a symlink refers to the target's
+/// parent, even if the checkout farther along the path is gone.
+pub fn canonicalize_with_missing_tail(path: &Path) -> io::Result<PathBuf> {
+    use std::path::Component;
+
+    let mut prefix = path.components();
+    let mut tail = Vec::new();
+    let mut resolved = loop {
+        match prefix.as_path().canonicalize() {
+            Ok(resolved) => break resolved,
+            Err(error) if error.kind() == io::ErrorKind::NotFound => {
+                let Some(component) = prefix.next_back() else {
+                    return Err(error);
+                };
+                tail.push(component);
+            }
+            Err(error) => return Err(error),
+        }
+    };
+    for component in tail.into_iter().rev() {
+        if component == Component::ParentDir {
+            resolved.pop();
+            continue;
+        }
+        resolved.push(component);
+        match resolved.canonicalize() {
+            Ok(path) => resolved = path,
+            // A dangling symlink has a directory entry. Guessing which
+            // project it names would turn a broken path into a destructive edit.
+            Err(error)
+                if error.kind() == io::ErrorKind::NotFound
+                    && fs::symlink_metadata(&resolved)
+                        .is_err_and(|missing| missing.kind() == io::ErrorKind::NotFound) => {}
+            Err(error) => return Err(error),
+        }
+    }
+    Ok(resolved)
+}
+
 /// Git projects use the common metadata directory; plain folders use their
 /// canonical directory. Only Git's specific no-repository answer permits the
 /// latter, and existing metadata must not be hidden by that fallback.
@@ -447,6 +487,90 @@ mod tests {
                 }
             );
         }
+    }
+
+    /// #5703: a Git project is keyed by its common Git directory, which is
+    /// not what a person opened. Wherever the project is shown, it is named by
+    /// the checkout that directory belongs to, reached from any of its
+    /// worktrees; a bare repository has no checkout and is its own folder.
+    #[cfg(any(feature = "ui", feature = "host", target_os = "linux"))]
+    #[test]
+    fn a_git_project_is_shown_as_the_folder_its_key_belongs_to() {
+        if isolated_git_case(concat!(
+            module_path!(),
+            "::a_git_project_is_shown_as_the_folder_its_key_belongs_to"
+        )) {
+            return;
+        }
+        use crate::workspace_model::primary_checkout;
+        let directory = tempfile::tempdir().unwrap();
+        let root = directory.path().canonicalize().unwrap();
+        let run = |at: &Path, arguments: &[&str]| {
+            let arguments: Vec<&std::ffi::OsStr> = arguments.iter().map(|a| a.as_ref()).collect();
+            git(at, &arguments);
+        };
+        let main = root.join("acme-api");
+        fs::create_dir_all(main.join("src")).unwrap();
+        run(&main, &["init", "--quiet", "--template="]);
+        run(
+            &main,
+            &[
+                "-c",
+                "user.name=Fixture",
+                "-c",
+                "user.email=fixture@example.invalid",
+                "commit",
+                "--quiet",
+                "--allow-empty",
+                "-m",
+                "root",
+            ],
+        );
+        run(
+            &main,
+            &["worktree", "add", "--quiet", "--detach", "../acme-api-fix"],
+        );
+        let bare = root.join("mirror.git");
+        run(
+            &root,
+            &["init", "--quiet", "--bare", "--template=", "mirror.git"],
+        );
+        // A Git directory kept apart from its checkout names no folder of its
+        // own, so only the project's rows can show one (#5810).
+        let metadata = root.join("meta");
+        run(
+            &root,
+            &[
+                "init",
+                "--quiet",
+                "--template=",
+                "--separate-git-dir",
+                "meta",
+                "apart",
+            ],
+        );
+
+        for (opened, folder) in [
+            (main.clone(), &main),
+            (main.join("src"), &main),
+            (root.join("acme-api-fix"), &main),
+            (bare.clone(), &bare),
+            (root.join("apart"), &metadata),
+        ] {
+            let key = discover(&opened).unwrap().key;
+            assert_eq!(
+                primary_checkout(&key),
+                folder,
+                "opened {}",
+                opened.display()
+            );
+            assert_eq!(
+                crate::workspace_model::repository_display_name(&key),
+                folder.file_name().unwrap().to_string_lossy(),
+            );
+        }
+        assert_eq!(discover(&main).unwrap().key, main.join(".git"));
+        assert_eq!(discover(&bare).unwrap().key, bare);
     }
 
     #[test]

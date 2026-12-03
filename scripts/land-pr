@@ -1,7 +1,7 @@
 #!/usr/bin/python3
 """Squash-merge a reviewed pull request once its CI is green.
 
-  scripts/land-pr PR [-R OWNER/REPO] [--update] [--dry-run] [--allow-restore]
+  scripts/land-pr PR [-R OWNER/REPO] [--expect-head SHA | --update] [--dry-run] [--allow-restore]
                   [--timeout MINUTES]
 
 The merge is pinned to the head CI passed on, and the merge with the current
@@ -10,7 +10,8 @@ PR's commit messages with AI attribution removed; the landing is refused if
 attribution remains. The branch is brought up to date with main only when
 GitHub reports a conflict that Git merges cleanly, or with --update when its CI
 is stale against a change it depends on: by a merge commit made without
-touching any checkout and a plain push, never a rebase or force-push. A PR
+touching any checkout and a plain push, never a rebase or force-push. With
+--expect-head, land only that reviewed commit and leave the branch untouched. A PR
 that would put back a file's content from main's recent history, or delete a
 file main recently added, is refused unless --allow-restore says the revert is
 intended: that is what a branch squashed or copied from a stale snapshot does
@@ -563,20 +564,25 @@ def merge_after_base_moved(root, repository, number, head, title, body, error):
 DRY_RUN_STATUS = {"failed": CI_FAILED, "moved": HEAD_MOVED, "closed": REFUSED, "conflict": CONFLICT}
 
 
-def land(root, repository, number, update=False, dry_run=False, timeout=60, allow_restore=False):
+def land(root, repository, number, update=False, dry_run=False, timeout=60, allow_restore=False,
+         expect_head=None):
     deadline = time.time() + timeout * 60
     superseded = set()
     with landing_lock(root, repository, number):
         for attempt in range(SYNC_ROUNDS):
             pr = read_pr(repository, number)
             branch, head = pr["head"]["ref"], pr["head"]["sha"]
+            if expect_head is not None and head != expect_head:
+                raise Stop(HEAD_MOVED, f"#{number} is at {head[:12]}, expected reviewed head "
+                           f"{expect_head[:12]}; review the current head before landing")
             since = int(time.time())  # gh-pr-status reports whole seconds.
             fetch(root, branch, head)
             check_local(root, branch, head)
             # Before sync can push anything for a branch that would be refused.
             if not allow_restore:
                 check_restorations(root, number, head)
-            target = sync(root, branch, head, update or pr.get("mergeable_state") == "dirty", dry_run)
+            should_update = expect_head is None and (update or pr.get("mergeable_state") == "dirty")
+            target = sync(root, branch, head, should_update, dry_run)
             if target != head:
                 superseded.add(head)
                 since = int(time.time())
@@ -624,8 +630,11 @@ def main(argv=None, root=ROOT):
     parser = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     parser.add_argument("number", type=int, metavar="PR")
     parser.add_argument("-R", "--repo", metavar="OWNER/REPO")
-    parser.add_argument("--update", action="store_true",
-                        help=f"merge {BASE} in even without a conflict, when CI is stale against a change")
+    head_options = parser.add_mutually_exclusive_group()
+    head_options.add_argument("--update", action="store_true",
+                              help=f"merge {BASE} in even without a conflict, when CI is stale against a change")
+    head_options.add_argument("--expect-head", metavar="SHA", type=str.lower,
+                              help="land only this full reviewed commit SHA, without updating the branch")
     parser.add_argument("--dry-run", action="store_true", help="check and report; push and merge nothing")
     parser.add_argument("--allow-restore", action="store_true",
                         help="land even though it puts back content main replaced or deletes what main added")
@@ -633,6 +642,8 @@ def main(argv=None, root=ROOT):
     args = parser.parse_args(argv)
     if args.number < 1 or args.timeout < 1:
         parser.error("PR and --timeout must be positive")
+    if args.expect_head is not None and not re.fullmatch(r"[0-9a-f]{40}|[0-9a-f]{64}", args.expect_head):
+        parser.error("--expect-head takes a full commit SHA")
     try:
         origin = origin_repository(root)
         repository = args.repo or origin
@@ -643,7 +654,7 @@ def main(argv=None, root=ROOT):
         if origin and origin.lower() != repository.lower():
             raise Stop(REFUSED, f"origin is {origin}, not {repository}; run from a checkout of {repository}")
         return land(root, repository, args.number, args.update, args.dry_run, args.timeout,
-                    args.allow_restore)
+                    args.allow_restore, expect_head=args.expect_head)
     except Stop as stop:
         print(f"land-pr: {stop}", file=sys.stderr, flush=True)
         return stop.status

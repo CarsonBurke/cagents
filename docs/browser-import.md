@@ -76,14 +76,15 @@ browser engine. Normal browsing subsequently sends cookies to their destination
 sites according to browser policy. Host-only versus domain cookies, paths,
 secure and HTTP-only flags, and expiration are retained, and so is SameSite,
 which the embedded engine enforces (see `vendor/servo-net/README.cagents.md`).
-A cookie the source browser stored without SameSite, or as `SameSite=None`
-without Secure, imports as `Lax`. Chromium treats such cookies the same way and
-Firefox more permissively, so no imported cookie reaches more requests than it
-did in its source browser. Partitioned cookies and Firefox container cookies
-are skipped because flattening them into an ordinary jar would broaden their
-scope. Unsupported and
-expired cookies are reported as skipped; unsupported encryption reports a profile
-error.
+Cookies with an unset or unrecognized SameSite value and `SameSite=None`
+cookies without Secure are skipped. Partitioned cookies and Firefox container
+cookies are also skipped to preserve their scope. The import reports unsupported
+and expired cookies as skipped and unsupported encryption as a profile error.
+
+Opening or saving a file that the browser cannot render starts a separate
+request. That request omits Lax and Strict cookies because it has no record of
+the site that initiated the navigation. Files that require such a cookie may
+need to be opened in the original browser.
 
 The browserless build contains no importer and preserves saved browser cards.
 

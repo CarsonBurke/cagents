@@ -1,3 +1,5 @@
+use std::path::PathBuf;
+
 use super::*;
 use crate::model::TerminalId;
 
@@ -121,6 +123,9 @@ mod reconnect_output {
                     generation: cursor,
                     event_sequence: 0,
                 }],
+                &current_proof(&host),
+                1,
+                PROTOCOL_VERSION,
             )
             .unwrap();
             assert_eq!(resumed.len(), 1);
@@ -225,6 +230,9 @@ mod reconnect_output {
                     generation: client.cursor(),
                     event_sequence: 0,
                 }],
+                &current_proof(&host),
+                1,
+                PROTOCOL_VERSION,
             )
             .unwrap()
             .1
@@ -261,7 +269,7 @@ mod reconnect_output {
         .unwrap();
         let delivery = host.lock().unwrap().clients[&2].clone();
         let redraw = (0..delivery.queued())
-            .filter_map(|_| match delivery.pop().unwrap().message {
+            .filter_map(|_| match delivery.pop().unwrap().into_message() {
                 ServerMessage::Redraw { generation, .. } => Some(generation),
                 _ => None,
             })
@@ -423,7 +431,14 @@ fn recovery_chat_requests_preserve_ordinary_exit_and_committed_shutdown_fences()
             let startup = chat_startup_request(&request);
             let failure = process_request(&host, 0, request).unwrap_err();
             assert_eq!(failure.retryable, startup);
-            assert_eq!(failure.code, ProtocolErrorCode::TerminalUnavailable);
+            assert_eq!(
+                failure.code,
+                if ordinary_exit {
+                    ProtocolErrorCode::TerminalUnavailable
+                } else {
+                    ProtocolErrorCode::DaemonShutdownCommitted
+                }
+            );
             assert_eq!(
                 failure.message,
                 if ordinary_exit {
@@ -446,12 +461,99 @@ fn recovery_chat_requests_preserve_ordinary_exit_and_committed_shutdown_fences()
     }
 }
 
-/// The daemon's admission refuses an automatic account switch before it
-/// changes anything, so the switch is marked as refused before any effect
-/// and keeps the sentence; an explicit recovery keeps the refusal as is.
 #[test]
-fn admission_refusing_an_automatic_switch_marks_it_not_admitted() {
-    let (proof, host) = panic_test_host("automatic-switch-admission");
+fn oversized_chat_inventory_lists_through_the_connection_writer() {
+    use crate::{
+        control::{ControlClient, ControlError},
+        terminal_ipc::ChatInventoryPage,
+    };
+
+    let (proof, host) = panic_test_host("wire-chat-pages");
+    let (mut session, _) = account_switch_sessions(proof);
+    session
+        .launch
+        .recipe
+        .environment
+        .extend((0..8).map(|index| (format!("FIXTURE_VALUE_{index}"), "x".repeat(120 * 1024))));
+    let mut expected = Vec::new();
+    {
+        let mut state = host.lock().unwrap();
+        for _ in 0..9 {
+            session.id = TerminalId::new();
+            state.chat_spawning.insert(session.id, session.clone());
+            expected.push(session.id);
+        }
+    }
+    expected.sort_unstable();
+
+    thread::scope(|scope| {
+        let (stream, peer) = UnixStream::pair().unwrap();
+        scope.spawn(|| serve_fixture_user(peer, 1, host.clone()));
+        let mut client = ControlClient::from_stream(stream).unwrap();
+        let sessions = client.list_chats().unwrap();
+        assert_eq!(
+            sessions
+                .iter()
+                .map(|session| session.id)
+                .collect::<Vec<_>>(),
+            expected
+        );
+        assert!(
+            sessions
+                .iter()
+                .all(|hosted| hosted.launch.recipe == session.launch.recipe)
+        );
+
+        let ServerResponse::ChatListedPage(first) =
+            client.fixture_request(ClientRequest::ChatList).unwrap()
+        else {
+            panic!("oversized inventory must start with a page");
+        };
+        assert!(!first.complete);
+        let removed = expected.pop().unwrap();
+        host.lock().unwrap().chat_spawning.remove(&removed).unwrap();
+        let continuation = ClientRequest::ChatListPage {
+            receipt: first.receipt,
+            offset: first.sessions.len() as u32,
+        };
+        let (other, peer) = UnixStream::pair().unwrap();
+        scope.spawn(|| serve_fixture_user(peer, 2, host.clone()));
+        let mut other = ControlClient::from_stream(other).unwrap();
+        assert!(matches!(
+            other.fixture_request(continuation),
+            Err(ControlError::Remote {
+                retryable: true,
+                ..
+            })
+        ));
+        let mut first = Some(first);
+        let frozen = ChatInventoryPage::collect(
+            |request| match request {
+                ClientRequest::ChatList => {
+                    Ok(ServerResponse::ChatListedPage(first.take().unwrap()))
+                }
+                request => client.fixture_request(request),
+            },
+            |message| ControlError::Configure(io::Error::other(message)),
+        )
+        .unwrap();
+        assert_eq!(frozen.last().unwrap().id, removed);
+        assert_eq!(frozen.len(), expected.len() + 1);
+        assert_eq!(
+            client
+                .list_chats()
+                .unwrap()
+                .iter()
+                .map(|session| session.id)
+                .collect::<Vec<_>>(),
+            expected,
+        );
+    });
+}
+
+fn account_switch_sessions(
+    proof: HostSessionProof,
+) -> (crate::chat::Session, crate::chat::Session) {
     let source = crate::chat::Session {
         id: TerminalId::new(),
         proof: Some(proof),
@@ -474,10 +576,20 @@ fn admission_refusing_an_automatic_switch_marks_it_not_admitted() {
     let mut replacement = source.clone();
     replacement.id = TerminalId::new();
     replacement.proof = None;
+    (source, replacement)
+}
+
+/// The daemon's admission refuses an automatic account switch before it
+/// changes anything, so the switch is marked as refused before any effect
+/// and keeps the sentence; an explicit recovery keeps the refusal as is.
+#[test]
+fn admission_refusing_an_automatic_switch_marks_it_not_admitted() {
+    let (proof, host) = panic_test_host("automatic-switch-admission");
+    let (source, replacement) = account_switch_sessions(proof);
     host.lock().unwrap().request_shutdown();
     for (idle_generation, code) in [
         (Some(3), ProtocolErrorCode::NotAdmitted),
-        (None, ProtocolErrorCode::TerminalUnavailable),
+        (None, ProtocolErrorCode::DaemonShutdownCommitted),
     ] {
         let failure = process_request(
             &host,
@@ -500,6 +612,218 @@ fn admission_refusing_an_automatic_switch_marks_it_not_admitted() {
         assert!(state.chats.is_empty());
         assert!(state.chat_spawning.is_empty());
     }
+}
+
+fn wire_control_request(
+    stream: &mut UnixStream,
+    proof: &HostSessionProof,
+    id: u64,
+    request: ClientRequest,
+) {
+    crate::terminal_ipc::write_frame(
+        stream,
+        &ClientEnvelope {
+            version: PROTOCOL_VERSION,
+            proof: Some(proof.clone()),
+            request_id: id,
+            request,
+        },
+    )
+    .unwrap();
+}
+
+fn await_exclusive_queue(gate: &ControlGate) {
+    let deadline = Instant::now() + Duration::from_secs(5);
+    while gate.try_shared().is_some() {
+        assert!(
+            Instant::now() < deadline,
+            "the exclusive request never queued"
+        );
+        thread::sleep(Duration::from_millis(2));
+    }
+}
+
+#[test]
+fn oversized_resume_returns_a_correlated_refusal_without_replay() {
+    use crate::{model::LaunchRecipe, terminal::RenderStreamFixture};
+
+    let (proof, host) = panic_test_host("wire-resume-budget");
+    let recipe = LaunchRecipe {
+        environment: (0..8)
+            .map(|index| (format!("FIXTURE_VALUE_{index}"), "x".repeat(127 * 1024)))
+            .collect(),
+        ..LaunchRecipe::shell("/".into()).unwrap()
+    };
+    let mut cursors = Vec::new();
+    {
+        let mut state = host.lock().unwrap();
+        state.register_client(1);
+        for _ in 0..9 {
+            let id = TerminalId::new();
+            state.reserve_spawn(id).unwrap();
+            state
+                .finish_spawn(
+                    1,
+                    TerminalDescriptor::relaunchable(id, recipe.clone(), None).session,
+                    RenderStreamFixture::new(|_| {}).handle,
+                    false,
+                )
+                .unwrap();
+            cursors.push(ResumeCursor {
+                terminal_id: id,
+                generation: crate::terminal_ipc::SUPPRESS_GRID_REPLAY,
+                event_sequence: 0,
+            });
+        }
+    }
+    let id = cursors[0].terminal_id;
+    // Eight descriptors fit just below the wire ceiling. The old inventory
+    // reply's fixed headroom would refuse this valid handshake.
+    let (resumed, _) =
+        prepare_resume(&host, 3, cursors[..8].to_vec(), &proof, 7, PROTOCOL_VERSION).unwrap();
+    assert_eq!(resumed.len(), 8);
+    disconnect_client(&host, 3);
+
+    let (mut stream, peer) = UnixStream::pair().unwrap();
+    stream.set_read_timeout(Some(HANDSHAKE_TIMEOUT)).unwrap();
+    thread::scope(|scope| {
+        scope.spawn(|| serve_fixture_user(peer, 2, host.clone()));
+        crate::terminal_ipc::write_frame(
+            &mut stream,
+            &ClientEnvelope {
+                version: PROTOCOL_VERSION,
+                request_id: 7,
+                proof: None,
+                request: ClientRequest::Connect {
+                    expected_host: Some(proof.clone()),
+                    resume: cursors,
+                },
+            },
+        )
+        .unwrap();
+        let mut codec = FrameCodec::new(MAX_FRAME_BYTES);
+        let reply: ServerEnvelope = codec.read(&mut stream).unwrap().unwrap();
+        assert_eq!(reply.request_id, Some(7));
+        assert_eq!(reply.proof, proof);
+        assert!(matches!(
+            reply.message,
+            ServerMessage::Error(ProtocolError {
+                code: ProtocolErrorCode::InvalidRequest,
+                message,
+                retryable: false,
+            }) if message.contains("attach terminals separately")
+        ));
+        assert!(codec.read::<ServerEnvelope>(&mut stream).unwrap().is_none());
+    });
+    assert!(!host.lock().unwrap().descriptor(2, id).unwrap().attached);
+}
+
+#[test]
+fn a_queued_account_switch_can_be_withdrawn_while_the_daemon_is_busy() {
+    let (proof, host) = panic_test_host("withdraw-account-switch");
+    let (client, server) = UnixStream::pair().unwrap();
+    let server_host = Arc::clone(&host);
+    let server = thread::spawn(move || serve(server, 1, server_host));
+    let (mut stream, _) = crate::control::ControlClient::from_stream(client)
+        .unwrap()
+        .into_handshaken_stream();
+    let gate = control_gate(&host);
+    let slow = gate.shared();
+    let (source, replacement) = account_switch_sessions(proof.clone());
+    wire_control_request(
+        &mut stream,
+        &proof,
+        2,
+        ClientRequest::ChatRecoverAccount {
+            source,
+            replacement,
+            idle_generation: Some(3),
+            execution_environment: Default::default(),
+        },
+    );
+    await_exclusive_queue(&gate);
+    stream.shutdown(Shutdown::Write).unwrap();
+
+    let reply: ServerEnvelope = FrameCodec::new(MAX_FRAME_BYTES)
+        .read(&mut stream)
+        .unwrap()
+        .expect("the peer kept its read half open for the withdrawal reply");
+    assert_eq!(reply.request_id, Some(2));
+    let ServerMessage::Error(error) = reply.message else {
+        panic!("the switch was not refused");
+    };
+    assert_eq!(error.code, ProtocolErrorCode::NotAdmitted);
+    assert!(!error.retryable);
+    assert!(gate.try_shared().is_some());
+    drop(slow);
+    server.join().unwrap();
+    let state = host.lock().unwrap();
+    assert!(state.chats.is_empty());
+    assert!(state.chat_spawning.is_empty());
+}
+
+#[test]
+fn a_dropped_exclusive_client_releases_the_queue_even_with_buffered_input() {
+    let (proof, host) = panic_test_host("abandon-queued-shutdown");
+    let (client, server) = UnixStream::pair().unwrap();
+    let server_host = Arc::clone(&host);
+    let (dispatched, requests) = std::sync::mpsc::channel();
+    let server = thread::spawn(move || {
+        serve_connection(server, 1, server_host, |host, client, request, stream| {
+            if matches!(&request, ClientRequest::Shutdown) {
+                dispatched.send(()).unwrap();
+            }
+            process_wire_request(host, client, request, Some(stream))
+        });
+    });
+    let (mut stream, _) = crate::control::ControlClient::from_stream(client)
+        .unwrap()
+        .into_handshaken_stream();
+    let gate = control_gate(&host);
+    let slow = gate.shared();
+    wire_control_request(
+        &mut stream,
+        &proof,
+        2,
+        ClientRequest::ShutdownV1 {
+            version: SHUTDOWN_VERSION,
+            operation: ShutdownOperation::Preflight,
+        },
+    );
+    await_exclusive_queue(&gate);
+    wire_control_request(&mut stream, &proof, 3, ClientRequest::Shutdown);
+    drop(stream);
+
+    let (entered, ordinary) = std::sync::mpsc::channel();
+    thread::scope(|scope| {
+        scope.spawn(|| {
+            drop(gate.shared());
+            let _ = entered.send(());
+        });
+        let result = ordinary.recv_timeout(Duration::from_secs(2));
+        drop(slow);
+        result.expect("the departed peer held ordinary requests back");
+    });
+    server.join().unwrap();
+    assert_eq!(
+        requests.try_recv(),
+        Err(std::sync::mpsc::TryRecvError::Disconnected)
+    );
+    assert!(!host.lock().unwrap().shutting_down);
+}
+
+#[test]
+fn the_peer_check_preserves_buffered_input_and_only_a_switch_cancels_on_write_eof() {
+    use std::io::Write;
+    let (mut client, mut server) = UnixStream::pair().unwrap();
+    client.write_all(b"next frame").unwrap();
+    assert!(!request_abandoned(&server, true));
+    client.shutdown(Shutdown::Write).unwrap();
+    assert!(!request_abandoned(&server, false));
+    let mut input = [0; 10];
+    server.read_exact(&mut input).unwrap();
+    assert_eq!(&input, b"next frame");
+    assert!(request_abandoned(&server, true));
 }
 
 fn wait_client_retirement(mut ready: impl FnMut() -> bool) {
@@ -809,7 +1133,11 @@ fn destructive_terminal_replies_drain_before_ordinary_exit_seals_delivery() {
         closed_rx.recv_timeout(Duration::from_secs(5)).unwrap();
         assert!(actor.is_completed());
         assert!(host.lock().unwrap().chats.is_empty());
-        let drain = super::super::begin_ordinary_exit(&host).unwrap();
+        let super::super::OrdinaryExit::Draining(drain) =
+            super::super::begin_ordinary_exit(&host, false)
+        else {
+            panic!("ordinary fixture must enter cleanup");
+        };
         let deadline = Instant::now() + Duration::from_secs(5);
         while !drain.try_seal_absence() {
             assert!(
@@ -846,7 +1174,7 @@ fn destructive_terminal_replies_drain_before_ordinary_exit_seals_delivery() {
             assert!(!state.ordinary_exit_cleanup_blocked());
             let deliveries = state.close_ordinary_exit_registration();
             assert_eq!(
-                state.begin_checked_close_reply(99).unwrap_err().code,
+                state.begin_custody_reply(99).unwrap_err().code,
                 ProtocolErrorCode::TerminalUnavailable
             );
             deliveries
@@ -992,7 +1320,11 @@ fn destructive_terminal_replies_drain_before_ordinary_exit_seals_delivery() {
         send(&mut stream, &proof, 2, request);
         retired_rx.recv_timeout(Duration::from_secs(5)).unwrap();
         assert_eq!(retention_pin_generation(&host, id), Ok(None));
-        let drain = super::super::begin_ordinary_exit(&host).unwrap();
+        let super::super::OrdinaryExit::Draining(drain) =
+            super::super::begin_ordinary_exit(&host, false)
+        else {
+            panic!("ordinary fixture must enter cleanup");
+        };
         wait_client_retirement(|| drain.try_seal_absence());
         // Actual original-child absence is already sealed: only the
         // outstanding correlated reply can block final Host registration.
@@ -1005,7 +1337,7 @@ fn destructive_terminal_replies_drain_before_ordinary_exit_seals_delivery() {
             assert!(!state.ordinary_exit_cleanup_blocked());
             let deliveries = state.close_ordinary_exit_registration();
             assert_eq!(
-                state.begin_checked_close_reply(99).unwrap_err().code,
+                state.begin_custody_reply(99).unwrap_err().code,
                 ProtocolErrorCode::TerminalUnavailable,
             );
             deliveries
@@ -1657,7 +1989,7 @@ fn source_checked_close_cannot_retarget_a_completed_replacement_after_basis_read
         },
     )
     .unwrap_err();
-    assert_eq!(absent.code, ProtocolErrorCode::TerminalNotFound);
+    assert_eq!(absent.code, ProtocolErrorCode::TerminalCloseSourceAbsent);
     assert_eq!(
         absent.message,
         crate::terminal_ipc::TERMINAL_CLOSE_SOURCE_ABSENT
@@ -1683,7 +2015,7 @@ fn source_checked_close_cannot_retarget_a_completed_replacement_after_basis_read
                 },
             )
             .unwrap_err();
-            assert_eq!(error.code, ProtocolErrorCode::InvalidRequest);
+            assert_eq!(error.code, ProtocolErrorCode::TerminalCloseSourceConflict);
             assert_eq!(
                 error.message,
                 crate::terminal_ipc::TERMINAL_CLOSE_SOURCE_CONFLICT
@@ -1708,6 +2040,370 @@ fn source_checked_close_cannot_retarget_a_completed_replacement_after_basis_read
     assert!(!host.lock().unwrap().terminals.contains_key(&id));
     original.shutdown().unwrap();
     replacement.shutdown().unwrap();
+}
+
+#[test]
+fn ended_source_close_retries_natural_cleanup() {
+    use crate::{
+        model::{TerminalContinuity, TerminalExit, TerminalSession},
+        terminal::TerminalHandle,
+        terminal_ipc::TerminalCloseResult,
+    };
+
+    let (_, host) = panic_test_host("ended-source-close-retry");
+    let directory = crate::fixture_tempdir().unwrap();
+    let mut launch = crate::model::LaunchRecipe::shell(directory.path().into()).unwrap();
+    launch.program = "/usr/bin/python3".into();
+    launch.arguments = vec![
+        "-c".into(),
+        r#"
+import os, pathlib, signal, sys, time
+sys.stdin.readline()
+directory = pathlib.Path.cwd()
+ready, started = os.pipe()
+if os.fork() == 0:
+    os.close(ready)
+    signal.signal(signal.SIGHUP, signal.SIG_IGN)
+    with open(os.devnull, "rb+") as devnull:
+        for fd in range(3):
+            os.dup2(devnull.fileno(), fd)
+    pathlib.Path("job.pid").write_text(str(os.getpid()))
+    os.close(started)
+    deadline = time.monotonic() + 30
+    while time.monotonic() < deadline and directory.exists() and not (directory / "finish").exists():
+        time.sleep(0.02)
+    os._exit(0)
+os.close(started)
+os.read(ready, 1)
+sys.exit(3)
+"#
+        .into(),
+    ];
+    let mut session = TerminalSession {
+        id: TerminalId::new(),
+        continuity: TerminalContinuity::RelaunchAvailable {
+            recipe: launch.clone(),
+            last_exit: None,
+        },
+        launch,
+        transcript_path: None,
+        resume_hint: None,
+        owned_codex_listener: None,
+        predecessor: None,
+        recovery_origin: None,
+    };
+    let handle = TerminalHandle::spawn(session.clone(), Default::default(), |_| {}).unwrap();
+    handle.use_product_shutdown_budget_for_test();
+    {
+        let mut state = host.lock().unwrap();
+        state.install_model(
+            super::super::model::Registry::at(&directory.path().join("model.sqlite3")).unwrap(),
+        );
+        state.register_client(1);
+        state.reserve_spawn(session.id).unwrap();
+        state
+            .finish_spawn(1, session.clone(), handle.clone(), false)
+            .unwrap();
+    }
+    handle.input(b"start\n").unwrap();
+    crate::test_timing::eventually("the natural cleanup budget to expire", || {
+        handle.awaiting_natural_cleanup()
+    });
+    let pid = std::fs::read_to_string(directory.path().join("job.pid"))
+        .unwrap()
+        .parse()
+        .unwrap();
+    let job = crate::daemon::PinnedProcess::open(pid).unwrap();
+    session.continuity = TerminalContinuity::Exited {
+        last_exit: TerminalExit {
+            code: Some(3),
+            signal: None,
+            occurred_at_unix_ms: 1,
+        },
+    };
+    let basis = host
+        .lock()
+        .unwrap()
+        .terminal_removal_basis(&session)
+        .unwrap();
+    let request = || ClientRequest::CloseTerminalSource {
+        session: session.clone(),
+        basis: basis.clone(),
+        completed_only: true,
+        allow_active: true,
+        capture: None,
+    };
+    let outcome = process_request(&host, 1, request()).unwrap().0;
+    assert!(matches!(
+        outcome,
+        ServerResponse::TerminalCloseChecked {
+            outcome: TerminalCloseResult::Unknown(_),
+            ..
+        }
+    ));
+    assert!(
+        host.lock().unwrap().terminals[&session.id]
+            .handle
+            .same_worker(&handle)
+    );
+    assert!(!job.exited().unwrap());
+
+    std::fs::write(directory.path().join("finish"), "").unwrap();
+    crate::test_timing::eventually("the exact redirected job to exit", || job.exited().unwrap());
+    let outcome = retry_retirement_close(&host, request).0;
+    assert!(matches!(
+        outcome,
+        ServerResponse::TerminalCloseChecked {
+            outcome: TerminalCloseResult::Closed,
+            ..
+        }
+    ));
+    assert!(!host.lock().unwrap().terminals.contains_key(&session.id));
+}
+
+#[cfg(target_os = "linux")]
+#[test]
+fn lost_holder_allows_close_after_its_original_root_exits() {
+    lost_holder_retirement(false);
+}
+
+#[cfg(target_os = "linux")]
+#[test]
+fn lost_holder_close_waits_for_a_redirected_job() {
+    lost_holder_retirement(true);
+}
+
+#[cfg(target_os = "linux")]
+fn lost_holder_retirement(with_job: bool) {
+    use super::super::fixture_test;
+    use crate::{
+        daemon::PinnedProcess,
+        model::{
+            CardId, CardKind, HostIncarnation, HostSessionId, LaunchRecipe, TerminalContinuity,
+            TerminalSession,
+        },
+        terminal_ipc::TerminalCloseResult,
+        workspace_model::{
+            ModelEdit,
+            views::{CapturedTerminalSource, Pane, Scope},
+        },
+    };
+
+    const RUNTIME: &str = "CAGENTS_LOST_TERMINAL_HOLDER_RUNTIME";
+    let Some(runtime) = std::env::var_os(RUNTIME).map(PathBuf::from) else {
+        let runtime = fixture_test::root("th-", &std::env::temp_dir());
+        let root = runtime.path();
+        let test = thread::current();
+        let command = fixture_test::exact(
+            crate::process::CommandSpec::new(std::env::current_exe().unwrap()),
+            test.name().unwrap(),
+        );
+        let command = fixture_test::private_paths(command, root, root)
+            .env(RUNTIME, root)
+            .timeout(Duration::from_secs(180));
+        fixture_test::run_logged(&command, root, "stdout.log", "stderr.log")
+            .assert_passed(&command);
+        return;
+    };
+    if crate::retained_fixture::run_isolated() {
+        return;
+    }
+    let proof = HostSessionProof {
+        host_session_id: HostSessionId::new(uuid::Uuid::new_v4().to_string()),
+        boot_id: crate::daemon::read_boot_id().unwrap(),
+        host_incarnation: HostIncarnation::new(uuid::Uuid::new_v4().to_string()),
+    };
+    let paths = crate::daemon::RuntimePaths::discover().unwrap();
+    let _lease = crate::daemon::HostLease::acquire(&paths, &proof).unwrap();
+    let mut state = super::super::state::HostState::new(proof.clone());
+    state.install_model(super::super::model::Registry::at(&runtime.join("model.sqlite3")).unwrap());
+    state.enable_holder_recovery();
+    state.register_client(1);
+    let host = Arc::new(super::super::state::HostLock::new(state));
+    let request = |request| process_request(&host, 1, request).unwrap().0;
+    let spawn = |command: &str| {
+        let id = TerminalId::new();
+        let recipe = LaunchRecipe {
+            program: "/bin/sh".into(),
+            arguments: vec!["-c".into(), command.into()],
+            working_directory: runtime.clone(),
+            environment: Default::default(),
+            unset_environment: Default::default(),
+        };
+        assert!(matches!(
+            request(ClientRequest::Spawn {
+                session: TerminalSession {
+                    id,
+                    launch: recipe.clone(),
+                    owned_codex_listener: None,
+                    predecessor: None,
+                    recovery_origin: None,
+                    transcript_path: None,
+                    resume_hint: None,
+                    continuity: TerminalContinuity::RelaunchAvailable {
+                        recipe,
+                        last_exit: None,
+                    },
+                },
+                options: Default::default(),
+            }),
+            ServerResponse::Spawned { .. }
+        ));
+        id
+    };
+    let command = if with_job {
+        r#"trap '' HUP
+           /bin/sleep 120 </dev/null >/dev/null 2>&1 &
+           printf '%s\n' "$!" > job.pid
+           printf '\033]2;Holder loss fixture\007'
+           exec /bin/cat"#
+    } else {
+        r#"trap '' HUP; printf '\033]2;Holder loss fixture\007'; exec /bin/cat"#
+    };
+    let terminal = spawn(command);
+    let neighbor = spawn("exec /bin/cat");
+    let list = || match request(ClientRequest::List) {
+        ServerResponse::Listed { terminals } => terminals,
+        response => panic!("expected terminal inventory, got {response:?}"),
+    };
+    crate::test_timing::eventually("the original root to ignore HUP and set its title", || {
+        list().iter().any(|row| {
+            row.session.id == terminal && row.title.as_deref() == Some("Holder loss fixture")
+        })
+    });
+    let handle = host.lock().unwrap().terminals[&terminal].handle.clone();
+    handle.use_product_shutdown_budget_for_test();
+    let source = list()
+        .into_iter()
+        .find(|row| row.session.id == terminal)
+        .unwrap()
+        .session;
+    let scope = Scope::Worktree {
+        repository: runtime.clone(),
+        path: runtime.clone(),
+    };
+    let edit = |edit| request(ClientRequest::EditWorkspaceModel { edit });
+    edit(ModelEdit::OpenProject {
+        repository: runtime.clone(),
+        name: "terminal fixture".into(),
+        kind: Default::default(),
+    });
+    edit(ModelEdit::SeedView {
+        scope: scope.clone(),
+        panes: vec![Pane {
+            id: CardId::new(),
+            title: "terminal fixture".into(),
+            user_title: None,
+            pending_terminal_start: false,
+            width_fraction: 1.0,
+            scope: None,
+            kind: CardKind::Terminal(source.clone()),
+        }],
+        closed: vec![],
+    });
+    let model = host.lock().unwrap().read_model().unwrap();
+    let view = model.views.iter().find(|view| view.scope == scope).unwrap();
+    let capture = CapturedTerminalSource {
+        registry: model.identity,
+        repository: runtime.clone(),
+        scope,
+        view_revision: view.revision,
+        model_sequence: model.sequence,
+        before: Box::new(view.panes[0].clone()),
+    };
+    let basis = host
+        .lock()
+        .unwrap()
+        .terminal_removal_basis(&source)
+        .unwrap();
+    let close = || ClientRequest::CloseTerminalSource {
+        session: source.clone(),
+        basis: basis.clone(),
+        completed_only: true,
+        allow_active: false,
+        capture: Some(capture.clone()),
+    };
+    let live = process_request(&host, 1, close()).unwrap_err();
+    assert_eq!(live.code, ProtocolErrorCode::InvalidRequest);
+    let record = handle.holder_identity().unwrap();
+    let holder = PinnedProcess::open(record.holder.pid.try_into().unwrap()).unwrap();
+    let root = PinnedProcess::open(record.root.pid.try_into().unwrap()).unwrap();
+    assert!(record.holder.is_current() && record.root.is_current());
+    assert!(holder.signal(libc::SIGKILL).unwrap());
+    crate::test_timing::eventually("the exact holder to exit", || holder.exited().unwrap());
+    assert!(!root.exited().unwrap());
+    assert!(list().iter().any(|row| {
+        row.session.id == terminal && row.session.continuity.can_resume_live(&proof)
+    }));
+    assert!(root.signal(libc::SIGKILL).unwrap());
+
+    let outcome = if with_job {
+        let pid: libc::pid_t = std::fs::read_to_string(runtime.join("job.pid"))
+            .unwrap()
+            .trim()
+            .parse()
+            .unwrap();
+        let job = PinnedProcess::open(pid.try_into().unwrap()).unwrap();
+        // SAFETY: query only the session of this test's pinned child.
+        assert_eq!(unsafe { libc::getsid(pid) }, record.root.pid);
+        crate::test_timing::eventually("the terminal to retain its pending cleanup", || {
+            handle.awaiting_natural_cleanup()
+        });
+        assert!(matches!(
+            request(close()),
+            ServerResponse::TerminalCloseChecked {
+                outcome: TerminalCloseResult::Unknown(_),
+                ..
+            }
+        ));
+        assert!(!job.exited().unwrap());
+        assert!(job.signal(libc::SIGKILL).unwrap());
+        crate::test_timing::eventually("the pinned same-session job to exit", || {
+            job.exited().unwrap()
+        });
+        request(close())
+    } else {
+        let ended = crate::test_timing::wait_for(
+            "inventory to record the root's unknown exit status",
+            || {
+                let session = list()
+                    .into_iter()
+                    .find(|row| row.session.id == terminal)
+                    .unwrap()
+                    .session;
+                if let TerminalContinuity::RelaunchAvailable {
+                    last_exit: Some(exit),
+                    ..
+                } = &session.continuity
+                {
+                    assert_eq!((exit.code, exit.signal.as_deref()), (None, None));
+                    return Some(session);
+                }
+                None
+            },
+        );
+        request(ClientRequest::ReleaseCompletedTerminal {
+            session: ended,
+            allow_active: false,
+        })
+    };
+    assert!(matches!(
+        outcome,
+        ServerResponse::TerminalCloseChecked {
+            outcome: TerminalCloseResult::Closed,
+            ..
+        }
+    ));
+    let remaining = list();
+    assert!(remaining.iter().all(|row| row.session.id != terminal));
+    assert!(remaining.iter().any(|row| {
+        row.session.id == neighbor && row.session.continuity.can_resume_live(&proof)
+    }));
+    let discovery = crate::terminal::holder::socket(&paths.directory.join("holders"), terminal);
+    assert!(!discovery.exists() && !discovery.with_extension("json").exists());
+    request(ClientRequest::ShutdownTerminal {
+        terminal_id: neighbor,
+    });
 }
 
 #[test]
@@ -1813,6 +2509,7 @@ fn explicit_close_retains_registered_original_until_actual_holder_receipt() {
         options: Default::default(),
         execution_environment: None,
         execution_recipe: None,
+        archived_history: None,
     };
     let handle = crate::terminal::TerminalHandle::spawn(
         source.clone(),
@@ -1874,7 +2571,12 @@ fn explicit_close_retains_registered_original_until_actual_holder_receipt() {
     )
     .unwrap_err();
     assert_eq!(error.code, ProtocolErrorCode::TerminalUnavailable);
-    assert!(error.retryable);
+    assert!(
+        error.retryable
+            && error
+                .message
+                .contains("original terminal holder has not exited")
+    );
     assert!(handle.worker_joined_for_test());
     assert!(
         original.holder.is_current(),
@@ -1953,16 +2655,6 @@ fn explicit_close_retains_registered_original_until_actual_holder_receipt() {
         error.retryable && error.message.contains("unconfirmed"),
         "retained failure permits inspection/retry, never a new native writer"
     );
-    let error = process_request(
-        &host,
-        1,
-        ClientRequest::CloseTerminalChecked {
-            terminal_id: source.id,
-            allow_active: false,
-        },
-    )
-    .unwrap_err();
-    assert!(error.retryable && original.holder.is_current());
     let mut ended = source.clone();
     ended.continuity = crate::model::TerminalContinuity::Exited {
         last_exit: crate::model::TerminalExit {
@@ -1971,18 +2663,6 @@ fn explicit_close_retains_registered_original_until_actual_holder_receipt() {
             occurred_at_unix_ms: 1,
         },
     };
-    assert!(
-        process_request(
-            &host,
-            1,
-            ClientRequest::ReleaseCompletedTerminal {
-                session: ended.clone(),
-                allow_active: false,
-            }
-        )
-        .unwrap_err()
-        .retryable
-    );
     assert_eq!(retention_pin_generation(&host, source.id), pin);
     drop(obstruction);
     std::fs::remove_file(marker).unwrap();
@@ -2617,9 +3297,19 @@ pub(in crate::host) fn slow_chat_close_allows_list_but_fences_upgrade_and_shutdo
         ServerResponse::ShutdownAccepted
     ));
     let error = process_request(&host, 2, ClientRequest::List).unwrap_err();
-    assert_eq!(error.code, ProtocolErrorCode::TerminalUnavailable);
+    assert_eq!(error.code, ProtocolErrorCode::DaemonShutdownCommitted);
     assert!(!error.retryable);
-    assert!(prepare_resume(&host, 2, Vec::new()).is_err());
+    assert!(
+        prepare_resume(
+            &host,
+            2,
+            Vec::new(),
+            &current_proof(&host),
+            1,
+            PROTOCOL_VERSION,
+        )
+        .is_err()
+    );
 }
 
 #[test]
@@ -3217,7 +3907,11 @@ fn agent_close_reply_drains_before_ordinary_exit_seals_delivery() {
             .state,
         crate::agent_execution::State::Cancelled
     );
-    let drain = super::super::begin_ordinary_exit(&host).unwrap();
+    let super::super::OrdinaryExit::Draining(drain) =
+        super::super::begin_ordinary_exit(&host, false)
+    else {
+        panic!("ordinary fixture must enter cleanup");
+    };
     assert!(drain.try_seal_absence());
     let mut cleanup_error = None;
     assert!(host.lock().unwrap().ordinary_exit_cleanup_blocked());
@@ -3341,13 +4035,31 @@ fn a_request_that_panics_is_answered_and_the_connection_keeps_serving() {
     assert!(host.lock().unwrap().clients.is_empty());
 }
 
+fn replay_terminal(host: &SharedHost) -> (TerminalId, crate::terminal::RenderStreamFixture) {
+    let recipe = crate::model::LaunchRecipe {
+        unset_environment: Default::default(),
+        program: "/bin/cat".into(),
+        arguments: Vec::new(),
+        working_directory: "/".into(),
+        environment: Default::default(),
+    };
+    let terminal_id = TerminalId::new();
+    let session = TerminalDescriptor::relaunchable(terminal_id, recipe, None).session;
+    let fixture = crate::terminal::RenderStreamFixture::new(|_| {});
+    host.lock()
+        .unwrap()
+        .finish_spawn(2, session, fixture.handle.clone(), false)
+        .unwrap();
+    (terminal_id, fixture)
+}
+
 /// A terminal's worker can publish an event after a client attaches but
 /// before its reply and replay are queued. That event must still reach the
 /// client after them: ahead of the reply it would make the client retry, and
 /// ahead of the replay it would advance the client's cursor past older events.
 #[test]
 fn a_live_event_follows_the_attach_reply_and_its_replay() {
-    use crate::terminal::{TerminalConfig, TerminalEvent, TerminalHandle};
+    use crate::terminal::TerminalEvent;
 
     fn attach_then_publish(
         host: &SharedHost,
@@ -3370,32 +4082,7 @@ fn a_live_event_follows_the_attach_reply_and_its_replay() {
     }
 
     let (proof, host) = panic_test_host("attach-replay-order");
-    let recipe = crate::model::LaunchRecipe {
-        unset_environment: Default::default(),
-        program: "/bin/cat".into(),
-        arguments: Vec::new(),
-        working_directory: "/".into(),
-        environment: Default::default(),
-    };
-    let session = crate::model::TerminalSession {
-        recovery_origin: None,
-        predecessor: None,
-        owned_codex_listener: None,
-        id: TerminalId::new(),
-        launch: recipe.clone(),
-        transcript_path: None,
-        resume_hint: None,
-        continuity: crate::model::TerminalContinuity::RelaunchAvailable {
-            recipe,
-            last_exit: None,
-        },
-    };
-    let terminal_id = session.id;
-    let handle = TerminalHandle::spawn(session.clone(), TerminalConfig::default(), |_| {}).unwrap();
-    host.lock()
-        .unwrap()
-        .finish_spawn(2, session, handle.clone(), false)
-        .unwrap();
+    let (terminal_id, _fixture) = replay_terminal(&host);
     crate::host::state::record_event(
         &Arc::downgrade(&host),
         terminal_id,
@@ -3409,29 +4096,19 @@ fn a_live_event_follows_the_attach_reply_and_its_replay() {
     let server_host = Arc::clone(&host);
     let server =
         thread::spawn(move || serve_with(server_stream, 1, server_host, attach_then_publish));
-    let mut writer = FrameCodec::new(MAX_CLIENT_FRAME_BYTES);
     let mut reader = FrameCodec::new(MAX_FRAME_BYTES);
-    let mut send = |request_id, request| {
-        writer
-            .write(
-                &mut stream,
-                &ClientEnvelope {
-                    version: PROTOCOL_VERSION,
-                    request_id,
-                    proof: Some(proof.clone()),
-                    request,
-                },
-            )
-            .unwrap();
-    };
-    send(
+    wire_control_request(
+        &mut stream,
+        &proof,
         1,
         ClientRequest::Connect {
             expected_host: Some(proof.clone()),
             resume: Vec::new(),
         },
     );
-    send(
+    wire_control_request(
+        &mut stream,
+        &proof,
         2,
         ClientRequest::Attach {
             terminal_id,
@@ -3478,7 +4155,191 @@ fn a_live_event_follows_the_attach_reply_and_its_replay() {
 
     drop(stream);
     server.join().unwrap();
-    handle.shutdown().unwrap();
+}
+
+#[test]
+fn a_waiting_attach_leaves_live_events_deliverable() {
+    use crate::terminal::TerminalEvent;
+    use std::sync::mpsc;
+
+    let (proof, host) = panic_test_host("attach-replay-admission");
+    let (terminal_id, _fixture) = replay_terminal(&host);
+    let (mut stream, peer) = UnixStream::pair().unwrap();
+    stream
+        .set_read_timeout(Some(Duration::from_secs(5)))
+        .unwrap();
+    let (waiting, entered) = mpsc::channel();
+    let server_host = Arc::clone(&host);
+    let server = thread::spawn(move || {
+        serve_connection(peer, 1, server_host, |host, client, request, stream| {
+            if matches!(request, ClientRequest::Attach { .. }) {
+                waiting.send(()).unwrap();
+            }
+            process_wire_request(host, client, request, Some(stream))
+        });
+    });
+    let mut reader = FrameCodec::new(MAX_FRAME_BYTES);
+    wire_control_request(
+        &mut stream,
+        &proof,
+        1,
+        ClientRequest::Connect {
+            expected_host: Some(proof.clone()),
+            resume: Vec::new(),
+        },
+    );
+    assert_eq!(
+        reader
+            .read::<ServerEnvelope>(&mut stream)
+            .unwrap()
+            .unwrap()
+            .request_id,
+        Some(1)
+    );
+
+    // This connection already watches the same terminal it wants to resync.
+    host.lock().unwrap().attach(1, terminal_id).unwrap();
+    let gate = control_gate(&host);
+    let exclusive = gate.exclusive();
+    wire_control_request(
+        &mut stream,
+        &proof,
+        2,
+        ClientRequest::Attach {
+            terminal_id,
+            after_generation: crate::terminal_ipc::SUPPRESS_GRID_REPLAY,
+            after_event_sequence: 1,
+        },
+    );
+    entered.recv_timeout(Duration::from_secs(5)).unwrap();
+    crate::host::state::record_event(
+        &Arc::downgrade(&host),
+        terminal_id,
+        TerminalEvent::ConversationTitleChanged("Published while waiting".into()),
+    );
+    let live = reader.read::<ServerEnvelope>(&mut stream);
+    drop(exclusive);
+    let live = live.unwrap().unwrap();
+    assert!(matches!(
+        live.message,
+        ServerMessage::Event { terminal_id: id, sequence: 1, .. } if id == terminal_id
+    ));
+    assert!(matches!(
+        reader
+            .read::<ServerEnvelope>(&mut stream)
+            .unwrap()
+            .unwrap()
+            .message,
+        ServerMessage::Response {
+            response: ServerResponse::Attached { .. }
+        }
+    ));
+    drop(stream);
+    server.join().unwrap();
+}
+
+#[test]
+fn a_resuming_connect_delivers_live_events_after_each_terminal_replay() {
+    use crate::terminal::{
+        CellSnapshot, RenderSnapshot, RowSnapshot, ScrollSnapshot, TerminalEvent,
+    };
+
+    let (proof, host) = panic_test_host("resume-replay-order");
+    let (first, _first) = replay_terminal(&host);
+    let (second, second_worker) = replay_terminal(&host);
+    // A saved viewport above the bottom needs a worker read, which lets us
+    // publish after both terminals attach but before resume can finish.
+    second_worker.publish_snapshot(RenderSnapshot {
+        generation: 1,
+        rows: 1,
+        columns: 1,
+        lines: vec![Arc::new(RowSnapshot {
+            cells: vec![CellSnapshot::default()],
+            ..RowSnapshot::default()
+        })]
+        .into(),
+        scroll: ScrollSnapshot {
+            total: 2,
+            len: 1,
+            ..ScrollSnapshot::default()
+        },
+        ..RenderSnapshot::empty()
+    });
+    let publish = |title: &str| {
+        for id in [first, second] {
+            crate::host::state::record_event(
+                &Arc::downgrade(&host),
+                id,
+                TerminalEvent::ConversationTitleChanged(title.into()),
+            );
+        }
+    };
+    publish("Before reconnect");
+
+    let (mut stream, peer) = UnixStream::pair().unwrap();
+    stream
+        .set_read_timeout(Some(Duration::from_secs(5)))
+        .unwrap();
+    let server_host = Arc::clone(&host);
+    let server = thread::spawn(move || serve_fixture_user(peer, 1, server_host));
+    wire_control_request(
+        &mut stream,
+        &proof,
+        1,
+        ClientRequest::Connect {
+            expected_host: Some(proof.clone()),
+            resume: [first, second]
+                .map(|terminal_id| ResumeCursor {
+                    terminal_id,
+                    generation: 0,
+                    event_sequence: 0,
+                })
+                .into(),
+        },
+    );
+    second_worker.answer_viewport_read(|| publish("During resume"));
+
+    let mut reader = FrameCodec::new(MAX_FRAME_BYTES);
+    let mut next = || reader.read::<ServerEnvelope>(&mut stream).unwrap().unwrap();
+    let handshake = next();
+    assert_eq!(handshake.request_id, Some(1));
+    assert!(matches!(
+        handshake.message,
+        ServerMessage::Response { response: ServerResponse::Connected { resumed, .. } }
+            if resumed.iter().map(|terminal| terminal.session.id).eq([first, second])
+    ));
+    let mut order = Vec::new();
+    while order.len() < 6 {
+        match next().message {
+            ServerMessage::Event {
+                terminal_id,
+                sequence,
+                ..
+            } => order.push((terminal_id, sequence)),
+            ServerMessage::Synchronized {
+                terminal_id,
+                event_sequence: 1,
+                ..
+            } => {
+                order.push((terminal_id, 0));
+            }
+            ServerMessage::TerminalWorker { .. } | ServerMessage::Snapshot { .. } => {}
+            other => panic!("unexpected resume frame: {other:?}"),
+        }
+    }
+    assert_eq!(
+        order,
+        [
+            (first, 1),
+            (first, 0),
+            (second, 1),
+            (second, 0),
+            (first, 2),
+            (second, 2)
+        ]
+    );
+    drop(stream);
+    server.join().unwrap();
 }
 
 #[test]
@@ -3567,7 +4428,7 @@ fn spawning_announces_the_terminal_to_observers_but_never_to_its_creator() {
     let announced = |delivery: &Arc<DeliveryQueue>| {
         delivery.close_after_drain();
         std::iter::from_fn(|| delivery.pop())
-            .filter_map(|queued| match queued.message {
+            .filter_map(|queued| match queued.into_message() {
                 ServerMessage::TerminalCreated { terminal } => Some(terminal),
                 _ => None,
             })
@@ -3997,10 +4858,11 @@ fn editing_the_model_announces_to_watchers_but_never_to_its_originator() {
     let mut editor = ModelSocket::connect(&host, 1);
     let mut watcher = ModelSocket::connect(&host, 2);
     let mut unsubscribed = ModelSocket::connect(&host, 3);
-    // Both windows watch, so the origin exclusion is exercised independently
-    // of subscription. Each reply is the new atomic snapshot with closed ids.
+    let mut peer = ModelSocket::connect(&host, 4);
+    // The editor also watches, so origin exclusion is independent of
+    // subscription. Each watcher starts from the same atomic snapshot.
     let mut identity = None;
-    for window in [&mut editor, &mut watcher] {
+    for window in [&mut editor, &mut watcher, &mut peer] {
         let ServerResponse::WorkspaceSnapshot { model, closed } =
             window.request(ClientRequest::WatchWorkspaceModel)
         else {
@@ -4044,6 +4906,10 @@ fn editing_the_model_announces_to_watchers_but_never_to_its_originator() {
     );
 
     let scope = Scope::Channel(channel);
+    assert_eq!(created.effects.views.len(), 1);
+    assert_eq!(created.effects.views[0].scope, scope);
+    assert_eq!(created.effects.views[0].before, None);
+    let empty_revision = created.effects.views[0].after.unwrap();
     let pane = Pane {
         id: CardId::new(),
         title: "Fixture browser".into(),
@@ -4069,7 +4935,7 @@ fn editing_the_model_announces_to_watchers_but_never_to_its_originator() {
     let seeded = editor.apply(seed.clone());
     assert_eq!(seeded.effects.views.len(), 1);
     assert_eq!(seeded.effects.views[0].scope, scope);
-    assert_eq!(seeded.effects.views[0].before, None);
+    assert_eq!(seeded.effects.views[0].before, Some(empty_revision));
     let revision = seeded.effects.views[0].after.unwrap();
     let remove = ModelEdit::ChangeView {
         scope: scope.clone(),
@@ -4085,6 +4951,7 @@ fn editing_the_model_announces_to_watchers_but_never_to_its_originator() {
     assert_eq!(removed.effects.closed, [pane.id]);
 
     let observed = (0..4).map(|_| watcher.edge()).collect::<Vec<_>>();
+    assert_eq!(observed, (0..4).map(|_| peer.edge()).collect::<Vec<_>>());
     assert_eq!(observed[0].0, opened.sequence);
     assert_eq!(observed[0].1, open);
     assert_eq!(observed[0].2.projects, opened.projects);
@@ -4114,36 +4981,49 @@ fn editing_the_model_announces_to_watchers_but_never_to_its_originator() {
     }
 }
 
-/// #3388: a terminal's worker creates its transcript while the spawn is still
-/// reserved, before the inventory lists it, and a terminal returned from a
-/// conversation writes its predecessor's transcript. The resident census names
-/// both, so a window keeps those files.
+pub(in crate::host) fn with_resident_census_client(
+    host: &SharedHost,
+    exercise: impl FnOnce(&mut crate::control::ControlClient),
+) {
+    thread::scope(|scope| {
+        let (stream, peer) = UnixStream::pair().unwrap();
+        let host = Arc::clone(host);
+        scope.spawn(move || serve(peer, 2, host));
+        let mut client = crate::control::ControlClient::from_stream(stream).unwrap();
+        exercise(&mut client);
+    });
+}
+
+pub(in crate::host) fn terminal_with_transcript(
+    launch: crate::model::LaunchRecipe,
+    path: PathBuf,
+) -> crate::model::TerminalSession {
+    crate::model::TerminalSession {
+        owned_codex_listener: None,
+        recovery_origin: None,
+        predecessor: None,
+        id: TerminalId::new(),
+        launch: launch.clone(),
+        transcript_path: Some(path),
+        resume_hint: None,
+        continuity: crate::model::TerminalContinuity::RelaunchAvailable {
+            recipe: launch,
+            last_exit: None,
+        },
+    }
+}
+
+/// An inherited transcript is named for an earlier terminal. The resident
+/// census must report its exact path while the new writer is still reserved.
 #[test]
-fn the_resident_census_names_spawning_terminals_and_inherited_transcripts() {
-    use crate::model::{BootId, HostIncarnation, HostSessionId, TerminalContinuity};
+fn the_resident_census_names_the_inherited_transcript_during_spawn() {
+    use super::super::state::AFTER_SPAWN_RESERVATION;
 
     let directory = tempfile::tempdir().unwrap();
-    let host = Arc::new(crate::host::state::HostLock::new(
-        super::super::state::HostState::new(HostSessionProof {
-            host_session_id: HostSessionId::new("resident-session"),
-            boot_id: BootId::new("boot"),
-            host_incarnation: HostIncarnation::new("incarnation"),
-        }),
-    ));
+    let (_, host) = panic_test_host("resident-census");
     host.lock().unwrap().register_client(1);
-    // A spawn still reserved, whose worker is about to open a transcript
-    // named for another terminal.
-    let spawning = TerminalId::new();
-    let opening = directory.path().join(format!("{}.log", TerminalId::new()));
-    host.lock()
-        .unwrap()
-        .reserve_spawn_writing(spawning, &opening)
-        .unwrap();
-    let inherited = directory.path().join(format!("{}.log", TerminalId::new()));
-    // The census does not depend on what the terminal runs. A login shell
-    // can exit on its own or leave session jobs (fish's first run starts a
-    // completion generator), and then teardown cannot confirm its cleanup.
-    // Run a root that waits for hangup and starts nothing else.
+
+    // A root that waits for hangup and starts no other jobs.
     let recipe = crate::model::LaunchRecipe {
         program: "/bin/sleep".into(),
         arguments: vec!["600".into()],
@@ -4151,56 +5031,110 @@ fn the_resident_census_names_spawning_terminals_and_inherited_transcripts() {
         environment: Default::default(),
         unset_environment: Default::default(),
     };
-    let returned = crate::model::TerminalSession {
-        owned_codex_listener: None,
-        recovery_origin: None,
-        predecessor: None,
-        id: TerminalId::new(),
-        launch: recipe.clone(),
-        transcript_path: Some(inherited.clone()),
-        resume_hint: None,
-        continuity: TerminalContinuity::RelaunchAvailable {
-            recipe,
-            last_exit: None,
-        },
+    let inherited = directory.path().join("predecessor.log");
+    let returned = terminal_with_transcript(recipe.clone(), inherited.clone());
+    let reserved_host = Arc::clone(&host);
+    let terminal_id = returned.id;
+    let reserved_path = inherited.clone();
+    AFTER_SPAWN_RESERVATION.with(|slot| {
+        slot.replace(Some(Box::new(move || {
+            with_resident_census_client(&reserved_host, |client| {
+                assert!(client.list().unwrap().is_empty());
+                let resident = client.resident_terminals().unwrap();
+                assert_eq!(resident.terminals, [terminal_id]);
+                assert_eq!(resident.transcripts, [reserved_path]);
+            });
+        })));
+    });
+    let spawn = |session| {
+        process_request(
+            &host,
+            1,
+            ClientRequest::Spawn {
+                session,
+                options: Default::default(),
+            },
+        )
     };
-    let (response, _, _) = process_request(
-        &host,
-        1,
-        ClientRequest::Spawn {
-            session: returned.clone(),
-            options: crate::terminal_ipc::TerminalSpawnOptions::default(),
-        },
-    )
-    .unwrap();
+    let (response, _, _) = spawn(returned.clone()).unwrap();
     assert!(matches!(response, ServerResponse::Spawned { .. }));
-
-    let (response, _, _) = process_request(&host, 1, ClientRequest::ListResidentTerminals).unwrap();
-
-    let mut terminals = vec![spawning, returned.id];
-    terminals.sort();
-    let mut transcripts = vec![opening, inherited];
-    transcripts.sort();
-    assert_eq!(
-        response,
-        ServerResponse::ResidentTerminals {
-            terminals,
-            transcripts,
-        }
-    );
-    let listed: Vec<_> = host
-        .lock()
-        .unwrap()
-        .list(1)
-        .into_iter()
-        .map(|terminal| terminal.session.id)
-        .collect();
-    assert_eq!(listed, [returned.id], "the inventory omits the spawn");
-    // shutdown() reports every failure as Closed, so accepting Closed would
-    // also hide a worker that never finished or a process it left running.
-    // The root above cannot end before this, so require confirmed cleanup.
     let terminal = host.lock().unwrap().handle(1, returned.id).unwrap();
+    assert!(AFTER_SPAWN_RESERVATION.with(|slot| slot.take().is_none()));
+
+    with_resident_census_client(&host, |client| {
+        let resident = client.resident_terminals().unwrap();
+        assert_eq!(resident.terminals, [returned.id]);
+        assert_eq!(resident.transcripts, std::slice::from_ref(&inherited));
+
+        let failed = terminal_with_transcript(
+            crate::model::LaunchRecipe {
+                program: directory
+                    .path()
+                    .join("missing-executable")
+                    .to_str()
+                    .unwrap()
+                    .to_owned(),
+                ..recipe
+            },
+            directory.path().join("failed.log"),
+        );
+        assert_eq!(
+            spawn(failed).unwrap_err().code,
+            ProtocolErrorCode::TerminalUnavailable
+        );
+        assert_eq!(client.resident_terminals().unwrap(), resident);
+    });
     assert_eq!(terminal.shutdown(), Ok(()), "shutdown must confirm cleanup");
+}
+
+#[test]
+fn paging_rejects_an_ownership_move_behind_the_cursor() {
+    use crate::{
+        model::LaunchRecipe,
+        terminal::{RenderStreamFixture, TerminalEvent},
+    };
+
+    let (_, host) = panic_test_host("changed-list");
+    let mut ids = [TerminalId::new(), TerminalId::new()];
+    ids.sort();
+    let [low, high] = ids;
+    let recipe = LaunchRecipe::shell("/".into()).unwrap();
+    let terminals = ids.map(|_| RenderStreamFixture::new(|_| {}));
+    {
+        let mut state = host.lock().unwrap();
+        state.register_client(1);
+        for (id, terminal) in ids.into_iter().zip(&terminals) {
+            state.reserve_spawn(id).unwrap();
+            let mut source = TerminalDescriptor::relaunchable(id, recipe.clone(), None).session;
+            source.resume_hint = (id == high).then(|| "conversation".into());
+            state
+                .finish_spawn(1, source, terminal.handle.clone(), false)
+                .unwrap();
+        }
+        let (page, complete) = state.next_terminal_page(1, None, 1).unwrap();
+        assert!(!complete);
+        assert_eq!(page[0].session.id, low);
+        assert!(page[0].session.resume_hint.is_none());
+    }
+
+    let host_ref = Arc::downgrade(&host);
+    for (id, hint) in [(low, Some("conversation".into())), (high, None)] {
+        super::super::state::record_event(&host_ref, id, TerminalEvent::ResumeHintChanged(hint));
+    }
+    let mut state = host.lock().unwrap();
+    let refusal = state.next_terminal_page(1, Some(low), 1).unwrap_err();
+    assert_eq!(
+        refusal.message,
+        crate::terminal_ipc::TERMINAL_INVENTORY_CHANGED
+    );
+    assert!(refusal.retryable);
+    let (page, complete) = state.next_terminal_page(1, None, 1).unwrap();
+    assert!(!complete);
+    assert_eq!(page[0].session.resume_hint.as_deref(), Some("conversation"));
+    let (page, complete) = state.next_terminal_page(1, Some(low), 1).unwrap();
+    assert!(complete);
+    assert_eq!(page[0].session.id, high);
+    assert!(page[0].session.resume_hint.is_none());
 }
 
 #[test]
@@ -4277,7 +5211,11 @@ fn listing_pages_the_inventory_and_refuses_a_whole_reply_that_cannot_fit() {
     let mut pages = Vec::new();
     let mut after = None;
     loop {
-        let (page, complete) = host.lock().unwrap().list_page(1, after, budget);
+        let (page, complete) = host
+            .lock()
+            .unwrap()
+            .next_terminal_page(1, after, budget)
+            .unwrap();
         after = page.last().map(|terminal| terminal.session.id);
         pages.push(page);
         if complete {
@@ -4287,13 +5225,15 @@ fn listing_pages_the_inventory_and_refuses_a_whole_reply_that_cannot_fit() {
     assert_eq!(pages.iter().map(Vec::len).collect::<Vec<_>>(), [1, 1, 1]);
     assert_eq!(ids(&pages.concat()), ids(&whole));
     // A descriptor larger than the budget still has a page of its own.
-    let (page, complete) = host.lock().unwrap().list_page(1, None, 1);
+    let (page, complete) = host.lock().unwrap().next_terminal_page(1, None, 1).unwrap();
     assert_eq!((ids(&page), complete), (vec![whole[0].session.id], false));
-    // Nothing follows the last terminal.
+    // A cursor other than the one the daemon just returned cannot continue.
     let last = whole.last().map(|terminal| terminal.session.id);
-    assert_eq!(
-        host.lock().unwrap().list_page(1, last, budget),
-        (Vec::new(), true)
+    assert!(
+        host.lock()
+            .unwrap()
+            .next_terminal_page(1, last, budget)
+            .is_err()
     );
 
     // An older CLI still gets the whole inventory in one reply while it fits,
@@ -4320,4 +5260,73 @@ fn listing_pages_the_inventory_and_refuses_a_whole_reply_that_cannot_fit() {
             .unwrap();
         handle.shutdown().unwrap();
     }
+}
+
+#[test]
+fn oversized_terminal_inventory_lists_through_the_connection_writer() {
+    use crate::{control::ControlClient, model::LaunchRecipe, terminal::RenderStreamFixture};
+
+    let (_, host) = panic_test_host("wire-list-pages");
+    // Each launch fits in a page. Together the descriptors exceed even the
+    // wire frame limit, as a large set of terminals with environment maps can.
+    let recipe = LaunchRecipe {
+        program: "/bin/sh".into(),
+        arguments: Vec::new(),
+        working_directory: "/".into(),
+        environment: (0..8)
+            .map(|index| (format!("FIXTURE_VALUE_{index}"), "x".repeat(120 * 1024)))
+            .collect(),
+        unset_environment: Default::default(),
+    };
+    let mut ids = Vec::new();
+    let _terminals = {
+        let mut state = host.lock().unwrap();
+        state.register_client(1);
+        (0..9)
+            .map(|_| {
+                let id = TerminalId::new();
+                let terminal = RenderStreamFixture::new(|_| {});
+                state.reserve_spawn(id).unwrap();
+                state
+                    .finish_spawn(
+                        1,
+                        TerminalDescriptor::relaunchable(id, recipe.clone(), None).session,
+                        terminal.handle.clone(),
+                        false,
+                    )
+                    .unwrap();
+                ids.push(id);
+                terminal
+            })
+            .collect::<Vec<_>>()
+    };
+    ids.sort_unstable();
+
+    thread::scope(|scope| {
+        let (stream, peer) = UnixStream::pair().unwrap();
+        scope.spawn(move || serve_fixture_user(peer, 2, host));
+        let mut client = ControlClient::from_stream(stream).unwrap();
+        let refusal = client.fixture_request(ClientRequest::List).unwrap_err();
+        assert!(matches!(
+            refusal,
+            crate::control::ControlError::Remote {
+                code: ProtocolErrorCode::InvalidRequest,
+                message,
+                retryable: false,
+            } if message.contains("too large to list in one reply")
+        ));
+        let listed = client.list().unwrap();
+        assert_eq!(
+            listed
+                .iter()
+                .map(|terminal| terminal.session.id)
+                .collect::<Vec<_>>(),
+            ids
+        );
+        assert!(
+            listed
+                .iter()
+                .all(|terminal| terminal.session.launch == recipe)
+        );
+    });
 }

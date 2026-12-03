@@ -596,7 +596,7 @@ fn run(initialized: bool) {
     let mut peer = crate::app::tests::context_inspector_test_app(false);
     peer.durable = creator.durable.clone();
     Arc::make_mut(&mut peer.durable).active_channel = None;
-    peer.workspace_model = creator.workspace_model.clone();
+    peer.workspace_model = creator.workspace_model.clone().into();
     drop(peer.open_chat(card, source.clone(), chat::Intent::Start));
     peer.publish_view_changes();
     peer.acknowledge_view_edit(scope.clone(), None);
@@ -756,7 +756,11 @@ fn run(initialized: bool) {
             assert!(
                 matches!(
                     &message,
-                    Message::ChatUi(Action::Retired(_, Ok(())) | Action::DraftSkills(..))
+                    Message::ChatUi(
+                        Action::Retired(_, Ok(()))
+                            | Action::DraftSkills(..)
+                            | Action::DraftPermissionResolved(..)
+                    )
                 ),
                 "unexpected peer task output: {message:?}"
             );

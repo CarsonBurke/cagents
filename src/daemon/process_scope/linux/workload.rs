@@ -51,8 +51,8 @@ use std::{
     fs, io,
     io::Write,
     os::{
-        fd::{AsRawFd, FromRawFd, OwnedFd},
-        unix::{ffi::OsStrExt, fs::DirBuilderExt, net::UnixStream},
+        fd::{AsFd, AsRawFd, BorrowedFd, FromRawFd, OwnedFd},
+        unix::{ffi::OsStrExt, fs::DirBuilderExt},
     },
     path::{Path, PathBuf},
     sync::{
@@ -63,7 +63,11 @@ use std::{
     time::{Duration, Instant},
 };
 
-use crate::daemon::process_scope::{CommandStop, Killer};
+use crate::daemon::{
+    PinnedProcess,
+    holder_registry::Process,
+    process_scope::{CommandStop, CommandStopReporter, Killer},
+};
 
 const ROOT: &str = "/sys/fs/cgroup";
 const PROVIDER: &str = "provider";
@@ -81,7 +85,7 @@ const DEPTH: usize = 64;
 
 /// A provider's cgroup, kept open so its OOM mark stays readable after
 /// systemd removes it, and the sweeper that keeps its commands apart.
-pub(crate) struct ProviderScope {
+pub struct ProviderScope {
     provider: fs::File,
     /// Where the leaves go, once the scope is divided.
     layout: Option<Layout>,
@@ -97,22 +101,6 @@ struct Layout {
 }
 
 impl ProviderScope {
-    /// Divide a direct provider's scope and keep the commands `root`
-    /// starts apart from it. `scope` is the provider's confirmed unit cgroup,
-    /// relative to the cgroup2 root. A failed split leaves the scope as one
-    /// leaf, the existing layout, with its reason for the caller to report.
-    pub(crate) fn new(
-        scope: &str,
-        root: u32,
-        wake: Option<UnixStream>,
-    ) -> io::Result<(Self, Option<io::Error>)> {
-        let (mut divided, unsplit) = Self::divide(scope, root)?;
-        if unsplit.is_none() {
-            divided.keep_commands_apart(root, Vec::new(), wake)?;
-        }
-        Ok((divided, unsplit))
-    }
-
     /// A scope systemd did not delegate stays one leaf, the existing layout:
     /// its cgroups belong to systemd, not the provider's owner.
     pub(crate) fn whole(scope: &str) -> io::Result<Self> {
@@ -156,13 +144,14 @@ impl ProviderScope {
 
     /// Move each command `root` starts, with its own commands, into a leaf
     /// of its own. `kept` are other processes that stay with the provider,
-    /// such as the holder that started it. Does nothing to an undivided
-    /// scope or once started.
-    pub(crate) fn keep_commands_apart(
+    /// such as the holder that started it. The recorded identities let
+    /// us skip a launcher that already exited and whose PID was reused.
+    /// Does nothing to an undivided scope or once started.
+    pub fn keep_commands_apart(
         &mut self,
-        root: u32,
-        kept: Vec<u32>,
-        wake: Option<UnixStream>,
+        root: &PinnedProcess,
+        kept: &[Process],
+        reporter: CommandStopReporter,
     ) -> io::Result<()> {
         let Some(layout) = &self.layout else {
             return Ok(());
@@ -170,32 +159,62 @@ impl ProviderScope {
         if self.sweeper.is_some() {
             return Ok(());
         }
+        let mut pinned = vec![root.try_clone()?];
+        for process in kept {
+            let pid = process.pid as u32;
+            if pid == root.pid() {
+                continue;
+            }
+            let pin = match PinnedProcess::open_unreaped(pid) {
+                Ok(pin) => pin,
+                Err(error) if error.kind() == io::ErrorKind::NotFound => continue,
+                Err(error) => return Err(error),
+            };
+            // Check the recorded start time after opening the pin. A
+            // launcher may have been reaped before the server confirmed.
+            match Process::read(process.pid) {
+                Ok(current) if current == *process => pinned.push(pin),
+                Ok(_) => {}
+                Err(error) if error.kind() == io::ErrorKind::NotFound => {}
+                Err(error) => return Err(error),
+            }
+        }
         let leaves = Leaves {
             events: LeafEvents::new(),
             scope: layout.scope.clone(),
             scope_membership: layout.scope_membership.clone(),
             provider: self.provider.try_clone()?,
             provider_membership: layout.provider_membership.clone(),
-            root,
-            kept,
+            kept: pinned,
             created: false,
             next: 0,
             by_head: HashMap::new(),
         };
-        self.sweeper = Some(Sweeper::start(leaves, wake)?);
+        self.sweeper = Some(Sweeper::start(leaves, reporter)?);
         Ok(())
     }
 
     /// Whether memory exhaustion ended the provider's own processes. Call
     /// after the provider has exited; oomd marks a cgroup before killing it.
-    pub(crate) fn provider_killer(&self) -> Option<Killer> {
+    pub fn provider_killer(&self) -> Option<Killer> {
         killer(&self.provider)
+    }
+
+    /// Let the daemon retain the same cgroup evidence if the holder dies.
+    pub fn provider_directory(&self) -> BorrowedFd<'_> {
+        self.provider.as_fd()
+    }
+
+    /// An oomd mark describes a kill of the whole leaf. Kernel counters only
+    /// identify the leaf, which the native holder can share with its provider.
+    pub fn provider_oomd_marked(directory: &fs::File) -> bool {
+        oomd_marked(directory)
     }
 
     /// The owner will [`Self::poke`] on all of the provider's output and on
     /// the input it sends, so a quiet provider is not about to start a
     /// command and sweeps may slow while it stays quiet.
-    pub(crate) fn reports_activity(&self) {
+    pub fn reports_activity(&self) {
         if let Some(sweeper) = &self.sweeper {
             sweeper
                 .shared
@@ -205,14 +224,14 @@ impl ProviderScope {
     }
 
     /// The provider reported activity: it may be about to start a command.
-    pub(crate) fn poke(&self) {
+    pub fn poke(&self) {
         if let Some(sweeper) = &self.sweeper {
             sweeper.poke();
         }
     }
 
     /// Commands that memory exhaustion stopped since the last call.
-    pub(crate) fn take_command_stops(&self) -> Vec<CommandStop> {
+    pub fn take_command_stops(&self) -> Vec<CommandStop> {
         self.sweeper
             .as_ref()
             .map(|sweeper| {
@@ -228,7 +247,7 @@ impl ProviderScope {
     }
 
     /// Whether the provider's commands are kept in cgroups of their own.
-    pub(crate) fn keeps_commands_apart(&self) -> bool {
+    pub fn keeps_commands_apart(&self) -> bool {
         self.sweeper.is_some()
     }
 
@@ -238,7 +257,7 @@ impl ProviderScope {
     /// outlives the provider's group signal, so it would run on, holding its
     /// memory, while the chat reads it as stopped. An undivided scope is left
     /// to systemd, as before.
-    pub(crate) fn end(&mut self) -> io::Result<()> {
+    pub fn end(&mut self) -> io::Result<()> {
         // Stop moving processes before the scope ends under the sweeper.
         self.sweeper = None;
         let Some(layout) = &self.layout else {
@@ -282,9 +301,27 @@ fn open_directory(path: &Path) -> io::Result<fs::File> {
     }
     // SAFETY: fstatfs initialized the complete statfs above.
     if unsafe { statfs.assume_init() }.f_type != libc::CGROUP2_SUPER_MAGIC {
-        return Err(io::Error::other("not a cgroup2 directory"));
+        return Err(io::Error::new(
+            io::ErrorKind::Unsupported,
+            "not a cgroup2 directory",
+        ));
     }
     Ok(file)
+}
+
+pub(super) fn unified_hierarchy() -> io::Result<bool> {
+    match open_directory(Path::new(ROOT)) {
+        Ok(_) => Ok(true),
+        Err(error)
+            if matches!(
+                error.kind(),
+                io::ErrorKind::NotFound | io::ErrorKind::Unsupported
+            ) =>
+        {
+            Ok(false)
+        }
+        Err(error) => Err(error),
+    }
 }
 
 /// Move the scope's processes into a `provider` leaf, then enable the
@@ -511,7 +548,6 @@ struct Shared {
     activity_reported: AtomicBool,
     epoch: Instant,
     stops: Mutex<Vec<CommandStop>>,
-    wake: Mutex<Option<UnixStream>>,
 }
 
 impl Shared {
@@ -548,7 +584,7 @@ struct Sweeper {
 }
 
 impl Sweeper {
-    fn start(mut leaves: Leaves, wake: Option<UnixStream>) -> io::Result<Self> {
+    fn start(mut leaves: Leaves, mut reporter: CommandStopReporter) -> io::Result<Self> {
         let shared = Arc::new(Shared {
             stop: AtomicBool::new(false),
             // The provider is starting and may start commands at once.
@@ -556,7 +592,6 @@ impl Sweeper {
             activity_reported: AtomicBool::new(false),
             epoch: Instant::now(),
             stops: Mutex::new(Vec::new()),
-            wake: Mutex::new(wake),
         });
         // SAFETY: eventfd takes only an initial count and flags.
         let poke = unsafe { libc::eventfd(0, libc::EFD_NONBLOCK | libc::EFD_CLOEXEC) };
@@ -597,18 +632,26 @@ impl Sweeper {
                         sweep.hasten();
                     }
                     if !stops.is_empty() {
-                        sweep
-                            .stops
-                            .lock()
-                            .unwrap_or_else(|p| p.into_inner())
-                            .extend(stops);
-                        if let Some(wake) = sweep
-                            .wake
-                            .lock()
-                            .unwrap_or_else(|p| p.into_inner())
-                            .as_mut()
-                        {
-                            let _ = wake.write(&[1]);
+                        match &mut reporter {
+                            CommandStopReporter::Local(wake) => {
+                                sweep
+                                    .stops
+                                    .lock()
+                                    .unwrap_or_else(|p| p.into_inner())
+                                    .extend(stops);
+                                if let Some(wake) = wake {
+                                    let _ = wake.write(&[1]);
+                                }
+                            }
+                            CommandStopReporter::Holder(channel) => {
+                                for stop in &stops {
+                                    if let Ok(bytes) = serde_json::to_vec(stop)
+                                        && let Err(error) = channel.send(&bytes)
+                                    {
+                                        tracing::debug!(%error, "Could not deliver command memory notice");
+                                    }
+                                }
+                            }
                         }
                     }
                     let timed = !leaves.by_head.is_empty() && (!leaves.watched() || leaves.created);
@@ -778,9 +821,8 @@ struct Leaves {
     scope_membership: String,
     provider: fs::File,
     provider_membership: String,
-    root: u32,
-    /// Processes other than the provider that stay in its leaf.
-    kept: Vec<u32>,
+    /// The provider and any launcher or holder that stays in its leaf.
+    kept: Vec<PinnedProcess>,
     next: u64,
     /// Command leaves by the provider child that heads them.
     by_head: HashMap<u32, Leaf>,
@@ -802,7 +844,7 @@ impl Leaves {
         let mut moved = false;
         let commands: Vec<_> = pids
             .into_iter()
-            .filter(|pid| *pid != self.root && !self.kept.contains(pid))
+            .filter(|pid| !stays_with_provider(&self.kept, *pid))
             .collect();
         for pid in commands {
             let head = match self.head(pid) {
@@ -842,7 +884,7 @@ impl Leaves {
                 break;
             };
             // A holder that reaps orphans adopts commands too.
-            if next == self.root || self.kept.contains(&next) {
+            if stays_with_provider(&self.kept, next) {
                 return Head::Child(current);
             }
             match membership(next) {
@@ -929,6 +971,12 @@ impl Leaves {
     }
 }
 
+fn stays_with_provider(kept: &[PinnedProcess], pid: u32) -> bool {
+    // Keep the exemption until the pin reports an exit.
+    kept.iter()
+        .any(|process| process.pid() == pid && !process.exited().unwrap_or(false))
+}
+
 enum Head {
     /// A provider child, heading a new or existing command leaf.
     Child(u32),
@@ -939,6 +987,25 @@ enum Head {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn an_exited_process_no_longer_reserves_its_pid_in_the_provider_leaf() {
+        use std::process::{Command, Stdio};
+
+        let mut child = Command::new("cat")
+            .stdin(Stdio::piped())
+            .stdout(Stdio::null())
+            .spawn()
+            .unwrap();
+        let pid = child.id();
+        let kept = [PinnedProcess::open_unreaped(pid).unwrap()];
+        assert!(stays_with_provider(&kept, pid));
+
+        drop(child.stdin.take());
+        assert!(child.wait().unwrap().success());
+        assert_eq!(kept[0].pid(), pid);
+        assert!(!stays_with_provider(&kept, pid));
+    }
 
     #[test]
     fn cgroup_paths_stay_below_the_cgroup_root() {
@@ -975,7 +1042,6 @@ mod tests {
             activity_reported: AtomicBool::new(activity_reported),
             epoch: Instant::now() - age,
             stops: Mutex::new(Vec::new()),
-            wake: Mutex::new(None),
         }
     }
 

@@ -1,0 +1,463 @@
+//! Bounded prompt results, frozen before a deferred provider decision arrives.
+
+use std::{
+    collections::{BTreeMap, BTreeSet},
+    os::unix::process::ExitStatusExt,
+    process::ExitStatus,
+};
+
+use crate::{
+    agent_execution::{MAX_RESULT_BYTES, ResultSummary, State, Update},
+    chat::{Event, ItemContent, Phase, Role, Usage},
+    model::RunId,
+    notifications::Kind,
+};
+
+#[derive(Default)]
+pub(super) struct Tracker {
+    active: Option<RunId>,
+    runs: BTreeMap<RunId, Capture>,
+}
+
+#[derive(Default)]
+struct Capture {
+    order: Vec<String>,
+    text: BTreeMap<String, String>,
+    /// Items known to be progress notes, whose later text is not the reply.
+    commentary: BTreeSet<String>,
+    bytes: usize,
+    truncated: bool,
+    diagnostic: Option<String>,
+    result: Option<ResultSummary>,
+    waiting: bool,
+}
+
+impl Tracker {
+    pub fn active(&self) -> Option<RunId> {
+        self.active
+    }
+    pub fn activity(&mut self, state: crate::agent::ActivityState) -> Option<(RunId, Update)> {
+        let run = self.active?;
+        let capture = self.runs.get_mut(&run)?;
+        let waiting = state.waits_on_user();
+        if capture.waiting == waiting {
+            return None;
+        }
+        capture.waiting = waiting;
+        Some((
+            run,
+            if waiting {
+                Update::Waiting
+            } else {
+                Update::Resumed
+            },
+        ))
+    }
+
+    /// A known abnormal exit fails unsettled runs. An explicit close takes
+    /// precedence, and a clean or unconfirmed exit leaves them interrupted.
+    pub fn ended(
+        &mut self,
+        cancelled: bool,
+        exit: Option<ExitStatus>,
+        usage: Usage,
+    ) -> Vec<(RunId, Update)> {
+        let runs = self.runs.keys().copied().collect::<Vec<_>>();
+        if runs.is_empty() {
+            return Vec::new();
+        }
+        let code = exit.and_then(|status| status.code());
+        let signal = exit.and_then(|status| status.signal());
+        let (state, diagnostic) = match (cancelled, code, signal) {
+            (true, _, _) => (
+                State::Cancelled,
+                "The agent was closed before its provider reported a final result".into(),
+            ),
+            (_, Some(code), _) if code != 0 => (
+                State::Failed,
+                format!(
+                    "The provider exited with status {code} before reporting this prompt's final result"
+                ),
+            ),
+            (_, _, Some(signal)) => (
+                State::Failed,
+                format!(
+                    "The provider was terminated by signal {signal} before reporting this prompt's final result"
+                ),
+            ),
+            _ => (
+                State::Interrupted,
+                "The provider exited before reporting this prompt's final result".into(),
+            ),
+        };
+        let mut updates = Vec::new();
+        for run in runs {
+            if self.settle(run, usage.clone()).is_err() {
+                continue;
+            }
+            if let Some(mut result) = self.runs.remove(&run).and_then(|capture| capture.result) {
+                result.diagnostic = Some(diagnostic.clone());
+                updates.push((run, Update::Finished { state, result }));
+            }
+        }
+        updates
+    }
+
+    pub fn start(&mut self, run: RunId, key: String) -> Result<Update, String> {
+        if self.active.is_some() || self.runs.contains_key(&run) || self.runs.len() >= 8 {
+            return Err("Agent execution result capacity or active-turn ownership exceeded".into());
+        }
+        self.active = Some(run);
+        self.runs.insert(run, Capture::default());
+        Ok(Update::Started { provider_key: key })
+    }
+
+    pub fn observe(&mut self, run: RunId, event: &Event) {
+        let Some(capture) = self
+            .runs
+            .get_mut(&run)
+            .filter(|capture| capture.result.is_none())
+        else {
+            return;
+        };
+        match event {
+            Event::Item(item) if item.role == Role::Assistant => match &item.content {
+                // The agent's progress notes between steps are not its
+                // reply. Their streamed text carries no phase, so what it
+                // added goes once the item says what it is, and what an
+                // item that opened as one goes on to stream stays out.
+                ItemContent::Text {
+                    phase: Phase::Commentary,
+                    ..
+                } => capture.mark_commentary(&item.id),
+                ItemContent::Text {
+                    text,
+                    thinking: false,
+                    ..
+                } => capture.put(&item.id, text, false),
+                _ => {}
+            },
+            Event::TextDelta {
+                id,
+                role: Role::Assistant,
+                thinking: false,
+                delta,
+            } if !capture.commentary.contains(id) => capture.put(id, delta, true),
+            Event::ItemsRemoved { ids } => {
+                for id in ids {
+                    capture.remove(id);
+                    capture.commentary.remove(id);
+                }
+            }
+            Event::Error { message, .. } => {
+                capture.diagnostic =
+                    Some(bounded(message, crate::agent_execution::MAX_DIAGNOSTIC_BYTES).to_owned());
+            }
+            _ => {}
+        }
+    }
+
+    pub fn settle(&mut self, run: RunId, usage: Usage) -> Result<(), String> {
+        let capture = self
+            .runs
+            .get_mut(&run)
+            .ok_or("Unknown agent execution settlement")?;
+        if capture.result.is_none() {
+            let text = capture
+                .order
+                .iter()
+                .filter_map(|id| capture.text.get(id))
+                .cloned()
+                .collect::<Vec<_>>()
+                .join("\n\n");
+            let mut result = ResultSummary {
+                text,
+                truncated: capture.truncated,
+                usage,
+                diagnostic: capture.diagnostic.take(),
+            };
+            result.bound();
+            capture.result = Some(result);
+            capture.text.clear();
+            capture.order.clear();
+            capture.bytes = 0;
+        }
+        if self.active == Some(run) {
+            self.active = None;
+        }
+        Ok(())
+    }
+
+    pub fn finish(&mut self, run: RunId, outcome: Kind) -> Result<Update, String> {
+        let state = match outcome {
+            Kind::Succeeded => State::Succeeded,
+            Kind::Failed => State::Failed,
+            Kind::Cancelled => State::Cancelled,
+            Kind::Waiting
+            | Kind::Interrupted
+            | Kind::ReviewRequested
+            | Kind::MessageReceived
+            | Kind::AutomationPaused
+            | Kind::AutomationBlocked
+            | Kind::NotResumed => {
+                return Err("Attention is not a confirmed provider outcome".into());
+            }
+        };
+        let mut capture = self
+            .runs
+            .remove(&run)
+            .ok_or("Unknown agent execution outcome")?;
+        let mut result = capture
+            .result
+            .take()
+            .ok_or("Agent outcome arrived before settlement")?;
+        if state == State::Succeeded {
+            result.diagnostic = None;
+        }
+        Ok(Update::Finished { state, result })
+    }
+}
+
+impl Capture {
+    fn put(&mut self, id: &str, text: &str, append: bool) {
+        if !self.text.contains_key(id) {
+            if self.text.len() >= 1024 || id.len() > 1024 {
+                self.truncated = true;
+                return;
+            }
+            self.order.push(id.to_owned());
+        }
+        let entry = self.text.entry(id.to_owned()).or_default();
+        if !append {
+            self.bytes -= entry.len();
+            entry.clear();
+        }
+        let remaining = MAX_RESULT_BYTES.saturating_sub(self.bytes);
+        let part = bounded(text, remaining);
+        self.truncated |= part.len() != text.len();
+        entry.push_str(part);
+        self.bytes += part.len();
+    }
+
+    /// Marks `id` a progress note, leaving its text out of the reply. As
+    /// many notes are remembered as messages are kept; past that, what a
+    /// note streams later may reach the reply, which then says it is not
+    /// exactly what the agent answered.
+    fn mark_commentary(&mut self, id: &str) {
+        self.remove(id);
+        if self.commentary.len() < 1024 && id.len() <= 1024 {
+            self.commentary.insert(id.to_owned());
+        } else if !self.commentary.contains(id) {
+            self.truncated = true;
+        }
+    }
+
+    fn remove(&mut self, id: &str) {
+        if let Some(text) = self.text.remove(id) {
+            self.bytes -= text.len();
+            self.order.retain(|known| known != id);
+        }
+    }
+}
+
+fn bounded(text: &str, limit: usize) -> &str {
+    let mut end = text.len().min(limit);
+    while !text.is_char_boundary(end) {
+        end -= 1;
+    }
+    &text[..end]
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn text(id: &str, delta: &str) -> Event {
+        Event::TextDelta {
+            id: id.into(),
+            role: Role::Assistant,
+            thinking: false,
+            delta: delta.into(),
+        }
+    }
+
+    fn item(id: &str, body: &str, thinking: bool, phase: Phase) -> Event {
+        Event::Item(crate::chat::Item {
+            id: id.into(),
+            role: Role::Assistant,
+            content: ItemContent::Text {
+                text: body.into(),
+                thinking,
+                phase,
+            },
+            started_at: None,
+            at: None,
+        })
+    }
+
+    #[test]
+    fn progress_notes_and_thinking_are_left_out_of_the_reply() {
+        let mut tracker = Tracker::default();
+        let run = RunId::new();
+        tracker.start(run, "provider-request".into()).unwrap();
+        for event in [
+            item("thought", "Weighing it.", true, Phase::Final),
+            // Claude's narration arrives whole, after streaming as thinking.
+            item(
+                "narration",
+                "Checking the log next.",
+                false,
+                Phase::Commentary,
+            ),
+            // Codex streams a note's text before saying it is one.
+            text("note", "Looking at the "),
+            text("note", "settings next."),
+            item(
+                "note",
+                "Looking at the settings next.",
+                false,
+                Phase::Commentary,
+            ),
+            // An ACP agent's narration opens as a note, then streams on.
+            item("summary", "Discovered the build.", false, Phase::Commentary),
+            text("summary", " Need to verify it next."),
+            text("answer", "The warning is harmless."),
+            item("answer", "The warning is harmless.", false, Phase::Final),
+        ] {
+            tracker.observe(run, &event);
+        }
+        let updates = tracker.ended(false, Some(ExitStatus::from_raw(0)), Usage::default());
+        let [(_, Update::Finished { result, .. })] = updates.as_slice() else {
+            panic!("expected one finished run")
+        };
+        assert_eq!(result.text, "The warning is harmless.");
+    }
+
+    #[test]
+    fn a_provider_exit_with_a_failure_status_fails_its_unsettled_run() {
+        let mut tracker = Tracker::default();
+        let run = RunId::new();
+        tracker.start(run, "provider-request".into()).unwrap();
+        tracker.observe(run, &text("message", "Partial answer"));
+
+        let updates = tracker.ended(false, Some(ExitStatus::from_raw(3 << 8)), Usage::default());
+        let [(finished_run, Update::Finished { state, result })] = updates.as_slice() else {
+            panic!("expected one finished run")
+        };
+        assert_eq!(*finished_run, run);
+        assert_eq!(*state, State::Failed);
+        assert_eq!(
+            result.diagnostic.as_deref(),
+            Some("The provider exited with status 3 before reporting this prompt's final result")
+        );
+        assert_eq!(result.text, "Partial answer");
+    }
+
+    #[test]
+    fn an_unknown_or_clean_provider_exit_leaves_its_run_interrupted() {
+        for exit in [None, Some(ExitStatus::from_raw(0))] {
+            let mut tracker = Tracker::default();
+            let run = RunId::new();
+            tracker.start(run, "provider-request".into()).unwrap();
+
+            let updates = tracker.ended(false, exit, Usage::default());
+            let [(finished_run, Update::Finished { state, result })] = updates.as_slice() else {
+                panic!("expected one finished run")
+            };
+            assert_eq!(*finished_run, run);
+            assert_eq!(*state, State::Interrupted);
+            assert_eq!(
+                result.diagnostic.as_deref(),
+                Some("The provider exited before reporting this prompt's final result")
+            );
+        }
+    }
+
+    #[test]
+    fn a_stopped_agent_is_cancelled_whatever_its_exit_status() {
+        let mut tracker = Tracker::default();
+        let run = RunId::new();
+        tracker.start(run, "provider-request".into()).unwrap();
+
+        let updates = tracker.ended(
+            true,
+            Some(ExitStatus::from_raw(libc::SIGTERM)),
+            Usage::default(),
+        );
+        let [(finished_run, Update::Finished { state, result })] = updates.as_slice() else {
+            panic!("expected one finished run")
+        };
+        assert_eq!(*finished_run, run);
+        assert_eq!(*state, State::Cancelled);
+        assert_eq!(
+            result.diagnostic.as_deref(),
+            Some("The agent was closed before its provider reported a final result")
+        );
+    }
+
+    #[test]
+    fn deferred_outcome_retains_the_old_result_and_usage_after_a_new_prompt() {
+        let mut tracker = Tracker::default();
+        let first = RunId::new();
+        tracker
+            .start(first, "first-provider-request".into())
+            .unwrap();
+        tracker.observe(first, &text("message", "First answer"));
+        tracker
+            .settle(
+                first,
+                Usage {
+                    output_tokens: 12,
+                    ..Default::default()
+                },
+            )
+            .unwrap();
+        let next = RunId::new();
+        tracker.start(next, "next-provider-request".into()).unwrap();
+        tracker.observe(next, &text("message", "Next answer"));
+        let Update::Finished { state, result } = tracker.finish(first, Kind::Cancelled).unwrap()
+        else {
+            panic!("expected result")
+        };
+        assert_eq!(state, State::Cancelled);
+        assert_eq!(result.text, "First answer");
+        assert_eq!(result.usage.output_tokens, 12);
+        tracker
+            .settle(
+                next,
+                Usage {
+                    output_tokens: 7,
+                    ..Default::default()
+                },
+            )
+            .unwrap();
+        let Update::Finished { result, .. } = tracker.finish(next, Kind::Succeeded).unwrap() else {
+            panic!("expected result")
+        };
+        assert_eq!(result.text, "Next answer");
+        assert_eq!(result.usage.output_tokens, 7);
+    }
+
+    #[test]
+    fn inbox_attention_cannot_consume_a_settled_provider_result() {
+        let mut tracker = Tracker::default();
+        let run = RunId::new();
+        tracker.start(run, "provider-request".into()).unwrap();
+        tracker.observe(run, &text("message", "Completed answer"));
+        tracker.settle(run, Usage::default()).unwrap();
+
+        for attention in [
+            Kind::MessageReceived,
+            Kind::AutomationPaused,
+            Kind::AutomationBlocked,
+        ] {
+            assert!(tracker.finish(run, attention).is_err());
+        }
+        let Update::Finished { state, result } = tracker.finish(run, Kind::Succeeded).unwrap()
+        else {
+            panic!("expected result")
+        };
+        assert_eq!(state, State::Succeeded);
+        assert_eq!(result.text, "Completed answer");
+    }
+}

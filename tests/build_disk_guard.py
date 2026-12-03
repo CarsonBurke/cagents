@@ -240,7 +240,8 @@ class BuildDiskGuard(unittest.TestCase):
         self.assertIn(f"--stamp {self.root}/pruner.scheduled", call)
         self.assertIn(f"--keep {self.root}", call)
         self.assertIn(f"--root {checkout.resolve()} --keep-checkout {checkout.resolve()}", call)
-        self.assertIn(f"--log {self.root}/pruner.tsv", call)
+        for invocation in lines:
+            self.assertIn(f"--managed-log {self.root}/pruner.tsv", invocation)
 
     def test_under_pressure_the_schedule_starts_nothing_more(self):
         guard, calls = self.stand_in_pruner()
@@ -567,7 +568,7 @@ class BuildDiskGuard(unittest.TestCase):
     def test_the_gate_refuses_before_admitting(self):
         gate = self.root / "gate"
         gate.mkdir()
-        for name in ("cargo-gate", "cargo-gate-command.py", "build-host", "build-disk-guard"):
+        for name in ("cargo-gate", "cargo-gate-command.py", "cargo_build_layout.py", "build-host", "build-disk-guard"):
             shutil.copy2(ROOT / "scripts" / name, gate / name)
         result = subprocess.run(
             [str(gate / "cargo-gate"), "exec", "sh", "-c", "echo admitted"],
@@ -600,7 +601,7 @@ class InstallCargoGate(unittest.TestCase):
         )
         self.assertEqual(result.returncode, 0, result.stderr)
         names = ["build-disk-guard", "build-host", "cagents-cargo-gate", "cargo-gate-command.py",
-                 "cargo-host-test-helper.py", "cargo_artifacts.py",
+                 "cargo-host-test-helper.py", "cargo_artifacts.py", "cargo_build_layout.py", "cargo_lease_timing.py",
                  "cargo-gate-rustc-guard", "cargo-gate-sync.py", "cargo-incremental-retry.py", "cargo-offload",
                  "offload_client.py", "native_slots.py", "git_ancestry.py", "memory-capped",
                  "prune-build-dirs", "seed-build-dir"]
@@ -646,7 +647,7 @@ class InstallCargoGate(unittest.TestCase):
         scripts = self.root / "checkout/scripts"
         scripts.mkdir(parents=True)
         for name in ("install-cargo-gate", "cargo-gate", "build-host", "cargo-gate-command.py",
-                     "cargo-host-test-helper.py", "cargo_artifacts.py",
+                     "cargo-host-test-helper.py", "cargo_artifacts.py", "cargo_build_layout.py", "cargo_lease_timing.py",
                      "cargo-gate-sync.py", "cargo-gate-rustc-guard", "cargo-incremental-retry.py", "cargo-offload",
                      "offload_client.py", "native_slots.py", "git_ancestry.py", "seed-build-dir", "memory-capped",
                      "build-disk-guard", "prune-build-dirs"):

@@ -15,9 +15,207 @@ mod window_selection;
 mod window_startup;
 
 use super::*;
+use crate::app::workspace_model_sync::{ModelRequest, ModelUpdate, test_server};
 use crate::model::{
     BrowserId, BrowserRestoreFidelity, BrowserSession, ChannelId, ProjectChannel, ProjectId,
 };
+use crate::workspace_model::{
+    WorkspaceModel,
+    delta::{EditEffects, EditReceipt, Mirror, ViewRevision},
+};
+
+fn view_in<'a>(model: &'a WorkspaceModel, scope: &Scope) -> Option<&'a View> {
+    model.views.iter().find(|view| &view.scope == scope)
+}
+
+/// The fixture registry clocks every changed scope independently of the
+/// window's pending view intents.
+fn advance_views(model: &mut WorkspaceModel, scopes: &[Scope]) {
+    model.sequence += 1;
+    let mut revision = model
+        .views
+        .iter()
+        .map(|view| view.revision)
+        .max()
+        .unwrap_or(0);
+    for scope in scopes {
+        revision += 1;
+        model
+            .views
+            .iter_mut()
+            .find(|view| &view.scope == scope)
+            .unwrap()
+            .revision = revision;
+    }
+}
+
+fn view_effects(before: &WorkspaceModel, after: &WorkspaceModel, scopes: &[Scope]) -> EditEffects {
+    let mut effects = EditEffects::default();
+    for scope in scopes {
+        let old = view_in(before, scope);
+        let new = view_in(after, scope);
+        if old == new {
+            continue;
+        }
+        let before = old.map(|view| view.revision);
+        let after_revision = new.map(|view| view.revision);
+        assert_ne!(
+            before, after_revision,
+            "changed authority needs a new view revision"
+        );
+        effects.views.push(ViewRevision {
+            scope: scope.clone(),
+            before,
+            after: after_revision,
+        });
+        if let Some(view) = new {
+            effects
+                .closed
+                .extend(view.retired.iter().copied().filter(|card| {
+                    old.is_none_or(|view| !view.retired.contains(card))
+                        && !after
+                            .views
+                            .iter()
+                            .any(|view| view.panes.iter().any(|pane| pane.id == *card))
+                }));
+        }
+    }
+    effects
+}
+
+fn observe_views(
+    before: &WorkspaceModel,
+    after: &WorkspaceModel,
+    edit: ModelEdit,
+    effects: EditEffects,
+) -> ModelUpdate {
+    let mirror = Mirror::for_model(before).apply(&edit, &effects);
+    let reads = mirror
+        .unresolved
+        .iter()
+        .map(|scope| {
+            view_in(after, scope)
+                .expect("unresolved scopes have a fixture reply")
+                .clone()
+        })
+        .collect();
+    test_server::observed_with_views(before, after.sequence, edit, effects, reads)
+}
+
+fn commit_view_edit(
+    before: &WorkspaceModel,
+    after: &WorkspaceModel,
+    request: ModelRequest,
+    mut effects: EditEffects,
+) -> ModelUpdate {
+    let (scope, destination) = match &request.edit {
+        ModelEdit::ChangeView {
+            scope,
+            change: Change::Transfer { destination, .. },
+            ..
+        } => (scope, Some(destination)),
+        ModelEdit::SeedView { scope, .. } | ModelEdit::ChangeView { scope, .. } => (scope, None),
+        edit => panic!("expected a view publication, got {edit:?}"),
+    };
+    let scopes = std::iter::once(scope.clone())
+        .chain(destination.cloned())
+        .collect::<Vec<_>>();
+    let view_effects = view_effects(before, after, &scopes);
+    effects.views = view_effects.views;
+    effects.closed = view_effects.closed;
+    let reads = if effects.views.is_empty() {
+        scopes.iter().collect::<Vec<_>>()
+    } else {
+        effects
+            .views
+            .iter()
+            .filter(|revision| revision.after.is_some())
+            .map(|revision| &revision.scope)
+            .collect()
+    };
+    let views = reads
+        .into_iter()
+        .map(|scope| {
+            view_in(after, scope)
+                .expect("published scope has a fixture reply")
+                .clone()
+        })
+        .collect();
+    test_server::published(
+        request,
+        EditReceipt {
+            identity: after.identity,
+            sequence: after.sequence,
+            effects,
+        },
+        views,
+    )
+}
+
+fn commit_fixture_view_edit(model: &mut WorkspaceModel, request: ModelRequest) -> ModelUpdate {
+    let ModelEdit::ChangeView { scope, change, .. } = &request.edit else {
+        panic!("expected a queued view edit");
+    };
+    let before = model.clone();
+    let view = model
+        .views
+        .iter_mut()
+        .find(|view| &view.scope == scope)
+        .unwrap();
+    if view.apply(change).unwrap() {
+        advance_views(model, std::slice::from_ref(scope));
+    }
+    commit_view_edit(&before, model, request, EditEffects::default())
+}
+
+fn change_view(
+    scope: Scope,
+    expected_revision: u64,
+    operation: uuid::Uuid,
+    change: Change,
+) -> ModelEdit {
+    ModelEdit::ChangeView {
+        scope,
+        expected_revision,
+        operation,
+        change,
+    }
+}
+
+fn seeded_view(
+    request: ModelRequest,
+    before: &WorkspaceModel,
+    after: &WorkspaceModel,
+) -> ModelUpdate {
+    commit_view_edit(before, after, request, EditEffects::default())
+}
+
+fn queued_seed_requests(requests: &TestModelRequests) -> HashMap<Scope, ModelRequest> {
+    std::iter::from_fn(|| requests.try_recv_request().ok())
+        .filter_map(|request| {
+            let ModelEdit::SeedView { scope, .. } = &request.edit else {
+                return None;
+            };
+            Some((scope.clone(), request))
+        })
+        .collect()
+}
+
+fn seed_request(app: &Cagents, scope: &Scope, attempt: uuid::Uuid) -> ModelRequest {
+    let mut request = ModelRequest::from(ModelEdit::SeedView {
+        scope: scope.clone(),
+        panes: app
+            .shared_views
+            .baseline
+            .get(scope)
+            .cloned()
+            .unwrap_or_default(),
+        closed: vec![],
+    });
+    request.seed_attempt = Some(attempt);
+    request
+}
+
 /// A report that a pane's conversation could not be reopened goes with
 /// the pane, whichever path removes it; here, another client closing it.
 #[test]
@@ -256,6 +454,103 @@ fn channel_move_fixture_with_kind(kind: Option<CardKind>) -> (Cagents, ChannelId
     (app, source, destination, pane)
 }
 
+#[test]
+fn peer_project_close_resumes_after_channel_transfer_settles() {
+    enum Reply {
+        Committed,
+        Refused,
+        ScopeRefused,
+    }
+    for reply in [Reply::Committed, Reply::Refused, Reply::ScopeRefused] {
+        let (mut app, source, destination, pane) = channel_move_fixture();
+        let project = app.durable.channels[0].project_id;
+        let repository = app.workspace_model.projects[0].repository.clone();
+        app.sidebar_model.projects.push(SidebarProject::new(
+            project,
+            RepositoryId::new(),
+            "Fixture".into(),
+            repository.clone(),
+            Vec::new(),
+            Vec::new(),
+        ));
+        let (tx, rx) = test_model_channel();
+        app.workspace_model_tx = tx;
+        drop(app.move_pane_to_channel(pane.id, destination));
+        let request = rx.try_recv_request().unwrap();
+        let ModelEdit::ChangeView {
+            scope, operation, ..
+        } = &request.edit
+        else {
+            panic!("expected the move request");
+        };
+        let operation = *operation;
+        let error = "The project closed before the move.".into();
+        let removals = |model: &WorkspaceModel| {
+            model
+                .views
+                .iter()
+                .map(|view| ViewRevision {
+                    scope: view.scope.clone(),
+                    before: Some(view.revision),
+                    after: None,
+                })
+                .collect()
+        };
+        let mut removed_views = removals(&app.workspace_model);
+        let response = match reply {
+            Reply::Committed => {
+                // The move committed first, but its receipt arrives after the
+                // observer reports the project close.
+                let before: &WorkspaceModel = &app.workspace_model;
+                let mut moved = before.clone();
+                let destination = Scope::Channel(destination);
+                views::transfer(&mut moved.views, scope, pane.id, &destination, None).unwrap();
+                advance_views(&mut moved, &[scope.clone(), destination]);
+                removed_views = removals(&moved);
+                commit_view_edit(before, &moved, request, EditEffects::default())
+            }
+            Reply::Refused => ModelUpdate::PaneTransferFailed { operation, error },
+            Reply::ScopeRefused => ModelUpdate::ViewRefused {
+                scope: scope.clone(),
+                operation,
+                error,
+            },
+        };
+        let close = test_server::observed(
+            &app.workspace_model,
+            app.workspace_model.sequence + 2,
+            ModelEdit::CloseProject {
+                repository: repository.clone(),
+            },
+            EditEffects {
+                views: removed_views,
+                closed: vec![pane.id],
+                removed_projects: vec![repository],
+                removed_channels: vec![source, destination],
+                ..Default::default()
+            },
+        );
+        drop(app.apply_workspace_model_updates(vec![close]));
+        assert!(app.pane_transfer_pending(pane.id));
+        assert!(app.channel_ui.was_deleted(source));
+        assert!(app.card_state(pane.id).unwrap().existence.is_open());
+        assert!(!app.project_ui.close_in_flight.contains(&project));
+
+        drop(app.apply_workspace_model_updates(vec![response]));
+        assert!(!app.pane_transfer_pending(pane.id));
+        assert!(app.workspace_model.views.is_empty());
+        assert!(app.channel_ui.was_deleted(source));
+        assert!(!app.card_state(pane.id).unwrap().existence.is_open());
+        assert!(
+            app.durable
+                .channels
+                .iter()
+                .all(|channel| channel.id != source)
+        );
+        assert!(app.project_ui.close_in_flight.contains(&project));
+    }
+}
+
 fn edit_moving_terminal(app: &mut Cagents, card: CardId, source: ChannelId) -> Pane {
     use super::super::chrome_ui::Action;
     drop(app.update_chrome(Action::Rename(card)));
@@ -322,39 +617,40 @@ fn assert_moving_metadata(app: &Cagents, expected: &Pane) {
 
 #[test]
 fn accepted_channel_move_retargets_user_and_observed_descriptor_edits_before_projection() {
-    use super::super::workspace_model_sync::ModelUpdate;
     for watcher_first in [false, true] {
         let kind = moving_terminal_kind();
         let (mut app, source, destination, pane) = channel_move_fixture_with_kind(Some(kind));
         let (tx, rx) = test_model_channel();
         app.workspace_model_tx = tx;
         drop(app.move_pane_to_channel(pane.id, destination));
-        let ModelEdit::ChangeView {
-            operation: transfer,
-            ..
-        } = rx.try_recv().unwrap()
-        else {
-            panic!("transfer");
-        };
+        let transfer = rx.try_recv_request().unwrap();
+        assert!(matches!(
+            &transfer.edit,
+            ModelEdit::ChangeView {
+                change: Change::Transfer { .. },
+                ..
+            }
+        ));
         let expected = edit_moving_terminal(&mut app, pane.id, source);
         let mut old = Vec::new();
-        while let Ok(edit) = rx.try_recv() {
+        while let Ok(request) = rx.try_recv_request() {
             if let ModelEdit::ChangeView {
                 scope,
-                operation,
-                change: change @ (Change::Update { .. } | Change::UpdateTerminalSource { .. }),
+                change: Change::Update { .. } | Change::UpdateTerminalSource { .. },
                 ..
-            } = edit
+            } = &request.edit
             {
-                assert_eq!(scope, Scope::Channel(source));
-                old.push((operation, change));
+                assert_eq!(*scope, Scope::Channel(source));
+                old.push(request);
             }
         }
         assert!(
             old.len() >= 3,
             "rename, resize and observed descriptor are separate real publications"
         );
-        let mut model = app.workspace_model.clone();
+        let before = app.workspace_model.clone();
+        let mut model = before.clone();
+        let scopes = [Scope::Channel(source), Scope::Channel(destination)];
         views::transfer(
             &mut model.views,
             &Scope::Channel(source),
@@ -363,23 +659,16 @@ fn accepted_channel_move_retargets_user_and_observed_descriptor_edits_before_pro
             None,
         )
         .unwrap();
-        model.sequence += 1;
-        model
-            .views
-            .iter_mut()
-            .find(|view| view.scope == Scope::Channel(destination))
-            .unwrap()
-            .revision = 1;
+        advance_views(&mut model, &scopes);
         if watcher_first {
-            drop(app.apply_workspace_model_update(ModelUpdate::Read(model.clone())));
+            let effects = view_effects(&before, &model, &scopes);
+            let update = observe_views(&before, &model, transfer.edit.clone(), effects);
+            drop(app.apply_workspace_model_update(update));
             assert!(app.pane_transfer_pending(pane.id));
             assert_moving_metadata(&app, &expected);
         }
-        drop(app.apply_workspace_model_update(ModelUpdate::ViewApplied {
-            scope: Scope::Channel(source),
-            operation: Some(transfer),
-            model: model.clone(),
-        }));
+        let receipt = commit_view_edit(&before, &model, transfer, EditEffects::default());
+        drop(app.apply_workspace_model_update(receipt));
         assert_moving_metadata(&app, &expected);
         assert!(!app.pane_transfer_pending(pane.id));
         assert!(
@@ -392,18 +681,19 @@ fn accepted_channel_move_retargets_user_and_observed_descriptor_edits_before_pro
                 .contains(&pane.id)
         );
         let mut retried = Vec::new();
-        while let Ok(edit) = rx.try_recv() {
+        while let Ok(request) = rx.try_recv_request() {
             if let ModelEdit::ChangeView {
                 scope,
                 expected_revision,
                 operation,
-                change: change @ (Change::Update { .. } | Change::UpdateTerminalSource { .. }),
-            } = edit
+                change: Change::Update { .. } | Change::UpdateTerminalSource { .. },
+            } = &request.edit
             {
-                assert_eq!(scope, Scope::Channel(destination));
-                assert_eq!(expected_revision, 1);
-                assert!(!old.iter().any(|(previous, _)| *previous == operation));
-                retried.push((operation, change));
+                assert_eq!(*scope, scopes[1]);
+                assert_eq!(*expected_revision, view_in(&model, scope).unwrap().revision);
+                assert!(!old.iter().any(|previous| matches!(&previous.edit,
+                    ModelEdit::ChangeView { operation: previous, .. } if previous == operation)));
+                retried.push(request);
             }
         }
         assert_eq!(
@@ -411,42 +701,30 @@ fn accepted_channel_move_retargets_user_and_observed_descriptor_edits_before_pro
             old.len(),
             "watcher and transfer acknowledgment must not duplicate retries"
         );
-        for (operation, change) in old {
+        for request in old {
+            let ModelEdit::ChangeView { scope, change, .. } = &request.edit else {
+                unreachable!()
+            };
             assert!(
                 !model
                     .views
                     .iter_mut()
-                    .find(|view| view.scope == Scope::Channel(source))
+                    .find(|view| &view.scope == scope)
                     .unwrap()
-                    .apply(&change)
+                    .apply(change)
                     .unwrap()
             );
-            model.sequence += 1;
-            drop(app.apply_workspace_model_update(ModelUpdate::ViewApplied {
-                scope: Scope::Channel(source),
-                operation: Some(operation),
-                model: model.clone(),
-            }));
+            let receipt = commit_view_edit(&model, &model, request, EditEffects::default());
+            drop(app.apply_workspace_model_update(receipt));
             assert_moving_metadata(&app, &expected);
             assert!(
                 !app.shared_views.pending.is_empty(),
                 "an old-scope acknowledgment cannot retire its retargeted intent"
             );
         }
-        for (operation, change) in retried {
-            model
-                .views
-                .iter_mut()
-                .find(|view| view.scope == Scope::Channel(destination))
-                .unwrap()
-                .apply(&change)
-                .unwrap();
-            model.sequence += 1;
-            drop(app.apply_workspace_model_update(ModelUpdate::ViewApplied {
-                scope: Scope::Channel(destination),
-                operation: Some(operation),
-                model: model.clone(),
-            }));
+        for request in retried {
+            let receipt = commit_fixture_view_edit(&mut model, request);
+            drop(app.apply_workspace_model_update(receipt));
             assert_moving_metadata(&app, &expected);
         }
         assert!(app.shared_views.pending.is_empty());
@@ -501,7 +779,6 @@ fn refused_channel_move_keeps_metadata_edits_in_the_original_scope() {
 
 #[test]
 fn channel_move_keeps_current_descriptor_and_independent_user_edits() {
-    use super::super::workspace_model_sync::ModelUpdate;
     for replacement in [
         "session",
         "proof",
@@ -530,16 +807,19 @@ fn channel_move_keeps_current_descriptor_and_independent_user_edits() {
         let (tx, rx) = test_model_channel();
         app.workspace_model_tx = tx;
         drop(app.move_pane_to_channel(pane.id, destination));
-        let ModelEdit::ChangeView {
-            operation: transfer,
-            ..
-        } = rx.try_recv().unwrap()
-        else {
-            panic!("transfer");
-        };
+        let transfer = rx.try_recv_request().unwrap();
+        assert!(matches!(
+            &transfer.edit,
+            ModelEdit::ChangeView {
+                change: Change::Transfer { .. },
+                ..
+            }
+        ));
         let mut expected = edit_moving_terminal(&mut app, pane.id, source);
         while rx.try_recv().is_ok() {}
-        let mut model = app.workspace_model.clone();
+        let before = app.workspace_model.clone();
+        let mut model = before.clone();
+        let scopes = [Scope::Channel(source), Scope::Channel(destination)];
         views::transfer(
             &mut model.views,
             &Scope::Channel(source),
@@ -582,14 +862,9 @@ fn channel_move_keeps_current_descriptor_and_independent_user_edits() {
             session.resume_hint = Some("authoritative-current-session".into());
         }
         expected.kind = current.clone();
-        model.sequence += 1;
-        drop(
-            app.update(Message::WorkspaceModelObserved(ModelUpdate::ViewApplied {
-                scope: Scope::Channel(source),
-                operation: Some(transfer),
-                model: model.clone(),
-            })),
-        );
+        advance_views(&mut model, &scopes);
+        let receipt = commit_view_edit(&before, &model, transfer, EditEffects::default());
+        drop(app.update(Message::WorkspaceModelObserved(receipt)));
         assert_moving_metadata(&app, &expected);
         assert!(
             app.notices.recent().any(|entry| entry
@@ -599,50 +874,32 @@ fn channel_move_keeps_current_descriptor_and_independent_user_edits() {
             "{replacement}"
         );
         let mut retried = Vec::new();
-        while let Ok(edit) = rx.try_recv() {
+        while let Ok(request) = rx.try_recv_request() {
             if let ModelEdit::ChangeView {
                 scope,
-                operation,
                 change:
                     Change::Update {
                         before,
                         pane: after,
                     },
                 ..
-            } = edit
+            } = &request.edit
             {
-                assert_eq!(scope, Scope::Channel(destination));
+                assert_eq!(*scope, scopes[1]);
                 assert_eq!(
                     before.kind, after.kind,
                     "an old actor must not overwrite its replacement: {replacement}"
                 );
-                retried.push((
-                    operation,
-                    Change::Update {
-                        before,
-                        pane: after,
-                    },
-                ));
+                retried.push(request);
             }
         }
         assert!(
             !retried.is_empty(),
             "title and width intentions still need acknowledgment"
         );
-        for (operation, change) in retried {
-            model
-                .views
-                .iter_mut()
-                .find(|view| view.scope == Scope::Channel(destination))
-                .unwrap()
-                .apply(&change)
-                .unwrap();
-            model.sequence += 1;
-            drop(app.apply_workspace_model_update(ModelUpdate::ViewApplied {
-                scope: Scope::Channel(destination),
-                operation: Some(operation),
-                model: model.clone(),
-            }));
+        for request in retried {
+            let receipt = commit_fixture_view_edit(&mut model, request);
+            drop(app.apply_workspace_model_update(receipt));
             assert_moving_metadata(&app, &expected);
         }
         assert!(app.shared_views.pending.is_empty());
@@ -651,19 +908,19 @@ fn channel_move_keeps_current_descriptor_and_independent_user_edits() {
 
 #[test]
 fn channel_move_refuses_stale_start_and_scope_fields_without_a_kind_delta() {
-    use super::super::workspace_model_sync::ModelUpdate;
     let (mut app, source, destination, pane) =
         channel_move_fixture_with_kind(Some(moving_terminal_kind()));
     let (tx, rx) = test_model_channel();
     app.workspace_model_tx = tx;
     drop(app.move_pane_to_channel(pane.id, destination));
-    let ModelEdit::ChangeView {
-        operation: transfer,
-        ..
-    } = rx.try_recv().unwrap()
-    else {
-        panic!("transfer");
-    };
+    let transfer = rx.try_recv_request().unwrap();
+    assert!(matches!(
+        &transfer.edit,
+        ModelEdit::ChangeView {
+            change: Change::Transfer { .. },
+            ..
+        }
+    ));
     // Exercise the pending Update boundary independently of whether a
     // particular producer currently emits both source-sensitive deltas.
     let mut before = pane.clone();
@@ -689,14 +946,11 @@ fn channel_move_refuses_stale_start_and_scope_fields_without_a_kind_delta() {
         change,
     });
     while rx.try_recv().is_ok() {}
-    let mut model = app.workspace_model.clone();
-    // Metadata adoption must not publish the old pane before projection.
-    model
-        .channels
-        .iter_mut()
-        .find(|channel| channel.id == source)
-        .unwrap()
-        .title = "Renamed source while moving".into();
+    let scopes = [Scope::Channel(source), Scope::Channel(destination)];
+    // The other window renamed the source before the transfer settled.
+    observe_rename(&mut app, source, "Renamed source while moving");
+    let before = app.workspace_model.clone();
+    let mut model = before.clone();
     views::transfer(
         &mut model.views,
         &Scope::Channel(source),
@@ -718,12 +972,9 @@ fn channel_move_refuses_stale_start_and_scope_fields_without_a_kind_delta() {
     current.pending_terminal_start = true;
     current.scope = Some("/authoritative-scope".into());
     let expected = current.clone();
-    model.sequence += 1;
-    drop(app.apply_workspace_model_update(ModelUpdate::ViewApplied {
-        scope: Scope::Channel(source),
-        operation: Some(transfer),
-        model: model.clone(),
-    }));
+    advance_views(&mut model, &scopes);
+    let receipt = commit_view_edit(&before, &model, transfer, EditEffects::default());
+    drop(app.apply_workspace_model_update(receipt));
     let ModelEdit::ChangeView { scope, change, .. } = rx.try_recv().unwrap() else {
         panic!("presentation retry");
     };
@@ -775,19 +1026,19 @@ fn channel_move_refuses_stale_start_and_scope_fields_without_a_kind_delta() {
 
 #[test]
 fn transferred_updates_cannot_acquire_missing_or_foreign_source_authority() {
-    use super::super::workspace_model_sync::ModelUpdate;
     for control in ["uncaptured", "foreign-watch-first", "foreign-registry"] {
         let (mut app, source, destination, pane) = channel_move_fixture();
         let (tx, rx) = test_model_channel();
         app.workspace_model_tx = tx;
         drop(app.move_pane_to_channel(pane.id, destination));
-        let ModelEdit::ChangeView {
-            operation: transfer,
-            ..
-        } = rx.try_recv().unwrap()
-        else {
-            panic!("transfer");
-        };
+        let transfer = rx.try_recv_request().unwrap();
+        assert!(matches!(
+            &transfer.edit,
+            ModelEdit::ChangeView {
+                change: Change::Transfer { .. },
+                ..
+            }
+        ));
         let operation = uuid::Uuid::new_v4();
         let mut desired = pane.clone();
         desired.title = "Unverified earlier title".into();
@@ -807,7 +1058,9 @@ fn transferred_updates_cannot_acquire_missing_or_foreign_source_authority() {
             });
             while rx.try_recv().is_ok() {}
         }
-        let mut model = app.workspace_model.clone();
+        let before = app.workspace_model.clone();
+        let mut model = before.clone();
+        let scopes = [Scope::Channel(source), Scope::Channel(destination)];
         views::transfer(
             &mut model.views,
             &Scope::Channel(source),
@@ -823,13 +1076,10 @@ fn transferred_updates_cannot_acquire_missing_or_foreign_source_authority() {
         } else if control == "foreign-registry" {
             app.shared_views.source_bases.get_mut(&operation).unwrap().0 = uuid::Uuid::new_v4();
         }
-        model.sequence += 1;
-        app.workspace_model = model.clone();
-        drop(app.apply_workspace_model_update(ModelUpdate::ViewApplied {
-            scope: Scope::Channel(source),
-            operation: Some(transfer),
-            model,
-        }));
+        advance_views(&mut model, &scopes);
+        app.workspace_model = model.clone().into();
+        let receipt = commit_view_edit(&before, &model, transfer, EditEffects::default());
+        drop(app.apply_workspace_model_update(receipt));
         assert!(
             rx.try_recv().is_err(),
             "an unknown source must not gain a fresh receipt: {control}"
@@ -855,7 +1105,6 @@ fn transferred_updates_cannot_acquire_missing_or_foreign_source_authority() {
 /// the pane. Quiet is only right while the name is still on its way.
 #[test]
 fn losing_a_session_update_race_stays_quiet_only_if_its_rename_survives() {
-    use super::super::workspace_model_sync::ModelUpdate;
     for can_retry in [true, false] {
         let (mut app, source, _, before) = channel_move_fixture();
         let (tx, rx) = test_model_channel();
@@ -871,27 +1120,40 @@ fn losing_a_session_update_race_stays_quiet_only_if_its_rename_survives() {
         app.shared_views
             .pending
             .push((operation, Scope::Channel(source), change.clone()));
+        let scope = Scope::Channel(source);
+        let edit = change_view(scope.clone(), 17, operation, change);
         if can_retry {
-            app.publish_model_edit(ModelEdit::ChangeView {
-                scope: Scope::Channel(source),
-                expected_revision: 17,
-                operation,
-                change: change.clone(),
-            });
-            rx.try_recv().unwrap();
+            app.publish_model_edit(edit.clone());
+            assert_eq!(rx.try_recv().unwrap(), edit);
         }
-        let mut model = app.workspace_model.clone();
+        let original = app.workspace_model.clone();
+        let mut refused = original.clone();
+        refused.views[0].panes[0].scope = Some("/another-source".into());
+        advance_views(&mut refused, std::slice::from_ref(&scope));
+        let update = test_server::publish_view_conflict(edit, &refused, "The pane source changed");
+        assert!(matches!(update, ModelUpdate::ScopeConflicted { .. }));
+
+        // The scope read found a third source. A newer observer edge puts
+        // the requested source in place before that refusal reaches the UI.
+        let mut model = refused.clone();
         model.views[0].panes[0].scope = desired.scope.clone();
-        model.sequence += 1;
-        drop(
-            app.apply_workspace_model_update(ModelUpdate::ViewConflicted {
-                scope: Scope::Channel(source),
-                operation,
-                change,
-                model,
-                error: "The pane source changed".into(),
-            }),
+        advance_views(&mut model, std::slice::from_ref(&scope));
+        let observed = observe_views(
+            &original,
+            &model,
+            change_view(
+                scope.clone(),
+                view_in(&refused, &scope).unwrap().revision,
+                uuid::Uuid::new_v4(),
+                Change::Update {
+                    before: refused.views[0].panes[0].clone(),
+                    pane: model.views[0].panes[0].clone(),
+                },
+            ),
+            view_effects(&refused, &model, std::slice::from_ref(&scope)),
         );
+        drop(app.apply_workspace_model_update(observed));
+        drop(app.apply_workspace_model_update(update));
 
         let warned = app
             .notices
@@ -914,7 +1176,6 @@ fn losing_a_session_update_race_stays_quiet_only_if_its_rename_survives() {
 
 #[test]
 fn a_source_conflict_refuses_session_intent_and_reissues_only_safe_presentation() {
-    use super::super::workspace_model_sync::ModelUpdate;
     for control in [
         "current",
         "missing",
@@ -982,21 +1243,25 @@ fn a_source_conflict_refuses_session_intent_and_reissues_only_safe_presentation(
                 .unwrap()
                 .repository = "/foreign/.git".into();
         }
-        model.sequence += 1;
+        let scope = Scope::Channel(source);
+        advance_views(&mut model, std::slice::from_ref(&scope));
         if control == "foreign-watch-first" {
             // A preceding watcher must not redefine this operation's
             // captured logical source before its conflict reply arrives.
-            app.workspace_model = model.clone();
+            app.workspace_model = model.clone().into();
+        } else if control == "foreign-project" {
+            // The metadata was already known when the scoped read found
+            // the conflicting pane. The reply itself carries only the view.
+            app.workspace_model.channels = model.channels.clone();
         }
-        drop(
-            app.apply_workspace_model_update(ModelUpdate::ViewConflicted {
-                scope: Scope::Channel(source),
-                operation,
-                change,
-                model: model.clone(),
-                error: "The pane source changed".into(),
-            }),
+        let old_request = change_view(scope.clone(), 17, operation, change.clone());
+        let update = test_server::publish_view_conflict(
+            old_request.clone(),
+            &model,
+            "The pane source changed",
         );
+        assert!(matches!(update, ModelUpdate::ScopeConflicted { .. }));
+        drop(app.apply_workspace_model_update(update));
         assert!(
             !app.shared_views
                 .pending
@@ -1019,16 +1284,18 @@ fn a_source_conflict_refuses_session_intent_and_reissues_only_safe_presentation(
             assert!(!app.shared_views.source_bases.contains_key(&operation));
             continue;
         }
+        let request = rx.try_recv_request().unwrap();
         let ModelEdit::ChangeView {
             operation: retry,
             change,
             ..
-        } = rx.try_recv().unwrap()
+        } = &request.edit
         else {
             panic!("presentation retry");
         };
+        let retry = *retry;
         assert_ne!(retry, operation);
-        let Change::Update { before, pane } = &change else {
+        let Change::Update { before, pane } = change else {
             panic!("update");
         };
         assert_eq!(before.kind, expected.kind);
@@ -1044,11 +1311,8 @@ fn a_source_conflict_refuses_session_intent_and_reissues_only_safe_presentation(
         };
         assert_eq!(&pane.title, expected_title);
         // A delayed old receipt cannot retire the independent new intent.
-        drop(app.apply_workspace_model_update(ModelUpdate::ViewApplied {
-            scope: Scope::Channel(source),
-            operation: Some(operation),
-            model: model.clone(),
-        }));
+        let delayed = commit_view_edit(&model, &model, old_request.into(), EditEffects::default());
+        drop(app.apply_workspace_model_update(delayed));
         assert!(
             app.shared_views
                 .pending
@@ -1064,13 +1328,12 @@ fn a_source_conflict_refuses_session_intent_and_reissues_only_safe_presentation(
             );
             assert_eq!(app.card_state(pane.id).unwrap().title, "Later user title");
         }
-        model.views[0].apply(&change).unwrap();
-        model.sequence += 1;
-        drop(app.apply_workspace_model_update(ModelUpdate::ViewApplied {
-            scope: Scope::Channel(source),
-            operation: Some(retry),
-            model,
-        }));
+        let before = model.clone();
+        if model.views[0].apply(change).unwrap() {
+            advance_views(&mut model, std::slice::from_ref(&scope));
+        }
+        let receipt = commit_view_edit(&before, &model, request, EditEffects::default());
+        drop(app.apply_workspace_model_update(receipt));
         assert!(
             !app.shared_views
                 .pending
@@ -1084,7 +1347,6 @@ fn a_source_conflict_refuses_session_intent_and_reissues_only_safe_presentation(
 
 #[test]
 fn channel_move_does_not_retarget_another_panes_pending_update() {
-    use super::super::workspace_model_sync::ModelUpdate;
     let (mut app, source, destination, pane) = channel_move_fixture();
     let mut other = pane.clone();
     other.id = CardId::new();
@@ -1103,13 +1365,14 @@ fn channel_move_does_not_retarget_another_panes_pending_update() {
     let (tx, rx) = test_model_channel();
     app.workspace_model_tx = tx;
     drop(app.move_pane_to_channel(pane.id, destination));
-    let ModelEdit::ChangeView {
-        operation: transfer,
-        ..
-    } = rx.try_recv().unwrap()
-    else {
-        panic!("transfer");
-    };
+    let transfer = rx.try_recv_request().unwrap();
+    assert!(matches!(
+        &transfer.edit,
+        ModelEdit::ChangeView {
+            change: Change::Transfer { .. },
+            ..
+        }
+    ));
     let unrelated = uuid::Uuid::new_v4();
     let mut renamed = other.clone();
     renamed.title = "Keep another pane's edit".into();
@@ -1122,7 +1385,9 @@ fn channel_move_does_not_retarget_another_panes_pending_update() {
         },
     );
     app.shared_views.pending.push(intent.clone());
-    let mut model = app.workspace_model.clone();
+    let before = app.workspace_model.clone();
+    let mut model = before.clone();
+    let scopes = [Scope::Channel(source), Scope::Channel(destination)];
     views::transfer(
         &mut model.views,
         &Scope::Channel(source),
@@ -1131,12 +1396,9 @@ fn channel_move_does_not_retarget_another_panes_pending_update() {
         None,
     )
     .unwrap();
-    model.sequence += 1;
-    drop(app.apply_workspace_model_update(ModelUpdate::ViewApplied {
-        scope: Scope::Channel(source),
-        operation: Some(transfer),
-        model,
-    }));
+    advance_views(&mut model, &scopes);
+    let receipt = commit_view_edit(&before, &model, transfer, EditEffects::default());
+    drop(app.apply_workspace_model_update(receipt));
     assert_eq!(app.shared_views.pending, vec![intent]);
     assert_eq!(
         app.card_state(other.id).unwrap().title,
@@ -1393,6 +1655,9 @@ fn channel_move_rejects_other_projects_and_reports_host_refusal_without_rehoming
 #[test]
 fn refused_optimistic_transfer_restores_membership_without_erasing_other_intentions() {
     let (mut app, source, destination, pane) = channel_move_fixture();
+    drop(app.reconcile_shared_views());
+    assert_eq!(app.shared_views.projection_view_facts.row_count(), 2);
+    let views_revision = app.workspace_model.views_revision();
     let refused = uuid::Uuid::new_v4();
     let rename = uuid::Uuid::new_v4();
     let mut renamed = pane.clone();
@@ -1431,6 +1696,9 @@ fn refused_optimistic_transfer_restores_membership_without_erasing_other_intenti
             error: "destination was removed".into(),
         },
     ));
+    // The optimistic transfer and refusal reproject while the canonical
+    // rows stay warm. The pending ownership changes on each pass.
+    assert_eq!(app.workspace_model.views_revision(), views_revision);
     assert_eq!(app.shared_views.pending.len(), 1);
     assert_eq!(app.shared_views.pending[0].0, rename);
     assert!(
@@ -1848,7 +2116,7 @@ fn repository_loads_project_only_their_affected_views() {
             repository: None,
             worktrees: vec![],
             github: GitHubAvailability::NotAssociated,
-            review_repository: None,
+            review_binding: None,
             head_repositories: HashMap::new(),
         });
     }
@@ -2028,6 +2296,223 @@ fn list_historical_worktrees(app: &mut Cagents, model: &crate::workspace_model::
     }
 }
 
+#[test]
+fn unchanged_complete_saves_reuse_settlement_across_channel_navigation() {
+    let (mut app, model) = desktop_inventory_fixture();
+    let (tx, rx) = test_model_channel();
+    app.workspace_model_tx = tx;
+    for view in &model.views {
+        app.shared_views
+            .initialize(view.scope.clone(), view.panes.clone());
+    }
+    app.workspace_model = model.into();
+
+    app.persist();
+    assert!(app.shared_views.settled_publication.is_some());
+    let projected = app.shared_views.local_projection_count.get();
+    let channels: Vec<_> = app
+        .durable
+        .channels
+        .iter()
+        .take(3)
+        .map(|channel| channel.id)
+        .collect();
+    for channel in channels {
+        Arc::make_mut(&mut app.durable).active_channel = Some(channel);
+        app.persist();
+    }
+    assert_eq!(app.shared_views.local_projection_count.get(), projected);
+    assert!(rx.try_recv().is_err());
+
+    // A held title leaves the pane settled until the next full save releases
+    // it. The card itself doesn't change during that release.
+    let card = app.durable.channels[3].cards[0];
+    app.card_state_mut(card).unwrap().title = "Fresh report".into();
+    app.reported_title_save.cards.insert(card);
+    app.save_workspace();
+    assert!(app.shared_views.settled_publication.is_some());
+    assert!(rx.try_recv().is_err());
+    app.persist();
+    assert!(matches!(
+        rx.try_recv().unwrap(),
+        ModelEdit::ChangeView { change: Change::Update { pane, .. }, .. }
+            if pane.id == card && pane.title == "Fresh report"
+    ));
+
+    // Editing an overlay without modifying the card or canonical view must
+    // invalidate the proof too.
+    app.persist();
+    assert!(app.shared_views.settled_publication.is_some());
+    app.chrome_ui
+        .user_titles
+        .insert(card, "Pinned label".into());
+    app.persist();
+    assert!(matches!(
+        rx.try_recv().unwrap(),
+        ModelEdit::ChangeView { change: Change::Update { pane, .. }, .. }
+            if pane.id == card && pane.user_title.as_deref() == Some("Pinned label")
+    ));
+}
+
+#[test]
+fn a_same_sequence_view_update_invalidates_settled_publication() {
+    let (mut app, channel, other, pane) = fixture();
+    let card = CardState {
+        id: pane.id,
+        generation: 0,
+        title: "Shell".into(),
+        width_fraction: 0.5,
+        existence: Existence::Open,
+        kind: CardKind::Terminal(attention_terminal_source()),
+    };
+    let pane = Pane::from_card(&card, None).unwrap();
+    let durable = Arc::make_mut(&mut app.durable);
+    durable.cards.push(card);
+    durable.channels[0].cards.push(pane.id);
+    let (tx, rx) = test_model_channel();
+    app.workspace_model_tx = tx;
+
+    let scope = Scope::Channel(channel);
+    let mut canonical = View::empty(scope.clone());
+    canonical.panes.push(pane.clone());
+    app.workspace_model.views = vec![canonical, View::empty(other)];
+    app.shared_views
+        .initialize(scope.clone(), vec![pane.clone()]);
+    app.shared_views
+        .initialize(Scope::Channel(other), Vec::new());
+    app.publish_view_changes();
+    assert!(app.shared_views.settled_publication.is_some());
+
+    let sequence = app.workspace_model.sequence;
+    let canonical = &mut app.workspace_model.views[0];
+    canonical.revision += 1;
+    canonical.panes[0].pending_terminal_start = true;
+    assert_eq!(app.workspace_model.sequence, sequence);
+    app.publish_view_changes();
+    assert!(matches!(
+        rx.try_recv().unwrap(),
+        ModelEdit::ChangeView { change: Change::Update { pane: updated, .. }, .. }
+            if updated.id == pane.id && updated.pending_terminal_start
+    ));
+}
+
+#[test]
+fn a_peer_reorder_projects_live_until_the_next_complete_edge() {
+    use crate::app::workspace_model_sync::EdgeChanges;
+
+    let (mut app, channel, other, first) = fixture();
+    let mut second = first.clone();
+    second.id = CardId::new();
+    let CardKind::Browser(browser) = &mut second.kind else {
+        unreachable!("the fixture supplies a browser pane");
+    };
+    browser.id = BrowserId::new();
+
+    let scope = Scope::Channel(channel);
+    let mut view = View::empty(scope.clone());
+    view.panes = vec![first.clone(), second.clone()];
+    app.workspace_model.views = vec![View::empty(other), view];
+    Arc::make_mut(&mut app.durable).active_channel = Some(channel);
+
+    let repository = Path::new("/repo/.git");
+    drop(app.reconcile_shared_views_for_repository(repository, &HashSet::new()));
+    assert_eq!(app.shared_views.projection_view_facts.row_count(), 0);
+    drop(app.reconcile_shared_views());
+    assert_eq!(app.shared_views.projection_view_facts.row_count(), 0);
+    drop(app.reconcile_shared_views());
+    assert_eq!(app.shared_views.projection_view_facts.row_count(), 2);
+    let focus = app.workspace.focused();
+    assert!(focus.is_some());
+    assert_eq!(
+        app.workspace.order().collect::<Vec<_>>(),
+        [first.id, second.id]
+    );
+
+    let before = app.workspace_model.clone();
+    let mut after = before.clone();
+    let change = Change::Move {
+        id: first.id,
+        before: None,
+    };
+    assert!(after.views[1].apply(&change).unwrap());
+    let affected = std::slice::from_ref(&scope);
+    advance_views(&mut after, affected);
+    let edit = ModelEdit::ChangeView {
+        scope: scope.clone(),
+        expected_revision: before.views[1].revision,
+        operation: uuid::Uuid::new_v4(),
+        change,
+    };
+    drop(app.update(Message::WorkspaceModelObserved(observe_views(
+        &before,
+        &after,
+        edit,
+        view_effects(&before, &after, affected),
+    ))));
+    assert_eq!(app.shared_views.projection_view_facts.row_count(), 0);
+    assert_eq!(app.workspace.focused(), focus);
+    assert_eq!(
+        app.workspace.order().collect::<Vec<_>>(),
+        [second.id, first.id]
+    );
+
+    drop(app.reconcile_shared_views_for_repository(repository, &HashSet::new()));
+    assert_eq!(app.shared_views.projection_view_facts.row_count(), 0);
+
+    let mut agent = crate::agent_execution::Agent::fixture_placed_in(channel);
+    agent.spec.target.repository = repository.to_owned();
+    let identity = app.workspace_model.identity;
+    let sequence = app.workspace_model.sequence + 1;
+    drop(
+        app.update(Message::WorkspaceModelObserved(ModelUpdate::Changed {
+            sequence,
+            edit: ModelEdit::AgentsChanged,
+            changes: EdgeChanges {
+                identity: Some(identity),
+                effects: EditEffects {
+                    agents: vec![agent],
+                    ..EditEffects::default()
+                },
+                ..EdgeChanges::default()
+            },
+        })),
+    );
+    assert_eq!(app.shared_views.projection_view_facts.row_count(), 2);
+    assert_eq!(app.workspace.focused(), focus);
+    assert_eq!(
+        app.workspace.order().collect::<Vec<_>>(),
+        [second.id, first.id]
+    );
+}
+
+#[test]
+fn new_active_scope_is_seeded_despite_settlement_of_every_discovered_scope() {
+    let (mut app, model) = desktop_inventory_fixture();
+    let (tx, rx) = test_model_channel();
+    app.workspace_model_tx = tx;
+    for view in &model.views {
+        app.shared_views
+            .initialize(view.scope.clone(), view.panes.clone());
+    }
+    app.workspace_model = model.into();
+    app.publish_view_changes();
+    assert!(app.shared_views.settled_publication.is_some());
+
+    // The repository is in the topology, but its main checkout isn't yet
+    // known as a root, listed in a view, or home to any unchanneled card.
+    let path = PathBuf::from("/repo");
+    let scope = Scope::Worktree {
+        repository: "/repo/.git".into(),
+        path: path.clone(),
+    };
+    app.active_workspace = Some(path);
+    app.publish_view_changes();
+    assert!(matches!(
+        rx.try_recv().unwrap(),
+        ModelEdit::SeedView { scope: seeded, panes, .. } if seeded == scope && panes.is_empty()
+    ));
+}
+
 /// #2872: a complete save projects the scopes it can publish to, not every
 /// historical one, and publishes what changed in them as before.
 #[test]
@@ -2158,17 +2643,13 @@ fn measure_observed_channel_renames_at_desktop_inventory_scale() {
     let mut wall = Vec::new();
     for index in 0..20 {
         let title = format!("Measured rename {index:02}");
-        let sequence = app.workspace_model.sequence + 1;
+        let edit = ModelEdit::RetitleChannel {
+            id: channel,
+            title: title.clone(),
+        };
+        let update = title_update(&app.workspace_model, edit);
         let (started, started_cpu) = (Instant::now(), thread_cpu());
-        drop(
-            app.update(Message::WorkspaceModelObserved(ModelUpdate::Edited {
-                sequence,
-                edit: ModelEdit::RetitleChannel {
-                    id: channel,
-                    title: title.clone(),
-                },
-            })),
-        );
+        drop(app.update(Message::WorkspaceModelObserved(update)));
         // The issue's burst is one rename per 100 ms. A deferred save
         // falls due once a second and costs what an immediate one did.
         if index % 10 == 9 && app.navigation_save.is_some() {
@@ -2239,16 +2720,44 @@ fn measure_complete_saves_at_desktop_inventory_scale() {
     measure("persist", &mut app, &|app| app.persist());
 }
 
-fn observe_rename(app: &mut Cagents, channel: ChannelId, title: &str) {
-    use super::super::workspace_model_sync::ModelUpdate;
-    let sequence = app.workspace_model.sequence + 1;
-    drop(app.apply_workspace_model_update(ModelUpdate::Edited {
+fn title_update(model: &WorkspaceModel, edit: ModelEdit) -> ModelUpdate {
+    use crate::app::workspace_model_sync::EdgeChanges;
+    let (ModelEdit::RetitleChannel { id, .. } | ModelEdit::SuggestChannelTitle { id, .. }) = &edit
+    else {
+        panic!("expected a title edit");
+    };
+    let sequence = model.sequence + 1;
+    let mut after = model.clone();
+    after.fold(sequence, &edit);
+    let channel = after.channel(*id).expect("fixture has a canonical channel");
+    assert_ne!(
+        model.channel(*id),
+        Some(channel),
+        "unchanged suggestions do not publish an edge"
+    );
+    ModelUpdate::Changed {
         sequence,
-        edit: ModelEdit::RetitleChannel {
+        edit,
+        changes: EdgeChanges {
+            identity: Some(model.identity),
+            effects: EditEffects {
+                channels: vec![channel.clone()],
+                ..Default::default()
+            },
+            ..Default::default()
+        },
+    }
+}
+
+fn observe_rename(app: &mut Cagents, channel: ChannelId, title: &str) {
+    let update = title_update(
+        &app.workspace_model,
+        ModelEdit::RetitleChannel {
             id: channel,
             title: title.into(),
         },
-    }));
+    );
+    drop(app.apply_workspace_model_update(update));
 }
 
 /// #2869: the save a rename burst defers hands the writer the burst's
@@ -2384,7 +2893,8 @@ fn observed_channel_renames_project_no_view_and_save_once_per_burst() {
     let rename = |app: &mut Cagents, edit: ModelEdit| {
         app.shared_views.local_projection_count.set(0);
         let sequence = app.workspace_model.sequence + 1;
-        drop(app.apply_workspace_model_update(ModelUpdate::Edited { sequence, edit }));
+        let update = title_update(&app.workspace_model, edit);
+        drop(app.apply_workspace_model_update(update));
         assert_eq!(
             app.shared_views.local_projection_count.get(),
             0,
@@ -2429,17 +2939,30 @@ fn observed_channel_renames_project_no_view_and_save_once_per_burst() {
         "#2869: nor does that save project a view"
     );
     assert!(app.navigation_save.is_none());
-    // A suggestion cannot replace the manual name, so nothing changes and
-    // nothing more is saved.
-    app.navigation_save = None;
-    rename(
-        &mut app,
-        ModelEdit::SuggestChannelTitle {
-            id: channel,
-            title: "Inferred".into(),
-            source: crate::model::ChannelTitleSource::Provider,
+    // A suggestion cannot replace the manual name. The registry answers
+    // the publisher at the existing sequence with the canonical channel.
+    app.shared_views.local_projection_count.set(0);
+    let sequence = app.workspace_model.sequence;
+    let reply = EditReceipt {
+        identity: app.workspace_model.identity,
+        sequence,
+        effects: EditEffects {
+            channels: vec![app.workspace_model.channel(channel).unwrap().clone()],
+            ..Default::default()
         },
-    );
+    };
+    let suggestion = ModelEdit::SuggestChannelTitle {
+        id: channel,
+        title: "Inferred".into(),
+        source: crate::model::ChannelTitleSource::Provider,
+    };
+    drop(app.apply_workspace_model_update(test_server::published(
+        suggestion.into(),
+        reply,
+        vec![],
+    )));
+    assert_eq!(app.workspace_model.sequence, sequence);
+    assert_eq!(app.shared_views.local_projection_count.get(), 0);
     assert_eq!(app.durable.channels[3].title, "Renamed 4");
     assert!(app.navigation_save.is_none());
     // A conversation naming a channel that has no name yet is absorbed
@@ -2502,14 +3025,7 @@ fn a_rename_of_a_channel_this_window_lacks_reconciles_in_full() {
         .channels
         .retain(|channel| channel.id != unseen);
     app.shared_views.local_projection_count.set(0);
-    let sequence = app.workspace_model.sequence + 1;
-    drop(app.apply_workspace_model_update(ModelUpdate::Edited {
-        sequence,
-        edit: ModelEdit::RetitleChannel {
-            id: unseen,
-            title: "Renamed elsewhere".into(),
-        },
-    }));
+    observe_rename(&mut app, unseen, "Renamed elsewhere");
     assert!(app.shared_views.local_projection_count.get() > 0);
     assert_eq!(
         app.durable
@@ -3100,7 +3616,6 @@ fn seed_ack_projects_only_its_scope_and_preserves_unrelated_pending_edits() {
 
 #[test]
 fn reused_projection_seeds_new_scopes_and_drains_edits_after_equal_ack() {
-    use super::super::workspace_model_sync::ModelUpdate;
     let (mut app, source, destination, pane) = channel_move_fixture();
     let mut next = pane.clone();
     next.id = CardId::new();
@@ -3129,29 +3644,39 @@ fn reused_projection_seeds_new_scopes_and_drains_edits_after_equal_ack() {
     let (tx, rx) = test_model_channel();
     app.workspace_model_tx = tx;
     drop(app.reconcile_shared_views());
-    let requests = std::iter::from_fn(|| rx.try_recv().ok()).collect::<Vec<_>>();
-    assert!(requests.iter().any(|edit| matches!(edit,
-        ModelEdit::SeedView { scope, panes, .. } if scope == &Scope::Channel(destination) && panes == &vec![next.clone()])));
+    let scope = Scope::Channel(destination);
+    let request = std::iter::from_fn(|| rx.try_recv_request().ok())
+        .find(|request| matches!(&request.edit,
+            ModelEdit::SeedView { scope: owner, panes, .. } if owner == &scope && panes.as_slice() == std::slice::from_ref(&next)))
+        .expect("the new view was offered with its local pane");
     app.card_state_mut(next.id).unwrap().title = "While seed is pending".into();
     app.persist();
     assert!(
         !std::iter::from_fn(|| rx.try_recv().ok())
             .any(|edit| matches!(edit, ModelEdit::ChangeView { .. }))
     );
-    let mut model = app.workspace_model.clone();
+    let before = app.workspace_model.clone();
+    let mut model = before.clone();
     model
         .views
         .iter_mut()
-        .find(|view| view.scope == Scope::Channel(destination))
+        .find(|view| view.scope == scope)
         .unwrap()
         .panes = vec![next.clone()];
-    // A seed acknowledgement remains semantically required even with no
-    // newer outer sequence: it initializes and drains the retained edit.
-    drop(app.apply_workspace_model_update(ModelUpdate::ViewApplied {
-        scope: Scope::Channel(destination),
-        operation: None,
-        model,
-    }));
+    let scopes = std::slice::from_ref(&scope);
+    advance_views(&mut model, scopes);
+    let update = observe_views(
+        &before,
+        &model,
+        request.edit.clone(),
+        view_effects(&before, &model, scopes),
+    );
+    drop(app.apply_workspace_model_update(update));
+    assert_eq!(app.workspace_model.sequence, model.sequence);
+    // An equal-sequence seed receipt still initializes the scope and drains
+    // the edit that waited for this attempt.
+    let receipt = seeded_view(request, &before, &model);
+    drop(app.apply_workspace_model_update(receipt));
     let requests = std::iter::from_fn(|| rx.try_recv().ok()).collect::<Vec<_>>();
     assert!(requests.iter().any(|edit| matches!(edit,
         ModelEdit::ChangeView { scope, change: Change::Update { pane, .. }, .. }
@@ -3383,6 +3908,7 @@ fn presentation_edge_uses_the_selected_projector_and_chrome_update_tail() {
                 revision: 1,
                 panes: vec![Pane::from_card(&saved, Some(path.clone())).unwrap()],
                 retired: vec![],
+                chat_pane_successions: Vec::new(),
             });
             Arc::make_mut(&mut app.durable)
                 .card_scopes
@@ -3402,10 +3928,10 @@ fn presentation_edge_uses_the_selected_projector_and_chrome_update_tail() {
             app.register_presence(id, Exposure::Offscreen, Residency::Cold);
         }
     }
-    while app.workspace_model.views.len() < 1_856 {
+    for index in app.workspace_model.views.len()..1_856 {
         app.workspace_model.views.push(View::empty(Scope::Worktree {
             repository: PathBuf::from("/repo/.git"),
-            path: PathBuf::from(format!("/repo/closed-{}", app.workspace_model.views.len())),
+            path: PathBuf::from(format!("/repo/closed-{index}")),
         }));
     }
     let managed = app
@@ -4093,6 +4619,7 @@ fn listed_passive_release_fixture() -> (Cagents, ChannelId, ChannelId, Pane) {
         revision: 1,
         panes: vec![pane.clone()],
         retired: vec![],
+        chat_pane_successions: Vec::new(),
     });
     app.cards.insert(pane.id, CardRuntime::Loading);
     app.register_presence(pane.id, Exposure::Offscreen, Residency::Cold);
@@ -4312,6 +4839,7 @@ fn presentation_release_of_an_opening_terminal_keeps_its_admission_bypass() {
         revision: 1,
         panes: vec![pane.clone()],
         retired: vec![],
+        chat_pane_successions: Vec::new(),
     });
     app.cards.insert(pane.id, CardRuntime::Loading);
     app.register_presence(
@@ -4451,7 +4979,7 @@ fn presentation_projection_matches_full_projection_and_preserves_unrelated_runti
     let (mut selected, source, _, pane) = presentation_fixture();
     let mut full = super::super::tests::context_inspector_test_app(false);
     full.durable = selected.durable.clone();
-    full.workspace_model = selected.workspace_model.clone();
+    full.workspace_model = selected.workspace_model.clone().into();
     full.sidebar_model.projects = selected.sidebar_model.projects.clone();
     full.workspace = Cagents::rebuild_workspace(&full.durable);
     full.shared_views.initialized = selected.shared_views.initialized.clone();
@@ -6064,7 +6592,7 @@ fn restored_model_only_shared_draft() -> (
     assert!(!saved.chat_drafts.contains_key(&card));
     assert!(!saved.chat_draft_attachments.contains_key(&card));
     let mut restored = chat_ui::tests::reload_draft_model_workspace(&saved);
-    restored.workspace_model = app.workspace_model.clone();
+    restored.workspace_model = app.workspace_model.clone().into();
     restored.active_workspace = Some(PathBuf::from("/repo"));
     assert!(restored.chat_awaiting_admission(card));
     let pane = Pane::from_card(restored.card_state(card).unwrap(), None).unwrap();
@@ -7001,7 +7529,7 @@ fn restored_unopened_terminal() -> (Cagents, CardId, uuid::Uuid) {
     let identity = app.workspace_model.identity;
     Arc::make_mut(&mut app.durable).workspace_model_identity = Some(identity);
     app.shared_views = State::for_workspace(&app.durable);
-    app.workspace_model = crate::workspace_model::WorkspaceModel::default();
+    app.workspace_model = crate::workspace_model::WorkspaceModel::default().into();
     app.terminal_starts.lock().unwrap().clear();
     app.cards.insert(id, CardRuntime::Loading);
     app.set_exposure(id, Exposure::Offscreen);
@@ -7033,7 +7561,7 @@ fn restored_window_local_terminal_held_for_registry_restores_as_saved_once_it_an
     let identity = app.workspace_model.identity;
     Arc::make_mut(&mut app.durable).workspace_model_identity = Some(identity);
     app.shared_views = State::for_workspace(&app.durable);
-    app.workspace_model = crate::workspace_model::WorkspaceModel::default();
+    app.workspace_model = crate::workspace_model::WorkspaceModel::default().into();
     app.terminal_starts.lock().unwrap().clear();
     app.cards.insert(id, CardRuntime::Loading);
     app.set_residency(id, Residency::Hibernated);
@@ -7057,9 +7585,7 @@ fn restored_window_local_terminal_held_for_registry_restores_as_saved_once_it_an
         sequence: 1,
         ..crate::workspace_model::WorkspaceModel::default()
     };
-    drop(app.apply_workspace_model_update(
-        super::super::workspace_model_sync::ModelUpdate::Connected(model),
-    ));
+    drop(app.apply_workspace_model_update(test_server::connected(model)));
     assert!(
         !app.shared_views.attached.contains(&id),
         "a terminal the registry lists in no view is this window's own"
@@ -7097,7 +7623,7 @@ fn restored_terminal_held_for_registry_restores_as_saved_once_it_is_unavailable(
     let identity = app.workspace_model.identity;
     Arc::make_mut(&mut app.durable).workspace_model_identity = Some(identity);
     app.shared_views = State::for_workspace(&app.durable);
-    app.workspace_model = crate::workspace_model::WorkspaceModel::default();
+    app.workspace_model = crate::workspace_model::WorkspaceModel::default().into();
     app.terminal_starts.lock().unwrap().clear();
     app.cards.insert(id, CardRuntime::Loading);
     app.set_residency(id, Residency::Hibernated);
@@ -7128,9 +7654,7 @@ fn unopened_terminal_no_view_lists_restores_as_saved_once_the_registry_answers()
         sequence: 1,
         ..crate::workspace_model::WorkspaceModel::default()
     };
-    drop(app.apply_workspace_model_update(
-        super::super::workspace_model_sync::ModelUpdate::Connected(model),
-    ));
+    drop(app.apply_workspace_model_update(test_server::connected(model)));
     assert!(!app.shared_views.attached.contains(&id));
     assert!(app.saved_terminal_current(id).is_some());
     assert_eq!(app.terminal_starts.lock().unwrap().get(&id), Some(&1));
@@ -7218,7 +7742,7 @@ fn saved_terminal_listed_in_a_view_later_hydrates_as_shared() {
     let identity = app.workspace_model.identity;
     Arc::make_mut(&mut app.durable).workspace_model_identity = Some(identity);
     app.shared_views = State::for_workspace(&app.durable);
-    app.workspace_model = crate::workspace_model::WorkspaceModel::default();
+    app.workspace_model = crate::workspace_model::WorkspaceModel::default().into();
     app.terminal_starts.lock().unwrap().clear();
     app.cards.insert(id, CardRuntime::Loading);
     app.set_residency(id, Residency::Hibernated);
@@ -7231,9 +7755,7 @@ fn saved_terminal_listed_in_a_view_later_hydrates_as_shared() {
         channels,
         ..crate::workspace_model::WorkspaceModel::default()
     };
-    drop(app.apply_workspace_model_update(
-        super::super::workspace_model_sync::ModelUpdate::Connected(model),
-    ));
+    drop(app.apply_workspace_model_update(test_server::connected(model)));
     assert!(app.saved_terminal_current(id).is_some());
     assert_eq!(app.terminal_starts.lock().unwrap().get(&id), Some(&1));
 
@@ -7269,7 +7791,7 @@ fn restored_shared_terminal_held_for_registry_attaches_once_it_answers() {
     Arc::make_mut(&mut app.durable).workspace_model_identity = Some(identity);
     app.shared_views = State::for_workspace(&app.durable);
     app.shared_views.initialized.insert(Scope::Channel(a));
-    app.workspace_model = crate::workspace_model::WorkspaceModel::default();
+    app.workspace_model = crate::workspace_model::WorkspaceModel::default().into();
     app.terminal_starts.lock().unwrap().clear();
     app.cards.insert(id, CardRuntime::Loading);
     app.set_residency(id, Residency::Hibernated);
@@ -7287,9 +7809,7 @@ fn restored_shared_terminal_held_for_registry_attaches_once_it_answers() {
         views: vec![view],
         ..crate::workspace_model::WorkspaceModel::default()
     };
-    drop(app.apply_workspace_model_update(
-        super::super::workspace_model_sync::ModelUpdate::Connected(model),
-    ));
+    drop(app.apply_workspace_model_update(test_server::connected(model)));
     drop(app.reconcile_lifecycle(&HashSet::from([id]), &HashSet::new(), &HashSet::new()));
     assert_eq!(app.terminal_starts.lock().unwrap().get(&id), Some(&1));
     assert!(app.shared_views.attached.contains(&id));
@@ -8007,6 +8527,7 @@ fn edit_during_seed_is_published_before_projection() {
             revision: 0,
             panes: vec![pane.clone()],
             retired: vec![],
+            chat_pane_successions: Vec::new(),
         },
         &HashSet::from([pane.id]),
     ));
@@ -8360,7 +8881,7 @@ fn closed_chat_its_view_kept_from(
 /// Restored from its view, the pane shows its saved text until the view
 /// admits it; it stays out of sight, its stop saved, until admission lets
 /// its removal reach the view.
-/// A pane its view fences is never admitted, so it goes by identity at once.
+/// A pane its view fences is never admitted, so it closes at once.
 fn next_launch_takes_away(app: &mut Cagents, pane: &Pane) {
     for (from_view, fenced) in [(false, false), (true, false), (true, true)] {
         next_launch_takes_away_as(app, pane, from_view, fenced);
@@ -8429,8 +8950,9 @@ fn next_launch_takes_away_as(app: &mut Cagents, pane: &Pane, from_view: bool, fe
     assert!(!next.chat_start_pending(pane.id));
     if fenced {
         assert!(
-            next.shared_views.fenced_closes.contains(&pane.id),
-            "its view hears that it closed, by identity"
+            matches!(&next.card_state(pane.id).unwrap().existence,
+                Existence::Closed { tombstone } if tombstone.operation_id.is_some()),
+            "the fenced close owns its local tombstone"
         );
     }
     assert!(
@@ -8516,7 +9038,7 @@ fn a_kept_closed_pane_whose_stop_settles_off_strip_goes_with_its_strip() {
         app.workspace = strip;
         app.rehide_closing_panes();
         assert!(app.workspace.is_hidden(pane.id), "out of sight");
-        drop(app.remove_stopped_returns());
+        drop(app.remove_returned_chats());
         assert!(
             !app.card_state(pane.id)
                 .is_some_and(|state| state.existence.is_open()),
@@ -8562,7 +9084,7 @@ fn a_kept_closed_pane_another_window_reuses_stays() {
     app.workspace = strip;
     app.rehide_closing_panes();
     assert!(!app.workspace.is_hidden(pane.id));
-    drop(app.remove_stopped_returns());
+    drop(app.remove_returned_chats());
     assert!(
         app.card_state(pane.id)
             .is_some_and(|state| state.existence.is_open()),
@@ -8701,7 +9223,7 @@ fn a_kept_closed_pane_does_not_keep_its_conversation_from_reopening() {
         if settled {
             app.workspace = strip;
             app.rehide_closing_panes();
-            drop(app.remove_stopped_returns());
+            drop(app.remove_returned_chats());
         }
         assert!(
             !app.card_state(pane.id)
@@ -8837,6 +9359,145 @@ fn a_kept_closed_pane_waits_for_the_strip_without_stopping_again() {
     assert!(app.durable.stopping_chats.is_empty());
 }
 
+#[test]
+fn a_kept_closed_pane_admitted_with_its_first_identity_obeys_the_stop() {
+    use crate::chat::{NativeContinuity, client::UpgradeRecovery};
+
+    let (mut app, mut pane, _) = closed_chat_its_view_kept();
+    let CardKind::Chat(canonical) = &mut pane.kind else {
+        panic!("a chat pane");
+    };
+    canonical.native_continuity = NativeContinuity::ReconnectOnly;
+    let mut source = canonical.clone();
+    source.launch.session_id = None;
+    canonical.proof.as_mut().unwrap().host_incarnation = "successor".into();
+    let canonical = canonical.clone();
+    assert!(UpgradeRecovery::is_candidate(&source, &canonical));
+    app.card_state_mut(pane.id).unwrap().kind = CardKind::Chat(source.clone());
+    Arc::make_mut(&mut app.durable).stopping_chats[0].session = source.clone();
+    let saved = app.persistent_workspace();
+    let mut model = app.workspace_model.clone();
+    *model
+        .views
+        .iter_mut()
+        .flat_map(|view| &mut view.panes)
+        .find(|listed| listed.id == pane.id)
+        .unwrap() = pane.clone();
+
+    for (admit_before_asking, answer_before_admission) in
+        [(true, false), (false, false), (false, true)]
+    {
+        for refused in [false, true] {
+            let with_draft = answer_before_admission && !refused;
+            let mut next = crate::app::tests::context_inspector_test_app(false);
+            next.durable = saved.clone();
+            next.workspace = Cagents::rebuild_workspace(&next.durable);
+            next.workspace_model = model.clone().into();
+            next.shared_views.initialized = app.shared_views.initialized.clone();
+            if with_draft {
+                next.chat_ui = super::super::chat_ui::State::with_drafts(HashMap::from([(
+                    pane.id,
+                    "an unsent message under the original identity".into(),
+                )]));
+            }
+            next.await_shared_chat_admission(pane.id, source.clone());
+
+            let ask = |next: &mut Cagents| {
+                drop(next.resume_stopping_chats());
+                next.background_close_for_test(pane.id)
+                    .expect("startup asks about the saved stop")
+            };
+            let answer = |next: &mut Cagents, target| {
+                let result = if refused {
+                    Err("the provider did not stop".into())
+                } else {
+                    Ok(())
+                };
+                drop(
+                    next.update(Message::ChatUi(super::super::chat_ui::Action::Retired(
+                        target, result,
+                    ))),
+                );
+            };
+            let target = (!admit_before_asking).then(|| ask(&mut next));
+            if answer_before_admission {
+                answer(&mut next, target.unwrap());
+            }
+
+            drop(next.reconcile_shared_views());
+            if !answer_before_admission {
+                assert!(!next.chat_start_pending(pane.id), "waits for the stop");
+                assert!(next.workspace.is_hidden(pane.id));
+                let target = target.unwrap_or_else(|| ask(&mut next));
+                answer(&mut next, target);
+            }
+            assert!(!next.holds_reopen(pane.id));
+            assert!(next.durable.stopping_chats.is_empty());
+            if with_draft {
+                let snapshot = next.persistent_workspace();
+                let (&copy, copied_source) =
+                    snapshot.pending_chat_admissions.iter().next().unwrap();
+                assert_ne!(copy, pane.id);
+                assert_eq!(copied_source, &source);
+                assert_eq!(snapshot.pending_chat_admissions.len(), 1);
+                assert_eq!(
+                    snapshot.chat_drafts[&copy],
+                    "an unsent message under the original identity"
+                );
+                assert!(next.is_retained_chat_copy(copy));
+                assert!(!next.waits_on_update_recovery());
+                assert!(!next.chat_start_pending(copy));
+            } else {
+                assert!(next.durable.pending_chat_admissions.is_empty());
+            }
+            if refused {
+                assert!(next.chat_start_matches(pane.id, &canonical));
+                assert!(!next.workspace.is_hidden(pane.id));
+                assert!(!next.has_close_failure_notices());
+            } else {
+                assert!(!next.chat_start_pending(pane.id));
+                assert!(!next.card_state(pane.id).unwrap().existence.is_open());
+            }
+        }
+    }
+}
+
+#[test]
+fn an_unresolved_upgrade_only_allows_a_completed_stop_to_remove_its_pane() {
+    for result in [Ok(()), Err("the provider did not stop".into())] {
+        let refused = result.is_err();
+        let (mut app, pane, _) = closed_chat_its_view_kept();
+        let CardKind::Chat(session) = &pane.kind else {
+            panic!("a chat pane");
+        };
+        let mut next = crate::app::tests::context_inspector_test_app(false);
+        next.durable = app.persistent_workspace();
+        next.workspace = Cagents::rebuild_workspace(&next.durable);
+        next.await_shared_chat_admission(pane.id, session.clone());
+        drop(next.resume_stopping_chats());
+        let target = next.background_close_for_test(pane.id).unwrap();
+        drop(
+            next.update(Message::ChatUi(super::super::chat_ui::Action::Retired(
+                target, result,
+            ))),
+        );
+
+        drop(next.retain_unresolved_shared_upgrade(&pane));
+        assert!(!next.chat_start_pending(pane.id));
+        assert!(next.durable.pending_chat_admissions.is_empty());
+        if refused {
+            assert!(matches!(
+                next.cards.get(&pane.id),
+                Some(CardRuntime::Failed(_))
+            ));
+            assert!(next.durable.stopping_chats[0].refused.is_some());
+        } else {
+            assert!(!next.card_state(pane.id).unwrap().existence.is_open());
+            assert!(next.durable.stopping_chats.is_empty());
+        }
+    }
+}
+
 /// At the next launch, a closed pane its view kept stays out of sight even
 /// when the view admits it before the launch asks about its stop, and goes
 /// once it has. A conversation reopened while that stop is asked again, then
@@ -8896,7 +9557,15 @@ fn a_kept_closed_pane_its_view_fences_leaves_a_refused_reopen_attached() {
     // Fenced while it awaits admission, with a reopen during the stop: off
     // the strip shown, in it, and in it while another pane's removal holds
     // it.
-    for (in_strip, busy) in [(false, false), (true, false), (true, true)] {
+    for (in_strip, busy, restart, unfence, switch_strip) in [
+        (false, false, false, false, false),
+        (true, false, false, false, false),
+        (true, true, false, false, false),
+        (true, true, false, true, false),
+        (true, true, false, false, true),
+        (true, true, true, false, false),
+        (true, true, true, true, false),
+    ] {
         let mut next = launch();
         next.await_shared_chat_admission(pane.id, session.clone());
         next.shared_views.quarantined.insert(pane.id);
@@ -8948,7 +9617,9 @@ fn a_kept_closed_pane_its_view_fences_leaves_a_refused_reopen_attached() {
                 Err("the provider did not exit".into()),
             ))),
         );
-        let case = format!("in_strip={in_strip} busy={busy}");
+        let case = format!(
+            "in_strip={in_strip} busy={busy} restart={restart} unfence={unfence} switch_strip={switch_strip}"
+        );
         assert!(
             !next.reopen_superseded(reopened),
             "{case}: it does not give way to a pane that never attaches"
@@ -8971,8 +9642,56 @@ fn a_kept_closed_pane_its_view_fences_leaves_a_refused_reopen_attached() {
             );
             assert!(next.closes_out_of_sight(pane.id), "{case}: out of sight");
             assert_eq!(next.status, None, "{case}: with nothing to report");
-            next.workspace.cancel_close(other).unwrap();
-            drop(next.settle_close_queue());
+            assert!(
+                !next.awaits_stop(reopened, &session),
+                "the reopened conversation can attach"
+            );
+            if restart {
+                let saved = next.persistent_workspace();
+                let mut restored = crate::app::tests::context_inspector_test_app(false);
+                restored.chat_ui = super::super::chat_ui::State::for_workspace(&saved);
+                restored.durable = saved;
+                restored.workspace = Cagents::rebuild_workspace(&restored.durable);
+                restored.rehide_closing_panes();
+                restored.await_shared_chat_admission(pane.id, session.clone());
+                if !unfence {
+                    restored.shared_views.quarantined.insert(pane.id);
+                }
+                assert!(restored.workspace.is_hidden(pane.id));
+                drop(restored.resume_stopping_chats());
+                assert!(
+                    restored.background_close_for_test(pane.id).is_none(),
+                    "no second provider stop"
+                );
+                next = restored;
+            } else {
+                if unfence {
+                    next.shared_views.quarantined.remove(&pane.id);
+                }
+                next.workspace.cancel_close(other).unwrap();
+                if switch_strip {
+                    next.workspace = Cagents::rebuild_workspace(&Default::default());
+                    next.cards.remove(&pane.id);
+                }
+                drop(next.settle_close_queue());
+            }
+            if unfence {
+                assert!(
+                    next.card_state(pane.id).unwrap().existence.is_open(),
+                    "still held by the view"
+                );
+                assert!(
+                    next.workspace.is_hidden(pane.id),
+                    "waits out of sight for admission"
+                );
+                assert!(
+                    next.awaits_stop(pane.id, &session),
+                    "the pending removal survives a save"
+                );
+                let (task, saved_copy) = next.admit_shared_chat(&admitted);
+                drop(task);
+                assert_eq!(saved_copy, None);
+            }
         }
         assert!(
             !next
@@ -8980,10 +9699,14 @@ fn a_kept_closed_pane_its_view_fences_leaves_a_refused_reopen_attached() {
                 .is_some_and(|state| state.existence.is_open()),
             "{case}: the fenced pane goes, rather than stay beside it"
         );
-        assert!(
-            next.shared_views.fenced_closes.contains(&pane.id),
-            "{case}: its view hears that it closed, by identity"
+        assert_eq!(
+            matches!(&next.card_state(pane.id).unwrap().existence,
+                Existence::Closed { tombstone } if tombstone.operation_id.is_some()),
+            !unfence,
+            "{case}"
         );
+        assert!(!next.awaits_stop(pane.id, &session));
+        assert!(!next.chat_start_pending(pane.id));
         assert!(!next.closes_out_of_sight(pane.id));
         assert!(
             !next.durable.kept_chat_drafts.contains_key(&pane.id),
@@ -8992,9 +9715,90 @@ fn a_kept_closed_pane_its_view_fences_leaves_a_refused_reopen_attached() {
     }
 }
 
+#[test]
+fn a_refused_chat_reopens_elsewhere_while_its_return_awaits_admission_to_close() {
+    let directory = tempfile::tempdir().unwrap();
+    let (mut app, pane, stopping) =
+        closed_chat_its_view_kept_from(Some(directory.path()), "kept draft");
+    let CardKind::Chat(session) = app.card_state(pane.id).unwrap().kind.clone() else {
+        panic!("a chat pane");
+    };
+    app.await_shared_chat_admission(pane.id, session.clone());
+    app.shared_views.quarantined.insert(pane.id);
+    drop(app.insert_terminal_card(attention_terminal_source(), None));
+    let other = app.workspace.order().find(|card| *card != pane.id).unwrap();
+    app.workspace.request_close(other).unwrap();
+    drop(
+        app.update(Message::ChatUi(super::super::chat_ui::Action::Retired(
+            stopping,
+            Err("the provider did not exit".into()),
+        ))),
+    );
+    assert!(app.has_close_failure_notices());
+    app.shared_views.quarantined.remove(&pane.id);
+    app.workspace.cancel_close(other).unwrap();
+    drop(app.settle_close_queue());
+    assert!(app.chat_awaiting_admission(pane.id));
+    assert!(app.workspace.is_hidden(pane.id));
+
+    drop(app.reopen_refused_close(session.id));
+
+    assert!(!app.has_close_failure_notices());
+    assert!(app.durable.cards.iter().any(|card| {
+        card.id != pane.id
+            && app.chat_start_pending(card.id)
+            && matches!(&card.kind, CardKind::Chat(reopened)
+                if super::super::chat_ui::shares_conversation(&session, reopened))
+    }));
+}
+
+#[test]
+fn a_saved_returned_pane_removal_leaves_a_replacement_that_reuses_the_chat_id() {
+    for draft in [false, true] {
+        let (mut app, pane, _) = closed_chat_its_view_kept();
+        let CardKind::Chat(source) = app.card_state(pane.id).unwrap().kind.clone() else {
+            panic!("a chat pane");
+        };
+        Arc::make_mut(&mut app.durable).stopping_chats.clear();
+        Arc::make_mut(&mut app.durable)
+            .pending_chat_pane_removals
+            .insert(pane.id, source.clone());
+        app.await_shared_chat_admission(pane.id, source.clone());
+        drop(app.resume_stopping_chats());
+
+        let mut replacement = source;
+        if draft {
+            replacement.launch.session_id = None;
+            replacement.proof = None;
+            replacement.terminal = None;
+            replacement.owned_codex_listener = None;
+            replacement.native_continuity = crate::chat::NativeContinuity::ReconnectOnly;
+            assert!(replacement.is_unstarted());
+        } else {
+            replacement.launch.session_id = Some("11111111-1111-4111-8111-111111111111".into());
+        }
+        let new_pane = Pane {
+            kind: CardKind::Chat(replacement.clone()),
+            ..pane
+        };
+        let (task, _) = app.admit_shared_chat(&new_pane);
+        drop(task);
+
+        assert!(
+            !app.durable
+                .pending_chat_pane_removals
+                .contains_key(&new_pane.id)
+        );
+        assert!(!app.workspace.is_hidden(new_pane.id));
+        let state = app.card_state(new_pane.id).unwrap();
+        assert!(state.existence.is_open());
+        assert_eq!(state.kind, CardKind::Chat(replacement));
+    }
+}
+
 /// A closed pane its view kept and then fences, whose stop is refused, does
 /// not come back on what still runs, which it could never attach to: it goes
-/// by identity, keeping what it had not sent. A reopen made during the stop
+/// without attaching, keeping what it had not sent. A reopen made during the stop
 /// goes back to what still runs and takes that; without one, the refusal's
 /// notice stays to reopen the conversation.
 #[test]
@@ -9036,8 +9840,9 @@ fn a_kept_closed_pane_its_view_fences_goes_when_its_stop_is_refused() {
             "reopen={reopen}: the fenced pane goes at once, with nothing left to commit"
         );
         assert!(
-            app.shared_views.fenced_closes.contains(&pane.id),
-            "reopen={reopen}: its view hears that it closed, by identity"
+            matches!(&app.card_state(pane.id).unwrap().existence,
+                Existence::Closed { tombstone } if tombstone.operation_id.is_some()),
+            "reopen={reopen}: the detached Close owns its tombstone"
         );
         assert!(!app.chat_start_pending(pane.id), "it never attaches");
         match reopened {
@@ -9395,9 +10200,7 @@ fn delayed_channel_close_never_retires_moved_replaced_or_new_members() {
                 let mut replacement = app.workspace_model.clone();
                 replacement.identity = uuid::Uuid::new_v4();
                 let identity = replacement.identity;
-                drop(app.apply_workspace_model_update(
-                    super::super::workspace_model_sync::ModelUpdate::Connected(replacement),
-                ));
+                drop(app.apply_workspace_model_update(test_server::connected(replacement)));
                 assert_eq!(app.workspace_model.identity, identity);
                 assert_eq!(app.card_state(pane.id).unwrap().kind, pane.kind);
             }
@@ -9700,7 +10503,6 @@ fn channel_close_completion_is_attempt_bound_and_accepts_ordinary_terminal_exit(
 /// lands before this window sees its unstarted candidate.
 #[test]
 fn unsent_text_survives_replaced_identity_and_transfer() {
-    use crate::app::workspace_model_sync::ModelUpdate;
     const TEXT: &str = "unsent fixture draft\n  keeps its spacing ";
     for (replace, transfer, started) in [
         (true, false, false),
@@ -9726,34 +10528,33 @@ fn unsent_text_survives_replaced_identity_and_transfer() {
         ))));
         let mut pane = Pane::from_card(app.card_state(card).unwrap(), None).unwrap();
         app.shared_views.pending.clear();
+        let source = Scope::Channel(a);
+        let destination = Scope::Channel(b);
+        app.workspace_model.views = vec![View::empty(a), View::empty(b)];
+        for channel in &mut app.workspace_model.channels {
+            channel.repository = PathBuf::from("/repo");
+        }
         let mut model = app.workspace_model.clone();
-        model.views = vec![View::empty(a), View::empty(b)];
-        model.channels = [a, b]
-            .into_iter()
-            .map(|id| crate::workspace_model::ModelChannel {
-                id,
-                repository: PathBuf::from("/repo"),
-                title: "view".into(),
-                title_source: Default::default(),
-                ordinal: 1,
-                checkout: None,
-            })
-            .collect();
-        model.views[0].panes.push(pane.clone());
-        let apply =
-            |app: &mut Cagents, model: &mut crate::workspace_model::WorkspaceModel, scope| {
-                model.sequence += 1;
-                for view in &mut model.views {
-                    view.revision += 1;
-                }
-                drop(app.apply_workspace_model_update(ModelUpdate::ViewApplied {
-                    scope,
-                    operation: None,
-                    model: model.clone(),
-                }));
+        let observed =
+            |app: &Cagents, model: &mut WorkspaceModel, edit: ModelEdit, scopes: &[Scope]| {
+                advance_views(model, scopes);
+                let effects = view_effects(&app.workspace_model, model, scopes);
+                observe_views(&app.workspace_model, model, edit, effects)
             };
-        apply(&mut app, &mut model, Scope::Channel(a));
+        let insert = change_view(
+            source.clone(),
+            0,
+            uuid::Uuid::new_v4(),
+            Change::Insert {
+                pane: pane.clone(),
+                before: None,
+            },
+        );
+        model.views[0].panes.push(pane.clone());
+        let update = observed(&app, &mut model, insert, std::slice::from_ref(&source));
+        drop(app.apply_workspace_model_update(update));
         if replace {
+            let before = pane.clone();
             let CardKind::Chat(session) = &mut pane.kind else {
                 unreachable!()
             };
@@ -9762,8 +10563,18 @@ fn unsent_text_survives_replaced_identity_and_transfer() {
                 session.launch.session_id = Some("fixture-started-conversation".into());
             }
             assert_eq!(session.is_unstarted(), !started, "{case}");
+            let edit = change_view(
+                source.clone(),
+                model.views[0].revision,
+                uuid::Uuid::new_v4(),
+                Change::Update {
+                    before,
+                    pane: pane.clone(),
+                },
+            );
             model.views[0].panes = vec![pane.clone()];
-            apply(&mut app, &mut model, Scope::Channel(a));
+            let update = observed(&app, &mut model, edit, std::slice::from_ref(&source));
+            drop(app.apply_workspace_model_update(update));
         }
         if started {
             // The started conversation attaches asynchronously and opens
@@ -9793,12 +10604,21 @@ fn unsent_text_survives_replaced_identity_and_transfer() {
             continue;
         }
         if transfer {
-            model.views[0].panes.clear();
-            model.views[1].panes = vec![pane.clone()];
-            apply(&mut app, &mut model, Scope::Channel(b));
-            // A repeated delivery must not open the draft a second time
-            // without its text.
-            apply(&mut app, &mut model, Scope::Channel(b));
+            let edit = change_view(
+                source.clone(),
+                model.views[0].revision,
+                uuid::Uuid::new_v4(),
+                Change::Transfer {
+                    id: card,
+                    destination: destination.clone(),
+                    before: None,
+                },
+            );
+            views::transfer(&mut model.views, &source, card, &destination, None).unwrap();
+            let update = observed(&app, &mut model, edit, &[source, destination]);
+            drop(app.apply_workspace_model_update(update.clone()));
+            // An observation echo must keep the already open draft and text.
+            drop(app.apply_workspace_model_update(update));
         }
         let home = if transfer { b } else { a };
         assert!(
@@ -9927,9 +10747,9 @@ fn a_worktree_strip_lists_its_cards_in_workspace_order_without_walking_history()
     app.index_cards();
     let mut local_worktrees = CardWorktrees::default();
     for card in cards.iter().rev() {
-        local_worktrees.insert(card.id, path.clone());
+        local_worktrees.insert(card.id, &path);
     }
-    local_worktrees.insert(cards[7].id, PathBuf::from("/repo/other"));
+    local_worktrees.insert(cards[7].id, Path::new("/repo/other"));
 
     let walked = app
         .durable

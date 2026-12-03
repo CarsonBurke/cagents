@@ -11,19 +11,28 @@
 #   terminal-escape  terminal-escape-codex.py: streamed terminal escapes.
 #   usage-resets     codex-usage-resets.py: invented reset inventory/consumes.
 #
+# On a terminal, any of them runs codex-terminal.js instead, Codex's
+# interactive CLI as a terminal pane shows it.
+#
 # Each peer wants a private root (mode 0700, the fixture), CODEX_HOME beneath
 # it and a private XDG_RUNTIME_DIR; this supplies the root and CODEX_HOME.
 set -eu
+. "$(dirname -- "$(readlink -f -- "$0")")/lib/fixture-home.sh"
 
 # Installed as $FIXTURE/bin/codex: its own location is the root, since neither
 # the app nor the daemon promises to pass the fixture's variables on.
 fixture=$(CDPATH='' cd -- "$(dirname -- "$0")/.." && pwd -P)
+require_fixture_home CODEX_HOME "${CODEX_HOME:-$fixture/home/.codex}"
+CODEX_HOME=$fixture_home_resolved
+export CODEX_HOME
+case "$CODEX_HOME/" in "$fixture/"*) ;; *)
+    echo 'codex: fixture home must be beneath its private root' >&2; exit 2 ;;
+esac
 peers=$fixture/libexec/codex
 # Hold the real login terminal open for native busy-label recovery checks.
 # Status remains immediate; neither path contacts a provider.
 if [ "${1:-}" = login ]; then
-    fixture_codex_home=$(CDPATH='' cd -- "${CODEX_HOME:-$fixture/home/.codex}" && pwd -P) || exit 2
-    case "$fixture_codex_home/" in "$fixture/"*) ;; *) echo 'codex: fixture login home must be beneath its private root' >&2; exit 2 ;; esac
+    fixture_codex_home=$CODEX_HOME
     if [ "${2:-}" != status ] && [ -f "$fixture_codex_home/fixture-sign-in-seconds" ]; then
         delay=$(head -n 1 "$fixture_codex_home/fixture-sign-in-seconds")
         case $delay in ''|*[!0-9]*) echo 'codex: fixture-sign-in-seconds must hold whole seconds' >&2; exit 2 ;; esac
@@ -31,6 +40,16 @@ if [ "${1:-}" = login ]; then
     fi
     printf '%s\n' 'Successfully logged in'
     exit 0
+fi
+# A terminal pane runs Codex's interactive CLI rather than an app server: hand
+# it to the offline terminal Codex, under node as an npm installation runs, so
+# cagents recognizes and observes it as Codex.
+terminal_codex=$fixture/libexec/codex-terminal/codex
+if [ -t 0 ] && [ -t 1 ] && [ -f "$terminal_codex" ]; then
+    case ${1:-} in
+        app-server | exec | mcp | mcp-server | --version) ;;
+        *) exec node "$terminal_codex" "$@" ;;
+    esac
 fi
 peer=$(cat -- "$peers/peer" 2>/dev/null) || peer=
 case $peer in
@@ -43,10 +62,8 @@ case $peer in
         exit 127
         ;;
 esac
-# The app may name an account's home; otherwise Codex's own default.
-CODEX_HOME=${CODEX_HOME:-$fixture/home/.codex}
+# The guarded account home is explicit or supplied by this installed fixture.
 mkdir -p -- "$CODEX_HOME"
-export CODEX_HOME
 # $root is one of the names above.
 eval "$root=\$fixture; export $root"
 exec python3 -I "$peers/$script" "$@"

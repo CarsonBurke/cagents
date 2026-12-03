@@ -345,7 +345,8 @@ impl WindowProxy {
             None,
             false,
             sandboxing_flag_set,
-        );
+        )
+        .with_site_for_cookies(document.site_for_cookies());
         let load_info = AuxiliaryWebViewCreationRequest {
             load_data: load_data.clone(),
             opener_webview_id: window.webview_id(),
@@ -580,7 +581,8 @@ impl WindowProxy {
                 Some(target_document.insecure_requests_policy()),
                 has_trustworthy_ancestor_origin,
                 target_document.creation_sandboxing_flag_set_considering_parent_iframe(),
-            );
+            )
+            .with_site_for_cookies(existing_document.site_for_cookies());
 
             // Handle javascript: URLs specially to report CSP violations to the source window
             // https://html.spec.whatwg.org/multipage/#navigate-to-a-javascript:-url

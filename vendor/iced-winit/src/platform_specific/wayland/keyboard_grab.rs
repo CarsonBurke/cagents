@@ -17,6 +17,10 @@
 //! otherwise still reach the toplevel's focused field. Modifier changes and
 //! the input method opening or closing still reach the toplevel as well, so
 //! its widgets do not keep a stale state after the popup closes.
+//!
+//! A popup that asks for its toplevel's keys without a grab
+//! (`SctkPopupSettings::takes_keyboard`) is routed the same way, while the
+//! toplevel keeps the compositor's keyboard focus.
 
 use iced_runtime::core::{Event, input_method, keyboard, window};
 

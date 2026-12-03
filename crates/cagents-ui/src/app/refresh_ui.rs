@@ -138,6 +138,9 @@ pub(super) struct State {
     /// `subscription()`, so unrelated messages preserve the timer identity.
     reconciliation_due: Option<Instant>,
     schedule: ProjectSchedule,
+    /// When, by Unix milliseconds, a pull request link next shows a state
+    /// nothing has confirmed for too long.
+    pub(super) labels_lapse_at: Option<u64>,
 }
 
 /// When each project was last read, which ones something has made worth
@@ -154,6 +157,9 @@ struct ProjectSchedule {
     host_ready: HashMap<ProjectId, (u64, Instant)>,
     stale: HashSet<ProjectId>,
     failures: HashMap<ProjectId, u32>,
+    /// When GitHub last answered with each project's pull requests, or that
+    /// they are unchanged, in Unix milliseconds, which count sleep.
+    listed: HashMap<ProjectId, u64>,
 }
 
 impl ProjectSchedule {
@@ -177,6 +183,7 @@ impl ProjectSchedule {
         self.host_ready.retain(|&project, _| open(project));
         self.stale.retain(|&project| open(project));
         self.failures.retain(|&project, _| open(project));
+        self.listed.retain(|&project, _| open(project));
     }
 
     fn mark_stale(&mut self, project: ProjectId) {
@@ -328,6 +335,21 @@ impl State {
         self.schedule.finished(project, succeeded);
     }
 
+    /// A read answered with `project`'s pull requests as they are now.
+    pub(super) fn listed(&mut self, project: ProjectId) {
+        self.schedule.listed.insert(project, unix_ms());
+    }
+
+    /// When a read last did.
+    pub(super) fn listed_at(&self, project: ProjectId) -> Option<u64> {
+        self.schedule.listed.get(&project).copied()
+    }
+
+    #[cfg(test)]
+    pub(super) fn set_listed(&mut self, project: ProjectId, at: u64) {
+        self.schedule.listed.insert(project, at);
+    }
+
     #[cfg(test)]
     pub(super) fn is_stale(&self, project: ProjectId) -> bool {
         self.schedule.stale.contains(&project)
@@ -351,6 +373,11 @@ pub enum Action {
     Focused(window::Id, bool),
     /// This Changes read's deadline arrived.
     SourceReload(Instant),
+    /// A device project that lost the connection is due to be read again.
+    ProbeLost,
+    /// A pull request link's state stopped holding. Every update relabels
+    /// what its time says; this one only makes an idle window have one.
+    LabelsLapsed,
 }
 
 /// The exact refresh deadline is the subscription identity, so replacing it
@@ -368,6 +395,38 @@ fn source_reload_stream(
     cosmic::iced::futures::stream::once(async move {
         tokio::time::sleep_until(deadline).await;
         Message::RefreshUi(Action::SourceReload(deadline.into_std()))
+    })
+}
+
+#[derive(Hash)]
+struct LostProbeDeadline(Instant);
+
+fn lost_probe_stream(
+    deadline: &LostProbeDeadline,
+) -> impl cosmic::iced::futures::Stream<Item = Message> + use<> {
+    let deadline = tokio::time::Instant::from_std(deadline.0);
+    cosmic::iced::futures::stream::once(async move {
+        tokio::time::sleep_until(deadline).await;
+        Message::RefreshUi(Action::ProbeLost)
+    })
+}
+
+/// The instant pull request links lapse, in Unix milliseconds.
+#[derive(Hash)]
+struct LabelsLapse(u64);
+
+fn labels_lapse_stream(
+    lapse: &LabelsLapse,
+) -> impl cosmic::iced::futures::Stream<Item = Message> + use<> {
+    let lapse = lapse.0;
+    cosmic::iced::futures::stream::once(async move {
+        // A finished one-shot keeps its identity, so one that woke early would
+        // never wake the window again. The timer stops while the host sleeps
+        // and the clock can be set, so the clock is read at least this often.
+        while let Some(left) = lapse.checked_sub(unix_ms()) {
+            tokio::time::sleep(Duration::from_millis(left + 1).min(Duration::from_secs(60))).await;
+        }
+        Message::RefreshUi(Action::LabelsLapsed)
     })
 }
 
@@ -431,15 +490,31 @@ impl Cagents {
             .map_or_else(Subscription::none, |due| {
                 Subscription::run_with(SourceReloadDeadline(due), source_reload_stream)
             });
+        // A lost device is looked for even while the window is in the
+        // background, where its rows may still be in view.
+        let probe = self
+            .lost_probe_deadline()
+            .filter(|_| !self.update_prepared)
+            .map_or_else(Subscription::none, |deadline| {
+                Subscription::run_with(LostProbeDeadline(deadline), lost_probe_stream)
+            });
+        // What a window in the background shows can be read too, and its
+        // projects are not being polled.
+        let lapse = self
+            .refresh_ui
+            .labels_lapse_at
+            .map_or_else(Subscription::none, |at| {
+                Subscription::run_with(LabelsLapse(at), labels_lapse_stream)
+            });
         if !self.refresh_ui.focused || self.modal_is_open() || self.update_prepared {
-            return source;
+            return Subscription::batch([source, probe, lapse]);
         }
         let refresh = self
             .refresh_deadline(Instant::now())
             .map_or_else(Subscription::none, |deadline| {
                 Subscription::run_with(RefreshDeadline(deadline), refresh_deadline_stream)
             });
-        Subscription::batch([source, refresh])
+        Subscription::batch([source, probe, lapse, refresh])
     }
 
     /// What a watched change in `project` owes the Changes panel: `None`
@@ -592,13 +667,29 @@ impl Cagents {
         self.refresh_ui.reconcile_deadline(needed);
     }
 
+    /// When a device project that lost the connection is next read: never
+    /// while another read is out, whose result sets the next.
+    pub(super) fn lost_probe_deadline(&self) -> Option<Instant> {
+        if !crate::device::is_remote()
+            || self.device_ui.disconnected.is_empty()
+            || self.read_in_flight()
+        {
+            return None;
+        }
+        self.device_ui.probe.due_at()
+    }
+
+    pub(super) fn read_in_flight(&self) -> bool {
+        self.refresh_ui.projects.iter().any(|(id, cancellation)| {
+            self.repository_generations.contains_key(id) && !cancellation.is_cancelled()
+        })
+    }
+
     /// Compute the next selected/other project poll without turning a
     /// not-yet-due project into a fixed app tick. Local windows poll GitHub;
     /// device windows use the same scheduler to reload their daemon catalog.
     fn project_refresh_deadline(&self, now: Instant, remote: bool) -> Option<Instant> {
-        if self.refresh_ui.projects.iter().any(|(id, cancellation)| {
-            self.repository_generations.contains_key(id) && !cancellation.is_cancelled()
-        }) {
+        if self.read_in_flight() {
             // A result message re-arms the subscription. Starting another
             // read while one is in flight was never useful.
             return None;
@@ -652,6 +743,10 @@ impl Cagents {
             }
             Action::Focused(..) => Task::none(),
             Action::SourceReload(deadline) => self.source_reload_fired(deadline),
+            Action::ProbeLost => self
+                .probe_lost_projects(Instant::now())
+                .unwrap_or_else(Task::none),
+            Action::LabelsLapsed => Task::none(),
         }
     }
 
@@ -675,6 +770,8 @@ impl Cagents {
         }
         self.pane_follow_focus_regained();
         self.device_source_activity(true);
+        // Someone is back to look: a project the device lost is read now.
+        self.device_ui.probe.wake(Instant::now());
         Task::batch([
             // A request that arrived while away is offered on return.
             self.read_owed_automation_requests(),
@@ -814,7 +911,13 @@ impl Cagents {
         kind: Option<ProjectKind>,
     ) -> Task<Message> {
         if crate::device::is_remote() {
-            return self.device_project_read_task(path, project_id, generation, kind);
+            return self.device_project_read_task(
+                path,
+                project_id,
+                generation,
+                kind,
+                super::device_ui::LOST_READ_RETRY_BUDGET,
+            );
         }
         self.refresh_ui.schedule.started(project_id, Instant::now());
         self.refresh_ui.git.forget(project_id);
@@ -826,23 +929,31 @@ impl Cagents {
         {
             previous.cancel();
         }
-        let canonical = path.canonicalize().unwrap_or_else(|_| path.clone());
-        let kind = kind
-            .or_else(|| {
-                self.sidebar_model
-                    .projects
-                    .iter()
-                    .find(|project| project.id == project_id || project.repository == canonical)
-                    .map(|project| project.kind)
-            })
-            .or_else(|| {
-                self.workspace_model
-                    .project(&canonical)
-                    .map(|project| project.kind)
-            });
+        // The picker can use an alias for a project registered as a Folder.
+        // Resolve its path once, in the loader, before consulting these rows.
+        let known = kind.is_none().then(|| {
+            self.sidebar_model
+                .projects
+                .iter()
+                .map(|project| (Some(project.id), project.repository.clone(), project.kind))
+                .chain(
+                    self.workspace_model
+                        .projects
+                        .iter()
+                        .map(|project| (None, project.repository.clone(), project.kind)),
+                )
+                .collect::<Vec<_>>()
+        });
         cosmic::task::future(async move {
             let result = tokio::task::spawn_blocking(move || {
-                load_project(&path, Some(project_id), cancellation, kind)
+                load_project(&path, Some(project_id), cancellation, |canonical| {
+                    kind.or_else(|| {
+                        known?.into_iter().find_map(|(id, repository, kind)| {
+                            (id == Some(project_id) || repository.as_path() == canonical)
+                                .then_some(kind)
+                        })
+                    })
+                })
             })
             .await
             .map_err(|error| format!("repository loader join failed: {error}"))
@@ -1689,7 +1800,11 @@ mod tests {
         drop(app.update(Message::GitUi(git_ui::Action::Remote {
             project,
             generation: 1,
-            result: Ok((availability(), Vec::new())),
+            result: Ok(git_ui::RemoteRead {
+                availability: availability(),
+                archived: Default::default(),
+                binding: None,
+            }),
         })));
         assert_eq!(app.refresh_ui.schedule.failures.get(&project), Some(&1));
         drop(app.update(Message::RepositoryLoaded {
@@ -1708,7 +1823,7 @@ mod tests {
                 repository: None,
                 worktrees: Vec::new(),
                 github: availability(),
-                review_repository: None,
+                review_binding: None,
                 head_repositories: HashMap::new(),
             })),
         }));

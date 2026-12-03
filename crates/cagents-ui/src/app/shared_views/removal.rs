@@ -1,105 +1,14 @@
 //! Close retains its original shared source through asynchronous cleanup.
 use super::*;
-use crate::workspace_model::views::{CapturedTerminalSource, TerminalRemovalBasis};
+use crate::workspace_model::{
+    removal::{TerminalCleanupAuthority, TerminalRemovalReceipt},
+    views::{CapturedTerminalSource, TerminalRemovalBasis},
+};
 
 #[derive(Clone, Debug)]
 pub(in crate::app) struct RemovalSource {
     scope: Scope,
     change: Change,
-}
-
-/// A basis read for this immutable gesture, never an unscoped inventory reply.
-#[derive(Clone, Debug)]
-pub struct TerminalRemovalReceipt {
-    pub basis: TerminalRemovalBasis,
-    pub capture: Option<CapturedTerminalSource>,
-}
-
-impl From<TerminalRemovalBasis> for TerminalRemovalReceipt {
-    fn from(basis: TerminalRemovalBasis) -> Self {
-        Self {
-            basis,
-            capture: None,
-        }
-    }
-}
-
-// Derived on demand for one Close and used at once, so boxing would only add an allocation.
-#[allow(clippy::large_enum_variant)]
-#[derive(Clone, Debug)]
-pub(in crate::app) enum TerminalCleanupAuthority {
-    Local,
-    Shared {
-        basis: Option<TerminalRemovalBasis>,
-        capture: Option<CapturedTerminalSource>,
-    },
-}
-
-impl TerminalCleanupAuthority {
-    pub(in crate::app) fn receipt(&self, basis: TerminalRemovalBasis) -> TerminalRemovalReceipt {
-        TerminalRemovalReceipt {
-            basis,
-            capture: self.capture().cloned(),
-        }
-    }
-    pub(in crate::app) fn capture(&self) -> Option<&CapturedTerminalSource> {
-        match self {
-            Self::Shared { capture, .. } => capture.as_ref(),
-            Self::Local => None,
-        }
-    }
-    pub(in crate::app) fn read_basis(
-        &self,
-        client: &mut crate::control::ControlClient,
-        source: &TerminalSession,
-    ) -> Result<TerminalRemovalBasis, crate::control::ControlError> {
-        if let Some(capture) = self.capture() {
-            client.captured_terminal_removal_basis(capture.clone())
-        } else {
-            client.terminal_removal_basis(source.clone())
-        }
-    }
-    pub(in crate::app) fn worker(&self) -> Option<&TerminalRemovalBasis> {
-        match self {
-            Self::Shared {
-                basis: Some(basis @ TerminalRemovalBasis::Worker { .. }),
-                ..
-            } => Some(basis),
-            _ => None,
-        }
-    }
-    #[cfg(test)]
-    pub(in crate::app) fn requires_absence(&self) -> bool {
-        matches!(
-            self,
-            Self::Shared {
-                basis: None | Some(TerminalRemovalBasis::Absent { .. }),
-                ..
-            }
-        )
-    }
-
-    /// Called only after read_basis validated the original canonical context.
-    pub(in crate::app) fn permits_resolved(&self, observed: &TerminalRemovalBasis) -> bool {
-        matches!(
-            self,
-            Self::Shared {
-                basis: None,
-                capture: Some(_)
-            }
-        ) || self.permits(observed)
-    }
-
-    pub(in crate::app) fn permits(&self, observed: &TerminalRemovalBasis) -> bool {
-        match self {
-            Self::Local => true,
-            Self::Shared {
-                basis: Some(expected),
-                ..
-            } => observed.follows_captured(Some(expected)),
-            Self::Shared { basis: None, .. } => false,
-        }
-    }
 }
 
 impl Cagents {
@@ -156,6 +65,7 @@ impl Cagents {
                 .into_iter()
                 .collect(),
             retired: base.retired.clone(),
+            chat_pane_successions: Vec::new(),
         };
         for (_, scope, change) in edits {
             if *scope != view.scope {
@@ -232,26 +142,14 @@ impl Cagents {
                 before: before.clone(),
                 terminal,
                 capture: matches!(before.kind, CardKind::Terminal(_)).then(|| {
-                    CapturedTerminalSource {
-                        registry: self.workspace_model.identity,
-                        repository,
-                        scope: scope.clone(),
-                        view_revision: self
-                            .workspace_model
-                            .views
-                            .iter()
-                            .find(|v| &v.scope == scope)
-                            .unwrap()
-                            .revision,
-                        model_sequence: self.shared_views.snapshot_sequence.max(
-                            self.shared_views
-                                .view_sequences
-                                .get(scope)
-                                .copied()
-                                .unwrap_or(0),
-                        ),
-                        before: Box::new(before.clone()),
-                    }
+                    let revision = self
+                        .workspace_model
+                        .views
+                        .iter()
+                        .find(|view| &view.scope == scope)
+                        .unwrap()
+                        .revision;
+                    self.capture_terminal_pane(scope, before, revision, repository)
                 }),
             };
             if !self.removal_source_expected(scope, &change) {
@@ -290,22 +188,268 @@ impl Cagents {
         })
     }
 
-    /// A new terminal whose start failed before anything ran stays in its
-    /// view with that start pending: a pane with no source to capture, which
-    /// the registry refuses to remove by source. Like a fenced pane, its
-    /// Close removes it by identity (#4400).
-    fn closes_unstarted_creation(&mut self, card: CardId) -> bool {
-        let held = self
-            .workspace_model
-            .views
-            .iter()
-            .flat_map(|view| &view.panes)
-            .any(|pane| pane.id == card && pane.pending_terminal_start);
-        if !held || !self.terminal_creation_failed(card) {
+    pub(in crate::app) fn capture_shared_terminal_retry(
+        &self,
+        card: CardId,
+        predecessor: TerminalId,
+    ) -> Option<CapturedTerminalSource> {
+        if self.workspace_model.identity == crate::workspace_model::NO_REGISTRY {
+            return None;
+        }
+        let mut owners = self.workspace_model.views.iter().filter_map(|view| {
+            view.panes
+                .iter()
+                .find(|pane| pane.id == card)
+                .map(|pane| (view, pane))
+        });
+        let (view, pane) = owners.next()?;
+        if owners.next().is_some()
+            || pane.pending_terminal_start
+            || !matches!(&pane.kind, CardKind::Terminal(source) if source.id == predecessor)
+        {
+            return None;
+        }
+        let repository = match &view.scope {
+            Scope::Channel(id) => &self.workspace_model.channel(*id)?.repository,
+            Scope::Worktree { repository, .. } => repository,
+        };
+        Some(self.capture_terminal_pane(&view.scope, pane, view.revision, repository.clone()))
+    }
+
+    fn capture_terminal_pane(
+        &self,
+        scope: &Scope,
+        pane: &Pane,
+        revision: u64,
+        repository: std::path::PathBuf,
+    ) -> CapturedTerminalSource {
+        CapturedTerminalSource {
+            registry: self.workspace_model.identity,
+            repository,
+            scope: scope.clone(),
+            view_revision: revision,
+            model_sequence: self.shared_views.snapshot_sequence.max(
+                self.shared_views
+                    .view_sequences
+                    .get(scope)
+                    .copied()
+                    .unwrap_or(0),
+            ),
+            before: Box::new(pane.clone()),
+        }
+    }
+
+    /// Take the pane out locally, and carry the canonical source we checked
+    /// through the publisher. The close does not stop a provider or worker.
+    fn capture_detached_close(&mut self, card: CardId, fenced: bool) -> bool {
+        if self.shared_views.detached_closes.contains_key(&card) {
+            return true;
+        }
+        if !fenced && !self.terminal_creation_failed(card) {
             return false;
         }
-        self.shared_views.fenced_closes.insert(card);
+        let mut panes = self.workspace_model.views.iter().flat_map(|view| {
+            view.panes
+                .iter()
+                .filter(move |pane| pane.id == card)
+                .map(move |pane| (view, pane))
+        });
+        let Some((view, pane)) = panes.next() else {
+            return fenced;
+        };
+        if panes.next().is_some() || (!fenced && !pane.pending_terminal_start) {
+            return fenced;
+        }
+        if !fenced
+            && !self.card_state(card).is_some_and(|local| {
+                matches!((&local.kind, &pane.kind),
+                (CardKind::Terminal(local), CardKind::Terminal(held))
+                    if local.id == held.id && local.launch == held.launch)
+            })
+        {
+            return false;
+        }
+        if !self.fenced_close_matches_return(card, &pane.kind) {
+            return fenced;
+        }
+        let repository = match &view.scope {
+            Scope::Channel(channel) => {
+                let Some(channel) = self.workspace_model.channel(*channel) else {
+                    return fenced;
+                };
+                channel.repository.clone()
+            }
+            Scope::Worktree { repository, .. } => repository.clone(),
+        };
+        let registry = self.workspace_model.identity;
+        // A fenced terminal with no verified worker only authorizes closing
+        // the placement that holds the captured canonical descriptor.
+        let placement = (matches!(pane.kind, CardKind::Terminal(_))
+            && !pane.pending_terminal_start)
+            .then(|| Box::new(pane.clone()));
+        let change = if placement.is_some() {
+            Change::Remove { id: card }
+        } else {
+            Change::RemoveSource {
+                registry,
+                repository: repository.clone(),
+                before: pane.clone(),
+                terminal: None,
+                capture: pane.pending_terminal_start.then(|| {
+                    self.capture_terminal_pane(&view.scope, pane, view.revision, repository)
+                }),
+            }
+        };
+        self.shared_views.detached_closes.insert(
+            card,
+            PendingPaneClose {
+                operation: crate::model::OperationId::new(),
+                registry,
+                scope: view.scope.clone(),
+                change,
+                placement,
+                revision: view.revision,
+            },
+        );
         true
+    }
+
+    /// Save the outbox entry with the local tombstone. The publisher may
+    /// still be waiting for a seed or a connection when the window exits.
+    pub(in crate::app) fn record_detached_close(
+        &mut self,
+        card: CardId,
+    ) -> Option<crate::model::OperationId> {
+        if let Some(close) = self.shared_views.detached_closes.get(&card) {
+            Arc::make_mut(&mut self.durable)
+                .pending_pane_closes
+                .insert(card, close.clone());
+            Some(close.operation)
+        } else {
+            self.shared_views
+                .quarantined
+                .contains(&card)
+                .then(crate::model::OperationId::new)
+        }
+    }
+
+    pub(super) fn settle_detached_close(&mut self, scope: &Scope, operation: uuid::Uuid) {
+        if let Some(card) = self
+            .durable
+            .pending_pane_closes
+            .iter()
+            .find_map(|(card, close)| {
+                (&close.scope == scope && close.operation.as_uuid() == operation).then_some(*card)
+            })
+        {
+            Arc::make_mut(&mut self.durable)
+                .pending_pane_closes
+                .remove(&card);
+        }
+    }
+
+    pub(super) fn detached_close_waiting_for(&self, pane: &Pane) -> bool {
+        self.shared_views
+            .detached_closes
+            .get(&pane.id)
+            .is_some_and(|close| match &close.change {
+                Change::Remove { .. } => close
+                    .placement
+                    .as_deref()
+                    .is_some_and(|before| views::same_removal_source(before, pane)),
+                Change::RemoveSource { before, .. } => views::same_removal_source(before, pane),
+                _ => false,
+            })
+    }
+
+    pub(super) fn publish_detached_closes(&mut self) {
+        let mut closes = std::mem::take(&mut self.shared_views.detached_closes);
+        closes.retain(|card, close| {
+            let valid = match (&close.change, &close.placement) {
+                (
+                    Change::RemoveSource {
+                        registry, before, ..
+                    },
+                    None,
+                ) => *registry == close.registry && before.id == *card,
+                (Change::Remove { id }, Some(before)) => *id == *card && before.id == *card,
+                _ => false,
+            };
+            if !valid {
+                self.settle_detached_close(&close.scope, close.operation.as_uuid());
+                return false;
+            }
+            let closed_at = match self.card_state(*card).map(|state| &state.existence) {
+                Some(Existence::Open | Existence::Closing { .. })
+                    if !self.durable.pending_pane_closes.contains_key(card) =>
+                {
+                    return true;
+                }
+                Some(Existence::Closed { tombstone })
+                    if tombstone.operation_id == Some(close.operation) =>
+                {
+                    tombstone.closed_at_unix_ms
+                }
+                _ => {
+                    self.settle_detached_close(&close.scope, close.operation.as_uuid());
+                    return false;
+                }
+            };
+            if self.workspace_model.identity == crate::workspace_model::NO_REGISTRY {
+                return true;
+            }
+            let operation = close.operation.as_uuid();
+            if close.registry != self.workspace_model.identity
+                || self.shared_views.closed.contains(card)
+            {
+                self.settle_detached_close(&close.scope, operation);
+                return false;
+            }
+            let still_at_source = self.workspace_model.views.iter().any(|view| {
+                view.scope == close.scope && view.panes.iter().any(|pane| pane.id == *card)
+            });
+            let refusal = if !still_at_source {
+                if !self.listed_in_registry(*card) {
+                    // A scoped read can lose the source before the watcher
+                    // delivers its replacement. Until the registry proves a
+                    // close or shows a new placement, only a whole snapshot
+                    // can establish absence. Both maps retain only view
+                    // evidence newer than that snapshot.
+                    if !self.shared_views.view_sequences.is_empty()
+                        || !self.shared_views.scope_absences.is_empty()
+                    {
+                        return true;
+                    }
+                    self.settle_detached_close(&close.scope, operation);
+                    return false;
+                }
+                Some(views::REMOVAL_SOURCE_CONFLICT.to_owned())
+            } else if self.shared_views.seeding.contains(&close.scope) {
+                // An explicit retry can retain the last refusal's reason
+                // while a new attempt is still in flight.
+                return true;
+            } else {
+                self.shared_views.seed_failures.get(&close.scope).cloned()
+            };
+            if let Some(error) = refusal {
+                self.settle_detached_close(&close.scope, operation);
+                self.report_refused_close(&close.scope, operation, *card, &error);
+                return false;
+            }
+            if !self.shared_views.initialized.contains(&close.scope) {
+                return true;
+            }
+            if !self.publish_pending_pane_close(close, closed_at) {
+                return true;
+            }
+            self.shared_views
+                .pending
+                .push((operation, close.scope.clone(), close.change.clone()));
+            // Only the publisher retries this operation while the window is
+            // open. A restart can resume the original ID from the snapshot.
+            false
+        });
+        self.shared_views.detached_closes = closes;
     }
 
     fn shared_removal_refused(&mut self) {
@@ -313,9 +457,7 @@ impl Cagents {
     }
 
     pub(in crate::app) fn prepare_shared_removal(&mut self, card: CardId) -> bool {
-        // A fenced pane's saved source is unconfirmed, so its close captures
-        // none: publication removes the closed pane from its view by identity.
-        if self.shared_views.quarantined.contains(&card) || self.closes_unstarted_creation(card) {
+        if self.capture_detached_close(card, self.shared_views.quarantined.contains(&card)) {
             return true;
         }
         if !self.shared_views.removals.contains_key(&card) && !self.capture_shared_removal(card) {

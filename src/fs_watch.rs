@@ -22,6 +22,10 @@ use std::{
     thread,
 };
 
+#[cfg(any(feature = "host", feature = "ui"))]
+#[doc(hidden)]
+pub mod filesystem;
+
 #[cfg(target_os = "linux")]
 mod inotify;
 #[cfg(target_os = "linux")]
@@ -53,7 +57,7 @@ struct State {
 }
 
 /// The process's file watch service.
-pub(crate) struct FileWatches {
+pub struct FileWatches {
     kernel: kernel::Kernel,
     /// `None` once the reader has failed, which ends every watch.
     state: Mutex<Option<State>>,
@@ -61,7 +65,7 @@ pub(crate) struct FileWatches {
 
 impl FileWatches {
     /// The process-wide service, started on first use.
-    pub(crate) fn shared() -> Option<Arc<Self>> {
+    pub fn shared() -> Option<Arc<Self>> {
         static SERVICE: Mutex<Option<Arc<FileWatches>>> = Mutex::new(None);
         let mut service = SERVICE.lock().unwrap_or_else(|error| error.into_inner());
         if let Some(service) = service.as_ref() {
@@ -89,7 +93,7 @@ impl FileWatches {
     }
 
     /// Watches the inode `file` names. The caller may close `file` afterwards.
-    pub(crate) fn watch(self: &Arc<Self>, file: &File) -> Option<FileWatch> {
+    pub fn watch(self: &Arc<Self>, file: &File) -> Option<FileWatch> {
         let wake = crate::descriptor::wake().ok()?;
         let mut state = self.lock();
         let State {
@@ -171,7 +175,7 @@ fn signal(wake: &OwnedFd) {
 
 /// One subscriber's watch. Its descriptor becomes readable once the watched
 /// inode changes, and stays readable; drop the watch to discard the edge.
-pub(crate) struct FileWatch {
+pub struct FileWatch {
     service: Arc<FileWatches>,
     id: kernel::Id,
     wake: crate::descriptor::Wake,
@@ -238,6 +242,16 @@ mod tests {
             .subscribers
             .get(&watch.id)
             .is_some_and(|wakes| wakes.iter().any(|w| Arc::ptr_eq(w, &watch.wake.notify)))
+    }
+
+    #[test]
+    fn directory_watch_wakes_when_a_socket_appears() {
+        let directory = tempfile::tempdir().unwrap();
+        let watch = watch(directory.path());
+        assert!(!ready(&watch, 0));
+        let _listener =
+            std::os::unix::net::UnixListener::bind(directory.path().join("daemon.sock")).unwrap();
+        assert!(ready(&watch, 2000));
     }
 
     #[test]

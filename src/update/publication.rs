@@ -5,7 +5,6 @@ use super::*;
 pub struct LocalPublication {
     switch: crate::install_guard::CurrentExchange,
     candidate: InstallLayout,
-    #[cfg(target_os = "macos")]
     stamp: installed::Stamp,
 }
 
@@ -33,21 +32,34 @@ impl LocalPublication {
             let link = Path::new("versions").join(&candidate.version);
             crate::install_guard::CurrentExchange::prepare(&candidate.prefix, &link, expected)?
         };
-        #[cfg(target_os = "macos")]
         let stamp = installed::stamp(&candidate.version_root)?;
         Ok(Self {
             switch,
             candidate,
-            #[cfg(target_os = "macos")]
             stamp,
         })
     }
 
-    pub fn publish(self) -> Result<(), UpdateError> {
-        #[cfg(target_os = "macos")]
+    fn verify(&self) -> Result<(), UpdateError> {
         if installed::stamp(&self.candidate.version_root)? != self.stamp {
             return Err(invalid("The replacement build changed after it was parked"));
         }
+        Ok(())
+    }
+
+    /// Publish the selection before reporting readiness. The desktop cache
+    /// refresh belongs outside the host lock and the listener loop.
+    #[cfg(target_os = "linux")]
+    pub fn publish(self) -> Result<Option<impl FnOnce() + Send>, UpdateError> {
+        self.verify()?;
+        let selected = installed::publish_selection(Some(self.switch), &self.candidate)?;
+        Ok(selected
+            .then_some(move || installed::refresh_selected_editor_mime_database(&self.candidate)))
+    }
+
+    #[cfg(target_os = "macos")]
+    pub fn publish(self) -> Result<(), UpdateError> {
+        self.verify()?;
         installed::complete_selection(Some(self.switch), &self.candidate)
     }
 }

@@ -1,11 +1,11 @@
+use crate::companion::Product;
 #[cfg(all(test, target_os = "linux"))]
 use crate::flock::fdinfo_owns_lock as fdinfo_owns_slot;
 #[cfg(target_os = "linux")]
 use crate::flock::process_owns_lock as process_owns_slot;
 use crate::pinned_process::PinnedProcess;
-#[cfg(target_os = "macos")]
-use std::time::Instant;
 use std::{
+    collections::BTreeMap,
     env,
     fs::{self, File, OpenOptions},
     io::{self, BufRead, BufReader, Read, Write},
@@ -22,7 +22,7 @@ use std::{
         OnceLock,
         atomic::{AtomicBool, Ordering},
     },
-    time::Duration,
+    time::{Duration, Instant},
 };
 #[cfg(feature = "ui")]
 use std::{
@@ -31,6 +31,10 @@ use std::{
 };
 
 mod daemon_admission;
+#[cfg(target_os = "linux")]
+mod window_display;
+#[cfg(target_os = "linux")]
+pub(crate) use window_display::{WindowDisplay, WindowDisplays};
 #[cfg(target_os = "macos")]
 pub(crate) mod ui_startup;
 #[cfg(all(target_os = "macos", feature = "ui"))]
@@ -44,7 +48,9 @@ pub use daemon_admission::DAEMON_FENCE_ENV;
 #[cfg(feature = "host")]
 pub use daemon_admission::DaemonAdmissionGuard;
 pub use daemon_admission::DaemonStillStarting;
-pub(crate) use daemon_admission::{LaunchFence, daemon_launch_is_updating, inherit_daemon_fence};
+#[doc(hidden)]
+pub use daemon_admission::inherit_daemon_fence;
+pub(crate) use daemon_admission::{LaunchFence, daemon_launch_is_updating};
 
 use directories::ProjectDirs;
 use thiserror::Error;
@@ -130,6 +136,7 @@ static WINDOW_SLOT: std::sync::OnceLock<String> = std::sync::OnceLock::new();
 /// Recovery windows may display existing owners and retained history, while
 /// provider starts continue to require an explicit action in the pane.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+#[cfg_attr(target_os = "linux", derive(serde::Serialize, serde::Deserialize))]
 pub enum WindowRestorePolicy {
     #[default]
     Ordinary,
@@ -230,7 +237,7 @@ pub fn runtime_directory() -> io::Result<PathBuf> {
 /// use. The temporary directories there and `/tmp` are unsuitable: macOS
 /// cleans files from them that it has not seen used, which would unlink a lock
 /// a long-running daemon still holds.
-pub(crate) fn runtime_base() -> io::Result<Option<PathBuf>> {
+pub fn runtime_base() -> io::Result<Option<PathBuf>> {
     if let Some(path) = env::var_os("XDG_RUNTIME_DIR")
         .map(PathBuf::from)
         .filter(|path| path.is_absolute())
@@ -344,7 +351,7 @@ impl Drop for OwnedLock {
     }
 }
 
-pub(crate) fn owned_lock(path: &Path, operation: i32) -> io::Result<OwnedLock> {
+pub fn owned_lock(path: &Path, operation: i32) -> io::Result<OwnedLock> {
     owned_file_lock(open_owned_lock(path)?, operation)
 }
 
@@ -471,7 +478,7 @@ pub(crate) fn private_lock_is_held(path: &Path) -> io::Result<bool> {
     Ok(held)
 }
 
-#[cfg(feature = "ui")]
+#[cfg(any(target_os = "linux", feature = "ui"))]
 pub(crate) fn update_fence_path() -> io::Result<PathBuf> {
     Ok(daemon_admission::fence_path_in(&runtime_directory()?))
 }
@@ -756,6 +763,15 @@ pub fn report_ui_recovery_progress(saved_chats: usize) -> io::Result<()> {
                 "saved conversation inventory exceeds the recovery limit",
             ));
         }
+        #[cfg(all(target_os = "linux", feature = "ui"))]
+        {
+            let (startup, changed) = &WINDOW_STARTUP;
+            startup
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .saved_chats = Some(saved_chats);
+            changed.notify_all();
+        }
         write_ui_launch_line(
             &format!("{UI_LAUNCH_RECOVERY_PROGRESS_PREFIX}{saved_chats}"),
             false,
@@ -765,11 +781,25 @@ pub fn report_ui_recovery_progress(saved_chats: usize) -> io::Result<()> {
 }
 
 static UI_WINDOW_OPENED: AtomicBool = AtomicBool::new(false);
-#[cfg(target_os = "macos")]
 const CUTOVER_READY_TIMEOUT: Duration = Duration::from_secs(30);
 #[cfg(all(target_os = "macos", feature = "ui"))]
 static UI_RESTORATION_READY: (std::sync::Mutex<bool>, std::sync::Condvar) =
     (std::sync::Mutex::new(false), std::sync::Condvar::new());
+
+#[cfg(all(target_os = "linux", feature = "ui"))]
+struct WindowStartup {
+    saved_chats: Option<usize>,
+    result: Option<String>,
+}
+
+#[cfg(all(target_os = "linux", feature = "ui"))]
+static WINDOW_STARTUP: (std::sync::Mutex<WindowStartup>, std::sync::Condvar) = (
+    std::sync::Mutex::new(WindowStartup {
+        saved_chats: None,
+        result: None,
+    }),
+    std::sync::Condvar::new(),
+);
 
 /// Records that the UI's main window is on screen. A failure after this ends
 /// a running window, not its startup.
@@ -793,6 +823,16 @@ pub fn report_ui_startup_with_pane_notes(notes: &str) -> io::Result<()> {
 
 fn report_ui_startup_result(result: Result<Option<&str>, &str>) -> io::Result<()> {
     static REPORTED: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+    #[cfg(all(target_os = "linux", feature = "ui"))]
+    {
+        let (startup, changed) = &WINDOW_STARTUP;
+        startup
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .result
+            .get_or_insert_with(|| ui_startup_message(result, true));
+        changed.notify_all();
+    }
     if result.is_ok() {
         #[cfg(all(target_os = "macos", feature = "ui"))]
         {
@@ -806,18 +846,23 @@ fn report_ui_startup_result(result: Result<Option<&str>, &str>) -> io::Result<()
     }
     if ui_launch_handshake_requested() && !REPORTED.swap(true, std::sync::atomic::Ordering::AcqRel)
     {
-        let message = match result {
-            Ok(Some(notes))
-                if env::var_os(UI_LAUNCH_PANE_NOTES_ENV).as_deref() == Some("1".as_ref()) =>
-            {
-                format!("{UI_LAUNCH_PANE_NOTES_PREFIX}{notes}").replace('\n', " ")
-            }
-            Ok(_) => UI_LAUNCH_READY.to_owned(),
-            Err(error) => format!("{UI_LAUNCH_ERROR_PREFIX}{error}").replace('\n', " "),
-        };
+        let message = ui_startup_message(
+            result,
+            env::var_os(UI_LAUNCH_PANE_NOTES_ENV).as_deref() == Some("1".as_ref()),
+        );
         write_ui_launch_line(&message, true)?;
     }
     Ok(())
+}
+
+fn ui_startup_message(result: Result<Option<&str>, &str>, pane_notes: bool) -> String {
+    match result {
+        Ok(Some(notes)) if pane_notes => {
+            format!("{UI_LAUNCH_PANE_NOTES_PREFIX}{notes}").replace('\n', " ")
+        }
+        Ok(_) => UI_LAUNCH_READY.to_owned(),
+        Err(error) => format!("{UI_LAUNCH_ERROR_PREFIX}{error}").replace('\n', " "),
+    }
 }
 
 fn write_ui_launch_line(message: &str, final_response: bool) -> io::Result<()> {
@@ -827,8 +872,17 @@ fn write_ui_launch_line(message: &str, final_response: bool) -> io::Result<()> {
     }
     let _ = final_response;
     let mut stdout = io::stdout().lock();
-    writeln!(stdout, "{message}")?;
-    stdout.flush()
+    let written = writeln!(stdout, "{message}").and_then(|()| stdout.flush());
+    #[cfg(target_os = "linux")]
+    if written
+        .as_ref()
+        .is_err_and(|error| error.kind() == io::ErrorKind::BrokenPipe)
+    {
+        // A killed updater can leave this window in the middle of restoring
+        // its panes. Finish so the successor can verify it over activation.
+        return Ok(());
+    }
+    written
 }
 
 pub use crate::runtime_state::{RecoveredPanicScope, recovered_panic_scope};
@@ -890,6 +944,10 @@ pub fn report_startup_failure() {
 /// `/dev/null`; `scripts/run-development --daemon-log PATH` sets this so a
 /// development run can read what its daemon did.
 pub const DEVELOPMENT_DAEMON_LOG_ENV: &str = "CAGENTS_DEVELOPMENT_DAEMON_LOG";
+
+/// Absolute diagnostic destination inherited by windows descended from the
+/// development runner, including through the device-switch CLI.
+pub const DEVELOPMENT_UI_LOG_ENV: &str = "CAGENTS_DEVELOPMENT_UI_LOG";
 
 /// Points standard error at [`DEVELOPMENT_DAEMON_LOG_ENV`]'s file when a
 /// development build names one, and removes the variable so the daemon's
@@ -1003,6 +1061,16 @@ pub fn local_window_database_paths() -> io::Result<Vec<PathBuf>> {
     window_database_paths_at(window_database_path(PRIMARY_WINDOW)?, false)
 }
 
+/// Current local windows may still own panes outside the shared workspace.
+#[cfg(feature = "host")]
+pub fn running_local_window_database_paths() -> io::Result<Vec<PathBuf>> {
+    running_window_slots(&runtime_directory()?)?
+        .into_iter()
+        .filter(|slot| !slot.starts_with("device-"))
+        .map(|slot| window_database_path(&slot))
+        .collect()
+}
+
 fn window_database_paths_at(primary: PathBuf, include_devices: bool) -> io::Result<Vec<PathBuf>> {
     // Old inactive snapshots are retained for ordinary reopening/migration.
     // Bound enumeration before allocating paths or opening SQLite stores.
@@ -1097,16 +1165,14 @@ fn editor_ready_path(runtime: &Path, pid: u32) -> PathBuf {
     runtime.join(format!("{product}.worktrees-ready.{pid}"))
 }
 
-/// The launch fence for a standalone editor, which takes it on its UI thread
-/// while it opens. It never waits: a daemon still starting fails this at once
-/// with [`DaemonStillStarting`], and the editor says it cannot open its
-/// folders yet rather than freezing until the daemon is ready.
-pub(crate) fn editor_launch_fence() -> io::Result<OwnedLock> {
+/// A shared launch fence for operations that must exclude an update or daemon
+/// admission and report contention immediately.
+pub(crate) fn try_shared_launch_fence() -> io::Result<OwnedLock> {
     daemon_admission::shared_launch_fence(&runtime_directory()?, Duration::ZERO, &mut |_| {})
 }
 
 pub(crate) fn standalone_editor_protection_ready() -> io::Result<()> {
-    let _launch = editor_launch_fence()?;
+    let _launch = try_shared_launch_fence()?;
     if EDITOR_PROTECTION_READY.get().is_none() {
         let lock = owned_lock(
             &editor_ready_path(&runtime_directory()?, process::id()),
@@ -1563,83 +1629,93 @@ fn verified_window_lease_owners_in(
     runtime: &Path,
     proc_root: &Path,
 ) -> io::Result<Vec<VerifiedWindow>> {
-    let slots = running_window_slots(runtime)?;
     let mut owners = Vec::new();
-    for slot in slots {
-        let lease_path = runtime.join(slot_lock_name(&slot));
-        let lock = OpenOptions::new()
-            .read(true)
-            .custom_flags(libc::O_NOFOLLOW | libc::O_CLOEXEC)
-            .open(&lease_path)?;
-        let expected = lock.metadata()?;
-        if !expected.is_file() || expected.uid() != current_uid() || expected.nlink() != 1 {
-            return Err(io::Error::other("invalid live window lease"));
+    for slot in running_window_slots(runtime)? {
+        if let Some(owner) =
+            verified_window_lease_owner(&runtime.join(slot_lock_name(&slot)), proc_root, &slot)?
+        {
+            owners.push(owner);
         }
-        // /proc/locks is only an index into processes; fdinfo below proves
-        // ownership. Avoid scanning every descriptor of every agent per window.
-        // Btrfs subvolume st_dev can differ from the superblock device printed
-        // in /proc/locks. Index by inode, then disambiguate using the actual
-        // locked descriptor's stat device and inode, not a mere open descriptor.
-        // The index can miss a held lock under churn, so the owner the window
-        // recorded in its lease is a candidate too.
-        let owner = daemon_admission::recorded_owner(&lock);
-        let recorded: Vec<u32> = owner
-            .iter()
-            .map(daemon_admission::RecordedOwner::pid)
-            .collect();
-        let mut matches = crate::flock::proven_owners(proc_root, &expected, &recorded, |pid| {
-            // A candidate that exits or hides its descriptors mid-proof, as a
-            // stale recorded pid may, is simply not the owner.
-            let process = match PinnedProcess::open(pid) {
-                Ok(process) => process,
-                Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(None),
-                Err(error) => return Err(error),
-            };
-            #[cfg(target_os = "linux")]
-            if !fs::metadata(proc_root.join(pid.to_string()))
-                .is_ok_and(|metadata| metadata.uid() == current_uid())
-            {
-                return Ok(None);
-            }
-            // Darwin has no lock index, so the recorded owner is the only
-            // candidate, and only the very process it names can prove it.
-            #[cfg(target_os = "macos")]
-            if !owner
-                .as_ref()
-                .is_some_and(|owner| owner.names(&process).unwrap_or(false))
-            {
-                return Ok(None);
-            }
-            if !owns_lease(proc_root, &process, &lock, &expected).unwrap_or(false) {
-                return Ok(None);
-            }
-            let verified = VerifiedWindow {
-                executable: process.executable()?,
-                process,
-                pid,
-                lease: lock.try_clone()?,
-                lease_path: lease_path.clone(),
-            };
-            if !verified.still_owns_lease()? {
-                return Err(io::Error::other(
-                    "window ownership changed during verification",
-                ));
-            }
-            Ok(Some(verified))
-        })?;
-        // A window that closed after the slots were listed is not live.
-        if matches.is_empty() && lease_released(&lock, &expected)? {
-            continue;
-        }
-        if matches.len() != 1 {
-            return Err(io::Error::other(format!(
-                "cannot authenticate live window {slot}: {} verified lease owners",
-                matches.len()
-            )));
-        }
-        owners.push(matches.pop().unwrap());
     }
     Ok(owners)
+}
+
+fn verified_window_lease_owner(
+    lease_path: &Path,
+    proc_root: &Path,
+    slot: &str,
+) -> io::Result<Option<VerifiedWindow>> {
+    let lock = OpenOptions::new()
+        .read(true)
+        .custom_flags(libc::O_NOFOLLOW | libc::O_CLOEXEC)
+        .open(lease_path)?;
+    let expected = lock.metadata()?;
+    if !expected.is_file() || expected.uid() != current_uid() || expected.nlink() != 1 {
+        return Err(io::Error::other("invalid live window lease"));
+    }
+    // /proc/locks is only an index into processes; fdinfo below proves
+    // ownership. Avoid scanning every descriptor of every agent per window.
+    // Btrfs subvolume st_dev can differ from the superblock device printed
+    // in /proc/locks. Index by inode, then disambiguate using the actual
+    // locked descriptor's stat device and inode, not a mere open descriptor.
+    // The index can miss a held lock under churn, so the owner the window
+    // recorded in its lease is a candidate too.
+    let owner = daemon_admission::recorded_owner(&lock);
+    let recorded: Vec<u32> = owner
+        .iter()
+        .map(daemon_admission::RecordedOwner::pid)
+        .collect();
+    let mut matches = crate::flock::proven_owners(proc_root, &expected, &recorded, |pid| {
+        // A candidate that exits or hides its descriptors mid-proof, as a
+        // stale recorded pid may, is simply not the owner.
+        let process = match PinnedProcess::open(pid) {
+            Ok(process) => process,
+            Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(None),
+            Err(error) => return Err(error),
+        };
+        #[cfg(target_os = "linux")]
+        if !fs::metadata(proc_root.join(pid.to_string()))
+            .is_ok_and(|metadata| metadata.uid() == current_uid())
+        {
+            return Ok(None);
+        }
+        // Darwin has no lock index, so the recorded owner is the only
+        // candidate, and only the very process it names can prove it.
+        #[cfg(target_os = "macos")]
+        if !owner
+            .as_ref()
+            .is_some_and(|owner| owner.names(&process).unwrap_or(false))
+        {
+            return Ok(None);
+        }
+        if !owns_lease(proc_root, &process, &lock, &expected).unwrap_or(false) {
+            return Ok(None);
+        }
+        let verified = VerifiedWindow {
+            executable: process.executable()?,
+            process,
+            pid,
+            lease: lock.try_clone()?,
+            lease_path: lease_path.to_owned(),
+        };
+        if !verified.still_owns_lease()? {
+            return Err(io::Error::other(
+                "window ownership changed during verification",
+            ));
+        }
+        Ok(Some(verified))
+    })?;
+    // A window that closed after the slots were listed is not live.
+    if matches.is_empty() && lease_released(&lock, &expected)? {
+        return Ok(None);
+    }
+    if matches.len() != 1 {
+        return Err(io::Error::other(format!(
+            "cannot authenticate live window {slot}: {} verified lease owners",
+            matches.len()
+        )));
+    }
+    Ok(matches.pop())
 }
 
 /// Whether nobody holds the exclusive lease `lock` opened, probed through a separate
@@ -1655,21 +1731,91 @@ fn lease_released(lock: &File, expected: &fs::Metadata) -> io::Result<bool> {
     exclusive_lock_is_held(&probe).map(|held| !held)
 }
 
-/// An open observation of the exact launch fence an update already holds.
+/// Held by an update's worker from the moment the person confirms an update
+/// that replaces the daemon until it holds the launch fence. While it is held
+/// the daemon starts no new agent work, so the conversations the update waits
+/// for drain instead of starting new turns. Agent work it holds stays queued
+/// and durable, and starts once the lock is released or the successor daemon
+/// takes over. Unlike the launch fence it lets windows open and terminals
+/// start. The lock ends with its holder, so a worker that dies releases it.
+#[derive(Debug)]
+pub struct UpdateDrain {
+    _lock: OwnedLock,
+}
+
+impl UpdateDrain {
+    /// Starts draining, or says why it could not: another worker drains
+    /// already, or the runtime directory is unavailable.
+    pub fn acquire() -> io::Result<Self> {
+        Self::acquire_in(&runtime_directory()?)
+    }
+
+    /// [`Self::acquire`] in `runtime`, which tests choose.
+    #[doc(hidden)]
+    pub fn acquire_in(runtime: &Path) -> io::Result<Self> {
+        // A probe asking whether an update drains holds the file shared for
+        // a moment; only another drain refuses this one.
+        acquire_window_slot(&drain_path_in(runtime), std::thread::sleep)
+            .map(|lock| Self { _lock: lock })
+    }
+}
+
+/// Outside the window slot namespace, which is the lock file name and a dot.
+fn drain_path_in(runtime: &Path) -> PathBuf {
+    runtime.join(format!("{APPLICATION_LOCK_FILE}-update-drain"))
+}
+
+/// Whether a confirmed update is draining: see [`UpdateDrain`].
+pub fn update_drains() -> bool {
+    runtime_directory()
+        .and_then(|runtime| update_drains_in(&runtime))
+        .unwrap_or(false)
+}
+
+pub(crate) fn update_drains_in(runtime: &Path) -> io::Result<bool> {
+    let path = drain_path_in(runtime);
+    match fs::symlink_metadata(&path) {
+        Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(false),
+        result => {
+            result?;
+        }
+    }
+    exclusive_lock_is_held(&open_owned_lock(&path)?)
+}
+
+/// Whether the update's launch fence is held in `runtime`: the update has
+/// gone past draining and is saving windows or installing.
+#[cfg(feature = "host")]
+#[doc(hidden)]
+pub fn update_fence_held_in(runtime: &Path) -> io::Result<bool> {
+    exclusive_lock_is_held(&open_owned_lock(&daemon_admission::fence_path_in(runtime))?)
+}
+
+/// An open observation of the exact launch fence, or drain, an update
+/// already holds.
 #[cfg(feature = "host")]
 #[doc(hidden)]
 pub struct UpdateFenceRelease(File);
 
 #[cfg(feature = "host")]
 impl UpdateFenceRelease {
+    /// The launch fence, if held, or else the drain lock, if held. Waiting
+    /// for the drain to end then wakes its observer, which observes again
+    /// and finds the fence when the update went on to take it.
     pub fn observe(runtime: &Path) -> io::Result<Option<Self>> {
-        let path = daemon_admission::fence_path_in(runtime);
-        let file = open_owned_lock(&path)?;
+        match Self::observe_at(&daemon_admission::fence_path_in(runtime))? {
+            Some(fence) => Ok(Some(fence)),
+            None => Self::observe_at(&drain_path_in(runtime)),
+        }
+    }
+
+    fn observe_at(path: &Path) -> io::Result<Option<Self>> {
+        let file = open_owned_lock(path)?;
         match file.try_lock_shared() {
             Ok(()) => file.unlock().map(|()| None),
             Err(fs::TryLockError::WouldBlock) => {
                 let opened = file.metadata()?;
-                let named = fs::symlink_metadata(&path)?;
+                let named = fs::symlink_metadata(path)?;
                 if (opened.dev(), opened.ino()) != (named.dev(), named.ino()) {
                     return Err(io::Error::other("the observed update fence changed"));
                 }
@@ -1682,6 +1828,12 @@ impl UpdateFenceRelease {
     pub fn wait(self) -> io::Result<()> {
         owned_file_lock(self.0, libc::LOCK_SH).map(drop)
     }
+}
+
+/// Whether the daemon should hold new agent work: an update is draining or
+/// past it.
+pub fn update_holds_new_work() -> bool {
+    update_in_progress() || update_drains()
 }
 
 pub fn update_in_progress() -> bool {
@@ -1774,6 +1926,8 @@ struct CloseEvidence {
     /// millisecond at which the commit was requested. Final-flush evidence
     /// recorded before that instant belongs to an earlier save.
     committed: Vec<(String, u64)>,
+    #[cfg(target_os = "linux")]
+    displays: Option<WindowDisplays>,
 }
 
 fn unix_millis_now() -> u64 {
@@ -1857,6 +2011,154 @@ fn end_saved_windows(
     Ok(())
 }
 
+#[derive(Debug)]
+enum RestoredWindow {
+    Ready(Option<String>),
+    #[cfg(target_os = "linux")]
+    AvailableWithRecoveryNotice(String),
+    // macOS activation can prove the window opened. Only its launch reply
+    // carries pane notes.
+    #[cfg(target_os = "macos")]
+    Opened,
+    Reconnecting {
+        device: String,
+        note: Option<String>,
+    },
+}
+
+#[derive(Debug, Default)]
+pub(crate) struct WindowRestoreOutcomes {
+    by_slot: BTreeMap<String, io::Result<RestoredWindow>>,
+    failed_lease_check: bool,
+}
+
+impl WindowRestoreOutcomes {
+    fn notes(self, slots: &[String], verifying: bool) -> io::Result<Option<String>> {
+        let mut by_slot = self.by_slot;
+        let attempted = by_slot.len();
+        let mut device_windows: BTreeMap<String, (usize, usize)> = BTreeMap::new();
+        for result in slots.iter().filter_map(|slot| by_slot.get(slot)) {
+            if let Ok(RestoredWindow::Reconnecting { device, .. }) = result {
+                let (count, _) = device_windows.entry(device.clone()).or_default();
+                *count += 1;
+            }
+        }
+        let mut errors = Vec::new();
+        let mut notes = Vec::new();
+        for slot in slots {
+            match by_slot.remove(slot) {
+                Some(Ok(RestoredWindow::Ready(Some(note)))) => notes.push((slot.clone(), note)),
+                #[cfg(target_os = "linux")]
+                Some(Ok(RestoredWindow::AvailableWithRecoveryNotice(note))) => {
+                    notes.push((slot.clone(), note));
+                }
+                Some(Ok(RestoredWindow::Reconnecting { device, note })) => {
+                    let (count, ordinal) = device_windows.entry(device.clone()).or_default();
+                    *ordinal += 1;
+                    if let Some(note) = note {
+                        let label = if *count > 1 {
+                            format!("window {ordinal} on {device}")
+                        } else {
+                            format!("the window on {device}")
+                        };
+                        notes.push((label, note));
+                    }
+                }
+                Some(Err(error)) if verifying && slots.len() == 1 => return Err(error),
+                Some(Err(error)) => errors.push((slot.as_str(), error.to_string())),
+                _ => {}
+            }
+        }
+        let notes = (!notes.is_empty()).then(|| window_failures(&notes, Some(attempted)));
+        if errors.is_empty() {
+            return Ok(notes);
+        }
+        let common = (!verifying && !self.failed_lease_check).then_some(attempted);
+        let mut failure = window_failures(&errors, common);
+        if let Some(notes) = notes {
+            failure.push('\n');
+            failure.push_str(&notes);
+        }
+        Err(io::Error::other(failure))
+    }
+}
+
+/// The authenticated reply supersedes earlier evidence for the same slot.
+/// Reconnect screens have no activation reply, so keep that slot's launch note.
+/// A failed verification keeps the earlier note as part of the failure.
+pub(crate) fn verified_window_restore_notes(
+    slots: &[String],
+    launched: io::Result<WindowRestoreOutcomes>,
+    verified: io::Result<WindowRestoreOutcomes>,
+) -> io::Result<Option<String>> {
+    let (launched, launch_error) = match launched {
+        Ok(outcomes) => (outcomes, None),
+        Err(error) => (WindowRestoreOutcomes::default(), Some(error)),
+    };
+    let include_launch_error = |verify: io::Error| match &launch_error {
+        None => verify,
+        Some(launch) => io::Error::new(
+            verify.kind(),
+            format!("{launch}. The verification retry reported {verify}"),
+        ),
+    };
+    let mut verified = match verified {
+        Ok(verified) => verified,
+        Err(verify) => {
+            let verify = include_launch_error(verify);
+            let launch_report = match launched.notes(slots, false) {
+                Ok(None) => return Err(verify),
+                Ok(Some(notes)) => notes,
+                Err(launch) => launch.to_string(),
+            };
+            return Err(io::Error::new(
+                verify.kind(),
+                format!("{verify}\n{launch_report}"),
+            ));
+        }
+    };
+    for (slot, earlier) in launched.by_slot {
+        match (earlier, verified.by_slot.get_mut(&slot)) {
+            (
+                Ok(RestoredWindow::Reconnecting { device, note }),
+                Some(Ok(RestoredWindow::Reconnecting {
+                    device: confirmed,
+                    note: current,
+                })),
+            ) if device == *confirmed && current.is_none() => *current = note,
+            #[cfg(target_os = "macos")]
+            (
+                Ok(earlier @ RestoredWindow::Ready(_)),
+                Some(Ok(current @ RestoredWindow::Opened)),
+            ) => {
+                *current = earlier;
+            }
+            (Err(launch), Some(Err(verify))) if launch.to_string() != verify.to_string() => {
+                *verify = io::Error::new(
+                    verify.kind(),
+                    format!("{launch}. The verification retry reported {verify}"),
+                );
+            }
+            (
+                Ok(
+                    RestoredWindow::Ready(Some(note))
+                    | RestoredWindow::Reconnecting {
+                        note: Some(note), ..
+                    },
+                ),
+                Some(Err(verify)),
+            ) => {
+                *verify = io::Error::new(
+                    verify.kind(),
+                    format!("{verify}. The window reported this before verification: {note}"),
+                );
+            }
+            _ => {}
+        }
+    }
+    verified.notes(slots, true).map_err(include_launch_error)
+}
+
 impl UiUpdateGuard {
     /// Retain this exact exclusive fence through an authenticated recovery.
     /// A plain File duplicate closes without explicitly unlocking its parent.
@@ -1891,6 +2193,16 @@ impl UiUpdateGuard {
         self.restore_policy = WindowRestorePolicy::ExistingOnly;
     }
 
+    #[cfg(target_os = "linux")]
+    pub(crate) fn restore_policy(&self) -> WindowRestorePolicy {
+        self.restore_policy
+    }
+
+    #[cfg(target_os = "linux")]
+    pub(crate) fn set_restore_policy(&mut self, policy: WindowRestorePolicy) {
+        self.restore_policy = policy;
+    }
+
     /// An exact successor may still be restoring and holds its own copy of
     /// the launch fence. Close this copy without unlocking that description.
     #[cfg_attr(
@@ -1917,6 +2229,65 @@ impl UiUpdateGuard {
     pub fn has_running_windows(&self) -> io::Result<bool> {
         self.running_window_slots().map(|slots| !slots.is_empty())
     }
+
+    #[cfg(target_os = "linux")]
+    pub(crate) fn capture_window_displays(&mut self) -> io::Result<()> {
+        let mut slots = BTreeMap::new();
+        let owners = self.verified_windows()?;
+        for slot in self.running_window_slots()? {
+            let result = (|| {
+                let lease = self.runtime.join(slot_lock_name(&slot));
+                let owner = owners
+                    .iter()
+                    .find(|owner| owner.lease_path == lease)
+                    .ok_or_else(|| io::Error::other("The window lease owner could not be verified"))?;
+                let changed = || io::Error::other("The window changed its lease owner");
+                if !owner.still_owns_lease()? {
+                    return Err(changed());
+                }
+                let process = Path::new("/proc").join(owner.pid.to_string());
+                let display = WindowDisplay::read(&process)?;
+                if !owner.still_owns_lease()? {
+                    return Err(changed());
+                }
+                Ok(display)
+            })()
+            .map_err(|error| {
+                io::Error::other(format!(
+                    "Could not identify the desktop for window {slot}. {error}. Existing windows are still open."
+                ))
+            })?;
+            slots.insert(slot, result);
+        }
+        self.close.displays = if slots.is_empty() {
+            None
+        } else {
+            Some(WindowDisplays {
+                boot: crate::model::current_boot_id()?,
+                slots,
+            })
+        };
+        Ok(())
+    }
+
+    #[cfg(target_os = "linux")]
+    pub(crate) fn window_displays(&self) -> Option<&WindowDisplays> {
+        self.close.displays.as_ref()
+    }
+
+    #[cfg(target_os = "linux")]
+    pub(crate) fn set_window_displays(
+        &mut self,
+        displays: Option<WindowDisplays>,
+    ) -> io::Result<()> {
+        if let Some(displays) = displays
+            && displays.boot == crate::model::current_boot_id()?
+        {
+            self.close.displays = Some(displays);
+        }
+        Ok(())
+    }
+
     /// Pass the held launch fence to an installer that would otherwise try to
     /// acquire it again. The child validates both this exact lock description
     /// and the completed window shutdown; an environment flag is not authority.
@@ -1954,9 +2325,75 @@ impl UiUpdateGuard {
         Self::acquire_with_operation(libc::LOCK_EX | libc::LOCK_NB)
     }
 
+    /// Wait on a fresh description for the installer or successor to release
+    /// its inherited launch fence. A timed-out waiter owns no queued flock.
+    #[cfg(target_os = "linux")]
+    pub(crate) fn acquire_after_updater(timeout: Duration) -> io::Result<Self> {
+        let runtime = runtime_directory()?;
+        let lock = Self::wait_for_launch_fence(&runtime, timeout)?;
+        let mut guard = Self::acquire_legacy(runtime)?;
+        guard.lock = Some(lock);
+        Ok(guard)
+    }
+
+    /// Leave the successor's inherited description locked, then wait under
+    /// the ordinary window admission contract. The caller reports errors
+    /// explicitly, so an early return must never launch windows from Drop.
+    #[cfg(target_os = "linux")]
+    pub(crate) fn wait_after_successor(
+        mut self,
+        timeout: Duration,
+    ) -> io::Result<(Self, Vec<String>)> {
+        self.leave_launch_fence_with_successor();
+        let mut slots = std::mem::take(&mut self.closed);
+        self.lock = Some(Self::wait_for_launch_fence(&self.runtime, timeout)?);
+        for slot in self.prepared.drain(..) {
+            if update_window(
+                &self.runtime,
+                &slot,
+                "update-cancel",
+                Duration::from_secs(2),
+            )
+            .is_ok()
+            {
+                slots.retain(|closed| closed != &slot);
+            }
+        }
+        Ok((self, slots))
+    }
+
+    #[cfg(target_os = "linux")]
+    fn wait_for_launch_fence(runtime: &Path, timeout: Duration) -> io::Result<OwnedLock> {
+        let deadline = Instant::now() + timeout;
+        let path = daemon_admission::fence_path_in(runtime);
+        let lock = open_owned_lock(&path)?;
+        loop {
+            match lock.try_lock() {
+                Ok(()) => {
+                    let opened = lock.metadata()?;
+                    let current = fs::symlink_metadata(&path)?;
+                    if opened.dev() != current.dev() || opened.ino() != current.ino() {
+                        return Err(io::Error::other("the update launch fence changed"));
+                    }
+                    return Ok(OwnedLock(Some(lock)));
+                }
+                Err(fs::TryLockError::WouldBlock) => {
+                    let remaining = deadline.saturating_duration_since(Instant::now());
+                    if remaining.is_zero() {
+                        return Err(io::Error::new(
+                            io::ErrorKind::TimedOut,
+                            "the update did not release its window launch fence",
+                        ));
+                    }
+                    std::thread::sleep(remaining.min(Duration::from_millis(25)));
+                }
+                Err(fs::TryLockError::Error(error)) => return Err(error),
+            }
+        }
+    }
+
     /// Let a window that is already taking its slot reach the fence naturally.
     /// The detached flock waiter owns no update lease if this budget expires.
-    #[cfg(all(target_os = "macos", feature = "host"))]
     pub(crate) fn acquire_for_cutover() -> io::Result<Self> {
         match Self::acquire() {
             Err(error) if error.kind() == io::ErrorKind::WouldBlock => (),
@@ -1983,6 +2420,12 @@ impl UiUpdateGuard {
             &runtime.join(format!("{APPLICATION_LOCK_FILE}.update")),
             operation,
         )?;
+        let mut guard = Self::acquire_legacy(runtime)?;
+        guard.lock = Some(lock);
+        Ok(guard)
+    }
+
+    fn acquire_legacy(runtime: PathBuf) -> io::Result<Self> {
         let legacy = owned_lock(
             &runtime.join(APPLICATION_LOCK_FILE),
             libc::LOCK_SH | libc::LOCK_NB,
@@ -1994,7 +2437,7 @@ impl UiUpdateGuard {
             )
         })?;
         Ok(Self {
-            lock: Some(lock),
+            lock: None,
             _legacy_fence: legacy,
             runtime,
             prepared: Vec::new(),
@@ -2026,6 +2469,17 @@ impl UiUpdateGuard {
     pub(crate) fn prepare_windows(&mut self, timeout: Duration) -> io::Result<Vec<String>> {
         let deadline = std::time::Instant::now() + timeout;
         let slots = running_window_slots(&self.runtime)?;
+        #[cfg(target_os = "linux")]
+        if self
+            .close
+            .displays
+            .as_ref()
+            .is_some_and(|displays| slots.iter().any(|slot| !displays.slots.contains_key(slot)))
+        {
+            return Err(io::Error::other(
+                "The windows changed after the desktop check. Existing windows are still open.",
+            ));
+        }
         for slot in &slots {
             self.prepared.push(slot.clone());
             update_window(
@@ -2368,6 +2822,11 @@ impl UiUpdateGuard {
         }
     }
 
+    #[cfg(target_os = "linux")]
+    pub(crate) fn has_closed_windows(&self) -> bool {
+        !self.closed.is_empty()
+    }
+
     /// Finish a staged update without reopening windows that never closed.
     /// On a partial close, Drop cancels the remaining prepared windows and waits
     /// for committed windows to exit before reopening only those slots.
@@ -2395,93 +2854,263 @@ impl UiUpdateGuard {
         slots: &[String],
         executable: &Path,
     ) -> io::Result<()> {
-        let running = running_window_slots(&self.runtime)?;
-        let missing: Vec<_> = slots
-            .iter()
-            .filter(|slot| !running.contains(slot))
-            .cloned()
-            .collect();
-        self.relaunch_windows(&missing, executable)
+        self.relaunch_missing_windows_with_notes(slots, executable)
+            .map(|_| ())
     }
 
-    #[cfg(target_os = "macos")]
+    pub(crate) fn relaunch_missing_windows_with_notes(
+        self,
+        slots: &[String],
+        executable: &Path,
+    ) -> io::Result<Option<String>> {
+        self.relaunch_missing_window_outcomes(slots, executable)?
+            .notes(slots, false)
+    }
+
+    pub(crate) fn relaunch_missing_window_outcomes(
+        self,
+        slots: &[String],
+        executable: &Path,
+    ) -> io::Result<WindowRestoreOutcomes> {
+        require_owned_runtime_directory(&self.runtime)?;
+        self.relaunch_selected_windows(slots, executable, |guard, slot| {
+            if guard.saved_window_lease(slot)?.is_some() {
+                return Ok(false);
+            }
+            #[cfg(target_os = "linux")]
+            if guard.reconnecting_slot(slot, executable)?.is_some() {
+                return Ok(false);
+            }
+            Ok(true)
+        })
+    }
+
+    fn saved_window_lease(&self, slot: &str) -> io::Result<Option<PathBuf>> {
+        validate_window_slot(slot)?;
+        let lease = self.runtime.join(slot_lock_name(slot));
+        Ok(private_lock_is_held(&lease)?.then_some(lease))
+    }
+
+    #[cfg(target_os = "linux")]
+    fn reconnecting_slot(
+        &self,
+        slot: &str,
+        image: &Path,
+    ) -> io::Result<Option<(VerifiedWindow, String)>> {
+        let lock = device_reconnect_lock_path(slot)?;
+        if !private_lock_is_held(&lock)? {
+            return Ok(None);
+        }
+        let Some(device) = window_device_identity(&self.runtime, slot, &crate::device::list()?)?
+        else {
+            return Ok(None);
+        };
+        let owner = verified_window_lease_owner(&lock, Path::new("/proc"), slot)?;
+        Ok(owner
+            .filter(|owner| owner.executable == image)
+            .map(|owner| (owner, device)))
+    }
+
+    #[cfg(any(target_os = "macos", test))]
     pub(crate) fn verify_cutover_windows(&self, slots: &[String], image: &Path) -> io::Result<()> {
-        let deadline = Instant::now() + CUTOVER_READY_TIMEOUT + ACTIVATION_IO_TIMEOUT;
-        let windows = self.verified_windows()?;
+        require_owned_runtime_directory(&self.runtime)?;
+        let started = Instant::now();
         for slot in slots {
-            let lease = self.runtime.join(slot_lock_name(slot));
-            let owner = windows
-                .iter()
-                .find(|window| window.lease_path == lease && window.executable == image)
-                .ok_or_else(|| io::Error::other("A saved window has no matching restored owner"))?;
-            let mut stream = connect_cutover_window(&self.runtime, slot, deadline)?;
-            let peer = crate::pinned_process::peer_credentials(&stream)?;
-            if peer.uid != current_uid() || peer.pid != owner.pid {
-                return Err(io::Error::other(
-                    "A saved window changed its restored owner",
-                ));
-            }
-            stream.set_write_timeout(Some(ACTIVATION_IO_TIMEOUT))?;
-            let remaining = deadline
-                .checked_duration_since(Instant::now())
-                .filter(|remaining| !remaining.is_zero())
-                .ok_or_else(|| io::Error::other("Saved windows are still reopening"))?;
-            stream.set_read_timeout(Some(remaining))?;
-            writeln!(&mut stream, "update-ready")?;
-            if read_capped_line(&stream)? != "ready" || !owner.still_owns_lease()? {
-                return Err(io::Error::other("A saved window is still reopening"));
-            }
+            self.verify_cutover_window(slot, image, started, None)?;
         }
         Ok(())
     }
 
+    /// Keep the reacquired fence through the caller's daemon verification.
+    /// An acquisition error is reported alongside successful launch notes.
+    pub(crate) fn verify_reopened_window_outcomes(
+        slots: &[String],
+        image: &Path,
+        recheck_job: Option<&str>,
+        policy: WindowRestorePolicy,
+    ) -> (Option<Self>, io::Result<WindowRestoreOutcomes>) {
+        match Self::acquire_for_cutover() {
+            Ok(mut guard) => {
+                guard.restore_policy = policy;
+                let verified = guard.verify_cutover_window_outcomes(slots, image, recheck_job);
+                (Some(guard), verified)
+            }
+            Err(error) => (None, Err(error)),
+        }
+    }
+
+    pub(crate) fn verify_cutover_window_outcomes(
+        &self,
+        slots: &[String],
+        image: &Path,
+        recheck_job: Option<&str>,
+    ) -> io::Result<WindowRestoreOutcomes> {
+        require_owned_runtime_directory(&self.runtime)?;
+        let started = Instant::now();
+        let mut outcomes = WindowRestoreOutcomes::default();
+        for slot in slots {
+            let outcome = self.verify_cutover_window(slot, image, started, recheck_job);
+            outcomes.by_slot.insert(slot.clone(), outcome);
+        }
+        Ok(outcomes)
+    }
+
+    fn verify_cutover_window(
+        &self,
+        slot: &str,
+        image: &Path,
+        started: Instant,
+        recheck_job: Option<&str>,
+    ) -> io::Result<RestoredWindow> {
+        #[cfg(target_os = "linux")]
+        let deadline = {
+            let _ = started;
+            Instant::now() + crate::control::ui_launch_timeout(true)?
+        };
+        #[cfg(target_os = "macos")]
+        let deadline = started + CUTOVER_READY_TIMEOUT + ACTIVATION_IO_TIMEOUT;
+        let owner = match self.saved_window_lease(slot)? {
+            Some(lease) => verified_window_lease_owner(&lease, Path::new("/proc"), slot)?,
+            None => None,
+        };
+        let Some(owner) = owner else {
+            #[cfg(target_os = "linux")]
+            if let Some((owner, device)) = self.reconnecting_slot(slot, image)? {
+                let note = device_reconnect_reason(&owner, slot, &device);
+                if owner.still_owns_lease()? {
+                    return Ok(RestoredWindow::Reconnecting { device, note });
+                }
+            }
+            return Err(io::Error::other(
+                "A saved window has no matching restored owner",
+            ));
+        };
+        if owner.executable != image {
+            return Err(io::Error::other(
+                "A saved window has no matching restored owner",
+            ));
+        }
+        let ready = request_cutover_window(&self.runtime, slot, &owner, deadline, "update-ready");
+        #[cfg(target_os = "macos")]
+        let _ = recheck_job;
+        #[cfg(target_os = "linux")]
+        if let (Some(job), Err(first)) = (recheck_job, &ready)
+            && first.kind() == io::ErrorKind::Other
+            && first
+                .to_string()
+                .starts_with(UI_LAUNCH_RECOVERY_INCOMPLETE_PREFIX)
+        {
+            if !owner.still_owns_lease()? {
+                return Err(io::Error::other("A saved window is still reopening"));
+            }
+            let deadline = Instant::now() + CUTOVER_READY_TIMEOUT + ACTIVATION_IO_TIMEOUT;
+            let request = format!("update-recheck {job}");
+            return match request_cutover_window(&self.runtime, slot, &owner, deadline, &request) {
+                // An older activation listener replies with a bare "error".
+                Err(error) if error.kind() == io::ErrorKind::InvalidData => {
+                    Err(io::Error::other(format!(
+                        "Window {slot}: {first}. Save your work and reopen this same window after resolving the reported problem, then retry verification."
+                    )))
+                }
+                result => result.map(RestoredWindow::Ready),
+            };
+        }
+        #[cfg(target_os = "linux")]
+        {
+            // An attach-only window can already be available and showing its
+            // recovery notice. The authenticated reply keeps the update
+            // unresolved while proving this window reached its usable state.
+            if let Err(error) = &ready
+                && recheck_job.is_none()
+                && self.restore_policy == WindowRestorePolicy::ExistingOnly
+                && error.kind() == io::ErrorKind::Other
+                && error
+                    .to_string()
+                    .starts_with(UI_LAUNCH_RECOVERY_INCOMPLETE_PREFIX)
+                && owner.still_owns_lease()?
+            {
+                return Ok(RestoredWindow::AvailableWithRecoveryNotice(
+                    error.to_string(),
+                ));
+            }
+            ready.map(RestoredWindow::Ready)
+        }
+        #[cfg(target_os = "macos")]
+        {
+            ready.map(|_| RestoredWindow::Opened)
+        }
+    }
+
     fn relaunch_windows_with_notes(
-        mut self,
+        self,
         slots: &[String],
         executable: &Path,
     ) -> io::Result<Option<String>> {
+        self.relaunch_selected_windows(slots, executable, |_, _| Ok(true))?
+            .notes(slots, false)
+    }
+
+    fn relaunch_selected_windows(
+        mut self,
+        slots: &[String],
+        executable: &Path,
+        should_launch: impl Fn(&Self, &str) -> io::Result<bool>,
+    ) -> io::Result<WindowRestoreOutcomes> {
+        let mut planned = Vec::new();
+        let mut outcomes = WindowRestoreOutcomes::default();
+        for slot in slots {
+            match should_launch(&self, slot) {
+                Ok(true) => planned.push(slot),
+                Ok(false) => (),
+                Err(error) => {
+                    outcomes.failed_lease_check = true;
+                    outcomes.by_slot.insert(slot.clone(), Err(error));
+                }
+            }
+        }
         self.prepared.clear();
         self.release_launch_fence()?;
         self.closed.clear();
-        let mut notes = Vec::new();
         let mut failures = Vec::new();
-        for slot in slots {
-            match launch_window_at(executable, false, Some(slot), None, self.restore_policy) {
-                Ok(Some(note)) => notes.push((slot.clone(), note)),
-                Ok(None) => {}
-                Err(error) => failures.push((slot.clone(), error.to_string())),
+        for slot in planned {
+            match self.launch_saved_window(executable, slot) {
+                Ok(note) => {
+                    outcomes
+                        .by_slot
+                        .insert(slot.clone(), Ok(RestoredWindow::Ready(note)));
+                }
+                Err(error) => failures.push((slot, error)),
             }
         }
-        let devices = || crate::device::list().unwrap_or_default();
-        let (errors, device_notes) = split_relaunch_failures(failures, |slot| {
-            window_device_identity(&self.runtime, slot, &devices())
-                .ok()
-                .flatten()
-                // A window that failed for its device's sake shows why on a
-                // screen of this build: proof the build opens windows. One
-                // that shows nothing may be this build's fault.
-                .filter(|_| device_reconnect_shown(slot))
-        });
-        notes.extend(device_notes);
-        let errors: Vec<_> = errors
-            .iter()
-            .map(|(slot, error)| (slot.as_str(), error.clone()))
-            .collect();
-        let notes: Vec<_> = notes
-            .iter()
-            .map(|(window, note)| (window.as_str(), note.clone()))
-            .collect();
-        let notes = (!notes.is_empty()).then(|| relaunch_failure(slots.len(), &notes));
-        if errors.is_empty() {
-            Ok(notes)
-        } else {
-            let mut error = relaunch_failure(slots.len(), &errors);
-            if let Some(notes) = notes {
-                error.push('\n');
-                error.push_str(&notes);
-            }
-            Err(io::Error::other(error))
+        for (slot, error) in failures {
+            let device = window_device_identity(
+                &self.runtime,
+                slot,
+                &crate::device::list().unwrap_or_default(),
+            )
+            .ok()
+            .flatten()
+            .filter(|_| device_reconnect_shown(slot));
+            outcomes
+                .by_slot
+                .insert(slot.clone(), classify_window_launch_error(error, device));
         }
+        Ok(outcomes)
+    }
+
+    fn launch_saved_window(&self, executable: &Path, slot: &str) -> io::Result<Option<String>> {
+        launch_window_at(
+            executable,
+            false,
+            Some(slot),
+            None,
+            self.restore_policy,
+            #[cfg(target_os = "linux")]
+            self.close
+                .displays
+                .as_ref()
+                .and_then(|displays| displays.slots.get(slot)),
+        )
     }
 
     fn release_launch_fence(&mut self) -> io::Result<()> {
@@ -2494,8 +3123,88 @@ impl UiUpdateGuard {
     }
 }
 
+fn request_cutover_window(
+    runtime: &Path,
+    slot: &str,
+    owner: &VerifiedWindow,
+    deadline: Instant,
+    action: &str,
+) -> io::Result<Option<String>> {
+    let mut stream = connect_cutover_window(runtime, slot, deadline)?;
+    let peer = crate::pinned_process::peer_credentials(&stream)?;
+    if peer.uid != current_uid() || peer.pid != owner.pid {
+        return Err(io::Error::other(
+            "A saved window changed its restored owner",
+        ));
+    }
+    stream.set_write_timeout(Some(ACTIVATION_IO_TIMEOUT))?;
+    let remaining = deadline
+        .checked_duration_since(Instant::now())
+        .filter(|remaining| !remaining.is_zero())
+        .ok_or_else(|| io::Error::other("Saved windows are still reopening"))?;
+    writeln!(stream, "{action}")?;
+    #[cfg(target_os = "linux")]
+    let result = crate::control::read_ui_launch_handshake(&mut stream, remaining)?;
+    #[cfg(target_os = "macos")]
+    let result = {
+        stream.set_read_timeout(Some(remaining))?;
+        if read_capped_line(&stream)? != UI_LAUNCH_READY {
+            return Err(io::Error::other("A saved window is still reopening"));
+        }
+        None
+    };
+    if !owner.still_owns_lease()? {
+        return Err(io::Error::other("A saved window is still reopening"));
+    }
+    Ok(result)
+}
+
+// The reconnect helper carries the original startup failure in its launch
+// request. Only the matched screen's leased process can supply that note.
+#[cfg(target_os = "linux")]
+const RECONNECT_COMMAND_LIMIT: u64 = 32 * 1024;
+
+#[cfg(target_os = "linux")]
+fn device_reconnect_reason(owner: &VerifiedWindow, slot: &str, device: &str) -> Option<String> {
+    let mut arguments = Vec::new();
+    File::open(format!("/proc/{}/cmdline", owner.pid))
+        .ok()?
+        .take(RECONNECT_COMMAND_LIMIT + 1)
+        .read_to_end(&mut arguments)
+        .ok()?;
+    parse_device_reconnect_reason(&arguments, slot, device)
+}
+
+#[cfg(target_os = "linux")]
+fn parse_device_reconnect_reason(arguments: &[u8], slot: &str, device: &str) -> Option<String> {
+    #[derive(serde::Deserialize)]
+    struct ReconnectRequest {
+        device: String,
+        slot: String,
+        reason: String,
+    }
+
+    if arguments.len() as u64 > RECONNECT_COMMAND_LIMIT {
+        return None;
+    }
+    let mut arguments = arguments.strip_suffix(&[0])?.split(|byte| *byte == 0);
+    arguments.next()?;
+    if arguments.next()? != DEVICE_RECONNECT_MODE.as_bytes() {
+        return None;
+    }
+    let request: ReconnectRequest = serde_json::from_slice(arguments.next()?).ok()?;
+    if arguments.next().is_some()
+        || request.slot != slot
+        || request.device != device
+        || request.reason.is_empty()
+        || request.reason.len() > 4096
+    {
+        return None;
+    }
+    Some(request.reason.replace('\n', " "))
+}
+
 /// A naturally opened window can take its lease before binding activation.
-#[cfg(target_os = "macos")]
 fn connect_cutover_window(runtime: &Path, slot: &str, deadline: Instant) -> io::Result<UnixStream> {
     use std::os::fd::AsFd;
 
@@ -2542,30 +3251,28 @@ fn device_reconnect_shown(slot: &str) -> bool {
     }
 }
 
-/// Splits the windows that did not reopen into errors, which say this build
-/// cannot open a window, and notes. A device window that cannot reach its
-/// device, or must wait for the device's update, says so on its own screen;
-/// that is no reason to take the update back. `device_of` names the device a
-/// window shows, when it explained its failure itself.
-fn split_relaunch_failures(
-    failures: Vec<(String, String)>,
-    device_of: impl Fn(&str) -> Option<String>,
-) -> (Vec<(String, String)>, Vec<(String, String)>) {
-    let mut errors = Vec::new();
-    let mut notes = Vec::new();
-    for (slot, error) in failures {
-        match device_of(&slot) {
-            Some(device) => notes.push((format!("the window on {device}"), error)),
-            None => errors.push((slot, error)),
-        }
+/// A device reconnect screen explains the launch failure at the window.
+fn classify_window_launch_error(
+    error: io::Error,
+    reconnecting_device: Option<String>,
+) -> io::Result<RestoredWindow> {
+    match reconnecting_device {
+        Some(device) => Ok(RestoredWindow::Reconnecting {
+            device,
+            note: Some(error.to_string()),
+        }),
+        None => Err(error),
     }
-    (errors, notes)
 }
 
 /// What the update reports when windows did not reopen cleanly. Someone reads
 /// this: the launcher's handshake prefix goes, and windows stopped by the same
 /// thing share one sentence instead of repeating it per window.
 pub fn relaunch_failure(windows: usize, errors: &[(&str, String)]) -> String {
+    window_failures(errors, Some(windows))
+}
+
+fn window_failures(errors: &[(impl AsRef<str>, String)], common_to_all: Option<usize>) -> String {
     let mut groups: Vec<(Vec<&str>, String)> = Vec::new();
     for (slot, error) in errors {
         let text = error
@@ -2577,12 +3284,12 @@ pub fn relaunch_failure(windows: usize, errors: &[(&str, String)]) -> String {
             .map(|first| first.to_uppercase().chain(chars).collect::<String>())
             .unwrap_or_default();
         match groups.iter_mut().find(|(_, known)| *known == reason) {
-            Some((slots, _)) => slots.push(slot),
-            None => groups.push((vec![slot], reason)),
+            Some((slots, _)) => slots.push(slot.as_ref()),
+            None => groups.push((vec![slot.as_ref()], reason)),
         }
     }
     if let [(slots, reason)] = groups.as_slice()
-        && slots.len() == windows
+        && Some(slots.len()) == common_to_all
     {
         return reason.clone();
     }
@@ -2594,7 +3301,6 @@ pub fn relaunch_failure(windows: usize, errors: &[(&str, String)]) -> String {
 }
 
 pub const INSTALL_GUARD_ENV: &str = "CAGENTS_UI_UPDATE_GUARD_FD";
-#[cfg(any(feature = "host", target_os = "macos"))]
 pub(crate) fn update_recovery_fences() -> io::Result<(PathBuf, PathBuf)> {
     let runtime = runtime_directory()?;
     Ok((
@@ -2606,7 +3312,7 @@ const INSTALL_GUARD_FD: i32 = 197;
 
 /// Verify the inherited open-file description owns the active exclusive fence.
 /// Do not wrap it in OwnedLock: dropping a validator must not unlock its parent.
-pub(crate) fn validate_install_guard() -> io::Result<()> {
+pub fn validate_install_guard() -> io::Result<()> {
     validate_install_fence(true)
 }
 
@@ -2700,9 +3406,9 @@ impl Drop for UiUpdateGuard {
         let _ = self.release_launch_fence();
         for slot in &self.closed {
             if let Some(executable) = &self.fallback_executable {
-                let _ = launch_window_at(executable, false, Some(slot), None, self.restore_policy);
+                let _ = self.launch_saved_window(executable, slot);
             } else if let Ok(executable) = crate::companion::Product::Ui.beside_current() {
-                let _ = launch_window_at(&executable, false, Some(slot), None, self.restore_policy);
+                let _ = self.launch_saved_window(&executable, slot);
             }
         }
         let _ = self._legacy_fence.unlock();
@@ -2718,6 +3424,8 @@ pub fn launch_window(new_window: bool, slot: Option<&str>, source: Option<&str>)
         slot,
         source,
         WindowRestorePolicy::Ordinary,
+        #[cfg(target_os = "linux")]
+        None,
     )
     .map(|_| ())
 }
@@ -2836,6 +3544,7 @@ fn launch_window_at(
     slot: Option<&str>,
     source: Option<&str>,
     restore_policy: WindowRestorePolicy,
+    #[cfg(target_os = "linux")] display: Option<&WindowDisplay>,
 ) -> io::Result<Option<String>> {
     if let Some(slot) = slot {
         validate_window_slot(slot)?;
@@ -2844,6 +3553,10 @@ fn launch_window_at(
         validate_window_slot(source)?;
     }
     let mut command = process::Command::new(executable);
+    #[cfg(target_os = "linux")]
+    if let Some(display) = display {
+        display.for_relaunch(&mut command);
+    }
     if restore_policy == WindowRestorePolicy::ExistingOnly {
         command.arg(RESTORE_EXISTING_ONLY_ARGUMENT);
     }
@@ -2970,8 +3683,17 @@ pub struct UiUpdateRequest {
     pub response: std::sync::mpsc::SyncSender<String>,
 }
 
+#[cfg(all(feature = "ui", target_os = "linux"))]
+impl UiUpdateRequest {
+    pub fn answer_recheck(self, result: Result<Option<&str>, &str>) {
+        let _ = self.response.try_send(ui_startup_message(result, true));
+    }
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum UiUpdateAction {
+    #[cfg(target_os = "linux")]
+    Recheck(uuid::Uuid),
     Prepare,
     Cancel,
     Commit,
@@ -3147,9 +3869,24 @@ pub const CEDITOR_NOTIFICATION_ARGUMENT: &str = "--ceditor-notifications";
 const CEDITOR_COMPANIONS_MARKER: &str = ".ceditor-companions";
 const CEDITOR_COMPANIONS_CONTENT: &[u8] = b"ceditor companions v1\n";
 
+/// An open editor can finish its work after `current` changes. If its alerts
+/// need to start a daemon, only an editor from the selected version may do so.
+#[doc(hidden)]
+pub fn validate_editor_daemon_version(executable: &Path) -> io::Result<()> {
+    if let Ok(layout) = crate::update::locate(executable)
+        && layout.prefix.join("current").canonicalize()? != layout.version_root
+    {
+        return Err(io::Error::other(
+            "Ceditor has been updated. Reopen Ceditor to reconnect review alerts.",
+        ));
+    }
+    Ok(())
+}
+
 /// A fixed local install marker preserves desktop identity when the private
-/// CLI restarts its daemon. Development launches use the explicit fixed flag.
-/// Neither path permits a caller-supplied desktop ID or executable path.
+/// CLI restarts its daemon. The editor development runner registers its own
+/// desktop entry. A shared release uses the Cagents desktop ID from either
+/// launcher.
 pub fn notification_daemon_application(
     executable: &Path,
     editor_requested: bool,
@@ -3176,14 +3913,16 @@ pub fn notification_daemon_application(
     if installed || editor_requested {
         // A flag is accepted only with an owned co-installed editor, never a
         // PATH lookup which could silently select another installation.
-        resolve_notification_executable(
-            &crate::companion::Product::Editor.beside(executable)?,
-            std::iter::empty(),
-        )?;
-        Ok(crate::notifications::Application::Ceditor)
-    } else {
-        Ok(crate::notifications::Application::Cagents)
+        resolve_notification_executable(Product::Editor, [Product::Editor.beside(executable)?])?;
+        if installed
+            || cfg!(feature = "development")
+            || resolve_notification_executable(Product::Ui, [Product::Ui.beside(executable)?])
+                .is_err()
+        {
+            return Ok(crate::notifications::Application::Ceditor);
+        }
     }
+    Ok(crate::notifications::Application::Cagents)
 }
 
 pub fn notification_desktop_id(application: crate::notifications::Application) -> &'static str {
@@ -3196,24 +3935,38 @@ pub fn notification_desktop_id(application: crate::notifications::Application) -
     }
 }
 
-// The editor's daemon is a private matched companion. The other shell may be
-// installed separately, so resolve only these fixed application names, never a
-// path carried by an alert. Relative PATH entries cannot redirect activation.
-fn notification_executable(product: crate::companion::Product) -> io::Result<PathBuf> {
-    let current = crate::process::current_executable()?;
-    let sibling = product.beside(&current)?;
+fn notification_executable(product: Product) -> io::Result<PathBuf> {
+    let daemon = crate::process::current_executable()?;
     let search = env::var_os("PATH").unwrap_or_default();
-    resolve_notification_executable(
-        &sibling,
+    resolve_notification_launch(
+        product,
+        &daemon,
         env::split_paths(&search).map(|p| p.join(product.file_name())),
     )
 }
 
-fn resolve_notification_executable(
-    sibling: &Path,
+fn resolve_notification_launch(
+    product: Product,
+    daemon: &Path,
     alternatives: impl IntoIterator<Item = PathBuf>,
 ) -> io::Result<PathBuf> {
-    for candidate in std::iter::once(sibling.to_owned()).chain(alternatives) {
+    let primary = if product == Product::Editor
+        && let Ok(layout) = crate::update::locate(daemon)
+    {
+        // The installed launcher follows the selected release and honors a
+        // source override even when this daemon still runs from an older tree.
+        layout.prefix.join(".ceditor-launcher")
+    } else {
+        product.beside(daemon)?
+    };
+    resolve_notification_executable(product, std::iter::once(primary).chain(alternatives))
+}
+
+fn resolve_notification_executable(
+    product: Product,
+    candidates: impl IntoIterator<Item = PathBuf>,
+) -> io::Result<PathBuf> {
+    for candidate in candidates {
         if !candidate.is_absolute() {
             continue;
         }
@@ -3235,7 +3988,7 @@ fn resolve_notification_executable(
         io::ErrorKind::NotFound,
         format!(
             "{} is not installed beside the notification service or in an absolute PATH directory; install that application to open this alert",
-            sibling.file_name().unwrap_or_default().to_string_lossy()
+            product.file_name().to_string_lossy()
         ),
     ))
 }
@@ -3248,8 +4001,7 @@ pub fn launch_notification_destination(
     if destination.application == crate::notifications::Application::Cagents {
         return launch_notification_window(&destination.window, token);
     }
-    let mut command =
-        process::Command::new(notification_executable(crate::companion::Product::Editor)?);
+    let mut command = process::Command::new(notification_executable(Product::Editor)?);
     command.args(["--notification-window", &destination.window]);
     command.env_remove("XDG_ACTIVATION_TOKEN");
     if let Some(token) = token.filter(|token| valid_activation_token(token)) {
@@ -3260,8 +4012,7 @@ pub fn launch_notification_destination(
 
 pub fn launch_notification_window(slot: &str, token: Option<&str>) -> io::Result<()> {
     validate_window_slot(slot)?;
-    let mut command =
-        process::Command::new(notification_executable(crate::companion::Product::Ui)?);
+    let mut command = process::Command::new(notification_executable(Product::Ui)?);
     command.args(["--window", slot]);
     command.env_remove("XDG_ACTIVATION_TOKEN");
     if let Some(token) = token.filter(|token| valid_activation_token(token)) {
@@ -3447,8 +4198,11 @@ fn serve_activation_socket(listener: UnixListener, events: async_channel::Sender
         let _ = stream.set_write_timeout(Some(ACTIVATION_IO_TIMEOUT));
         match read_activation_request(&stream) {
             Ok(ActivationRequest::Shutdown) => break,
-            #[cfg(target_os = "macos")]
             Ok(ActivationRequest::UpdateReady) => report_cutover_ready(stream),
+            #[cfg(target_os = "linux")]
+            Ok(ActivationRequest::Update(UiUpdateAction::Recheck(job))) => {
+                recheck_cutover_ready(stream, &events, job);
+            }
             Ok(ActivationRequest::Activate(token)) => {
                 // The acknowledgement is the launcher's proof that a window
                 // will be raised: `cagents ui` reports "already running" and
@@ -3506,6 +4260,46 @@ fn serve_activation_socket(listener: UnixListener, events: async_channel::Sender
     }
 }
 
+#[cfg(all(feature = "ui", target_os = "linux"))]
+fn recheck_cutover_ready(
+    mut stream: UnixStream,
+    events: &async_channel::Sender<UiActivation>,
+    job: uuid::Uuid,
+) {
+    static VERIFYING: AtomicBool = AtomicBool::new(false);
+    if VERIFYING.swap(true, Ordering::AcqRel) {
+        let _ = writeln!(stream, "error: this window is already being verified");
+        return;
+    }
+    let events = events.clone();
+    if thread::Builder::new()
+        .name("cutover-window-recheck".into())
+        .spawn(move || {
+            let (response, receiver) = std::sync::mpsc::sync_channel(1);
+            if events
+                .try_send(UiActivation {
+                    token: None,
+                    session: None,
+                    update: Some(UiUpdateRequest {
+                        action: UiUpdateAction::Recheck(job),
+                        response,
+                    }),
+                })
+                .is_ok()
+            {
+                let response = receiver
+                    .recv_timeout(CUTOVER_READY_TIMEOUT)
+                    .unwrap_or_else(|_| "error: window did not respond".into());
+                let _ = writeln!(stream, "{response}");
+            }
+            VERIFYING.store(false, Ordering::Release);
+        })
+        .is_err()
+    {
+        VERIFYING.store(false, Ordering::Release);
+    }
+}
+
 #[cfg(all(feature = "ui", target_os = "macos"))]
 fn report_cutover_ready(mut stream: UnixStream) {
     static WAITING: AtomicBool = AtomicBool::new(false);
@@ -3542,12 +4336,82 @@ fn report_cutover_ready(mut stream: UnixStream) {
     }
 }
 
+#[cfg(all(feature = "ui", target_os = "linux"))]
+fn report_cutover_ready(mut stream: UnixStream) {
+    static WAITING: AtomicBool = AtomicBool::new(false);
+    let (startup, changed) = &WINDOW_STARTUP;
+    let state = startup
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    if let Some(result) = state.result.clone() {
+        drop(state);
+        let _ = writeln!(stream, "{result}");
+        return;
+    }
+    drop(state);
+    if WAITING.swap(true, Ordering::AcqRel) {
+        return;
+    }
+    if std::thread::Builder::new()
+        .name("cutover-window-ready".into())
+        .spawn(move || {
+            if let Ok(timeout) = crate::control::ui_launch_timeout(true) {
+                let _ = wait_for_cutover_window(&mut stream, startup, changed, timeout);
+            }
+            WAITING.store(false, Ordering::Release);
+        })
+        .is_err()
+    {
+        WAITING.store(false, Ordering::Release);
+    }
+}
+
+#[cfg(all(feature = "ui", target_os = "linux"))]
+fn wait_for_cutover_window(
+    stream: &mut UnixStream,
+    startup: &std::sync::Mutex<WindowStartup>,
+    changed: &std::sync::Condvar,
+    timeout: Duration,
+) -> io::Result<()> {
+    let started = Instant::now();
+    let mut deadline = started + timeout;
+    let mut announced = false;
+    let mut state = startup
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    loop {
+        if let Some(result) = state.result.clone() {
+            drop(state);
+            return writeln!(stream, "{result}");
+        }
+        if let Some(items) = state.saved_chats.filter(|_| !announced) {
+            announced = true;
+            deadline = crate::control::ui_recovery_deadline(started, deadline, items as u64);
+            drop(state);
+            writeln!(stream, "{UI_LAUNCH_RECOVERY_PROGRESS_PREFIX}{items}")?;
+            state = startup
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            continue;
+        }
+        let remaining = deadline.saturating_duration_since(Instant::now());
+        if remaining.is_zero() {
+            return Err(io::Error::new(
+                io::ErrorKind::TimedOut,
+                "A saved window is still reopening",
+            ));
+        }
+        (state, _) = changed
+            .wait_timeout(state, remaining)
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+    }
+}
+
 #[cfg(feature = "ui")]
 enum ActivationRequest {
     Activate(Option<String>),
     Session(crate::model::TerminalId, Option<String>),
     Shutdown,
-    #[cfg(target_os = "macos")]
     UpdateReady,
     Update(UiUpdateAction),
 }
@@ -3581,8 +4445,11 @@ fn parse_activation_request(line: &str) -> io::Result<ActivationRequest> {
     match line.split_once(' ') {
         None if line == "activate" => Ok(ActivationRequest::Activate(None)),
         None if line == "shutdown" => Ok(ActivationRequest::Shutdown),
-        #[cfg(target_os = "macos")]
         None if line == "update-ready" => Ok(ActivationRequest::UpdateReady),
+        #[cfg(target_os = "linux")]
+        Some(("update-recheck", job)) => uuid::Uuid::parse_str(job)
+            .map(|job| ActivationRequest::Update(UiUpdateAction::Recheck(job)))
+            .map_err(|error| io::Error::new(io::ErrorKind::InvalidData, error)),
         None if line == "update-prepare" => Ok(ActivationRequest::Update(UiUpdateAction::Prepare)),
         None if line == "update-cancel" => Ok(ActivationRequest::Update(UiUpdateAction::Cancel)),
         None if line == "update-commit" => Ok(ActivationRequest::Update(UiUpdateAction::Commit)),
@@ -3725,6 +4592,35 @@ fn current_uid() -> u32 {
     // SAFETY: geteuid has no preconditions and no failure state.
     unsafe { libc::geteuid() }
 }
+
+/// What a graphical login gives its programs, and imports into the systemd
+/// user manager, to reach the display, the desktop and the login's agents.
+/// Terminals and native agents both receive these, so the two cannot drift.
+///
+/// `WAYLAND_DISPLAY` without `XDG_SESSION_TYPE=wayland` is not enough:
+/// Chromium, for one, then picks X11, whose override-redirect windows reach
+/// the compositor through Xwayland without an app ID and open on the person's
+/// focused workspace instead of where the compositor's rules would put them.
+///
+/// The compositors' IPC sockets are included. A program that already holds
+/// `WAYLAND_DISPLAY` can drive the desktop through the compositor's virtual
+/// input protocols, and the socket sits in the user's own runtime directory,
+/// so withholding its name protects nothing; it only breaks the tools that
+/// move their windows over IPC rather than guess at a socket.
+pub const GRAPHICAL_SESSION_VARIABLES: &[&str] = &[
+    "DISPLAY",
+    "WAYLAND_DISPLAY",
+    "XAUTHORITY",
+    "XDG_CURRENT_DESKTOP",
+    "XDG_SESSION_DESKTOP",
+    "XDG_SESSION_TYPE",
+    "DESKTOP_SESSION",
+    "SSH_AUTH_SOCK",
+    "NIRI_SOCKET",
+    "SWAYSOCK",
+    "I3SOCK",
+    "HYPRLAND_INSTANCE_SIGNATURE",
+];
 
 /// Set by the systemd user unit `cagents daemon boot enable` installs, on the
 /// `cagents daemon start` it runs, and passed on to the daemon that starts.
@@ -4440,52 +5336,85 @@ mod tests {
     const LINGERING_LEASE: &str = "CAGENTS_TEST_LINGERING_WINDOW_LEASE";
     const LINGERING_IGNORES_TERM: &str = "CAGENTS_TEST_LINGERING_WINDOW_IGNORES_TERM";
     const LINGERING_SOCKET: &str = "CAGENTS_TEST_LINGERING_WINDOW_SOCKET";
+    const LINGERING_READY_REPLY: &str = "CAGENTS_TEST_LINGERING_WINDOW_READY_REPLY";
 
     impl LingeringWindow {
+        fn runtime() -> tempfile::TempDir {
+            tempfile::Builder::new()
+                .permissions(fs::Permissions::from_mode(0o700))
+                .tempdir()
+                .unwrap()
+        }
+
         fn spawn(runtime: &Path, slot: &str, ignores_term: bool) -> Self {
-            Self::spawn_with(runtime, slot, ignores_term, false)
+            Self::spawn_with(runtime, slot, ignores_term, None)
         }
 
         /// One that also answers update-prepare and update-commit, as a
         /// window does before it stalls in teardown.
         fn spawn_answering(runtime: &Path, slot: &str) -> Self {
-            Self::spawn_with(runtime, slot, false, true)
+            Self::spawn_with(
+                runtime,
+                slot,
+                false,
+                Some("error: recovery-incomplete: shared workspace unavailable"),
+            )
         }
 
-        fn spawn_with(runtime: &Path, slot: &str, ignores_term: bool, answers: bool) -> Self {
+        fn spawn_with(
+            runtime: &Path,
+            slot: &str,
+            ignores_term: bool,
+            ready_reply: Option<&str>,
+        ) -> Self {
+            Self::spawn_configured(runtime, slot, ignores_term, ready_reply, |_| {})
+        }
+
+        fn spawn_configured(
+            runtime: &Path,
+            slot: &str,
+            ignores_term: bool,
+            ready_reply: Option<&str>,
+            configure: impl FnOnce(&mut process::Command),
+        ) -> Self {
+            let lease = runtime.join(slot_lock_name(slot));
+            let socket = runtime.join(slot_socket_name(slot));
             let mut command = process::Command::new(env::current_exe().unwrap());
-            if answers {
-                command.env(LINGERING_SOCKET, runtime.join(slot_socket_name(slot)));
+            configure(&mut command);
+            if let Some(reply) = ready_reply {
+                command
+                    .env(LINGERING_SOCKET, &socket)
+                    .env(LINGERING_READY_REPLY, reply);
             }
             command
                 .args([
                     "--exact",
                     "instance::tests::lingering_window_child",
                     "--include-ignored",
+                    "--nocapture",
                 ])
-                .env(LINGERING_LEASE, runtime.join(slot_lock_name(slot)))
-                .stdout(process::Stdio::null())
-                .stderr(process::Stdio::null());
+                .env(LINGERING_LEASE, &lease)
+                .stdout(process::Stdio::null());
             if ignores_term {
                 command.env(LINGERING_IGNORES_TERM, "1");
             }
-            let child = Self(command.spawn().unwrap());
+            let mut child = Self(command.spawn().unwrap());
+            let pid = child.0.id();
             let deadline = std::time::Instant::now() + Duration::from_secs(20);
             // A window publishes its owner just after it takes the lease, and
             // Darwin, with no kernel lock index, proves the owner from that.
             let published = || {
-                File::open(runtime.join(slot_lock_name(slot))).is_ok_and(|lease| {
-                    daemon_admission::recorded_owner(&lease).map(|owner| owner.pid())
-                        == Some(child.0.id())
+                File::open(&lease).is_ok_and(|lease| {
+                    daemon_admission::recorded_owner(&lease).map(|owner| owner.pid()) == Some(pid)
                 })
             };
-            while !running_window_slots(runtime)
-                .unwrap()
-                .iter()
-                .any(|live| live == slot)
+            while !private_lock_is_held(&lease).unwrap()
                 || !published()
-                || (answers && !runtime.join(slot_socket_name(slot)).exists())
+                || (ready_reply.is_some() && !socket.exists())
             {
+                if let Some(status) = child.0.try_wait().unwrap() {
+                    panic!("fixture window {slot} exited before it was ready: {status}");
+                }
                 assert!(
                     std::time::Instant::now() < deadline,
                     "the window never took its slot"
@@ -4530,17 +5459,141 @@ mod tests {
             // it could be refused: bind apart and move it into place.
             let mut binding = socket.clone();
             binding.push(".binding");
-            let listener = crate::descriptor::bind(&binding).unwrap();
+            let listener = crate::descriptor::with_socket_address(Path::new(&binding), |address| {
+                crate::descriptor::bind(address)
+            })
+            .unwrap();
             fs::rename(&binding, &socket).unwrap();
+            let ready_reply = env::var(LINGERING_READY_REPLY).unwrap();
             std::thread::spawn(move || {
                 for stream in listener.incoming() {
                     let stream = stream.unwrap();
-                    let _request = read_capped_line(&stream).unwrap();
-                    writeln!(&stream, "ok").unwrap();
+                    let request = read_capped_line(&stream).unwrap();
+                    let response = match request.as_str() {
+                        "update-ready" => ready_reply.as_str(),
+                        request if request.starts_with("update-recheck ") => {
+                            "ready-with-pane-notes: One saved pane needs attention"
+                        }
+                        _ => "ok",
+                    };
+                    writeln!(&stream, "{response}").unwrap();
                 }
             });
         }
         std::thread::sleep(Duration::from_secs(60));
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn a_live_attach_only_window_can_show_the_retained_recovery_notice() {
+        let runtime = LingeringWindow::runtime();
+        let mut guard = guard_in(runtime.path());
+        let mut window = LingeringWindow::spawn_answering(runtime.path(), "second");
+        let executable = env::current_exe().unwrap().canonicalize().unwrap();
+        let slots = ["second".to_owned()];
+
+        assert!(guard.verify_cutover_windows(&slots, &executable).is_err());
+        guard.set_recovery_restore_only();
+        let outcomes = guard
+            .verify_cutover_window_outcomes(&slots, &executable, None)
+            .unwrap();
+        let notes = outcomes.notes(&slots, true).unwrap().unwrap();
+        assert_eq!(notes, "Shared workspace unavailable");
+        assert!(window.0.try_wait().unwrap().is_none());
+        assert_eq!(guard.verified_windows().unwrap()[0].pid(), window.0.id());
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn verification_retry_asks_the_same_live_window_for_a_current_verdict() {
+        let runtime = LingeringWindow::runtime();
+        let guard = guard_in(runtime.path());
+        let mut window = LingeringWindow::spawn_answering(runtime.path(), "second");
+        let executable = env::current_exe().unwrap().canonicalize().unwrap();
+        let slots = ["second".to_owned()];
+
+        let first = guard
+            .verify_cutover_windows(&slots, &executable)
+            .unwrap_err();
+        assert!(
+            first
+                .to_string()
+                .starts_with(UI_LAUNCH_RECOVERY_INCOMPLETE_PREFIX)
+        );
+        let job = uuid::Uuid::new_v4().to_string();
+        let recheck = |slots: &[String]| {
+            verified_window_restore_notes(
+                slots,
+                Ok(WindowRestoreOutcomes::default()),
+                guard.verify_cutover_window_outcomes(slots, &executable, Some(&job)),
+            )
+        };
+        let notes = recheck(&slots).unwrap();
+        assert_eq!(notes.as_deref(), Some("One saved pane needs attention"));
+        assert!(window.0.try_wait().unwrap().is_none());
+        assert_eq!(guard.verified_windows().unwrap()[0].pid(), window.0.id());
+
+        fs::create_dir(runtime.path().join(slot_lock_name("broken-lease"))).unwrap();
+        let slots = ["broken-lease".to_owned(), "second".to_owned()];
+        let failure = recheck(&slots).unwrap_err().to_string();
+        assert!(failure.contains("broken-lease"), "{failure}");
+        assert!(
+            failure.contains("second: One saved pane needs attention"),
+            "{failure}"
+        );
+        assert!(window.0.try_wait().unwrap().is_none());
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn a_failed_slot_does_not_mask_an_already_open_windows_pane_notes() {
+        let runtime = LingeringWindow::runtime();
+        let guard = guard_in(runtime.path());
+        fs::create_dir(runtime.path().join(slot_lock_name("broken-lease"))).unwrap();
+        let mut window = LingeringWindow::spawn_with(
+            runtime.path(),
+            "second",
+            false,
+            Some("ready-with-pane-notes: Its terminal could not reconnect"),
+        );
+        let mut clean =
+            LingeringWindow::spawn_with(runtime.path(), "third", false, Some(UI_LAUNCH_READY));
+        let executable = env::current_exe().unwrap().canonicalize().unwrap();
+        let slots = ["broken-lease", "second", "third"].map(str::to_owned);
+        let job = uuid::Uuid::new_v4().to_string();
+        let launched = WindowRestoreOutcomes {
+            by_slot: BTreeMap::from([
+                (
+                    "second".into(),
+                    Ok(RestoredWindow::Ready(Some(
+                        "Its terminal could not reconnect".into(),
+                    ))),
+                ),
+                (
+                    "third".into(),
+                    Ok(RestoredWindow::Ready(Some(
+                        "An outdated pane warning".into(),
+                    ))),
+                ),
+            ]),
+            ..Default::default()
+        };
+        let verified = guard.verify_cutover_window_outcomes(&slots, &executable, Some(&job));
+        let failure = verified_window_restore_notes(&slots, Ok(launched), verified)
+            .unwrap_err()
+            .to_string();
+        assert!(failure.contains("broken-lease"), "{failure}");
+        assert!(
+            failure.contains("second: Its terminal could not reconnect"),
+            "{failure}"
+        );
+        assert_eq!(
+            failure.matches("Its terminal could not reconnect").count(),
+            1
+        );
+        assert!(!failure.contains("An outdated pane warning"), "{failure}");
+        assert!(window.0.try_wait().unwrap().is_none());
+        assert!(clean.0.try_wait().unwrap().is_none());
     }
 
     fn pin_committed(guard: &mut UiUpdateGuard, slot: &str) {
@@ -4637,7 +5690,7 @@ mod tests {
 
     #[test]
     fn a_window_that_saves_after_commit_but_lingers_is_ended_at_the_close_deadline() {
-        let runtime = tempdir().unwrap();
+        let runtime = LingeringWindow::runtime();
         let mut guard = guard_in(runtime.path());
         let mut window = LingeringWindow::spawn_answering(runtime.path(), "second");
         let slots = guard.prepare_windows(Duration::from_secs(5)).unwrap();
@@ -4677,7 +5730,7 @@ mod tests {
 
     #[test]
     fn a_window_whose_only_save_predates_the_commit_cancels_the_update() {
-        let runtime = tempdir().unwrap();
+        let runtime = LingeringWindow::runtime();
         let mut guard = guard_in(runtime.path());
         let mut window = LingeringWindow::spawn_answering(runtime.path(), "second");
         let slots = guard.prepare_windows(Duration::from_secs(5)).unwrap();
@@ -4897,6 +5950,43 @@ mod tests {
 
     #[cfg(target_os = "linux")]
     #[test]
+    fn desktop_capture_uses_the_two_verified_window_owners() {
+        let runtime = LingeringWindow::runtime();
+        let mut guard = guard_in(runtime.path());
+        let _x11 =
+            LingeringWindow::spawn_configured(runtime.path(), "x11", false, None, |command| {
+                command.env_clear().env("DISPLAY", ":99");
+            });
+        let _wayland =
+            LingeringWindow::spawn_configured(runtime.path(), "wayland", false, None, |command| {
+                command
+                    .env_clear()
+                    .env("XDG_RUNTIME_DIR", runtime.path())
+                    .env("WAYLAND_DISPLAY", "fixture-wayland");
+            });
+        guard.capture_window_displays().unwrap();
+        let captured = &guard.window_displays().unwrap().slots;
+        assert_eq!(captured.len(), 2);
+        let value = |slot: &str, key: &str| {
+            let mut child = process::Command::new("fixture-ui");
+            captured[slot].for_relaunch(&mut child);
+            child
+                .get_envs()
+                .find(|(name, _)| *name == key)
+                .and_then(|(_, value)| value.map(OsStr::to_owned))
+        };
+        use std::ffi::OsStr;
+        assert_eq!(value("x11", "DISPLAY"), Some(":99".into()));
+        assert_eq!(value("x11", "WAYLAND_DISPLAY"), None);
+        assert_eq!(value("wayland", "DISPLAY"), None);
+        assert_eq!(
+            value("wayland", "WAYLAND_DISPLAY"),
+            Some(runtime.path().join("fixture-wayland").into_os_string())
+        );
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
     fn an_update_can_leave_the_launch_fence_with_its_exact_successor() {
         let runtime = tempdir().unwrap();
         let path = runtime
@@ -4911,6 +6001,44 @@ mod tests {
         assert!(owned_lock(&path, libc::LOCK_EX | libc::LOCK_NB).is_ok());
     }
 
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn a_failed_successor_reopen_waits_on_a_fresh_launch_fence() {
+        let runtime = tempfile::tempdir_in("/var/tmp").unwrap();
+        let path = daemon_admission::fence_path_in(runtime.path());
+        let mut guard = guard_in(runtime.path());
+        guard.closed.push(PRIMARY_WINDOW.into());
+        let inherited = guard.lock.as_ref().unwrap().try_clone().unwrap();
+        assert!(matches!(
+            guard.wait_after_successor(Duration::ZERO),
+            Err(error) if error.kind() == io::ErrorKind::TimedOut
+        ));
+        // Giving up must not unlock the shared inherited description or queue
+        // a delayed takeover that can race a user's next launch.
+        assert!(private_lock_is_held(&path).unwrap());
+        drop(inherited);
+        assert!(!private_lock_is_held(&path).unwrap());
+        let mut guard = guard_in(runtime.path());
+        guard.closed.push(PRIMARY_WINDOW.into());
+        let inherited = guard.lock.as_ref().unwrap().try_clone().unwrap();
+        let (guard, slots) = std::thread::scope(|scope| {
+            let (started, waiting) = std::sync::mpsc::sync_channel(0);
+            let waiter = scope.spawn(move || {
+                started.send(()).unwrap();
+                guard.wait_after_successor(Duration::from_secs(2))
+            });
+            waiting.recv().unwrap();
+            std::thread::sleep(Duration::from_millis(50));
+            assert!(!waiter.is_finished(), "reopen raced the inherited fence");
+            drop(inherited);
+            waiter.join().unwrap().unwrap()
+        });
+        assert_eq!(slots, [PRIMARY_WINDOW]);
+        assert!(private_lock_is_held(&path).unwrap());
+        drop(guard);
+        assert!(!private_lock_is_held(&path).unwrap());
+    }
+
     #[test]
     fn recovery_guard_relaunch_and_drop_keep_attachment_policy_out_of_ordinary_launches() {
         const CHILD: &str = "CAGENTS_TEST_RECOVERY_WINDOW_POLICY";
@@ -4918,6 +6046,25 @@ mod tests {
             initialize_window_restore_policy(WindowRestorePolicy::ExistingOnly).unwrap();
             let executable = PathBuf::from(env::var_os("CAGENTS_TEST_WINDOW_EXECUTABLE").unwrap());
             let arguments = PathBuf::from(env::var_os("CAGENTS_TEST_WINDOW_ARGUMENTS").unwrap());
+            #[cfg(target_os = "linux")]
+            {
+                let mut guard = UiUpdateGuard::acquire().unwrap();
+                guard.set_fallback_executable(executable.clone());
+                guard.set_recovery_restore_only();
+                guard.closed.push(PRIMARY_WINDOW.into());
+                let inherited = guard.lock.as_ref().unwrap().try_clone().unwrap();
+                let fence = daemon_admission::fence_path_in(&guard.runtime);
+                assert!(matches!(
+                    guard.wait_after_successor(Duration::ZERO),
+                    Err(error) if error.kind() == io::ErrorKind::TimedOut
+                ));
+                assert!(private_lock_is_held(&fence).unwrap());
+                assert!(
+                    !arguments.exists(),
+                    "a saved window launched while the successor still held the fence"
+                );
+                drop(inherited);
+            }
             let mut guard = UiUpdateGuard::acquire().unwrap();
             guard.set_recovery_restore_only();
             guard.set_fallback_executable(executable.clone());
@@ -4933,15 +6080,63 @@ mod tests {
 
             let mut guard = UiUpdateGuard::acquire().unwrap();
             guard.set_recovery_restore_only();
+            let _reopened = owned_lock(
+                &guard.runtime.join(slot_lock_name("second")),
+                libc::LOCK_EX | libc::LOCK_NB,
+            )
+            .unwrap();
             guard
-                .relaunch_windows(&[PRIMARY_WINDOW.into()], &executable)
+                .relaunch_missing_windows(&[PRIMARY_WINDOW.into(), "second".into()], &executable)
                 .unwrap();
             let explicit_arguments = fs::read_to_string(&arguments).unwrap();
+            assert!(explicit_arguments.contains("--window\nprimary\n"));
             assert!(
                 explicit_arguments
                     .lines()
                     .any(|arg| arg == RESTORE_EXISTING_ONLY_ARGUMENT)
             );
+
+            fs::remove_file(&arguments).unwrap();
+            let mut guard = UiUpdateGuard::acquire().unwrap();
+            guard.set_recovery_restore_only();
+            let mut slots = vec!["broken-lease".to_owned()];
+            let lease = guard.runtime.join(slot_lock_name(&slots[0]));
+            fs::write(&lease, "saved window evidence").unwrap();
+            fs::set_permissions(&lease, fs::Permissions::from_mode(0o644)).unwrap();
+            let alias = guard.runtime.join("lease-evidence");
+            fs::hard_link(&lease, &alias).unwrap();
+            #[cfg(target_os = "linux")]
+            {
+                let slot = crate::device::scoped_window_slot("unavailable", PRIMARY_WINDOW);
+                fs::create_dir(device_reconnect_lock_path(&slot).unwrap()).unwrap();
+                slots.push(slot);
+            }
+            slots.push(PRIMARY_WINDOW.into());
+            let failure = guard
+                .relaunch_missing_windows(&slots, &executable)
+                .unwrap_err()
+                .to_string();
+            for slot in &slots[..slots.len() - 1] {
+                assert!(failure.contains(slot));
+            }
+            let recovery_arguments = fs::read_to_string(&arguments).unwrap();
+            assert!(recovery_arguments.contains("--window\nprimary\n"));
+            assert!(recovery_arguments.contains(RESTORE_EXISTING_ONLY_ARGUMENT));
+
+            let guard = UiUpdateGuard::acquire_for_cutover().unwrap();
+            let error = guard
+                .verify_cutover_windows(&slots, &executable)
+                .unwrap_err();
+            assert_eq!(error.to_string(), "update ownership is unavailable");
+            assert_eq!(fs::read_to_string(&alias).unwrap(), "saved window evidence");
+            assert_eq!(fs::metadata(&lease).unwrap().mode() & 0o777, 0o644);
+            assert_eq!(fs::metadata(&alias).unwrap().mode() & 0o777, 0o644);
+            assert_eq!(fs::metadata(&lease).unwrap().nlink(), 2);
+            let failure = guard
+                .relaunch_missing_windows(&["broken-lease".into(), "second".into()], &executable)
+                .unwrap_err()
+                .to_string();
+            assert!(failure.contains("broken-lease"));
 
             // A later ordinary launch from this same process has no recovery
             // argv or environment policy to inherit.
@@ -4951,6 +6146,8 @@ mod tests {
                 Some(PRIMARY_WINDOW),
                 None,
                 WindowRestorePolicy::Ordinary,
+                #[cfg(target_os = "linux")]
+                None,
             )
             .unwrap();
             let ordinary_arguments = fs::read_to_string(&arguments).unwrap();
@@ -5014,6 +6211,37 @@ mod tests {
                 .kind(),
             io::ErrorKind::WouldBlock,
         );
+    }
+
+    #[cfg(all(feature = "ui", target_os = "linux"))]
+    #[test]
+    fn a_window_replays_its_startup_progress_to_the_successor() {
+        let (mut reporting, mut verifying) = UnixStream::pair().unwrap();
+        verifying
+            .set_read_timeout(Some(Duration::from_secs(2)))
+            .unwrap();
+        let startup = std::sync::Mutex::new(WindowStartup {
+            saved_chats: Some(2),
+            result: None,
+        });
+        let changed = std::sync::Condvar::new();
+        std::thread::scope(|scope| {
+            let reporter = scope.spawn(|| {
+                wait_for_cutover_window(&mut reporting, &startup, &changed, Duration::from_secs(2))
+            });
+            let progress = read_capped_line(&verifying);
+            startup.lock().unwrap().result =
+                Some(ui_startup_message(Ok(Some("saved panes")), true));
+            changed.notify_all();
+            assert_eq!(progress.unwrap(), "recovering: 2");
+            assert_eq!(
+                crate::control::read_ui_launch_handshake(&mut verifying, Duration::from_secs(2))
+                    .unwrap()
+                    .as_deref(),
+                Some("saved panes")
+            );
+            reporter.join().unwrap().unwrap();
+        });
     }
 
     #[test]
@@ -5269,24 +6497,167 @@ mod tests {
 
     #[test]
     fn a_device_window_that_cannot_reopen_does_not_take_the_update_back() {
-        let device_slot = crate::device::scoped_window_slot("build-host", "primary");
-        let (errors, notes) = split_relaunch_failures(
-            vec![
+        let device = "build-host";
+        let slots =
+            ["primary", "second"].map(|slot| crate::device::scoped_window_slot(device, slot));
+        let launched = WindowRestoreOutcomes {
+            by_slot: BTreeMap::from([
                 (
-                    device_slot.clone(),
-                    "build-host runs an older cagents".into(),
+                    slots[0].clone(),
+                    classify_window_launch_error(
+                        io::Error::other("device runs an older cagents"),
+                        Some(device.into()),
+                    ),
                 ),
-                ("window-2".into(), "no display".into()),
-            ],
-            |slot| (slot == device_slot).then(|| "build-host".to_owned()),
-        );
-        assert_eq!(errors, [("window-2".to_owned(), "no display".to_owned())]);
+                (
+                    slots[1].clone(),
+                    classify_window_launch_error(
+                        io::Error::other("device could not be reached"),
+                        Some(device.into()),
+                    ),
+                ),
+            ]),
+            ..Default::default()
+        };
+        let verified = WindowRestoreOutcomes {
+            by_slot: slots
+                .iter()
+                .map(|slot| {
+                    (
+                        slot.clone(),
+                        Ok(RestoredWindow::Reconnecting {
+                            device: device.into(),
+                            note: None,
+                        }),
+                    )
+                })
+                .collect(),
+            ..Default::default()
+        };
         assert_eq!(
-            notes,
-            [(
-                "the window on build-host".to_owned(),
-                "build-host runs an older cagents".to_owned()
-            )]
+            verified_window_restore_notes(&slots, Ok(launched), Ok(verified)).unwrap(),
+            Some(format!(
+                "window 1 on {device}: Device runs an older cagents; window 2 on {device}: Device could not be reached"
+            ))
+        );
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn cutover_replays_the_reason_from_an_already_open_device_reconnect_screen() {
+        let slot = "device-primary";
+        let device = "build-host";
+        let command = b"cagents-ui\0--device-reconnect\0{\"device\":\"build-host\",\"slot\":\"device-primary\",\"reason\":\"device refused\\nprotocol 42\"}\0";
+        let note = parse_device_reconnect_reason(command, slot, device).unwrap();
+        assert!(parse_device_reconnect_reason(command, "other", device).is_none());
+        assert!(parse_device_reconnect_reason(command, slot, "other").is_none());
+        assert!(
+            parse_device_reconnect_reason(&command[..command.len() - 1], slot, device).is_none()
+        );
+
+        let slots = ["primary".to_owned(), slot.to_owned()];
+        let verified = WindowRestoreOutcomes {
+            by_slot: BTreeMap::from([
+                ("primary".into(), Ok(RestoredWindow::Ready(None))),
+                (
+                    slot.into(),
+                    Ok(RestoredWindow::Reconnecting {
+                        device: device.into(),
+                        note: Some(note),
+                    }),
+                ),
+            ]),
+            ..WindowRestoreOutcomes::default()
+        };
+        assert_eq!(
+            verified_window_restore_notes(
+                &slots,
+                Ok(WindowRestoreOutcomes::default()),
+                Ok(verified)
+            )
+            .unwrap()
+            .as_deref(),
+            Some("the window on build-host: Device refused protocol 42")
+        );
+    }
+
+    #[test]
+    fn cutover_keeps_launch_warnings_when_the_same_windows_fail_verification() {
+        let slots = ["primary", "device-primary"].map(str::to_owned);
+        let launched = WindowRestoreOutcomes {
+            by_slot: BTreeMap::from([
+                (
+                    slots[0].clone(),
+                    Ok(RestoredWindow::Ready(Some(
+                        "one pane needs attention".into(),
+                    ))),
+                ),
+                (
+                    slots[1].clone(),
+                    Ok(RestoredWindow::Reconnecting {
+                        device: "build-host".into(),
+                        note: Some("device refused startup".into()),
+                    }),
+                ),
+            ]),
+            ..Default::default()
+        };
+        let verified = WindowRestoreOutcomes {
+            by_slot: slots
+                .iter()
+                .map(|slot| {
+                    (
+                        slot.clone(),
+                        Err(io::Error::other("the window lost its lease")),
+                    )
+                })
+                .collect(),
+            ..Default::default()
+        };
+        let error = verified_window_restore_notes(&slots, Ok(launched), Ok(verified))
+            .unwrap_err()
+            .to_string();
+        assert!(error.contains("primary: The window lost its lease"));
+        assert!(error.contains("one pane needs attention"));
+        assert!(error.contains("device-primary: The window lost its lease"));
+        assert!(error.contains("device refused startup"));
+    }
+
+    #[test]
+    fn cutover_keeps_launch_warnings_when_global_verification_fails() {
+        let slots = ["second", "device-primary", "first"].map(str::to_owned);
+        let launched = WindowRestoreOutcomes {
+            by_slot: BTreeMap::from([
+                (
+                    "second".into(),
+                    Ok(RestoredWindow::Ready(Some(
+                        "one pane needs attention".into(),
+                    ))),
+                ),
+                (
+                    "device-primary".into(),
+                    Ok(RestoredWindow::Reconnecting {
+                        device: "build-host".into(),
+                        note: Some("device refused startup".into()),
+                    }),
+                ),
+                ("first".into(), Err(io::Error::other("no display"))),
+            ]),
+            ..WindowRestoreOutcomes::default()
+        };
+        let error = verified_window_restore_notes(
+            &slots,
+            Ok(launched),
+            Err(io::Error::new(
+                io::ErrorKind::PermissionDenied,
+                "update verification unavailable",
+            )),
+        )
+        .unwrap_err();
+        assert_eq!(error.kind(), io::ErrorKind::PermissionDenied);
+        assert_eq!(
+            error.to_string(),
+            "update verification unavailable\nfirst: No display\nsecond: One pane needs attention; the window on build-host: Device refused startup"
         );
     }
 
@@ -5801,6 +7172,27 @@ mod tests {
             notification_daemon_application(&daemon, true).unwrap(),
             crate::notifications::Application::Ceditor
         );
+        let ui = root.path().join("cagents-ui");
+        fs::write(&ui, "fixture executable").unwrap();
+        fs::set_permissions(&ui, fs::Permissions::from_mode(0o777)).unwrap();
+        assert_eq!(
+            notification_daemon_application(&daemon, true).unwrap(),
+            crate::notifications::Application::Ceditor
+        );
+        fs::set_permissions(&ui, fs::Permissions::from_mode(0o755)).unwrap();
+        assert_eq!(
+            notification_daemon_application(&daemon, false).unwrap(),
+            crate::notifications::Application::Cagents
+        );
+        let expected = if cfg!(feature = "development") {
+            crate::notifications::Application::Ceditor
+        } else {
+            crate::notifications::Application::Cagents
+        };
+        assert_eq!(
+            notification_daemon_application(&daemon, true).unwrap(),
+            expected
+        );
         let marker = root.path().join(CEDITOR_COMPANIONS_MARKER);
         fs::write(&marker, CEDITOR_COMPANIONS_CONTENT).unwrap();
         fs::set_permissions(&marker, fs::Permissions::from_mode(0o644)).unwrap();
@@ -5816,32 +7208,105 @@ mod tests {
     }
 
     #[test]
+    fn only_the_current_managed_editor_can_start_its_daemon() {
+        let root = tempfile::tempdir().unwrap();
+        let prefix = root.path();
+        fs::write(
+            prefix.join(".cagents-install-root"),
+            "cagents install root\n",
+        )
+        .unwrap();
+        let old = prefix.join("versions/old/bin");
+        let new = prefix.join("versions/new/bin");
+        let private = prefix.join("lib/ceditor/releases/build.123/bin");
+        for bin in [&old, &new, &private] {
+            fs::create_dir_all(bin).unwrap();
+            for binary in ["ceditor", "cagents", "cagentsd"] {
+                fs::write(bin.join(binary), "fixture executable").unwrap();
+            }
+        }
+        for bin in [&old, &new] {
+            fs::write(bin.join("cagents-ui"), "fixture executable").unwrap();
+        }
+        let current = prefix.join("current");
+        symlink("versions/old", &current).unwrap();
+        assert!(validate_editor_daemon_version(&old.join("ceditor")).is_ok());
+        fs::remove_file(&current).unwrap();
+        symlink("versions/new", &current).unwrap();
+
+        assert!(validate_editor_daemon_version(&new.join("ceditor")).is_ok());
+        assert!(validate_editor_daemon_version(&private.join("ceditor")).is_ok());
+        for binary in ["ceditor", "cagentsd"] {
+            let error = validate_editor_daemon_version(&old.join(binary)).unwrap_err();
+            assert!(error.to_string().contains("Reopen Ceditor"));
+        }
+    }
+
+    #[test]
     fn notification_launch_resolves_private_siblings_then_safe_installed_shells() {
         let temporary = tempfile::tempdir().unwrap();
         // Resolution answers canonical paths, which differ from the temporary
         // one where that path crosses a link, as on Darwin.
         let root = fs::canonicalize(temporary.path()).unwrap();
         let sibling = root.join("private/ceditor");
+        let daemon = sibling.with_file_name("cagentsd");
         let installed = root.join("bin/ceditor");
         fs::create_dir_all(sibling.parent().unwrap()).unwrap();
         fs::create_dir_all(installed.parent().unwrap()).unwrap();
         fs::write(&installed, "installed").unwrap();
         fs::set_permissions(&installed, fs::Permissions::from_mode(0o755)).unwrap();
         assert_eq!(
-            resolve_notification_executable(&sibling, [installed.clone()]).unwrap(),
+            resolve_notification_launch(Product::Editor, &daemon, [installed.clone()]).unwrap(),
             installed
         );
         fs::write(&sibling, "matched").unwrap();
         fs::set_permissions(&sibling, fs::Permissions::from_mode(0o755)).unwrap();
         assert_eq!(
-            resolve_notification_executable(&sibling, [installed.clone()]).unwrap(),
+            resolve_notification_launch(Product::Editor, &daemon, [installed.clone()]).unwrap(),
             sibling
         );
         fs::set_permissions(&sibling, fs::Permissions::from_mode(0o777)).unwrap();
         fs::set_permissions(&installed, fs::Permissions::from_mode(0o666)).unwrap();
         assert!(
-            resolve_notification_executable(&sibling, [installed, PathBuf::from("ceditor")])
-                .is_err()
+            resolve_notification_launch(
+                Product::Editor,
+                &daemon,
+                [installed, PathBuf::from("ceditor")],
+            )
+            .is_err()
+        );
+    }
+
+    #[test]
+    fn notification_launch_uses_managed_editor_launcher_instead_of_daemon_sibling() {
+        let root = tempfile::tempdir().unwrap();
+        let prefix = root.path();
+        fs::write(
+            prefix.join(".cagents-install-root"),
+            "cagents install root\n",
+        )
+        .unwrap();
+        let bin = prefix.join("versions/older/bin");
+        fs::create_dir_all(&bin).unwrap();
+        let launcher = prefix.join(".ceditor-launcher");
+        let daemon = bin.join("cagentsd");
+        let installed = prefix.join("ceditor-from-path");
+        for executable in ["cagents", "cagents-ui", "ceditor", "cagentsd"] {
+            fs::write(bin.join(executable), "fixture executable").unwrap();
+        }
+        for path in [bin.join("ceditor"), launcher.clone(), installed.clone()] {
+            fs::write(&path, "fixture executable").unwrap();
+            fs::set_permissions(path, fs::Permissions::from_mode(0o755)).unwrap();
+        }
+
+        assert_eq!(
+            resolve_notification_launch(Product::Editor, &daemon, [installed.clone()]).unwrap(),
+            launcher
+        );
+        fs::remove_file(&launcher).unwrap();
+        assert_eq!(
+            resolve_notification_launch(Product::Editor, &daemon, [installed.clone()]).unwrap(),
+            installed
         );
     }
 
@@ -6055,6 +7520,38 @@ mod tests {
             ));
             assert!(parse_activation_request("update-ready extra").is_err());
         }
+    }
+
+    #[cfg(all(feature = "ui", target_os = "linux"))]
+    #[test]
+    fn activation_socket_rechecks_the_window_without_blocking_focus() {
+        let runtime = tempdir().unwrap();
+        let (sender, events) = async_channel::unbounded();
+        let _listener = UiActivationListener::bind_in(runtime.path(), sender).unwrap();
+        let socket = runtime.path().join(ACTIVATION_SOCKET_FILE);
+        let mut stream = UnixStream::connect(&socket).unwrap();
+        let job = uuid::Uuid::new_v4();
+        writeln!(stream, "update-recheck {job}").unwrap();
+
+        let activation = tokio::runtime::Builder::new_current_thread()
+            .enable_time()
+            .build()
+            .unwrap()
+            .block_on(async {
+                tokio::time::timeout(Duration::from_secs(3), events.recv())
+                    .await
+                    .unwrap()
+                    .unwrap()
+            });
+        let request = activation.update.unwrap();
+        // The app's save can take time. Another invocation can still focus it.
+        assert!(activate_running_ui_in(runtime.path()).unwrap());
+        assert!(events.try_recv().unwrap().update.is_none());
+        assert_eq!(request.action, UiUpdateAction::Recheck(job));
+        request.answer_recheck(Ok(Some("one saved pane needs attention")));
+        let notes =
+            crate::control::read_ui_launch_handshake(&mut stream, Duration::from_secs(3)).unwrap();
+        assert_eq!(notes.as_deref(), Some("one saved pane needs attention"));
     }
 
     #[cfg(feature = "ui")]

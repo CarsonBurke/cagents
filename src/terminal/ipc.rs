@@ -12,8 +12,8 @@ pub(crate) mod client_session;
 use crate::{
     instance,
     model::{
-        HostSessionProof, LaunchRecipe, TerminalContinuity, TerminalId, TerminalOutputActivity,
-        TerminalSession, TranscriptMetadata,
+        CardId, HostSessionProof, LaunchRecipe, TerminalContinuity, TerminalId,
+        TerminalOutputActivity, TerminalSession, TranscriptMetadata,
     },
     terminal::{
         CellSnapshot, CellStyle, CellText, CursorShape, CursorSnapshot, KeyInput, MouseInput,
@@ -367,18 +367,115 @@ use crate::{
 ///
 /// Version 216 appends the `Repository` device operation and reply, which
 /// carry a device window's source control as JSON.
-pub const PROTOCOL_VERSION: u16 = 218;
+///
+/// Version 219 appends the Accounts discovery refresh device operation.
+///
+/// Version 220 appends the per-model ACP reasoning observations to chat snapshots.
+///
+/// Version 221 adds per-session context usage and idle compaction requests.
+///
+/// Version 222 appends tracked compaction requests and outcome replies.
+///
+/// Version 223 adds managed account removal planning, transcript transfer and archival.
+///
+/// Version 224 appends `ConversationWorktree::last_activity_unix_ms` to
+/// order conversation Work rows by local file and commit activity.
+///
+/// Version 225 adds a chat snapshot's count of history before and after its
+/// loaded window, cached or still with the provider, and appends the `Seek`
+/// chat command that moves the window to any cached item. An older CLI is sent
+/// snapshots without the count, and an older update source is read without it.
+///
+/// Version 226 adds exact Work card pins and a publication watermark for replies.
+///
+/// Version 227 appends the mobile relay test request.
+///
+/// Version 228 adds manual provider CLI installation and update requests.
+///
+/// Version 229 appends registration and snapshots of live SSH mobile bridges.
+/// A presence observer receives the existing mobile invalidation for a new topic.
+///
+/// Version 230 appends pane-close handoff, outcome and acknowledgement requests.
+/// Earlier clients retain the synchronous chat close.
+///
+/// Version 231 appends codes for daemon and account-lock contention, chat
+/// recovery holds, terminal input and source-checked close refusals, and
+/// shutdown admission.
+///
+/// Version 236 appends continuation pages for a chat inventory that exceeds
+/// one frame. Inventories that fit still answer ChatList with ChatListed.
+///
+/// Version 237 appends `side_questions` to chat capabilities,
+/// `Command::SideQuestion`, and `ChatSideAnswer`, the answer delivered to the
+/// conversation's subscribers. An older client is sent the capabilities it
+/// knows and never an answer.
+///
+/// Version 240 reports a late account-switch publication failure after the
+/// original actor stopped, and adds a request to resume or reattach that
+/// exact direct actor's conversation. Older clients receive TerminalUnavailable.
+///
+/// Version 241 lets a window writer verify a chat-to-terminal handoff while
+/// recovering an unreadable saved chat.
+///
+/// Version 242 appends device Git removal that closes sessions and removes
+/// the worktree under one daemon reservation.
+///
+/// Version 243 appends the `StageImagePart` device operation and its
+/// `ImageStaging` reply, which carry an image a device window sends from
+/// its own computer to the device in parts. A daemon before it could not
+/// decode it.
+///
+/// Version 244 appends the session listing with saved-pane placement
+/// annotations and carries a resumed chat's descriptor on a transfer edge.
+/// Retained CLIs keep their existing directory replies.
+///
+/// Version 245 distinguishes a terminal handoff refusal after closing its
+/// source when the same conversation can be resumed in chat.
+///
+/// Version 250 keeps historical terminal recipes out of routine descriptors
+/// and provides a source-scoped, read-only lineage request.
+/// Version 251 lets windows reserve IDs before saving fresh shell recipes.
+/// Version 252 lets an owner continue or close an agent against an exact interruption.
+/// Version 253 separates retained queue evidence from input a client can consume.
+/// Version 255 appends `choices_only` to a chat request's fields. An older
+/// client is sent the fields it knows and still offers a box to type in.
+/// Version 256 appends `ClientRequest::Browser` and `ServerResponse::Browser`
+/// for the browser panes agent sessions open, and the panes' owners and
+/// control as `WorkspaceModel::browser_agents` and `EditEffects::browser_agents`.
+/// An older client is sent the model without them.
+/// Version 257 lets an update stop an agent's run as its own suspension,
+/// recorded before the turn stops, keeping the prompts queued behind it.
+/// Version 258 adds plan requests, which an older client is sent as approvals.
+/// Version 259 appends `browser_agent::Request::Endpoint` and `Relay` with
+/// their replies: an agent asks for a loopback DevTools endpoint, and a window
+/// hands the daemon its browser's DevTools, so agents drive the panes they
+/// control.
+/// Version 262 says when an agent waits for its plan to be reviewed, in its
+/// activity and in notifications. An older client is told it waits for
+/// permission.
+/// Version 263 appends to a pull request when and as whom GitHub was read. An
+/// older client is sent it without.
+/// Version 264 lets a client pass the graphical session's variables
+/// (`instance::GRAPHICAL_SESSION_VARIABLES`) to the native agents it starts,
+/// which an older daemon refuses as unrelated to the agent. The messages are
+/// unchanged, so an older client is served as before.
+/// Version 265 appends the terminal Close proof and retained-close device
+/// operations and a spawn bound to the shared terminal pane being retried.
+pub const PROTOCOL_VERSION: u16 = 265;
+/// The first protocol whose daemon takes `Operation::SuspendForUpdate`. An
+/// update from an older source stops agent runs as an interrupt does.
+pub const UPDATE_SUSPENSION_PROTOCOL: u16 = 257;
+pub const TERMINAL_LINEAGE_PROTOCOL: u16 = 250;
+pub const TERMINAL_ID_BATCH_SIZE: usize = 8;
 /// The refusal of a retired channel-work request or workspace edit.
 pub const RETIRED_CHANNEL_WORK: &str =
     "Channel work was removed; the Work board (`cagents work`) tracks pull requests";
-/// The retryable refusal of an exclusive request the daemon could not admit
-/// before its deadline. It admitted nothing, so the same request may be sent
-/// again. Clients recognise it by this exact sentence
-/// (`ControlError::is_daemon_busy`), and the update retries a busy source's
-/// preparation only when it matches; rewording it here or in a daemon still in
-/// service turns that retry off for every client that compares against the
-/// other wording.
+/// The message for daemon contention before request admission.
 pub const DAEMON_BUSY: &str = "The daemon is finishing another operation. Wait for it and retry.";
+/// An inventory reader must drop every collected page and start again.
+pub const TERMINAL_INVENTORY_CHANGED: &str =
+    "The terminal inventory changed while it was being read; start the listing again";
+
 /// A correlated refusal issued before source-checked cleanup has any effect.
 pub const TERMINAL_CLOSE_SOURCE_CONFLICT: &str =
     "The terminal changed or still owns work; nothing was closed";
@@ -389,20 +486,29 @@ pub const TERMINAL_CLOSE_SOURCE_ABSENT: &str =
 /// peers, and live updates refuse its daemons as sources (they are not in
 /// `update::source::RELEASED_SOURCES`), so an install still on it needs a
 /// cold installation. Its CLI, which chats carried across an update keep
-/// running, is served as an [`OlderClient`]: the one wire difference, the
+/// running, is served by the daemon: the one wire difference, the
 /// device account `Restore` operation this release appended, is a request
 /// that CLI cannot send.
 pub const CANDIDATE_LINE_PROTOCOL: u16 = 128;
 
-mod older_clients;
-pub use older_clients::{
-    ANTIGRAVITY_AND_MUSE, CHANNEL_CHECKOUT, DRAFT_MODEL_IN_LAUNCH, ENDED_TOOL_STATUS,
-    NOT_RESUMED_NOTICES, PATCH_LINE_ORIGIN, PLAN_AND_RESET_READINGS, PROJECT_ORDER, QUEUE_HOLDS,
-    SEND_QUEUED_NOW, USAGE_COMPACT_LIMIT, WAIT_KINDS, WAITING_TOOL_STATUS, WithoutTrailing,
-    before_project_order, before_queue_holds, before_send_queued_now, decoding_before,
-    decoding_from, encoding_before, encoding_for,
+mod failure;
+pub use failure::{Admission, FailureClass, RetryAdvice};
+mod peer_encoding;
+pub use peer_encoding::{
+    ACP_REASONING_OBSERVATIONS, ANTIGRAVITY_AND_MUSE, BROWSER_AGENTS, CHANNEL_CHECKOUT,
+    CHOICES_ONLY, CONVERSATION_TAKING, DRAFT_MODEL_IN_LAUNCH, ENDED_TOOL_STATUS, HISTORY_EXTENTS,
+    NOT_RESUMED_NOTICES, PATCH_LINE_ORIGIN, PLAN_AND_RESET_READINGS, PLAN_REQUESTS, PLAN_WAITS,
+    PROJECT_ORDER, PULL_REQUEST_READS, QUEUE_HOLDS, RESUMED_PANE_MOVES, SEND_QUEUED_NOW,
+    SIDE_QUESTIONS, USAGE_COMPACT_LIMIT, WAIT_KINDS, WAITING_TOOL_STATUS, WithoutTrailing,
+    before_acp_reasoning_observations, before_browser_agents, before_choices_only,
+    before_conversation_taking, before_history_extents, before_project_order,
+    before_pull_request_reads, before_queue_holds, before_resumed_pane_moves,
+    before_send_queued_now, before_side_questions, decoding_before, decoding_from, encoding_before,
+    encoding_for,
 };
-pub use older_clients::{OlderClient, is_cli_peer, older_client};
+#[cfg(any(test, feature = "test-support"))]
+#[doc(hidden)]
+pub mod wire_contract;
 
 /// Postcard encodes an 80x24 grid in roughly 20 KiB and a typical single-row
 /// delta in a few hundred bytes, but a full repaint of a very large grid after
@@ -412,6 +518,9 @@ pub const MAX_FRAME_BYTES: usize = 8 * 1024 * 1024;
 /// helper and direct providers each bound their receipts. Reserve headroom
 /// above the largest admitted direct provider queue (64 MiB).
 pub const MAX_EXITED_QUEUE_BYTES: usize = 72 * 1024 * 1024;
+/// First daemon protocol exposing a completed chat's exact pending input.
+pub const EXITED_QUEUE_PROTOCOL: u16 = 210;
+pub const RETIRED_QUEUE_ATTESTATION_PROTOCOL: u16 = 253;
 pub const EXITED_QUEUE_PAGE_BYTES: usize = 2 * 1024 * 1024;
 /// Client requests carry at most a one-MiB byte vector plus small scalars.
 pub const MAX_CLIENT_FRAME_BYTES: usize = 2 * 1024 * 1024;
@@ -427,6 +536,10 @@ pub const LIST_PAGE_BYTES: usize = 1024 * 1024;
 /// The first protocol that lists terminals in pages. A client speaking an
 /// earlier source's protocol during an update lists with `List`.
 pub const LIST_PAGES_PROTOCOL: u16 = 190;
+/// The first protocol that can continue a chat inventory beyond one frame.
+pub const CHAT_INVENTORY_PAGES_PROTOCOL: u16 = 236;
+/// Bound the complete inventory independently of the page and connection limits.
+pub const MAX_CHAT_INVENTORY_BYTES: usize = 72 * 1024 * 1024;
 /// Maximum scalar values retained in a descriptor's observed terminal title.
 pub const MAX_TERMINAL_TITLE_CHARACTERS: usize = 256;
 /// Production full and browserless builds retain the runtime namespace; a
@@ -613,7 +726,7 @@ pub enum ClientRequest {
         terminal_id: TerminalId,
         allow_active: bool,
     },
-    /// Retires only an already completed result with the exact saved recipe.
+    /// Retires an ended result once its cleanup is confirmed, with the exact saved recipe.
     /// This grants no authority to stop a live replacement.
     ReleaseCompletedTerminal {
         session: TerminalSession,
@@ -851,9 +964,9 @@ pub enum ClientRequest {
         session: crate::chat::Session,
         execution_environment: ChatExecutionEnvironment,
     },
-    /// The terminal inventory in identity order, starting after `after`. A
-    /// terminal present for the whole listing appears exactly once; one
-    /// spawned or closed meanwhile may or may not.
+    /// Start the terminal inventory with no cursor, then continue in identity
+    /// order from the last row. The daemon refuses a continuation if terminal
+    /// ownership changed after the first page.
     ListPage {
         after: Option<TerminalId>,
     },
@@ -939,12 +1052,12 @@ pub enum ClientRequest {
         receipt: uuid::Uuid,
         offset: u32,
     },
-    /// Read a completed native actor's exact queue without reopening it.
+    /// Read exact unconsumed input from a completed native actor.
     ChatReadExitedQueue {
         source: crate::chat::Session,
         execution: Option<uuid::Uuid>,
     },
-    /// Release an exact queue after its recipient durably saved the input.
+    /// Release exact consumable input after its recipient durably saved it.
     ChatCommitExitedQueue {
         source: crate::chat::Session,
         queue_ids: Vec<String>,
@@ -954,15 +1067,87 @@ pub enum ClientRequest {
     /// figure a window shows moves. The device is read only while some
     /// connection watches.
     WatchDeviceStats,
+    /// Ask the daemon mobile relay worker for a test notification.
+    SendTestMobileNotification,
+    /// Check and, if eligible, update the selected provider CLI on the daemon's computer.
+    ProviderUpdate {
+        provider: crate::agent::Provider,
+    },
+    /// Provision a daemon-managed installation of the selected provider CLI.
+    ProviderManage {
+        provider: crate::agent::Provider,
+    },
+    /// Count this SSH mobile bridge until its control connection closes.
+    RegisterMobileBridge(MobileBridgeEndpoints),
+    /// Read local bridge presence, including the endpoints for an open popover.
+    ReadMobileBridges {
+        include_endpoints: bool,
+    },
+    /// Hand a closed pane's exact conversation to the daemon. Accepted means
+    /// the daemon owns the stop, which can still be refused.
+    BeginChatClose {
+        receipt: uuid::Uuid,
+        session: crate::chat::Session,
+    },
+    ReadChatClose {
+        receipt: uuid::Uuid,
+    },
+    AcknowledgeChatClose {
+        receipt: uuid::Uuid,
+    },
+    /// Continue the oversized inventory begun by ChatList.
+    ChatListPage {
+        receipt: uuid::Uuid,
+        offset: u32,
+    },
+    ChatResumeDirect {
+        source: crate::chat::Session,
+        execution_environment: ChatExecutionEnvironment,
+    },
+    /// Verify a retained handoff without attaching, acknowledging or starting work.
+    VerifyChatTerminalHandoff {
+        card: CardId,
+        source: TerminalId,
+        terminal: TerminalSession,
+    },
+    ReadTerminalLineage {
+        /// The lineage token from the current inventory row.
+        lineage: uuid::Uuid,
+        source: Box<TerminalSession>,
+    },
+    /// Preallocate a batch of durable IDs for fresh window shells.
+    ReserveTerminalIds,
+    /// Read immutable evidence from an exact retired actor for recovery.
+    ChatReadRetiredQueueAttestation {
+        source: crate::chat::Session,
+    },
+    /// Opens, lists, closes or hands over a browser pane an agent session
+    /// opened: see [`crate::browser_agent`]. Answered with
+    /// [`ServerResponse::Browser`].
+    Browser(crate::browser_agent::Request),
+    /// Start a replacement only while this exact source still owns its pane.
+    SpawnTerminalRetry {
+        capture: Box<crate::workspace_model::views::CapturedTerminalSource>,
+        session: TerminalSession,
+        options: TerminalSpawnOptions,
+    },
 }
 
-/// Read-only invalidations for the SSH bridge. They do not confer window
+/// Read-only invalidations for the SSH bridge and the desktop's phone control. They do not confer window
 /// presence, assign notification destinations or make a surface visible.
 #[derive(Clone, Copy, Debug, Eq, PartialEq, Ord, PartialOrd, Serialize, Deserialize)]
 pub enum MobileWatch {
     Sessions,
     Notifications,
     Conversation(TerminalId),
+    BridgePresence,
+}
+
+/// The two SSH addresses used to describe a connected phone's route.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct MobileBridgeEndpoints {
+    pub from: std::net::IpAddr,
+    pub to: std::net::IpAddr,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -1072,12 +1257,26 @@ pub enum TerminalScroll {
     Row(u64),
 }
 
-#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[derive(Clone, Debug, PartialEq, Deserialize)]
 pub struct ServerEnvelope {
     pub version: u16,
     pub request_id: Option<u64>,
     pub proof: HostSessionProof,
     pub message: ServerMessage,
+}
+
+/// Encoded as its [`ServerEnvelopeRef`] is, so an envelope in an older
+/// client's version encodes its message as that client decodes it.
+impl Serialize for ServerEnvelope {
+    fn serialize<S: serde::Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+        ServerEnvelopeRef {
+            version: self.version,
+            request_id: self.request_id,
+            proof: &self.proof,
+            message: &self.message,
+        }
+        .serialize(serializer)
+    }
 }
 
 /// A host reply whose transcript may already be encoded by a retained helper.
@@ -1130,7 +1329,7 @@ pub struct ServerEnvelopeRef<'envelope> {
 impl Serialize for ServerEnvelopeRef<'_> {
     fn serialize<S: serde::Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
         use serde::ser::SerializeStruct;
-        older_clients::encoding_for(self.version, || {
+        peer_encoding::encoding_for(self.version, || {
             let mut envelope = serializer.serialize_struct("ServerEnvelopeRef", 4)?;
             envelope.serialize_field("version", &self.version)?;
             envelope.serialize_field("request_id", &self.request_id)?;
@@ -1298,6 +1497,13 @@ pub enum ServerMessage {
     DeviceStats {
         revision: u64,
         stats: crate::device_stats::DeviceStats,
+    },
+    /// The answer to a side question asked of a native chat, delivered to
+    /// every subscriber whatever its visibility. Only the surface that asked
+    /// knows the question's ID; the others ignore it. Nothing keeps it.
+    ChatSideAnswer {
+        chat_id: TerminalId,
+        answer: crate::chat::SideAnswer,
     },
 }
 
@@ -1497,6 +1703,80 @@ pub enum ServerResponse {
         revision: u64,
         stats: Option<crate::device_stats::DeviceStats>,
     },
+    /// The current count and the endpoints, if requested.
+    MobileBridges {
+        count: usize,
+        endpoints: Vec<MobileBridgeEndpoints>,
+    },
+    ChatCloseOutcome(ChatCloseOutcome),
+    ChatListedPage(ChatInventoryPage),
+    TerminalLineage(TerminalLineageEvidence),
+    TerminalIdsReserved(Vec<TerminalId>),
+    Browser(crate::browser_agent::Reply),
+}
+
+/// Part of the immutable inventory captured by the first ChatList request.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ChatInventoryPage {
+    pub receipt: uuid::Uuid,
+    pub offset: u32,
+    pub sessions: Vec<crate::chat::Session>,
+    pub complete: bool,
+}
+
+impl ChatInventoryPage {
+    /// Collect the snapshot over the same authenticated connection. Offsets
+    /// preserve the original list's order, including any ambiguous identities
+    /// its consumers need to detect.
+    pub fn collect<E>(
+        mut request: impl FnMut(ClientRequest) -> Result<ServerResponse, E>,
+        invalid: impl Fn(&'static str) -> E,
+    ) -> Result<Vec<crate::chat::Session>, E> {
+        let mut page = match request(ClientRequest::ChatList)? {
+            ServerResponse::ChatListed { sessions } => return Ok(sessions),
+            ServerResponse::ChatListedPage(page) => page,
+            _ => return Err(invalid("The daemon did not return a chat inventory")),
+        };
+        let receipt = page.receipt;
+        let mut sessions = Vec::new();
+        let mut encoded_bytes = 0;
+        loop {
+            if receipt.is_nil()
+                || page.receipt != receipt
+                || page.offset as usize != sessions.len()
+                || (page.sessions.is_empty() && !page.complete)
+            {
+                return Err(invalid(
+                    "The daemon returned an invalid chat inventory page",
+                ));
+            }
+            for session in &page.sessions {
+                encoded_bytes += postcard::experimental::serialized_size(session)
+                    .map_err(|_| invalid("Could not measure the chat inventory page"))?;
+            }
+            if encoded_bytes > MAX_CHAT_INVENTORY_BYTES {
+                return Err(invalid("The chat inventory exceeds the listing size limit"));
+            }
+            sessions.extend(page.sessions);
+            if page.complete {
+                return Ok(sessions);
+            }
+            page = match request(ClientRequest::ChatListPage {
+                receipt,
+                offset: sessions.len() as u32,
+            })? {
+                ServerResponse::ChatListedPage(page) => page,
+                _ => return Err(invalid("The daemon did not continue the chat inventory")),
+            };
+        }
+    }
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub enum ChatCloseOutcome {
+    Missing,
+    Pending,
+    Finished(Result<(), String>),
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -1743,16 +2023,27 @@ impl Serialize for ProtocolError {
         // the diagnostic and retryability without sending a new enum variant.
         let code = match self.code {
             ProtocolErrorCode::StoreBusy
-                if older_clients::encoding_before(older_clients::STORE_BUSY_ERROR) =>
+                if peer_encoding::encoding_before(peer_encoding::STORE_BUSY_ERROR) =>
             {
                 ProtocolErrorCode::Internal
             }
             // Which refusal it was is in the message; what an older client
             // loses is only the proof that nothing changed.
             ProtocolErrorCode::NotAdmitted
-                if older_clients::encoding_before(older_clients::NOT_ADMITTED_ERROR) =>
+                if peer_encoding::encoding_before(peer_encoding::NOT_ADMITTED_ERROR) =>
             {
                 ProtocolErrorCode::InvalidRequest
+            }
+            code if peer_encoding::encoding_before(failure::TYPED_REFUSALS) => code.legacy_code(),
+            code @ ProtocolErrorCode::AccountSwitchSourceClosed
+                if peer_encoding::encoding_before(failure::ACCOUNT_SWITCH_SOURCE_CLOSED) =>
+            {
+                code.legacy_code()
+            }
+            code @ ProtocolErrorCode::TerminalHandoffSourceClosed
+                if peer_encoding::encoding_before(failure::TERMINAL_HANDOFF_SOURCE_CLOSED) =>
+            {
+                code.legacy_code()
             }
             code => code,
         };
@@ -1783,18 +2074,18 @@ impl ProtocolError {
         }
     }
 
-    /// Whether this is the daemon's [`DAEMON_BUSY`] refusal of an exclusive
-    /// request it could not admit before its deadline. Nothing was admitted,
-    /// so the same request may be sent again once the other operation ends.
-    pub fn is_daemon_busy(&self) -> bool {
-        is_daemon_busy(&self.message, self.retryable)
+    pub fn failure_class(&self) -> FailureClass {
+        FailureClass::new(self.code, self.retryable)
     }
-}
 
-/// The one recognition of [`DAEMON_BUSY`] for every client type that carries
-/// a daemon refusal's sentence and retryability.
-pub(crate) fn is_daemon_busy(message: &str, retryable: bool) -> bool {
-    retryable && message == DAEMON_BUSY
+    /// The exclusive request timed out before admission and can be sent again.
+    pub fn is_daemon_busy(&self) -> bool {
+        self.failure_class().is_daemon_busy()
+    }
+
+    pub fn daemon_busy() -> Self {
+        Self::new(ProtocolErrorCode::DaemonBusy, DAEMON_BUSY, true)
+    }
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -1818,11 +2109,29 @@ pub enum ProtocolErrorCode {
     /// The request was refused before it changed anything, for the reason
     /// its message gives. Only an automatic account switch is refused this
     /// way, so the conversation it would have moved is still where it was.
-    /// Postcard encodes the variant's position, so it stays last.
+    /// Postcard encodes variant positions, so append new codes below.
     NotAdmitted,
+    DaemonBusy,
+    AccountRegistryBusy,
+    AccountLifecycleBusy,
+    StartupRecoveryHeld,
+    UpdateRestartStopped,
+    UnprovenChatOwner,
+    TerminalInputWorkerClosed,
+    TerminalOutputCompleted,
+    TerminalCloseSourceConflict,
+    TerminalCloseSourceAbsent,
+    DaemonShutdownCommitted,
+    /// A switch stopped its original actor, then failed to publish history
+    /// before starting the alternate account.
+    AccountSwitchSourceClosed,
+    /// Terminal handoff proved the chat stopped and left it available for
+    /// explicit exact resume.
+    TerminalHandoffSourceClosed,
 }
 
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[serde(remote = "Self")]
 pub struct TerminalDescriptor {
     /// The process survived an unplanned daemon loss, but its old screen did not.
     #[serde(default)]
@@ -1839,7 +2148,8 @@ pub struct TerminalDescriptor {
     pub activity: Option<TerminalOutputActivity>,
     #[serde(serialize_with = "crate::agent::absent_where_unknown")]
     pub agent_activity: Option<crate::agent::Activity>,
-    /// Authenticated former daemon identities retained by durable upgrade restore.
+    /// Historical evidence from an older peer, local recovery, or a scoped
+    /// proof read. Routine inventory from a matched daemon leaves it empty.
     #[serde(default)]
     pub upgrade_sources: Vec<TerminalSession>,
     #[serde(default)]
@@ -1848,6 +2158,118 @@ pub struct TerminalDescriptor {
     /// This display metadata never authorizes process/session recovery.
     #[serde(default)]
     pub title: Option<String>,
+    #[serde(default, skip_serializing_if = "before_terminal_lineage")]
+    pub lineage: Option<TerminalLineage>,
+}
+
+fn before_terminal_lineage(_: &Option<TerminalLineage>) -> bool {
+    encoding_before(TERMINAL_LINEAGE_PROTOCOL)
+}
+
+impl Serialize for TerminalDescriptor {
+    fn serialize<S: serde::Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+        Self::serialize(self, serializer)
+    }
+}
+
+impl<'de> Deserialize<'de> for TerminalDescriptor {
+    fn deserialize<D: serde::Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        if decoding_before(TERMINAL_LINEAGE_PROTOCOL) {
+            return Self::deserialize(WithoutTrailing::new(deserializer, 1));
+        }
+        Self::deserialize(deserializer)
+    }
+}
+
+/// Changes whenever the host publishes a different lineage for this allocation.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct TerminalLineage {
+    pub token: uuid::Uuid,
+    pub relaunched: bool,
+    /// Binds durable recovery witnesses to the exact history this token names.
+    pub digest: [u8; 32],
+}
+
+impl TerminalLineage {
+    pub fn from_history(
+        token: uuid::Uuid,
+        sources: &[TerminalSession],
+        relaunches: &[UpgradeRelaunch],
+    ) -> Result<Self, postcard::Error> {
+        use sha2::{Digest, Sha256};
+        let digest = encoding_for(TERMINAL_LINEAGE_PROTOCOL, || {
+            postcard::to_io(&(sources, relaunches), Sha256::new())
+        })?
+        .finalize();
+        Ok(Self {
+            token,
+            relaunched: !relaunches.is_empty(),
+            digest: digest.into(),
+        })
+    }
+}
+
+/// The closest matching issued source and its accepted current launch, if any.
+/// The authenticated request identifies one source and one current allocation.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct TerminalLineageEvidence {
+    pub source: Option<TerminalSession>,
+    pub relaunch: Option<UpgradeRelaunch>,
+}
+
+impl TerminalLineageEvidence {
+    /// These checks grow weaker from exact evidence to saved-pane recovery,
+    /// which relies on launch identity and complete prior ownership.
+    pub fn source_match(query: &TerminalSession, issued: &TerminalSession) -> Option<u8> {
+        let proof = query.continuity.live_proof()?;
+        if query.id != issued.id
+            || !issued.continuity.can_resume_live(&proof)
+            || query.launch != issued.launch
+        {
+            return None;
+        }
+        if query == issued {
+            return Some(4);
+        }
+        if query.owned_codex_listener != issued.owned_codex_listener
+            || query.recovery_origin != issued.recovery_origin
+            || query.predecessor != issued.predecessor
+        {
+            return Some(0);
+        }
+        if query.transcript_path != issued.transcript_path {
+            return Some(1);
+        }
+        if query.resume_hint != issued.resume_hint {
+            return Some(2);
+        }
+        Some(3)
+    }
+
+    pub fn apply(self, inventory: &mut TerminalDescriptor, source: &TerminalSession) -> bool {
+        if self
+            .source
+            .as_ref()
+            .is_some_and(|issued| Self::source_match(source, issued).is_none())
+            || self.relaunch.as_ref().is_some_and(|accepted| {
+                Self::source_match(source, &accepted.source).is_none()
+                    || accepted.recipe != inventory.session.launch
+            })
+        {
+            return false;
+        }
+        if let Some(issued) = self.source
+            && !inventory.upgrade_sources.contains(&issued)
+        {
+            inventory.upgrade_sources.push(issued);
+        }
+        if let Some(accepted) = self.relaunch
+            && !inventory.upgrade_relaunches.contains(&accepted)
+        {
+            inventory.upgrade_relaunches.push(accepted);
+        }
+        true
+    }
 }
 
 /// Explicitly accepted resume-picker or fresh agent launches, bound to the
@@ -1859,6 +2281,37 @@ pub struct UpgradeRelaunch {
 }
 
 impl TerminalDescriptor {
+    /// A current row by itself carries no historical source authority.
+    pub fn read_lineage<E>(
+        inventory: &mut [Self],
+        sources: impl IntoIterator<Item = impl std::borrow::Borrow<TerminalSession>>,
+        mut request: impl FnMut(ClientRequest) -> Result<ServerResponse, E>,
+        invalid: impl Fn() -> E,
+    ) -> Result<(), E> {
+        let mut rows: std::collections::BTreeMap<_, _> = inventory
+            .iter_mut()
+            .filter(|row| row.lineage.is_some())
+            .map(|row| (row.session.id, row))
+            .collect();
+        for source in sources {
+            let source = source.borrow();
+            let Some(current) = rows.get_mut(&source.id) else {
+                continue;
+            };
+            let response = request(ClientRequest::ReadTerminalLineage {
+                lineage: current.lineage.expect("rows with lineage").token,
+                source: Box::new(source.clone()),
+            })?;
+            let ServerResponse::TerminalLineage(evidence) = response else {
+                return Err(invalid());
+            };
+            if !evidence.apply(current, source) {
+                return Err(invalid());
+            }
+        }
+        Ok(())
+    }
+
     pub fn relaunchable(
         terminal_id: TerminalId,
         recipe: LaunchRecipe,
@@ -1888,6 +2341,7 @@ impl TerminalDescriptor {
             agent_activity: None,
             upgrade_sources: Vec::new(),
             upgrade_relaunches: Vec::new(),
+            lineage: None,
             title: None,
         }
     }
@@ -2429,6 +2883,11 @@ impl From<TerminalEvent> for WireTerminalEvent {
                 signal,
                 intentional,
             },
+            #[cfg(feature = "host")]
+            TerminalEvent::CompletedWithoutStatus => Self::Error {
+                operation: "wait for child".into(),
+                message: "the terminal's holder ended before it reported the exit status".into(),
+            },
             TerminalEvent::ResumeHintChanged(hint) => Self::ResumeHintChanged { hint },
             TerminalEvent::AgentActivityChanged(activity) => {
                 Self::AgentActivityChanged { activity }
@@ -2763,6 +3222,22 @@ impl FrameCodec {
         tracing::trace!(target: "cagents::memory", process_id = std::process::id(), owner = "ipc", codec = self.memory_id, read_capacity = self.read_buffer.capacity(), write_capacity = self.write_buffer.capacity());
         Ok(())
     }
+
+    /// Writes a frame prepared by a daemon publication writer.
+    #[cfg(feature = "host")]
+    pub fn write_preframed(
+        &mut self,
+        writer: &mut impl Write,
+        frame: &EncodedFrame,
+    ) -> Result<(), FrameError> {
+        let length = frame.0.len() - LENGTH_PREFIX_BYTES;
+        validate_frame_length(length, self.maximum)?;
+        writer.write_all(&frame.0)?;
+        writer.flush()?;
+        recycle_frame_buffer(&mut self.write_buffer, length, &mut self.small_writes);
+        tracing::trace!(target: "cagents::memory", process_id = std::process::id(), owner = "ipc", codec = self.memory_id, read_capacity = self.read_buffer.capacity(), write_capacity = self.write_buffer.capacity());
+        Ok(())
+    }
 }
 
 impl Drop for FrameCodec {
@@ -2773,6 +3248,27 @@ impl Drop for FrameCodec {
 }
 
 const LENGTH_PREFIX_BYTES: usize = 4;
+
+/// An immutable postcard frame, including its validated length prefix.
+#[cfg(feature = "host")]
+#[derive(Debug)]
+pub struct EncodedFrame(Vec<u8>);
+
+#[cfg(feature = "host")]
+impl EncodedFrame {
+    pub fn new(value: &impl Serialize) -> Result<Self, FrameError> {
+        let started =
+            tracing::enabled!(target: "cagents::terminal_pipeline", tracing::Level::TRACE)
+                .then(std::time::Instant::now);
+        let mut bytes = Vec::new();
+        let length = encode_frame(&mut bytes, MAX_FRAME_BYTES, value)?;
+        bytes[..LENGTH_PREFIX_BYTES].copy_from_slice(&(length as u32).to_be_bytes());
+        if let Some(started) = started {
+            tracing::trace!(target: "cagents::terminal_pipeline", stage = "ipc_encode", elapsed_ns = started.elapsed().as_nanos() as u64, bytes = length);
+        }
+        Ok(Self(bytes))
+    }
+}
 
 pub fn read_frame<T: DeserializeOwned>(reader: &mut impl Read) -> Result<Option<T>, FrameError> {
     read_frame_with_limit(reader, MAX_FRAME_BYTES)
@@ -2985,35 +3481,6 @@ mod tests {
         // One out of order or repeating within itself.
         assert!(!page_follows(None, &page(&[2, 1]), true));
         assert!(!page_follows(None, &page(&[1, 1]), true));
-    }
-
-    #[test]
-    fn active_model_sidechannel_round_trips_without_changing_snapshot_encoding() {
-        let model = crate::chat::ActiveModel {
-            id: "claude-opus-5-5".into(),
-            label: "Opus 5.5".into(),
-            reasoning: Some("high".into()),
-            default_reasoning: None,
-            aliases: vec!["opusplan".into()],
-        };
-        let mut snapshot = crate::chat::Snapshot::default();
-        let before = postcard::to_allocvec(&snapshot).unwrap();
-        snapshot.active_model = Some(model.clone());
-        snapshot.active_model_revision = 3;
-        assert_eq!(postcard::to_allocvec(&snapshot).unwrap(), before);
-        let message = ServerMessage::ChatActiveModel {
-            chat_id: TerminalId::new(),
-            revision: 3,
-            model: Some(model),
-        };
-        let encoded = postcard::to_allocvec(&message).unwrap();
-        let decoded: ServerMessage = postcard::from_bytes(&encoded).unwrap();
-        assert_eq!(decoded, message);
-        assert!(
-            !older_client(CANDIDATE_LINE_PROTOCOL)
-                .unwrap()
-                .admits_message(&message)
-        );
     }
 
     #[test]
@@ -3368,7 +3835,8 @@ mod tests {
 
     /// The daemon's writer serializes `ServerEnvelopeRef`, but every peer
     /// decodes `ServerEnvelope`. A field reorder or type change on either side
-    /// would silently mis-decode, so pin the encoding rather than the shape.
+    /// would silently mis-decode, so pin that what one encodes the other
+    /// decodes, rather than the shape.
     #[test]
     fn borrowed_envelope_encodes_identically() {
         let envelope = ServerEnvelope {
@@ -3394,6 +3862,8 @@ mod tests {
         )
         .unwrap();
         assert_eq!(owned, borrowed);
+        let decoded: ServerEnvelope = read_frame(&mut borrowed.as_slice()).unwrap().unwrap();
+        assert_eq!(decoded, envelope);
     }
 
     #[test]

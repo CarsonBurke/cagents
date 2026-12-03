@@ -294,7 +294,7 @@ impl CodeBlock {
 
     /// The most bytes of a block drawn as one paragraph; a longer one is drawn
     /// a row per line.
-    pub(super) const PARAGRAPH: usize = 2048;
+    pub(super) const PARAGRAPH: usize = prose_document::INLINE_CODE_BYTES;
 
     /// A block that will not change.
     pub(super) fn new(
@@ -583,7 +583,7 @@ pub(super) fn items_for_test(
 #[cfg(test)]
 fn renderer_for_test(cached: &CachedItem, items: &[markdown::Item], target: Target) -> Renderer {
     Renderer {
-        document: prose_document::Document::from_items(items),
+        document: prose_document::Document::from_items(items, preparation::retire_document),
         root_path: 1,
         target,
         blocks: palette(cached, cosmic::theme::is_dark()),
@@ -1054,8 +1054,9 @@ impl Renderer {
             })
             .flatten()
             .cloned();
-        let text = code_text(
+        let text = code_text_with_lines(
             source.clone(),
+            self.document.code_lines(&self.path[self.root_path..]),
             highlight,
             settings.code_size,
             CodeBlock::FONT,
@@ -1187,6 +1188,32 @@ pub(super) fn code_text(
     flow_cache: Option<flow_layout::Cache>,
     reader_source: Option<reader_source::Source>,
 ) -> Element<'static, Message> {
+    code_text_with_lines(
+        text,
+        None,
+        highlight,
+        size,
+        font,
+        target,
+        find,
+        logical,
+        flow_cache,
+        reader_source,
+    )
+}
+
+fn code_text_with_lines(
+    text: Arc<str>,
+    lines: Option<virtualized::LineRanges>,
+    highlight: Option<Highlight>,
+    size: iced::Pixels,
+    font: iced::Font,
+    target: Target,
+    find: Option<&str>,
+    logical: Option<selectable_prose::Logical>,
+    flow_cache: Option<flow_layout::Cache>,
+    reader_source: Option<reader_source::Source>,
+) -> Element<'static, Message> {
     if text.len() <= CodeBlock::PARAGRAPH {
         let spans = highlight
             .map(|highlight| highlight.all(&text))
@@ -1195,88 +1222,60 @@ pub(super) fn code_text(
         return leaf_text(spans, size, font, target, find, logical);
     }
     let find = find.map(|_| find_navigation::render_revision(target));
-    let mut ranges = Vec::new();
-    let mut start = 0;
-    for line in text.split_inclusive('\n') {
-        ranges.push(start..start + line.len());
-        start += line.len();
-    }
-    let rows = ranges
-        .into_iter()
-        .map(|range| {
-            let line_height = iced::widget::text::LineHeight::default()
-                .to_absolute(size)
-                .0;
-            use std::hash::{Hash, Hasher};
-            let mut key = crate::fingerprint::hasher();
-            (
-                logical.as_ref().map(|logical| logical.identity),
-                range.start,
-            )
-                .hash(&mut key);
-            let key = key.finish();
-            let mut revision = crate::fingerprint::hasher();
-            (
-                Arc::as_ptr(&text) as *const u8 as usize,
-                &range,
-                &find,
-                font,
-                size.0.to_bits(),
-            )
-                .hash(&mut revision);
-            let revision = revision.finish();
-            let text = text.clone();
-            let highlight = highlight.clone();
-            let flow_cache = flow_cache.clone();
-            let reader_source = reader_source.clone();
-            let descriptor = logical.as_ref().map(|logical| virtualized::LogicalRange {
-                identity: logical.identity,
-                bytes: logical.start + range.start..logical.start + range.end,
-                chunk: false,
-            });
+    let ranges = lines.unwrap_or_else(|| virtualized::LineRanges::new(&text));
+    let line_height = iced::widget::text::LineHeight::default()
+        .to_absolute(size)
+        .0;
+    use std::hash::{Hash, Hasher};
+    let mut revision = crate::fingerprint::hasher();
+    (
+        Arc::as_ptr(&text) as *const u8 as usize,
+        &find,
+        font,
+        size.0.to_bits(),
+    )
+        .hash(&mut revision);
+    let line_source = logical
+        .as_ref()
+        .map(|logical| (logical.identity, logical.start));
+    virtualized::lines(
+        ranges,
+        revision.finish(),
+        line_height,
+        line_source,
+        move |range| {
             let logical = logical.clone().map(|mut logical| {
                 logical.start += range.start;
                 logical
             });
-            let mut row = virtualized::Row::new(key, revision, line_height, None, move || {
-                // Keep the real LF/CRLF ending in this physical row.
-                // Rich native shaping gives it no extra visual paragraph;
-                // retaining the bytes also makes source-end carets exact.
-                let display = range.clone();
-                if matches!(&text[display.clone()], "\n" | "\r\n") {
-                    // Empty physical lines still own a logical caret position,
-                    // including the final newline. A Space cannot participate
-                    // in pointer selection or copy across that source boundary.
-                    return cosmic::widget::container(leaf_text(
-                        vec![Span::new(text[display.clone()].to_owned())].into(),
-                        size,
-                        font,
-                        target,
-                        find.map(|_| ""),
-                        logical.clone(),
-                    ))
-                    .height(line_height)
-                    .into();
-                }
-                code_line(
-                    text.clone(),
-                    highlight.clone(),
-                    display,
+            // Keep the real LF/CRLF bytes even for blank physical lines.
+            // A spacer cannot represent their caret or selection endpoints.
+            if matches!(&text[range.clone()], "\n" | "\r\n") {
+                return cosmic::widget::container(leaf_text(
+                    vec![Span::new(text[range].to_owned())].into(),
                     size,
                     font,
                     target,
-                    find,
-                    logical.clone(),
-                    flow_cache.clone(),
-                    reader_source.clone(),
-                )
-            });
-            row.anchor = true;
-            row.logical = descriptor;
-            row
-        })
-        .collect();
-    virtualized::column(rows, Default::default())
+                    find.map(|_| ""),
+                    logical,
+                ))
+                .height(line_height)
+                .into();
+            }
+            code_line(
+                text.clone(),
+                highlight.clone(),
+                range,
+                size,
+                font,
+                target,
+                find,
+                logical,
+                flow_cache.clone(),
+                reader_source.clone(),
+            )
+        },
+    )
 }
 
 fn code_line(
@@ -2504,7 +2503,7 @@ mod tests {
         );
         let canonical = text.spans(settings.style)[0].link.as_ref().unwrap().clone();
         assert_eq!(canonical.as_ref(), expected);
-        let document = prose_document::Document::new(data);
+        let document = prose_document::Document::new(data, preparation::retire_document);
         let markdown::Item::Paragraph(snapshot) = &document.items()[0] else {
             panic!("worker snapshot")
         };

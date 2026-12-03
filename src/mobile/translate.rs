@@ -101,9 +101,10 @@ pub fn activity(state: ActivityState) -> api::Activity {
         ActivityState::Idle => api::Activity::Idle,
         ActivityState::Working => api::Activity::Working,
         // The mobile API names no kind of wait; the request itself says.
-        ActivityState::Waiting | ActivityState::Approval | ActivityState::Question => {
-            api::Activity::Waiting
-        }
+        ActivityState::Waiting
+        | ActivityState::Approval
+        | ActivityState::Question
+        | ActivityState::Plan => api::Activity::Waiting,
     }
 }
 
@@ -158,7 +159,7 @@ pub fn conversation_state(snapshot: &chat::Snapshot) -> api::ConversationState {
             .iter()
             // The phone aggregates live subagents. Unloaded catalog rows
             // carry a desktop history observation rather than live work.
-            .filter(|agent| !agent.last_seen_running())
+            .filter(|agent| !agent.listed_only())
             .map(|agent| api::Subagent {
                 id: agent.id.clone(),
                 kind: agent.kind.clone(),
@@ -174,7 +175,8 @@ fn request(request: &chat::Request) -> api::PendingRequest {
     api::PendingRequest {
         id: request.id.clone(),
         kind: match request.kind {
-            chat::RequestKind::Approval => api::RequestKind::Approval,
+            // The mobile app answers a plan by its actions, as an approval.
+            chat::RequestKind::Approval | chat::RequestKind::Plan => api::RequestKind::Approval,
             chat::RequestKind::Question => api::RequestKind::Question,
             chat::RequestKind::Consent => api::RequestKind::Consent,
         },
@@ -388,7 +390,6 @@ pub fn notices(snapshot: &notifications::Snapshot) -> Vec<api::Notice> {
     snapshot
         .notices
         .iter()
-        .rev()
         .filter(|notice| !notice.acknowledged)
         .map(notice)
         .collect()
@@ -429,7 +430,11 @@ fn notice(notice: &notifications::Notice) -> api::Notice {
         request: content
             .and_then(|content| content.request)
             .map(|request| match request {
-                notifications::RequestType::Approval => api::RequestKind::Approval,
+                // The mobile API sends a plan as the approval it is, as it
+                // does the request.
+                notifications::RequestType::Approval | notifications::RequestType::Plan => {
+                    api::RequestKind::Approval
+                }
                 notifications::RequestType::Question => api::RequestKind::Question,
                 notifications::RequestType::Consent => api::RequestKind::Consent,
             }),

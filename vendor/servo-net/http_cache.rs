@@ -536,6 +536,15 @@ fn handle_range_request(
     None
 }
 
+/// Only reuse a response for a request with the same cookie header, including
+/// when the server didn't send Vary: Cookie.
+fn cookie_headers_match(request_headers: &HeaderMap, cached_headers: &HeaderMap) -> bool {
+    request_headers
+        .get_all(header::COOKIE)
+        .iter()
+        .eq(cached_headers.get_all(header::COOKIE).iter())
+}
+
 /// Constructing Responses from Caches.
 /// <https://tools.ietf.org/html/rfc7234#section-4>
 pub(crate) fn construct_response(
@@ -563,6 +572,9 @@ pub(crate) fn construct_response(
         let mut can_be_constructed = true;
         let cached_headers = cached_resource.metadata.headers.lock();
         let original_request_headers = cached_resource.request_headers.lock();
+        if !cookie_headers_match(&request.headers, &original_request_headers) {
+            continue;
+        }
         if let Some(vary_value) = cached_headers.typed_get::<Vary>() {
             if vary_value.is_any() {
                 debug!("vary value is any, not caching");
@@ -655,7 +667,9 @@ pub fn refresh(
 ) -> Option<Response> {
     assert_eq!(response.status, StatusCode::NOT_MODIFIED);
 
-    let cached_resource = cached_resources.iter_mut().next()?;
+    let cached_resource = cached_resources.iter_mut().rfind(|resource| {
+        cookie_headers_match(&request.headers, &resource.request_headers.lock())
+    })?;
 
     let mut constructed_response = if let Some(range_spec) = request.headers.typed_get::<Range>() {
         handle_range_request(request, &[cached_resource], &range_spec, done_chan)

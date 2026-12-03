@@ -29,6 +29,14 @@ check Cargo's exit status before selecting an executable. The module is shipped
 beside the HOST test helper in gate installations and remote slots; isolated
 Python entry points explicitly import their own companion directory.
 
+The build gate, seeder, pruner, and development runner share
+`scripts/cargo_build_layout.py` for Cargo metadata and private build layouts.
+It reads legacy and per-unit layouts, including intermediates in a separate
+build directory. The gate installs it beside its other helpers and sends it
+with the remote agent so an idle slot can be trimmed before a checkout arrives.
+An unfamiliar layout leaves build freshness and seeding to Cargo. Retention
+callers still own their locks, age checks, and atomic renames.
+
 ## Tasks
 
 [mise](https://mise.jdx.dev/) tasks are the supported way to set up, run, check,
@@ -43,20 +51,22 @@ dependencies and compiles. Run tasks from anywhere in the checkout.
 | `doctor` | Report each missing prerequisite with its fix, and whether the build host answers |
 | `dev` | Run the browserless [development UI](#development-runner) |
 | `dev:browser` | Run the development UI with the embedded browser |
-| `check:cli`, `check:host`, `check:ui`, `check:browser` | Type-check and lint one [lane](#feature-boundaries), all targets by default |
+| `check:cli`, `check:host`, `check:ui`, `check:accounts`, `check:composer`, `check:settings`, `check:browser` | Type-check and lint one [lane](#feature-boundaries), all targets by default |
 | `check:editor` | Type-check and lint ceditor |
 | `check:macos:cli`, `check:macos:host`, `check:macos:ui` | Type-check and lint one lane for Apple Silicon macOS on the build host, without a Mac; see [macOS](#macos) |
 | `check:dictate`, `test:dictate` | Type-check and lint, or test, the [dictation helper](#feature-boundaries) |
+| `check:cef`, `test:cef` | Type-check and lint, or test, the [CEF browser host](browser-cef.md) |
 | `check` | `check:isolation`, then `check:cli`, `check:host` and `check:ui`, each admitted to the build host on its own |
 | `check:isolation` | Check, without compiling, that each lane resolves only its own dependency graph ([feature boundaries](#feature-boundaries)) |
 | `check:protocol` | The [IPC source contract](#testing) and its companion checks, against the merge base with `origin/main` or `--base REF` |
+| `check:bundled` | That each bundled asset's current SHA-256, such as the cagents skill's, is the last entry of its append-only list ([`scripts/check-bundled-assets`](#testing)) |
 | `test:cli`, `test:host`, `test:ui` | Test one lane, all targets by default |
 | `test:contracts` | Test the focused vendored-crate contract packages |
 | `test` | The three lane test suites, one after another |
-| `test:lib` | Build one lane's library tests once and run the named ones ([`scripts/test-lib`](#testing)) |
-| `test:scripts` | Verify and run every script contract suite CI runs, or one `JOB [SHARD]` |
+| `test:lib` | Build one lane's library tests once and run the named ones; `--clippy` also lints the lane ([`scripts/test-lib`](#testing)) |
+| `test:scripts` | Verify and run every script contract suite CI runs, one `GROUP`, or a CI job's `--units` |
 | `fmt`, `fmt:check` | Format, or check the formatting of, Cargo roots and the Rust sources behind `include!` |
-| `ci` | What GitHub CI runs: `fmt:check`, `check:protocol` and `test:scripts`; none of it compiles Rust |
+| `ci` | What GitHub CI runs: `fmt:check`, `check:protocol`, `check:bundled` and `test:scripts`; none of it compiles Rust |
 | `install` | [Install your checkout](#installing-your-checkout) |
 | `package`, `package:smoke` | Build Linux packages; exercise package upgrades in a networkless root |
 | `release:build`, `release:verify` | [Build a release](releasing.md#building-a-release) from a tag; verify a bundle without publishing |
@@ -70,7 +80,7 @@ and a later `--` reaches the test harness:
 mise run check:host                                  # --all-targets
 mise run check:host -- --bin cagentsd                # just the daemon
 mise run test:host -- --lib terminal::
-mise run test:ui -- --test session_restore_contract -- --exact restores_tabs
+mise run test:ui -- --test ui_contracts -- --exact session_restore_contract::a_selected_channel_restores_its_chats_focus_and_title
 mise run dev -- --debug --log-file /tmp/cagents-ui.log
 mise run test:lib -- ui --profile dev-runtime --prefix app::chat_ui::
 mise run test:scripts tooling
@@ -87,7 +97,7 @@ combines the `host` and `ui` features, and none is cached by mise: Cargo decides
 what is stale, and a native run is never a build artifact.
 
 The lane tasks (`check:cli`, `check:host`, `check:ui`, `check:browser`,
-`check:editor`, `check:dictate`, the three `test:*` lanes and `test:dictate`) run the gate through
+`check:editor`, `check:dictate`, `check:cef`, the three `test:*` lanes, `test:dictate` and `test:cef`) run the gate through
 `scripts/cargo-lane`, which holds the workspace's crates to the rule [main's
 build check](#watching-main-after-merges) applies: a warning from one fails the
 task. It reads Cargo's JSON messages, which the gate relays from the build host,
@@ -127,7 +137,7 @@ build host's slots.
 
 ## Prerequisites
 
-Development builds require Rust 1.93, Zig 0.15.2, and the native dependencies
+Development builds require Rust 1.93, Zig 0.17.1, and the native dependencies
 used by the release build. On Ubuntu 22.04:
 
 ```sh
@@ -154,6 +164,14 @@ Install [rustup](https://rustup.rs/); `mise run setup` below installs the Rust
 toolchain `rust-toolchain.toml` pins, which rustup then selects in the checkout.
 
 The terminal host uses Ghostty's native library, so daemon builds require Zig.
+`crates/ghostty-vt-sys` builds libghostty-vt from Ghostty's signed release
+tarballs, which the first build downloads; set `GHOSTTY_VT_ARCHIVE_DIR` to a
+directory holding them to build offline. The tarballs and the built library are
+cached under `~/.cache/cagents/ghostty-vt` (`~/Library/Caches` on macOS), keyed
+by the tarballs' checksums, the Zig installation and the target, so a clean target
+directory or another worktree links the cached build instead of rebuilding it.
+`crates/ghostty-vt-sys/README.md` lists the build's settings, including linking a
+system libghostty-vt.
 Install [mise](https://mise.jdx.dev/getting-started.html), trust the checkout's
 `mise.toml`, and let `setup` install the pinned Zig and Rust toolchains:
 
@@ -165,7 +183,7 @@ mise run setup
 mise reads only configuration you have trusted, and every worktree has its own
 `mise.toml`. To trust the checkout and every worktree beneath it at once, run
 `mise settings add trusted_config_paths "$PWD"` from its root instead of
-`mise trust`. Without mise, install Zig 0.15.2 from
+`mise trust`. Without mise, install Zig 0.17.1 from
 [ziglang.org](https://ziglang.org/download/) and put it on `PATH`.
 
 `mise run doctor` checks the toolchains, Git and Python, and where Rust
@@ -182,21 +200,62 @@ enabled. See [Daemon and upgrades](daemon.md#development-instance).
 ## Feature boundaries
 
 The CLI, UI client, and terminal host have separate Cargo feature boundaries.
-The root `cagents` package is the shared library with the `cagents` binary.
+The root `cagents` package is the shared library. The `cagents-cli` package in
+`crates/cagents-cli` owns command execution, output, and the `cagents` binary.
+It depends on the shared command grammar and control client. The UI uses the
+same grammar to interpret commands in transcripts. In a gated build, editing a CLI
+handler rebuilds the CLI package without invalidating the shared library or UI.
 The daemon (`crates/cagents-host/src/host`) and the `cagentsd` binary are the
 `cagents-host` package in `crates/cagents-host`, which depends on the shared
 library's `host` feature; inside it `crate::chat` and the like name the shared
 library's modules, so the daemon's paths read as they did in the root package.
-Editing the daemon recompiles only that package. The UI's widgets and views (sessions, sidebar, editor,
-settings, diff and document rendering, and the rest outside `app`) are the
+Editing the daemon recompiles only that package. The daemon's native chat
+(the provider adapters in `chat::protocol`, `chat::runtime` and
+`chat::native_holder`) is the `cagents-chat-host` package in
+`crates/cagents-chat-host`, between the shared library and the daemon; it uses
+the same re-exports, so `crate::chat::protocol` still names it. Editing a
+provider adapter recompiles that package and the daemon, not the shared
+library. The terminal worker (`terminal::worker`, its reactor and service
+setup) is likewise the `cagents-terminal-host` package in `crates/cagents-terminal-host`,
+and the only package that resolves libghostty-vt. The UI's widgets and views (sessions, sidebar, editor,
+settings controls, diff and document rendering, and the rest outside `app`) are the
 `cagents-ui-kit` package in `crates/cagents-ui-kit`, which depends on the shared
-library's `ui` feature. The application (`crates/cagents-ui/src/app`, the
-integrated browser) and the `cagents-ui` binary are the `cagents-ui` package in
-`crates/cagents-ui`, on top of the kit; its `crate::settings_widgets` and the
-like are re-exports of the kit's modules. ceditor depends on the kit alone.
-Editing the application recompiles only that package; editing the kit
-recompiles the kit, the application and ceditor; editing the shared library
-recompiles all of them. Start with the boundary that owns your change:
+library's `ui` feature. The chat pane's rendering leaves, the modules of
+`app::chat_ui` that name neither the application's state (`Cagents`) nor its
+`Message` (Markdown, tool titles, patches, folds and hovers, the composer's
+attachments, and the transcript's virtualized column, retained rows and reading
+column, which are generic over the message type), are the
+`cagents-ui-transcript` package in `crates/cagents-ui-transcript`, beside the
+kit and on top of it. The Settings pane, form draft, and validation live in
+`crates/cagents-ui-settings`. Run `mise run check:settings` or
+`mise run test:lib -- ui-settings --prefix pane:: --prefix form::` for Settings-only edits. The application
+routes actions to window, account, and other feature state and saves accepted
+settings. Composer completion and its tests live in `cagents-ui-composer`.
+Use `mise run check:composer` or `mise run test:lib -- ui-composer --prefix completion::`
+to work on token matching, file and skill choices, and insertion without
+checking or testing the application. The application supplies the local
+commands available in each window.
+
+The account usage probe owner lives in
+`cagents-ui-accounts`. Run `mise run check:accounts` or
+`mise run test:lib -- ui-accounts --prefix probe::` to work on admission,
+retry, and usage observations without building a renderer. The application
+runs the local or device probe and delivers the reply to its account owner.
+
+The application (`crates/cagents-ui/src/app`
+and the integrated browser) and the `cagents-ui` binary are the `cagents-ui`
+package in `crates/cagents-ui`, on top of those packages. Its
+`crate::settings_widgets` and the like are re-exports
+of the kit's modules, and its `chat_ui::markdown` and the like of the transcript
+crate's. ceditor depends on the kit alone. Editing the application recompiles
+only that package. Editing the transcript, composer, or Accounts crate
+rebuilds that crate and the application. Their tests build without the application.
+Editing the kit rebuilds it, the transcript, composer and Settings crates,
+the application and ceditor. Editing the shared library
+recompiles all of them. A module moves into the transcript crate once nothing it names is the
+application's: its widgets take the message type as a parameter rather than
+naming `Message`, and an `impl Cagents` block that glues it to the application
+stays behind in `chat_ui`. Start with the boundary that owns your change:
 
 ```sh
 # Control CLI: no UI, Ghostty, SQLite, or Servo graph.
@@ -216,13 +275,18 @@ mise run check:editor
 
 # Dictation helper: speech recognition and microphone capture, no UI graph.
 mise run check:dictate
+
+# CEF browser host: Chromium and Vulkan, no UI graph. No other lane links CEF.
+mise run check:cef
 ```
 
 `mise run check:isolation` checks the rule these comments state without
 compiling anything: it resolves each lane's selection from `mise.toml` with
 `cargo tree` and fails, naming the dependency path, when a lane resolves
 another's graph, such as Ghostty in a UI lane or libcosmic or Servo in the
-daemon's, or the application in ceditor. It first fetches,
+daemon's, or the application in ceditor or in the transcript crate's lane
+(a dev-dependency back on `cagents-ui` would compile the application for the
+transcript's tests). It first fetches,
 without rewriting `Cargo.lock`, whatever this host's dependencies lack, since
 builds run on the build host and this one may never have downloaded a new
 crate; then it resolves offline in seconds, though Cargo first waits for its
@@ -259,13 +323,18 @@ library as the daemon ships it. The integrated-browser lane compiles the
 application's tests too, so a test that uses a browserless-only fixture must be
 gated like that fixture.
 Each task runs one `scripts/cargo-gate clippy --locked` command with its lane's
-features; `mise.toml` defines the lanes once. The `host` lane selects the
-shared library and the daemon,
-`--package cagents --package cagents-host --features cagents/host`. The `ui` lane selects both packages,
-`--package cagents --package cagents-ui --package cagents-ui-kit --features cagents/ui`,
-and `browser` selects `--package cagents-ui --package cagents-ui-kit --features cagents-ui/browser-protocol-fixture`: the
-integrated browser with the Wayland registry test server its tests use, as main's
-build check selects it. Clippy type-checks exactly as `cargo check` does and
+features. `mise.toml` defines the package lists. The host, UI and integrated
+browser lanes include `cagents-git-watch`. The daemon's Work board and ADE
+Git view link that package, while native chat uses only the shared filesystem
+revision probe. Run the watcher's unit tests on their own with the shared
+repository API from the host lane.
+
+```sh
+scripts/cargo-lane test --locked --no-default-features -p cagents-git-watch --features cagents/host --lib
+```
+
+The browser lane selects the integrated browser with the Wayland registry test
+server its tests use, as main's build check selects it. Clippy type-checks exactly as `cargo check` does and
 adds its lints; `[workspace.lints]` in the root `Cargo.toml` configures them for
 every workspace crate, and a lint warning fails the task like a compiler
 warning. Allow a lint there, with the reason, only when its rewrite is wrong or
@@ -287,36 +356,40 @@ dependencies under `vendor/`: Cargo shows warnings for every path dependency,
 and stable Cargo has no per-dependency switch to hide them, so they are expected
 and do not count.
 
-Each of these commands waits in the build host's queue on its own, and on a
-busy host the wait is most of its time: on fw16 under a full queue, the CLI
-check above took 26 s to compile and 19 minutes in all. The CLI, host and
-browserless UI lanes' tests (`scripts/cargo-gate test ... --all-targets`,
-[below](#testing)) type-check everything the lane's check does, so when you are
-about to run them, skip that check. The integrated UI has no test lane; keep
-its check.
+Start an edit-and-test loop with the test you need. Clippy produces metadata
+for its check units, while the test units produce linked executables. Running
+Clippy first adds workspace compilation and a separate build host admission.
+Under a full queue, the CLI check above took 26 s to compile and 19 minutes in
+all.
 
-A test lane narrowed with arguments, such as `mise run test:ui -- --lib`, and
-`mise run test:lib` may build the lane's library only under `cfg(test)`,
-where an item only tests use looks used. So once their tests pass, these tasks
-also lint the lane's library, binaries and examples, as main's build check
-does, and their status is that check's. A method only tests called reached
-main that way (#3006, fixed by #3035): its author ran a narrowed test lane and
-no check. On fw16 this check took about 20 s to compile where the slot had
-checked before and 70 to 95 s where it had not, after a narrowed UI test build
-of about 3 minutes, and it waits for its own build slot. It does not check the
-test targets the narrowed run skipped, so before review still run the lane's
-check, or its tests with every target. `scripts/cargo-gate check --features ui`
-without `--package cagents-ui` checks only the shared library, not the
-application; `mise run check:ui` checks the shared library, the kit and the
+Use `mise run test:lib -- shared-host --prefix update::source::` to build one
+library harness and run the relevant tests. If a full lane run will follow,
+`mise run test:host -- --all-targets update::source::` keeps the full host test
+graph and filters which tests run. A later unfiltered run can reuse the test
+artifacts in the same slot if Cargo still finds them fresh. A focused
+`test:lib` run can select different dependency features, including
+`test-support`, and compile a different shared-library harness.
+
+Run the affected checks once on the final head before review. A library built
+only under `cfg(test)` can hide warnings in production code (#3006, fixed by
+#3035). A narrowed lane task such as `mise run test:ui -- --lib` follows a
+passing test run with Clippy on the lane's library, binaries and examples. Add
+`--clippy` to `test:lib` for the same follow-up. It uses one build slot for the
+tests and lint on a build host, with separate memory admission for each compile.
+The regular all-target check still covers test targets outside that focused
+run. The default `check:host` checks the opt-in `qualification` targets, and
+`check:ui` checks `measurements`. Ordinary test builds leave those targets out.
+The integrated browser has its own `check:browser` and sentinel test selection.
+
+`scripts/cargo-gate check -p cagents --features ui` checks only the shared
+library. `mise run check:ui` checks the shared library, the kit and the
 application.
 
 Changes to ceditor, to the kit, or to shared UI, editor, or notification public
 contracts also require the standalone editor check above. It is the lane that
 lints the kit as it ships: the application's tests enable the kit's
 `test-support` feature, and Cargo unifies it into every build `check:ui`
-makes. The workspace's
-`default-members = ["."]` selects only cagents: a command without `-p` builds
-neither the application nor the downstream ceditor binary. Select the
+makes. The workspace defaults select the shared library and CLI. Select the
 application with `-p cagents-ui`, and run the ceditor check separately from the
 CLI, host, and UI checks.
 
@@ -327,7 +400,7 @@ that isolation. Build a matched browserless release as three feature-disjoint
 targets:
 
 ```sh
-scripts/cargo-gate build --locked --release --no-default-features --bin cagents
+scripts/cargo-gate build --locked --release --no-default-features -p cagents-cli --bin cagents
 scripts/cargo-gate build --locked --release --no-default-features -p cagents-host --bin cagentsd
 scripts/cargo-gate build --locked --release -p cagents-ui --bin cagents-ui
 ```
@@ -363,6 +436,22 @@ supports both backends, and pinned iced/winit dependencies also select their own
 platform features. It does not qualify Windows or macOS application builds;
 process ownership, IPC and integrated browser portability remain separate work.
 
+## Private daemon diagnostics
+
+The daemon retains warning and error callsites in
+`~/.local/state/cagents/diagnostics/daemon-events/cagentsd.0.jsonl`, or under
+`$XDG_STATE_HOME` when set. Development builds use their own storage directory.
+The log rotates through five private files of at most 2 MiB each. Records
+contain the level, source location, build version and any name declared at
+the callsite. A fixed warning such as a restarted conversation failing to
+take over its agent is available directly when the callsite names it.
+Records omit formatted messages and field values, which can contain prompts
+or other private data. Look up the source location at the recorded build
+version for the full diagnostic text.
+
+The adjacent `diagnostics/cagentsd.0.jsonl` lifecycle log includes recovered
+panic locations. Run `cagents diagnostics` to summarize those lifecycle records.
+
 ## Development runner
 
 Launch the native UI with `mise run dev`, which runs `scripts/run-development`,
@@ -381,11 +470,12 @@ directly.
 | --- | --- |
 | `--browserless` | Build without Servo and open saved browser URLs in the system browser |
 | `--dictation` | Build the speech recognition helper beside the UI. A launch without this option can still use a helper already built there. Hot reload does not support this option. |
+| `--cef` | Build the [CEF browser host](browser-cef.md) beside the UI and render browser panes with it instead of Servo. Prepares the pinned CEF distribution on this computer, where the host loads it from. Not with `--browserless` or hot reload. |
 | `--hot` | Experimental browserless Linux body-only UI hot reload; requires the exact recorded cargo-hot installation and bubblewrap |
 | `--hot-integrated` | Explicitly select embedded-browser hot reload instead |
 | `--debug` | Opt into local raw stderr tracing/panic output and Rust backtraces (`CAGENTS_LOCAL_DEBUG=1`, `cagents=debug,cagentsd=debug,warn`); an explicit `RUST_LOG` or `RUST_BACKTRACE` takes precedence |
 | `--fresh-daemon` | Stop the existing development daemon, its sessions and background subagents after all three builds succeed, before launching |
-| `--log-file PATH` | Write UI tracing and panic output to `PATH` (relative to the calling directory); build diagnostics stay in the terminal |
+| `--log-file PATH` | Append UI tracing and panic output to `PATH` (relative to the calling directory), including windows opened by the app. Build diagnostics stay in the terminal |
 | `--daemon-log PATH` | Append the development daemon's tracing and panic output to `PATH` (relative to the calling directory), and imply `--debug`. A daemon is otherwise started with its output on `/dev/null`. It also works with `--instance`, and applies to the daemon the launch starts, so add `--fresh-daemon` to replace one that is already running |
 | `--instance NAME` | Run an isolated instance in a headless niri-harness session; see [Parallel instances](#parallel-instances) |
 | `--stop-instance NAME` | Stop that instance's daemon, its jobs and its harness session; keep its storage |
@@ -447,7 +537,7 @@ Waiting for a build slot only to learn that nothing needs building can take
 minutes on a busy host, so the runner decides first whether the matched set is
 already current. After each successful build it writes a record,
 `.run-development-ui` or `.run-development-integrated-browser` (with a
-`-dictation` suffix when requested), beside the executables in
+`-dictation` and `-cef` suffixes when requested), beside the executables in
 `target/dev-runtime/`. The next launch skips the gate only if
 all of these still hold:
 
@@ -666,7 +756,8 @@ The opt-in lane uses the same application modules and startup entry in a separat
 binary only: the normal UI's application lives in the `cagents_ui` library. Its
 source watcher covers `crates/cagents-ui/src/` without maintaining another
 module list: both roots include `crates/cagents-ui/src/modules.rs`. The widgets
-and views in `cagents-ui-kit` and the shared `cagents` library are ordinary
+and views in `cagents-ui-kit`, the rendering leaves in `cagents-ui-transcript`
+and the shared `cagents` library are ordinary
 dependencies that are never patched; an edit to them needs a restart. Normal and release defaults do not enable
 `hot-reload`.
 
@@ -740,7 +831,7 @@ a single global lock:
 
 ```sh
 mise run check:ui -- --bin cagents-ui  # scripts/cargo-gate check --locked ... -p cagents-ui
-mise run test:host                     # scripts/cargo-gate test --locked ... -p cagents -p cagents-host --features cagents/host
+mise run test:host                     # scripts/cargo-gate test --locked ... -p cagents -p cagents-chat-host -p cagents-terminal-host -p cagents-host --features cagents/host
 ```
 
 On the host that compiles, `scripts/build-host` runs each build. Memory, not
@@ -826,7 +917,10 @@ more tokens than they have, each gets an equal share; a build alone in
 wanting more gets everything the others leave. When a build ends, cancelled
 or killed included, every token taken for it returns to the pool. If
 `build-host` itself is killed outright, another build gives back what it had
-taken, from the record each keeps under `builds/`. No service runs the pool:
+taken, from the record each keeps under `builds/`. The sweep also replenishes
+a persistent shortage in the pool after checking every live record under the
+join lock. A pool started by an older gate gets this accounting after its last
+holder exits and a new build initializes the pool. No service runs the pool:
 the first build to find nobody using it fills it. A build that another
 `build-host` started, such as Cargo under `cargo-gate exec`, runs in that
 build's scope with its tokens.
@@ -906,20 +1000,27 @@ each lane the tip fails, checking only that lane, and comments on the issue
 the earliest commit at which each fails. It does not fetch again until it has,
 so a bisection that cannot finish, such as on a dirty checkout or a comment
 GitHub keeps refusing, holds the sentinel until it is fixed. Each tip it checks
-gets separate
-`scripts/cargo-gate clippy --locked --no-default-features --all-targets` commands:
-CLI, `-p cagents -p cagents-host --features cagents/host` (on a commit from
-before the daemon's package, the shared library alone with that feature),
-`--features ui`, `-p cagents-ui -p cagents-ui-kit`,
-the same two packages with `--features cagents-ui/browser-protocol-fixture`, the integrated-browser
-graph with its Wayland registry test server, the dictation helper with its
-engine, and `-p ceditor`, which also lints the kit as it ships: the
-application's tests enable the kit's `test-support` feature, so the two
-application lanes lint the kit with it. A `daemon` lane does the same for the
-daemon, the host lane's packages with `--lib --bins` instead of `--all-targets`:
-the daemon's tests enable the shared library's `test-support`, so the host lane
-lints the library's production paths only with it; `mise run check:host -- --lib --bins`
-runs the same lane before review. After them an `isolation` lane runs the
+gets separate `scripts/cargo-gate clippy --locked --no-default-features`
+commands. See `LANES` in `scripts/main-build-sentinel` for the package selections.
+The host and application lanes include the Git watcher, and both application
+lanes also check the Settings package. The integrated browser lane enables the
+Wayland registry fixture. The dictation and CEF lanes select their engines.
+The editor lane lints the kit with its production features. The application
+tests enable the kit's `test-support` feature in the two application lanes.
+
+The `daemon` lane checks `--lib --bins` for the host packages. The host lane's
+test targets enable the shared library's `test-support` feature.
+`mise run check:host -- --lib --bins` runs the same production check locally.
+The `transcript` lane checks the chat pane's rendering leaves with
+`-p cagents-ui-transcript --lib`. `scripts/test-lib ui-transcript --clippy`
+uses that same narrow check after running the selected tests.
+
+The sentinel also runs the
+`check:macos:cli`, `check:macos:host` and `check:macos:ui` mise tasks with
+`--lib --bins`. These cross-check the Apple Silicon libraries and executables
+using the same persistent worktree cache. A compile failure or workspace
+warning in any of those lanes is reported on the same issue.
+After them an `isolation` lane runs the
 commit's `scripts/check-lane-isolation`, which compiles nothing; it fails like a lane and is bisected like one,
 but a commit that fails only it still compiled, so it is built for evidence and
 tested. A commit from before the script skips it. The Cargo lanes use the ordinary shared queue
@@ -935,12 +1036,18 @@ the one main is held to. Its logs hold Cargo's rendered diagnostics, and
 compiled, the issue shows those rather than the log's tail.
 
 Once the newest checked commit compiles, the sentinel starts its release
-prebuild and runs every lane's tests on that commit in the ordinary test
-profile on the sentinel's warm build directory:
+prebuild. The watcher starts another automatic test run at least an hour
+after its last reported run finished. During that hour it still checks the
+newest tips, reports failures, and bisects breakages. When the window opens,
+it uses the newest checked commit. A release can request an exact commit's
+tests without waiting for the window.
+
+Each pass runs every lane's tests in the ordinary test profile on the
+sentinel's warm build directory:
 `scripts/cargo-gate test --locked --all-targets --no-fail-fast` for the CLI,
-the shared library with `host` and the daemon, the shared library and application with `ui`, the same
-with the integrated browser (`cagents-ui/browser-protocol-fixture`, which
-gives the shared library its `full` identity and browser paths), `-p ceditor`
+the shared library with `host` and the daemon, the shared library and application with `ui`,
+the application, UI kit and Settings with the integrated browser
+(`cagents-ui/browser-protocol-fixture`), `-p ceditor`
 and the dictation helper: at least what each `mise run test:*` lane runs. The
 UI and browser lanes run two test threads (#2058), the others one per CPU, and
 a caller's `CAGENTS_TEST_*`, `RUST_TEST_*` and compiler-flag variables are
@@ -948,7 +1055,9 @@ not passed on. These are the test targets a release once ran itself, now in
 the test profile, with debug assertions on and workspace crates unoptimized
 (Cargo.toml optimizes the few dependencies tests spend their time in); the
 release smoke checks the packaged
-artifacts' production identity.
+artifacts' production identity. The integrated application exercises the
+browser engine's thread guard through its integration contracts. The shared
+library, transcript and Git watcher test targets run in the browserless lane.
 `verdicts/SHA.json` in the state directory records each lane's exit status and
 time, and `logs/SHA-test-LANE.log` its output. Main moves faster than the tests
 run, so only the newest checked commit is tested, when it compiled; while main
@@ -967,13 +1076,13 @@ across commits. It records the fourth such failure and names the stray marker
 as a possible cause in the issue. A recorded verdict or a change in the marker
 set starts a new count. Other outside-code stops preserve the count.
 
-After the test lanes finish, the sentinel builds the three executables
-[native evidence](#native-evidence) runs and keeps them under `builds/` for the
-six newest built commits, about 0.6 GiB each. Native evidence copies these
-executables when available. A build that fails is logged to
-`logs/SHA-evidence.log`, and native evidence builds that commit when needed.
-The sentinel builds this evidence and bisects check failures before sending
-test notifications to GitHub.
+After the test lanes finish, the sentinel bisects any check failures and
+reports the test verdict. It then builds the three executables
+[native evidence](#native-evidence) uses and keeps them under `builds/` for the
+six newest built commits, about 0.6 GiB each. This optional build waits up to
+two minutes for admission by default. A build that fails or cannot start is
+logged to `logs/SHA-evidence.log`. Native evidence copies a cached build when
+available and builds the requested commit when needed.
 
 `scripts/main-build-sentinel --repository PATH --require-tests SHA` prints a
 commit's verdict and exits 0 if its tests passed, 1 if they failed, 3 if a
@@ -1118,8 +1227,12 @@ without giving up its build slot. `wait SHA [--timeout S]` blocks until the
 commit is bundled or fails. `status` lists bundles, the build running,
 requests and failures. A failed build is tried once more an hour later, in case the host
 rather than the commit failed. After that, only a request builds it again.
-Both commands refuse a commit with a failing test verdict. Build failure logs
-are under `failures/` in the store.
+Both commands refuse a commit with a failing test verdict. On startup and after
+publishing a failure log, the prebuild service removes full logs in `failures/`
+that are older than 30 days or exceed its budget of 32 logs and 128 MiB.
+It gives the most recently written logs priority. The failure record keeps
+the retry state and the last 4,000 characters of output. `wait` points to that
+record even after the full log expires.
 
 Install the service on fw16 beside the sentinel, in
 `~/.config/systemd/user/cagents-prebuild.service`:
@@ -1150,9 +1263,10 @@ script of builds, such as `scripts/build-ceditor-product`, builds there too,
 each command with its own admission. `scripts/cargo-gate exec --hold COMMAND`
 leases one slot there first and holds it until COMMAND exits: each gated Cargo
 command in it builds in that slot, one at a time, taking its memory shares
-there as it builds. It is for a script that only builds, such as the
+there as it builds. It is for a script that only builds or tests there, such as the
 development runner's three: a launch waits for a slot once rather than three
-times. Tests run in that slot too. A Cargo command run from another checkout,
+times. Tests run in that slot too, as `test:lib --clippy`'s do before it
+checks the lane there. A Cargo command run from another checkout,
 or after the hold's lease has ended, leases a slot of its own. Anything slow
 between its builds would keep the slot leased while it ran, so leave `--hold`
 off for such a script. A Cargo
@@ -1194,6 +1308,7 @@ and blocks in the kernel. Remote compilation continues without a local slot.
 | `CAGENTS_BUILD_LOCAL_SYNC_LOCK` | `/var/tmp/cagents-offload-local-UID.lock` | Lock file prefix. Clients must use the same prefix to share slots. |
 | `CAGENTS_BUILD_TRANSPORT_TIMEOUT_SECONDS` | `180` | Wall-clock limit for each transfer attempt. A failed connection gets one retry where the transfer can be repeated safely. |
 | `CAGENTS_BUILD_REMOTE_COMMAND_TIMEOUT_SECONDS` | `7200` | Wall-clock limit for a long-lived remote command or lease connection. |
+| `CAGENTS_BUILD_TRACE` | unset | `1` prints when each phase of an offloaded command ends (locating the checkout, the lease, comparing and sending sources, the command, taking results back), in seconds since the client started. |
 
 SSH probes the server every 15 seconds and gives up after four unanswered
 probes. The transfer deadline also covers a stuck local SSH proxy, including
@@ -1222,14 +1337,76 @@ is left to compile. A
 build copies the
 checkout's tracked and untracked, not ignored, files into a free slot and
 removes the slot's other files. It prefers the slot this worktree used last,
-then one another worktree has built in. A slot's checkout path never changes,
+then one another worktree has built in: the one with least to compile again
+for this worktree's sources and Cargo command, in coarse bands, and within a
+band the one leased least lately. Each slot records its sources by group, such
+as a package's library, its tests, the lockfile or the toolchain, with when a
+file of each was last written there (`synced-tree`), and when it last started
+a build of each Cargo command that succeeded, with the toolchain, settings,
+lockfile and manifests it ended with (`built-at`). Those count when they differ
+from what that build had, as Cargo judges them by what they say; any other
+group when it differs from this worktree's or, as Cargo judges a package's
+files, was written since that build. Each counts by how much a change in it
+rebuilds: the
+lockfile, a manifest or the root and vendored packages' libraries far more
+than a test or a document. A slot that never built the command counts a fixed
+amount more, and one used in the last 15 minutes counts more too, as its
+worktree is likely to come back for it. When each
+of the worktree's own slots is busy, as with another of its commands, the
+build waits for one, outside the queue, while the time that command is
+expected still to take is less than what moving costs: the host records how
+long each lease held its slot (`holds.log` beside the slots) and what kind of
+command it was, such as a `check` or a `test` that runs there, or a hold by
+the script it runs. It compares recent leases of the waiting command's kind
+that moved to another worktree's slot with those that stayed, and the holder
+with recent leases of its kind that had lasted as long. It starts waiting
+only when another worktree's slot is free, and otherwise keeps its place in
+line. It says so, and until the record has enough of both it does not wait.
+`leases.log` records each lease, whether it found the worktree's own slot,
+how long it waited for it and how far the slot was by that measure.
+
+For a direct offloaded `test:2:run` lease, `holds.log` can also carry
+`phases`. `sync_ms` covers the client source-copy pipeline. `prepare_ms`
+covers host preparation before the command, including the wait for a slot
+trim. `share_wait_ms` is memory admission after the lease and is independent
+of the own-slot wait in `leases.log`. `probe_ms` covers a freshness probe
+when used. `build_ms` covers the admitted Cargo build and any matched helper.
+`run_ms` covers the subsequent Cargo test phase, including its freshness
+check. An explicit doctest request records `combined_ms` because Cargo builds
+and runs it in one command. The total hold includes transport, setup and
+cleanup outside those phases. An interrupted or older command can leave fields
+absent.
+
+`phases.compiler` aggregates workspace units observed through the gate's
+default incremental wrapper, including compiler retries. The `rustc_ms`
+figures include linking and may overlap between units. A separate
+`link_sample_lower_bound_ms` appears where Linux process samples observed
+the same live linker between polls. Short links and external wrappers can
+leave compiler or linker measurements absent. Each hold keeps a bounded
+list of the longest recorded package and target-kind groups.
+
+A slot's checkout path never changes,
 so a worktree reuses what any other built in that slot and recompiles only
 what differs. Files are copied when their content differs, and a copied file
 gets the time it arrives: Cargo judges the checkout's crates, including the
 `[patch]` crates under `vendor/`, by modification time, so keeping this
 checkout's older time would leave another worktree's build of that file in
 place. A slot last leased by a gate from before this rule rebuilds its sources
-once. The command runs there through `scripts/build-host`, which the gate
+once. Contents are compared by digest, of each file's content and permissions,
+in one round trip that also removes the slot's other files when nothing
+differs: this checkout keeps its files' digests in its Git
+directory and the slot keeps its own, each by the file's size, times and
+inode, so neither host reads a file again until it is written. Only the files
+that differ are sent. Reading every file instead, as `rsync --checksum` did,
+took 4 to 6 seconds of each command on fw16, whose slots' sources are rarely
+in its page cache; a slot's first comparison still reads its copy once. A
+digest is kept only for a file last written over 2 seconds before it was
+read, since a second write within a file system's timestamp granularity can
+leave the same status. Where Cargo puts the build's output there, which
+`cargo metadata` says, the slot keeps by the status of the checkout's
+manifests, lock files, Cargo settings and toolchain pins, of the settings
+above it and of the toolchain, and by Cargo's environment, so it asks Cargo
+again only once one of them changes. The command runs there through `scripts/build-host`, which the gate
 sends with it, exactly as the gate builds [on the host that
 compiles](#sharing-a-host-between-several-checkouts): it takes its memory shares from the
 same lock files as builds started there, runs in `background-cagents.slice` with
@@ -1289,14 +1466,20 @@ incremental state of the crates the slot compiled most recently until they
 fill `CAGENTS_BUILD_REMOTE_INCREMENTAL_GIB` (default 20), the one that crosses
 it included, and moves the rest out of the target; with `0` it keeps none. Every
 6 hours it also moves out compiled units no build has looked at for 3 days,
-such as old versions after a dependency update. Cargo reads the fingerprint
+such as old versions after a dependency update, and a workspace member's unit
+(its dependency list names a relative source outside `vendor/`) after 48 hours:
+its sources change all the time, so a build needing it again mostly compiles it
+again anyway. Under `relatime`, which updates an access time at most daily,
+that unit has gone unread for at least a day. A `deps/rmetaXXXXXX` scratch directory a killed rustc left goes once
+as idle; it used to hide its whole profile from the sweep. Cargo reads the fingerprint
 of every unit in a build's graph, even one it doesn't compile, so a unit is
 dated by its fingerprint and its outputs: a build dependency's rlib or a
 compiled build script is read only when it is rebuilt, so judged alone it
 would look unused in a lane that builds daily. In Cargo's layout up to 1.99,
 a stale unit's `.fingerprint/<package>-<hash>` goes first, then its
-`deps/<crate>-<hash>` files and `build/<package>-<hash>` directory, so a unit
-moved out only in part is rebuilt. From 1.100, a unit is one
+`deps/<crate>-<hash>` and `examples/<example>-<hash>` files and its
+`build/<package>-<hash>` directory, so a unit moved out only in part is
+rebuilt; an example's output whose unit has gone goes once as idle. From 1.100, a unit is one
 `build/<package>/<hash>/` directory holding its fingerprint and outputs, and
 goes in one rename. It skips this where the file system keeps no access times. Below twice the host's floor, the larger of
 `CAGENTS_BUILD_REMOTE_FREE_FLOOR_GIB` and the [guard's](#compilation-jobs-and-shared-build-directories)
@@ -1317,8 +1500,13 @@ build and 68–74 s for the library tests, against 54–79 s, 104–145 s and
 166–217 s with `CARGO_INCREMENTAL=0`.
 Measuring a full slot's sessions takes 1–2 seconds. Rustc gives each finalized
 session a new name, so the lease can look up sessions it has already measured
-in the slot's `incremental-sizes` file. A lease that takes over 5 seconds says
-it is trimming the slot.
+in the slot's `incremental-sizes` file. With at least 16 GiB free beyond the
+floor, the lease trims its slot while the caller sends the sources, and the
+command starts Cargo only once that trim has ended (the slot's `trimming`
+lock); below twice the floor, a process of its own, which outlasts a short
+build, trims the other free slots meanwhile.
+Nearer the floor it trims first, as whether the build fits depends on it; a
+lease that then takes over 5 seconds says it is trimming the slot.
 
 Before each Cargo command under the slot's running lock, the gate checks the
 incremental state in its configured build directory. Rust 1.93 can overwrite
@@ -1335,6 +1523,17 @@ the gate's default compiler wrapper, an undefined-symbol link error in a
 workspace crate moves out that crate's incremental cache and retries the
 compiler once, suppressing repeated diagnostics. The compiler fix is tracked in
 [rust-lang/rust#159287](https://github.com/rust-lang/rust/pull/159287).
+
+Set `CAGENTS_METADATA_SHADOW=1` on an ordinary offloaded check to observe
+debug library metadata compiles of `cagents-git-watch` through this wrapper.
+An eligible successful compile can append fingerprints, compile duration and
+observation duration to the slot's private `metadata-shadow.jsonl`, capped at
+1 MiB per slot. Comparable candidate fingerprints can be checked against the
+recorded metadata and diagnostic digests from other slots. The input
+fingerprints describe files observed after rustc completes. Each command
+still runs its compiler and uses its own incremental state. If a sample
+cannot be read or written, the compiler result stands. Compare the accepted
+samples as a pilot cohort. Leave the variable unset to skip the observer.
 
 A checkout's gate defers to the installed one, `/var/tmp/cagents-cargo-gate`
 (`CAGENTS_BUILD_INSTALLED_GATE`; empty disables this), when the installed
@@ -1379,10 +1578,11 @@ for the Unix sockets tests bind under it and emptied before the next command
 there. A HOST test lane leaves about 12 MB. The runtime directory meets the
 ancestry, home and socket constraints in the HOST recipe below. It exists
 while the host has a login session for the user, which the connection itself
-provides. Without one, temporary files fall back to the slot. If a Git marker
-encloses the selected temporary directory, `test` stops with status 78 and
-names the marker. Other commands still run there. Cargo shares its locked
-registry and Git caches and the toolchain with other builds on the host.
+provides. Without a safe runtime root, the gate refuses to run tests with
+status 78. It names a Git marker when one encloses the selected path.
+Compile-only commands can use scratch storage in the slot itself. Cargo
+shares its locked registry and Git caches and the toolchain with other builds
+on the host.
 
 ### Compilation jobs and shared build directories
 
@@ -1442,6 +1642,8 @@ local build, removes them with `scripts/prune-build-dirs` in two ways:
 - **Running low.** When the file system has less than twice a floor free (5% of its size, at most 64 GiB), it starts the pruner in the background at once, and again each hour, at low rather than idle priority. Builds still don't wait. This run also removes, at once, the build directories of removed workspaces in the mirrored `/var/tmp/cargo-build` layout, and native-evidence builds unused for an hour; on the schedule they wait six and twelve hours.
 - **Below the floor.** The guard starts the same background run, unless one did within the hour. The build waits for the pruner, at most every ten minutes across the host, or for the run already pruning. After `CAGENTS_BUILD_PRUNE_BUDGET_SECONDS` (default 300) it starts no new search or removal, so the build waits about that long at most. If there is still too little room, the guard refuses the build and says why. With no pruner beside it and no `CAGENTS_BUILD_PRUNE`, it says it has nothing to reclaim with. A `CAGENTS_BUILD_PRUNE` command runs before the build whenever there is less than twice the floor free.
 
+A build directory something still writes to, such as the main build sentinel's, is never idle as a whole, so the pruner bounds the incremental compilation state inside it as an offload slot's lease does. Rustc keeps a directory per crate, profile, feature set and dependency graph, and never removes one left behind when those change; the sentinel's, whose lanes give most crates new ones at nearly every `main` commit, grew by about 100 GiB a day to over 400 GiB. A crate's state goes once no build has compiled it within the same idle time, or, once none has for an hour (`--incremental-grace-hours`), when the crates compiled more recently fill 20 GiB (`--incremental-gib`). Each crate is checked and moved aside under Cargo's locks on its profile, so a build there waits for that rather than finding part of it gone, and state a rustc holds stays. A later build that needs what went compiles that crate in full. The guard keeps its own build's directory out of the run it starts, so the main build sentinel, which builds nearly all the time, also runs the pruner on its checkout and that checkout's mirrored build directory hourly, after a tick's builds and before the next can start, at idle priority within ten minutes and under a lock of its own, so the host's runs that builds wait for are not held up; its output is in `build-trim.log` in the sentinel's state directory. A profile no build has locked yet is left alone.
+
 The pruner searches the repository's main checkout first, then the mirrored `/var/tmp/cargo-build`, then `~/.cache`, `~/.local/state` and `/var/tmp`, six levels deep. `CAGENTS_BUILD_PRUNE_ROOTS` replaces the last three. `~` is the account's home from the password database, because a test fixture's builds run under a private `HOME` that holds none of the account's build output, and a search of only that would find nothing yet count as a complete run. When `HOME` differs, its `~/.cache` and `~/.local/state` are searched as well, for a user who keeps builds under a `HOME` of their own. `~/.local/share` and the offload slots are never touched under either: their leases bound them, as [described above](#building-on-another-host), and before each of the guard's background runs and its run below the floor, `scripts/cargo-offload --trim-slots` beside it bounds the slots under the account's `~/.cache/cagents-offload` (`CAGENTS_BUILD_OFFLOAD_SLOTS`; empty for none) that no lease holds, under their leases' locks, as a lease would. A background run's account of it is in `/var/tmp/cagents-prune-build-dirs-UID.slots.log`. Below the floor the build waits for that trim and its removals beside the pruner, within the same budget. A `CAGENTS_BUILD_PRUNE` command replaces both. It skips a checkout's committed directories, which hold only sources.
 
 It recognizes build output by Cargo's own markers, not by name or place: a root `.rustc_info.json`, or a `CACHEDIR.TAG` beside a profile's fingerprints, in `.fingerprint/` up to Cargo 1.99 or in `build/<package>/<hash>/fingerprint/` from 1.100. A [native-evidence](#native-evidence) task's `target-before` and `target-after`, beside the task's `.native-evidence` marker, are build output too. It removes a build directory only when all of these hold:
@@ -1460,7 +1662,7 @@ It never touches:
 - other users' files;
 - anything reached through a symlink.
 
-What it removed goes to `/var/tmp/cagents-prune-build-dirs-UID.tsv` (`CAGENTS_BUILD_PRUNE_STATE` sets the prefix). The last two background runs' output goes to `.log` and `.log.1` beside it. Run `scripts/prune-build-dirs --verbose` without `--apply` to see what it would remove and why the rest stays. On the build host, gated builds take this path too. Builds offloaded from other hosts write only into the slots there, and the leases manage those. Cargo run without the gate is pruned only when a gated build next runs on that host. Remove worktrees you no longer need. Set `CAGENTS_BUILD_FREE_FLOOR_GIB` to change the floor, or `0` to disable the guard.
+Up to 1 MiB of recent removal records go to `/var/tmp/cagents-prune-build-dirs-UID.tsv` (`CAGENTS_BUILD_PRUNE_STATE` sets the prefix). The pruner's explicit `--log FILE` option appends without rotating. The last two background runs' output goes to `.log` and `.log.1` beside it. Run `scripts/prune-build-dirs --verbose` without `--apply` to see what it would remove and why the rest stays. On the build host, gated builds take this path too. Builds offloaded from other hosts write only into the slots there, and the leases manage those. Cargo run without the gate is pruned only when a gated build next runs on that host. Remove worktrees you no longer need. Set `CAGENTS_BUILD_FREE_FLOOR_GIB` to change the floor, or `0` to disable the guard.
 
 Each executable states its version with `cagents::stamp_version!()`, invoked
 once as an item at its root; the library answers `cagents::version()` from
@@ -1480,8 +1682,9 @@ starts gets the caller's stamp back through a Cargo runner, unless Cargo
 already has a runner configured, so a bare Cargo it starts reads its own
 checkout. Gated and bare Cargo commands sharing one build directory, such as
 an editor's `cargo check` beside gated builds on the same host, rerun
-`build.rs` and recompile `cagents` each time they alternate. Without the gate, `build.rs` reads the checkout's
-Git state and reruns, recompiling `cagents`, only when the stamp could change.
+the executable package's build script each time they alternate. Without the
+gate, that script reads the checkout's Git state and reruns when its stamp
+could change.
 It watches this checkout's `HEAD` and `HEAD` reflog. While the checkout is
 clean it also watches the compiled sources (`src`, `crates`, `vendor`,
 `assets`, `packaging`, `fixtures`, `tests/fixtures`, the manifest, lockfile,
@@ -1561,8 +1764,9 @@ start with the narrow feature lane and `--lib` or `--test NAME` rather than
 `--all-features`.
 
 Product tests live in the libraries, so select them with `--lib`, not `--bin`:
-the application's are in `-p cagents-ui --lib` and its widgets' and views' in
-`-p cagents-ui-kit --lib`.
+the application's are in `-p cagents-ui --lib`, its widgets' and views' in
+`-p cagents-ui-kit --lib` and the chat pane's rendering leaves' in
+`-p cagents-ui-transcript --lib`.
 `--bin cagents` and `--bin cagents-ui` have no tests and refuse a filter rather
 than pass by running none, except that `--bin cagents-ui` does not refuse with the
 `hot-reload` feature. `--bin cagentsd` has only a few of its own and does
@@ -1574,8 +1778,8 @@ dependencies, parallel `cc` builds share Cargo's jobserver; CMake uses it for
 supported Makefile builds and otherwise may start a separate pool based on
 `NUM_JOBS`. SpiderMonkey's Make 4.4 compatibility path also starts a separate
 pool sized by `NUM_JOBS`, potentially approaching twice the Cargo job count.
-Ghostty's build script invokes `zig build` without forwarding a job limit, so
-Cargo's setting does not bound Zig's internal parallelism. A single compiler or
+Zig has no jobserver client, so `ghostty-vt-sys` bounds `zig build -j` by the
+jobserver tokens free when it starts; it builds once per cache key. A single compiler or
 linker can still need substantial RAM. The reduced dependency debug information
 and optimized `dev-runtime` dependencies are intentional.
 
@@ -1700,7 +1904,7 @@ Three things escape it:
 
 ### Process scope isolation
 
-Optional systemd user scopes receive numeric PIDs in the OS user manager's PID
+Systemd user scopes receive numeric PIDs in the OS user manager's PID
 namespace. Before submitting one, the daemon connects to the fixed
 `/run/user/UID/systemd/private` peer and requires its kernel credentials and
 exact peer pidfd to match this caller. The pidfd's procfs fdinfo must then name
@@ -1715,39 +1919,174 @@ This relies on the existing trusted OS manager and its well-known user-bus
 service routing; it does not protect against a hostile same-user replacement
 of those OS services. The request's routing and launch authority are unchanged.
 Both namespace reports are read with `openat2` beneath one `/proc` descriptor
-verified as procfs, without crossing mounts or magic links. If the peer or its
-namespace cannot be proved, no scope request is attempted, ordinary launch is
-retained without claiming separate OOM isolation, and the refusal's reason is
-returned to the caller. An actual request or membership failure in a proved context
-still reports failure. Scope-dependent tests report unqualified isolation when
-that same proof is unavailable, and keep their strict membership assertions
-when it is available. Kernel-peer regressions use private Unix sockets without
-submitting requests to the OS manager.
+verified as procfs, without crossing mounts or magic links. Required enrollment
+reads the process's cgroup from that same mount. Scope-dependent tests
+assert exact membership when the platform qualifies. Kernel-peer regressions
+use private Unix sockets without submitting requests to the OS manager.
 
 See the [kernel pidfd fdinfo format](https://github.com/torvalds/linux/blob/master/fs/pidfs.c)
 and [systemd's numeric scope PID handling](https://github.com/systemd/systemd/blob/main/src/core/dbus-scope.c).
 
+#### Hosted peer identity qualification
+
+An older daemon can recognize its hosted peers by ancestry while the holder
+lives. A replacement daemon can still recognize a retained Cagents holder.
+After the holder exits and the payload reparents, a fresh local socket needs
+independent process evidence. The production peer check in
+`src/daemon/peer_scope.rs` also recognizes Linux session cgroups.
+
+Run the native probe for [#4624](https://github.com/CarsonBurke/cagents/issues/4624)
+from an external user session with access to the OS user manager and Python 3.9 or later:
+
+```sh
+/usr/bin/python3 -I -B scripts/qualify-hosted-identity.py
+# macOS background user domain
+/usr/bin/python3 -I -B scripts/qualify-hosted-identity.py --domain user
+# Require the Mac to be at the login screen before testing the background domain.
+/usr/bin/python3 -I -B scripts/qualify-hosted-identity.py --domain user --require-no-gui
+```
+
+The probe uses a private socket. A payload execs in a new process session and
+connects to an observer. A replacement observer binds the same socket path and
+takes fresh connections while the owner is live and after the payload reparents. Both observers also query
+a peer from an independent shell under the same UID. The Linux probe reads the
+cgroup of the kernel-pinned socket peer. The macOS probe holds a kqueue exit
+watch on the numeric socket peer during the coalition query and rechecks the
+socket PID. The result qualifies the OS mechanisms with stand-ins for the
+daemon and payload.
+
+| Environment | Launch | Retained owner and detached payload | External control |
+| --- | --- | --- | --- |
+| Linux 7.3.6, cgroup v2, systemd 262.2 | User scope before exec | Exact session scope observed on every fresh connection, including after reparenting | Ordinary user unit |
+| Same Linux host | Move owner after payload starts | Owner enters the session scope. Existing payload stays in its original unit despite owner migration and reparenting | Same unit as payload |
+| Same Linux host | Launch without enrollment | Payload stays in the original unit | Same unit as payload |
+| Apple Silicon macOS 26.6.2 (25G83) | Unique launchd job in `gui/UID` with `Aqua`, or `user/UID` with `Background` | Distinct resource coalition observed for both jobs, including on fresh connections after reparenting to PID 1 | Different resource coalition |
+| Same Mac | Direct launch without a job | Payload inherits the caller's resource coalition | Same coalition as payload |
+
+**Linux launch paths.** With unified cgroup v2 and a verified user manager,
+the PTY keeper, retained Claude actor and native holder confirm their unique
+session scope before creating a payload. For direct providers, the daemon
+starts a trusted copy of its own image and enrolls that child while it waits
+on a private socket. The stage verifies membership and execs the provider in
+place, preserving the child PID, process group, pipes and pinned working
+directory. The daemon retains the account lease through exec. The provider's
+first fork inherits the scope. OOM subdivision can fall back to sharing the
+scope if membership remains confirmed.
+[Linux cgroup v2](https://docs.kernel.org/admin-guide/cgroup-v2.html) ·
+[systemd-run](https://www.freedesktop.org/software/systemd/man/latest/systemd-run.html)
+
+**macOS launchd handoff.** On Apple Silicon macOS 26.6.2 (25G83), the Aqua
+and Background jobs authenticated to the first observer with a one-time
+startup token. The observer refused a wrong token and a replay. It published the
+coalition reported by `PROC_PIDCOALITIONINFO` with the current boot UUID
+before acknowledging startup and releasing the payload. The replacement
+recovered that record, matched a fresh connection after reparenting to PID 1,
+and distinguished it from an ordinary external shell. The token is
+scoped to the private fixture and assumes the same-UID trust model below.
+Both runs had an active GUI login. A Background session without a GUI login
+and older macOS releases remain unverified. [#4686](https://github.com/CarsonBurke/cagents/issues/4686) ·
+[XNU coalitions](https://github.com/apple-oss-distributions/xnu/blob/main/doc/observability/coalitions.md) ·
+[XNU process query](https://github.com/apple-oss-distributions/xnu/blob/main/bsd/sys/proc_info_private.h)
+
+**macOS socket attribution.** A same-UID external process queued a request,
+passed its socket to the job, and exited. While the job held the socket idle,
+`LOCAL_PEERPID` still reported the exited process and the exit watch could
+not open it. After the job wrote to the socket, the observer read the external
+request first and its lifetime-checked coalition query reported the job.
+The exit watch covers the process it opens. The socket option reports the
+last user, and `LOCAL_PEERTOKEN` looks that PID up when queried. Connect-time
+process identity before watch enrollment and authorship on a transferred
+socket are both unproved. A change to user-scoped mutation defaults needs separate,
+operation-bound authorization. [#5170](https://github.com/CarsonBurke/cagents/issues/5170) ·
+[Current XNU socket peer options](https://github.com/apple-oss-distributions/xnu/blob/main/bsd/kern/uipc_usrreq.c#L810-L889) ·
+[Big Sur XNU socket peer options](https://github.com/apple-oss-distributions/xnu/blob/xnu-7195.141.2/bsd/kern/uipc_usrreq.c#L728-L798)
+
+**Unavailable containment.** Linux keeps the existing launch path without
+a unified cgroup mount, a user manager socket, or kernel support for verifying
+the manager in the same PID namespace. An unreachable socket, refused request
+or unconfirmed membership stops a launch before payload exec. Fallback launches
+lack durable evidence when hosted processes reparent. Before changing defaults
+where containment is unavailable, qualify explicit authorization for
+user-scoped mutations through a trusted user interaction that binds the
+approved operation.
+
+This identity distinguishes processes that stay in their launch boundary. A
+same-UID process with access to the OS manager can request a separate launch.
+On Linux, a process with the required cgroup migration permissions can also
+move existing work. Same-UID control of another process or its files can cross
+either boundary. Treat these identities as provenance for daemon admission
+within the existing local trust model.
+
+#### macOS mutation authorization qualification
+
+[Issue #5170](https://github.com/CarsonBurke/cagents/issues/5170) tracks how to
+authorize user-scoped mutations when the transport cannot establish request
+authorship. The standalone LocalAuthentication probe applies an in-memory
+fixture operation. It derives the system prompt and the receipt from the same
+immutable operation. The native probe evaluates that operation in a fresh
+context with Touch ID reuse disabled. Its private callback can apply the
+pending request once.
+Refusal, timeout and a reply from a previous request leave it unapplied.
+
+From an external, non-root session on the Mac with the Swift toolchain:
+
+```sh
+scripts/qualify-macos-authorization.swift --self-test
+scripts/qualify-macos-authorization.swift --expect-no-interaction
+# In the logged-in desktop's Terminal, with Touch ID enrolled:
+scripts/qualify-macos-authorization.swift --expect-cancel
+scripts/qualify-macos-authorization.swift --expect-approval
+# Repeat immediately after approval in a fresh process.
+scripts/qualify-macos-authorization.swift --expect-no-interaction
+```
+
+Read the system dialog before responding. For each interactive run, check
+that the full text `Archive fixture conversation Alpha` appears in the dialog.
+Cancel the first prompt and expect `Applied: none`. Approve the second with
+Touch ID and expect `Applied: Archive fixture conversation Alpha`. The
+noninteractive run must return `LAError.notInteractive` with no receipt.
+Other errors leave the fixture untouched and the interaction check unqualified.
+Record the OS build, session, visible reason, interaction and receipt.
+
+On Apple Silicon macOS 26.6.2 (25G83), the self-test passed. Noninteractive
+runs in an Aqua launchd job and an external SSH Background session each
+returned `LAError.notInteractive` with no receipt. A GUI login was active.
+The self-test covers substitution of a different verb or target, reuse for a
+second identical request, cancellation and late callbacks.
+
+The remaining evidence is the interactive approval and cancellation, supported
+older releases, and a Background session with no GUI login. Before changing
+daemon admission, qualify context reuse within the persistent verifier and
+verify operation binding for detached work, ambiguous socket provenance and
+ordinary external CLI access. The probe evaluates Touch ID. A policy for users without enrolled
+biometry needs its own qualification. The OS authenticates the user and
+displays the supplied reason. The verifier owns the operation and its lifetime.
+[Apple LocalAuthentication](https://developer.apple.com/documentation/localauthentication/lacontext/evaluatepolicy(_:localizedreason:reply:)) ·
+[Touch ID reuse](https://developer.apple.com/documentation/localauthentication/lacontext/touchidauthenticationallowablereuseduration)
+
 ## Testing
 
 A bare `cargo test` runs only the shared CLI lane: under the default `full`
-feature, the `ui` and `host` unit tests are compiled out. Cargo skips integration
-targets whose required features are absent, rather than compiling and linking
-empty harnesses. The host-only terminal workload example is also skipped outside
-its lane. Cover the boundaries a change touches:
+feature, the `ui` and `host` unit tests are compiled out, and so are the
+contracts in the shared library's integration binary that belong to those
+lanes.
+Cover the boundaries a change touches:
 
 ```sh
-mise run test:cli     # scripts/cargo-gate test --locked --no-default-features --all-targets
-mise run test:host    # ... -p cagents -p cagents-host --features cagents/host --all-targets
-mise run test:ui      # ... --features cagents/ui, with both packages, --all-targets
+mise run test:cli     # scripts/cargo-gate test --locked --no-default-features -p cagents -p cagents-cli --all-targets
+mise run test:host    # ... -p cagents -p cagents-chat-host -p cagents-terminal-host -p cagents-host --features cagents/host --all-targets
+mise run test:ui      # ... --features cagents/ui, --all-targets
 mise run test         # all three, in order
 ```
 
 `test:ui` tests the shared library compiled for the UI and the application
 together with the widgets and views. The lane already names the packages, so
 arguments narrow targets, not packages; for the application's tests alone, run
-`scripts/cargo-gate test --locked -p cagents-ui --all-targets`, and for the kit's,
-`-p cagents-ui-kit`. `test:host` likewise tests the shared library with `host`
-and the daemon's package; for the daemon's tests alone, run
+`scripts/cargo-gate test --locked -p cagents-ui --all-targets`, for the kit's,
+`-p cagents-ui-kit`, for account usage, `-p cagents-ui-accounts`, for the
+composer's, `-p cagents-ui-composer`, for the Settings crate's, `-p cagents-ui-settings`, and for the
+transcript crate's, `-p cagents-ui-transcript`. `test:host` likewise tests the shared library with `host`,
+the daemon's native chat and terminal worker, and the daemon's package; for the daemon's tests alone, run
 `scripts/cargo-gate test --locked --no-default-features -p cagents-host --all-targets`.
 
 The cli, host and ui lanes each build the shared library's tests with their
@@ -1768,34 +2107,33 @@ An SSH login has a soft limit of 1024 open files, and whatever it starts, with
 `nohup` or `setsid` included, inherits that. A UI test run can exceed it and fail
 with `Too many open files`, so run `ulimit -n 65536` first.
 
-The gate prepares HOST fixtures automatically. Before running tests of the
-daemon's package it builds `cagentsd`, and the `cagents` CLI beside it, with the
-shared library's `test-support` as the test build has it, so the daemon is built
-once; before the shared library's tests with `host` it builds `cagentsd` alone,
-which their retained-helper cases run. It builds in the same admitted build slot, from the same source copy and Cargo environment, then
-sets `CAGENTS_TEST_RETAINED_ACTOR_HELPER` to Cargo's exact executable path. The
-daemon's integration tests drive that CLI, which Cargo would not otherwise
-build for them because it belongs to another package; built here, it is never
-older than the library under test, even in a run narrowed to one test. It keeps the test command's profile, target, feature and config
-options; with no profile option, the helper uses the test profile. A failed helper
-build stops the command before the tests run. CLI and UI lanes do not build it.
-This also works for narrow HOST library tests. An explicitly supplied helper
-variable is preserved, for qualifications that prepare their own matched binary.
+The gate prepares matched helpers for HOST tests. The daemon package gets
+`cagentsd` with the same test-support features as its tests, plus the `cagents`
+CLI that its integration tests drive from the same directory. The native chat
+package gets `cagentsd` alone. In checkouts from before native chat moved out of
+the shared library, the shared library's `host` tests get `cagentsd` too.
+Current `test:lib shared-host` runs build just the shared library's test harness.
 
-Through the gate, which is how a hosted agent runs it, there is no base to
-choose. The build host gives each slot a short, private `TMPDIR` such as
-`/run/user/1000/cof/cagents-0`, which is within the socket budget and outside
-the home and any `.git`, and which the slot's next command clears. It is in
-the runtime directory, which is memory on fw16, unlike the disk-backed base a
-local run uses: the slot holds one command's files at a time. If that
-directory isn't private to you, the slot falls back to its own `tmp` under
-`~/.cache`, which is too long for the socket budget and inside the home, where
-the bundled-skill tests below refuse to install.
+The helpers build in the same admitted slot from the same source copy and
+Cargo environment. The gate sets `CAGENTS_TEST_RETAINED_ACTOR_HELPER` to Cargo's
+exact executable path and preserves any explicit value. Helper builds keep the
+test command's target and configuration and use its profile or the test profile
+by default. This applies even to a run narrowed to one test. A failed helper
+build stops the command before the tests run.
+
+The build host gives each offload slot a short, private `TMPDIR` such as
+`/run/user/1000/cof/cagents-0`, which the slot's next command clears.
+The runtime directory is memory-backed on fw16 and holds one command's
+temporary files per slot. If the runtime path is unavailable, private
+ownership cannot be verified, or the path is too long or under a home or Git
+checkout, the gate refuses to run tests. Give the build host a short, private
+`XDG_RUNTIME_DIR` outside those locations. Compile-only commands may use
+the slot's own `tmp` under `~/.cache` when the runtime directory is unavailable.
 
 The ordinary HOST command needs no environment setup:
 
 ```sh
-scripts/cargo-gate test --locked --no-default-features -p cagents -p cagents-host --features cagents/host --all-targets
+scripts/cargo-gate test --locked --no-default-features -p cagents -p cagents-chat-host -p cagents-terminal-host -p cagents-host --features cagents/host --all-targets
 ```
 
 For a local HOST run, with `CAGENTS_BUILD_REMOTE=local`, select an existing
@@ -1824,7 +2162,7 @@ mkdir -p -m 700 /var/tmp/ct
     TMPDIR=$(mktemp -d /var/tmp/ct/tXXXXXX) || exit
     export TMPDIR
     printf 'Fixture root (retain until children settle): %s\n' "$TMPDIR"
-    scripts/cargo-gate test --locked --no-default-features -p cagents -p cagents-host --features cagents/host --all-targets
+    scripts/cargo-gate test --locked --no-default-features -p cagents -p cagents-chat-host -p cagents-terminal-host -p cagents-host --features cagents/host --all-targets
 )
 ```
 
@@ -1853,29 +2191,69 @@ Prefer the narrow target that covers the changed contract, for example:
 
 ```sh
 mise run test:host -- --lib terminal::
-mise run test:host -- --test terminal_load_contract
-mise run test:ui -- --test session_restore_contract
+mise run test:host -- --test host_contracts terminal_load_contract::
+mise run test:ui -- --test ui_contracts session_restore_contract::
 ```
 
 For focused library tests, `scripts/test-lib` builds one lane's library test
 harness and runs exactly the tests you name, through one `scripts/cargo-gate test`
-command. The `host` lane runs the daemon's tests (`-p cagents-host`), and
-`shared-host` the shared library's tests under `--features host`. The `ui` lane
+command; `--clippy` also lints the lane once they pass
+([lane checks](#feature-boundaries)). The `cli` lane runs the execution tests (`-p cagents-cli`) and
+`shared-cli` runs the shared library's tests without host or UI features.
+The `host` lane runs the daemon's tests (`-p cagents-host`), `chat-host` the
+native chat's (`-p cagents-chat-host`), `terminal-host` the terminal worker's
+(`-p cagents-terminal-host`), and
+`shared-host` the shared library's tests under `--features host`. The
+`storage-host` and `storage-ui` lanes test the window database separately under
+the host and UI features. The `ui` lane
 runs the application's tests (`-p cagents-ui`), `ui-kit`
-the widgets' and views' tests (`-p cagents-ui-kit`);
+the widgets' and views' tests (`-p cagents-ui-kit`), `ui-transcript` the chat
+pane's rendering leaves' tests (`-p cagents-ui-transcript`), which build
+without the application's library and its test harness;
 `shared-ui` runs the shared library's tests under `--features ui`, and `browser`
 runs the application's tests with the integrated browser, which is the only
 lane that compiles its `browser::` modules:
 
 ```sh
-scripts/test-lib cli search_match::tests::overlapping_occurrences_keep_the_best_boundary_rank
+scripts/test-lib cli --prefix control::completions::
+scripts/test-lib shared-cli search_match::tests::overlapping_occurrences_keep_the_best_boundary_rank
 scripts/test-lib host --prefix host::agent_execution:: --test-threads 1
+scripts/test-lib chat-host --prefix chat::protocol::claude::
+scripts/test-lib terminal-host --prefix terminal::worker::search::
 scripts/test-lib shared-host --prefix terminal::
 scripts/test-lib ui --profile dev-runtime --prefix app::chat_ui::
 scripts/test-lib ui-kit --prefix editor::
+scripts/test-lib ui-transcript --prefix chat_ui::markdown::
 scripts/test-lib shared-ui --prefix settings::
 scripts/test-lib browser --prefix browser::
 ```
+
+On glibc Linux (x86-64 or ARM64), run the provider-update contract from a
+login shell or a hosted session using this command.
+
+```sh
+mise run test:lib -- host --prefix host::provider_update_contract::
+```
+
+These Linux tests drive the matched CLI against a private daemon running in the
+host test harness. Only the fixture driver and the matched CLI processes it
+starts directly act as the synthetic user. A CLI started by the daemon
+still needs its own session authority. Provider homes and release files live
+under the fixture root. If you supply a standalone
+`CAGENTS_TEST_RETAINED_ACTOR_HELPER`, set `CAGENTS_TEST_PROVIDER_CLI` to the
+absolute path to its matching CLI.
+
+On Linux, run the 100-chat console capacity contract in the host library
+harness from a login shell or a hosted session.
+
+```sh
+mise run test:lib -- host --prefix host::agent_console_capacity_contract::
+```
+
+The retained-fixture supervisor starts a separate synthetic user worker. Its
+matched CLI runs against the worker's private daemon socket, including for
+closing the accepted chats and stopping the daemon. The supervisor waits for
+all descendants to be reaped before the test returns.
 
 Prefer `test-lib` while iterating on UI library tests.
 `mise run test:ui -- --lib MODULE::` builds both the `cagents-ui` and the shared library's test harnesses on
@@ -1889,8 +2267,8 @@ switch builds that second set, and alternating rebuilds the shared library
 both ways. The same holds between `test:ui` and `scripts/test-lib shared-ui`,
 which builds the shared library's harness without `test-support`. Keep to one
 while iterating.
-`test-lib` runs Cargo without the lane tasks' warnings check, so finish with the
-lane task.
+`test-lib`'s test build does not deny warnings, and it lints only with
+`--clippy`, so finish with the lane task.
 
 Use actual full test names, or repeat `--prefix MODULE::` for literal module
 groups. Prefixes expand to ordinary full names and overlapping selections run
@@ -1903,7 +2281,7 @@ ignored cases, after satisfying their fixture and authority requirements.
 The tests run where the gate runs any other test: on the build host, from the
 copy of the checkout that built them, or here after a local build. Tests that
 reach repository files through `env!("CARGO_MANIFEST_DIR")`, such as the
-`fixture_workspace::` tests that run `scripts/fixture-workspace`, therefore find
+`cagents-fixture-workspace` tests that run `scripts/fixture-workspace`, therefore find
 them, and each test starts in its package's root, as under `cargo test`. To do
 this, `test-lib` makes itself Cargo's runner for the harness
 (`target.'cfg(all())'.runner`, which keeps the gate from adding its own). Cargo
@@ -1944,17 +2322,44 @@ request's merge result, which is also where GitHub reads the workflow from, so
 the suite list and the files it tests always come from the same tree. A
 structure job refuses missing, symlinked or unlisted suites and shell syntax
 errors in seconds, then the suites run as parallel jobs beside formatting and
-the protocol contract; a long suite is split
-into shards that partition its tests. The `Script contracts` check passes only
-when every job passed. Run the same steps locally:
+the protocol contract. The plan packs the suites into jobs of about two
+minutes by how long each took on a hosted runner, recorded in
+`scripts/script-contracts-durations.json`, and splits a suite longer than
+`SHARD_SECONDS` into shards that partition its tests, each with its own
+recorded duration, so a full run takes about as long as its slowest job. The `Script contracts` check passes only when every
+job passed.
+
+A pull request whose change is only Rust sources (`.rs` files under `src/`,
+`crates/`, `tests/`, `examples/` or `vendor/`) or Markdown, outside
+`tests/fixtures/`, runs only the suites that test or read one of them;
+formatting and the protocol checks always run. Nothing here compiles Rust or
+renders documentation, so most suites cannot be affected by such a change. A
+suite reads one of these files when it is among the suite's `sources`, or
+matches one of its `reads` globs, which scanning suites such as the
+credential guard declare. Any other changed path, any other event, or a diff
+the plan cannot compute runs every suite, and every `main` push runs them all,
+so a dependency the manifest misses is caught as soon as it merges. When a
+suite starts reading Rust sources or Markdown from the checkout, directly or
+through Git, list them in its `sources` or `reads`; `verify` refuses a `reads`
+glob that matches no file. The structure job runs the planner's own suite,
+`tests/script_contracts.py`, before planning, since the selection could skip
+it. When no suite is selected, the suite jobs are skipped and `Script
+contracts` passes on the remaining jobs.
+
+Run the same steps locally:
 
 ```sh
-mise run test:scripts                       # verify, then every job unsharded
-mise run test:scripts tooling
-mise run test:scripts "native evidence" 2/3
+mise run test:scripts                       # verify, then every group of suites
+mise run test:scripts tooling               # one group
+mise run test:scripts --units '[["native evidence", "2/6"]]' # what one CI job ran
 mise run ci                                 # with formatting and the protocol checks
 python3 -I -B scripts/script-contracts plan # the CI matrix
+python3 -I -B scripts/script-contracts plan --base origin/main # for this branch's commits
 ```
+
+The groups in `scripts/script-contracts` are for running related suites
+together locally; CI ignores them. Each CI job's log names its units in the
+`UNITS` of its run step.
 
 Locally, each suite prints one line, starting with its name as it begins, such
 as `doctor ... ok (10 tests, 1.1s)`. A suite that fails, or is interrupted,
@@ -1964,10 +2369,19 @@ whole output. `mise run test:scripts --verbose tooling` (or
 instead: every test by name, and the SHA-256 of each file the suite tests.
 GitHub Actions runs verbose by default.
 
-A new `tests/` file that imports `unittest` must be added to a job, or to
+A new `tests/` file that imports `unittest` must be added to a group, or to
 `UNSCHEDULED` when CI deliberately does not run it; `verify` refuses it
-otherwise. Keep each job to a few minutes on a hosted runner, and raise a
-job's shard count rather than its timeout.
+otherwise. A suite without a recorded duration plans as a short one. When
+suites are added or their running time changes much, record the durations of
+a full run, such as a `main` push's, and commit the file. Given several runs'
+logs, it averages them, since a hosted runner's speed varies by a tenth or
+more from run to run:
+
+```sh
+gh run view RUN_ID --log -R CarsonBurke/cagents | python3 -I -B scripts/script-contracts durations
+```
+
+`verify` refuses a recorded duration whose suite no longer exists.
 
 The selected IPC source contract can be checked without compiling Rust:
 
@@ -2014,6 +2428,12 @@ branches cannot detect one another before comparison or merge. Which
 protocols live updates start from is a separate decision, recorded in
 `RELEASED_SOURCES` and enforced by `scripts/check-update-sources`.
 
+`mise run check:bundled` reads the append-only hash list of each bundled asset,
+such as `BUNDLED` for `assets/skills/cagents/SKILL.md` in
+`src/agent_execution/bundled.rs`, and fails unless the current file's SHA-256
+is its last entry; the message names the hash to append. A Rust test checks
+the same, but CI compiles no Rust, so CI runs this instead.
+
 The four named-tree reconciliation contracts share their cases between the root
 UI target and a focused workspace package. For edits confined to vendored
 iced-core tree reconciliation, run the focused package first:
@@ -2034,28 +2454,53 @@ uninhabited renderer. Retain validation through the UI's concrete renderer when
 changing the tree contract or UI integration:
 
 ```sh
-scripts/cargo-gate test --locked --no-default-features --features ui --test iced_tree_reconciliation
+scripts/cargo-gate test --locked --no-default-features -p cagents --features ui --test shared_contracts iced_tree_reconciliation::
 ```
 
 The vendored cosmic-text `wrapped_ellipsis` regressions run through the workspace
 member package `cagents-cosmic-text-contracts` (`mise run test:contracts`). Cargo
 refuses to test a crate under the workspace that is not a member.
 
-Explicitly selecting a target with required features absent, including through a
-`--test '*'` glob, reports the missing feature instead of succeeding with zero
-tests. Use `--all-targets` to select all targets available in a feature lane.
+### Integration test binaries
 
-The 40,000-path mutation regression lives in `repository_scale_contract`, so a
-library-suite run does not also create and mutate that filesystem fixture.
-`--all-targets` still runs it in both HOST and UI lanes. When changing repository
-mutations or pathspec handling, include its explicit target:
+Every integration test target is a binary of its own that links the workspace
+libraries, so each package keeps its contracts in one target, a directory
+whose `main.rs` declares one module per contract: `tests/shared_contracts` for
+the shared library, `crates/cagents-cli/tests/cli_contracts`,
+`crates/cagents-host/tests/host_contracts` and
+`crates/cagents-ui/tests/ui_contracts`. A shared library contract that belongs
+to some lanes says so with its own `#![cfg(...)]`, such as
+`#![cfg(feature = "host")]`, rather than with `required-features`, so each lane
+builds that one binary. Add a contract as a module there, with its support
+modules declared once in `main.rs`. Name one contract's tests by its module:
 
 ```sh
-scripts/cargo-gate test --locked --no-default-features --features host --test repository_scale_contract
+mise run test:cli -- --test cli_contracts installer_guard_contract::
 ```
 
-The fixture retains its disk-backed private namespace, subprocess deadline and
-process-family cleanup checks. Its test count and workload are unchanged.
+Libtest names a test by its module path, so a test that runs itself again in a
+child harness with `--exact` names itself with `test_name!(function)`, from
+`tests/support/test_name.rs`, instead of a string. Contracts in one binary run
+in parallel with one another, as tests within a contract always have; one that
+needs the process to itself runs its body in such a child.
+
+A target stays separate only when the process is part of what it tests:
+`tests/latency_disabled.rs` installs a counting global allocator, and
+`crates/cagents-cli/tests/version_stamp_contract.rs` stamps the process's
+version from a constructor before `main`. The opt-in
+`codex_continuity_qualification`, which needs a real Codex executable, is
+built only with the host's `qualification` feature ([qualifying a Codex
+version](daemon.md#native-provider-continuity)); `check:host` enables it so
+the target keeps compiling.
+
+The browserless UI lane runs `repository_scale_contract` on Linux. It stages,
+unstages and discards 40,000 paths through the local Git implementation shared
+with the host lane. When changing repository mutations or pathspec handling,
+run the contract directly.
+
+```sh
+scripts/cargo-gate test --locked --no-default-features -p cagents --features ui --test shared_contracts repository_scale_contract::
+```
 
 Run `mise run fmt:check` (`scripts/check-format`) after Rust edits, or
 `mise run fmt` to rewrite the same files. The check runs `cargo fmt --check` for
@@ -2335,6 +2780,10 @@ Once CI is green and the reviewer is satisfied, land the PR with:
 scripts/land-pr 1234 -R CarsonBurke/cagents
 ```
 
+When approval applies to a specific commit, pass `--expect-head FULL_SHA`.
+The helper refuses a different head and skips automatic branch updates so a
+conflict must be resolved and the resulting head reviewed before landing.
+
 It squash-merges the PR pinned to the head CI passed on (a REST merge with
 `sha=`), so nothing lands that was not tested. The squash message is the PR
 title with `(#1234)` and a `*` bullet per commit message, with AI attribution
@@ -2471,13 +2920,27 @@ harness, it provides:
   also works, under the last session's side, for setup that needs the daemon
   stopped, such as converting a store. Terminals and agents still enroll in scopes on
   the host's user manager, as development sessions do.
+- **Fixture home guard.** Fixture creators place a regular file named
+  `.cagents-fixture-root` at the root. Provider stand-ins and state seeders
+  check that the resolved configuration path is under a marked root before
+  accessing state. Set `CLAUDE_CONFIG_DIR`, `CODEX_HOME` and `HOME` to the
+  fixture's paths when launching a provider by hand.
+  Shell fixtures source `tests/fixtures/lib/fixture-home.sh`, Python fixtures
+  import `scripts/fixture_home.py`, and JavaScript fixtures require
+  `tests/fixtures/lib/fixture-home.js`. Call `require_fixture_home`
+  (`requireFixtureHome` in JavaScript) on each effective configuration path,
+  preserving any stricter ownership checks. Scenes that write through
+  `native-evidence env` or `cli` inherit its guarded environment. Scenes that
+  write directly check their destinations first.
 - **Seeded chats reopen.** A chat records its provider home's device and inode
   and won't reopen once that directory is replaced, and a transcript's
   location records its file's. So `start` restores the seed into the existing
   fixture in place, with `rsync --inplace --delete`, instead of recreating it,
   and a chat saved in the seed reopens on both sides. Existing read-only files
   are writable only during restoration, then recover the seed's permissions;
-  a failed restoration returns their previous permissions. `start` needs rsync
+  a failed restoration returns their previous permissions. If an inode has a
+  hard link outside the fixture, restoration stops before changing any files
+  and names a linked entry in `logs/seed.log`. `start` needs rsync
   whenever there is a seed and a fixture. `save-seed` records the provider
   home's identity; while the fixture's differs, as it does once the fixture
   directory is removed or for a seed saved by an older tool, every `start` says
@@ -2494,13 +2957,17 @@ harness, it provides:
   and records readiness only after a new native window maps. Its trace goes
   to `logs/ui-SIDE-window-2.log`, its native ID to
   `session/window-window-2`, and the command stays until the window exits.
-  `stop` ends both windows and their fixture processes.
+  A window opened by a device switch or the app's new-window action appends
+  to the log of the window it came from. `stop` ends all the windows and their
+  fixture processes.
 - **UI-only restart.** To measure restored chats while their providers keep
   running, close the app window normally, then run `relaunch` in the same
   session. It reuses the recorded executables through the development runner
-  and refuses compilation under the native lock. `relaunch` stays in the
-  foreground until that UI exits; run measurements from another shell and
-  finish with `stop`. This preserves the daemon and live providers, whereas
+  and refuses compilation under the native lock. The session's private bus,
+  which its daemon, portal and notification recorder use, lasts until `stop`
+  rather than ending with the first window, so the relaunched app joins it.
+  `relaunch` stays in the foreground until that UI exits; run measurements
+  from another shell and finish with `stop`. This preserves the daemon and live providers, whereas
   `stop` ends them. Add `--chat-stages` to record UI-thread chat stage timings
   under `logs/` on normal close; these measure synchronous work rather than
   compositor presentation. Add `--ui-trace` to `start` for a live log of
@@ -2508,7 +2975,7 @@ harness, it provides:
   `docs/performance.md`. Add `--workspace-trace` to record shared-model update
   timing and scope projection choices; `--ui-trace` gives frame pacing. Add
   `--daemon-trace FILTER` to write the daemon's tracing, at a `RUST_LOG`
-  filter such as `cagents::chat::runtime=debug,warn`, to
+  filter such as `cagents_chat_host::chat::runtime=debug,warn`, to
   `logs/daemon-SIDE.log`; the app takes the same filter. Add
   `--projection-oracle` to check every narrowed update projection against the
   full one; such a session repairs what it finds and so behaves like one that
@@ -2540,13 +3007,14 @@ harness, it provides:
   steps script run under `set -e`; that happens only where shots were edited,
   never on the host. `raw/` holds the unedited originals, so never publish
   from it.
-- **Identities at shot time.** Fixture accounts use addresses such as
-  `fixture@example.test` that can never be real. Where the host has
-  tesseract with English data, `shot` reads the capture's text and warns when
-  it shows any other address or a private identity, as `scripts/pr-screenshots`
-  checks before publishing (see [Publishing screenshots](#publishing-screenshots)).
-  A live provider or a linked real account home shows its real address; capture
-  with fixture accounts instead.
+- **Identities at shot time.** The native app replaces deliverable account
+  addresses with aliases in evidence sessions. The same task uses the same
+  aliases across launches and sides that support redaction. Fixture addresses
+  such as `fixture@example.test` still appear as written. Where the host has
+  tesseract with English data, `shot` reads the capture's text and warns about
+  visible addresses and private identities. Check each image before publishing,
+  including provider-rendered terminal text, which can still show addresses
+  (see [Publishing screenshots](#publishing-screenshots)).
 - **A shared path caveat.** With no worktree selected, the Workspace page shows
   the app's working directory, which is the checkout and so differs between
   sides. Select the fixture project's worktree before capturing a pair.
@@ -2593,6 +3061,52 @@ harness, it provides:
   opens inside the session, where `drive` can operate it: `drive key ctrl+l`,
   `drive type PATH`, `drive key Return`. `kde`, `gnome` and `cosmic` select
   those backends where they are installed.
+- **Desktop notifications.** Start with `--portal gtk`: the daemon sends its
+  notices through the notification portal, and without one they go nowhere.
+  Turn previews on in the fixture's settings, then run `notification wait`
+  and `shot NAME --notification`. Before the app starts, the tool starts its
+  recorder, `tests/fixtures/notification-server.py`, which is the same on
+  both sides. It owns `org.freedesktop.Notifications` on the session's
+  private bus, where nothing else draws notifications.
+  - `notification wait [--timeout SECONDS]` prints the title, body, sender
+    and buttons of the session's next notification that no earlier `wait`
+    printed, waiting up to 30 seconds by default. The first `wait` returns
+    the session's first notification, even one that arrived before it ran.
+  - `shot NAME --notification` draws that notification, or the newest when
+    none was waited for, over the top right corner. The card is the tool's
+    own drawing of exactly what was sent, not a desktop's bubble. Nothing
+    expires, and a notice the daemon withdrew or replaced is still drawn,
+    with a warning.
+  - `notification list` prints every notification and withdrawal as JSON
+    lines; after `stop`, it prints the last session's. The record is in
+    `logs/notifications-SIDE.jsonl` and the recorder's messages are in
+    `logs/notifications-SIDE.log`. A new session on that side starts both
+    afresh.
+
+  The app reads its settings at startup and saves them over the file while
+  it runs, so an edit holds only while its window is closed: close it, edit,
+  and `relaunch`. The session's bus outlives its first window, so the
+  relaunched app reaches the same portal and recorder. A steps file for
+  `pair ... --width 1200 --portal gtk`:
+
+  ```sh
+  evidence drive wait Projects
+  evidence drive click 1167,21          # the window's close button at this width
+  evidence drive wait --gone Projects
+  evidence env sh -c 'f="$CAGENTS_EVIDENCE_FIXTURE/config/cagents-development/settings.toml"
+      sed -i "/^while_focused *=/d; /^message_previews *=/d" "$f"
+      if grep -q "^\[notifications\]" "$f"; then
+          sed -i "/^\[notifications\]/a while_focused = true\nmessage_previews = true" "$f"
+      else printf "\n[notifications]\nwhile_focused = true\nmessage_previews = true\n" >>"$f"; fi'
+  evidence relaunch &
+  evidence drive wait Projects --timeout 60
+  # The offline provider's first turn then finishes after 3 seconds.
+  evidence env sh -c 'echo 3 >"$CAGENTS_EVIDENCE_FIXTURE/home/.claude/fixture-first-turn-seconds"'
+  evidence cli project open '{fixture}/project'
+  evidence cli agent spawn --provider claude --name loader --project '{fixture}/project' 'Tidy the settings loader'
+  evidence notification wait --timeout 60
+  evidence shot loader-finished --notification
+  ```
 - **Codex chats.** `start SIDE --codex tool-rows` (or `child-errors`,
   `terminal-escape`) installs that offline Codex app-server peer as the
   fixture's `codex`; see [An offline Codex](fixtures.md#an-offline-codex).
@@ -2609,9 +3123,12 @@ harness, it provides:
 - **Who holds the slots.** `scripts/lock-holders`, given the slot paths that
   `status` names, shows each holder and whether it is doing anything, when
   `start` seems stuck.
-- **Cleanup.** `stop` stops the fixture daemon, then ends any process that
-  inherited the task's private runtime directory. That path is the proof of
-  ownership, so nothing else on the host is touched.
+- **Cleanup.** `stop` gives the fixture daemon a chance to shut down, then
+  waits for remaining fixture processes to exit, including retained actors
+  and their providers. It identifies them by the task's private runtime and
+  provider paths or device marker. Cleanup also works after the session
+  supervisor or build receipt is gone. A failed cleanup returns an error
+  and leaves the fixture available for another stop.
 - **Reclaimed builds.** `scripts/prune-build-dirs` removes a task's
   `target-before` and `target-after` once the task has gone unused for 12
   hours, or 1 hour while the disk is low. `build`, `start` and the end of a
@@ -2671,7 +3188,13 @@ stops the session even when a step fails, and brings back the shots.
 
 `drive` passes its arguments to the host's `niri-harness`, so a steps file
 uses that harness's commands: `drive hover X,Y` moves the pointer (there is no
-`move`). `drive wait TEXT` and `drive click TEXT` match one target that
+`move`). Focus follows the mouse by default, and the harness moves the pointer
+by way of the screen's origin, so a hover can cross panes on the way and
+focuses the pane it ends over. To park the pointer before a shot, use
+`drive hover 1,1`: it ends on the title bar, over no pane. Parking it over a
+pane focuses that pane and moves the tab highlight there, but new panes still
+open beside the one you clicked, so it can look as if a click didn't focus
+anything. `drive wait TEXT` and `drive click TEXT` match one target that
 `drive observe` reads off the screen. When the harness reads the screen by
 OCR, as it does when the app's accessibility tree is unreachable, a title of
 several words, such as a chat's in the sidebar, can read as one target per
@@ -2822,7 +3345,7 @@ check does not prove an image is safe. Prefer fixture accounts to masking.
 Repeatable upgrade-policy checks:
 
 ```sh
-scripts/cargo-gate test --locked --no-default-features --test installer_lifecycle_contract
+mise run test:cli -- --test cli_contracts installer_lifecycle_contract::
 scripts/smoke-package-upgrades
 ```
 
@@ -2842,7 +3365,7 @@ data. It does not signal the host daemon or install anything on the host.
 mise run install -- --build-host fw16
 ```
 
-It builds the three matched executables with the `local` Cargo profile,
+It builds the matched application set with the `local` Cargo profile,
 versioned `<version>+local.<short sha>`. That profile keeps release identity
 and optimization but skips link-time optimization and single-unit code
 generation. Each build is incremental, so after the first one only changed
@@ -2850,9 +3373,16 @@ code is recompiled. The new build's `cagents daemon upgrade` shows the
 affected sessions and asks before replacing anything. The public `cagents`
 command keeps serving the current installation until the replacement daemon
 is ready. `--stage-only` stops after staging and prints the command to
-finish later. Rerunning the script for the same staged build reuses it. If
-another update changed the source, the installer verifies the archive again
-before staging it over the newer installation.
+finish later. Rerunning the script for the same stage revalidates its saved
+archive and installed files. If the temporary archive has expired, the
+script rebuilds it. A stage with an archive receipt requires the exact
+original archive digest. If another update changed the source, the installer
+binds the verified stage to the version serving now. For an older interrupted
+stage with neither a receipt nor a source marker, stage a build from a
+different commit to leave the ambiguous tree available for inspection.
+The local cache collector keeps the stage archive while its installed version
+directory exists, including after rollback. It can reclaim entries at least
+two weeks old once the version directory is gone.
 A source daemon whose protocol live updates do
 not start from is refused before anything changes; follow the cold
 installation the refusal describes.
@@ -2940,13 +3470,21 @@ OLD's CLI exits on it, and a worker older than NEW may record Failed for an
 update NEW's windows rightly accept (#3877). There NEW must be serving and every
 window must reopen on NEW. No window may show "Update failed" or "Update not
 installed" from reopening until the worker has exited and 12 seconds more.
-After that, the harness hovers each header control to read its tooltip, and
-opens any notices control. An update control asking to retry or reopen fails
-the run, and so do any error notice and any warning about the update. All of
+After that, the harness reads settled header tooltips and opens any notices
+control. For completed updates with bundled header icons, it hovers positions
+that could contain a control and checks the remaining positions again for any
+newly painted controls. It reuses OCR for identical image tiles. An update
+control asking to retry or reopen fails the run, as does any error notice or
+warning about the update. All of
 it is kept in `records/after/update-shown.json`. Only OLD's protocol refusal
 of NEW becomes a note in the report; any other status that is not `Complete`
-still fails the run. The Notes also say whether a window confirmed "Updated to
-cagents NEW". Add `--empty-window` to open a third window holding nothing:
+still fails the run. The Notes also say when a window was seen confirming
+"Updated to cagents NEW". The watch is not expected to see that confirmation,
+so the Notes say nothing when it was not seen. The confirmation is a notice
+whose text is painted only in the notices popover or tooltip. It retires after
+six seconds of the window being focused. Each round focuses every window in
+turn, and the popovers are opened only after the job has settled, by which
+time those six seconds have been spent. Add `--empty-window` to open a third window holding nothing:
 reopened, it reports ready at once, so its first read of the status races
 OLD's worker still verifying NEW. Add `--restart-after-update` to then close
 every window, stop NEW's daemon and reopen the windows, as after a reboot. It
@@ -2968,7 +3506,15 @@ with `REHEARSE_UPDATE_TEST_PARENT=/dev/shm`.
 
 Add `--ceditor /var/tmp/cagents-rehearsal/builds/ceditor-07e7efc/bin` to launch
 that build with its matched `cagents` and `cagentsd`, in the same private runtime.
-The scenario verifies its mapped window too. The default seed includes Claude
+The scenario verifies its mapped window too. To verify the editor shipped with
+NEW, use `--bundled-ceditor`. After the successful update and any requested
+restart, the scenario opens the private user's installed `ceditor` command. It
+checks that the editor paints a window from the selected release, the public
+CLI reports the same version, and the matched daemon is still serving.
+It saves the result in `records/after/bundled-ceditor.json` and the window in
+`shots/after-ceditor.webp`.
+
+The default seed includes Claude
 chat and console agents, an offline Codex app-server, two untitled conversations
 in one project, a channel containing ` Details: `, a shell and `sleep 86400`.
 Use `--untitled 0|1|2`, `--no-codex`, `--no-console` and `--no-child` to vary that baseline.
@@ -2985,6 +3531,75 @@ Spawns wait for a free slot, as the daemon runs at most eight agents a person
 starts at once, so seeding 120 chats takes several minutes; it therefore cannot
 be combined with the working or natural-idle cases, whose Codex turn would end
 first. `scale-seed.json` records the counts and seeding time.
+
+Use `--queue-behind N` to rehearse work waiting behind a running turn. Once
+the seed is verified, it sends `chat-alpha`, whose first turn is still running,
+N prompts with `agent send` and, after the first of them, one message with
+`send`. Each holds a unique token. The daemon holds at most eight prompts and
+messages behind a run, so N is at most 7, or 6 with `--send-while-draining`. `--send-while-draining` also sends
+one prompt the first time the confirmed update waits for turns to finish,
+which the update must hold for NEW. The update waits only for conversations it
+replaces, not for the carried Claude chat, so give it one to wait for, such as
+`--codex-pause 60`. Otherwise it moves on to saving windows at once, and the
+daemon refuses that prompt until the update ends, which makes the case
+invalid. `--queue-behind` needs `--turn-seconds SECONDS`,
+which has every turn of `chat-alpha` end by itself after that long, the first
+included, so a queue keeps the agent working. Other seeded Claude sessions keep
+their usual turns. The update carries the Claude
+chat's retained actor, running turn and all, so the queue moves only once that
+turn ends. Make the turn outlast seeding and the update's review, or the queue
+starts before confirmation. The seed writes it to
+`home/.claude/fixture-turn-seconds` until `chat-alpha`'s provider has started.
+
+The Claude fake appends each turn's start and end to
+`home/.claude/fixture-turns.jsonl`. Each line names the time, the provider's
+process, the executables above it (the `cagentsd` that started it among them)
+and the prompts it took. A provider carried across the update keeps OLD's
+holder above it, so the scenario also records who holds the daemon lock
+(`logs/daemon-owners.json`). After the update, the scenario waits for every
+queued run on NEW and writes `records/after/queued-work.json`. The run fails
+if an item started more than once or never, appears in the transcripts other
+than once, started out of the order it was sent, or started after confirmation
+while OLD still held the daemon lock. It also fails if a run ended other than succeeded, or if an
+update transcript line calls work lost or not sent. With
+`--upgrade-arg=--wait-for-idle` and `--turn-seconds`, at least one queued item
+must have been left for NEW. The drain, from confirmation to closing windows,
+must also end within 15 seconds of the Codex turns that were running at
+confirmation (in `logs/codex-provider.jsonl`), since those are what it waits
+for. The update's phases
+and their times are in `logs/update-phases.json`, and the report's "Queued
+work" section lists the key numbers. In every scenario, each Claude transcript
+recorded in `records/before/transcripts.json` must be an unchanged prefix of
+itself afterwards (`records/after/transcripts.json`).
+
+`--hold-modifier` presses the private New terminal shortcut twice before the
+baseline record. The first terminal it opens sees the shortcut's modifiers go
+down, then loses focus to the second before they come up, so its view never
+releases them (#5564). `held-modifier.json` names both terminals. The CLI
+cannot show whether the hold took: an OLD without the fix refuses the update
+with "Terminal input or control is still pending".
+Add `--held-tui` to also start `vi` in that terminal with `terminal write`,
+which leaves the hold in place. The result is an idle, unviewed TUI holding a
+modifier. The update must not refuse for it, and `vi` must still be running
+there afterwards.
+
+`--expect-continued-run` requires the seeded Codex agent's run, which the
+update stops (#5571), to carry on as the same run. Its run must end Succeeded,
+and its conversation must start a new turn after confirmation, before the run
+ends. The Codex turn must still be running when you confirm, so pair this
+option with a long `--codex-pause` such as 90, and don't use `--wait-for-idle`.
+
+`--background-agents` also seeds `chat-subagents`. It is a Claude chat whose
+busy first turn starts two background agents: the fake's `fixture-subagents`
+switch is present only while that chat's provider starts. No update output may
+refuse its background agents or a pending terminal. The review must do one of
+two things:
+- Name the chat. If the update interrupts the chat's turn, the review must
+  have said so.
+- Carry the chat on. The review counts it under Keep running, its turn is not
+  interrupted, and the same run is still running after the update.
+
+All three options record what they found in `records/after/carried.json`.
 
 Use `--codex-pause 90` to keep the offline Codex turn active at the update
 prompt. `--codex-never-confirm-interrupt` acknowledges interruption without a
@@ -3053,6 +3668,19 @@ Optional problem states each have their own switch:
   `--expect-console-refusal` instead: the scenario requires a refusal before
   startup, no execution receipt, the original daemon serving and all work intact.
 
+Use `--expect-refusal window-startup` with a checksum-verified candidate
+whose UI exits before presenting a frame. Pass the same fault archive in a
+signed file feed to exercise the release worker. On Linux, the release worker
+comes from OLD, so OLD must include the first-frame check and NEW must request
+a daemon replacement. The rehearsal requires the original daemon, windows and
+inventory to survive the refusal and checks the recorded failure message.
+
+If the selected daemon has recovered and a real saved workspace fails to
+reopen, the update reports `cagents daemon reopen-update-windows --job JOB`.
+Run it in a terminal on the graphical desktop. It uses the selected build to
+retry missing slots, verifies the original inventory and settles the update
+once the windows are ready.
+
 A failed Prepared update retains its original census and selected target.
 Use the exact `daemon recover-update --checkpoint ... --yes` command printed by
 that target; an old `current` executable cannot recover Prepared. A retry must
@@ -3092,8 +3720,10 @@ private processes on completion; keep manual sessions short.
 Do not run the harness inside `native-evidence`: both acquire the same native
 lock, so the inner invocation would wait on its caller.
 
-`report.txt` contains step durations, the complete update transcript, prompts,
-refusals, comparison changes and seed verification. `records/before/` and
+`report.txt` contains elapsed time, time queued for native desktop admission,
+elapsed time excluding that queue, step durations, the complete update
+transcript, prompts, refusals, comparison changes and seed verification.
+`records/before/` and
 `records/after/` contain CLI envelopes and stable `snapshot.json` inventories,
 including read-only SQLite/WAL card and terminal recipe rows for each window.
 `shots/` contains a WebP for each mapped window before and after. A missing
@@ -3143,7 +3773,7 @@ and the startup bind fixture's check skips without a C compiler.
 
 | Symptom | What to do |
 | --- | --- |
-| `required command not found: zig` | Run `mise run setup`, or install Zig 0.15.2 and put it on `PATH`. |
+| `required command not found: zig` | Run `mise run setup`, or install Zig 0.17.1 and put it on `PATH`. |
 | `Config files in .../mise.toml are not trusted` | Run `mise trust` in that worktree, or trust the whole checkout with `mise settings add trusted_config_paths PATH`. |
 | Something else is missing | `mise run doctor` names each missing prerequisite and its fix. |
 | The UI talks to an old daemon after you changed daemon, host, or IPC code | Relaunch with `--fresh-daemon`. |
@@ -3219,16 +3849,22 @@ behind the active window. The existing-window X11 path does not yet propagate an
 X11 startup-notification ID; granted foreground activation on this combination
 remains unverified. Focus remains subject to the compositor's policy.
 
-Standalone Ceditor review alerts use the shared daemon notification broker. The
-`--review-alerts` runner builds the CLI, daemon, and editor in separate feature
-lanes; the daemon starts lazily when GitHub review requests are scanned. Ordinary
-editing does not require a running daemon. Release archives include these three
-matched executables in a private `lib/ceditor` tree. The source installer switches
-that private tree atomically and exposes only `bin/ceditor`, leaving a separate
-Cagents installation untouched. Existing private builds remain available to
-running windows and daemons; update Ceditor with its original installer, not the
-Cagents self-updater. Opening an alert for the other application requires that
-application to be installed alongside the daemon or in an absolute PATH directory.
+Standalone Ceditor review alerts use the daemon notification broker. The full
+Cagents release installs Ceditor beside its matched CLI and daemon, so both
+applications use the same per-user service and update together. Ordinary
+editing works without a running daemon.
+
+The editor-only archive and `scripts/install-ceditor` still support development
+and editor-only installations. They keep their matched companions in a private
+`lib/ceditor` tree and expose `bin/ceditor`. At the default prefix,
+`scripts/install-ceditor` keeps the source build selected across later signed
+Cagents updates. See
+[what the installer does](installation.md#what-the-installer-does) to switch
+back to the bundled editor. The `--review-alerts` development
+runner builds the CLI, daemon, and editor in separate feature lanes. The daemon
+starts lazily when GitHub review requests are scanned. Opening an alert for the
+other application requires that application alongside the daemon or in an
+absolute `PATH` directory.
 
 ## macOS
 

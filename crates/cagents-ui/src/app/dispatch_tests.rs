@@ -2,6 +2,7 @@
 //! way of another message dispatches that message within its own update,
 //! held to the same gates, rather than running a whole update of its own.
 use super::terminal_output_tests::projections;
+use super::tests::KeyPress;
 use super::*;
 use crate::workspace::FocusDirection;
 use keyboard::key::{Code, Named};
@@ -29,18 +30,10 @@ fn two_pane_app() -> (Cagents, CardId, CardId) {
 /// A shortcut pressed where the workspace surface takes it, as it takes
 /// every global chord before the pane under it sees the key.
 fn press(key: keyboard::Key, code: Code, modifiers: keyboard::Modifiers) -> Message {
-    Message::KeyEvent {
-        event: keyboard::Event::KeyPressed {
-            modified_key: key.clone(),
-            key,
-            physical_key: keyboard::key::Physical::Code(code),
-            location: keyboard::Location::Standard,
-            modifiers,
-            text: None,
-            repeat: false,
-        },
-        captured: true,
-    }
+    KeyPress::new(key)
+        .code(code)
+        .modifiers(modifiers)
+        .message(true)
 }
 
 fn alt_digit(digit: &str, code: Code) -> Message {
@@ -56,18 +49,9 @@ fn ctrl_named(named: Named, code: Code) -> Message {
 }
 
 fn escape(captured: bool) -> Message {
-    Message::KeyEvent {
-        event: keyboard::Event::KeyPressed {
-            key: keyboard::Key::Named(Named::Escape),
-            modified_key: keyboard::Key::Named(Named::Escape),
-            physical_key: keyboard::key::Physical::Code(Code::Escape),
-            location: keyboard::Location::Standard,
-            modifiers: keyboard::Modifiers::empty(),
-            text: None,
-            repeat: false,
-        },
-        captured,
-    }
+    KeyPress::named(Named::Escape)
+        .code(Code::Escape)
+        .message(captured)
 }
 
 fn repository_app() -> (Cagents, CardId) {
@@ -248,6 +232,48 @@ fn a_focus_shortcut_owes_the_focus_moves_row_reconciliation() {
         .expect("the command owes a projection");
     assert_eq!(owed.projection, Projection::Full);
     assert!(owed.reconcile_row_selection);
+}
+
+#[test]
+fn a_dispatched_notice_survives_notices_raised_by_its_caller() {
+    let (mut app, _, _) = two_pane_app();
+    let before = projections();
+    app.dispatching = 1;
+    app.status = Some(TransientNotice::warning("An earlier worktree notice"));
+    let task = app.dispatch(Message::WorktreeCreated {
+        project_id: ProjectId::new(),
+        repository: "/repo/.git".into(),
+        result: Err("The checkout could not be created".into()),
+    });
+    app.status = Some(TransientNotice::warning("A later worktree notice"));
+    app.dispatching = 0;
+    assert_eq!(projections(), before);
+    drop(app.finish_update(
+        task,
+        UpdateEntry {
+            channel_cleanup_paused: false,
+            notice_control: None,
+            timed: false,
+            settled_projection: Task::none(),
+            oracle_message: None,
+        },
+    ));
+    assert_eq!(projections() - before, 1);
+    let notices: Vec<_> = app
+        .notices
+        .entries
+        .iter()
+        .map(|entry| entry.notice.message.as_str())
+        .collect();
+    assert_eq!(
+        notices,
+        [
+            "An earlier worktree notice",
+            "The checkout could not be created",
+            "A later worktree notice",
+        ]
+    );
+    projection_oracle::assert_projected(&mut app);
 }
 
 /// A shortcut is held to the gates of the message it stands for, which its
@@ -471,6 +497,7 @@ fn a_nested_message_that_changes_attention_scope_resets_the_activation() {
         drop(app.finish_update(
             task,
             UpdateEntry {
+                channel_cleanup_paused: false,
                 notice_control: None,
                 timed: false,
                 settled_projection: Task::none(),
@@ -514,6 +541,7 @@ fn an_update_run_during_admission_leaves_the_message_its_scope_change() {
     drop(app.finish_update(
         task,
         UpdateEntry {
+            channel_cleanup_paused: false,
             notice_control: None,
             timed: false,
             settled_projection: Task::none(),

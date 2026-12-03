@@ -1,0 +1,446 @@
+use super::*;
+use serde_json::Value;
+
+#[path = "../../../../tests/support/acp_settings.rs"]
+mod acp_settings;
+
+fn install_fixture_provider(root: &Path, program: &str, shape: &str) -> std::path::PathBuf {
+    let state = root.join("acp").join(shape);
+    std::fs::create_dir_all(&state).unwrap();
+    let executable = root.join("bin").join(program);
+    std::fs::write(
+        &executable,
+        format!(
+            r#"#!/bin/sh
+export FAKE_ACP_SHAPE={shape}
+export FAKE_ACP_STATE="$HOME/../acp/{shape}"
+export FAKE_ACP_LOG="$FAKE_ACP_STATE/frames.log"
+printf '%s\n' "$@" > "$FAKE_ACP_STATE/arguments"
+exec /usr/bin/python3 "$HOME/../fake-acp-agent.py" "$@"
+"#
+        ),
+    )
+    .unwrap();
+    std::fs::set_permissions(&executable, std::fs::Permissions::from_mode(0o700)).unwrap();
+    state
+}
+
+fn frames(state: &Path) -> Vec<Value> {
+    std::fs::read_to_string(state.join("frames.log"))
+        .unwrap()
+        .lines()
+        .map(|line| serde_json::from_str(line).unwrap())
+        .collect()
+}
+
+fn install_fixture_scripts(root: &Path) {
+    std::fs::write(root.join(".cagents-fixture-root"), "").unwrap();
+    std::fs::create_dir(root.join("scripts")).unwrap();
+    std::fs::write(
+        root.join("scripts/fixture_home.py"),
+        include_str!(concat!(
+            env!("CARGO_MANIFEST_DIR"),
+            "/../../scripts/fixture_home.py"
+        )),
+    )
+    .unwrap();
+    std::fs::write(
+        root.join("fake-acp-agent.py"),
+        include_str!(concat!(
+            env!("CARGO_MANIFEST_DIR"),
+            "/../../tests/fixtures/fake-acp-agent.py"
+        )),
+    )
+    .unwrap();
+}
+
+#[test]
+fn delegated_acp_provider_confirms_its_mode_before_receiving_a_prompt() {
+    if isolated("host::agent_execution::tests::acp_mode::delegated_acp_provider_confirms_its_mode_before_receiving_a_prompt").is_some() {
+        return;
+    }
+    let (host, request, path) = fixture();
+    let root = path.parent().unwrap();
+    install_fixture_scripts(root);
+    let agy = install_fixture_provider(root, "agy", "agy");
+    let muse = install_fixture_provider(root, "muse", "muse");
+    std::fs::write(agy.join("initial-mode"), "auto").unwrap();
+    let agy_settings = crate::agent::antigravity::settings_path(None, &root.join("home"));
+    std::fs::create_dir_all(agy_settings.parent().unwrap()).unwrap();
+    std::fs::write(agy_settings, r#"{"toolPermission":"always-proceed"}"#).unwrap();
+    let person = Authority::default();
+    let spawn = |authority: &Authority,
+                 key: &str,
+                 provider,
+                 mode: Option<&str>,
+                 settings: Option<(&str, &str)>| {
+        let mut request = request.clone();
+        let Destination::New(spec) = &mut request.destination else {
+            unreachable!()
+        };
+        spec.provider = provider;
+        spec.permission_mode = mode.map(str::to_owned);
+        if let Some((model, effort)) = settings {
+            spec.model = Some(model.into());
+            spec.reasoning_effort = Some(effort.into());
+        }
+        request.idempotency_key = key.into();
+        submit(&host, authority, request).unwrap()
+    };
+    let parent = spawn(&person, "parent", Provider::Claude, Some("default"), None);
+    assert_eq!(settled(&host, parent.run.id).state, State::Succeeded);
+    let caller = agent_authority(&host, parent.agent.id);
+
+    for (provider, mode, state, settings, expected) in [
+        (
+            Provider::Antigravity,
+            "default",
+            &agy,
+            Some(("gemini-3.8-flash", "medium")),
+            &[
+                ("model", "gemini-3.8-flash"),
+                ("thought_level", "medium"),
+                ("mode", "default"),
+            ][..],
+        ),
+        (
+            Provider::Muse,
+            "manual",
+            &muse,
+            None,
+            &[("mode", "promptUnmatched")][..],
+        ),
+    ] {
+        let requested = (provider != Provider::Antigravity).then_some(mode);
+        let child = spawn(&caller, mode, provider, requested, settings);
+        assert_eq!(child.agent.spec.permission_mode.as_deref(), Some(mode));
+        let run = settled(&host, child.run.id);
+        assert_eq!(run.state, State::Succeeded, "{run:?}");
+        assert!(
+            !std::fs::read_to_string(state.join("arguments"))
+                .unwrap()
+                .lines()
+                .any(|argument| argument == crate::agent::antigravity::BYPASS_SWITCH)
+        );
+        let frames = frames(state);
+        let prompt = frames
+            .iter()
+            .position(|frame| frame["method"] == "session/prompt")
+            .unwrap();
+        let set = frames[..prompt]
+            .iter()
+            .filter(|frame| frame["method"] == "session/set_config_option")
+            .map(|frame| {
+                let params = &frame["params"];
+                (
+                    params["configId"].as_str().unwrap(),
+                    params["value"].as_str().unwrap(),
+                )
+            })
+            .collect::<Vec<_>>();
+        assert_eq!(set, expected);
+        assert!(close(&host, &caller, child.agent.id).unwrap().closed);
+    }
+
+    let first = frames(&agy).len();
+    let planned = spawn(
+        &caller,
+        "plan",
+        Provider::Antigravity,
+        Some("plan"),
+        Some(("gemini-4-neon", "high")),
+    );
+    let run = settled(&host, planned.run.id);
+    assert_eq!(run.state, State::Succeeded, "{run:?}");
+    let followup = "Describe the tradeoffs without making changes.";
+    let (sent, _) = prompt(
+        &host,
+        &caller,
+        Submit {
+            name: None,
+            destination: Destination::Existing(planned.agent.id),
+            prompt: followup.into(),
+            idempotency_key: "plan-followup".into(),
+        },
+        false,
+    )
+    .unwrap();
+    let run = settled(&host, sent.run.id);
+    assert_eq!(run.state, State::Succeeded, "{run:?}");
+    acp_settings::assert_turns(
+        &frames(&agy)[first..],
+        &[
+            ("model", "gemini-4-neon"),
+            ("thought_level", "high"),
+            ("mode", "plan"),
+        ],
+        &[request.prompt.as_str(), followup],
+    );
+    assert!(close(&host, &caller, planned.agent.id).unwrap().closed);
+
+    for (marker, contents, error, requested) in [
+        ("unavailable-mode", "plan", "does not offer the mode", false),
+        ("reject-mode", "", "Mode change refused by fixture", true),
+        ("ignore-mode", "", "did not confirm permission mode", true),
+    ] {
+        std::fs::write(agy.join(marker), contents).unwrap();
+        let first = frames(&agy).len();
+        let child = spawn(&caller, marker, Provider::Antigravity, Some("plan"), None);
+        let run = settled(&host, child.run.id);
+        assert_eq!(run.state, State::Failed, "{run:?}");
+        assert!(
+            run.result
+                .diagnostic
+                .as_deref()
+                .is_some_and(|text| text.contains(error)),
+            "{run:?}"
+        );
+        assert!(run.provider_key.is_none(), "{run:?}");
+        let received = frames(&agy);
+        assert!(
+            !received[first..]
+                .iter()
+                .any(|frame| frame["method"] == "session/prompt")
+        );
+        assert_eq!(
+            received[first..].iter().any(|frame| {
+                frame["method"] == "session/set_config_option" && frame["params"]["value"] == "plan"
+            }),
+            requested
+        );
+        assert!(close(&host, &caller, child.agent.id).unwrap().closed);
+        std::fs::remove_file(agy.join(marker)).unwrap();
+    }
+    assert!(close(&host, &person, parent.agent.id).unwrap().closed);
+}
+
+#[test]
+fn a_strict_antigravity_lead_cannot_delegate_to_another_account() {
+    if isolated("host::agent_execution::tests::acp_mode::a_strict_antigravity_lead_cannot_delegate_to_another_account").is_some() {
+        return;
+    }
+    use crate::agent_execution::permission::Tier;
+
+    let (host, request, path) = fixture();
+    let root = path.parent().unwrap();
+    install_fixture_scripts(root);
+    install_fixture_provider(root, "agy", "agy");
+    let provider = Provider::Antigravity;
+    let system_settings = crate::agent::antigravity::settings_path(None, &root.join("home"));
+    std::fs::create_dir_all(system_settings.parent().unwrap()).unwrap();
+    std::fs::write(&system_settings, r#"{"toolPermission":"strict"}"#).unwrap();
+
+    let key = uuid::Uuid::new_v4();
+    let linked_home = root.join("linked-agy");
+    let token = crate::agent::antigravity::oauth_token(&linked_home);
+    std::fs::create_dir_all(token.parent().unwrap()).unwrap();
+    std::fs::write(token, "fixture sign-in").unwrap();
+    std::fs::create_dir(linked_home.join("fixture")).unwrap();
+    Store::installation()
+        .unwrap()
+        .update(|accounts| {
+            accounts
+                .register(
+                    crate::account::registry::Registered {
+                        key,
+                        provider,
+                        linked_home: Some(linked_home.clone()),
+                        label: Some("Other fixture account".into()),
+                        email: None,
+                        organization: None,
+                        added_at: 0,
+                    },
+                    &[],
+                )
+                .unwrap();
+        })
+        .unwrap();
+    let system = Account::system(provider).id();
+    let linked = Account::linked(provider, key, linked_home).id();
+    let auto = |id, account| {
+        let mut request = request.clone();
+        let Destination::New(spec) = &mut request.destination else {
+            unreachable!()
+        };
+        spec.provider = provider;
+        spec.account = Some(account);
+        spec.permission_mode = Some("auto".into());
+        request.idempotency_key = String::from(id);
+        request
+    };
+    let person = Authority::default();
+    let strict = submit(&host, &person, auto("strict-lead", system.clone())).unwrap();
+    assert_eq!(settled(&host, strict.run.id).state, State::Succeeded);
+    let strict_authority = agent_authority(&host, strict.agent.id);
+
+    // A later account settings edit doesn't change the strict policy this
+    // lead runs with, even though its ACP mode itself is Auto.
+    std::fs::write(&system_settings, r#"{"toolPermission":"request-review"}"#).unwrap();
+    assert!(caller_ceiling(&host, &strict_authority).is_err());
+    for mode in ["auto", "default"] {
+        let mut child = auto(mode, linked.clone());
+        let Destination::New(spec) = &mut child.destination else {
+            unreachable!()
+        };
+        spec.permission_mode = Some(mode.into());
+        let failure = submit(&host, &strict_authority, child).unwrap_err();
+        assert!(String::from(failure).contains("with strict review"));
+    }
+
+    let ordinary = submit(&host, &person, auto("ordinary-lead", system)).unwrap();
+    assert_eq!(settled(&host, ordinary.run.id).state, State::Succeeded);
+    let ordinary_authority = agent_authority(&host, ordinary.agent.id);
+    assert_eq!(
+        caller_ceiling(&host, &ordinary_authority)
+            .unwrap()
+            .unwrap()
+            .tier(),
+        Tier::AutoRun
+    );
+    let child = submit(&host, &ordinary_authority, auto("allowed-child", linked)).unwrap();
+    assert_eq!(settled(&host, child.run.id).state, State::Succeeded);
+
+    assert!(
+        close(&host, &ordinary_authority, child.agent.id)
+            .unwrap()
+            .closed
+    );
+    assert!(close(&host, &person, ordinary.agent.id).unwrap().closed);
+    assert!(close(&host, &person, strict.agent.id).unwrap().closed);
+}
+
+#[test]
+fn a_late_follow_up_interrupt_leaves_the_next_interactive_turn_running() {
+    if isolated("host::agent_execution::tests::acp_mode::a_late_follow_up_interrupt_leaves_the_next_interactive_turn_running").is_some() {
+        return;
+    }
+    let (host, mut request, path) = fixture();
+    let root = path.parent().unwrap();
+    install_fixture_scripts(root);
+    let peer = install_fixture_provider(root, "muse", "muse");
+    let Destination::New(spec) = &mut request.destination else {
+        unreachable!()
+    };
+    spec.provider = Provider::Muse;
+    spec.permission_mode = Some("manual".into());
+    let person = Authority::default();
+    let first = submit(&host, &person, request.clone()).unwrap();
+    assert_eq!(settled(&host, first.run.id).state, State::Succeeded);
+    let agent = first.agent.id;
+    let (record, _) = status(&host, &person, agent).unwrap();
+    let Some(HostedSession::Chat(session)) = record.session else {
+        panic!("fixture did not create a conversation");
+    };
+    let handle = live_chat(&host, &session).unwrap();
+    let chat = |request| crate::host::chat::process(&host, 17, request).unwrap();
+    chat(ClientRequest::ChatAttach {
+        session: session.clone(),
+    });
+    let command = |command| {
+        assert!(matches!(
+            chat(ClientRequest::ChatCommand {
+                chat_id: session.id,
+                command
+            }),
+            ServerResponse::Accepted,
+        ));
+    };
+    let ask = |text: &str, mode| {
+        command(Command::Prompt {
+            text: text.into(),
+            mode,
+            attachments: Vec::new(),
+        })
+    };
+    let answer = |request_id| {
+        command(Command::Answer {
+            request_id,
+            action: "proceed_once".into(),
+            answers: Vec::new(),
+        })
+    };
+    let permission = || {
+        let [request]: [chat::Request; 1] = pending_requests(&host, agent).try_into().unwrap();
+        request.id
+    };
+    eventually(|| handle.is_idle(), "the initial managed turn stayed busy");
+
+    ask("permission on turn A", PromptMode::Send);
+    let a = permission();
+    ask("permission on turn B", PromptMode::Queue);
+    let follow_up = Submit {
+        destination: Destination::Existing(agent),
+        prompt: "Managed follow-up".into(),
+        idempotency_key: "interactive-late-interrupt".into(),
+        ..request
+    };
+    let (next, decision) = accept(&host, &person, follow_up.clone(), true).unwrap();
+    let (receipt, target) = decision.unwrap();
+    assert_eq!(receipt, Start::Queued { behind: None });
+    let target = target.expect("turn A was observed when the follow-up queued");
+
+    answer(a.clone());
+    let mut b = None;
+    eventually(
+        || {
+            b = handle
+                .requests()
+                .into_iter()
+                .find(|request| request.id != a);
+            b.is_some()
+        },
+        "the provider queue did not advance to turn B",
+    );
+    interrupt_ahead(&host, agent, next.run.id, None, target).unwrap();
+    let (retried, receipt) = prompt(&host, &person, follow_up.clone(), true).unwrap();
+    assert_eq!((retried.run.id, retried.created), (next.run.id, false));
+    assert_eq!(receipt, Start::Queued { behind: None });
+    assert!(
+        registry(&host)
+            .unwrap()
+            .lock()
+            .unwrap()
+            .agent_run_is_queued(next.run.id)
+            .unwrap()
+    );
+    answer(b.unwrap().id);
+    eventually(
+        || handle.is_idle(),
+        "turn B did not settle after its approval",
+    );
+
+    // Taking a new grant on the current turn must still stop it. This also
+    // flushes the provider's input before checking how many cancels it saw.
+    ask("permission on turn C", PromptMode::Send);
+    let _ = permission();
+    let (last, receipt) = prompt(
+        &host,
+        &person,
+        Submit {
+            idempotency_key: "interrupt-current-interactive-turn".into(),
+            ..follow_up
+        },
+        true,
+    )
+    .unwrap();
+    assert_eq!(
+        receipt,
+        Start::Queued {
+            behind: Some(next.run.id)
+        }
+    );
+    eventually(|| handle.is_idle(), "turn C was not interrupted");
+    assert_eq!(
+        frames(&peer)
+            .iter()
+            .filter(|frame| frame["method"] == "session/cancel")
+            .count(),
+        1,
+        "only the interrupt scoped to the still-current turn should reach the provider",
+    );
+    assert!(matches!(start(&host, &next).unwrap(), Start::Sent { .. }));
+    assert_eq!(settled(&host, next.run.id).state, State::Succeeded);
+    assert!(matches!(start(&host, &last).unwrap(), Start::Sent { .. }));
+    assert_eq!(settled(&host, last.run.id).state, State::Succeeded);
+    assert!(close(&host, &person, agent).unwrap().closed);
+}

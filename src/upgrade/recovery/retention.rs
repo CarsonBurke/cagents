@@ -258,7 +258,8 @@ pub(super) fn collect_at(
             .as_ref()
             .is_some_and(|owner| owner.phase == super::super::handoff::Phase::Prepared)
             || !bytes.is_some_and(|bytes| {
-                super::super::handoff::validate_checkpoint_bytes(&bytes).is_ok()
+                super::super::handoff::validate_checkpoint_at(&directory.join(archive), &bytes)
+                    .is_ok()
             })
             || !bundle
                 .sidecars

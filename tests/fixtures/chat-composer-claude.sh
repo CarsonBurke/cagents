@@ -4,14 +4,17 @@
 # turns complete immediately so the same session also covers the idle composer.
 # While fixture-first-turn-seconds holds a whole number of seconds, the first
 # turn instead finishes by itself that long after it starts, as real work
-# does, unless it is interrupted first.
+# does, unless it is interrupted first. While fixture-turn-seconds holds one,
+# every turn does so.
 set -eu
+. "$(dirname -- "$(readlink -f -- "$0")")/lib/fixture-home.sh"
+require_fixture_home CLAUDE_CONFIG_DIR
 
 if [ "${1:-}" = --version ]; then
     printf '%s\n' '2.1.286 (Claude Code fixture)'
     exit 0
 fi
-config=${CLAUDE_CONFIG_DIR:-$HOME/.claude}
+config=$fixture_home_resolved
 if [ "${1:-}" = auth ]; then
     if [ -f "$config/fixture-auth-status.json" ]; then
         cat "$config/fixture-auth-status.json"
@@ -26,6 +29,9 @@ fi
 # terminal Claude, under node as an npm installation runs, so cagents
 # recognizes and observes it as Claude. See docs/chat-composer-fixture.md.
 terminal_claude=${0%/*}/../libexec/claude-terminal/claude
+if [ "${1:-}" = agents ] && [ "${2:-}" = --json ] && [ -f "$terminal_claude" ]; then
+    exec node "$terminal_claude" "$@"
+fi
 if [ -t 0 ] && [ -t 1 ] && [ -f "$terminal_claude" ]; then
     headless=false
     for argument in "$@"; do
@@ -42,6 +48,8 @@ fi
 session=aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa
 resumed=
 launch_model=
+# The mode the session reports, as Claude Code reports the one it launched in.
+launch_mode=default
 # The app's account check starts the provider without keeping a session. It
 # is not a conversation, so the launch and stop switches leave it alone.
 probe=false
@@ -54,9 +62,13 @@ while [ "$#" -gt 0 ]; do
         --resume=*) session=${1#*=}; resumed=$session ;;
         --model) shift; launch_model=$1 ;;
         --model=*) launch_model=${1#*=} ;;
+        --permission-mode) shift; launch_mode=$1 ;;
+        --permission-mode=*) launch_mode=${1#*=} ;;
     esac
     shift
 done
+# The mode the session is in: the launch's, then each one set or approved.
+current_mode=$launch_mode
 
 # Native chat restores from the provider's exact on-disk transcript after a
 # daemon restart. Mirror that contract rather than emitting an ephemeral stream.
@@ -74,6 +86,12 @@ if [ -e "$task_scene_file" ] || [ -L "$task_scene_file" ]; then
         exit 2
     fi
 fi
+cwd=$(pwd -P)
+project=$(printf '%s\n' "$cwd" | jq -Rr 'gsub("[^a-zA-Z0-9]"; "-")')
+history=$config/projects/$project/$session.jsonl
+require_fixture_home CLAUDE_CONFIG_DIR "$history"
+require_fixture_home CLAUDE_CONFIG_DIR "$config/fixture-launches"
+require_fixture_home CLAUDE_CONFIG_DIR "$config/fixture-frames.exited"
 # Optional launch record: while fixture-launches exists, each provider start
 # appends the conversation it resumed, or `new`, so a check can tell a
 # resume of the same conversation from a second start.
@@ -88,9 +106,6 @@ if [ "$probe" = false ] && [ -n "$resumed" ] && [ -e "$config/fixture-fail-resum
     printf '%s\n' 'fixture: the resumed provider could not start' >&2
     exit 1
 fi
-cwd=$(pwd -P)
-project=$(printf '%s\n' "$cwd" | jq -Rr 'gsub("[^a-zA-Z0-9]"; "-")')
-history=$config/projects/$project/$session.jsonl
 mkdir -p "$(dirname "$history")"
 parent=null
 turn=0
@@ -108,7 +123,9 @@ if [ -f "$history" ]; then
             and any(.message.content[]; .type != "tool_result"))))] | length')
     # A line cut short has no newline, and the next record must not join it.
     # Counted in bytes: a crash can leave NULs, which a shell string drops.
-    if [ -s "$history" ] && [ "$(tail -c 1 -- "$history" | wc -l)" -eq 0 ]; then
+    # A fixture with a separate writer can leave the line for it to finish.
+    if [ ! -f "$config/fixture-active-transcript-writer" ] && [ -s "$history" ] &&
+        [ "$(tail -c 1 -- "$history" | wc -l)" -eq 0 ]; then
         printf '\n' >>"$history"
     fi
 fi
@@ -255,7 +272,12 @@ stop_agent() {
 # tool call and its result on every turn, so a rendering check can choose the
 # exact calls and outputs it needs. A spec with "stream": SECONDS first
 # streams its input as Claude does, in input_json_delta fragments that many
-# seconds apart, so the native UI's partial states can be observed.
+# seconds apart, so the native UI's partial states can be observed. A spec
+# with "denied": REASON is a call Claude Code's permission check blocked: it
+# reports the block as a permission_denied advisory, as auto mode's
+# classifier does, naming the call but not its input, and the call fails
+# with REASON in place of any "result", so the composer offers to
+# resolve blocked permissions.
 tools_file=$config/fixture-tools.jsonl
 tools_turn() {
     call=0
@@ -276,7 +298,9 @@ tools_turn() {
             jq -cn '{type:"stream_event",event:{type:"message_stop"}}'
         fi
         emit_record "$(printf '%s' "$spec" | jq -c --arg id "$id" '{type:"assistant",uuid:("fixture-"+$id),message:{id:("fixture-"+$id),role:"assistant",content:[{type:"tool_use",id:$id,name:.name,input:.input}]}}')"
-        emit_record "$(printf '%s' "$spec" | jq -c --arg id "$id" '{type:"user",uuid:("fixture-"+$id+"-result"),message:{role:"user",content:[{type:"tool_result",tool_use_id:$id,is_error:(.is_error // false),content:(.result // "")}]}}')"
+        printf '%s' "$spec" | jq -c --arg id "$id" --arg session "$session" \
+            'select(.denied | type == "string") | {type:"system",subtype:"permission_denied",uuid:("fixture-"+$id+"-denied"),tool_use_id:$id,tool_name:.name,decision_reason_type:"classifier",decision_reason:.denied,message:.denied,session_id:$session}'
+        emit_record "$(printf '%s' "$spec" | jq -c --arg id "$id" '(.denied | type == "string") as $denied | {type:"user",uuid:("fixture-"+$id+"-result"),message:{role:"user",content:[{type:"tool_result",tool_use_id:$id,is_error:(if $denied then true else .is_error // false end),content:(if $denied then .denied else .result // "" end)}]}}')"
     done < "$tools_file"
 }
 
@@ -302,6 +326,94 @@ long_history_turn() {
     parent=$(printf '%s\n' "$records" | tail -n 1 | jq -r '.uuid')
 }
 
+# Optional plan: while fixture-plan.md exists, each turn proposes it as
+# Claude Code 2.1.325 does. Outside plan mode the turn first calls
+# EnterPlanMode, which Claude Code allows without asking and reports as a
+# switch to plan mode. The plan is written to the config directory's plans/
+# with Write, then ExitPlanMode is called with no input of its own: Claude
+# Code reads the plan file into the permission request, which only a person
+# may answer, and the turn waits for that answer. Approving it switches to
+# the mode the answer names and starts on the plan. Keeping it planning
+# revises the plan in the same turn, with what was asked for, and proposes it
+# again; the turn's result lists each plan kept in planning as a denial.
+plan_file=$config/fixture-plan.md
+plan_path=$config/plans/fixture-plan.md
+plan_round=0
+plan_denials='[]'
+plan_turn() {
+    local tool=fixture-plan-enter-$turn
+    plan_round=0
+    plan_denials='[]'
+    busy=true
+    if [ "$current_mode" != plan ]; then
+        emit_record "$(jq -cn --arg turn "$turn" --arg tool "$tool" '{type:"assistant",uuid:("fixture-plan-enter-"+$turn),message:{id:("fixture-plan-enter-"+$turn),role:"assistant",content:[{type:"tool_use",id:$tool,name:"EnterPlanMode",input:{}}]}}')"
+        current_mode=plan
+        jq -cn --arg session "$session" '{type:"system",subtype:"status",status:null,permissionMode:"plan",session_id:$session}'
+        emit_record "$(jq -cn --arg turn "$turn" --arg tool "$tool" '{type:"user",uuid:("fixture-plan-entered-"+$turn),tool_use_result:{message:"Entered plan mode. You should now focus on exploring the codebase and designing an implementation approach."},message:{role:"user",content:[{type:"tool_result",tool_use_id:$tool,content:"Entered plan mode. You should now focus on exploring the codebase and designing an implementation approach.\n\nIn plan mode, you should:\n1. Thoroughly explore the codebase to understand existing patterns\n2. Identify similar features and architectural approaches\n3. Consider multiple approaches and their trade-offs\n4. Use AskUserQuestion if you need to clarify the approach\n5. Design a concrete implementation strategy\n6. When ready, use ExitPlanMode to present your plan for approval\n\nRemember: DO NOT write or edit any files yet. This is a read-only exploration and planning phase."}]}}')"
+    fi
+    mkdir -p "$config/plans"
+    cp "$plan_file" "$plan_path"
+    emit_record "$(jq -cn --arg turn "$turn" '{type:"assistant",uuid:("fixture-plan-intro-"+$turn),message:{id:("fixture-plan-intro-"+$turn),role:"assistant",content:[{type:"text",text:"I have looked through the code and have a plan."}]}}')"
+    tool=fixture-plan-write-$turn
+    emit_record "$(jq -cn --arg turn "$turn" --arg tool "$tool" --arg path "$plan_path" --rawfile plan "$plan_path" '{type:"assistant",uuid:("fixture-plan-write-"+$turn),message:{id:("fixture-plan-write-"+$turn),role:"assistant",content:[{type:"tool_use",id:$tool,name:"Write",input:{file_path:$path,content:$plan}}]}}')"
+    emit_record "$(jq -cn --arg turn "$turn" --arg tool "$tool" --arg path "$plan_path" --rawfile plan "$plan_path" '{type:"user",uuid:("fixture-plan-written-"+$turn),tool_use_result:{type:"create",filePath:$path,content:$plan,structuredPatch:[],originalFile:null,userModified:false},message:{role:"user",content:[{type:"tool_result",tool_use_id:$tool,content:("File created successfully at: "+$path+" (file state is current in your context — no need to Read it back)")}]}}')"
+    plan_propose
+}
+
+# Calls ExitPlanMode on the plan as it stands and asks for the answer.
+plan_propose() {
+    local id tool
+    plan_round=$((plan_round + 1))
+    id=$turn-$plan_round
+    tool=fixture-plan-tool-$id
+    open_tools=$tool
+    emit_record "$(jq -cn --arg id "$id" --arg tool "$tool" '{type:"assistant",uuid:("fixture-plan-call-"+$id),message:{id:("fixture-plan-call-"+$id),role:"assistant",content:[{type:"tool_use",id:$tool,name:"ExitPlanMode",input:{}}]}}')"
+    jq -cn --arg id "$id" --arg tool "$tool" --arg path "$plan_path" --rawfile plan "$plan_path" \
+        '{type:"control_request",request_id:("fixture-plan-"+$id),request:{subtype:"can_use_tool",tool_name:"ExitPlanMode",display_name:"ExitPlanMode",tool_use_id:$tool,requires_user_interaction:true,input:{plan:$plan,planFilePath:$path}}}'
+}
+
+# The answer to the plan plan_propose proposed. Approving it ends the turn;
+# keeping it planning revises the plan and proposes it again.
+plan_answered() {
+    local id=${1#fixture-plan-} answer=$2 tool mode message revised
+    tool=fixture-plan-tool-$id
+    open_tools=
+    if [ "$(printf '%s' "$answer" | jq -r '.behavior')" = allow ]; then
+        mode=$(printf '%s' "$answer" | jq -r '.updatedPermissions[0].mode // "default"')
+        current_mode=$mode
+        jq -cn --arg session "$session" --arg mode "$mode" '{type:"system",subtype:"status",status:null,permissionMode:$mode,session_id:$session}'
+        emit_record "$(jq -cn --arg id "$id" --arg tool "$tool" --arg path "$plan_path" --rawfile plan "$plan_path" '{type:"user",uuid:("fixture-plan-result-"+$id),tool_use_result:{plan:$plan,isAgent:false,filePath:$path},message:{role:"user",content:[{type:"tool_result",tool_use_id:$tool,content:("User has approved your plan. You can now start coding. Start with updating your todo list if applicable\n\nYour plan has been saved to: "+$path+"\nYou can refer back to it if needed during implementation.\n\n## Approved Plan:\n"+$plan)}]}}')"
+        emit_record "$(jq -cn --arg id "$id" '{type:"assistant",uuid:("fixture-plan-reply-"+$id),message:{id:("fixture-plan-reply-"+$id),role:"assistant",content:[{type:"text",text:"Plan approved. Starting with the first step."}],usage:{input_tokens:4200,output_tokens:60}}}')"
+        busy=false
+        jq -cn --arg session "$session" --arg turn "$turn" --argjson denials "$plan_denials" \
+            '{type:"result",uuid:("fixture-result-"+$turn),subtype:"success",is_error:false,permission_denials:$denials,session_id:$session}'
+        session_idle
+        if [ "${#queued_frames[@]}" -gt 0 ]; then deliver_queued; fi
+        return 0
+    fi
+    message=$(printf '%s' "$answer" | jq -r '.message')
+    emit_record "$(jq -cn --arg id "$id" --arg tool "$tool" --arg message "$message" '{type:"user",uuid:("fixture-plan-result-"+$id),tool_use_result:("Error: "+$message),message:{role:"user",content:[{type:"tool_result",tool_use_id:$tool,is_error:true,content:$message}]}}')"
+    plan_denials=$(jq -cn --argjson denials "$plan_denials" --arg tool "$tool" --arg path "$plan_path" --rawfile plan "$plan_path" \
+        '$denials + [{tool_name:"ExitPlanMode",tool_use_id:$tool,tool_input:{plan:$plan,planFilePath:$path}}]')
+    # Claude rewrites the plan file with what was asked for, as a section of
+    # its own, and proposes it again.
+    revised=$(jq -rn --rawfile plan "$plan_path" --arg message "$message" \
+        '($message | split("What they want changed:\n") | if length > 1 then .[1] else "Take smaller steps." end) as $asked
+        | ($plan | rtrimstr("\n")) + "\n\n## Revised\n\n" + $asked')
+    # The substitution drops the file's last newline.
+    revised+=$'\n'
+    tool=fixture-plan-revise-$id
+    emit_record "$(jq -cn --arg id "$id" --arg tool "$tool" --arg path "$plan_path" --arg plan "$revised" '{type:"assistant",uuid:("fixture-plan-revise-"+$id),message:{id:("fixture-plan-revise-"+$id),role:"assistant",content:[{type:"tool_use",id:$tool,name:"Write",input:{file_path:$path,content:$plan}}]}}')"
+    emit_record "$(jq -cn --arg id "$id" --arg tool "$tool" --arg path "$plan_path" --arg plan "$revised" --rawfile old "$plan_path" \
+        '($old | rtrimstr("\n") | split("\n")) as $before | ($plan | rtrimstr("\n") | split("\n")) as $after
+        | {type:"user",uuid:("fixture-plan-revised-"+$id),tool_use_result:{type:"update",filePath:$path,content:$plan,
+            structuredPatch:[{oldStart:($before | length),oldLines:1,newStart:($before | length),newLines:(($after | length) - ($before | length) + 1),
+                lines:([" " + $before[-1]] + ($after[($before | length):] | map("+" + .)))}],originalFile:$old,userModified:false},
+          message:{role:"user",content:[{type:"tool_result",tool_use_id:$tool,content:("The file "+$path+" has been updated successfully. (file state is current in your context — no need to Read it back)")}]}}')"
+    printf '%s' "$revised" > "$plan_path"
+    plan_propose
+}
+
 # Optional raw stream: each line of fixture-frames.jsonl is one stream-json
 # frame, emitted in order on every turn before its answer, with "@TURN@" in any
 # string replaced by the turn number so IDs stay unique. Assistant and user
@@ -323,7 +435,9 @@ long_history_turn() {
 # {"_exit": STATUS} ends the provider there, as a crash does, mid-turn and
 # without a result; with "_once": true each such line does so only once,
 # which fixture-frames.exited records by line number, so the resumed
-# provider goes on.
+# provider goes on. Input sent with priority "next" while a pause runs joins
+# the turn at its next line, as Claude Code takes it at the turn's next step;
+# "later" input waits for the turn's end.
 frames_file=$config/fixture-frames.jsonl
 frames_ended=0
 frames_turn() {
@@ -333,6 +447,7 @@ frames_turn() {
     busy=true
     while IFS= read -r spec; do
         frame_line=$((frame_line + 1))
+        take_steers
         [ -n "$spec" ] || continue
         delay=$(printf '%s' "$spec" | jq -r '._sleep // empty')
         if [ -n "$delay" ]; then
@@ -527,6 +642,37 @@ fi
 # The user frames queued during the busy turn, in order, one per line.
 queued_frames=()
 
+# Optional turn log: while fixture-turns.jsonl exists, each turn appends a line
+# when it starts and one when it ends, with the time, this provider's process,
+# the executables of the processes above it (the daemon that runs it among
+# them), the conversation, the turn and the prompts it took. A check can then
+# tell which daemon ran each prompt, and when.
+turns_file=$config/fixture-turns.jsonl
+require_fixture_home CLAUDE_CONFIG_DIR "$turns_file"
+ancestors='[]'
+if [ "$probe" = false ] && [ -f "$turns_file" ]; then
+    ancestor=$PPID
+    for _ in 1 2 3 4 5 6 7 8; do
+        [ "$ancestor" -gt 1 ] 2>/dev/null || break
+        executable=$(readlink "/proc/$ancestor/exe" 2>/dev/null) || break
+        ancestors=$(jq -cn --argjson known "$ancestors" --arg executable "$executable" --argjson pid "$ancestor" \
+            '$known + [{pid:$pid,executable:$executable}]')
+        # The parent's PID follows the command name, which may hold spaces.
+        stat=$(cat "/proc/$ancestor/stat" 2>/dev/null) || break
+        stat=${stat##*) }
+        read -r _ ancestor _ <<<"$stat"
+    done
+fi
+# Turn event and the prompts it took, as a JSON array of the user frames.
+log_turn() {
+    [ "$probe" = false ] && [ -f "$turns_file" ] || return 0
+    jq -cn --arg event "$1" --argjson frames "${2:-[]}" --arg time "${EPOCHREALTIME/,/.}" --argjson pid "$$" \
+        --arg session "$session" --argjson turn "$turn" --argjson ancestors "$ancestors" \
+        '{event:$event,time:($time | tonumber),pid:$pid,session:$session,turn:$turn,ancestors:$ancestors,
+          prompts:[$frames[] | .message.content | if type == "array" then map(.text // "") | join("") else . end]}' \
+        >> "$turns_file"
+}
+
 # Optional slow start: while fixture-slow-start exists, a conversation's
 # provider waits before it reads anything, as a cold start does: the file's
 # first line in seconds, or 5. The account check is not held up.
@@ -543,13 +689,26 @@ if [ "$probe" = false ] && [ -e "$config/fixture-slow-start" ]; then
 fi
 
 busy=false
-# When the busy first turn finishes by itself, in microseconds of the clock.
+# When the busy turn finishes by itself, in microseconds of the clock.
 settle_at=
 first_turn_seconds=
 if [ "$probe" = false ] && [ -s "$config/fixture-first-turn-seconds" ]; then
     first_turn_seconds=$(head -n 1 "$config/fixture-first-turn-seconds")
     if ! [[ $first_turn_seconds =~ ^[0-9]+$ ]]; then
         printf '%s\n' "fixture: fixture-first-turn-seconds must hold whole seconds, such as 8, not '$first_turn_seconds'" >&2
+        exit 2
+    fi
+fi
+# While fixture-turn-seconds holds a whole number of seconds, every turn, the
+# first included, stays busy that long and then ends successfully, unless it
+# is interrupted first: a conversation whose turns take time, so prompts
+# queued behind one keep it working. deliver_queued's turn, which answers what
+# the provider itself received mid-turn, still ends at once.
+turn_seconds=
+if [ "$probe" = false ] && [ -s "$config/fixture-turn-seconds" ]; then
+    turn_seconds=$(head -n 1 "$config/fixture-turn-seconds")
+    if ! [[ $turn_seconds =~ ^[0-9]+$ ]]; then
+        printf '%s\n' "fixture: fixture-turn-seconds must hold whole seconds, such as 20, not '$turn_seconds'" >&2
         exit 2
     fi
 fi
@@ -616,11 +775,45 @@ read_frame() {
     return 1
 }
 
+# A /btw side question, answered beside whatever turn is running and never
+# written to the transcript, as Claude Code does. fixture-side-answer.md
+# replaces the default answer; fixture-side-error makes Claude refuse with
+# its text; fixture-side-seconds delays the answer by that many whole seconds
+# without holding up other frames.
+side_question() {
+    local id=$1 frame=$2 delay=0 response
+    if [ -s "$config/fixture-side-error" ]; then
+        response=$(jq -cn --arg id "$id" --rawfile error "$config/fixture-side-error" \
+            '{type:"control_response",response:{subtype:"error",request_id:$id,error:($error | sub("\\s+$"; ""))}}')
+    else
+        local answer=$config/fixture-side-answer.md
+        [ -f "$answer" ] || answer=/dev/null
+        response=$(jq -cn --arg id "$id" --rawfile text "$answer" \
+            --arg question "$(printf '%s' "$frame" | jq -r '.request.question')" \
+            --argjson earlier "$(printf '%s' "$frame" | jq '.request.history // [] | length')" \
+            '{type:"control_response",response:{subtype:"success",request_id:$id,response:{
+                response:(if $text == "" then "You asked: " + $question
+                    + (if $earlier > 0 then " (after \($earlier) earlier side question" + (if $earlier > 1 then "s" else "" end) + ")" else "" end)
+                    else $text end),
+                synthetic:false}}}')
+    fi
+    if [ -s "$config/fixture-side-seconds" ]; then delay=$(tr -dc 0-9 < "$config/fixture-side-seconds"); fi
+    if [ "${delay:-0}" -gt 0 ]; then
+        ( sleep "$delay"; printf '%s\n' "$response" ) &
+    else
+        printf '%s\n' "$response"
+    fi
+}
+
 handle_control() {
-    local frame=$1 id subtype metadata requested uuid task tool answer=
+    local frame=$1 id subtype metadata requested uuid task tool answer= response late= queued
     id=$(printf '%s' "$frame" | jq -r '.request_id')
     subtype=$(printf '%s' "$frame" | jq -r '.request.subtype')
     metadata='{}'
+    if [ "$subtype" = side_question ]; then
+        side_question "$id" "$frame"
+        return 0
+    fi
     if [ "$subtype" = interrupt ] && [ "$send_now" = 1 ] &&
         [ "$(printf '%s' "$frame" | jq -r '.request.send_now // false')" = true ]; then
         subtype=send_now
@@ -628,10 +821,33 @@ handle_control() {
         if [ "$busy" = false ] || [ "${#queued_frames[@]}" -eq 0 ]; then answer=nothing_waiting; fi
         metadata=$(printf '%s\n' "${queued_frames[@]}" | jq -sc --arg answer "$answer" \
             '{still_queued: map(select(type == "object") | .uuid), send_now: $answer}')
+    elif [ "$subtype" = interrupt ]; then
+        if [ "$busy" = false ] && [ "${#queued_frames[@]}" -gt 0 ] &&
+            [ -e "$config/fixture-stop-before-queued-turn" ]; then
+            # A Stop in the gap leaves the held messages queued.
+            metadata=$(printf '%s\n' "${queued_frames[@]}" | jq -sc '{still_queued: map(.uuid)}')
+            jq -cn --arg id "$id" --argjson metadata "$metadata" \
+                '{type:"control_response",response:{subtype:"success",request_id:$id,response:$metadata}}'
+            return 0
+        fi
+        # A plain Stop drops what this fixture holds (below), and its answer
+        # says so as Claude Code's does.
+        metadata='{"still_queued":[]}'
+        # Optional late answer: while fixture-stop-answer-seconds holds
+        # seconds, a Stop that cuts a turn short is answered only that long
+        # after the turn records the stop, and the turn's result follows the
+        # answer. Nothing else is read meanwhile.
+        if [ "$busy" = true ] && [ -s "$config/fixture-stop-answer-seconds" ]; then
+            late=$(head -n 1 "$config/fixture-stop-answer-seconds")
+            if ! [[ $late =~ ^([0-9]+([.][0-9]*)?|[.][0-9]+)$ ]]; then
+                printf '%s\n' "fixture: fixture-stop-answer-seconds must hold seconds, such as 4 or 2.5, not '$late'" >&2
+                exit 2
+            fi
+        fi
     elif [ "$subtype" = initialize ]; then
-        metadata='{"claude_code_version":"2.1.286","current_permission_mode":"default","models":[{"value":"haiku","displayName":"Claude Haiku"}]}'
+        metadata=$(jq -cn --arg mode "$launch_mode" '{claude_code_version:"2.1.286",current_permission_mode:$mode,models:[{value:"haiku",displayName:"Claude Haiku"}]}')
         if [ "$fast_fixture" = 1 ]; then
-            metadata=$(jq -cn --arg fast "$fast" '{claude_code_version:"2.1.286",current_permission_mode:"default",model:"opus",fast_mode_state:$fast,models:[{value:"opus",displayName:"Claude Opus",supportedEffortLevels:["high"]}]}')
+            metadata=$(jq -cn --arg fast "$fast" --arg mode "$launch_mode" '{claude_code_version:"2.1.286",current_permission_mode:$mode,model:"opus",fast_mode_state:$fast,models:[{value:"opus",displayName:"Claude Opus",supportedEffortLevels:["high"]}]}')
         fi
         if [ -f "$models_file" ]; then
             metadata=$(jq -cn --argjson metadata "$metadata" --slurpfile listed "$models_file" '$metadata + {models: $listed[0].models}')
@@ -649,6 +865,16 @@ handle_control() {
         # default fixture. An empty success object is not a settings snapshot.
         metadata='{"effective":{},"sources":[]}'
     elif [ "$subtype" = get_usage ] && [ -f "$usage_file" ]; then
+        # fixture-usage-seconds holds the answer back that long, as a slow
+        # account check does, so the app's state while it runs can be seen.
+        if [ -f "$config/fixture-usage-seconds" ]; then
+            usage_seconds=$(sed -n 1p "$config/fixture-usage-seconds")
+            if ! [[ $usage_seconds =~ ^([0-9]+([.][0-9]*)?|[.][0-9]+)$ ]]; then
+                printf '%s\n' "fixture: fixture-usage-seconds must hold seconds, such as 3, not '$usage_seconds'" >&2
+                exit 2
+            fi
+            sleep "$usage_seconds"
+        fi
         metadata=$(jq -c . "$usage_file")
     elif [ "$subtype" = get_context_usage ] && [ -f "$config/fixture-context-usage.json" ]; then
         # Optional context report, as Claude Code 2.1 answers it: totalTokens,
@@ -656,6 +882,8 @@ handle_control() {
         # that is on) and autoCompactThreshold, where compaction starts. The
         # model's whole window comes from a result's modelUsage.
         metadata=$(jq -c . "$config/fixture-context-usage.json")
+    elif [ "$subtype" = set_permission_mode ]; then
+        current_mode=$(printf '%s' "$frame" | jq -r '.request.mode // "default"')
     elif [ "$subtype" = set_model ]; then
         model=$(printf '%s' "$frame" | jq -r '.request.model // "haiku"')
     elif [ "$subtype" = apply_flag_settings ] && [ "$fast_fixture" = 1 ]; then
@@ -663,8 +891,9 @@ handle_control() {
         if [ "$requested" = true ]; then fast=on; else fast=off; fi
         metadata=$(jq -cn --arg fast "$fast" '{fast_mode_state:$fast}')
     fi
-    jq -cn --arg id "$id" --argjson metadata "$metadata" \
-        '{type:"control_response",response:{subtype:"success",request_id:$id,response:$metadata}}'
+    response=$(jq -cn --arg id "$id" --argjson metadata "$metadata" \
+        '{type:"control_response",response:{subtype:"success",request_id:$id,response:$metadata}}')
+    [ -n "$late" ] || printf '%s\n' "$response"
     case $subtype in
         cancel_async_message)
             uuid=$(printf '%s' "$frame" | jq -r '.request.message_uuid')
@@ -686,11 +915,31 @@ handle_control() {
             esac
             ;;
         interrupt)
+            # Optional: while fixture-stop-takes-steers exists, the turn
+            # being stopped takes in the "next" input it holds, as Claude
+            # Code 2.1.325 folds a steer into a turn it aborts. The message
+            # is recorded ahead of the stop, nothing says it started, and the
+            # answer no longer lists it as queued.
+            if [ "$busy" = true ] && [ -e "$config/fixture-stop-takes-steers" ]; then
+                for queued in "${queued_frames[@]}"; do
+                    [ "$(printf '%s' "$queued" | jq -r '.priority // empty')" != next ] ||
+                        persist_record "$queued"
+                done
+            fi
             queued_frames=()
             for tool in $background_agents; do stop_agent "$tool"; done
             if [ "$busy" = true ]; then
                 busy=false
-                record_stop
+                log_turn interrupted
+                if [ -e "$config/fixture-stop-without-record" ]; then
+                    open_tools=
+                    late_answer "$response" "$late"
+                    jq -cn --arg session "$session" --arg turn "$turn" \
+                        '{type:"result",uuid:("fixture-result-"+$turn),subtype:"success",is_error:false,session_id:$session}'
+                    session_idle
+                else
+                    record_stop "$response" "$late"
+                fi
             fi
             ;;
         send_now)
@@ -714,6 +963,34 @@ handle_control() {
     esac
 }
 
+# Claude Code takes "next" input into the running turn at its next step: each
+# message is replayed and started there, and the turn answers it before it
+# goes on.
+take_steers() {
+    local queued uuid kept=() taken=()
+    for queued in "${queued_frames[@]}"; do
+        if [ "$(printf '%s' "$queued" | jq -r '.priority // empty')" = next ]; then
+            taken+=("$queued")
+        else
+            kept+=("$queued")
+        fi
+    done
+    [ "${#taken[@]}" -gt 0 ] || return 0
+    queued_frames=("${kept[@]}")
+    for queued in "${taken[@]}"; do
+        uuid=$(printf '%s' "$queued" | jq -r '.uuid')
+        persist_record "$queued"
+        printf '%s' "$queued" | jq -c '. + {isReplay: true}'
+        jq -cn --arg uuid "$uuid" '{type:"command_lifecycle",command_uuid:$uuid,state:"started"}'
+    done
+    emit_record "$(jq -cn --arg id "fixture-steered-$turn-$frame_line" \
+        '{type:"assistant",uuid:$id,message:{id:$id,role:"assistant",content:[{type:"text",text:"Thanks, that changes what I do next. I\u2019ll take it into account before going on."}]}}')"
+    for queued in "${taken[@]}"; do
+        jq -cn --arg uuid "$(printf '%s' "$queued" | jq -r '.uuid')" \
+            '{type:"command_lifecycle",command_uuid:$uuid,state:"completed"}'
+    done
+}
+
 forget_queued() {
     local kept=() queued
     for queued in "${queued_frames[@]}"; do
@@ -727,6 +1004,7 @@ forget_queued() {
 deliver_queued() {
     local queued uuid uuids=()
     turn=$((turn + 1))
+    log_turn started "$(printf '%s\n' "${queued_frames[@]}" | jq -sc 'map(select(type == "object"))')"
     for queued in "${queued_frames[@]}"; do
         uuid=$(printf '%s' "$queued" | jq -r '.uuid')
         uuids+=("$uuid")
@@ -739,11 +1017,17 @@ deliver_queued() {
         '{type:"assistant",uuid:("fixture-message-"+$turn),message:{id:("fixture-message-"+$turn),role:"assistant",content:[{type:"text",text:"Got it. Your note reached me while the last step was still running, so I\u2019m picking it up now."}],usage:{input_tokens:4200,output_tokens:40}}}')
     persist_record "$assistant"
     printf '%s\n' "$assistant"
+    if [ -e "$config/fixture-stop-before-queued-turn" ]; then
+        # Keep the queued turn running so the scene can stop it as well.
+        busy=true
+        return
+    fi
     for uuid in "${uuids[@]}"; do
         jq -cn --arg uuid "$uuid" '{type:"command_lifecycle",command_uuid:$uuid,state:"completed"}'
     done
     jq -cn --arg session "$session" --arg turn "$turn" \
         '{type:"result",uuid:("fixture-result-"+$turn),subtype:"success",is_error:false,terminal_reason:"completed",session_id:$session}'
+    log_turn succeeded
     session_idle
 }
 
@@ -759,7 +1043,8 @@ session_idle() {
 # 2.1.317 stream hold it: a replayed call still running gets a result worded
 # as the person declining it, then a user message says the request was
 # interrupted, and the turn ends with an error result. Both messages are
-# recorded in the history.
+# recorded in the history. A late answer to the Stop, $1 sent $2 seconds
+# after the record, comes before the result.
 open_tools=
 record_stop() {
     local tool marker="[Request interrupted by user]" reason=aborted_streaming stop=null
@@ -773,6 +1058,7 @@ record_stop() {
     open_tools=
     emit_record "$(jq -cn --arg turn "$turn" --arg text "$marker" \
         '{type:"user",uuid:("fixture-stop-"+$turn),message:{role:"user",content:[{type:"text",text:$text}]}}')"
+    late_answer "${1:-}" "${2:-}"
     # Claude Code 2.1.317 names why the turn ended and adds a diagnostic.
     jq -cn --arg session "$session" --arg turn "$turn" --arg reason "$reason" --arg stop "$stop" \
         '{type:"result",uuid:("fixture-result-"+$turn),subtype:"error_during_execution",is_error:true,
@@ -781,10 +1067,30 @@ record_stop() {
     session_idle
 }
 
+# Sends answer $1 to a Stop $2 seconds from now, when $2 is set.
+late_answer() {
+    [ -n "$2" ] || return 0
+    sleep "$2"
+    printf '%s\n' "$1"
+}
+
+# While fixture-queue-seconds holds seconds, a message sent during a turn is
+# said to be queued only that long after it arrives, as a provider slow to
+# acknowledge it does; nothing else is read meanwhile.
 queue_user() {
-    local uuid
+    local uuid delay
     uuid=$(printf '%s' "$1" | jq -r '.uuid')
     queued_frames+=("$1")
+    if [ -s "$config/fixture-queue-seconds" ]; then
+        delay=$(head -n 1 "$config/fixture-queue-seconds")
+        case $delay in
+            '' | *[!0-9.]* | *.*.* | .)
+                printf '%s\n' "fixture: fixture-queue-seconds must hold seconds, such as 5 or 1.5, not '$delay'" >&2
+                exit 2
+                ;;
+        esac
+        sleep "$delay"
+    fi
     jq -cn --arg uuid "$uuid" \
         '{type:"command_lifecycle",command_uuid:$uuid,state:"queued"}'
 }
@@ -846,17 +1152,33 @@ stream_reply_turn() {
     jq -cn '{type:"stream_event",event:{type:"content_block_stop",index:0}}'
 }
 
-# Ends the busy first turn as finished, unless an interrupt ended it first.
+# Ends the busy turn as finished, unless an interrupt ended it first.
 settle_first_turn() {
     settle_at=
     if [ "$busy" = true ]; then
         busy=false
         jq -cn --arg session "$session" --arg turn "$turn" \
             '{type:"result",uuid:("fixture-result-"+$turn),subtype:"success",is_error:false,session_id:$session}'
+        log_turn succeeded
         session_idle
     fi
     # Then, as Claude Code does, the next turn starts what was queued during
     # this one.
+    if [ "${#queued_frames[@]}" -eq 0 ]; then return; fi
+    if [ -e "$config/fixture-stop-before-queued-turn" ]; then
+        # Give the reader a chance to press Stop before the queued turn starts.
+        log_turn waiting_for_stop
+        while [ "${#queued_frames[@]}" -gt 0 ] && read_frame 30; do
+            case "$(printf '%s' "$frame" | jq -r '[.type, .request.subtype // ""] | join("/")')" in
+                control_request/interrupt)
+                    handle_control "$frame"
+                    break
+                    ;;
+                control_request/*) handle_control "$frame" ;;
+                user/) queue_user "$frame" ;;
+            esac
+        done
+    fi
     if [ "${#queued_frames[@]}" -gt 0 ]; then deliver_queued; fi
 }
 
@@ -877,11 +1199,27 @@ next_frame() {
     read_frame
 }
 
+# A resume can finish hydrating history before an already sent prompt
+# appears. A native capture can release that one replay frame through a
+# private FIFO once the restored composer is on screen.
+if [ "$probe" = false ] && [ -n "$resumed" ] && [ -p "$config/fixture-late-user" ]; then
+    timeout 90 cat "$config/fixture-late-user" 3<&- &
+    late_user_pid=$!
+    trap 'kill "$late_user_pid" 2>/dev/null || :; wait "$late_user_pid" 2>/dev/null || :' EXIT
+fi
+
 while next_frame; do
     kind=$(printf '%s' "$frame" | jq -r '.type')
     case $kind in
         control_request)
             handle_control "$frame"
+            ;;
+        control_response)
+            # Only a proposed plan waits on an answer; see plan_turn.
+            request=$(printf '%s' "$frame" | jq -r '.response.request_id // ""')
+            case $request in
+                fixture-plan-*) plan_answered "$request" "$(printf '%s' "$frame" | jq -c '.response.response // {}')" ;;
+            esac
             ;;
         user)
             uuid=$(printf '%s' "$frame" | jq -r '.uuid')
@@ -892,6 +1230,7 @@ while next_frame; do
                 compact_turn
             else
                 turn=$((turn + 1))
+                log_turn started "[$frame]"
                 persist_record "$frame"
                 printf '%s\n' "$frame"
                 jq -cn --arg uuid "$uuid" \
@@ -933,6 +1272,10 @@ while next_frame; do
                     emit_record "$(jq -cn --arg turn "$turn" '{type:"assistant",uuid:("fixture-stopping-"+$turn),message:{id:("fixture-stopping-"+$turn),role:"assistant",content:[{type:"text",text:"Starting the full evaluation run now; this step needs a lot of memory."}]}}')"
                     kill -KILL $$
                 fi
+                if [ -f "$plan_file" ]; then
+                    plan_turn
+                    continue
+                fi
                 if [ "$verbosity" = 1 ]; then verbosity_turn; fi
                 if [ "$subagents" = 1 ]; then subagents_turn; fi
                 if [ -f "$tools_file" ]; then tools_turn; fi
@@ -966,7 +1309,10 @@ while next_frame; do
                     '{type:"assistant",uuid:("fixture-message-"+$turn),message:{id:("fixture-message-"+$turn),role:"assistant",content:[{type:"text",text:(if $text == "" then $default else $text end)}],usage:{input_tokens:4200,output_tokens:180}}}')
                 persist_record "$assistant"
                 printf '%s\n' "$assistant"
-                if [ "$turn" -eq 1 ]; then
+                if [ -n "$turn_seconds" ]; then
+                    busy=true
+                    settle_at=$((${EPOCHREALTIME/./} + turn_seconds * 1000000))
+                elif [ "$turn" -eq 1 ]; then
                     busy=true
                     if [ -n "$first_turn_seconds" ]; then
                         settle_at=$((${EPOCHREALTIME/./} + first_turn_seconds * 1000000))
@@ -975,9 +1321,15 @@ while next_frame; do
                     busy=false
                     jq -cn --arg session "$session" --arg turn "$turn" \
                         '{type:"result",uuid:("fixture-result-"+$turn),subtype:"success",is_error:false,session_id:$session}'
+                    log_turn succeeded
                     session_idle
                 fi
             fi
             ;;
     esac
+done
+# A side answer still waiting goes with the provider.
+for job in $(jobs -p); do
+    pkill -P "$job" 2>/dev/null || true
+    kill "$job" 2>/dev/null || true
 done

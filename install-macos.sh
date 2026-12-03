@@ -16,6 +16,8 @@ DEFAULT_REPOSITORY='<OWNER>/<REPO>'
 TARGET=aarch64-apple-darwin
 LABEL=dev.cagents.Cagents.Daemon
 MARKER_TEXT='cagents install root'
+PROGRAMS='cagents cagentsd cagents-ui cagents-dictate'
+APP_LAUNCHER=Contents/MacOS/Cagents
 LOGIN_COMMAND='CDPATH= cd -P "$1/current/bin" && exec "$PWD/cagents" daemon start'
 LOGIN_NAME=cagents-login
 
@@ -60,6 +62,7 @@ note() {
 VERSION=
 PREFIX=
 START=1
+BOOTSTRAP=0
 UNINSTALL=0
 PURGE=0
 PUBLISH_TREE=
@@ -80,6 +83,7 @@ while [ "$#" -gt 0 ]; do
             shift 2
             ;;
         --no-start) START=0; shift ;;
+        --bootstrap) BOOTSTRAP=1; shift ;;
         --uninstall) UNINSTALL=1; shift ;;
         --purge) UNINSTALL=1; PURGE=1; shift ;;
         --publish-removal) PUBLISH_REMOVAL=1; shift ;;
@@ -178,11 +182,23 @@ verify_extract_dir() {
 }
 
 verify_program_versions() {
-    for program in cagents cagentsd cagents-ui cagents-dictate; do
+    for program in $PROGRAMS; do
         reported=$("$1/bin/$program" --version) || fail "cagents $VERSION could not run $program on this Mac"
         [ "$reported" = "$program $VERSION" ] \
             || fail "the release holds $reported, expected $program $VERSION"
     done
+}
+
+release_executable() {
+    [ -f "$1" ] && [ ! -L "$1" ] && [ -x "$1" ]
+}
+
+same_release_tree() {
+    [ -d "$2" ] && [ ! -L "$2" ] && [ ! -L "$2/bin" ] || return 1
+    for program in $PROGRAMS; do
+        release_executable "$2/bin/$program" || return 1
+    done
+    release_executable "$2/Cagents.app/$APP_LAUNCHER" && diff -rq "$1" "$2" >/dev/null 2>&1
 }
 
 # Removes LINK when it is a symbolic link to TARGET, and only then.
@@ -246,10 +262,14 @@ owned_agent() {
 }
 
 stop_instructions() {
+    # The installed CLI by its full path: ~/.local/bin is often not on PATH.
+    cli=cagents
+    [ ! -x "$PREFIX/current/bin/cagents" ] \
+        || cli="'$(printf '%s' "$PREFIX/current/bin/cagents" | sed "s/'/'\\\\''/g")'"
     printf '%s\n' \
         "To install over it safely: save your work, finish or close every hosted session, and quit every cagents window." \
-        "Then run \`cagents --no-start daemon stop --require-empty\` (it refuses while sessions remain), check that" \
-        "\`cagents --no-start daemon status\` reports stopped, and run this installer again."
+        "Then run \`$cli --no-start daemon stop --require-empty\` (it refuses while sessions remain), check that" \
+        "\`$cli --no-start daemon status\` reports stopped, and run this installer again."
 }
 
 # Unloads the login item, only when the job launchd has loaded is this
@@ -265,6 +285,7 @@ if [ "$UNINSTALL" -eq 1 ]; then
     [ -z "$PUBLISH_TREE" ] && [ -z "$PUBLISHER" ] || fail 'invalid removal request'
     if [ -e "$PREFIX" ] || [ -L "$PREFIX" ]; then
         [ -d "$PREFIX" ] && [ ! -L "$PREFIX" ] || fail "$PREFIX is not an installation directory; nothing was removed"
+        prefix_identity=$(stat -f '%d:%i' "$PREFIX") || fail "cannot identify $PREFIX; nothing was removed"
         owned_prefix || fail "$PREFIX was not made by this installer; nothing was removed"
         current_cli=$PREFIX/current/bin/cagents
         [ -x "$current_cli" ] || fail "$PREFIX has no installed cagents to coordinate removal; repair the installation first"
@@ -318,8 +339,30 @@ if [ "$UNINSTALL" -eq 1 ]; then
         esac
     fi
     rm -rf "$PREFIX/versions" "$PREFIX/current"
-    rm -f "$MARKER"
-    rmdir "$PREFIX" 2>/dev/null || note "kept $PREFIX, which holds files this installer did not make"
+    # Keep ownership of a nonempty prefix so it can still be used to reinstall.
+    remaining=$(find "$PREFIX" -mindepth 1 -maxdepth 1 ! -name "${MARKER##*/}" -print) \
+        || fail "could not inspect $PREFIX; kept its installation marker"
+    if [ -z "$remaining" ]; then
+        [ "$(stat -f '%d:%i' "$PREFIX")" = "$prefix_identity" ] \
+            || fail "$PREFIX changed during removal; kept its installation marker"
+        rm -f "$MARKER"
+        if ! rmdir "$PREFIX" 2>/dev/null; then
+            # A file may have arrived since the scan. Restore the marker in the
+            # same directory only, without overwriting an existing entry.
+            (
+                CDPATH= cd -P "$PREFIX" || exit 1
+                [ "$(stat -f '%d:%i' .)" = "$prefix_identity" ] || exit 1
+                marker_stage=$(mktemp -d .cagents-marker.XXXXXX) || exit 1
+                trap 'rm -rf "$marker_stage"' EXIT
+                source_marker=$marker_stage/${MARKER##*/}
+                printf '%s\n' "$MARKER_TEXT" > "$source_marker" || exit 1
+                ln "$source_marker" .
+            ) || fail "could not restore the installation marker at $PREFIX"
+        fi
+    fi
+    if owned_prefix; then
+        note "kept $PREFIX and its installation marker because it holds files this installer did not make"
+    fi
     if [ "$PURGE" -eq 1 ]; then
         printf 'Removed cagents and its data.\n'
     else
@@ -436,6 +479,7 @@ if [ -z "$PUBLISH_TREE" ]; then
             || fail 'use the release installer published with this archive'
     fi
     set -- --prefix "$PREFIX" --version "$VERSION" --publish-tree "$NEW" --publisher "$publisher"
+    [ "$BOOTSTRAP" -eq 0 ] || set -- "$@" --bootstrap
     "$publisher" --no-start coordinate-install --prefix "$PREFIX" \
         --installer "$0" --publish-only -- "$@"
 
@@ -529,6 +573,9 @@ if [ -L "$PREFIX/current" ]; then
     CURRENT_VERSION=$(readlink "$PREFIX/current")
     CURRENT_VERSION=${CURRENT_VERSION#versions/}
 fi
+if [ "$BOOTSTRAP" -eq 1 ] && [ -n "$CURRENT_VERSION" ] && [ "$CURRENT_VERSION" != "$VERSION" ]; then
+    fail "the disk image cannot replace the selected release $CURRENT_VERSION"
+fi
 daemon=$(installed_daemon "$PUBLISH_TREE/bin/cagents") \
     || fail 'cannot tell whether the cagents daemon is running; the installation was not changed'
 if [ -n "$daemon" ]; then
@@ -604,7 +651,8 @@ plutil -lint -s "$AGENT_NEW" && chmod 0644 "$AGENT_NEW" \
 # Cagents.app stays at one path, which the Dock and Login Items remember;
 # it is replaced only when the release changed it.
 APP_CHANGED=0
-if [ ! -d "$APP" ] || ! diff -rq "$NEW/Cagents.app" "$APP" >/dev/null 2>&1; then
+if [ ! -d "$APP" ] || [ -L "$APP" ] || ! release_executable "$APP/$APP_LAUNCHER" \
+    || ! diff -rq "$NEW/Cagents.app" "$APP" >/dev/null 2>&1; then
     APP_CHANGED=1
     ditto "$NEW/Cagents.app" "$STAGE/Cagents.app" \
         && codesign --verify --strict "$STAGE/Cagents.app" 2>/dev/null \
@@ -707,7 +755,7 @@ if [ -e "$TARGET_DIR" ] || [ -L "$TARGET_DIR" ]; then
     # This release again, as a repair or a return to the version kept for
     # rollback: keep the tree when it is the release's, or replace it whole.
     # A process running from the old tree keeps the files it has open.
-    if [ -L "$TARGET_DIR" ] || ! diff -rq "$NEW" "$TARGET_DIR" >/dev/null 2>&1; then
+    if ! same_release_tree "$NEW" "$TARGET_DIR"; then
         TREE=replacing
         mv "$TARGET_DIR" "$STAGE/replaced" || fail 'cannot set aside the version tree it replaces'
         mv "$NEW" "$TARGET_DIR" || fail 'cannot move the release into place'

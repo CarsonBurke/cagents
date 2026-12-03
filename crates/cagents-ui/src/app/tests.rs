@@ -13,7 +13,7 @@ fn terminal_scrollback_settings_draft_reaches_runtime_as_bytes() {
             panic!("valid MiB setting must persist")
         };
         let draft = SettingsDraft::from_settings(&next);
-        assert_eq!(draft.terminal_scrollback_mib, mib.to_string());
+        assert_eq!(draft.terminal_scrollback_mib(), mib.to_string());
         app.settings = next;
         let config = app.terminal_config(false);
         assert!(!config.initially_visible);
@@ -63,12 +63,7 @@ fn empty_workspace_new_terminal_uses_the_presented_starting_directory() {
 
 #[test]
 fn update_prepare_vetoes_dirty_editor_without_closing_or_freezing() {
-    let mut app = context_inspector_test_app(true);
-    let card = app.workspace.focused().unwrap();
-    app.cards.insert(
-        card,
-        CardRuntime::Repository(Box::new(RepositoryRuntime::dirty_fixture(card))),
-    );
+    let (mut app, card) = dirty_repository_app();
     let (response, receiver) = std::sync::mpsc::sync_channel(1);
     let _ = app.update(Message::UiUpdate(instance::UiUpdateRequest {
         action: instance::UiUpdateAction::Prepare,
@@ -113,23 +108,16 @@ fn update_freeze_drains_diff_basis_resolution_without_accepting_new_choices() {
         choice,
         result: Ok(repository_widget::ResolvedBasis::Ready(basis)),
     }));
-    tokio::runtime::Builder::new_current_thread()
-        .enable_all()
-        .build()
-        .unwrap()
-        .block_on(async {
-            if let Some(mut stream) = iced::runtime::task::into_stream(task) {
-                while let Some(action) = stream.next().await {
-                    if let iced::runtime::Action::Output(cosmic::Action::App(message)) = action {
-                        drop(app.update(message));
-                    }
+    current_thread_runtime().block_on(async {
+        if let Some(mut stream) = iced::runtime::task::into_stream(task) {
+            while let Some(action) = stream.next().await {
+                if let iced::runtime::Action::Output(cosmic::Action::App(message)) = action {
+                    drop(app.update(message));
                 }
             }
-        });
-    let context = match &app.cards[&card] {
-        CardRuntime::Repository(runtime) => runtime.inspector_context(),
-        _ => unreachable!(),
-    };
+        }
+    });
+    let context = repository_runtime(&app, card).inspector_context();
     assert_eq!(context.diff_basis, Some("Commit"));
     drop(
         app.update(Message::Repository(RepositoryAction::ApplyDiffBasis {
@@ -137,23 +125,8 @@ fn update_freeze_drains_diff_basis_resolution_without_accepting_new_choices() {
             basis: DiffBasis::IndexToWorktree,
         })),
     );
-    let CardRuntime::Repository(runtime) = &app.cards[&card] else {
-        unreachable!()
-    };
+    let runtime = repository_runtime(&app, card);
     assert_eq!(runtime.inspector_context().diff_basis, Some("Commit"));
-}
-
-fn browser_kind(raw: &str) -> CardKind {
-    let url = Url::parse(raw).unwrap();
-    CardKind::Browser(crate::model::BrowserSession {
-        id: crate::model::BrowserId::new(),
-        current_url: url.clone(),
-        history: vec![url],
-        history_index: 0,
-        scroll_x: 0.0,
-        scroll_y: 0.0,
-        fidelity: crate::model::BrowserRestoreFidelity::HistoryAndScroll,
-    })
 }
 
 #[test]
@@ -184,39 +157,34 @@ fn archived_worktree_pr_requires_exact_branch_and_head() {
     let mut duplicate = pr.clone();
     duplicate.number = 8;
     assert!(matching_attached_pr(&record, &head, &[pr.clone(), duplicate]).is_none());
-    assert!(
-        matching_attached_pr(
-            &WorktreeRecord {
+    for (case, record) in [
+        (
+            "another head",
+            WorktreeRecord {
                 head_oid: Some("def".into()),
                 ..record.clone()
             },
-            &head,
-            std::slice::from_ref(&pr)
-        )
-        .is_none()
-    );
-    assert!(
-        matching_attached_pr(
-            &WorktreeRecord {
+        ),
+        (
+            "another branch",
+            WorktreeRecord {
                 branch: Some("refs/heads/other".into()),
                 ..record.clone()
             },
-            &head,
-            std::slice::from_ref(&pr)
-        )
-        .is_none()
-    );
-    assert!(
-        matching_attached_pr(
-            &WorktreeRecord {
+        ),
+        (
+            "detached",
+            WorktreeRecord {
                 detached: true,
                 ..record
             },
-            &head,
-            &[pr]
-        )
-        .is_none()
-    );
+        ),
+    ] {
+        assert!(
+            matching_attached_pr(&record, &head, std::slice::from_ref(&pr)).is_none(),
+            "{case}"
+        );
+    }
 }
 
 #[test]
@@ -246,24 +214,26 @@ fn attached_pr_overrides_reused_branch_without_hiding_unpushed_open_work() {
     let make_project = |record: &WorktreeRecord| {
         let mut row = SidebarWorktree::from_repository(record, None);
         row.head_repository = open.head_repository_key();
-        SidebarProject::new(
+        let mut project = SidebarProject::new(
             project_id,
             RepositoryId::new(),
             "repo".into(),
             "/repo".into(),
             vec![row],
             vec![SidebarPullRequest::from_github(project_id, &open, &[])],
-        )
+        );
+        project.github_ready = true;
+        project
     };
     let mut project = make_project(&record);
     apply_attached_worktree_prs(
         &mut project,
         &[(record.clone(), None)],
-        std::slice::from_ref(&open),
         &[ArchivedWorktreePr {
             pull_request: merged,
             worktree: record.id,
             validated_head: record.head_oid.clone().unwrap(),
+            read: None,
         }],
     );
     assert_eq!(
@@ -275,7 +245,7 @@ fn attached_pr_overrides_reused_branch_without_hiding_unpushed_open_work() {
         ..record
     };
     let mut project = make_project(&unpushed);
-    apply_attached_worktree_prs(&mut project, &[(unpushed, None)], &[open], &[]);
+    apply_attached_worktree_prs(&mut project, &[(unpushed, None)], &[]);
     assert_eq!(
         project.worktrees[0].pull_request_state,
         Some(sidebar::WorktreePullRequestState::Open)
@@ -413,7 +383,7 @@ fn opening_a_pull_request_does_not_guess_main_or_the_first_branch() {
         GitHubAvailability::Ready {
             repository_key: repository,
             pull_requests: Vec::new(),
-            refreshed_at: 1,
+            read: None,
         },
     );
     let selected = PathBuf::from("/repo/selected");
@@ -983,8 +953,18 @@ fn new_pane_width_adapts_without_rewriting_existing_panes() {
 
 #[test]
 fn browser_chrome_uses_one_sanitized_location_for_visible_and_accessible_text() {
-    let kind =
-        browser_kind("https://alice:password@EXAMPLE.test:443/private%20path?oauth=secret#token");
+    let url =
+        Url::parse("https://alice:password@EXAMPLE.test:443/private%20path?oauth=secret#token")
+            .unwrap();
+    let kind = CardKind::Browser(crate::model::BrowserSession {
+        id: crate::model::BrowserId::new(),
+        current_url: url.clone(),
+        history: vec![url],
+        history_index: 0,
+        scroll_x: 0.0,
+        scroll_y: 0.0,
+        fidelity: crate::model::BrowserRestoreFidelity::HistoryAndScroll,
+    });
     let caption = card_kind_caption(&kind);
     assert_eq!(caption, "https://example.test/private%20path");
 
@@ -1020,10 +1000,7 @@ fn system_opener_failure_redaction_contract() {
             "test-opener",
         ])
         .env("EXPECTED_URI", raw);
-    let runtime = tokio::runtime::Builder::new_current_thread()
-        .enable_all()
-        .build()
-        .unwrap();
+    let runtime = current_thread_runtime();
     let error = runtime
         .block_on(open_system_url_with_opener(&url, opener))
         .unwrap_err();
@@ -1045,6 +1022,56 @@ fn system_opener_failure_redaction_contract() {
     ] {
         assert!(!error.contains(sensitive), "leaked {sensitive:?}: {error}");
     }
+}
+
+#[cfg(feature = "integrated-browser")]
+#[test]
+fn the_browser_answers_the_chords_its_toolbar_shows() {
+    use keyboard::key::Named;
+    for (chord, _) in browser_chords() {
+        assert!(
+            settings::parse_shortcut(&chord).is_ok(),
+            "{chord} would show in a tooltip and never fire"
+        );
+    }
+    let card = CardId::new();
+    let press = |key, modifiers| KeyPress::new(key).modifiers(modifiers).event();
+    let primary = if cfg!(target_os = "macos") {
+        keyboard::Modifiers::LOGO
+    } else {
+        keyboard::Modifiers::CTRL
+    };
+    let alt = keyboard::Modifiers::ALT;
+    let left = keyboard::Key::Named(Named::ArrowLeft);
+    let right = keyboard::Key::Named(Named::ArrowRight);
+    assert!(matches!(
+        browser_shortcut(card, &press(left.clone(), alt)),
+        Some(Message::BrowserBack(answered)) if answered == card
+    ));
+    assert!(matches!(
+        browser_shortcut(card, &press(right, alt)),
+        Some(Message::BrowserForward(_))
+    ));
+    assert!(matches!(
+        browser_shortcut(card, &press(keyboard::Key::Character("r".into()), primary)),
+        Some(Message::BrowserReload(_))
+    ));
+    assert!(matches!(
+        browser_shortcut(
+            card,
+            &press(
+                keyboard::Key::Named(Named::F5),
+                keyboard::Modifiers::empty()
+            )
+        ),
+        Some(Message::BrowserReload(_))
+    ));
+    assert!(matches!(
+        browser_shortcut(card, &press(keyboard::Key::Character("l".into()), primary)),
+        Some(Message::FocusBrowserAddress(_))
+    ));
+    // Shift selects by word in the address field and is not a browser chord.
+    assert!(browser_shortcut(card, &press(left, alt | keyboard::Modifiers::SHIFT)).is_none());
 }
 
 #[cfg(feature = "integrated-browser")]
@@ -1170,10 +1197,7 @@ fn popup_close_preserves_unsaved_work_without_opening_application_confirmation()
     let main = window::Id::unique();
     let popup = window::Id::unique();
     app.core.set_main_window_id(Some(main));
-    app.cards.insert(
-        card,
-        CardRuntime::Repository(Box::new(RepositoryRuntime::dirty_fixture(card))),
-    );
+    insert_dirty_repository(&mut app, card);
 
     if let Some(message) = app.on_close_requested(popup) {
         drop(app.update(message));
@@ -1230,13 +1254,61 @@ fn committed_exit_closes_the_window_before_the_process_exits() {
 
     // That report arrives as another close request. It must not start the
     // exit again or raise a dialog in a window that no longer exists.
-    app.cards.insert(
-        card,
-        CardRuntime::Repository(Box::new(RepositoryRuntime::dirty_fixture(card))),
-    );
+    insert_dirty_repository(&mut app, card);
     let _ = app.update(Message::WindowCloseRequested(window));
     assert!(app.dirty_repository_close.is_none());
     assert_eq!(app.exit, closing);
+}
+
+#[tokio::test]
+async fn termination_persists_window_state_without_waiting_for_a_close_confirmation() {
+    let directory = tempfile::tempdir().unwrap();
+    let path = directory.path().join("window.sqlite3");
+    let boot = crate::model::BootId::new("termination-test");
+    let (session, _) = SessionRuntime::open(&path, boot.clone()).unwrap();
+    let window = window::Id::unique();
+    let mut app = context_inspector_test_app(true);
+    let card = app.workspace.focused().unwrap();
+    app.core.set_main_window_id(Some(window));
+    app.session = Some(session);
+    writable_settings(&mut app, directory.path());
+    app.chrome_ui.projects_collapsed = true;
+    insert_dirty_repository(&mut app, card);
+
+    drop(app.update(Message::WindowCloseRequested(window)));
+    assert!(app.dirty_repository_close.is_some());
+    assert!(app.exit.is_none());
+
+    drop(app.update(Message::TerminationRequested));
+    assert_eq!(app.exit.unwrap().closing, Some(window));
+    drop(app);
+
+    let store = crate::persistence::StateStore::open(&path, boot).unwrap();
+    let view: WindowView =
+        serde_json::from_str(&store.load_window_view().unwrap().unwrap()).unwrap();
+    assert!(view.projects_sidebar_collapsed);
+    assert!(!store.recovery_report().dirty_shutdown);
+}
+
+#[test]
+fn termination_can_commit_exit_with_a_retained_file_operation() {
+    let mut app = context_inspector_test_app(true);
+    let window = window::Id::unique();
+    app.core.set_main_window_id(Some(window));
+    let directory = tempfile::tempdir().unwrap();
+    let root = Arc::new(crate::fs_safety::Root::open(directory.path()).unwrap());
+    let _operation = crate::operation_recovery::begin_operation(
+        &app.operation_recovery,
+        directory.path().to_path_buf(),
+        root,
+    )
+    .unwrap();
+    assert!(app.operation_recovery_pending());
+
+    drop(app.update(Message::WindowCloseRequested(window)));
+    assert!(app.exit.is_none());
+    drop(app.update(Message::TerminationRequested));
+    assert_eq!(app.exit.unwrap().closing, Some(window));
 }
 
 #[test]
@@ -1587,10 +1659,7 @@ fn unresolved_repository_keeps_the_window_open_on_close() {
     let card = app.workspace.focused().unwrap();
     let window = window::Id::unique();
     app.core.set_main_window_id(Some(window));
-    app.cards.insert(
-        card,
-        CardRuntime::Repository(Box::new(RepositoryRuntime::dirty_fixture(card))),
-    );
+    insert_dirty_repository(&mut app, card);
 
     let _ = app.update(Message::WindowCloseRequested(window));
 
@@ -1599,55 +1668,221 @@ fn unresolved_repository_keeps_the_window_open_on_close() {
     assert_eq!(app.core.main_window_id(), Some(window));
 }
 
+/// Discard cannot close a buffer edited back after a post-persist warning,
+/// whether a window close or a card close asked for it.
 #[test]
-fn window_close_rejects_discard_for_post_persist_edit_back_fence() {
-    let mut app = context_inspector_test_app(true);
-    let card = app.workspace.focused().unwrap();
-    let window = window::Id::unique();
-    app.core.set_main_window_id(Some(window));
-    let runtime = RepositoryRuntime::post_persist_warning_fixture(card);
-    assert!(runtime.is_dirty(), "the buffer has edited back from B to A");
-    assert!(runtime.has_durability_warning());
-    assert!(!runtime.can_abandon_unsaved_changes());
-    app.cards
-        .insert(card, CardRuntime::Repository(Box::new(runtime)));
+fn close_rejects_discard_for_post_persist_edit_back_fence() {
+    for window_close in [true, false] {
+        let mut app = context_inspector_test_app(true);
+        let card = app.workspace.focused().unwrap();
+        let window = window::Id::unique();
+        if window_close {
+            app.core.set_main_window_id(Some(window));
+        }
+        let runtime = RepositoryRuntime::post_persist_warning_fixture(card);
+        assert!(runtime.is_dirty(), "the buffer has edited back from B to A");
+        assert!(runtime.has_durability_warning());
+        assert!(!runtime.can_abandon_unsaved_changes());
+        app.cards
+            .insert(card, CardRuntime::Repository(Box::new(runtime)));
 
-    let _ = app.update(Message::WindowCloseRequested(window));
-    let _ = app.update(Message::DiscardAndCloseRepository(card));
+        let intent = if window_close {
+            let _ = app.update(Message::WindowCloseRequested(window));
+            DirtyCloseIntent::Application(window)
+        } else {
+            let _ = app.update(Message::CloseCard(card));
+            DirtyCloseIntent::Card(card)
+        };
+        let _ = app.update(Message::DiscardAndCloseRepository(card));
 
-    assert!(app.dirty_repository_close.as_ref().is_some_and(
-        |close| close.card == card && close.intent == DirtyCloseIntent::Application(window)
-    ));
-    assert!(app.workspace.order().any(|candidate| candidate == card));
-    assert!(matches!(
-        app.cards.get(&card),
-        Some(CardRuntime::Repository(runtime))
-            if runtime.blocks_navigation()
-                && runtime.has_durability_warning()
-                && !runtime.can_abandon_unsaved_changes()
-    ));
+        assert!(
+            app.dirty_repository_close
+                .as_ref()
+                .is_some_and(|close| close.card == card && close.intent == intent),
+            "window close: {window_close}"
+        );
+        assert!(
+            app.workspace.order().any(|candidate| candidate == card),
+            "window close: {window_close}"
+        );
+        let runtime = repository_runtime(&app, card);
+        assert!(runtime.blocks_navigation(), "window close: {window_close}");
+        assert!(
+            runtime.has_durability_warning(),
+            "window close: {window_close}"
+        );
+        assert!(
+            !runtime.can_abandon_unsaved_changes(),
+            "window close: {window_close}"
+        );
+    }
 }
 
-#[test]
-fn card_close_rejects_discard_for_post_persist_edit_back_fence() {
+/// The repository runtime installed on `card`.
+pub(super) fn repository_runtime(app: &Cagents, card: CardId) -> &RepositoryRuntime {
+    let Some(CardRuntime::Repository(runtime)) = app.cards.get(&card) else {
+        panic!("card {card:?} must hold a repository runtime")
+    };
+    runtime
+}
+
+/// The repository runtime installed on `card`, for editing.
+pub(super) fn repository_runtime_mut(app: &mut Cagents, card: CardId) -> &mut RepositoryRuntime {
+    let Some(CardRuntime::Repository(runtime)) = app.cards.get_mut(&card) else {
+        panic!("card {card:?} must hold a repository runtime")
+    };
+    runtime
+}
+
+/// Makes `cards` the whole durable workspace, focused on `focused`, and
+/// rebuilds the workspace from it.
+pub(super) fn install_workspace(
+    app: &mut Cagents,
+    cards: impl IntoIterator<Item = CardState>,
+    focused: Option<CardId>,
+) {
+    app.durable = Arc::new(WorkspaceState {
+        focused,
+        cards: cards.into_iter().collect(),
+        ..WorkspaceState::default()
+    });
+    app.workspace = Cagents::rebuild_workspace(&app.durable);
+}
+
+/// Shows the sidebar's panel fixture and returns its active worktree.
+fn install_panel(app: &mut Cagents) -> ActiveWorktreeKey {
+    app.sidebar_model = sidebar::test_support::panel_model();
+    app.sidebar_state = sidebar::test_support::panel_state(&app.sidebar_model);
+    app.sidebar_state.active_worktree().unwrap().clone()
+}
+
+/// The sidebar's source-control model, which must be bound.
+fn source_control(app: &Cagents) -> &SourceControlModel {
+    app.sidebar_model.source_control.as_ref().unwrap()
+}
+
+/// Completes the source-control `operation` on `key`.
+fn source_control_mutated(
+    app: &mut Cagents,
+    key: &ActiveWorktreeKey,
+    operation: uuid::Uuid,
+    report: Option<String>,
+    committed: bool,
+) {
+    drop(app.update(Message::SourceControlMutated {
+        key: key.clone(),
+        operation,
+        report,
+        committed,
+    }));
+}
+
+/// Installs a repository runtime with unsaved edits on `card`.
+fn insert_dirty_repository(app: &mut Cagents, card: CardId) {
+    app.cards.insert(
+        card,
+        CardRuntime::Repository(Box::new(RepositoryRuntime::dirty_fixture(card))),
+    );
+}
+
+/// An app whose focused card is a repository with unsaved edits.
+fn dirty_repository_app() -> (Cagents, CardId) {
     let mut app = context_inspector_test_app(true);
     let card = app.workspace.focused().unwrap();
-    let runtime = RepositoryRuntime::post_persist_warning_fixture(card);
-    app.cards
-        .insert(card, CardRuntime::Repository(Box::new(runtime)));
+    insert_dirty_repository(&mut app, card);
+    (app, card)
+}
 
-    let _ = app.update(Message::CloseCard(card));
-    let _ = app.update(Message::DiscardAndCloseRepository(card));
+/// Lets `app` save its settings to `settings.toml` in `directory`, and
+/// returns that path.
+fn writable_settings(app: &mut Cagents, directory: &Path) -> PathBuf {
+    let path = directory.join("settings.toml");
+    app.settings_path = Some(path.clone());
+    app.settings_write_blocked = false;
+    path
+}
 
-    assert!(app.dirty_repository_close.as_ref().is_some_and(
-        |close| close.card == card && close.intent == DirtyCloseIntent::Card(card)
-    ));
-    assert!(app.workspace.order().any(|candidate| candidate == card));
-    assert!(matches!(
-        app.cards.get(&card),
-        Some(CardRuntime::Repository(runtime))
-            if runtime.blocks_navigation() && runtime.has_durability_warning()
-    ));
+/// A key press for tests. Until a setter says otherwise, `modified_key` is
+/// `key`, the physical key is unidentified, and there are no modifiers,
+/// text or repeat.
+#[derive(Clone)]
+pub(in crate::app) struct KeyPress {
+    key: keyboard::Key,
+    modified_key: keyboard::Key,
+    physical_key: keyboard::key::Physical,
+    modifiers: keyboard::Modifiers,
+    repeat: bool,
+}
+
+impl KeyPress {
+    pub(in crate::app) fn new(key: keyboard::Key) -> Self {
+        Self {
+            modified_key: key.clone(),
+            key,
+            physical_key: keyboard::key::Physical::Unidentified(
+                keyboard::key::NativeCode::Unidentified,
+            ),
+            modifiers: keyboard::Modifiers::empty(),
+            repeat: false,
+        }
+    }
+
+    pub(in crate::app) fn named(named: keyboard::key::Named) -> Self {
+        Self::new(keyboard::Key::Named(named))
+    }
+
+    pub(in crate::app) fn character(character: &str) -> Self {
+        Self::new(keyboard::Key::Character(character.into()))
+    }
+
+    /// The key the layout produces with the modifiers held, when it differs.
+    pub(in crate::app) fn modified(mut self, character: &str) -> Self {
+        self.modified_key = keyboard::Key::Character(character.into());
+        self
+    }
+
+    pub(in crate::app) fn code(mut self, code: keyboard::key::Code) -> Self {
+        self.physical_key = keyboard::key::Physical::Code(code);
+        self
+    }
+
+    pub(in crate::app) fn modifiers(mut self, modifiers: keyboard::Modifiers) -> Self {
+        self.modifiers = modifiers;
+        self
+    }
+
+    /// Shift held when `shift`, nothing otherwise.
+    pub(in crate::app) fn shift(self, shift: bool) -> Self {
+        self.modifiers(if shift {
+            keyboard::Modifiers::SHIFT
+        } else {
+            keyboard::Modifiers::empty()
+        })
+    }
+
+    pub(in crate::app) fn repeat(mut self, repeat: bool) -> Self {
+        self.repeat = repeat;
+        self
+    }
+
+    pub(in crate::app) fn event(self) -> keyboard::Event {
+        keyboard::Event::KeyPressed {
+            key: self.key,
+            modified_key: self.modified_key,
+            physical_key: self.physical_key,
+            location: keyboard::Location::Standard,
+            modifiers: self.modifiers,
+            text: None,
+            repeat: self.repeat,
+        }
+    }
+
+    pub(in crate::app) fn message(self, captured: bool) -> Message {
+        Message::KeyEvent {
+            event: self.event(),
+            captured,
+        }
+    }
 }
 
 /// A headless `cosmic::Renderer`. With no graphics device it falls back
@@ -1668,24 +1903,57 @@ pub(super) fn headless_renderer() -> cosmic::Renderer {
         .expect("a headless renderer")
 }
 
-#[test]
-fn real_tab_header_drag_survives_repaint_and_cannot_activate_destination_close() {
-    use cosmic::iced::advanced::{
-        Layout, Shell, clipboard, layout,
-        widget::{Operation, Tree, operation::Focusable, tree::NAMED},
-    };
-    use cosmic::iced::{Event, Point, Rectangle, Size, mouse};
-    struct Bounds(HashMap<String, Rectangle>);
-    impl Operation for Bounds {
-        fn traverse(&mut self, visit: &mut dyn FnMut(&mut dyn Operation)) {
-            visit(self);
-        }
-        fn focusable(&mut self, id: Option<&widget::Id>, bounds: Rectangle, _: &mut dyn Focusable) {
-            if let Some(id) = id {
-                self.0.insert(id.to_string(), bounds);
-            }
+/// Every accessibility node `element` exposes when laid out within `size`.
+fn accessible_nodes<M>(
+    element: &mut cosmic::Element<'_, M>,
+    renderer: &cosmic::Renderer,
+    size: iced::Size,
+) -> Vec<iced_accessibility::A11yNode> {
+    use cosmic::iced::advanced::{Layout, layout, mouse, widget::Tree};
+    let mut tree = Tree::new(element.as_widget());
+    let node = element.as_widget_mut().layout(
+        &mut tree,
+        renderer,
+        &layout::Limits::new(iced::Size::ZERO, size),
+    );
+    let nodes =
+        element
+            .as_widget()
+            .a11y_nodes(Layout::new(&node), &tree, mouse::Cursor::Unavailable);
+    nodes
+        .root()
+        .iter()
+        .chain(nodes.children())
+        .cloned()
+        .collect()
+}
+
+/// Each focusable widget's bounds, by id.
+struct FocusableBounds(HashMap<String, iced::Rectangle>);
+
+impl cosmic::iced::advanced::widget::Operation for FocusableBounds {
+    fn traverse(
+        &mut self,
+        visit: &mut dyn FnMut(&mut dyn cosmic::iced::advanced::widget::Operation),
+    ) {
+        visit(self);
+    }
+
+    fn focusable(
+        &mut self,
+        id: Option<&widget::Id>,
+        bounds: iced::Rectangle,
+        _: &mut dyn cosmic::iced::advanced::widget::operation::Focusable,
+    ) {
+        if let Some(id) = id {
+            self.0.insert(id.to_string(), bounds);
         }
     }
+}
+
+/// The focused pane and a second pane copied from it, in a viewport wide
+/// enough for both tabs.
+fn two_tab_app() -> (Cagents, CardId, CardId) {
     let mut app = context_inspector_test_app(true);
     let first = app.workspace.focused().unwrap();
     let mut second = app.card_state(first).unwrap().clone();
@@ -1696,6 +1964,62 @@ fn real_tab_header_drag_survives_repaint_and_cannot_activate_destination_close()
     app.workspace = Cagents::rebuild_workspace(&app.durable);
     app.workspace.resize_viewport(1600.0);
     app.cards.insert(second_id, CardRuntime::Loading);
+    (app, first, second_id)
+}
+
+/// Delivers one pointer event to a fresh 1600 by 1200 frame of `app`,
+/// reconciled against `tree` as `UserInterface::build` does. `pointer`
+/// picks the event and cursor from the frame's focusable bounds, which are
+/// returned with the app messages the frame published.
+fn pointer_event(
+    app: &Cagents,
+    tree: &mut cosmic::iced::advanced::widget::Tree,
+    renderer: &cosmic::Renderer,
+    pointer: impl FnOnce(&HashMap<String, iced::Rectangle>) -> (iced::mouse::Event, iced::mouse::Cursor),
+) -> (HashMap<String, iced::Rectangle>, Vec<Message>) {
+    use cosmic::iced::advanced::{Layout, Shell, clipboard, layout, widget::tree::NAMED};
+    use cosmic::iced::{Rectangle, Size};
+    let window = Size::new(1600.0, 1200.0);
+    let mut element = frame(app);
+    NAMED.with(|named| *named.borrow_mut() = tree.take_all_named());
+    tree.diff(element.as_widget_mut());
+    iced::runtime::user_interface::restore_cached_named_states(tree);
+    let node =
+        element
+            .as_widget_mut()
+            .layout(tree, renderer, &layout::Limits::new(Size::ZERO, window));
+    NAMED.with(|named| named.borrow_mut().clear());
+    let mut bounds = FocusableBounds(HashMap::new());
+    element
+        .as_widget_mut()
+        .operate(tree, Layout::new(&node), renderer, &mut bounds);
+    let (event, cursor) = pointer(&bounds.0);
+    let mut messages = Vec::new();
+    element.as_widget_mut().update(
+        tree,
+        &iced::Event::Mouse(event),
+        Layout::new(&node),
+        cursor,
+        renderer,
+        &mut clipboard::Null,
+        &mut Shell::new(&mut messages),
+        &Rectangle::with_size(window),
+    );
+    let messages = messages
+        .into_iter()
+        .filter_map(|message| match message {
+            cosmic::Action::App(message) => Some(message),
+            _ => None,
+        })
+        .collect();
+    (bounds.0, messages)
+}
+
+#[test]
+fn real_tab_header_drag_survives_repaint_and_cannot_activate_destination_close() {
+    use cosmic::iced::advanced::widget::Tree;
+    use cosmic::iced::{Point, mouse};
+    let (mut app, first, second_id) = two_tab_app();
     drop(app.update_chrome(chrome_ui::Action::HoverTab(Some(second_id))));
     assert!(!app.workspace_inputs_blocked());
     let renderer = headless_renderer();
@@ -1704,46 +2028,20 @@ fn real_tab_header_drag_survives_repaint_and_cannot_activate_destination_close()
     let mut destination = Point::ORIGIN;
     let mut dropped = false;
     for phase in 0..3 {
-        let mut element = frame(&app);
-        NAMED.with(|named| *named.borrow_mut() = tree.take_all_named());
-        tree.diff(element.as_widget_mut());
-        iced::runtime::user_interface::restore_cached_named_states(&mut tree);
-        let node = element.as_widget_mut().layout(
-            &mut tree,
-            &renderer,
-            &layout::Limits::new(Size::ZERO, Size::new(1600.0, 1200.0)),
-        );
-        NAMED.with(|named| named.borrow_mut().clear());
-        if phase == 0 {
-            let mut bounds = Bounds(HashMap::new());
-            element
-                .as_widget_mut()
-                .operate(&mut tree, Layout::new(&node), &renderer, &mut bounds);
-            origin = bounds.0[&app.card_header_widget_id(first).to_string()].center();
-            destination = bounds.0[&card_control_id(second_id, "close").to_string()].center();
-        }
-        let point = if phase == 0 { origin } else { destination };
-        let event = Event::Mouse(match phase {
-            0 => mouse::Event::ButtonPressed(mouse::Button::Left),
-            1 => mouse::Event::CursorMoved { position: point },
-            _ => mouse::Event::ButtonReleased(mouse::Button::Left),
-        });
-        let mut messages = Vec::new();
-        element.as_widget_mut().update(
-            &mut tree,
-            &event,
-            Layout::new(&node),
-            mouse::Cursor::Available(point),
-            &renderer,
-            &mut clipboard::Null,
-            &mut Shell::new(&mut messages),
-            &Rectangle::with_size(Size::new(1600.0, 1200.0)),
-        );
-        drop(element);
-        for message in messages {
-            let cosmic::Action::App(message) = message else {
-                continue;
+        let (_, messages) = pointer_event(&app, &mut tree, &renderer, |bounds| {
+            if phase == 0 {
+                origin = bounds[&app.card_header_widget_id(first).to_string()].center();
+                destination = bounds[&card_control_id(second_id, "close").to_string()].center();
+            }
+            let point = if phase == 0 { origin } else { destination };
+            let event = match phase {
+                0 => mouse::Event::ButtonPressed(mouse::Button::Left),
+                1 => mouse::Event::CursorMoved { position: point },
+                _ => mouse::Event::ButtonReleased(mouse::Button::Left),
             };
+            (event, mouse::Cursor::Available(point))
+        });
+        for message in messages {
             assert!(
                 !matches!(message, Message::CloseCard(_)),
                 "a title drag must not reach the destination close button"
@@ -1780,70 +2078,19 @@ fn a_tab_exit_ends_only_its_own_hover() {
 /// stale hover drew the tab like the selected one, close button and all.
 #[test]
 fn tab_hover_ends_when_the_pointer_leaves_the_strip() {
-    use cosmic::iced::advanced::{
-        Layout, Shell, clipboard, layout,
-        widget::{Operation, Tree, operation::Focusable, tree::NAMED},
-    };
-    use cosmic::iced::{Event, Point, Rectangle, Size, mouse};
-    struct Bounds(HashMap<String, Rectangle>);
-    impl Operation for Bounds {
-        fn traverse(&mut self, visit: &mut dyn FnMut(&mut dyn Operation)) {
-            visit(self);
-        }
-        fn focusable(&mut self, id: Option<&widget::Id>, bounds: Rectangle, _: &mut dyn Focusable) {
-            if let Some(id) = id {
-                self.0.insert(id.to_string(), bounds);
-            }
-        }
-    }
-    let mut app = context_inspector_test_app(true);
-    let first = app.workspace.focused().unwrap();
-    let mut second = app.card_state(first).unwrap().clone();
-    second.id = CardId::new();
-    second.title = "Second".into();
-    let second_id = second.id;
-    Arc::make_mut(&mut app.durable).cards.push(second);
-    app.workspace = Cagents::rebuild_workspace(&app.durable);
-    app.workspace.resize_viewport(1600.0);
-    app.cards.insert(second_id, CardRuntime::Loading);
+    use cosmic::iced::advanced::widget::Tree;
+    use cosmic::iced::{Point, mouse};
+    let (mut app, first, second_id) = two_tab_app();
     assert_eq!(app.workspace.focused(), Some(first));
     let renderer = headless_renderer();
-    let window = Size::new(1600.0, 1200.0);
     let mut tree = Tree::empty();
     // Delivers one pointer event to a fresh frame, applies what it
     // publishes, and returns the centre of the second tab's title.
     let mut send = |app: &mut Cagents, event: mouse::Event, cursor: mouse::Cursor| {
-        let mut element = frame(app);
-        NAMED.with(|named| *named.borrow_mut() = tree.take_all_named());
-        tree.diff(element.as_widget_mut());
-        iced::runtime::user_interface::restore_cached_named_states(&mut tree);
-        let node = element.as_widget_mut().layout(
-            &mut tree,
-            &renderer,
-            &layout::Limits::new(Size::ZERO, window),
-        );
-        NAMED.with(|named| named.borrow_mut().clear());
-        let mut bounds = Bounds(HashMap::new());
-        element
-            .as_widget_mut()
-            .operate(&mut tree, Layout::new(&node), &renderer, &mut bounds);
-        let tab = bounds.0[&app.card_header_widget_id(second_id).to_string()].center();
-        let mut messages = Vec::new();
-        element.as_widget_mut().update(
-            &mut tree,
-            &Event::Mouse(event),
-            Layout::new(&node),
-            cursor,
-            &renderer,
-            &mut clipboard::Null,
-            &mut Shell::new(&mut messages),
-            &Rectangle::with_size(window),
-        );
-        drop(element);
+        let (bounds, messages) = pointer_event(app, &mut tree, &renderer, |_| (event, cursor));
+        let tab = bounds[&app.card_header_widget_id(second_id).to_string()].center();
         for message in messages {
-            if let cosmic::Action::App(message) = message {
-                drop(app.update(message));
-            }
+            drop(app.update(message));
         }
         tab
     };
@@ -1882,7 +2129,7 @@ fn tab_hover_ends_when_the_pointer_leaves_the_strip() {
 /// Shared rather than written per surface, because every surface that
 /// mounts ids from a list is exposed to the same invariant and a per-test
 /// copy of the walk would drift from the runtime it is modelling.
-pub(super) fn widget_id_counts(element: &mut Element<'_, Message>) -> HashMap<String, usize> {
+fn widget_id_counts(element: &mut Element<'_, Message>) -> HashMap<String, usize> {
     use cosmic::iced::advanced::widget::Tree;
     use iced_accessibility::id::Internal;
 
@@ -1912,16 +2159,6 @@ pub(super) fn widget_id_counts(element: &mut Element<'_, Message>) -> HashMap<St
     counts
 }
 
-fn duplicate_widget_ids(element: &mut Element<'_, Message>) -> Vec<String> {
-    let mut repeated = widget_id_counts(element)
-        .into_iter()
-        .filter(|(_, count)| *count > 1)
-        .map(|(name, _)| name)
-        .collect::<Vec<_>>();
-    repeated.sort();
-    repeated
-}
-
 /// Lays out and draws `frames` frames of `app` the way the pinned runtime
 /// does - lifting every named node's state, diffing, laying out, drawing -
 /// asserting before each that no custom `widget::Id` names two nodes, and
@@ -1939,7 +2176,12 @@ fn draw_frames(app: &mut Cagents, frames: usize, mut between: impl FnMut(&mut Ca
     let mut state = Tree::empty();
     for frame in 0..frames {
         {
-            let repeated = duplicate_widget_ids(&mut app.view());
+            let mut repeated = widget_id_counts(&mut app.view())
+                .into_iter()
+                .filter(|(_, count)| *count > 1)
+                .map(|(name, _)| name)
+                .collect::<Vec<_>>();
+            repeated.sort();
             assert!(
                 repeated.is_empty(),
                 "frame {frame} mounts {repeated:?} more than once",
@@ -1987,14 +2229,8 @@ fn draw_frames(app: &mut Cagents, frames: usize, mut between: impl FnMut(&mut Ca
 /// the view.
 #[test]
 fn toggling_pane_inspectors_leaves_every_widget_id_naming_one_node() {
-    let mut app = context_inspector_test_app(true);
-    let card = app.workspace.focused().unwrap();
-    app.cards.insert(
-        card,
-        CardRuntime::Repository(Box::new(RepositoryRuntime::dirty_fixture(card))),
-    );
-    app.sidebar_model = sidebar::test_support::panel_model();
-    app.sidebar_state = sidebar::test_support::panel_state(&app.sidebar_model);
+    let (mut app, card) = dirty_repository_app();
+    install_panel(&mut app);
     app.context_sections
         .set_open(context_sections::Section::Workspace, true);
     // A second pane with an inspector of its own.
@@ -2036,14 +2272,8 @@ fn toggling_pane_inspectors_leaves_every_widget_id_naming_one_node() {
 /// about, because the abort is in `draw` and points at the wrong widget.
 #[test]
 fn inspector_sections_leave_every_widget_id_naming_one_node() {
-    let mut app = context_inspector_test_app(true);
-    let card = app.workspace.focused().unwrap();
-    app.cards.insert(
-        card,
-        CardRuntime::Repository(Box::new(RepositoryRuntime::dirty_fixture(card))),
-    );
-    app.sidebar_model = sidebar::test_support::panel_model();
-    app.sidebar_state = sidebar::test_support::panel_state(&app.sidebar_model);
+    let (mut app, card) = dirty_repository_app();
+    install_panel(&mut app);
     app.open_pane_inspector_now(card);
     assert!(
         sidebar::bound_source_control(&app.sidebar_model, &app.sidebar_state).is_some(),
@@ -2104,6 +2334,7 @@ fn shared_channel_edges_leave_every_channel_id_naming_one_node() {
     draw_frames(&mut app, 4, |app, frame| {
         let model = |channels| crate::workspace_model::WorkspaceModel {
             project_order: Vec::new(),
+            browser_agents: Vec::new(),
             navigation_orders: Vec::new(),
             identity,
             sequence: frame as u64 + 1,
@@ -2117,7 +2348,7 @@ fn shared_channel_edges_leave_every_channel_id_naming_one_node() {
             // One adopted row.
             0 => {
                 let _ =
-                    app.apply_workspace_model_update(workspace_model_sync::ModelUpdate::Connected(
+                    app.apply_workspace_model_update(workspace_model_sync::test_server::connected(
                         model(vec![shared(older, "older", 1)]),
                     ));
             }
@@ -2152,30 +2383,25 @@ fn shared_channel_edges_leave_every_channel_id_naming_one_node() {
 }
 
 pub(super) fn settle_settings_task(app: &mut Cagents, task: Task<Message>) {
-    tokio::runtime::Builder::new_current_thread()
-        .enable_all()
-        .build()
-        .unwrap()
-        .block_on(async {
-            if let Some(mut stream) = iced::runtime::task::into_stream(task) {
-                while let Some(action) = stream.next().await {
-                    if let iced::runtime::Action::Output(cosmic::Action::App(
-                        message @ Message::SettingsSaved { .. },
-                    )) = action
-                    {
-                        let _ = app.update(message);
-                    }
+    current_thread_runtime().block_on(async {
+        if let Some(mut stream) = iced::runtime::task::into_stream(task) {
+            while let Some(action) = stream.next().await {
+                if let iced::runtime::Action::Output(cosmic::Action::App(
+                    message @ Message::SettingsSaved { .. },
+                )) = action
+                {
+                    let _ = app.update(message);
                 }
             }
-        });
+        }
+    });
 }
 
 #[test]
 fn a_window_view_saves_each_open_inspector_and_reads_one_from_before_them() {
     let directory = tempfile::tempdir().unwrap();
     let mut app = context_inspector_test_app(true);
-    app.settings_path = Some(directory.path().join("settings.toml"));
-    app.settings_write_blocked = false;
+    writable_settings(&mut app, directory.path());
     let card = app.workspace.focused().unwrap();
     app.open_pane_inspector_now(card);
     let view = app.capture_settings_save().unwrap().view;
@@ -2224,10 +2450,8 @@ fn a_window_view_saves_each_open_inspector_and_reads_one_from_before_them() {
 #[test]
 fn out_of_order_settings_saves_and_acknowledgments_preserve_latest_edits() {
     let directory = tempfile::tempdir().unwrap();
-    let path = directory.path().join("settings.toml");
     let mut app = context_inspector_test_app(false);
-    app.settings_path = Some(path.clone());
-    app.settings_write_blocked = false;
+    let path = writable_settings(&mut app, directory.path());
     app.settings.terminal_font_size = 18.0;
     let older = app.capture_settings_save().unwrap();
     app.settings.terminal_font_size = 20.0;
@@ -2246,10 +2470,8 @@ fn out_of_order_settings_saves_and_acknowledgments_preserve_latest_edits() {
 #[test]
 fn reverting_an_edit_before_save_acknowledgment_persists_the_revert() {
     let directory = tempfile::tempdir().unwrap();
-    let path = directory.path().join("settings.toml");
     let mut app = context_inspector_test_app(false);
-    app.settings_path = Some(path.clone());
-    app.settings_write_blocked = false;
+    let path = writable_settings(&mut app, directory.path());
     let original = app.settings.terminal_font_size;
     app.settings.terminal_font_size = 18.0;
     let first = app.capture_settings_save().unwrap();
@@ -2265,10 +2487,8 @@ fn reverting_an_edit_before_save_acknowledgment_persists_the_revert() {
 #[test]
 fn settings_autosave_rejects_stale_debounce_and_flushes_each_valid_field() {
     let directory = tempfile::tempdir().unwrap();
-    let path = directory.path().join("settings.toml");
     let mut app = context_inspector_test_app(false);
-    app.settings_path = Some(path.clone());
-    app.settings_write_blocked = false;
+    let path = writable_settings(&mut app, directory.path());
     let field = SettingsField::TerminalFontFamily;
     let _ = app.queue_setting_input(field, "Fira".into());
     let stale = app.settings_generation;
@@ -2313,10 +2533,8 @@ fn settings_releasing_a_conflict_retries_the_other_rows_refused_draft() {
 #[test]
 fn invalid_autosaved_draft_survives_dismissal_and_other_valid_edits() {
     let directory = tempfile::tempdir().unwrap();
-    let path = directory.path().join("settings.toml");
     let mut app = context_inspector_test_app(false);
-    app.settings_path = Some(path.clone());
-    app.settings_write_blocked = false;
+    let path = writable_settings(&mut app, directory.path());
     app.save_settings_now().unwrap();
     let before = std::fs::read(&path).unwrap();
     let field = SettingsField::ShortcutNewTerminal;
@@ -2335,7 +2553,12 @@ fn invalid_autosaved_draft_survives_dismissal_and_other_valid_edits() {
     let _ = app.update(Message::CommitClose(pane));
     let _ = app.update(Message::Sidebar(SidebarAction::OpenSettings));
     assert_ne!(app.utility_card(&CardKind::Settings), Some(pane));
-    assert_eq!(app.settings_draft.keyboard_shortcuts.new_terminal, "Ctrl+");
+    assert_eq!(
+        app.settings_draft
+            .shortcut_value(workspace_widget::GlobalShortcut::NewTerminal)
+            .unwrap(),
+        "Ctrl+"
+    );
     assert_eq!(
         settings::load(&path).unwrap().keyboard_shortcuts,
         KeyboardShortcuts::default()
@@ -2393,10 +2616,8 @@ fn settings_open_as_one_live_pane_that_reopening_focuses() {
 #[test]
 fn leaving_the_settings_pane_commits_its_pending_drafts() {
     let directory = tempfile::tempdir().unwrap();
-    let path = directory.path().join("settings.toml");
     let mut app = context_inspector_test_app(true);
-    app.settings_path = Some(path.clone());
-    app.settings_write_blocked = false;
+    let path = writable_settings(&mut app, directory.path());
     let terminal = app.durable.cards[0].id;
     let _ = app.update(Message::Sidebar(SidebarAction::OpenSettings));
     let _ = app.update(Message::SettingsDraftChanged {
@@ -2421,10 +2642,8 @@ fn leaving_the_settings_pane_commits_its_pending_drafts() {
 #[test]
 fn dropping_the_window_saves_settings_drafts_still_debouncing() {
     let directory = tempfile::tempdir().unwrap();
-    let path = directory.path().join("settings.toml");
     let mut app = context_inspector_test_app(false);
-    app.settings_path = Some(path.clone());
-    app.settings_write_blocked = false;
+    let path = writable_settings(&mut app, directory.path());
     let _ = app.queue_setting_input(SettingsField::TerminalFontFamily, "Iosevka".into());
     drop(app);
     assert_eq!(
@@ -2494,12 +2713,7 @@ fn restored_settings_pane_is_live_without_a_lifecycle_slot() {
     pane.kind = CardKind::Settings;
     pane.title = "Settings".into();
     let id = pane.id;
-    app.durable = Arc::new(WorkspaceState {
-        focused: Some(id),
-        cards: vec![pane].into(),
-        ..WorkspaceState::default()
-    });
-    app.workspace = Cagents::rebuild_workspace(&app.durable);
+    install_workspace(&mut app, vec![pane], Some(id));
     let _ = app.initialize_runtimes();
     assert!(matches!(app.cards.get(&id), Some(CardRuntime::Settings)));
     assert_eq!(*app.residency(id), Residency::Hot);
@@ -2541,8 +2755,7 @@ fn corrupt_settings_protection_retains_save_error_and_reset_cancels_pending_draf
 fn resetting_settings_sends_restored_notification_preferences_to_the_daemon() {
     let directory = tempfile::tempdir().unwrap();
     let mut app = context_inspector_test_app(false);
-    app.settings_path = Some(directory.path().join("settings.toml"));
-    app.settings_write_blocked = false;
+    writable_settings(&mut app, directory.path());
     app.settings.notifications.enabled = false;
     app.settings.notifications.while_focused = true;
     assert_eq!(app.notification_ui.pending_preferences(), None);
@@ -2562,8 +2775,7 @@ fn resetting_settings_sends_restored_notification_preferences_to_the_daemon() {
 fn resetting_unchanged_notification_preferences_sends_nothing() {
     let directory = tempfile::tempdir().unwrap();
     let mut app = context_inspector_test_app(false);
-    app.settings_path = Some(directory.path().join("settings.toml"));
-    app.settings_write_blocked = false;
+    writable_settings(&mut app, directory.path());
     app.settings.terminal_font_size = 20.0;
 
     let task = app.reset_settings();
@@ -2589,17 +2801,13 @@ fn presentation_settings_request_the_comparison_on_screen_again() {
             card,
             CardRuntime::Repository(Box::new(RepositoryRuntime::shown_diff_fixture(card))),
         );
-        let CardRuntime::Repository(runtime) = &app.cards[&card] else {
-            unreachable!()
-        };
+        let runtime = repository_runtime(&app, card);
         assert!(
             !runtime.requests_shown_diff(),
             "already requested: {field:?}"
         );
         drop(app.apply_setting_input(field, value.into()));
-        let CardRuntime::Repository(runtime) = &app.cards[&card] else {
-            unreachable!()
-        };
+        let runtime = repository_runtime(&app, card);
         assert!(runtime.requests_shown_diff(), "{field:?}");
     }
 }
@@ -2774,88 +2982,83 @@ fn resetting_settings_restores_autosave_for_an_already_open_editor() {
         diagnostics.checkpoint(app, card, phase);
     }
 
-    tokio::runtime::Builder::new_current_thread()
-        .enable_all()
-        .build()
-        .unwrap()
-        .block_on(async {
-            let directory = tempfile::tempdir().unwrap();
-            let path = directory.path().join("notes.txt");
-            std::fs::write(&path, "").unwrap();
-            let mut app = context_inspector_test_app(false);
-            app.settings_path = Some(directory.path().join("settings.toml"));
-            app.settings_write_blocked = false;
-            let card = CardId::new();
-            let mut diagnostics = SaveDiagnostics::default();
-            app.cards.insert(
-                card,
-                CardRuntime::Repository(Box::new(RepositoryRuntime::file_list_fixture(
-                    RepositoryView {
-                        selected_file: None,
-                        project: ProjectId::new(),
-                        repository: directory.path().to_path_buf(),
-                        worktree: directory.path().to_path_buf(),
-                    },
-                    &["notes.txt"],
-                ))),
-            );
-            let task = app.update(Message::Repository(RepositoryAction::OpenFile {
-                card,
-                path: PathBuf::from("notes.txt"),
-            }));
-            settle_repository_tasks(&mut app, task, &mut diagnostics, card, "after open").await;
+    current_thread_runtime().block_on(async {
+        let directory = tempfile::tempdir().unwrap();
+        let path = directory.path().join("notes.txt");
+        std::fs::write(&path, "").unwrap();
+        let mut app = context_inspector_test_app(false);
+        writable_settings(&mut app, directory.path());
+        let card = CardId::new();
+        let mut diagnostics = SaveDiagnostics::default();
+        app.cards.insert(
+            card,
+            CardRuntime::Repository(Box::new(RepositoryRuntime::file_list_fixture(
+                RepositoryView {
+                    selected_file: None,
+                    project: ProjectId::new(),
+                    repository: directory.path().to_path_buf(),
+                    worktree: directory.path().to_path_buf(),
+                },
+                &["notes.txt"],
+            ))),
+        );
+        let task = app.update(Message::Repository(RepositoryAction::OpenFile {
+            card,
+            path: PathBuf::from("notes.txt"),
+        }));
+        settle_repository_tasks(&mut app, task, &mut diagnostics, card, "after open").await;
 
-            let task = app.apply_setting_input(SettingsField::EditorAutoSave, "false".into());
-            settle_repository_tasks(
-                &mut app,
-                task,
-                &mut diagnostics,
-                card,
-                "after disabling autosave",
-            )
-            .await;
-            let task = app.update(Message::Repository(RepositoryAction::EditorAction {
-                card,
-                action: cosmic::widget::text_editor::Action::Edit(
-                    cosmic::widget::text_editor::Edit::Insert('a'),
-                ),
-            }));
-            settle_repository_tasks(&mut app, task, &mut diagnostics, card, "after typing a").await;
-            assert_eq!(
-                std::fs::read_to_string(&path).unwrap(),
-                "",
-                "save diagnostics: {diagnostics:#?}",
-            );
+        let task = app.apply_setting_input(SettingsField::EditorAutoSave, "false".into());
+        settle_repository_tasks(
+            &mut app,
+            task,
+            &mut diagnostics,
+            card,
+            "after disabling autosave",
+        )
+        .await;
+        let task = app.update(Message::Repository(RepositoryAction::EditorAction {
+            card,
+            action: cosmic::widget::text_editor::Action::Edit(
+                cosmic::widget::text_editor::Edit::Insert('a'),
+            ),
+        }));
+        settle_repository_tasks(&mut app, task, &mut diagnostics, card, "after typing a").await;
+        assert_eq!(
+            std::fs::read_to_string(&path).unwrap(),
+            "",
+            "save diagnostics: {diagnostics:#?}",
+        );
 
-            // Reset schedules the dirty buffer without requiring another edit.
-            let task = app.reset_settings();
-            settle_repository_tasks(&mut app, task, &mut diagnostics, card, "after reset").await;
-            assert_eq!(
-                std::fs::read_to_string(&path).unwrap(),
-                "a",
-                "save diagnostics: {diagnostics:#?}",
-            );
-            assert!(
-                settings::load(app.settings_path.as_ref().unwrap())
-                    .unwrap()
-                    .editor_auto_save,
-                "save diagnostics: {diagnostics:#?}",
-            );
+        // Reset schedules the dirty buffer without requiring another edit.
+        let task = app.reset_settings();
+        settle_repository_tasks(&mut app, task, &mut diagnostics, card, "after reset").await;
+        assert_eq!(
+            std::fs::read_to_string(&path).unwrap(),
+            "a",
+            "save diagnostics: {diagnostics:#?}",
+        );
+        assert!(
+            settings::load(app.settings_path.as_ref().unwrap())
+                .unwrap()
+                .editor_auto_save,
+            "save diagnostics: {diagnostics:#?}",
+        );
 
-            // The same open editor must keep saving subsequent changes.
-            let task = app.update(Message::Repository(RepositoryAction::EditorAction {
-                card,
-                action: cosmic::widget::text_editor::Action::Edit(
-                    cosmic::widget::text_editor::Edit::Insert('b'),
-                ),
-            }));
-            settle_repository_tasks(&mut app, task, &mut diagnostics, card, "after typing b").await;
-            assert_eq!(
-                std::fs::read_to_string(&path).unwrap(),
-                "ab",
-                "save diagnostics: {diagnostics:#?}",
-            );
-        });
+        // The same open editor must keep saving subsequent changes.
+        let task = app.update(Message::Repository(RepositoryAction::EditorAction {
+            card,
+            action: cosmic::widget::text_editor::Action::Edit(
+                cosmic::widget::text_editor::Edit::Insert('b'),
+            ),
+        }));
+        settle_repository_tasks(&mut app, task, &mut diagnostics, card, "after typing b").await;
+        assert_eq!(
+            std::fs::read_to_string(&path).unwrap(),
+            "ab",
+            "save diagnostics: {diagnostics:#?}",
+        );
+    });
 }
 
 #[test]
@@ -3141,21 +3344,12 @@ fn the_notice_log_collapses_repeats_and_bounds_itself() {
 
 #[test]
 fn empty_workspace_exposes_provider_status_on_real_account_controls() {
-    use cosmic::iced::Size;
-    use cosmic::iced::advanced::{Layout, layout, mouse, widget::Tree};
     let app = context_inspector_test_app(false);
-    let renderer = headless_renderer();
-    let mut element = app.view();
-    let mut tree = Tree::new(element.as_widget());
-    let node = element.as_widget_mut().layout(
-        &mut tree,
-        &renderer,
-        &layout::Limits::new(Size::ZERO, Size::new(1200.0, 800.0)),
+    let nodes = accessible_nodes(
+        &mut app.view(),
+        &headless_renderer(),
+        iced::Size::new(1200.0, 800.0),
     );
-    let nodes =
-        element
-            .as_widget()
-            .a11y_nodes(Layout::new(&node), &tree, mouse::Cursor::Unavailable);
     for provider in crate::account::Account::REPORTED {
         let expected = format!(
             "{} · {} · Manage accounts",
@@ -3163,7 +3357,7 @@ fn empty_workspace_exposes_provider_status_on_real_account_controls() {
             app.account_ui.provider_status(provider)
         );
         assert!(
-            nodes.root().iter().chain(nodes.children()).any(|node| {
+            nodes.iter().any(|node| {
                 node.node().role() == iced_accessibility::accesskit::Role::Button
                     && node.node().label() == Some(expected.as_str())
             }),
@@ -3174,9 +3368,6 @@ fn empty_workspace_exposes_provider_status_on_real_account_controls() {
 
 #[test]
 fn modal_controls_remain_available_to_assistive_technology() {
-    use cosmic::iced::Size;
-    use cosmic::iced::advanced::{Layout, layout, mouse, widget::Tree};
-    let renderer = headless_renderer();
     let mut element = dialog_ui::overlay(
         dialog_ui::surface(
             crate::ui_controls::button::quiet("Confirm").on_press(Message::CancelDialog),
@@ -3185,32 +3376,19 @@ fn modal_controls_remain_available_to_assistive_technology() {
         Some(Message::CancelDialog),
         1.0,
     );
-    let mut tree = Tree::new(element.as_widget());
-    let node = element.as_widget_mut().layout(
-        &mut tree,
-        &renderer,
-        &layout::Limits::new(Size::ZERO, Size::new(800.0, 600.0)),
+    let accessible = accessible_nodes(
+        &mut element,
+        &headless_renderer(),
+        iced::Size::new(800.0, 600.0),
     );
-    let accessible =
-        element
-            .as_widget()
-            .a11y_nodes(Layout::new(&node), &tree, mouse::Cursor::Unavailable);
-    assert!(
-        accessible
-            .root()
-            .iter()
-            .chain(accessible.children())
-            .any(|node| {
-                node.node().role() == iced_accessibility::accesskit::Role::Button
-                    && node.node().label() == Some("Confirm")
-            })
-    );
+    assert!(accessible.iter().any(|node| {
+        node.node().role() == iced_accessibility::accesskit::Role::Button
+            && node.node().label() == Some("Confirm")
+    }));
 }
 
 #[test]
 fn review_file_panel_control_remains_accessible_across_pane_widths() {
-    use cosmic::iced::Size;
-    use cosmic::iced::advanced::{Layout, layout, mouse, widget::Tree};
     let mut app = context_inspector_test_app(true);
     let card = app.workspace.focused().unwrap();
     let view = crate::model::PullRequestView {
@@ -3255,21 +3433,13 @@ fn review_file_panel_control_remains_accessible_across_pane_widths() {
             label.starts_with("Hide"),
             "the panel is drawn exactly when its toggle offers to hide it, at width {width}"
         );
-        let mut element = app.pull_request_card_view(card, &pane);
-        let mut tree = Tree::new(element.as_widget());
-        let node = element.as_widget_mut().layout(
-            &mut tree,
+        let nodes = accessible_nodes(
+            &mut app.pull_request_card_view(card, &pane),
             &renderer,
-            &layout::Limits::new(Size::ZERO, Size::new(width, 600.0)),
+            iced::Size::new(width, 600.0),
         );
-        let nodes =
-            element
-                .as_widget()
-                .a11y_nodes(Layout::new(&node), &tree, mouse::Cursor::Unavailable);
         let control = nodes
-            .root()
             .iter()
-            .chain(nodes.children())
             .find(|node| {
                 node.node().role() == iced_accessibility::accesskit::Role::Button
                     && node.node().label() == Some(label)
@@ -3435,14 +3605,11 @@ pub(super) fn editing_repository_app() -> (Cagents, CardId) {
             worktree: PathBuf::from("/repo"),
         });
     }
-    app.cards.insert(
-        card,
-        CardRuntime::Repository(Box::new(RepositoryRuntime::dirty_fixture(card))),
-    );
+    insert_dirty_repository(&mut app, card);
     let state = lsp_state(&mut app, card);
-    state.attachment.document = Some(LspDocumentId(1));
-    state.attachment.context.status = Some(crate::lsp::LspStatus::Ready);
-    assert!(state.attachment.accept_diagnostics(
+    state.context.attachment.document = Some(LspDocumentId(1));
+    state.context.status = Some(crate::lsp::LspStatus::Ready);
+    assert!(state.context.attachment.accept_diagnostics(
         vec![diagnostic("first"), diagnostic("second")],
         0,
         Some(0)
@@ -3477,11 +3644,7 @@ impl CloseSaveFixture {
             path: "notes.txt".into(),
         });
         assert!(
-            tokio::runtime::Builder::new_current_thread()
-                .enable_all()
-                .build()
-                .unwrap()
-                .block_on(runtime.settle_document_read(open)),
+            current_thread_runtime().block_on(runtime.settle_document_read(open)),
             "actual file read callback"
         );
         assert_eq!(runtime.editor_text().as_deref(), Some("A\n"));
@@ -3495,9 +3658,7 @@ impl CloseSaveFixture {
     }
 
     fn edit(app: &mut Cagents, card: CardId, text: &str) {
-        let Some(CardRuntime::Repository(runtime)) = app.cards.get_mut(&card) else {
-            panic!("repository remains installed");
-        };
+        let runtime = repository_runtime_mut(app, card);
         for action in [
             repository_widget::EditorAction::SelectAll,
             repository_widget::EditorAction::Edit(repository_widget::EditorEdit::Paste(Arc::new(
@@ -3520,9 +3681,7 @@ impl CloseSaveFixture {
     fn post_persist_warning(&self, app: &mut Cagents, card: CardId) -> Message {
         Self::edit(app, card, "B\n");
         assert!(app.prepare_editor_save(card));
-        let Some(CardRuntime::Repository(runtime)) = app.cards.get_mut(&card) else {
-            panic!("repository remains installed");
-        };
+        let runtime = repository_runtime_mut(app, card);
         let task = repository_task(runtime.request_save_with_sync_warning_for_test(card));
         Self::assert_saving(app, card);
         let completed = task_app_message(task);
@@ -3604,8 +3763,7 @@ async fn reviewed_update_prepare_flushes_folder_editor_selection_before_handoff(
     app.card_state_mut(card).unwrap().kind = CardKind::Repository(runtime.descriptor.clone());
     app.cards
         .insert(card, CardRuntime::Repository(Box::new(runtime)));
-    app.settings_path = Some(directory.path().join("settings.toml"));
-    app.settings_write_blocked = false;
+    writable_settings(&mut app, directory.path());
     app.session = Some(writer);
     let (response, receiver) = std::sync::mpsc::sync_channel(1);
     let task = app.update(Message::UiUpdate(instance::UiUpdateRequest {
@@ -3708,9 +3866,7 @@ fn editor_input_projects_only_when_it_changes_what_the_projection_reads() {
 #[test]
 fn window_snapshots_capture_editor_selection_without_changing_shared_recipe() {
     let (mut app, card) = editing_repository_app();
-    let CardRuntime::Repository(runtime) = &app.cards[&card] else {
-        panic!("editor");
-    };
+    let runtime = repository_runtime(&app, card);
     let expected = runtime.navigation().unwrap();
     let descriptor = runtime.descriptor.clone();
     app.card_state_mut(card).unwrap().kind = CardKind::Repository(descriptor.clone());
@@ -3818,10 +3974,8 @@ fn reordered_panes_keep_runtime_focus_and_restore_the_saved_order() {
     let expected = vec![order[1], order[2], editor];
     assert_eq!(app.workspace.order().collect::<Vec<_>>(), expected);
     assert_eq!(app.workspace.focused(), Some(editor));
-    let CardRuntime::Repository(current) = &app.cards[&editor] else {
-        panic!("editor retained")
-    };
-    assert_eq!(&**current as *const RepositoryRuntime, runtime);
+    let current = repository_runtime(&app, editor);
+    assert_eq!(current as *const RepositoryRuntime, runtime);
     assert!(current.is_dirty());
     let saved: WorkspaceState =
         serde_json::from_slice(&serde_json::to_vec(&*app.persistent_workspace()).unwrap()).unwrap();
@@ -4120,117 +4274,85 @@ fn application_close_advances_only_after_current_durability_fence_resolves() {
     ));
 }
 
+/// A card or window close stays behind its dialog after a post-persist
+/// failure and a failed retry, and proceeds once a retry is durable.
 #[test]
-fn card_close_stays_fenced_after_post_persist_failure_until_retry_succeeds() {
+fn close_stays_fenced_after_post_persist_failure_until_retry_succeeds() {
     if crate::repository_widget::test_support::isolated_test(
-        "app::tests::card_close_stays_fenced_after_post_persist_failure_until_retry_succeeds",
+        "app::tests::close_stays_fenced_after_post_persist_failure_until_retry_succeeds",
     ) {
         return;
     }
-    let mut app = context_inspector_test_app(true);
-    let card = app.workspace.focused().unwrap();
-    let fixture = CloseSaveFixture::install(&mut app, card);
-    let failure = fixture.post_persist_warning(&mut app, card);
-    app.dirty_repository_close = Some(DirtyRepositoryClose {
-        card,
-        remaining: VecDeque::new(),
-        intent: DirtyCloseIntent::Card(card),
-        focused: DirtyCloseControl::Save,
-        restore_card: Some(card),
-    });
+    for window_close in [false, true] {
+        let mut app = context_inspector_test_app(true);
+        let card = app.workspace.focused().unwrap();
+        let fixture = CloseSaveFixture::install(&mut app, card);
+        let failure = fixture.post_persist_warning(&mut app, card);
+        app.dirty_repository_close = Some(DirtyRepositoryClose {
+            card,
+            remaining: VecDeque::new(),
+            intent: if window_close {
+                DirtyCloseIntent::Application(window::Id::unique())
+            } else {
+                DirtyCloseIntent::Card(card)
+            },
+            focused: DirtyCloseControl::Save,
+            restore_card: Some(card),
+        });
 
-    let _ = app.update(failure);
+        let _ = app.update(failure);
 
-    assert!(app.dirty_repository_close.is_some());
-    let CardRuntime::Repository(runtime) = app.cards.get(&card).unwrap() else {
-        panic!("repository runtime should remain installed");
-    };
-    assert!(runtime.is_dirty());
-    assert!(!runtime.is_saving());
-    assert!(runtime.blocks_navigation());
-    assert!(
-        runtime
-            .save_error()
-            .is_some_and(|warning| warning.contains("replaced on disk"))
-    );
+        assert!(
+            app.dirty_repository_close.is_some(),
+            "window close: {window_close}"
+        );
+        let runtime = repository_runtime(&app, card);
+        assert!(runtime.is_dirty(), "window close: {window_close}");
+        assert!(!runtime.is_saving(), "window close: {window_close}");
+        assert!(runtime.blocks_navigation(), "window close: {window_close}");
+        assert!(
+            runtime
+                .save_error()
+                .is_some_and(|warning| warning.contains("replaced on disk")),
+            "window close: {window_close}"
+        );
 
-    let retry_error = fixture.failed_retry(&mut app, card);
+        let retry_error = fixture.failed_retry(&mut app, card);
 
-    assert!(app.dirty_repository_close.is_some());
-    let CardRuntime::Repository(runtime) = app.cards.get(&card).unwrap() else {
-        panic!("repository runtime should remain installed");
-    };
-    let message = runtime.save_error().expect("close dialog shows the error");
-    assert!(message.contains(&retry_error));
-    assert!(message.contains("replaced on disk"));
-    assert!(runtime.blocks_navigation());
-    let context = runtime.inspector_context();
-    assert!(context.can_reload);
-    assert!(context.can_save);
+        assert!(
+            app.dirty_repository_close.is_some(),
+            "window close: {window_close}"
+        );
+        let runtime = repository_runtime(&app, card);
+        let message = runtime.save_error().expect("close dialog shows the error");
+        assert!(
+            message.contains(&retry_error),
+            "window close: {window_close}"
+        );
+        assert!(
+            message.contains("replaced on disk"),
+            "window close: {window_close}"
+        );
+        assert!(runtime.blocks_navigation(), "window close: {window_close}");
+        let context = runtime.inspector_context();
+        assert!(context.can_reload, "window close: {window_close}");
+        assert!(context.can_save, "window close: {window_close}");
 
-    let completion = fixture.durable_retry(&mut app, card);
-    let _close = app.update(completion);
+        let completion = fixture.durable_retry(&mut app, card);
+        let _close = app.update(completion);
 
-    assert!(app.dirty_repository_close.is_none());
-    let CardRuntime::Repository(runtime) = app.cards.get(&card).unwrap() else {
-        panic!("repository runtime should remain until close is committed");
-    };
-    assert!(!runtime.blocks_navigation());
-    assert!(runtime.save_error().is_none());
-}
-
-#[test]
-fn window_close_stays_fenced_after_post_persist_failure_until_retry_succeeds() {
-    if crate::repository_widget::test_support::isolated_test(
-        "app::tests::window_close_stays_fenced_after_post_persist_failure_until_retry_succeeds",
-    ) {
-        return;
+        assert!(
+            app.dirty_repository_close.is_none(),
+            "window close: {window_close}"
+        );
+        // The runtime remains until the close is committed.
+        let runtime = repository_runtime(&app, card);
+        assert!(!runtime.blocks_navigation(), "window close: {window_close}");
+        assert!(
+            runtime.save_error().is_none(),
+            "window close: {window_close}"
+        );
     }
-    let mut app = context_inspector_test_app(true);
-    let card = app.workspace.focused().unwrap();
-    let window = window::Id::unique();
-    let fixture = CloseSaveFixture::install(&mut app, card);
-    let failure = fixture.post_persist_warning(&mut app, card);
-    app.dirty_repository_close = Some(DirtyRepositoryClose {
-        card,
-        remaining: VecDeque::new(),
-        intent: DirtyCloseIntent::Application(window),
-        focused: DirtyCloseControl::Save,
-        restore_card: Some(card),
-    });
-
-    let _ = app.update(failure);
-
-    assert!(app.dirty_repository_close.is_some());
-    assert!(matches!(
-        app.cards.get(&card),
-        Some(CardRuntime::Repository(runtime)) if runtime.is_dirty()
-            && !runtime.is_saving() && runtime.blocks_navigation()
-    ));
-
-    let retry_error = fixture.failed_retry(&mut app, card);
-
-    assert!(app.dirty_repository_close.is_some());
-    let CardRuntime::Repository(runtime) = app.cards.get(&card).unwrap() else {
-        panic!("repository runtime should remain installed");
-    };
-    let message = runtime.save_error().expect("close dialog shows the error");
-    assert!(message.contains(&retry_error));
-    assert!(message.contains("replaced on disk"));
-    assert!(runtime.blocks_navigation());
-    let context = runtime.inspector_context();
-    assert!(context.can_reload);
-    assert!(context.can_save);
-
-    let completion = fixture.durable_retry(&mut app, card);
-    let _exit = app.update(completion);
-
-    assert!(app.dirty_repository_close.is_none());
-    assert!(matches!(
-        app.cards.get(&card),
-        Some(CardRuntime::Repository(runtime)) if !runtime.blocks_navigation()
-            && runtime.save_error().is_none()
-    ));
 }
 
 #[test]
@@ -4283,6 +4405,42 @@ fn active_save_fences_direct_adjacent_pan_and_wheel_navigation() {
     assert!(!completion_navigates(&Message::ExternalLinkOpened(Ok(()))));
 }
 
+/// Both ways a pull request creation fails: `gh` reports it, or the
+/// creator itself errors.
+fn pull_request_failures() -> [Result<PullRequestCreationOutcome, String>; 2] {
+    [not_created(), Err("pull request creator failed".into())]
+}
+
+/// `gh` exited 4 without creating the pull request.
+fn not_created() -> Result<PullRequestCreationOutcome, String> {
+    Ok(PullRequestCreationOutcome::NotCreated {
+        failure: pull_request_test_failure(4),
+    })
+}
+
+/// Submits the authorized test dialog, which hides it until it completes.
+fn submitted_pull_request(app: &mut Cagents) -> PullRequestDialog {
+    let dialog = pull_request_test_dialog();
+    authorize_pull_request_test(app, &dialog);
+    app.pull_request_dialog = Some(dialog.clone());
+    let _ = app.update(Message::SubmitPullRequest);
+    assert!(app.pull_request_dialog.is_none());
+    dialog
+}
+
+/// The current submission of `dialog` completing with `result`.
+fn pull_request_completion(
+    app: &Cagents,
+    dialog: &PullRequestDialog,
+    result: Result<PullRequestCreationOutcome, String>,
+) -> Message {
+    Message::PullRequestCreated {
+        dialog: dialog.clone(),
+        generation: app.pull_request_dialog_generation,
+        result,
+    }
+}
+
 fn pull_request_test_dialog() -> PullRequestDialog {
     PullRequestDialog {
         project_id: ProjectId::new(),
@@ -4303,7 +4461,7 @@ fn authorize_pull_request_test(app: &mut Cagents, dialog: &PullRequestDialog) {
         GitHubAvailability::Ready {
             repository_key: dialog.repository.clone(),
             pull_requests: Vec::new(),
-            refreshed_at: 0,
+            read: None,
         },
     );
 }
@@ -4432,26 +4590,12 @@ fn pull_request_local_rejection_preserves_authored_draft() {
 
 #[test]
 fn pull_request_remote_failure_restores_hidden_draft_for_retry() {
-    for result in [
-        Ok(PullRequestCreationOutcome::NotCreated {
-            failure: pull_request_test_failure(4),
-        }),
-        Err("pull request creator failed".into()),
-    ] {
+    for result in pull_request_failures() {
         let mut app = context_inspector_test_app(false);
-        let dialog = pull_request_test_dialog();
-        authorize_pull_request_test(&mut app, &dialog);
-        app.pull_request_dialog = Some(dialog.clone());
-
         // Dropping the task avoids invoking gh; the update transition itself
         // must remove the draft until its asynchronous completion arrives.
-        let _ = app.update(Message::SubmitPullRequest);
-        assert!(app.pull_request_dialog.is_none());
-        let _ = app.update(Message::PullRequestCreated {
-            dialog: dialog.clone(),
-            generation: app.pull_request_dialog_generation,
-            result,
-        });
+        let dialog = submitted_pull_request(&mut app);
+        let _ = app.update(pull_request_completion(&app, &dialog, result));
 
         assert_eq!(app.pull_request_dialog.as_ref(), Some(&dialog));
         let _ = app.update(Message::SubmitPullRequest);
@@ -4461,30 +4605,16 @@ fn pull_request_remote_failure_restores_hidden_draft_for_retry() {
 
 #[test]
 fn pull_request_failure_leaves_focus_with_a_dialog_opened_meanwhile() {
-    for result in [
-        Ok(PullRequestCreationOutcome::NotCreated {
-            failure: pull_request_test_failure(4),
-        }),
-        Err("pull request creator failed".into()),
-    ] {
+    for result in pull_request_failures() {
         let mut app = context_inspector_test_app(false);
-        let dialog = pull_request_test_dialog();
-        authorize_pull_request_test(&mut app, &dialog);
-        app.pull_request_dialog = Some(dialog.clone());
-
-        let _ = app.update(Message::SubmitPullRequest);
-        assert!(app.pull_request_dialog.is_none());
+        let dialog = submitted_pull_request(&mut app);
         app.resume_ui.open = true;
         let mut frames = PullRequestFrames::new();
         frames.settle(
             &mut app,
             iced::widget::operation::focus(resume_ui::focus_id()).map(cosmic::Action::App),
         );
-        let failed = app.update(Message::PullRequestCreated {
-            dialog: dialog.clone(),
-            generation: app.pull_request_dialog_generation,
-            result,
-        });
+        let failed = app.update(pull_request_completion(&app, &dialog, result));
         frames.settle(&mut app, failed);
         assert_eq!(app.pull_request_dialog.as_ref(), Some(&dialog));
         assert!(app.resume_ui.open);
@@ -4502,35 +4632,16 @@ fn pull_request_failure_leaves_focus_with_a_dialog_opened_meanwhile() {
 
 #[test]
 fn pull_request_failure_leaves_focus_with_the_command_palette() {
-    for result in [
-        Ok(PullRequestCreationOutcome::NotCreated {
-            failure: pull_request_test_failure(4),
-        }),
-        Err("pull request creator failed".into()),
-    ] {
-        let mut app = context_inspector_test_app(true);
-        let card = app.workspace.focused().unwrap();
-        app.cards.insert(
-            card,
-            CardRuntime::Repository(Box::new(RepositoryRuntime::dirty_fixture(card))),
-        );
-        let dialog = pull_request_test_dialog();
-        authorize_pull_request_test(&mut app, &dialog);
-        app.pull_request_dialog = Some(dialog.clone());
-
-        let _ = app.update(Message::SubmitPullRequest);
-        assert!(app.pull_request_dialog.is_none());
+    for result in pull_request_failures() {
+        let (mut app, _) = dirty_repository_app();
+        let dialog = submitted_pull_request(&mut app);
         let mut frames = PullRequestFrames::new();
         let open = app.update(Message::Palette(palette_ui::Action::Open));
         frames.settle(&mut app, open);
         let query = app.update(Message::Palette(palette_ui::Action::Query("res".into())));
         frames.settle(&mut app, query);
         assert_eq!(frames.focused, Some(widget::Id::new("palette.query")));
-        let failed = app.update(Message::PullRequestCreated {
-            dialog: dialog.clone(),
-            generation: app.pull_request_dialog_generation,
-            result,
-        });
+        let failed = app.update(pull_request_completion(&app, &dialog, result));
         frames.settle(&mut app, failed);
         assert!(frames.contains("palette.query"));
         assert!(!frames.contains("dialog.pull-request.title"));
@@ -4551,30 +4662,16 @@ fn pull_request_failure_closes_chrome_popup_and_focuses_the_visible_form() {
         (chrome_ui::Action::ToggleNotices, "chrome.notices.close"),
         (chrome_ui::Action::ToggleAttention, "attention.close"),
     ] {
-        for result in [
-            Ok(PullRequestCreationOutcome::NotCreated {
-                failure: pull_request_test_failure(4),
-            }),
-            Err("pull request creator failed".into()),
-        ] {
+        for result in pull_request_failures() {
             let mut app = context_inspector_test_app(false);
-            let dialog = pull_request_test_dialog();
-            authorize_pull_request_test(&mut app, &dialog);
-            app.pull_request_dialog = Some(dialog.clone());
-
-            let _ = app.update(Message::SubmitPullRequest);
-            assert!(app.pull_request_dialog.is_none());
+            let dialog = submitted_pull_request(&mut app);
             app.status = Some(TransientNotice::error("another failure"));
             let mut frames = PullRequestFrames::new();
             let open = app.update(Message::ChromeUi(action.clone()));
             frames.settle(&mut app, open);
             assert!(app.chrome_ui.is_open(), "{action:?}");
             assert!(frames.contains(popup_control), "{action:?}");
-            let failed = app.update(Message::PullRequestCreated {
-                dialog: dialog.clone(),
-                generation: app.pull_request_dialog_generation,
-                result,
-            });
+            let failed = app.update(pull_request_completion(&app, &dialog, result));
             frames.settle(&mut app, failed);
             assert!(!app.chrome_ui.is_open(), "{action:?}");
             assert!(!frames.contains(popup_control), "{action:?}");
@@ -4591,22 +4688,9 @@ fn pull_request_failure_closes_chrome_popup_and_focuses_the_visible_form() {
 
 #[test]
 fn pull_request_failure_waits_for_the_modal_opened_by_a_palette_command() {
-    for result in [
-        Ok(PullRequestCreationOutcome::NotCreated {
-            failure: pull_request_test_failure(4),
-        }),
-        Err("pull request creator failed".into()),
-    ] {
-        let mut app = context_inspector_test_app(true);
-        let card = app.workspace.focused().unwrap();
-        app.cards.insert(
-            card,
-            CardRuntime::Repository(Box::new(RepositoryRuntime::dirty_fixture(card))),
-        );
-        let dialog = pull_request_test_dialog();
-        authorize_pull_request_test(&mut app, &dialog);
-        app.pull_request_dialog = Some(dialog.clone());
-        let _ = app.update(Message::SubmitPullRequest);
+    for result in pull_request_failures() {
+        let (mut app, card) = dirty_repository_app();
+        let dialog = submitted_pull_request(&mut app);
 
         let mut frames = PullRequestFrames::new();
         let open = app.update(Message::Palette(palette_ui::Action::Open));
@@ -4615,11 +4699,7 @@ fn pull_request_failure_waits_for_the_modal_opened_by_a_palette_command() {
             "close focused pane".into(),
         )));
         frames.settle(&mut app, query);
-        let failed = app.update(Message::PullRequestCreated {
-            dialog: dialog.clone(),
-            generation: app.pull_request_dialog_generation,
-            result,
-        });
+        let failed = app.update(pull_request_completion(&app, &dialog, result));
         frames.settle(&mut app, failed);
         assert!(frames.contains("palette.query"));
         assert!(!frames.contains("dialog.pull-request.title"));
@@ -4698,10 +4778,7 @@ impl PullRequestFrames {
             }
         }
 
-        let runtime = tokio::runtime::Builder::new_current_thread()
-            .enable_all()
-            .build()
-            .expect("headless task executor");
+        let runtime = current_thread_runtime();
         let mut tasks = std::collections::VecDeque::from([task]);
         let mut delivered = 0;
         while let Some(task) = tasks.pop_front() {
@@ -4787,24 +4864,10 @@ impl PullRequestFrames {
 
 #[test]
 fn pull_request_failure_refocuses_the_form_when_nothing_covers_it() {
-    for result in [
-        Ok(PullRequestCreationOutcome::NotCreated {
-            failure: pull_request_test_failure(4),
-        }),
-        Err("pull request creator failed".into()),
-    ] {
+    for result in pull_request_failures() {
         let mut app = context_inspector_test_app(false);
-        let dialog = pull_request_test_dialog();
-        authorize_pull_request_test(&mut app, &dialog);
-        app.pull_request_dialog = Some(dialog.clone());
-
-        let _ = app.update(Message::SubmitPullRequest);
-        assert!(app.pull_request_dialog.is_none());
-        let failed = app.update(Message::PullRequestCreated {
-            dialog: dialog.clone(),
-            generation: app.pull_request_dialog_generation,
-            result,
-        });
+        let dialog = submitted_pull_request(&mut app);
+        let failed = app.update(pull_request_completion(&app, &dialog, result));
         assert_eq!(app.pull_request_dialog.as_ref(), Some(&dialog));
         let mut frames = PullRequestFrames::new();
         frames.settle(&mut app, failed);
@@ -4817,18 +4880,15 @@ fn pull_request_failure_refocuses_the_form_when_nothing_covers_it() {
 #[test]
 fn pull_request_unknown_outcome_keeps_edits_but_requires_reconciliation() {
     let mut app = context_inspector_test_app(false);
-    let dialog = pull_request_test_dialog();
-    authorize_pull_request_test(&mut app, &dialog);
-    app.pull_request_dialog = Some(dialog.clone());
-    let _ = app.update(Message::SubmitPullRequest);
+    let dialog = submitted_pull_request(&mut app);
 
-    let _ = app.update(Message::PullRequestCreated {
-        dialog: dialog.clone(),
-        generation: app.pull_request_dialog_generation,
-        result: Ok(PullRequestCreationOutcome::OutcomeUnknown {
+    let _ = app.update(pull_request_completion(
+        &app,
+        &dialog,
+        Ok(PullRequestCreationOutcome::OutcomeUnknown {
             failure: pull_request_test_failure(1),
         }),
-    });
+    ));
     let mut expected = dialog;
     expected.retry_confirmation = Some(false);
     assert_eq!(app.pull_request_dialog.as_ref(), Some(&expected));
@@ -4854,22 +4914,19 @@ fn pull_request_unknown_outcome_keeps_edits_but_requires_reconciliation() {
 #[test]
 fn pull_request_success_does_not_reopen_submitted_draft() {
     let mut app = context_inspector_test_app(false);
-    let dialog = pull_request_test_dialog();
-    authorize_pull_request_test(&mut app, &dialog);
-    app.pull_request_dialog = Some(dialog.clone());
-    let _ = app.update(Message::SubmitPullRequest);
+    let dialog = submitted_pull_request(&mut app);
     let key = crate::github::PullRequestKey::new(dialog.repository.clone(), 45).unwrap();
 
-    let _ = app.update(Message::PullRequestCreated {
-        dialog,
-        generation: app.pull_request_dialog_generation,
-        result: Ok(PullRequestCreationOutcome::Created {
+    let _ = app.update(pull_request_completion(
+        &app,
+        &dialog,
+        Ok(PullRequestCreationOutcome::Created {
             key,
             url: Url::parse("https://github.com/owner/repo/pull/45").unwrap(),
             pull_request: None,
             normalization_warning: None,
         }),
-    });
+    ));
 
     assert!(app.pull_request_dialog.is_none());
 }
@@ -4877,10 +4934,7 @@ fn pull_request_success_does_not_reopen_submitted_draft() {
 #[test]
 fn pull_request_stale_failure_does_not_replace_a_newer_draft() {
     let mut app = context_inspector_test_app(false);
-    let dialog = pull_request_test_dialog();
-    authorize_pull_request_test(&mut app, &dialog);
-    app.pull_request_dialog = Some(dialog.clone());
-    let _ = app.update(Message::SubmitPullRequest);
+    let dialog = submitted_pull_request(&mut app);
     let generation = app.pull_request_dialog_generation;
     let project_id = ProjectId::new();
     app.repository_generations.insert(project_id, 0);
@@ -4889,7 +4943,7 @@ fn pull_request_stale_failure_does_not_replace_a_newer_draft() {
         GitHubAvailability::Ready {
             repository_key: dialog.repository.clone(),
             pull_requests: Vec::new(),
-            refreshed_at: 0,
+            read: None,
         },
     );
     let _ = app.update(Message::Sidebar(SidebarAction::CreatePullRequest {
@@ -4908,9 +4962,7 @@ fn pull_request_stale_failure_does_not_replace_a_newer_draft() {
     let failure = Message::PullRequestCreated {
         dialog,
         generation,
-        result: Ok(PullRequestCreationOutcome::NotCreated {
-            failure: pull_request_test_failure(4),
-        }),
+        result: not_created(),
     };
 
     let _ = app.update(failure.clone());
@@ -4936,17 +4988,8 @@ fn pull_request_stale_failure_does_not_replace_a_newer_draft() {
 fn pull_request_recovery_survives_cancelling_an_unrelated_worktree_dialog() {
     for complete_before_cancel in [false, true] {
         let mut app = context_inspector_test_app(false);
-        let dialog = pull_request_test_dialog();
-        authorize_pull_request_test(&mut app, &dialog);
-        app.pull_request_dialog = Some(dialog.clone());
-        let _ = app.update(Message::SubmitPullRequest);
-        let completion = Message::PullRequestCreated {
-            dialog: dialog.clone(),
-            generation: app.pull_request_dialog_generation,
-            result: Ok(PullRequestCreationOutcome::NotCreated {
-                failure: pull_request_test_failure(4),
-            }),
-        };
+        let dialog = submitted_pull_request(&mut app);
+        let completion = pull_request_completion(&app, &dialog, not_created());
         let _ = app.update(Message::Sidebar(SidebarAction::NewWorktree {
             project_id: ProjectId::new(),
             repository: PathBuf::from("/repo"),
@@ -5186,22 +5229,15 @@ fn reset_settings_dialog_starts_on_cancel_cycles_within_and_escape_restores_orig
         Some(widget::Id::new("dialog.reset-settings.cancel"))
     );
     assert!(!app.core.keyboard_nav());
-    let press = |key, backwards| keyboard::Event::KeyPressed {
-        key: keyboard::Key::Named(key),
-        modified_key: keyboard::Key::Named(key),
-        physical_key: keyboard::key::Physical::Code(if key == keyboard::key::Named::Tab {
-            keyboard::key::Code::Tab
-        } else {
-            keyboard::key::Code::Escape
-        }),
-        location: keyboard::Location::Standard,
-        modifiers: if backwards {
-            keyboard::Modifiers::SHIFT
-        } else {
-            keyboard::Modifiers::empty()
-        },
-        text: None,
-        repeat: false,
+    let press = |key, backwards| {
+        KeyPress::named(key)
+            .code(if key == keyboard::key::Named::Tab {
+                keyboard::key::Code::Tab
+            } else {
+                keyboard::key::Code::Escape
+            })
+            .shift(backwards)
+            .event()
     };
     // Resetting can't be undone, so Enter on the opening focus cancels,
     // and the reset is one Tab, Shift+Tab or arrow away. Either way focus
@@ -5341,9 +5377,7 @@ fn pending_browser_navigation_waits_for_the_queued_file_list_refresh() {
         );
         drop(app.update(completion(2)));
         assert!(app.pending_panel_open.is_none());
-        let CardRuntime::Repository(runtime) = &app.cards[&card] else {
-            unreachable!();
-        };
+        let runtime = repository_runtime(&app, card);
         assert!(runtime.listed_files()[0].staged);
     }
 }
@@ -5443,10 +5477,7 @@ fn tab_strip_scroll(task: Task<Message>) -> Option<f32> {
 
     let mut strip = Strip(None);
     let tabs = widget::Id::new("workspace.tabs");
-    let runtime = tokio::runtime::Builder::new_current_thread()
-        .enable_all()
-        .build()
-        .unwrap();
+    let runtime = current_thread_runtime();
     runtime.block_on(async {
         let Some(mut stream) = iced::runtime::task::into_stream(task) else {
             return;
@@ -5480,12 +5511,7 @@ fn moving_the_active_pane_keeps_its_tab_in_view() {
     let mut app = context_inspector_test_app(false);
     let cards: Vec<_> = (0..24).map(|_| terminal_card_state()).collect();
     let active = cards[0].id;
-    app.durable = Arc::new(WorkspaceState {
-        focused: Some(active),
-        cards: cards.into(),
-        ..WorkspaceState::default()
-    });
-    app.workspace = Cagents::rebuild_workspace(&app.durable);
+    install_workspace(&mut app, cards, Some(active));
     app.workspace.resize_viewport(900.0);
     app.chrome_ui.tabs_focus = Some(active);
     assert_eq!(
@@ -5509,12 +5535,7 @@ fn reordering_an_inactive_pane_preserves_the_users_tab_scroll() {
     let cards: Vec<_> = (0..24).map(|_| terminal_card_state()).collect();
     let active = cards[0].id;
     let moved = cards[12].id;
-    app.durable = Arc::new(WorkspaceState {
-        focused: Some(active),
-        cards: cards.into(),
-        ..WorkspaceState::default()
-    });
-    app.workspace = Cagents::rebuild_workspace(&app.durable);
+    install_workspace(&mut app, cards, Some(active));
     app.workspace.resize_viewport(900.0);
     app.chrome_ui.tabs_focus = Some(active);
     let _ = app.update_chrome(chrome_ui::Action::TabsScrolled(1000.0));
@@ -5535,12 +5556,7 @@ fn a_sweep_that_left_a_passing_pane_cold_is_repeated_when_the_camera_rests_or_tu
     let origin = cards[0].id;
     let target = cards[7].id;
     let retarget = cards[5].id;
-    app.durable = Arc::new(WorkspaceState {
-        focused: Some(origin),
-        cards: cards.into(),
-        ..WorkspaceState::default()
-    });
-    app.workspace = Cagents::rebuild_workspace(&app.durable);
+    install_workspace(&mut app, cards, Some(origin));
     app.workspace.resize_viewport(600.0);
     app.workspace.native_scroll(0.0, 600.0);
     let _ = app.update(Message::LifecycleSweep);
@@ -5577,13 +5593,8 @@ fn a_new_camera_animation_does_not_consume_the_previous_idle_interval() {
         terminal_card_state(),
         terminal_card_state(),
     ];
-    let target = cards[2].id;
-    app.durable = Arc::new(WorkspaceState {
-        focused: Some(cards[0].id),
-        cards: cards.into(),
-        ..WorkspaceState::default()
-    });
-    app.workspace = Cagents::rebuild_workspace(&app.durable);
+    let (focused, target) = (cards[0].id, cards[2].id);
+    install_workspace(&mut app, cards, Some(focused));
     app.workspace.resize_viewport(600.0);
     app.workspace.native_scroll(0.0, 600.0);
     // The last frame of whatever animated before, two idle seconds ago.
@@ -5627,12 +5638,7 @@ fn switching_inactive_codex_terminal_reveals_and_focuses_its_card() {
             host_incarnation: HostIncarnation::new("incarnation"),
         };
         let source = terminal.clone();
-        app.durable = Arc::new(WorkspaceState {
-            focused: Some(first),
-            cards: cards.into(),
-            ..WorkspaceState::default()
-        });
-        app.workspace = Cagents::rebuild_workspace(&app.durable);
+        install_workspace(&mut app, cards, Some(first));
         app.workspace.resize_viewport(600.0);
         app.workspace.native_scroll(0.0, 600.0);
         let window = window::Id::RESERVED;
@@ -5695,12 +5701,7 @@ pub(super) fn live_agent_app(program: &str) -> (Cagents, CardId, tempfile::TempD
         host_incarnation: HostIncarnation::new("incarnation"),
     };
     let terminal_id = terminal.id;
-    app.durable = Arc::new(WorkspaceState {
-        focused: Some(id),
-        cards: vec![card].into(),
-        ..WorkspaceState::default()
-    });
-    app.workspace = Cagents::rebuild_workspace(&app.durable);
+    install_workspace(&mut app, vec![card], Some(id));
     app.workspace.resize_viewport(1600.0);
     let directory = tempfile::tempdir().unwrap();
     let handle = HostedTerminalHandle::connect_at(
@@ -5987,6 +5988,7 @@ fn busy_chat_snapshot() -> crate::chat::Snapshot {
                 multiple: false,
                 secret: false,
                 initial: String::new(),
+                choices_only: false,
             }],
             actions: vec![
                 Choice {
@@ -6140,17 +6142,10 @@ fn dirty_close_restores_the_actual_underlying_modal_focus_target() {
 fn a_narrow_pane_collapses_its_inspector_to_a_rail_that_expands_over_it_until_escape() {
     let mut app = context_inspector_test_app(true);
     let card = app.workspace.focused().unwrap();
-    let escape = || Message::KeyEvent {
-        event: keyboard::Event::KeyPressed {
-            key: keyboard::Key::Named(keyboard::key::Named::Escape),
-            modified_key: keyboard::Key::Named(keyboard::key::Named::Escape),
-            physical_key: keyboard::key::Physical::Code(keyboard::key::Code::Escape),
-            location: keyboard::Location::Standard,
-            modifiers: keyboard::Modifiers::empty(),
-            text: None,
-            repeat: false,
-        },
-        captured: false,
+    let escape = || {
+        KeyPress::named(keyboard::key::Named::Escape)
+            .code(keyboard::key::Code::Escape)
+            .message(false)
     };
     let resize = |app: &mut Cagents, width: f32| {
         drop(app.update(Message::Viewport {
@@ -6223,17 +6218,15 @@ fn a_narrow_pane_collapses_its_inspector_to_a_rail_that_expands_over_it_until_es
 
 #[test]
 fn the_inspector_shortcut_toggles_the_focused_pane_and_honors_bindings_and_modals() {
-    let press = |key: &str, modifiers, repeat| keyboard::Event::KeyPressed {
-        key: keyboard::Key::Character(key.into()),
-        modified_key: keyboard::Key::Character(key.into()),
-        physical_key: keyboard::key::Physical::Code(keyboard::key::Code::KeyI),
-        location: keyboard::Location::Standard,
-        modifiers,
-        text: None,
-        repeat,
+    let press = |key: &str, modifiers, repeat| {
+        KeyPress::character(key)
+            .code(keyboard::key::Code::KeyI)
+            .modifiers(modifiers)
+            .repeat(repeat)
+            .event()
     };
     let default = match settings::ShortcutPlatform::CURRENT {
-        settings::ShortcutPlatform::Linux => keyboard::Modifiers::CTRL | keyboard::Modifiers::SHIFT,
+        settings::ShortcutPlatform::Linux => keyboard::Modifiers::ALT,
         settings::ShortcutPlatform::MacOs => keyboard::Modifiers::LOGO | keyboard::Modifiers::ALT,
     };
     for captured in [false, true] {
@@ -6292,10 +6285,8 @@ fn the_inspector_shortcut_toggles_the_focused_pane_and_honors_bindings_and_modal
 #[test]
 fn context_inspector_resize_persists_only_when_the_gesture_finishes() {
     let directory = tempfile::tempdir().unwrap();
-    let path = directory.path().join("settings.toml");
     let mut app = context_inspector_test_app(true);
-    app.settings_path = Some(path.clone());
-    app.settings_write_blocked = false;
+    let path = writable_settings(&mut app, directory.path());
 
     let _live_resize = app.update(Message::ContextInspector(InspectorAction::Resize {
         width: 384.0,
@@ -6766,13 +6757,8 @@ fn restored_agents_attach_one_at_a_time_after_visible_cards_start() {
         restored_live_terminal("/usr/bin/claude"),
         restored_live_terminal("/usr/bin/codex"),
     ];
-    app.durable = Arc::new(WorkspaceState {
-        focused: Some(visible.id),
-        cards: cards.to_vec().into(),
-        ..WorkspaceState::default()
-    });
+    install_workspace(&mut app, cards.to_vec(), Some(visible.id));
     app.set_exposure(visible.id, Exposure::Visible);
-    app.workspace = Cagents::rebuild_workspace(&app.durable);
     let focus = app.workspace.focused();
     let strip = app.workspace.order().collect::<Vec<_>>();
     drop(app.initialize_runtimes());
@@ -6807,11 +6793,7 @@ fn startup_qualification_attaches_offscreen_shell_omp_and_custom_terminal_owners
     let mut app = context_inspector_test_app(false);
     let terminals =
         ["/bin/sh", "/usr/bin/omp", "/fixture/custom-wrapper"].map(restored_live_terminal);
-    app.durable = Arc::new(WorkspaceState {
-        cards: terminals.to_vec().into(),
-        ..WorkspaceState::default()
-    });
-    app.workspace = Cagents::rebuild_workspace(&app.durable);
+    install_workspace(&mut app, terminals.to_vec(), None);
     drop(app.initialize_runtimes());
     for card in &terminals {
         assert_eq!(app.terminal_starts_in_flight(), 1);
@@ -6834,11 +6816,7 @@ fn startup_qualification_attaches_offscreen_shell_omp_and_custom_terminal_owners
 fn a_queued_agent_attach_yields_to_the_cards_own_start() {
     let mut app = context_inspector_test_app(false);
     let agent = restored_live_terminal("/usr/bin/claude");
-    app.durable = Arc::new(WorkspaceState {
-        cards: vec![agent.clone()].into(),
-        ..WorkspaceState::default()
-    });
-    app.workspace = Cagents::rebuild_workspace(&app.durable);
+    install_workspace(&mut app, vec![agent.clone()], None);
     app.cards.insert(agent.id, CardRuntime::Loading);
     app.lifecycle.register(
         agent.id,
@@ -6865,11 +6843,7 @@ fn hibernated_agent_app(
         session.continuity = continuity;
     }
     let session = session.clone();
-    app.durable = Arc::new(WorkspaceState {
-        cards: vec![agent.clone()].into(),
-        ..WorkspaceState::default()
-    });
-    app.workspace = Cagents::rebuild_workspace(&app.durable);
+    install_workspace(&mut app, vec![agent.clone()], None);
     app.cards.insert(agent.id, CardRuntime::Loading);
     app.lifecycle.register(
         agent.id,
@@ -7231,18 +7205,14 @@ fn committing_a_switcher_choice_saves_with_the_navigation_burst() {
     let previous = app.active_workspace_destination();
 
     let alt = keyboard::Modifiers::ALT;
-    drop(app.update(Message::KeyEvent {
-        event: keyboard::Event::KeyPressed {
-            key: keyboard::Key::Named(Named::Tab),
-            modified_key: keyboard::Key::Named(Named::Tab),
-            physical_key: keyboard::key::Physical::Code(Code::Tab),
-            location: keyboard::Location::Standard,
-            modifiers: alt,
-            text: None,
-            repeat: false,
-        },
-        captured: true,
-    }));
+    drop(
+        app.update(
+            KeyPress::named(Named::Tab)
+                .code(Code::Tab)
+                .modifiers(alt)
+                .message(true),
+        ),
+    );
     let since = app.chrome_ui.workspace_preview_since.unwrap();
     drop(app.update(Message::KeyEvent {
         event: keyboard::Event::ModifiersChanged(keyboard::Modifiers::empty()),
@@ -7279,17 +7249,11 @@ fn alt_tab_previews_workspace_history_and_commits_only_a_choice() {
         drop(app.update(Message::Sidebar(destinations[index].clone())));
     }
     use keyboard::key::{Code, Named};
-    let key = |named, code, modifiers| Message::KeyEvent {
-        event: keyboard::Event::KeyPressed {
-            key: keyboard::Key::Named(named),
-            modified_key: keyboard::Key::Named(named),
-            physical_key: keyboard::key::Physical::Code(code),
-            location: keyboard::Location::Standard,
-            modifiers,
-            text: None,
-            repeat: false,
-        },
-        captured: true,
+    let key = |named, code, modifiers| {
+        KeyPress::named(named)
+            .code(code)
+            .modifiers(modifiers)
+            .message(true)
     };
     let next = |modifiers| key(Named::Tab, Code::Tab, modifiers);
     let released = || Message::KeyEvent {
@@ -7401,6 +7365,14 @@ fn alt_tab_previews_workspace_history_and_commits_only_a_choice() {
 }
 
 impl Cagents {
+    /// One step right through the workspace switcher with Alt held.
+    pub(super) fn cycle_right(&mut self) {
+        drop(self.cycle_workspace(
+            crate::workspace::FocusDirection::Right,
+            keyboard::Modifiers::ALT,
+        ));
+    }
+
     /// The main window reporting its logical size, as its native event does.
     pub(super) fn resize_main_window(&mut self, width: f32, height: f32) -> Task<Message> {
         let window = self.core.main_window_id().unwrap_or(window::Id::RESERVED);
@@ -7412,8 +7384,26 @@ impl Cagents {
     }
 }
 
+/// The switcher fixture still shows the first folder it starts on.
+fn assert_on_first_folder(app: &Cagents) {
+    assert_eq!(
+        app.active_workspace.as_deref(),
+        Some(Path::new("/folder-0"))
+    );
+}
+
 pub(super) fn workspace_switcher_test_app(count: usize) -> Cagents {
-    let mut app = context_inspector_test_app(false);
+    with_switcher_folders(context_inspector_test_app(false), count)
+}
+
+/// [`workspace_switcher_test_app`] with a focused pane, whose page the
+/// switcher may cover.
+#[cfg(feature = "integrated-browser")]
+pub(super) fn workspace_switcher_test_app_with_pane(count: usize) -> Cagents {
+    with_switcher_folders(context_inspector_test_app(true), count)
+}
+
+fn with_switcher_folders(mut app: Cagents, count: usize) -> Cagents {
     *app.sidebar_model.projects = (0..count)
         .map(|index| {
             SidebarProject::new(
@@ -7431,26 +7421,28 @@ pub(super) fn workspace_switcher_test_app(count: usize) -> Cagents {
     app
 }
 
+/// Drawn in the window, the switcher hears of the pointer only once it
+/// moves, so the first row the pointer enters is chosen.
+#[test]
+fn the_window_switchers_first_row_entered_is_chosen() {
+    let mut app = workspace_switcher_test_app(5);
+    app.cycle_right();
+    let since = app.chrome_ui.workspace_preview_since.unwrap();
+    drop(app.update(Message::WorkspaceSwitcherSelected { since, index: 3 }));
+    assert_eq!(app.workspace_history.cycle_index(), Some(3));
+}
+
 #[test]
 fn workspace_switcher_home_end_hover_and_stale_actions_use_the_frozen_hold() {
     let mut app = workspace_switcher_test_app(20);
-    drop(app.cycle_workspace(
-        crate::workspace::FocusDirection::Right,
-        keyboard::Modifiers::ALT,
-    ));
+    app.cycle_right();
     let first_hold = app.chrome_ui.workspace_preview_since.unwrap();
     assert_eq!(app.chrome_ui.workspace_switcher_rows.len(), 20);
-    let key = |key: keyboard::key::Named| Message::KeyEvent {
-        event: keyboard::Event::KeyPressed {
-            key: keyboard::Key::Named(key),
-            modified_key: keyboard::Key::Named(key),
-            physical_key: keyboard::key::Physical::Code(keyboard::key::Code::End),
-            location: keyboard::Location::Standard,
-            modifiers: keyboard::Modifiers::ALT,
-            text: None,
-            repeat: false,
-        },
-        captured: true,
+    let key = |key| {
+        KeyPress::named(key)
+            .code(keyboard::key::Code::End)
+            .modifiers(keyboard::Modifiers::ALT)
+            .message(true)
     };
     drop(app.update(key(keyboard::key::Named::End)));
     assert_eq!(app.workspace_history.cycle_index(), Some(19));
@@ -7477,44 +7469,29 @@ fn workspace_switcher_home_end_hover_and_stale_actions_use_the_frozen_hold() {
     // Rows describe the same destinations throughout this hold, even if
     // an unrelated sidebar refresh updates their titles.
     app.sidebar_model.projects[15].name = "Changed during hold".into();
-    drop(app.cycle_workspace(
-        crate::workspace::FocusDirection::Right,
-        keyboard::Modifiers::ALT,
-    ));
+    app.cycle_right();
     assert_eq!(app.chrome_ui.workspace_switcher_rows[15].name, "Folder 15");
     app.cancel_workspace_preview();
-    drop(app.cycle_workspace(
-        crate::workspace::FocusDirection::Right,
-        keyboard::Modifiers::ALT,
-    ));
+    app.cycle_right();
     let current = app.chrome_ui.workspace_preview.clone();
     drop(app.update(Message::WorkspaceSwitcherActivate {
         since: first_hold,
         index: 15,
     }));
     assert_eq!(app.chrome_ui.workspace_preview, current);
-    assert_eq!(
-        app.active_workspace.as_deref(),
-        Some(Path::new("/folder-0"))
-    );
+    assert_on_first_folder(&app);
 }
 
 #[test]
 fn workspace_switcher_steps_from_where_the_wheel_left_the_list() {
     let mut app = workspace_switcher_test_app(20);
-    let step = |app: &mut Cagents| {
-        drop(app.cycle_workspace(
-            crate::workspace::FocusDirection::Right,
-            keyboard::Modifiers::ALT,
-        ))
-    };
-    step(&mut app);
+    app.cycle_right();
     let since = app.chrome_ui.workspace_preview_since.unwrap();
     drop(app.update(Message::WorkspaceSwitcherScrolled {
         since,
         offset: 40.0,
     }));
-    step(&mut app);
+    app.cycle_right();
     assert_eq!(app.workspace_history.cycle_index(), Some(2));
     assert!(app.workspace_switcher_shows_row(2));
     // Row 2 is in view where the wheel left the list, so it stays put.
@@ -7530,17 +7507,11 @@ fn workspace_switcher_steps_from_where_the_wheel_left_the_list() {
 #[test]
 fn workspace_switcher_tab_steers_a_compositor_safe_fallback_hold() {
     let mut app = workspace_switcher_test_app(3);
-    let event = |key, physical| Message::KeyEvent {
-        event: keyboard::Event::KeyPressed {
-            key: keyboard::Key::Named(key),
-            modified_key: keyboard::Key::Named(key),
-            physical_key: keyboard::key::Physical::Code(physical),
-            location: keyboard::Location::Standard,
-            modifiers: keyboard::Modifiers::COMMAND | keyboard::Modifiers::ALT,
-            text: None,
-            repeat: false,
-        },
-        captured: true,
+    let event = |key, physical| {
+        KeyPress::named(key)
+            .code(physical)
+            .modifiers(keyboard::Modifiers::COMMAND | keyboard::Modifiers::ALT)
+            .message(true)
     };
     drop(app.update(event(
         keyboard::key::Named::PageDown,
@@ -7549,26 +7520,17 @@ fn workspace_switcher_tab_steers_a_compositor_safe_fallback_hold() {
     assert_eq!(app.workspace_history.cycle_index(), Some(1));
     drop(app.update(event(keyboard::key::Named::Tab, keyboard::key::Code::Tab)));
     assert_eq!(app.workspace_history.cycle_index(), Some(2));
-    assert_eq!(
-        app.active_workspace.as_deref(),
-        Some(Path::new("/folder-0"))
-    );
+    assert_on_first_folder(&app);
 }
 
 #[test]
 fn workspace_switcher_cannot_reopen_a_destination_retired_during_the_hold() {
     let mut app = workspace_switcher_test_app(2);
-    drop(app.cycle_workspace(
-        crate::workspace::FocusDirection::Right,
-        keyboard::Modifiers::ALT,
-    ));
+    app.cycle_right();
     assert_eq!(app.workspace_history.cycle_index(), Some(1));
     app.sidebar_model.projects.remove(1);
     drop(app.commit_workspace_preview());
-    assert_eq!(
-        app.active_workspace.as_deref(),
-        Some(Path::new("/folder-0"))
-    );
+    assert_on_first_folder(&app);
     assert!(
         app.durable.cards.is_empty(),
         "retired or current scopes must not acquire a default pane"
@@ -7580,16 +7542,10 @@ fn workspace_switcher_cannot_reopen_a_destination_retired_during_the_hold() {
 #[test]
 fn workspace_switcher_does_not_commit_an_old_path_for_a_retargeted_identity() {
     let mut app = workspace_switcher_test_app(2);
-    drop(app.cycle_workspace(
-        crate::workspace::FocusDirection::Right,
-        keyboard::Modifiers::ALT,
-    ));
+    app.cycle_right();
     app.sidebar_model.projects[1].repository = "/new-folder-1".into();
     drop(app.commit_workspace_preview());
-    assert_eq!(
-        app.active_workspace.as_deref(),
-        Some(Path::new("/folder-0"))
-    );
+    assert_on_first_folder(&app);
     assert!(app.durable.cards.is_empty());
 }
 
@@ -7599,23 +7555,19 @@ fn workspace_switcher_does_not_commit_an_old_path_for_a_retargeted_identity() {
 #[test]
 fn workspace_switcher_steps_leave_the_workspace_and_rest_before_previewing() {
     let mut app = workspace_switcher_test_app(4);
-    let alt = keyboard::Modifiers::ALT;
-    drop(app.cycle_workspace(crate::workspace::FocusDirection::Right, alt));
+    app.cycle_right();
     let since = app.chrome_ui.workspace_preview_since.unwrap();
     assert!(app.workspace_switcher().is_some());
     // Its pane waits for the selection to rest, so a tap that goes straight
     // back to the last workspace brings nothing up.
     assert_eq!(app.chrome_ui.workspace_switcher_rested, None);
     let moved = app.chrome_ui.workspace_switcher_moved.unwrap();
-    drop(app.cycle_workspace(crate::workspace::FocusDirection::Right, alt));
-    drop(app.cycle_workspace(crate::workspace::FocusDirection::Right, alt));
+    app.cycle_right();
+    app.cycle_right();
     // The later steps reuse the timer the first armed.
     assert!(app.chrome_ui.workspace_switcher_moved.unwrap() >= moved);
     assert_eq!(app.chrome_ui.workspace_switcher_rested, None);
-    assert_eq!(
-        app.active_workspace.as_deref(),
-        Some(Path::new("/folder-0"))
-    );
+    assert_on_first_folder(&app);
     // A timer that fires before the dwell has passed waits out the rest.
     drop(app.update(Message::WorkspaceSwitcherRested(Some(since))));
     assert_eq!(app.chrome_ui.workspace_switcher_rested, None);
@@ -7630,10 +7582,7 @@ fn workspace_switcher_steps_leave_the_workspace_and_rest_before_previewing() {
     assert!(app.chrome_ui.workspace_preview.is_none());
     assert_eq!(app.chrome_ui.workspace_switcher_rested, None);
     assert_eq!(app.chrome_ui.workspace_switcher_preview, None);
-    assert_eq!(
-        app.active_workspace.as_deref(),
-        Some(Path::new("/folder-0"))
-    );
+    assert_on_first_folder(&app);
 }
 
 #[test]
@@ -7657,28 +7606,15 @@ fn persisted_workspace_history_keeps_the_current_scope_and_bounds_old_visits() {
 
 #[test]
 fn workspace_switcher_rows_expose_actions_and_the_selected_workspace() {
-    use cosmic::iced::advanced::{Layout, layout, mouse, widget::Tree};
     let mut app = workspace_switcher_test_app(3);
-    drop(app.cycle_workspace(
-        crate::workspace::FocusDirection::Right,
-        keyboard::Modifiers::ALT,
-    ));
-    let renderer = crate::ui_controls::accessibility_probe::headless_renderer();
-    let mut element = app.workspace_switcher().unwrap();
-    let mut tree = Tree::new(&element);
-    let node = element.as_widget_mut().layout(
-        &mut tree,
-        &renderer,
-        &layout::Limits::new(iced::Size::ZERO, iced::Size::new(600.0, 600.0)),
+    app.cycle_right();
+    let accessible = accessible_nodes(
+        &mut app.workspace_switcher().unwrap(),
+        &crate::ui_controls::accessibility_probe::headless_renderer(),
+        iced::Size::new(600.0, 600.0),
     );
-    let accessible =
-        element
-            .as_widget()
-            .a11y_nodes(Layout::new(&node), &tree, mouse::Cursor::Unavailable);
     let buttons = accessible
-        .root()
         .iter()
-        .chain(accessible.children())
         .filter(|node| node.node().role() == iced_accessibility::accesskit::Role::Button)
         .collect::<Vec<_>>();
     assert_eq!(buttons.len(), 3);
@@ -7922,6 +7858,87 @@ fn project_search_shortcut_does_not_redirect_to_focused_settings_find() {
 }
 
 #[test]
+fn find_in_pane_opens_the_focused_work_boards_card_filter() {
+    let mut app = context_inspector_test_app(true);
+    let card = app.workspace.focused().unwrap();
+    app.cards.insert(card, CardRuntime::Work);
+    app.card_state_mut(card).unwrap().kind = CardKind::Work;
+    let find = |app: &mut Cagents| {
+        drop(app.run_workspace_command(
+            workspace_widget::GlobalShortcut::FindInPane,
+            keyboard::Modifiers::empty(),
+        ));
+    };
+    // Until the board arrives there is nothing to filter, as the disabled
+    // button says, so Find opens nothing.
+    find(&mut app);
+    assert!(!app.work_ui.filter_shown());
+    let pane = app.work_ui.pane();
+    drop(app.update(Message::WorkUi(crate::work_ui::Action::Watched(
+        pane,
+        crate::work_ui::Watch::Board {
+            version: crate::work_ui::BoardVersion {
+                daemon: Arc::new(HostSessionProof {
+                    host_session_id: crate::model::HostSessionId::new("host"),
+                    boot_id: crate::model::BootId::new("boot"),
+                    host_incarnation: crate::model::HostIncarnation::new("incarnation"),
+                }),
+                revision: 1,
+            },
+            board: Arc::new(crate::work::Board {
+                generated_at_unix_ms: 1_000,
+                stale_after_days: 7,
+                projects: Vec::new(),
+                items: Vec::new(),
+                linear_unavailable: None,
+            }),
+            first: true,
+        },
+    ))));
+    find(&mut app);
+    assert!(app.work_ui.filter_shown());
+    // Escape in the field clears it and folds it back into its button.
+    drop(app.update(Message::WorkUi(crate::work_ui::Action::Filter(
+        crate::ui_controls::search_toggle::Event::Close,
+    ))));
+    assert!(!app.work_ui.filter_shown());
+    assert_eq!(app.workspace.focused(), Some(card));
+
+    // On the checkouts, Find opens their own filter, and leaving for the
+    // board folds it while it is empty.
+    drop(app.update(Message::WorkUi(crate::work_ui::Action::Layout(
+        crate::work_ui::Layout::Worktrees,
+    ))));
+    find(&mut app);
+    assert!(app.worktrees_ui.filter_shown());
+    assert!(!app.work_ui.filter_shown());
+    drop(
+        app.update(Message::WorktreesUi(crate::worktrees_ui::Action::Layout(
+            crate::work_ui::Layout::Board,
+        ))),
+    );
+    assert!(!app.work_ui.shows_worktrees());
+    assert!(!app.worktrees_ui.filter_shown());
+
+    // Opening the pane again on its checkouts folds an empty filter left
+    // open, but one holding text stays in sight.
+    drop(app.open_worktrees());
+    find(&mut app);
+    assert!(app.worktrees_ui.filter_shown());
+    drop(app.open_worktrees());
+    assert!(app.work_ui.shows_worktrees());
+    assert!(!app.worktrees_ui.filter_shown());
+    find(&mut app);
+    drop(
+        app.update(Message::WorktreesUi(crate::worktrees_ui::Action::Filter(
+            crate::ui_controls::search_toggle::Event::Input("fix".into()),
+        ))),
+    );
+    drop(app.open_worktrees());
+    assert!(app.worktrees_ui.filter_shown());
+}
+
+#[test]
 fn one_unreadable_project_keeps_every_other_project_listed() {
     let mut app = context_inspector_test_app(false);
     let broken = ProjectId::new();
@@ -7953,7 +7970,7 @@ fn one_unreadable_project_keeps_every_other_project_listed() {
         }),
         worktrees: Vec::new(),
         github: GitHubAvailability::NotAssociated,
-        review_repository: None,
+        review_binding: None,
         head_repositories: HashMap::new(),
     };
 
@@ -8120,6 +8137,7 @@ fn pane_clone_is_adjacent_and_never_shares_terminal_continuity() {
 }
 
 mod repository_clone_navigation {
+    use super::repository_runtime as runtime;
     use super::*;
     use crate::model::{ChannelId, ProjectChannel};
 
@@ -8225,13 +8243,6 @@ mod repository_clone_navigation {
                 selected
             );
             (app, card)
-        }
-    }
-
-    fn runtime(app: &Cagents, card: CardId) -> &RepositoryRuntime {
-        match &app.cards[&card] {
-            CardRuntime::Repository(runtime) => runtime,
-            _ => panic!("actual repository runtime"),
         }
     }
 
@@ -8413,12 +8424,7 @@ mod repository_clone_navigation {
         let mut app = context_inspector_test_app(false);
         let cards: Vec<CardState> = (0..4).map(|_| terminal_card_state()).collect();
         let ids: Vec<CardId> = cards.iter().map(|card| card.id).collect();
-        app.durable = Arc::new(WorkspaceState {
-            cards: cards.into_iter().collect(),
-            focused: Some(ids[0]),
-            ..WorkspaceState::default()
-        });
-        app.workspace = Cagents::rebuild_workspace(&app.durable);
+        install_workspace(&mut app, cards, Some(ids[0]));
         for id in &ids {
             app.cards.insert(*id, CardRuntime::Loading);
         }
@@ -8729,6 +8735,18 @@ mod repository_clone_navigation {
         // browser further back in the strip: here there is none, so a new
         // one opens beside it. None of these cases may retarget a fixed file
         // or a pane belonging to another worktree/channel.
+        let falls_through = |app: &Cagents, case: &str| {
+            assert_eq!(
+                app.repository_panel_destination(&fixture.root, other, Some(clone)),
+                None,
+                "{case}"
+            );
+            assert_eq!(
+                app.repository_panel_destination(&fixture.root, other, Some(source)),
+                Some(source),
+                "{case}"
+            );
+        };
         let eligible = app.card_state(clone).unwrap().clone();
         for fixed_file in [true, false] {
             let CardKind::Repository(view) = &mut app.card_state_mut(clone).unwrap().kind else {
@@ -8739,37 +8757,23 @@ mod repository_clone_navigation {
             } else {
                 view.worktree = fixture.root.join("different-worktree");
             }
-            assert_eq!(
-                app.repository_panel_destination(&fixture.root, other, Some(clone)),
-                None
-            );
-            assert_eq!(
-                app.repository_panel_destination(&fixture.root, other, Some(source)),
-                Some(source)
+            falls_through(
+                &app,
+                if fixed_file {
+                    "fixed file"
+                } else {
+                    "other worktree"
+                },
             );
             *app.card_state_mut(clone).unwrap() = eligible.clone();
         }
         app.card_state_mut(clone).unwrap().kind = CardKind::Settings;
-        assert_eq!(
-            app.repository_panel_destination(&fixture.root, other, Some(clone)),
-            None
-        );
-        assert_eq!(
-            app.repository_panel_destination(&fixture.root, other, Some(source)),
-            Some(source)
-        );
+        falls_through(&app, "settings pane");
         *app.card_state_mut(clone).unwrap() = eligible.clone();
         app.card_state_mut(clone).unwrap().existence = crate::model::Existence::Closing {
             operation_id: crate::model::OperationId::new(),
         };
-        assert_eq!(
-            app.repository_panel_destination(&fixture.root, other, Some(clone)),
-            None
-        );
-        assert_eq!(
-            app.repository_panel_destination(&fixture.root, other, Some(source)),
-            Some(source)
-        );
+        falls_through(&app, "closing pane");
         *app.card_state_mut(clone).unwrap() = eligible.clone();
         Arc::make_mut(&mut app.durable)
             .channels
@@ -8784,14 +8788,7 @@ mod repository_clone_navigation {
                 focused: Some(clone),
                 checkout: None,
             });
-        assert_eq!(
-            app.repository_panel_destination(&fixture.root, other, Some(clone)),
-            None
-        );
-        assert_eq!(
-            app.repository_panel_destination(&fixture.root, other, Some(source)),
-            Some(source)
-        );
+        falls_through(&app, "other channel");
         Arc::make_mut(&mut app.durable).channels.pop();
         let position = app
             .durable
@@ -8801,14 +8798,7 @@ mod repository_clone_navigation {
             .unwrap();
         Arc::make_mut(&mut app.durable).cards.remove(position);
         assert_eq!(app.workspace.focused(), Some(clone));
-        assert_eq!(
-            app.repository_panel_destination(&fixture.root, other, Some(clone)),
-            None
-        );
-        assert_eq!(
-            app.repository_panel_destination(&fixture.root, other, Some(source)),
-            Some(source)
-        );
+        falls_through(&app, "removed card");
         Arc::make_mut(&mut app.durable)
             .cards
             .insert(position, eligible);
@@ -8930,8 +8920,7 @@ fn pane_title_rename_task_persists_the_override_for_window_reload() {
     let store = session.operation_store();
     let mut app = context_inspector_test_app(true);
     app.session = Some(session);
-    app.settings_path = Some(directory.path().join("settings.toml"));
-    app.settings_write_blocked = false;
+    writable_settings(&mut app, directory.path());
     let source = app.workspace.focused().unwrap();
     let _ = app.update_chrome(chrome_ui::Action::Rename(source));
     let _ = app.update_chrome(chrome_ui::Action::RenameChanged("Release review".into()));
@@ -8959,8 +8948,7 @@ fn pane_clone_preserves_explicit_titles_across_later_process_reports() {
     for chat in [false, true] {
         let directory = tempfile::tempdir().unwrap();
         let mut app = context_inspector_test_app(true);
-        app.settings_path = Some(directory.path().join("settings.toml"));
-        app.settings_write_blocked = false;
+        writable_settings(&mut app, directory.path());
         let source = app.workspace.focused().unwrap();
         if chat {
             let mut recipe = launch_recipe("/tmp");
@@ -9000,8 +8988,7 @@ fn pane_clone_preserves_explicit_titles_across_later_process_reports() {
 fn reopening_a_renamed_pane_keeps_its_title_override() {
     let directory = tempfile::tempdir().unwrap();
     let mut app = context_inspector_test_app(true);
-    app.settings_path = Some(directory.path().join("settings.toml"));
-    app.settings_write_blocked = false;
+    writable_settings(&mut app, directory.path());
     let source = app.workspace.focused().unwrap();
     let _ = app.update_chrome(chrome_ui::Action::Rename(source));
     let _ = app.update_chrome(chrome_ui::Action::RenameChanged("Release logs".into()));
@@ -9030,8 +9017,7 @@ fn reopening_a_renamed_pane_keeps_its_title_override() {
 fn saved_title_overrides_keep_durable_and_recent_panes_without_orphans() {
     let directory = tempfile::tempdir().unwrap();
     let mut app = context_inspector_test_app(true);
-    app.settings_path = Some(directory.path().join("settings.toml"));
-    app.settings_write_blocked = false;
+    writable_settings(&mut app, directory.path());
     let durable = app.durable.cards[0].id;
     let mut recent = app.durable.cards[0].clone();
     recent.id = CardId::new();
@@ -9272,9 +9258,9 @@ fn editor_language_results_expand_their_section() {
     let doc = LspDocumentId(1);
     let request = crate::lsp::LspRequestId(1);
     app.lsp_documents.insert(doc, card);
-    lsp_state(&mut app, card)
-        .attachment
-        .navigation_requested(request);
+    let attachment = &mut lsp_state(&mut app, card).context.attachment;
+    attachment.document = Some(LspDocumentId(2));
+    attachment.navigation_requested(request);
     app.context_sections.set_open(Section::Locations, false);
     // A response that cannot jump opens the closed inspector from a handler
     // that returns before its message's projection; the inspector still
@@ -9283,12 +9269,17 @@ fn editor_language_results_expand_their_section() {
     app.settle_pane_inspectors();
     assert!(!app.pane_inspectors.is_open(card));
     let (captures, rebinds) = (settings_captures(), source_control_rebinds());
-    let _ = app.update(Message::Lsp(LspEvent::Locations {
+    let answer = LspEvent::Locations {
         doc,
         request,
         kind: crate::lsp::LocationKind::Definition,
         items: Vec::new(),
-    }));
+    };
+    let _ = app.update(Message::Lsp(answer.clone()));
+    assert!(!app.pane_inspectors.is_open(card));
+
+    lsp_state(&mut app, card).context.attachment.document = Some(doc);
+    let _ = app.update(Message::Lsp(answer));
     assert!(app.pane_inspectors.is_open(card));
     assert!(
         app.context_sections.is_open(Section::Locations),
@@ -9300,6 +9291,56 @@ fn editor_language_results_expand_their_section() {
 
 fn lsp_state(app: &mut Cagents, card: CardId) -> &mut LspInspectorState {
     app.lsp_contexts.entry(card).or_default()
+}
+
+#[tokio::test]
+async fn duplicate_editor_can_attach_after_its_language_server_owner_closes() {
+    use crate::settings::{LanguageServerLanguage, LanguageServerSettings};
+    let directory = tempfile::tempdir().unwrap();
+    let mut app = lsp_test_app();
+    app.lsp = LspManager::new(vec![LanguageServerSettings {
+        id: "fixture".into(),
+        languages: vec![LanguageServerLanguage {
+            language_id: "rust".into(),
+            extensions: vec!["rs".into()],
+        }],
+        command: vec![
+            directory
+                .path()
+                .join("absent-server")
+                .to_str()
+                .unwrap()
+                .into(),
+        ],
+        root_markers: Vec::new(),
+        initialization_options: None,
+    }]);
+    let first = repository_card(&mut app, "/repo");
+    let second = repository_card(&mut app, "/repo");
+    for card in [first, second] {
+        let (runtime, _) = RepositoryRuntime::open_fixture(card, "shared.rs", "fn main() {}\n");
+        app.cards
+            .insert(card, CardRuntime::Repository(Box::new(runtime)));
+        drop(app.drain_lsp_intents(card));
+    }
+
+    let original = app.lsp_document(first).unwrap();
+    assert_eq!(app.lsp.document_version(original), Some(1));
+    assert!(app.lsp_document(second).is_none());
+    assert!(app.lsp_contexts[&second].blocked_by_other_buffer);
+    assert!(matches!(
+        app.lsp_context(second).unwrap().status,
+        Some(LspStatus::Unavailable { .. })
+    ));
+
+    app.close_lsp_document(first);
+    assert_eq!(app.lsp.document_version(original), None);
+    drop(app.update_lsp(InspectorAction::RestartLanguageServer(second)));
+    let replacement = app.lsp_document(second).unwrap();
+    assert_ne!(replacement, original);
+    assert_eq!(app.lsp.document_version(replacement), Some(1));
+    assert!(!app.lsp_contexts[&second].blocked_by_other_buffer);
+    app.close_lsp_document(second);
 }
 
 fn notice(app: &Cagents) -> Option<&str> {
@@ -9323,7 +9364,7 @@ fn closing_a_card_retires_everything_it_held_at_the_lsp_boundary() {
         .unwrap();
     app.workspace.request_close(card).unwrap();
     let state = lsp_state(&mut app, card);
-    state.attachment.document = Some(LspDocumentId(1));
+    state.context.attachment.document = Some(LspDocumentId(1));
     state.path = Some(PathBuf::from("/repo/a.rs"));
     app.lsp_documents.insert(LspDocumentId(1), card);
     app.lsp_pending_jumps.insert(
@@ -9345,10 +9386,7 @@ fn closing_a_card_retires_everything_it_held_at_the_lsp_boundary() {
 
 #[test]
 fn inexact_editor_changes_invalidate_diagnostics_through_the_real_drain() {
-    let executor = tokio::runtime::Builder::new_current_thread()
-        .enable_all()
-        .build()
-        .unwrap();
+    let executor = current_thread_runtime();
     let _entered = executor.enter();
     for (original, published_version, preserves) in [
         ("first\nerror\r", 1, false),
@@ -9378,6 +9416,7 @@ fn inexact_editor_changes_invalidate_diagnostics_through_the_real_drain() {
             app.lsp_contexts
                 .get_mut(&card)
                 .unwrap()
+                .context
                 .attachment
                 .accept_diagnostics(
                     vec![diagnostic("standing error")],
@@ -9385,9 +9424,7 @@ fn inexact_editor_changes_invalidate_diagnostics_through_the_real_drain() {
                     Some(published_version)
                 )
         );
-        let Some(CardRuntime::Repository(runtime)) = app.cards.get_mut(&card) else {
-            unreachable!()
-        };
+        let runtime = repository_runtime_mut(&mut app, card);
         runtime.move_cursor_to(LspPosition::new(0, 0));
         drop(runtime.update(RepositoryAction::EditorAction {
             card,
@@ -9399,45 +9436,53 @@ fn inexact_editor_changes_invalidate_diagnostics_through_the_real_drain() {
         assert_eq!(app.lsp.document_version(doc), Some(2));
         assert_eq!(
             app.lsp_contexts[&card]
-                .attachment
                 .context
+                .attachment
+                .results
                 .diagnostics
                 .is_empty(),
             !preserves
         );
         assert_eq!(
-            app.lsp_contexts[&card].attachment.diagnostics_version(),
+            app.lsp_contexts[&card]
+                .context
+                .attachment
+                .diagnostics_version(),
             preserves.then_some(2)
         );
         if preserves {
             assert_eq!(
-                app.lsp_contexts[&card].attachment.context.diagnostics[0]
+                app.lsp_contexts[&card]
+                    .context
+                    .attachment
+                    .results
+                    .diagnostics[0]
                     .range
                     .start,
                 LspPosition::new(1, 0)
             );
         }
-        let Some(CardRuntime::Repository(runtime)) = app.cards.get(&card) else {
-            unreachable!()
-        };
+        let runtime = repository_runtime(&app, card);
         assert_eq!(runtime.diagnostic_navigation_available(), preserves);
         // A late publication cannot reinstall marks for the old coordinates.
         drop(app.update(publish(1)));
         assert_eq!(
             app.lsp_contexts[&card]
-                .attachment
                 .context
+                .attachment
+                .results
                 .diagnostics
                 .is_empty(),
             !preserves
         );
         drop(app.update(publish(2)));
-        let Some(CardRuntime::Repository(runtime)) = app.cards.get(&card) else {
-            unreachable!()
-        };
+        let runtime = repository_runtime(&app, card);
         assert!(runtime.diagnostic_navigation_available());
         assert_eq!(
-            app.lsp_contexts[&card].attachment.diagnostics_version(),
+            app.lsp_contexts[&card]
+                .context
+                .attachment
+                .diagnostics_version(),
             Some(2)
         );
     }
@@ -9451,8 +9496,8 @@ fn resource_events_refresh_every_document_even_when_the_routing_document_closed(
         let last = repository_card(&mut app, "/repo");
         for (card, doc) in [(first, LspDocumentId(1)), (last, LspDocumentId(2))] {
             let state = lsp_state(&mut app, card);
-            state.attachment.document = Some(doc);
-            state.attachment.context.status = Some(LspStatus::Ready);
+            state.context.attachment.document = Some(doc);
+            state.context.status = Some(LspStatus::Ready);
             app.lsp_documents.insert(doc, card);
         }
         if close_routing_document {
@@ -9465,12 +9510,12 @@ fn resource_events_refresh_every_document_even_when_the_routing_document_closed(
             doc: LspDocumentId(2),
         })));
         assert_eq!(
-            app.lsp_contexts[&first].attachment.context.status,
+            app.lsp_contexts[&first].context.status,
             Some(app.lsp.status(LspDocumentId(1)))
         );
         if !close_routing_document {
             assert_eq!(
-                app.lsp_contexts[&last].attachment.context.status,
+                app.lsp_contexts[&last].context.status,
                 Some(app.lsp.status(LspDocumentId(2)))
             );
         }
@@ -9483,8 +9528,8 @@ fn resource_updates_clear_refusals_without_a_registered_document() {
     let card = repository_card(&mut app, "/repo");
     let doc = LspDocumentId(1);
     let state = lsp_state(&mut app, card);
-    state.attachment.document = Some(doc);
-    state.attachment.context.status = Some(LspStatus::Unavailable {
+    state.context.attachment.document = Some(doc);
+    state.context.status = Some(LspStatus::Unavailable {
         reason: "admission refused before document registration".into(),
     });
     app.lsp_documents.insert(doc, card);
@@ -9505,7 +9550,7 @@ async fn resource_updates_preserve_cap_refusal_and_retry_after_edit_and_holder_c
     app.settings.lsp_max_sessions = 1;
     app.next_lsp_document = holder.doc.0 + 1;
     let holder_card = repository_card(&mut app, "/holder");
-    lsp_state(&mut app, holder_card).attachment.document = Some(holder.doc);
+    lsp_state(&mut app, holder_card).context.attachment.document = Some(holder.doc);
     app.lsp_documents.insert(holder.doc, holder_card);
     assert!(app.lsp.event_is_current(&holder.ready));
     app.apply_lsp_event(holder.ready.clone());
@@ -9524,9 +9569,7 @@ async fn resource_updates_preserve_cap_refusal_and_retry_after_edit_and_holder_c
     .unwrap();
     std::fs::write(root.join("src/main.rs"), "before\n").unwrap();
     let card = repository_card(&mut app, root.to_str().unwrap());
-    let Some(CardRuntime::Repository(runtime)) = app.cards.get_mut(&card) else {
-        unreachable!()
-    };
+    let runtime = repository_runtime_mut(&mut app, card);
     drop(runtime.update(RepositoryAction::OpenFile {
         card,
         path: "src/main.rs".into(),
@@ -9573,9 +9616,7 @@ async fn resource_updates_preserve_cap_refusal_and_retry_after_edit_and_holder_c
     app.apply_lsp_event(LspEvent::Resources { doc: holder.doc });
     assert_eq!(app.lsp_context(card).unwrap().status, refusal);
     assert!(restart_action(&app).is_some());
-    let Some(CardRuntime::Repository(runtime)) = app.cards.get_mut(&card) else {
-        unreachable!()
-    };
+    let runtime = repository_runtime_mut(&mut app, card);
     drop(runtime.update(RepositoryAction::EditorAction {
         card,
         action: widget::text_editor::Action::Edit(widget::text_editor::Edit::Paste(Arc::new(
@@ -9616,9 +9657,7 @@ async fn resource_updates_preserve_cap_refusal_and_retry_after_edit_and_holder_c
             .unwrap(),
         LspPosition::new(0, 1)
     );
-    let Some(CardRuntime::Repository(runtime)) = app.cards.get(&card) else {
-        unreachable!()
-    };
+    let runtime = repository_runtime(&app, card);
     assert_eq!(runtime.editor_text().as_deref(), Some("🌲before\n"));
 
     app.settings.language_servers.clear();
@@ -9656,9 +9695,10 @@ fn a_jump_into_stale_diagnostics_is_refused() {
     let card = repository_card(&mut app, "/repo");
     // A published list, and a document the manager does not hold, which is
     // exactly the shape the predicate refuses.
-    lsp_state(&mut app, card).attachment.document = Some(LspDocumentId(1));
+    lsp_state(&mut app, card).context.attachment.document = Some(LspDocumentId(1));
     assert!(
         lsp_state(&mut app, card)
+            .context
             .attachment
             .accept_diagnostics(Vec::new(), 6, Some(6))
     );
@@ -9673,13 +9713,41 @@ fn a_jump_into_stale_diagnostics_is_refused() {
     );
 }
 
-fn completion_targets_for_test(
-    card: CardId,
-    items: Vec<crate::lsp::LspCompletionItem>,
-) -> Vec<repository_widget::CompletionTarget> {
-    let (mut runtime, _) = RepositoryRuntime::lsp_open_fixture(card, "tail\n");
-    runtime.set_editor_completions(items);
-    runtime.editor_completion_targets(card)
+/// A current-thread Tokio runtime, entered or blocked on by the test.
+fn current_thread_runtime() -> tokio::runtime::Runtime {
+    tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()
+        .unwrap()
+}
+
+/// The completions the inspector shows for `card`.
+fn shown_completions(app: &Cagents, card: CardId) -> &[repository_widget::CompletionTarget] {
+    &app.lsp_contexts[&card]
+        .context
+        .attachment
+        .results
+        .completions
+}
+
+/// No completion is shown or pending on `card`.
+fn assert_completion_retired(app: &Cagents, card: CardId) {
+    assert!(
+        app.lsp_contexts[&card]
+            .context
+            .attachment
+            .completion_request()
+            .is_none()
+    );
+    assert!(shown_completions(app, card).is_empty());
+}
+
+/// Chooses `target` on `card` as the completion at index 0.
+fn choose_completion(app: &mut Cagents, card: CardId, target: repository_widget::CompletionTarget) {
+    drop(app.update_editor_lsp(
+        card,
+        repository_widget::EditorLspAction::Choose { index: 0, target },
+    ));
 }
 
 fn publish_test_completions(
@@ -9687,9 +9755,7 @@ fn publish_test_completions(
     card: CardId,
     items: Vec<crate::lsp::LspCompletionItem>,
 ) -> Vec<repository_widget::CompletionTarget> {
-    let Some(CardRuntime::Repository(runtime)) = app.cards.get_mut(&card) else {
-        panic!("the fixture owns an actual editor");
-    };
+    let runtime = repository_runtime_mut(app, card);
     runtime.set_editor_completions(items);
     let targets = runtime.editor_completion_targets(card);
     assert!(
@@ -9698,8 +9764,11 @@ fn publish_test_completions(
     );
     let intent = runtime.editor_completion_intent();
     let state = lsp_state(app, card);
-    assert_eq!(state.attachment.reconcile_completion_intent(intent), None);
-    state.attachment.context.completions = targets.clone();
+    assert_eq!(
+        state.context.attachment.reconcile_completion_intent(intent),
+        None
+    );
+    state.context.attachment.results.completions = targets.clone();
     targets
 }
 
@@ -9739,37 +9808,26 @@ fn request_test_completion(
 ) -> (crate::lsp::LspRequestId, LspPosition) {
     drop(app.request_lsp(card, LspRequestKind::Completion));
     app.lsp_contexts[&card]
+        .context
         .attachment
         .completion_request()
         .unwrap()
 }
 
 fn navigate_find_key(app: &mut Cagents, backwards: bool) {
-    let key = keyboard::Key::Named(keyboard::key::Named::F3);
-    drop(app.update(Message::KeyEvent {
-        event: keyboard::Event::KeyPressed {
-            key: key.clone(),
-            modified_key: key,
-            physical_key: keyboard::key::Physical::Code(keyboard::key::Code::F3),
-            location: keyboard::Location::Standard,
-            modifiers: if backwards {
-                keyboard::Modifiers::SHIFT
-            } else {
-                keyboard::Modifiers::empty()
-            },
-            text: None,
-            repeat: false,
-        },
-        captured: false,
-    }));
+    drop(
+        app.update(
+            KeyPress::named(keyboard::key::Named::F3)
+                .code(keyboard::key::Code::F3)
+                .shift(backwards)
+                .message(false),
+        ),
+    );
 }
 
 #[test]
 fn find_navigation_retires_shown_and_pending_completion_across_caret_round_trip() {
-    let executor = tokio::runtime::Builder::new_current_thread()
-        .enable_all()
-        .build()
-        .unwrap();
+    let executor = current_thread_runtime();
     let _entered = executor.enter();
     let (mut app, card, doc) = completion_intent_fixture_text("tail tail\n", true);
     drop(app.update(Message::Repository(RepositoryAction::OpenFind { card })));
@@ -9783,28 +9841,12 @@ fn find_navigation_retires_shown_and_pending_completion_across_caret_round_trip(
     let pending = request_test_completion(&mut app, card);
     let version = app.lsp.document_version(doc);
     navigate_find_key(&mut app, false);
-    let Some(CardRuntime::Repository(runtime)) = app.cards.get(&card) else {
-        unreachable!()
-    };
+    let runtime = repository_runtime(&app, card);
     assert_ne!(runtime.cursor_position(), Some(pending.1));
     assert!(runtime.editor_completion_targets(card).is_empty());
-    assert!(
-        app.lsp_contexts[&card]
-            .attachment
-            .completion_request()
-            .is_none()
-    );
-    assert!(
-        app.lsp_contexts[&card]
-            .attachment
-            .context
-            .completions
-            .is_empty()
-    );
+    assert_completion_retired(&app, card);
     navigate_find_key(&mut app, true);
-    let Some(CardRuntime::Repository(runtime)) = app.cards.get(&card) else {
-        unreachable!()
-    };
+    let runtime = repository_runtime(&app, card);
     assert_eq!(runtime.cursor_position(), Some(pending.1));
     assert_eq!(runtime.editor_text().as_deref(), Some("tail tail\n"));
     assert_eq!(app.lsp.document_version(doc), version);
@@ -9813,16 +9855,8 @@ fn find_navigation_retires_shown_and_pending_completion_across_caret_round_trip(
         doc,
         items: vec![completion_item("late")],
     });
-    drop(app.update_editor_lsp(
-        card,
-        repository_widget::EditorLspAction::Choose {
-            index: 0,
-            target: shown,
-        },
-    ));
-    let Some(CardRuntime::Repository(runtime)) = app.cards.get(&card) else {
-        unreachable!()
-    };
+    choose_completion(&mut app, card, shown);
+    let runtime = repository_runtime(&app, card);
     assert_eq!(runtime.editor_text().as_deref(), Some("tail tail\n"));
     assert!(runtime.editor_completion_targets(card).is_empty());
 
@@ -9833,7 +9867,10 @@ fn find_navigation_retires_shown_and_pending_completion_across_caret_round_trip(
         items: vec![completion_item("late")],
     });
     assert_eq!(
-        app.lsp_contexts[&card].attachment.completion_request(),
+        app.lsp_contexts[&card]
+            .context
+            .attachment
+            .completion_request(),
         Some(fresh)
     );
     app.apply_lsp_event(LspEvent::Completion {
@@ -9841,23 +9878,15 @@ fn find_navigation_retires_shown_and_pending_completion_across_caret_round_trip(
         doc,
         items: vec![completion_item("fresh")],
     });
-    let target = app.lsp_contexts[&card].attachment.context.completions[0].clone();
-    drop(app.update_editor_lsp(
-        card,
-        repository_widget::EditorLspAction::Choose { index: 0, target },
-    ));
-    let Some(CardRuntime::Repository(runtime)) = app.cards.get(&card) else {
-        unreachable!()
-    };
+    let target = shown_completions(&app, card)[0].clone();
+    choose_completion(&mut app, card, target);
+    let runtime = repository_runtime(&app, card);
     assert_eq!(runtime.editor_text().as_deref(), Some("freshtail tail\n"));
 }
 
 #[test]
 fn same_text_find_replacement_retires_completion_without_advancing_text_version() {
-    let executor = tokio::runtime::Builder::new_current_thread()
-        .enable_all()
-        .build()
-        .unwrap();
+    let executor = current_thread_runtime();
     let _entered = executor.enter();
     for all in [false, true] {
         let (mut app, card, doc) = completion_intent_fixture_text("tail tail\n", true);
@@ -9877,9 +9906,7 @@ fn same_text_find_replacement_retires_completion_without_advancing_text_version(
         let shown = publish_test_completions(&mut app, card, vec![completion_item("shown")]);
         let pending = request_test_completion(&mut app, card);
         let version = app.lsp.document_version(doc);
-        let Some(CardRuntime::Repository(runtime)) = app.cards.get(&card) else {
-            unreachable!()
-        };
+        let runtime = repository_runtime(&app, card);
         assert_eq!(runtime.selected_text().as_deref(), Some("tail"));
         let dirty = runtime.is_dirty();
         drop(
@@ -9888,42 +9915,20 @@ fn same_text_find_replacement_retires_completion_without_advancing_text_version(
                 all,
             })),
         );
-        let Some(CardRuntime::Repository(runtime)) = app.cards.get(&card) else {
-            unreachable!()
-        };
+        let runtime = repository_runtime(&app, card);
         assert_eq!(runtime.editor_text().as_deref(), Some("tail tail\n"));
         assert!(runtime.selected_text().is_none());
         assert_eq!(runtime.is_dirty(), dirty);
         assert_eq!(app.lsp.document_version(doc), version);
         assert!(runtime.editor_completion_targets(card).is_empty());
-        assert!(
-            app.lsp_contexts[&card]
-                .attachment
-                .completion_request()
-                .is_none()
-        );
-        assert!(
-            app.lsp_contexts[&card]
-                .attachment
-                .context
-                .completions
-                .is_empty()
-        );
+        assert_completion_retired(&app, card);
         app.apply_lsp_event(LspEvent::Completion {
             request: pending.0,
             doc,
             items: vec![completion_item("late")],
         });
-        drop(app.update_editor_lsp(
-            card,
-            repository_widget::EditorLspAction::Choose {
-                index: 0,
-                target: shown[0].clone(),
-            },
-        ));
-        let Some(CardRuntime::Repository(runtime)) = app.cards.get(&card) else {
-            unreachable!()
-        };
+        choose_completion(&mut app, card, shown[0].clone());
+        let runtime = repository_runtime(&app, card);
         assert_eq!(runtime.editor_text().as_deref(), Some("tail tail\n"));
     }
 }
@@ -9931,10 +9936,7 @@ fn same_text_find_replacement_retires_completion_without_advancing_text_version(
 #[test]
 fn deferred_find_selection_retires_completion_only_for_accepted_visible_callback() {
     use cosmic::iced::futures::{StreamExt, executor::block_on};
-    let executor = tokio::runtime::Builder::new_current_thread()
-        .enable_all()
-        .build()
-        .unwrap();
+    let executor = current_thread_runtime();
     let _entered = executor.enter();
     for hidden in [false, true] {
         let (mut app, card, doc) = completion_intent_fixture_text("tail tail\n", true);
@@ -9949,9 +9951,7 @@ fn deferred_find_selection_retires_completion_only_for_accepted_visible_callback
         let shown = publish_test_completions(&mut app, card, vec![completion_item("shown")]);
         let pending = request_test_completion(&mut app, card);
         let version = app.lsp.document_version(doc);
-        let Some(CardRuntime::Repository(runtime)) = app.cards.get_mut(&card) else {
-            unreachable!()
-        };
+        let runtime = repository_runtime_mut(&mut app, card);
         let task = runtime.update(RepositoryAction::FindQueryChanged {
             card,
             query: "tail".into(),
@@ -9986,74 +9986,49 @@ fn deferred_find_selection_retires_completion_only_for_accepted_visible_callback
         *foreign_card = CardId::new();
         drop(app.update(Message::Repository(foreign)));
         assert_eq!(
-            app.lsp_contexts[&card].attachment.completion_request(),
+            app.lsp_contexts[&card]
+                .context
+                .attachment
+                .completion_request(),
             Some(pending)
         );
-        assert_eq!(
-            app.lsp_contexts[&card].attachment.context.completions,
-            shown
-        );
+        assert_eq!(shown_completions(&app, card), shown);
         if hidden {
-            let Some(CardRuntime::Repository(runtime)) = app.cards.get_mut(&card) else {
-                unreachable!()
-            };
+            let runtime = repository_runtime_mut(&mut app, card);
             drop(runtime.update(RepositoryAction::ApplySourceSurface { card, diff: true }));
             assert!(!runtime.editable_surface_visible());
         }
         drop(app.update(Message::Repository(result)));
         assert_eq!(app.lsp.document_version(doc), version);
-        let Some(CardRuntime::Repository(runtime)) = app.cards.get(&card) else {
-            unreachable!()
-        };
+        let runtime = repository_runtime(&app, card);
         assert_eq!(runtime.editor_text().as_deref(), Some("tail tail\n"));
         if hidden {
             assert_eq!(runtime.cursor_position(), Some(pending.1));
             assert_eq!(
-                app.lsp_contexts[&card].attachment.completion_request(),
+                app.lsp_contexts[&card]
+                    .context
+                    .attachment
+                    .completion_request(),
                 Some(pending)
             );
-            assert_eq!(
-                app.lsp_contexts[&card].attachment.context.completions,
-                shown
-            );
+            assert_eq!(shown_completions(&app, card), shown);
         } else {
             assert_ne!(runtime.cursor_position(), Some(pending.1));
             assert!(runtime.editor_completion_targets(card).is_empty());
-            assert!(
-                app.lsp_contexts[&card]
-                    .attachment
-                    .completion_request()
-                    .is_none()
-            );
-            assert!(
-                app.lsp_contexts[&card]
-                    .attachment
-                    .context
-                    .completions
-                    .is_empty()
-            );
+            assert_completion_retired(&app, card);
             app.apply_lsp_event(LspEvent::Completion {
                 request: pending.0,
                 doc,
                 items: vec![completion_item("late")],
             });
-            assert!(
-                app.lsp_contexts[&card]
-                    .attachment
-                    .context
-                    .completions
-                    .is_empty()
-            );
+            assert!(shown_completions(&app, card).is_empty());
         }
     }
 }
 
 #[test]
 fn completion_caret_round_trip_retires_old_answer_and_accepts_a_fresh_request() {
-    let executor = tokio::runtime::Builder::new_current_thread()
-        .enable_all()
-        .build()
-        .unwrap();
+    let executor = current_thread_runtime();
     let _entered = executor.enter();
     let (mut app, card, doc) = completion_intent_fixture();
     let version = app.lsp.document_version(doc);
@@ -10072,9 +10047,7 @@ fn completion_caret_round_trip_retires_old_answer_and_accepts_a_fresh_request() 
             })),
         );
         if step == 0 {
-            let Some(CardRuntime::Repository(runtime)) = app.cards.get(&card) else {
-                unreachable!()
-            };
+            let runtime = repository_runtime(&app, card);
             assert_ne!(
                 runtime.cursor_position(),
                 Some(at),
@@ -10082,9 +10055,7 @@ fn completion_caret_round_trip_retires_old_answer_and_accepts_a_fresh_request() 
             );
         }
     }
-    let Some(CardRuntime::Repository(runtime)) = app.cards.get(&card) else {
-        unreachable!()
-    };
+    let runtime = repository_runtime(&app, card);
     assert_eq!(runtime.cursor_position(), Some(at));
     assert_eq!(runtime.editor_text().as_deref(), Some("tail\n"));
     assert_eq!(app.lsp.document_version(doc), version);
@@ -10094,29 +10065,18 @@ fn completion_caret_round_trip_retires_old_answer_and_accepts_a_fresh_request() 
         items: vec![completion_item("old")],
     };
     app.apply_lsp_event(old_answer());
-    assert!(
-        app.lsp_contexts[&card]
-            .attachment
-            .completion_request()
-            .is_none()
-    );
-    assert!(
-        app.lsp_contexts[&card]
-            .attachment
-            .context
-            .completions
-            .is_empty()
-    );
-    let Some(CardRuntime::Repository(runtime)) = app.cards.get(&card) else {
-        unreachable!()
-    };
+    assert_completion_retired(&app, card);
+    let runtime = repository_runtime(&app, card);
     assert!(runtime.editor_completion_targets(card).is_empty());
 
     let pending = request_test_completion(&mut app, card);
     assert_ne!(pending.0, old);
     app.apply_lsp_event(old_answer());
     assert_eq!(
-        app.lsp_contexts[&card].attachment.completion_request(),
+        app.lsp_contexts[&card]
+            .context
+            .attachment
+            .completion_request(),
         Some(pending)
     );
     app.apply_lsp_event(LspEvent::Completion {
@@ -10124,30 +10084,16 @@ fn completion_caret_round_trip_retires_old_answer_and_accepts_a_fresh_request() 
         doc,
         items: vec![completion_item("fresh")],
     });
-    let target = app.lsp_contexts[&card].attachment.context.completions[0].clone();
-    drop(app.update_editor_lsp(
-        card,
-        repository_widget::EditorLspAction::Choose { index: 0, target },
-    ));
-    let Some(CardRuntime::Repository(runtime)) = app.cards.get(&card) else {
-        unreachable!()
-    };
+    let target = shown_completions(&app, card)[0].clone();
+    choose_completion(&mut app, card, target);
+    let runtime = repository_runtime(&app, card);
     assert_eq!(runtime.editor_text().as_deref(), Some("freshtail\n"));
-    assert!(
-        app.lsp_contexts[&card]
-            .attachment
-            .context
-            .completions
-            .is_empty()
-    );
+    assert!(shown_completions(&app, card).is_empty());
 }
 
 #[test]
 fn no_change_editor_intent_retires_shown_inspector_candidates_and_pending_request() {
-    let executor = tokio::runtime::Builder::new_current_thread()
-        .enable_all()
-        .build()
-        .unwrap();
+    let executor = current_thread_runtime();
     let _entered = executor.enter();
     for action in [
         widget::text_editor::Action::Move(widget::text_editor::Motion::Left),
@@ -10159,9 +10105,9 @@ fn no_change_editor_intent_retires_shown_inspector_candidates_and_pending_reques
         let version = app.lsp.document_version(doc);
         let pending = request_test_completion(&mut app, card);
         let state = app.lsp_contexts.get_mut(&card).unwrap();
-        state.attachment.context.locations =
+        state.context.attachment.results.locations =
             Some((crate::lsp::LocationKind::References, Vec::new()));
-        state.attachment.context.diagnostics = vec![diagnostic("standing diagnostic")];
+        state.context.attachment.results.diagnostics = vec![diagnostic("standing diagnostic")];
         drop(
             app.update(Message::Repository(RepositoryAction::EditorAction {
                 card,
@@ -10170,41 +10116,27 @@ fn no_change_editor_intent_retires_shown_inspector_candidates_and_pending_reques
         );
         assert_eq!(app.lsp.document_version(doc), version);
         let state = &app.lsp_contexts[&card];
-        assert!(state.attachment.completion_request().is_none());
-        assert!(state.attachment.context.completions.is_empty());
-        assert!(state.attachment.context.locations.is_some());
-        assert_eq!(state.attachment.context.diagnostics.len(), 1);
+        assert!(state.context.attachment.completion_request().is_none());
+        assert!(state.context.attachment.results.completions.is_empty());
+        assert!(state.context.attachment.results.locations.is_some());
+        assert_eq!(state.context.attachment.results.diagnostics.len(), 1);
         app.apply_lsp_event(LspEvent::Completion {
             request: pending.0,
             doc,
             items: vec![completion_item("late")],
         });
-        drop(app.update_editor_lsp(
-            card,
-            repository_widget::EditorLspAction::Choose { index: 0, target },
-        ));
-        let Some(CardRuntime::Repository(runtime)) = app.cards.get(&card) else {
-            unreachable!()
-        };
+        choose_completion(&mut app, card, target);
+        let runtime = repository_runtime(&app, card);
         assert_eq!(runtime.cursor_position(), Some(pending.1));
         assert_eq!(runtime.editor_text().as_deref(), Some("tail\n"));
         assert!(runtime.editor_completion_targets(card).is_empty());
-        assert!(
-            app.lsp_contexts[&card]
-                .attachment
-                .context
-                .completions
-                .is_empty()
-        );
+        assert!(shown_completions(&app, card).is_empty());
     }
 }
 
 #[test]
 fn scroll_preserves_pending_and_shown_completion_and_inspector_activation() {
-    let executor = tokio::runtime::Builder::new_current_thread()
-        .enable_all()
-        .build()
-        .unwrap();
+    let executor = current_thread_runtime();
     let _entered = executor.enter();
     let (mut app, card, doc) = completion_intent_fixture();
     let pending = request_test_completion(&mut app, card);
@@ -10216,7 +10148,10 @@ fn scroll_preserves_pending_and_shown_completion_and_inspector_activation() {
     };
     drop(app.update(scroll()));
     assert_eq!(
-        app.lsp_contexts[&card].attachment.completion_request(),
+        app.lsp_contexts[&card]
+            .context
+            .attachment
+            .completion_request(),
         Some(pending)
     );
     app.apply_lsp_event(LspEvent::Completion {
@@ -10224,35 +10159,22 @@ fn scroll_preserves_pending_and_shown_completion_and_inspector_activation() {
         doc,
         items: vec![completion_item("scroll")],
     });
-    let target = app.lsp_contexts[&card].attachment.context.completions[0].clone();
+    let target = shown_completions(&app, card)[0].clone();
     drop(app.update(scroll()));
-    assert_eq!(
-        app.lsp_contexts[&card].attachment.context.completions,
-        vec![target.clone()]
-    );
-    let Some(CardRuntime::Repository(runtime)) = app.cards.get(&card) else {
-        unreachable!()
-    };
+    assert_eq!(shown_completions(&app, card), vec![target.clone()]);
+    let runtime = repository_runtime(&app, card);
     assert_eq!(
         runtime.editor_completion_targets(card),
         vec![target.clone()]
     );
-    drop(app.update_editor_lsp(
-        card,
-        repository_widget::EditorLspAction::Choose { index: 0, target },
-    ));
-    let Some(CardRuntime::Repository(runtime)) = app.cards.get(&card) else {
-        unreachable!()
-    };
+    choose_completion(&mut app, card, target);
+    let runtime = repository_runtime(&app, card);
     assert_eq!(runtime.editor_text().as_deref(), Some("scrolltail\n"));
 }
 
 #[test]
 fn rejected_hidden_and_foreign_editor_actions_preserve_completion_intents() {
-    let executor = tokio::runtime::Builder::new_current_thread()
-        .enable_all()
-        .build()
-        .unwrap();
+    let executor = current_thread_runtime();
     let _entered = executor.enter();
     for control in 0..4 {
         let (mut app, card, _) = completion_intent_fixture();
@@ -10269,9 +10191,7 @@ fn rejected_hidden_and_foreign_editor_actions_preserve_completion_intents() {
                 card
             }
             1 => {
-                let Some(CardRuntime::Repository(runtime)) = app.cards.get_mut(&card) else {
-                    unreachable!()
-                };
+                let runtime = repository_runtime_mut(&mut app, card);
                 drop(runtime.update(RepositoryAction::ApplySourceSurface { card, diff: true }));
                 assert!(runtime.shows_diff());
                 assert!(!runtime.editable_surface_visible());
@@ -10290,13 +10210,13 @@ fn rejected_hidden_and_foreign_editor_actions_preserve_completion_intents() {
             })),
         );
         assert_eq!(
-            app.lsp_contexts[&card].attachment.completion_request(),
+            app.lsp_contexts[&card]
+                .context
+                .attachment
+                .completion_request(),
             Some(pending)
         );
-        assert_eq!(
-            app.lsp_contexts[&card].attachment.context.completions,
-            targets
-        );
+        assert_eq!(shown_completions(&app, card), targets);
     }
 }
 
@@ -10304,10 +10224,7 @@ fn rejected_hidden_and_foreign_editor_actions_preserve_completion_intents() {
 /// including a replacement that reuses the same label.
 #[test]
 fn a_completion_whose_label_moved_is_not_applied() {
-    let executor = tokio::runtime::Builder::new_current_thread()
-        .enable_all()
-        .build()
-        .unwrap();
+    let executor = current_thread_runtime();
     let _entered = executor.enter();
     for replacement_kind in 0..3 {
         let mut app = lsp_test_app();
@@ -10330,24 +10247,13 @@ fn a_completion_whose_label_moved_is_not_applied() {
         }
         let expected = format!("{}tail\n", replacement.edit.new_text);
         let fresh = publish_test_completions(&mut app, card, vec![replacement]).remove(0);
-        drop(app.update_editor_lsp(
-            card,
-            repository_widget::EditorLspAction::Choose {
-                index: 0,
-                target: held,
-            },
-        ));
+        choose_completion(&mut app, card, held);
         assert_eq!(
             notice(&app),
             Some("the completion list changed; nothing was applied")
         );
-        assert_eq!(
-            app.lsp_contexts[&card].attachment.context.completions.len(),
-            1
-        );
-        let Some(CardRuntime::Repository(runtime)) = app.cards.get(&card) else {
-            unreachable!()
-        };
+        assert_eq!(shown_completions(&app, card).len(), 1);
+        let runtime = repository_runtime(&app, card);
         assert_eq!(runtime.editor_text().as_deref(), Some("tail\n"));
         assert_eq!(
             runtime.editor_completion_targets(card).len(),
@@ -10355,24 +10261,10 @@ fn a_completion_whose_label_moved_is_not_applied() {
             "rejecting an old action must not dismiss the fresh response"
         );
         app.status = None;
-        drop(app.update_editor_lsp(
-            card,
-            repository_widget::EditorLspAction::Choose {
-                index: 0,
-                target: fresh,
-            },
-        ));
-        let Some(CardRuntime::Repository(runtime)) = app.cards.get(&card) else {
-            unreachable!()
-        };
+        choose_completion(&mut app, card, fresh);
+        let runtime = repository_runtime(&app, card);
         assert_eq!(runtime.editor_text().as_deref(), Some(expected.as_str()));
-        assert!(
-            app.lsp_contexts[&card]
-                .attachment
-                .context
-                .completions
-                .is_empty()
-        );
+        assert!(shown_completions(&app, card).is_empty());
     }
 }
 
@@ -10381,17 +10273,20 @@ fn a_completion_whose_label_moved_is_not_applied() {
 fn a_completion_index_past_the_end_applies_nothing() {
     let mut app = lsp_test_app();
     let card = repository_card(&mut app, "/repo");
-    let target = completion_targets_for_test(card, vec![completion_item("alpha")]).remove(0);
-    lsp_state(&mut app, card).attachment.context.completions = vec![target.clone()];
+    let (mut runtime, _) = RepositoryRuntime::lsp_open_fixture(card, "tail\n");
+    runtime.set_editor_completions(vec![completion_item("alpha")]);
+    let target = runtime.editor_completion_targets(card).remove(0);
+    lsp_state(&mut app, card)
+        .context
+        .attachment
+        .results
+        .completions = vec![target.clone()];
     drop(app.update_editor_lsp(
         card,
         repository_widget::EditorLspAction::Choose { index: 4, target },
     ));
     assert_eq!(notice(&app), None);
-    assert_eq!(
-        app.lsp_contexts[&card].attachment.context.completions.len(),
-        1
-    );
+    assert_eq!(shown_completions(&app, card).len(), 1);
 }
 
 /// A card the saved state could not restore is reported until the card
@@ -10403,10 +10298,10 @@ fn a_card_restore_report_stands_until_the_card_opens() {
     Arc::make_mut(&mut app.durable)
         .cards
         .retain(|held| held.id != card.id);
-    let notice = card_restore_notice(&cagents::persistence::RestoreWarning {
+    let notice = card_restore_notice(&cagents_window_store::RestoreWarning {
         card: card.id,
         title: "git log".into(),
-        problem: cagents::persistence::RestoreProblem::Unreadable(
+        problem: cagents_window_store::RestoreProblem::Unreadable(
             "corrupt stored terminal continuity".into(),
         ),
     });
@@ -10428,10 +10323,10 @@ fn a_card_restore_report_stands_until_the_card_opens() {
     assert!(!app.notices.has(key));
 
     // A missing record leaves nothing kept to claim.
-    let missing = card_restore_notice(&cagents::persistence::RestoreWarning {
+    let missing = card_restore_notice(&cagents_window_store::RestoreWarning {
         card: CardId::new(),
         title: "git log".into(),
-        problem: cagents::persistence::RestoreProblem::Missing,
+        problem: cagents_window_store::RestoreProblem::Missing,
     });
     assert_eq!(
         missing.message,
@@ -10447,10 +10342,7 @@ fn a_card_restore_report_stands_until_the_card_opens() {
 fn diagnostics_land_on_the_card_that_owns_the_document() {
     // Enter without driving: production open registers a manager-owned
     // version, but discovery and language-server processes never run.
-    let executor = tokio::runtime::Builder::new_current_thread()
-        .enable_all()
-        .build()
-        .unwrap();
+    let executor = current_thread_runtime();
     let _entered = executor.enter();
     let mut app = lsp_test_app();
     app.lsp = LspManager::new(AppSettings::default().language_servers);
@@ -10467,7 +10359,10 @@ fn diagnostics_land_on_the_card_that_owns_the_document() {
         let doc = app.lsp_document(card).unwrap();
         assert_eq!(app.lsp.document_version(doc), Some(1));
         assert_eq!(app.lsp_documents.get(&doc), Some(&card));
-        assert_eq!(app.lsp_contexts[&card].attachment.document, Some(doc));
+        assert_eq!(
+            app.lsp_contexts[&card].context.attachment.document,
+            Some(doc)
+        );
     }
     let first_doc = app.lsp_document(first).unwrap();
     let second_doc = app.lsp_document(second).unwrap();
@@ -10481,47 +10376,65 @@ fn diagnostics_land_on_the_card_that_owns_the_document() {
     };
     drop(app.update(publish(second_doc, "second diagnostic")));
     assert_eq!(
-        app.lsp_contexts[&second].attachment.context.diagnostics,
+        app.lsp_contexts[&second]
+            .context
+            .attachment
+            .results
+            .diagnostics,
         vec![diagnostic("second diagnostic")]
     );
     assert_eq!(
-        app.lsp_contexts[&second].attachment.diagnostics_version(),
+        app.lsp_contexts[&second]
+            .context
+            .attachment
+            .diagnostics_version(),
         Some(1)
     );
     assert!(
         app.lsp_contexts[&first]
-            .attachment
             .context
+            .attachment
+            .results
             .diagnostics
             .is_empty()
     );
     assert_eq!(
-        app.lsp_contexts[&first].attachment.diagnostics_version(),
+        app.lsp_contexts[&first]
+            .context
+            .attachment
+            .diagnostics_version(),
         None
     );
     for (card, expected) in [(first, false), (second, true)] {
-        let Some(CardRuntime::Repository(runtime)) = app.cards.get(&card) else {
-            unreachable!()
-        };
+        let runtime = repository_runtime(&app, card);
         assert_eq!(runtime.diagnostic_navigation_available(), expected);
     }
 
     drop(app.update(publish(first_doc, "first diagnostic")));
     assert_eq!(
-        app.lsp_contexts[&first].attachment.context.diagnostics,
+        app.lsp_contexts[&first]
+            .context
+            .attachment
+            .results
+            .diagnostics,
         vec![diagnostic("first diagnostic")]
     );
     assert_eq!(
-        app.lsp_contexts[&first].attachment.diagnostics_version(),
+        app.lsp_contexts[&first]
+            .context
+            .attachment
+            .diagnostics_version(),
         Some(1)
     );
     assert_eq!(
-        app.lsp_contexts[&second].attachment.context.diagnostics,
+        app.lsp_contexts[&second]
+            .context
+            .attachment
+            .results
+            .diagnostics,
         vec![diagnostic("second diagnostic")]
     );
-    let Some(CardRuntime::Repository(runtime)) = app.cards.get(&first) else {
-        unreachable!()
-    };
+    let runtime = repository_runtime(&app, first);
     assert!(runtime.diagnostic_navigation_available());
 
     app.close_lsp_document(second);
@@ -10530,21 +10443,27 @@ fn diagnostics_land_on_the_card_that_owns_the_document() {
     drop(app.update(publish(second_doc, "late closed diagnostic")));
     assert!(
         app.lsp_contexts[&second]
-            .attachment
             .context
+            .attachment
+            .results
             .diagnostics
             .is_empty()
     );
     assert_eq!(
-        app.lsp_contexts[&second].attachment.diagnostics_version(),
+        app.lsp_contexts[&second]
+            .context
+            .attachment
+            .diagnostics_version(),
         None
     );
-    let Some(CardRuntime::Repository(runtime)) = app.cards.get(&second) else {
-        unreachable!()
-    };
+    let runtime = repository_runtime(&app, second);
     assert!(!runtime.diagnostic_navigation_available());
     assert_eq!(
-        app.lsp_contexts[&first].attachment.context.diagnostics,
+        app.lsp_contexts[&first]
+            .context
+            .attachment
+            .results
+            .diagnostics,
         vec![diagnostic("first diagnostic")]
     );
 }
@@ -10560,7 +10479,7 @@ fn diagnostics_for_an_unregistered_document_cannot_install_answers() {
         .insert(card, CardRuntime::Repository(Box::new(runtime)));
     // Deliberately retain the old test's incomplete App-only registration.
     // It is not authority to publish when the manager has no document.
-    lsp_state(&mut app, card).attachment.document = Some(doc);
+    lsp_state(&mut app, card).context.attachment.document = Some(doc);
     app.lsp_documents.insert(doc, card);
     assert_eq!(app.lsp.document_version(doc), None);
     drop(app.update(Message::Lsp(LspEvent::Diagnostics {
@@ -10570,18 +10489,20 @@ fn diagnostics_for_an_unregistered_document_cannot_install_answers() {
     })));
     assert!(
         app.lsp_contexts[&card]
-            .attachment
             .context
+            .attachment
+            .results
             .diagnostics
             .is_empty()
     );
     assert_eq!(
-        app.lsp_contexts[&card].attachment.diagnostics_version(),
+        app.lsp_contexts[&card]
+            .context
+            .attachment
+            .diagnostics_version(),
         None
     );
-    let Some(CardRuntime::Repository(runtime)) = app.cards.get(&card) else {
-        unreachable!()
-    };
+    let runtime = repository_runtime(&app, card);
     assert!(!runtime.diagnostic_navigation_available());
 }
 
@@ -10590,7 +10511,7 @@ fn diagnostics_for_an_unregistered_document_cannot_install_answers() {
 fn an_event_for_a_closed_document_is_dropped() {
     let mut app = lsp_test_app();
     let card = repository_card(&mut app, "/repo");
-    lsp_state(&mut app, card).attachment.document = Some(LspDocumentId(1));
+    lsp_state(&mut app, card).context.attachment.document = Some(LspDocumentId(1));
     app.lsp_documents.insert(LspDocumentId(1), card);
 
     app.apply_lsp_event(LspEvent::Diagnostics {
@@ -10601,8 +10522,9 @@ fn an_event_for_a_closed_document_is_dropped() {
 
     assert!(
         app.lsp_contexts[&card]
-            .attachment
             .context
+            .attachment
+            .results
             .diagnostics
             .is_empty()
     );
@@ -10622,10 +10544,11 @@ fn a_desync_drops_the_answers_and_keeps_the_diagnostics() {
         .insert(card, CardRuntime::Repository(Box::new(runtime)));
     app.lsp_documents.insert(LspDocumentId(1), card);
     let state = lsp_state(&mut app, card);
-    state.attachment.document = Some(LspDocumentId(1));
-    state.attachment.context.completions = vec![target.clone()];
-    state.attachment.context.locations = Some((crate::lsp::LocationKind::Definition, Vec::new()));
-    state.attachment.context.diagnostics = vec![diagnostic("undefined name")];
+    state.context.attachment.document = Some(LspDocumentId(1));
+    state.context.attachment.results.completions = vec![target.clone()];
+    state.context.attachment.results.locations =
+        Some((crate::lsp::LocationKind::Definition, Vec::new()));
+    state.context.attachment.results.diagnostics = vec![diagnostic("undefined name")];
 
     app.apply_lsp_event(LspEvent::DocumentDesynced {
         doc: LspDocumentId(1),
@@ -10634,23 +10557,16 @@ fn a_desync_drops_the_answers_and_keeps_the_diagnostics() {
     });
 
     let state = &app.lsp_contexts[&card];
-    assert!(state.attachment.context.completions.is_empty());
-    assert!(state.attachment.context.locations.is_none());
+    assert!(state.context.attachment.results.completions.is_empty());
+    assert!(state.context.attachment.results.locations.is_none());
     // Diagnostics are the server's own standing answer, replaced on its
     // schedule, and are refused by version at the point of use instead.
-    assert_eq!(state.attachment.context.diagnostics.len(), 1);
-    assert!(state.attachment.context.notice.is_some());
-    let Some(CardRuntime::Repository(runtime)) = app.cards.get(&card) else {
-        unreachable!()
-    };
+    assert_eq!(state.context.attachment.results.diagnostics.len(), 1);
+    assert!(state.context.notice.is_some());
+    let runtime = repository_runtime(&app, card);
     assert!(runtime.editor_completion_targets(card).is_empty());
-    drop(app.update_editor_lsp(
-        card,
-        repository_widget::EditorLspAction::Choose { index: 0, target },
-    ));
-    let Some(CardRuntime::Repository(runtime)) = app.cards.get(&card) else {
-        unreachable!()
-    };
+    choose_completion(&mut app, card, target);
+    let runtime = repository_runtime(&app, card);
     assert!(runtime.editor_completion_targets(card).is_empty());
     assert_eq!(runtime.editor_text().as_deref(), Some("tail\n"));
 }
@@ -10669,37 +10585,27 @@ fn dismiss_and_restart_retire_native_completion_answers_with_the_inspector() {
         app.cards
             .insert(card, CardRuntime::Repository(Box::new(runtime)));
         let state = lsp_state(&mut app, card);
-        state.attachment.document = Some(LspDocumentId(1));
-        state.attachment.context.completions = vec![target.clone()];
-        state.attachment.context.diagnostics = vec![diagnostic("standing")];
+        state.context.attachment.document = Some(LspDocumentId(1));
+        state.context.attachment.results.completions = vec![target.clone()];
+        state.context.attachment.results.diagnostics = vec![diagnostic("standing")];
         let action = if restart {
             InspectorAction::RestartLanguageServer(card)
         } else {
             InspectorAction::DismissLspResults(card)
         };
         drop(app.update_lsp(action));
-        assert!(
-            app.lsp_contexts[&card]
-                .attachment
-                .context
-                .completions
-                .is_empty()
-        );
+        assert!(shown_completions(&app, card).is_empty());
         assert_eq!(
             app.lsp_contexts[&card]
-                .attachment
                 .context
+                .attachment
+                .results
                 .diagnostics
                 .is_empty(),
             restart
         );
-        drop(app.update_editor_lsp(
-            card,
-            repository_widget::EditorLspAction::Choose { index: 0, target },
-        ));
-        let Some(CardRuntime::Repository(runtime)) = app.cards.get(&card) else {
-            unreachable!()
-        };
+        choose_completion(&mut app, card, target);
+        let runtime = repository_runtime(&app, card);
         assert!(runtime.editor_completion_targets(card).is_empty());
         assert_eq!(runtime.editor_text().as_deref(), Some("tail\n"));
         assert_eq!(runtime.diagnostic_navigation_available(), !restart);
@@ -10712,16 +10618,15 @@ fn dismiss_and_restart_retire_native_completion_answers_with_the_inspector() {
 fn language_server_details_unfold_until_restart_dismissal_or_another_file() {
     let mut app = lsp_test_app();
     let card = repository_card(&mut app, "/repo");
-    lsp_state(&mut app, card).attachment.document = Some(LspDocumentId(1));
+    lsp_state(&mut app, card).context.attachment.document = Some(LspDocumentId(1));
     app.lsp_documents.insert(LspDocumentId(1), card);
     lsp_state(&mut app, card)
-        .attachment
         .context
         .set_status(LspStatus::Missing {
             server: "typescript-language-server".into(),
             program: "typescript-language-server".into(),
         });
-    let details = |app: &Cagents| app.lsp_contexts[&card].attachment.context.details_open;
+    let details = |app: &Cagents| app.lsp_contexts[&card].context.details_open;
 
     let _ = app.update_lsp(InspectorAction::ToggleLanguageServerDetails(card));
     assert!(details(&app));
@@ -10750,7 +10655,7 @@ fn language_server_details_unfold_until_restart_dismissal_or_another_file() {
 fn a_cancelled_request_is_not_reported() {
     let mut app = lsp_test_app();
     let card = repository_card(&mut app, "/repo");
-    lsp_state(&mut app, card).attachment.document = Some(LspDocumentId(1));
+    lsp_state(&mut app, card).context.attachment.document = Some(LspDocumentId(1));
     app.lsp_documents.insert(LspDocumentId(1), card);
 
     app.apply_lsp_event(LspEvent::RequestFailed {
@@ -10758,14 +10663,14 @@ fn a_cancelled_request_is_not_reported() {
         doc: LspDocumentId(1),
         error: LspError::Cancelled,
     });
-    assert!(app.lsp_contexts[&card].attachment.context.notice.is_none());
+    assert!(app.lsp_contexts[&card].context.notice.is_none());
 
     app.apply_lsp_event(LspEvent::RequestFailed {
         request: crate::lsp::LspRequestId(2),
         doc: LspDocumentId(1),
         error: LspError::NoServer,
     });
-    assert!(app.lsp_contexts[&card].attachment.context.notice.is_some());
+    assert!(app.lsp_contexts[&card].context.notice.is_some());
 }
 
 #[tokio::test]
@@ -10775,13 +10680,13 @@ async fn a_queued_ready_cannot_replace_starting_after_restart() {
     app.lsp = manager;
     let card = repository_card(&mut app, "/repo");
     let doc = publisher.doc;
-    lsp_state(&mut app, card).attachment.document = Some(doc);
+    lsp_state(&mut app, card).context.attachment.document = Some(doc);
     app.lsp_documents.insert(doc, card);
     app.lsp.restart(doc);
-    lsp_state(&mut app, card).attachment.context.status = Some(LspStatus::Starting);
+    lsp_state(&mut app, card).context.status = Some(LspStatus::Starting);
     app.apply_lsp_event(publisher.ready.clone());
     assert_eq!(
-        app.lsp_contexts[&card].attachment.context.status,
+        app.lsp_contexts[&card].context.status,
         Some(LspStatus::Starting)
     );
     let events = app.lsp.events();
@@ -10802,7 +10707,7 @@ async fn a_queued_ready_cannot_replace_starting_after_restart() {
         }
     }
     assert_eq!(
-        app.lsp_contexts[&card].attachment.context.status,
+        app.lsp_contexts[&card].context.status,
         Some(LspStatus::Ready)
     );
     app.lsp.begin_shutdown().await;
@@ -10814,7 +10719,7 @@ fn a_current_unbacked_refusal_keeps_its_reason_and_a_closed_one_is_ignored() {
     app.lsp = LspManager::new(AppSettings::default().language_servers);
     let card = repository_card(&mut app, "/repo");
     let doc = LspDocumentId(1);
-    lsp_state(&mut app, card).attachment.document = Some(doc);
+    lsp_state(&mut app, card).context.attachment.document = Some(doc);
     app.lsp_documents.insert(doc, card);
     let language = app.lsp.language_for(Path::new("/repo/a.rs")).unwrap();
     // This real admission refusal has no backing session or snapshot.
@@ -10830,17 +10735,25 @@ fn a_current_unbacked_refusal_keeps_its_reason_and_a_closed_one_is_ignored() {
     assert_eq!(app.lsp.status(doc), LspStatus::Disabled);
     let event = app.lsp.events().try_recv().unwrap();
     app.apply_lsp_event(event.clone());
-    assert_eq!(
-        app.lsp_contexts[&card].attachment.context.status,
-        Some(status)
-    );
+    assert_eq!(app.lsp_contexts[&card].context.status, Some(status));
     app.lsp.close(doc);
-    lsp_state(&mut app, card).attachment.context.status = Some(LspStatus::Starting);
+    lsp_state(&mut app, card).context.status = Some(LspStatus::Starting);
     app.apply_lsp_event(event);
     assert_eq!(
-        app.lsp_contexts[&card].attachment.context.status,
+        app.lsp_contexts[&card].context.status,
         Some(LspStatus::Starting)
     );
+}
+
+/// The fixture server's "Indexing" progress report.
+fn indexing(percentage: Option<u32>, done: bool) -> crate::lsp::LspProgress {
+    crate::lsp::LspProgress {
+        token: "indexing".into(),
+        title: Some("Indexing".into()),
+        message: None,
+        percentage,
+        done,
+    }
 }
 
 /// Progress occupies the notice slot until its producer marks it done.
@@ -10850,37 +10763,17 @@ async fn progress_occupies_the_notice_slot_until_it_is_done() {
     let mut app = lsp_test_app();
     app.lsp = manager;
     let card = repository_card(&mut app, "/repo");
-    lsp_state(&mut app, card).attachment.document = Some(LspDocumentId(1));
+    lsp_state(&mut app, card).context.attachment.document = Some(LspDocumentId(1));
     app.lsp_documents.insert(LspDocumentId(1), card);
 
-    app.apply_lsp_event(
-        publisher
-            .publish(crate::lsp::LspProgress {
-                token: "indexing".into(),
-                title: Some("Indexing".into()),
-                message: None,
-                percentage: Some(40),
-                done: false,
-            })
-            .await,
-    );
+    app.apply_lsp_event(publisher.publish(indexing(Some(40), false)).await);
     assert_eq!(
-        app.lsp_contexts[&card].attachment.context.notice,
+        app.lsp_contexts[&card].context.notice,
         Some(inspector::LspNotice::Progress("Indexing (40%)".into()))
     );
 
-    app.apply_lsp_event(
-        publisher
-            .publish(crate::lsp::LspProgress {
-                token: "indexing".into(),
-                title: Some("Indexing".into()),
-                message: None,
-                percentage: Some(100),
-                done: true,
-            })
-            .await,
-    );
-    assert!(app.lsp_contexts[&card].attachment.context.notice.is_none());
+    app.apply_lsp_event(publisher.publish(indexing(Some(100), true)).await);
+    assert!(app.lsp_contexts[&card].context.notice.is_none());
     app.lsp.begin_shutdown().await;
 }
 
@@ -10943,9 +10836,7 @@ fn a_jump_into_another_file_parks_until_it_is_open() {
 #[test]
 fn a_confirmed_git_retry_resolves_its_failed_commit_notice() {
     let mut app = context_inspector_test_app(false);
-    app.sidebar_model = sidebar::test_support::panel_model();
-    app.sidebar_state = sidebar::test_support::panel_state(&app.sidebar_model);
-    let key = app.sidebar_state.active_worktree().unwrap().clone();
+    let key = install_panel(&mut app);
     app.active_workspace = Some(key.canonical_path.clone());
     let notice_key = NoticeKey::GitCommit(key.clone());
     app.notices
@@ -10959,21 +10850,9 @@ fn a_confirmed_git_retry_resolves_its_failed_commit_notice() {
         },
     }));
     assert!(report.is_some() && !committed);
-    drop(app.update(Message::SourceControlMutated {
-        key: key.clone(),
-        operation: first,
-        report,
-        committed,
-    }));
+    source_control_mutated(&mut app, &key, first, report, committed);
     assert!(app.notices.has(notice_key.clone()));
-    assert!(
-        app.sidebar_model
-            .source_control
-            .as_ref()
-            .unwrap()
-            .error
-            .is_some()
-    );
+    assert!(source_control(&app).error.is_some());
     let original_notice = app.notices.recent().next().unwrap().notice.clone();
     let retry = app
         .begin_mutation(&key, MutationKind::Commit, None)
@@ -10988,21 +10867,9 @@ fn a_confirmed_git_retry_resolves_its_failed_commit_notice() {
         warnings: Vec::new(),
     }));
     assert!(report.is_none() && committed);
-    drop(app.update(Message::SourceControlMutated {
-        key,
-        operation: retry,
-        report,
-        committed,
-    }));
+    source_control_mutated(&mut app, &key, retry, report, committed);
     assert!(!app.notices.has(notice_key));
-    assert!(
-        app.sidebar_model
-            .source_control
-            .as_ref()
-            .unwrap()
-            .error
-            .is_none()
-    );
+    assert!(source_control(&app).error.is_none());
     assert_eq!(app.notices.len(), 1);
     assert_eq!(
         app.notices.recent().next().unwrap().notice.message,
@@ -11013,9 +10880,7 @@ fn a_confirmed_git_retry_resolves_its_failed_commit_notice() {
 #[test]
 fn git_notice_resolution_keeps_other_worktrees_and_mutation_kinds() {
     let mut app = context_inspector_test_app(false);
-    app.sidebar_model = sidebar::test_support::panel_model();
-    app.sidebar_state = sidebar::test_support::panel_state(&app.sidebar_model);
-    let key = app.sidebar_state.active_worktree().unwrap().clone();
+    let key = install_panel(&mut app);
     let sibling = app
         .sidebar_model
         .worktree_at(Path::new("/repo/fix-sidebar"))
@@ -11033,12 +10898,7 @@ fn git_notice_resolution_keeps_other_worktrees_and_mutation_kinds() {
                 reason: "fixture refusal".into(),
             },
         }));
-        drop(app.update(Message::SourceControlMutated {
-            key: target.clone(),
-            operation,
-            report,
-            committed,
-        }));
+        source_control_mutated(&mut app, target, operation, report, committed);
     }
     assert!(app.notices.has(primary_notice.clone()));
     assert!(app.notices.has(sibling_notice.clone()));
@@ -11047,12 +10907,7 @@ fn git_notice_resolution_keeps_other_worktrees_and_mutation_kinds() {
     let operation = app.begin_mutation(&key, MutationKind::Stage, None).unwrap();
     let report = mutation_report("Stage", Ok(MutationOutcome::Applied { paths: Vec::new() }));
     assert!(report.is_none());
-    drop(app.update(Message::SourceControlMutated {
-        key: key.clone(),
-        operation,
-        report,
-        committed: false,
-    }));
+    source_control_mutated(&mut app, &key, operation, report, false);
     assert!(
         app.notices.has(primary_notice.clone()),
         "Stage cannot resolve Commit"
@@ -11067,12 +10922,7 @@ fn git_notice_resolution_keeps_other_worktrees_and_mutation_kinds() {
         oid: crate::repository::Oid::parse_object("b".repeat(40)).unwrap(),
         warnings: Vec::new(),
     }));
-    drop(app.update(Message::SourceControlMutated {
-        key: sibling,
-        operation,
-        report,
-        committed,
-    }));
+    source_control_mutated(&mut app, &sibling, operation, report, committed);
     assert!(!app.notices.has(sibling_notice));
     assert!(app.notices.has(primary_notice));
 }
@@ -11080,9 +10930,7 @@ fn git_notice_resolution_keeps_other_worktrees_and_mutation_kinds() {
 #[test]
 fn a_stale_git_completion_cannot_clear_or_replace_a_newer_owners_notice() {
     let mut app = context_inspector_test_app(false);
-    app.sidebar_model = sidebar::test_support::panel_model();
-    app.sidebar_state = sidebar::test_support::panel_state(&app.sidebar_model);
-    let key = app.sidebar_state.active_worktree().unwrap().clone();
+    let key = install_panel(&mut app);
     app.active_workspace = Some(key.canonical_path.clone());
     let notice_key = NoticeKey::GitCommit(key.clone());
     let first = app
@@ -11093,22 +10941,12 @@ fn a_stale_git_completion_cannot_clear_or_replace_a_newer_owners_notice() {
             reason: "first refusal".into(),
         },
     }));
-    drop(app.update(Message::SourceControlMutated {
-        key: key.clone(),
-        operation: first,
-        report,
-        committed,
-    }));
+    source_control_mutated(&mut app, &key, first, report, committed);
     let first_notice = app.notices.recent().next().unwrap().clone();
     let retry = app
         .begin_mutation(&key, MutationKind::Commit, None)
         .unwrap();
-    drop(app.update(Message::SourceControlMutated {
-        key: key.clone(),
-        operation: first,
-        report: None,
-        committed: true,
-    }));
+    source_control_mutated(&mut app, &key, first, None, true);
     assert_eq!(app.source_control_mutations[&key.canonical_path].id, retry);
     assert_eq!(app.notices.recent().next().unwrap(), &first_notice);
     let (report, committed) = commit_report(Ok(CommitOutcome::NotCreated {
@@ -11116,24 +10954,20 @@ fn a_stale_git_completion_cannot_clear_or_replace_a_newer_owners_notice() {
             reason: "newer refusal".into(),
         },
     }));
-    drop(app.update(Message::SourceControlMutated {
-        key: key.clone(),
-        operation: retry,
-        report,
-        committed,
-    }));
+    source_control_mutated(&mut app, &key, retry, report, committed);
     let replacement = app.notices.recent().next().unwrap().clone();
     assert_ne!(replacement.id, first_notice.id);
     assert_eq!(app.notices.len(), 1, "same-key retry replaces its report");
     let newest = app
         .begin_mutation(&key, MutationKind::Commit, None)
         .unwrap();
-    drop(app.update(Message::SourceControlMutated {
-        key: key.clone(),
-        operation: retry,
-        report: Some("stale other failure".into()),
-        committed: false,
-    }));
+    source_control_mutated(
+        &mut app,
+        &key,
+        retry,
+        Some("stale other failure".into()),
+        false,
+    );
     drop(app.update(Message::DismissNotice(first_notice.id)));
     assert_eq!(app.source_control_mutations[&key.canonical_path].id, newest);
     assert_eq!(app.notices.recent().next().unwrap(), &replacement);
@@ -11142,12 +10976,7 @@ fn a_stale_git_completion_cannot_clear_or_replace_a_newer_owners_notice() {
         oid: crate::repository::Oid::parse_object("c".repeat(40)).unwrap(),
         warnings: Vec::new(),
     }));
-    drop(app.update(Message::SourceControlMutated {
-        key,
-        operation: newest,
-        report,
-        committed,
-    }));
+    source_control_mutated(&mut app, &key, newest, report, committed);
     assert!(!app.notices.has(notice_key));
 }
 
@@ -11178,9 +11007,7 @@ fn successful_stage_of_another_selection_keeps_unkeyed_failure_partial_and_unkno
         },
     ] {
         let mut app = context_inspector_test_app(false);
-        app.sidebar_model = sidebar::test_support::panel_model();
-        app.sidebar_state = sidebar::test_support::panel_state(&app.sidebar_model);
-        let key = app.sidebar_state.active_worktree().unwrap().clone();
+        let key = install_panel(&mut app);
         app.active_workspace = Some(key.canonical_path.clone());
 
         // Use the public reducer's selected-path action, not a synthetic
@@ -11208,12 +11035,7 @@ fn successful_stage_of_another_selection_keeps_unkeyed_failure_partial_and_unkno
         assert_eq!(first.kind, MutationKind::Stage);
         let report = mutation_report("Stage", Ok(outcome));
         assert!(report.is_some());
-        drop(app.update(Message::SourceControlMutated {
-            key: key.clone(),
-            operation: first.id,
-            report,
-            committed: false,
-        }));
+        source_control_mutated(&mut app, &key, first.id, report, false);
         assert_eq!(app.notices.len(), 1);
         let original = app.notices.recent().next().unwrap().clone();
         assert_eq!(original.notice.key, None);
@@ -11236,24 +11058,12 @@ fn successful_stage_of_another_selection_keeps_unkeyed_failure_partial_and_unkno
             }),
         );
         assert!(report.is_none());
-        drop(app.update(Message::SourceControlMutated {
-            key: key.clone(),
-            operation: second.id,
-            report,
-            committed: false,
-        }));
+        source_control_mutated(&mut app, &key, second.id, report, false);
         assert!(
             !app.source_control_mutations
                 .contains_key(&key.canonical_path)
         );
-        assert!(
-            app.sidebar_model
-                .source_control
-                .as_ref()
-                .unwrap()
-                .error
-                .is_none()
-        );
+        assert!(source_control(&app).error.is_none());
         assert_eq!(app.notices.len(), 1);
         assert_eq!(
             app.notices.recent().next().unwrap(),
@@ -11266,9 +11076,7 @@ fn successful_stage_of_another_selection_keeps_unkeyed_failure_partial_and_unkno
 #[test]
 fn git_mutation_ownership_survives_navigation_and_fences_old_completions() {
     let mut app = context_inspector_test_app(false);
-    app.sidebar_model = sidebar::test_support::panel_model();
-    app.sidebar_state = sidebar::test_support::panel_state(&app.sidebar_model);
-    let key = app.sidebar_state.active_worktree().unwrap().clone();
+    let key = install_panel(&mut app);
     let sibling = app
         .sidebar_model
         .worktree_at(Path::new("/repo/fix-sidebar"))
@@ -11277,61 +11085,37 @@ fn git_mutation_ownership_survives_navigation_and_fences_old_completions() {
     let first = app.begin_mutation(&key, MutationKind::Stage, None).unwrap();
     app.active_workspace = Some(sibling.canonical_path.clone());
     drop(app.rebind_source_control());
-    assert!(!app.sidebar_model.source_control.as_ref().unwrap().busy());
+    assert!(!source_control(&app).busy());
     let other = app
         .begin_mutation(&sibling, MutationKind::Push, None)
         .unwrap();
     app.active_workspace = Some(key.canonical_path.clone());
     drop(app.rebind_source_control());
-    assert!(app.sidebar_model.source_control.as_ref().unwrap().busy());
+    assert!(source_control(&app).busy());
     assert!(
         app.begin_mutation(&key, MutationKind::Commit, None)
             .is_none()
     );
-    drop(app.update(Message::SourceControlMutated {
-        key: sibling,
-        operation: other,
-        report: None,
-        committed: false,
-    }));
+    source_control_mutated(&mut app, &sibling, other, None, false);
     assert!(
-        app.sidebar_model.source_control.as_ref().unwrap().busy(),
+        source_control(&app).busy(),
         "another worktree's completion cannot release this command"
     );
-    drop(app.update(Message::SourceControlMutated {
-        key: key.clone(),
-        operation: first,
-        report: None,
-        committed: false,
-    }));
-    assert!(!app.sidebar_model.source_control.as_ref().unwrap().busy());
+    source_control_mutated(&mut app, &key, first, None, false);
+    assert!(!source_control(&app).busy());
     let newer = app
         .begin_mutation(&key, MutationKind::Unstage, None)
         .unwrap();
-    drop(app.update(Message::SourceControlMutated {
-        key: key.clone(),
-        operation: first,
-        report: Some("stale failure".into()),
-        committed: true,
-    }));
-    assert!(app.sidebar_model.source_control.as_ref().unwrap().busy());
+    source_control_mutated(&mut app, &key, first, Some("stale failure".into()), true);
+    assert!(source_control(&app).busy());
     assert_eq!(app.source_control_mutations[&key.canonical_path].id, newer);
-    assert!(
-        app.sidebar_model
-            .source_control
-            .as_ref()
-            .unwrap()
-            .error
-            .is_none()
-    );
+    assert!(source_control(&app).error.is_none());
 }
 
 #[test]
 fn git_commit_completion_preserves_later_edits_and_settles_parked_drafts() {
     let mut app = context_inspector_test_app(false);
-    app.sidebar_model = sidebar::test_support::panel_model();
-    app.sidebar_state = sidebar::test_support::panel_state(&app.sidebar_model);
-    let key = app.sidebar_state.active_worktree().unwrap().clone();
+    let key = install_panel(&mut app);
     let sibling = app
         .sidebar_model
         .worktree_at(Path::new("/repo/fix-sidebar"))
@@ -11374,12 +11158,7 @@ fn git_commit_completion_preserves_later_edits_and_settles_parked_drafts() {
         })),
     );
     assert_eq!(app.sidebar_state.commit_message(), "Sibling draft");
-    drop(app.update(Message::SourceControlMutated {
-        key: key.clone(),
-        operation: first,
-        report: None,
-        committed: true,
-    }));
+    source_control_mutated(&mut app, &key, first, None, true);
     app.active_workspace = Some(key.canonical_path.clone());
     drop(app.rebind_source_control());
     assert_eq!(app.sidebar_state.commit_message(), later);
@@ -11392,12 +11171,7 @@ fn git_commit_completion_preserves_later_edits_and_settles_parked_drafts() {
         .unwrap();
     app.active_workspace = Some(sibling.canonical_path.clone());
     drop(app.rebind_source_control());
-    drop(app.update(Message::SourceControlMutated {
-        key: key.clone(),
-        operation: second,
-        report: None,
-        committed: true,
-    }));
+    source_control_mutated(&mut app, &key, second, None, true);
     assert_eq!(app.sidebar_state.commit_message(), "Sibling draft");
     app.active_workspace = Some(key.canonical_path.clone());
     drop(app.rebind_source_control());
@@ -11414,9 +11188,7 @@ fn files_result_changes_reset_scroll_and_reject_departed_worktrees() {
         widget::{Operation, Tree, operation},
     };
     let mut app = context_inspector_test_app(false);
-    app.sidebar_model = sidebar::test_support::panel_model();
-    app.sidebar_state = sidebar::test_support::panel_state(&app.sidebar_model);
-    let key = app.sidebar_state.active_worktree().unwrap().clone();
+    let key = install_panel(&mut app);
     let actions = [
         SidebarAction::FilesPage {
             key: key.clone(),
@@ -11528,10 +11300,7 @@ fn files_result_changes_reset_scroll_and_reject_departed_worktrees() {
         if let Some(mut effects) =
             iced::runtime::task::into_stream(app.update(Message::Sidebar(action)))
         {
-            let executor = tokio::runtime::Builder::new_current_thread()
-                .enable_all()
-                .build()
-                .unwrap();
+            let executor = current_thread_runtime();
             assert!(executor.block_on(effects.next()).is_none());
         }
         assert_eq!(app.sidebar_state.files_query(), "");
@@ -11968,7 +11737,7 @@ async fn progress_does_not_erase_a_failure_the_user_has_not_read() {
     let mut app = lsp_test_app();
     app.lsp = manager;
     let card = repository_card(&mut app, "/repo");
-    lsp_state(&mut app, card).attachment.document = Some(LspDocumentId(1));
+    lsp_state(&mut app, card).context.attachment.document = Some(LspDocumentId(1));
     app.lsp_documents.insert(LspDocumentId(1), card);
 
     app.apply_lsp_event(LspEvent::DocumentDesynced {
@@ -11977,7 +11746,6 @@ async fn progress_does_not_erase_a_failure_the_user_has_not_read() {
         error: LspError::NoServer,
     });
     let failure = app.lsp_contexts[&card]
-        .attachment
         .context
         .notice
         .clone()
@@ -11985,19 +11753,9 @@ async fn progress_does_not_erase_a_failure_the_user_has_not_read() {
     assert!(failure.is_failure(), "a desync is a failure, not progress");
 
     for done in [false, true] {
-        app.apply_lsp_event(
-            publisher
-                .publish(crate::lsp::LspProgress {
-                    token: "indexing".into(),
-                    title: Some("Indexing".into()),
-                    message: None,
-                    percentage: None,
-                    done,
-                })
-                .await,
-        );
+        app.apply_lsp_event(publisher.publish(indexing(None, done)).await);
         assert_eq!(
-            app.lsp_contexts[&card].attachment.context.notice.as_ref(),
+            app.lsp_contexts[&card].context.notice.as_ref(),
             Some(&failure),
             "progress with done={done} replaced the failure"
         );
@@ -12006,19 +11764,9 @@ async fn progress_does_not_erase_a_failure_the_user_has_not_read() {
     // Dismissing is the user saying they have read it; only then may
     // progress have the slot.
     let _ = app.update_lsp(InspectorAction::DismissLspResults(card));
-    app.apply_lsp_event(
-        publisher
-            .publish(crate::lsp::LspProgress {
-                token: "indexing".into(),
-                title: Some("Indexing".into()),
-                message: None,
-                percentage: Some(10),
-                done: false,
-            })
-            .await,
-    );
+    app.apply_lsp_event(publisher.publish(indexing(Some(10), false)).await);
     assert_eq!(
-        app.lsp_contexts[&card].attachment.context.notice,
+        app.lsp_contexts[&card].context.notice,
         Some(inspector::LspNotice::Progress("Indexing (10%)".into()))
     );
     app.lsp.begin_shutdown().await;
@@ -12048,8 +11796,8 @@ fn a_file_with_no_server_reports_disabled_and_clears_a_parked_jump() {
     );
 
     let state = &app.lsp_contexts[&card];
-    assert_eq!(state.attachment.context.status, Some(LspStatus::Disabled));
-    assert!(state.attachment.document.is_none());
+    assert_eq!(state.context.status, Some(LspStatus::Disabled));
+    assert!(state.context.attachment.document.is_none());
     // Recorded even with no server: the file *is* open, and a later jump
     // compares against this path to decide whether it must open anything.
     assert_eq!(
@@ -12065,7 +11813,7 @@ fn a_file_with_no_server_reports_disabled_and_clears_a_parked_jump() {
 fn closing_a_document_retracts_it_from_the_routing_map() {
     let mut app = lsp_test_app();
     let card = repository_card(&mut app, "/repo");
-    lsp_state(&mut app, card).attachment.document = Some(LspDocumentId(1));
+    lsp_state(&mut app, card).context.attachment.document = Some(LspDocumentId(1));
     lsp_state(&mut app, card).path = Some(PathBuf::from("/repo/a.rs"));
     app.lsp_documents.insert(LspDocumentId(1), card);
 
@@ -12073,9 +11821,9 @@ fn closing_a_document_retracts_it_from_the_routing_map() {
 
     assert!(app.lsp_documents.is_empty());
     let state = &app.lsp_contexts[&card];
-    assert!(state.attachment.document.is_none());
+    assert!(state.context.attachment.document.is_none());
     assert!(state.path.is_none());
-    assert_eq!(state.attachment.diagnostics_version(), None);
+    assert_eq!(state.context.attachment.diagnostics_version(), None);
 }
 
 /// The shell re-runs one `RedrawRequested` through update and layout while
@@ -12163,10 +11911,8 @@ fn sidebar_worktree_collapse_survives_selection_synchronization() {
 fn the_checkouts_toggle_hides_every_checkout_and_returns_to_the_mode_they_had() {
     use settings::SidebarWorktrees::*;
     let directory = tempfile::tempdir().unwrap();
-    let path = directory.path().join("settings.toml");
     let mut app = context_inspector_test_app(false);
-    app.settings_write_blocked = false;
-    app.settings_path = Some(path.clone());
+    let path = writable_settings(&mut app, directory.path());
     drop(app.apply_setting_input(SettingsField::SidebarWorktrees, "expanded".into()));
     let project = ProjectId::new();
     drop(
@@ -12181,7 +11927,8 @@ fn the_checkouts_toggle_hides_every_checkout_and_returns_to_the_mode_they_had() 
         drop(app.update(Message::Sidebar(SidebarAction::ToggleCheckouts)));
         assert_eq!(app.settings.sidebar_worktrees, expected);
         assert_eq!(
-            app.settings_draft.sidebar_worktrees, expected,
+            app.settings_draft.sidebar_worktrees(),
+            expected,
             "the settings page shows the same default"
         );
         assert_eq!(
@@ -12214,10 +11961,8 @@ fn the_checkouts_toggle_hides_every_checkout_and_returns_to_the_mode_they_had() 
 #[test]
 fn sidebar_preferences_observed_after_local_save_can_reset_external_override() {
     let directory = tempfile::tempdir().unwrap();
-    let path = directory.path().join("settings.toml");
     let mut app = context_inspector_test_app(false);
-    app.settings_write_blocked = false;
-    app.settings_path = Some(path.clone());
+    let path = writable_settings(&mut app, directory.path());
     app.settings
         .set_sidebar_worktrees(settings::SidebarWorktrees::Grouped);
     app.save_settings_now().unwrap();
@@ -12257,10 +12002,8 @@ fn sidebar_preferences_observed_after_local_save_can_reset_external_override() {
 fn another_windows_skipped_question_is_adopted_and_its_reenable_survives_a_save() {
     use settings::Confirmation::{CloseActiveTerminal, StopWorkingChat};
     let directory = tempfile::tempdir().unwrap();
-    let path = directory.path().join("settings.toml");
     let mut app = context_inspector_test_app(false);
-    app.settings_write_blocked = false;
-    app.settings_path = Some(path.clone());
+    let path = writable_settings(&mut app, directory.path());
     app.save_settings_now().unwrap();
     // Another window stops asking both questions.
     let mut external = settings::load(&path).unwrap();
@@ -12274,7 +12017,7 @@ fn another_windows_skipped_question_is_adopted_and_its_reenable_survives_a_save(
     for question in [StopWorkingChat, CloseActiveTerminal] {
         assert!(!app.asks(question), "{question:?} is adopted");
         assert_eq!(
-            app.settings_draft.confirmations.get(&question),
+            app.settings_draft.confirmation(question).as_ref(),
             Some(&false),
             "Settings shows {question:?} off"
         );
@@ -12352,16 +12095,26 @@ pub(super) fn context_inspector_test_app(with_focused_card: bool) -> Cagents {
         terminal_wake_tx,
         terminal_wake_rx,
         hosted_terminals_rx: async_channel::unbounded().1,
+        pending_terminal_lineage: HashMap::new(),
         terminal_starts: std::sync::Mutex::new(HashMap::new()),
         terminal_failure: terminal_failure::State::default(),
         terminal_save: terminal_save::State::default(),
+        reserved_terminal_ids: VecDeque::new(),
+        terminal_id_refill_inflight: false,
         saved_terminals: saved_terminal::State::default(),
         pending_adoptions: Vec::new(),
         restored_agent_attaches: VecDeque::new(),
         relaunched_terminals: HashSet::new(),
         terminal_crash_notices: HashMap::new(),
         shared_views: shared_views::State::default(),
-        workspace_model: crate::workspace_model::WorkspaceModel::default(),
+        workspace_model: Default::default(),
+        // A fixture's model is complete as it stands: its browser panes are
+        // the person's unless it lists them as an agent's.
+        browser_agents: {
+            let mut agents = browser_agents::State::default();
+            agents.known_through(0);
+            agents
+        },
         workspace_model_opens: HashSet::new(),
         workspace_model_rx: async_channel::unbounded().1,
         // Unbounded and unread: a fixture publishes into a queue nobody
@@ -12391,11 +12144,17 @@ pub(super) fn context_inspector_test_app(with_focused_card: bool) -> Cagents {
         browser_teardowns: Vec::new(),
         #[cfg(feature = "integrated-browser")]
         browser_import: browser_import_ui::State::default(),
+        #[cfg(feature = "integrated-browser")]
+        browser_menu: browser_menu::State::default(),
+        #[cfg(feature = "integrated-browser")]
+        chrome_popup: chrome_popup::State::default(),
+        #[cfg(feature = "integrated-browser")]
+        chrome_tip: chrome_tip::State::default(),
         terminal_teardowns: Vec::new(),
         terminal_review_card: None,
         terminal_review_revision: 0,
         terminal_review_identity: None,
-        terminal_review_input: crate::terminal::ReviewInputBarrier::default(),
+        terminal_review_input: cagents_ui_kit::terminal::ReviewInputBarrier::default(),
         #[cfg(feature = "integrated-browser")]
         browser_factory: None,
         #[cfg(feature = "integrated-browser")]
@@ -12452,16 +12211,18 @@ pub(super) fn context_inspector_test_app(with_focused_card: bool) -> Cagents {
         worktree_focus: HashMap::new(),
         channel_offsets: HashMap::new(),
         worktree_offsets: HashMap::new(),
-        worktree_owners: HashMap::new(),
+        worktree_owners: Default::default(),
         #[cfg(any(test, feature = "development"))]
         projected_protections: Default::default(),
         known_worktree_roots: worktree_ui::KnownWorktreeRoots::default(),
         worktree_paths: worktree_ui::WorktreePathIndex::default(),
+        pull_request_observations: Default::default(),
         pull_request_board: chat_ui::PullRequestBoard::default(),
         workspace_view_generation: 0,
         workspace_scroll_id: widget::Id::new("workspace-strip-0"),
         github_availability: HashMap::new(),
         review_repositories: HashMap::new(),
+        review_watches: HashMap::new(),
         repository_generations: HashMap::new(),
         repository_pr_cancellations: HashMap::new(),
         repository_load_sequence: 0,
@@ -12956,9 +12717,6 @@ fn add_attention_worktree(
 
 /// Accessible names of everything the expanded sidebar draws.
 fn sidebar_names(app: &Cagents) -> Vec<String> {
-    use cosmic::iced::advanced::{Layout, layout, mouse, widget::Tree};
-
-    let renderer = headless_renderer();
     let mut element = sidebar::view(
         &app.sidebar_model,
         &app.sidebar_state,
@@ -12966,23 +12724,15 @@ fn sidebar_names(app: &Cagents) -> Vec<String> {
         320.0,
         false,
     );
-    let mut tree = Tree::new(element.as_widget());
-    let node = element.as_widget_mut().layout(
-        &mut tree,
-        &renderer,
-        &layout::Limits::new(iced::Size::ZERO, iced::Size::new(320.0, 900.0)),
-    );
-    let nodes =
-        element
-            .as_widget()
-            .a11y_nodes(Layout::new(&node), &tree, mouse::Cursor::Unavailable);
-    nodes
-        .root()
-        .iter()
-        .chain(nodes.children())
-        .filter_map(|node| node.node().label())
-        .map(ToOwned::to_owned)
-        .collect()
+    accessible_nodes(
+        &mut element,
+        &headless_renderer(),
+        iced::Size::new(320.0, 900.0),
+    )
+    .iter()
+    .filter_map(|node| node.node().label())
+    .map(ToOwned::to_owned)
+    .collect()
 }
 
 /// Rows kept under Attention go with their channel or pane on the next
@@ -13930,8 +13680,9 @@ fn folder_projects_participate_in_workspace_history_alongside_git_and_channels()
 #[test]
 fn folder_projects_select_a_directory_scope_and_keep_their_mode_on_refresh() {
     let directory = tempfile::tempdir().unwrap();
-    let root = directory.path().canonicalize().unwrap();
-    let loaded = load_project(&root, None, CancellationToken::default(), None).unwrap();
+    let root = directory.path().canonicalize().unwrap().join("directory");
+    std::fs::create_dir(&root).unwrap();
+    let loaded = load_project(&root, None, CancellationToken::default(), |_| None).unwrap();
     assert_eq!(loaded.project.kind, ProjectKind::Folder);
     assert!(loaded.repository.is_none());
     assert!(loaded.worktrees.is_empty());
@@ -13969,16 +13720,21 @@ fn folder_projects_select_a_directory_scope_and_keep_their_mode_on_refresh() {
 
     std::fs::create_dir(root.join(".git")).unwrap();
     std::fs::write(root.join(".git/HEAD"), "invalid ref\n").unwrap();
+    let alias = directory.path().join("alias");
+    std::os::unix::fs::symlink(&root, &alias).unwrap();
     let refreshed = load_project(
-        &root,
+        &alias,
         Some(project),
         CancellationToken::default(),
-        Some(ProjectKind::Folder),
+        |canonical| {
+            assert_eq!(canonical, root);
+            Some(ProjectKind::Folder)
+        },
     )
     .unwrap();
     assert_eq!(refreshed.project.kind, ProjectKind::Folder);
     assert_eq!(refreshed.project.repository, root);
-    assert!(load_project(&root, None, CancellationToken::default(), None).is_err());
+    assert!(load_project(&root, None, CancellationToken::default(), |_| None).is_err());
 }
 
 #[test]
@@ -14344,11 +14100,7 @@ fn save_and_close_prepares_original_read_custody_without_prior_save() {
             path: "file.txt".into(),
         });
         assert!(
-            tokio::runtime::Builder::new_current_thread()
-                .enable_all()
-                .build()
-                .unwrap()
-                .block_on(runtime.settle_document_read(open)),
+            current_thread_runtime().block_on(runtime.settle_document_read(open)),
             "actual file read callback"
         );
         drop(runtime.update(RepositoryAction::EditorAction {
@@ -14395,23 +14147,14 @@ fn save_and_close_prepares_original_read_custody_without_prior_save() {
 /// from before the read was armed, is followed by the re-read it starts.
 /// Returns whether the real file worker answered, and the remaining
 /// follow-up tasks for the test to run or drop.
-pub(super) fn settle_repository_read(
+fn settle_repository_read(
     app: &mut Cagents,
     card: CardId,
     load: iced::Task<RepositoryAction>,
 ) -> (bool, Vec<Task<Message>>) {
     // A fixture whose file keeps changing fails instead of hanging.
     const REREAD_LIMIT: usize = 16;
-    let executor = tokio::runtime::Builder::new_current_thread()
-        .enable_all()
-        .build()
-        .unwrap();
-    fn runtime(app: &Cagents, card: CardId) -> &RepositoryRuntime {
-        match app.cards.get(&card) {
-            Some(CardRuntime::Repository(runtime)) => runtime,
-            _ => panic!("the repository runtime must stay attached"),
-        }
-    }
+    let executor = current_thread_runtime();
     let mut answered = false;
     let mut rereads = 0;
     let mut remaining = Vec::new();
@@ -14426,10 +14169,10 @@ pub(super) fn settle_repository_read(
             else {
                 continue;
             };
-            let read = runtime(app, card).accepts_document_read(&action);
+            let read = repository_runtime(app, card).accepts_document_read(&action);
             answered |= read;
             let follow_up = app.update(Message::Repository(action));
-            if read && runtime(app, card).rereading_document() {
+            if read && repository_runtime(app, card).rereading_document() {
                 rereads += 1;
                 assert!(
                     rereads <= REREAD_LIMIT,
@@ -14526,15 +14269,20 @@ fn restored_offscreen_terminal_waits_for_lifecycle_hydration() {
     assert!(deferred_terminal_session(Some(&state), false).is_none());
 }
 
+/// A lifecycle that keeps one pane hot, with zero offscreen grace.
+fn one_hot_lifecycle() -> LifecycleManager {
+    LifecycleManager::new(LifecycleBudget {
+        max_hot_cards: 1,
+        offscreen_grace: Duration::ZERO,
+    })
+}
+
 #[test]
 fn initial_terminal_hydration_prioritizes_visible_cards_within_budget() {
     let visible = CardId::new();
     let prefetch = CardId::new();
     let now = Instant::now();
-    let mut lifecycle = LifecycleManager::new(LifecycleBudget {
-        max_hot_cards: 1,
-        offscreen_grace: Duration::ZERO,
-    });
+    let mut lifecycle = one_hot_lifecycle();
     lifecycle.register(visible, Exposure::Visible, Residency::Hibernated, now);
     lifecycle.register(prefetch, Exposure::Prefetch, Residency::Hibernated, now);
 
@@ -14558,10 +14306,7 @@ fn restored_static_cards_do_not_block_visible_terminal_admission() {
         worktree: PathBuf::from("/repository/worktree"),
     });
     let now = Instant::now();
-    let mut lifecycle = LifecycleManager::new(LifecycleBudget {
-        max_hot_cards: 1,
-        offscreen_grace: Duration::ZERO,
-    });
+    let mut lifecycle = one_hot_lifecycle();
     for static_card in (0..8).map(|_| CardId::new()) {
         if let Some(residency) =
             restored_terminal_residency(&static_kind, Exposure::Visible, &Residency::Hot)
@@ -14620,10 +14365,7 @@ fn failed_terminal_hydration_frees_budget_for_an_immediate_sweep() {
     let failed = CardId::new();
     let waiting = CardId::new();
     let now = Instant::now();
-    let mut lifecycle = LifecycleManager::new(LifecycleBudget {
-        max_hot_cards: 1,
-        offscreen_grace: Duration::ZERO,
-    });
+    let mut lifecycle = one_hot_lifecycle();
     lifecycle.register(
         failed,
         Exposure::Visible,
@@ -14653,12 +14395,7 @@ fn four_terminals() -> (Cagents, Vec<CardId>) {
     let mut app = context_inspector_test_app(false);
     let cards: Vec<CardState> = (0..4).map(|_| terminal_card_state()).collect();
     let ids: Vec<CardId> = cards.iter().map(|card| card.id).collect();
-    app.durable = Arc::new(WorkspaceState {
-        cards: cards.into_iter().collect(),
-        focused: Some(ids[0]),
-        ..WorkspaceState::default()
-    });
-    app.workspace = Cagents::rebuild_workspace(&app.durable);
+    install_workspace(&mut app, cards, Some(ids[0]));
     app.workspace.resize_viewport(1_000.0);
     for id in &ids {
         app.cards.insert(*id, CardRuntime::Loading);
@@ -14675,20 +14412,7 @@ fn viewport(app: &mut Cagents, event: WorkspaceViewportEvent) {
 }
 
 fn type_key(app: &mut Cagents, key: keyboard::Key, modifiers: keyboard::Modifiers) {
-    drop(app.update(Message::KeyEvent {
-        event: keyboard::Event::KeyPressed {
-            key: key.clone(),
-            modified_key: key,
-            physical_key: keyboard::key::Physical::Unidentified(
-                keyboard::key::NativeCode::Unidentified,
-            ),
-            location: keyboard::Location::Standard,
-            modifiers,
-            text: None,
-            repeat: false,
-        },
-        captured: true,
-    }));
+    drop(app.update(KeyPress::new(key).modifiers(modifiers).message(true)));
 }
 
 /// A pane opened from the sidebar or a menu opens after the pane last
@@ -14891,10 +14615,7 @@ fn restored_terminal_and_browser_share_the_startup_hot_budget() {
     let terminal = CardId::new();
     let browser = CardId::new();
     let now = Instant::now();
-    let mut lifecycle = LifecycleManager::new(LifecycleBudget {
-        max_hot_cards: 1,
-        offscreen_grace: Duration::ZERO,
-    });
+    let mut lifecycle = one_hot_lifecycle();
     lifecycle.register(
         terminal,
         Exposure::Visible,
@@ -14914,10 +14635,7 @@ fn crashed_browser_frees_budget_for_immediate_reconciliation() {
     let crashed = CardId::new();
     let waiting = CardId::new();
     let now = Instant::now();
-    let mut lifecycle = LifecycleManager::new(LifecycleBudget {
-        max_hot_cards: 1,
-        offscreen_grace: Duration::ZERO,
-    });
+    let mut lifecycle = one_hot_lifecycle();
     lifecycle.register(crashed, Exposure::Visible, Residency::Hot, now);
     lifecycle.register(waiting, Exposure::Visible, Residency::Hibernated, now);
     lifecycle.register(
@@ -14945,10 +14663,7 @@ fn crashed_browser_frees_budget_for_immediate_reconciliation() {
 fn failed_eviction_rolls_back_to_retryable_hot_state() {
     let now = Instant::now();
     let card = CardId::new();
-    let mut lifecycle = LifecycleManager::new(LifecycleBudget {
-        max_hot_cards: 1,
-        offscreen_grace: Duration::ZERO,
-    });
+    let mut lifecycle = one_hot_lifecycle();
     lifecycle.register(card, Exposure::Offscreen, Residency::Hot, now);
     let epoch = lifecycle
         .reconcile(&HashSet::new(), &HashSet::new(), now)
@@ -14989,26 +14704,15 @@ fn control_tab_uses_history_and_respects_blocking_surfaces() {
         terminal_card_state(),
     ];
     let ids: Vec<_> = cards.iter().map(|card| card.id).collect();
-    app.durable = Arc::new(WorkspaceState {
-        focused: Some(ids[0]),
-        cards: cards.into(),
-        ..WorkspaceState::default()
-    });
-    app.workspace = Cagents::rebuild_workspace(&app.durable);
+    install_workspace(&mut app, cards, Some(ids[0]));
     for id in &ids {
         drop(app.update(Message::FocusCard(*id)));
     }
-    let next = || Message::KeyEvent {
-        event: keyboard::Event::KeyPressed {
-            key: keyboard::Key::Named(keyboard::key::Named::Tab),
-            modified_key: keyboard::Key::Named(keyboard::key::Named::Tab),
-            physical_key: keyboard::key::Physical::Code(keyboard::key::Code::Tab),
-            location: keyboard::Location::Standard,
-            modifiers: keyboard::Modifiers::CTRL,
-            text: None,
-            repeat: false,
-        },
-        captured: true,
+    let next = || {
+        KeyPress::named(keyboard::key::Named::Tab)
+            .code(keyboard::key::Code::Tab)
+            .modifiers(keyboard::Modifiers::CTRL)
+            .message(true)
     };
     drop(app.update(next()));
     assert_eq!(app.workspace.focused(), Some(ids[1]));
@@ -15029,27 +14733,22 @@ fn control_tab_uses_history_and_respects_blocking_surfaces() {
 #[test]
 fn staging_shortcut_works_on_a_non_latin_layout() {
     let mut app = context_inspector_test_app(true);
-    app.sidebar_model = sidebar::test_support::panel_model();
-    app.sidebar_state = sidebar::test_support::panel_state(&app.sidebar_model);
-    let worktree = app.sidebar_state.active_worktree().unwrap().clone();
+    let worktree = install_panel(&mut app);
     let card = app.workspace.focused().unwrap();
     let (mut runtime, _) = RepositoryRuntime::selection_fixture(card, "notes.txt");
     runtime.descriptor.worktree = worktree.canonical_path.clone();
     app.cards
         .insert(card, CardRuntime::Repository(Box::new(runtime)));
     // Ctrl+Shift+S on a Russian layout, where the S key types "ы".
-    drop(app.update(Message::KeyEvent {
-        event: keyboard::Event::KeyPressed {
-            key: keyboard::Key::Character("ы".into()),
-            modified_key: keyboard::Key::Character("Ы".into()),
-            physical_key: keyboard::key::Physical::Code(keyboard::key::Code::KeyS),
-            location: keyboard::Location::Standard,
-            modifiers: keyboard::Modifiers::COMMAND | keyboard::Modifiers::SHIFT,
-            text: None,
-            repeat: false,
-        },
-        captured: false,
-    }));
+    drop(
+        app.update(
+            KeyPress::character("ы")
+                .modified("Ы")
+                .code(keyboard::key::Code::KeyS)
+                .modifiers(keyboard::Modifiers::COMMAND | keyboard::Modifiers::SHIFT)
+                .message(false),
+        ),
+    );
     assert_eq!(
         app.source_control_mutations[&worktree.canonical_path].kind,
         MutationKind::Stage
@@ -15059,26 +14758,19 @@ fn staging_shortcut_works_on_a_non_latin_layout() {
 #[test]
 fn configured_command_takes_priority_over_the_editor_staging_shortcut() {
     let mut app = context_inspector_test_app(true);
-    app.sidebar_model = sidebar::test_support::panel_model();
-    app.sidebar_state = sidebar::test_support::panel_state(&app.sidebar_model);
-    let worktree = app.sidebar_state.active_worktree().unwrap().clone();
+    let worktree = install_panel(&mut app);
     let card = app.workspace.focused().unwrap();
     let (mut runtime, _) = RepositoryRuntime::selection_fixture(card, "notes.txt");
     runtime.descriptor.worktree = worktree.canonical_path.clone();
     assert!(runtime.selected_staging_selection(true).is_some());
     app.cards
         .insert(card, CardRuntime::Repository(Box::new(runtime)));
-    let key = || Message::KeyEvent {
-        event: keyboard::Event::KeyPressed {
-            key: keyboard::Key::Character("s".into()),
-            modified_key: keyboard::Key::Character("S".into()),
-            physical_key: keyboard::key::Physical::Code(keyboard::key::Code::KeyS),
-            location: keyboard::Location::Standard,
-            modifiers: keyboard::Modifiers::COMMAND | keyboard::Modifiers::SHIFT,
-            text: None,
-            repeat: false,
-        },
-        captured: false,
+    let key = || {
+        KeyPress::character("s")
+            .modified("S")
+            .code(keyboard::key::Code::KeyS)
+            .modifiers(keyboard::Modifiers::COMMAND | keyboard::Modifiers::SHIFT)
+            .message(false)
     };
     // The shortcut stages the selection within its own update.
     drop(app.update(key()));
@@ -15117,61 +14809,12 @@ fn ctrl_w_closes_the_focused_card_and_is_a_no_op_without_cards() {
 }
 
 #[test]
-fn valid_settings_edits_request_persistence_and_unchanged_values_do_not() {
-    let settings = AppSettings::default();
-    assert_eq!(
-        settings_update(
-            &settings,
-            SettingsField::TerminalFontSize,
-            &settings.terminal_font_size.to_string(),
-        ),
-        SettingsDecision::Unchanged
-    );
-    let SettingsDecision::Persist(updated) =
-        settings_update(&settings, SettingsField::TerminalFontSize, "16")
-    else {
-        panic!("a valid changed setting must request persistence");
-    };
-    assert_eq!(updated.terminal_font_size, 16.0);
-    assert_eq!(updated.sidebar_width, settings.sidebar_width);
-}
-
-#[test]
-fn account_usage_display_edits_apply_to_settings_and_draft() {
-    let settings = AppSettings::default();
-    let field = SettingsField::AccountUsageDisplay;
-    assert_eq!(field.category(), SettingsCategory::Accounts);
-    assert_eq!(
-        settings_update(&settings, field, "left"),
-        SettingsDecision::Unchanged
-    );
-    let SettingsDecision::Persist(updated) = settings_update(&settings, field, "used") else {
-        panic!("changing account usage display must request persistence");
-    };
-    assert_eq!(
-        updated.account_usage_display,
-        settings::AccountUsageDisplay::Used
-    );
-    let mut draft = SettingsDraft::from_settings(&settings);
-    draft.set(field, "used".into());
-    assert_eq!(draft, SettingsDraft::from_settings(&updated));
-    assert!(matches!(
-        settings_update(&updated, field, "unknown"),
-        SettingsDecision::Invalid(_)
-    ));
-    draft.set(field, "unknown".into());
-    assert_eq!(draft, SettingsDraft::from_settings(&updated));
-}
-
-#[test]
 fn shared_preferences_read_before_a_local_save_cannot_revert_it_after_acknowledgment() {
     use settings::AccountUsageDisplay::{Left, Used};
     use settings::SidebarWorktrees::{Expanded, Grouped, Hidden};
     let directory = tempfile::tempdir().unwrap();
-    let path = directory.path().join("settings.toml");
     let mut app = context_inspector_test_app(false);
-    app.settings_path = Some(path.clone());
-    app.settings_write_blocked = false;
+    let path = writable_settings(&mut app, directory.path());
     // Checkouts start hidden; show them so hiding them is a change.
     app.settings.set_sidebar_worktrees(Grouped);
     app.save_settings_now().unwrap();
@@ -15201,8 +14844,8 @@ fn shared_preferences_read_before_a_local_save_cannot_revert_it_after_acknowledg
     // visible settings nor any baseline used by a later save may regress.
     drop(app.update(stale));
     assert_eq!(app.settings.account_usage_display, Used);
-    assert_eq!(app.settings_draft.account_usage_display, Used);
-    assert_eq!(app.settings_draft.sidebar_worktrees, Hidden);
+    assert_eq!(app.settings_draft.account_usage_display(), Used);
+    assert_eq!(app.settings_draft.sidebar_worktrees(), Hidden);
     for settings in [&app.settings, &app.settings_base] {
         assert_eq!(settings.account_usage_display, Used);
         assert_eq!(settings.sidebar_worktrees, Hidden);
@@ -15246,7 +14889,7 @@ fn shared_preferences_read_before_a_local_save_cannot_revert_it_after_acknowledg
         settings: external,
     }));
     assert_eq!(app.settings.account_usage_display, Used);
-    assert_eq!(app.settings_draft.sidebar_worktrees, Grouped);
+    assert_eq!(app.settings_draft.sidebar_worktrees(), Grouped);
 }
 
 #[test]
@@ -15272,7 +14915,7 @@ fn account_usage_display_syncs_between_windows_and_keeps_local_edits_until_saved
         settings: observed,
     }));
     assert_eq!(second.settings.account_usage_display, Used);
-    assert_eq!(second.settings_draft.account_usage_display, Used);
+    assert_eq!(second.settings_draft.account_usage_display(), Used);
     assert_eq!(second.settings_base.account_usage_display, Used);
 
     // A later unrelated save must retain the observed preference, including
@@ -15292,65 +14935,19 @@ fn account_usage_display_syncs_between_windows_and_keeps_local_edits_until_saved
         settings: settings::load(&path).unwrap(),
     }));
     assert_eq!(second.settings.account_usage_display, Left);
-    assert_eq!(second.settings_draft.account_usage_display, Left);
+    assert_eq!(second.settings_draft.account_usage_display(), Left);
     settle_settings_task(&mut second, task);
     drop(first.update(Message::SharedPreferencesObserved {
         generation: first.settings_ack_generation,
         settings: settings::load(&path).unwrap(),
     }));
     assert_eq!(first.settings.account_usage_display, Left);
-    assert_eq!(first.settings_draft.account_usage_display, Left);
+    assert_eq!(first.settings_draft.account_usage_display(), Left);
     assert_eq!(first.settings_base.account_usage_display, Left);
     first.save_settings_now().unwrap();
     let saved = settings::load(&path).unwrap();
     assert_eq!(saved.account_usage_display, Left);
     assert_eq!(saved.terminal_font_size, 18.0);
-}
-
-#[test]
-fn default_pane_preferences_update_independently_and_reject_invalid_choices() {
-    let settings = AppSettings::default();
-    for field in [
-        SettingsField::DefaultWorktreePane,
-        SettingsField::DefaultChannelPane,
-    ] {
-        assert_eq!(
-            settings_update(&settings, field, "native_chat"),
-            SettingsDecision::Unchanged
-        );
-        let SettingsDecision::Persist(updated) = settings_update(&settings, field, "terminal")
-        else {
-            panic!("changing the default pane must request persistence");
-        };
-        let mut draft = SettingsDraft::from_settings(&settings);
-        draft.set(field, "terminal".into());
-        assert_eq!(draft, SettingsDraft::from_settings(&updated));
-        if field == SettingsField::DefaultWorktreePane {
-            assert_eq!(
-                updated.default_worktree_pane,
-                settings::DefaultPane::Terminal
-            );
-            assert_eq!(
-                updated.default_channel_pane,
-                settings::DefaultPane::NativeChat
-            );
-        } else {
-            assert_eq!(
-                updated.default_worktree_pane,
-                settings::DefaultPane::NativeChat
-            );
-            assert_eq!(
-                updated.default_channel_pane,
-                settings::DefaultPane::Terminal
-            );
-        }
-        assert!(matches!(
-            settings_update(&updated, field, "unknown"),
-            SettingsDecision::Invalid(_)
-        ));
-        draft.set(field, "unknown".into());
-        assert_eq!(draft, SettingsDraft::from_settings(&updated));
-    }
 }
 
 #[test]
@@ -15367,115 +14964,6 @@ fn rapid_interface_scale_changes_use_the_last_preference_before_cosmic_catches_u
     assert_eq!(app.settings.ui_scale, 1.5);
     let _ = app.apply_setting_input(SettingsField::UiScale, "1.0".into());
     assert!((app.window_width - original_width).abs() < 0.01);
-}
-
-#[test]
-fn settings_edits_report_field_validation_before_persistence() {
-    let settings = AppSettings::default();
-    assert!(matches!(
-        settings_update(&settings, SettingsField::MaxHotCards, "0"),
-        SettingsDecision::Invalid(message)
-            if message == "Maximum hot panes must be a whole number, at least 1."
-    ));
-    assert!(matches!(
-        settings_update(&settings, SettingsField::ManagedWorktreeDirectory, " "),
-        SettingsDecision::Invalid(_)
-    ));
-    assert!(matches!(
-        settings_update(&settings, SettingsField::DefaultColumnFraction, "not a number"),
-        SettingsDecision::Invalid(message) if message.contains("number")
-    ));
-}
-
-#[test]
-fn refused_values_are_explained_with_the_label_and_range_the_pane_shows() {
-    let settings = AppSettings::default();
-    let refusal = |field, value: &str| match settings_update(&settings, field, value) {
-        SettingsDecision::Invalid(message) => message,
-        decision => panic!("{value:?} was not refused: {decision:?}"),
-    };
-    // Out of range and unparsable read the same: both say what fits.
-    assert_eq!(
-        refusal(SettingsField::TerminalScrollSize, "11"),
-        "Scroll size must be 1–10 lines."
-    );
-    assert_eq!(
-        refusal(SettingsField::TerminalScrollSize, "lots"),
-        "Scroll size must be 1–10 lines."
-    );
-    assert_eq!(
-        refusal(SettingsField::TerminalScrollbackMib, "1025"),
-        "Scrollback must be 0–1,024 MiB."
-    );
-    assert_eq!(
-        refusal(SettingsField::TerminalFontFamily, "F".repeat(129).as_str()),
-        "Font family must be at most 128 bytes."
-    );
-    assert_eq!(
-        refusal(SettingsField::ManagedWorktreeDirectory, " "),
-        "Enter a directory for managed worktrees."
-    );
-    for message in [
-        refusal(SettingsField::MaxHotCards, "0"),
-        refusal(SettingsField::HibernationDelayMs, "-1"),
-        refusal(SettingsField::ShortcutNewTerminal, "Ctrl+"),
-    ] {
-        assert!(!message.contains('_'), "{message} quotes a settings key");
-        assert!(message.ends_with('.'), "{message} is not a sentence");
-    }
-}
-
-#[test]
-fn a_shortcut_clash_names_the_chord_and_the_action_that_holds_it() {
-    let settings = AppSettings::default();
-    let taken = settings.keyboard_shortcuts.new_channel[0].clone();
-    // The edited action sorts before its rival here, so the table reports
-    // the rival as the fault and the message must look past that.
-    assert_eq!(
-        settings_update(
-            &settings,
-            SettingsField::ShortcutNewTerminal,
-            &format!("Ctrl+Alt+J, {taken}")
-        ),
-        SettingsDecision::Invalid(format!(
-            "{taken} is already the shortcut for “New channel”."
-        ))
-    );
-    let earlier = settings.keyboard_shortcuts.new_terminal[0].clone();
-    assert_eq!(
-        settings_update(&settings, SettingsField::ShortcutNewChannel, &earlier),
-        SettingsDecision::Invalid(format!(
-            "{earlier} is already the shortcut for “New terminal”."
-        ))
-    );
-    assert_eq!(
-        settings_update(
-            &settings,
-            SettingsField::ShortcutNewChannel,
-            "Ctrl+Alt+K, Ctrl+Alt+J, ctrl+alt+j"
-        ),
-        SettingsDecision::Invalid("ctrl+alt+j is listed twice.".into())
-    );
-}
-
-#[test]
-fn shortcut_fields_follow_the_order_of_the_shortcut_table() {
-    let settings = AppSettings::default();
-    for (index, field) in SettingsField::SHORTCUTS.into_iter().enumerate() {
-        let SettingsDecision::Persist(edited) =
-            settings_update(&settings, field, "Ctrl+Alt+Shift+9")
-        else {
-            panic!("{field:?} did not take a free chord");
-        };
-        assert_eq!(
-            edited.keyboard_shortcuts.actions()[index],
-            &vec!["Ctrl+Alt+Shift+9".to_owned()],
-            "{field:?}"
-        );
-        assert_eq!(field.category(), SettingsCategory::Keyboard);
-    }
-    assert_eq!(grouped_digits(1_000_000), "1,000,000");
-    assert_eq!(grouped_digits(999), "999");
 }
 
 #[test]
@@ -15516,15 +15004,11 @@ fn dialog_transition_is_symmetric_and_reversible() {
 
 #[test]
 fn escape_dismisses_dialogs_only_on_the_initial_press() {
-    let key = keyboard::Key::Named(keyboard::key::Named::Escape);
-    let event = |repeat| keyboard::Event::KeyPressed {
-        key: key.clone(),
-        modified_key: key.clone(),
-        physical_key: keyboard::key::Physical::Code(keyboard::key::Code::Escape),
-        location: keyboard::Location::Standard,
-        modifiers: keyboard::Modifiers::empty(),
-        text: None,
-        repeat,
+    let event = |repeat| {
+        KeyPress::named(keyboard::key::Named::Escape)
+            .code(keyboard::key::Code::Escape)
+            .repeat(repeat)
+            .event()
     };
 
     assert!(is_escape_press(&event(false)));
@@ -15755,25 +15239,14 @@ fn a_pending_discard_reads_as_a_modal_and_mounts_its_own_confirmation() {
 /// reaches it. The dialog element itself is what the runtime asks for, so
 /// that is what these tests read.
 fn dialog_labels(app: &Cagents, renderer: &cosmic::Renderer) -> Vec<String> {
-    use cosmic::iced::Size;
-    use cosmic::iced::advanced::{Layout, layout, mouse, widget::Tree};
-    let mut element = app.dialog().expect("a mounted dialog");
-    let mut tree = Tree::new(element.as_widget());
-    let node = element.as_widget_mut().layout(
-        &mut tree,
+    accessible_nodes(
+        &mut app.dialog().expect("a mounted dialog"),
         renderer,
-        &layout::Limits::new(Size::ZERO, Size::new(1600.0, 1200.0)),
-    );
-    let nodes =
-        element
-            .as_widget()
-            .a11y_nodes(Layout::new(&node), &tree, mouse::Cursor::Unavailable);
-    nodes
-        .root()
-        .iter()
-        .chain(nodes.children())
-        .filter_map(|node| node.node().label().map(str::to_owned))
-        .collect()
+        iced::Size::new(1600.0, 1200.0),
+    )
+    .iter()
+    .filter_map(|node| node.node().label().map(str::to_owned))
+    .collect()
 }
 
 /// A project with one deletable worktree beside its primary one, and a
@@ -16027,22 +15500,21 @@ pub(super) fn pull_request_test_app(numbers: &[u64]) -> (Cagents, ProjectId) {
         )],
         Vec::new(),
     ));
-    app.github_availability.insert(
-        project,
-        GitHubAvailability::Ready {
-            repository_key: GitHubRepoKey::new("github.com", None, "o", "r").unwrap(),
-            pull_requests: numbers
-                .iter()
-                .map(|number| {
-                    (
-                        crate::pull_request_review::test_support::pull_request(*number),
-                        Vec::new(),
-                    )
-                })
-                .collect(),
-            refreshed_at: 0,
-        },
-    );
+    let availability = GitHubAvailability::Ready {
+        repository_key: GitHubRepoKey::new("github.com", None, "o", "r").unwrap(),
+        pull_requests: numbers
+            .iter()
+            .map(|number| {
+                (
+                    crate::pull_request_review::test_support::pull_request(*number),
+                    Vec::new(),
+                )
+            })
+            .collect(),
+        read: None,
+    };
+    app.update_review_binding(project, &availability, None);
+    app.github_availability.insert(project, availability);
     (app, project)
 }
 
@@ -16185,7 +15657,11 @@ fn pull_request_panes_stay_in_the_worktree_where_the_user_opened_them() {
     drop(app.update(Message::GitUi(git_ui::Action::Remote {
         project,
         generation: 1,
-        result: Ok((availability, Vec::new())),
+        result: Ok(git_ui::RemoteRead {
+            availability,
+            archived: Default::default(),
+            binding: None,
+        }),
     })));
     assert!(app.workspace.card(review).is_none());
     assert_eq!(app.workspace.focused(), Some(other.id));
@@ -16586,9 +16062,7 @@ fn the_header_leaves_the_window_controls_only_what_the_projects_pane_does_not() 
 #[test]
 fn a_stage_refused_for_conflict_markers_asks_before_marking_resolved() {
     let mut app = context_inspector_test_app(false);
-    app.sidebar_model = sidebar::test_support::panel_model();
-    app.sidebar_state = sidebar::test_support::panel_state(&app.sidebar_model);
-    let key = app.sidebar_state.active_worktree().unwrap().clone();
+    let key = install_panel(&mut app);
     app.active_workspace = Some(key.canonical_path.clone());
     drop(app.rebind_source_control());
     let operation = app.begin_mutation(&key, MutationKind::Stage, None).unwrap();
@@ -16605,7 +16079,7 @@ fn a_stage_refused_for_conflict_markers_asks_before_marking_resolved() {
         !app.source_control_mutations
             .contains_key(&key.canonical_path)
     );
-    let source = app.sidebar_model.source_control.as_ref().unwrap();
+    let source = source_control(&app);
     assert!(source.mutation.is_none() && source.error.is_none());
     assert!(app.modal_is_open(), "the question is asked over the window");
     assert!(cosmic::Application::dialog(&app).is_some());
@@ -16637,4 +16111,68 @@ fn a_stage_refused_for_conflict_markers_asks_before_marking_resolved() {
             .map(|mutation| mutation.kind),
         Some(MutationKind::Stage)
     );
+}
+
+/// Whether `task` asks for the keyboard to go to `control`.
+///
+/// Focus is a widget operation, not a message. Each operation the task
+/// issues is shown two controls the way a widget tree would show them:
+/// the one asked about, and another that holds the keyboard.
+pub(in crate::app) fn task_focuses(task: Task<Message>, control: &widget::Id) -> (bool, bool) {
+    task_focuses_from(task, control, &widget::Id::new("the control in use"))
+}
+
+/// Whether `task` focuses `control` while `holder` has the keyboard, and
+/// whether `holder` still has it after, following chained operations.
+pub(in crate::app) fn task_focuses_from(
+    task: Task<Message>,
+    control: &widget::Id,
+    elsewhere: &widget::Id,
+) -> (bool, bool) {
+    use cosmic::iced::advanced::widget::operation::Focusable;
+    use cosmic::iced::futures::StreamExt;
+
+    struct Control(bool);
+    impl Focusable for Control {
+        fn is_focused(&self) -> bool {
+            self.0
+        }
+        fn focus(&mut self) {
+            self.0 = true;
+        }
+        fn unfocus(&mut self) {
+            self.0 = false;
+        }
+    }
+
+    let mut asked = Control(false);
+    let mut holder = Control(true);
+    let runtime = current_thread_runtime();
+    runtime.block_on(async {
+        let Some(mut stream) = cosmic::iced::runtime::task::into_stream(task) else {
+            return;
+        };
+        // Whatever else the task carries may wait on a daemon that is not
+        // there. A focus operation is ready at once, so a short quiet
+        // spell means there is none still to come.
+        while let Ok(Some(action)) =
+            tokio::time::timeout(Duration::from_millis(250), stream.next()).await
+        {
+            if let cosmic::iced::runtime::Action::Widget(mut operation) = action {
+                loop {
+                    let bounds = cosmic::iced::Rectangle::default();
+                    operation.focusable(Some(control), bounds, &mut asked);
+                    operation.focusable(Some(elsewhere), bounds, &mut holder);
+                    match operation.finish() {
+                        cosmic::iced::advanced::widget::operation::Outcome::Chain(next) => {
+                            operation = next;
+                        }
+                        _ => break,
+                    }
+                }
+            }
+        }
+    });
+    runtime.shutdown_background();
+    (asked.0, holder.0)
 }

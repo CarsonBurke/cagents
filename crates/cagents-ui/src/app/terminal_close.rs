@@ -90,7 +90,12 @@ pub enum CloseOutcome {
 pub enum CompletedCloseOutcome {
     Closed,
     ClosedWithBasis(super::shared_views::TerminalRemovalReceipt),
+    NotHostedWithBasis(super::shared_views::TerminalRemovalReceipt),
     Active(HostSessionProof),
+    Kept {
+        proof: HostSessionProof,
+        kept: KeptPane,
+    },
     SourceChanged,
 }
 
@@ -137,8 +142,10 @@ impl Cagents {
     /// a retained chat's close can fail, or a pane can be refused at commit, with
     /// nothing left to tell the queue. Without this the workspace's only removal
     /// stays taken and the panes behind it stay disabled on "Checking…" until
-    /// the next launch.
-    pub(super) fn settle_close_queue(&mut self) -> Task<Message> {
+    /// the next launch. Records whether that work can change the projection
+    /// owed by the update that just called it.
+    pub(super) fn settle_close_queue(&mut self) -> (Task<Message>, bool) {
+        let mut advanced = false;
         if let Some(card) = self
             .workspace
             .pending_close()
@@ -147,6 +154,7 @@ impl Cagents {
             && !self.removal_owner_running(card)
         {
             self.abandon_removal(card);
+            advanced = true;
         }
         // A pane hidden for a close that ended some other way, or was
         // dropped, comes back.
@@ -158,6 +166,7 @@ impl Cagents {
                 !self.removal_owner_running(*card) && !self.closed_terminal_cards.contains(card)
             })
             .collect();
+        advanced |= !stranded.is_empty();
         for card in stranded {
             self.bring_back_closing_pane(card);
         }
@@ -167,6 +176,7 @@ impl Cagents {
         } else {
             self.held_close_answer.take()
         };
+        advanced |= held.is_some();
         let held = held.map_or_else(Task::none, |answer| {
             self.terminal_close_finished(
                 answer.card,
@@ -189,13 +199,20 @@ impl Cagents {
                     .find(|card| self.closed_terminal_cards.contains(card))
             })
             .flatten();
+        advanced |= waiting.is_some();
         let removal = waiting.map_or_else(Task::none, |card| self.request_card_removal(card));
-        let returns = self.take_away_returns_after_removal();
+        let (returns, removed_returns) = self.take_away_returns_after_removal();
+        advanced |= removed_returns || !self.kept_panes.is_empty();
         let kept = Task::batch([held, self.return_kept_panes(), removal, returns]);
-        if self.queued_card_closes.is_empty() {
-            kept
+        let queued = self.queued_card_closes.len();
+        if queued == 0 {
+            (kept, advanced)
         } else {
-            Task::batch([kept, self.next_queued_card_close()])
+            let next = self.next_queued_card_close();
+            (
+                Task::batch([kept, next]),
+                advanced || queued != self.queued_card_closes.len(),
+            )
         }
     }
 
@@ -203,15 +220,7 @@ impl Cagents {
     /// and can be closed again.
     pub(super) fn abandon_removal(&mut self, card: CardId) {
         self.shared_views.removals.remove(&card);
-        // A failed new terminal's Close that didn't go through removes
-        // nothing later; a fenced pane's stays until its view drops it.
-        if !self.shared_views.quarantined.contains(&card)
-            && self
-                .card_state(card)
-                .is_some_and(|card| matches!(card.kind, CardKind::Terminal(_)))
-        {
-            self.shared_views.fenced_closes.remove(&card);
-        }
+        self.shared_views.detached_closes.remove(&card);
         if self
             .workspace
             .pending_close()
@@ -624,15 +633,11 @@ impl Cagents {
     /// Closes a fenced pane, whatever its kind, or a kept copy of a draft,
     /// like any other pane - it leaves the shared view and can be reopened
     /// from recently closed - but asks nothing of its agent. Its saved
-    /// session is unconfirmed, or belongs to the pane beside the copy, so no
-    /// session may be stopped on its behalf.
+    /// session is unconfirmed or held only as saved draft data.
     pub(super) fn close_fenced_card(&mut self, card: CardId) -> Option<Task<Message>> {
         if !self.shared_views.quarantined.contains(&card) && !self.is_retained_chat_copy(card) {
             return None;
         }
-        Arc::make_mut(&mut self.durable)
-            .pending_chat_admissions
-            .remove(&card);
         Some(self.request_card_removal(card))
     }
 
@@ -644,6 +649,7 @@ impl Cagents {
     pub(super) fn reset_shared_removal_for_new_close(&mut self, card: CardId) {
         if !self.pane_close_owned(card) {
             self.shared_views.removals.remove(&card);
+            self.shared_views.detached_closes.remove(&card);
         }
     }
 
@@ -679,20 +685,25 @@ impl Cagents {
         let emptied = self.close_emptied_channels(&[card]);
         self.retire_lsp_card(card);
         self.sidebar_state.forget_card_attention(card);
-        self.forget_reopening(card);
+        let kept = self.keep_unsent_on_close(card);
+        self.chat_discard(card);
         self.cards.remove(&card);
         self.lifecycle.remove(card);
         Arc::make_mut(&mut self.durable).card_scopes.remove(&card);
+        let operation_id = self.record_detached_close(card);
         if let Some(state) = self.card_state_mut(card) {
             state.existence = Existence::Closed {
                 tombstone: crate::model::Tombstone {
-                    operation_id: None,
+                    operation_id,
                     closed_at_unix_ms: unix_millis(),
                     reason: Some("closed by user".into()),
                 },
             };
         }
         self.persist();
+        if kept {
+            self.report_kept_chat_work();
+        }
         Task::batch([emptied, self.sync_chrome()])
     }
 
@@ -774,9 +785,7 @@ impl Cagents {
             let release = cosmic::task::future(async move {
                 let source = session.clone();
                 let result = tokio::task::spawn_blocking(move || {
-                    let mut client = crate::terminal::connect_ready_daemon()
-                        .map_err(|error| error.to_string())?
-                        .client;
+                    let mut client = connect_for_terminal_close().map_err(|error| error.reason)?;
                     let basis = match authority.read_basis(&mut client, &source) {
                         Err(error) if is_source_close_refusal(&error) => {
                             return Ok(CompletedCloseOutcome::SourceChanged);
@@ -787,13 +796,19 @@ impl Cagents {
                         basis,
                         crate::workspace_model::views::TerminalRemovalBasis::Absent { .. }
                     ) {
-                        return super::daemon_recovery::prove_not_hosted_for(
-                            &source,
-                            &[],
-                            &authority,
-                        )
-                        .map(CompletedCloseOutcome::ClosedWithBasis)
-                        .map_err(|kept| kept.reason);
+                        return Ok(
+                            match super::daemon_recovery::prove_not_hosted_for(
+                                &source,
+                                &[],
+                                &authority,
+                            ) {
+                                Ok(basis) => CompletedCloseOutcome::NotHostedWithBasis(basis),
+                                Err(kept) => CompletedCloseOutcome::Kept {
+                                    proof: client.proof().clone(),
+                                    kept,
+                                },
+                            },
+                        );
                     }
                     if !authority.permits_resolved(&basis) {
                         return Ok(CompletedCloseOutcome::SourceChanged);
@@ -893,7 +908,11 @@ impl Cagents {
         if self.completed_release == Some(card) {
             self.completed_release = None;
         }
-        if !matches!(&result, Ok(CompletedCloseOutcome::ClosedWithBasis(_))) {
+        if !matches!(
+            &result,
+            Ok(CompletedCloseOutcome::ClosedWithBasis(_)
+                | CompletedCloseOutcome::NotHostedWithBasis(_))
+        ) {
             self.bring_back_closing_pane(card);
         }
         if !self.card_state(card).is_some_and(|state| {
@@ -908,8 +927,10 @@ impl Cagents {
             }
             return self.next_queued_card_close();
         }
+        let absent = matches!(&result, Ok(CompletedCloseOutcome::NotHostedWithBasis(_)));
         let result = result.and_then(|outcome| match outcome {
-            CompletedCloseOutcome::ClosedWithBasis(basis) => {
+            CompletedCloseOutcome::ClosedWithBasis(basis)
+            | CompletedCloseOutcome::NotHostedWithBasis(basis) => {
                 if self.shared_removal_terminal_receipt(card, basis) {
                     Ok(CompletedCloseOutcome::Closed)
                 } else {
@@ -922,7 +943,12 @@ impl Cagents {
             self.bring_back_closing_pane(card);
         }
         match result {
-            Ok(CompletedCloseOutcome::ClosedWithBasis(_)) => unreachable!(),
+            Ok(
+                CompletedCloseOutcome::ClosedWithBasis(_)
+                | CompletedCloseOutcome::NotHostedWithBasis(_),
+            ) => {
+                unreachable!()
+            }
             Ok(CompletedCloseOutcome::SourceChanged) => {
                 self.status = Some(TransientNotice::warning(
                     "This terminal changed before it could close, so the pane was kept. Try closing it again.",
@@ -933,28 +959,22 @@ impl Cagents {
                 ])
             }
             Ok(CompletedCloseOutcome::Closed) => {
+                if absent {
+                    self.proven_gone_cards.insert(card);
+                }
                 self.closed_terminal_cards.insert(card);
                 self.request_card_removal(card)
             }
             Ok(CompletedCloseOutcome::Active(proof)) => {
-                self.terminal_close = Some(CloseIntent {
-                    card,
-                    terminal: session.id,
-                    proof,
-                    completed_source: Some(session),
-                    saved_source: None,
-                    probe_only: false,
-                    generation: 0,
-                    restore_card: self.workspace.focused(),
-                    restore_keyboard_nav: self.core.keyboard_nav(),
-                    pending: false,
-                    active: true,
-                    detail: None,
-                    unreadable: Vec::new(),
-                    leave: Vec::new(),
-                });
-                self.core.set_keyboard_nav(false);
-                self.open_terminal_close_question()
+                self.ask_completed_terminal_close(card, session, proof, None)
+            }
+            Ok(CompletedCloseOutcome::Kept { proof, kept }) => {
+                if kept.unreadable.is_empty() {
+                    self.status = Some(TransientNotice::warning(kept.reason));
+                    self.next_queued_card_close()
+                } else {
+                    self.ask_completed_terminal_close(card, session, proof, Some(kept))
+                }
             }
             Err(error) => {
                 self.status = Some(TransientNotice::error(format!(
@@ -963,6 +983,36 @@ impl Cagents {
                 self.next_queued_card_close()
             }
         }
+    }
+
+    fn ask_completed_terminal_close(
+        &mut self,
+        card: CardId,
+        session: TerminalSession,
+        proof: HostSessionProof,
+        kept: Option<KeptPane>,
+    ) -> Task<Message> {
+        let (detail, unreadable) = kept
+            .map(|kept| (Some(kept.reason), kept.unreadable))
+            .unwrap_or_default();
+        self.terminal_close = Some(CloseIntent {
+            card,
+            terminal: session.id,
+            proof,
+            completed_source: Some(session),
+            saved_source: None,
+            probe_only: false,
+            generation: 0,
+            restore_card: self.workspace.focused(),
+            restore_keyboard_nav: self.core.keyboard_nav(),
+            pending: false,
+            active: detail.is_none(),
+            detail,
+            unreadable,
+            leave: Vec::new(),
+        });
+        self.core.set_keyboard_nav(false);
+        self.open_terminal_close_question()
     }
 
     pub(super) fn pending_terminal_spawn(&self, card: CardId) -> bool {
@@ -1065,7 +1115,7 @@ impl Cagents {
             self.abandon_removal(id);
             return None;
         }
-        let closed_descriptor = (!replacing).then(|| self.card_state(id).cloned()).flatten();
+        let closed_descriptor = self.card_state(id).cloned();
         let update = match self.workspace.commit_close(id) {
             Ok(update) => {
                 self.hidden_closes.remove(&id);
@@ -1091,8 +1141,10 @@ impl Cagents {
         // that gave way to another holding its conversation, or that goes
         // while another holds it, as a closed pane a shared view put back
         // does once its conversation has reopened.
+        let kept = self.keep_unsent_on_close(id);
         if let Some(card) = closed_descriptor.filter(|card| {
-            !self.proven_gone_cards.remove(&id)
+            (!replacing || kept)
+                && !self.proven_gone_cards.remove(&id)
                 && !self.reopen_superseded(id)
                 && !matches!(&card.kind, CardKind::Chat(session)
                     if session.launch.session_id.is_some()
@@ -1122,12 +1174,10 @@ impl Cagents {
         self.closed_terminal_cards.remove(&id);
         self.retire_lsp_card(id);
         self.sidebar_state.forget_card_attention(id);
-        // A closed chat's conversation can be reopened; what it had not sent
-        // waits for that.
-        if !replacing {
-            self.keep_unsent_on_close(id);
-        }
         self.chat_discard(id);
+        if kept {
+            self.report_kept_chat_work();
+        }
         // A draft still waiting out its debounce is the last thing
         // typed into the pane; closing it is not discarding it.
         let settings = if matches!(self.cards.get(&id), Some(CardRuntime::Settings)) {
@@ -1170,12 +1220,15 @@ impl Cagents {
             let terminal = session.id;
             self.retained_outputs.remove(&terminal);
         }
-        // A closed card is never reopened, so its filing is spent.
-        Arc::make_mut(&mut self.durable).card_scopes.remove(&id);
+        // A closed card is never reopened, so its filing and admission are spent.
+        let durable = Arc::make_mut(&mut self.durable);
+        durable.card_scopes.remove(&id);
+        durable.pending_chat_admissions.remove(&id);
+        let operation_id = self.record_detached_close(id);
         if let Some(card) = self.card_state_mut(id) {
             card.existence = Existence::Closed {
                 tombstone: crate::model::Tombstone {
-                    operation_id: None,
+                    operation_id,
                     closed_at_unix_ms: unix_millis(),
                     reason: Some("closed by user".into()),
                 },
@@ -1335,6 +1388,12 @@ impl Cagents {
         intent.generation = self.terminal_close_generation;
         let intent = intent.clone();
         let authority = self.terminal_cleanup_authority(intent.card);
+        let last_worker = self
+            .shared_views
+            .terminal_source_workers
+            .get(&intent.card)
+            .filter(|(terminal, _)| *terminal == intent.terminal)
+            .map(|(_, worker)| worker.clone());
         // A close that won't stop to ask lets the pane leave now; the
         // daemon's answer either removes it for good or brings it back with
         // what happened.
@@ -1349,7 +1408,7 @@ impl Cagents {
             let proof = intent.proof.clone();
             let generation = intent.generation;
             let outcome = tokio::task::spawn_blocking(move || {
-                revalidate_and_close(&intent, allow_active, &authority)
+                revalidate_and_close(&intent, allow_active, &authority, last_worker.as_ref())
             })
             .await
             .unwrap_or_else(|error| {
@@ -1652,9 +1711,59 @@ fn confirm_id() -> widget::Id {
     widget::Id::new("dialog.terminal-close.confirm")
 }
 
+struct CloseConnectionFailure {
+    reason: String,
+    update_needed: bool,
+}
+
+impl CloseConnectionFailure {
+    fn outcome(self) -> CloseOutcome {
+        if self.update_needed {
+            CloseOutcome::Kept(self.reason.into())
+        } else {
+            CloseOutcome::Unreachable(self.reason)
+        }
+    }
+}
+
+fn close_connection_failure(
+    error: crate::control::ControlError,
+    device: Option<&str>,
+) -> CloseConnectionFailure {
+    if let (crate::control::ControlError::UnsupportedVersion { actual }, Some(device)) =
+        (&error, device)
+    {
+        CloseConnectionFailure {
+            reason: crate::device::Incompatible {
+                device: device.to_owned(),
+                actual: *actual,
+            }
+            .to_string(),
+            update_needed: true,
+        }
+    } else {
+        CloseConnectionFailure {
+            reason: error.to_string(),
+            update_needed: false,
+        }
+    }
+}
+
+/// Close can check or stop work only on an existing daemon.
+fn connect_for_terminal_close() -> Result<ControlClient, CloseConnectionFailure> {
+    let failed =
+        |error| close_connection_failure(error, crate::device::selected().map(|d| d.name.as_str()));
+    let path = crate::terminal::existing_daemon_socket_path()
+        .map_err(crate::control::ControlError::Connect)
+        .map_err(failed)?;
+    ControlClient::connect(&path).map_err(failed)
+}
+
 fn is_source_close_refusal(error: &crate::control::ControlError) -> bool {
-    matches!(error, crate::control::ControlError::Remote { code: crate::terminal_ipc::ProtocolErrorCode::InvalidRequest,
-        message, retryable: false } if message == crate::terminal_ipc::TERMINAL_CLOSE_SOURCE_CONFLICT)
+    error.failure_class().is_some_and(|class| {
+        class.reason == crate::terminal_ipc::ProtocolErrorCode::TerminalCloseSourceConflict
+            && class.retry_advice() == crate::terminal_ipc::RetryAdvice::None
+    })
 }
 
 fn source_close_outcome(
@@ -1665,11 +1774,14 @@ fn source_close_outcome(
         Ok(TerminalCloseResult::Active) => CloseOutcome::Active,
         Ok(TerminalCloseResult::Unknown(reason)) => CloseOutcome::Unreachable(reason),
         Err(error) if is_source_close_refusal(&error) => CloseOutcome::SourceChanged,
-        Err(crate::control::ControlError::Remote {
-            code: crate::terminal_ipc::ProtocolErrorCode::TerminalNotFound,
-            message,
-            retryable: false,
-        }) if message == crate::terminal_ipc::TERMINAL_CLOSE_SOURCE_ABSENT => CloseOutcome::Stale,
+        Err(error)
+            if error.failure_class().is_some_and(|class| {
+                class.reason == crate::terminal_ipc::ProtocolErrorCode::TerminalCloseSourceAbsent
+                    && class.retry_advice() == crate::terminal_ipc::RetryAdvice::None
+            }) =>
+        {
+            CloseOutcome::Stale
+        }
         Err(error) => CloseOutcome::Unreachable(error.to_string()),
     }
 }
@@ -1678,12 +1790,14 @@ fn revalidate_and_close(
     intent: &CloseIntent,
     allow_active: bool,
     authority: &super::shared_views::TerminalCleanupAuthority,
+    last_worker: Option<&crate::workspace_model::views::TerminalRemovalBasis>,
 ) -> CloseOutcome {
     if let Some(source) = &intent.completed_source {
         let run = || -> Result<CloseOutcome, String> {
-            let path =
-                crate::terminal::ipc::daemon_socket_path().map_err(|error| error.to_string())?;
-            let mut client = ControlClient::connect(&path).map_err(|error| error.to_string())?;
+            let mut client = match connect_for_terminal_close() {
+                Ok(client) => client,
+                Err(error) => return Ok(error.outcome()),
+            };
             if client.proof() != &intent.proof || !intent.proof.is_complete() {
                 return Ok(CloseOutcome::Stale);
             }
@@ -1708,7 +1822,9 @@ fn revalidate_and_close(
                     },
                 );
             }
-            if !authority.permits_resolved(&basis) {
+            // Consent to leave processes running never authorizes releasing
+            // a newly hosted worker, even when active Close skips its dialog.
+            if !intent.leave.is_empty() || !authority.permits_resolved(&basis) {
                 return Ok(CloseOutcome::SourceChanged);
             }
             let result = if authority.capture().is_some() || authority.worker().is_some() {
@@ -1728,6 +1844,24 @@ fn revalidate_and_close(
             })
         };
         return run().unwrap_or_else(CloseOutcome::Unreachable);
+    }
+    // A holder loss can leave an ended result in the daemon after this window
+    // dropped its surface. Its last observed worker may release that result
+    // through the canonical capture. It cannot authorize an active close.
+    if intent.probe_only
+        && intent.leave.is_empty()
+        && authority.worker().is_none()
+        && let Some(source) = &intent.saved_source
+        && let Some(worker) = last_worker
+        && let Some(capture) = authority.capture()
+        && let Some(outcome) = close_result_without_status(source, worker, capture)
+    {
+        return match outcome {
+            CloseOutcome::Closed => {
+                CloseOutcome::ClosedWithBasis(authority.receipt(worker.clone()))
+            }
+            outcome => outcome,
+        };
     }
     let mut basis = None;
     let outcome = close_or_prove_gone(
@@ -1758,6 +1892,41 @@ fn revalidate_and_close(
     }
 }
 
+fn close_result_without_status(
+    source: &TerminalSession,
+    worker: &crate::workspace_model::views::TerminalRemovalBasis,
+    capture: &crate::workspace_model::views::CapturedTerminalSource,
+) -> Option<CloseOutcome> {
+    use crate::workspace_model::views::TerminalRemovalBasis;
+    let TerminalRemovalBasis::Worker { owner, .. } = worker else {
+        return None;
+    };
+    let mut client = connect_for_terminal_close().ok()?;
+    if client.proof() != owner || !owner.is_complete() {
+        return None;
+    }
+    let result = client.close_captured_terminal_source(
+        source.clone(),
+        worker.clone(),
+        true,
+        false,
+        Some(capture.clone()),
+    );
+    // Older daemons and workers still running may refuse a release from a
+    // live descriptor. Keep the pane's existing read-only absence check.
+    if result.as_ref().is_err_and(|error| {
+        error.failure_class().is_some_and(|class| {
+            class.reason == crate::terminal_ipc::ProtocolErrorCode::InvalidRequest
+        })
+    }) {
+        return None;
+    }
+    match source_close_outcome(result) {
+        CloseOutcome::Active | CloseOutcome::Stale => None,
+        outcome => Some(outcome),
+    }
+}
+
 /// `close` is the only route that can stop anything, so a card whose connection
 /// was lost never reaches it. Its `Stale` means the daemon doesn't host the saved
 /// identity. That is what a dead terminal looks like, and also what an unknown
@@ -1767,7 +1936,7 @@ fn close_or_prove_gone(
     close: impl FnOnce() -> CloseOutcome,
     prove: impl FnOnce(&TerminalSession, &[UnreadableProcess]) -> Result<(), KeptPane>,
 ) -> CloseOutcome {
-    if !intent.probe_only {
+    if !intent.probe_only && intent.leave.is_empty() {
         match close() {
             CloseOutcome::Stale => {}
             outcome => return outcome,
@@ -1788,25 +1957,23 @@ fn close_hosted_terminal_source(
     allow_active: bool,
     capture: Option<crate::workspace_model::views::CapturedTerminalSource>,
 ) -> CloseOutcome {
-    let run = || -> Result<CloseOutcome, String> {
-        let crate::workspace_model::views::TerminalRemovalBasis::Worker { owner, .. } = basis
-        else {
-            return Ok(CloseOutcome::Stale);
-        };
-        let path = crate::terminal::ipc::daemon_socket_path().map_err(|error| error.to_string())?;
-        let mut client = ControlClient::connect(&path).map_err(|error| error.to_string())?;
-        if client.proof() != owner || !owner.is_complete() {
-            return Ok(CloseOutcome::Stale);
-        }
-        Ok(source_close_outcome(client.close_captured_terminal_source(
-            source.clone(),
-            basis.clone(),
-            false,
-            allow_active,
-            capture,
-        )))
+    let crate::workspace_model::views::TerminalRemovalBasis::Worker { owner, .. } = basis else {
+        return CloseOutcome::Stale;
     };
-    run().unwrap_or_else(CloseOutcome::Unreachable)
+    let mut client = match connect_for_terminal_close() {
+        Ok(client) => client,
+        Err(error) => return error.outcome(),
+    };
+    if client.proof() != owner || !owner.is_complete() {
+        return CloseOutcome::Stale;
+    }
+    source_close_outcome(client.close_captured_terminal_source(
+        source.clone(),
+        basis.clone(),
+        false,
+        allow_active,
+        capture,
+    ))
 }
 
 /// Asks the daemon to close `terminal`, provided the daemon is still the one
@@ -1819,8 +1986,10 @@ pub(super) fn close_hosted_terminal(
     allow_active: bool,
 ) -> CloseOutcome {
     let run = || -> Result<CloseOutcome, String> {
-        let path = crate::terminal::ipc::daemon_socket_path().map_err(|error| error.to_string())?;
-        let mut client = ControlClient::connect(&path).map_err(|error| error.to_string())?;
+        let mut client = match connect_for_terminal_close() {
+            Ok(client) => client,
+            Err(error) => return Ok(error.outcome()),
+        };
         if client.proof() != proof || !proof.is_complete() {
             return Ok(CloseOutcome::Stale);
         }
@@ -1991,11 +2160,13 @@ pub(in crate::app) mod tests {
             ordinal: home.creation_ordinal,
             checkout: None,
         });
+        let pane = Pane::from_card(app.card_state(card).unwrap(), None).unwrap();
         app.workspace_model.views.push(View {
             scope: Scope::Channel(home.channel),
             revision: 7,
-            panes: vec![Pane::from_card(app.card_state(card).unwrap(), None).unwrap()],
+            panes: vec![pane],
             retired: vec![],
+            chat_pane_successions: Vec::new(),
         });
         let durable = Arc::make_mut(&mut app.durable);
         durable.active_channel = Some(home.channel);
@@ -2111,11 +2282,55 @@ pub(in crate::app) mod tests {
     }
 
     #[test]
+    fn confirming_close_after_a_device_version_change_keeps_the_update_guidance() {
+        let failure = close_connection_failure(
+            crate::control::ControlError::UnsupportedVersion { actual: 263 },
+            Some("fixture-device"),
+        );
+        assert!(matches!(failure.outcome(), CloseOutcome::Kept(kept)
+            if kept.reason.contains("stop its cagents daemon")));
+    }
+
+    #[test]
+    fn close_anyway_can_only_recheck_absence() {
+        let (app, card) = retry_close_fixture();
+        let mut intent = routing_intent(false, Some(terminal_source(&app, card)));
+        intent
+            .leave
+            .push(UnreadableProcess::fixture(42, 100, "ssh-agent"));
+        assert!(matches!(
+            close_or_prove_gone(
+                &intent,
+                || panic!("Close anyway cannot act on a newly hosted terminal"),
+                |_, leave| {
+                    assert_eq!(leave, &intent.leave);
+                    Ok(())
+                }
+            ),
+            CloseOutcome::NotHosted
+        ));
+    }
+
+    #[test]
+    fn retry_of_a_cached_shared_terminal_waits_for_the_registry() {
+        let (mut app, card) = retry_close_fixture();
+        app.retire_ended_terminal(card, 0, None, false);
+        app.cards.insert(card, CardRuntime::Completed);
+        let terminal = terminal_source(&app, card);
+        app.shared_views.attached.insert(card);
+        app.workspace_model.identity = crate::workspace_model::NO_REGISTRY;
+        drop(app.update(Message::RetryCard(card)));
+        assert_eq!(terminal_source(&app, card), terminal);
+        assert!(!app.terminal_start_in_flight(card));
+        assert!(matches!(app.cards.get(&card), Some(CardRuntime::Completed)));
+    }
+
+    #[test]
     fn source_refusal_is_definitive_but_unknown_cleanup_remains_uncertain() {
         use crate::control::ControlError;
         let refusal = |retryable| ControlError::Remote {
-            code: crate::terminal_ipc::ProtocolErrorCode::InvalidRequest,
-            message: crate::terminal_ipc::TERMINAL_CLOSE_SOURCE_CONFLICT.into(),
+            code: crate::terminal_ipc::ProtocolErrorCode::TerminalCloseSourceConflict,
+            message: "The source changed before Close".into(),
             retryable,
         };
         assert!(matches!(
@@ -2132,8 +2347,8 @@ pub(in crate::app) mod tests {
         ));
         assert!(matches!(
             source_close_outcome(Err(ControlError::Remote {
-                code: crate::terminal_ipc::ProtocolErrorCode::TerminalNotFound,
-                message: crate::terminal_ipc::TERMINAL_CLOSE_SOURCE_ABSENT.into(),
+                code: crate::terminal_ipc::ProtocolErrorCode::TerminalCloseSourceAbsent,
+                message: "The source disappeared".into(),
                 retryable: false,
             })),
             CloseOutcome::Stale
@@ -2736,8 +2951,25 @@ pub(in crate::app) mod tests {
             );
             assert!(!app.terminal_close_dialog_visible(), "replaced={replaced}");
 
+            let while_blocked = crate::app::terminal_output_tests::projections();
+            drop(app.update(Message::ChatUi(chat_ui::Action::Tick)));
+            assert_eq!(
+                crate::app::terminal_output_tests::projections(),
+                while_blocked
+            );
+
             app.resume_ui.open = false;
-            drop(app.settle_close_queue());
+            let before = crate::app::terminal_output_tests::projections();
+            let message = if replaced {
+                Message::Viewport {
+                    generation: app.workspace_view_generation,
+                    event: WorkspaceViewportEvent::Resized(900.0),
+                }
+            } else {
+                Message::ChatUi(chat_ui::Action::Tick)
+            };
+            drop(app.update(message));
+            assert_eq!(crate::app::terminal_output_tests::projections(), before + 1);
             assert!(
                 !app.workspace.is_hidden(card),
                 "replaced={replaced}: it is back"
@@ -3394,6 +3626,66 @@ pub(in crate::app) mod tests {
         assert_eq!(replacement.launch, source.launch);
         assert!(app.terminal_start_in_flight(card));
         assert!(matches!(app.cards.get(&card), Some(CardRuntime::Loading)));
+    }
+
+    #[test]
+    fn a_completed_terminal_proven_gone_is_excluded_from_recently_closed() {
+        use crate::workspace_model::views::TerminalRemovalBasis;
+
+        let (mut app, card) = retry_close_fixture();
+        let owner = terminal_source(&app, card).continuity.live_proof().unwrap();
+        app.retire_ended_terminal(card, 0, None, false);
+        app.cards.insert(card, CardRuntime::Completed);
+        let session = terminal_source(&app, card);
+        drop(app.update(Message::CloseCard(card)));
+        drop(app.update(Message::CompletedTerminalClosed {
+            card,
+            session,
+            result: Ok(CompletedCloseOutcome::NotHostedWithBasis(
+                super::super::shared_views::TerminalCleanupAuthority::Local.receipt(
+                    TerminalRemovalBasis::Absent {
+                        owner,
+                        latest_worker: None,
+                        history_epoch: 0,
+                    },
+                ),
+            )),
+        }));
+        assert!(app.proven_gone_cards.contains(&card));
+    }
+
+    #[test]
+    fn a_completed_terminal_offers_to_close_beside_unreadable_processes() {
+        let (mut app, card) = retry_close_fixture();
+        let proof = terminal_source(&app, card).continuity.live_proof().unwrap();
+        app.retire_ended_terminal(card, 0, None, false);
+        app.cards.insert(card, CardRuntime::Completed);
+        let source = terminal_source(&app, card);
+        let process = UnreadableProcess::fixture(42, 100, "ssh-agent");
+        drop(app.update(Message::CloseCard(card)));
+        drop(app.update(Message::CompletedTerminalClosed {
+            card,
+            session: source.clone(),
+            result: Ok(CompletedCloseOutcome::Kept {
+                proof,
+                kept: KeptPane {
+                    reason: "One process could not be read".into(),
+                    unreadable: vec![process.clone()],
+                },
+            }),
+        }));
+        let intent = app.terminal_close.as_ref().unwrap();
+        assert!(app.terminal_close_dialog_visible());
+        assert!(intent.offers_leaving());
+        assert!(!intent.active);
+        assert!(app.card_state(card).unwrap().existence.is_open());
+
+        drop(app.update(Message::ConfirmTerminalClose));
+        let intent = app.terminal_close.as_ref().unwrap();
+        assert!(intent.pending);
+        assert_eq!(intent.completed_source.as_ref(), Some(&source));
+        assert_eq!(intent.leave, [process]);
+        assert!(!intent.active);
     }
 
     #[test]

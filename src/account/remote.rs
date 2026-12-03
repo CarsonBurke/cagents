@@ -1,5 +1,4 @@
-//! Host-owned account lifecycle operations. Wire responses contain metadata
-//! and official CLI launch recipes, never credential material.
+//! Account lifecycle requests, replies and the reservation contract.
 use super::AccountId;
 use crate::agent::Provider;
 use serde::{Deserialize, Serialize};
@@ -27,108 +26,38 @@ pub enum Operation {
         id: AccountId,
     },
     /// Lists an unregistered managed home again under its original key, once
-    /// its provider confirms the login. See [`restore_reserved`].
+    /// its provider confirms the login.
     Restore {
         provider: Provider,
         key: uuid::Uuid,
     },
+    RemovalPlan {
+        id: AccountId,
+    },
+    Archive {
+        id: AccountId,
+        move_to: Option<AccountId>,
+    },
+}
+
+#[derive(Debug, Serialize, Deserialize)]
+pub struct RemovalPlan {
+    pub conversations: usize,
+}
+
+#[derive(Debug, Serialize, Deserialize)]
+pub struct Archived {
+    pub revision: u64,
+    pub moved: usize,
 }
 
 #[cfg(feature = "host")]
-pub(crate) fn affected_account(
-    operation: &Operation,
-) -> Result<Option<super::Account>, LifecycleError> {
-    use super::{
-        Account,
-        home::Homes,
-        registry::{LIST_PATIENCE, Store, patiently},
-    };
-    let homes = Homes::installation().ok_or("Remote account storage is unavailable")?;
-    let store = Store::installation().ok_or("Remote account registry is unavailable")?;
-    let registry = patiently(LIST_PATIENCE, || store.try_load())?;
-    match operation {
-        Operation::Register { provider, key } | Operation::Abandon { provider, key } => {
-            let pending = registry
-                .pending()
-                .iter()
-                .any(|pending| pending.provider == *provider && pending.key == *key);
-            let already_registered = matches!(operation, Operation::Register { .. })
-                && registry.find(*key).is_some_and(|registered| {
-                    registered.provider == *provider && registered.linked_home.is_none()
-                });
-            if already_registered {
-                return Ok(None);
-            }
-            if !pending {
-                return Err("The pending sign-in changed on the device".into());
-            }
-            Ok(Some(Account::managed(
-                *provider,
-                *key,
-                homes.path(*provider, *key),
-            )))
-        }
-        Operation::Link {
-            provider,
-            key,
-            path,
-        } => {
-            let chosen =
-                super::expand_linked_home(path.trim(), std::env::var_os("HOME").as_deref())?;
-            // Keep the user's ORIGINAL operand. Home capture resolves and pins
-            // it while retaining this spelling for every later revalidation.
-            Ok(Some(Account::linked(*provider, *key, chosen)))
-        }
-        // Only the home being restored is reserved. Its duplicate check reads
-        // the system login the way the accounts view does, without making
-        // every open terminal on the system home refuse the restoration.
-        Operation::Restore { provider, key } => {
-            if registry.contains_managed_home(&homes, *provider, *key) {
-                return Ok(None);
-            }
-            if !homes.is_unregistered(&registry, *provider, *key) {
-                return Err(NO_HOME.into());
-            }
-            Ok(Some(Account::managed(
-                *provider,
-                *key,
-                homes.path(*provider, *key),
-            )))
-        }
-        Operation::Create { provider, .. } => Ok(Some(Account::system(*provider))),
-        Operation::Remove { id } => registry
-            .accounts(Some(&homes))
-            .into_iter()
-            .find(|account| account.id() == *id)
-            .map(Some)
-            .ok_or("The device account was removed".into()),
-    }
-}
+mod removal;
+#[cfg(feature = "host")]
+pub use removal::{archive, archive_accounts, removal_plan};
 
 #[cfg(feature = "host")]
-pub fn affected_accounts(operation: &Operation) -> Result<Vec<super::Account>, LifecycleError> {
-    let provider = match operation {
-        Operation::Create { provider, .. }
-        | Operation::Link { provider, .. }
-        | Operation::Register { provider, .. }
-        | Operation::Abandon { provider, .. }
-        | Operation::Restore { provider, .. } => Some(provider),
-        _ => None,
-    };
-    if provider.is_some_and(|provider| !super::Account::PROVIDERS.contains(provider)) {
-        return Err("Omp manages its own logins".into());
-    }
-    let mut accounts: Vec<_> = affected_account(operation)?.into_iter().collect();
-    // Register reads the pending home and probes System for duplicate login
-    // identity. Reserve both before either probe; an idempotent completed
-    // registration has no probe and therefore needs no System reservation.
-    if let Operation::Register { provider, .. } = operation
-        && !accounts.is_empty()
-    {
-        accounts.push(super::Account::system(*provider));
-    }
-    Ok(accounts)
-}
+pub mod transactions;
 
 #[cfg(any(feature = "ui", feature = "host"))]
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -192,23 +121,7 @@ impl ListHeld {
     pub fn of(error: &std::io::Error) -> Option<Self> {
         error.get_ref()?.downcast_ref().copied()
     }
-
-    /// The refusal a daemon's reply carries, if it is this one: retryable,
-    /// in this refusal's own words.
-    pub(crate) fn recognize(message: &str, retryable: bool) -> Option<Self> {
-        [Self::Registry, Self::Lifecycle]
-            .into_iter()
-            .find(|held| retryable && message == held.to_string())
-    }
 }
-
-#[cfg(feature = "host")]
-const NO_HOME: &str = "This account's files are no longer on this device";
-/// A home the sign-in left behind - it duplicated a listed account, or was
-/// cancelled - is not an account the list lost.
-#[cfg(feature = "host")]
-pub const RELEASED: &str =
-    "This home is from a sign-in that was not kept, so it is not restored. Its files were kept.";
 
 /// The reply to [`Operation::Restore`].
 #[cfg(any(feature = "ui", feature = "host"))]
@@ -256,6 +169,12 @@ pub trait Reservation {
     /// Makes `attempt` again while another process holds the account list,
     /// for as long as the daemon is patient.
     fn patiently<T>(&self, attempt: impl FnMut() -> std::io::Result<T>) -> std::io::Result<T>;
+    /// Saves the pending sign-out and advances the reservation's registry basis.
+    fn record_sign_out_pending(
+        &self,
+        store: &super::registry::Store,
+        key: uuid::Uuid,
+    ) -> Result<(), LifecycleError>;
     /// Runs `effect` once the reservation is verified, as one patient attempt.
     fn commit<T>(&self, effect: impl FnMut() -> std::io::Result<T>) -> Result<T, LifecycleError>;
 }
@@ -298,483 +217,6 @@ impl From<&str> for LifecycleError {
     fn from(message: &str) -> Self {
         Self::Failed(message.into())
     }
-}
-
-/// The opaque host reservation remains borrowed throughout provider I/O.
-#[cfg(feature = "host")]
-pub fn execute_reserved(
-    operation: Operation,
-    reservation: &impl Reservation,
-) -> Result<serde_json::Value, LifecycleError> {
-    use super::{home::Homes, registry::Store};
-    let homes = Homes::installation()
-        .ok_or_else(|| LifecycleError::Failed("The device has no account data directory".into()))?;
-    let store = Store::installation()
-        .ok_or_else(|| LifecycleError::Failed("The device has no account registry".into()))?;
-    execute_at(operation, reservation, homes, store)
-}
-
-/// Only creation can be refused as busy: it alone waits for the control
-/// gate's writer. Any operation can find the account list held by another
-/// process for longer than it waits; every other failure is in its own words.
-#[cfg(feature = "host")]
-pub fn execute_at(
-    operation: Operation,
-    reservation: &impl Reservation,
-    homes: super::home::Homes,
-    store: super::registry::Store,
-) -> Result<serde_json::Value, LifecycleError> {
-    match operation {
-        Operation::Create {
-            provider,
-            copy_codex_config,
-        } => create(provider, copy_codex_config, reservation, &homes, &store),
-        operation => change(operation, reservation, homes, store),
-    }
-}
-
-#[cfg(feature = "host")]
-fn create(
-    provider: Provider,
-    copy_codex_config: bool,
-    reservation: &impl Reservation,
-    homes: &super::home::Homes,
-    store: &super::registry::Store,
-) -> Result<serde_json::Value, LifecycleError> {
-    use super::{Account, home::CodexConfig, home::EnrollmentRefused, probe};
-    use LifecycleError::Failed;
-    let now = crate::chat::now_ms().unwrap_or_default();
-    let runtime = tokio::runtime::Builder::new_current_thread()
-        .enable_all()
-        .build()
-        .map_err(|error| Failed(error.to_string()))?;
-    reservation.verify()?;
-    if !Account::PROVIDERS.contains(&provider) {
-        return Err(Failed("Omp manages its own logins".into()));
-    }
-    let search = runtime.block_on(probe::search_path());
-    let program = probe::find_executable(provider.executable(), search.as_deref())
-        .ok_or_else(|| Failed("The provider CLI is not installed on this device".into()))?;
-    let system = Account::system(provider).resolved_home();
-    let (key, home) = reservation
-        .create_pending_home(
-            store,
-            homes,
-            provider,
-            now,
-            system.as_deref(),
-            if copy_codex_config {
-                CodexConfig::Copy
-            } else {
-                CodexConfig::Shared
-            },
-        )
-        .map_err(|error| match EnrollmentRefused::of(&error) {
-            Some(EnrollmentRefused::Busy) => LifecycleError::Busy,
-            _ => LifecycleError::from(error),
-        })?;
-    let account = Account::managed(provider, key, home.clone());
-    let recipe = login_recipe_with_path(&account, program, search.as_deref()).map_err(|error| {
-        Failed(format!(
-            "{error}; the new account home and pending registration were retained at {}. Retry sign-in after fixing the launch configuration.",
-            home.display()
-        ))
-    })?;
-    serde_json::to_value(Created { key, home, recipe }).map_err(|error| Failed(error.to_string()))
-}
-
-#[cfg(feature = "host")]
-fn change(
-    operation: Operation,
-    reservation: &impl Reservation,
-    homes: super::home::Homes,
-    store: super::registry::Store,
-) -> Result<serde_json::Value, LifecycleError> {
-    use super::{
-        Account, UsageStatus,
-        probe::{self, Outcome},
-        registry::Registered,
-    };
-    let now = crate::chat::now_ms().unwrap_or_default();
-    let runtime = tokio::runtime::Builder::new_current_thread()
-        .enable_all()
-        .build()?;
-    reservation.verify()?;
-    match operation {
-        Operation::Create { .. } => unreachable!("execute_at creates accounts itself"),
-        Operation::Link {
-            provider,
-            key,
-            path,
-        } => {
-            if !Account::PROVIDERS.contains(&provider) {
-                return Err("Omp manages its own logins".into());
-            }
-            let chosen =
-                super::expand_linked_home(path.trim(), std::env::var_os("HOME").as_deref())?;
-            let path = reservation.link_home(provider, key, &chosen)?;
-            crate::secure_file::validate_owned_directory(&path)
-                .map_err(|error| LifecycleError::Failed(error.to_string()))?;
-            let system = Account::system(provider).resolved_home();
-            let (registry, result) = reservation.commit(|| {
-                let _lifecycle = homes.try_lifecycle_lock()?;
-                store.try_update_reserved(reservation, |registry| {
-                    registry.link(
-                        provider,
-                        key,
-                        path.clone(),
-                        system.as_deref(),
-                        Some(&homes),
-                        now,
-                    )
-                })
-            })?;
-            let key = result?;
-            serde_json::to_value((registry, key))
-                .map_err(|error| LifecycleError::Failed(error.to_string()))
-        }
-        Operation::Register { provider, key } => {
-            let registry = reservation.patiently(|| store.try_load())?;
-            // A transport interruption can lose a successful reply. Retrying
-            // the same pending key must not delete or replace that login.
-            if registry.find(key).is_some_and(|registered| {
-                registered.provider == provider && registered.linked_home.is_none()
-            }) {
-                return serde_json::to_value(Settled::Registered {
-                    registry,
-                    identity: None,
-                    snapshot: None,
-                })
-                .map_err(|error| LifecycleError::Failed(error.to_string()));
-            }
-            if !registry
-                .pending()
-                .iter()
-                .any(|pending| pending.provider == provider && pending.key == key)
-            {
-                return Err("This sign-in is no longer pending on the device".into());
-            }
-            let account = Account::managed(provider, key, homes.path(provider, key));
-            let (identity, snapshot) =
-                match runtime.block_on(probe::run(account.clone(), None, true)) {
-                    Outcome::Answered {
-                        identity, snapshot, ..
-                    } => (identity, snapshot),
-                    Outcome::Failed(error) => return Err(error.into()),
-                    Outcome::Busy => {
-                        return Err(
-                            "The provider is already verifying another account; try again".into(),
-                        );
-                    }
-                };
-            if identity.is_some() && snapshot.status == UsageStatus::NeedsLogin {
-                return Err("The provider needs this account to sign in again".into());
-            }
-            if !probe::confirms_login(identity.as_ref(), snapshot.status) {
-                let (registry, ()) = reservation
-                    .commit(|| release_pending(reservation, &homes, &store, provider, key))?;
-                return serde_json::to_value(Settled::Abandoned(Some(registry)))
-                    .map_err(|error| LifecycleError::Failed(error.to_string()));
-            }
-            // The pending-home probe may have taken a long time. The live
-            // token fences daemon ingress, but an external rename/replacement
-            // must not redirect this second provider read to a different home.
-            reservation.verify()?;
-            let system_identity = match runtime.block_on(probe::login(
-                Account::system(provider),
-                super::cache::Cache::installation(),
-            )) {
-                Outcome::Answered {
-                    identity: Some(identity),
-                    ..
-                } => vec![(provider, identity)],
-                _ => Vec::new(),
-            };
-            let managed = Registered {
-                key,
-                provider,
-                linked_home: None,
-                label: None,
-                email: identity
-                    .as_ref()
-                    .and_then(|identity| identity.email.clone()),
-                organization: identity
-                    .as_ref()
-                    .and_then(|identity| identity.organization.clone()),
-                added_at: now,
-            };
-            let (registry, registered) = reservation.commit(|| {
-                store.try_register_pending_reserved(
-                    reservation,
-                    &homes,
-                    managed.clone(),
-                    &system_identity,
-                )
-            })?;
-            let settled = match registered {
-                Ok(()) => Settled::Registered {
-                    registry,
-                    identity,
-                    snapshot: Some(snapshot),
-                },
-                Err(existing) => {
-                    let (registry, ()) = reservation
-                        .commit(|| release_pending(reservation, &homes, &store, provider, key))?;
-                    Settled::Duplicate {
-                        existing,
-                        registry: Some(registry),
-                    }
-                }
-            };
-            serde_json::to_value(settled).map_err(|error| LifecycleError::Failed(error.to_string()))
-        }
-        Operation::Abandon { provider, key } => {
-            let registry = reservation.patiently(|| store.try_load())?;
-            if !registry
-                .pending()
-                .iter()
-                .any(|pending| pending.provider == provider && pending.key == key)
-            {
-                return Err("This pending sign-in changed on the device".into());
-            }
-            let (registry, ()) = reservation
-                .commit(|| release_pending(reservation, &homes, &store, provider, key))?;
-            serde_json::to_value(Settled::Abandoned(Some(registry)))
-                .map_err(|error| LifecycleError::Failed(error.to_string()))
-        }
-        Operation::Restore { provider, key } => {
-            let restored = restore_reserved(&runtime, reservation, &homes, &store, provider, key)
-                .map_err(|failure| failure.error)?;
-            serde_json::to_value(restored)
-                .map_err(|error| LifecycleError::Failed(error.to_string()))
-        }
-        Operation::Remove { id } => {
-            let registry = reservation.patiently(|| store.try_load())?;
-            let account = registry
-                .accounts(Some(&homes))
-                .into_iter()
-                .find(|account| account.id() == id)
-                .ok_or("The account was already removed from this device")?;
-            let key = account
-                .registry_key()
-                .ok_or("System accounts cannot be removed")?;
-            let (registry, error) = if account.is_linked() {
-                let (registry, removed) = reservation.commit(|| {
-                    store.try_update_reserved(reservation, |registry| registry.unregister(key))
-                })?;
-                removed.ok_or(
-                    "The linked account registration changed before it could be forgotten",
-                )?;
-                (registry, None::<String>)
-            } else {
-                return Err("File deletion is not available in this build. Your account and its files were kept.".into());
-            };
-            serde_json::to_value((registry, error))
-                .map_err(|error| LifecycleError::Failed(error.to_string()))
-        }
-    }
-}
-
-// The host's tests run a hook just before the release saves the list.
-#[cfg(all(any(test, feature = "test-support"), feature = "host"))]
-thread_local! {
-    #[doc(hidden)]
-    pub static BEFORE_RELEASE_UPDATE: std::cell::RefCell<Option<Box<dyn FnOnce()>>> =
-        const { std::cell::RefCell::new(None) };
-}
-
-/// Validate and save the release under the registry lock before leaving a
-/// permanent marker: a failed save must not mark a later registered account.
-#[cfg(feature = "host")]
-fn release_pending(
-    reservation: &impl Reservation,
-    homes: &super::home::Homes,
-    store: &super::registry::Store,
-    provider: Provider,
-    key: uuid::Uuid,
-) -> std::io::Result<(super::registry::Registry, ())> {
-    #[cfg(any(test, feature = "test-support"))]
-    BEFORE_RELEASE_UPDATE.with(|hook| {
-        let hook = hook.borrow_mut().take();
-        if let Some(hook) = hook {
-            hook();
-        }
-    });
-    store.try_update_reserved_then(
-        reservation,
-        |registry| registry.release(key, homes),
-        |registry| {
-            if registry.is_released(key)
-                && let Err(error) = homes.mark_released(provider, key)
-            {
-                tracing::warn!(%error, ?provider, %key, "Could not mark a released sign-in's home");
-            }
-        },
-    )
-}
-
-/// Why a home was not restored.
-#[cfg(feature = "host")]
-#[derive(Debug)]
-pub struct RestoreFailure {
-    pub error: LifecycleError,
-    /// The home was examined and stays as it is: asking again would get the
-    /// same answer. Otherwise something was busy or did not answer.
-    pub settled: bool,
-}
-
-#[cfg(feature = "host")]
-impl RestoreFailure {
-    fn settled(message: impl Into<String>) -> Self {
-        Self {
-            error: LifecycleError::Failed(message.into()),
-            settled: true,
-        }
-    }
-}
-
-#[cfg(feature = "host")]
-impl<T: Into<LifecycleError>> From<T> for RestoreFailure {
-    fn from(error: T) -> Self {
-        Self {
-            error: error.into(),
-            settled: false,
-        }
-    }
-}
-
-/// Restores one of this installation's unregistered homes under the
-/// daemon's reservation on it. Used by the daemon's startup sweep.
-#[cfg(feature = "host")]
-pub fn restore_installation_home(
-    reservation: &impl Reservation,
-    provider: Provider,
-    key: uuid::Uuid,
-) -> Result<RestoredHome, RestoreFailure> {
-    use super::{home::Homes, registry::Store};
-    let homes = Homes::installation().ok_or("The device has no account data directory")?;
-    let store = Store::installation().ok_or("The device has no account registry")?;
-    let runtime = tokio::runtime::Builder::new_current_thread()
-        .enable_all()
-        .build()
-        .map_err(|error| error.to_string())?;
-    reservation.verify()?;
-    restore_reserved(&runtime, reservation, &homes, &store, provider, key)
-}
-
-/// Restores one managed home the registry lost, keeping its original key.
-///
-/// The home must be this user's own real directory in this installation's
-/// managed namespace, named by its key, and the provider's status probe -
-/// the same one that confirms a new sign-in - must confirm a login in it.
-/// A home with no confirmed login is left exactly as it is: it may be a
-/// sign-in that never finished. A login the system account or another
-/// active account already uses is recorded archived, not listed twice.
-#[cfg(feature = "host")]
-fn restore_reserved(
-    runtime: &tokio::runtime::Runtime,
-    reservation: &impl Reservation,
-    homes: &super::home::Homes,
-    store: &super::registry::Store,
-    provider: Provider,
-    key: uuid::Uuid,
-) -> Result<RestoredHome, RestoreFailure> {
-    use super::{
-        Account, UsageStatus,
-        cache::Cache,
-        probe::{self, Outcome},
-        registry::{Registered, RestoreProbe, Restored},
-    };
-    if !Account::PROVIDERS.contains(&provider) {
-        return Err(RestoreFailure::settled("Omp manages its own logins"));
-    }
-    let registry = reservation.patiently(|| store.try_load())?;
-    if registry.is_newer() {
-        return Err(RestoreFailure::settled(
-            "The account list was saved by a newer cagents, so this version leaves it unchanged",
-        ));
-    }
-    if registry.contains_managed_home(homes, provider, key) {
-        return Ok(RestoredHome {
-            registry,
-            restored: Restored::AlreadyRegistered,
-        });
-    }
-    if !homes.is_unregistered(&registry, provider, key) {
-        return Err(RestoreFailure::settled(NO_HOME));
-    }
-    if homes.is_released(provider, key) || registry.is_released(key) {
-        return Err(RestoreFailure::settled(RELEASED));
-    }
-    let cli = probe::cli_name(provider);
-    let account = Account::managed(provider, key, homes.path(provider, key));
-    let outcome = {
-        let _probe = RestoreProbe::begin(provider, key).ok_or_else(|| {
-            RestoreFailure::from("This account is already being restored; try again in a moment")
-        })?;
-        runtime.block_on(probe::run(account, Cache::installation(), true))
-    };
-    let (identity, snapshot) = match outcome {
-        Outcome::Answered {
-            identity, snapshot, ..
-        } => (identity, snapshot),
-        Outcome::Failed(error) => {
-            return Err(format!("{cli} could not confirm this account's sign-in: {error}").into());
-        }
-        Outcome::Busy => {
-            return Err(
-                format!("{cli} is already checking this account; try again in a moment").into(),
-            );
-        }
-    };
-    if snapshot.status == UsageStatus::NeedsLogin
-        || !probe::confirms_login(identity.as_ref(), snapshot.status)
-    {
-        return Err(RestoreFailure::settled(format!(
-            "{cli} reports no sign-in for this account, so it was not restored. Its files were kept."
-        )));
-    }
-    reservation.verify()?;
-    let system = match runtime.block_on(probe::login(
-        Account::system(provider),
-        Cache::installation(),
-    )) {
-        Outcome::Answered {
-            identity: Some(identity),
-            ..
-        } => vec![(provider, identity)],
-        Outcome::Answered { identity: None, .. } => Vec::new(),
-        // Without the system login, a duplicate of it would be listed twice.
-        Outcome::Failed(_) | Outcome::Busy => {
-            return Err(format!(
-                "{cli} could not report the system account's login to compare with; try again"
-            )
-            .into());
-        }
-    };
-    let added_at = std::fs::metadata(homes.path(provider, key))
-        .and_then(|metadata| metadata.created())
-        .ok()
-        .and_then(|created| created.duration_since(std::time::UNIX_EPOCH).ok())
-        .and_then(|since| u64::try_from(since.as_millis()).ok())
-        .or_else(crate::chat::now_ms)
-        .unwrap_or_default();
-    let managed = Registered {
-        key,
-        provider,
-        linked_home: None,
-        label: None,
-        email: identity
-            .as_ref()
-            .and_then(|identity| identity.email.clone()),
-        organization: identity
-            .as_ref()
-            .and_then(|identity| identity.organization.clone()),
-        added_at,
-    };
-    let (registry, restored) = reservation
-        .commit(|| store.try_restore_reserved(reservation, homes, managed.clone(), &system))?;
-    Ok(RestoredHome { registry, restored })
 }
 
 #[cfg(feature = "host")]

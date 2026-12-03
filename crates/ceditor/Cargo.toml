@@ -1,6 +1,6 @@
 [package]
 name = "ceditor"
-version = "0.2.4"
+version = "0.2.7"
 edition = "2024"
 rust-version = "1.93"
 license = "MIT"
@@ -14,7 +14,9 @@ default = []
 development = ["cagents/development"]
 
 [dependencies]
+cagents-source-control = { path = "../cagents-source-control", features = ["ui"] }
 cagents = { path = "../..", default-features = false, features = ["ui"] }
+cagents-window-store = { path = "../cagents-window-store", features = ["ui"] }
 cagents-ui-kit = { path = "../cagents-ui-kit" }
 clap = { version = "4.5", features = ["derive"] }
 directories = "6.0"
@@ -26,6 +28,10 @@ tokio = { version = "1.47", features = ["rt-multi-thread"] }
 tracing-subscriber = { version = "0.3", features = ["env-filter", "fmt"] }
 
 tempfile = "3.21"
+
+[dev-dependencies]
+cagents-ui-kit = { path = "../cagents-ui-kit", features = ["test-support"] }
+cagents = { path = "../..", default-features = false, features = ["ui", "test-support"] }
 
 # Keep the standalone editor's Linux backends aligned with the ADE shell.
 [target.'cfg(target_os = "linux")'.dependencies]

@@ -293,7 +293,9 @@ impl SctkPopup {
         self.update_viewport(w, h);
         // update positioner
         self.data.positioner.set_size(w as i32, h as i32);
-        self.popup.reposition(&self.data.positioner, token);
+        if crate::platform_specific::wayland::popups_reposition() {
+            self.popup.reposition(&self.data.positioner, token);
+        }
     }
 
     pub(crate) fn update_viewport(&mut self, w: u32, h: u32) {
@@ -1378,7 +1380,9 @@ impl SctkState {
                         positioner.set_gravity(settings.positioner.gravity);
                         positioner
                             .set_offset(settings.positioner.offset.0, settings.positioner.offset.1);
-                        if settings.positioner.reactive {
+                        if settings.positioner.reactive
+                            && crate::platform_specific::wayland::popups_reposition()
+                        {
                             positioner.set_reactive();
                         }
                         positioner.set_size(size.0 as i32, size.1 as i32);
@@ -1440,14 +1444,14 @@ impl SctkState {
                                         TimeoutAction::Drop
                                     }
                                 } else {
-                                    let grab = popup.grab;
+                                    let routes_keys = popup.grab || popup.takes_keyboard;
                                     match state.get_popup(popup) {
                                         Ok((id, parent_id, toplevel_id, surface, common)) => {
                                             let wl_surface = surface.wl_surface().clone();
                                             receive_frame(&mut state.frame_status, &wl_surface);
                                             send_event(&state.events_sender, &state.proxy,
                                                 SctkEvent::PopupEvent {
-                                                    variant: crate::platform_specific::wayland::sctk_event::PopupEventVariant::Created(queue_handle.clone(), surface, id, common, state.connection.display(), grab),
+                                                    variant: crate::platform_specific::wayland::sctk_event::PopupEventVariant::Created(queue_handle.clone(), surface, id, common, state.connection.display(), routes_keys),
                                                     toplevel_id, parent_id, id: wl_surface });
                                         }
                                         Err(err) => {
@@ -1460,13 +1464,13 @@ impl SctkState {
                         }
                     } else {
                         self.pending_popup = None;
-                        let grab = settings.grab;
+                        let routes_keys = settings.grab || settings.takes_keyboard;
                         match self.get_popup(settings) {
                             Ok((id, parent_id, toplevel_id, surface, common)) => {
                                 let wl_surface = surface.wl_surface().clone();
                                 send_event(&self.events_sender, &self.proxy,
                                     SctkEvent::PopupEvent {
-                                        variant: crate::platform_specific::wayland::sctk_event::PopupEventVariant::Created(self.queue_handle.clone(), surface, id, common, self.connection.display(), grab),
+                                        variant: crate::platform_specific::wayland::sctk_event::PopupEventVariant::Created(self.queue_handle.clone(), surface, id, common, self.connection.display(), routes_keys),
                                         toplevel_id, parent_id, id: wl_surface });
                             }
                             Err(err) => {
@@ -1570,8 +1574,29 @@ impl SctkState {
                         );
                     }
                 }
+                platform_specific::wayland::popup::Action::TakeKeyboard { id } => {
+                    if let Some(sctk_popup) = self.popups.iter().find(|s| s.data.id == id) {
+                        _ = send_event(
+                            &self.events_sender,
+                            &self.proxy,
+                            SctkEvent::PopupEvent {
+                                variant: crate::sctk_event::PopupEventVariant::TakesKeyboard,
+                                toplevel_id: sctk_popup.data.toplevel.clone(),
+                                parent_id: sctk_popup.data.parent.wl_surface().clone(),
+                                id: sctk_popup.popup.wl_surface().clone(),
+                            },
+                        );
+                    }
+                }
                 platform_specific::wayland::popup::Action::Reposition { id, positioner } => {
-                    if let Some(sctk_popup) = self.popups.iter_mut().find(|s| s.data.id == id) {
+                    // Before xdg_wm_base 3 a shown popup can't be moved, and
+                    // its positioner takes no reactive flag.
+                    if let Some(sctk_popup) = self
+                        .popups
+                        .iter_mut()
+                        .find(|s| s.data.id == id)
+                        .filter(|_| crate::platform_specific::wayland::popups_reposition())
+                    {
                         sctk_popup.data.positioner.set_anchor(positioner.anchor);
                         sctk_popup.data.positioner.set_anchor_rect(
                             positioner.anchor_rect.x,
@@ -1607,10 +1632,12 @@ impl SctkState {
                         sctk_popup.update_viewport(w, h);
                         // update positioner
                         sctk_popup.data.positioner.set_size(w as i32, h as i32);
-                        sctk_popup.popup.reposition(
-                            &sctk_popup.data.positioner,
-                            TOKEN_CTR.fetch_add(1, std::sync::atomic::Ordering::Relaxed),
-                        );
+                        if crate::platform_specific::wayland::popups_reposition() {
+                            sctk_popup.popup.reposition(
+                                &sctk_popup.data.positioner,
+                                TOKEN_CTR.fetch_add(1, std::sync::atomic::Ordering::Relaxed),
+                            );
+                        }
                         let surface = sctk_popup.popup.wl_surface().clone();
                         _ = send_event(
                             &self.events_sender,

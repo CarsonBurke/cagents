@@ -21,6 +21,11 @@ pub struct SctkPopupSettings {
     pub parent_size: Option<(u32, u32)>,
     /// whether a grab should be requested for the popup after creation
     pub grab: bool,
+    /// whether the popup takes the keys its toplevel receives while it is
+    /// open, as a grabbing popup does, without asking the compositor for a
+    /// grab: the toplevel keeps the keyboard focus, and the shell hands the
+    /// popup its keys
+    pub takes_keyboard: bool,
     /// whether a popup should close when its child popups close
     pub close_with_children: bool,
     /// input zone
@@ -129,6 +134,14 @@ pub enum Action {
         /// positioner of the popup
         positioner: SctkPositioner,
     },
+    /// from now on, give the popup the keys its toplevel receives, as
+    /// `SctkPopupSettings::takes_keyboard` does from its creation: for a
+    /// popup whose toplevel holds the keyboard focus its content needs
+    /// until the popup has opened and taken that focus over
+    TakeKeyboard {
+        /// id of the popup
+        id: Id,
+    },
 }
 
 impl fmt::Debug for Action {
@@ -150,6 +163,9 @@ impl fmt::Debug for Action {
                 "Action::Reposition {{ id: {:?}, positioner: {:?} }}",
                 id, positioner
             ),
+            Action::TakeKeyboard { id } => {
+                write!(f, "Action::TakeKeyboard {{ id: {:?} }}", id)
+            }
         }
     }
 }

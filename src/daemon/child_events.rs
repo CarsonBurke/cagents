@@ -26,13 +26,13 @@ use std::{
 };
 
 #[cfg(target_os = "linux")]
-pub(crate) struct ChildEvents {
+pub struct ChildEvents {
     fd: File,
     previous: libc::sigset_t,
 }
 
 #[cfg(target_os = "macos")]
-pub(crate) struct ChildEvents {
+pub struct ChildEvents {
     /// A kqueue holding only the `SIGCHLD` filter.
     queue: OwnedFd,
 }
@@ -42,7 +42,7 @@ impl ChildEvents {
     /// Blocks `SIGCHLD` in the calling thread and reads it from a descriptor.
     /// Refused when another thread of this process does not block it, since
     /// a child exit delivered there would be lost.
-    pub(crate) fn new() -> io::Result<Self> {
+    pub fn new() -> io::Result<Self> {
         let mask = sigchld();
         // SAFETY: both signal sets are live, initialized objects.
         let mut previous = unsafe { std::mem::zeroed() };
@@ -71,13 +71,13 @@ impl ChildEvents {
     }
 
     /// Readable once a child has exited since the last [`Self::drain`].
-    pub(crate) fn fd(&self) -> RawFd {
+    pub fn fd(&self) -> RawFd {
         self.fd.as_raw_fd()
     }
 
     /// Consumes pending notifications. Exits coalesce, so a caller reaps
     /// every exited child it may, not one per notification.
-    pub(crate) fn drain(&self) -> io::Result<()> {
+    pub fn drain(&self) -> io::Result<()> {
         let mut event = [0_u8; std::mem::size_of::<libc::signalfd_siginfo>()];
         loop {
             match (&self.fd).read(&mut event) {
@@ -107,7 +107,7 @@ impl ChildEvents {
     /// Records `SIGCHLD` in a kqueue, leaving every thread's mask unchanged.
     /// Refused while this process suppresses the signal, since no child exit
     /// would then be reported.
-    pub(crate) fn new() -> io::Result<Self> {
+    pub fn new() -> io::Result<Self> {
         // SAFETY: an all-zero sigaction is a valid value to overwrite.
         let mut action = unsafe { std::mem::zeroed() };
         // SAFETY: a null new action only queries the current one into a live
@@ -153,14 +153,14 @@ impl ChildEvents {
     }
 
     /// Readable once a child has exited since the last [`Self::drain`].
-    pub(crate) fn fd(&self) -> RawFd {
+    pub fn fd(&self) -> RawFd {
         self.queue.as_raw_fd()
     }
 
     /// Consumes pending notifications. Exits coalesce into one event that
     /// counts them, so a caller reaps every exited child it may, not one per
     /// notification.
-    pub(crate) fn drain(&self) -> io::Result<()> {
+    pub fn drain(&self) -> io::Result<()> {
         let mut event = std::mem::MaybeUninit::<libc::kevent>::uninit();
         let immediately = libc::timespec {
             tv_sec: 0,
@@ -216,7 +216,7 @@ fn sigchld() -> libc::sigset_t {
 
 /// Undo, in a child between fork and exec, the mask [`ChildEvents`] set, so
 /// the program it runs receives its own children's exits. Async-signal-safe.
-pub(crate) fn unblock_sigchld_for_exec() -> io::Result<()> {
+pub fn unblock_sigchld_for_exec() -> io::Result<()> {
     let mask = sigchld();
     // SAFETY: sigprocmask is async-signal-safe and the mask is initialized.
     if unsafe { libc::sigprocmask(libc::SIG_UNBLOCK, &mask, std::ptr::null_mut()) } != 0 {
@@ -227,8 +227,8 @@ pub(crate) fn unblock_sigchld_for_exec() -> io::Result<()> {
 
 /// For a test fixture process that creates [`ChildEvents`] beside libtest's
 /// own threads: every thread of the program `exec` starts inherits the block.
-#[cfg(all(test, target_os = "linux"))]
-pub(crate) fn block_sigchld_for_exec() -> io::Result<()> {
+#[cfg(all(any(test, feature = "test-support"), target_os = "linux"))]
+pub fn block_sigchld_for_exec() -> io::Result<()> {
     let mask = sigchld();
     // SAFETY: sigprocmask is async-signal-safe and the mask is initialized.
     if unsafe { libc::sigprocmask(libc::SIG_BLOCK, &mask, std::ptr::null_mut()) } != 0 {

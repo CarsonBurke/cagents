@@ -210,7 +210,7 @@ impl Diff {
         Task::perform(
             async move {
                 tokio::task::spawn_blocking(move || {
-                    let content = crate::device_service::answer_repository(
+                    let content = cagents_source_control::answer_repository(
                         RepositoryRequest::Diff(request.clone()),
                         &CancellationToken::default(),
                     )
@@ -240,7 +240,7 @@ impl Cagents {
         area: Option<ChangeArea>,
     ) -> Task<Message> {
         self.device_ui.open = true;
-        self.device_ui.menu_open = false;
+        self.chrome_ui.close_popup(chrome_ui::Popup::Device);
         self.device_ui.configure = false;
         self.device_ui.choosing = false;
         self.device_ui.notice = None;
@@ -659,12 +659,21 @@ impl Cagents {
         {
             let previous = step_index(index, false).is_some();
             let next = step_index(index, true).is_some_and(|index| index < count);
-            for (icon, label, enabled, forward) in [
-                (Icon::ChevronUp, "Previous change (Alt+Up)", previous, false),
-                (Icon::ChevronDown, "Next change (Alt+Down)", next, true),
+            for (icon, label, chord, enabled, forward) in [
+                (
+                    Icon::ChevronUp,
+                    "Previous change",
+                    "Alt+Up",
+                    previous,
+                    false,
+                ),
+                (Icon::ChevronDown, "Next change", "Alt+Down", next, true),
             ] {
-                let button = crate::ui_controls::icon_button(icon, label)
-                    .on_press_maybe(enabled.then(|| action(Action::Step { forward })));
+                let button = crate::ui_controls::icon_button(
+                    icon,
+                    crate::interaction::RichTip::new(label).shortcut(chord),
+                )
+                .on_press_maybe(enabled.then(|| action(Action::Step { forward })));
                 header.push(button.into());
             }
         }
@@ -755,16 +764,17 @@ impl Cagents {
             } else {
                 "Stage"
             };
-            let binding = if cfg!(target_os = "macos") {
-                "Cmd+Shift+S"
-            } else {
-                "Ctrl+Shift+S"
-            };
-            let hint = format!("{label} ({binding})");
+            let chord = crate::interaction::KeyChord::new(format!(
+                "{}+Shift+S",
+                cagents::settings::ModifierNames::CURRENT.primary
+            ));
             let button = crate::ui_controls::button::primary(label)
-                .name(hint.clone())
+                .description(format!("Shortcut: {chord}"))
                 .on_press_maybe(can_stage.then(|| action(Action::Stage)));
-            actions.push(crate::interaction::tooltip(button, hint));
+            actions.push(crate::interaction::tooltip(
+                button,
+                crate::interaction::RichTip::new(label).shortcut(chord),
+            ));
         }
         // A stage can finish after the dialog advances. Keep its result
         // above the patch so it remains visible while reading the next file.

@@ -76,11 +76,11 @@ fn an_agent_moves_only_the_panes_it_controls_and_makes_a_channel_only_by_moving_
     let project = root.join("project");
     let elsewhere = root.join("elsewhere");
     std::fs::create_dir_all(&elsewhere).unwrap();
-    let shell = |id: TerminalId| {
+    let terminal = |id, program, arguments| {
         let recipe = LaunchRecipe {
             unset_environment: Default::default(),
-            program: "/bin/sh".into(),
-            arguments: vec!["-c".into(), "cat".into()],
+            program,
+            arguments,
             working_directory: project.clone(),
             environment: Default::default(),
         };
@@ -98,6 +98,7 @@ fn an_agent_moves_only_the_panes_it_controls_and_makes_a_channel_only_by_moving_
             },
         }
     };
+    let shell = |id| terminal(id, "/bin/sh".into(), vec!["-c".into(), "cat".into()]);
     const USER: u64 = 1;
     const AGENT: u64 = 2;
     const PEER: u64 = 3;
@@ -166,7 +167,15 @@ fn an_agent_moves_only_the_panes_it_controls_and_makes_a_channel_only_by_moving_
     };
 
     // Three sessions the person started, and a shell the agent started.
-    let agent = spawn_as(USER, shell(TerminalId::new()));
+    // The fake provider runs with Full permission so it can start a raw shell.
+    let agent = spawn_as(
+        USER,
+        terminal(
+            TerminalId::new(),
+            root.join("bin/claude").to_string_lossy().into_owned(),
+            vec!["--dangerously-skip-permissions".into()],
+        ),
+    );
     let peer = spawn_as(USER, shell(TerminalId::new()));
     let lonely = spawn_as(USER, shell(TerminalId::new()));
     authenticate(AGENT, agent.id);
@@ -534,7 +543,10 @@ fn a_live_chat_no_pane_shows_gets_a_pane_in_the_named_channel() {
     let accepted = submit(&host, &Authority::default(), request).unwrap();
     assert_eq!(settled(&host, accepted.run.id).state, State::Succeeded);
     const USER: u64 = 1;
-    host.lock().unwrap().register_client(USER);
+    const WINDOW: u64 = 2;
+    for client in [USER, WINDOW] {
+        host.lock().unwrap().register_client(client);
+    }
     let request_as = |request: ClientRequest| {
         process_request(&host, USER, request).map(|(response, _, _)| response)
     };
@@ -590,12 +602,17 @@ fn a_live_chat_no_pane_shows_gets_a_pane_in_the_named_channel() {
         .session
         .unwrap()
         .id();
-    let (plain, held, successor) = (TerminalId::new(), TerminalId::new(), TerminalId::new());
+    let [plain, held, successor, ambiguous] = [(); 4].map(|_| TerminalId::new());
     {
         let mut state = host.lock().unwrap();
         let record = &state.chats[&agent_chat];
         let (source, handle) = (record.session.clone(), record.handle.clone());
-        for (id, holder) in [(plain, None), (held, Some(USER)), (successor, None)] {
+        for (id, holder) in [
+            (plain, None),
+            (held, Some(USER)),
+            (successor, None),
+            (ambiguous, None),
+        ] {
             let mut session = source.clone();
             session.id = id;
             state.chats.insert(
@@ -639,62 +656,68 @@ fn a_live_chat_no_pane_shows_gets_a_pane_in_the_named_channel() {
     );
     assert!(showing(plain).is_empty());
 
-    // A window saves the same conversation first. The skipped insertion
-    // must leave the window's pane in place and retire the channel it never filled.
-    let raced = ChannelId::new();
-    let winner = pane(CardKind::Chat(
-        host.lock().unwrap().chats[&plain].current_session(),
-    ));
-    let source = winner.clone();
-    let shared = host.clone();
-    crate::host::workspace::before_transfer(Some(Box::new(move || {
-        process_request(
-            &shared,
-            USER,
-            ClientRequest::EditWorkspaceModel {
-                edit: ModelEdit::SeedView {
-                    scope: Scope::Channel(other),
-                    panes: vec![source.clone()],
-                    closed: vec![],
-                },
+    // A window saves the same conversation first. Cleanup may retire the
+    // empty destination only if the window has left its metadata alone.
+    const INITIAL_TITLE: &str = "Lost race";
+    let renames: [&[&str]; 3] = [&[], &["Keep for later"], &["Temporary", INITIAL_TITLE]];
+    for renames in renames {
+        let destination = ChannelId::new();
+        let winner = pane(CardKind::Chat(
+            host.lock().unwrap().chats[&plain].current_session(),
+        ));
+        let source = winner.clone();
+        let shared = host.clone();
+        let scope = Scope::Channel(other);
+        crate::host::workspace::before_transfer(Some(Box::new(move || {
+            let window_edit = |edit| {
+                process_request(&shared, WINDOW, ClientRequest::EditWorkspaceModel { edit })
+                    .unwrap();
+            };
+            for &title in renames {
+                window_edit(ModelEdit::RetitleChannel {
+                    id: destination,
+                    title: title.into(),
+                });
+            }
+            window_edit(ModelEdit::SeedView {
+                scope: Scope::Channel(other),
+                panes: vec![source.clone()],
+                closed: vec![],
+            });
+        })));
+        let lost = request_as(ClientRequest::MovePane {
+            pane: Some(CardId::from_uuid(plain.as_uuid())),
+            destination: PaneDestination::NewChannel {
+                id: destination,
+                title: INITIAL_TITLE.into(),
             },
-        )
-        .unwrap();
-    })));
-    let lost = request_as(ClientRequest::MovePane {
-        pane: Some(CardId::from_uuid(plain.as_uuid())),
-        destination: PaneDestination::NewChannel {
-            id: raced,
-            title: "Lost race".into(),
-        },
-        operation: uuid::Uuid::new_v4(),
-    });
-    crate::host::workspace::before_transfer(None);
-    assert!(
-        lost.unwrap_err()
-            .message
-            .contains("A window showed this session")
-    );
-    assert_eq!(
-        showing(plain),
-        vec![(Scope::Channel(other), winner.clone())]
-    );
-    assert!(
-        model().channel(raced).is_none(),
-        "the skipped insert left an empty channel"
-    );
-    let scope = Scope::Channel(other);
-    edit(ModelEdit::ChangeView {
-        expected_revision: model()
-            .views
-            .iter()
-            .find(|view| view.scope == scope)
-            .unwrap()
-            .revision,
-        scope,
-        operation: uuid::Uuid::new_v4(),
-        change: Change::Remove { id: winner.id },
-    });
+            operation: uuid::Uuid::new_v4(),
+        });
+        crate::host::workspace::before_transfer(None);
+        let error = lost.unwrap_err();
+        assert_eq!(error.code, ProtocolErrorCode::InvalidRequest);
+        assert!(error.message.contains("A window showed this session"));
+        assert_eq!(showing(plain), vec![(scope.clone(), winner.clone())]);
+        let after = model();
+        assert_eq!(
+            after
+                .channel(destination)
+                .map(|channel| channel.title.as_str()),
+            renames.last().copied(),
+            "cleanup must preserve a renamed destination and retire an untouched one"
+        );
+        edit(ModelEdit::ChangeView {
+            expected_revision: after
+                .views
+                .iter()
+                .find(|view| view.scope == scope)
+                .unwrap()
+                .revision,
+            scope,
+            operation: uuid::Uuid::new_v4(),
+            change: Change::Remove { id: winner.id },
+        });
+    }
 
     // Into its own project's: a new pane showing the same conversation.
     let canonical = std::fs::canonicalize(&project).unwrap();
@@ -708,6 +731,7 @@ fn a_live_chat_no_pane_shows_gets_a_pane_in_the_named_channel() {
     );
     assert_eq!(opened.channel.id, other);
     assert!(!opened.created);
+    assert!(opened.opened);
     assert_eq!(
         opened.pane.width_fraction,
         settings.default_native_pane_fraction
@@ -738,69 +762,219 @@ fn a_live_chat_no_pane_shows_gets_a_pane_in_the_named_channel() {
     assert_eq!(showing(plain).len(), 1);
 
     // An account recovery can publish a successor before the window saves
-    // its new source. The old descriptor still occupies its original pane.
-    let mut descriptor = host.lock().unwrap().chats[&successor].current_session();
-    descriptor.id = TerminalId::new();
-    registry(&host)
-        .unwrap()
-        .lock()
-        .unwrap()
-        .succeed(successor, descriptor.id, None, |_| false)
-        .unwrap();
-    let predecessor = pane(CardKind::Chat(descriptor));
+    // its new source. Even when the older pane arrives between lookup and
+    // insertion, the move retries and transfers that card.
+    let older = |live: TerminalId, previous: TerminalId| {
+        let mut descriptor = host.lock().unwrap().chats[&live].current_session();
+        descriptor.id = previous;
+        Pane {
+            title: "Saved title".into(),
+            user_title: Some("My title".into()),
+            width_fraction: 0.62,
+            scope: Some(canonical.clone()),
+            ..pane(CardKind::Chat(descriptor))
+        }
+    };
+    let follow = |current, previous| {
+        drop(
+            registry(&host)
+                .unwrap()
+                .lock()
+                .unwrap()
+                .succeed(current, previous, None, |_| false)
+                .unwrap(),
+        );
+    };
+    let old = TerminalId::new();
+    follow(successor, old);
+    let predecessor = older(successor, old);
     let source = predecessor.clone();
     let shared = host.clone();
     let scope = Scope::Channel(other);
-    let source_scope = scope.clone();
+    let before = Rc::new(std::cell::RefCell::new(None));
+    let pre_transfer = before.clone();
     crate::host::workspace::before_transfer(Some(Box::new(move || {
         process_request(
             &shared,
-            USER,
+            WINDOW,
             ClientRequest::EditWorkspaceModel {
                 edit: ModelEdit::SeedView {
-                    scope: source_scope.clone(),
+                    scope: Scope::Channel(other),
                     panes: vec![source.clone()],
                     closed: vec![],
                 },
             },
         )
         .unwrap();
+        let ServerResponse::WorkspaceModel { model } =
+            process_request(&shared, WINDOW, ClientRequest::ReadWorkspaceModel)
+                .unwrap()
+                .0
+        else {
+            panic!("expected the pre-transfer model")
+        };
+        pre_transfer.replace(Some(model));
     })));
+    let watcher = model_watcher(&host);
     let destination = ChannelId::new();
-    let try_move = || {
-        request_as(ClientRequest::MovePane {
-            pane: Some(CardId::from_uuid(successor.as_uuid())),
-            destination: PaneDestination::NewChannel {
-                id: destination,
-                title: "Duplicate".into(),
-            },
-            operation: uuid::Uuid::new_v4(),
-        })
-    };
-    let raced = try_move();
+    let moved = request_as(ClientRequest::MovePane {
+        pane: Some(CardId::from_uuid(successor.as_uuid())),
+        destination: PaneDestination::NewChannel {
+            id: destination,
+            title: "Resume".into(),
+        },
+        operation: uuid::Uuid::new_v4(),
+    });
     crate::host::workspace::before_transfer(None);
-    for refused in [raced, try_move()] {
-        let error = refused.unwrap_err();
-        assert_eq!(error.code, ProtocolErrorCode::InvalidRequest);
-        assert!(
-            error.message.contains("already has a saved pane"),
-            "{error:?}"
-        );
-    }
-    assert!(showing(successor).is_empty());
-    assert!(model().channel(destination).is_none());
-    let listing = super::super::directory::sessions(
-        &host,
-        &Authority::default(),
-        crate::agent_execution::directory::Scope::All,
-    )
-    .unwrap();
-    let listed = listing
-        .sessions
-        .iter()
-        .find(|member| member.session.id == successor)
+    let ServerResponse::PaneMoved(moved) = moved.unwrap() else {
+        panic!("expected the saved pane to move");
+    };
+    let live = host.lock().unwrap().chats[&successor].current_session();
+    assert_eq!(
+        moved.pane,
+        Pane {
+            kind: CardKind::Chat(live),
+            ..predecessor
+        }
+    );
+    assert_eq!(moved.from, scope);
+    assert!(moved.created);
+    assert!(!moved.opened);
+    assert_eq!(
+        showing(successor),
+        [(Scope::Channel(destination), moved.pane.clone())]
+    );
+    assert!(showing(old).is_empty());
+
+    watcher.close_after_drain();
+    let (transfer, effects) = std::iter::from_fn(|| watcher.pop())
+        .find_map(|delivery| match delivery.into_message() {
+            crate::terminal_ipc::ServerMessage::WorkspaceModelEdited {
+                sequence,
+                edit,
+                effects,
+            } if sequence == moved.sequence => Some((edit, effects)),
+            _ => None,
+        })
+        .expect("the committed transfer was published");
+    assert!(matches!(
+        transfer,
+        ModelEdit::ChangeView {
+            change: Change::Transfer { .. },
+            ..
+        }
+    ));
+    assert!(effects.closed.is_empty());
+    assert_eq!(effects.chat_transfer_source.as_ref().unwrap().previous, old);
+    let mut mirror = crate::workspace_model::delta::Mirror::for_model(&before.take().unwrap());
+    assert!(mirror.apply(&transfer, &effects).unresolved.is_empty());
+    assert_eq!(
+        mirror
+            .views()
+            .find(|view| view.scope == Scope::Channel(destination))
+            .unwrap()
+            .panes,
+        vec![moved.pane.clone()],
+    );
+    let reopened = registry(&host)
+        .unwrap()
+        .lock()
+        .unwrap()
+        .view_snapshot(&Scope::Channel(destination))
+        .unwrap()
+        .0
         .unwrap();
-    assert_eq!(listed.session.view_scope, Some(scope));
+    assert_eq!(
+        reopened.chat_pane_successions,
+        [crate::workspace_model::views::ChatPaneSuccession {
+            pane: moved.pane.id,
+            previous: old,
+            current: successor,
+        }]
+    );
+    assert_eq!(
+        mirror.views().find(|view| view.scope == reopened.scope),
+        Some(&reopened)
+    );
+    assert_eq!(
+        model()
+            .views
+            .iter()
+            .find(|view| view.scope == reopened.scope),
+        Some(&reopened),
+    );
+    let history = registry(&host)
+        .unwrap()
+        .lock()
+        .unwrap()
+        .session_channels(&[old, successor])
+        .unwrap();
+    assert_eq!(history[&old].id, other);
+    assert_eq!(history[&successor].id, destination);
+
+    // Two proved predecessors in the same view are still two choices.
+    // An explicit card ID can refresh the chosen card in its own channel.
+    let first = TerminalId::new();
+    let second = TerminalId::new();
+    follow(second, first);
+    follow(ambiguous, second);
+    let first_pane = older(ambiguous, first);
+    let second_pane = older(ambiguous, second);
+    edit(ModelEdit::SeedView {
+        scope: scope.clone(),
+        panes: vec![first_pane.clone(), second_pane.clone()],
+        closed: vec![],
+    });
+    use crate::agent_execution::directory::PanePlacement;
+    let listing = || {
+        super::super::directory::sessions_with_placement(
+            &host,
+            &Authority::default(),
+            crate::agent_execution::directory::Scope::All,
+        )
+        .unwrap()
+    };
+    assert_eq!(listing().placement[&ambiguous], PanePlacement::Ambiguous);
+    assert_eq!(listing().placement[&held], PanePlacement::Unshown);
+    let sequence = model().sequence;
+    let error = refusal(ambiguous, other);
+    assert!(error.contains("more than one saved pane"), "{error}");
+    for id in [first_pane.id, second_pane.id] {
+        assert!(error.contains(&id.to_string()), "{error}");
+    }
+    assert_eq!(model().sequence, sequence);
+    let operation = uuid::Uuid::new_v4();
+    let refresh = || {
+        request_as(ClientRequest::MovePane {
+            pane: Some(first_pane.id),
+            destination: PaneDestination::Channel(other),
+            operation,
+        })
+        .unwrap()
+    };
+    let ServerResponse::PaneMoved(refreshed) = refresh() else {
+        panic!("expected the selected pane to refresh");
+    };
+    assert_eq!(refreshed.sequence, sequence + 1);
+    let live = host.lock().unwrap().chats[&ambiguous].current_session();
+    assert_eq!(
+        refreshed.pane,
+        Pane {
+            kind: CardKind::Chat(live),
+            ..first_pane
+        }
+    );
+    assert_eq!(
+        showing(ambiguous),
+        [(scope.clone(), refreshed.pane.clone())]
+    );
+    assert_eq!(showing(second), [(scope.clone(), second_pane)]);
+    assert!(!listing().placement.contains_key(&ambiguous));
+    let ServerResponse::PaneMoved(repeated) = refresh() else {
+        panic!("expected the refreshed pane to remain in the channel");
+    };
+    assert_eq!(repeated.sequence, refreshed.sequence);
+    assert_eq!(repeated.pane, refreshed.pane);
 
     // Never a conversation a window still shows, nor an agent's.
     let message = refusal(held, other);

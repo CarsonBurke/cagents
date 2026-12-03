@@ -45,6 +45,11 @@ pub(crate) fn preflight_source_panes(
 
 const RESULT_FD_ENV: &str = "CAGENTS_INSTALL_RESULT_FD";
 const OWNER_CLI_ENV: &str = "CAGENTS_INSTALL_OWNER_CLI";
+/// Names the Linux daemon the installer is starting while it holds the launch fence.
+pub const INSTALL_CANDIDATE_DAEMON_ENV: &str = "CAGENTS_INSTALL_CANDIDATE_DAEMON";
+#[cfg(target_os = "linux")]
+pub(crate) const INSTALL_CANDIDATE_DAEMON_HELP: &str =
+    "Installer handoff: CAGENTS_INSTALL_CANDIDATE_DAEMON";
 pub(crate) const PUBLICATION_FD_ENV: &str = "CAGENTS_INSTALL_PUBLICATION_FD";
 const DEFERRED_RECEIPT: &[u8] = b"{\"version\":1,\"preserve_previous_ui\":true}\n";
 
@@ -58,7 +63,7 @@ struct Receipt {
 /// The inner installer publishes routing before switching `current`, while
 /// the coordinator still holds the exact old UI executable path. This is not
 /// a success receipt: shell status independently decides transaction success.
-pub(crate) fn record_deferred(stage: Option<(&Path, &Path)>) -> io::Result<()> {
+pub fn record_deferred(stage: Option<(&Path, &Path)>) -> io::Result<()> {
     if let Some((prefix, version_root)) = stage {
         crate::instance::validate_stage_guard()?;
         record_staged_owner(prefix, version_root)?;
@@ -135,9 +140,10 @@ impl ResultPipe {
 /// Installer assets and authority are scoped to the update transaction. A
 /// long-lived process must not pass stale paths or an unbacked FD marker to
 /// hosted terminals and their future installer invocations.
-pub(crate) fn sanitize_child_environment(command: &mut Command) {
+pub fn sanitize_child_environment(command: &mut Command) {
     for name in [
         crate::instance::INSTALL_GUARD_ENV,
+        INSTALL_CANDIDATE_DAEMON_ENV,
         crate::instance::DAEMON_FENCE_ENV,
         crate::daemon::lease_handoff::DAEMON_LEASE_ENV,
         crate::upgrade::recovery::RECOVERY_FD_ENV,
@@ -201,7 +207,7 @@ impl Drop for Signals {
     }
 }
 
-pub(crate) enum InstallMode {
+pub enum InstallMode {
     Replace,
     Stage,
     Publish,
@@ -325,7 +331,7 @@ pub(crate) fn inherited_darwin_publication() -> io::Result<Option<(File, i32)>> 
     Ok(Some((file, fd)))
 }
 
-pub(crate) fn verify_publication() -> io::Result<()> {
+pub fn verify_publication() -> io::Result<()> {
     crate::instance::validate_install_guard()?;
     #[cfg(target_os = "macos")]
     {
@@ -337,7 +343,7 @@ pub(crate) fn verify_publication() -> io::Result<()> {
     Ok(())
 }
 
-pub(crate) fn run(
+pub fn run(
     prefix: &Path,
     installer: &Path,
     arguments: &[OsString],
@@ -619,6 +625,7 @@ fn record_staged_owner(prefix: &Path, version_root: &Path) -> io::Result<()> {
             "staged candidate belongs to another installation",
         ));
     }
+    layout.validated_programs().map_err(io::Error::other)?;
     // A compatible candidate can attach to the preserved daemon, including
     // after an older installed updater completes its reviewed UI handoff.
     // Authenticate both the handshake proof and the kernel socket owner.
@@ -660,7 +667,7 @@ fn record_staged_owner(prefix: &Path, version_root: &Path) -> io::Result<()> {
 /// and marker is kept. With no runtime owner nothing can be routed, and any
 /// complete tree of this installation other than an unverified candidate may
 /// be served.
-pub(crate) fn select_staged(
+pub fn select_staged(
     prefix: &Path,
     version_root: &Path,
     expected_current: &Path,
@@ -790,7 +797,7 @@ fn selectable_root(prefix: &Path, version_root: &Path) -> io::Result<std::path::
             name.to_string_lossy()
         )));
     }
-    for name in ["cagents", "cagents-ui", "cagentsd"] {
+    for &name in layout.validated_programs().map_err(io::Error::other)? {
         let executable = target.join("bin").join(name);
         let metadata = std::fs::metadata(&executable)?;
         if executable.canonicalize()? != executable
@@ -935,7 +942,7 @@ impl Drop for CurrentExchange {
 
 /// A launch can print snapshots or show a notice while an approved update runs.
 #[cfg(target_os = "macos")]
-pub(crate) enum ReadyLaunch<'a> {
+pub enum ReadyLaunch<'a> {
     Terminal(&'a mut dyn FnMut(&str)),
     Window(&'a mut dyn FnMut()),
 }
@@ -952,7 +959,7 @@ pub(crate) fn allows_darwin_update_resume() -> bool {
 /// identifies that exact daemon or matching live windows as the runtime owner.
 /// Recovery can restart only their matched daemon under the launch fence; the
 /// marker conveys no authority to stop a daemon, close windows or replace files.
-pub(crate) fn staged_owner_bin(
+pub fn staged_owner_bin(
     executable: &Path,
     recover: bool,
     #[cfg(target_os = "macos")] ready_launch: Option<ReadyLaunch<'_>>,
@@ -1110,7 +1117,7 @@ fn installed_version_root(executable: &Path) -> Option<&Path> {
 /// Resolve the live, matched CLI for a scoped Agent command on an installation
 /// that selected its legacy staged build early. This route only connects to
 /// an existing daemon. A staged marker alone authorizes no delegation.
-pub(crate) fn staged_agent_owner_cli(executable: &Path) -> io::Result<Option<std::path::PathBuf>> {
+pub fn staged_agent_owner_cli(executable: &Path) -> io::Result<Option<std::path::PathBuf>> {
     let Some(root) = installed_version_root(executable) else {
         return Ok(None);
     };
@@ -1206,7 +1213,7 @@ fn read_staged_owner(version_root: &Path) -> io::Result<Option<StagedOwner>> {
     Ok(Some(owner))
 }
 
-fn window_owner_bin(
+pub(crate) fn window_owner_bin(
     prefix: &Path,
     windows: &[crate::instance::VerifiedWindow],
 ) -> io::Result<Option<std::path::PathBuf>> {
@@ -1909,7 +1916,7 @@ IFS= read -r released <&3
     fn selection_requires_every_companion_to_be_its_exact_executable_file() {
         use std::os::unix::fs::PermissionsExt;
 
-        for companion in ["cagents", "cagents-ui", "cagentsd"] {
+        for companion in ["cagents", "cagents-ui", "cagentsd", "cagents-dictate"] {
             for defect in [
                 "missing",
                 "nonexecutable",
@@ -1918,7 +1925,7 @@ IFS= read -r released <&3
             ] {
                 let root = tempfile::tempdir().unwrap();
                 let prefix = root.path().canonicalize().unwrap();
-                let target = prefix.join("versions/selected");
+                let target = prefix.join("versions/0.2.0+local.selected");
                 let bin = target.join("bin");
                 std::fs::create_dir_all(&bin).unwrap();
                 std::fs::write(
@@ -1926,7 +1933,7 @@ IFS= read -r released <&3
                     "cagents install root\n",
                 )
                 .unwrap();
-                for name in ["cagents", "cagents-ui", "cagentsd"] {
+                for name in ["cagents", "cagents-ui", "cagentsd", "cagents-dictate"] {
                     let path = bin.join(name);
                     std::fs::write(&path, b"fixture").unwrap();
                     std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o755))
@@ -1960,6 +1967,31 @@ IFS= read -r released <&3
                 );
             }
         }
+    }
+
+    #[test]
+    fn selection_still_accepts_a_pre_dictation_local_build() {
+        use std::os::unix::fs::OpenOptionsExt;
+
+        let root = tempfile::tempdir().unwrap();
+        let prefix = root.path().canonicalize().unwrap();
+        let target = prefix.join("versions/0.1.3+local.before");
+        let bin = target.join("bin");
+        std::fs::create_dir_all(&bin).unwrap();
+        std::fs::write(
+            prefix.join(".cagents-install-root"),
+            "cagents install root\n",
+        )
+        .unwrap();
+        for name in ["cagents", "cagents-ui", "cagentsd"] {
+            std::fs::OpenOptions::new()
+                .write(true)
+                .create_new(true)
+                .mode(0o755)
+                .open(bin.join(name))
+                .unwrap();
+        }
+        assert_eq!(selectable_root(&prefix, &target).unwrap(), target);
     }
 
     #[test]

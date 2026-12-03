@@ -20,6 +20,7 @@ use super::{
     BackendSelection, BrowserBackend, BrowserError, BrowserEvent, BrowserInput, BrowserLifecycle,
     BrowserRestoreState, DelegateRequest, DelegateRequestId, InputMethodState, PhysicalViewport,
     SurfacePlacement,
+    content::CookieRequest,
     fallback::{FallbackSurface, WaylandSubsurfaceFactory},
     handle::{CoalescedCommands, Command, CommandMailbox, EventBus},
     history::{HistoryStep, NavigationState},
@@ -45,10 +46,8 @@ const ENGINE_PANIC_REASON: &str =
 /// frames, runs no animation, and generates no Wayland traffic worth draining,
 /// so waking for it every 250 ms only burned a trip through the shared Wayland
 /// mutex. Blocking is safe for shutdown too:
-/// `CommandMailbox::request_shutdown` sets its flag before enqueuing, and its
-/// enqueue can only fail while that card's command queue is non-empty - in
-/// which case the select does not block and `Engine::reap` observes the flag
-/// on the very next pass.
+/// `CommandMailbox::request_shutdown` sets its flag before signaling readiness.
+/// The select wakes even on an empty mailbox and `Engine::reap` sees the flag.
 fn select_timeout(visible: bool, animating: bool) -> Option<Duration> {
     if !visible {
         None
@@ -104,6 +103,7 @@ pub struct ProcessShutdown;
 impl Drop for ProcessShutdown {
     fn drop(&mut self) {
         shutdown_registry(&ENGINE);
+        super::cef::shutdown();
     }
 }
 
@@ -226,6 +226,10 @@ struct Engine {
     wake_tx: Sender<()>,
     wake_rx: Receiver<()>,
     wake_queued: Arc<AtomicBool>,
+    // Downloads can outlive the card's webview when it hibernates. Query the
+    // shared cookie store while it is still owned by this engine.
+    cookie_tx: Sender<CookieRequest>,
+    cookie_rx: Receiver<CookieRequest>,
 }
 
 /// Turns an engine thread that unwound into a visible per-card failure.
@@ -265,6 +269,7 @@ impl Engine {
     fn run(generation: u64, registrations: Receiver<Registration>) {
         crate::runtime_state::enter_browser_engine_thread();
         let (wake_tx, wake_rx) = crossbeam_channel::bounded(1);
+        let (cookie_tx, cookie_rx) = crossbeam_channel::bounded(32);
         let mut engine = Engine {
             generation,
             cards: Vec::new(),
@@ -274,6 +279,8 @@ impl Engine {
             wake_tx,
             wake_rx,
             wake_queued: Arc::new(AtomicBool::new(false)),
+            cookie_tx,
+            cookie_rx,
         };
         engine.event_loop();
         // Cards go first. The runtime drops only because this thread is
@@ -294,10 +301,11 @@ impl Engine {
     fn event_loop(&mut self) {
         loop {
             let timeout = self.timeout();
-            let (ready, registration_op, card_base) = {
+            let (ready, registration_op, wake_op, cookie_op) = {
                 let mut select = Select::new();
                 let registration_op = self.registrations.as_ref().map(|rx| select.recv(rx));
                 let wake_op = select.recv(&self.wake_rx);
+                let cookie_op = select.recv(&self.cookie_rx);
                 for card in &self.cards {
                     select.recv(card.mailbox.receiver());
                 }
@@ -305,7 +313,7 @@ impl Engine {
                     Some(timeout) => select.ready_timeout(timeout).ok(),
                     None => Some(select.ready()),
                 };
-                (ready, registration_op, wake_op + 1)
+                (ready, registration_op, wake_op, cookie_op)
             };
 
             match ready {
@@ -317,12 +325,19 @@ impl Engine {
                     }
                 }
                 Some(op) if Some(op) == registration_op => self.accept_registrations(),
-                Some(op) if op + 1 == card_base => {
+                Some(op) if op == wake_op => {
                     let _ = self.wake_rx.try_recv();
                     self.wake_queued.store(false, Ordering::Release);
                     self.tick();
                 }
-                Some(op) => self.dispatch_command(op - card_base),
+                Some(op) if op == cookie_op => {
+                    if let Ok(request) = self.cookie_rx.try_recv()
+                        && let Some(servo) = &self.servo
+                    {
+                        read_document_cookies(servo, request);
+                    }
+                }
+                Some(op) => self.dispatch_command(op - (cookie_op + 1)),
             }
 
             if let (Some(import), Some(servo)) = (&mut self.import, &self.servo)
@@ -477,7 +492,7 @@ impl Engine {
         let Some(card) = self.cards.get_mut(index) else {
             return;
         };
-        // A ready receiver can still come up empty when a producer lost a race.
+        // A shutdown wake can arrive without a command. `reap` checks the flag.
         let Some(command) = card.mailbox.try_recv() else {
             return;
         };
@@ -534,7 +549,7 @@ impl Engine {
             return;
         }
         for card in &mut self.cards {
-            card.after_spin();
+            card.after_spin(&self.cookie_tx);
         }
     }
 
@@ -551,8 +566,6 @@ impl Engine {
             {
                 card.closed = true;
             }
-            // The shutdown flag is authoritative; its command packet is only a
-            // wake-up that the queue is allowed to reject.
             if card.mailbox.shutdown_requested() {
                 card.closed = true;
             }
@@ -635,10 +648,10 @@ impl Card {
             Command::WakeCoalesced => {
                 return self.apply_coalesced(self.mailbox.drain_coalesced());
             }
-            Command::Navigate(url) => self.navigate(url),
+            Command::Navigate(url) | Command::FreshNavigate(url) => self.navigate(url),
             Command::Back => self.traverse(-1),
             Command::Forward => self.traverse(1),
-            Command::Reload => {
+            Command::Reload | Command::FreshReload => {
                 if let Some(session) = &self.session {
                     session.webview.reload();
                 }
@@ -653,6 +666,11 @@ impl Card {
             Command::Hibernate => self.hibernate(),
             Command::Restore => return self.restore_resources(),
             Command::Input(event) => self.forward_input(event),
+            Command::Keys(keys) => {
+                for key in keys {
+                    self.forward_input(key);
+                }
+            }
             Command::ClipboardText { id, result } => {
                 if let Some(request) = self
                     .session
@@ -679,7 +697,8 @@ impl Card {
                     }
                 }
             }
-            Command::Shutdown => self.closed = true,
+            // Servo raises no context menu of its own, so it has none to act on.
+            Command::ContextMenu { .. } => {}
         }
         CardRequest::None
     }
@@ -758,13 +777,9 @@ impl Card {
                 }
             }
         }
-        for event in [
-            commands.pointer_motion,
-            commands.wheel,
-            commands.touch_motion,
-        ]
-        .into_iter()
-        .flatten()
+        for event in [commands.pointer_motion, commands.wheel]
+            .into_iter()
+            .flatten()
         {
             self.forward_input(event);
         }
@@ -772,17 +787,14 @@ impl Card {
     }
 
     fn forward_input(&mut self, event: BrowserInput) {
-        if !self.visible || self.session.is_none() {
+        let Some(session) = self.session.as_ref().filter(|_| self.visible) else {
             return;
-        }
-        let session = self.session.as_ref().expect("session checked");
-        session
-            .webview
-            .notify_input_event(input::to_servo(event.clone()));
+        };
         if let BrowserInput::Wheel { x, y, .. } = event {
             self.restore.scroll_x = (self.restore.scroll_x - x).max(0.0);
             self.restore.scroll_y = (self.restore.scroll_y - y).max(0.0);
         }
+        session.webview.notify_input_event(input::to_servo(event));
     }
 
     /// Loads `url` as a new entry after the current one.
@@ -879,7 +891,12 @@ impl Card {
         })?;
         // Never initialize the external-memory bridge: stock wgpu cannot
         // serialize its queue with bridge-owned raw vkQueueSubmit calls.
-        FallbackSurface::create(factory, self.restore.viewport, self.restore.scale_factor)
+        FallbackSurface::create(
+            factory,
+            self.restore.viewport,
+            self.restore.scale_factor,
+            self.mailbox.position().clone(),
+        )
     }
 
     fn adopt_session(&mut self, rendering: FallbackSurface, servo: &servo::Servo) {
@@ -956,10 +973,19 @@ impl Card {
 
     /// Follows one shared `spin_event_loop`. Only Servo's new-frame callback
     /// authorizes a paint, so an idle animation cannot present every 16 ms.
-    fn after_spin(&mut self) {
+    fn after_spin(&mut self, cookies: &Sender<CookieRequest>) {
         let Some(session) = &mut self.session else {
             return;
         };
+        // The answer can land in the same spin as a navigation away, whose
+        // URL change is already reported; a finding for the page left behind
+        // would cover the new one.
+        if let Some(unrenderable) = session.unrenderable.take()
+            && session.webview.url().as_ref() == Some(&unrenderable.url)
+        {
+            let document = unrenderable.into_document(cookies.clone());
+            self.events.semantic(BrowserEvent::Unrenderable(document));
+        }
         if session.restore_scroll_ready.replace(false) {
             let x = self.restore.scroll_x;
             let y = self.restore.scroll_y;
@@ -970,6 +996,35 @@ impl Card {
         if self.visible && session.frame_ready.replace(false) {
             session.paint(&self.events);
         }
+    }
+}
+
+fn read_document_cookies(servo: &servo::Servo, request: CookieRequest) {
+    if request.reply.is_closed() {
+        return;
+    }
+    let _recovered = crate::instance::recovered_panic_scope();
+    match std::panic::catch_unwind(AssertUnwindSafe(|| {
+        servo
+            .site_data_manager()
+            .cookies_for_url(request.url, net_traits::CookieSource::HTTP)
+            .iter()
+            // The file fetch knows the destination alone. It cannot establish
+            // the site or method of the navigation that reached this URL.
+            .filter(|cookie| {
+                !matches!(
+                    cookie.same_site(),
+                    Some(cookie::SameSite::Lax | cookie::SameSite::Strict)
+                )
+            })
+            .map(|cookie| format!("{}={}", cookie.name(), cookie.value()))
+            .collect::<Vec<_>>()
+            .join("; ")
+    })) {
+        Ok(header) => {
+            let _ = request.reply.send((!header.is_empty()).then_some(header));
+        }
+        Err(_) => tracing::error!("the browser engine panicked reading a document's cookies"),
     }
 }
 
@@ -1027,6 +1082,9 @@ struct CardSession {
     pending_clipboard: Rc<RefCell<HashMap<DelegateRequestId, servo::StringRequest>>>,
     pending_file_pickers: Rc<RefCell<HashMap<DelegateRequestId, servo::FilePicker>>>,
     navigation: Rc<RefCell<NavigationState>>,
+    /// A page Servo could not render, found by the load probe and reported
+    /// after the spin, once it is known the reader is still on that page.
+    unrenderable: Rc<super::content::Slot>,
 }
 
 /// The size Servo must be resized to, or `None` when it already renders at it.
@@ -1067,6 +1125,7 @@ impl CardSession {
         let restore_scroll_ready = Rc::new(Cell::new(false));
         let pending_clipboard = Rc::new(RefCell::new(HashMap::new()));
         let pending_file_pickers = Rc::new(RefCell::new(HashMap::new()));
+        let unrenderable = Rc::new(super::content::Slot::default());
         let navigation = Rc::new(RefCell::new(NavigationState::restored(
             &restore.url,
             &restore.history,
@@ -1086,6 +1145,7 @@ impl CardSession {
             ime_control: RefCell::new(None),
             navigation: navigation.clone(),
             faulted: faulted.clone(),
+            unrenderable: unrenderable.clone(),
         });
         let clipboard = Rc::new(BrowserClipboardDelegate {
             events,
@@ -1127,6 +1187,7 @@ impl CardSession {
             pending_clipboard,
             pending_file_pickers,
             navigation,
+            unrenderable,
         })
     }
 
@@ -1151,6 +1212,8 @@ impl CardSession {
             events.semantic(BrowserEvent::Error(error));
             return;
         }
+        // Nothing may return between these: `before_present` counts a move
+        // the UI sent as committed, and this present is the commit.
         self.rendering.context.present();
         if let Err(error) = self.rendering.lease.flush() {
             events.semantic(BrowserEvent::Error(error));
@@ -1237,6 +1300,7 @@ struct BrowserDelegate {
     ime_control: RefCell<Option<(servo::EmbedderControlId, DelegateRequestId)>>,
     navigation: Rc<RefCell<NavigationState>>,
     faulted: Rc<Cell<bool>>,
+    unrenderable: Rc<super::content::Slot>,
 }
 
 impl BrowserDelegate {
@@ -1317,10 +1381,13 @@ impl servo::WebViewDelegate for BrowserDelegate {
         self.guard(|| self.animating.set(animating));
     }
 
-    fn notify_load_status_changed(&self, _webview: servo::WebView, status: servo::LoadStatus) {
+    fn notify_load_status_changed(&self, webview: servo::WebView, status: servo::LoadStatus) {
         self.guard(|| {
             self.events
                 .semantic(BrowserEvent::LoadStateChanged(format!("{status:?}")));
+            if status == servo::LoadStatus::Complete {
+                super::content::probe(&webview, &self.unrenderable);
+            }
             if status == servo::LoadStatus::Complete
                 && self.navigation.borrow_mut().take_restore_scroll()
             {
@@ -1628,6 +1695,7 @@ mod tests {
             source_y: 0,
             source_width: 400,
             source_height: 600,
+            scrolled_by: 0,
         };
         card.apply_coalesced(CoalescedCommands {
             viewport: Some(buffer),
@@ -1736,6 +1804,7 @@ mod tests {
             .unwrap();
 
         let (wake_tx, wake_rx) = crossbeam_channel::bounded(1);
+        let (cookie_tx, cookie_rx) = crossbeam_channel::bounded(1);
         drop(Engine {
             generation: 0,
             cards: vec![card],
@@ -1745,6 +1814,8 @@ mod tests {
             wake_tx,
             wake_rx,
             wake_queued: Arc::new(AtomicBool::new(false)),
+            cookie_tx,
+            cookie_rx,
         });
 
         for (bus, barrier) in [(&events, &teardown_done), (&pending_events, &pending_done)] {
@@ -2113,6 +2184,7 @@ mod tests {
             }))
             .build();
         let events = EventBus::new();
+        let unrenderable = Rc::new(super::super::content::Slot::default());
         let navigation = Rc::new(RefCell::new(NavigationState::restored(
             &first,
             std::slice::from_ref(&first),
@@ -2128,6 +2200,7 @@ mod tests {
             ime_control: RefCell::new(None),
             navigation: navigation.clone(),
             faulted: Rc::default(),
+            unrenderable: unrenderable.clone(),
         });
         let webview = servo::WebViewBuilder::new(&servo, rendering_context)
             .url(first.clone())
@@ -2204,5 +2277,144 @@ mod tests {
         spin_until("the second typed address", &|history, loaded| {
             *history == (typed.clone(), 2) && loaded && webview.url() == Some(fourth.clone())
         });
+        assert_eq!(
+            *unrenderable.borrow(),
+            None,
+            "a page Servo rendered is not offered as a file"
+        );
+
+        // A PDF loads as Servo's one-line stand-in, which the load probe
+        // finds; a text file Servo shows itself is left alone.
+        std::fs::write(directory.join("paper.pdf"), b"%PDF-1.4\n%%EOF\n").unwrap();
+        std::fs::write(directory.join("notes.txt"), "Notes").unwrap();
+        let paper = Url::from_file_path(directory.join("paper.pdf")).unwrap();
+        let notes = Url::from_file_path(directory.join("notes.txt")).unwrap();
+        let spin_for = |what: &str, done: &dyn Fn() -> bool| {
+            let deadline = std::time::Instant::now() + Duration::from_secs(60);
+            while !done() {
+                while events.try_recv().is_ok() {}
+                assert!(
+                    std::time::Instant::now() < deadline,
+                    "timed out waiting for {what}"
+                );
+                servo.spin_event_loop();
+                std::thread::sleep(Duration::from_millis(1));
+            }
+        };
+        navigate_webview(&webview, &navigation, paper.clone());
+        spin_for("the PDF's probe", &|| unrenderable.borrow().is_some());
+        assert_eq!(
+            unrenderable.take(),
+            Some(super::super::content::Unrenderable {
+                url: paper,
+                content_type: "application/pdf".to_owned(),
+            })
+        );
+        navigate_webview(&webview, &navigation, notes.clone());
+        spin_for("the text file", &|| webview.url() == Some(notes.clone()));
+        // The probe answers after the load completes; a page with a real
+        // origin answers too, and must leave the slot empty.
+        let settle = std::time::Instant::now() + Duration::from_secs(2);
+        spin_for("the text file's probe", &|| {
+            std::time::Instant::now() >= settle
+        });
+        assert_eq!(*unrenderable.borrow(), None);
+
+        // Over HTTP the window keeps the site's origin even for the
+        // stand-in, so the probe must tell it apart by the document alone.
+        let server = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let site = Url::parse(&format!("http://{}/", server.local_addr().unwrap())).unwrap();
+        std::thread::spawn(move || {
+            use std::io::{BufRead, Write};
+            for stream in server.incoming() {
+                let Ok(mut stream) = stream else { return };
+                let mut reader = std::io::BufReader::new(stream.try_clone().unwrap());
+                let mut request = String::new();
+                let _ = reader.read_line(&mut request);
+                let mut line = String::new();
+                while reader.read_line(&mut line).is_ok_and(|read| read > 2) {
+                    line.clear();
+                }
+                let (kind, body) = if request.contains("/paper.pdf") {
+                    ("application/pdf", "%PDF-1.4\n%%EOF\n")
+                } else {
+                    ("text/html", "<!DOCTYPE html>Page")
+                };
+                let _ = write!(
+                    stream,
+                    "HTTP/1.1 200 OK\r\nContent-Type: {kind}\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                    body.len()
+                );
+            }
+        });
+        let served_page = site.join("page.html").unwrap();
+        navigate_webview(&webview, &navigation, served_page.clone());
+        spin_for("the served page", &|| {
+            webview.url() == Some(served_page.clone())
+        });
+        let settle = std::time::Instant::now() + Duration::from_secs(2);
+        spin_for("the served page's probe", &|| {
+            std::time::Instant::now() >= settle
+        });
+        assert_eq!(*unrenderable.borrow(), None, "a served page is shown");
+        let served_paper = site.join("paper.pdf").unwrap();
+        navigate_webview(&webview, &navigation, served_paper.clone());
+        spin_for("the served PDF's probe", &|| {
+            unrenderable.borrow().is_some()
+        });
+        assert_eq!(
+            unrenderable.take(),
+            Some(super::super::content::Unrenderable {
+                url: served_paper,
+                content_type: "application/pdf".to_owned(),
+            })
+        );
+
+        // The downloader asks Servo itself, including for HTTP-only cookies
+        // and for the path-component boundary at the end of a cookie's Path.
+        servo.site_data_manager().set_cookie_for_url(
+            site.clone(),
+            cookie::Cookie::build(("session", "files"))
+                .path("/files")
+                .http_only(true)
+                .build(),
+        );
+        for (name, same_site) in [
+            ("lax", cookie::SameSite::Lax),
+            ("strict", cookie::SameSite::Strict),
+        ] {
+            servo.site_data_manager().set_cookie_for_url(
+                site.clone(),
+                cookie::Cookie::build((name, "site-only"))
+                    .path("/files")
+                    .http_only(true)
+                    .same_site(same_site)
+                    .build(),
+            );
+        }
+        assert_eq!(
+            servo
+                .site_data_manager()
+                .cookies_for_url(
+                    site.join("files/paper.pdf").unwrap(),
+                    net_traits::CookieSource::HTTP,
+                )
+                .len(),
+            3,
+        );
+        for (path, expected) in [
+            ("files/paper.pdf", Some("session=files")),
+            ("files-old/paper.pdf", None),
+        ] {
+            let (reply, mut result) = tokio::sync::oneshot::channel();
+            read_document_cookies(
+                &servo,
+                CookieRequest {
+                    url: site.join(path).unwrap(),
+                    reply,
+                },
+            );
+            assert_eq!(result.try_recv().unwrap().as_deref(), expected);
+        }
     }
 }

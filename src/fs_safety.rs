@@ -37,7 +37,7 @@ use std::{
     fs::{File, Metadata},
     io::{self, Read},
     os::{
-        fd::{AsRawFd, FromRawFd, OwnedFd, RawFd},
+        fd::{AsFd, AsRawFd, BorrowedFd, FromRawFd, OwnedFd, RawFd},
         unix::ffi::{OsStrExt, OsStringExt},
     },
     path::{Component, Path, PathBuf},
@@ -123,6 +123,12 @@ pub struct Root {
     path: PathBuf,
 }
 
+impl AsFd for Root {
+    fn as_fd(&self) -> BorrowedFd<'_> {
+        self.directory.as_fd()
+    }
+}
+
 impl Root {
     /// Opens `root` itself without following a final symlink.
     ///
@@ -159,6 +165,16 @@ impl Root {
             directory,
             path: root.to_path_buf(),
         })
+    }
+
+    /// Use the directory descriptor received by a file reader process.
+    /// The caller supplies the original path when reporting errors.
+    #[cfg(any(feature = "host", feature = "ui"))]
+    pub(crate) fn from_inherited_directory(directory: OwnedFd) -> Self {
+        Self {
+            directory,
+            path: PathBuf::from("."),
+        }
     }
 
     /// The path this root was opened from, for error messages.
@@ -310,7 +326,7 @@ impl ResolveError {
         }
     }
 
-    fn io(path: &Path, error: &io::Error) -> Self {
+    pub(crate) fn io(path: &Path, error: &io::Error) -> Self {
         // `EACCES`, `EPERM` and `EROFS` are the three ways the kernel says "not
         // by you": the permission bits refuse it, a file attribute or a missing
         // capability refuses it, or the whole filesystem is mounted read-only.
@@ -838,6 +854,23 @@ pub(crate) fn first_entries_within(
 /// [`reopen_directory_for_reading`]), and `fdopendir` then owns that new
 /// descriptor for the whole enumeration.
 fn entry_names(directory: &Root, limit: usize) -> Result<(Vec<OsString>, bool), ResolveError> {
+    let mut names = Vec::new();
+    let more = any_entry_within(directory, |name| {
+        if names.len() == limit {
+            return true;
+        }
+        names.push(name.to_owned());
+        false
+    })?;
+    Ok((names, more))
+}
+
+/// Finds a matching child name through the retained directory. The scan
+/// stops at the first match and never opens or allocates a path for a child.
+pub fn any_entry_within(
+    directory: &Root,
+    mut matches: impl FnMut(&OsStr) -> bool,
+) -> Result<bool, ResolveError> {
     let reported = directory.path();
     let descriptor = reopen_directory_for_reading(directory)
         .map_err(|error| ResolveError::io(reported, &error))?;
@@ -852,7 +885,6 @@ fn entry_names(directory: &Root, limit: usize) -> Result<(Vec<OsString>, bool), 
         return Err(ResolveError::io(reported, &error));
     }
     let stream = DirectoryStream(stream);
-    let mut names = Vec::new();
     loop {
         clear_errno();
         // SAFETY: the stream is open and owned by `stream` until it drops.
@@ -860,7 +892,7 @@ fn entry_names(directory: &Root, limit: usize) -> Result<(Vec<OsString>, bool), 
         if entry.is_null() {
             let error = io::Error::last_os_error();
             if error.raw_os_error() == Some(0) {
-                return Ok((names, false));
+                return Ok(false);
             }
             return Err(ResolveError::io(reported, &error));
         }
@@ -870,10 +902,9 @@ fn entry_names(directory: &Root, limit: usize) -> Result<(Vec<OsString>, bool), 
         if name == b"." || name == b".." {
             continue;
         }
-        if names.len() == limit {
-            return Ok((names, true));
+        if matches(OsStr::from_bytes(name)) {
+            return Ok(true);
         }
-        names.push(OsString::from_vec(name.to_vec()));
     }
 }
 
@@ -1859,7 +1890,7 @@ fn read_attribute(file: &File, name: &CStr) -> io::Result<Option<Vec<u8>>> {
     read_attribute_with_limit(file, name, usize::MAX)
 }
 
-fn read_attribute_with_limit(
+pub fn read_attribute_with_limit(
     file: &File,
     name: &CStr,
     limit: usize,
@@ -1912,11 +1943,10 @@ fn read_attribute_with_limit(
     Err(io::Error::from_raw_os_error(libc::ERANGE))
 }
 
-/// Sets one attribute on the replacement.
-fn write_attribute(file: &File, name: &CStr, value: &[u8]) -> io::Result<()> {
+/// Sets one attribute on an open file.
+pub fn write_attribute(file: &File, name: &CStr, value: &[u8]) -> io::Result<()> {
     // SAFETY: `name` and `value` outlive the call and the length passed is the
-    // value's own. A zero flag means "create or replace", which is what a
-    // freshly created replacement needs.
+    // value's own. A zero flag means "create or replace".
     let status = unsafe {
         xattr::set(
             file.as_raw_fd(),

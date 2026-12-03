@@ -2,7 +2,7 @@
 
 This document describes who owns durable workspace state, how it is stored and
 changed, and the staged plan that moves the current design to that target. It
-is the reference for changes to `src/persistence.rs`, `crates/cagents-ui-kit/src/session.rs`,
+is the reference for changes to `crates/cagents-window-store`,
 `crates/cagents-host/src/host/model/` and the runtime directory's receipts and caches.
 
 Status: design accepted for staged implementation. Each stage below names what
@@ -109,6 +109,7 @@ pane JSON, in `pending_chat_admissions`, and in `.final` receipts.
 | Worktree operations journal (`pending_operations`) | window host | no | window store |
 | Review cache | window host | no | review cache store |
 | Retained actor receipts, transcript caches | runtime | n/a | `$XDG_RUNTIME_DIR/cagents` |
+| What a Claude transcript omits: confirmed stops, calls the permission check blocked | chat adapter | n/a | local data directory, `claude-stop-markers/` and `claude-blocked-calls/` by session |
 
 Rules:
 
@@ -401,11 +402,44 @@ Drafts are written through the daemon (`EditDraft { pane, revision, text,
 attachments }`), debounced in the window per pane and applied with a revision
 check, so a stale window cannot overwrite a newer draft from another window.
 
+## Conversation history retention
+
+Claude and Codex own their transcript and rollout files. Cagents resolves them
+using the saved provider session ID, account home and, for Claude, the working
+directory. A managed home has the same history ownership as a linked or system
+home. An absent Cagents descriptor gives no information about a conversation
+opened from a provider CLI or another installation. Cagents applies no
+automatic expiry or deletion to provider history or saved conversation
+descriptors, including records of closed panes. Closing a pane ends its
+presentation and any work covered by that action. The saved history remains.
+The same holds for what a Claude transcript omits and cagents keeps in its own
+local data directory instead: one small file per confirmed stop or blocked
+call, read back with that conversation so it ends as it did live.
+
+The shared store's `panes` and `agents` records and the window stores' `cards`
+records carry session descriptors. Retained actor ownership and retirement
+records, active upgrade checkpoints and the stopped-session ledger also refer
+to provider history. The stopped-session ledger can hold a captured transcript
+page that the provider cannot reproduce. Startup prunes that derived data only
+after reading the saved session inventory, which includes open panes and agents
+as well as window chat descriptors saved before or after provider confirmation.
+The current recovery source, the installed source and unrestored presentations
+keep their existing protection. An incomplete window read leaves the ledger in
+place.
+
+The [user guide](user-guide.md#keep-and-back-up-conversation-history) describes
+how to inspect and export the provider history and saved descriptors. A future
+deletion operation needs an exact preview with account homes, affected saved
+sessions and recovery dependencies, a way to export those records before
+confirmation, and a fresh ownership check before deletion. Shared homes and
+sessions started outside Cagents require provider or user authority over the
+files.
+
 ## Lifecycle and garbage collection
 
 | Data | Kept while | Then |
 | --- | --- | --- |
-| `closed_panes` chat rows with a provider session | 180 days, at most 5000 rows, and never while its resource is hosted or pinned | deleted oldest first |
+| `closed_panes` chat rows with a provider session or a stopped capture (planned stage 5 store) | retained without an age or count limit | see [Conversation history retention](#conversation-history-retention) |
 | `closed_panes` other rows | 30 days, and never while its resource is hosted or pinned | deleted |
 | `retired_panes`, empty `view_scopes` | until no window can seed from a local copy (stage 5) | then 30 days |
 | `view_operations` | 7 days after `applied_at_unix_ms` (`OPERATION_RETENTION`); conversion from schema 22 starts every existing row's age at the conversion | deleted by the daemon's runtime collector, at most 5000 rows every 10 minutes. `operation_seen` is the only replay guard, and a replay it misses fails the revision check as a *retryable* conflict, so a rebasing client could apply it twice. A window's publisher therefore never resends a pane change more than 24 hours (`REPLAY_LIMIT`) after first sending it, and a test holds the retention at six times that. A pending terminal's insert, whose operation is the pane's id, is sent again by a restarted window regardless of age; that is safe because an insert of a pane the view holds or retired changes nothing |
@@ -419,10 +453,11 @@ check, so a stale window cannot overwrite a newer draft from another window.
 
 Collection runs in the daemon on a background thread every 10 minutes and
 once at start, each pass bounded in rows so a large backlog drains over a few
-passes instead of one long transaction. Transcript pruning
-(`TranscriptPruner`, run beside each window's startup) keeps the transcripts of
-every resource in `panes` and `closed_panes`, so a transcript lives as long as
-the closed pane that names it. It lists the transcript directory before asking
+passes instead of one long transaction. Terminal output pruning
+(`TranscriptPruner`, run beside each window's startup) covers the Cagents-owned
+`transcripts/*.log` directory. A saved pane protects its terminal log from
+orphan removal. Non-resident logs are also subject to file and directory size
+limits. The pruner lists the transcript directory before asking
 who owns each file, and never removes one that a terminal or conversation the
 daemon holds or is starting writes or carries (`ListResidentTerminals`): the
 daemon reserves a terminal, with its transcript path, before its writer creates
@@ -430,6 +465,14 @@ the file, while the window that started it saves it later. Owners claim files by
 name, not only by terminal id, because a terminal returned from a conversation
 appends to its predecessor's transcript. It removes nothing when the daemon
 cannot be asked.
+
+Retry and Restart save the previous attempt's log claims in the same
+transaction that replaces its terminal ID. The claims use archived terminal
+records in a closed workspace reserved for transcript pruning. Older builds
+recognize those records, so the logs stay at their original paths and remain
+subject to the same retention limits after a downgrade. Each window converts
+claims from intermediate builds when it opens its store. Startup pruning also
+attempts to convert claims in other windows' stores.
 
 ## Provider history index
 
@@ -452,6 +495,51 @@ conversation:
 
 Reopening a 60 MB conversation then reads the appended bytes and one page,
 not the whole file. The request and reply shapes do not change.
+
+## Retiring closed device windows
+
+A fresh device window has its own saved layout on the computer showing the
+window. Retire a slot only after you have closed it and no longer need its
+layout, drafts, or saved pane references. This operation archives the entire
+layout beside the data, outside the saved-window inventory.
+
+New fresh slots begin with `device-w`. Older fresh windows and explicitly named
+device windows both have the form `device-<16 hexadecimal digits>`. Keep an
+older slot unless you know it was created as a fresh window. Keep any slot still
+needed for an update, rollback, startup retry, or reconnect.
+
+1. Finish pending updates, rollbacks, and reconnects. Shut down every cagents
+   process that can use this data, including windows, daemons, launchers, and
+   their background holders across all runtimes. For local storage, use a
+   maintenance boot before the ordinary user sessions start. For shared storage,
+   shut down or disconnect every client host and revoke its access at the
+   storage server. Keep access disabled until the procedure finishes. An idle
+   claim lock, a local process list, or a lazy unmount cannot establish this.
+   An older client can already have the claim open and be about to lock it, and
+   an updater can release its locks before reopening a slot.
+2. Make the original [data directory](configuration.md#files-and-directories)
+   available only at an offline maintenance path. Attach it exclusively to the
+   maintenance host or rename it on the same filesystem while the clients are
+   stopped. Keep the original filesystem objects so retained conversations
+   can still verify their account directories. Use a private data directory
+   (mode `0700`) and run the command as its owner.
+3. Preview a selected slot, then apply. For a known fresh legacy slot, add
+   `--legacy-fresh` to both commands.
+
+   ```sh
+   cagents device retire-window "$slot" --offline-data-dir "$offline_data"
+   cagents device retire-window "$slot" --offline-data-dir "$offline_data" --apply-offline
+   ```
+
+   The command moves `windows/$slot` to `retired-device-windows/$slot` and then
+   moves `claims/window.$slot.lock` beside it. If interrupted, keep the data
+   offline and rerun the same command. Existing archived entries are never
+   overwritten. If a conflicting entry is reported, inspect both entries
+   while the data is offline.
+4. Return the data directory to its original path, then re-enable client
+   access. To restore a retired layout later, use the same offline procedure
+   and put the archived entries back at their original paths. If a slot has
+   since been reopened, keep both versions for inspection.
 
 ## Migration
 

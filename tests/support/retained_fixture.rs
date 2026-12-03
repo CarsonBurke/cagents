@@ -44,16 +44,26 @@ pub(crate) fn shutdown_on_signal() -> io::Result<()> {
     Ok(())
 }
 
+pub(super) const DEFAULT_TIMEOUT: Duration = Duration::from_secs(900);
+
 /// Call first in the test. Returns true in the harness and the supervisor;
 /// only the worker returns false and continues into the test body.
 pub fn run_isolated() -> bool {
-    run_isolated_with_timeout(Duration::from_secs(900))
+    run_isolated_with_timeout(DEFAULT_TIMEOUT)
 }
 
 /// Give a measured multi-hop fixture its complete bounded execution budget,
 /// while retaining the same private subreaper and mandatory descendant cleanup.
 #[cfg(target_os = "linux")]
 pub fn run_isolated_with_timeout(timeout: Duration) -> bool {
+    run_isolated_with_worker(timeout, |_| {})
+}
+
+#[cfg(target_os = "linux")]
+pub(super) fn run_isolated_with_worker(
+    timeout: Duration,
+    configure_worker: impl FnOnce(&mut Command),
+) -> bool {
     let thread = std::thread::current();
     let test = thread.name().expect("named libtest fixture");
     let worker = format!("worker:{test}");
@@ -73,6 +83,7 @@ pub fn run_isolated_with_timeout(timeout: Duration) -> bool {
                 INTERRUPTED.store(true, Ordering::Relaxed);
             }
             let mut command = test_command(test);
+            configure_worker(&mut command);
             command.env(OWNER_ENV, worker);
             let (status, killed) = Family::spawn(command)
                 .and_then(|mut family| family.finish(timeout))

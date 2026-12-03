@@ -523,6 +523,176 @@ mod tests {
         app.sidebar_model.source_control.as_ref().unwrap()
     }
 
+    fn bound_checkout() -> (Cagents, ActiveWorktreeKey, tempfile::TempDir) {
+        let (mut app, mut key) = bound();
+        let checkout = tempfile::tempdir().unwrap();
+        key.canonical_path = checkout.path().canonicalize().unwrap();
+        let git = |args: &[&str]| {
+            let output = std::process::Command::new("git")
+                .current_dir(&key.canonical_path)
+                .env_remove("GIT_DIR")
+                .env_remove("GIT_WORK_TREE")
+                .env_remove("GIT_COMMON_DIR")
+                .env_remove("GIT_INDEX_FILE")
+                .env("GIT_CONFIG_GLOBAL", "/dev/null")
+                .env("GIT_CONFIG_SYSTEM", "/dev/null")
+                .args([
+                    "-c",
+                    "user.name=Test",
+                    "-c",
+                    "user.email=test@example.invalid",
+                ])
+                .args(args)
+                .output()
+                .unwrap();
+            assert!(
+                output.status.success(),
+                "git {args:?}: {}",
+                String::from_utf8_lossy(&output.stderr)
+            );
+        };
+        git(&["init", "-q", "-b", "main"]);
+        let file = key.canonical_path.join("example.txt");
+        std::fs::write(&file, "committed\n").unwrap();
+        git(&["add", "example.txt"]);
+        git(&["commit", "-qm", "Initial commit"]);
+        std::fs::write(file, "edited\n").unwrap();
+        app.sidebar_model = SidebarModel::ready(
+            sidebar::SidebarMode::Expanded,
+            vec![sidebar::SidebarProject::new(
+                key.project_id,
+                crate::repository::RepositoryId::new(),
+                "Checkout".into(),
+                key.canonical_path.join(".git"),
+                vec![sidebar::test_support::panel_worktree(&key, "main")],
+                Vec::new(),
+            )],
+        )
+        .with_source_control(Some(SourceControlModel::loading(key.clone())));
+        assert!(
+            app.sidebar_state
+                .sync_active_worktree(&app.sidebar_model, &sidebar::test_support::focus_on(&key))
+        );
+        (app, key, checkout)
+    }
+
+    async fn task_message(task: Task<Message>) -> Message {
+        use iced::futures::StreamExt;
+
+        tokio::time::timeout(Duration::from_secs(15), async {
+            let mut stream = iced::runtime::task::into_stream(task).expect("read task");
+            let action = stream.next().await.expect("one reply");
+            assert!(stream.next().await.is_none());
+            let iced::runtime::Action::Output(cosmic::Action::App(message)) = action else {
+                panic!("expected an application message");
+            };
+            message
+        })
+        .await
+        .expect("repository read finished")
+    }
+
+    async fn reload_reply(
+        task: Task<Message>,
+        key: &ActiveWorktreeKey,
+    ) -> (u64, SourceControlRead) {
+        let Message::SourceControlLoaded {
+            key: read_key,
+            request,
+            result,
+        } = task_message(task).await
+        else {
+            panic!("expected a source-control reply");
+        };
+        assert_eq!(&read_key, key);
+        (request, result.expect("read the checkout"))
+    }
+
+    #[tokio::test]
+    async fn unchanged_reload_keeps_the_rows_and_refreshes_worktree_status_and_branch() {
+        let (mut app, key, _checkout) = bound_checkout();
+        let (request, read) = reload_reply(app.reload_source_control(&key), &key).await;
+        assert_eq!(changed_rows(&read), 1);
+        drop(app.source_control_loaded(key.clone(), request, Ok(read)));
+        app.cancel_branch_changes();
+
+        let model = app.sidebar_model.source_control.as_mut().unwrap();
+        // Without a kept digest, the worker has to compare the actual read
+        // with the snapshot captured when the reload starts.
+        model.set_source_digest(None);
+        model.branch_changes = sidebar::BranchChanges::Unavailable("Waiting for a branch read");
+        let snapshot = Arc::clone(model.source_snapshot().unwrap());
+        assert!(snapshot.status.dirty.is_dirty());
+        let rows = model.group(ChangeArea::Unstaged).unwrap().rows().as_ptr();
+        app.sidebar_model.projects[0].worktrees[0].apply_status(&StatusSnapshot::default());
+        assert_eq!(
+            app.sidebar_model.projects[0].worktrees[0].dirty,
+            Some(StatusSnapshot::default().dirty)
+        );
+
+        let task = app.reload_source_control(&key);
+        assert_eq!(source(&app).progress_label(), Some("Refreshing…"));
+        let (request, read) = reload_reply(task, &key).await;
+        assert!(matches!(read, SourceControlRead::Unchanged { .. }));
+        let ControlFlow::Continue(branch) = app.source_control_loaded(key, request, Ok(read))
+        else {
+            panic!("current reply should refresh the branch");
+        };
+        assert_eq!(source(&app).progress_label(), None);
+        assert!(Arc::ptr_eq(
+            source(&app).source_snapshot().unwrap(),
+            &snapshot
+        ));
+        assert_eq!(
+            source(&app)
+                .group(ChangeArea::Unstaged)
+                .unwrap()
+                .rows()
+                .as_ptr(),
+            rows
+        );
+        assert_eq!(
+            app.sidebar_model.projects[0].worktrees[0].dirty.as_ref(),
+            Some(&snapshot.status.dirty)
+        );
+        assert!(matches!(
+            source(&app).branch_changes,
+            sidebar::BranchChanges::Loading(_)
+        ));
+        let Message::BranchUi(result) = task_message(branch).await else {
+            panic!("expected a branch comparison reply");
+        };
+        drop(app.update_branch_ui(result));
+        assert!(matches!(
+            source(&app).branch_changes,
+            sidebar::BranchChanges::Ready(_)
+        ));
+    }
+
+    #[tokio::test]
+    async fn an_unchanged_reply_cannot_finish_a_newer_reload() {
+        let (mut app, key, _checkout) = bound_checkout();
+        let (request, read) = reload_reply(app.reload_source_control(&key), &key).await;
+        drop(app.source_control_loaded(key.clone(), request, Ok(read)));
+        let (older, unchanged) = reload_reply(app.reload_source_control(&key), &key).await;
+        assert!(matches!(unchanged, SourceControlRead::Unchanged { .. }));
+
+        std::fs::write(key.canonical_path.join("example.txt"), "committed\n").unwrap();
+        let newer = app.reload_source_control(&key);
+        assert_ne!(app.refresh_ui.source_generation, older);
+        assert!(matches!(
+            app.source_control_loaded(key.clone(), older, Ok(unchanged)),
+            ControlFlow::Break(_)
+        ));
+        assert_eq!(source(&app).progress_label(), Some("Refreshing…"));
+        assert!(app.refresh_ui.source_cancel.is_some());
+
+        let (request, read) = reload_reply(newer, &key).await;
+        assert_eq!(changed_rows(&read), 0);
+        drop(app.source_control_loaded(key, request, Ok(read)));
+        assert_eq!(source(&app).progress_label(), None);
+    }
+
     /// What the worker makes of `read` for a panel showing Files.
     fn worker_read(
         key: &ActiveWorktreeKey,

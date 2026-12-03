@@ -1,12 +1,15 @@
-//! Read-only, transaction-bound proof that an update left a usable service.
-//! No checkpoint in this module is replayed, promoted, archived or removed.
+//! Transaction-bound proof that an update left a usable service.
+//! Ordinary verification reads evidence. Retiring verification can finish
+//! archiving the exact settled checkpoint.
 use super::*;
 use crate::{
-    model::{HostSessionProof, TerminalContinuity, TerminalSession},
+    model::{HostSessionProof, TerminalContinuity, TerminalId, TerminalSession},
     terminal_ipc::{StartupState, TerminalDescriptor},
 };
 use source::BusyPatience;
 use std::collections::BTreeSet;
+#[cfg(target_os = "linux")]
+use std::os::unix::fs::PermissionsExt;
 
 const VERSION: u8 = 1;
 /// How long the update lets `verify-update-census` run before stopping it.
@@ -109,6 +112,22 @@ impl std::fmt::Display for TargetRecoveryRequired {
 impl std::error::Error for TargetRecoveryRequired {}
 
 impl Census {
+    pub(super) fn retirement_archive_available(&self) -> bool {
+        let Some(source) = &self.source else {
+            return false;
+        };
+        let find_archive = || {
+            let Some(store) = crate::upgrade::handoff::Store::existing()? else {
+                return Ok(false);
+            };
+            crate::upgrade::recovery::retirement_archive_available_for_source(&store.path, source)
+        };
+        find_archive().unwrap_or_else(|error| {
+            tracing::warn!(%error, "checkpoint archival could not be confirmed or completed");
+            false
+        })
+    }
+
     pub(super) fn has_recorded_chat(&self, id: crate::model::TerminalId) -> bool {
         self.chats.iter().any(|chat| {
             chat.id == id
@@ -342,12 +361,39 @@ impl Census {
             detail,
         })
     }
+    fn terminal_sources(&self) -> impl Iterator<Item = &TerminalSession> {
+        self.terminals.iter().chain(
+            self.chats
+                .iter()
+                .filter_map(|chat| chat.terminal.as_deref()),
+        )
+    }
+
     /// Reads the serving inventory, asking a busy daemon again within `busy`.
     pub fn verify(&self, busy: BusyPatience) -> Result<Receipt, UpdateError> {
-        match observe_with(busy, |proof, terminals, chats, target| {
+        self.verify_mode(busy, false)
+    }
+
+    pub(super) fn verify_completion(&self, busy: BusyPatience) -> Result<Receipt, UpdateError> {
+        self.verify_mode(busy, true)
+    }
+
+    fn verify_mode(
+        &self,
+        busy: BusyPatience,
+        completing_update: bool,
+    ) -> Result<Receipt, UpdateError> {
+        #[cfg(not(target_os = "linux"))]
+        let _ = completing_update;
+        match observe_with(busy, |client, proof, terminals, chats, target| {
             // Evidence failure must not discard the independently observed
             // serving owner or skip the closing readiness/inventory fences.
             let evidence = (|| -> Result<_, UpdateError> {
+                #[cfg(target_os = "linux")]
+                if completing_update && self.source.as_ref() != Some(proof) {
+                    client.require_workspace_reopened()?;
+                }
+                client.read_terminal_lineage(terminals, self.terminal_sources())?;
                 let lineage = crate::upgrade::handoff::Store::existing()
                     .and_then(|store| {
                         store
@@ -429,6 +475,21 @@ impl Census {
         self.verify_with_target_mode(target, state, job, true)
     }
 
+    /// Run the same authenticated verifier without depending on the update
+    /// directory that could not record its receipt. The temporary result is
+    /// scoped to this census and is never treated as a durable job receipt.
+    #[cfg(target_os = "linux")]
+    pub(super) fn verify_with_target_transient(
+        &self,
+        target: &Path,
+    ) -> Result<Receipt, UpdateError> {
+        let scratch = tempfile::Builder::new()
+            .prefix("update-verifier-")
+            .permissions(fs::Permissions::from_mode(0o700))
+            .tempdir_in(crate::instance::runtime_directory()?)?;
+        self.verify_with_target(target, scratch.path(), &self.transaction)
+    }
+
     fn verify_with_target_mode(
         &self,
         target: &Path,
@@ -446,10 +507,13 @@ impl Census {
             }
             Err(e) if e.kind() == io::ErrorKind::NotFound => {
                 let busy = BusyPatience::shared_for(VERIFIER_BUSY_PATIENCE);
-                let receipt = self.verify(busy)?;
+                let mut receipt = self.verify_completion(busy)?;
+                if retire && !receipt.usable() && self.retirement_archive_available() {
+                    receipt = self.verify_completion(busy)?;
+                }
                 if retire && receipt.usable() {
                     retire_current_service(busy)?;
-                    return self.verify(busy);
+                    return self.verify_completion(busy);
                 }
                 return Ok(receipt);
             }
@@ -473,8 +537,8 @@ impl Census {
         }
         let receipt_path = outcome_path(state, job);
         // A stale usable receipt must never substitute for this probe.
-        self.unverified(PENDING_VERIFICATION.into())?
-            .save(&receipt_path)?;
+        let pending = self.unverified(PENDING_VERIFICATION.into())?;
+        pending.save(&receipt_path)?;
         let mut command = Command::new(&executable);
         command
             .args(["--no-start", "daemon", "verify-update-census", "--census"])
@@ -507,10 +571,13 @@ impl Census {
         let receipt: Receipt =
             serde_json::from_slice(&read_private(&receipt_path, JOB_STATE_LIMIT)?)?;
         receipt.matches(self)?;
-        if executed.is_err() && receipt.usable() {
-            return self.unverified("The verifier did not finish successfully; its partial receipt is not readiness proof".into());
+        match executed {
+            Err(error) if receipt == pending => Err(error),
+            Err(_) if receipt.usable() => self.unverified(
+                "The verifier did not finish successfully; its partial receipt is not readiness proof".into(),
+            ),
+            _ => Ok(receipt),
         }
-        Ok(receipt)
     }
     /// Inspection is read-only. A Prepared checkpoint never authorizes an old
     /// restart; the capable-target owner must prove job causality and custody.
@@ -698,7 +765,7 @@ fn observe(busy: BusyPatience) -> Result<Observation, UpdateError> {
     let mut client = source::Client::connect(&socket)
         .map_err(|error| invalid(error.to_string()))?
         .with_busy_patience(busy);
-    read_inventory_with(&mut client, |_, _, _, _| Ok(())).map(|(inventory, ())| inventory)
+    read_inventory_with(&mut client, |_, _, _, _, _| Ok(())).map(|(inventory, ())| inventory)
 }
 
 fn inventory_client(socket: &Path, busy: BusyPatience) -> Result<source::Client, UpdateError> {
@@ -710,8 +777,9 @@ fn inventory_client(socket: &Path, busy: BusyPatience) -> Result<source::Client,
 fn observe_with<E>(
     busy: BusyPatience,
     read_evidence: impl FnOnce(
+        &mut source::Client,
         &HostSessionProof,
-        &[TerminalDescriptor],
+        &mut [TerminalDescriptor],
         &[crate::chat::Session],
         &Path,
     ) -> Result<E, UpdateError>,
@@ -726,14 +794,15 @@ fn observe_with<E>(
 
 #[cfg(test)]
 fn read_inventory(client: &mut impl InventorySource) -> Result<Observation, UpdateError> {
-    read_inventory_with(client, |_, _, _, _| Ok(())).map(|(inventory, ())| inventory)
+    read_inventory_with(client, |_, _, _, _, _| Ok(())).map(|(inventory, ())| inventory)
 }
 
-fn read_inventory_with<E>(
-    client: &mut impl InventorySource,
+fn read_inventory_with<E, S: InventorySource>(
+    client: &mut S,
     read_evidence: impl FnOnce(
+        &mut S,
         &HostSessionProof,
-        &[TerminalDescriptor],
+        &mut [TerminalDescriptor],
         &[crate::chat::Session],
         &Path,
     ) -> Result<E, UpdateError>,
@@ -741,12 +810,12 @@ fn read_inventory_with<E>(
     let proof = client.proof().clone();
     let generation = client.inventory_generation()?;
     let readiness = client.startup_state()?;
-    let terminals = client.list_terminals()?;
+    let mut terminals = client.list_terminals()?;
     let chats = client.list_chats()?;
     let executable = client.executable()?;
     // Durable ancestry is read inside the same generation fence as its exact
     // listed replacement. Loading it never resolves, adopts or starts a chat.
-    let evidence = read_evidence(&proof, &terminals, &chats, &executable)?;
+    let evidence = read_evidence(client, &proof, &mut terminals, &chats, &executable)?;
     let after_readiness = client.startup_state()?;
     let after_generation = client.inventory_generation()?;
     // The source increments this generation for terminal/chat topology and
@@ -850,6 +919,28 @@ pub(crate) fn compare_with_recovery(
     prepared: Option<&crate::upgrade::recovery::verified::VerifiedView>,
     paused_ready: Option<&crate::upgrade::recovery::verified::ready::ReadyView>,
 ) -> Outcome {
+    compare_with_retained_exits(
+        census,
+        proof,
+        terminals,
+        chats,
+        lineage,
+        prepared,
+        paused_ready,
+        &BTreeSet::new(),
+    )
+}
+
+fn compare_with_retained_exits(
+    census: &Census,
+    proof: &HostSessionProof,
+    terminals: &[TerminalDescriptor],
+    chats: &[crate::chat::Session],
+    lineage: &crate::upgrade::handoff::RecoveredChats,
+    prepared: Option<&crate::upgrade::recovery::verified::VerifiedView>,
+    paused_ready: Option<&crate::upgrade::recovery::verified::ready::ReadyView>,
+    completed: &BTreeSet<TerminalId>,
+) -> Outcome {
     let mut paused_terminals = vec![];
     let mut paused_chats = vec![];
     let mut missing = vec![];
@@ -896,6 +987,11 @@ pub(crate) fn compare_with_recovery(
                 .any(|r| issued_terminal_matches(expected, &r.source));
         let same_owner =
             expected.continuity.live_proof() == current.session.continuity.live_proof();
+        let original_completed = completed.contains(&current.session.id)
+            && expected.id == current.session.id
+            && expected.continuity.live_proof().is_some()
+            && matches!(&current.session.continuity, TerminalContinuity::RelaunchAvailable { recipe, .. }
+                if recipe == &expected.launch);
         if !used.insert(index)
             || (expected.continuity.live_proof().is_some() && !same_owner && !issued)
             || (current.session.launch != expected.launch
@@ -903,7 +999,8 @@ pub(crate) fn compare_with_recovery(
                     issued_terminal_matches(expected, &r.source)
                         && r.recipe == current.session.launch
                 }))
-            || !continuity_matches(&expected.continuity, &current.session.continuity, proof)
+            || !(original_completed
+                || continuity_matches(&expected.continuity, &current.session.continuity, proof))
         {
             changed.push(expected.id);
         } else {
@@ -976,6 +1073,7 @@ pub(crate) fn verify_ready_inventory(
     terminals: &[TerminalDescriptor],
     chats: &[crate::chat::Session],
     lineage: &crate::upgrade::handoff::RecoveredChats,
+    completed: &BTreeSet<TerminalId>,
 ) -> Result<(), String> {
     if source == serving || source.boot_id != serving.boot_id {
         return Err("The replacement does not identify an exact new same-boot daemon".into());
@@ -989,7 +1087,9 @@ pub(crate) fn verify_ready_inventory(
         checkpoint_before: None,
     };
     census.validate().map_err(|error| error.to_string())?;
-    match compare_with_recovery(&census, serving, terminals, chats, lineage, None, None) {
+    match compare_with_retained_exits(
+        &census, serving, terminals, chats, lineage, None, None, completed,
+    ) {
         Outcome::Usable { .. } => Ok(()),
         Outcome::Unverified { detail, .. } => Err(detail),
         _ => Err("The Ready replacement did not verify its original inventory".into()),
@@ -1028,10 +1128,10 @@ fn continuity_matches(
     }
 }
 
-pub(crate) fn validate_file(path: &Path) -> Result<(), UpdateError> {
+pub fn validate_file(path: &Path) -> Result<(), UpdateError> {
     Census::load(path).map(|_| ())
 }
-pub(crate) fn capture_file_with_candidate(
+pub fn capture_file_with_candidate(
     output: &Path,
     candidate_cli: Option<&Path>,
 ) -> Result<(), UpdateError> {
@@ -1185,7 +1285,7 @@ fn serving_prepared(
         Err(error) => return PreparedService::RetainedUnverified(error),
     };
     let mut classified = false;
-    let observed = observe_with(busy, |_, _, _, target| {
+    let observed = observe_with(busy, |_, _, _, _, target| {
         let Some(store) = crate::upgrade::handoff::Store::existing().map_err(invalid)? else {
             return Ok(None);
         };
@@ -1253,7 +1353,10 @@ pub(super) fn require_prepared_scope(
     target: &Path,
 ) -> Result<(), UpdateError> {
     if settled.source != pending.source
-        || settled.census != pending.census
+        || !settled
+            .census
+            .same_bytes(&pending.census)
+            .map_err(|error| invalid(error.to_string()))?
         || settled.witness.checkpoint_hash != pending.checkpoint_hash
         || settled.witness.target != target
     {
@@ -1348,7 +1451,9 @@ fn retire_service(
             // old census reconstruction, pause inspection or live-owner claim
             // is needed once the exact archive transaction has completed.
             let target = crate::process::current_executable()?;
-            if let Some(status) = completed_cold_retirement(&store.path, &target)? {
+            if let Some(status) =
+                completed_cold_retirement(&store.path, &target, &retirement_guard)?
+            {
                 return Ok(status);
             }
         }
@@ -1357,7 +1462,7 @@ fn retire_service(
         let generation = client.inventory_generation()?;
         let ((proof, terminals, chats, readiness), retirement) = read_inventory_with(
             &mut client,
-            |proof, terminals, chats, target| {
+            |client, proof, terminals, chats, target| {
                 let canonical_prepared = store
                     .checkpoint_status()
                     .map_err(invalid)?
@@ -1406,6 +1511,7 @@ fn retire_service(
                 }
                 let original =
                     Census::from_recovered(uuid::Uuid::new_v4().to_string(), &recovered)?;
+                client.read_terminal_lineage(terminals, original.terminal_sources())?;
                 let receipt = original.verify(busy)?;
                 let (paused_terminals, paused_chats) =
                     retirement_partition(&receipt, proof, &StartupState::Ready, terminals, chats)?;
@@ -1504,6 +1610,7 @@ fn retire_service(
 fn completed_cold_retirement(
     checkpoint: &Path,
     target: &Path,
+    guard: &crate::upgrade::recovery::RetirementGuard,
 ) -> Result<Option<RetirementStatus>, UpdateError> {
     match std::fs::symlink_metadata(checkpoint) {
         Ok(_) => return Ok(None),
@@ -1513,11 +1620,25 @@ fn completed_cold_retirement(
     // Structural proof uses immutable record/archive bytes, never the current
     // or original live census. Later explicit owner/pane closes are irrelevant
     // to whether this historical filesystem transaction completed.
-    let status = match crate::upgrade::recovery::archived_proof(checkpoint, target) {
+    let archived = || crate::upgrade::recovery::archived_proof(checkpoint, target);
+    let proof = archived();
+    let proof = if proof.is_err()
+        && guard
+            .replay_checkpoint_claims(
+                checkpoint,
+                crate::upgrade::recovery::RetirementClaimScope::Target(target),
+            )
+            .map_err(invalid)?
+    {
+        archived()
+    } else {
+        proof
+    };
+    let status = match proof {
         Ok(Some(_)) => RetirementStatus::AlreadyCompleted,
         Ok(None) => RetirementStatus::NotRequired,
         Err(error) => {
-            tracing::debug!(%error,"historical recovery has no verified actual archive; evidence was kept");
+            tracing::warn!(%error,"historical recovery has no verified actual archive; evidence was kept");
             RetirementStatus::NotRequired
         }
     };
@@ -1625,9 +1746,10 @@ fn retained_job(
     let request: UpdateRequest =
         serde_json::from_slice(&request_bytes).map_err(|_| missing_retained_job())?;
     let target_matches = match request {
-        UpdateRequest::Installed { root } | UpdateRequest::InstalledFromTerminal { root } => root
-            .canonicalize()
-            .is_ok_and(|root| root == target.version_root),
+        UpdateRequest::Installed { root } | UpdateRequest::InstalledFromTerminal { root, .. } => {
+            root.canonicalize()
+                .is_ok_and(|root| root == target.version_root)
+        }
         UpdateRequest::Release(release) | UpdateRequest::ReleaseFromTerminal(release) => {
             release.version == job.version
         }
@@ -1684,7 +1806,7 @@ fn pending_required(
 /// Preserve the original installer census before reporting a target-only
 /// recovery. The command names the complete retained target, never a temporary
 /// coordinator or the old `current` executable.
-pub(crate) fn verify_file_with_candidate(
+pub fn verify_file_with_candidate(
     census: &Path,
     outcome: &Path,
     candidate_cli: Option<&Path>,
@@ -1721,7 +1843,7 @@ pub(crate) fn verify_file_with_candidate(
 /// One verifier run, as `verify-update-census` performs it. Every inventory
 /// fence shares one [`VERIFIER_BUSY_PATIENCE`] deadline, so a busy daemon
 /// cannot keep the run from writing its receipt within [`VERIFIER_LIMIT`].
-pub(crate) fn verify_file(
+pub fn verify_file(
     census: &Path,
     outcome: &Path,
     inspect: bool,
@@ -1764,7 +1886,7 @@ fn verify_file_within(
             Err(e) => census.unverified(e.to_string())?,
         }
     } else {
-        census.verify(busy)?
+        census.verify_completion(busy)?
     };
     if require_original {
         // A busy receipt naming the original daemon says it is still serving.
@@ -1797,7 +1919,7 @@ fn verify_file_within(
 /// CLI, including when the coordinator predates its wire protocol. Its census
 /// reads, retirement fences and refreshed census share one busy patience, as
 /// in [`verify_file`].
-pub(crate) fn verify_file_retiring(
+pub fn verify_file_retiring(
     census: &Path,
     outcome: &Path,
     allow_absent: bool,
@@ -1805,15 +1927,25 @@ pub(crate) fn verify_file_retiring(
     require_absent: bool,
 ) -> Result<Receipt, UpdateError> {
     let busy = BusyPatience::shared_for(VERIFIER_BUSY_PATIENCE);
-    let receipt = verify_file_within(
-        census,
-        outcome,
-        false,
-        allow_absent,
-        require_original,
-        require_absent,
-        busy,
-    )?;
+    let verify = || {
+        verify_file_within(
+            census,
+            outcome,
+            false,
+            allow_absent,
+            require_original,
+            require_absent,
+            busy,
+        )
+    };
+    let receipt = match verify() {
+        Err(_)
+            if Census::load(census).is_ok_and(|census| census.retirement_archive_available()) =>
+        {
+            verify()?
+        }
+        result => result?,
+    };
     if !receipt.usable() {
         // A file-only installation has no recovery to retire.
         return Ok(receipt);
@@ -1823,7 +1955,7 @@ pub(crate) fn verify_file_retiring(
         original.unobserved(&error)?.save(outcome)?;
         return Err(error);
     }
-    let refreshed = original.verify(busy)?;
+    let refreshed = original.verify_completion(busy)?;
     refreshed.save(outcome)?;
     if refreshed.usable() {
         Ok(refreshed)
@@ -1868,6 +2000,13 @@ pub(super) struct Context {
     pub census: Option<Census>,
 }
 impl Context {
+    pub(super) fn retained_source(&self, replaces_daemon: bool) -> Option<HostSessionProof> {
+        self.census
+            .as_ref()
+            .filter(|_| !replaces_daemon)
+            .and_then(|census| census.source.clone())
+    }
+
     pub fn capture(&mut self, state: &Path, job: &UpdateJob) -> Result<(), UpdateError> {
         let census = Census::capture(job.id.clone(), BusyPatience::for_one_run())?;
         census.save(&census_path(state, &job.id))?;
@@ -2003,6 +2142,7 @@ mod tests {
                 terminals,
                 &[],
                 &Default::default(),
+                &Default::default(),
             )
         };
         assert!(verify(&source, std::slice::from_ref(&original)).is_err());
@@ -2010,6 +2150,28 @@ mod tests {
         assert!(verify(&serving, std::slice::from_ref(&live)).is_err());
         live.upgrade_sources.push(original.session);
         assert!(verify(&serving, std::slice::from_ref(&live)).is_ok());
+        let mut completed = live.clone();
+        completed.session.continuity = TerminalContinuity::RelaunchAvailable {
+            recipe: completed.session.launch.clone(),
+            last_exit: None,
+        };
+        assert!(verify(&serving, std::slice::from_ref(&completed)).is_err());
+        let retained = BTreeSet::from([completed.session.id]);
+        let verify_retained = |terminal: &TerminalDescriptor| {
+            verify_ready_inventory(
+                &transaction,
+                &source,
+                &captured,
+                &serving,
+                std::slice::from_ref(terminal),
+                &[],
+                &Default::default(),
+                &retained,
+            )
+        };
+        assert!(verify_retained(&completed).is_ok());
+        completed.upgrade_sources.clear();
+        assert!(verify_retained(&completed).is_err());
         serving.boot_id = crate::model::BootId::new("another boot");
         assert!(verify(&serving, &[live]).is_err());
     }
@@ -2604,7 +2766,7 @@ mod tests {
             calls: vec![],
         };
         let (_, evidence) =
-            read_inventory_with(&mut source, |_, _, _, _| Ok("read-only evidence")).unwrap();
+            read_inventory_with(&mut source, |_, _, _, _, _| Ok("read-only evidence")).unwrap();
         assert_eq!(evidence, "read-only evidence");
         assert_eq!(
             source.calls,
@@ -2612,7 +2774,7 @@ mod tests {
         );
         source.calls.clear();
         assert!(
-            read_inventory_with(&mut source, |_, _, _, _| Err::<(), _>(invalid(
+            read_inventory_with(&mut source, |_, _, _, _, _| Err::<(), _>(invalid(
                 "unsafe evidence"
             )))
             .is_err()
@@ -2681,7 +2843,7 @@ mod tests {
                 mutate_between_lists,
                 calls: vec![],
             };
-            let observed = read_inventory_with(&mut source, |_, _, _, _| {
+            let observed = read_inventory_with(&mut source, |_, _, _, _, _| {
                 Ok(Err::<(), _>(invalid("unverified cold lineage")))
             });
             assert_eq!(observed.is_ok(), !mutate_between_lists);
@@ -2758,6 +2920,27 @@ mod tests {
                 .contains("--no-start terminal list")
         );
         assert!(!error.failure().to_string().contains("daemon start"));
+    }
+
+    #[test]
+    fn an_exited_verifier_cannot_leave_a_pending_marker_as_its_verdict() {
+        let directory = tempfile::tempdir().unwrap();
+        let target = directory.path().join("target");
+        let verifier = target.join("bin/cagents");
+        fs::create_dir_all(verifier.parent().unwrap()).unwrap();
+        fs::write(&verifier, "#!/bin/sh\nexit 17\n").unwrap();
+        fs::set_permissions(&verifier, fs::Permissions::from_mode(0o700)).unwrap();
+        let census = census(&terminal());
+        let state = directory.path();
+        let job = &census.transaction;
+        assert!(matches!(
+            census.verify_with_target(&target, state, job),
+            Err(UpdateError::Exited { status, .. }) if status.code() == Some(17)
+        ));
+        assert!(matches!(
+            read_receipt(state, job),
+            Ok(Reading::Pending { .. })
+        ));
     }
 
     /// The placeholder a coordinator saves just before the target's verifier
@@ -2890,7 +3073,7 @@ mod tests {
             state,
             &mut update,
             Ok(()),
-            Handoff::Served,
+            Ok(Handoff::Served),
             Ok(Some(notes.into())),
         );
         finish_worker(

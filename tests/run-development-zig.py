@@ -5,6 +5,8 @@ up-to-date build, without building the app."""
 import fcntl
 import importlib.util
 import os
+from concurrent.futures import ThreadPoolExecutor
+from contextlib import contextmanager, suppress
 from pathlib import Path
 import shutil
 import signal
@@ -81,7 +83,8 @@ class ZigDiscovery(unittest.TestCase):
         self.runner = checkout / "scripts/run-development"
         shutil.copy2(SOURCE, self.runner)
         shutil.copy2(GATE, checkout / "scripts/cargo-gate")
-        for helper in ("cargo-gate-command.py", "build-host", "cargo-lane", "cargo_warnings.py"):
+        for helper in ("cargo-gate-command.py", "build-host", "cargo-lane", "cargo_warnings.py",
+                       "cargo_build_layout.py"):
             shutil.copy2(GATE.with_name(helper), checkout / "scripts" / helper)
         (checkout / "mise.toml").write_text('[tools]\nzig = "0.15.2"\n')
 
@@ -313,9 +316,13 @@ case $1 in
         if [ "${FAKE_CARGO_LAYOUT:-}" = units ]; then
             compiled=$profile/build/probe/0123456789abcdef/out
             script_output=$profile/build/probe/fedcba9876543210/run/stdout
+            mkdir -p "$profile/build/probe/0123456789abcdef/fingerprint" \
+                "$profile/build/probe/fedcba9876543210/fingerprint"
         else
             compiled=$profile/deps
             script_output=$profile/build/probe-fedcba9876543210/output
+            mkdir -p "$profile/.fingerprint/probe-0123456789abcdef" \
+                "$profile/.fingerprint/probe-fedcba9876543210"
         fi
         mkdir -p "$FAKE_TARGET/dev-runtime" "$compiled" "${script_output%/*}"
         printf '# env-dep:FAKE_COMPILED=\\n' > "$compiled/probe-0123456789abcdef.d"
@@ -425,6 +432,7 @@ exit 83
                     XDG_RUNTIME_DIR=str(self.root / "nh-evidence"),
                     DISPLAY="", NIRI_SOCKET="private-niri.sock", APP_ENV=str(app_environment))
         self.assertIn("CAGENTS_DEVELOPMENT_INSTANCE=review2571", app_environment.read_text())
+        self.assertIn(f"CAGENTS_DEVELOPMENT_UI_LOG={log}", app_environment.read_text())
         self.assertFalse(harness_calls.exists(), "the runner started another compositor")
         self.assertTrue(log.exists())
 
@@ -771,11 +779,11 @@ exit 83
         limit.write_text('#!/bin/sh\nshift 2\n"$@"\necho limit-message >&2\n')
         limit.chmod(0o755)
         log = self.root / "ui.log"
+        log.write_text("previous window\n")
         result, _ = self.launch("--browserless", "--log-file", str(log))
         self.assertEqual(result.returncode, 0, result.stderr)
         self.assertIn("limit-message", result.stderr)
-        self.assertTrue(log.exists())
-        self.assertNotIn("limit-message", log.read_text())
+        self.assertEqual(log.read_text(), "previous window\n")
 
     def test_a_launch_building_on_the_build_host_always_asks_it(self):
         # Cargo's dependency lists stay there, so nothing here can say the
@@ -883,6 +891,13 @@ exit 83
                 self.assert_built("--browserless")
         self.assert_what_the_build_watches_sends_the_launch_through_the_build()
 
+    def test_unknown_layout_disables_the_freshness_shortcut(self):
+        self.assert_built("--browserless")
+        self.assert_skipped("--browserless")
+        (self.root / "build/dev-runtime/unknown-units").mkdir()
+        self.assert_built("--browserless")
+        self.assert_built("--browserless")
+
     def test_cargo_1_100s_layout_is_read_for_what_the_build_watches(self):
         """From Cargo 1.100 each unit keeps rustc's dependency list in
         build/<package>/<hash>/out/ and what a build script printed in
@@ -917,6 +932,30 @@ exit 83
         self.ancestor_config.parent.mkdir(exist_ok=True)
         self.ancestor_config.write_text("[build]\n")
 
+    @contextmanager
+    def overlapping_launches(self, *release_paths):
+        with ThreadPoolExecutor(max_workers=3) as workers:
+            def launch(release=None):
+                environment = self.env.copy()
+                if release is not None:
+                    environment["FAKE_BUILD_RELEASE"] = str(release)
+                # A launch can span more than one of the test's waits.
+                return workers.submit(
+                    subprocess.run, [str(self.runner), "--browserless"], cwd=self.root,
+                    env=environment, stdout=subprocess.DEVNULL, stderr=subprocess.PIPE,
+                    text=True, timeout=3 * HANG_GUARD,
+                )
+
+            try:
+                yield launch
+            finally:
+                # Let every launch finish before the executor joins its workers.
+                for release in release_paths:
+                    release.touch()
+
+    def started_launches(self):
+        return len(list((self.target / "dev-runtime").glob(".run-development-started.??????")))
+
     def test_overlapping_launches_record_their_own_start(self):
         """An edit made while one launch builds is not hidden by a second
         launch that started later."""
@@ -925,38 +964,44 @@ exit 83
         # Each build waits for its release, so the edit lands during the first
         # and the second has recorded nothing when the third decides.
         first_release, second_release = self.root / "release-first", self.root / "release-second"
-        self.addCleanup(second_release.touch)
-        self.addCleanup(first_release.touch)
-        first = subprocess.Popen(
-            [str(self.runner), "--browserless"], cwd=self.root,
-            env=self.env | {"FAKE_BUILD_RELEASE": str(first_release)},
-            stdout=subprocess.DEVNULL, stderr=subprocess.PIPE, text=True,
-        )
-        wait_until(self.cargo_calls.exists, "the first launch never built")
-        self.source.write_text("fn main() { edited }\n")
-        second = subprocess.Popen(
-            [str(self.runner), "--browserless"], cwd=self.root,
-            env=self.env | {"FAKE_BUILD_RELEASE": str(second_release)},
-            stdout=subprocess.DEVNULL, stderr=subprocess.PIPE, text=True,
-        )
-        first_release.touch()
-        self.assertEqual(first.wait(timeout=HANG_GUARD), 0, first.stderr.read())
-        third = subprocess.Popen(
-            [str(self.runner), "--browserless"], cwd=self.root, env=self.env,
-            stdout=subprocess.DEVNULL, stderr=subprocess.PIPE, text=True,
-        )
-        # The third queues behind the held second build once it has decided to
-        # build: its start stamp beside the second's. Skipping would end it.
-        started = lambda: len(list((self.target / "dev-runtime").glob(".run-development-started.??????")))
-        wait_until(lambda: started() == 2 or third.poll() is not None, "the third launch never decided")
-        second_release.touch()
-        _, third_stderr = third.communicate(timeout=HANG_GUARD)
-        self.assertEqual(third.returncode, 0, third_stderr)
-        self.assertNotIn("skipping the build", third_stderr,
-                         "a launch skipped the build after an edit made during one")
-        self.assertEqual(second.wait(timeout=HANG_GUARD), 0, second.stderr.read())
+        with self.overlapping_launches(first_release, second_release) as launch:
+            first = launch(first_release)
+            wait_until(self.cargo_calls.exists, "the first launch never built")
+            self.source.write_text("fn main() { edited }\n")
+            second = launch(second_release)
+            wait_until(lambda: self.started_launches() == 2, "the second launch never queued")
+            first_release.touch()
+            result = first.result(timeout=HANG_GUARD)
+            self.assertEqual(result.returncode, 0, result.stderr)
+            third = launch()
+            # The third queues behind the held second build once it has decided
+            # to build. Skipping would end its launch instead.
+            wait_until(lambda: self.started_launches() == 2 or third.done(),
+                       "the third launch never decided")
+            second_release.touch()
+            result = third.result(timeout=HANG_GUARD)
+            self.assertEqual(result.returncode, 0, result.stderr)
+            self.assertNotIn("skipping the build", result.stderr,
+                             "a launch skipped the build after an edit made during one")
+            result = second.result(timeout=HANG_GUARD)
+            self.assertEqual(result.returncode, 0, result.stderr)
         self.cargo_calls.unlink()
         self.assert_skipped("--browserless")
+
+    def test_overlapping_launches_finish_when_the_test_exits_early(self):
+        first_release = self.root / "release-first"
+        second_release = self.root / "release-second"
+        with self.assertRaisesRegex(AssertionError, "simulated test failure"):
+            with self.overlapping_launches(first_release, second_release) as launch:
+                first = launch(first_release)
+                wait_until(self.cargo_calls.exists, "the first launch never built")
+                second = launch(second_release)
+                wait_until(lambda: self.started_launches() == 2, "the second launch never queued")
+                self.fail("simulated test failure")
+        for pending in (first, second):
+            self.assertTrue(pending.done(), "a launch outlived the fixture")
+            result = pending.result()
+            self.assertEqual(result.returncode, 0, result.stderr)
 
     def test_a_failed_build_leaves_no_record(self):
         self.assert_built("--browserless")
@@ -1228,7 +1273,7 @@ exit 1
         # Through scripts/cargo-lane, which reads Cargo's messages as JSON.
         common = "build --message-format=json --locked --profile dev-runtime"
         self.assertEqual(browserless[:2], [
-            f"{common} --no-default-features --features development --bin cagents",
+            f"{common} --no-default-features -p cagents-cli --features development --bin cagents",
             f"{common} --no-default-features -p cagents-host --features development --bin cagentsd",
         ])
         self.assertEqual(integrated[:2], browserless[:2])
@@ -1287,6 +1332,19 @@ exit 1
 
 def process_start(pid):
     return Path(f"/proc/{pid}/stat").read_text().rsplit(") ", 1)[1].split()[19]
+
+
+def process_stopped(pid):
+    try:
+        stat = Path(f"/proc/{pid}/stat").read_text()
+    except FileNotFoundError:
+        return True
+    return stat.rsplit(") ", 1)[1][0] == "Z"
+
+
+def kill_watcher(pid):
+    with suppress(ProcessLookupError):
+        os.kill(pid, signal.SIGKILL)
 
 
 class InstanceLifetime(unittest.TestCase):
@@ -1368,6 +1426,19 @@ exit 1
         process = subprocess.Popen(["sleep", "infinity"], env={"XDG_RUNTIME_DIR": str(runtime),
                                                           "PATH": "/usr/bin:/bin"})
         self.addCleanup(lambda: (process.kill(), process.wait()))
+        # The runner finds this process by its exact entry in procfs. Wait for
+        # that entry before letting a sweep decide the runtime is already empty.
+        environ = Path(f"/proc/{process.pid}/environ")
+        runtime_entry = b"XDG_RUNTIME_DIR=" + os.fsencode(runtime)
+
+        def runtime_visible():
+            self.assertIsNone(process.poll(), "mock exited before publishing its runtime")
+            try:
+                return runtime_entry in environ.read_bytes().split(b"\0")
+            except (FileNotFoundError, PermissionError, ProcessLookupError):
+                return False
+
+        wait_until(runtime_visible, f"mock {process.pid} never published runtime {runtime}")
         return runtime, process
 
     def ended_owner(self):
@@ -1387,6 +1458,23 @@ exit 1
         self.assertEqual(process.wait(timeout=HANG_GUARD), -signal.SIGTERM)
         # A watcher sweeps once the processes it signalled have gone.
         wait_until(lambda: not runtime.exists(), "the runtime was not swept")
+
+    def test_session_waits_for_its_runtime_to_be_visible_in_procfs(self):
+        read_bytes = Path.read_bytes
+        scans = []
+
+        def read_during_startup(path):
+            if path.name == "environ" and path.parent.parent == Path("/proc"):
+                scans.append(path)
+                if len(scans) == 1:
+                    return b"XDG_RUNTIME_DIR=/unrelated\0"
+            return read_bytes(path)
+
+        with patch.object(Path, "read_bytes", read_during_startup):
+            _, process = self.session("starting-mock")
+
+        self.assertGreaterEqual(len(scans), 2)
+        self.assertEqual(scans[0], Path(f"/proc/{process.pid}/environ"))
 
     def test_gc_stops_an_instance_whose_starter_ended_past_its_grace(self):
         old = int(time.time()) - 100
@@ -1448,10 +1536,13 @@ exit 1
         limit = self.runner.with_name("memory-capped")
         limit.write_text('#!/bin/sh\nshift 2\nexec "$@"\n')
         limit.chmod(0o755)
-        result = self.run_runner("--browserless", "--instance", "again")
+        # Keep the replacement watcher-free so fixture teardown can remove
+        # its directory without racing a write to the owner record.
+        result = self.run_runner("--browserless", "--instance", "again", "--keep")
         self.assertEqual(result.returncode, 0, result.stderr)
         self.assertIn("start --backend headless --name cagents-again", self.harness_calls.read_text())
         self.assertIn("instance again: its session had ended without being stopped", result.stderr)
+        self.assertIn("it runs until you stop it.", result.stdout)
         self.assert_stopped(runtime, process)
 
     def test_a_launch_records_its_lifetime_and_leaves_a_watcher(self):
@@ -1466,13 +1557,19 @@ exit 1
         self.assertIn("lifetime=kept\n", text)
         self.assertIn("ttl=600\n", text)
         watcher = int(text.split("watcher=", 1)[1].split()[0])
-        self.addCleanup(lambda: os.kill(watcher, signal.SIGKILL) if Path(f"/proc/{watcher}").exists() else None)
+        self.addCleanup(kill_watcher, watcher)
         # The watcher outlives the launch, and ends with its session.
-        self.assertTrue(Path(f"/proc/{watcher}").exists())
+        self.assertFalse(process_stopped(watcher))
         (self.sessions / "cagents-kept").unlink()
-        wait_until(lambda: not Path(f"/proc/{watcher}").exists()
-                   or Path(f"/proc/{watcher}/stat").read_text().rsplit(") ", 1)[1][0] == "Z",
-                   "the watcher outlived its session")
+        wait_until(lambda: process_stopped(watcher), "the watcher outlived its session")
+
+    def test_watcher_has_stopped_when_its_stat_disappears(self):
+        with patch.object(Path, "read_text", side_effect=FileNotFoundError):
+            self.assertTrue(process_stopped(123))
+        with patch.object(Path, "read_text", return_value="123 (watcher) Z 1"):
+            self.assertTrue(process_stopped(123))
+        with patch.object(Path, "read_text", return_value="123 (watcher) S 1"):
+            self.assertFalse(process_stopped(123))
 
     def test_a_kept_launch_without_a_ttl_leaves_no_watcher(self):
         result = self.run_runner("--browserless", "--instance", "forever", "--keep")
@@ -1556,7 +1653,7 @@ exit 1
         record = self.sessions / "cagents-inner.runtime/cagents-run-development.owner"
         wait_until(lambda: "watcher=" in record.read_text(), "no watcher recorded itself")
         watcher = int(record.read_text().split("watcher=", 1)[1].split()[0])
-        self.addCleanup(lambda: os.kill(watcher, signal.SIGKILL) if Path(f"/proc/{watcher}").exists() else None)
+        self.addCleanup(kill_watcher, watcher)
         environment = Path(f"/proc/{watcher}/environ").read_bytes().split(b"\0")
         self.assertIn(f"XDG_RUNTIME_DIR={self.runtime_root}".encode(), environment)
         (self.sessions / "cagents-inner").unlink()

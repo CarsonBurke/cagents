@@ -1,7 +1,7 @@
 //! Native tools for remote files and source control. They never resolve a
 //! selected device's path through the local filesystem.
 use super::*;
-use crate::device_service::{GitOperation, Operation, Reply};
+use crate::device_service::{GitOperation, Operation, ReadFailure, Reply};
 use cosmic::widget::text_editor;
 use std::collections::BTreeMap;
 
@@ -63,7 +63,9 @@ pub(super) fn sidebar_route(action: &SidebarAction) -> Option<SidebarRoute> {
         | SidebarAction::SetFilter(_)
         | SidebarAction::HideReadAttention
         | SidebarAction::ToggleInProgress
+        | SidebarAction::ListHover(_)
         | SidebarAction::ToggleControls
+        | SidebarAction::CloseControls
         | SidebarAction::OpenFirstSearchResult
         | SidebarAction::FocusFirstSearchResult
         | SidebarAction::Resize { .. }
@@ -218,8 +220,14 @@ const CHECKOUT_NOT_LOADED: &str =
 const PULL_REQUESTS_UNAVAILABLE: &str =
     "Pull requests aren't available in a device window yet. Run gh in a terminal on the device.";
 
+/// The status bar's device chooser control.
+pub(super) const MENU_CONTROL_ID: &str = "device.menu";
+/// The device chooser's width.
+pub(super) const POPOVER_WIDTH: f32 = 304.0;
+
 #[derive(Debug, Clone)]
 pub enum Action {
+    /// Opens or closes the device chooser, a chrome popup.
     Menu(bool),
     Open,
     OpenAt(PathBuf),
@@ -312,7 +320,6 @@ impl Panel {
 
 pub(super) struct State {
     pub open: bool,
-    pub menu_open: bool,
     configure: bool,
     config_name: String,
     config_host: String,
@@ -351,6 +358,148 @@ pub(super) struct State {
     choosing: bool,
     /// A chosen project's key and folder, entered once its checkouts load.
     entering: Option<ProjectEntry>,
+    /// Projects whose last read lost the connection to the device. Unlike a
+    /// checkout that cannot be read, these are read again by `probe`, so
+    /// they come back by themselves within seconds of the connection.
+    pub(super) disconnected: HashSet<ProjectId>,
+    pub(super) probe: LostProbe,
+}
+
+/// The first wait before a project that lost the connection is read again;
+/// each later wait is twice as long.
+const LOST_PROBE_FIRST: Duration = Duration::from_secs(2);
+/// The longest a lost project waits to be read again while the outage is
+/// recent: how long the window may take to notice the device is back.
+const LOST_PROBE_CAP: Duration = Duration::from_secs(5);
+/// Lost connections in a row, a couple of minutes' worth, after which the
+/// device is taken to be off for a while and is asked less often. Its daemon
+/// answering, or the window regaining focus, still reads at once.
+const LOST_PROBE_PATIENCE: u32 = 24;
+const LOST_PROBE_IDLE: Duration = Duration::from_secs(30);
+/// A project that loses the connection again while the device answers other
+/// reads is the cause rather than the device, and waits this long, doubling,
+/// up to the most a failed project waits.
+const LOST_PROJECT_FIRST: Duration = Duration::from_secs(30);
+const LOST_PROJECT_CAP: Duration = Duration::from_secs(30 * 60);
+
+/// While projects have lost their connection to the device, one of them at a
+/// time is read every few seconds, in turn. Its answer means the device is
+/// back, and the rest are then read one after another at once.
+#[derive(Default)]
+pub(super) struct LostProbe {
+    /// When the next lost project is read.
+    at: Option<Instant>,
+    /// Lost connections since the device last answered.
+    failures: u32,
+    /// The project read last, so the next read goes to another.
+    last: Option<ProjectId>,
+    /// When the device last answered a read.
+    answered: Option<Instant>,
+    /// When each project's read out now started.
+    reading: HashMap<ProjectId, Instant>,
+    /// Projects that lost the connection while the device answered others:
+    /// how often in a row, and until when they wait.
+    benched: HashMap<ProjectId, (u32, Instant)>,
+}
+
+impl LostProbe {
+    /// A read of `project` started at `now`.
+    pub(super) fn reading(&mut self, project: ProjectId, now: Instant) {
+        self.reading.insert(project, now);
+    }
+
+    /// A read of `project` lost the connection at `now`.
+    pub(super) fn lost(&mut self, project: ProjectId, now: Instant) {
+        let started = self.reading.remove(&project);
+        if self
+            .answered
+            .is_some_and(|answered| started.is_none_or(|started| answered > started))
+        {
+            // The device answered while this read was out: this project, not
+            // the connection, is what fails, so it waits on its own.
+            let (strikes, until) = self.benched.entry(project).or_insert((0, now));
+            *strikes = strikes.saturating_add(1);
+            // Once could be the device coming back as it was read.
+            *until = now
+                + match *strikes {
+                    1 => LOST_PROBE_CAP,
+                    strikes => LOST_PROJECT_FIRST
+                        .saturating_mul(1 << (strikes - 2).min(10))
+                        .min(LOST_PROJECT_CAP),
+                };
+            self.at.get_or_insert(now + LOST_PROBE_CAP);
+            return;
+        }
+        self.failures = self.failures.saturating_add(1);
+        let delay = if self.failures > LOST_PROBE_PATIENCE {
+            LOST_PROBE_IDLE
+        } else {
+            LOST_PROBE_FIRST
+                .saturating_mul(1 << (self.failures - 1).min(8))
+                .min(LOST_PROBE_CAP)
+        };
+        self.at = Some(now + delay);
+    }
+
+    /// The device answered at `now`: any project still lost is read now.
+    pub(super) fn answered(&mut self, now: Instant) {
+        self.failures = 0;
+        self.answered = Some(now);
+        self.at = Some(now);
+    }
+
+    /// A read of `project` succeeded at `now`.
+    pub(super) fn recovered(&mut self, project: ProjectId, now: Instant) {
+        self.reading.remove(&project);
+        self.benched.remove(&project);
+        self.answered(now);
+    }
+
+    /// A read of `project` ended other than by losing the connection or
+    /// succeeding, so nothing is kept for it.
+    pub(super) fn forget(&mut self, project: ProjectId) {
+        self.reading.remove(&project);
+        self.benched.remove(&project);
+    }
+
+    /// Someone is looking again: read a lost project now, whatever the wait.
+    /// Projects waiting on their own failures start over too, since a
+    /// connection that dropped and returned repeatedly may have benched
+    /// projects that were never at fault; it costs a read each per focus.
+    pub(super) fn wake(&mut self, now: Instant) {
+        self.benched.clear();
+        if self.at.is_some() {
+            self.at = Some(now);
+        }
+    }
+
+    /// Whether `project` may be read at `now`, or waits for its own failures.
+    fn eligible(&self, project: ProjectId, now: Instant) -> bool {
+        self.benched
+            .get(&project)
+            .is_none_or(|&(_, until)| now >= until)
+    }
+
+    /// A probe of `project` started at `now`. Its result sets the next read;
+    /// should none arrive, as when the project closes meanwhile, the next is
+    /// read after the longest wait.
+    fn started(&mut self, project: ProjectId, now: Instant) {
+        self.last = Some(project);
+        self.at = Some(now + LOST_PROBE_CAP);
+    }
+
+    /// Forgets what is kept for projects no longer lost.
+    fn retain(&mut self, lost: &HashSet<ProjectId>) {
+        self.benched.retain(|project, _| lost.contains(project));
+        if lost.is_empty() {
+            self.at = None;
+            self.failures = 0;
+        }
+    }
+
+    pub(super) fn due_at(&self) -> Option<Instant> {
+        self.at
+    }
 }
 struct ProjectEntry {
     repository: PathBuf,
@@ -390,7 +539,6 @@ impl Default for State {
         let devices = crate::device::list().unwrap_or_default();
         Self {
             open: false,
-            menu_open: false,
             configure: false,
             config_name: String::new(),
             config_host: String::new(),
@@ -429,22 +577,163 @@ impl Default for State {
                 .collect(),
             choosing: false,
             entering: None,
+            disconnected: HashSet::new(),
+            probe: LostProbe::default(),
         }
     }
 }
+/// The first wait before a project read that lost its device connection is
+/// sent again; each later wait is twice as long.
+const LOST_READ_FIRST_RETRY: Duration = Duration::from_millis(250);
+/// How long a project read keeps retrying a lost connection before the row
+/// says so. A dropped stream or SSH session is back well within it; a device
+/// still unreachable then is left to background refresh.
+pub(super) const LOST_READ_RETRY_BUDGET: Duration = Duration::from_secs(8);
+
+/// Lists a device project's checkouts, sending the read again with backoff
+/// while the connection to the device is lost, unless a newer read of the
+/// project cancels it.
+async fn read_device_project(
+    repository: PathBuf,
+    kind: ProjectKind,
+    budget: Duration,
+    cancellation: &CancellationToken,
+) -> Result<crate::device_service::Navigation, ReadFailure> {
+    read_with_retry(cancellation, LOST_READ_FIRST_RETRY, budget, || {
+        let operation = Operation::ProjectNavigation {
+            repository: repository.clone(),
+            kind,
+        };
+        async move {
+            tokio::task::spawn_blocking(move || crate::device_service::request_read(operation))
+                .await
+                .map_err(|error| ReadFailure::Failed(error.to_string()))
+                .and_then(|result| result)
+                .and_then(|reply| match reply {
+                    Reply::ProjectNavigation(navigation) => Ok(navigation),
+                    _ => Err(ReadFailure::Failed(
+                        "Unexpected project navigation reply".into(),
+                    )),
+                })
+        }
+    })
+    .await
+}
+
+async fn read_with_retry<T, F: std::future::Future<Output = Result<T, ReadFailure>>>(
+    cancellation: &CancellationToken,
+    first: Duration,
+    budget: Duration,
+    mut read: impl FnMut() -> F,
+) -> Result<T, ReadFailure> {
+    let started = tokio::time::Instant::now();
+    let mut delay = first;
+    loop {
+        let failure = match read().await {
+            Err(failure @ ReadFailure::Disconnected { .. }) => failure,
+            result => return result,
+        };
+        if cancellation.is_cancelled() || started.elapsed() + delay > budget {
+            return Err(failure);
+        }
+        if let ReadFailure::Disconnected { detail, .. } = &failure {
+            tracing::debug!(%detail, ?delay, "device read lost its connection; retrying");
+        }
+        tokio::time::sleep(delay).await;
+        // A newer read may have superseded this one during the wait.
+        if cancellation.is_cancelled() {
+            return Err(failure);
+        }
+        delay *= 2;
+    }
+}
+
 impl Cagents {
+    /// Reads `repository` on the device as a new generation of
+    /// `project_id`, superseding any read of it still in flight.
+    pub(super) fn device_project_load_task(
+        &mut self,
+        repository: PathBuf,
+        project_id: ProjectId,
+        kind: Option<ProjectKind>,
+    ) -> Task<Message> {
+        self.repository_load_sequence = self.repository_load_sequence.wrapping_add(1);
+        let generation = self.repository_load_sequence;
+        self.repository_generations.insert(project_id, generation);
+        self.device_project_read_task(
+            repository,
+            project_id,
+            generation,
+            kind,
+            LOST_READ_RETRY_BUDGET,
+        )
+    }
+
+    /// Reads one project that lost the connection, in turn, when its probe is
+    /// due and no other read is out: once, since the probe itself comes
+    /// round again within seconds.
+    pub(super) fn probe_lost_projects(&mut self, now: Instant) -> Option<Task<Message>> {
+        let (projects, closed) = (&self.sidebar_model.projects, &self.project_ui.closed);
+        // A project closing keeps its row until its channels settle, but is
+        // not read again.
+        self.device_ui.disconnected.retain(|id| {
+            projects
+                .iter()
+                .any(|project| project.id == *id && !closed.contains(&project.repository))
+        });
+        self.device_ui.probe.retain(&self.device_ui.disconnected);
+        if self.device_ui.probe.at.is_none_or(|at| now < at) || self.read_in_flight() {
+            return None;
+        }
+        let probe = &self.device_ui.probe;
+        let lost = self
+            .sidebar_model
+            .projects
+            .iter()
+            .filter(|project| self.device_ui.disconnected.contains(&project.id))
+            .collect::<Vec<_>>();
+        let after = probe
+            .last
+            .and_then(|last| lost.iter().position(|project| project.id == last))
+            .map_or(0, |index| index + 1);
+        let Some(project) = lost[after..]
+            .iter()
+            .chain(&lost[..after])
+            .find(|project| probe.eligible(project.id, now))
+        else {
+            // Every lost project waits on its own failures: the next is read
+            // when the first of them may be.
+            self.device_ui.probe.at = probe.benched.values().map(|&(_, until)| until).min();
+            return None;
+        };
+        let (id, repository, kind) = (project.id, project.repository.clone(), project.kind);
+        self.device_ui.probe.started(id, now);
+        self.repository_load_sequence = self.repository_load_sequence.wrapping_add(1);
+        let generation = self.repository_load_sequence;
+        self.repository_generations.insert(id, generation);
+        Some(self.device_project_read_task(repository, id, generation, Some(kind), Duration::ZERO))
+    }
+
     pub(super) fn device_project_read_task(
         &mut self,
         repository: PathBuf,
         project_id: ProjectId,
         generation: u64,
         kind: Option<ProjectKind>,
+        retry_budget: Duration,
     ) -> Task<Message> {
         self.workspace_model_opens.insert(repository.clone());
         self.refresh_ui.schedule_remote_started(project_id);
-        self.refresh_ui
+        self.device_ui.probe.reading(project_id, Instant::now());
+        let cancellation = CancellationToken::new();
+        // A newer read of the project supersedes this one's retries.
+        if let Some(previous) = self
+            .refresh_ui
             .projects
-            .insert(project_id, CancellationToken::new());
+            .insert(project_id, cancellation.clone())
+        {
+            previous.cancel();
+        }
         let kind = kind
             .or_else(|| {
                 self.sidebar_model
@@ -453,16 +742,7 @@ impl Cagents {
             })
             .unwrap_or_default();
         cosmic::task::future(async move {
-            let result = tokio::task::spawn_blocking(move || {
-                crate::device_service::request(Operation::ProjectNavigation { repository, kind })
-            })
-            .await
-            .map_err(|error| error.to_string())
-            .and_then(|result| result)
-            .and_then(|reply| match reply {
-                Reply::ProjectNavigation(navigation) => Ok(navigation),
-                _ => Err("Unexpected project navigation reply".into()),
-            });
+            let result = read_device_project(repository, kind, retry_budget, &cancellation).await;
             Message::DeviceProjectLoaded {
                 project_id,
                 generation,
@@ -475,7 +755,7 @@ impl Cagents {
         &mut self,
         project_id: ProjectId,
         generation: u64,
-        result: Result<crate::device_service::Navigation, String>,
+        result: Result<crate::device_service::Navigation, ReadFailure>,
     ) -> Task<Message> {
         if self.repository_generations.get(&project_id) != Some(&generation) {
             return Task::none();
@@ -487,9 +767,11 @@ impl Cagents {
             .iter_mut()
             .find(|project| project.id == project_id)
         else {
+            self.device_ui.probe.forget(project_id);
             return Task::none();
         };
         if self.project_ui.closed.contains(&project.repository) {
+            self.device_ui.probe.forget(project_id);
             if self
                 .device_ui
                 .entering
@@ -503,12 +785,13 @@ impl Cagents {
         let navigation = match result {
             Ok(navigation) if navigation.repository == project.repository => navigation,
             Ok(_) => {
+                self.device_ui.probe.forget(project_id);
                 self.status = Some(TransientNotice::warning(
                     "The device returned a different project identity",
                 ));
                 return Task::none();
             }
-            Err(error) => {
+            Err(failure) => {
                 if self
                     .device_ui
                     .entering
@@ -518,10 +801,49 @@ impl Cagents {
                     // Not entered later, by a reload the user didn't ask for.
                     self.device_ui.entering = None;
                 }
-                project.unreachable = Some(error.clone());
+                let reason = failure.to_string();
+                // The transport's own words are kept for a bug report,
+                // beneath the notice, rather than given as the reason.
+                let notice = match &failure {
+                    ReadFailure::Disconnected { detail, .. } => {
+                        // The probe reads it again while the device stays
+                        // away; only the first loss, or a read someone asked
+                        // for with Try again, says so.
+                        let newly = self.device_ui.disconnected.insert(project_id);
+                        self.device_ui.probe.lost(project_id, Instant::now());
+                        if newly {
+                            tracing::warn!(
+                                project = %project.repository.display(),
+                                %detail,
+                                "a device project read kept losing its connection"
+                            );
+                        } else {
+                            tracing::debug!(
+                                project = %project.repository.display(),
+                                %detail,
+                                "a device project is still out of reach"
+                            );
+                        }
+                        (newly || project.reloading).then(|| {
+                            TransientNotice::warning(format!(
+                                "Couldn’t read project {}: {reason}",
+                                project.name
+                            ))
+                            .with_details(detail.clone())
+                        })
+                    }
+                    ReadFailure::Failed(_) => {
+                        self.device_ui.disconnected.remove(&project_id);
+                        self.device_ui.probe.forget(project_id);
+                        Some(TransientNotice::warning(reason.clone()))
+                    }
+                };
+                project.unreachable = Some(reason);
                 project.reloading = false;
                 self.refresh_ui.finished(project_id, false);
-                self.status = Some(TransientNotice::warning(error));
+                if notice.is_some() {
+                    self.status = notice;
+                }
                 return Task::none();
             }
         };
@@ -564,6 +886,9 @@ impl Cagents {
             .collect();
         project.unreachable = None;
         project.reloading = false;
+        self.device_ui.disconnected.remove(&project_id);
+        // The device answered: any project still lost is read now.
+        self.device_ui.probe.recovered(project_id, Instant::now());
         self.refresh_ui.finished(project_id, true);
         self.refresh_sidebar_channels();
         let reconciled = self.reconcile_shared_views();
@@ -731,21 +1056,20 @@ impl Cagents {
 
     pub(super) fn update_device(&mut self, action: Action) -> Task<Message> {
         if let Action::Menu(open) = action {
-            self.device_ui.menu_open =
-                open && self.settings.show_status_bar && !self.modal_is_open();
-            if self.device_ui.menu_open {
-                self.dismiss_chat_picker();
-                self.phone_ui.open = false;
-                match crate::device::list() {
-                    Ok(devices) => {
-                        self.device_ui.set_devices(devices);
-                    }
-                    Err(error) => self.status = Some(TransientNotice::warning(error.to_string())),
-                }
+            if !(open && self.settings.show_status_bar && !self.modal_is_open()) {
+                self.chrome_ui.close_popup(chrome_ui::Popup::Device);
+                return Task::none();
             }
-            return Task::none();
+            self.dismiss_chat_picker();
+            match crate::device::list() {
+                Ok(devices) => {
+                    self.device_ui.set_devices(devices);
+                }
+                Err(error) => self.status = Some(TransientNotice::warning(error.to_string())),
+            }
+            return self.open_chrome_popup(chrome_ui::Popup::Device);
         }
-        self.device_ui.menu_open = false;
+        self.chrome_ui.close_popup(chrome_ui::Popup::Device);
         if self.device_ui.busy
             && !matches!(
                 &action,
@@ -1472,7 +1796,7 @@ impl Cagents {
             .map(|device| device.name.as_str())
             .unwrap_or("local");
         let label = device_label(selected);
-        let open = self.device_ui.menu_open && !self.modal_is_open();
+        let open = self.device_menu_open() && !self.modal_is_open();
         // While this window moves to another device, the control says where
         // it is going: the menu has closed, and nothing else shows the wait.
         let (leading, label): (Option<Element<'_, Message>>, String) =
@@ -1502,6 +1826,7 @@ impl Cagents {
             .align_y(Alignment::Center),
         )
         .name(format!("Device: {label}. Choose a device"))
+        .id(widget::Id::new(MENU_CONTROL_ID))
         .selected(open)
         .class(crate::ui_controls::control_style(open, None))
         .height(20)
@@ -1511,18 +1836,21 @@ impl Cagents {
             crate::interaction::hover(control),
             "Choose the device this window works on",
         );
-        crate::ui_controls::popover(
-            anchor,
-            open.then(|| self.device_popover(selected)),
-            widget::popover::Position::Top,
-            Message::Device(Action::Menu(false)),
-        )
+        self.chrome_popover(chrome_ui::Popup::Device, anchor, open)
+    }
+
+    /// Whether the status bar's device chooser is open.
+    pub(super) fn device_menu_open(&self) -> bool {
+        self.chrome_ui.open_popup() == Some(chrome_ui::Popup::Device)
     }
 
     /// The device chooser: every saved device as a row that switches this
     /// window to it, with the open one checked, and the device actions
     /// beneath the list.
-    fn device_popover(&self, selected: &str) -> Element<'_, Message> {
+    pub(super) fn device_popover(&self) -> Element<'_, Message> {
+        let selected = crate::device::selected()
+            .map(|device| device.name.as_str())
+            .unwrap_or("local");
         let enabled = !self.device_ui.busy;
         let choices: Vec<Element<'_, Message>> = self
             .device_ui
@@ -1611,7 +1939,7 @@ impl Cagents {
             );
         }
         widget::container(widget::column::with_children(rows).spacing(space::XS))
-            .width(304)
+            .width(POPOVER_WIDTH)
             .into()
     }
 
@@ -1842,7 +2170,7 @@ impl Cagents {
                                 widget::icon(glyph.handle())
                                     .size(design::ROW_ICON_SIZE)
                                     .into(),
-                                crate::ui_controls::fade_text(&entry.name)
+                                crate::ui_controls::file_label(&entry.name)
                                     .width(Length::Fill)
                                     .into(),
                             ])
@@ -1894,7 +2222,7 @@ impl Cagents {
                         .spacing(space::XS)
                         .into(),
                         iced::widget::text_editor(&state.content)
-                            .font(crate::terminal::monospace_font(
+                            .font(cagents_ui_kit::terminal::monospace_font(
                                 self.settings.editor_font_family(),
                             ))
                             .size(self.settings.editor_font_size())
@@ -2109,8 +2437,7 @@ const CHOOSER_FOLDER_ID: &str = "device.project-chooser.folder";
 fn project_name(key: &Path, path: &Path, kind: ProjectKind) -> String {
     let named = match kind {
         ProjectKind::Folder => key,
-        _ if key.file_name().is_some_and(|name| name == ".git") => key.parent().unwrap_or(key),
-        _ => key,
+        _ => crate::workspace_model::primary_checkout(key),
     };
     named
         .file_name()
@@ -2225,7 +2552,7 @@ impl Cagents {
                         widget::icon(Icon::Folder.handle())
                             .size(design::ROW_ICON_SIZE)
                             .into(),
-                        crate::ui_controls::fade_text(&entry.name)
+                        crate::ui_controls::file_label(&entry.name)
                             .width(Length::Fill)
                             .into(),
                     ])
@@ -2475,7 +2802,7 @@ fn diagnose_with(
 /// JSON result it printed.
 fn cli_json(arguments: &[&str]) -> std::io::Result<(bool, String)> {
     let executable = crate::companion::Product::Cli.beside_current()?;
-    let output = std::process::Command::new(executable)
+    let output = crate::descriptor_limit::companion(executable)
         .arg("--json")
         .args(arguments)
         .stdin(std::process::Stdio::null())
@@ -2611,18 +2938,95 @@ mod tests {
         assert!(app.chat_picker_owns_keyboard());
         assert!(!app.core.keyboard_nav());
         drop(app.update(Message::Device(Action::Menu(true))));
-        assert!(app.device_ui.menu_open);
+        assert!(app.device_menu_open());
         assert!(!app.chat_picker_owns_keyboard());
-        assert!(
-            app.core.keyboard_nav(),
-            "Devices retains ordinary Tab traversal"
-        );
+        // Its Tab walks the chooser alone, which may be a surface of its
+        // own that the window's traversal would run on from.
+        assert!(!app.core.keyboard_nav(), "Devices owns Tab");
+        // Its keyboard is its own: a shortcut waits for it to close, as a
+        // press in the window beyond it closes it.
         drop(app.update(Message::RunCommand(
             workspace_widget::GlobalShortcut::ChatPermissions,
         )));
-        assert!(!app.device_ui.menu_open);
+        assert!(app.device_menu_open());
+        assert!(!app.chat_picker_owns_keyboard());
+        drop(app.update(Message::ChromeUi(chrome_ui::Action::Close)));
+        assert!(!app.device_menu_open());
+        assert!(app.core.keyboard_nav(), "the reader's traversal is back");
+        drop(app.update(Message::RunCommand(
+            workspace_widget::GlobalShortcut::ChatPermissions,
+        )));
         assert!(app.chat_picker_owns_keyboard());
         assert!(!app.core.keyboard_nav());
+    }
+
+    // ProjectDirs uses the isolated XDG config directory on Linux.
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn saved_device_reload_failure_keeps_selection_and_allows_retry() {
+        const CHILD: &str = "CAGENTS_TEST_DEVICE_RELOAD_CONFIG";
+        if std::env::var_os(CHILD).is_none() {
+            let directory = tempfile::tempdir().unwrap();
+            let config = directory.path().join("config");
+            std::fs::create_dir(&config).unwrap();
+            std::fs::write(config.join(".device-reload-fixture"), []).unwrap();
+            let output = std::process::Command::new(std::env::current_exe().unwrap())
+                .args([
+                    "--exact",
+                    "app::device_ui::tests::saved_device_reload_failure_keeps_selection_and_allows_retry",
+                    "--nocapture",
+                ])
+                .env(CHILD, &config)
+                .env("XDG_CONFIG_HOME", &config)
+                .env("XDG_DATA_HOME", directory.path().join("data"))
+                .output()
+                .unwrap();
+            assert!(
+                output.status.success(),
+                "{}\n{}",
+                String::from_utf8_lossy(&output.stdout),
+                String::from_utf8_lossy(&output.stderr),
+            );
+            assert!(String::from_utf8_lossy(&output.stdout).contains("1 passed"));
+            return;
+        }
+
+        let path = crate::device::configuration_path().unwrap();
+        let config = PathBuf::from(std::env::var_os(CHILD).unwrap());
+        assert!(
+            path.starts_with(&config) && config.join(".device-reload-fixture").is_file(),
+            "test requires a private device registry"
+        );
+        let device = crate::device::Device {
+            name: "test-workstation".into(),
+            host: "fixture-host".into(),
+            executable: "cagents".into(),
+        };
+        crate::device::save(device.clone()).unwrap();
+        crate::device::select(Some(&device.name)).unwrap();
+
+        let mut app = super::super::tests::context_inspector_test_app(false);
+        app.device_ui.set_devices(vec![device.clone()]);
+        let before = app.device_ui.devices.clone();
+        drop(app.update(Message::Device(Action::Configure)));
+        drop(app.update(Message::Device(Action::ConfigName("new-device".into()))));
+        app.device_ui.busy = true;
+
+        std::fs::write(path, b"incomplete JSON").unwrap();
+        drop(app.update(Message::Device(Action::ConfigSaved(Ok(())))));
+
+        assert!(!app.device_ui.busy);
+        assert!(app.device_ui.open && app.device_ui.configure);
+        assert_eq!(app.device_ui.devices, before);
+        assert_eq!(crate::device::selected().unwrap().name, device.name);
+        assert_eq!(app.device_ui.config_name, "new-device");
+        assert!(
+            app.device_ui
+                .notice
+                .as_deref()
+                .unwrap()
+                .starts_with("Saved, but the device list could not be read:")
+        );
     }
 
     #[test]
@@ -2740,7 +3144,7 @@ mod tests {
             .projects
             .insert(closed, CancellationToken::new());
         app.repository_generations.insert(closed, 2);
-        drop(app.device_project_loaded(closed, 1, Err("late reply".into())));
+        drop(app.device_project_loaded(closed, 1, Err(ReadFailure::Failed("late reply".into()))));
         app.refresh_ui.focused = true;
         assert!(
             app.refresh_ui.projects.contains_key(&closed),
@@ -4224,5 +4628,475 @@ mod tests {
         }));
         assert!(app.device_ui.open);
         assert!(!app.device_ui.choosing);
+    }
+
+    /// Escape returns the keyboard to the device control that opened its
+    /// menu; a press outside the menu leaves it where the press put it.
+    #[test]
+    fn dismissing_the_device_menu_returns_to_its_control() {
+        use crate::app::tests::task_focuses;
+        let mut app = super::super::tests::context_inspector_test_app(false);
+        let control = widget::Id::new(MENU_CONTROL_ID);
+        let dismiss = || {
+            let Message::ChromeUi(dismiss) = chrome_ui::Popup::Device.close().dismiss() else {
+                unreachable!("a chrome popup dismisses through the chrome");
+            };
+            dismiss
+        };
+        drop(app.update_device(Action::Menu(true)));
+        assert!(app.device_menu_open());
+        let task = app.update_chrome(dismiss());
+        assert!(!app.device_menu_open());
+        assert_eq!(task_focuses(task, &control), (true, false));
+        let task = app.update_chrome(dismiss());
+        assert_eq!(
+            task_focuses(task, &control),
+            (false, true),
+            "already closed"
+        );
+        drop(app.update_device(Action::Menu(true)));
+        let task = app.update_device(Action::Menu(false));
+        assert_eq!(task_focuses(task, &control), (false, true), "outside");
+    }
+
+    fn disconnected(detail: &str) -> ReadFailure {
+        ReadFailure::Disconnected {
+            device: "amd".into(),
+            detail: detail.into(),
+        }
+    }
+
+    /// Runs `future` on a clock that moves only when every task waits, so
+    /// the retry waits are exact rather than timed.
+    fn run<T>(future: impl std::future::Future<Output = T>) -> T {
+        tokio::runtime::Builder::new_current_thread()
+            .enable_time()
+            .start_paused(true)
+            .build()
+            .unwrap()
+            .block_on(future)
+    }
+
+    /// A read that loses its connection is sent again with growing waits,
+    /// and a reset that passes leaves no error behind.
+    #[test]
+    fn a_lost_device_read_is_sent_again_until_it_is_answered() {
+        let attempts = std::cell::Cell::new(0);
+        let result = run(read_with_retry(
+            &CancellationToken::new(),
+            Duration::from_millis(1),
+            Duration::from_secs(5),
+            || {
+                attempts.set(attempts.get() + 1);
+                let attempt = attempts.get();
+                async move {
+                    if attempt < 3 {
+                        Err(disconnected("Connection reset by peer (os error 104)"))
+                    } else {
+                        Ok(attempt)
+                    }
+                }
+            },
+        ));
+        assert_eq!(result, Ok(3));
+    }
+
+    /// The device's answer is not a lost connection and is not sent again,
+    /// nor is a read a newer one superseded, and a loss that outlasts the
+    /// budget is returned as one.
+    #[test]
+    fn only_a_lost_connection_within_its_budget_is_retried() {
+        let count = |cancelled: bool, budget: Duration, failure: ReadFailure| {
+            let attempts = std::cell::Cell::new(0);
+            let cancellation = CancellationToken::new();
+            if cancelled {
+                cancellation.cancel();
+            }
+            let result = run(read_with_retry(
+                &cancellation,
+                Duration::from_millis(10),
+                budget,
+                || {
+                    attempts.set(attempts.get() + 1);
+                    let failure = failure.clone();
+                    async move { Err::<(), _>(failure) }
+                },
+            ));
+            assert_eq!(result, Err(failure));
+            attempts.get()
+        };
+        let answer = ReadFailure::Failed("fatal: not a git repository".into());
+        assert_eq!(count(false, Duration::from_secs(5), answer), 1);
+        assert_eq!(
+            count(true, Duration::from_secs(5), disconnected("reset")),
+            1
+        );
+        // Waits of 10, 20, 40 and 80 ms fit a 200 ms budget; 160 more would
+        // not.
+        assert_eq!(
+            count(false, Duration::from_millis(200), disconnected("reset")),
+            5
+        );
+    }
+
+    /// A read superseded while it waits to be sent again is not sent again.
+    #[test]
+    fn a_read_superseded_during_its_wait_is_not_sent_again() {
+        let attempts = std::cell::Cell::new(0);
+        let cancellation = CancellationToken::new();
+        let result = run(async {
+            let superseding = cancellation.clone();
+            tokio::spawn(async move {
+                tokio::time::sleep(Duration::from_millis(5)).await;
+                superseding.cancel();
+            });
+            read_with_retry(
+                &cancellation,
+                Duration::from_millis(10),
+                Duration::from_secs(5),
+                || {
+                    attempts.set(attempts.get() + 1);
+                    async { Err::<(), _>(disconnected("reset")) }
+                },
+            )
+            .await
+        });
+        assert_eq!(result, Err(disconnected("reset")));
+        assert_eq!(attempts.get(), 1);
+    }
+
+    /// A project whose read kept losing the connection says so in words, not
+    /// as an OS error, keeps the transport's text for the notice's details,
+    /// and is probed until a read succeeds.
+    #[test]
+    fn a_lost_connection_reads_plainly_and_is_probed_until_it_returns() {
+        let mut app = super::super::tests::context_inspector_test_app(false);
+        let project_id = ProjectId::new();
+        let repository = PathBuf::from("/srv/device-only/repositories");
+        *app.sidebar_model.projects = vec![SidebarProject::new(
+            project_id,
+            RepositoryId(project_id.as_uuid()),
+            "repositories".into(),
+            repository.clone(),
+            Vec::new(),
+            Vec::new(),
+        )];
+        app.repository_generations.insert(project_id, 1);
+        let detail =
+            "I/O error while transferring IPC frame: Connection reset by peer (os error 104)";
+        drop(app.device_project_loaded(project_id, 1, Err(disconnected(detail))));
+        let project = app.sidebar_model.project(project_id).unwrap();
+        assert_eq!(
+            project.unreachable.as_deref(),
+            Some("lost the connection to amd")
+        );
+        let notice = app.status.as_ref().unwrap();
+        assert_eq!(
+            notice.message,
+            "Couldn’t read project repositories: lost the connection to amd"
+        );
+        assert_eq!(notice.details.as_deref(), Some(detail));
+        assert!(app.device_ui.disconnected.contains(&project_id));
+
+        // The probe failing again while the device is away doesn't
+        // raise the notice again over whatever came since.
+        app.status = Some(TransientNotice::warning("Something else"));
+        app.repository_generations.insert(project_id, 2);
+        drop(app.device_project_loaded(project_id, 2, Err(disconnected(detail))));
+        assert_eq!(app.status.as_ref().unwrap().message, "Something else");
+        // But one someone asked for with Try again says why it failed.
+        app.sidebar_model.projects[0].reloading = true;
+        app.repository_generations.insert(project_id, 2);
+        drop(app.device_project_loaded(project_id, 2, Err(disconnected(detail))));
+        assert_eq!(
+            app.status.as_ref().unwrap().message,
+            "Couldn’t read project repositories: lost the connection to amd"
+        );
+        assert!(!app.sidebar_model.project(project_id).unwrap().reloading);
+
+        // An answer from the device is a checkout that cannot be read, which
+        // is retried from its row instead.
+        app.repository_generations.insert(project_id, 2);
+        drop(app.device_project_loaded(
+            project_id,
+            2,
+            Err(ReadFailure::Failed(
+                "Project directory is unavailable".into(),
+            )),
+        ));
+        assert!(!app.device_ui.disconnected.contains(&project_id));
+        assert_eq!(
+            app.status.as_ref().unwrap().message,
+            "Project directory is unavailable"
+        );
+
+        app.repository_generations.insert(project_id, 3);
+        drop(app.device_project_loaded(project_id, 3, Err(disconnected(detail))));
+        app.repository_generations.insert(project_id, 4);
+        drop(app.device_project_loaded(
+            project_id,
+            4,
+            Ok(crate::device_service::Navigation {
+                repository: repository.clone(),
+                worktrees: vec![crate::device_service::NavigationWorktree {
+                    path: repository,
+                    ..Default::default()
+                }],
+            }),
+        ));
+        assert!(
+            app.sidebar_model
+                .project(project_id)
+                .unwrap()
+                .unreachable
+                .is_none()
+        );
+        assert!(!app.device_ui.disconnected.contains(&project_id));
+    }
+
+    /// The probe comes round soon after a loss and never more than a few
+    /// seconds apart while the outage is recent, less often once the device
+    /// has been away for minutes, and at once when it answers or someone
+    /// looks again.
+    #[test]
+    fn the_lost_probe_waits_a_few_seconds_at_most() {
+        let now = Instant::now();
+        let project = ProjectId::new();
+        let mut probe = LostProbe::default();
+        assert_eq!(probe.due_at(), None);
+        let waits = (0..=LOST_PROBE_PATIENCE)
+            .map(|_| {
+                probe.reading(project, now);
+                probe.lost(project, now);
+                probe.due_at().unwrap() - now
+            })
+            .collect::<Vec<_>>();
+        assert_eq!(
+            waits[..4],
+            [2, 4, 5, 5].map(Duration::from_secs),
+            "doubling from {LOST_PROBE_FIRST:?} up to {LOST_PROBE_CAP:?}"
+        );
+        let (long, recent) = waits.split_last().unwrap();
+        assert_eq!(*long, LOST_PROBE_IDLE, "a long outage");
+        assert!(recent[3..].iter().all(|&wait| wait == LOST_PROBE_CAP));
+        probe.wake(now);
+        assert_eq!(probe.due_at(), Some(now), "the window regained focus");
+        probe.lost(project, now);
+        assert_eq!(probe.due_at(), Some(now + LOST_PROBE_IDLE));
+        probe.answered(now);
+        assert_eq!(probe.due_at(), Some(now));
+        probe.reading(project, now);
+        probe.lost(project, now);
+        assert_eq!(probe.due_at(), Some(now + LOST_PROBE_FIRST), "starts over");
+        // A probe whose answer never comes, as when its project closes,
+        // doesn't stop the next.
+        probe.started(project, now);
+        assert_eq!(probe.due_at(), Some(now + LOST_PROBE_CAP));
+    }
+
+    /// A project that keeps losing the connection while the device answers
+    /// others is what fails, and waits on its own, longer each time, rather
+    /// than being read every few seconds; the rest are read as usual.
+    #[test]
+    fn a_project_that_fails_while_the_device_answers_waits_on_its_own() {
+        let now = Instant::now();
+        let [failing, other] = [ProjectId::new(), ProjectId::new()];
+        let mut probe = LostProbe::default();
+        let strike = |probe: &mut LostProbe, at: Instant| {
+            probe.reading(failing, at);
+            probe.recovered(other, at + Duration::from_millis(1));
+            probe.lost(failing, at + Duration::from_millis(2));
+            probe.benched[&failing].1 - (at + Duration::from_millis(2))
+        };
+        assert_eq!(
+            strike(&mut probe, now),
+            LOST_PROBE_CAP,
+            "once may be chance"
+        );
+        assert_eq!(strike(&mut probe, now), LOST_PROJECT_FIRST);
+        assert_eq!(strike(&mut probe, now), LOST_PROJECT_FIRST * 2);
+        assert!(!probe.eligible(failing, now + LOST_PROJECT_FIRST));
+        assert!(probe.eligible(failing, now + LOST_PROJECT_FIRST * 3));
+        assert!(probe.eligible(other, now));
+        // Someone looking again gives it another read, in case a connection
+        // that dropped and returned repeatedly benched it unfairly.
+        probe.wake(now);
+        assert!(probe.eligible(failing, now));
+        assert_eq!(strike(&mut probe, now), LOST_PROBE_CAP);
+        // Its own answer clears it, as does a read ending some other way.
+        probe.recovered(failing, now);
+        assert!(probe.eligible(failing, now));
+        strike(&mut probe, now);
+        probe.forget(failing);
+        assert!(probe.eligible(failing, now));
+        assert!(probe.reading.is_empty());
+    }
+
+    fn device_projects(names: &[&str]) -> (Cagents, Vec<ProjectId>) {
+        let mut app = super::super::tests::context_inspector_test_app(false);
+        let ids = names.iter().map(|_| ProjectId::new()).collect::<Vec<_>>();
+        *app.sidebar_model.projects = ids
+            .iter()
+            .zip(names)
+            .map(|(&id, name)| {
+                SidebarProject::new(
+                    id,
+                    RepositoryId(id.as_uuid()),
+                    (*name).into(),
+                    PathBuf::from(format!("/srv/device-only/{name}")),
+                    Vec::new(),
+                    Vec::new(),
+                )
+            })
+            .collect();
+        // Generations from the loads below start above the test app's.
+        app.repository_load_sequence = 1;
+        (app, ids)
+    }
+
+    /// The project the probe reads at `now`, if it reads one.
+    fn probed(app: &mut Cagents, now: Instant) -> Option<ProjectId> {
+        drop(app.probe_lost_projects(now)?);
+        app.device_ui.probe.last
+    }
+
+    fn answer(
+        app: &Cagents,
+        project: ProjectId,
+    ) -> Result<crate::device_service::Navigation, ReadFailure> {
+        Ok(crate::device_service::Navigation {
+            repository: app
+                .sidebar_model
+                .project(project)
+                .unwrap()
+                .repository
+                .clone(),
+            worktrees: Vec::new(),
+        })
+    }
+
+    /// Completes the read out for `project`: answered, or failed.
+    fn finish(app: &mut Cagents, project: ProjectId, result: Result<(), ReadFailure>) {
+        let generation = app.repository_generations[&project];
+        let result = result.and_then(|()| answer(app, project));
+        drop(app.device_project_loaded(project, generation, result));
+    }
+
+    /// With one project and nothing else to read the device, the probe alone
+    /// notices it is back: lost projects are read in turn, once each and only
+    /// one at a time, and the device answering one reads the rest at once.
+    #[test]
+    fn lost_projects_are_probed_in_turn_until_the_device_answers() {
+        let (mut app, ids) = device_projects(&["first", "second", "fine"]);
+        let [first, second, fine] = ids[..] else {
+            unreachable!()
+        };
+        let now = Instant::now();
+        assert_eq!(probed(&mut app, now), None, "nothing is lost");
+        for project in [first, second] {
+            app.repository_generations.insert(project, 1);
+            drop(app.device_project_loaded(project, 1, Err(disconnected("reset"))));
+        }
+        let now = Instant::now();
+        assert_eq!(probed(&mut app, now), None, "not yet due");
+        let due = app.device_ui.probe.due_at().unwrap();
+        assert!(due - now <= LOST_PROBE_CAP);
+
+        assert_eq!(probed(&mut app, due), Some(first));
+        assert!(app.read_in_flight());
+        assert_eq!(
+            probed(&mut app, due + LOST_PROBE_CAP),
+            None,
+            "one at a time"
+        );
+        finish(&mut app, first, Err(disconnected("reset")));
+        let due = app.device_ui.probe.due_at().unwrap();
+        assert_eq!(probed(&mut app, due), Some(second), "the next in turn");
+        finish(&mut app, second, Err(disconnected("reset")));
+        let due = app.device_ui.probe.due_at().unwrap();
+        assert_eq!(probed(&mut app, due), Some(first), "round again");
+
+        // The device is back: the first answers, and the second is read
+        // straight after rather than at the probe's next turn.
+        finish(&mut app, first, Ok(()));
+        assert!(!app.device_ui.disconnected.contains(&first));
+        let now = Instant::now();
+        assert!(app.device_ui.probe.due_at().unwrap() <= now);
+        assert_eq!(probed(&mut app, now), Some(second));
+        finish(&mut app, second, Ok(()));
+        assert!(app.device_ui.disconnected.is_empty());
+        assert_eq!(probed(&mut app, Instant::now() + LOST_PROBE_CAP), None);
+        assert!(!app.device_ui.disconnected.contains(&fine));
+    }
+
+    /// With every lost project waiting on its own failures, nothing is read
+    /// until the first may be, and the probe's deadline says when.
+    #[test]
+    fn a_project_waiting_on_its_own_failures_is_read_at_its_turn() {
+        let (mut app, ids) = device_projects(&["failing", "fine"]);
+        let [failing, fine] = ids[..] else {
+            unreachable!()
+        };
+        for _ in 0..2 {
+            app.repository_generations.insert(failing, 1);
+            app.device_ui.probe.reading(failing, Instant::now());
+            app.repository_generations.insert(fine, 1);
+            drop(app.device_project_loaded(fine, 1, answer(&app, fine)));
+            drop(app.device_project_loaded(failing, 1, Err(disconnected("reset"))));
+        }
+        let until = app.device_ui.probe.benched[&failing].1;
+        let now = Instant::now();
+        assert!(until >= now + LOST_PROJECT_FIRST - Duration::from_secs(1));
+        assert_eq!(probed(&mut app, now), None);
+        assert_eq!(app.device_ui.probe.due_at(), Some(until));
+        assert_eq!(probed(&mut app, until), Some(failing));
+    }
+
+    /// The daemon answering again after being away means the device is
+    /// back, so a lost project is read then, not at the probe's next turn.
+    #[test]
+    fn the_daemon_answering_again_probes_at_once() {
+        let (mut app, ids) = device_projects(&["lost"]);
+        app.repository_generations.insert(ids[0], 1);
+        drop(app.device_project_loaded(ids[0], 1, Err(disconnected("reset"))));
+        let away = crate::daemon_health::State::Unreachable {
+            since: std::time::SystemTime::now(),
+        };
+        drop(app.update(Message::DaemonHealth(away)));
+        assert!(app.device_ui.probe.due_at().unwrap() > Instant::now());
+        drop(app.update(Message::DaemonHealth(
+            crate::daemon_health::State::Responsive,
+        )));
+        assert!(app.device_ui.probe.due_at().unwrap() <= Instant::now());
+        assert_eq!(probed(&mut app, Instant::now()), Some(ids[0]));
+    }
+
+    /// Another project answering means the device is back, so a lost one is
+    /// read then; a project removed or closing while lost is no longer probed.
+    #[test]
+    fn an_answer_from_the_device_probes_at_once_and_closed_projects_are_dropped() {
+        let (mut app, ids) = device_projects(&["lost", "closed", "closing", "fine"]);
+        let [lost, closed, closing, fine] = ids[..] else {
+            unreachable!()
+        };
+        for project in [lost, closed, closing] {
+            app.repository_generations.insert(project, 1);
+            drop(app.device_project_loaded(project, 1, Err(disconnected("reset"))));
+        }
+        app.repository_generations.insert(fine, 1);
+        drop(app.device_project_loaded(fine, 1, answer(&app, fine)));
+        app.sidebar_model
+            .projects
+            .retain(|project| project.id != closed);
+        app.project_ui
+            .closed
+            .insert(PathBuf::from("/srv/device-only/closing"));
+        let now = Instant::now();
+        assert_eq!(probed(&mut app, now), Some(lost));
+        assert_eq!(
+            app.device_ui.disconnected,
+            HashSet::from([lost]),
+            "a closed project isn't probed"
+        );
     }
 }

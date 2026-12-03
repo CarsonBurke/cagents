@@ -1,7 +1,7 @@
 //! Bounded synchronous process execution shared by UI services and daemon workers.
 
 #[cfg(any(feature = "host", feature = "ui", test))]
-pub(crate) mod clock;
+pub mod clock;
 pub mod identity;
 mod image;
 #[cfg(target_os = "macos")]
@@ -10,19 +10,21 @@ mod poll;
 #[cfg(target_os = "macos")]
 pub mod table;
 
+#[cfg(feature = "host")]
+pub use image::command_line;
 pub use image::current_executable;
 #[cfg(all(target_os = "macos", feature = "host"))]
 pub(crate) use image::own_code_address;
-#[cfg(feature = "host")]
+#[cfg(any(feature = "host", feature = "ui"))]
+pub use image::own_image;
+#[cfg(any(feature = "host", feature = "ui"))]
 pub use image::pin_own_image;
-#[cfg(feature = "host")]
-pub(crate) use image::{command_line, own_image};
 #[cfg(target_os = "macos")]
 pub(crate) use image::{mapped_executable_identity, mapped_region_identity};
 
 use crate::descriptor::set_nonblocking;
 #[cfg(all(target_os = "macos", feature = "host"))]
-pub(crate) use identity::group_members;
+pub use identity::group_members;
 use identity::{child_exit_status, child_identity};
 #[cfg(all(test, target_os = "linux"))]
 use std::os::fd::FromRawFd;
@@ -179,7 +181,7 @@ pub fn account_process_holding(
 /// Names this process for `ps` and `top`. Darwin names a process after its
 /// executable image and offers no way to rename it, so there this does nothing.
 #[cfg(feature = "host")]
-pub(crate) fn set_name(name: &std::ffi::CStr) {
+pub fn set_name(name: &std::ffi::CStr) {
     #[cfg(target_os = "linux")]
     // SAFETY: the name is NUL-terminated and outlives the call.
     unsafe {
@@ -255,6 +257,77 @@ fn validate_inherited_fd(fd: i32) -> io::Result<()> {
     }
     Ok(())
 }
+/// Input exposed through a FIFO that Git opens after entering its worktree.
+#[cfg(any(feature = "host", feature = "ui"))]
+#[derive(Clone)]
+pub(crate) struct CheckoutInput(Arc<CheckoutInputState>);
+
+#[cfg(any(feature = "host", feature = "ui"))]
+struct CheckoutInputState {
+    fifo: PathBuf,
+    working_directory: (u64, u64),
+    verify: Box<dyn Fn() -> io::Result<()> + Send + Sync>,
+}
+
+#[cfg(any(feature = "host", feature = "ui"))]
+impl fmt::Debug for CheckoutInput {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_tuple("CheckoutInput").field(&self.0.fifo).finish()
+    }
+}
+
+#[cfg(any(feature = "host", feature = "ui"))]
+impl PartialEq for CheckoutInput {
+    fn eq(&self, other: &Self) -> bool {
+        Arc::ptr_eq(&self.0, &other.0)
+    }
+}
+
+#[cfg(any(feature = "host", feature = "ui"))]
+impl Eq for CheckoutInput {}
+
+#[cfg(any(feature = "host", feature = "ui"))]
+impl CheckoutInput {
+    pub(crate) fn new(
+        fifo: PathBuf,
+        directory: &crate::fs_safety::Root,
+        verify: impl Fn() -> io::Result<()> + Send + Sync + 'static,
+    ) -> io::Result<Self> {
+        use std::os::unix::fs::MetadataExt;
+        let metadata = directory.metadata()?;
+        Ok(Self(Arc::new(CheckoutInputState {
+            fifo,
+            working_directory: (metadata.dev(), metadata.ino()),
+            verify: Box::new(verify),
+        })))
+    }
+
+    fn open_writer(&self, pid: u32) -> io::Result<Option<std::fs::File>> {
+        use std::os::unix::fs::OpenOptionsExt;
+        let writer = match std::fs::OpenOptions::new()
+            .write(true)
+            .custom_flags(libc::O_NONBLOCK | libc::O_NOFOLLOW)
+            .open(&self.0.fifo)
+        {
+            Err(error) if error.raw_os_error() == Some(libc::ENXIO) => return Ok(None),
+            result => result?,
+        };
+        #[cfg(target_os = "linux")]
+        let cwd = {
+            use std::os::unix::fs::MetadataExt;
+            let metadata = std::fs::metadata(format!("/proc/{pid}/cwd"))?;
+            (metadata.dev(), metadata.ino())
+        };
+        #[cfg(target_os = "macos")]
+        let cwd = inspect::working_directory_identity(pid)?;
+        if cwd != self.0.working_directory {
+            return Err(io::Error::other("Git entered a different checkout"));
+        }
+        (self.0.verify)()?;
+        Ok(Some(writer))
+    }
+}
+
 /// A command invocation. `program` and every argument are passed directly to
 /// [`Command`]; this type never accepts a shell command line.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -272,8 +345,10 @@ pub struct CommandSpec {
     // child opens its independent SH description after fork and retains it across exec.
     pub(crate) inherited_lease: Option<i32>,
     inherited_files: Vec<InheritedFile>,
-    #[cfg(all(target_os = "macos", any(feature = "host", feature = "ui")))]
+    #[cfg(any(feature = "host", feature = "ui"))]
     held_directory: Option<InheritedFile>,
+    #[cfg(any(feature = "host", feature = "ui"))]
+    checkout_input: Option<CheckoutInput>,
 }
 
 impl CommandSpec {
@@ -290,8 +365,10 @@ impl CommandSpec {
             stderr_limit: DEFAULT_STDERR_LIMIT,
             inherited_lease: None,
             inherited_files: Vec::new(),
-            #[cfg(all(target_os = "macos", any(feature = "host", feature = "ui")))]
+            #[cfg(any(feature = "host", feature = "ui"))]
             held_directory: None,
+            #[cfg(any(feature = "host", feature = "ui"))]
+            checkout_input: None,
         }
     }
 
@@ -311,7 +388,7 @@ impl CommandSpec {
 
     pub fn cwd(mut self, path: impl Into<PathBuf>) -> Self {
         self.current_dir = Some(path.into());
-        #[cfg(all(target_os = "macos", any(feature = "host", feature = "ui")))]
+        #[cfg(any(feature = "host", feature = "ui"))]
         {
             self.held_directory = None;
         }
@@ -331,6 +408,20 @@ impl CommandSpec {
     pub fn stdin(mut self, bytes: impl Into<Vec<u8>>) -> Self {
         self.stdin = Some(bytes.into());
         self
+    }
+
+    #[cfg(any(feature = "host", feature = "ui"))]
+    pub(crate) fn checkout_input(mut self, input: CheckoutInput, bytes: Vec<u8>) -> Self {
+        self.checkout_input = Some(input);
+        self.stdin(bytes)
+    }
+
+    fn pipes_stdin(&self) -> bool {
+        #[cfg(any(feature = "host", feature = "ui"))]
+        if self.checkout_input.is_some() {
+            return false;
+        }
+        self.stdin.is_some()
     }
 
     pub fn timeout(mut self, timeout: Duration) -> Self {
@@ -358,7 +449,7 @@ impl CommandSpec {
     /// Darwin's /dev/fd duplicates the descriptor but cannot traverse it.
     /// Resolve the executable before changing cwd so relative PATH entries
     /// cannot take a different program from the retained directory.
-    #[cfg(all(target_os = "macos", any(feature = "host", feature = "ui")))]
+    #[cfg(any(feature = "host", feature = "ui"))]
     pub(crate) fn cwd_held(mut self, directory: Arc<std::fs::File>) -> io::Result<Self> {
         if !self.program.is_absolute() {
             return Err(io::Error::new(
@@ -408,7 +499,7 @@ impl CommandSpec {
                     });
                 }
             }
-            #[cfg(all(target_os = "macos", any(feature = "host", feature = "ui")))]
+            #[cfg(any(feature = "host", feature = "ui"))]
             if let Some(directory) = &self.held_directory {
                 let directory = directory.clone();
                 // SAFETY: fchdir is async-signal-safe and the captured File
@@ -431,7 +522,7 @@ impl CommandSpec {
             command.env_remove(name);
         }
         command.envs(&self.environment);
-        command.stdin(if self.stdin.is_some() {
+        command.stdin(if self.pipes_stdin() {
             Stdio::piped()
         } else {
             Stdio::null()

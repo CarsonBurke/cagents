@@ -74,7 +74,7 @@ fn show_in_a_channel(host: &SharedHost, path: &Path, accepted: &Accepted) -> Str
 
 /// The agent's chat with the conversation its provider confirmed, whose
 /// history Claude saved, and that conversation.
-fn confirmed_conversation(
+pub(super) fn confirmed_conversation(
     host: &SharedHost,
     path: &Path,
     accepted: &Accepted,
@@ -374,11 +374,13 @@ fn resume_starts_no_second_writer_for_a_successor_that_never_started() {
     // One of the lineage, and one no lineage records.
     let in_lineage = unstarted_successor(&before);
     let registry = registry(&host).unwrap();
-    registry
-        .lock()
-        .unwrap()
-        .succeed(in_lineage.id, before.id, None, |_| false)
-        .unwrap();
+    drop(
+        registry
+            .lock()
+            .unwrap()
+            .succeed(in_lineage.id, before.id, None, |_| false)
+            .unwrap(),
+    );
     let elsewhere = unstarted_successor(&before);
     for successor in [&in_lineage, &elsewhere] {
         pane_in_a_new_channel(
@@ -460,14 +462,16 @@ fn an_agent_no_pane_shows_is_listed_in_its_own_scope_while_it_is_latest() {
         .unwrap();
     assert!(ids(Scope::Channel(Some(elsewhere))).is_empty());
 
-    // A successor its agent did not take over continued the conversation
-    // since, so reopening the agent's session would be stale.
-    registry(&host)
-        .unwrap()
-        .lock()
-        .unwrap()
-        .succeed(crate::model::TerminalId::new(), session.id, None, |_| false)
-        .unwrap();
+    drop(
+        // A successor its agent did not take over continued the conversation
+        // since, so reopening the agent's session would be stale.
+        registry(&host)
+            .unwrap()
+            .lock()
+            .unwrap()
+            .succeed(crate::model::TerminalId::new(), session.id, None, |_| false)
+            .unwrap(),
+    );
     assert!(ids(Scope::Sessions(Sessions::All)).is_empty());
 }
 
@@ -589,6 +593,79 @@ fn stopped_ids(host: &SharedHost) -> Vec<crate::model::TerminalId> {
         .collect()
 }
 
+/// Timed as one ordinary boot pass over a saved inventory. Missing worktrees
+/// keep provider launch time out of the measurement.
+#[test]
+fn boot_pass_checks_a_large_saved_inventory() {
+    if in_child("boot_pass_checks_a_large_saved_inventory") {
+        return;
+    }
+    use crate::{agent_execution::Placement, model::CardId, workspace_model::views::Pane};
+
+    const SESSIONS: usize = 96;
+    opt_in(true);
+    let (host, _, path) = fixture();
+    let project = path.parent().unwrap().join("project");
+    let mut earlier = host.lock().unwrap().proof().clone();
+    earlier.boot_id = BootId::new("earlier-boot");
+    let account = crate::account::Account::system(Provider::Claude);
+    let panes = (0..SESSIONS)
+        .map(|index| {
+            let mut session = chat::fresh_session(
+                Provider::Claude,
+                TerminalId::new(),
+                project.join(format!("removed-{index}")),
+                &account,
+            )
+            .unwrap();
+            session.launch.session_id = Some(uuid::Uuid::new_v4().to_string());
+            session.proof = Some(earlier.clone());
+            Pane {
+                id: CardId::new(),
+                title: format!("Stopped session {index}"),
+                user_title: None,
+                pending_terminal_start: false,
+                width_fraction: 1.0,
+                kind: CardKind::Chat(session),
+                scope: Some(project.clone()),
+            }
+        })
+        .collect();
+    registry(&host)
+        .unwrap()
+        .lock()
+        .unwrap()
+        .apply(&ModelEdit::SeedView {
+            scope: Placement::Worktree {
+                repository: project.clone(),
+                path: project,
+            },
+            closed: Vec::new(),
+            panes,
+        })
+        .unwrap();
+
+    let listings = super::super::directory::full_listing_count();
+    let started = Instant::now();
+    let pass = ran(after_boot(&host));
+    eprintln!(
+        "Boot pass over {SESSIONS} saved sessions took {:?}",
+        started.elapsed()
+    );
+    assert!(
+        !pass.interrupted && pass.left.is_empty() && pass.resumed.is_empty(),
+        "{pass:?}"
+    );
+    assert_eq!(super::super::directory::full_listing_count() - listings, 1);
+    assert_eq!(pass.failed.len(), SESSIONS);
+    assert!(
+        pass.failed
+            .iter()
+            .all(|(_, reason)| reason.contains("working directory"))
+    );
+    assert!(host.lock().unwrap().chats.is_empty());
+}
+
 /// The first daemon after a reboot reopens, by itself, what the earlier boot
 /// ran, as `cagents resume --all` would; the agent follows, and the boot is
 /// recorded as resumed.
@@ -617,6 +694,54 @@ fn after_a_reboot_the_daemon_resumes_what_an_earlier_boot_ran() {
     assert_eq!(handled_boot().as_deref(), Some("a-later-boot"));
 }
 
+#[test]
+fn boot_resumes_a_pane_whose_agent_is_outside_the_open_agent_list() {
+    if in_child("boot_resumes_a_pane_whose_agent_is_outside_the_open_agent_list") {
+        return;
+    }
+    opt_in(true);
+    let (host, accepted, conversation) = stopped_agent(BootId::new("a-later-boot"));
+    let before = session_of(&host, accepted.agent.id);
+    let store = registry(&host).unwrap();
+    let path = store.lock().unwrap().path().to_owned();
+    // Seed newer open agents without starting any more providers.
+    let inserted = rusqlite::Connection::open(path)
+        .unwrap()
+        .execute(
+            "WITH RECURSIVE numbers(n) AS (
+                VALUES(1) UNION ALL SELECT n + 1 FROM numbers WHERE n < 1024
+             ), newer(id) AS (
+                SELECT printf('00000000-0000-4000-8000-%012x', n) FROM numbers
+             )
+             INSERT INTO agents(id, origin, record, closed)
+             SELECT newer.id, agents.origin,
+                    json_set(agents.record, '$.id', newer.id, '$.session', NULL, '$.name', NULL), 0
+             FROM agents CROSS JOIN newer WHERE agents.id = ?1",
+            [accepted.agent.id.to_string()],
+        )
+        .unwrap();
+    assert_eq!(inserted, 1024);
+    assert!(
+        store
+            .lock()
+            .unwrap()
+            .agents(None)
+            .unwrap()
+            .iter()
+            .all(|agent| agent.id != accepted.agent.id)
+    );
+
+    let pass = ran(after_boot(&host));
+    assert!(pass.failed.is_empty(), "{pass:?}");
+    assert_eq!(pass.resumed.len(), 1, "{pass:?}");
+    assert_eq!(pass.resumed[0].stopped, before.id);
+    assert_eq!(pass.resumed[0].agent, Some(accepted.agent.id));
+    assert_eq!(
+        session_of(&host, accepted.agent.id).launch.session_id,
+        Some(conversation)
+    );
+}
+
 /// An agent started from a shell, which no pane shows, resumes too.
 #[test]
 fn after_a_reboot_an_agent_no_pane_shows_resumes_too() {
@@ -640,6 +765,135 @@ fn after_a_reboot_an_agent_no_pane_shows_resumes_too() {
     assert_eq!(after.proof.as_ref(), Some(host.lock().unwrap().proof()));
 }
 
+#[cfg(target_os = "linux")]
+#[test]
+fn a_stopped_console_keeps_its_provider_and_lineage_after_a_reboot() {
+    use crate::{model::CardId, workspace_model::views::Pane};
+
+    if isolated_with_console_cli(
+        "host::agent_execution::tests::resume::a_stopped_console_keeps_its_provider_and_lineage_after_a_reboot",
+    )
+    .is_some()
+    {
+        return;
+    }
+    let (host, mut request, path) = fixture();
+    let root = path.parent().unwrap();
+    let cli = root.join("console/cagents");
+    std::fs::write(&cli, "#!/bin/sh\nexec cat >/dev/null\n").unwrap();
+    std::fs::set_permissions(&cli, std::fs::Permissions::from_mode(0o700)).unwrap();
+    let Destination::New(spec) = &mut request.destination else {
+        unreachable!();
+    };
+    spec.surface = Surface::Terminal;
+    let accepted = submit(&host, &Authority::default(), request).unwrap();
+    assert_eq!(settled(&host, accepted.run.id).state, State::Succeeded);
+    let (session, _) = confirmed_conversation(&host, &path, &accepted);
+    assert!(session.terminal.is_none());
+    let agent_id = accepted.agent.id;
+    let pane_id = CardId::from_uuid(agent_id.as_uuid());
+    let store = registry(&host).unwrap();
+    let console = {
+        let mut store = store.lock().unwrap();
+        let agent = store.agent(agent_id).unwrap();
+        let console = agent.console.unwrap();
+        store
+            .bind_agent(
+                agent_id,
+                agent.session.as_ref(),
+                HostedSession::Chat(session.clone()),
+            )
+            .unwrap();
+        store
+            .apply(&ModelEdit::SeedView {
+                scope: agent.placement,
+                closed: Vec::new(),
+                panes: vec![Pane {
+                    id: pane_id,
+                    title: "Saved agent console".into(),
+                    user_title: None,
+                    pending_terminal_start: false,
+                    width_fraction: 1.0,
+                    kind: CardKind::Terminal(console.clone()),
+                    scope: None,
+                }],
+            })
+            .unwrap();
+        console
+    };
+    let terminal = host.lock().unwrap().terminals[&console.id].handle.clone();
+    terminal.shutdown().unwrap();
+    drop(terminal);
+    crate::host::finish_chat_shutdown(&host).unwrap();
+    drop(host);
+
+    let host = daemon_on(BootId::new("console-recovery-after-boot"));
+    opt_in(true);
+    let pass = ran(after_boot(&host));
+    assert!(pass.resumed.is_empty() && pass.failed.is_empty());
+    assert!(
+        stopped_in(&host, Scope::Sessions(Sessions::All))
+            .sessions
+            .is_empty()
+    );
+    {
+        let state = host.lock().unwrap();
+        assert!(state.chats.is_empty() && state.terminals.is_empty());
+    }
+
+    let store = registry(&host).unwrap();
+    let error = crate::host::agent_execution::resume::resume(
+        &host,
+        &Authority::default(),
+        &agent_id.to_string(),
+    )
+    .unwrap_err();
+    assert!(
+        error.contains("must reopen with its saved terminal"),
+        "{error}"
+    );
+
+    let accepted = submit(
+        &host,
+        &Authority::default(),
+        Submit {
+            name: None,
+            destination: Destination::Existing(agent_id),
+            prompt: "Keep the original console".into(),
+            idempotency_key: "after-console-reboot".into(),
+        },
+    )
+    .unwrap();
+    let attempted = settled(&host, accepted.run.id);
+    assert_eq!(attempted.state, State::Failed, "{attempted:?}");
+    assert!(
+        attempted
+            .result
+            .diagnostic
+            .as_deref()
+            .is_some_and(|reason| reason.contains("managed agent console")),
+        "{attempted:?}"
+    );
+    assert_eq!(
+        std::fs::read_to_string(root.join("spawns")).unwrap(),
+        "spawn\n"
+    );
+    assert_eq!(
+        std::fs::read_to_string(root.join("prompts")).unwrap(),
+        "prompt\n"
+    );
+    let store = store.lock().unwrap();
+    assert_eq!(
+        store.pane_view(pane_id).unwrap().unwrap().panes[0].kind,
+        CardKind::Terminal(console.clone())
+    );
+    let bound = store.agent(agent_id).unwrap();
+    assert_eq!(bound.console, Some(console));
+    assert_eq!(bound.session, Some(HostedSession::Chat(session)));
+    let state = host.lock().unwrap();
+    assert!(state.chats.is_empty() && state.terminals.is_empty());
+}
+
 /// The first daemon of a boot cannot tell whether a conversation this boot
 /// ran still has a writer, so it leaves it for the person.
 #[test]
@@ -658,63 +912,147 @@ fn a_conversation_this_boot_ran_is_not_resumed_by_itself() {
     assert_eq!(stopped_ids(&host), [before.id]);
 }
 
-/// The fixture's agent shown in a pane paired with its provider's terminal,
-/// which only the app reopens, stopped with its daemon, then a new daemon on
-/// `boot`.
-fn stopped_paired_chat(boot: BootId) -> SharedHost {
+#[test]
+fn a_history_reader_is_listed_and_upgraded_to_a_provider() {
+    if in_child("a_history_reader_is_listed_and_upgraded_to_a_provider") {
+        return;
+    }
+    use crate::terminal_ipc::{ClientRequest, ServerResponse};
+
+    let (host, _, path) = fixture();
+    let root = path.parent().unwrap();
+    let project = root.join("project");
+    let cwd = project.join("removed");
+    let mut saved = chat::fresh_session(
+        Provider::Claude,
+        TerminalId::new(),
+        cwd.clone(),
+        &crate::account::Account::system(Provider::Claude),
+    )
+    .unwrap();
+    let conversation = uuid::Uuid::new_v4().to_string();
+    saved.launch.session_id = Some(conversation.clone());
+    let live_proof = host.lock().unwrap().proof().clone();
+    let mut old_proof = live_proof.clone();
+    old_proof.boot_id = BootId::new("earlier-boot");
+    saved.proof = Some(old_proof);
+    let sanitized: String = cwd
+        .to_str()
+        .unwrap()
+        .chars()
+        .map(|c| if c.is_ascii_alphanumeric() { c } else { '-' })
+        .collect();
+    let history = root.join("home/.claude/projects").join(sanitized);
+    std::fs::create_dir_all(&history).unwrap();
+    std::fs::write(
+        history.join(format!("{conversation}.jsonl")),
+        format!(
+            "{}\n",
+            serde_json::json!({
+                "type": "user", "uuid": "u1", "sessionId": conversation,
+                "message": { "role": "user", "content": "Saved question" }
+            })
+        ),
+    )
+    .unwrap();
+    pane_in_a_new_channel(&host, &project, crate::model::CardId::new(), saved.clone());
+
+    let mut requested = saved.clone();
+    requested.proof = Some(live_proof.clone());
+    let response =
+        crate::host::chat::process(&host, 7, ClientRequest::ChatAttach { session: requested })
+            .unwrap();
+    assert!(matches!(response, ServerResponse::ChatAttached { .. }));
+    let reader = host.lock().unwrap().chats[&saved.id].handle.clone();
+    assert!(reader.is_read_only_history());
+    assert!(!reader.is_completed(), "the reader itself is still open");
+    assert_eq!(stopped_ids(&host), [saved.id]);
+    let error = resume(&host, saved.id.to_string()).unwrap_err();
+    assert!(
+        error.contains("working directory") && error.contains("missing"),
+        "{error}"
+    );
+    assert!(!root.join("spawns").exists());
+    assert!(
+        host.lock().unwrap().chats[&saved.id]
+            .handle
+            .same_attachment(&reader)
+    );
+
+    std::fs::create_dir(&cwd).unwrap();
+    opt_in(true);
+    let pass = ran(after_boot(&host));
+    assert!(pass.failed.is_empty() && pass.left.is_empty(), "{pass:?}");
+    assert_eq!(pass.resumed.len(), 1, "{pass:?}");
+    assert_eq!(pass.resumed[0].session, saved.id);
+    assert!(!pass.resumed[0].already_running);
+    let current = host.lock().unwrap().chats[&saved.id].current_session();
+    assert_eq!(
+        current.launch.session_id.as_deref(),
+        Some(conversation.as_str())
+    );
+    assert!(host.lock().unwrap().chats[&saved.id].provider_running());
+    assert_eq!(panes(&host).pop().unwrap().proof, Some(live_proof));
+    assert!(resume(&host, saved.id.to_string()).unwrap().already_running);
+    assert_eq!(
+        std::fs::read_to_string(root.join("spawns"))
+            .unwrap()
+            .lines()
+            .count(),
+        1
+    );
+    assert!(!root.join("prompts").exists());
+    crate::host::finish_chat_shutdown(&host).unwrap();
+}
+
+/// Legacy chat conversion kept the descriptor of the retired provider CLI.
+#[test]
+fn an_earlier_boots_converted_claude_chat_reopens_only_its_native_writer() {
+    if in_child("an_earlier_boots_converted_claude_chat_reopens_only_its_native_writer") {
+        return;
+    }
+    opt_in(true);
     let (host, request, path) = fixture();
     let accepted = submit(&host, &Authority::default(), request).unwrap();
     assert_eq!(settled(&host, accepted.run.id).state, State::Succeeded);
     let (mut chat, _) = confirmed_conversation(&host, &path, &accepted);
     let recipe = chat.launch.recipe.clone();
-    chat.terminal = Some(Box::new(crate::model::TerminalSession {
-        id: crate::model::TerminalId::new(),
-        owned_codex_listener: None,
-        recovery_origin: None,
-        predecessor: None,
-        launch: recipe.clone(),
-        transcript_path: None,
-        resume_hint: None,
-        continuity: crate::model::TerminalContinuity::RelaunchAvailable {
-            recipe,
-            last_exit: None,
-        },
-    }));
+    chat.terminal = Some(Box::new(
+        crate::terminal_ipc::TerminalDescriptor::relaunchable(chat.id, recipe, None).session,
+    ));
     pane_in_a_new_channel(
         &host,
         &path.parent().unwrap().join("project"),
         crate::model::CardId::from_uuid(accepted.agent.id.as_uuid()),
-        chat,
+        chat.clone(),
     );
     crate::host::finish_chat_shutdown(&host).unwrap();
     drop(host);
-    daemon_on(boot)
-}
 
-/// A chat paired with its provider's terminal is left to its pane, and
-/// counted as left untried only when an earlier boot ran it: one this boot
-/// ran, as before an interrupted resume runs again, is not.
-#[test]
-fn a_paired_chat_is_left_untried_only_when_an_earlier_boot_ran_it() {
-    if in_child("a_paired_chat_is_left_untried_only_when_an_earlier_boot_ran_it") {
-        return;
-    }
-    opt_in(true);
-    let host = stopped_paired_chat(crate::daemon::read_boot_id().unwrap());
+    let host = daemon_on(crate::daemon::read_boot_id().unwrap());
     let pass = ran(after_boot(&host));
     assert!(
         pass.resumed.is_empty() && pass.failed.is_empty() && pass.left.is_empty(),
         "{pass:?}"
     );
+    assert_eq!(stopped_ids(&host), [chat.id]);
     drop(host);
+
     let host = daemon_on(BootId::new("a-later-boot"));
     let pass = ran(after_boot(&host));
-    assert!(
-        pass.resumed.is_empty() && pass.failed.is_empty(),
-        "{pass:?}"
+    assert!(pass.failed.is_empty() && pass.left.is_empty(), "{pass:?}");
+    assert_eq!(pass.resumed.len(), 1, "{pass:?}");
+    assert_eq!(pass.resumed[0].session, chat.id);
+    assert!(host.lock().unwrap().terminals.is_empty());
+    assert!(panes(&host)[0].terminal.is_none());
+    assert_eq!(
+        std::fs::read_to_string(path.with_file_name("prompts"))
+            .unwrap()
+            .lines()
+            .count(),
+        1
     );
-    assert_eq!(pass.left.len(), 1, "{pass:?}");
-    assert!(pass.left[0].terminal.is_some(), "{pass:?}");
+    crate::host::finish_chat_shutdown(&host).unwrap();
 }
 
 /// Once a boot's resume ran, here with the setting off, a daemon restarted
@@ -811,6 +1149,332 @@ fn a_session_that_cannot_resume_is_reported_and_the_boot_still_counts_as_resumed
     assert!(!pass.failed[0].1.is_empty());
     assert_eq!(handled_boot().as_deref(), Some("a-later-boot"));
     assert_eq!(stopped_ids(&host), [before.id]);
+}
+
+#[test]
+fn delayed_boot_provider_failure_keeps_the_recovery_action() {
+    if in_child("delayed_boot_provider_failure_keeps_the_recovery_action") {
+        return;
+    }
+    use crate::{
+        notifications::{Application, Kind},
+        terminal_ipc::ClientRequest,
+    };
+    use std::{sync::mpsc, thread};
+
+    opt_in(true);
+    let (host, accepted, _) = stopped_agent(BootId::new("a-later-boot"));
+    let before = session_of(&host, accepted.agent.id);
+    let root = std::path::PathBuf::from(std::env::var_os("CAGENTS_EXECUTION_FIXTURE").unwrap());
+    let program = root.join("bin/claude");
+    std::fs::write(
+        &program,
+        r#"#!/bin/sh
+set -eu
+IFS= read -r initialize
+attempts=0
+while [ ! -f "$HOME/../fail-startup" ]; do
+    attempts=$((attempts + 1))
+    [ "$attempts" -lt 250 ] || exit 4
+    sleep 0.1
+done
+exit 3
+"#,
+    )
+    .unwrap();
+    // Adoption runs after publication. Break the reporting lookup for the
+    // accepted worker while leaving the actual launch and proof intact.
+    let fault = rusqlite::Connection::open(root.join("registry.sqlite3")).unwrap();
+    fault
+        .execute_batch(
+            "CREATE TABLE boot_binding_fixture (id TEXT PRIMARY KEY, record TEXT NOT NULL);
+             CREATE TRIGGER corrupt_boot_binding AFTER UPDATE OF session_id ON agents
+             BEGIN
+                 INSERT INTO boot_binding_fixture VALUES (NEW.id, NEW.record);
+                 UPDATE agents SET record = '{}' WHERE id = NEW.id;
+             END;",
+        )
+        .unwrap();
+    let notifications =
+        crate::host::notifications::Broker::start(&host, Application::Cagents).unwrap();
+    let notices = notifications.handle();
+    notices.reload(Some(crate::notifications::Preferences {
+        message_previews: true,
+        ..Default::default()
+    }));
+    host.lock().unwrap().notifications = Some(notices.clone());
+
+    let (send, settled) = mpsc::channel();
+    let boot_host = host.clone();
+    let boot = thread::spawn(move || {
+        send.send(ran(after_boot(&boot_host))).unwrap();
+    });
+    let (gate, session) =
+        crate::test_timing::wait_for("the starting provider to be published", || {
+            let state = host.lock().unwrap();
+            state
+                .chats
+                .get(&before.id)
+                .map(|record| (state.control_gate.clone(), record.current_session()))
+        });
+    crate::test_timing::eventually("the boot binding lookup to fail", || {
+        fault
+            .query_row(
+                "SELECT EXISTS(SELECT 1 FROM boot_binding_fixture)",
+                [],
+                |row| row.get::<_, bool>(0),
+            )
+            .unwrap()
+    });
+    let attach =
+        crate::host::chat::process(&host, 7, ClientRequest::ChatAttach { session }).unwrap_err();
+    assert!(
+        attach.message.contains("ownership is changing"),
+        "{attach:?}"
+    );
+    // Hold the fake provider past the old synchronous settling budget. The
+    // daemon should admit an exclusive checkpoint and still be awaiting it.
+    let premature = settled.recv_timeout(Duration::from_millis(5_500));
+    let recorded_while_pending = handled_boot();
+    let control = gate.try_exclusive();
+    let admitted = control.is_some();
+    fault
+        .execute_batch(
+            "DROP TRIGGER corrupt_boot_binding;
+             UPDATE agents SET record = (SELECT record FROM boot_binding_fixture WHERE id = agents.id)
+             WHERE id IN (SELECT id FROM boot_binding_fixture);
+             DROP TABLE boot_binding_fixture;",
+        )
+        .unwrap();
+    drop(control);
+    std::fs::write(root.join("fail-startup"), "").unwrap();
+    assert!(
+        matches!(premature, Err(mpsc::RecvTimeoutError::Timeout)),
+        "{premature:?}"
+    );
+    assert_eq!(recorded_while_pending, None);
+    assert!(admitted, "waiting for readiness held shared control");
+
+    let pass = settled.recv_timeout(Duration::from_secs(10)).unwrap();
+    boot.join().unwrap();
+    assert!(pass.resumed.is_empty() && !pass.interrupted, "{pass:?}");
+    let [(stopped, reason)] = &pass.failed[..] else {
+        panic!("expected the delayed startup failure: {pass:?}");
+    };
+    assert_eq!(stopped.id, before.id);
+    assert_eq!(reason, "Claude Code quit unexpectedly with code 3");
+    assert_eq!(handled_boot().as_deref(), Some("a-later-boot"));
+    let notice = crate::test_timing::wait_for("the boot recovery notice", || {
+        notices.snapshot().notices.into_iter().find(|notice| {
+            notice.event.evidence.kind == Kind::NotResumed
+                && notice.event.source_session() == Some(before.id)
+        })
+    });
+    let content = notice.event.content.unwrap();
+    let short = crate::agent_execution::mailbox::short(before.id);
+    assert!(
+        content
+            .preview
+            .ends_with(&format!("Then run `cagents resume {short}`."))
+    );
+    crate::test_timing::eventually("the failed provider to be listed as stopped", || {
+        stopped_ids(&host) == [before.id]
+    });
+    install_claude(&program);
+    let recovered = resume(&host, short).unwrap();
+    assert_eq!(recovered.session, before.id);
+    assert!(
+        !recovered.starting && !recovered.already_running,
+        "{recovered:?}"
+    );
+    crate::host::finish_chat_shutdown(&host).unwrap();
+}
+
+#[cfg(target_os = "linux")]
+#[test]
+fn boot_retained_resume_waits_for_live_provider_confirmation() {
+    retained_boot_start(false);
+}
+
+#[cfg(target_os = "linux")]
+#[test]
+fn boot_retained_resume_reports_delayed_failure_and_retires_the_owner() {
+    retained_boot_start(true);
+}
+
+#[cfg(target_os = "linux")]
+fn retained_boot_start(fail: bool) {
+    use crate::{
+        notifications::{Application, Kind},
+        terminal_ipc::ClientRequest,
+    };
+    use std::{sync::mpsc, thread};
+
+    if super::retained_automation::isolated_retained() {
+        return;
+    }
+    opt_in(true);
+    let (host, _, path) = fixture();
+    let root = path.parent().unwrap();
+    let cwd = root.join("project");
+    let proof = host.lock().unwrap().proof().clone();
+    let paths = crate::daemon::RuntimePaths::discover().unwrap();
+    let _lease = crate::daemon::HostLease::acquire(&paths, &proof).unwrap();
+    let notifications =
+        crate::host::notifications::Broker::start(&host, Application::Cagents).unwrap();
+    let notices = notifications.handle();
+    notices.reload(Some(crate::notifications::Preferences {
+        message_previews: true,
+        ..Default::default()
+    }));
+    host.lock().unwrap().notifications = Some(notices.clone());
+
+    let mut saved = chat::fresh_session(
+        Provider::Claude,
+        TerminalId::new(),
+        cwd.clone(),
+        &crate::account::Account::system(Provider::Claude),
+    )
+    .unwrap();
+    let conversation = uuid::Uuid::new_v4().to_string();
+    saved.launch.session_id = Some(conversation.clone());
+    saved.proof = Some(crate::model::HostSessionProof {
+        boot_id: BootId::new("earlier-boot"),
+        ..proof.clone()
+    });
+    let project_key: String = cwd
+        .to_str()
+        .unwrap()
+        .chars()
+        .map(|c| if c.is_ascii_alphanumeric() { c } else { '-' })
+        .collect();
+    let history = root.join("home/.claude/projects").join(project_key);
+    std::fs::create_dir_all(&history).unwrap();
+    let row = serde_json::json!({
+        "type": "user", "uuid": "u1", "sessionId": conversation,
+        "message": { "role": "user", "content": "Saved question" }
+    });
+    std::fs::write(
+        history.join(format!("{conversation}.jsonl")),
+        format!("{row}\n"),
+    )
+    .unwrap();
+    pane_in_a_new_channel(&host, &cwd, crate::model::CardId::new(), saved.clone());
+
+    std::fs::write(root.join("bin/claude"), r#"#!/bin/sh
+set -eu
+session=
+while [ "$#" -gt 0 ]; do
+    case "$1" in
+        --resume) shift; session=$1 ;;
+        --resume=*) session=${1#*=} ;;
+    esac
+    shift
+done
+[ -n "$session" ]
+IFS= read -r initialize
+result="$HOME/../finish-initialization"
+attempts=0
+while [ ! -f "$result" ]; do
+    attempts=$((attempts + 1))
+    [ "$attempts" -lt 250 ] || exit 4
+    sleep 0.1
+done
+[ "$(cat "$result")" = ready ] || exit 3
+id=${initialize#*'"request_id":"'}
+id=${id%%'"'*}
+printf '{"type":"system","subtype":"init","session_id":"%s"}\n' "$session"
+printf '{"type":"control_response","response":{"subtype":"success","request_id":"%s","response":{}}}\n' "$id"
+while IFS= read -r frame; do :; done
+"#).unwrap();
+
+    let (send, result) = mpsc::channel();
+    let boot_host = host.clone();
+    let boot = thread::spawn(move || {
+        send.send(ran(after_boot(&boot_host))).unwrap();
+    });
+    let (gate, session) =
+        crate::test_timing::wait_for("the retained worker to be published", || {
+            let state = host.lock().unwrap();
+            state
+                .chats
+                .values()
+                .find(|record| record.handle.actor_identity().is_some())
+                .map(|record| (state.control_gate.clone(), record.current_session()))
+        });
+    // The launch fence defers new starts. A worker already published must
+    // still settle, even if the update is later canceled.
+    let update = if fail {
+        Some(crate::instance::UiUpdateGuard::acquire().unwrap())
+    } else {
+        let attach = crate::host::chat::process(&host, 7, ClientRequest::ChatAttach { session })
+            .unwrap_err();
+        assert!(
+            attach.message.contains("ownership is changing"),
+            "{attach:?}"
+        );
+        None
+    };
+    let premature = result.recv_timeout(Duration::from_millis(5_500));
+    let admitted = gate.try_exclusive().is_some();
+    let recorded_while_pending = handled_boot();
+    let outcome = root.join("finish-initialization.partial");
+    std::fs::write(&outcome, if fail { "fail" } else { "ready" }).unwrap();
+    std::fs::rename(outcome, root.join("finish-initialization")).unwrap();
+    assert!(
+        matches!(premature, Err(mpsc::RecvTimeoutError::Timeout)),
+        "{premature:?}"
+    );
+    assert!(admitted, "retained readiness held shared control");
+    assert_eq!(recorded_while_pending, None);
+    let pass = result.recv_timeout(crate::test_timing::EVENTUALLY).unwrap();
+    boot.join().unwrap();
+    assert_eq!(handled_boot().as_deref(), Some(proof.boot_id.as_str()));
+    drop(update);
+    assert!(!pass.interrupted, "{pass:?}");
+    {
+        let state = host.lock().unwrap();
+        assert!(state.native_actor_startups.is_empty());
+        assert!(state.chat_spawning.is_empty());
+    }
+    if fail {
+        assert!(pass.resumed.is_empty(), "{pass:?}");
+        let [(stopped, reason)] = &pass.failed[..] else {
+            panic!("expected a retained startup failure: {pass:?}");
+        };
+        assert_eq!(stopped.id, saved.id);
+        assert!(reason.contains("code 3"), "{reason}");
+        assert_eq!(stopped_ids(&host), [saved.id]);
+        let notice = crate::test_timing::wait_for("the retained boot recovery notice", || {
+            notices.snapshot().notices.into_iter().find(|notice| {
+                notice.event.evidence.kind == Kind::NotResumed
+                    && notice.event.source_session() == Some(saved.id)
+            })
+        });
+        let short = crate::agent_execution::mailbox::short(saved.id);
+        assert!(
+            notice
+                .event
+                .content
+                .unwrap()
+                .preview
+                .ends_with(&format!("Then run `cagents resume {short}`."))
+        );
+    } else {
+        assert!(pass.failed.is_empty(), "{pass:?}");
+        let [resumed] = &pass.resumed[..] else {
+            panic!("expected the retained conversation to resume: {pass:?}");
+        };
+        assert_eq!(resumed.stopped, saved.id);
+        assert!(!resumed.starting);
+        let handle = host.lock().unwrap().chats[&resumed.session].handle.clone();
+        assert!(handle.is_ready());
+        assert_eq!(
+            handle.confirmed_session_id().as_deref(),
+            Some(conversation.as_str())
+        );
+    }
+    crate::host::finish_chat_shutdown(&host).unwrap();
 }
 
 /// A window that opens while the daemon resumes restores its panes from what
@@ -1001,15 +1665,22 @@ fn a_window_left_behind_by_a_reopen_is_told_to_reconnect() {
     .unwrap();
     idle(&host, session.id);
     let handle = host.lock().unwrap().chats[&session.id].handle.clone();
-    assert!(
-        handle
-            .try_stop_if_idle(
-                handle.resident_generation(),
-                crate::daemon::owned_children::DetachedWork::Spare,
-            )
-            .unwrap()
-    );
+    // The provider may still publish after its turn, such as its usage; a
+    // stop refused for that changed generation is retried at the new one.
     let deadline = Instant::now() + Duration::from_secs(10);
+    while !handle
+        .try_stop_if_idle(
+            handle.resident_generation(),
+            crate::daemon::owned_children::DetachedWork::Spare,
+        )
+        .unwrap()
+    {
+        assert!(
+            Instant::now() < deadline,
+            "the chat never stopped while idle"
+        );
+        std::thread::sleep(Duration::from_millis(20));
+    }
     while !host.lock().unwrap().chats[&session.id]
         .handle
         .is_completed()
@@ -1040,4 +1711,161 @@ fn a_window_left_behind_by_a_reopen_is_told_to_reconnect() {
     );
     let outcome = crate::chat::failure::DeliveryOutcome::parse(&refused.message).unwrap();
     assert!(!outcome.unknown && outcome.notice);
+}
+
+/// Opens a browser pane for `lineage` in the view showing its session, as
+/// `cagents browser open` records one, and returns it.
+fn open_agent_page(
+    host: &SharedHost,
+    session: crate::model::TerminalId,
+) -> crate::model::BrowserId {
+    use crate::{
+        browser_agent::BrowserControl,
+        host::model::{Registry, browser_owners::Opening},
+        model::{BrowserId, BrowserRestoreFidelity, BrowserSession, CardId},
+        workspace_model::views::{Change, Pane},
+    };
+    let registry = registry(host).unwrap();
+    let mut registry = registry.lock().unwrap();
+    let view = registry
+        .model()
+        .unwrap()
+        .views
+        .into_iter()
+        .find(|view| {
+            view.panes
+                .iter()
+                .any(|pane| matches!(&pane.kind, CardKind::Chat(chat) if chat.id == session))
+        })
+        .unwrap();
+    let (browser, id, operation) = (BrowserId::new(), CardId::new(), uuid::Uuid::new_v4());
+    let url: url::Url = "https://example.com/".parse().unwrap();
+    let edit = ModelEdit::ChangeView {
+        scope: view.scope.clone(),
+        expected_revision: view.revision,
+        operation,
+        change: Change::Insert {
+            pane: Pane {
+                id,
+                title: "example.com".into(),
+                user_title: None,
+                pending_terminal_start: false,
+                width_fraction: 0.5,
+                kind: CardKind::Browser(BrowserSession {
+                    id: browser,
+                    history: vec![url.clone()],
+                    current_url: url,
+                    history_index: 0,
+                    scroll_x: 0.0,
+                    scroll_y: 0.0,
+                    fidelity: BrowserRestoreFidelity::UrlOnly,
+                }),
+                scope: None,
+            },
+            before: None,
+        },
+    };
+    let lineage = registry
+        .session_lineage(session)
+        .unwrap()
+        .unwrap_or(crate::agent_execution::Lineage(session));
+    registry
+        .apply_delta_guarded(&edit, None, None, |_, db| {
+            Registry::guard_browser_open(
+                db,
+                &Opening {
+                    browser,
+                    pane: id,
+                    lineage,
+                    name: "Agent",
+                    control: BrowserControl::Agent,
+                    operation,
+                    opener: None,
+                },
+            )
+        })
+        .unwrap();
+    browser
+}
+
+fn browser_control(
+    host: &SharedHost,
+    browser: crate::model::BrowserId,
+) -> crate::browser_agent::BrowserControl {
+    registry(host)
+        .unwrap()
+        .lock()
+        .unwrap()
+        .browser_owner(browser)
+        .unwrap()
+        .unwrap()
+        .agent
+        .control
+}
+
+/// A browser pane a stopped agent opened stays its agent's through the
+/// person's resume in place: no session of its lineage ever ends.
+#[test]
+fn a_resumed_agent_keeps_its_browser_panes() {
+    if in_child("a_resumed_agent_keeps_its_browser_panes") {
+        return;
+    }
+    use crate::browser_agent::BrowserControl;
+    let (host, accepted, _) = stopped_agent(crate::daemon::read_boot_id().unwrap());
+    let before = session_of(&host, accepted.agent.id);
+    let page = open_agent_page(&host, before.id);
+    let resumed = resume(&host, accepted.agent.id.to_string()).unwrap();
+    assert_eq!(resumed.session, before.id, "{resumed:?}");
+    assert_eq!(browser_control(&host, page), BrowserControl::Agent);
+}
+
+/// A window that reopens a conversation an earlier boot ran prepares a
+/// successor under a new ID, which takes the agent over when it starts.
+/// The agent's browser panes stay its own throughout: the successor joins
+/// the lineage before the pane or the agent moves to it.
+#[test]
+fn a_window_resuming_an_agent_under_a_new_id_keeps_its_browser_panes() {
+    if in_child("a_window_resuming_an_agent_under_a_new_id_keeps_its_browser_panes") {
+        return;
+    }
+    use crate::{
+        browser_agent::BrowserControl,
+        terminal_ipc::{ClientRequest, ServerResponse},
+    };
+    const WINDOW: u64 = 7;
+    let (host, accepted, _) = stopped_agent(BootId::new("a-later-boot"));
+    // The conversation as its pane saved it.
+    let saved = panes(&host).pop().unwrap();
+    assert_eq!(saved.id, session_of(&host, accepted.agent.id).id);
+    let page = open_agent_page(&host, saved.id);
+    let mut prepared = match crate::host::chat::process(
+        &host,
+        WINDOW,
+        ClientRequest::ChatPrepareResume {
+            source: saved.clone(),
+        },
+    ) {
+        Ok(ServerResponse::ChatResumePrepared { session }) => session,
+        other => panic!("the window prepares a resume: {other:?}"),
+    };
+    assert_ne!(prepared.id, saved.id, "a successor under a new ID");
+    assert_eq!(browser_control(&host, page), BrowserControl::Agent);
+    prepared.proof = Some(host.lock().unwrap().proof().clone());
+    crate::host::chat::process(
+        &host,
+        WINDOW,
+        ClientRequest::ChatStart {
+            session: prepared.clone(),
+            source: None,
+            terminate_source: false,
+            execution_environment: Default::default(),
+        },
+    )
+    .unwrap();
+    assert_eq!(
+        session_of(&host, accepted.agent.id).id,
+        prepared.id,
+        "the successor took the agent over"
+    );
+    assert_eq!(browser_control(&host, page), BrowserControl::Agent);
 }

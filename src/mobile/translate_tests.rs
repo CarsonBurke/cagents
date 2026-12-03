@@ -64,8 +64,10 @@ fn an_unloaded_codex_child_does_not_count_as_live_mobile_work() {
     let mut snapshot = snapshot(Vec::new());
     snapshot.subagents = vec![
         child("listed", chat::UNLOADED_CHILD_RUNNING),
+        child("settled", chat::UNLOADED_CHILD),
         child("followed", ""),
     ];
+    snapshot.subagents[1].status = chat::ToolStatus::Succeeded;
     let state = conversation_state(&snapshot);
     assert_eq!(state.subagents.len(), 1);
     assert_eq!(state.subagents[0].id, "followed");
@@ -265,6 +267,7 @@ fn delegated_sessions_show_their_owners_and_own_task_titles() {
         limit: None,
         account: None,
         cache: None,
+        context: None,
     };
     let translated = session(&member, &HashMap::new());
     assert_eq!(translated.id, id.to_string());
@@ -332,9 +335,9 @@ fn only_unacknowledged_notices_reach_the_phone_newest_first() {
     };
     let snapshot = notifications::Snapshot {
         notices: vec![
-            notice(false, "older"),
-            notice(true, "dismissed"),
             notice(false, "newer"),
+            notice(true, "dismissed"),
+            notice(false, "older"),
         ],
         diagnostic: None,
     };
@@ -348,14 +351,25 @@ fn only_unacknowledged_notices_reach_the_phone_newest_first() {
     assert_eq!(sent[0].title, "Agent needs your attention");
     assert!(sent.iter().all(|notice| notice.asks));
 
+    let mut question = notice(false, "question");
+    question.event.content.as_mut().unwrap().request = Some(notifications::RequestType::Question);
+    let mut failed = notice(false, "failed");
+    failed.event.evidence.kind = notifications::Kind::Failed;
+    failed.event.content = None;
     let mut finished = notice(false, "done");
     finished.event.evidence.kind = notifications::Kind::Succeeded;
     finished.event.content = None;
-    let finished_snapshot = notifications::Snapshot {
-        notices: vec![finished],
+    let outcomes = notices(&notifications::Snapshot {
+        notices: vec![question, failed, finished],
         diagnostic: None,
-    };
-    assert!(!notices(&finished_snapshot)[0].asks);
+    });
+    assert_eq!(outcomes[0].kind, api::NoticeKind::Waiting);
+    assert_eq!(outcomes[0].request, Some(api::RequestKind::Question));
+    assert_eq!(outcomes[1].kind, api::NoticeKind::Failed);
+    assert_eq!(outcomes[2].kind, api::NoticeKind::Succeeded);
+    assert!(outcomes[0].asks);
+    assert!(outcomes[1..].iter().all(|notice| !notice.asks));
+    assert!(outcomes[1..].iter().all(|notice| notice.preview.is_none()));
 }
 
 #[test]

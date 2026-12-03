@@ -16,11 +16,239 @@ fn review_interval(focused: bool, daemon_unavailable: bool) -> Duration {
     }
 }
 
+/// GitHub's resolution can differ from the local review cache's repository.
+#[derive(Debug, Clone)]
+pub(super) struct RepositoryBinding {
+    pub(super) local: Option<GitHubRepoKey>,
+    pub(super) resolved: Option<ResolvedRepository>,
+    remotes: Vec<RemoteBinding>,
+}
+
+#[derive(Debug, Clone)]
+pub(super) struct ResolvedRepository {
+    pub(super) key: GitHubRepoKey,
+    pub(super) authenticated: bool,
+}
+
+#[derive(Debug, Clone)]
+struct RemoteBinding {
+    fetch: FetchIdentity,
+    gh_default: Option<String>,
+}
+
+#[derive(Debug, Clone)]
+enum FetchIdentity {
+    Repository(GitHubRepoKey),
+    // A Git URL rewrite can make a custom URL usable by gh. Keep its identity
+    // without retaining credentials that might be embedded in the URL.
+    Opaque(blake3::Hash),
+}
+
+impl FetchIdentity {
+    fn from_url(url: &str) -> Self {
+        crate::github::remote_repository_key(url).map_or_else(
+            || Self::Opaque(blake3::hash(url.as_bytes())),
+            Self::Repository,
+        )
+    }
+
+    fn repository(&self) -> Option<&GitHubRepoKey> {
+        match self {
+            Self::Repository(key) => Some(key),
+            Self::Opaque(_) => None,
+        }
+    }
+
+    fn matches(&self, other: &Self) -> bool {
+        match (self, other) {
+            (Self::Repository(left), Self::Repository(right)) => left.same_repository(right),
+            (Self::Opaque(left), Self::Opaque(right)) => left == right,
+            _ => false,
+        }
+    }
+}
+
+impl RemoteBinding {
+    fn same_default(&self, other: &Self) -> bool {
+        self.gh_default == other.gh_default && self.fetch.matches(&other.fetch)
+    }
+
+    fn on_host(&self, key: &GitHubRepoKey) -> bool {
+        self.fetch
+            .repository()
+            .is_some_and(|fetch| fetch.host == key.host && fetch.port == key.port)
+    }
+
+    fn names_default(&self, key: &GitHubRepoKey) -> bool {
+        match self.gh_default.as_deref() {
+            Some("base") => self
+                .fetch
+                .repository()
+                .is_some_and(|fetch| same_repository_path(fetch, key)),
+            Some(value) => value.split_once('/').is_some_and(|(owner, name)| {
+                owner.eq_ignore_ascii_case(&key.owner) && name.eq_ignore_ascii_case(&key.name)
+            }),
+            None => false,
+        }
+    }
+}
+
+fn same_repository_path(left: &GitHubRepoKey, right: &GitHubRepoKey) -> bool {
+    left.owner.eq_ignore_ascii_case(&right.owner) && left.name.eq_ignore_ascii_case(&right.name)
+}
+
+impl RepositoryBinding {
+    pub(super) fn from_remotes(
+        checkout: &Path,
+        remotes: &[crate::repository::RemoteRecord],
+    ) -> Self {
+        Self {
+            local: pull_request_review::ReviewSource::from_remotes(checkout, remotes)
+                .map(|source| source.repository),
+            resolved: None,
+            remotes: remotes
+                .iter()
+                .filter_map(|remote| {
+                    Some(RemoteBinding {
+                        fetch: FetchIdentity::from_url(remote.fetch_url.as_deref()?),
+                        gh_default: remote.gh_resolved.clone().filter(|value| !value.is_empty()),
+                    })
+                })
+                .collect(),
+        }
+    }
+}
+
+pub(super) struct Watch {
+    repository: GitHubRepoKey,
+    remotes: Vec<RemoteBinding>,
+}
+
+impl Watch {
+    fn local_binding_changed(&self, current: &[RemoteBinding]) -> bool {
+        let defaults = |remotes: &[RemoteBinding], other: &[RemoteBinding]| {
+            remotes
+                .iter()
+                .filter(|remote| remote.gh_default.is_some())
+                .all(|remote| other.iter().any(|candidate| remote.same_default(candidate)))
+        };
+        if !defaults(&self.remotes, current) || !defaults(current, &self.remotes) {
+            return true;
+        }
+        let direct = |remote: &RemoteBinding| {
+            remote
+                .fetch
+                .repository()
+                .is_some_and(|key| key.same_repository(&self.repository))
+        };
+        let had_direct = self.remotes.iter().any(direct);
+        // An unchanged explicit default can name a parent repository with
+        // no fetch URL of its own. The default also follows a remote rename.
+        if self.remotes.iter().any(|remote| {
+            remote.names_default(&self.repository)
+                && (!had_direct || remote.on_host(&self.repository))
+        }) {
+            return false;
+        }
+        if had_direct {
+            return !current.iter().any(direct);
+        }
+        // A host alias can carry the resolved repository's path. Keep the
+        // fetch identities that supported the last resolution, ignoring
+        // unrelated remotes and remote names. Without a path match (for
+        // example after a server-side rename), keep the full prior evidence.
+        let matching_path = |remote: &RemoteBinding| {
+            remote
+                .fetch
+                .repository()
+                .is_some_and(|key| same_repository_path(key, &self.repository))
+        };
+        let has_matching_path = self.remotes.iter().any(matching_path);
+        self.remotes.is_empty()
+            || self
+                .remotes
+                .iter()
+                .filter(|remote| !has_matching_path || matching_path(remote))
+                .any(|previous| {
+                    !current
+                        .iter()
+                        .any(|remote| remote.fetch.matches(&previous.fetch))
+                })
+    }
+}
+
 impl Cagents {
+    pub(super) fn update_review_binding(
+        &mut self,
+        project: ProjectId,
+        availability: &GitHubAvailability,
+        binding: Option<RepositoryBinding>,
+    ) {
+        if let Some(binding) = &binding {
+            if let Some(local) = &binding.local {
+                self.review_repositories.insert(project, local.clone());
+            } else {
+                self.review_repositories.remove(&project);
+            }
+        }
+        // A listing can discover that authentication was lost after the
+        // separate auth probe succeeded.
+        if matches!(
+            availability,
+            GitHubAvailability::Unauthenticated
+                | GitHubAvailability::MissingCli
+                | GitHubAvailability::UnsupportedCli
+        ) {
+            self.review_watches.remove(&project);
+            return;
+        }
+        let repository = binding
+            .as_ref()
+            .and_then(|binding| binding.resolved.as_ref())
+            .filter(|resolved| resolved.authenticated)
+            .map(|resolved| &resolved.key)
+            .or_else(|| availability.repository_key());
+        if let Some(repository) = repository.cloned() {
+            self.review_watches.insert(
+                project,
+                Watch {
+                    repository,
+                    remotes: binding.map_or_else(Vec::new, |binding| binding.remotes),
+                },
+            );
+        } else if availability.refresh_succeeded()
+            && !matches!(availability, GitHubAvailability::NotAssociated if binding.is_some())
+        {
+            self.review_watches.remove(&project);
+        } else if let Some(binding) = binding
+            && let std::collections::hash_map::Entry::Occupied(mut entry) =
+                self.review_watches.entry(project)
+        {
+            let watch = entry.get_mut();
+            let host_unassociated = matches!(availability, GitHubAvailability::NotAssociated)
+                && binding
+                    .remotes
+                    .iter()
+                    .any(|remote| remote.on_host(&watch.repository));
+            match binding.resolved {
+                Some(resolved) if watch.repository.same_repository(&resolved.key) => {
+                    watch.remotes = binding.remotes;
+                }
+                Some(_) => {
+                    entry.remove();
+                }
+                // An association check can miss a previously resolved host
+                // alias. With the canonical host present, it checked that host.
+                None if host_unassociated || watch.local_binding_changed(&binding.remotes) => {
+                    entry.remove();
+                }
+                None => {}
+            }
+        }
+    }
+
     fn watches_review_requests(&self) -> bool {
-        self.github_availability
-            .values()
-            .any(|availability| availability.repository_key().is_some())
+        !self.review_watches.is_empty()
     }
 
     pub(super) fn review_request_subscription(&self) -> Subscription<Message> {
@@ -44,23 +272,15 @@ impl Cagents {
     }
 
     pub(super) fn update_review_requests(&mut self, action: Action) -> Task<Message> {
-        let repositories = self
-            .github_availability
-            .iter()
-            .filter_map(|(&project, availability)| {
-                availability
-                    .repository_key()
-                    .cloned()
-                    .map(|key| (project, key))
-            })
-            .collect::<HashMap<_, _>>();
         let revision = self.refresh_ui.review_requests.revision();
         let task = self
             .refresh_ui
             .review_requests
             .update_observing(
                 action,
-                repositories.values().cloned(),
+                self.review_watches
+                    .values()
+                    .map(|watch| watch.repository.clone()),
                 crate::notifications::Application::Cagents,
             )
             .map(Message::ReviewRequests)
@@ -92,18 +312,14 @@ impl Cagents {
             .map(cosmic::Action::App)
         };
         for project in &mut self.sidebar_model.projects {
-            let snapshot = repositories.get(&project.id).and_then(|repository| {
+            let snapshot = self.review_watches.get(&project.id).and_then(|watch| {
                 self.refresh_ui
                     .review_requests
                     .snapshots()
-                    .find(|(key, _)| key.same_repository(repository))
-                    .map(|(_, snapshot)| snapshot)
+                    .find(|(key, _)| key.same_repository(&watch.repository))
+                    .map(|(key, snapshot)| (key, snapshot.as_ref()))
             });
-            if let Some(snapshot) = snapshot {
-                project.apply_review_requests(&snapshot.requested);
-            } else {
-                project.apply_review_requests(&Default::default());
-            }
+            project.apply_review_requests(snapshot);
         }
         for runtime in self.cards.values_mut() {
             if let CardRuntime::PullRequests(pane) = runtime {
@@ -174,6 +390,7 @@ impl Cagents {
                     error: None,
                     due: crate::github::polling::now() + 60,
                     observation: (uuid::Uuid::new_v4().to_string(), 1),
+                    observation_floor: 0,
                     census: None,
                     observed: vec![crate::github::review_requests::shared::Observation {
                         revision: 1,
@@ -194,17 +411,52 @@ impl Cagents {
 mod tests {
     use super::*;
 
+    use crate::repository::{
+        CommandSpec, ProcessExecutor, ProcessFailure, ProcessOutput, RemoteRecord,
+    };
+
+    fn remote(name: &str, url: &str) -> RemoteRecord {
+        RemoteRecord {
+            name: name.into(),
+            fetch_url: Some(url.into()),
+            push_url: None,
+            gh_resolved: None,
+        }
+    }
+
+    fn binding(remotes: &[RemoteRecord], resolved: Option<&GitHubRepoKey>) -> RepositoryBinding {
+        let mut binding = RepositoryBinding::from_remotes(Path::new("/repo"), remotes);
+        binding.resolved = resolved.map(|key| ResolvedRepository {
+            key: key.clone(),
+            authenticated: true,
+        });
+        binding
+    }
+
+    fn failed() -> GitHubAvailability {
+        GitHubAvailability::Failed {
+            detail: "GitHub read unavailable".into(),
+        }
+    }
+
     fn watching_one_repository() -> Cagents {
         let mut app = crate::app::tests::context_inspector_test_app(false);
         let project = ProjectId::new();
-        app.github_availability.insert(
+        let key = GitHubRepoKey::new("github.com", None, "owner", "repo").unwrap();
+        let availability = GitHubAvailability::Ready {
+            repository_key: key.clone(),
+            pull_requests: Vec::new(),
+            read: None,
+        };
+        app.update_review_binding(
             project,
-            GitHubAvailability::Ready {
-                repository_key: GitHubRepoKey::new("github.com", None, "owner", "repo").unwrap(),
-                pull_requests: Vec::new(),
-                refreshed_at: 1,
-            },
+            &availability,
+            Some(binding(
+                &[remote("origin", "https://github.com/owner/repo")],
+                Some(&key),
+            )),
         );
+        app.github_availability.insert(project, availability);
         let row = sidebar::SidebarPullRequest::new(
             project,
             7,
@@ -231,6 +483,337 @@ mod tests {
         project.worktrees[0].set_pull_request(row);
         app.sidebar_model.projects.push(project);
         app
+    }
+
+    #[test]
+    fn review_watch_outlives_transient_sidebar_failures_until_the_repository_changes() {
+        let mut app = watching_one_repository();
+        let project = app.sidebar_model.projects[0].id;
+        app.repository_generations.insert(project, 1);
+        app.complete_review_read_for_test(&[7]);
+        let original = app
+            .refresh_ui
+            .review_requests
+            .snapshots()
+            .next()
+            .unwrap()
+            .0
+            .clone();
+
+        let origin = remote("origin", "https://github.com/owner/repo");
+        let unrelated = remote("upstream", "https://github.com/other/upstream");
+        for (availability, remotes) in [
+            (failed(), vec![origin.clone()]),
+            (
+                GitHubAvailability::RateLimited {
+                    limit: crate::github::polling::RateLimit::secondary(
+                        crate::github::polling::now() + 60,
+                    ),
+                },
+                vec![origin.clone(), unrelated],
+            ),
+            (failed(), vec![origin.clone()]),
+        ] {
+            drop(app.update_git(git_ui::Action::Remote {
+                project,
+                generation: 1,
+                result: Ok(git_ui::RemoteRead {
+                    availability,
+                    archived: Default::default(),
+                    binding: Some(Box::new(binding(&remotes, None))),
+                }),
+            }));
+            assert!(!app.sidebar_model.projects[0].github_ready);
+            assert!(app.watches_review_requests());
+            assert!(
+                app.refresh_ui
+                    .review_requests
+                    .snapshots()
+                    .any(|(key, snapshot)| *key == original && snapshot.requested.contains_key(&7))
+            );
+        }
+
+        let replacement = GitHubRepoKey::new("github.com", None, "owner", "replacement").unwrap();
+        drop(app.update_git(git_ui::Action::Remote {
+            project,
+            generation: 1,
+            result: Ok(git_ui::RemoteRead {
+                availability: GitHubAvailability::Ready {
+                    repository_key: replacement.clone(),
+                    pull_requests: Vec::new(),
+                    read: None,
+                },
+                archived: Default::default(),
+                binding: Some(Box::new(binding(
+                    &[remote("origin", "https://github.com/owner/replacement")],
+                    Some(&replacement),
+                ))),
+            }),
+        }));
+        assert!(
+            app.refresh_ui
+                .review_requests
+                .snapshots()
+                .all(|(key, _)| *key != original)
+        );
+        assert_eq!(app.review_watches[&project].repository, replacement);
+
+        drop(app.update_git(git_ui::Action::Remote {
+            project,
+            generation: 1,
+            result: Ok(git_ui::RemoteRead {
+                availability: GitHubAvailability::Failed {
+                    detail: "could not resolve the new remote".into(),
+                },
+                archived: Default::default(),
+                binding: Some(Box::new(binding(&[origin], None))),
+            }),
+        }));
+        assert!(!app.watches_review_requests());
+        assert!(app.refresh_ui.review_requests.snapshots().next().is_none());
+    }
+
+    #[test]
+    fn a_confirmed_alias_survives_unrelated_removal_and_rename_during_an_outage() {
+        let mut app = watching_one_repository();
+        let project = app.sidebar_model.projects[0].id;
+        let repository = app.review_watches[&project].repository.clone();
+        let alias = remote("origin", "git@work-alias.example:owner/repo.git");
+        let unrelated = remote("upstream", "https://github.com/other/upstream");
+        let ready = app.github_availability[&project].clone();
+        let original_remotes = [alias.clone(), unrelated.clone()];
+        let mut renamed = alias.clone();
+        renamed.name = "work".into();
+        for (availability, remotes) in [
+            (failed(), vec![alias]),
+            (failed(), vec![renamed.clone(), unrelated.clone()]),
+            // gh can miss the remaining alias at the association check.
+            (GitHubAvailability::NotAssociated, vec![renamed]),
+        ] {
+            app.update_review_binding(
+                project,
+                &ready,
+                Some(binding(&original_remotes, Some(&repository))),
+            );
+            app.update_review_binding(project, &availability, Some(binding(&remotes, None)));
+            assert_eq!(app.review_watches[&project].repository, repository);
+        }
+        app.update_review_binding(project, &failed(), Some(binding(&[unrelated], None)));
+        assert!(!app.watches_review_requests());
+    }
+
+    #[test]
+    fn loss_of_association_with_a_known_host_retires_its_watch() {
+        let mut app = watching_one_repository();
+        let project = app.sidebar_model.projects[0].id;
+        let key = GitHubRepoKey::new("git.enterprise.example", None, "owner", "repo").unwrap();
+        let remotes = [remote(
+            "origin",
+            "https://git.enterprise.example/owner/repo",
+        )];
+        app.update_review_binding(project, &failed(), Some(binding(&remotes, Some(&key))));
+        assert_eq!(app.review_watches[&project].repository, key);
+
+        app.update_review_binding(
+            project,
+            &GitHubAvailability::NotAssociated,
+            Some(binding(&remotes, None)),
+        );
+        assert!(!app.watches_review_requests());
+    }
+
+    #[test]
+    fn an_unresolved_default_change_can_revoke_a_watch_with_the_same_fetch_urls() {
+        let mut app = watching_one_repository();
+        let project = app.sidebar_model.projects[0].id;
+        let repository = app.review_watches[&project].repository.clone();
+        let ready = app.github_availability[&project].clone();
+        for (url, origin_default, upstream_default) in [
+            ("https://github.com/owner/repo", None, Some("base")),
+            ("work://owner/repo", Some("other/upstream"), None),
+        ] {
+            let mut origin = remote("origin", url);
+            let mut upstream = remote("upstream", "https://github.com/other/upstream");
+            origin.gh_resolved = Some("base".into());
+            app.update_review_binding(
+                project,
+                &ready,
+                Some(binding(
+                    &[origin.clone(), upstream.clone()],
+                    Some(&repository),
+                )),
+            );
+
+            origin.gh_resolved = origin_default.map(str::to_owned);
+            upstream.gh_resolved = upstream_default.map(str::to_owned);
+            app.update_review_binding(project, &failed(), Some(binding(&[origin, upstream], None)));
+            assert!(!app.watches_review_requests());
+        }
+    }
+
+    #[test]
+    fn a_default_for_a_parent_without_a_fetch_url_survives_an_unrelated_remote_edit() {
+        let mut app = watching_one_repository();
+        let project = app.sidebar_model.projects[0].id;
+        let repository = app.review_watches[&project].repository.clone();
+        let mut fork = remote("origin", "https://github.com/contributor/fork");
+        let unrelated = remote("upstream", "https://github.com/other/upstream");
+        let ready = app.github_availability[&project].clone();
+        fork.gh_resolved = Some("owner/repo".into());
+        app.update_review_binding(
+            project,
+            &ready,
+            Some(binding(&[fork.clone(), unrelated], Some(&repository))),
+        );
+        fork.name = "fork".into();
+        app.update_review_binding(project, &failed(), Some(binding(&[fork.clone()], None)));
+        assert_eq!(app.review_watches[&project].repository, repository);
+
+        fork.gh_resolved = None;
+        app.update_review_binding(project, &failed(), Some(binding(&[fork], None)));
+        assert!(!app.watches_review_requests());
+    }
+
+    #[derive(Clone, Copy)]
+    enum RefreshFailure {
+        AuthProbe,
+        SidebarListing,
+        AuthLostDuringListing,
+    }
+
+    impl ProcessExecutor for RefreshFailure {
+        fn execute(
+            &self,
+            command: &CommandSpec,
+            _: &CancellationToken,
+        ) -> Result<ProcessOutput, ProcessFailure> {
+            let output = |code, stdout: &str| {
+                Ok(ProcessOutput {
+                    success: code == 0,
+                    exit_code: Some(code),
+                    signal: None,
+                    stdout: stdout.as_bytes().to_vec(),
+                    stderr: Vec::new(),
+                })
+            };
+            let args = &command.arguments;
+            match args[0].to_str().unwrap() {
+                "repo" => output(
+                    0,
+                    r#"{"nameWithOwner":"binding-test/replacement","url":"https://github.com/binding-test/replacement"}"#,
+                ),
+                "auth" if !matches!(self, Self::AuthProbe) => output(
+                    0,
+                    r#"{"hosts":{"github.com":[{"active":true,"host":"github.com","login":"fixture","state":"success","scopes":""}]}}"#,
+                ),
+                "auth" => output(1, "gh auth status failed"),
+                "api"
+                    if args
+                        .iter()
+                        .any(|arg| arg.to_string_lossy().contains("SidebarPullRequests")) =>
+                {
+                    match self {
+                        Self::AuthProbe => panic!("listing after a failed auth probe"),
+                        Self::SidebarListing => output(0, r#"{"data":{"repository":null}}"#),
+                        Self::AuthLostDuringListing => output(4, "authentication required"),
+                    }
+                }
+                "api"
+                    if args.iter().any(|arg| {
+                        arg.to_string_lossy()
+                            .starts_with("repos/binding-test/replacement/issues?")
+                    }) =>
+                {
+                    output(1, "HTTP/2.0 502 Bad Gateway\r\n\r\n{}")
+                }
+                _ => panic!("unexpected GitHub read: {args:?}"),
+            }
+        }
+    }
+
+    #[test]
+    fn an_authenticated_replacement_starts_polling_even_when_its_sidebar_listing_fails() {
+        let checkout = tempfile::tempdir().unwrap();
+        for args in [
+            &["init"][..],
+            &[
+                "remote",
+                "add",
+                "origin",
+                "https://github.com/binding-test/replacement",
+            ],
+        ] {
+            assert!(
+                std::process::Command::new("git")
+                    .current_dir(checkout.path())
+                    .args(args)
+                    .output()
+                    .unwrap()
+                    .status
+                    .success()
+            );
+        }
+        let cancellation = CancellationToken::new();
+        let repository = RepositoryService::system("git")
+            .discover(checkout.path(), &cancellation)
+            .unwrap();
+        let replacement =
+            GitHubRepoKey::new("github.com", None, "binding-test", "replacement").unwrap();
+
+        for failure in [
+            RefreshFailure::AuthProbe,
+            RefreshFailure::SidebarListing,
+            RefreshFailure::AuthLostDuringListing,
+        ] {
+            let mut app = watching_one_repository();
+            let project = app.sidebar_model.projects[0].id;
+            app.repository_generations.insert(project, 1);
+            app.complete_review_read_for_test(&[7]);
+            let github = GitHubService::new("gh", Arc::new(failure));
+            // Fake auth failures must not pause other fixtures' GitHub polling.
+            let (availability, binding) =
+                crate::github::polling::with_scope("review-binding-replacement-fixture", || {
+                    load_repository_github(&repository, &github, false, &cancellation)
+                });
+            assert!(availability.repository_key().is_none());
+            match failure {
+                RefreshFailure::AuthProbe => {
+                    assert!(matches!(availability, GitHubAvailability::Failed { .. }))
+                }
+                RefreshFailure::SidebarListing => assert!(
+                    matches!(&availability, GitHubAvailability::Failed { detail } if detail == "GitHub returned no sidebar pull requests"),
+                    "{availability:?}"
+                ),
+                RefreshFailure::AuthLostDuringListing => {
+                    assert!(matches!(availability, GitHubAvailability::Unauthenticated))
+                }
+            }
+            drop(app.update_git(git_ui::Action::Remote {
+                project,
+                generation: 1,
+                result: Ok(git_ui::RemoteRead {
+                    availability,
+                    archived: Default::default(),
+                    binding: binding.map(Box::new),
+                }),
+            }));
+            assert!(!app.sidebar_model.projects[0].github_ready);
+            assert!(app.github_availability[&project].repository_key().is_none());
+
+            if matches!(failure, RefreshFailure::SidebarListing) {
+                assert_eq!(app.review_watches[&project].repository, replacement);
+                app.complete_review_read_for_test(&[7]);
+                let (key, snapshot) = app.refresh_ui.review_requests.snapshots().next().unwrap();
+                assert_eq!(key, &replacement);
+                assert!(snapshot.requested.contains_key(&7));
+                let row = &app.sidebar_model.projects[0];
+                assert!(!row.display_pull_requests()[0].needs_review);
+                assert!(!row.worktrees[0].pull_request().unwrap().needs_review);
+            } else {
+                assert!(!app.watches_review_requests());
+                assert!(app.refresh_ui.review_requests.snapshots().next().is_none());
+            }
+        }
     }
 
     #[test]

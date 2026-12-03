@@ -51,16 +51,19 @@ impl Cagents {
         card: CardId,
         loss: Option<ConfirmedLoss>,
     ) -> KeptChatDraft {
-        if !matches!(
-            self.card_state(card).map(|state| &state.kind),
-            Some(CardKind::Chat(_))
-        ) {
-            return KeptChatDraft::default();
-        }
+        self.collect_unsent_work(card, loss, self.durable.kept_chat_drafts.get(&card))
+    }
+
+    fn collect_unsent_work(
+        &self,
+        card: CardId,
+        loss: Option<ConfirmedLoss>,
+        kept: Option<&KeptChatDraft>,
+    ) -> KeptChatDraft {
         let mut queue = self.chat_waiting_to_save(card);
         // A shared view may still mark the physically retired origin open.
         // Its checked final queue remains separate from an observed queue.
-        let confirmed = self.durable.kept_chat_drafts.get(&card).and_then(|draft| {
+        let confirmed = kept.and_then(|draft| {
             if queue.restored.is_none() {
                 queue.restored.clone_from(&draft.restored_queue);
             }
@@ -84,7 +87,7 @@ impl Cagents {
             Some(CardRuntime::Chat(runtime)) => Some(runtime.as_ref()),
             _ => self.chat_ui.parked.get(&card).map(Box::as_ref),
         };
-        let (text, attachments, sending) = match runtime {
+        let (mut text, mut attachments, mut sending) = match runtime {
             Some(runtime) => runtime.kept_draft(loss != Some(ConfirmedLoss::FirstMessage)),
             // A card without a runtime holds its draft where the last one left it.
             None => (
@@ -97,6 +100,41 @@ impl Cagents {
                 self.chat_ui.sending_on_close.get(&card).cloned(),
             ),
         };
+        if runtime.is_none()
+            && sending.is_none()
+            && attachments.is_empty()
+            && let Some(delivery) = self.chat_ui.draft_deliveries.get(&card)
+            && delivery.matches_draft(&text)
+            && self.card_state(card).is_some_and(|state| {
+                matches!(&state.kind, CardKind::Chat(session) if delivery.matches_session(session))
+            })
+        {
+            sending = Some(SentAfter::Same(delivery.anchor.clone()));
+        }
+        if let Some(held) = self.chat_ui.held_for_start.get(&card) {
+            text = if text.is_empty() {
+                held.text.clone()
+            } else {
+                sending = None;
+                format!("{}\n{text}", held.text)
+            };
+        }
+        // Prompts an update held, saved for this pane before it reopened
+        // and not yet sent, are kept as what was written first.
+        if let Some(held) = self.chat_ui.held_for_update.get(&card) {
+            let written = held.iter().map(|prompt| prompt.text.as_str());
+            text = written
+                .chain((!text.is_empty()).then_some(text.as_str()))
+                .collect::<Vec<_>>()
+                .join("\n");
+            sending = None;
+            let mut kept: Vec<_> = held
+                .iter()
+                .flat_map(|prompt| prompt.attachments.iter().cloned())
+                .collect();
+            kept.append(&mut attachments);
+            attachments = kept;
+        }
         KeptChatDraft {
             text,
             attachments,
@@ -105,17 +143,38 @@ impl Cagents {
             restored_queue: queue.restored,
             sending: sending.is_some(),
             sent_after: sending.unwrap_or_default(),
-            closed_at_unix_ms: 0,
+            ..KeptChatDraft::default()
         }
     }
 
     /// Keeps what `card`'s chat had not sent, as its card closes and before
     /// its runtime is dropped, less what the reader confirmed this close
     /// discards.
-    pub(in crate::app) fn keep_unsent_on_close(&mut self, card: CardId) {
+    pub(in crate::app) fn keep_unsent_on_close(&mut self, card: CardId) -> bool {
         let session = match self.card_state(card).map(|state| &state.kind) {
-            Some(CardKind::Chat(session)) => Some(session.id),
-            _ => None,
+            Some(CardKind::Chat(session)) => session.id,
+            Some(CardKind::Terminal(terminal)) => {
+                let id = terminal.id;
+                if self.chat_has_parked_runtime(card) {
+                    return self.keep_chat_on_terminal_return(card, id, None);
+                }
+                if let Some(origin) = self.terminal_return_draft(id, None)
+                    && let Some(draft) = self.durable.kept_chat_drafts.get(&origin)
+                    && self.kept_chat_entry(origin).is_some()
+                {
+                    return self.record_kept_draft(origin, draft.clone());
+                }
+                if !self.chat_ui.drafts.contains_key(&card)
+                    && !self.chat_ui.draft_attachments.contains_key(&card)
+                {
+                    return false;
+                }
+                let source = conversion(terminal)
+                    .ok()
+                    .filter(|chat| chat.launch.session_id.is_some());
+                return self.keep_chat_on_terminal_return(card, id, source);
+            }
+            _ => return false,
         };
         // A confirmation answers for the conversation it asked about, and
         // for a blocked draft only while that draft is still blocked.
@@ -123,27 +182,160 @@ impl Cagents {
             .chat_ui
             .confirmed_losses
             .remove(&card)
-            .filter(|(asked, _)| Some(*asked) == session)
+            .filter(|(asked, _)| *asked == session)
             .map(|(_, loss)| loss)
             .filter(|loss| {
-                *loss != ConfirmedLoss::Draft || self.blocked_draft_discard(card) == session
+                *loss != ConfirmedLoss::Draft || self.blocked_draft_discard(card) == Some(session)
             });
-        let draft = KeptChatDraft {
-            closed_at_unix_ms: unix_millis(),
-            ..self.draft_to_keep(card, loss)
-        };
+        let draft = self.draft_to_keep(card, loss);
+        self.record_kept_draft(card, draft)
+    }
+
+    fn record_kept_draft(&mut self, card: CardId, mut draft: KeptChatDraft) -> bool {
         if !draft.has_saved_data() {
             if self.durable.kept_chat_drafts.contains_key(&card) {
                 Arc::make_mut(&mut self.durable)
                     .kept_chat_drafts
                     .remove(&card);
             }
-            return;
+            return false;
         }
-        let now = draft.closed_at_unix_ms;
+        let has_work = !draft.is_empty();
+        let now = unix_millis();
+        draft.closed_at_unix_ms = now;
         let drafts = &mut Arc::make_mut(&mut self.durable).kept_chat_drafts;
         drafts.insert(card, draft);
         KeptChatDraft::retain_recent(drafts, now);
+        has_work && drafts.contains_key(&card)
+    }
+
+    /// Key the draft separately from the pane, whose saved descriptor is
+    /// changing into a terminal. A later reuse of the pane cannot claim it.
+    pub(super) fn keep_chat_on_terminal_return(
+        &mut self,
+        card: CardId,
+        terminal: TerminalId,
+        source: Option<chat::Session>,
+    ) -> bool {
+        let Some(source) = source.or_else(|| self.chat_return_session(card)) else {
+            return false;
+        };
+        let existing = self.terminal_return_draft(terminal, Some(&source));
+        let mut draft = self.collect_unsent_work(
+            card,
+            None,
+            existing.and_then(|origin| self.durable.kept_chat_drafts.get(&origin)),
+        );
+        if existing.is_none() && draft.is_empty() {
+            return false;
+        }
+        draft.returned_terminal = Some(terminal);
+        let origin = existing.unwrap_or_default();
+        if existing.is_none() {
+            let Some(mut archive) = self.card_state(card).cloned() else {
+                return false;
+            };
+            archive.title = self.card_display_title(&archive).to_owned();
+            archive.id = origin;
+            archive.existence =
+                super::super::project_ui::removed_existence("chat returned to terminal");
+            archive.kind = CardKind::Chat(source);
+            Arc::make_mut(&mut self.durable).cards.push(archive);
+        }
+        self.record_kept_draft(origin, draft)
+    }
+
+    pub(in crate::app) fn terminal_return_draft(
+        &self,
+        terminal: TerminalId,
+        source: Option<&chat::Session>,
+    ) -> Option<CardId> {
+        self.durable
+            .kept_chat_drafts
+            .iter()
+            .filter(|(_, draft)| draft.returned_terminal == Some(terminal))
+            .filter(|(id, _)| {
+                source.is_none_or(|source| {
+                    self.card_state(**id).is_some_and(|state| {
+                        matches!(&state.kind, CardKind::Chat(saved)
+                        if super::super::resume_ui::same_conversation(saved, source))
+                    })
+                })
+            })
+            .max_by_key(|(id, draft)| (draft.closed_at_unix_ms, **id))
+            .map(|(id, _)| *id)
+    }
+
+    /// A successful terminal-to-chat handoff can reclaim its own draft
+    /// before the new runtime reconciles the saved queue.
+    pub(super) fn reclaim_terminal_return_draft(
+        &mut self,
+        card: CardId,
+        requested: &chat::Session,
+        confirmed: &chat::Session,
+    ) {
+        let Some(source) = requested.terminal.as_ref() else {
+            return;
+        };
+        if !self.card_state(card).is_some_and(
+            |state| matches!(&state.kind, CardKind::Terminal(current) if current.id == source.id),
+        ) {
+            return;
+        }
+        let Some(latest) = self.terminal_return_draft(source.id, None) else {
+            return;
+        };
+        let origin = super::super::resume_ui::same_conversation(requested, confirmed)
+            .then(|| self.terminal_return_draft(source.id, Some(confirmed)))
+            .flatten();
+        let reclaimed = origin.is_some_and(|origin| self.reclaim_kept_draft_for_actor(origin));
+        if reclaimed || origin != Some(latest) {
+            // The archive is authoritative when recovered. A different
+            // thread cannot inherit this terminal's saved composer mirror.
+            self.forget_saved_chat_draft(card);
+            self.chat_ui.restored_queues.remove(&card);
+            self.chat_ui.restored_draft_queues.remove(&card);
+        }
+        if let Some(origin) = origin.filter(|_| reclaimed) {
+            self.move_chat_draft(origin, card);
+        }
+    }
+
+    /// Switching a stopped terminal opens an inert fresh draft. Transfer the
+    /// archive once, and keep exact confirmed queues on their usual recovery path.
+    pub(super) fn reclaim_stopped_terminal_draft(
+        &mut self,
+        card: CardId,
+        terminal: TerminalId,
+        source: &chat::Session,
+    ) -> Option<CardId> {
+        let Some(latest) = self.terminal_return_draft(terminal, None) else {
+            // Older saves held only the terminal card's composer.
+            return Some(card);
+        };
+        let origin = self.terminal_return_draft(terminal, Some(source))?;
+        if self.durable.kept_chat_drafts[&origin]
+            .confirmed_waiting
+            .is_some()
+        {
+            return None;
+        }
+        let source = self.kept_chat_entry(origin).map(|entry| entry.session.id);
+        if let Some(source) = source
+            && self.reclaim_kept_draft(origin)
+        {
+            self.forget_saved_chat_draft(card);
+            self.restore_reopened_queue_to_unstarted_draft(origin, source);
+            Some(origin)
+        } else {
+            (origin == latest).then_some(card)
+        }
+    }
+
+    pub(in crate::app) fn report_kept_chat_work(&mut self) {
+        self.report_notice(TransientNotice::success(
+            "Unsent chat work kept in this window. Use Reopen closed pane or Resume conversation to get it back.",
+        ));
     }
 
     /// Replace the original pane's last observed queue with the exact
@@ -427,12 +619,27 @@ impl Cagents {
             draft.restored_queue = None;
         }
         if !draft.text.is_empty() {
-            self.chat_ui.drafts.insert(closed, draft.text);
+            self.chat_ui.draft_deliveries.remove(&closed);
+            self.chat_ui.sending_on_close.remove(&closed);
             if draft.sending {
-                self.chat_ui
-                    .sending_on_close
-                    .insert(closed, draft.sent_after);
+                match draft.sent_after {
+                    SentAfter::Same(anchor) => {
+                        let delivery = match self.card_state(closed).map(|state| &state.kind) {
+                            Some(CardKind::Chat(session)) if draft.attachments.is_empty() => {
+                                ChatDraftDelivery::new(session, anchor, &draft.text)
+                            }
+                            _ => None,
+                        };
+                        if let Some(delivery) = delivery {
+                            self.chat_ui.draft_deliveries.insert(closed, delivery);
+                        }
+                    }
+                    after => {
+                        self.chat_ui.sending_on_close.insert(closed, after);
+                    }
+                }
             }
+            self.chat_ui.drafts.insert(closed, draft.text);
         }
         if !draft.attachments.is_empty() {
             self.chat_ui
@@ -511,7 +718,18 @@ impl Cagents {
         if let Some(attachments) = self.chat_ui.draft_attachments.remove(&source) {
             self.chat_ui.draft_attachments.insert(card, attachments);
         }
+        if let Some(held) = self.chat_ui.held_for_update.remove(&source) {
+            self.chat_ui
+                .held_for_update
+                .entry(card)
+                .or_default()
+                .extend(held);
+        }
         if let Some(draft) = self.chat_ui.drafts.remove(&source) {
+            self.chat_ui.draft_deliveries.remove(&card);
+            if let Some(delivery) = self.chat_ui.draft_deliveries.remove(&source) {
+                self.chat_ui.draft_deliveries.insert(card, delivery);
+            }
             self.chat_ui.drafts.insert(card, draft);
         }
         if let Some(after) = self.chat_ui.sending_on_close.remove(&source) {
@@ -583,16 +801,19 @@ impl Runtime {
         let delivered = self
             .handle()
             .is_some_and(|handle| handle.has_accepted_user_input());
-        let (text, attachments) =
-            self.unsent_with_held(self.queued.as_ref().filter(|_| with_first && !delivered));
+        let first = self.queued.as_ref().filter(|_| with_first && !delivered);
+        let (text, attachments) = self.unsent_with_held(first);
         // The first message still on its way leads what is kept, ahead of
         // anything written after it, which stays however it went.
         let sending = self
             .commands
-            .iter()
-            .find_map(|pending| Some((pending.sent.as_deref()?, &pending.sent_after)))
+            .sending_draft(first.is_some())
             .filter(|(sent, _)| attachments.is_empty() && leading(&text, sent).is_some())
-            .map(|(_, after)| after.clone());
+            .map(|(_, after)| after.clone())
+            .or_else(|| {
+                self.pending_draft_delivery(&text, &attachments)
+                    .map(|delivery| SentAfter::Same(delivery.anchor.clone()))
+            });
         (text, attachments, sending)
     }
 }
@@ -600,10 +821,11 @@ impl Runtime {
 #[cfg(test)]
 mod tests {
     use super::super::tests::{
-        answer_start, chat_runtime, chat_sending_its_first_message, fixture_handle, live_chat_in,
-        submit, write,
+        answer_start, chat_runtime, chat_sending_its_first_message, draft_chat_in, fixture_handle,
+        live_chat_in, submit, write,
     };
     use super::*;
+    use crate::model::BootId;
     use crate::persistence::SavedConversation;
 
     fn dialog_text(app: &Cagents) -> String {
@@ -751,6 +973,106 @@ mod tests {
         }
     }
 
+    #[test]
+    fn an_idle_close_notices_the_kept_work_and_can_reopen_it() {
+        let mut app = crate::app::tests::context_inspector_test_app(false);
+        let directory = tempfile::tempdir().unwrap();
+        let card = draft_chat_in(&mut app, Provider::Claude, directory.path());
+        write(&mut app, card, "Unsent draft");
+
+        drop(app.update(Message::CloseCard(card)));
+        assert!(!app.chat_close_asked(card));
+        assert!(
+            app.notices
+                .recent()
+                .any(|entry| entry.notice.message.contains("Unsent chat work kept"))
+        );
+        finish_close(&mut app, card);
+        // Simulate losing the in-memory reopen list on restart.
+        app.recently_closed.clear();
+        drop(app.reopen_closed_pane(card));
+        let reopened = app.workspace.focused().unwrap();
+        assert_ne!(reopened, card);
+        assert_eq!(chat_runtime(&app, reopened).composer.text(), "Unsent draft");
+        assert!(!app.durable.kept_chat_drafts.contains_key(&card));
+    }
+
+    #[test]
+    fn a_local_return_to_terminal_keeps_the_original_draft() {
+        let mut app = crate::app::tests::context_inspector_test_app(false);
+        let directory = tempfile::tempdir().unwrap();
+        let card = draft_chat_in(&mut app, Provider::Claude, directory.path());
+        write(&mut app, card, "Draft before the switch");
+        drop(app.handle_chat_ui(Action::Switch(card)));
+        let target = app.chat_ui.phases[&card].target();
+        drop(app.handle_chat_ui(Action::ReturnedLocally(target, Ok(()))));
+        assert!(!app.card_state(card).unwrap().existence.is_open());
+        assert!(matches!(
+            app.card_state(app.workspace.focused().unwrap())
+                .unwrap()
+                .kind,
+            CardKind::Terminal(_)
+        ));
+        assert_eq!(
+            app.persistent_workspace().kept_chat_drafts[&card].text,
+            "Draft before the switch"
+        );
+    }
+
+    #[test]
+    fn an_exact_return_keeps_the_draft_across_terminal_projection_and_switch_back() {
+        let mut app = crate::app::tests::context_inspector_test_app(false);
+        let directory = tempfile::tempdir().unwrap();
+        let card = live_chat_in(
+            &mut app,
+            Provider::Claude,
+            directory.path(),
+            Some("68f91b66-a707-41cc-8a69-d55bc9fc1d2e"),
+        );
+        write(&mut app, card, "Native draft");
+        let original = app.chat_return_session(card).unwrap();
+        let mut terminal = return_terminal(&original).unwrap();
+        let proof = original.proof.as_ref().unwrap();
+        terminal.continuity = crate::model::TerminalContinuity::Live {
+            host_session_id: proof.host_session_id.clone(),
+            boot_id: proof.boot_id.clone(),
+            host_incarnation: proof.host_incarnation.clone(),
+        };
+        drop(app.handle_chat_ui(Action::Switch(card)));
+        let target = app.chat_ui.phases[&card].target();
+        drop(app.handle_chat_ui(Action::HandoffFinished(target, Ok(terminal.clone()))));
+        let origin = app.terminal_return_draft(terminal.id, None).unwrap();
+        assert_eq!(
+            app.persistent_workspace().kept_chat_drafts[&origin].text,
+            "Native draft"
+        );
+        assert_eq!(
+            app.kept_chat_entry(origin)
+                .unwrap()
+                .session
+                .launch
+                .session_id,
+            original.launch.session_id
+        );
+        assert_eq!(app.durable.chat_drafts[&card], "Native draft");
+
+        // The terminal-to-chat return must be for the exact provider thread.
+        let mut requested = conversion(&terminal).unwrap();
+        let mut wrong = requested.clone();
+        wrong.launch.session_id = Some("other thread".into());
+        app.reclaim_terminal_return_draft(card, &requested, &wrong);
+        assert!(app.durable.kept_chat_drafts.contains_key(&origin));
+
+        // The saved terminal recipe supplies its provider identity on conversion.
+        requested
+            .launch
+            .session_id
+            .clone_from(&original.launch.session_id);
+        app.reclaim_terminal_return_draft(card, &requested, &original);
+        assert_eq!(app.chat_ui.drafts[&card], "Native draft");
+        assert!(!app.durable.kept_chat_drafts.contains_key(&origin));
+    }
+
     /// Someone closes a working chat with a draft written, a follow-up held
     /// for the next turn and a message the provider queued. The routine
     /// question says they come back; reopening the conversation from history
@@ -767,12 +1089,12 @@ mod tests {
         snapshot.queued_messages = vec![queued("q-1", "queued with the provider")];
         handle.publish_snapshot_for_test(snapshot);
         if let Some(CardRuntime::Chat(runtime)) = app.cards.get_mut(&card) {
-            runtime.followups.push(Followup {
-                id: 0,
-                text: "held for the next turn".into(),
-                preview: "held for the next turn".into(),
-                attachments: Vec::new(),
-            });
+            runtime.followups.push(Followup::new(
+                0,
+                "held for the next turn".into(),
+                Vec::new(),
+                None,
+            ));
         }
         write(&mut app, card, "still writing");
 
@@ -995,6 +1317,292 @@ mod tests {
                 "arrived {arrived}"
             );
         }
+    }
+
+    #[test]
+    fn a_repeated_message_that_arrives_after_reopening_leaves_the_untouched_draft() {
+        let project = tempfile::tempdir().unwrap();
+        let previous = vec![
+            user_said("u-1:0", "continue"),
+            Arc::new(chat::Item {
+                id: "u-1:1".into(),
+                role: chat::Role::User,
+                at: None,
+                started_at: None,
+                content: ItemContent::Image {
+                    path: String::new(),
+                    description: "Previous attachment".into(),
+                    reference: None,
+                },
+            }),
+        ];
+        let repeat = user_said("u-2", "continue");
+        for edit in [false, true] {
+            let (mut app, card) = close_sending_continue(project.path(), previous.clone(), |_| {});
+            let reopened = reopen_with_page(&mut app, card, previous.clone(), true);
+            assert_eq!(
+                chat_runtime(&app, reopened).composer.text().trim_end(),
+                "continue"
+            );
+            if edit {
+                write(&mut app, reopened, "More detail\n");
+            }
+            let draft = chat_runtime(&app, reopened).composer.text();
+            app.persist();
+            assert_eq!(
+                app.durable.chat_drafts[&reopened].trim_end(),
+                draft.trim_end()
+            );
+            let (target, handle) = {
+                let runtime = chat_runtime(&app, reopened);
+                (runtime.target, runtime.handle().unwrap().clone())
+            };
+            let mut snapshot = (*handle.snapshot()).clone();
+            snapshot.generation += 1;
+            snapshot.items.extend([
+                user_said("q-1:0", "continue"),
+                user_said("q-1:1", "with additional input"),
+            ]);
+            handle.replace_snapshot_for_test(snapshot.clone());
+            drop(app.update(Message::ChatUi(Action::Wake(target, Wake::Changed))));
+            assert_eq!(chat_runtime(&app, reopened).composer.text(), draft);
+
+            snapshot.generation += 1;
+            snapshot
+                .items
+                .extend([repeat.clone(), user_said("u-3", "next task")]);
+            handle.replace_snapshot_for_test(snapshot);
+            drop(app.update(Message::ChatUi(Action::Wake(target, Wake::Changed))));
+            assert_eq!(chat_runtime(&app, reopened).snapshot.items.len(), 6);
+            if edit {
+                assert_eq!(chat_runtime(&app, reopened).composer.text(), draft);
+            } else {
+                assert!(chat_runtime(&app, reopened).composer.is_empty());
+                assert!(!app.durable.chat_drafts.contains_key(&reopened));
+            }
+        }
+    }
+
+    #[test]
+    fn a_reopened_repeat_is_checked_after_workspace_restart() {
+        for (save_before_attach, arrived_before_start) in
+            [(false, false), (false, true), (true, true)]
+        {
+            let project = tempfile::tempdir().unwrap();
+            let original = user_said("u-1", "continue");
+            let repeat = user_said("u-2", "continue");
+            let (mut app, closed) =
+                close_sending_continue(project.path(), vec![original.clone()], |_| {});
+            let card = if save_before_attach {
+                begin_reopen(&mut app, closed)
+            } else {
+                reopen_with(&mut app, closed, vec![original.clone()])
+            };
+            let saved = app.persistent_workspace();
+            assert_eq!(saved.chat_draft_deliveries[&card].anchor, "u-1");
+
+            let mut restored = restart_with_saved_draft(&saved, project.path());
+            // A save may run before a new runtime has attached to the chat.
+            assert_eq!(
+                restored.persistent_workspace().chat_draft_deliveries,
+                saved.chat_draft_deliveries,
+            );
+            let target = restored.chat_ui.attempt(card).unwrap().target;
+            let handle = fixture_handle(&restored, card, Some("kept"));
+            let mut snapshot = (*handle.snapshot()).clone();
+            snapshot.items.push(original);
+            if arrived_before_start {
+                snapshot.items.push(repeat.clone());
+            }
+            handle.publish_snapshot_for_test(snapshot.clone());
+            answer_start(&mut restored, target, Ok(handle.clone()));
+            super::super::show_chat_snapshot_for_test(&mut restored, card, snapshot.clone());
+            assert_eq!(
+                chat_runtime(&restored, card).composer.text().trim_end(),
+                if arrived_before_start { "" } else { "continue" }
+            );
+
+            if !arrived_before_start {
+                snapshot.generation += 1;
+                snapshot.items.push(repeat);
+                handle.replace_snapshot_for_test(snapshot);
+                drop(restored.update(Message::ChatUi(Action::Wake(target, Wake::Changed))));
+            }
+            assert!(chat_runtime(&restored, card).composer.is_empty());
+            let settled = restored.persistent_workspace();
+            assert!(!settled.chat_drafts.contains_key(&card));
+            assert!(!settled.chat_draft_deliveries.contains_key(&card));
+        }
+    }
+
+    #[test]
+    fn a_saved_delivery_check_does_not_follow_an_edited_draft_or_replaced_conversation() {
+        let project = tempfile::tempdir().unwrap();
+        let original = user_said("u-1", "continue");
+        let (mut app, closed) =
+            close_sending_continue(project.path(), vec![original.clone()], |_| {});
+        let card = reopen_with(&mut app, closed, vec![original]);
+        let saved = app.persistent_workspace();
+
+        let mut edited_on_disk = (*saved).clone();
+        edited_on_disk
+            .chat_drafts
+            .insert(card, "continue\nwith a new instruction".into());
+
+        let mut replaced = (*saved).clone();
+        let CardKind::Chat(session) = &mut replaced
+            .cards
+            .iter_mut()
+            .find(|state| state.id == card)
+            .unwrap()
+            .kind
+        else {
+            panic!("a chat");
+        };
+        session.launch.session_id = Some("another conversation".into());
+
+        write(&mut app, card, "with a new instruction");
+        let edited_in_composer = app.persistent_workspace();
+        assert!(!edited_in_composer.chat_draft_deliveries.contains_key(&card));
+
+        for saved in [&edited_on_disk, &replaced, &edited_in_composer] {
+            let separate_store = tempfile::tempdir().unwrap();
+            let restored = restart_with_saved_draft(saved, separate_store.path());
+            assert!(!restored.durable.chat_draft_deliveries.contains_key(&card));
+            assert_eq!(restored.chat_ui.drafts[&card], saved.chat_drafts[&card]);
+        }
+    }
+
+    #[test]
+    fn reopening_on_an_equivalent_provider_home_keeps_the_saved_delivery_check() {
+        let project = tempfile::tempdir().unwrap();
+        let home = project.path().join("provider-home");
+        let alias = project.path().join("provider-alias");
+        std::fs::create_dir(&home).unwrap();
+        std::os::unix::fs::symlink(&home, &alias).unwrap();
+        let original = user_said("u-1", "continue");
+        let (mut app, closed) =
+            close_sending_continue(project.path(), vec![original.clone()], |_| {});
+        let card = reopen_with(&mut app, closed, vec![original]);
+        let mut saved = (*app.persistent_workspace()).clone();
+        let CardKind::Chat(session) = &mut saved
+            .cards
+            .iter_mut()
+            .find(|state| state.id == card)
+            .unwrap()
+            .kind
+        else {
+            panic!("a chat");
+        };
+        let variable = "CLAUDE_CONFIG_DIR";
+        session
+            .launch
+            .recipe
+            .environment
+            .insert(variable.into(), alias.to_str().unwrap().into());
+        let delivery = ChatDraftDelivery::new(
+            session,
+            saved.chat_draft_deliveries[&card].anchor.clone(),
+            &saved.chat_drafts[&card],
+        )
+        .unwrap();
+        session
+            .launch
+            .recipe
+            .environment
+            .insert(variable.into(), home.to_str().unwrap().into());
+        saved.chat_draft_deliveries.insert(card, delivery);
+
+        let restored = restart_with_saved_draft(&saved, project.path());
+        assert_eq!(restored.durable.chat_draft_deliveries[&card].anchor, "u-1");
+    }
+
+    fn restart_with_saved_draft(saved: &WorkspaceState, directory: &Path) -> Cagents {
+        use crate::persistence::{SnapshotBase, StateStore};
+        let path = directory.join("window.sqlite3");
+        let store = StateStore::open(&path, BootId::new("before-restart")).unwrap();
+        store
+            .save_workspace(
+                saved,
+                SnapshotBase {
+                    workspace: 0,
+                    cards: &Default::default(),
+                },
+            )
+            .unwrap();
+        drop(store);
+        let store = StateStore::open(&path, BootId::new("after-restart")).unwrap();
+        let loaded = store.load_workspace(saved.id, None).unwrap().unwrap();
+        let mut restored = crate::app::tests::context_inspector_test_app(false);
+        restored.chat_ui = State::for_workspace(&loaded);
+        restored.workspace = Cagents::rebuild_workspace(&loaded);
+        restored.durable = Arc::new(loaded);
+        drop(restored.initialize_runtimes());
+        restored
+    }
+
+    #[test]
+    fn a_repeat_waiting_behind_a_local_command_is_kept_as_unsent() {
+        let project = tempfile::tempdir().unwrap();
+        let mut app = crate::app::tests::context_inspector_test_app(false);
+        let card = live_chat_in(&mut app, Provider::Claude, project.path(), Some("kept"));
+        let original = user_said("u-1", "continue");
+        let runtime = chat_runtime(&app, card);
+        let target = runtime.target;
+        let mut snapshot = (*runtime.handle().unwrap().snapshot()).clone();
+        snapshot.items.push(original.clone());
+        super::super::show_chat_snapshot_for_test(&mut app, card, snapshot);
+        drop(app.chat_send(target, Command::Refresh, false));
+        write(&mut app, card, "continue");
+        submit(&mut app, card);
+        assert_eq!(chat_runtime(&app, card).commands.waiting(), 1);
+        close(&mut app, card);
+        assert!(!app.durable.kept_chat_drafts[&card].sending);
+        let reopened = reopen_with(&mut app, card, vec![original, user_said("u-2", "continue")]);
+        assert_eq!(
+            chat_runtime(&app, reopened).composer.text().trim_end(),
+            "continue"
+        );
+    }
+
+    #[test]
+    fn a_late_message_cannot_remove_only_the_first_line_of_the_original_prompt() {
+        let project = tempfile::tempdir().unwrap();
+        let mut app = crate::app::tests::context_inspector_test_app(false);
+        let card = live_chat_in(&mut app, Provider::Claude, project.path(), Some("kept"));
+        let handle = chat_runtime(&app, card).handle().unwrap().clone();
+        let original = user_said("u-1", "continue\nwith the plan");
+        let mut snapshot = (*handle.snapshot()).clone();
+        snapshot.items.push(original.clone());
+        super::super::show_chat_snapshot_for_test(&mut app, card, snapshot);
+        write(&mut app, card, "continue\nwith the plan");
+        submit(&mut app, card);
+        close(&mut app, card);
+        let reopened = reopen_with(&mut app, card, vec![original]);
+        let handle = chat_runtime(&app, reopened).handle().unwrap().clone();
+        let mut snapshot = (*handle.snapshot()).clone();
+        snapshot.items.push(user_said("u-2", "continue"));
+        super::super::show_chat_snapshot_for_test(&mut app, reopened, snapshot);
+        assert_eq!(
+            chat_runtime(&app, reopened).composer.text().trim_end(),
+            "continue\nwith the plan"
+        );
+    }
+
+    #[test]
+    fn an_untouched_repeat_can_settle_after_closing_and_reopening_twice() {
+        let project = tempfile::tempdir().unwrap();
+        let original = user_said("u-1", "continue");
+        let (mut app, card) =
+            close_sending_continue(project.path(), vec![original.clone()], |_| {});
+        let reopened = reopen_with(&mut app, card, vec![original.clone()]);
+        close(&mut app, reopened);
+        let again = reopen_with(
+            &mut app,
+            reopened,
+            vec![original, user_said("u-2", "continue")],
+        );
+        assert!(chat_runtime(&app, again).composer.is_empty());
     }
 
     /// Where the reopened conversation can't show that a `continue` came

@@ -1,39 +1,106 @@
-//! Drive the owning poll/scan/configure/drain path with one injected quota
-//! refusal. All other registrations and the recovered ref event are native.
+//! Drive the Work board's scan and watch transitions with real Git checkouts.
 use super::*;
-use notify::{Event, RecursiveMode, Watcher};
-use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+use notify::{Event, EventKind, RecursiveMode, Watcher, event::CreateKind};
 
-struct QuotaWatcher {
-    native: notify::RecommendedWatcher,
-    refs: PathBuf,
-    refuse: Arc<AtomicBool>,
-    attempts: Arc<AtomicUsize>,
+type WatchCallback = Box<dyn FnMut(notify::Result<Event>) + Send>;
+
+#[derive(Default)]
+struct WatchState {
+    registered: BTreeMap<PathBuf, RecursiveMode>,
+    callback: Option<WatchCallback>,
+    quota: Option<Quota>,
 }
 
-impl Watcher for QuotaWatcher {
+struct Quota {
+    path: PathBuf,
+    refusing: bool,
+    attempts: usize,
+}
+
+/// Records what the real monitor registers and delivers only events those
+/// watches could receive. Native delivery is exercised in cagents-git-watch.
+#[derive(Clone, Default)]
+pub(super) struct WatchFixture(Arc<Mutex<WatchState>>);
+
+impl WatchFixture {
+    pub(super) fn start(&self, wake: impl Fn() + Send + Sync + 'static) -> git_watch::Monitor {
+        let watcher = self.clone();
+        git_watch::Monitor::start_for_test(wake, move |callback| {
+            watcher.0.lock().unwrap().callback = Some(callback);
+            Ok(watcher.clone())
+        })
+        .unwrap()
+    }
+
+    fn with_quota_refusal(path: PathBuf) -> Self {
+        let fixture = Self::default();
+        fixture.0.lock().unwrap().quota = Some(Quota {
+            path,
+            refusing: true,
+            attempts: 0,
+        });
+        fixture
+    }
+
+    fn allow_registration(&self) {
+        self.0.lock().unwrap().quota.as_mut().unwrap().refusing = false;
+    }
+
+    fn attempts(&self) -> usize {
+        self.0.lock().unwrap().quota.as_ref().unwrap().attempts
+    }
+
+    pub(super) fn emit(&self, kind: EventKind, path: PathBuf) {
+        let mut state = self.0.lock().unwrap();
+        assert!(
+            path.ancestors()
+                .skip(1)
+                .enumerate()
+                .any(|(depth, directory)| {
+                    state
+                        .registered
+                        .get(directory)
+                        .is_some_and(|mode| depth == 0 || *mode == RecursiveMode::Recursive)
+                }),
+            "no registered watch can see {path:?}"
+        );
+        state.callback.as_mut().unwrap()(Ok(Event::new(kind).add_path(path)));
+    }
+}
+
+impl Watcher for WatchFixture {
     fn new<F: notify::EventHandler>(_: F, _: notify::Config) -> notify::Result<Self> {
-        unreachable!("the fixture constructs its native backend with its exact callback")
+        unreachable!("start installs the monitor's callback")
     }
 
     fn watch(&mut self, path: &Path, mode: RecursiveMode) -> notify::Result<()> {
-        if path == self.refs {
-            self.attempts.fetch_add(1, Ordering::SeqCst);
-            if self.refuse.load(Ordering::SeqCst) {
+        let mut state = self.0.lock().unwrap();
+        if let Some(quota) = &mut state.quota
+            && path == quota.path
+        {
+            quota.attempts += 1;
+            if quota.refusing {
                 return Err(
                     notify::Error::new(notify::ErrorKind::MaxFilesWatch).add_path(path.to_owned())
                 );
             }
         }
-        self.native.watch(path, mode)
+        state.registered.insert(path.to_owned(), mode);
+        Ok(())
     }
 
     fn unwatch(&mut self, path: &Path) -> notify::Result<()> {
-        self.native.unwatch(path)
+        self.0
+            .lock()
+            .unwrap()
+            .registered
+            .remove(path)
+            .map(|_| ())
+            .ok_or_else(|| notify::Error::watch_not_found().add_path(path.to_owned()))
     }
 
     fn kind() -> notify::WatcherKind {
-        notify::RecommendedWatcher::kind()
+        notify::WatcherKind::NullWatcher
     }
 }
 
@@ -55,40 +122,13 @@ fn git(root: &Path, arguments: &[&str]) -> String {
 }
 
 fn fixture_handle() -> Handle {
-    Handle(Arc::new(Inner {
-        host: Weak::new(),
-        shared: Mutex::new(Shared {
-            projects: BTreeMap::new(),
-            listings: forge::Listings::default(),
-            pins: BTreeMap::new(),
-            session_activity: HashMap::new(),
-            in_use: Arc::default(),
-            tickets: BTreeMap::new(),
-            linear_unavailable: None,
-            stale_after_days: crate::work::DEFAULT_STALE_AFTER_DAYS,
-            board_read_at: None,
-            watching: false,
-            restored: BTreeMap::new(),
-        }),
-        updated: Condvar::new(),
-        scanner: Signal::default(),
-        forge: Signal::default(),
-        publisher: Signal::default(),
-        publication: Mutex::new(Publication::default()),
-        jobs: Jobs::default(),
-        store: Mutex::new(None),
-        conversations: conversations::Conversations::default(),
-        cancellation: CancellationToken::new(),
-    }))
+    Handle::idle(Weak::new())
 }
 
-fn wait_until(mut ready: impl FnMut() -> bool) {
+fn wait_until(timeout_message: &str, mut ready: impl FnMut() -> bool) {
     let deadline = Instant::now() + Duration::from_secs(5);
     while !ready() {
-        assert!(
-            Instant::now() < deadline,
-            "native watch transition did not settle"
-        );
+        assert!(Instant::now() < deadline, "{timeout_message}");
         std::thread::sleep(Duration::from_millis(5));
     }
 }
@@ -119,14 +159,14 @@ fn complete_scan_at(scanner: &mut Scanner, handle: &Handle, now_unix_ms: u64) {
 }
 
 fn coverage(scanner: &mut Scanner, handle: &Handle, id: ProjectId, expected: bool) {
-    wait_until(|| {
-        scanner
-            .monitor
-            .as_ref()
-            .unwrap()
-            .pending_coverage_for_test(id)
-            == Some(expected)
+    let monitor = scanner.monitor.as_ref().unwrap();
+    let mut registration = None;
+    wait_until("watch registration did not settle", || {
+        registration = monitor.pending_registration_for_test(id);
+        registration.is_some()
     });
+    let (covered, error) = registration.unwrap();
+    assert_eq!(covered, expected, "watch registration reported {error:?}");
     scanner.drain(handle);
     assert_eq!(
         handle.shared().projects.values().next().unwrap().covered,
@@ -162,12 +202,8 @@ fn registration_catches_edits_since_the_initial_scan_in_metadata_only_worktrees(
     let handle = fixture_handle();
     let project = handle.shared().track(&repository, "fixture").id;
     let mut scanner = Scanner {
-        monitor: Some(git_watch::Monitor::start(|| {}).unwrap()),
-        configured: BTreeMap::new(),
-        stamped: HashMap::new(),
-        sessions: Vec::new(),
-        sampled: None,
-        refreshed: None,
+        monitor: Some(WatchFixture::default().start(|| {})),
+        ..Scanner::default()
     };
     let later = now_unix_ms() + crate::work::ACTIVE_WINDOW_MS + 1;
     complete_scan_at(&mut scanner, &handle, later);
@@ -231,44 +267,18 @@ fn uncovered_periodic_scans_retry_native_watches_without_a_topology_event() {
     let oid = git(&root, &["rev-parse", "HEAD"]);
     let root = root.canonicalize().unwrap();
     let repository = root.join(".git");
-    let refs = repository.join("refs");
     let handle = fixture_handle();
     let id = handle.shared().track(&repository, "fixture").id;
-    let refuse = Arc::new(AtomicBool::new(true));
-    let attempts = Arc::new(AtomicUsize::new(0));
-    let monitor = {
-        let signal = Arc::downgrade(&handle.0);
-        let refuse = refuse.clone();
-        let attempts = attempts.clone();
-        git_watch::Monitor::start_for_test(
-            move || {
-                if let Some(inner) = signal.upgrade() {
-                    inner.scanner.notify();
-                }
-            },
-            move |handler: Box<dyn FnMut(notify::Result<Event>) + Send>| {
-                Ok(QuotaWatcher {
-                    // The production backend's configuration, kernel mask
-                    // included.
-                    native: notify::RecommendedWatcher::new(
-                        handler,
-                        notify::Config::default().with_event_kinds(notify::EventKindMask::CORE),
-                    )?,
-                    refs: refs.clone(),
-                    refuse: refuse.clone(),
-                    attempts: attempts.clone(),
-                })
-            },
-        )
-        .unwrap()
-    };
+    let watcher = WatchFixture::with_quota_refusal(repository.join("refs"));
+    let signal = Arc::downgrade(&handle.0);
+    let monitor = watcher.start(move || {
+        if let Some(inner) = signal.upgrade() {
+            inner.scanner.notify();
+        }
+    });
     let mut scanner = Scanner {
         monitor: Some(monitor),
-        configured: BTreeMap::new(),
-        stamped: HashMap::new(),
-        sessions: Vec::new(),
-        sampled: None,
-        refreshed: None,
+        ..Scanner::default()
     };
     complete_scan(&mut scanner, &handle);
     let original = handle.shared().projects[&repository]
@@ -280,7 +290,7 @@ fn uncovered_periodic_scans_retry_native_watches_without_a_topology_event() {
         .unwrap();
     scanner.configure(&handle);
     coverage(&mut scanner, &handle, id, false);
-    assert_eq!(attempts.load(Ordering::SeqCst), 1);
+    assert_eq!(watcher.attempts(), 1);
     assert!(
         handle.shared().projects[&repository].watch_recoverable,
         "a native quota refusal may recover on a later registration"
@@ -307,7 +317,7 @@ fn uncovered_periodic_scans_retry_native_watches_without_a_topology_event() {
         scanner.configure(&handle);
     }
     assert_eq!(configured(&scanner), before);
-    assert_eq!(attempts.load(Ordering::SeqCst), 1);
+    assert_eq!(watcher.attempts(), 1);
 
     // Advance only the existing scheduler's timestamps, avoiding a real
     // two-minute sleep. dispatch generates the real fallback poll, the worker
@@ -337,31 +347,33 @@ fn uncovered_periodic_scans_retry_native_watches_without_a_topology_event() {
     };
     poll(&mut scanner);
     coverage(&mut scanner, &handle, id, false);
-    assert_eq!(attempts.load(Ordering::SeqCst), 2);
+    assert_eq!(watcher.attempts(), 2);
 
     // Capacity can return in an unrelated process with no Git event here.
-    // A completed fallback poll alone must retry and acknowledge real coverage.
-    refuse.store(false, Ordering::SeqCst);
+    // A completed fallback poll alone must retry and acknowledge coverage.
+    watcher.allow_registration();
     let before = configured(&scanner);
     for _ in 0..100 {
         scanner.configure(&handle);
     }
     assert_eq!(configured(&scanner), before);
-    assert_eq!(attempts.load(Ordering::SeqCst), 2);
+    assert_eq!(watcher.attempts(), 2);
     poll(&mut scanner);
     coverage(&mut scanner, &handle, id, true);
-    assert_eq!(attempts.load(Ordering::SeqCst), 3);
+    assert_eq!(watcher.attempts(), 3);
 
-    // Native metadata events now reach Work, and the next real scan makes the
+    // Metadata events now reach Work, and the next real scan makes the
     // new branch current. The fixture never manually reconfigures the monitor.
-    std::fs::write(root.join(".git/refs/heads/recovered"), format!("{oid}\n")).unwrap();
-    wait_until(|| {
-        scanner.drain(&handle);
+    let recovered = repository.join("refs/heads/recovered");
+    std::fs::write(&recovered, format!("{oid}\n")).unwrap();
+    watcher.emit(EventKind::Create(CreateKind::File), recovered);
+    scanner.drain(&handle);
+    assert!(
         handle.shared().projects[&repository]
             .pending
             .as_ref()
             .is_some_and(|change| change.references)
-    });
+    );
     handle
         .shared()
         .projects
@@ -385,7 +397,7 @@ fn uncovered_periodic_scans_retry_native_watches_without_a_topology_event() {
         "a covered project's new scan does not reconfigure the monitor"
     );
     assert_eq!(
-        attempts.load(Ordering::SeqCst),
+        watcher.attempts(),
         3,
         "healthy plans retain their registrations"
     );
@@ -419,11 +431,7 @@ fn an_unwatched_change_is_read_while_a_watched_worktree_keeps_changing() {
     handle.shared().track(&repository, "fixture");
     let mut scanner = Scanner {
         monitor: None,
-        configured: BTreeMap::new(),
-        stamped: HashMap::new(),
-        sessions: Vec::new(),
-        sampled: None,
-        refreshed: None,
+        ..Scanner::default()
     };
     complete_scan(&mut scanner, &handle);
     let (primary, unwatched) = {
@@ -548,11 +556,7 @@ fn an_idle_board_runs_no_git_and_an_event_reads_only_its_worktree() {
     };
     let mut scanner = Scanner {
         monitor: Some(monitor),
-        configured: BTreeMap::new(),
-        stamped: HashMap::new(),
-        sessions: Vec::new(),
-        sampled: None,
-        refreshed: None,
+        ..Scanner::default()
     };
     let local = |handle: &Handle| handle.shared().projects[&repository].local.clone().unwrap();
     let worktree = |local: &scan::Local, path: &Path| {
@@ -579,7 +583,7 @@ fn an_idle_board_runs_no_git_and_an_event_reads_only_its_worktree() {
     // Waits for the watcher to report something for the project, and takes
     // it.
     let drained = |scanner: &mut Scanner, until: &dyn Fn(&Tracked) -> bool| {
-        wait_until(|| {
+        wait_until("native watch event did not arrive", || {
             scanner.drain(&handle);
             until(&handle.shared().projects[&repository])
         });

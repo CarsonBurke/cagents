@@ -2,12 +2,14 @@
 use super::*;
 use crate::{
     chat::runtime::ActorIdentity,
+    host::fixture_test,
     model::{HostIncarnation, HostSessionId, LaunchRecipe, TerminalContinuity, TerminalSession},
+    process::CommandSpec,
 };
 use std::{
     collections::BTreeSet,
     fs,
-    os::unix::fs::{OpenOptionsExt, PermissionsExt},
+    os::unix::fs::OpenOptionsExt,
     path::{Path, PathBuf},
 };
 
@@ -19,24 +21,12 @@ fn isolated(matched_executable: bool) -> Option<PathBuf> {
             std::env::var_os("CAGENTS_HOLDER_ROOT").unwrap(),
         ));
     }
-    let directory = tempfile::tempdir_in("/var/tmp").unwrap();
+    let directory = fixture_test::root(".tmp", Path::new("/var/tmp"));
     let root = directory.path();
-    fs::set_permissions(root, fs::Permissions::from_mode(0o700)).unwrap();
-    for child in [
-        "home/.claude",
-        "run",
-        "data",
-        "config",
-        "cache",
-        "bin",
-        "project",
-    ] {
+    for child in ["home/.claude", "bin", "project"] {
         fs::create_dir_all(root.join(child)).unwrap();
     }
-    fs::set_permissions(root.join("run"), fs::Permissions::from_mode(0o700)).unwrap();
     let exact = thread::current().name().unwrap().to_owned();
-    let stdout = root.join("test.stdout");
-    let stderr = root.join("test.stderr");
     let executable = if matched_executable {
         // The real private Unix peer below must identify the actual serving
         // executable, so execute this same test ELF from a managed matched root.
@@ -74,59 +64,34 @@ fn isolated(matched_executable: bool) -> Option<PathBuf> {
     // If the bounded child is killed below, unwinding the worker makes that
     // supervisor kill and reap the cold host and setsid provider descendants.
     assert!(crate::retained_fixture::owner_env().is_some());
-    let mut child = std::process::Command::new(executable)
-        .args(["--exact", &exact, "--nocapture", "--test-threads=1"])
-        .env_clear()
-        .envs(crate::retained_fixture::owner_env())
-        .envs(
-            std::env::var_os(crate::agent_execution::AUTHORITY_ENV)
-                .map(|value| (crate::agent_execution::AUTHORITY_ENV, value)),
-        )
-        .env(MODE, "1")
-        .env(
-            "CAGENTS_TEST_RETAINED_ACTOR_HELPER",
-            super::super::retained_actor_tests::retained_helper_executable(),
-        )
-        .env("CAGENTS_RETAINED_ACTOR_FIXTURE", "1")
-        .env("CAGENTS_HOLDER_ROOT", root)
-        .env("HOME", root.join("home"))
-        .env("CLAUDE_CONFIG_DIR", root.join("home/.claude"))
-        .env("XDG_RUNTIME_DIR", root.join("run"))
-        .env("XDG_DATA_HOME", root.join("data"))
-        .env("XDG_CONFIG_HOME", root.join("config"))
-        .env("XDG_CACHE_HOME", root.join("cache"))
-        .env(
-            "PATH",
-            format!("{}:/usr/bin:/bin", root.join("bin").display()),
-        )
-        .stdout(fs::File::create(&stdout).unwrap())
-        .stderr(fs::File::create(&stderr).unwrap())
-        .spawn()
-        .unwrap();
+    let command = fixture_test::exact(CommandSpec::new(executable), &exact);
+    let command = fixture_test::retain_env(command, fixture_test::RETAINED_ENV);
     // The measured first archive-qualified hop spends about 195 seconds on
     // production SHA/census checks over the stripped 245 MB test ELF in this
     // unoptimized test lane. Bound all three physical hops, setup and teardown
     // together; the separate subreaper has another 120 seconds of margin.
-    let deadline = Instant::now() + Duration::from_secs(if matched_executable { 900 } else { 90 });
-    let status = loop {
-        if let Some(status) = child.try_wait().unwrap() {
-            break Some(status);
-        }
-        if Instant::now() >= deadline {
-            child.kill().unwrap();
-            child.wait().unwrap();
-            break None;
-        }
-        thread::sleep(Duration::from_millis(10));
-    };
-    assert!(
-        status.is_some_and(|status| status.success()),
-        "isolated native retry fixture failed:\n{}\n{}",
-        fs::read_to_string(&stdout).unwrap(),
-        fs::read_to_string(&stderr).unwrap()
-    );
+    let command = fixture_test::private_paths(command, root, &root.join("run"))
+        .env(MODE, "1")
+        .env(
+            fixture_test::MATCHED_HELPER,
+            super::super::retained_actor_tests::retained_helper_executable(),
+        )
+        .env("CAGENTS_RETAINED_ACTOR_FIXTURE", "1")
+        .env("CAGENTS_HOLDER_ROOT", root)
+        .env("CLAUDE_CONFIG_DIR", root.join("home/.claude"))
+        .env(
+            "PATH",
+            format!("{}:/usr/bin:/bin", root.join("bin").display()),
+        )
+        .timeout(Duration::from_secs(if matched_executable {
+            900
+        } else {
+            90
+        }));
+    let output = fixture_test::run_logged(&command, root, "test.stdout", "test.stderr");
+    output.assert_passed(&command);
     if matched_executable {
-        eprintln!("{}", fs::read_to_string(&stderr).unwrap());
+        eprintln!("{}", String::from_utf8_lossy(&output.stderr));
     }
     None
 }
@@ -620,7 +585,7 @@ fn current_roster(
             session
         })
         .collect();
-    (state.list(0), chats)
+    (state.list_with_lineage(0), chats)
 }
 
 fn start_ordinary_terminal(
@@ -699,7 +664,7 @@ fn with_private_socket<T>(fixture: &Fixture, operation: impl FnOnce() -> T) -> T
             }
             let host = host.clone();
             readers.push(thread::spawn(move || {
-                crate::host::client::serve(stream, client, host)
+                crate::host::client::serve_fixture_user(stream, client, host)
             }));
         }
         for reader in readers {
@@ -1045,6 +1010,20 @@ fn assert_retired_fixture_evidence(data: &ColdFixtureData, target: &Path) {
     assert_eq!(archive.outcome_path, data.outcome);
 }
 
+fn leave_checkpoint_in_retirement_custody(
+    archive: &crate::upgrade::recovery::ArchiveProof,
+) -> PathBuf {
+    // Recreate the durable state after the verified checkpoint was moved out
+    // of its canonical path and before it reached the archive.
+    let custody = archive.archive_path.with_file_name(format!(
+        ".checkpoint-retirement.{}.{}.json",
+        archive.checkpoint_sha256,
+        uuid::Uuid::new_v4()
+    ));
+    fs::rename(&archive.archive_path, &custody).unwrap();
+    custody
+}
+
 fn cold_host_hop(root: PathBuf, incarnation: &str) {
     let data: ColdFixtureData =
         serde_json::from_slice(&fs::read(root.join("cold-fixture.json")).unwrap()).unwrap();
@@ -1233,6 +1212,12 @@ fn cold_host_hop(root: PathBuf, incarnation: &str) {
                 .unwrap()
                 .unwrap();
             let bytes = fs::read(&before.retirement_path).unwrap();
+            let custody = leave_checkpoint_in_retirement_custody(&before);
+            assert_eq!(
+                crate::update::recovery::refresh_completed_service().unwrap(),
+                crate::update::recovery::RetirementStatus::AlreadyCompleted
+            );
+            assert!(!custody.exists());
             assert_eq!(
                 crate::update::recovery::refresh_completed_service().unwrap(),
                 crate::update::recovery::RetirementStatus::AlreadyCompleted
@@ -1243,7 +1228,7 @@ fn cold_host_hop(root: PathBuf, incarnation: &str) {
                 "cold start must not rewrite or extend issued history"
             );
             eprintln!(
-                "{incarnation}: completed archive skipped cold census/socket verification without rewriting history"
+                "{incarnation}: cold start finished interrupted retirement without a socket or rewriting history"
             );
         }
         assert_retired_fixture_evidence(&data, &target);

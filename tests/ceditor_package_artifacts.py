@@ -28,7 +28,8 @@ class CeditorPackageArtifacts(unittest.TestCase):
         self.checkout = self.directory / "checkout"
         (self.checkout / "scripts").mkdir(parents=True)
         (self.checkout / "packaging").mkdir()
-        for name in ("package-ceditor-linux.sh", "build-ceditor-product", "cargo_artifacts.py"):
+        for name in ("package-ceditor-linux.sh", "package-portable-linux",
+                     "build-ceditor-product", "cargo_artifacts.py"):
             shutil.copy2(ROOT / "scripts" / name, self.checkout / "scripts" / name)
         for name in ("io.github.cagents.ceditor.svg", "io.github.cagents.ceditor.desktop"):
             shutil.copy2(ROOT / "packaging" / name, self.checkout / "packaging" / name)
@@ -195,7 +196,7 @@ with Path(os.environ['MOCK_CALLS']).open('a') as output:
                           "--target", NATIVE]
                 message = ["--message-format=json-render-diagnostics"]
                 self.assertEqual(self.builds(), [
-                    common + ["--no-default-features", "--bin", "cagents"] + message,
+                    common + ["--no-default-features", "-p", "cagents-cli", "--bin", "cagents"] + message,
                     common + ["--no-default-features", "-p", "cagents-host", "--bin", "cagentsd"] + message,
                     common + ["--package", "ceditor"] + message,
                 ])
@@ -223,7 +224,7 @@ with Path(os.environ['MOCK_CALLS']).open('a') as output:
                     self.assertFalse(self.dist.exists())
 
     def test_skip_build_retains_prebuilt_layout_without_python_on_path(self):
-        for name in ("dirname", "gzip", "install", "mktemp", "sha256sum", "tar", "rm", "ln", "chmod"):
+        for name in ("dirname", "gzip", "install", "mktemp", "mv", "sha256sum", "tar", "rm", "ln", "chmod"):
             (self.tools / name).symlink_to(shutil.which(name))
         self.assertIsNone(shutil.which("python3", path=str(self.tools)))
         self.configuration.write_text('[build]\ntarget="aarch64-unknown-linux-gnu"\n')

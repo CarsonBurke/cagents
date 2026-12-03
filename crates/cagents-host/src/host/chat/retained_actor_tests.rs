@@ -12,6 +12,35 @@ use std::{fs, os::unix::fs::PermissionsExt, path::Path};
 
 const MODE: &str = "CAGENTS_CLAUDE_HOLDER_TEST";
 
+#[cfg(target_os = "linux")]
+struct DetachedFixtureWork(crate::daemon::PinnedProcess);
+
+#[cfg(target_os = "linux")]
+impl DetachedFixtureWork {
+    fn pin(root: &Path) -> Self {
+        let pid: u32 = fs::read_to_string(root.join("detached-work-pid"))
+            .unwrap()
+            .parse()
+            .unwrap();
+        assert_eq!(unsafe { libc::getsid(pid as i32) }, pid as i32);
+        Self(crate::daemon::PinnedProcess::open(pid).unwrap())
+    }
+
+    fn assert_running(&self) {
+        assert!(
+            !self.0.exited().unwrap(),
+            "provider's detached work was stopped"
+        );
+    }
+}
+
+#[cfg(target_os = "linux")]
+impl Drop for DetachedFixtureWork {
+    fn drop(&mut self) {
+        let _ = self.0.signal(libc::SIGKILL);
+    }
+}
+
 pub(super) fn retained_helper_executable() -> std::path::PathBuf {
     let executable = std::path::PathBuf::from(
         std::env::var_os("CAGENTS_TEST_RETAINED_ACTOR_HELPER")
@@ -565,6 +594,10 @@ fn retained_turn_final_action(action: &str) {
     }
     let root = std::path::PathBuf::from(std::env::var_os("CAGENTS_HOLDER_ROOT").unwrap());
     install_provider(&root.join("bin/claude"));
+    #[cfg(target_os = "linux")]
+    if action == "handoff" {
+        fs::write(root.join("leave-detached-work"), "").unwrap();
+    }
     // Only this lease-rotation fixture opts into the third-frame barrier.
     fs::write(root.join("lease-third-frame-gate"), b"hold").unwrap();
     let paths = crate::daemon::RuntimePaths::discover().unwrap();
@@ -1062,7 +1095,9 @@ fn retained_turn_final_action(action: &str) {
     let attention = rusqlite::Connection::open(&attention_path).unwrap();
     let committed: u64 = attention
         .query_row(
-            "SELECT count(*) FROM seen WHERE evidence=?1",
+            // `seen` only allocates ordinals; admitted evidence is durable in
+            // the ledger that a rollback daemon's pruning cannot reach.
+            "SELECT count(*) FROM attention_evidence WHERE evidence=?1",
             [replayed_evidence.unwrap()],
             |row| row.get(0),
         )
@@ -1082,6 +1117,8 @@ fn retained_turn_final_action(action: &str) {
         )
         .unwrap();
     } else if action == "handoff" {
+        #[cfg(target_os = "linux")]
+        let detached = DetachedFixtureWork::pin(&root);
         process_inner(
             &successor,
             0,
@@ -1118,6 +1155,8 @@ fn retained_turn_final_action(action: &str) {
         else {
             panic!("expected exact terminal handoff");
         };
+        #[cfg(target_os = "linux")]
+        detached.assert_running();
         assert_eq!(snapshot.session_id, expected_retirement.launch.session_id);
         assert_eq!(
             session.launch,
@@ -1529,7 +1568,7 @@ fn wait_until_before_with_diagnostic(
 
 pub(super) fn install_provider(path: &Path) {
     fs::write(path, r#"#!/usr/bin/python3
-import json, os, pathlib, sys, time
+import json, os, pathlib, signal, sys, time
 scriptroot=pathlib.Path(__file__).resolve().parent.parent
 tracepath=scriptroot/'provider-trace.jsonl'
 def trace(value):
@@ -1553,12 +1592,32 @@ if (root/'persist-history').exists():
     history=pathlib.Path(os.environ['CLAUDE_CONFIG_DIR'])/'projects'/project/(session+'.jsonl')
     history.parent.mkdir(parents=True,exist_ok=True)
 records=[json.loads(line) for line in history.read_text().splitlines()] if history is not None and history.exists() else []
+def record_history(value):
+    record=dict(value,uuid=f'history-{len(records)}',sessionId=session,parentUuid=records[-1]['uuid'] if records else None)
+    records.append(record)
+    with history.open('a') as log: log.write(json.dumps(record)+'\n')
 def send(value):
     print(json.dumps(value),flush=True)
     if history is not None and value.get('type') in ('user','assistant','result'):
-        record=dict(value,uuid=f'history-{len(records)}',sessionId=session,parentUuid=records[-1]['uuid'] if records else None)
-        records.append(record)
-        with history.open('a') as log: log.write(json.dumps(record)+'\n')
+        record_history(value)
+def finish_history_on_close():
+    marker=root/'fail-handoff-on-shutdown'
+    if not marker.is_file():
+        return False
+    # The actor closes stdin and signals the process group. Either can arrive first.
+    signal.signal(signal.SIGTERM, signal.SIG_IGN)
+    marker.unlink()
+    original=pathlib.Path(os.environ['CLAUDE_CONFIG_DIR'])
+    destination=root/'home'/'alternate-claude'/history.relative_to(original)
+    record_history({'type':'system','subtype':'fixture_shutdown'})
+    destination.write_text('{"fixture_conflict":true}\n')
+    return True
+def on_shutdown(_signal, _frame):
+    if finish_history_on_close() or (root/'detached-work-pid').exists():
+        sys.exit(0)
+    signal.signal(signal.SIGTERM, signal.SIG_DFL)
+    os.kill(os.getpid(), signal.SIGTERM)
+signal.signal(signal.SIGTERM, on_shutdown)
 for line in sys.stdin:
     frame=json.loads(line)
     request=frame.get('request')
@@ -1567,6 +1626,12 @@ for line in sys.stdin:
         send({'type':'control_response','response':{'subtype':'success','request_id':frame['request_id'],'response':{}}})
     elif frame.get('type')=='user':
         with (root/'prompts').open('a') as log: log.write('prompt\n')
+        if (root/'leave-detached-work').exists():
+            import subprocess
+            (root/'leave-detached-work').unlink()
+            work=subprocess.Popen(['/bin/sleep','1000'],start_new_session=True,
+                stdin=subprocess.DEVNULL,stdout=subprocess.DEVNULL,stderr=subprocess.DEVNULL)
+            (root/'detached-work-pid').write_text(str(work.pid))
         if (root/'leave-survivor').exists():
             import subprocess
             survivor=subprocess.Popen(['/bin/sleep','120'],stdin=subprocess.DEVNULL,stdout=subprocess.DEVNULL)
@@ -1600,6 +1665,7 @@ for line in sys.stdin:
             level.unlink()
         send({'type':'result','uuid':'final','subtype':'success','is_error':False,'session_id':session,'usage':{'input_tokens':7,'output_tokens':40}})
         (root/'provider-done').write_text('done')
+finish_history_on_close()
 "#).unwrap();
     fs::set_permissions(path, fs::Permissions::from_mode(0o700)).unwrap();
 }
@@ -2114,6 +2180,9 @@ fn semantic_retirement_precedes_original_parent_wait_after_host_sigkill() {
 fn sigkill_host_fixture(semantic_held: bool) {
     let _helper_executable = retained_helper_executable();
     const ROLE: &str = "CAGENTS_RETAINED_HOST_PROCESS_ROLE";
+    // Installed retained helpers report semantic closure. Exit 73 proves
+    // cleanup only for a helper that never installed.
+    const SEMANTIC_CLOSURE_EXIT: i32 = 74;
     if std::env::var_os(ROLE).is_none() {
         let directory = tempfile::tempdir_in("/var/tmp").unwrap();
         let root = directory.path();
@@ -2296,8 +2365,8 @@ fn sigkill_host_fixture(semantic_held: bool) {
                 assert!(libc::WIFEXITED(status));
                 assert_eq!(
                     libc::WEXITSTATUS(status),
-                    73,
-                    "exact helper must prove its existing teardown contract"
+                    SEMANTIC_CLOSURE_EXIT,
+                    "the installed retained helper must report semantic closure"
                 );
                 helper_collected = true;
                 sigkill_write(
@@ -3340,6 +3409,8 @@ fn pending_startup_keeps_exact_cleanup_owner_until_retry_proves_teardown() {
     host.lock().unwrap().native_actor_startups.insert(
         source.id,
         retained_actor::Startup {
+            local: false,
+            owned_codex: None,
             source: source.clone(),
             requested: source.clone(),
             context: original.clone(),
@@ -3391,20 +3462,31 @@ fn pending_startup_keeps_exact_cleanup_owner_until_retry_proves_teardown() {
             .message
             .contains("1 chat is open (1 of them starting), and the limit is 1")
     );
+    assert_eq!(host.lock().unwrap().inventory_generation, generation);
     cleanup.fail.store(true, Ordering::SeqCst);
     assert!(
         retained_actor::reconcile_startup(&host, &source)
             .unwrap_err()
             .contains("fixture cleanup remains unconfirmed")
     );
-    assert_eq!(capacity::usage(&host.lock().unwrap()), 1);
-    assert_eq!(host.lock().unwrap().inventory_generation, generation);
+    {
+        let state = host.lock().unwrap();
+        assert_eq!(capacity::usage(&state), 1);
+        assert!(state.chat_spawning.is_empty());
+        assert!(Arc::ptr_eq(
+            &state.native_actor_startups[&source.id].context,
+            &original
+        ));
+        // The failed cleanup acquired and released its exact closing fence.
+        assert_eq!(state.inventory_generation, generation + 2);
+    }
     cleanup.fail.store(false, Ordering::SeqCst);
     cleanup.proved.store(true, Ordering::SeqCst);
     assert!(retained_actor::reconcile_startup(&host, &source).unwrap());
     assert!(host.lock().unwrap().native_actor_startups.is_empty());
     assert_eq!(capacity::usage(&host.lock().unwrap()), 0);
-    assert_eq!(host.lock().unwrap().inventory_generation, generation + 1);
+    // The successful retry also retires the original startup.
+    assert_eq!(host.lock().unwrap().inventory_generation, generation + 5);
     assert_eq!(cleanup.observations.load(Ordering::SeqCst), 4);
     assert_eq!(
         original.outcome(),
@@ -3424,6 +3506,8 @@ fn pending_startup_keeps_exact_cleanup_owner_until_retry_proves_teardown() {
     host.lock().unwrap().native_actor_startups.insert(
         source.id,
         retained_actor::Startup {
+            local: false,
+            owned_codex: None,
             source: source.clone(),
             requested: source.clone(),
             context: successor.clone(),
@@ -3446,9 +3530,9 @@ fn pending_startup_keeps_exact_cleanup_owner_until_retry_proves_teardown() {
     assert!(retained_actor::reconcile_startup(&host, &source).unwrap());
     assert_eq!(no_provider.observations.load(Ordering::SeqCst), 1);
     assert_eq!(capacity::usage(&host.lock().unwrap()), 0);
-    assert_eq!(host.lock().unwrap().inventory_generation, generation + 1);
+    assert_eq!(host.lock().unwrap().inventory_generation, generation + 3);
     retained_actor::forget_startup(&host, &source, &successor);
-    assert_eq!(host.lock().unwrap().inventory_generation, generation + 1);
+    assert_eq!(host.lock().unwrap().inventory_generation, generation + 3);
 }
 
 #[test]
@@ -3894,7 +3978,8 @@ fn unattached_claude_cleanup_authenticates_old_alias_and_closes_original_pair() 
 /// still stopped the view ("console-closed") or was killed first and left it
 /// running ("console-alive"); the next daemon finishes that exit before any
 /// client connects, so the saved pane reopens instead of waiting on a closed
-/// owner.
+/// owner. When that finish fails ("console-alive-retry"), the pane's resume
+/// finishes it rather than attaching to the closed helper (#5841).
 #[test]
 #[cfg_attr(
     target_os = "macos",
@@ -3907,7 +3992,12 @@ fn paired_conversation_reopens_after_an_ordinary_or_interrupted_exit() {
     let _helper_executable = retained_helper_executable();
     const MODE: &str = "CAGENTS_PAIRED_INTERRUPTED_EXIT_TEST";
     if std::env::var_os(MODE).is_none() {
-        for mode in ["healthy", "console-closed", "console-alive"] {
+        for mode in [
+            "healthy",
+            "console-closed",
+            "console-alive",
+            "console-alive-retry",
+        ] {
             let directory = tempfile::tempdir_in("/var/tmp").unwrap();
             let root = directory.path();
             for path in [
@@ -3957,7 +4047,8 @@ fn paired_conversation_reopens_after_an_ordinary_or_interrupted_exit() {
     let root = std::path::PathBuf::from(std::env::var_os("CAGENTS_HOLDER_ROOT").unwrap());
     let mode = std::env::var(MODE).unwrap();
     let interrupted = mode != "healthy";
-    let console_survives = mode == "console-alive";
+    let console_survives = mode.starts_with("console-alive");
+    let retry = mode == "console-alive-retry";
     install_provider(&root.join("bin/claude"));
     let paths = crate::daemon::RuntimePaths::discover().unwrap();
     let proof = |incarnation| HostSessionProof {
@@ -4021,8 +4112,14 @@ fn paired_conversation_reopens_after_an_ordinary_or_interrupted_exit() {
             mode: chat::PromptMode::Send,
         })
         .unwrap();
+    // The provider's marker follows its result frame, which the actor may not
+    // have read yet; the second prompt below is refused until the turn ends.
     wait_until(
-        || root.join("provider-done").exists() && handle.confirmed_session_id().is_some(),
+        || {
+            root.join("provider-done").exists()
+                && handle.confirmed_session_id().is_some()
+                && handle.is_idle()
+        },
         "fixture provider never confirmed its completed conversation",
     );
     let mut confirmed_source = host.lock().unwrap().chats[&id].session.clone();
@@ -4169,13 +4266,66 @@ fn paired_conversation_reopens_after_an_ordinary_or_interrupted_exit() {
     // The reconciliation a daemon runs before its listener admits a client.
     retained_actor::reconcile_previous_boot_history(&successor).unwrap();
     super::super::state::restore_orphaned_holders(&successor).unwrap();
+    if retry {
+        retained_actor::paired_close_fault::arm(id);
+    }
     super::restore_orphaned_native(&successor, &[]).unwrap();
     retained_actor::reconcile_retired_actors(&successor).unwrap();
+    // Startup's finish takes bounded waits, such as the paired console's
+    // close receipt, which a loaded computer can outlast; `retry` forces that.
+    // A failed finish may keep only a cleanup attachment of the closed helper,
+    // never a live conversation, and the pane's resume then finishes it.
+    let resume = || {
+        let ServerResponse::ChatResumePrepared { session } = process_inner(
+            &successor,
+            17,
+            ClientRequest::ChatPrepareResume {
+                source: saved.clone(),
+            },
+        )
+        .unwrap() else {
+            panic!("the saved paired pane must reopen its conversation");
+        };
+        session
+    };
+    let left_for_cleanup = {
+        let state = successor.lock().unwrap();
+        for (chat, record) in &state.chats {
+            assert!(
+                *chat == id
+                    && record.handle.is_close_only()
+                    && record.handle.is_completed()
+                    && !record.handle.owns_work(),
+                "a closed helper must not be adopted as a live conversation: \
+                 chat={chat} close_only={} completed={} owns_work={}",
+                record.handle.is_close_only(),
+                record.handle.is_completed(),
+                record.handle.owns_work(),
+            );
+        }
+        assert!(state.chat_spawning.is_empty());
+        !state.chats.is_empty()
+    };
+    if retry {
+        assert!(
+            !retained_actor::paired_close_fault::take(id),
+            "startup's finish must reach the paired close the fault fails"
+        );
+        assert!(
+            left_for_cleanup,
+            "a failed startup finish keeps its cleanup attachment"
+        );
+    } else if left_for_cleanup {
+        // A healthy exit was retired by its own daemon; nothing is finished.
+        assert!(interrupted, "a retired actor must leave no attachment");
+        eprintln!("startup's finish of the interrupted exit failed; the resume retries it");
+    }
+    let resumed = left_for_cleanup.then(resume);
     {
         let state = successor.lock().unwrap();
         assert!(
             state.chats.is_empty(),
-            "a closed helper must not be adopted as a live conversation"
+            "the finished exit must leave no attachment"
         );
         assert!(
             !state.terminals.contains_key(&id),
@@ -4203,16 +4353,7 @@ fn paired_conversation_reopens_after_an_ordinary_or_interrupted_exit() {
         confirmed_source.launch.session_id.as_deref(),
         Some(confirmed.as_str())
     );
-    let ServerResponse::ChatResumePrepared { session } = process_inner(
-        &successor,
-        17,
-        ClientRequest::ChatPrepareResume {
-            source: saved.clone(),
-        },
-    )
-    .unwrap() else {
-        panic!("the saved paired pane must reopen its conversation");
-    };
+    let session = resumed.unwrap_or_else(resume);
     assert!(chat::is_retained_resume_successor(&saved, &session));
     assert_eq!(
         session.launch.session_id.as_deref(),
@@ -5162,6 +5303,35 @@ fn unnamed_claude_card_resumes_only_what_its_ended_actor_confirmed() {
 #[cfg(target_os = "linux")]
 #[test]
 fn exited_claude_card_resumes_its_conversation_once_in_the_same_daemon() {
+    resume_exited_claude(ExitedClaudeCase::ProviderExit);
+}
+
+#[cfg(target_os = "linux")]
+#[test]
+fn a_late_switch_failure_can_resume_the_exact_retained_claude_conversation() {
+    resume_exited_claude(ExitedClaudeCase::LateSwitchFailure);
+}
+
+#[cfg(target_os = "linux")]
+#[test]
+fn a_retained_claude_conversation_can_switch_accounts_twice() {
+    resume_exited_claude(ExitedClaudeCase::ConsecutiveSwitches);
+}
+
+#[cfg(target_os = "linux")]
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum ExitedClaudeCase {
+    ProviderExit,
+    LateSwitchFailure,
+    ConsecutiveSwitches,
+}
+
+#[cfg(target_os = "linux")]
+fn resume_exited_claude(case: ExitedClaudeCase) {
+    let late_switch = case == ExitedClaudeCase::LateSwitchFailure;
+    if crate::retained_fixture::run_isolated() {
+        return;
+    }
     let _helper_executable = retained_helper_executable();
     const MODE: &str = "CAGENTS_EXITED_CLAUDE_RESUME_TEST";
     if std::env::var_os(MODE).is_none() {
@@ -5184,6 +5354,7 @@ fn exited_claude_card_resumes_its_conversation_once_in_the_same_daemon() {
         let output = std::process::Command::new(std::env::current_exe().unwrap())
             .args(["--exact", &test, "--nocapture"])
             .env_clear()
+            .envs(crate::retained_fixture::owner_env())
             .env(
                 "CAGENTS_TEST_RETAINED_ACTOR_HELPER",
                 retained_helper_executable(),
@@ -5261,13 +5432,26 @@ fn exited_claude_card_resumes_its_conversation_once_in_the_same_daemon() {
             })
             .unwrap();
     };
-    let launch = chat::fresh_session(
+    let mut launch = chat::fresh_session(
         Provider::Claude,
         TerminalId::new(),
         root.join("project"),
         &crate::account::Account::system(Provider::Claude),
     )
     .unwrap();
+    let original_home = root.join("home/.claude");
+    if late_switch {
+        fs::write(root.join("leave-detached-work"), "").unwrap();
+    }
+    if case != ExitedClaudeCase::ProviderExit {
+        launch.launch.recipe.environment.extend([
+            (crate::account::routing::AUTOMATIC_MARKER.into(), "1".into()),
+            (
+                "CLAUDE_CONFIG_DIR".into(),
+                original_home.to_str().unwrap().into(),
+            ),
+        ]);
+    }
     let id = launch.id;
     start_execution(
         &host,
@@ -5310,15 +5494,154 @@ fn exited_claude_card_resumes_its_conversation_once_in_the_same_daemon() {
     )
     .unwrap();
 
-    // The provider dies mid-turn; its helper and the daemon keep running.
-    fs::remove_file(root.join("provider-done")).unwrap();
-    fs::write(root.join("stop-on-prompt"), "").unwrap();
-    prompt(&handle, "A turn the provider dies during");
-    wait_until(
-        || handle.is_completed() && handle.attachment_snapshot().exited,
-        "the provider's death never reached the card",
-    );
-    assert!(!root.join("stop-on-prompt").exists());
+    if case == ExitedClaudeCase::ConsecutiveSwitches {
+        let mut source = card;
+        let mut owner = handle;
+        let mut cleanup = Vec::new();
+        for (index, home) in ["first-alternate", "second-alternate"]
+            .into_iter()
+            .enumerate()
+        {
+            let alternate_home = root.join("home").join(home);
+            fs::create_dir(&alternate_home).unwrap();
+            wait_until(
+                || {
+                    matches!(
+                        owner.check_update_readiness(),
+                        Ok(chat::runtime::UpdateReadiness::Idle)
+                    )
+                },
+                "the source actor must settle before its automatic switch",
+            );
+            // The exact readiness reply can be ahead of the proxy's snapshot.
+            let generation = owner
+                .snapshot(None)
+                .expect("live actor snapshot")
+                .generation;
+            let mut replacement = source.clone();
+            replacement.id = TerminalId::new();
+            replacement.proof = None;
+            replacement.native_continuity = Default::default();
+            replacement.launch.recipe.environment.insert(
+                "CLAUDE_CONFIG_DIR".into(),
+                alternate_home.to_str().unwrap().into(),
+            );
+            let id = replacement.id;
+            let response = process(
+                &host,
+                1,
+                ClientRequest::ChatRecoverAccount {
+                    source: source.clone(),
+                    replacement,
+                    idle_generation: Some(generation),
+                    execution_environment: Default::default(),
+                },
+            )
+            .unwrap_or_else(|error| {
+                panic!(
+                    "automatic account switch {} was refused: {error:?}",
+                    index + 1
+                )
+            });
+            let ServerResponse::ChatAttached { session, .. } = response else {
+                panic!("successful automatic account switch did not attach: {response:?}");
+            };
+            assert_eq!(session.id, id);
+            assert_eq!(session.launch.session_id, conversation);
+            let state = host.lock().unwrap();
+            let record = &state.chats[&id];
+            source = record.current_session();
+            owner = record.handle.clone();
+            cleanup.push(Cleanup(owner.actor_identity().unwrap().record));
+        }
+        assert_eq!(
+            lines("launches"),
+            [
+                "new".to_owned(),
+                conversation.clone().unwrap(),
+                conversation.unwrap()
+            ],
+        );
+        process(&host, 1, ClientRequest::ChatClose { chat_id: source.id }).unwrap();
+        return;
+    }
+
+    let detached = late_switch.then(|| DetachedFixtureWork::pin(&root));
+    let original_sends = if late_switch {
+        let alternate_home = root.join("home/alternate-claude");
+        fs::create_dir(&alternate_home).unwrap();
+        let mut replacement = card.clone();
+        replacement.id = TerminalId::new();
+        replacement.proof = None;
+        replacement.native_continuity = Default::default();
+        replacement.launch.recipe.environment.insert(
+            "CLAUDE_CONFIG_DIR".into(),
+            alternate_home.to_str().unwrap().into(),
+        );
+        wait_until(
+            || {
+                matches!(
+                    handle.check_update_readiness(),
+                    Ok(chat::runtime::UpdateReadiness::Idle)
+                )
+            },
+            "the first turn never settled",
+        );
+        fs::write(root.join("fail-handoff-on-shutdown"), "").unwrap();
+        // Read the actor after its readiness reply. The proxy's resident
+        // snapshot can still be one publication behind the conditional close.
+        let generation = handle
+            .snapshot(None)
+            .expect("live actor snapshot")
+            .generation;
+        let Err(refusal) = process(
+            &host,
+            1,
+            ClientRequest::ChatRecoverAccount {
+                source: card.clone(),
+                replacement: replacement.clone(),
+                idle_generation: Some(generation),
+                execution_environment: Default::default(),
+            },
+        ) else {
+            panic!("the fixture must make publication fail after the source closes");
+        };
+        assert_eq!(
+            refusal.code,
+            crate::terminal_ipc::ProtocolErrorCode::AccountSwitchSourceClosed,
+            "{refusal:?}"
+        );
+        detached.as_ref().unwrap().assert_running();
+        assert!(!host.lock().unwrap().chats.contains_key(&replacement.id));
+        let path = crate::agent::claude_transcript(
+            &original_home,
+            &card.launch.recipe.working_directory,
+            conversation.as_deref().unwrap(),
+        )
+        .unwrap();
+        assert!(
+            fs::read_to_string(&path)
+                .unwrap()
+                .contains("fixture_shutdown")
+        );
+        let divergent = alternate_home.join(path.strip_prefix(&original_home).unwrap());
+        assert_eq!(
+            fs::read_to_string(divergent).unwrap(),
+            "{\"fixture_conflict\":true}\n"
+        );
+        1
+    } else {
+        // The provider dies mid-turn; its helper and the daemon keep running.
+        fs::remove_file(root.join("provider-done")).unwrap();
+        fs::write(root.join("stop-on-prompt"), "").unwrap();
+        prompt(&handle, "A turn the provider dies during");
+        wait_until(
+            || handle.is_completed() && handle.attachment_snapshot().exited,
+            "the provider's death never reached the card",
+        );
+        assert!(!root.join("stop-on-prompt").exists());
+        2
+    };
     assert!(
         identity.record.holder.is_current(),
         "the helper outlives its provider"
@@ -5423,6 +5746,9 @@ fn exited_claude_card_resumes_its_conversation_once_in_the_same_daemon() {
         || resumed.attachment_snapshot().ready,
         "the successor never initialized",
     );
+    if let Some(detached) = &detached {
+        detached.assert_running();
+    }
     assert!(snapshot.session_id.is_none() || snapshot.session_id == conversation);
     assert_eq!(
         lines("launches"),
@@ -5431,7 +5757,7 @@ fn exited_claude_card_resumes_its_conversation_once_in_the_same_daemon() {
     );
     assert_eq!(
         lines("prompts").len(),
-        2,
+        original_sends,
         "nothing the stopped actor held is sent again"
     );
     // The successor shows the conversation read back from its history.
@@ -5448,12 +5774,15 @@ fn exited_claude_card_resumes_its_conversation_once_in_the_same_daemon() {
         "the resumed conversation lost its transcript",
     );
     // The conversation continues in the successor.
+    if late_switch {
+        fs::remove_file(root.join("provider-done")).unwrap();
+    }
     prompt(&resumed, "A follow-up after resuming");
     wait_until(
         || root.join("provider-done").exists() && resumed.confirmed_session_id() == conversation,
         "the resumed conversation never answered",
     );
-    assert_eq!(lines("prompts").len(), 3);
+    assert_eq!(lines("prompts").len(), original_sends + 1);
     process(
         &host,
         2,

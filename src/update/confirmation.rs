@@ -1,6 +1,10 @@
 use super::*;
 
 const CONFIRMATION_LIFETIME: Duration = Duration::from_secs(30 * 60);
+/// How long an update confirmed to wait for turns to finish holds new turns
+/// at most. Turns still finishing then leave the update uninstalled, which
+/// its record says with their names, and the held work goes on.
+pub(super) const DRAIN_LIMIT: Duration = Duration::from_secs(2 * 60 * 60);
 
 /// How long a waiting update pauses before it reads its decision and the
 /// conversations it would stop again. Half a second is too short for a
@@ -97,12 +101,17 @@ pub(super) fn now_ms() -> u64 {
 
 /// A stable, private cancellation nonce exists before the worker is spawned,
 /// independently of the previews it will later publish for approval.
-pub(super) fn initialize(state: &Path, job: &str) -> Result<(), UpdateError> {
-    let file = private_create(&state.join(format!("{job}.cancel-nonce")))?;
-    serde_json::to_writer(&file, &uuid::Uuid::new_v4().to_string())?;
-    file.sync_all()?;
-    File::open(state)?.sync_all()?;
-    Ok(())
+pub(super) fn initialize(state: &Path, job: &str) -> Result<PathBuf, UpdateError> {
+    let path = state.join(format!("{job}.cancel-nonce"));
+    let file = private_create(&path)?;
+    let result = (|| {
+        serde_json::to_writer(&file, &uuid::Uuid::new_v4().to_string())?;
+        file.sync_all()?;
+        File::open(state)?.sync_all()?;
+        Ok::<_, UpdateError>(())
+    })();
+    result.inspect_err(|_| discard_unpublished_artifact(&path))?;
+    Ok(path)
 }
 
 fn cancellation_nonce(state: &Path, job: &str) -> Result<Option<String>, UpdateError> {
@@ -385,15 +394,49 @@ pub(super) fn resume_cancellation(state: &Path, job: &UpdateJob) -> Result<(), U
 /// window, a blocked review is never approved into closing windows: the
 /// stop it would need is refused anyway, after every window was saved and
 /// frozen for nothing.
+#[cfg(all(test, not(any(feature = "host", feature = "ui"))))]
 pub(super) fn wait(
     state: &Path,
     job: &mut UpdateJob,
     terminal: bool,
     observe: impl FnMut(impact::Policy) -> Result<impact::Preview, UpdateError>,
 ) -> Result<impact::Preview, UpdateError> {
-    wait_with(state, job, terminal, None, observe)
+    wait_for(
+        state,
+        job,
+        terminal,
+        Opening::Review(impact::Policy::WhenIdle),
+        CONFIRMATION_LIFETIME,
+        DRAIN_LIMIT,
+        || None,
+        observe,
+    )
+    .map(|(preview, _)| preview)
 }
 
+/// [`wait`], holding new turns from the moment the person confirms until
+/// the caller drops the returned [`Drain`]: hold it until the launch fence
+/// holds them instead.
+pub(super) fn wait_draining(
+    state: &Path,
+    job: &mut UpdateJob,
+    terminal: bool,
+    observe: impl FnMut(impact::Policy) -> Result<impact::Preview, UpdateError>,
+) -> Result<(impact::Preview, Drain), UpdateError> {
+    wait_for(
+        state,
+        job,
+        terminal,
+        Opening::Review(DEFAULT_POLICY),
+        CONFIRMATION_LIFETIME,
+        DRAIN_LIMIT,
+        start_drain,
+        observe,
+    )
+}
+
+/// Waits again for an approved review while the launch fence, which the
+/// caller holds, already holds new work and the windows are prepared.
 pub(super) fn wait_approved(
     state: &Path,
     job: &mut UpdateJob,
@@ -401,27 +444,146 @@ pub(super) fn wait_approved(
     reviewed: impact::Preview,
     observe: impl FnMut(impact::Policy) -> Result<impact::Preview, UpdateError>,
 ) -> Result<impact::Preview, UpdateError> {
-    wait_with(state, job, terminal, Some(reviewed), observe)
+    wait_for(
+        state,
+        job,
+        terminal,
+        Opening::Approved(Box::new(reviewed)),
+        CONFIRMATION_LIFETIME,
+        // Prepared windows are frozen; never keep them so for longer.
+        CONFIRMATION_LIFETIME,
+        || None,
+        observe,
+    )
+    .map(|(preview, _)| preview)
 }
 
-fn wait_with(
+/// How long a confirmed update, its windows already saving, waits for input
+/// a carried terminal was given after the review to reach its program. The
+/// windows cannot reach that terminal meanwhile, so only its program, reading
+/// by itself, can end the wait.
+const INPUT_SETTLING_LIMIT: Duration = Duration::from_secs(30);
+
+fn input_settling_limit() -> Duration {
+    if crate::test_binary::is_test_binary() {
+        Duration::from_secs(1)
+    } else {
+        INPUT_SETTLING_LIMIT
+    }
+}
+
+/// Waits, cancellably and for at most [`INPUT_SETTLING_LIMIT`], until input
+/// carried terminals were given after `reviewed` reaches their programs.
+pub(super) fn wait_input_settled(
     state: &Path,
     job: &mut UpdateJob,
     terminal: bool,
-    reviewed: Option<impact::Preview>,
+    reviewed: impact::Preview,
     observe: impl FnMut(impact::Policy) -> Result<impact::Preview, UpdateError>,
 ) -> Result<impact::Preview, UpdateError> {
     wait_for(
         state,
         job,
         terminal,
-        reviewed,
-        CONFIRMATION_LIFETIME,
+        Opening::Settling(Box::new(reviewed)),
+        input_settling_limit(),
+        input_settling_limit(),
+        || None,
         observe,
+    )
+    .map(|(preview, _)| preview)
+}
+
+/// Windows are saving while an update waits for a terminal's input, so a
+/// change its confirmation does not cover cannot be answered again: that
+/// ends the update instead of asking.
+fn changed_while_settling() -> UpdateError {
+    invalid(
+        "Session ownership or work changed before closing windows. Review the update again. Existing windows were kept open.",
     )
 }
 
-#[derive(Clone, Copy, PartialEq, Eq)]
+/// Why an update was not installed when a carried terminal's input stayed
+/// short of its program past [`INPUT_SETTLING_LIMIT`].
+fn input_unsettled(preview: &impact::Preview) -> UpdateError {
+    let terminals: Vec<_> = preview
+        .waiting_for_idle()
+        .into_iter()
+        .filter(|waiting| waiting.terminal)
+        .map(|waiting| waiting.name)
+        .collect();
+    let (whose, program) = match terminals.as_slice() {
+        [] => ("a terminal".to_owned(), "the program in that terminal has"),
+        [only] => (only.clone(), "the program in that terminal has"),
+        many => (many.join(", "), "the programs in those terminals have"),
+    };
+    invalid(format!(
+        "Update not installed: input sent to {whose} did not reach its program within {} seconds. Existing windows were kept open. Update again once {program} read its input.",
+        INPUT_SETTLING_LIMIT.as_secs()
+    ))
+}
+
+/// A confirmed update's hold on new turns in the conversations it waits
+/// for. Dropping it lets them start again.
+#[must_use = "dropping the drain lets held turns start"]
+#[derive(Debug, Default)]
+pub(super) struct Drain {
+    /// Held for its lock, which ends with it.
+    held: Option<crate::instance::UpdateDrain>,
+}
+
+impl Drain {
+    /// Whether it holds new turns, rather than a wait that cannot.
+    pub(super) fn holds(&self) -> bool {
+        self.held.is_some()
+    }
+}
+
+/// Holding new turns only shortens the wait. A worker that cannot hold them
+/// waits as before, for every conversation to be idle at once.
+fn start_drain() -> Option<crate::instance::UpdateDrain> {
+    crate::instance::UpdateDrain::acquire()
+        .inspect_err(|error| eprintln!("New turns cannot be held during this update: {error}"))
+        .ok()
+}
+
+/// Keep cancellation open while observing the checkpoint. A refusal closes
+/// admission under the same lease as preparation, after honoring any cancel
+/// acknowledged during the observation.
+pub(super) fn check_before_window_preparation(
+    state: &Path,
+    job: &mut UpdateJob,
+    check: impl FnOnce() -> Result<(), UpdateError>,
+) -> Result<(), UpdateError> {
+    check_cancelled(state, job)?;
+    if let Err(refusal) = check() {
+        prepared(state, job)?;
+        return Err(refusal);
+    }
+    check_cancelled(state, job)
+}
+
+/// Refuse a known checkpoint conflict before an app update freezes windows.
+/// The census and preparation still validate the store; this read-only check
+/// only advances the refusal when the checkpoint can already be observed.
+pub(super) fn check_window_checkpoint(
+    terminal: bool,
+    preview: &impact::Preview,
+) -> Result<(), UpdateError> {
+    if terminal || !preview.replaces_daemon || preview.daemon.is_none() {
+        return Ok(());
+    }
+    let retained = crate::upgrade::handoff::Store::observe_existing()
+        .and_then(|store| store.map_or(Ok(false), |store| store.has_checkpoint()));
+    if matches!(retained, Ok(true)) {
+        return Err(invalid(
+            crate::upgrade::recovery::EARLIER_CHECKPOINT_PRESENT,
+        ));
+    }
+    Ok(())
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum Approval {
     Required,
     Granted,
@@ -467,8 +629,19 @@ impl Review {
         }
     }
 
+    /// Once the person confirmed, the update holds new turns and goes on
+    /// while what it reports stays [covered](impact::Preview::covers) by
+    /// that answer, as every later step checks; until then, any change it
+    /// does not [preserve](impact::Preview::preserves_consent) is asked again.
     fn observe(&mut self, current: impact::Preview) {
-        if self.preview.preserves_consent(&current) {
+        let (kept, current) = match self.approval {
+            Approval::Granted => {
+                let current = self.preview.keeping_waits(current);
+                (self.preview.covers(&current), current)
+            }
+            Approval::Required => (self.preview.preserves_consent(&current), current),
+        };
+        if kept {
             if self.policy == impact::Policy::WhenIdle
                 && self
                     .preview
@@ -496,52 +669,193 @@ impl Review {
     }
 }
 
+/// How an update first treats turns under way: it interrupts them, and they
+/// resume after the update. The person can choose to wait for them instead.
+pub const DEFAULT_POLICY: impact::Policy = impact::Policy::Interrupt;
+
+/// What [`wait_for`] starts from: a new review under a policy, or a review
+/// the person already approved.
+enum Opening {
+    Review(impact::Policy),
+    Approved(Box<impact::Preview>),
+    /// Approved, with the windows saving: only input still on its way to a
+    /// carried terminal's program holds it back.
+    Settling(Box<impact::Preview>),
+}
+
+/// When an open review stops waiting. A review the person has yet to answer
+/// expires after its lifetime; once confirmed, the wait for turns to finish
+/// lasts up to its own limit from the confirmation.
+struct Lifetime {
+    deadline: Instant,
+    expires_at_unix_ms: u64,
+}
+
+impl Lifetime {
+    fn from_now(duration: Duration) -> Self {
+        Self {
+            deadline: Instant::now() + duration,
+            expires_at_unix_ms: now_ms().saturating_add(duration.as_millis() as u64),
+        }
+    }
+}
+
+/// The waiting update's message: which turns it still waits for.
+fn finishing_message(preview: &impact::Preview) -> String {
+    preview
+        .finishing_summary()
+        .unwrap_or_else(|| "Waiting for the confirmed conversations to become idle".into())
+}
+
+/// Why a confirmed update was not installed when its turns kept running past
+/// [`DRAIN_LIMIT`]: their names, and that nothing was interrupted.
+fn drain_expired(preview: &impact::Preview, limit: Duration, held: bool) -> UpdateError {
+    let finishing = preview
+        .finishing_summary()
+        .unwrap_or_else(|| "conversations still finishing their work".into());
+    let minutes = limit.as_secs() / 60;
+    let waited = if minutes.is_multiple_of(60) {
+        let hours = minutes / 60;
+        format!("{hours} hour{}", if hours == 1 { "" } else { "s" })
+    } else {
+        format!("{minutes} minutes")
+    };
+    // Updating again interrupts a turn, but not background tasks nothing
+    // the update sends can stop: it can only wait for those again.
+    let waits = || {
+        preview.daemon.iter().flat_map(|daemon| {
+            daemon
+                .sessions
+                .iter()
+                .filter(|session| session.disposition == impact::Disposition::WaitsForIdle)
+        })
+    };
+    let unstoppable =
+        waits().any(|session| session.reason == impact::SessionCause::BackgroundUnstoppable);
+    // Nothing the update does to a terminal settles its input.
+    let terminals = waits()
+        .filter(|session| session.wait_reason() == Some(impact::WaitReason::TerminalInput))
+        .count();
+    let terminals_only = terminals > 0 && terminals == waits().count();
+    invalid(format!(
+        "Update not installed after waiting {waited}; {finishing}. Nothing was interrupted{}. {}",
+        if held {
+            ", and work held for the update is sent now"
+        } else {
+            ""
+        },
+        if unstoppable {
+            "Update again once the background tasks it waited for finish."
+        } else if terminals_only && terminals == 1 {
+            "Update again once the program in that terminal has read its input."
+        } else if terminals_only {
+            "Update again once the programs in those terminals have read their input."
+        } else {
+            "Update again to interrupt them, or once they finish."
+        }
+    ))
+}
+
+#[allow(clippy::too_many_arguments)]
 fn wait_for(
     state: &Path,
     job: &mut UpdateJob,
     terminal: bool,
-    reviewed: Option<impact::Preview>,
+    opening: Opening,
     lifetime: Duration,
+    drain_limit: Duration,
+    mut start_drain: impl FnMut() -> Option<crate::instance::UpdateDrain>,
     mut observe: impl FnMut(impact::Policy) -> Result<impact::Preview, UpdateError>,
-) -> Result<impact::Preview, UpdateError> {
-    let deadline = Instant::now() + lifetime;
-    let expires = now_ms().saturating_add(lifetime.as_millis() as u64);
-    let policy = reviewed
-        .as_ref()
-        .and_then(|preview| preview.daemon.as_ref())
-        .map_or(impact::Policy::WhenIdle, |daemon| daemon.policy);
-    let mut review = match reviewed {
-        Some(preview) => Review::new(policy, preview, Approval::Granted),
-        None => Review::new(policy, observe(policy)?, Approval::Required),
+) -> Result<(impact::Preview, Drain), UpdateError> {
+    let initial_review = matches!(opening, Opening::Review(_));
+    let settling = matches!(opening, Opening::Settling(_));
+    let mut expiry = Lifetime::from_now(lifetime);
+    let mut review = match opening {
+        Opening::Approved(preview) | Opening::Settling(preview) => {
+            let policy = preview
+                .daemon
+                .as_ref()
+                .map_or(DEFAULT_POLICY, |daemon| daemon.policy);
+            Review::new(policy, *preview, Approval::Granted)
+        }
+        Opening::Review(policy) => Review::new(policy, observe(policy)?, Approval::Required),
     };
     let mut handoff = None;
     let mut answered = None;
     let mut observed = None;
+    // From the confirmation until the review returns or needs answering
+    // again, the lock that holds new turns meanwhile.
+    let mut draining: Option<Drain> = None;
     loop {
-        if Instant::now() >= deadline {
-            return Err(refused(&review.preview, true).unwrap_or_else(|| {
+        if settling && review.approval == Approval::Required {
+            return Err(changed_while_settling());
+        }
+        // Confirming starts the drain; a review that needs answering again
+        // ends it, and its own lifetime starts over.
+        match (review.approval, draining.is_some()) {
+            (Approval::Granted, false) => {
+                draining = Some(Drain {
+                    // Only a daemon that is replaced stops turns.
+                    held: review
+                        .preview
+                        .replaces_daemon
+                        .then(&mut start_drain)
+                        .flatten(),
+                });
+                expiry = Lifetime::from_now(drain_limit);
+            }
+            (Approval::Required, true) => {
+                draining = None;
+                expiry = Lifetime::from_now(lifetime);
+            }
+            _ => {}
+        }
+        if Instant::now() >= expiry.deadline {
+            if let Some(refused) = refused(&review.preview, true) {
+                return Err(refused);
+            }
+            return Err(if settling {
+                input_unsettled(&review.preview)
+            } else if draining.is_some() {
+                drain_expired(
+                    &review.preview,
+                    drain_limit,
+                    draining.as_ref().is_some_and(Drain::holds),
+                )
+            } else {
                 invalid("Update preview expired without installation; review the update again")
-            }));
+            });
         }
         {
             // A cancellation acknowledged for the previous preview must win
             // before refreshing its nonce, including while observe was busy.
             let _decisions = DecisionLease::acquire(state, &job.id)?;
             check_review_closed(state, job)?;
-            if let Some(current) = observed.take() {
+            let refreshed = if let Some(current) = observed.take() {
                 let path = state.join(format!("{}.{}.decision", job.id, review.nonce));
                 // An answer admitted while observing the source belongs to
                 // the published review. Read it before replacing that review.
                 if answered.as_ref() == Some(&path) || !path.try_exists()? {
                     review.observe(current);
-                    if review.can_finish_review(&review.preview) {
-                        if !terminal && let Some(refused) = refused(&review.preview, false) {
-                            return Err(refused);
-                        }
-                        // Keep the published nonce cancellable until prepare.
-                        return Ok(review.preview);
-                    }
+                    true
+                } else {
+                    false
                 }
+            } else {
+                false
+            };
+            if initial_review {
+                check_window_checkpoint(terminal, &review.preview)?;
+            }
+            if settling && review.approval == Approval::Required {
+                return Err(changed_while_settling());
+            }
+            if refreshed && review.can_finish_review(&review.preview) {
+                if !terminal && let Some(refused) = refused(&review.preview, false) {
+                    return Err(refused);
+                }
+                // Keep the published nonce cancellable until prepare.
+                return Ok((review.preview, draining.unwrap_or_default()));
             }
             // A window's review of blocked work says where it can be stopped.
             // The job's request never changes, so it is read at most once.
@@ -564,10 +878,14 @@ fn wait_for(
                 terminal_command,
                 nonce: review.nonce.clone(),
                 preview: review.preview.clone(),
-                expires_at_unix_ms: expires,
+                expires_at_unix_ms: expiry.expires_at_unix_ms,
             };
             let (phase, message) = review.approval.publication();
-            publish_review(state, job, confirmation, phase, |_| Ok(message.to_owned()))?;
+            let message = match review.approval {
+                Approval::Granted => finishing_message(&review.preview),
+                Approval::Required => message.to_owned(),
+            };
+            publish_review(state, job, confirmation, phase, |_| Ok(message))?;
             release_answer(&mut answered)?;
         }
         check_review_closed(state, job)?;
@@ -594,6 +912,8 @@ fn wait_for(
                             return Err(refused);
                         }
                         review.approval = Approval::Granted;
+                        // Hold new turns from now, not after the next look.
+                        continue;
                     }
                     Choice::StopListed { .. } => (),
                     Choice::Policy(next) => {
@@ -733,17 +1053,21 @@ fn interruption_preserves_review(previous: &impact::Preview, current: &impact::P
 /// Destructive consent is separate from the ordinary review, and bound to the
 /// source proof, candidate and exact displayed items. A refreshed capability
 /// alone is harmless; a different process or command needs another typed word.
+/// If the refreshed inventory no longer needs a stop, return to ordinary review.
 pub(super) fn wait_stop(
     state: &Path,
     job: &mut UpdateJob,
     terminal: bool,
-    mut observe: impl FnMut() -> Result<(impact::Preview, floor_display::StopList), UpdateError>,
-) -> Result<(impact::Preview, floor_display::StopList), UpdateError> {
+    mut observe: impl FnMut() -> Result<(impact::Preview, Option<floor_display::StopList>), UpdateError>,
+) -> Result<(impact::Preview, Option<floor_display::StopList>), UpdateError> {
     let deadline = Instant::now() + CONFIRMATION_LIFETIME;
     let expires = now_ms().saturating_add(CONFIRMATION_LIFETIME.as_millis() as u64);
     check_review_closed(state, job)?;
-    let (mut preview, mut list) = observe()?;
+    let (mut preview, initial_list) = observe()?;
     check_review_closed(state, job)?;
+    let Some(mut list) = initial_list else {
+        return Ok((preview, None));
+    };
     if !terminal {
         return Err(invalid(format!(
             "{} Details: {}",
@@ -811,12 +1135,15 @@ pub(super) fn wait_stop(
         };
         let (current, current_list) = observe()?;
         check_review_closed(state, job)?;
+        let Some(current_list) = current_list else {
+            return Ok((current, None));
+        };
         let unchanged =
             preview.preserves_stop_consent(&current) && list.digest() == current_list.digest();
         if unchanged && approved {
             // Keep this nonce cancellable through snapshot capture and the
             // final inventory checks. Only prepared() closes admission.
-            return Ok((current, current_list));
+            return Ok((current, Some(current_list)));
         }
         if !unchanged {
             nonce = uuid::Uuid::new_v4().to_string();
@@ -831,6 +1158,27 @@ pub(super) fn wait_stop(
 mod tests {
     use super::*;
     use std::sync::atomic::AtomicUsize;
+
+    /// A review that waits for idle, open for `lifetime` before and after
+    /// it is confirmed, holding no turns.
+    fn wait_within(
+        state: &Path,
+        job: &mut UpdateJob,
+        lifetime: Duration,
+        observe: impl FnMut(impact::Policy) -> Result<impact::Preview, UpdateError>,
+    ) -> Result<impact::Preview, UpdateError> {
+        wait_for(
+            state,
+            job,
+            false,
+            Opening::Review(impact::Policy::WhenIdle),
+            lifetime,
+            lifetime,
+            || None,
+            observe,
+        )
+        .map(|(preview, _)| preview)
+    }
 
     fn job(directory: &Path) -> UpdateJob {
         let job = UpdateJob {
@@ -849,6 +1197,7 @@ mod tests {
             request,
             &UpdateRequest::InstalledFromTerminal {
                 root: "/fake".into(),
+                window_owner_bin: None,
             },
         )
         .unwrap();
@@ -927,11 +1276,89 @@ mod tests {
         );
     }
 
+    /// While a confirmed interruption waits for other conversations, the turn
+    /// it stops may start background tasks or end and leave some behind.
+    /// Both are what the person agreed to stop or wait for, so the update
+    /// goes on rather than asking again or letting the review expire; an
+    /// unanswered review of the same change is asked again.
+    #[test]
+    fn a_confirmed_interruption_keeps_its_approval_through_background_changes() {
+        let mut reviewed = working_preview();
+        let daemon = reviewed.daemon.as_mut().unwrap();
+        daemon.policy = impact::Policy::Interrupt;
+        daemon.sessions[0].disposition = impact::Disposition::Interrupted;
+        let mut spawned = reviewed.clone();
+        spawned.daemon.as_mut().unwrap().sessions[0]
+            .interrupted_subagents
+            .push("Started after the review".into());
+        let mut left = reviewed.clone();
+        let session = &mut left.daemon.as_mut().unwrap().sessions[0];
+        session.disposition = impact::Disposition::WaitsForIdle;
+        session.reason = impact::SessionCause::BackgroundUnstoppable;
+        for current in [spawned, left] {
+            for approval in [Approval::Granted, Approval::Required] {
+                let mut review = Review::new(impact::Policy::Interrupt, reviewed.clone(), approval);
+                let nonce = review.nonce.clone();
+                review.observe(current.clone());
+                assert_eq!(review.approval, approval);
+                assert_eq!(review.nonce == nonce, approval == Approval::Granted);
+                assert_eq!(review.preview, current);
+            }
+        }
+    }
+
+    /// A confirmed wait for background tasks nothing the update sends
+    /// stops stays a wait when a turn starts that could take them along:
+    /// the person was told they keep running. Once they end, the update
+    /// goes on to interrupt the turn, without asking again.
+    #[test]
+    fn a_confirmed_wait_for_background_tasks_outlasts_a_turn_that_could_take_them() {
+        let mut reviewed = working_preview();
+        let daemon = reviewed.daemon.as_mut().unwrap();
+        daemon.policy = impact::Policy::Interrupt;
+        daemon.sessions[0].reason = impact::SessionCause::BackgroundUnstoppable;
+        let mut review = Review::new(
+            impact::Policy::Interrupt,
+            reviewed.clone(),
+            Approval::Granted,
+        );
+        let nonce = review.nonce.clone();
+        let mut taken = reviewed.clone();
+        let session = &mut taken.daemon.as_mut().unwrap().sessions[0];
+        session.disposition = impact::Disposition::Interrupted;
+        session.interrupted_subagents = vec!["toolu_1".into()];
+        review.observe(taken.clone());
+        assert_eq!(review.approval, Approval::Granted);
+        assert_eq!(review.nonce, nonce);
+        assert_eq!(review.preview, reviewed);
+        assert!(!review.can_finish_review(&review.preview));
+        let mut ended = taken;
+        ended.daemon.as_mut().unwrap().sessions[0]
+            .interrupted_subagents
+            .clear();
+        review.observe(ended.clone());
+        assert_eq!(review.approval, Approval::Granted);
+        assert_eq!(review.preview, ended);
+        assert!(review.can_finish_review(&review.preview));
+        // Nothing else lets an interruption take the tasks waited for.
+        let daemon = reviewed.daemon.as_ref().unwrap();
+        let mut stopped = daemon.clone();
+        stopped.sessions[0].disposition = impact::Disposition::Interrupted;
+        stopped.sessions[0].interrupted_subagents = vec!["toolu_1".into()];
+        assert!(!daemon.covers(&stopped));
+    }
+
     #[test]
     fn a_new_interruption_warning_renews_the_nonce_and_keeps_the_idle_approval() {
         let mut current = working_preview();
         let mut review = Review::new(impact::Policy::WhenIdle, current.clone(), Approval::Granted);
-        for queued_prompts in [false, true] {
+        for queued_prompts in [
+            impact::QueuedPrompts::Continues,
+            impact::QueuedPrompts::ContinuesWithQueue,
+            impact::QueuedPrompts::None,
+            impact::QueuedPrompts::Kept,
+            impact::QueuedPrompts::Withdrawable,
+        ] {
             let before = review.nonce.clone();
             current.daemon.as_mut().unwrap().sessions[0].reason =
                 impact::SessionCause::AgentRunUnconfirmed { queued_prompts };
@@ -942,7 +1369,7 @@ mod tests {
         let warned = review.nonce.clone();
         current.daemon.as_mut().unwrap().sessions[0].reason =
             impact::SessionCause::AgentRunUnconfirmed {
-                queued_prompts: false,
+                queued_prompts: impact::QueuedPrompts::None,
             };
         review.observe(current);
         assert_eq!(review.nonce, warned);
@@ -997,6 +1424,32 @@ mod tests {
             }],
         });
         preview
+    }
+
+    #[test]
+    fn an_expired_drain_names_the_turns_and_whether_it_held_work() {
+        let message = |held| drain_expired(&working_preview(), DRAIN_LIMIT, held).to_string();
+        let held = message(true);
+        assert!(
+            held.contains(
+                "Update not installed after waiting 2 hours; 1 turn still finishing: Working agent. Nothing was interrupted, and work held for the update is sent now."
+            ),
+            "{held}"
+        );
+        let unheld = message(false);
+        assert!(
+            unheld.contains("Nothing was interrupted. Update again to interrupt them"),
+            "a wait that held nothing does not claim to send held work: {unheld}"
+        );
+        let mut waits = working_preview();
+        waits.daemon.as_mut().unwrap().sessions[0].reason =
+            impact::SessionCause::BackgroundUnstoppable;
+        let unstoppable = drain_expired(&waits, DRAIN_LIMIT, false).to_string();
+        assert!(
+            unstoppable.contains("Update again once the background tasks it waited for finish")
+                && !unstoppable.contains("to interrupt them"),
+            "{unstoppable}"
+        );
     }
 
     #[test]
@@ -1118,7 +1571,8 @@ mod tests {
                 answered_in_app,
                 deadline: Instant::now() + Duration::from_secs(10),
             };
-            let outcome = drive_terminal_review_with(initial, false, false, &mut terminal);
+            let outcome =
+                drive_terminal_review_with(initial, false, impact::Policy::WhenIdle, &mut terminal);
             let worker_outcome = worker.join().unwrap();
             outcome.unwrap();
             worker_outcome.unwrap();
@@ -1257,7 +1711,8 @@ mod tests {
                 decisions: Vec::new(),
                 changed_owner,
             };
-            drive_terminal_review_with(job, false, false, &mut terminal).unwrap();
+            drive_terminal_review_with(job, false, impact::Policy::WhenIdle, &mut terminal)
+                .unwrap();
             let output = String::from_utf8(terminal.output).unwrap();
             assert_eq!(terminal.decisions, ["first", "renewed"], "{output}");
             assert_eq!(
@@ -1361,7 +1816,7 @@ mod tests {
             reads: 0,
             decisions: 0,
         };
-        drive_terminal_review_with(job, false, false, &mut terminal).unwrap();
+        drive_terminal_review_with(job, false, impact::Policy::WhenIdle, &mut terminal).unwrap();
         let output = String::from_utf8(terminal.output).unwrap();
         assert_eq!(terminal.reads, 2, "{output}");
         assert_eq!(output.matches("Update cagents ").count(), 1, "{output}");
@@ -1437,7 +1892,7 @@ mod tests {
             let mut current = previous.clone();
             current.daemon.as_mut().unwrap().sessions[0].reason =
                 impact::SessionCause::AgentRunUnconfirmed {
-                    queued_prompts: true,
+                    queued_prompts: impact::QueuedPrompts::Withdrawable,
                 };
             let mut first = true;
             wait_approved(&path, &mut job(&path), false, previous, |policy| {
@@ -1554,13 +2009,13 @@ mod tests {
         let mut before = working_preview();
         before.daemon.as_mut().unwrap().sessions[0].reason =
             impact::SessionCause::AgentRunUnconfirmed {
-                queued_prompts: false,
+                queued_prompts: impact::QueuedPrompts::None,
             };
         let mut after = super::super::review::interruption_review(&before);
         assert!(interruption_preserves_review(&before, &after));
         after.daemon.as_mut().unwrap().sessions[0].reason =
             impact::SessionCause::AgentRunUnconfirmed {
-                queued_prompts: true,
+                queued_prompts: impact::QueuedPrompts::Withdrawable,
             };
         assert!(!interruption_preserves_review(&before, &after));
     }
@@ -1693,7 +2148,7 @@ mod tests {
                 // the nonce on every poll and race the decision below.
                 let list = stop_list();
                 wait_stop(&path, &mut job, true, || {
-                    Ok((reviewed.clone(), list.clone()))
+                    Ok((reviewed.clone(), Some(list.clone())))
                 })
             });
             let current = published(directory.path(), None);
@@ -1712,20 +2167,173 @@ mod tests {
         }
     }
 
+    /// Several chats that each start their next turn the moment the last one
+    /// ends, staggered so one is always busy, unless the update holds new
+    /// turns in `runtime`. Each turn lasts `turn` observations.
+    struct BackToBack {
+        runtime: PathBuf,
+        turn: u32,
+        /// Each chat's id, observations left in its turn, and turns started.
+        chats: Vec<(crate::model::TerminalId, u32, u32)>,
+        /// Observations since the update first held new turns, and turns
+        /// started since.
+        after_confirmation: (u32, u32),
+    }
+
+    impl BackToBack {
+        fn new(runtime: &Path, turn: u32) -> Self {
+            Self {
+                runtime: runtime.to_owned(),
+                turn,
+                chats: (0..3)
+                    .map(|i| (crate::model::TerminalId::new(), i * turn / 3, 1))
+                    .collect(),
+                after_confirmation: (0, 0),
+            }
+        }
+
+        fn observe(&mut self, policy: impact::Policy) -> impact::Preview {
+            let held = crate::instance::update_drains_in(&self.runtime).unwrap();
+            let confirmed = held || self.after_confirmation.0 > 0;
+            if confirmed {
+                self.after_confirmation.0 += 1;
+            }
+            let mut daemon = impact::tests::waiting();
+            daemon.policy = policy;
+            let template = daemon.sessions.pop().unwrap();
+            for (id, left, started) in &mut self.chats {
+                if *left > 0 {
+                    *left -= 1;
+                } else if !held {
+                    *left = self.turn;
+                    *started += 1;
+                    if confirmed {
+                        self.after_confirmation.1 += 1;
+                    }
+                }
+                let mut session = template.clone();
+                session.id = *id;
+                session.identity = id.to_string();
+                session.disposition = match (*left > 0, policy) {
+                    (false, _) => impact::Disposition::Resumes,
+                    (true, impact::Policy::WhenIdle) => impact::Disposition::WaitsForIdle,
+                    (true, impact::Policy::Interrupt) => impact::Disposition::Interrupted,
+                };
+                daemon.sessions.push(session);
+            }
+            let mut preview = preview(false);
+            preview.replaces_daemon = true;
+            preview.daemon = Some(daemon);
+            preview
+        }
+    }
+
+    /// Runs `chats` through a review opened under `policy` that the person
+    /// confirms at once, holding new turns as the worker does.
+    fn confirm_back_to_back(
+        policy: impact::Policy,
+        mut chats: BackToBack,
+    ) -> (impact::Preview, Drain, BackToBack) {
+        let directory = tempfile::tempdir().unwrap();
+        let state = directory.path().to_owned();
+        let runtime = chats.runtime.clone();
+        let worker = thread::spawn(move || {
+            let mut job = job(&state);
+            let waited = wait_for(
+                &state,
+                &mut job,
+                false,
+                Opening::Review(policy),
+                Duration::from_secs(30),
+                Duration::from_secs(30),
+                || crate::instance::UpdateDrain::acquire_in(&runtime).ok(),
+                |policy| Ok(chats.observe(policy)),
+            );
+            let (preview, drain) = waited.unwrap();
+            (preview, drain, chats)
+        });
+        // Turns starting before the confirmation renew a review that waits
+        // for them; confirm whichever is current.
+        let deadline = Instant::now() + Duration::from_secs(5);
+        loop {
+            let review = published(directory.path(), None);
+            let nonce = review.confirmation.unwrap().nonce;
+            if decide_at(directory.path(), &review.id, &nonce, Choice::Confirm).is_ok() {
+                break;
+            }
+            assert!(Instant::now() < deadline, "no review could be confirmed");
+        }
+        worker.join().unwrap()
+    }
+
+    /// Chats that keep starting turns back to back would hold a wait for
+    /// all of them to be idle at once forever. A confirmed update holds
+    /// their new turns, so it is ready once the turns under way end, within
+    /// one turn's length, and the held turns start once it lets them.
+    #[test]
+    fn a_confirmed_wait_holds_new_turns_and_ends_within_one_turn() {
+        let runtime = tempfile::tempdir().unwrap();
+        let turn = 12;
+        let (preview, drain, mut chats) = confirm_back_to_back(
+            impact::Policy::WhenIdle,
+            BackToBack::new(runtime.path(), turn),
+        );
+        assert!(drain.holds());
+        assert!(preview.daemon.as_ref().unwrap().ready());
+        let (observed, started) = chats.after_confirmation;
+        assert!(
+            observed <= turn + 1,
+            "{observed} observations after confirming"
+        );
+        assert_eq!(
+            started, 0,
+            "no new turn starts once the update is confirmed"
+        );
+        let before: Vec<_> = chats.chats.iter().map(|(_, _, started)| *started).collect();
+        drop(drain);
+        chats.observe(impact::Policy::WhenIdle);
+        let after: Vec<_> = chats.chats.iter().map(|(_, _, started)| *started).collect();
+        assert_eq!(
+            after,
+            before.iter().map(|started| started + 1).collect::<Vec<_>>(),
+            "each held turn starts once, when the hold ends"
+        );
+    }
+
+    /// By default the update interrupts the turns under way, to resume
+    /// after it, so a confirmed update goes on at its next look.
+    #[test]
+    fn a_confirmed_update_interrupts_turns_by_default() {
+        assert_eq!(DEFAULT_POLICY, impact::Policy::Interrupt);
+        let runtime = tempfile::tempdir().unwrap();
+        let (preview, drain, chats) =
+            confirm_back_to_back(DEFAULT_POLICY, BackToBack::new(runtime.path(), 12));
+        assert!(drain.holds());
+        let daemon = preview.daemon.unwrap();
+        assert_eq!(daemon.policy, impact::Policy::Interrupt);
+        assert!(
+            daemon
+                .sessions
+                .iter()
+                .any(|session| session.disposition == impact::Disposition::Interrupted)
+        );
+        assert!(
+            chats.after_confirmation.0 <= 1,
+            "{:?}",
+            chats.after_confirmation
+        );
+        assert_eq!(chats.after_confirmation.1, 0);
+    }
+
     /// A review left blocked until it expires was refused by the same
     /// reasons, and says that it expired.
     #[test]
     fn a_blocked_review_that_expires_records_its_reasons() {
         let directory = tempfile::tempdir().unwrap();
         let mut job = job(directory.path());
-        let result = wait_for(
-            directory.path(),
-            &mut job,
-            false,
-            None,
-            Duration::ZERO,
-            |_| Ok(impact::tests::blocked_preview()),
-        );
+        let result = wait_within(directory.path(), &mut job, Duration::ZERO, |_| {
+            Ok(impact::tests::blocked_preview())
+        });
         let Err(UpdateError::Refused(refusal)) = result else {
             panic!("a blocked review expired as something other than a refusal: {result:?}");
         };
@@ -1735,14 +2343,9 @@ mod tests {
                 .message()
                 .starts_with("Update not installed: the review expired while ")
         );
-        let unblocked = wait_for(
-            directory.path(),
-            &mut job,
-            false,
-            None,
-            Duration::ZERO,
-            |_| Ok(preview(false)),
-        );
+        let unblocked = wait_within(directory.path(), &mut job, Duration::ZERO, |_| {
+            Ok(preview(false))
+        });
         assert!(
             matches!(unblocked, Err(UpdateError::Invalid(message)) if message.contains("expired"))
         );
@@ -1951,6 +2554,7 @@ mod tests {
                 running: "shell running `cargo test` (since 13:40)".into(),
                 recovery: "screen and directory kept; press Restart in the pane".into(),
             }],
+            interrupted_turns: Vec::new(),
         }
     }
 
@@ -1990,7 +2594,7 @@ mod tests {
             let mut job = job(&path);
             wait_stop(&path, &mut job, true, || {
                 worker_observations.fetch_add(1, Ordering::Release);
-                Ok((preview(false), list.clone()))
+                Ok((preview(false), Some(list.clone())))
             })
         });
         let current = published(directory.path(), None);
@@ -2033,7 +2637,9 @@ mod tests {
         let expected = list.clone();
         let worker = thread::spawn(move || {
             let mut job = job(&path);
-            let result = wait_stop(&path, &mut job, true, || Ok((preview(false), list.clone())));
+            let result = wait_stop(&path, &mut job, true, || {
+                Ok((preview(false), Some(list.clone())))
+            });
             assert!(
                 job.confirmation
                     .as_ref()
@@ -2060,7 +2666,7 @@ mod tests {
         )
         .unwrap();
         let (confirmed, returned) = worker.join().unwrap().unwrap();
-        assert_eq!(returned, expected);
+        assert_eq!(returned, Some(expected));
         assert_eq!(confirmed, preview(false));
     }
 
@@ -2082,7 +2688,7 @@ mod tests {
                     current.items[0].running = "shell running `cargo publish` (since 13:41)".into();
                     current.items[0].identity = "a replacement foreground owner".into();
                 }
-                Ok((preview(false), current))
+                Ok((preview(false), Some(current)))
             })
         });
         let first = published(directory.path(), None);
@@ -2123,6 +2729,7 @@ mod tests {
         )
         .unwrap();
         let (_, returned) = worker.join().unwrap().unwrap();
+        let returned = returned.unwrap();
         assert_eq!(returned.digest(), current_digest);
         assert_eq!(returned.items[0].identity, "a replacement foreground owner");
     }
@@ -2134,7 +2741,10 @@ mod tests {
             let mut job = job(&path);
             initialize(&path, &job.id).unwrap();
             let list = stop_list();
-            wait_stop(&path, &mut job, true, || Ok((preview(false), list.clone()))).unwrap();
+            wait_stop(&path, &mut job, true, || {
+                Ok((preview(false), Some(list.clone())))
+            })
+            .unwrap();
             job
         });
         let current = published(directory.path(), None);
@@ -2171,7 +2781,7 @@ mod tests {
             wait_stop(&path, &mut job, true, || {
                 if first {
                     first = false;
-                    Ok((preview(false), list.clone()))
+                    Ok((preview(false), Some(list.clone())))
                 } else {
                     observing.send(()).unwrap();
                     resume.recv().unwrap();
@@ -2179,7 +2789,7 @@ mod tests {
                     changed.items[0]
                         .identity
                         .push_str(" changed foreground owner");
-                    Ok((preview(true), changed))
+                    Ok((preview(true), Some(changed)))
                 }
             })
         });
@@ -2295,6 +2905,141 @@ mod tests {
                 other => panic!("terminal {terminal}: {other:?}"),
             }
         }
+    }
+
+    #[test]
+    fn acknowledged_cancel_wins_over_a_final_window_checkpoint_refusal() {
+        for cancel_during_check in [true, false] {
+            let directory = tempfile::tempdir().unwrap();
+            let state = directory.path();
+            let mut job = job(state);
+            let id = job.id.clone();
+            job.phase = UpdatePhase::ClosingWindows;
+            initialize(state, &id).unwrap();
+            write_job(state, &job).unwrap();
+
+            let result = check_before_window_preparation(state, &mut job, || {
+                if cancel_during_check {
+                    assert!(cancel_at(state, &id).unwrap());
+                }
+                Err(invalid("retained checkpoint"))
+            });
+            if cancel_during_check {
+                assert!(matches!(result, Err(UpdateError::Cancelled)));
+            } else {
+                assert_eq!(result.unwrap_err().to_string(), "retained checkpoint");
+                assert!(!cancel_at(state, &id).unwrap());
+            }
+        }
+    }
+
+    #[test]
+    fn window_review_refuses_a_retained_checkpoint_before_it_can_prepare_windows() {
+        const PRIVATE: &str = "CAGENTS_TEST_WINDOW_CHECKPOINT_REVIEW";
+        let Some(root) = std::env::var_os(PRIVATE) else {
+            let root = tempfile::tempdir().unwrap();
+            let output = Command::new(std::env::current_exe().unwrap())
+                .args(["--exact", thread::current().name().unwrap(), "--nocapture"])
+                .env(PRIVATE, root.path())
+                .env("HOME", root.path())
+                .env("XDG_DATA_HOME", root.path().join("data"))
+                .env("XDG_STATE_HOME", root.path().join("state"))
+                .env("XDG_CONFIG_HOME", root.path().join("config"))
+                .env("XDG_CACHE_HOME", root.path().join("cache"))
+                .output()
+                .unwrap();
+            assert!(
+                output.status.success(),
+                "{}{}",
+                String::from_utf8_lossy(&output.stdout),
+                String::from_utf8_lossy(&output.stderr),
+            );
+            return;
+        };
+        let state = PathBuf::from(root);
+        let mut ready = working_preview();
+        ready.replaces_daemon = true;
+        let daemon = ready.daemon.as_mut().unwrap();
+        daemon.sessions.clear();
+        daemon.capability.live_terminals = 0;
+        assert!(daemon.ready());
+        let mut checkpoint = crate::upgrade::handoff::Checkpoint::new(
+            daemon.capability.proof.clone(),
+            vec![],
+            vec![],
+            vec![],
+        );
+        checkpoint.phase = crate::upgrade::handoff::Phase::Ready;
+        let store = crate::upgrade::handoff::Store::discover().unwrap();
+        store.save(&checkpoint).unwrap();
+        let before = fs::read(&store.path).unwrap();
+        let worker = thread::spawn({
+            let state = state.clone();
+            let ready = ready.clone();
+            move || {
+                let mut job = job(&state);
+                wait_within(&state, &mut job, Duration::from_secs(5), |_| {
+                    Ok(ready.clone())
+                })
+            }
+        });
+        while !worker.is_finished() {
+            if let Ok(bytes) = fs::read(state.join("status.json")) {
+                let published: UpdateJob = serde_json::from_slice(&bytes).unwrap();
+                let review = published.confirmation.unwrap();
+                assert!(review.terminal_command.is_none());
+                decide_at(&state, &published.id, &review.nonce, Choice::Confirm).unwrap();
+                break;
+            }
+            thread::sleep(Duration::from_millis(10));
+        }
+        let error = worker
+            .join()
+            .unwrap()
+            .expect_err("the window review admitted an update with an earlier checkpoint");
+        assert!(error.to_string().contains("checkpoint"), "{error}");
+        assert_eq!(fs::read(&store.path).unwrap(), before);
+
+        // A checkpoint found while refreshing the preview must not override
+        // a cancellation already acknowledged for that review.
+        let held = state.join("held-checkpoint");
+        fs::rename(&store.path, &held).unwrap();
+        let next_state = state.join("next");
+        fs::create_dir(&next_state).unwrap();
+        let (observing, entered) = std::sync::mpsc::sync_channel(0);
+        let (release, resume) = std::sync::mpsc::sync_channel(0);
+        let worker = thread::spawn({
+            let state = next_state.clone();
+            move || {
+                let mut job = job(&state);
+                let mut first = true;
+                wait(&state, &mut job, false, |_| {
+                    if first {
+                        first = false;
+                    } else {
+                        observing.send(()).unwrap();
+                        resume.recv().unwrap();
+                    }
+                    Ok(ready.clone())
+                })
+            }
+        });
+        let current = published(&next_state, None);
+        entered.recv_timeout(Duration::from_secs(5)).unwrap();
+        fs::rename(&held, &store.path).unwrap();
+        decide_at(
+            &next_state,
+            &current.id,
+            &current.confirmation.as_ref().unwrap().nonce,
+            Choice::Cancel,
+        )
+        .unwrap();
+        release.send(()).unwrap();
+        assert!(matches!(
+            worker.join().unwrap(),
+            Err(UpdateError::Cancelled)
+        ));
+        assert_eq!(fs::read(&store.path).unwrap(), before);
     }
 
     /// Choosing interruption on a review that needs the service stopped

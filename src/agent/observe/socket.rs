@@ -115,7 +115,7 @@ pub fn connect(path: &Path, device: u64, inode: u64) -> Result<UnixStream, JoinE
     Ok(stream)
 }
 
-pub(crate) fn verify_account(result: &Value, expected_home: &Path) -> Result<(), String> {
+pub fn verify_account(result: &Value, expected_home: &Path) -> Result<(), String> {
     if !result["userAgent"].is_string() {
         return Err("Unsupported Codex initialize response".into());
     }

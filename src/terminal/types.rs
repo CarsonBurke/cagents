@@ -4,12 +4,7 @@ use thiserror::Error;
 const DEFAULT_COMMAND_CAPACITY: usize = 256;
 const DEFAULT_PTY_CAPACITY: usize = 64;
 const DEFAULT_TRANSCRIPT_CAPACITY: usize = 64;
-/// Raw PTY bytes retained per terminal transcript. Transcripts are
-/// write-only failure diagnostics, and full-screen apps repaint constantly,
-/// so an unbounded log turns one animated pane into endless disk writes.
-const DEFAULT_TRANSCRIPT_MAX_BYTES: u64 = 1 << 20;
-
-use super::theme::TerminalTheme;
+use super::{DEFAULT_TRANSCRIPT_MAX_BYTES, theme::TerminalTheme};
 
 #[derive(Clone, Debug)]
 pub struct TerminalConfig {
@@ -24,8 +19,8 @@ pub struct TerminalConfig {
     pub command_capacity: usize,
     pub pty_capacity: usize,
     pub transcript_capacity: usize,
-    /// Cap on appended transcript bytes per terminal, including bytes already
-    /// present when the terminal starts. New output past the cap is dropped.
+    /// Cap on PTY bytes per transcript, including output already on disk.
+    /// When output crosses the cap, the writer appends a truncation marker.
     pub transcript_max_bytes: u64,
     /// Exact native execution environment for a host-owned CLI replacement.
     /// Never serialized with the terminal's durable launch recipe.
@@ -116,6 +111,10 @@ pub enum TerminalEvent {
         signal: Option<String>,
         intentional: bool,
     },
+    /// Worker cleanup finished after the exact holder and root exited
+    /// without a reported wait status. The wire carries the existing notice.
+    #[cfg(feature = "host")]
+    CompletedWithoutStatus,
     ConversationTitleChanged(String),
     WorkingDirectoryChanged(std::path::PathBuf),
     ClipboardText {
@@ -233,22 +232,6 @@ pub struct TerminalSize {
     pub rows: u16,
     pub cell_width_px: u32,
     pub cell_height_px: u32,
-}
-
-#[derive(Debug, Error)]
-pub enum TerminalStartError {
-    #[error("terminal worker failed to start: {0}")]
-    Worker(String),
-    #[error("terminal worker exited before startup completed")]
-    WorkerExited,
-    /// The original worker and already-read output remain owned. This is not
-    /// a successful startup, and callers must retain the handle for recovery.
-    #[cfg(feature = "host")]
-    #[error("terminal startup retained original custody: {message}")]
-    CustodyRetained {
-        handle: super::TerminalHandle,
-        message: String,
-    },
 }
 
 #[derive(Clone, Copy, Debug, Error, PartialEq, Eq)]

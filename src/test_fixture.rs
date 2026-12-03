@@ -1,6 +1,8 @@
 //! Private test directories whose ancestors cannot discover a developer's Git
 //! checkout or provider configuration. This module never changes the process
 //! environment or repairs an unsafe temporary directory.
+pub(crate) mod isolated_case;
+
 use std::{
     ffi::{CStr, OsStr},
     fs, io,
@@ -11,7 +13,7 @@ use std::{
     path::{Component, Path, PathBuf},
 };
 
-pub(crate) fn tempdir() -> io::Result<tempfile::TempDir> {
+pub fn tempdir() -> io::Result<tempfile::TempDir> {
     tempdir_with_prefix("cagents-test-")
 }
 
@@ -21,7 +23,7 @@ pub(crate) fn tempdir_with_prefix(prefix: &str) -> io::Result<tempfile::TempDir>
 
 /// Explicit roots use the same protections as TMPDIR. In particular, changing
 /// HOME does not make the account's real home an acceptable fixture location.
-pub(crate) fn try_tempdir_in(root: &Path, prefix: &str) -> io::Result<tempfile::TempDir> {
+pub fn try_tempdir_in(root: &Path, prefix: &str) -> io::Result<tempfile::TempDir> {
     create_in(root, prefix, &protected_roots()?)
 }
 

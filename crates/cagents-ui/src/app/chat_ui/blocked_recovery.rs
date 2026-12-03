@@ -97,6 +97,8 @@ impl Reopen {
             | chat::Recovery::Unresponsive
             | chat::Recovery::Unreached
             | chat::Recovery::NotAdmitted
+            | chat::Recovery::AccountSwitchSourceClosed
+            | chat::Recovery::TerminalHandoffSourceClosed
             | chat::Recovery::Capacity
             | chat::Recovery::Fresh => None,
         }
@@ -247,6 +249,23 @@ impl Cagents {
                     matches!(&state.kind, CardKind::Chat(current) if *current == blocked.source)
                 })
         })
+    }
+
+    /// The title and sentence of a pane the daemon refused only because it
+    /// is still reopening conversations after an update: a wait under way,
+    /// which ends by itself, rather than a failure (#3478).
+    pub(in crate::app) fn update_restore_wait(
+        &self,
+        card: CardId,
+    ) -> Option<(&'static str, &'static str)> {
+        (self.chat_ui.update_recovery.wait == UpdateWait::Restoring
+            && self
+                .blocked_failure(card)
+                .is_some_and(|blocked| blocked.reopen == Reopen::UpdateRecovery))
+        .then_some((
+            super::update_recovery::RESTORING_TITLE,
+            "This conversation reopens here when that finishes.",
+        ))
     }
 
     pub(in crate::app) fn blocked_failure_source(&self, card: CardId) -> Option<&chat::Session> {
@@ -605,8 +624,8 @@ impl Cagents {
         if let Some(CardRuntime::Chat(runtime)) = self.cards.get_mut(&card) {
             if !runtime.start_blocked.is_some_and(Reopen::reopens)
                 || !runtime.commands.is_idle()
-                || runtime.attachment_chooser_pending.is_some()
-                || runtime.pastes_pending > 0
+                || runtime.choosing_attachments()
+                || runtime.attachment_inserts.count() > 0
             {
                 return Task::none();
             }
@@ -632,8 +651,8 @@ impl Cagents {
         // until a pending send, paste or attachment settles.
         if let Some(CardRuntime::Chat(runtime)) = self.cards.get(&card)
             && (!runtime.commands.is_idle()
-                || runtime.attachment_chooser_pending.is_some()
-                || runtime.pastes_pending > 0)
+                || runtime.choosing_attachments()
+                || runtime.attachment_inserts.count() > 0)
         {
             return Task::none();
         }

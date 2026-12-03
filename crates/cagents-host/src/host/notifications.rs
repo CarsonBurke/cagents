@@ -4,6 +4,7 @@
 //! where the daemon has no app bundle to post from, through `osascript`.
 mod batching;
 mod journal;
+pub(super) mod mobile_relay;
 pub(super) mod orphaned;
 #[cfg(target_os = "macos")]
 mod osascript;
@@ -13,20 +14,23 @@ mod review_monitor;
 mod withdrawals;
 use journal::Journal;
 #[cfg(target_os = "macos")]
-use osascript::{Activation, PortalOwner, connect, remove, send, send_test};
+use osascript::{
+    Activation, PortalOwner, Poster as DesktopBackend, connect, remove, send, send_test,
+};
 #[cfg(target_os = "linux")]
-use portal::{Activation, PortalOwner, connect, remove, send, send_test};
+use portal::{Activation, Portal as DesktopBackend, PortalOwner, connect, remove, send, send_test};
 use review_monitor::ReviewMonitor;
 use withdrawals::Withdrawals;
 
 use std::{
     collections::{BTreeMap, BTreeSet, VecDeque},
+    path::PathBuf,
     sync::{Arc, Mutex, Weak},
     thread::{self, JoinHandle},
     time::{Duration, Instant},
 };
 
-use tokio::sync::{OwnedSemaphorePermit, Semaphore, mpsc};
+use tokio::sync::{OwnedSemaphorePermit, Semaphore, TryAcquireError, mpsc};
 use uuid::Uuid;
 
 use super::state::{ClientId, HostLock, SharedHost};
@@ -158,7 +162,7 @@ struct Pending {
     // through a journal outage even after the process that sent one has ended.
     cleared_waiting: BTreeSet<WaitingClear>,
     acknowledged: BTreeSet<Uuid>,
-    predecessor_reads: BTreeMap<Uuid, TerminalId>,
+    predecessor_reads: BTreeMap<TerminalId, i64>,
     review_updates: VecDeque<QueuedReviewUpdate>,
     started_turns: BTreeSet<TerminalId>,
     retained_turns: VecDeque<RetainedTurn>,
@@ -329,12 +333,12 @@ impl Pending {
         self.cleared_waiting.insert(clear);
     }
 
-    fn read_predecessors(&mut self, reads: BTreeMap<Uuid, TerminalId>) {
-        for (id, session) in reads {
-            if self.predecessor_reads.len() >= MAX_PENDING {
-                break;
-            }
-            self.predecessor_reads.insert(id, session);
+    fn read_predecessors(&mut self, reads: impl IntoIterator<Item = (TerminalId, i64)>) {
+        for (session, through) in reads {
+            self.predecessor_reads
+                .entry(session)
+                .and_modify(|current| *current = (*current).max(through))
+                .or_insert(through);
         }
     }
 
@@ -441,12 +445,15 @@ impl Handle {
         if pending.stopped || self.0.wake.is_closed() {
             return Err("Review reconciliation is unavailable".into());
         }
-        let slot = self
-            .0
-            .review_slots
-            .clone()
-            .try_acquire_owned()
-            .map_err(|_| "Review reconciliation is busy".to_owned())?;
+        let slot =
+            self.0
+                .review_slots
+                .clone()
+                .try_acquire_owned()
+                .map_err(|error| match error {
+                    TryAcquireError::Closed => "Review reconciliation is unavailable".to_owned(),
+                    TryAcquireError::NoPermits => "Review reconciliation is busy".to_owned(),
+                })?;
         pending.review_updates.push_back(QueuedReviewUpdate {
             update,
             received_at: review_clock(),
@@ -653,33 +660,57 @@ impl Handle {
         });
     }
 
-    pub(super) fn terminal_waits(&self, boot: &BootId) -> Vec<(TerminalId, AgentProcessIdentity)> {
+    pub(super) fn terminal_waits(
+        &self,
+        boot: &BootId,
+        sessions: &[TerminalId],
+    ) -> Result<BTreeMap<TerminalId, AgentProcessIdentity>, String> {
         let boot_prefix = format!("{TERMINAL_WAIT_PREFIX}{boot}:");
-        self.0
-            .snapshot
-            .lock()
-            .unwrap_or_else(|p| p.into_inner())
-            .notices
-            .iter()
-            .filter_map(|notice| {
-                if notice.acknowledged || notice.event.evidence.kind != Kind::Waiting {
-                    return None;
-                }
-                let Target::Session(session) = notice.event.target else {
-                    return None;
-                };
-                let key = notice.event.evidence.key.strip_prefix(&boot_prefix)?;
-                let (pid, key) = key.split_once(':')?;
-                let (start, _) = key.split_once(':')?;
-                Some((
-                    session,
-                    AgentProcessIdentity {
-                        pid: pid.parse().ok()?,
-                        start: start.parse().ok()?,
-                    },
-                ))
+        let process = |event: &Event| {
+            if event.evidence.kind != Kind::Waiting {
+                return None;
+            }
+            let key = event.evidence.key.strip_prefix(&boot_prefix)?;
+            let (pid, key) = key.split_once(':')?;
+            let (start, _) = key.split_once(':')?;
+            Some(AgentProcessIdentity {
+                pid: pid.parse().ok()?,
+                start: start.parse().ok()?,
             })
-            .collect()
+        };
+        let mut waits = BTreeMap::new();
+        let missing = {
+            let snapshot = self.0.snapshot.lock().unwrap_or_else(|p| p.into_inner());
+            let mut visible = BTreeSet::new();
+            for notice in &snapshot.notices {
+                if let Target::Session(session) = notice.event.target {
+                    visible.insert(session);
+                    if !notice.acknowledged
+                        && let Some(process) = process(&notice.event)
+                    {
+                        waits.insert(session, process);
+                    }
+                }
+            }
+            if snapshot.notices.len() < journal::MAX_SESSIONS as usize {
+                return Ok(waits);
+            }
+            sessions
+                .iter()
+                .copied()
+                .filter(|id| !visible.contains(id))
+                .collect::<Vec<_>>()
+        };
+        if !missing.is_empty()
+            && let Some(path) = journal_path()
+        {
+            Journal::open_reader(&path)?.visit_unread_sessions(&missing, |session, event| {
+                if let Some(process) = process(&event) {
+                    waits.insert(session, process);
+                }
+            })?;
+        }
+        Ok(waits)
     }
 
     pub fn retire(&self, session: TerminalId) {
@@ -763,9 +794,9 @@ impl Handle {
     }
 }
 
-/// Capture the exact committed predecessor notices at authenticated read
-/// acceptance. The broker remains the only writer, and a replacement committed
-/// before it handles this batch must remain unread.
+/// Capture the exact predecessor set and committed notice boundary at
+/// authenticated read acceptance. The broker can page through that set while
+/// leaving any newer replacement unread.
 pub(super) fn acknowledge_predecessors(host: &SharedHost, session: TerminalId) {
     let (notifications, registry) = {
         let state = host.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
@@ -785,13 +816,16 @@ pub(super) fn acknowledge_predecessors(host: &SharedHost, session: TerminalId) {
         .notice_predecessors(session);
     let reads = predecessors.and_then(|predecessors| {
         if predecessors.is_empty() {
-            return Ok(BTreeMap::new());
+            return Ok(None);
         }
-        Journal::open_reader(&path)?.unread_session_ids(&predecessors)
+        let through = Journal::open_reader(&path)?
+            .latest_ordinal()
+            .map_err(|error| error.to_string())?;
+        Ok(Some((predecessors, through)))
     });
     match reads {
-        Ok(reads) if !reads.is_empty() => notifications.change(|pending| {
-            pending.read_predecessors(reads);
+        Ok(Some((predecessors, through))) => notifications.change(|pending| {
+            pending.read_predecessors(predecessors.into_iter().map(|session| (session, through)));
         }),
         Ok(_) => {}
         Err(error) => {
@@ -802,29 +836,41 @@ pub(super) fn acknowledge_predecessors(host: &SharedHost, session: TerminalId) {
 
 fn apply_predecessor_reads(
     journal: &mut Journal,
-    reads: &mut BTreeMap<Uuid, TerminalId>,
+    reads: &mut BTreeMap<TerminalId, i64>,
     delivery: &mut BTreeMap<Target, Notice>,
     mut cleared: impl FnMut(Uuid, TerminalId),
 ) -> Result<(), String> {
+    let mut pending = std::mem::take(reads).into_iter();
+    let mut first_error = None;
+    loop {
+        let page: BTreeMap<_, _> = pending.by_ref().take(journal::QUERY_BATCH).collect();
+        if page.is_empty() {
+            return first_error.map_or(Ok(()), Err);
+        }
+        if let Err(error) = apply_predecessor_read_page(journal, &page, delivery, &mut cleared) {
+            // A failed page must not prevent other exact notices from being
+            // acknowledged or suppressed before desktop delivery resumes.
+            reads.extend(page);
+            first_error.get_or_insert(error);
+        }
+    }
+}
+
+fn apply_predecessor_read_page(
+    journal: &mut Journal,
+    page: &BTreeMap<TerminalId, i64>,
+    delivery: &mut BTreeMap<Target, Notice>,
+    mut cleared: impl FnMut(Uuid, TerminalId),
+) -> Result<(), String> {
+    let exact = journal.unread_predecessor_ids(page)?;
     // The person already read these exact notices. A failed disk write
     // must not allow a waiting desktop delivery to announce them again.
-    delivery.retain(|_, notice| !reads.contains_key(&notice.id));
-    let mut failure = None;
-    reads.retain(
-        |&id, &mut session| match journal.acknowledge_with_withdrawal(id) {
-            Ok(acknowledged) => {
-                if acknowledged.is_some() {
-                    cleared(id, session);
-                }
-                false
-            }
-            Err(error) => {
-                failure = Some(error);
-                true
-            }
-        },
-    );
-    failure.map_or(Ok(()), Err)
+    delivery.retain(|_, notice| !exact.contains_key(&notice.id));
+    journal.acknowledge_predecessor_ids(&exact)?;
+    for (id, session) in exact {
+        cleared(id, session);
+    }
+    Ok(())
 }
 
 pub(super) fn predecessor_sessions(
@@ -838,6 +884,7 @@ pub(super) fn predecessor_sessions(
 
 pub(super) struct Broker {
     handle: Handle,
+    mobile_relay: Option<mobile_relay::Worker>,
     thread: Option<JoinHandle<()>>,
 }
 
@@ -857,6 +904,8 @@ impl Broker {
         }));
         let shared = Arc::downgrade(&handle.0);
         let host = Arc::downgrade(host);
+        let path = journal_path();
+        let broker_path = path.clone();
         let thread = thread::Builder::new()
             .name("cagentsd-notifications".into())
             .spawn(move || {
@@ -865,18 +914,38 @@ impl Broker {
                         .enable_all()
                         .build()
                         .map_err(|error| error.to_string())?;
-                    runtime.block_on(run(shared.clone(), host.clone(), receiver, application));
+                    runtime.block_on(run(
+                        shared.clone(),
+                        host.clone(),
+                        receiver,
+                        application,
+                        broker_path,
+                        preferences,
+                        connect,
+                    ));
                     Ok(())
                 });
             })?;
+        let mobile_relay = match (crate::mobile::notify::settings_path(), path) {
+            (Some(settings), Some(journal)) => crate::mobile::pairing::AuthorizedKeys::of_user()
+                .and_then(|keys| mobile_relay::Worker::start(settings, journal, keys))
+                .map_err(|_| tracing::warn!("Mobile notification worker unavailable"))
+                .ok(),
+            _ => None,
+        };
         Ok(Self {
             handle,
+            mobile_relay,
             thread: Some(thread),
         })
     }
 
     pub fn handle(&self) -> Handle {
         self.handle.clone()
+    }
+
+    pub(super) fn mobile_relay(&self) -> Option<mobile_relay::Handle> {
+        self.mobile_relay.as_ref().map(mobile_relay::Worker::handle)
     }
 }
 
@@ -1087,15 +1156,10 @@ fn restore(
     snapshot: &mut Snapshot,
     withdrawals: &mut Withdrawals,
 ) -> Result<(), String> {
-    if !policy.message_previews {
-        match journal.clear_content() {
-            Ok(notices) => {
-                for (id, target) in notices {
-                    withdraw_target(withdrawals, id, &target);
-                }
-            }
-            Err(error) => snapshot.diagnostic = Some(error),
-        }
+    if !policy.message_previews
+        && let Err(error) = journal.clear_content()
+    {
+        snapshot.diagnostic = Some(error);
     }
     match journal.list() {
         Ok(notices) => snapshot.notices = notices,
@@ -1800,7 +1864,7 @@ impl JournalTestBridge {
             .any(|clear| clear.target == Target::Session(session) && clear.source_prefix.is_none())
     }
     pub(in crate::host) fn new(path: &std::path::Path) -> Result<(Handle, Self), String> {
-        let journal = Journal::open(path)?;
+        let journal = Journal::open(path).map_err(|error| error.to_string())?;
         let (wake, receiver) = mpsc::channel(1);
         let handle = Handle(Arc::new(Shared {
             pending: Mutex::default(),
@@ -1915,7 +1979,7 @@ impl JournalTestBridge {
     }
 }
 
-fn journal_path() -> Option<std::path::PathBuf> {
+fn journal_path() -> Option<PathBuf> {
     crate::instance::project_dirs().map(|dirs| dirs.data_dir().join("agent-attention.sqlite3"))
 }
 
@@ -1924,13 +1988,20 @@ async fn run(
     host: Weak<HostLock>,
     mut receiver: mpsc::Receiver<()>,
     application: crate::notifications::Application,
+    path: Option<PathBuf>,
+    load_settings: impl FnOnce() -> Result<Preferences, String>,
+    connect: impl AsyncFn(
+        Weak<Shared>,
+        crate::notifications::Application,
+        &mut Activation,
+    ) -> Result<DesktopBackend, String>,
 ) {
-    let mut store = journal::Reopening::open(journal_path(), Instant::now());
+    let mut store = journal::Reopening::open(path, Instant::now());
     // Work held while the journal is unavailable, applied before the next batch.
     let mut deferred = Pending::default();
     let mut predecessor_retry = None;
     let mut review_retry = None;
-    let settings = preferences();
+    let settings = load_settings();
     let settings_error = settings.as_ref().err().cloned();
     let mut policy = settings.unwrap_or_else(|_| Preferences {
         enabled: false,
@@ -1959,6 +2030,7 @@ async fn run(
         ..Default::default()
     };
     let mut review_monitor = ReviewMonitor::default();
+    let retrying = store.retry_at().is_some();
     match store.journal() {
         Ok(journal) => {
             if let Err(error) = restore(journal, &policy, &mut snapshot, &mut withdrawals) {
@@ -1981,12 +2053,22 @@ async fn run(
                 &mut withdrawals,
             );
         }
-        Err(error) => snapshot.diagnostic = Some(error.clone()),
+        Err(error) => {
+            if !retrying && let Some(shared) = shared.upgrade() {
+                shared.review_slots.close();
+            }
+            snapshot.diagnostic = Some(error.to_owned());
+        }
     }
     publish(&shared, &host, snapshot.clone());
     'broker: while wait_for_work(
         &mut receiver,
         store.retry_at().or_else(|| {
+            if !store.is_open() {
+                // Delivery and journal maintenance deadlines cannot advance
+                // while the journal is permanently unavailable.
+                return None;
+            }
             if proxy.is_none() {
                 if !withdrawals.is_empty() {
                     Some(next_attempt)
@@ -2082,13 +2164,26 @@ async fn run(
                 &mut automation_retry,
             );
         }
+        let retrying = store.retry_at().is_some();
         let journal = match store.journal() {
             Ok(journal) => journal,
             Err(error) => {
                 predecessor_retry = None;
-                let error = error.clone();
+                let error = error.to_owned();
+                if !retrying && let Some(shared) = shared.upgrade() {
+                    shared.review_slots.close();
+                }
+                if snapshot.diagnostic.as_deref() != Some(error.as_str()) {
+                    snapshot.diagnostic = Some(error.clone());
+                    publish(&shared, &host, snapshot.clone());
+                }
                 for (_, receipt) in pending.committed_events.drain(..) {
                     receipt.finish(Err(error.clone()));
+                }
+                if !retrying {
+                    for turn in pending.retained_turns.drain(..) {
+                        turn.receipt.finish(Err(error.clone()));
+                    }
                 }
                 // Without a journal there is no backlog to deliver, but the
                 // portal may be fine, so a test is still answered by the portal
@@ -2110,7 +2205,9 @@ async fn run(
                         answer_tests(&pending.tests, &outcome);
                     }
                 }
-                deferred = pending.deferred();
+                if retrying {
+                    deferred = pending.deferred();
+                }
                 continue;
             }
         };
@@ -2178,13 +2275,8 @@ async fn run(
             }
             if !policy.message_previews {
                 revoke_previews(&mut snapshot, &mut withdrawals);
-                match journal.clear_content() {
-                    Ok(notices) => {
-                        for (id, target) in notices {
-                            withdraw_target(&mut withdrawals, id, &target);
-                        }
-                    }
-                    Err(error) => snapshot.diagnostic = Some(error),
+                if let Err(error) = journal.clear_content() {
+                    snapshot.diagnostic = Some(error);
                 }
                 for notice in delivery.values_mut() {
                     notice.event.content = None;
@@ -2478,8 +2570,8 @@ async fn run(
                 *notice = current.clone();
             }
         }
-        // Journal eviction also bounds retries across multiple disconnected
-        // batches. Never announce an event whose durable identity was evicted.
+        // Bound desktop retries to the current projection across disconnected
+        // batches, including when durable unread session attention spills over.
         let retained = snapshot
             .notices
             .iter()
@@ -2734,6 +2826,149 @@ mod tests {
         )
     }
 
+    #[tokio::test]
+    async fn broker_reopens_on_its_deadline_and_replays_deferred_work() {
+        check_broker_recovery(false).await;
+    }
+
+    #[tokio::test]
+    async fn broker_reapplies_preview_privacy_to_restored_notices() {
+        check_broker_recovery(true).await;
+    }
+
+    async fn check_broker_recovery(has_preview: bool) {
+        use std::{
+            future::{Future, poll_fn},
+            pin::pin,
+            task::Poll,
+        };
+
+        let root = tempfile::tempdir().unwrap();
+        let recovered = root.path().join("recovered");
+        let data = root.path().join("data");
+        let path = data.join("attention.sqlite3");
+        let mut earlier = attention_event(TerminalId::new(), "earlier");
+        earlier.content = has_preview.then(|| crate::notifications::Content {
+            conversation: "Private conversation".into(),
+            preview: "Private response".into(),
+            request: None,
+        });
+        let restored = Journal::open(&recovered.join("attention.sqlite3"))
+            .unwrap()
+            .record(earlier, false)
+            .unwrap()
+            .unwrap();
+        std::fs::write(&data, b"").unwrap();
+
+        let (shared, receiver) = shared();
+        let handle = Handle(shared.clone());
+        let settings_error = "Fixture settings error";
+        let desktop_error = "Fixture desktop unavailable for preview withdrawal";
+        let settings = if has_preview {
+            Ok(Preferences {
+                enabled: false,
+                ..Default::default()
+            })
+        } else {
+            Err(settings_error.into())
+        };
+        let mut broker = pin!(run(
+            Arc::downgrade(&shared),
+            Weak::new(),
+            receiver,
+            Default::default(),
+            Some(path.clone()),
+            || settings,
+            async |_, _, _| Err(desktop_error.into()),
+        ));
+        assert!(futures_util::poll!(broker.as_mut()).is_pending());
+        let unavailable = handle.snapshot().diagnostic.unwrap();
+        assert_ne!(unavailable, settings_error);
+
+        let deferred = attention_event(TerminalId::new(), "deferred");
+        handle.record(deferred.clone());
+        let receipt = handle
+            .record_committed(attention_event(TerminalId::new(), "producer retries"))
+            .unwrap();
+        assert!(futures_util::poll!(broker.as_mut()).is_pending());
+        assert_eq!(receipt.try_recv().unwrap(), Err(unavailable));
+        assert!(handle.snapshot().notices.is_empty());
+
+        std::fs::remove_file(&data).unwrap();
+        std::fs::rename(recovered, data).unwrap();
+        // Only the broker's own timer can wake it after the directory recovers.
+        let snapshot = tokio::time::timeout(
+            Duration::from_secs(10),
+            poll_fn(|context| {
+                assert!(broker.as_mut().poll(context).is_pending());
+                let snapshot = handle.snapshot();
+                if snapshot.notices.is_empty() {
+                    Poll::Pending
+                } else {
+                    Poll::Ready(snapshot)
+                }
+            }),
+        )
+        .await
+        .expect("journal recovery must wake the broker without a producer");
+        assert_eq!(snapshot.notices.len(), 2);
+        assert_eq!(snapshot.notices[0].event, deferred);
+        assert_eq!(snapshot.notices[1].id, restored.id);
+        assert_eq!(
+            snapshot.diagnostic.as_deref(),
+            Some(if has_preview {
+                desktop_error
+            } else {
+                settings_error
+            })
+        );
+        // The ordinary publication path also redacts previews in memory.
+        // Inspect the file to prove the reopen ran the durable privacy restore.
+        let notices = Journal::committed_notices(&path).unwrap();
+        assert!(notices.iter().all(|notice| notice.event.content.is_none()));
+
+        handle.change(|pending| pending.stopped = true);
+        assert!(futures_util::poll!(broker.as_mut()).is_ready());
+    }
+
+    #[tokio::test]
+    async fn broker_rejects_work_requiring_a_permanently_unavailable_journal() {
+        let root = tempfile::tempdir().unwrap();
+        let path = root.path().join("attention.sqlite3");
+        let database = rusqlite::Connection::open(&path).unwrap();
+        database.pragma_update(None, "user_version", 4).unwrap();
+        drop(database);
+
+        let (shared, receiver) = shared();
+        let handle = Handle(shared.clone());
+        let review = || ReviewUpdate::Observed(VecDeque::new());
+        handle.enqueue_review_update(review()).unwrap();
+        let receipt = handle
+            .commit_retained_turn(TerminalId::new(), Uuid::new_v4(), 1, 1, BTreeSet::new())
+            .unwrap();
+        let mut broker = std::pin::pin!(run(
+            Arc::downgrade(&shared),
+            Weak::new(),
+            receiver,
+            Default::default(),
+            Some(path),
+            || Ok(Preferences::default()),
+            async |_, _, _| panic!("journal recovery must not access the desktop"),
+        ));
+        assert!(futures_util::poll!(broker.as_mut()).is_pending());
+        let error = handle.snapshot().diagnostic.unwrap();
+        assert!(error.contains("newer cagents version"));
+        assert_eq!(receipt.try_recv().unwrap(), Err(error));
+        assert_eq!(
+            handle.enqueue_review_update(review()),
+            Err("Review reconciliation is unavailable".into())
+        );
+        assert_eq!(shared.review_slots.available_permits(), MAX_REVIEW_UPDATES);
+
+        handle.change(|pending| pending.stopped = true);
+        assert!(futures_util::poll!(broker.as_mut()).is_ready());
+    }
+
     #[test]
     fn predecessor_read_uses_committed_ids_and_preserves_a_later_replacement() {
         let root = tempfile::tempdir().unwrap();
@@ -2761,12 +2996,11 @@ mod tests {
             .record(attention_event(unrelated, "outside"), false)
             .unwrap()
             .unwrap();
-        let mut reads = Journal::open_reader(&path)
-            .unwrap()
-            .unread_session_ids(&[predecessor, replaced_predecessor].into())
-            .unwrap();
+        let mut reader = Journal::open_reader(&path).unwrap();
+        let through = reader.latest_ordinal().unwrap();
+        let mut reads = [(predecessor, through), (replaced_predecessor, through)].into();
         assert_eq!(
-            reads,
+            reader.unread_predecessor_ids(&reads).unwrap(),
             [
                 (previous.id, predecessor),
                 (replaced.id, replaced_predecessor)
@@ -2804,33 +3038,46 @@ mod tests {
         let root = tempfile::tempdir().unwrap();
         let path = root.path().join("attention.sqlite");
         let mut journal = Journal::open(&path).unwrap();
-        let predecessor = TerminalId::new();
+        let predecessor = TerminalId::from_uuid(Uuid::from_u128(1));
+        let next_page = TerminalId::from_uuid(Uuid::from_u128(u128::MAX));
         let previous = journal
             .record(attention_event(predecessor, "before"), false)
             .unwrap()
             .unwrap();
-        let mut reads = [(previous.id, predecessor)].into();
+        let later_page = journal
+            .record(attention_event(next_page, "also before"), false)
+            .unwrap()
+            .unwrap();
+        let through = journal.latest_ordinal().unwrap();
+        let first_page = (1..=journal::QUERY_BATCH)
+            .map(|id| (TerminalId::from_uuid(Uuid::from_u128(id as u128)), through));
+        let mut reads: BTreeMap<_, _> = first_page.clone().chain([(next_page, through)]).collect();
         let unrelated = journal
             .record(attention_event(TerminalId::new(), "unrelated"), false)
             .unwrap()
             .unwrap();
         let mut delivery = [
             (previous.event.target(), previous.clone()),
+            (later_page.event.target(), later_page.clone()),
             (unrelated.event.target(), unrelated.clone()),
         ]
         .into();
         let db = rusqlite::Connection::open(&path).unwrap();
-        db.execute_batch("CREATE TRIGGER refuse_ack BEFORE UPDATE OF acknowledged ON notices BEGIN SELECT raise(ABORT, 'temporarily cannot write'); END;").unwrap();
+        db.execute_batch(&format!(
+            "CREATE TRIGGER refuse_ack BEFORE UPDATE OF acknowledged ON notices
+             WHEN OLD.id = '{}' BEGIN SELECT raise(ABORT, 'temporarily cannot write'); END;",
+            previous.id
+        ))
+        .unwrap();
+        let mut cleared = Vec::new();
         assert!(
-            apply_predecessor_reads(
-                &mut journal,
-                &mut reads,
-                &mut delivery,
-                |_, _| unreachable!()
-            )
+            apply_predecessor_reads(&mut journal, &mut reads, &mut delivery, |id, session| {
+                cleared.push((id, session));
+            })
             .is_err()
         );
-        assert_eq!(reads, [(previous.id, predecessor)].into());
+        assert_eq!(cleared, [(later_page.id, next_page)]);
+        assert_eq!(reads, first_page.collect());
         assert_eq!(
             delivery,
             [(unrelated.event.target(), unrelated.clone())].into()
@@ -2848,7 +3095,11 @@ mod tests {
         )
         .unwrap();
         assert!(reads.is_empty());
-        assert_eq!(journal.list().unwrap(), [replacement, unrelated]);
+        let notices = journal.list().unwrap();
+        assert_eq!(notices[0], replacement);
+        assert_eq!(notices[1], unrelated);
+        assert_eq!(notices[2].id, later_page.id);
+        assert!(notices[2].acknowledged);
     }
 
     #[test]
@@ -2867,21 +3118,20 @@ mod tests {
             .record(attention_event(second, "old:second"), false)
             .unwrap()
             .unwrap();
-        let old = journal
+        journal
             .record(attention_event(replaced, "old:replaced"), false)
             .unwrap()
             .unwrap();
+        let through = journal.latest_ordinal().unwrap();
         let later = journal
             .record(attention_event(replaced, "new:replaced"), false)
             .unwrap()
             .unwrap();
         let (shared, _receiver) = shared();
         let handle = Handle(shared.clone());
-        handle.change(|pending| {
-            pending.read_predecessors([(before_first.id, first), (old.id, replaced)].into())
-        });
+        handle.change(|pending| pending.read_predecessors([(first, through), (replaced, through)]));
         let mut in_flight = take_pending(&shared);
-        handle.change(|pending| pending.read_predecessors([(before_second.id, second)].into()));
+        handle.change(|pending| pending.read_predecessors([(second, through)]));
         shared.pending.lock().unwrap().stopped = true;
         assert!(settle_attention_at_shutdown(
             &Arc::downgrade(&shared),
@@ -3252,7 +3502,8 @@ mod tests {
             .record(attention_event(earlier_owner, "before"), false)
             .unwrap()
             .unwrap();
-        let mut reads = [(before.id, earlier_owner)].into();
+        let through = journal.latest_ordinal().unwrap();
+        let mut reads = [(earlier_owner, through)].into();
         apply_predecessor_reads(&mut journal, &mut reads, &mut BTreeMap::new(), |_, _| {}).unwrap();
         let replacement = journal
             .record(attention_event(earlier_owner, "later"), false)
@@ -4311,8 +4562,16 @@ mod tests {
         );
 
         shared.snapshot.lock().unwrap().notices = vec![notice.clone()];
-        assert_eq!(handle.terminal_waits(&boot), [(session, original)]);
-        assert!(handle.terminal_waits(&other_boot).is_empty());
+        assert_eq!(
+            handle.terminal_waits(&boot, &[session]).unwrap(),
+            [(session, original)].into()
+        );
+        assert!(
+            handle
+                .terminal_waits(&other_boot, &[session])
+                .unwrap()
+                .is_empty()
+        );
         handle.clear_terminal_waiting(session, &boot, original);
         let pending = take_pending(&shared);
         let mut cleared = Vec::new();
@@ -4706,6 +4965,43 @@ mod tests {
         let orphaned = handle.test();
         drop(std::mem::take(&mut *handle.0.pending.lock().unwrap()));
         assert!(orphaned.recv().is_err());
+    }
+
+    #[tokio::test]
+    async fn a_pending_desktop_notification_test_does_not_hold_daemon_admission() {
+        use crate::terminal_ipc::{ClientRequest, ServerResponse};
+
+        let host = crate::host::service::test_host();
+        let (shared, mut wake) = shared();
+        let gate = {
+            let mut state = host.lock().unwrap();
+            state.register_client(1);
+            state.notifications = Some(Handle(Arc::clone(&shared)));
+            Arc::clone(&state.control_gate)
+        };
+        let requester = thread::spawn(move || {
+            crate::host::client::process_request(&host, 1, ClientRequest::SendTestNotification)
+                .map(|(response, _, _)| response)
+        });
+
+        tokio::time::timeout(Duration::from_secs(5), wake.recv())
+            .await
+            .expect("the test notification was not queued")
+            .expect("the notification broker stopped");
+        let pending = take_pending(&shared);
+        assert_eq!(pending.tests.len(), 1);
+        let exclusive = gate
+            .exclusive_until(Instant::now() + Duration::from_secs(2))
+            .is_some();
+        answer_tests(&pending.tests, &TestOutcome::Sent);
+
+        assert!(matches!(
+            requester.join().unwrap(),
+            Ok(ServerResponse::NotificationTest {
+                outcome: TestOutcome::Sent
+            })
+        ));
+        assert!(exclusive, "a notification reply held daemon admission");
     }
 
     #[test]

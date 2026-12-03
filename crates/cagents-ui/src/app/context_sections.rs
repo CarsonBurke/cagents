@@ -199,9 +199,11 @@ impl Cagents {
         !self.tracks_work(card) && !self.tracks_mentions(card)
     }
 
-    /// An estimate of the sections' height until they have been laid out:
-    /// the window beneath the inspector's header, above the status bar.
-    fn inspector_body_height(&self) -> f32 {
+    /// The height of the window beneath the header, above the status bar,
+    /// which each pane and the inspector have: an estimate of the
+    /// inspector's sections' height until they have been laid out, and
+    /// what a chat pane gives a plan a share of.
+    pub(super) fn body_height(&self) -> f32 {
         let status = if self.settings.show_status_bar {
             super::account_ui::STATUS_BAR_HEIGHT
         } else {
@@ -298,22 +300,24 @@ impl Cagents {
     }
 
     /// `card`'s inspector's sections, the first of whose headers ends with
-    /// the inspector's `toggle`.
+    /// the inspector's toggle, which `toggle` draws at full size or, with
+    /// `true`, at the compact size of a section header's controls.
     pub(super) fn context_sections_view<'a>(
         &'a self,
         card: CardId,
         width: f32,
-        toggle: Element<'a, Message>,
+        toggle: impl FnOnce(bool) -> Element<'a, Message>,
     ) -> Element<'a, Message> {
         let mut panes = self.context_panes(card, width);
         // What the pane's agent is doing leads, and carries the toggle; a
-        // pane without it has the toggle on its first section's header.
-        let activity = match self.inspector_activity(card, toggle) {
-            Ok(activity) => Some(activity),
-            Err(toggle) => {
+        // pane without it has the toggle on its first section's header, at
+        // the size of the controls beside it.
+        let activity = match self.inspector_activity(card) {
+            Some(activity) => Some(activity(toggle(false))),
+            None => {
                 if let Some(first) = panes.first_mut() {
                     first.controls.push(
-                        widget::container(toggle)
+                        widget::container(toggle(true))
                             // The row supplies XXS between its existing
                             // controls. Leave a full standard gap before the
                             // inspector toggle.
@@ -339,7 +343,7 @@ impl Cagents {
             .collect();
         let panel = self
             .context_sections_height
-            .unwrap_or_else(|| self.inspector_body_height())
+            .unwrap_or_else(|| self.body_height())
             - activity_height;
         let fitted: f32 = panes
             .iter()
@@ -906,7 +910,7 @@ impl Cagents {
         let mut panes = Vec::with_capacity(2);
         if inspector::has_problems(lsp) {
             let open = self.context_sections.is_open(Section::Problems);
-            let count = lsp.diagnostics.len();
+            let count = lsp.attachment.results.diagnostics.len();
             let tone = match inspector::worst_severity(lsp) {
                 Some(crate::lsp::LspSeverity::Error) => CountTone::Danger,
                 Some(crate::lsp::LspSeverity::Warning) => CountTone::Warning,
@@ -935,7 +939,7 @@ impl Cagents {
                     .then(|| inspector::problems_view(card, lsp).map(Message::ContextInspector)),
             });
         }
-        if let Some((kind, locations)) = &lsp.locations {
+        if let Some((kind, locations)) = &lsp.attachment.results.locations {
             let open = self.context_sections.is_open(Section::Locations);
             panes.push(Pane {
                 section: Section::Locations,

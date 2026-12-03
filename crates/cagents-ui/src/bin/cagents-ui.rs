@@ -49,12 +49,14 @@ pub(crate) fn main_with_before_start(
     // an update fence keeps the old name until it exits. Best effort: a
     // window repeats this when it takes the lease and reports failure there.
     let _ = cagents::instance::mark_lease_capable_process();
+    if let Some(code) = cagents::file_read::hook() {
+        return code;
+    }
     // The document render helper answers before anything else exists. Its
     // stdout is a binary page frame, so a tracing subscriber, a panic hook
     // writing a crash record, the window lease or the launcher handshake
     // putting a single line there would corrupt the page the reader is
-    // waiting for. It is also the one mode that must stay cheap: it runs
-    // once per page turn.
+    // waiting for. The scrolling viewer keeps this process for later pages.
     if let Some(code) = cagents_ui::document_render::hook() {
         return code;
     }
@@ -78,7 +80,7 @@ pub(crate) fn main_with_before_start(
     }
 
     // A fixture seed writes this window's store and exits; it opens no window.
-    if arguments.first().map(String::as_str) == Some(cagents::fixture_workspace::SEED_FLAG) {
+    if arguments.first().map(String::as_str) == Some(cagents_fixture_workspace::SEED_FLAG) {
         return match seed_fixture_window(&arguments[1..]) {
             Ok(summary) => {
                 println!("{summary}");
@@ -89,6 +91,10 @@ pub(crate) fn main_with_before_start(
                 std::process::ExitCode::FAILURE
             }
         };
+    }
+
+    if arguments == [cagents::update::UI_FIRST_FRAME_PROBE] {
+        return report(probe_first_frame());
     }
 
     // Argv is settled before the handshake below is armed. A mistyped flag is
@@ -133,7 +139,7 @@ pub(crate) fn main_with_before_start(
     #[cfg(feature = "integrated-browser")]
     let _browser_cleanup = cagents_ui::browser::ProcessShutdown;
     let caller_reports_startup_failure = options.caller_reports_startup_failure;
-    let result = run(options);
+    let result = run(options, false);
     // Whatever ended startup explains itself from here; the wait is over.
     cagents::instance::dismiss_startup_wait_notice();
     match &result {
@@ -555,7 +561,26 @@ fn prepare_device(caller_reports_startup_failure: bool) -> std::io::Result<()> {
     })
 }
 
-fn run(options: Options<'_>) -> Result<(), Box<dyn std::error::Error>> {
+fn probe_first_frame() -> Result<(), Box<dyn std::error::Error>> {
+    use std::io::Write;
+
+    cagents::update::validate_probe_environment()?;
+    // The shell calls this after successful presentation. Window creation and
+    // RedrawRequested can both happen before the renderer has produced a frame.
+    iced::runtime::frame::observe(|_| {
+        let mut output = std::io::stdout().lock();
+        let written = output
+            .write_all(cagents::update::UI_FIRST_FRAME_RECEIPT.as_bytes())
+            .and_then(|()| output.flush());
+        // All stores are disposable, and this process has no hosted work.
+        std::process::exit(i32::from(written.is_err()));
+    });
+    let options = parse(&[])?.expect("default window options");
+    run(options, true)?;
+    Err("UI exited before presenting its first frame".into())
+}
+
+fn run(options: Options<'_>, first_frame_probe: bool) -> Result<(), Box<dyn std::error::Error>> {
     let Options {
         new_window,
         slot,
@@ -568,15 +593,11 @@ fn run(options: Options<'_>) -> Result<(), Box<dyn std::error::Error>> {
     cagents::instance::initialize_window_restore_policy(restore_policy)?;
     let _device_cleanup = cagents::device::Cleanup;
     cagents::device::select(device)?;
-    let unique_slot = uuid::Uuid::new_v4().to_string();
     let remote_new_window = new_window && cagents::device::is_remote();
     let new_window = new_window && !remote_new_window;
-    let slot = if remote_new_window {
-        Some(unique_slot.as_str())
-    } else {
-        slot
-    };
-    let scoped_slot = if device_window_scoped && !remote_new_window {
+    let scoped_slot = if remote_new_window {
+        Some(cagents::device::fresh_window_slot())
+    } else if device_window_scoped {
         slot.map(str::to_owned)
     } else {
         cagents::device::window_slot(slot)?
@@ -586,7 +607,8 @@ fn run(options: Options<'_>) -> Result<(), Box<dyn std::error::Error>> {
         let _ = DEVICE_WINDOW.set((device.name.clone(), slot.to_owned()));
     }
     prepare_device(caller_reports_startup_failure)?;
-    if !cagents::device::is_remote()
+    if !first_frame_probe
+        && !cagents::device::is_remote()
         && let Some(executable) = cagents::control::staged_ui_executable(
             #[cfg(target_os = "macos")]
             &mut || show_startup_wait_notice(StartupWaitKind::Update),
@@ -611,6 +633,11 @@ fn run(options: Options<'_>) -> Result<(), Box<dyn std::error::Error>> {
                 notice_shown = true;
                 show_startup_wait_notice(StartupWaitKind::Daemon);
             })?;
+        // Only the process that owns the window should start renderer preparation.
+        #[cfg(target_os = "linux")]
+        if !first_frame_probe {
+            cagents_ui::gpu_wake::start();
+        }
         let device_source = if device_window_scoped && source.is_some() {
             source.map(str::to_owned)
         } else {
@@ -623,7 +650,7 @@ fn run(options: Options<'_>) -> Result<(), Box<dyn std::error::Error>> {
         )?;
         let (activation_tx, activation_rx) = async_channel::unbounded();
         let listener = cagents::instance::UiActivationListener::bind(activation_tx)?;
-        if !fixture {
+        if !fixture && !first_frame_probe {
             if restore_policy == cagents::instance::WindowRestorePolicy::ExistingOnly {
                 // A recovery relaunch observes the daemon the coordinator
                 // verified; it cannot autostart another one on a lost socket.
@@ -633,10 +660,21 @@ fn run(options: Options<'_>) -> Result<(), Box<dyn std::error::Error>> {
                 cagents::terminal::ensure_daemon_ready()?;
             }
         }
-        let restored = cagents_ui::app::Cagents::load_startup()?;
-        Ok((lease, (listener, activation_rx), restored))
+        // Install the signal watcher before opening the window's stores.
+        // A signal during restore can then queue shutdown for the event loop.
+        let termination = if first_frame_probe {
+            None
+        } else {
+            cagents_ui::termination::TerminationRequests::install()
+                .inspect_err(|error| {
+                    tracing::warn!(%error, "could not start the UI shutdown signal watcher");
+                })
+                .ok()
+        };
+        let restored = cagents_ui::app::Cagents::load_startup(first_frame_probe)?;
+        Ok((lease, (listener, activation_rx), restored, termination))
     })();
-    let (_application_lease, activation, restored) = startup?;
+    let (_application_lease, activation, restored, termination) = startup?;
     let restored = std::cell::RefCell::new(Some(restored));
     let activation = Some(activation);
 
@@ -646,12 +684,18 @@ fn run(options: Options<'_>) -> Result<(), Box<dyn std::error::Error>> {
     type Shell = Cosmic<cagents_ui::app::Cagents>;
     cagents::performance::ui_trace::install();
     cosmic::icon_theme::set_default(cosmic::config::icon_theme());
+    let app_id = if first_frame_probe {
+        "dev.cagents.Cagents.StartupProbe"
+    } else {
+        cagents::instance::APPLICATION_ID
+    };
     let settings = iced::Settings {
-        id: Some(cagents::instance::APPLICATION_ID.to_owned()),
+        id: Some(app_id.to_owned()),
         default_font: cosmic::font::default(),
         default_text_size: iced::Pixels(14.0),
         antialiasing: true,
         is_daemon: false,
+        request_resize_events: false,
         ..iced::Settings::default()
     };
     let activation_rx = activation.as_ref().map(|(_, rx)| rx.clone());
@@ -676,7 +720,7 @@ fn run(options: Options<'_>) -> Result<(), Box<dyn std::error::Error>> {
                 // entry; a macOS window belongs to its application bundle.
                 #[cfg(target_os = "linux")]
                 platform_specific: iced::window::PlatformSpecific {
-                    application_id: cagents::instance::APPLICATION_ID.to_owned(),
+                    application_id: app_id.to_owned(),
                     ..Default::default()
                 },
                 #[cfg(target_os = "macos")]
@@ -692,15 +736,34 @@ fn run(options: Options<'_>) -> Result<(), Box<dyn std::error::Error>> {
             core.set_main_window_id(Some(window));
             let startup = restored.borrow_mut().take().expect("UI initialized once");
             let (shell, initialize) = Shell::init((core, (activation_rx.clone(), startup)));
-            let opened = open
-                .map(cagents_ui::app::Message::StartupWindowOpened)
-                .map(cosmic::Action::App);
+            let opened = if first_frame_probe {
+                open.discard()
+            } else {
+                open.map(cagents_ui::app::Message::StartupWindowOpened)
+                    .map(cosmic::Action::App)
+            };
             (shell, iced::Task::batch([opened, initialize]))
         },
         Shell::update,
         Shell::view,
     )
-    .subscription(Shell::subscription)
+    .subscription(move |shell| {
+        if first_frame_probe {
+            iced::Subscription::none()
+        } else {
+            let shell = Shell::subscription(shell);
+            if let Some(termination) = &termination {
+                iced::Subscription::batch([
+                    shell,
+                    termination.subscription().map(|()| {
+                        cosmic::Action::App(cagents_ui::app::Message::TerminationRequested)
+                    }),
+                ])
+            } else {
+                shell
+            }
+        }
+    })
     .title(Shell::title)
     .style(Shell::style)
     .theme(Shell::theme)
@@ -976,7 +1039,7 @@ fn relaunch() -> Result<(), String> {
             launcher.display()
         ));
     }
-    std::process::Command::new(launcher)
+    cagents::descriptor_limit::companion(launcher)
         .arg("ui")
         .env_remove(cagents::instance::UI_LAUNCH_HANDSHAKE_ENV)
         .env_remove(cagents::instance::UI_LAUNCH_RECOVERY_PROGRESS_ENV)

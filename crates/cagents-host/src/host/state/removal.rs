@@ -1,5 +1,7 @@
 //! Source-checked shared removal; resident serialization spans the SQL commit.
+use super::super::model::EditError;
 use super::*;
+
 use crate::workspace_model::views::{Change, TerminalRemovalBasis};
 
 const CAPACITY: usize = 8192;
@@ -126,9 +128,8 @@ mod tests {
         assert!(state.validate_view_removal(&close(&other)).is_err());
     }
 
-    #[test]
-    fn evicted_publication_cannot_restore_an_old_absence_stamp() {
-        let mut state = HostState::new(HostSessionProof {
+    fn absence_fixture() -> (HostState, TerminalSession, ModelEdit) {
+        let state = HostState::new(HostSessionProof {
             host_session_id: HostSessionId::new("removal-fixture"),
             boot_id: BootId::new("boot"),
             host_incarnation: HostIncarnation::new("incarnation"),
@@ -178,6 +179,114 @@ mod tests {
             },
         };
         assert!(state.validate_view_removal(&removal).is_ok());
+        (state, source, removal)
+    }
+
+    #[test]
+    fn retry_reservation_for_a_different_id_invalidates_an_outstanding_close() {
+        for predecessor_only in [true, false] {
+            let (mut state, source, removal) = absence_fixture();
+            let replacement = TerminalSession {
+                id: TerminalId::new(),
+                predecessor: predecessor_only.then_some(source.id),
+                recovery_origin: (!predecessor_only).then_some(source.id),
+                ..source.clone()
+            };
+            state
+                .reserve_spawn_for_view_reserved(
+                    replacement.id,
+                    None,
+                    None,
+                    None,
+                    Some(&replacement),
+                    false,
+                )
+                .unwrap();
+            assert!(state.terminal_removal_basis(&source).is_err());
+            assert!(state.validate_view_removal(&removal).is_err());
+            state.cancel_spawn(replacement.id);
+            assert!(state.terminal_removal_basis(&source).is_ok());
+            assert!(state.validate_view_removal(&removal).is_err());
+        }
+    }
+
+    #[test]
+    fn retained_close_fences_concurrent_terminal_starts_until_it_settles() {
+        let (state, mut source, _) = absence_fixture();
+        let root = TerminalId::new();
+        source.recovery_origin = Some(root);
+        let host = Arc::new(HostLock::new(state));
+        let fence = {
+            let mut state = host.lock().unwrap();
+            let basis = state.terminal_removal_basis(&source).unwrap();
+            state
+                .reserve_retained_terminal_close(&host, &source, &basis, || {
+                    ProtocolError::new(ProtocolErrorCode::TerminalUnavailable, "fixture", true)
+                })
+                .unwrap()
+        };
+        let same_lineage = TerminalSession {
+            id: TerminalId::new(),
+            ..source.clone()
+        };
+        let successor = TerminalSession {
+            id: TerminalId::new(),
+            predecessor: Some(source.id),
+            recovery_origin: None,
+            ..source.clone()
+        };
+        let unrelated = TerminalSession {
+            id: TerminalId::new(),
+            recovery_origin: None,
+            ..source.clone()
+        };
+
+        {
+            let mut state = host.lock().unwrap();
+            for starting in [&source, &same_lineage, &successor] {
+                let refused = state.reserve_spawn_of(starting).unwrap_err();
+                assert_eq!(refused.code, ProtocolErrorCode::TerminalUnavailable);
+                assert!(refused.message.contains("is closing"), "{refused:?}");
+            }
+            state.reserve_spawn_of(&unrelated).unwrap();
+            state.cancel_spawn(unrelated.id);
+        }
+
+        drop(fence);
+        let mut state = host.lock().unwrap();
+        state.reserve_spawn_of(&same_lineage).unwrap();
+        state.cancel_spawn(same_lineage.id);
+    }
+
+    #[test]
+    fn a_completed_retry_keeps_its_pane_while_the_window_can_claim_its_output() {
+        let (mut state, source, _) = absence_fixture();
+        let worker = crate::terminal::RenderStreamFixture::new(|_| {});
+        let successor = TerminalSession {
+            id: TerminalId::new(),
+            predecessor: Some(source.id),
+            recovery_origin: Some(source.id),
+            ..source.clone()
+        };
+        state.register_client(1);
+        state
+            .finish_spawn(1, successor.clone(), worker.handle.clone(), false)
+            .unwrap();
+        worker.complete();
+        state.terminals.get_mut(&successor.id).unwrap().running = false;
+        assert!(!state.is_live(&successor.id));
+
+        // A new Close can arrive after the successor exited and before the
+        // Retry window has published the new pane identity.
+        assert!(state.terminal_removal_basis(&source).is_err());
+        drop(state.unregister_client(1));
+        assert!(state.terminals.contains_key(&successor.id));
+        assert!(state.terminal_removal_basis(&source).is_ok());
+    }
+
+    #[test]
+    fn evicted_publication_cannot_restore_an_old_absence_stamp() {
+        let (mut state, source, removal) = absence_fixture();
         state
             .published_terminal_workers
             .observe(source.id, uuid::Uuid::new_v4());
@@ -225,6 +334,15 @@ impl PublishedWorkers {
                 .expect("worker history epoch exhausted");
         }
     }
+
+    /// A replacement only publishes under its own ID. Invalidate older
+    /// absence bases even if its reservation or worker has since disappeared.
+    pub(super) fn invalidate_absence(&mut self) {
+        self.epoch = self
+            .epoch
+            .checked_add(1)
+            .expect("worker history epoch exhausted");
+    }
 }
 
 fn same_source(before: &TerminalSession, current: &TerminalSession) -> bool {
@@ -239,6 +357,23 @@ fn same_source(before: &TerminalSession, current: &TerminalSession) -> bool {
 
 fn conflict() -> String {
     super::super::model::Registry::VIEW_REMOVAL_CONFLICT.into()
+}
+
+/// Protects the proven terminal lineage until the exact retained chat Close
+/// settles. The chat close takes its own independent native ownership fence.
+pub(in crate::host) struct RetainedTerminalClose<'a> {
+    host: &'a SharedHost,
+    source: TerminalId,
+}
+
+impl Drop for RetainedTerminalClose<'_> {
+    fn drop(&mut self) {
+        self.host
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .retained_terminal_closes
+            .remove(&self.source);
+    }
 }
 
 impl HostState {
@@ -263,6 +398,7 @@ impl HostState {
 
     pub(in crate::host) fn removal_in_transition(&self, id: TerminalId) -> bool {
         self.spawning.contains(&id)
+            || self.retained_terminal_closes.contains_key(&id)
             || self.startup_custody.contains(&id)
             || self.publication_pending.contains_key(&id)
             || super::super::chat::terminal_claim_pending(self, id)
@@ -270,11 +406,60 @@ impl HostState {
             || self.chat_bindings.contains_key(&id)
     }
 
+    pub(super) fn retained_terminal_close_conflicts(
+        &self,
+        id: TerminalId,
+        session: Option<&TerminalSession>,
+    ) -> bool {
+        let root = session
+            .and_then(|source| source.recovery_origin)
+            .unwrap_or(id);
+        let predecessor = session.and_then(|source| source.predecessor);
+        self.retained_terminal_closes
+            .iter()
+            .any(|(&closing, &closing_root)| {
+                closing == id
+                    || closing_root == root
+                    || predecessor == Some(closing)
+                    || predecessor == Some(closing_root)
+            })
+    }
+
+    pub(in crate::host) fn reserve_retained_terminal_close<'a>(
+        &mut self,
+        host: &'a SharedHost,
+        source: &TerminalSession,
+        expected: &TerminalRemovalBasis,
+        refused: impl Fn() -> ProtocolError,
+    ) -> Result<RetainedTerminalClose<'a>, ProtocolError> {
+        if !matches!(expected, TerminalRemovalBasis::Absent { .. })
+            || self.retained_terminal_close_conflicts(source.id, Some(source))
+            || self.terminal_removal_basis_for(source, &refused)? != *expected
+        {
+            return Err(refused());
+        }
+        self.retained_terminal_closes
+            .insert(source.id, source.recovery_origin.unwrap_or(source.id));
+        Ok(RetainedTerminalClose {
+            host,
+            source: source.id,
+        })
+    }
+
     pub(in crate::host) fn terminal_removal_basis(
         &self,
         source: &TerminalSession,
     ) -> Result<TerminalRemovalBasis, ProtocolError> {
-        let refused = || ProtocolError::new(ProtocolErrorCode::InvalidRequest, conflict(), false);
+        self.terminal_removal_basis_for(source, || {
+            ProtocolError::new(ProtocolErrorCode::InvalidRequest, conflict(), false)
+        })
+    }
+
+    pub(in crate::host) fn terminal_removal_basis_for(
+        &self,
+        source: &TerminalSession,
+        refused: impl Fn() -> ProtocolError,
+    ) -> Result<TerminalRemovalBasis, ProtocolError> {
         if self.removal_in_transition(source.id) {
             return Err(refused());
         }
@@ -298,7 +483,10 @@ impl HostState {
                 instance: record.handle.execution_instance(),
             });
         }
-        if self.terminal_retirements.contains_key(&source.id) || self.removal_chat_owner(source.id)
+        if self.terminal_retirements.contains_key(&source.id)
+            || self.removal_chat_owner(source.id)
+            || self.removal_has_terminal_successor(source)
+            || self.startup_state() != crate::terminal_ipc::StartupState::Ready
         {
             return Err(refused());
         }
@@ -323,7 +511,7 @@ impl HostState {
                 && self.terminals.get(&id).is_some_and(|record| record.handle.execution_instance() == *instance))
     }
 
-    pub(in crate::host) fn validate_view_removal(&self, edit: &ModelEdit) -> Result<(), String> {
+    pub(in crate::host) fn validate_view_removal(&self, edit: &ModelEdit) -> Result<(), EditError> {
         if let ModelEdit::ChangeView {
             change:
                 Change::UpdateTerminalSource {
@@ -339,7 +527,7 @@ impl HostState {
                 crate::model::CardKind::Terminal(observed),
             ) = (&before.kind, &pane.kind)
             else {
-                return Err(conflict());
+                return Err(EditError::RemovalConflict);
             };
             if source.id != observed.id
                 || source.launch != observed.launch
@@ -347,14 +535,18 @@ impl HostState {
                 || (self.terminals.contains_key(&source.id)
                     && !self.current_metadata_worker(source.id, worker))
             {
-                return Err(conflict());
+                return Err(EditError::RemovalConflict);
             }
             return Ok(());
         }
         let ModelEdit::ChangeView {
-            change: Change::RemoveSource {
-                before, terminal, ..
-            },
+            change:
+                Change::RemoveSource {
+                    before,
+                    terminal,
+                    capture,
+                    ..
+                },
             ..
         } = edit
         else {
@@ -365,25 +557,38 @@ impl HostState {
                 if self.spawning.contains(&source.id)
                     || super::super::chat::shared_removal_in_transition(self, before)
                 {
-                    return Err(conflict());
+                    return Err(EditError::RemovalConflict);
                 }
                 if let Some(record) = self.chats.get(&source.id)
                     && !removes_resident_chat(before, record)
                 {
-                    return Err(conflict());
+                    return Err(EditError::RemovalConflict);
                 }
             }
             return if terminal.is_none() {
                 Ok(())
             } else {
-                Err(conflict())
+                Err(EditError::RemovalConflict)
             };
         };
         if self.removal_in_transition(source.id)
             || self.terminal_retirements.contains_key(&source.id)
             || self.removal_chat_owner(source.id)
+            || self.removal_has_terminal_successor(source)
         {
-            return Err(conflict());
+            return Err(EditError::RemovalConflict);
+        }
+        // A failed initial start has no worker receipt. The write transaction
+        // also checks that the captured reservation is still pending and unbound.
+        if before.pending_terminal_start {
+            return if terminal.is_none()
+                && capture.is_some()
+                && !self.terminals.contains_key(&source.id)
+            {
+                Ok(())
+            } else {
+                Err(EditError::RemovalConflict)
+            };
         }
         let latest = self
             .published_terminal_workers
@@ -411,12 +616,64 @@ impl HostState {
             }) if owner == self.proof()
                 && latest_worker == &latest
                 && *history_epoch == self.published_terminal_workers.epoch
-                && !self.terminals.contains_key(&source.id) =>
+                && !self.terminals.contains_key(&source.id)
+                && self.startup_state() == crate::terminal_ipc::StartupState::Ready =>
             {
                 Ok(())
             }
-            _ => Err(conflict()),
+            _ => Err(EditError::RemovalConflict),
         }
+    }
+
+    /// Hold the runtime's recovery lease through the SQL commit. Retry can
+    /// already be proving a replacement before it reserves its worker. Never
+    /// wait here: that Retry may need this same daemon's writer or HostState.
+    pub(in crate::host) fn try_absent_removal_lease(
+        &self,
+        edit: &ModelEdit,
+    ) -> Result<Option<crate::daemon::RecoveryLease>, EditError> {
+        let Some(socket) = &self.recovery_socket else {
+            return Ok(None);
+        };
+        if !matches!(
+            edit,
+            ModelEdit::ChangeView {
+                change: Change::RemoveSource {
+                    terminal: Some(TerminalRemovalBasis::Absent { .. }),
+                    ..
+                },
+                ..
+            }
+        ) {
+            return Ok(None);
+        }
+        crate::daemon::RecoveryLease::acquire(socket, std::time::Duration::ZERO)
+            .map(Some)
+            .map_err(|_| EditError::RemovalConflict)
+    }
+
+    /// Retry can continue this pane under a different allocation while the
+    /// canonical view still names the old one. A finished direct replacement
+    /// keeps that pane while a window is attached and can publish its result.
+    /// Spawn reservation and both absence checks share HostState with commit.
+    pub(super) fn removal_has_terminal_successor(&self, source: &TerminalSession) -> bool {
+        let root = source.recovery_origin.unwrap_or(source.id);
+        let continues = |candidate: &TerminalSession| {
+            candidate.id != source.id
+                && (candidate.predecessor == Some(source.id)
+                    || candidate.recovery_origin == Some(root))
+        };
+        self.spawning_terminals.values().any(continues)
+            || self.terminals.values().any(|record| {
+                continues(&record.session)
+                    && ((record.session.predecessor == Some(source.id)
+                        && self
+                            .subscriptions
+                            .by_terminal
+                            .contains_key(&record.session.id))
+                        || self.is_live(&record.session.id)
+                        || self.removal_in_transition(record.session.id))
+            })
     }
 
     fn removal_chat_owner(&self, id: TerminalId) -> bool {

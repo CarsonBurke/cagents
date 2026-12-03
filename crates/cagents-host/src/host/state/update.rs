@@ -1,7 +1,7 @@
 use super::*;
-use crate::host::model::AgentRunUpdateRisk;
+use crate::host::model::{AgentRunUpdateRisk, UpdateSuspension};
 use crate::update::impact::{
-    DaemonImpact, Disposition, Policy, SessionCause, SessionImpact, SessionKind,
+    DaemonImpact, Disposition, Policy, QueuedPrompts, SessionCause, SessionImpact, SessionKind,
 };
 use sha2::{Digest, Sha256};
 
@@ -12,11 +12,42 @@ pub(in crate::host) fn inspect(
     policy: Policy,
     fence_actors: bool,
 ) -> Result<DaemonImpact, ProtocolError> {
+    let (mut impact, unsettled) = inspect_fenced(host, policy, fence_actors)?;
+    impact.blockers.extend(unsettled);
+    Ok(impact)
+}
+
+/// The impact, apart from the blockers fencing the conversations' providers
+/// finds, which it returns beside it: work a provider accepted and has yet to
+/// take in, or, for an update that waits for idle conversations, accepted
+/// work still under way. Under the confirmed preparation these settle in
+/// moments, as an interrupted turn's last output does, so the caller can ask
+/// the update to try again rather than refuse after it interrupted that turn.
+pub(in crate::host) fn inspect_fenced(
+    host: &SharedHost,
+    policy: Policy,
+    fence_actors: bool,
+) -> Result<(DaemonImpact, Vec<String>), ProtocolError> {
     // A refused close can leave an authenticated cleanup-only attachment.
     // Reinstall its actual running owner before previewing checkpointability;
     // never waive a pending handoff or pretend a failed close completed.
     let cleanup_failures = super::super::chat::retained_actor::recover_cleanup_attachments(host);
-    let (registry, handles, migrations) = {
+    #[cfg(target_os = "linux")]
+    {
+        let stopped = host
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .chats
+            .values()
+            .filter(|record| record.handle.native_exit_pending())
+            .map(|record| record.handle.clone())
+            .collect::<Vec<_>>();
+        // Exit proofs and the resulting notification must run without HostState.
+        for handle in stopped {
+            handle.settle_lost_native_owner();
+        }
+    }
+    let (registry, handles, mut migrations, terminals, paired) = {
         let state = host.lock().unwrap_or_else(|p| p.into_inner());
         (
             state.execution_registry.clone(),
@@ -24,14 +55,14 @@ pub(in crate::host) fn inspect(
                 .chats
                 .iter()
                 // An actor that already stopped admits nothing left to fence.
-                .filter(|(_, record)| record.handle.owns_work() && !record.handle.is_completed())
+                .filter(|(_, record)| record.handle.owns_work() && !record.handle.worker_stopped())
                 .map(|(&id, record)| (id, record.handle.clone()))
                 .collect::<Vec<_>>(),
             state
                 .chats
                 .iter()
                 .filter_map(|(id, record)| {
-                    if !record.handle.owns_work() || record.handle.is_completed() {
+                    if !record.handle.owns_work() || record.handle.worker_stopped() {
                         return None;
                     }
                     let mut source = record.session.clone();
@@ -50,8 +81,60 @@ pub(in crate::host) fn inspect(
                     })
                 })
                 .collect::<Vec<_>>(),
+            state
+                .terminals
+                .iter()
+                // The terminals an update carries itself: a conversation's
+                // terminal moves with it, and one with its own execution
+                // environment is ended.
+                .filter(|(id, record)| {
+                    !record.handle.is_completed()
+                        && !state.chats.contains_key(id)
+                        && record.execution_environment.is_none()
+                })
+                .map(|(&id, record)| (id, record.handle.clone()))
+                .collect::<Vec<_>>(),
+            // The terminals an update ends as it checkpoints the conversation
+            // they share an id with, which does not keep its provider.
+            state
+                .chats
+                .iter()
+                .filter(|(_, record)| {
+                    record.handle.owns_work()
+                        && !record.handle.worker_stopped()
+                        && !record.handle.native_continuity().retains_provider()
+                })
+                .filter_map(|(id, _)| {
+                    let terminal = state.terminals.get(id)?;
+                    (!terminal.handle.is_completed()).then(|| (*id, terminal.handle.clone()))
+                })
+                .collect::<Vec<_>>(),
         )
     };
+    // What preparing will find in them, read without stopping their
+    // processes: preparing freezes them, which a review must not.
+    let previews = paired
+        .into_iter()
+        .filter_map(|(id, handle)| match handle.preview_upgrade() {
+            Ok(preview) => Some((id, preview)),
+            // Preparing looks again and refuses what it cannot checkpoint.
+            Err(error) => {
+                tracing::debug!(terminal = %id, %error, "update review could not inspect a conversation's terminal");
+                None
+            }
+        })
+        .collect::<BTreeMap<_, _>>();
+    // Preparing, under exclusive control, one look is enough: no client can
+    // send input meanwhile, and the cut itself answers busy for what a
+    // program's own query leaves pending. Waiting would hold every client.
+    let settling = input_settling(
+        &terminals,
+        if fence_actors {
+            Duration::ZERO
+        } else {
+            INPUT_SETTLING_PATIENCE
+        },
+    );
     let mut blockers = cleanup_failures;
     // Agents whose only outstanding work is a delivery in flight to their own
     // conversation. Runs still queued unsent are carried and hold nothing.
@@ -82,39 +165,102 @@ pub(in crate::host) fn inspect(
                 .map_err(upgrade_error)?,
         );
     }
-    if let Some(store) = crate::upgrade::handoff::Store::existing().map_err(upgrade_error)?
-        && let Err(reason) = store.preflight_recovered(&migrations)
-    {
-        blockers.push(format!(
-            "Upgrade recovery evidence cannot be retained: {reason}"
-        ));
+    if let Some(store) = crate::upgrade::handoff::Store::existing().map_err(upgrade_error)? {
+        // Preparing refuses to overwrite an earlier update's unresolved
+        // checkpoint. Reporting it here sends the update to a service stop,
+        // which archives it, before the update interrupts anything.
+        let proof = host
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .proof()
+            .clone();
+        if let Err(reason) = super::unresolved_checkpoint(&store, &proof) {
+            tracing::debug!(%reason, "only a service stop can install an update");
+            blockers.push(crate::update::impact::UNRESOLVED_CHECKPOINT.into());
+        }
+        if let Err(reason) = store.preflight_recovered(&mut migrations) {
+            blockers.push(format!(
+                "Upgrade recovery evidence cannot be retained: {reason}"
+            ));
+        }
     }
+    // A preserving update needs this as well; a service stop does not.
+    if let Err(reason) = super::preservation_directory_refusal() {
+        tracing::debug!(%reason, "only a service stop can install an update");
+        blockers.push(crate::update::impact::PRESERVATION_UNAVAILABLE.into());
+    }
+    let mut unsettled = Vec::new();
     if fence_actors {
         for (id, handle) in handles {
             let readiness = match handle.check_update_readiness() {
                 Ok(readiness) => readiness,
                 // It stopped after being collected; the impact below reports
                 // what is left of it.
-                Err(_) if handle.is_completed() => continue,
+                Err(_) if handle.worker_stopped() => continue,
                 Err(error) => return Err(upgrade_error(error)),
             };
             match readiness {
-                crate::chat::runtime::UpdateReadiness::Unready => blockers.push(format!(
+                crate::chat::runtime::UpdateReadiness::Unready => unsettled.push(format!(
                     "Conversation {id} is still processing accepted provider work; retry after it settles."
                 )),
                 crate::chat::runtime::UpdateReadiness::Busy
                     if policy == Policy::WhenIdle
                         && !handle.native_continuity().retains_provider() => {
-                    blockers.push(format!("Conversation {id} has accepted work; wait for it to finish."));
+                    unsettled.push(format!("Conversation {id} has accepted work; wait for it to finish."));
                 }
                 _ => {}
             }
         }
     }
+    // Preparing refuses a conversation whose app-server it cannot release.
+    // Asked here, the update reviews stopping it before it settles any turn
+    // or closes a window. A holder slow to answer is asked again by
+    // preparing, so a review never waits long on one.
+    #[cfg(target_os = "macos")]
+    let unreleasable = {
+        let releases = {
+            let state = host.lock().unwrap_or_else(|p| p.into_inner());
+            state
+                .chats
+                .iter()
+                .filter(|&(&id, record)| {
+                    record.handle.owns_work()
+                        && !record.handle.worker_stopped()
+                        && state.releases_codex_server(id, record)
+                })
+                .map(|(&id, record)| (id, record.handle.clone()))
+                .collect::<Vec<_>>()
+        };
+        // Asked all at once, so one slow holder costs the others nothing.
+        let asked = releases
+            .into_iter()
+            .map(|(id, handle)| (id, handle.ask_update_release()))
+            .collect::<Vec<_>>();
+        let deadline = Instant::now() + RELEASE_PATIENCE;
+        asked
+            .into_iter()
+            .filter_map(|(id, asked)| {
+                let reason = match asked {
+                    Ok(answer) => answer?.refusal(deadline)?,
+                    Err(reason) => reason,
+                };
+                tracing::debug!(conversation = %id, %reason, "an update cannot release this conversation's app-server");
+                Some(id)
+            })
+            .collect::<BTreeSet<_>>()
+    };
     let mut impact = host
         .lock()
         .unwrap_or_else(|p| p.into_inner())
-        .upgrade_impact_with_agent_work(policy, &queued.keys().copied().collect(), &agent_runs)?;
+        .upgrade_impact_with_agent_work(
+            policy,
+            &queued.keys().copied().collect(),
+            &agent_runs,
+            &settling,
+            &previews,
+        )?;
+    #[cfg(target_os = "macos")]
+    block_unreleasable(&mut impact.sessions, unreleasable);
     for item in &mut impact.sessions {
         if queue_ready.contains(&item.id) {
             mark_ready_queue(item);
@@ -131,7 +277,113 @@ pub(in crate::host) fn inspect(
         }
     }
     impact.blockers.extend(blockers);
-    Ok(impact)
+    Ok((impact, unsettled))
+}
+
+/// How long input has to stay unsettled in a terminal before the update
+/// waits for it. A person typing or a program's query settles in moments;
+/// only input its program is not reading outlasts this.
+const INPUT_SETTLING_PATIENCE: Duration = Duration::from_millis(250);
+/// How long a review waits, in all, for native holders to say whether they
+/// can release their app-servers. Each answers from its actor's command loop.
+#[cfg(target_os = "macos")]
+const RELEASE_PATIENCE: Duration = Duration::from_millis(500);
+/// How long to leave a terminal between asking it again.
+const INPUT_SETTLING_PAUSE: Duration = Duration::from_millis(20);
+
+/// The terminals among `terminals` whose input stays short of their
+/// programs for `patience`, which preparing them would
+/// refuse to checkpoint. Reading a terminal's settling is a load of what its
+/// worker published, so this sends no terminal anything, holds no lock, and
+/// returns at once when nothing is settling.
+fn input_settling(
+    terminals: &[(TerminalId, crate::terminal::TerminalHandle)],
+    patience: Duration,
+) -> BTreeSet<TerminalId> {
+    let deadline = Instant::now() + patience;
+    let mut settling: Vec<_> = terminals.iter().collect();
+    loop {
+        settling.retain(|(_, handle)| handle.input_settling().is_some());
+        if settling.is_empty() || Instant::now() + INPUT_SETTLING_PAUSE >= deadline {
+            return settling.into_iter().map(|(id, _)| *id).collect();
+        }
+        thread::sleep(INPUT_SETTLING_PAUSE);
+    }
+}
+
+/// Records, before the source prepares, each agent run the confirmed impact
+/// warned about: a turn this update carries to the next daemon, or one still
+/// unsettled, whose outcome no daemon will be able to record. Whichever daemon
+/// serves next then settles it as the update's and goes on to the prompts
+/// queued behind it. Returns the runs, so a refused preparation can withdraw
+/// the marks while this daemon keeps serving them.
+pub(in crate::host) fn mark_carried_agent_runs(
+    host: &SharedHost,
+    impact: &DaemonImpact,
+) -> Result<Vec<crate::model::RunId>, ProtocolError> {
+    let Some(registry) = host
+        .lock()
+        .unwrap_or_else(|p| p.into_inner())
+        .execution_registry
+        .clone()
+    else {
+        return Ok(Vec::new());
+    };
+    let mut registry = registry.lock().unwrap_or_else(|p| p.into_inner());
+    let at_risk = registry
+        .agent_runs_at_risk_on_restart()
+        .map_err(upgrade_error)?;
+    // Only a conversation that keeps running carries its turn; the update
+    // stops the process of any other.
+    let runs: Vec<_> = impact
+        .sessions
+        .iter()
+        .filter(|item| item.kind == SessionKind::NativeChat && item.reason.unconfirmed_agent_run())
+        .filter_map(|item| {
+            let suspension = if item.disposition == Disposition::Continues {
+                UpdateSuspension::Carried
+            } else {
+                UpdateSuspension::Stopped
+            };
+            Some((at_risk.get(&item.id)?, suspension))
+        })
+        .flat_map(|(risk, suspension)| risk.runs.iter().map(move |run| (*run, suspension)))
+        .collect();
+    registry
+        .mark_update_carried_runs(&runs, crate::chat::now_ms().unwrap_or(0))
+        .map_err(upgrade_error)
+}
+
+/// Withdraws [`mark_carried_agent_runs`]' marks after a refused preparation.
+pub(in crate::host) fn clear_carried_agent_runs(host: &SharedHost, runs: &[crate::model::RunId]) {
+    let registry = host
+        .lock()
+        .unwrap_or_else(|p| p.into_inner())
+        .execution_registry
+        .clone();
+    if let Some(registry) = registry
+        && let Err(error) = registry
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .clear_update_carried_runs(runs)
+    {
+        tracing::warn!(%error, "a refused update left its marks on agent runs it carried");
+    }
+}
+
+/// Blocks the conversations in `unreleasable`, unless something else already
+/// blocks one.
+#[cfg_attr(not(target_os = "macos"), allow(dead_code))]
+fn block_unreleasable(sessions: &mut [SessionImpact], unreleasable: BTreeSet<TerminalId>) {
+    for item in sessions {
+        if item.kind == SessionKind::NativeChat
+            && item.disposition != Disposition::Blocked
+            && unreleasable.contains(&item.id)
+        {
+            item.disposition = Disposition::Blocked;
+            item.reason = SessionCause::DetachedWorkCannotCarry;
+        }
+    }
 }
 
 fn mark_ready_queue(item: &mut SessionImpact) {
@@ -145,6 +397,123 @@ fn mark_ready_queue(item: &mut SessionImpact) {
 }
 
 impl HostState {
+    /// Whether preparing a preserving update releases this conversation's
+    /// Codex app-server from its native holder to keep its detached work
+    /// running, which only a holder that observed that exact server can do.
+    #[cfg(target_os = "macos")]
+    pub(super) fn releases_codex_server(
+        &self,
+        id: TerminalId,
+        record: &super::super::chat::Record,
+    ) -> bool {
+        !record.handle.native_continuity().retains_provider()
+            && super::super::chat::owns_codex_listener(&record.session)
+            && record.session.terminal.is_none()
+            && record.paired_terminal.is_none()
+            && self
+                .terminals
+                .get(&id)
+                .is_none_or(|terminal| terminal.handle.is_completed())
+    }
+
+    /// The Codex process a checkpoint restarts in this conversation's own
+    /// terminal, which the update ends rather than `carried`: `None` for any
+    /// other conversation. `source` and `launch` are the conversation as it
+    /// is checkpointed; `observed` is the agent in the terminal's
+    /// foreground, for a conversation that recorded none.
+    pub(in crate::host) fn paired_codex_source(
+        &self,
+        source: &crate::chat::Session,
+        launch: &crate::chat::Launch,
+        record: &super::super::chat::Record,
+        carried: bool,
+        observed: impl FnOnce(&TerminalRecord) -> Option<crate::model::agent_recovery::AgentProcess>,
+    ) -> Result<Option<crate::model::agent_recovery::AgentProcess>, String> {
+        let Some(terminal) = self
+            .terminals
+            .get(&source.id)
+            .filter(|terminal| !terminal.handle.is_completed())
+        else {
+            return Ok(None);
+        };
+        if launch.provider != crate::agent::Provider::Codex || carried {
+            return Ok(None);
+        }
+        if source.proof.as_ref() != Some(self.proof())
+            || source
+                .terminal
+                .as_ref()
+                .map(|terminal| (terminal.id, terminal.continuity.live_proof()))
+                != Some((source.id, Some(self.proof().clone())))
+        {
+            return Err("The paired Codex terminal ownership changed".into());
+        }
+        record
+            .source_process
+            .clone()
+            .or_else(|| observed(terminal))
+            .ok_or_else(|| "The paired Codex chat has no confirmed source process".into())
+            .map(Some)
+    }
+
+    /// Why preparing would refuse to checkpoint the terminal this
+    /// conversation shares its id with, as `preview` found it, or `None` when
+    /// it would restart. `source` and `launch` are the conversation as it is
+    /// checkpointed.
+    fn paired_terminal_refusal(
+        &self,
+        record: &super::super::chat::Record,
+        source: &crate::chat::Session,
+        launch: &crate::chat::Launch,
+        preview: &crate::terminal::UpgradePreview,
+    ) -> Option<SessionCause> {
+        let terminal = self
+            .terminals
+            .get(&source.id)
+            .filter(|terminal| !terminal.handle.is_completed())?;
+        if let Some(refusal) = &preview.refusal {
+            tracing::debug!(terminal = %source.id, %refusal, "update review found a terminal preparing refuses");
+            return Some(SessionCause::PairedTerminalCannotCarry);
+        }
+        // Read as the preview found it: asking the terminal again here would
+        // hold every client for a worker's answer on each look.
+        let selected = match self
+            .paired_codex_source(source, launch, record, false, |_| preview.agent.clone())
+        {
+            Ok(selected) => selected,
+            Err(reason) => return Some(SessionCause::Detail(reason)),
+        };
+        let chat = crate::upgrade::handoff::Chat {
+            source: source.clone(),
+            launch: launch.clone(),
+            previous_sources: Vec::new(),
+        };
+        let descriptor = match self.descriptor(0, source.id) {
+            Ok(descriptor) => descriptor.session,
+            Err(error) => return Some(SessionCause::Detail(error.message)),
+        };
+        match super::terminal_checkpoint(
+            &descriptor,
+            &terminal.handle,
+            preview,
+            || preview.agent.clone(),
+            selected.as_ref().map(|selected| super::PairedCodex {
+                selected,
+                native: &record.handle,
+                chat: &chat,
+            }),
+            terminal.execution_environment.as_ref(),
+            &mut terminal.upgrade_relaunches.clone(),
+            // A confirmed update never relaunches an agent in place of its
+            // conversation.
+            false,
+        ) {
+            Ok(Some(_)) => None,
+            Ok(None) => Some(SessionCause::PairedTerminalCannotCarry),
+            Err(error) => Some(SessionCause::Detail(error.message)),
+        }
+    }
+
     /// Whether this conversation's provider stopped on its own and left
     /// nothing for an update to carry: no live process, no retained server
     /// and no cleanup still owed. Its failure stays on record so the window
@@ -161,9 +530,10 @@ impl HostState {
             matches!(continuity, crate::chat::NativeContinuity::ReconnectOnly)
         };
         record.handle.is_completed()
+            && !record.handle.is_read_only_history()
             && !record.returning_terminal
             && !self.native_closing.contains_key(&id)
-            && reconnects(&record.session.native_continuity)
+            && (reconnects(&record.session.native_continuity) || record.session.owns_codex_listener())
             && reconnects(&record.handle.native_continuity())
             // A terminal still running under this conversation is checkpointed
             // from the chat's confirmed identity, which a stopped actor no
@@ -184,7 +554,13 @@ impl HostState {
 
     #[cfg(test)]
     pub(crate) fn upgrade_impact(&mut self, policy: Policy) -> Result<DaemonImpact, ProtocolError> {
-        self.upgrade_impact_with_agent_work(policy, &BTreeSet::new(), &BTreeMap::new())
+        self.upgrade_impact_with_agent_work(
+            policy,
+            &BTreeSet::new(),
+            &BTreeMap::new(),
+            &BTreeSet::new(),
+            &BTreeMap::new(),
+        )
     }
 
     /// `queued` names conversations with a delivery in flight: a run a
@@ -192,12 +568,19 @@ impl HostState {
     /// run is never redispatched after a restart, so the update waits for
     /// each one to receive it, under either policy; interrupting its turn
     /// would not deliver it. Runs still queued unsent are not named: they
-    /// follow their agent through the restart.
+    /// follow their agent through the restart. `settling` names terminals
+    /// whose input has yet to reach their programs: the update waits for
+    /// each one it carries, under either policy, rather than refuse to
+    /// checkpoint it once confirmed. `paired` is what the terminals sharing
+    /// an id with a conversation the update restarts were last seen running,
+    /// which the update ends and restarts with it.
     pub(in crate::host) fn upgrade_impact_with_agent_work(
         &mut self,
         policy: Policy,
         queued: &BTreeSet<TerminalId>,
         agent_runs: &BTreeMap<TerminalId, AgentRunUpdateRisk>,
+        settling: &BTreeSet<TerminalId>,
+        paired: &BTreeMap<TerminalId, crate::terminal::UpgradePreview>,
     ) -> Result<DaemonImpact, ProtocolError> {
         let capability = self
             .shutdown_preflight(Instant::now())
@@ -243,14 +626,21 @@ impl HostState {
                 && record.handle.holder_identity().is_some()
                 && can_carry
             {
-                (
-                    Disposition::Continues,
-                    "The terminal and its running processes stay alive.",
-                )
+                if settling.contains(&id) {
+                    (
+                        Disposition::WaitsForIdle,
+                        SessionCause::TerminalInputSettling,
+                    )
+                } else {
+                    (
+                        Disposition::Continues,
+                        "The terminal and its running processes stay alive.".into(),
+                    )
+                }
             } else {
                 (
                     Disposition::Blocked,
-                    "This terminal cannot preserve its live process through this update; it can reopen stopped after confirmation.",
+                    "This terminal cannot preserve its live process through this update; it can reopen stopped after confirmation.".into(),
                 )
             };
             impact.sessions.push(SessionImpact {
@@ -269,16 +659,21 @@ impl HostState {
                 // must not revoke a review of this one.
                 identity: identity(&(record.handle.execution_instance(), &source))?,
                 disposition,
-                reason: reason.into(),
+                reason,
                 interrupted_subagents: Vec::new(),
             });
         }
         for (&id, record) in &self.chats {
-            if !record.handle.owns_work() {
+            let provider_ended = self.provider_ended(id, record);
+            if !(record.handle.owns_work()
+                || (provider_ended
+                    && record.session.owns_codex_listener()
+                    && record.handle.confirmed_session_id().is_some()))
+            {
                 continue;
             }
             let (busy, ready) = record.handle.update_activity();
-            let interrupted_subagents = record.handle.interrupt_subagents();
+            let stops = record.handle.background_stops();
             let hold = record.handle.work_hold();
             let confirmed = record.handle.confirmed_session_id();
             let mut launch = record.session.launch.clone();
@@ -310,7 +705,12 @@ impl HostState {
                 source.launch.session_id = confirmed.clone();
             }
             let migration = crate::upgrade::handoff::validate_chat_source(&source, &launch);
-            let agent_warning = || {
+            let paired_refusal = || {
+                paired.get(&id).and_then(|preview| {
+                    self.paired_terminal_refusal(record, &source, &launch, preview)
+                })
+            };
+            let agent_warning = |stops: bool| {
                 let risk = agent_runs.get(&id).filter(|risk| {
                     crate::agent_execution::same_chat_process(&risk.session, &record.session)
                 })?;
@@ -324,15 +724,30 @@ impl HostState {
                         return None;
                     }
                 }
+                // This daemon suspends a run for the update rather than
+                // interrupting it, so the prompts queued behind it are kept.
+                // A turn the update stops carries on after it, unless an
+                // automation or a person decides what the agent does next; one
+                // the update carries goes on, its end unrecorded.
                 Some(SessionCause::AgentRunUnconfirmed {
-                    queued_prompts: risk.queued_prompts,
+                    queued_prompts: if stops && risk.continues {
+                        if risk.queued_prompts {
+                            QueuedPrompts::ContinuesWithQueue
+                        } else {
+                            QueuedPrompts::Continues
+                        }
+                    } else if risk.queued_prompts {
+                        QueuedPrompts::Kept
+                    } else {
+                        QueuedPrompts::None
+                    },
                 })
             };
             let (disposition, reason) = if record.returning_terminal {
                 (Disposition::Blocked, SessionCause::ReturningToTerminal)
-            } else if self.provider_ended(id, record) {
+            } else if provider_ended {
                 (Disposition::Resumes, SessionCause::ProviderEnded)
-            } else if record.handle.is_completed() {
+            } else if record.handle.worker_stopped() {
                 (Disposition::Blocked, SessionCause::UnsettledProvider)
             } else if let Err(reason) = migration {
                 (Disposition::Blocked, SessionCause::Detail(reason))
@@ -352,12 +767,14 @@ impl HostState {
                     Disposition::Blocked,
                     SessionCause::PairedTerminalCannotCarry,
                 )
+            } else if let Some(reason) = paired_refusal() {
+                (Disposition::Blocked, reason)
             } else if queued.contains(&id) {
                 (Disposition::WaitsForIdle, SessionCause::PendingDelivery)
             } else if durable {
                 (
                     Disposition::Continues,
-                    agent_warning().unwrap_or_else(|| {
+                    agent_warning(false).unwrap_or_else(|| {
                         "The provider, active turn, and pending approvals stay alive while the application reconnects.".into()
                     }),
                 )
@@ -365,17 +782,30 @@ impl HostState {
                 match policy {
                     Policy::WhenIdle => (
                         Disposition::WaitsForIdle,
-                        agent_warning().unwrap_or_else(|| waits_for_idle_reason(&hold).into()),
+                        agent_warning(true).unwrap_or_else(|| waits_for_idle_reason(&hold).into()),
                     ),
-                    Policy::Interrupt => (
-                        Disposition::Interrupted,
-                        agent_warning().unwrap_or_else(|| interrupted_reason(&hold).into()),
-                    ),
+                    Policy::Interrupt => {
+                        let warning = agent_warning(true);
+                        // An agent's run is stopped with the update's own
+                        // suspension, which never takes a background
+                        // subagent with it.
+                        if stops.stoppable(warning.is_some()) {
+                            (
+                                Disposition::Interrupted,
+                                warning.unwrap_or_else(|| interrupted_reason(&hold).into()),
+                            )
+                        } else {
+                            (
+                                Disposition::WaitsForIdle,
+                                SessionCause::BackgroundUnstoppable,
+                            )
+                        }
+                    }
                 }
             } else {
                 (
                     Disposition::Resumes,
-                    agent_warning().unwrap_or_else(|| {
+                    agent_warning(true).unwrap_or_else(|| {
                         "The saved conversation will reopen with a new provider process.".into()
                     }),
                 )
@@ -404,8 +834,17 @@ impl HostState {
                 ))?,
                 disposition,
                 reason,
+                // Every background subagent the interruption stops, whether
+                // on its own, with the turn, or as the update ends the
+                // provider's process.
                 interrupted_subagents: if disposition == Disposition::Interrupted {
-                    interrupted_subagents
+                    let mut stopped = record.handle.interrupt_subagents();
+                    for id in stops.subagents {
+                        if !stopped.contains(&id) {
+                            stopped.push(id);
+                        }
+                    }
+                    stopped
                 } else {
                     Vec::new()
                 },
@@ -419,7 +858,7 @@ impl HostState {
 }
 
 /// Waiting for idle can last as long as a subagent's own background work,
-/// which may never end while the conversation looks finished, so the reason
+/// which may never end after the conversation's turn has, so the reason
 /// names any such subagent and how to update sooner.
 fn waits_for_idle_reason(hold: &crate::chat::WorkHold) -> String {
     let wait = "The update will wait for this conversation to become idle, then resume it.";
@@ -490,6 +929,47 @@ mod tests {
                 })
                 .collect(),
         }
+    }
+
+    #[test]
+    fn a_conversation_whose_server_cannot_be_released_blocks_the_review() {
+        let row = |kind, disposition, reason: &str| SessionImpact {
+            id: TerminalId::new(),
+            kind,
+            title: String::new(),
+            identity: String::new(),
+            disposition,
+            reason: reason.into(),
+            interrupted_subagents: Vec::new(),
+        };
+        let mut sessions = vec![
+            row(
+                SessionKind::NativeChat,
+                Disposition::Interrupted,
+                "interrupted",
+            ),
+            row(
+                SessionKind::NativeChat,
+                Disposition::Blocked,
+                "already blocked",
+            ),
+            row(SessionKind::NativeChat, Disposition::Resumes, "resumes"),
+            row(SessionKind::Terminal, Disposition::Continues, "a terminal"),
+        ];
+        let unreleasable = [0, 1, 3].map(|i| sessions[i].id).into();
+        block_unreleasable(&mut sessions, unreleasable);
+        assert_eq!(
+            (sessions[0].disposition, &sessions[0].reason),
+            (Disposition::Blocked, &SessionCause::DetachedWorkCannotCarry)
+        );
+        // Its first reason stays, and a releasable conversation is untouched.
+        assert_eq!(
+            sessions[1].reason,
+            SessionCause::Detail("already blocked".into())
+        );
+        assert_eq!(sessions[2].disposition, Disposition::Resumes);
+        // Only a conversation's row is blocked.
+        assert_eq!(sessions[3].disposition, Disposition::Continues);
     }
 
     #[test]

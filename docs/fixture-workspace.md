@@ -35,6 +35,7 @@ memory: `realistic` is about 170 MB and `huge` about 1.1 GB.
 | `realistic` | Measured from a long-lived installation: 18 projects, 76 channels, 1856 shared views (76 channel, 1780 worktree; 44 showing 83 panes), 45,970 recorded view edits with outliers of 36,608, 5,891 and 1,320, 1769 cards about 95% closed, a second window holding 1709 cards, 2400 Claude and 700 Codex conversations, every edge case `all` adds, and `large-record`. | 3.6 s, 170 MB |
 | `huge` | Stress: 24 projects, 150 channels, 3538 cards, 10,000 Claude and 2,000 Codex conversations, every edge case `all` adds, and `large-record`. | 21 s, 1.1 GB |
 | `sidebar` | The sidebar's resting states: 10 projects with avatars and initials, dirty worktrees, and unread counts of 1, 3, 9, 12 and 120: one and two figures and the `99+` cap. | 0.3 s, 6 MB |
+| `website` | The `sidebar` profile with its projects in the fixture's HOME, under `home/projects`, so the app shows every path from `~` as it would a person's own. | 0.3 s, 6 MB |
 
 Every seeded channel that holds no card is named, so the app keeps all of them
 on its first start, as a long-lived installation already has; a first start
@@ -82,7 +83,9 @@ whose environment names any of them elsewhere or with `..`. The app layers a
 recipe over its own inherited environment, so a recipe also removes what that
 environment may carry to the person's accounts and desktop: the providers' API
 keys and tokens, `GH_TOKEN` and the other forge tokens, the SSH agent,
-askpass helpers, `DISPLAY`, `WAYLAND_DISPLAY` and the session bus. A provider
+askpass helpers, the session bus and the graphical session's display,
+desktop and compositor variables (`DISPLAY`, `WAYLAND_DISPLAY`,
+`XDG_SESSION_TYPE`, `NIRI_SOCKET` and the like). A provider
 launched from a seeded card therefore reads the fixture's history and is
 signed out.
 
@@ -252,7 +255,7 @@ with Retry and Close, and a chat with a connection error and Reconnect.
 - An edge case gets a name and description in `EDGE_CASES`, is written exactly
   once, and is recorded in `plan.json`'s `edge_cases`, so a test can find it.
 - A change the Rust appliers must understand bumps `PLAN_FORMAT` in
-  `scripts/fixture_workspace/generate.py` and `src/fixture_workspace.rs` in
+  `scripts/fixture_workspace/generate.py` and `crates/cagents-fixture-workspace/src/lib.rs` in
   the same commit.
 - Streams are named (`Streams(seed)`), so adding randomness to one part of the
   plan leaves the rest of a seed's workspace as it was.

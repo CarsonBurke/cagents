@@ -5,10 +5,18 @@ const _: Option<&str> = option_env!("CAGENTS_CHECKOUT_ROOT");
 // The application modules name the shared library's modules from this crate's
 // root, as they did when both were one crate.
 use cagents::*;
+use cagents_fixture_workspace as fixture_workspace;
+use cagents_git_watch as git_watch;
+use cagents_window_store as persistence;
+pub use cagents_window_store::session;
 
 pub mod app;
 #[cfg(feature = "integrated-browser")]
 pub mod browser;
+mod browser_cache;
+#[cfg(target_os = "linux")]
+pub mod gpu_wake;
+pub mod termination;
 
 // The widgets and views live in cagents-ui-kit, so that editing the
 // application does not recompile them. They keep their paths here, as
@@ -18,9 +26,10 @@ pub use cagents_ui_kit::latency_fixture;
 pub use cagents_ui_kit::{
     automation_ui, capability, dialog_ui, dictation, diff_view, document_render, editor,
     editor_search, external_editor, file_drop, file_icon, file_manager, inspector, interaction,
-    lifecycle, lsp, operation_recovery, pull_request_review, question, reorder, repository_widget,
-    session, settings_widgets, sidebar, startup_window, tab_history, tab_strip, ui_controls,
-    ui_memory, window_system, work_ui, workspace, workspace_widget, worktrees_ui,
+    lifecycle, lsp, operation_recovery, pdf_viewer, pull_request_observations, pull_request_review,
+    question, reorder, repository_widget, settings_widgets, shortcut_hints, sidebar,
+    startup_window, tab_history, tab_strip, ui_controls, ui_memory, window_system, work_ui,
+    workspace, workspace_widget, worktrees_ui,
 };
 pub(crate) use cagents_ui_kit::{
     desktop_cursor_blink, editor_assistance, editor_history, fingerprint, revision,

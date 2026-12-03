@@ -41,10 +41,18 @@ jobs:
       - name: Refuse missing, symlinked or unlisted suites and bad shell syntax
         run: python3 -I -B scripts/script-contracts verify
 
+      # The selection below can skip the suite that tests it, so it is tested
+      # here first, on every event.
+      - name: Test the suite planner
+        run: python3 -I -B tests/script_contracts.py
+
+      # A pull request that changes only Rust sources or Markdown, which
+      # nothing here compiles or renders, runs just the suites that read a
+      # changed file; any other change runs them all, as every main push does.
       - name: Plan suite jobs
         id: plan
         run: |
-          matrix=$(python3 -I -B scripts/script-contracts plan)
+          matrix=$(python3 -I -B scripts/script-contracts plan --event "$GITHUB_EVENT_NAME")
           printf 'matrix=%s\n' "$matrix" >> "$GITHUB_OUTPUT"
 
   source:
@@ -85,6 +93,11 @@ jobs:
           python3 -I -B tests/check_update_sources.py -v
           python3 -I -B scripts/check-update-sources
 
+      - name: Check every bundled asset's current hash is recorded last
+        run: |
+          python3 -I -B tests/check_bundled_assets.py -v
+          python3 -I -B scripts/check-bundled-assets
+
       - name: Verify the source remains unchanged
         run: |
           test "$(git rev-parse HEAD)" = "$GITHUB_SHA"
@@ -94,6 +107,8 @@ jobs:
   suites:
     name: Suites (${{ matrix.label }})
     needs: plan
+    # GitHub refuses an empty matrix; with no suite selected the job is skipped.
+    if: needs.plan.outputs.matrix != '[]'
     runs-on: ubuntu-24.04
     timeout-minutes: 15
     strategy:
@@ -112,11 +127,12 @@ jobs:
 
       - uses: ./.github/actions/script-contracts-setup
 
+      # The plan packs suites, or shards of a long one, into jobs of a few
+      # minutes by their recorded durations.
       - name: Run ${{ matrix.label }}
         env:
-          JOB: ${{ matrix.job }}
-          SHARD: ${{ matrix.shard }}
-        run: python3 -I -B scripts/script-contracts run "$JOB" "$SHARD"
+          UNITS: ${{ toJSON(matrix.units) }}
+        run: python3 -I -B scripts/script-contracts run --units "$UNITS"
 
       - name: Verify the source remains unchanged
         run: |
@@ -126,7 +142,8 @@ jobs:
 
   result:
     # One stable check that passes only when every job above passed, so a
-    # skipped or cancelled job cannot read as success.
+    # skipped or cancelled job cannot read as success. The suites job may be
+    # skipped only because the plan selected none.
     name: Script contracts
     if: always()
     needs: [plan, source, suites]
@@ -138,6 +155,11 @@ jobs:
           PLAN: ${{ needs.plan.result }}
           SOURCE: ${{ needs.source.result }}
           SUITES: ${{ needs.suites.result }}
+          MATRIX: ${{ needs.plan.outputs.matrix }}
         run: |
           printf 'structure=%s source=%s suites=%s\n' "$PLAN" "$SOURCE" "$SUITES"
-          test "$PLAN" = success && test "$SOURCE" = success && test "$SUITES" = success
+          # One test per line: errexit ignores a failure before the last
+          # command of an && list.
+          test "$PLAN" = success
+          test "$SOURCE" = success
+          test "$SUITES" = success || { test "$SUITES" = skipped && test "$MATRIX" = '[]'; }

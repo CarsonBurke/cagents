@@ -5,6 +5,7 @@ use super::tests::{
     task_focuses, write,
 };
 use super::*;
+use crate::app::chat_ui::test_support::{a11y_nodes, laid_out, operated};
 
 /// A draft chat holding `images` pasted at the end of `prefix`, through the
 /// asynchronous insertion path a clipboard paste takes.
@@ -15,7 +16,7 @@ fn draft_with_images(app: &mut Cagents, prefix: &str, images: &[Attachment]) -> 
     let runtime = app.chat_runtime_mut(target).unwrap();
     for image in images {
         let ticket = runtime.begin_attachment_insert();
-        assert!(runtime.finish_attachment_insert(ticket.id, "", vec![image.clone()]));
+        assert!(runtime.finish_attachment_insert(&ticket, "", vec![image.clone()]));
     }
     target
 }
@@ -106,6 +107,36 @@ fn deleting_a_reference_removes_its_image_and_undo_brings_both_back() {
 }
 
 #[test]
+fn a_duplicate_reference_on_a_long_line_keeps_its_image_until_the_last_deletion() {
+    let _admission = attachment_draft::test_admission();
+    chat::attachment_assets::with_test_image(|image| {
+        let mut app = crate::app::tests::context_inspector_test_app(false);
+        let target = draft_with_images(&mut app, &"key:value,".repeat(22_000), &[image.clone()]);
+        let runtime = app.chat_runtime_mut(target).unwrap();
+        let reference = token(&image);
+        edit(
+            runtime,
+            text_editor::Edit::Paste(Arc::new(reference.clone())),
+        );
+        let two_occurrences = runtime.composer.text();
+
+        caret_after(runtime, &reference);
+        edit(runtime, text_editor::Edit::Backspace);
+        assert_eq!(runtime.composer.text().matches(&reference).count(), 1);
+        assert_eq!(runtime.attachments, [image.clone()]);
+        caret_after(runtime, &reference);
+        edit(runtime, text_editor::Edit::Backspace);
+        assert!(!runtime.composer.text().contains(&reference));
+        assert!(runtime.attachments.is_empty());
+
+        assert!(runtime.undo_composer(false));
+        assert!(runtime.undo_composer(false));
+        assert_eq!(runtime.composer.text(), two_occurrences);
+        assert_eq!(runtime.attachments, [image]);
+    });
+}
+
+#[test]
 fn removing_a_tile_removes_every_reference_to_it_and_undo_restores_both() {
     let _admission = attachment_draft::test_admission();
     chat::attachment_assets::with_test_image(|first| {
@@ -191,7 +222,7 @@ fn undoing_a_removal_at_the_attachment_limit_brings_back_the_image_it_removed() 
         let runtime = app.chat_runtime_mut(target).unwrap();
         let insert = |runtime: &mut Runtime, image: &Attachment| {
             let ticket = runtime.begin_attachment_insert();
-            assert!(runtime.finish_attachment_insert(ticket.id, "", vec![image.clone()]));
+            assert!(runtime.finish_attachment_insert(&ticket, "", vec![image.clone()]));
         };
         insert(runtime, &waiting);
         for image in &images[..limit - 1] {
@@ -307,10 +338,13 @@ fn undo_moves_an_image_paste_still_saving_along_with_the_text() {
         assert!(runtime.undo_composer(false));
         assert_eq!(runtime.composer.text(), "one");
         assert!(
-            runtime.attachment_ticket(ticket.id).is_some(),
+            runtime
+                .attachment_inserts
+                .admission
+                .staging_contains(ticket.id()),
             "still wanted"
         );
-        assert!(runtime.finish_attachment_insert(ticket.id, "", vec![image.clone()]));
+        assert!(runtime.finish_attachment_insert(&ticket, "", vec![image.clone()]));
         assert_eq!(runtime.composer.text(), format!("one {} ", token(&image)));
         assert_eq!(runtime.attachments, [image.clone()]);
 
@@ -324,8 +358,13 @@ fn undo_moves_an_image_paste_still_saving_along_with_the_text() {
         caret_after(runtime, " tw");
         let ticket = runtime.begin_attachment_insert();
         assert!(runtime.undo_composer(false));
-        assert!(runtime.attachment_ticket(ticket.id).is_none());
-        assert!(!runtime.finish_attachment_insert(ticket.id, "", vec![image.clone()]));
+        assert!(
+            !runtime
+                .attachment_inserts
+                .admission
+                .staging_contains(ticket.id())
+        );
+        assert!(!runtime.finish_attachment_insert(&ticket, "", vec![image.clone()]));
     });
 }
 
@@ -337,36 +376,29 @@ fn tile_keys(
     index: usize,
     keys: &[iced::keyboard::Event],
 ) -> (Vec<Vec<Message>>, Option<String>) {
-    use iced::advanced::{Layout, Shell, clipboard, layout, widget::Tree};
+    use iced::advanced::{Layout, Shell, clipboard};
     let renderer = crate::app::tests::headless_renderer();
     let viewport = iced::Rectangle::with_size(iced::Size::new(720.0, 720.0));
     let mut element = app.chat_view(card);
-    let mut tree = Tree::new(element.as_widget());
-    let node = element.as_widget_mut().layout(
-        &mut tree,
-        &renderer,
-        &layout::Limits::new(iced::Size::ZERO, viewport.size()),
-    );
+    let (mut tree, node) = laid_out(&mut element, &renderer, viewport.size());
     let id = view::attachment_tile_id(card, index);
     let accessible =
         element
             .as_widget()
             .a11y_nodes(Layout::new(&node), &tree, iced::mouse::Cursor::Unavailable);
     let a11y_id = iced_accessibility::A11yId::from(id.clone());
-    let description = accessible
-        .root()
-        .iter()
-        .chain(accessible.children())
+    let description = a11y_nodes(&accessible)
         .find(|node| *node.id() == a11y_id)
         .expect("the tile is in the accessibility tree")
         .node()
         .description()
         .map(str::to_owned);
-    element.as_widget_mut().operate(
+    operated(
+        &mut element,
         &mut tree,
-        Layout::new(&node),
+        &node,
         &renderer,
-        &mut iced::advanced::widget::operation::focusable::focus::<()>(id),
+        iced::advanced::widget::operation::focusable::focus::<()>(id),
     );
     let sent = keys
         .iter()
@@ -402,7 +434,7 @@ fn a_read_only_drafts_tiles_neither_remove_nor_step_its_history() {
         write(&mut app, card, "Look ");
         let runtime = app.chat_runtime_mut(target).unwrap();
         let ticket = runtime.begin_attachment_insert();
-        assert!(runtime.finish_attachment_insert(ticket.id, "", vec![image.clone()]));
+        assert!(runtime.finish_attachment_insert(&ticket, "", vec![image.clone()]));
         assert!(runtime.composer_undo.can_undo());
         let key = |key: keyboard::Key, physical, modifiers| keyboard::Event::KeyPressed {
             modified_key: key.clone(),
@@ -944,11 +976,8 @@ fn copying_a_reference_into_another_draft_brings_its_image() {
         let card = draft_chat(&mut app);
         let other = chat_runtime(&app, card).target;
         let paste = |app: &mut Cagents, text: &str| {
-            let ticket = app
-                .chat_runtime_mut(other)
-                .unwrap()
-                .begin_attachment_insert();
-            drop(app.handle_chat_ui(Action::PastedText(other, ticket, Some(text.to_owned()))));
+            let ticket = app.chat_runtime_mut(other).unwrap().begin_text_paste();
+            drop(app.handle_chat_ui(Action::PastedText(ticket, Some(text.to_owned()))));
         };
         // Text from anywhere else that merely says the same names nothing.
         paste(&mut app, &format!("{reference} too"));
@@ -992,11 +1021,8 @@ fn an_image_a_full_draft_refused_from_a_paste_comes_back_with_its_reference_once
             .map(|n| PathBuf::from(format!("/project/notes-{n}.txt")))
             .collect();
         app.chat_runtime_mut(other).unwrap().attach(files);
-        let ticket = app
-            .chat_runtime_mut(other)
-            .unwrap()
-            .begin_attachment_insert();
-        drop(app.handle_chat_ui(Action::PastedText(other, ticket, Some(reference.clone()))));
+        let ticket = app.chat_runtime_mut(other).unwrap().begin_text_paste();
+        drop(app.handle_chat_ui(Action::PastedText(ticket, Some(reference.clone()))));
         let runtime = app.chat_runtime_mut(other).unwrap();
         assert_eq!(runtime.composer.text(), reference);
         assert_eq!(runtime.attachments.len(), limit);

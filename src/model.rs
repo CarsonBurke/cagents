@@ -417,9 +417,9 @@ pub struct TerminalExit {
     pub occurred_at_unix_ms: i64,
 }
 
-/// A chat whose pane closed before the daemon said its conversation stopped,
-/// or whose stop the daemon refused. It is saved so that what happened is
-/// still reported when the window closed first.
+/// The window's presentation of a chat whose pane closed. A pending close
+/// names a daemon receipt; settled entries keep existing notice and shared
+/// pane removal state.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct StoppingChat {
     /// The conversation as its pane closed.
@@ -429,6 +429,10 @@ pub struct StoppingChat {
     /// What its pane was called, to name it if it can't be stopped.
     #[serde(default)]
     pub title: String,
+    /// Receipt to read when the daemon accepted or may have accepted the stop.
+    /// Legacy saves have no receipt and submit the outstanding close once.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub close_receipt: Option<uuid::Uuid>,
     /// Why the daemon refused to stop it. `None` while its answer is still
     /// to come.
     #[serde(default)]
@@ -473,6 +477,10 @@ pub struct KeptChatDraft {
     /// one.
     #[serde(default)]
     pub sent_after: SentAfter,
+    /// When the chat became a terminal in place, its archived draft is
+    /// linked to the exact terminal that took its place.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub returned_terminal: Option<TerminalId>,
     pub closed_at_unix_ms: i64,
 }
 
@@ -555,6 +563,49 @@ impl KeptChatDraft {
         for (_, _, card) in order.into_iter().skip(Self::LIMIT) {
             drafts.remove(&card);
         }
+    }
+}
+
+/// A prompt written to a conversation while a confirmed update held its new
+/// turns. The window that shows the conversation next, on whichever daemon
+/// then serves it, sends it as it would have been sent.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct UpdateHeldPrompt {
+    pub text: String,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub attachments: Vec<crate::chat::Attachment>,
+    /// Where the conversation stood when it was held, which a window that
+    /// may have sent it before closing reads it after. Kept as recorded:
+    /// a later window cannot know whether an earlier one sent it since.
+    /// Prompts saved before this was recorded, and those held while the
+    /// conversation's latest messages were out of view, have none.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub anchor: Option<HeldPromptAnchor>,
+}
+
+/// Where a conversation stood when a prompt was held for an update: the
+/// reader's last message in it then, with the conversation it belongs to.
+/// A copy of the prompt the conversation shows after that message, or its
+/// provider holds, is the prompt already sent.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct HeldPromptAnchor {
+    #[serde(flatten)]
+    conversation: ProviderConversation,
+    /// The transcript item id of the reader's last message, or none where
+    /// the conversation had none and its beginning was in view.
+    pub last_user: Option<String>,
+}
+
+impl HeldPromptAnchor {
+    pub fn new(session: &crate::chat::Session, last_user: Option<String>) -> Option<Self> {
+        Some(Self {
+            conversation: ProviderConversation::of(session)?,
+            last_user,
+        })
+    }
+
+    pub fn matches_session(&self, session: &crate::chat::Session) -> bool {
+        self.conversation.matches_session(session)
     }
 }
 
@@ -1371,7 +1422,8 @@ impl ChannelTitleSource {
 
 /// Repair navigation references without deleting any durable card. First
 /// ownership wins for malformed imports; empty channels remain usable scopes.
-pub(crate) fn normalize_project_channels(
+#[doc(hidden)]
+pub fn normalize_project_channels(
     channels: &mut Vec<ProjectChannel>,
     active: &mut Option<ChannelId>,
     open_cards: &HashSet<CardId>,
@@ -1505,7 +1557,7 @@ impl<T: PartialEq<T>> PartialEq<T> for Shared<T> {
 /// only while a snapshot still shares it. Moving a card moves it as it is.
 #[derive(Clone, Default, PartialEq, Serialize, Deserialize)]
 #[serde(transparent)]
-pub struct Cards(Vec<Shared<CardState>>);
+pub struct Cards(crate::revision::Revisioned<Vec<Shared<CardState>>>);
 
 impl std::fmt::Debug for Cards {
     fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
@@ -1516,6 +1568,10 @@ impl std::fmt::Debug for Cards {
 impl Cards {
     pub fn new() -> Self {
         Self::default()
+    }
+
+    pub fn revision(&self) -> u64 {
+        crate::revision::Revisioned::revision(&self.0)
     }
 
     pub fn len(&self) -> usize {
@@ -1752,6 +1808,114 @@ impl ChatDraftModel {
     }
 }
 
+/// The transcript position for a repeated prompt restored to an open composer.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ChatDraftDelivery {
+    pub anchor: String,
+    #[serde(flatten)]
+    conversation: ProviderConversation,
+    draft_hash: [u8; 32],
+}
+
+impl ChatDraftDelivery {
+    pub fn new(session: &crate::chat::Session, anchor: String, draft: &str) -> Option<Self> {
+        Some(Self {
+            anchor,
+            conversation: ProviderConversation::of(session)?,
+            draft_hash: Self::draft_hash(draft),
+        })
+    }
+
+    pub fn matches_session(&self, session: &crate::chat::Session) -> bool {
+        self.conversation.matches_session(session)
+    }
+
+    /// Keep the current spelling once an equivalent provider home is proved.
+    /// Subsequent transcript updates can use the path equality fast path.
+    pub fn rebind_session(&mut self, session: &crate::chat::Session) -> bool {
+        self.conversation.rebind_session(session)
+    }
+
+    pub fn matches_draft(&self, text: &str) -> bool {
+        Self::draft_hash(text) == self.draft_hash
+    }
+
+    fn draft_hash(text: &str) -> [u8; 32] {
+        use sha2::{Digest, Sha256};
+        Sha256::digest(text.as_bytes()).into()
+    }
+}
+
+/// A provider conversation, as its own identity and where its provider
+/// keeps it, which outlive the session that showed it.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+struct ProviderConversation {
+    provider: crate::agent::Provider,
+    provider_session: String,
+    working_directory: PathBuf,
+    provider_home: Option<PathBuf>,
+}
+
+impl ProviderConversation {
+    fn of(session: &crate::chat::Session) -> Option<Self> {
+        let launch = &session.launch;
+        Some(Self {
+            provider: launch.provider,
+            provider_session: launch.session_id.clone()?,
+            working_directory: launch.recipe.working_directory.clone(),
+            provider_home: Self::provider_home(launch),
+        })
+    }
+
+    fn matches_session(&self, session: &crate::chat::Session) -> bool {
+        self.matches_conversation_id(session)
+            && self.matches_home(Self::provider_home(&session.launch).as_deref())
+    }
+
+    fn rebind_session(&mut self, session: &crate::chat::Session) -> bool {
+        if !self.matches_conversation_id(session) {
+            return false;
+        }
+        let home = Self::provider_home(&session.launch);
+        if !self.matches_home(home.as_deref()) {
+            return false;
+        }
+        self.provider_home = home;
+        true
+    }
+
+    fn matches_conversation_id(&self, session: &crate::chat::Session) -> bool {
+        let launch = &session.launch;
+        launch.provider == self.provider
+            && launch.session_id.as_deref() == Some(self.provider_session.as_str())
+            && launch.recipe.working_directory == self.working_directory
+    }
+
+    fn matches_home(&self, home: Option<&Path>) -> bool {
+        let saved = self.provider_home.as_deref();
+        saved == home
+            || saved.zip(home).is_some_and(|(saved, current)| {
+                saved
+                    .canonicalize()
+                    .ok()
+                    .zip(current.canonicalize().ok())
+                    .is_some_and(|(saved, current)| saved == current)
+            })
+    }
+
+    fn provider_home(launch: &crate::chat::Launch) -> Option<PathBuf> {
+        launch.provider.session_root(&launch.recipe).or_else(|| {
+            let variable = crate::account::home_variable(launch.provider)?;
+            let home = launch
+                .recipe
+                .environment
+                .get(variable)
+                .filter(|home| !home.is_empty())?;
+            Some(launch.recipe.working_directory.join(home))
+        })
+    }
+}
+
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct WorkspaceState {
     pub schema_version: u32,
@@ -1780,12 +1944,15 @@ pub struct WorkspaceState {
     /// descriptor points into a nested directory, so startup projection keeps
     /// them in the workspace where they were opened.
     #[serde(default)]
-    pub card_scopes: HashMap<CardId, PathBuf>,
+    pub card_scopes: crate::revision::Revisioned<HashMap<CardId, PathBuf>>,
     /// Unsent native-chat composer text, keyed by the card that owns it.
     #[serde(default)]
     pub chat_drafts: HashMap<CardId, String>,
     #[serde(default)]
     pub chat_draft_attachments: HashMap<CardId, Vec<crate::chat::Attachment>>,
+    /// Delivery checks that still apply to the saved open composers.
+    #[serde(default, skip_serializing_if = "HashMap::is_empty")]
+    pub chat_draft_deliveries: HashMap<CardId, ChatDraftDelivery>,
     /// The model and effort each unstarted chat's draft shows, keyed by its card.
     #[serde(default)]
     pub chat_draft_models: HashMap<CardId, ChatDraftModel>,
@@ -1794,6 +1961,10 @@ pub struct WorkspaceState {
     /// a reopened conversation returns these to its composer, unsent.
     #[serde(default)]
     pub chat_waiting_messages: HashMap<CardId, SavedQueue>,
+    /// Prompts a confirmed update held, in the order they were written,
+    /// keyed by the chat's card: see [`UpdateHeldPrompt`].
+    #[serde(default, skip_serializing_if = "HashMap::is_empty")]
+    pub chat_update_held: HashMap<CardId, Vec<UpdateHeldPrompt>>,
     /// What chats closed in this window had not sent, keyed by the closed
     /// card, so reopening the conversation brings it back to the composer.
     #[serde(default)]
@@ -1806,6 +1977,16 @@ pub struct WorkspaceState {
     /// stopped, or refused to stop, oldest first.
     #[serde(default)]
     pub stopping_chats: Vec<StoppingChat>,
+    /// Close outcomes this window applied and still owes the daemon an acknowledgement for.
+    #[serde(default, skip_serializing_if = "BTreeSet::is_empty")]
+    pub pending_chat_close_acknowledgements: BTreeSet<Uuid>,
+    /// Returned panes still to close, keyed by pane identity and bound to the
+    /// conversation they held. The conversation may already have reopened.
+    #[serde(default)]
+    pub pending_chat_pane_removals: HashMap<CardId, crate::chat::Session>,
+    /// Committed local closes with an exact shared removal still outstanding.
+    #[serde(default, skip_serializing_if = "HashMap::is_empty")]
+    pub pending_pane_closes: HashMap<CardId, crate::workspace_model::views::PendingPaneClose>,
     /// Unseen semantic agent updates, including their last known worktree owner.
     #[serde(default)]
     pub agent_updates: BTreeMap<CardId, Option<(ProjectId, WorktreeId)>>,
@@ -1850,14 +2031,19 @@ impl Default for WorkspaceState {
             project_order: Vec::new(),
             channels: Vec::new(),
             active_channel: None,
-            card_scopes: HashMap::new(),
+            card_scopes: Default::default(),
             chat_drafts: HashMap::new(),
             chat_draft_attachments: HashMap::new(),
+            chat_draft_deliveries: HashMap::new(),
             chat_draft_models: HashMap::new(),
             chat_waiting_messages: HashMap::new(),
+            chat_update_held: HashMap::new(),
             kept_chat_drafts: HashMap::new(),
             returned_chat_queues: BTreeMap::new(),
             stopping_chats: Vec::new(),
+            pending_chat_close_acknowledgements: BTreeSet::new(),
+            pending_chat_pane_removals: Default::default(),
+            pending_pane_closes: Default::default(),
             agent_updates: BTreeMap::new(),
             workspace_history: Vec::new(),
             repository_navigation: HashMap::new(),
@@ -1905,6 +2091,72 @@ mod durable_save_workload;
 mod tests {
     use super::*;
     use std::os::unix::fs::PermissionsExt;
+
+    fn claude_session(session_id: &str) -> crate::chat::Session {
+        crate::chat::Session {
+            native_continuity: Default::default(),
+            owned_codex_listener: None,
+            id: TerminalId::new(),
+            launch: crate::chat::Launch {
+                provider: crate::agent::Provider::Claude,
+                recipe: LaunchRecipe {
+                    unset_environment: Default::default(),
+                    program: "/usr/bin/claude".into(),
+                    arguments: Vec::new(),
+                    working_directory: PathBuf::from("/repo"),
+                    environment: Default::default(),
+                },
+                session_id: Some(session_id.into()),
+                draft_model: None,
+            },
+            proof: None,
+            terminal: None,
+        }
+    }
+
+    /// A draft delivery keeps the shape it was saved in, and a prompt an
+    /// update held, saved before anything said where it was held, loads
+    /// with nothing to say so.
+    #[test]
+    fn saved_chat_deliveries_and_held_prompts_keep_their_shape() {
+        let session = claude_session("thread");
+        let delivery = ChatDraftDelivery::new(&session, "u-1".into(), "draft").unwrap();
+        let saved = serde_json::to_value(&delivery).unwrap();
+        let mut keys: Vec<_> = saved.as_object().unwrap().keys().cloned().collect();
+        keys.sort();
+        assert_eq!(
+            keys,
+            [
+                "anchor",
+                "draft_hash",
+                "provider",
+                "provider_home",
+                "provider_session",
+                "working_directory"
+            ]
+        );
+        assert_eq!(
+            serde_json::from_value::<ChatDraftDelivery>(saved).unwrap(),
+            delivery
+        );
+
+        let earlier: UpdateHeldPrompt =
+            serde_json::from_value(serde_json::json!({ "text": "held" })).unwrap();
+        assert_eq!(earlier.anchor, None);
+        let held = UpdateHeldPrompt {
+            text: "held".into(),
+            attachments: Vec::new(),
+            anchor: HeldPromptAnchor::new(&session, Some("u-1".into())),
+        };
+        let saved = serde_json::to_value(&held).unwrap();
+        assert_eq!(saved["anchor"]["last_user"], "u-1");
+        assert_eq!(saved["anchor"]["provider_session"], "thread");
+        let loaded: UpdateHeldPrompt = serde_json::from_value(saved).unwrap();
+        assert_eq!(loaded, held);
+        let anchor = loaded.anchor.unwrap();
+        assert!(anchor.matches_session(&session));
+        assert!(!anchor.matches_session(&claude_session("another")));
+    }
 
     #[test]
     fn launch_recipe_debug_names_environment_without_values() {

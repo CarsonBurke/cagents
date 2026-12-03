@@ -17,7 +17,7 @@ pub(in crate::host) enum Reconciliation {
 
 pub(in crate::host) fn interactive(
     host: &SharedHost,
-    client: super::super::state::ClientId,
+    client: ClientId,
     request: ClientRequest,
     apply: impl FnOnce(ClientRequest) -> Result<ServerResponse, ProtocolError>,
 ) -> Result<ServerResponse, ProtocolError> {
@@ -28,10 +28,7 @@ pub(in crate::host) fn interactive(
         ClientRequest::ChatCommand { chat_id, command }
         | ClientRequest::ChatDeliver {
             chat_id, command, ..
-        } => (
-            *chat_id,
-            !matches!(command, Command::Refresh | Command::LoadEarlier),
-        ),
+        } => (*chat_id, chat_command_takes_control(host, command)),
         ClientRequest::ChatReturnTerminal { chat_id } => (*chat_id, true),
         ClientRequest::ChatCommitTerminal { terminal_id } => (*terminal_id, false),
         ClientRequest::ChatClose { chat_id } => (*chat_id, false),
@@ -77,7 +74,7 @@ pub(in crate::host) fn interactive(
     // ended. Adoption proves that again under the agent's gate, so a window
     // attached to the restart tries once before being refused.
     if claims && let Some(successor) = running_successor(host, client, &agent, id) {
-        follow_restart(host, &successor);
+        successor.follow(host);
     }
     let gate = agent_gate(host, agent.id);
     let mut dispatch = gate.lock().unwrap_or_else(|p| p.into_inner());
@@ -130,25 +127,67 @@ pub(in crate::host) fn interactive(
     apply(request)
 }
 
+fn chat_command_takes_control(host: &SharedHost, command: &Command) -> bool {
+    // A side question reads the conversation without joining it, so asking
+    // one takes no agent over from its owner.
+    !matches!(
+        command,
+        Command::Refresh | Command::LoadEarlier | Command::SideQuestion(_)
+    ) && !stops_for_update(host, command)
+}
+
+#[cfg(target_os = "linux")]
+pub(in crate::host) fn claims_deferred_interaction(
+    host: &SharedHost,
+    handle: &chat::runtime::Handle,
+    provider: crate::agent::Provider,
+    command: &Command,
+) -> bool {
+    chat_command_takes_control(host, command) && !answers_grant(handle, provider, command)
+}
+
+#[cfg(target_os = "linux")]
+pub(super) fn deferred_interactive_record(
+    state: &HostState,
+    id: TerminalId,
+) -> Option<&crate::host::chat::Record> {
+    state.chats.get(&id).filter(|record| {
+        record.session.proof.as_ref() == Some(state.proof())
+            && state.workspace_deferred_interaction.get(&id) == Some(&record.execution_instance)
+    })
+}
+
+/// Whether `command` stops a background subagent while a confirmed update
+/// holds new turns. The update stops a turn's background subagents this way
+/// before it suspends the turn, and the person who confirmed it expects the
+/// agent's run to carry on after the update. Taking the agent over would end
+/// that run instead, and change the scope they confirmed under the update.
+/// Stopping a subagent issues no work, so it takes the agent over from no
+/// one while an update is stopping everything anyway.
+fn stops_for_update(host: &SharedHost, command: &Command) -> bool {
+    matches!(command, Command::StopSubagent { .. }) && mailbox::defers_for_update(host)
+}
+
 /// The process this daemon runs as conversation `id` for `client`, attached
 /// to it, when `agent` is bound to an earlier one under the same ID.
 fn running_successor(
     host: &SharedHost,
-    client: super::super::state::ClientId,
+    client: ClientId,
     agent: &Agent,
     id: TerminalId,
-) -> Option<chat::Session> {
+) -> Option<RestartAttachment<'static>> {
     let state = host.lock().unwrap_or_else(|p| p.into_inner());
     let record = state.chats.get(&id)?;
     let running = HostedSession::Chat(record.session.clone());
-    (record.subscribers.contains_key(&client)
-        && record.session.proof.as_ref() == Some(state.proof())
-        && !record.handle.is_completed()
-        && agent
-            .session
-            .as_ref()
-            .is_some_and(|bound| bound.id() == id && !bound.same_process(&running)))
-    .then(|| record.session.clone())
+    if agent
+        .session
+        .as_ref()
+        .is_some_and(|bound| bound.id() == id && !bound.same_process(&running))
+    {
+        RestartAttachment::capture(&state, &record.session, Some(client), None)
+    } else {
+        None
+    }
 }
 
 /// Reconcile only the exact finished firing inspected by the scheduler. A
@@ -213,6 +252,13 @@ pub(in crate::host) fn reconcile_agent_run_under_control(
         };
         let (handle, previous_boot) = {
             let mut state = host.lock().unwrap_or_else(|p| p.into_inner());
+            // The user took control while this actor's workspace authority
+            // was reopening. Do not recycle the firing before that claim can
+            // be committed under this same gate.
+            #[cfg(target_os = "linux")]
+            if deferred_interactive_record(&state, source.id).is_some() {
+                return Ok(Reconciliation::Busy);
+            }
             let record = state.chats.get(&source.id).filter(|record| {
                 HostedSession::Chat(source.clone())
                     .same_process(&HostedSession::Chat(record.session.clone()))
@@ -387,16 +433,21 @@ pub(in crate::host) fn cancel_agent_run_under_control(
     let Some(HostedSession::Chat(source)) = agent.session else {
         return Err("This accepted run has no provider-confirmed actor to interrupt".into());
     };
-    let handle = host
-        .lock()
-        .unwrap_or_else(|p| p.into_inner())
-        .chats
-        .get(&source.id)
-        .filter(|record| {
-            HostedSession::Chat(source.clone())
-                .same_process(&HostedSession::Chat(record.session.clone()))
-        })
-        .map(|record| record.handle.clone())
-        .ok_or("The exact provider ownership is unavailable for cancellation")?;
+    let handle = {
+        let state = host.lock().unwrap_or_else(|p| p.into_inner());
+        #[cfg(target_os = "linux")]
+        if deferred_interactive_record(&state, source.id).is_some() {
+            return Err("The user has taken control of the provider".into());
+        }
+        state
+            .chats
+            .get(&source.id)
+            .filter(|record| {
+                HostedSession::Chat(source.clone())
+                    .same_process(&HostedSession::Chat(record.session.clone()))
+            })
+            .map(|record| record.handle.clone())
+            .ok_or("The exact provider ownership is unavailable for cancellation")?
+    };
     handle.interrupt_run(expected.id)
 }

@@ -109,23 +109,28 @@ show_status_bar = true
 relaunch_agents_on_upgrade = true
 resume_sessions_after_reboot = false
 check_for_updates = true
+update_providers_automatically = true
+provider_cli_storage_limit_mib = 8192
 work_stale_after_days = 7
-shortcut_defaults_revision = 7
+shortcut_defaults_revision = 9
 preference_defaults_revision = 4
 
 [keyboard_shortcuts]
 new_terminal = ["Ctrl+Shift+T"]
 new_native_thread = ["Ctrl+T", "Ctrl+Shift+N"]
-chat_account = ["Ctrl+Shift+A"]
+chat_account = ["Ctrl+A"]
 chat_model = ["Ctrl+M"]
 chat_permissions = ["Ctrl+O"]
 new_channel = ["Ctrl+Shift+G"]
 clone_pane = ["Ctrl+Shift+D"]
 close_focused_column = ["Ctrl+W"]
-search_projects = ["Ctrl+F"]
+search_projects = ["Ctrl+Shift+F"]
+find_in_pane = ["Ctrl+F"]
+filter_attention = ["Alt+A"]
+open_project = ["Ctrl+Shift+O"]
 previous_column = ["Alt+Q", "Ctrl+PageUp"]
 next_column = ["Alt+R", "Ctrl+PageDown"]
-cycle_pane_width = ["Alt+Shift+R"]
+cycle_pane_width = ["Alt+W"]
 previous_workspace = ["Alt+Shift+Tab"]
 next_workspace = ["Alt+Tab"]
 review_toggle_viewed = ["Alt+V"]
@@ -198,11 +203,13 @@ Floating-point ranges include both ends. NaN and infinity are rejected.
 | `resume_sessions_after_reboot` | boolean | `false` | After this computer restarts, the first daemon to run, at boot or the first time the app or a `cagents` command starts it, reopens every stopped chat and agent that an earlier boot ran, as `cagents resume --all` would, without waiting for a window; that includes ones already stopped before the restart. Each waits idle for its next message. One that cannot resume, such as one whose provider's sign-in needs attention, gets a **Did not resume when this computer started** notification naming `cagents resume ID`; the ones it leaves untried, such as chats paired with their provider's terminal, share one. Both follow the **Failure or cancellation** notification setting. `cagents resume` lists the ones still stopped, and counts those only the app can resume, which is how to see them on a computer with no window; the app resumes each. Once it has run, a daemon restarted within the same boot, as by an update, resumes nothing by itself; one held back for recovery, or interrupted, leaves it to the next daemon of that boot. Set it under **Settings → Terminal → Restarts** for the computer the window runs on, or with `cagents daemon boot enable --resume-sessions` (`--no-resume-sessions` turns it off) on the computer it applies to, for example over SSH; the daemon reads it from this file. See [Resume a saved conversation](user-guide.md#resume-a-saved-conversation) |
 | `work_stale_after_days` | integer | `7` | Days without a commit, file change or agent activity after which a [Work board](user-guide.md#work-board) card moves to **Stale**. Between 1 and 365; set it under **Settings → General → Work board**. The daemon reads it from this file too |
 | `check_for_updates` | boolean | `true` | Looks for a new release at startup and every six hours. A background check that cannot reach the release server is logged and retried with backoff rather than reported; **Settings → About → Check for updates** always runs and reports its result |
+| `update_providers_automatically` | boolean | `true` | Lets the daemon check enrolled provider CLIs at startup and every four hours. Run `cagents provider status` for the last result |
+| `provider_cli_storage_limit_mib` | integer | `8192` | Capacity in MiB for published managed provider executables. An update that would exceed the limit is deferred. Lowering the limit preserves existing versions |
 | `lsp_idle_timeout_seconds` | integer | `600` | Idle language-server lifetime after its final document closes (1 second to 7 days) |
 | `lsp_max_sessions` | integer | `8` | Global language-server limit (1–64); idle servers are evicted in least recently used order, active documents are preserved |
 | `language_servers` | array of tables | built-in list | See [Language servers](#language-servers). An empty list turns off language servers |
-| `shortcut_defaults_revision` | integer | `7` | The revision of the built-in shortcut defaults the file's `[keyboard_shortcuts]` has been upgraded to. Written by cagents; a file without it is treated as revision `1`. See [Upgrading older settings files](#upgrading-older-settings-files) |
-| `preference_defaults_revision` | integer | `3` | The revision of the built-in preference defaults the file has been upgraded to. Written by cagents; a file without it is treated as revision `1`. See [Upgrading older settings files](#upgrading-older-settings-files) |
+| `shortcut_defaults_revision` | integer | `9` | The revision of the built-in shortcut defaults the file's `[keyboard_shortcuts]` has been upgraded to. Written by cagents; a file without it is treated as revision `1`. See [Upgrading older settings files](#upgrading-older-settings-files) |
+| `preference_defaults_revision` | integer | `4` | The revision of the built-in preference defaults the file has been upgraded to. Written by cagents; a file without it is treated as revision `1`. See [Upgrading older settings files](#upgrading-older-settings-files) |
 | `keyboard_shortcuts.*` | array of strings | shown above | See [Keyboard shortcuts](#keyboard-shortcuts) |
 | `notifications.enabled` | boolean | `true` | Enables desktop agent alerts |
 | `notifications.success` | boolean | `true` | Alerts for explicit successful turn completion |
@@ -229,17 +236,20 @@ modifiers, joined by `+`. Names are case-insensitive.
   be bound. Other keys a shell uses, such as `Ctrl+W`, `Ctrl+T`, and `Alt`
   with a letter or arrow, can be bound but then no longer reach a terminal.
   The defaults bind **Ctrl+W** to close the focused pane, **Alt+Q** and
-  **Alt+R** to move to the previous and next pane, **Alt+Shift+R** to cycle
-  pane width, and **Ctrl+T** to create a native thread tab.
-- The `search_projects` chords reach terminal programs, except **Ctrl+F**,
-  which opens terminal scrollback find. The same key finds in the focused
-  editor or chat transcript, and otherwise searches projects.
+  **Alt+R** to move to the previous and next pane, **Alt+W** to cycle pane
+  width, **Alt+I** to toggle the inspector, **Alt+A** to show only projects
+  needing attention, and **Ctrl+T** to create a native thread tab.
+- `find_in_pane` (**Ctrl+F**) finds in the focused editor, chat transcript or
+  terminal scrollback. `search_projects` (**Ctrl+Shift+F**) searches projects.
   File and hunk navigation also works in local diff panes. Viewed-file commands
   act only in a pull request pane. The chords reach terminals outside that scope.
 - `chat_account`, `chat_model`, and `chat_permissions` apply only to the
-  focused native chat. Account selection is available before the conversation
+  focused native chat. `chat_account`'s **Ctrl+A** opens the account picker
+  unless a focused text field takes it as Select All. An empty composer
+  passes it on. A terminal keeps it as beginning of line. Account selection is available before the conversation
   starts. Up/Down or Tab/Shift+Tab choose an account or permission mode, and
-  Enter confirms it. The model picker accepts a search followed by Enter.
+  Enter confirms it. The model picker, and an account picker listing more
+  than three accounts, accept a search followed by Enter.
 - `new_terminal`, `close_focused_column`, `search_projects`,
   `previous_column`, and `next_column` need at least one chord. The rest
   including the command palette, pane actions and the six `review_*` actions
@@ -387,7 +397,9 @@ them back as version 3 the next time it saves.
   | `close_focused_column` | `Ctrl+Shift+W` (revisions 2–3) | `Ctrl+W` |
   | `previous_column` | `Alt+Q`, `Alt+Left`; `Ctrl+PageUp` (revisions 2–6) | `Alt+Q`, `Ctrl+PageUp` |
   | `next_column` | `Alt+W`, `Alt+Right`; `Ctrl+PageDown` (revisions 2–6) | `Alt+R`, `Ctrl+PageDown` |
-  | `cycle_pane_width` | `Alt+R` (revisions 1 and 4–6), `Ctrl+Shift+R` (revisions 2–3) | `Alt+Shift+R` |
+  | `cycle_pane_width` | `Alt+R` (revisions 1 and 4–6), `Ctrl+Shift+R` (revisions 2–3), `Alt+Shift+R` (revision 7) | `Alt+W` |
+  | `chat_account` | `Ctrl+Shift+A` (revisions 1–7), `Ctrl+U` (revision 8) | `Ctrl+A` |
+  | `toggle_inspector` | `Ctrl+Shift+I` (revisions 1–7) | `Alt+I` |
   | `new_native_thread` | `Ctrl+Shift+N` | `Ctrl+T`, `Ctrl+Shift+N` |
 
   An action the table leaves out counts as on its old default. A version-2
@@ -396,7 +408,7 @@ them back as version 3 the next time it saves.
   changed, extended, or emptied keeps your chords. A new chord
   another action already uses is not taken from it; if that leaves an action
   with no new chord, it keeps its old default. The next save records
-  `shortcut_defaults_revision = 7`, after which an old default you choose
+  `shortcut_defaults_revision = 9`, after which an old default you choose
   again is kept.
 - **New preference defaults:** a file at an older `preference_defaults_revision`
   (one without it is at revision 1) may hold a preference cagents wrote out
@@ -409,7 +421,7 @@ them back as version 3 the next time it saves.
   which an old default chosen again is kept.
 - **Newer shortcuts:** a `[keyboard_shortcuts]` table that lacks a newer action
   gets its default chord. These actions are `new_channel` (Ctrl+Shift+G),
-  `clone_pane` (Ctrl+Shift+D), `cycle_pane_width` (Alt+Shift+R),
+  `clone_pane` (Ctrl+Shift+D), `cycle_pane_width` (Alt+W),
   `previous_workspace` (Alt+Shift+Tab), `next_workspace` (Alt+Tab),
   `review_toggle_viewed` (Alt+V), `review_next_file` (Alt+Down),
   `review_previous_file` (Alt+Up), `review_next_unviewed` (Alt+Shift+Down),

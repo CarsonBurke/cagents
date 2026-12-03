@@ -1,4 +1,6 @@
 //! Ownership rules for closing project sessions on the daemon's machine.
+#[cfg(any(feature = "ui", feature = "host"))]
+use crate::model::ChannelId;
 use crate::model::{ProjectKind, TerminalId};
 use serde::{Deserialize, Serialize};
 use std::{
@@ -38,21 +40,27 @@ pub struct ProjectSessionOwnership {
 }
 
 #[cfg(any(feature = "ui", feature = "host"))]
+/// Saved ownership evidence from another window. Directory scopes are not
+/// project identities: callers must classify them against current shared roots.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum SavedSessionOwner {
+    Project(PathBuf),
+    UnpublishedChannel { id: ChannelId, repository: PathBuf },
+    Directory(PathBuf),
+}
+
+#[cfg(any(feature = "ui", feature = "host"))]
 impl ProjectSessionOwnership {
-    pub fn extend_saved(
-        &mut self,
-        owners: Vec<(TerminalId, crate::persistence::SavedSessionOwner)>,
-        project: &Path,
-    ) {
+    pub fn extend_saved(&mut self, owners: Vec<(TerminalId, SavedSessionOwner)>, project: &Path) {
         for (id, owner) in owners {
             match owner {
-                crate::persistence::SavedSessionOwner::Project(path) if path == project => {
+                SavedSessionOwner::Project(path) if path == project => {
                     self.owned.insert(id);
                 }
-                crate::persistence::SavedSessionOwner::Project(_) => {
+                SavedSessionOwner::Project(_) | SavedSessionOwner::UnpublishedChannel { .. } => {
                     self.protected.insert(id);
                 }
-                crate::persistence::SavedSessionOwner::Directory(path) => {
+                SavedSessionOwner::Directory(path) => {
                     self.directories.entry(id).or_default().push(path);
                 }
             }
@@ -149,35 +157,4 @@ pub fn shared_project_session_scope(
         }
     }
     Ok(ProjectSessionScope::new(roots.to_vec(), protected))
-}
-
-#[cfg(any(feature = "ui", feature = "host"))]
-pub fn add_saved_owners(
-    ownership: &mut ProjectSessionOwnership,
-    repository: &Path,
-    paths: std::io::Result<Vec<PathBuf>>,
-) -> Result<(), String> {
-    let paths = paths.map_err(|error| {
-        format!("Could not locate other windows before closing sessions: {error}")
-    })?;
-    for path in paths {
-        if ownership.local_database.as_ref() == Some(&path) {
-            continue;
-        }
-        match std::fs::symlink_metadata(&path) {
-            Err(error) if error.kind() == std::io::ErrorKind::NotFound => continue,
-            Err(error) => {
-                return Err(format!(
-                    "Could not inspect ownership in {}: {error}",
-                    path.display()
-                ));
-            }
-            Ok(_) => {}
-        }
-        let owners = crate::persistence::read_project_session_owners(&path).map_err(|error| {
-            format!("Could not verify ownership in {}: {error}", path.display())
-        })?;
-        ownership.extend_saved(owners, repository);
-    }
-    Ok(())
 }

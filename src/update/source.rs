@@ -176,9 +176,13 @@ impl From<PrepareError> for UpdateError {
 fn prepare_reply(reply: Result<(u64, u64), ControlError>) -> Result<(u64, u64), PrepareError> {
     reply.map_err(|error| {
         if error.is_daemon_busy() {
-            PrepareError::Busy(invalid(
-                "The source daemon stayed busy finishing another operation, so it did not checkpoint and nothing was stopped. Retry the update.",
-            ))
+            PrepareError::Busy(invalid(match error.reason() {
+                // A carried terminal's input, which the daemon names.
+                reason if reason != crate::terminal_ipc::DAEMON_BUSY => format!(
+                    "{reason}, so the source daemon did not checkpoint and stopped nothing. Update again once that input has been read."
+                ),
+                _ => "The source daemon stayed busy finishing another operation, so it did not checkpoint and the update was not installed. Retry the update.".to_owned(),
+            }))
         } else if matches!(error, ControlError::Remote { .. }) {
             PrepareError::Refused(invalid(error.to_string()))
         } else {
@@ -437,6 +441,28 @@ impl Client {
         self.client.proof()
     }
 
+    #[cfg(target_os = "linux")]
+    pub(super) fn require_workspace_reopened(&mut self) -> Result<(), UpdateError> {
+        if self.protocol() != crate::terminal_ipc::PROTOCOL_VERSION {
+            // An older daemon cannot be this verifier's managed successor.
+            return Ok(());
+        }
+        self.asked_while_busy(
+            |client| match client.workspace_registry_identity() {
+                // An ordinary daemon may serve with no registry. A managed
+                // replacement awaiting its required writers reports StoreBusy.
+                Ok(_)
+                | Err(ControlError::Remote {
+                    code: crate::terminal_ipc::ProtocolErrorCode::Internal,
+                    ..
+                }) => Ok(()),
+                Err(error) => Err(error),
+            },
+            "The replacement did not answer its workspace readiness check",
+        )?;
+        self.verified().map(drop)
+    }
+
     /// The pidfd-pinned, lease-authenticated peer's executable. Installation
     /// pointers cannot establish which binary is actually serving this roster.
     pub(crate) fn serving_executable(&self) -> Result<PathBuf, UpdateError> {
@@ -484,6 +510,16 @@ impl Client {
     ) -> Result<Vec<crate::terminal_ipc::TerminalDescriptor>, UpdateError> {
         self.verified()?
             .list()
+            .map_err(|error| invalid(error.to_string()))
+    }
+
+    pub(crate) fn read_terminal_lineage<'a>(
+        &mut self,
+        inventory: &mut [crate::terminal_ipc::TerminalDescriptor],
+        sources: impl IntoIterator<Item = &'a crate::model::TerminalSession>,
+    ) -> Result<(), UpdateError> {
+        self.verified()?
+            .read_terminal_lineage(inventory, sources, Instant::now() + Duration::from_secs(30))
             .map_err(|error| invalid(error.to_string()))
     }
 
@@ -567,6 +603,38 @@ impl Client {
         self.verified()?
             .close_chat_with_snapshot(session)
             .map_err(|error| invalid(error.to_string()))
+    }
+
+    /// Reads the completed actor's held input through the same authenticated
+    /// source. Older daemons may have no way to return an exact receipt.
+    pub(crate) fn read_exited_chat_queue(
+        &mut self,
+        session: crate::chat::Session,
+    ) -> Result<Option<crate::chat::ExitedQueue>, UpdateError> {
+        use crate::terminal_ipc::{
+            EXITED_QUEUE_PAGE_BYTES, EXITED_QUEUE_PROTOCOL, RETIRED_QUEUE_ATTESTATION_PROTOCOL,
+        };
+        if self.protocol() < EXITED_QUEUE_PROTOCOL {
+            return Ok(None);
+        }
+        let can_read_attestation = self.protocol() >= RETIRED_QUEUE_ATTESTATION_PROTOCOL
+            && matches!(
+                session.native_continuity,
+                crate::chat::NativeContinuity::RetainedClaudeActor { protocol: 2 }
+            );
+        // The update saves only bounded plain text. Avoid fetching the
+        // rest of a large receipt with long messages or attachments.
+        let consumable = self
+            .verified()?
+            .read_exited_chat_queue_bounded(session.clone(), Some(EXITED_QUEUE_PAGE_BYTES))
+            .map_err(|error| invalid(error.to_string()))?;
+        if consumable.is_none() && can_read_attestation {
+            return self
+                .verified()?
+                .read_retired_queue_attestation_bounded(session, EXITED_QUEUE_PAGE_BYTES)
+                .map_err(|error| invalid(error.to_string()));
+        }
+        Ok(consumable)
     }
 }
 
@@ -719,6 +787,11 @@ pub const UNSOLICITED_SINCE: &[(&str, &str, u16)] = &[
     ("ServerMessage", "chat_agent_addresses", 173),
     ("ServerMessage", "chat_active_model", 182),
     ("ServerMessage", "terminal_worker", 183),
+    (
+        "ServerMessage",
+        "chat_queue_ended",
+        crate::terminal_ipc::EXITED_QUEUE_PROTOCOL,
+    ),
 ];
 
 /// Lifecycle requests and their replies that the source clients use only with
@@ -728,6 +801,33 @@ pub const UNSOLICITED_SINCE: &[(&str, &str, u16)] = &[
 pub const LIFECYCLE_SINCE: &[(&str, &str, u16)] = &[
     ("ClientRequest", "ListPage", 190),
     ("ServerResponse", "listed_page", 190),
+    (
+        "ClientRequest",
+        "ChatReadExitedQueue",
+        crate::terminal_ipc::EXITED_QUEUE_PROTOCOL,
+    ),
+    (
+        "ServerResponse",
+        "chat_exited_queue",
+        crate::terminal_ipc::EXITED_QUEUE_PROTOCOL,
+    ),
+    (
+        "ClientRequest",
+        "ChatReadRetiredQueueAttestation",
+        crate::terminal_ipc::RETIRED_QUEUE_ATTESTATION_PROTOCOL,
+    ),
+    ("ClientRequest", "ChatListPage", 236),
+    ("ServerResponse", "chat_listed_page", 236),
+    (
+        "ClientRequest",
+        "ReadTerminalLineage",
+        crate::terminal_ipc::TERMINAL_LINEAGE_PROTOCOL,
+    ),
+    (
+        "ServerResponse",
+        "terminal_lineage",
+        crate::terminal_ipc::TERMINAL_LINEAGE_PROTOCOL,
+    ),
 ];
 
 /// An installed build a live update may start from.
@@ -743,8 +843,8 @@ pub(crate) struct ReleasedSource {
 /// number: bumping `PROTOCOL_VERSION` must not drop the build users are
 /// running, as 174 once dropped 173. Retire one only on purpose, by moving it
 /// to [`RETIRED_SOURCES`]; `scripts/check-update-sources` requires every
-/// recorded protocol from the oldest pinned one up to the current one to be
-/// in one of the two lists.
+/// protocol recorded since live-update qualification began to be in one of
+/// the two lists when it's older than the current one.
 ///
 /// Historical DTO recordings do not grant admission: every source also needs
 /// the complete readiness, census and recovery flow, and a rehearsal.
@@ -800,10 +900,17 @@ pub(crate) const RELEASED_SOURCES: &[ReleasedSource] = &[
         protocol: 209,
         release: "0.2.4 local builds",
     },
+    ReleasedSource {
+        protocol: 218,
+        release: "0.2.4",
+    },
+    ReleasedSource {
+        protocol: 253,
+        release: "0.2.6",
+    },
 ];
 
-/// Protocols main served since the oldest pinned source that live updates
-/// deliberately do not start from, and why.
+/// Protocols retired since live-update qualification began, with their reasons.
 #[cfg(test)]
 pub(crate) const RETIRED_SOURCES: &[(u16, &str)] = &[
     (160, "superseded before update sources were pinned"),
@@ -932,6 +1039,138 @@ pub(crate) const RETIRED_SOURCES: &[(u16, &str)] = &[
         217,
         "intermediate #4527 protocol; superseded by 218 without a qualified installed update source",
     ),
+    (
+        219,
+        "intermediate #4650 protocol; no released install was qualified as a live-update source",
+    ),
+    (
+        220,
+        "intermediate #4653 protocol; superseded by 221 without a qualified installed update source",
+    ),
+    (
+        221,
+        "intermediate #4660 protocol; no released install was qualified as a live-update source",
+    ),
+    (
+        222,
+        "the intermediate protocol from #4690 has no release qualified for live update",
+    ),
+    (
+        223,
+        "the intermediate protocol from #4736 has no release qualified for live update",
+    ),
+    (
+        224,
+        "the intermediate protocol from #4004 has no release qualified for live update",
+    ),
+    (
+        225,
+        "the intermediate protocol from #3271 has no release qualified for live update",
+    ),
+    (
+        226,
+        "the intermediate protocol from #4879 has no release qualified for live update",
+    ),
+    (
+        227,
+        "the intermediate protocol from #4890 has no release qualified for live update",
+    ),
+    (
+        228,
+        "the intermediate protocol from #4818 has no release qualified for live update",
+    ),
+    (
+        229,
+        "the intermediate protocol from #4974 has no release qualified for live update",
+    ),
+    (
+        230,
+        "the intermediate protocol from #4955 has no release qualified for live update",
+    ),
+    (
+        231,
+        "the intermediate protocol from #4925 has no release qualified for live update",
+    ),
+    (
+        236,
+        "the intermediate protocol from #4941 has no release qualified for live update",
+    ),
+    (
+        237,
+        "the intermediate protocol from #4816 has no release qualified for live update",
+    ),
+    (
+        240,
+        "the intermediate protocol from #5012 has no release qualified for live update",
+    ),
+    (
+        241,
+        "the intermediate protocol from #5113 has no release qualified for live update",
+    ),
+    (
+        242,
+        "the intermediate protocol from #5149 has no release qualified for live update",
+    ),
+    (
+        243,
+        "the intermediate protocol from #5175 has no release qualified for live update",
+    ),
+    (
+        244,
+        "the intermediate protocol from #5203 has no release qualified for live update",
+    ),
+    (
+        245,
+        "the intermediate protocol from #5202 has no release qualified for live update",
+    ),
+    (
+        250,
+        "the intermediate protocol from #5275 has no release qualified for live update",
+    ),
+    (
+        251,
+        "the intermediate protocol from #5376 has no release qualified for live update",
+    ),
+    (
+        252,
+        "the intermediate protocol from #5398 has no release qualified for live update",
+    ),
+    (
+        255,
+        "the intermediate protocol from #5617 has no release qualified for live update",
+    ),
+    (
+        256,
+        "the intermediate protocol from #5557 has no release qualified for live update",
+    ),
+    (
+        257,
+        "the intermediate protocol from #5696 has no release qualified for live update",
+    ),
+    (
+        258,
+        "the intermediate protocol from #5722 has no release qualified for live update",
+    ),
+    (
+        259,
+        "the intermediate protocol from #5763 has no release qualified for live update",
+    ),
+    (
+        261,
+        "the intermediate protocol from #5795 has no release qualified for live update",
+    ),
+    (
+        262,
+        "the intermediate protocol from #5790 has no release qualified for live update",
+    ),
+    (
+        263,
+        "the intermediate protocol from #5940 has no release qualified for live update",
+    ),
+    (
+        264,
+        "the intermediate protocol from #6008 has no release qualified for live update",
+    ),
 ];
 
 #[cfg(any(test, feature = "test-support"))]
@@ -964,8 +1203,13 @@ pub(super) fn unsupported_source(protocol: u16) -> UpdateError {
         .map(|source| format!("protocol {} ({})", source.protocol, source.release))
         .collect::<Vec<_>>()
         .join(", ");
+    let install = if cfg!(target_os = "macos") {
+        "`sh /path/to/install-macos.sh`"
+    } else {
+        "`sh /path/to/install.sh` without --restart-daemon"
+    };
     invalid(format!(
-        "The running cagents service uses protocol {protocol}; live updates support only {released} and protocol {}. This source check did not request preparation or shutdown, or create an update checkpoint.{release} To cold-install safely: save your work, finish or close every hosted session, and quit every cagents window. Using the running build's matching CLI, run `cagents --no-start daemon stop --require-empty` (it refuses while sessions remain), then verify `cagents --no-start daemon status` reports stopped. Run the downloaded release's `sh /path/to/install.sh` without --restart-daemon, then reopen cagents.",
+        "The running cagents service uses protocol {protocol}; live updates support only {released} and protocol {}. This source check did not request preparation or shutdown, or create an update checkpoint.{release} To cold-install safely: save your work, finish or close every hosted session, and quit every cagents window. Using the running build's matching CLI, run `cagents --no-start daemon stop --require-empty` (it refuses while sessions remain), then verify `cagents --no-start daemon status` reports stopped. Run the downloaded release's {install}, then reopen cagents.",
         crate::terminal_ipc::PROTOCOL_VERSION,
     ))
 }
@@ -1132,11 +1376,7 @@ mod prepare_receipt_tests {
                         false,
                     ))
                 } else if outcome == "busy" {
-                    ServerMessage::Error(ProtocolError::new(
-                        ProtocolErrorCode::Internal,
-                        crate::terminal_ipc::DAEMON_BUSY,
-                        true,
-                    ))
+                    ServerMessage::Error(ProtocolError::daemon_busy())
                 } else {
                     ServerMessage::Response {
                         response: ServerResponse::UpgradePrepared {
@@ -1169,7 +1409,8 @@ mod prepare_receipt_tests {
     }
 
     #[test]
-    fn a_busy_source_is_asked_again_on_the_same_connection_and_then_prepares() {
+    fn a_legacy_busy_source_is_asked_again_on_the_same_connection_and_then_prepares() {
+        const RELEASED_PROTOCOL: u16 = 198;
         let proof = HostSessionProof {
             host_session_id: HostSessionId::new("busy-source"),
             boot_id: BootId::new("boot"),
@@ -1196,7 +1437,7 @@ mod prepare_receipt_tests {
                 write_frame(
                     peer,
                     &ServerEnvelope {
-                        version: PROTOCOL_VERSION,
+                        version: RELEASED_PROTOCOL,
                         request_id: Some(request_id),
                         proof: proof.clone(),
                         message,
@@ -1241,7 +1482,12 @@ mod prepare_receipt_tests {
             }
             prepares
         });
-        let mut client = ControlClient::from_stream(stream).unwrap();
+        let mut client = ControlClient::from_stream_at_source_protocol(
+            stream,
+            Instant::now() + Duration::from_secs(5),
+            RELEASED_PROTOCOL,
+        )
+        .unwrap();
         let reply = prepare_retrying_busy(
             || prepare_reply(client.prepare_confirmed_upgrade(daemon.clone(), false)),
             Duration::from_secs(30),
@@ -1251,6 +1497,31 @@ mod prepare_receipt_tests {
         let prepares = server.join().unwrap();
         assert_eq!(prepares.len(), 3);
         assert!(prepares.windows(2).all(|pair| pair[0] < pair[1]));
+    }
+
+    /// Busy for a terminal's input says which, should the update give up.
+    #[test]
+    fn a_preparation_busy_with_terminal_input_names_the_terminal() {
+        let busy = |message: &str| {
+            prepare_reply(Err(ControlError::Remote {
+                code: crate::terminal_ipc::ProtocolErrorCode::DaemonBusy,
+                message: message.into(),
+                retryable: true,
+            }))
+        };
+        let Err(PrepareError::Busy(error)) = busy(
+            "Build cannot be checkpointed: input it was sent is still pending, unread by the program in it",
+        ) else {
+            panic!("busy stays busy");
+        };
+        assert_eq!(
+            error.to_string(),
+            "Build cannot be checkpointed: input it was sent is still pending, unread by the program in it, so the source daemon did not checkpoint and stopped nothing. Update again once that input has been read."
+        );
+        let Err(PrepareError::Busy(error)) = busy(crate::terminal_ipc::DAEMON_BUSY) else {
+            panic!("busy stays busy");
+        };
+        assert!(error.to_string().contains("finishing another operation"));
     }
 
     #[test]
@@ -1427,12 +1698,98 @@ mod prepare_receipt_tests {
         }
     }
 
+    fn retired_queue_session() -> crate::chat::Session {
+        crate::chat::Session {
+            id: crate::model::TerminalId::new(),
+            launch: crate::chat::Launch {
+                provider: crate::agent::Provider::Claude,
+                recipe: crate::model::LaunchRecipe {
+                    program: "offline-claude".into(),
+                    arguments: Vec::new(),
+                    working_directory: "/work".into(),
+                    environment: Default::default(),
+                    unset_environment: Default::default(),
+                },
+                session_id: Some("retired-thread".into()),
+                draft_model: None,
+            },
+            proof: Some(lease_proof()),
+            terminal: None,
+            owned_codex_listener: None,
+            native_continuity: crate::chat::NativeContinuity::RetainedClaudeActor { protocol: 2 },
+        }
+    }
+
+    fn queue_reply(
+        session: &crate::chat::Session,
+        queued: Option<crate::terminal_ipc::ExitedQueuePage>,
+    ) -> ServerMessage {
+        ServerMessage::Response {
+            response: ServerResponse::ChatExitedQueue {
+                source: session.id,
+                queued,
+            },
+        }
+    }
+
+    #[test]
+    fn update_reads_the_exact_retired_queue_attestation() {
+        let session = retired_queue_session();
+        let attestation = crate::chat::ExitedQueue {
+            messages: Vec::new(),
+            account_scope: Some([7; 32]),
+            confirmed_session: session.launch.session_id.clone(),
+        };
+        let bytes = postcard::to_allocvec(&attestation).unwrap();
+        let page = crate::terminal_ipc::ExitedQueuePage {
+            receipt: uuid::Uuid::new_v4(),
+            total: bytes.len().try_into().unwrap(),
+            offset: 0,
+            bytes,
+        };
+        let mut source = leased_source(
+            vec![
+                queue_reply(&session, None),
+                queue_reply(&session, Some(page)),
+            ],
+            None,
+        );
+        assert_eq!(
+            source
+                .client
+                .read_exited_chat_queue(session.clone())
+                .unwrap(),
+            Some(attestation)
+        );
+        assert!(matches!(
+            source.finish().as_slice(),
+            [
+                ClientRequest::ChatReadExitedQueue { source: consumable, execution: None },
+                ClientRequest::ChatReadRetiredQueueAttestation { source: retired },
+            ] if consumable == &session && retired == &session
+        ));
+    }
+
+    #[test]
+    fn update_reauthenticates_before_requesting_retired_queue_attestation() {
+        let session = retired_queue_session();
+        let mut source = leased_source(
+            vec![queue_reply(&session, None), queue_reply(&session, None)],
+            Some((0, |lease| {
+                let taken = HostSessionProof {
+                    host_incarnation: HostIncarnation::new("another-daemon"),
+                    ..lease_proof()
+                };
+                write_lease(lease, &taken);
+            })),
+        );
+        let error = source.client.read_exited_chat_queue(session).unwrap_err();
+        assert!(error.to_string().contains("ownership changed"), "{error}");
+        assert_eq!(source.finish().len(), 1);
+    }
+
     fn busy() -> ServerMessage {
-        ServerMessage::Error(ProtocolError::new(
-            ProtocolErrorCode::Internal,
-            crate::terminal_ipc::DAEMON_BUSY,
-            true,
-        ))
+        ServerMessage::Error(ProtocolError::daemon_busy())
     }
 
     fn capability(generation: u64) -> ShutdownCapability {
@@ -1566,20 +1923,26 @@ mod prepare_receipt_tests {
         assert_eq!(source.finish().len(), 1);
     }
 
-    /// Any refusal other than busy is final at once and keeps its own words.
     #[test]
-    fn another_refusal_is_not_asked_again() {
-        let mut source = leased_source(
-            vec![ServerMessage::Error(ProtocolError::new(
-                ProtocolErrorCode::InvalidRequest,
-                "Not now",
-                false,
-            ))],
-            None,
-        );
-        let error = source.client.shutdown_preflight().unwrap_err();
-        assert!(matches!(&error, UpdateError::Invalid(message) if message.contains("Not now")));
-        assert_eq!(source.finish().len(), 1);
+    fn current_generic_refusals_never_authorize_replaying_stop() {
+        for (code, text, retryable) in [
+            (ProtocolErrorCode::InvalidRequest, "Not now", false),
+            (
+                ProtocolErrorCode::Internal,
+                crate::terminal_ipc::DAEMON_BUSY,
+                true,
+            ),
+        ] {
+            let mut source = leased_source(
+                vec![ServerMessage::Error(ProtocolError::new(
+                    code, text, retryable,
+                ))],
+                None,
+            );
+            let error = source.client.shutdown_preflight().unwrap_err();
+            assert!(matches!(&error, UpdateError::Invalid(message) if message.contains(text)));
+            assert_eq!(source.finish().len(), 1);
+        }
     }
 }
 
@@ -1604,6 +1967,8 @@ mod admission_message_tests {
                 203,
                 208,
                 209,
+                218,
+                253,
                 crate::terminal_ipc::PROTOCOL_VERSION
             ]
         );
@@ -1625,12 +1990,18 @@ mod admission_message_tests {
                  protocol 179 (0.1.3+local.43f253ef8), protocol 187 (0.1.3+local.ccd4134c6), \
                  protocol 191 (0.1.3+local.e8bbb84f2), protocol 198 (0.2.0–0.2.3), \
                  protocol 203 (0.2.4+local.cf5aa63a2), protocol 208 (0.2.4 local builds), \
-                 protocol 209 (0.2.4 local builds) and protocol {}.",
+                 protocol 209 (0.2.4 local builds), protocol 218 (0.2.4), protocol 253 (0.2.6) \
+                 and protocol {}.",
                 crate::terminal_ipc::PROTOCOL_VERSION
             )));
             assert!(message.contains("did not request preparation or shutdown"));
             assert!(message.contains("--no-start daemon stop --require-empty"));
-            assert!(message.contains("sh /path/to/install.sh"));
+            let installer = if cfg!(target_os = "macos") {
+                "install-macos.sh"
+            } else {
+                "install.sh"
+            };
+            assert!(message.contains(&format!("sh /path/to/{installer}")));
             assert!(!message.contains("Update it to a build serving protocol 156"));
         }
     }

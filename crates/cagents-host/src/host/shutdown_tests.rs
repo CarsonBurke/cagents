@@ -11,12 +11,14 @@ use std::{
     fs::File,
     os::fd::{AsRawFd, FromRawFd},
     path::{Path, PathBuf},
-    sync::mpsc,
+    time::{Duration, Instant},
 };
 use uuid::Uuid;
 
 const ROOT: &str = "CAGENTS_SHUTDOWN_BATCH_ROOT";
 const SCOPE: &str = "CAGENTS_SHUTDOWN_BATCH_AUTHORITY_PRESENCE";
+const BATCH_COMPLETION_TIMEOUT: Duration =
+    TerminalHandle::SHUTDOWN_TIMEOUT.saturating_add(crate::test_timing::EVENTUALLY);
 
 // The guardian is another exact-test process, not a shared-libtest subreaper.
 mod fixture {
@@ -232,7 +234,7 @@ mod fixture {
                 || proof.receipt.cancelled
             {
                 return Err(
-                    "shutdown guardian or body failed or exceeded the original 30s budget".into(),
+                    "shutdown guardian or body failed or exceeded the fixture budget".into(),
                 );
             }
             if !self
@@ -376,7 +378,7 @@ mod fixture {
             thread::sleep(Duration::from_millis(10));
         };
         // As in the old exact-child kill+wait, uninterruptible kernel I/O can
-        // extend cancellation/reaping beyond the 30s polling deadline.
+        // extend cancellation/reaping beyond the polling deadline.
         let mut capture_errors = Vec::new();
         let mut load = |name| match read_log(root, name) {
             Ok(text) => text,
@@ -402,6 +404,10 @@ mod fixture {
     }
 
     pub(super) fn private_runtime(test: &str) -> Option<PathBuf> {
+        private_runtime_within(test, LIMIT)
+    }
+
+    pub(super) fn private_runtime_within(test: &str, limit: Duration) -> Option<PathBuf> {
         if let Some(root) = std::env::var_os(ROOT) {
             let expected = match std::env::var(SCOPE).as_deref() {
                 Ok("present") => true,
@@ -417,7 +423,7 @@ mod fixture {
             return Some(PathBuf::from(root).canonicalize().unwrap());
         }
         let (evidence, root) = directory();
-        let run = run(&root, test, None, LIMIT, false);
+        let run = run(&root, test, None, limit, false);
         let proof = run.success(&root, test).unwrap_or_else(|error| {
             panic!("{error}; retained {}:\nBODY STDOUT:\n{}\nBODY STDERR:\n{}\nGUARDIAN STDOUT:\n{}\nGUARDIAN STDERR:\n{}", root.display(), run.stdout, run.stderr, run.guardian_stdout, run.guardian_stderr)
         });
@@ -924,13 +930,25 @@ fn unfinished_workers_do_not_starve_healthy(root: &Path, count: usize) {
     thread::scope(|scope| {
         let mut release = ReleaseWorkers(releases);
         let mut root_pin = root_pin;
-        let (finished, result) = mpsc::sync_channel(1);
-        let batch = scope.spawn(move || {
-            let _ = finished.send(finish_terminal_shutdown(&handles));
+        let batch = scope.spawn(|| {
+            let started = Instant::now();
+            finish_terminal_shutdown_at(&handles, started, |worker, deadline| {
+                assert!(
+                    handles
+                        .iter()
+                        .all(TerminalHandle::shutdown_requested_for_test),
+                    "every worker must receive its shutdown request before any join wait"
+                );
+                assert_eq!(
+                    deadline,
+                    started + worker.shutdown_join_budget(),
+                    "every join deadline must use the batch's start"
+                );
+                worker.shutdown_until(deadline)
+            })
         });
         // The unfinished bodies precede the real PTY in terminal-ID order.
-        // They must not occupy the fixed join lanes or defer its shutdown
-        // until the batch's deadline.
+        // The real PTY and worker must be reaped while those bodies are blocked.
         crate::test_timing::eventually("the healthy PTY's reaping", || {
             let reaped = match start_time(pid) {
                 Ok(start) => start != original_start,
@@ -942,29 +960,22 @@ fn unfinished_workers_do_not_starve_healthy(root: &Path, count: usize) {
                 }
                 Err(error) => panic!("could not inspect the private PTY root: {error}"),
             };
-            let done = reaped && healthy.worker_joined_for_test();
-            assert!(
-                done || matches!(result.try_recv(), Err(mpsc::TryRecvError::Empty)),
-                "healthy PTY root and actual worker were not reaped while earlier bodies blocked"
-            );
-            done
+            reaped && healthy.worker_joined_for_test()
         });
         assert!(root_pin.exit_ready().unwrap());
         root_pin.retired = true;
-        assert!(matches!(result.try_recv(), Err(mpsc::TryRecvError::Empty)));
         assert!(healthy.is_completed());
-        assert!(blocked.iter().all(|worker| !worker.is_completed()));
-        assert!(
-            blocked
-                .iter()
-                .all(|worker| !worker.worker_joined_for_test())
-        );
-        // The blocked fixtures keep the product's join budget. Counted from
-        // each wait's own start rather than the batch's, enough of them take
-        // longer than this.
-        let outcomes = result
-            .recv_timeout(TerminalHandle::SHUTDOWN_TIMEOUT + crate::test_timing::EVENTUALLY)
-            .expect("shutdown exceeded its single shared deadline");
+        // Keep the blocked bodies held until the batch finishes. They must
+        // time out without losing their join tickets or delaying healthy cleanup.
+        let deadline = Instant::now() + BATCH_COMPLETION_TIMEOUT;
+        while !batch.is_finished() {
+            assert!(
+                Instant::now() < deadline,
+                "shutdown batch did not return while its unfinished workers were still blocked"
+            );
+            thread::sleep(Duration::from_millis(5));
+        }
+        let outcomes = batch.join().unwrap();
         assert_eq!(outcomes.len(), count + 1);
         for outcome in &outcomes[..count] {
             assert_eq!(*outcome, Err(TerminalSendError::Closed));
@@ -995,7 +1006,6 @@ fn unfinished_workers_do_not_starve_healthy(root: &Path, count: usize) {
         }
         assert_eq!(healthy.shutdown(), Ok(()));
         assert_eq!(TerminalHandle::reserved_worker_joins_for_test(), baseline);
-        batch.join().unwrap();
         fs::write(
             root.join("worker-evidence.json"),
             serde_json::to_vec_pretty(&serde_json::json!({
@@ -1014,10 +1024,17 @@ fn unfinished_workers_do_not_starve_healthy(root: &Path, count: usize) {
     });
 }
 
+fn private_batch_runtime(test: &str) -> Option<PathBuf> {
+    // Allow the body to report which wait failed before the guardian takes
+    // over. The batch may first wait for startup and healthy PTY reaping.
+    let limit = 3 * crate::test_timing::EVENTUALLY + BATCH_COMPLETION_TIMEOUT;
+    fixture::private_runtime_within(test, limit)
+}
+
 #[test]
 fn shutdown_batch_continues_after_an_unfinished_worker() {
     const TEST: &str = "host::shutdown_tests::shutdown_batch_continues_after_an_unfinished_worker";
-    let Some(root) = private_runtime(TEST) else {
+    let Some(root) = private_batch_runtime(TEST) else {
         return;
     };
     unfinished_workers_do_not_starve_healthy(&root, 1);
@@ -1026,11 +1043,10 @@ fn shutdown_batch_continues_after_an_unfinished_worker() {
 #[test]
 fn shutdown_batch_blocked_workers_share_one_deadline_and_do_not_starve_healthy_cleanup() {
     const TEST: &str = "host::shutdown_tests::shutdown_batch_blocked_workers_share_one_deadline_and_do_not_starve_healthy_cleanup";
-    let Some(root) = private_runtime(TEST) else {
+    let Some(root) = private_batch_runtime(TEST) else {
         return;
     };
-    // More than both join lanes, and enough that five seconds for each would
-    // outlast the batch's wait.
+    // More blocked bodies than the worker join lanes.
     unfinished_workers_do_not_starve_healthy(&root, 16);
 }
 

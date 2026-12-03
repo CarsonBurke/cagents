@@ -27,14 +27,15 @@ OLD_TIME = 946684800
 VENDOR_BUILD_HOOKS = (
     "vendor/iced-core", "vendor/iced-runtime", "vendor/iced-winit",
     "vendor/libcosmic", "vendor/libsqlite3-sys", "vendor/iced-wgpu",
-    "vendor/iced-widget", "vendor/servo-script",
+    "vendor/iced-widget", "vendor/cef-dll-sys", "vendor/servo-script",
 )
 VENDOR_SOURCE_HOOKS = (
     "vendor/winit-wayland", "vendor/iced-accessibility", "vendor/accesskit-unix",
     "vendor/accesskit-atspi-common", "vendor/harfrust", "vendor/cosmic-text",
     "vendor/smithay-clipboard",
     "vendor/iced-graphics", "vendor/cryoglyph", "vendor/iced-futures",
-    "vendor/servo-net", "vendor/servo-net-traits",
+    "vendor/cosmic-config", "vendor/servo-net", "vendor/servo-net-traits",
+    "vendor/servo-constellation-traits",
 )
 ENV_WATCH = f'println!("cargo:rerun-if-env-changed={IDENTITY}");'
 
@@ -132,12 +133,19 @@ resolver="2"
 [package]
 name="cagents"
 version="0.1.3"
-edition="2021"
+edition="2024"
 [dependencies]
 cagents-browser-import={path="crates/browser-import"}
 qualification-dependency={path="../dependency"}
 ''')
-    build = (ROOT / "build.rs").read_text()
+    # Use the real CLI stamp producer in a fixture package at the root.
+    # Inline the shared module so the checkout-specific script body can vary.
+    build = (ROOT / "crates/cagents-cli/build.rs").read_text()
+    include = 'include!("../../build/checkout_metadata.rs");'
+    checkout_stamp = 'stamp_checkout_metadata(&checkout.join("../.."));'
+    assert build.count(include) == build.count(checkout_stamp) == 1
+    build = build.replace(include, (ROOT / "build/checkout_metadata.rs").read_text())
+    build = build.replace(checkout_stamp, 'stamp_checkout_metadata(&checkout);')
     if not fixed:
         build = build.replace(ANCHOR, "")
         build = build.replace(f'    println!("cargo:rerun-if-env-changed={IDENTITY}");\n', "")
@@ -463,9 +471,15 @@ def main():
             'include!("modules.rs");'
         ) == 1, source
     for source in (
-        "build.rs", "src/modules.rs", "crates/cagents-host/build.rs", "crates/cagents-host/src/lib.rs",
+        "src/modules.rs", "crates/cagents-cli/build.rs", "crates/cagents-cli/src/lib.rs",
+        "crates/cagents-chat-host/src/lib.rs",
+        "crates/cagents-terminal-host/src/lib.rs",
+        "crates/cagents-host/build.rs", "crates/cagents-host/src/lib.rs",
         "crates/cagents-ui/build.rs", "crates/cagents-ui/src/modules.rs",
-        "crates/cagents-ui-kit/src/lib.rs", "crates/browser-import/src/lib.rs", "crates/ceditor/src/main.rs",
+        "crates/cagents-ui-composer/src/lib.rs",
+        "crates/cagents-ui-kit/src/lib.rs", "crates/cagents-ui-settings/src/lib.rs",
+        "crates/cagents-ui-transcript/src/lib.rs",
+        "crates/browser-import/src/lib.rs", "crates/ceditor/src/main.rs",
         "crates/iced-contracts/src/lib.rs",
         "crates/cosmic-text-contracts/src/lib.rs",
         "crates/mobile-api/src/lib.rs",

@@ -220,6 +220,15 @@ pub(crate) fn request<T>(stream: &UnixStream, result: &Result<T, ControlError>, 
     }
 }
 pub(crate) fn frame(stream: &UnixStream, error: Option<&FrameError>, request: Request) {
+    frame_with_budget(stream, error, request, None)
+}
+
+pub(crate) fn frame_with_budget(
+    stream: &UnixStream,
+    error: Option<&FrameError>,
+    request: Request,
+    budget: Option<Duration>,
+) {
     if selected_stream(stream) {
         let outcome = match error {
             None => Some(Outcome::Responsive),
@@ -234,10 +243,8 @@ pub(crate) fn frame(stream: &UnixStream, error: Option<&FrameError>, request: Re
                 Some(Outcome::Unreachable)
             }
             Some(error) if timeout(error) => Some(Outcome::TimedOut(
-                stream
-                    .read_timeout()
-                    .ok()
-                    .flatten()
+                budget
+                    .or_else(|| stream.read_timeout().ok().flatten())
                     .unwrap_or(Duration::from_secs(5)),
             )),
             _ => None,
@@ -262,10 +269,7 @@ pub fn retry_delay() -> Duration {
 /// Suppress only transport diagnostics replaced by the persistent banner.
 /// A provider or filesystem error remains a feature-level notice; a confirmed
 /// protocol mismatch has its own persistent explanation and recovery action.
-pub fn replaces_notice(message: &str) -> bool {
-    replaces_notice_for(&current(), message)
-}
-fn replaces_notice_for(state: &State, message: &str) -> bool {
+pub fn replaces_notice(state: &State, message: &str) -> bool {
     let ipc_failure = message
         .split_once("I/O error while transferring IPC frame: ")
         .is_some_and(|(_, error)| {
@@ -309,18 +313,18 @@ mod tests {
             let notice = format!(
                 "Notification service unavailable: I/O error while transferring IPC frame: {error}"
             );
-            assert!(replaces_notice_for(&offline, &notice));
-            assert!(!replaces_notice_for(&State::Responsive, &notice));
-            assert!(!replaces_notice_for(
+            assert!(replaces_notice(&offline, &notice));
+            assert!(!replaces_notice(&State::Responsive, &notice));
+            assert!(!replaces_notice(
                 &offline,
                 &format!("File save failed: {error}")
             ));
         }
-        assert!(!replaces_notice_for(
+        assert!(!replaces_notice(
             &offline,
             "I/O error while transferring IPC frame: Permission denied (os error 13)"
         ));
-        assert!(!replaces_notice_for(
+        assert!(!replaces_notice(
             &offline,
             "the daemon protocol version is unsupported"
         ));
@@ -349,15 +353,15 @@ mod tests {
             assert_eq!(*monitor.sender.borrow(), expected);
             assert!(!updates.has_changed().unwrap());
         }
-        assert!(replaces_notice_for(
+        assert!(replaces_notice(
             &expected,
             "Notification service unavailable: daemon protocol version 99 is unsupported; expected 66"
         ));
-        assert!(!replaces_notice_for(
+        assert!(!replaces_notice(
             &expected,
             "File save failed: Permission denied"
         ));
-        assert!(!replaces_notice_for(
+        assert!(!replaces_notice(
             &expected,
             "Daemon identity changed during native chat attachment"
         ));
@@ -429,6 +433,11 @@ mod tests {
         assert!(
             matches!(control_outcome(&remote), Some(Outcome::TimedOut(timeout)) if timeout == Duration::from_secs(75))
         );
+    }
+    #[test]
+    fn an_expired_terminal_list_budget_does_not_change_daemon_health() {
+        let result: Result<(), _> = Err(ControlError::TerminalListTimeout);
+        assert!(control_outcome(&result).is_none());
     }
     #[test]
     fn terminal_control_transport_failures_are_unreachable() {

@@ -4,19 +4,17 @@ use std::{
     os::unix::fs::{DirBuilderExt, MetadataExt, PermissionsExt},
     path::Path,
 };
-#[cfg(any(feature = "host", feature = "ui"))]
 use std::{
     fs::{File, OpenOptions},
     os::unix::fs::OpenOptionsExt,
 };
 
 const PRIVATE_DIRECTORY_MODE: u32 = 0o700;
-#[cfg(any(feature = "host", feature = "ui"))]
 const PRIVATE_FILE_MODE: u32 = 0o600;
-#[cfg(any(feature = "host", feature = "ui"))]
 const O_NOFOLLOW: i32 = libc::O_NOFOLLOW;
-#[cfg(any(feature = "host", feature = "ui"))]
 const O_NONBLOCK: i32 = libc::O_NONBLOCK;
+#[cfg(feature = "host")]
+static SQLITE_FILE_CREATION: std::sync::Mutex<()> = std::sync::Mutex::new(());
 
 fn storage_error(path: &Path, message: impl std::fmt::Display) -> io::Error {
     io::Error::new(
@@ -160,7 +158,6 @@ pub fn prepare_private_directory(path: &Path) -> io::Result<()> {
     validate_owned_directory(path)
 }
 
-#[cfg(any(feature = "host", feature = "ui"))]
 fn validate_owned_regular_file(path: &Path, metadata: &fs::Metadata) -> io::Result<()> {
     if !metadata.is_file() {
         return Err(storage_error(path, "expected a regular file"));
@@ -178,8 +175,7 @@ fn validate_owned_regular_file(path: &Path, metadata: &fs::Metadata) -> io::Resu
     Ok(())
 }
 
-#[cfg(any(feature = "host", feature = "ui"))]
-pub(crate) fn migrate_existing_private_file(path: &Path) -> io::Result<bool> {
+pub fn migrate_existing_private_file(path: &Path) -> io::Result<bool> {
     match fs::symlink_metadata(path) {
         Ok(metadata) => {
             if metadata.file_type().is_symlink() {
@@ -194,8 +190,8 @@ pub(crate) fn migrate_existing_private_file(path: &Path) -> io::Result<bool> {
     }
 }
 
-#[cfg(any(feature = "host", feature = "ui"))]
-pub(crate) fn validate_and_privatize_open_file(path: &Path, file: &File) -> io::Result<()> {
+#[doc(hidden)]
+pub fn validate_and_privatize_open_file(path: &Path, file: &File) -> io::Result<()> {
     let metadata = file.metadata()?;
     validate_owned_regular_file(path, &metadata)?;
     file.set_permissions(fs::Permissions::from_mode(PRIVATE_FILE_MODE))
@@ -211,27 +207,84 @@ pub(crate) fn open_existing_private_file(path: &Path) -> io::Result<File> {
     Ok(file)
 }
 
-/// Inspection must not repair permissions or change the receipt's metadata.
-/// An unsafe or multiply linked file is unavailable, never silently migrated.
-#[cfg(any(feature = "ui", feature = "host"))]
-pub fn open_existing_private_file_readonly(path: &Path) -> io::Result<File> {
+pub(crate) fn open_owned_regular_file_readonly(path: &Path) -> io::Result<(File, fs::Metadata)> {
     let file = OpenOptions::new()
         .read(true)
         .custom_flags(O_NOFOLLOW | O_NONBLOCK | libc::O_CLOEXEC)
         .open(path)?;
     let metadata = file.metadata()?;
     validate_owned_regular_file(path, &metadata)?;
+    Ok((file, metadata))
+}
+
+/// Inspection must not repair permissions or change the receipt's metadata.
+/// An unsafe or multiply linked file is unavailable, never silently migrated.
+pub fn open_existing_private_file_readonly(path: &Path) -> io::Result<File> {
+    let (file, metadata) = open_owned_regular_file_readonly(path)?;
+    require_private_link(path, &metadata)?;
+    Ok(file)
+}
+
+fn require_private_link(path: &Path, metadata: &fs::Metadata) -> io::Result<()> {
     if metadata.mode() & 0o077 != 0 || metadata.nlink() != 1 {
         return Err(storage_error(
             path,
             "inspection requires a singly linked private file",
         ));
     }
-    Ok(file)
+    Ok(())
+}
+
+/// Validate an existing database before opening it through SQLite. Closing a
+/// plain descriptor would release this process's SQLite POSIX locks.
+#[cfg(feature = "host")]
+pub fn validate_private_sqlite_file(path: &Path) -> io::Result<()> {
+    let _creation = SQLITE_FILE_CREATION
+        .lock()
+        .map_err(|_| io::Error::other("SQLite file creation lock was poisoned"))?;
+    let metadata = fs::symlink_metadata(path)?;
+    validate_owned_regular_file(path, &metadata)?;
+    require_private_link(path, &metadata)
+}
+
+/// Make a private database file available without opening an existing inode
+/// outside SQLite. Readers wait for the new file's creation descriptor to close.
+#[cfg(feature = "host")]
+pub fn prepare_private_sqlite_file(path: &Path) -> io::Result<()> {
+    let parent = path
+        .parent()
+        .filter(|parent| !parent.as_os_str().is_empty())
+        .unwrap_or_else(|| Path::new("."));
+    prepare_private_directory(parent)?;
+    let _creation = SQLITE_FILE_CREATION
+        .lock()
+        .map_err(|_| io::Error::other("SQLite file creation lock was poisoned"))?;
+    while !migrate_existing_private_file(path)? {
+        match OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .mode(PRIVATE_FILE_MODE)
+            .custom_flags(O_NOFOLLOW | O_NONBLOCK)
+            .open(path)
+        {
+            Ok(file) => return validate_and_privatize_open_file(path, &file),
+            Err(error) if error.kind() == io::ErrorKind::AlreadyExists => {}
+            Err(error) => return Err(error),
+        }
+    }
+    Ok(())
+}
+
+pub fn open_private_append_file(path: &Path) -> io::Result<File> {
+    open_private_append(path, false)
 }
 
 #[cfg(feature = "host")]
-pub fn open_private_append_file(path: &Path) -> io::Result<File> {
+pub fn open_private_read_append_file(path: &Path) -> io::Result<File> {
+    open_private_append(path, true)
+}
+
+fn open_private_append(path: &Path, read: bool) -> io::Result<File> {
     let parent = path
         .parent()
         .filter(|parent| !parent.as_os_str().is_empty())
@@ -241,6 +294,7 @@ pub fn open_private_append_file(path: &Path) -> io::Result<File> {
     let file = OpenOptions::new()
         .create(true)
         .append(true)
+        .read(read)
         .mode(PRIVATE_FILE_MODE)
         .custom_flags(O_NOFOLLOW | O_NONBLOCK)
         .open(path)?;

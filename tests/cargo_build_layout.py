@@ -2,6 +2,7 @@
 """Private Cargo layout contracts using synthetic trees, never a compiler."""
 
 import json
+import os
 from pathlib import Path
 import sys
 import tempfile
@@ -9,7 +10,7 @@ import unittest
 from unittest.mock import patch
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "scripts"))
-from cargo_build_layout import ArtifactUnit, BuildProfile, CargoDirectories
+from cargo_build_layout import ArtifactUnit, BuildProfile, CargoDirectories, copied_profiles, incremental_directories
 
 
 class CargoBuildLayout(unittest.TestCase):
@@ -212,6 +213,44 @@ class CargoBuildLayout(unittest.TestCase):
         self.write(self.build / "debug/build/unfingerprinted/fedcba9876543210/out/loose.rlib")
         self.assert_unknown(self.directories.profile("debug"))
 
+    def test_rustc_scratch_directories_are_debris_only_to_a_caller_handling_it(self):
+        fingerprint, library, dependencies, output = self.legacy(unit_hash="0123456789abcdef")
+        scratch = self.write(self.build / "debug/deps/rmetaAb12Cd/full.rmeta").parent
+        self.assert_unknown(self.directories.profile("debug"))
+        profile = self.directories.profile("debug", allow_unfingerprinted=True)
+        self.assertEqual(profile.layout, "legacy")
+        self.assertEqual(profile.scratch, (scratch,))
+        self.assertEqual([unit.parts for unit in profile.units],
+                         [(fingerprint, library, dependencies, output.parent)])
+        # Only rustc's own name: another directory there is still unknown.
+        self.write(self.build / "debug/deps/rmeta-other/full.rmeta")
+        self.assert_unknown(self.directories.profile("debug", allow_unfingerprinted=True))
+
+    def test_an_examples_outputs_belong_to_its_unit_and_the_uplifted_copy_to_none(self):
+        unit_hash = "0123456789abcdef"
+        fingerprint = self.write(self.build / f"debug/.fingerprint/some-crate-{unit_hash}/example-demo").parent
+        executable = self.write(self.build / f"debug/examples/demo-{unit_hash}")
+        listed = self.write(self.build / f"debug/examples/demo-{unit_hash}.d")
+        # What `cargo check` leaves of an example.
+        metadata = self.write(self.build / f"debug/examples/libdemo-{unit_hash}.rmeta")
+        os.link(executable, self.build / "debug/examples/demo")
+        unclaimed = self.write(self.build / "debug/examples/other-fedcba9876543210")
+        (self.build / "debug/examples/rmetaAb12Cd").mkdir()
+        for allow in (False, True):
+            with self.subTest(allow_unfingerprinted=allow):
+                profile = self.directories.profile("debug", allow_unfingerprinted=allow)
+                self.assertEqual([unit.parts for unit in profile.units],
+                                 [(fingerprint, executable, listed, metadata)])
+                self.assertEqual(profile.units[0].dependency_lists, (listed,))
+                self.assertEqual(profile.unclaimed, (unclaimed,) if allow else ())
+
+    def test_evicted_and_unfinished_units_do_not_hide_active_fingerprints(self):
+        fingerprint, _, _, _ = self.modern()
+        self.build.joinpath("debug/build/evicted").mkdir()
+        self.write(self.build / "debug/build/unfinished/fedcba9876543210/out/loose.rlib")
+        profile = self.directories.profile("debug", allow_unfingerprinted=True)
+        self.assertEqual([unit.fingerprint for unit in profile.units], [fingerprint])
+
     def test_legacy_out_dir_cannot_supply_a_modern_fingerprint_or_cargo_record(self):
         _, _, dependencies, output = self.legacy(unit_hash="0123456789abcdef")
         out = output.parent / "out"
@@ -243,6 +282,21 @@ class CargoBuildLayout(unittest.TestCase):
     def test_misleading_legacy_out_dir_without_a_real_fingerprint_is_unknown(self):
         self.write(self.build / "debug/build/older-0123456789abcdef/out/fingerprint/generated")
         self.assert_unknown(self.directories.profile("debug"))
+
+    def test_copied_profiles_include_nested_targets_but_never_generated_trees(self):
+        legacy, *_ = self.legacy(profile="dev-runtime")
+        modern, *_ = self.modern(profile="nested/target/aarch64-unknown-linux-gnu/release")
+        generated = self.build / "dev-runtime/build/some-crate-0a1b/out"
+        self.write(generated / "debug/.fingerprint/some-crate-0a1b/lib-fake")
+        profiles = copied_profiles(self.build)
+        self.assertCountEqual([unit.fingerprint for profile in profiles for unit in profile.units],
+                              [legacy, modern])
+
+    def test_an_unfinished_profile_does_not_expose_a_generated_fingerprint(self):
+        generated = self.build / "debug/build/probe/0123456789abcdef/out"
+        self.write(generated / "debug/.fingerprint/probe-1234/lib-fake")
+        with self.assertRaisesRegex(ValueError, "unknown Cargo layout"):
+            copied_profiles(self.build)
 
     def test_symlinked_structural_directories_and_records_are_unknown(self):
         for relative in (".fingerprint", ".fingerprint/some-crate-0a1b", "deps", "deps/some_crate-0a1b.d",
@@ -293,6 +347,15 @@ class CargoBuildLayout(unittest.TestCase):
         self.target.joinpath("debug").mkdir(parents=True)
         (self.target / "debug/cagents.d").symlink_to(self.root / "absent")
         self.assert_unknown(self.directories.profile("debug"))
+
+    def test_incremental_verification_refuses_an_incomplete_inventory(self):
+        self.legacy()
+        incremental = self.build / "debug/incremental"
+        incremental.mkdir()
+        self.assertEqual(incremental_directories(self.build), (incremental,))
+        (self.build / "release").symlink_to(self.build / "debug")
+        with self.assertRaisesRegex(ValueError, "symlink in build inventory"):
+            incremental_directories(self.build)
 
     def test_scan_failure_disables_shortcuts_without_a_partial_result(self):
         self.modern()

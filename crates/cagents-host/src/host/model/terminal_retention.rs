@@ -129,35 +129,9 @@ impl Registry {
     /// keeps a committed WAL frame in the OS, and power loss ends the worker
     /// with its pin, so a window or Close need not wait for this commit's sync.
     /// A checkpoint or a WAL restart that lands on one still syncs.
-    fn commit_without_sync(
-        &mut self,
-        write: impl FnOnce(&Transaction<'_>) -> Result<(), String>,
-    ) -> Result<(), String> {
-        let synchronous: i64 = self
-            .db
-            .pragma_query_value(None, "synchronous", |row| row.get(0))
-            .map_err(|error| error.to_string())?;
-        self.db
-            .pragma_update(None, "synchronous", "NORMAL")
-            .map_err(|error| error.to_string())?;
-        let committed = (|| {
-            let tx = self
-                .db
-                .transaction_with_behavior(TransactionBehavior::Immediate)
-                .map_err(|error| error.to_string())?;
-            schema::require_current(&tx)?;
-            write(&tx)?;
-            tx.commit().map_err(|error| error.to_string())
-        })();
-        let restored = self
-            .db
-            .pragma_update(None, "synchronous", synchronous)
-            .map_err(|error| error.to_string());
-        committed.and(restored)
-    }
-
     pub(crate) fn pin_window_terminals(&mut self, terminals: &[TerminalId]) -> Result<(), String> {
         self.commit_without_sync(|tx| {
+            schema::require_current(tx)?;
             // Even delete/recreate must differ from a stale close's opaque receipt.
             let generation = uuid::Uuid::new_v4().to_string();
             for terminal in terminals {
@@ -220,6 +194,7 @@ impl Registry {
         generation: &str,
     ) -> Result<(), String> {
         self.commit_without_sync(|tx| {
+            schema::require_current(tx)?;
             tx.execute(
                 "DELETE FROM terminal_retention_pins WHERE terminal=?1 AND generation=?2",
                 params![terminal.to_string(), generation],
@@ -818,8 +793,11 @@ mod tests {
                 migrated_binding = Some(bindings);
             }
             // Schema 28 adds private pane chat ownership, schema 29 deletion
-            // history, schema 32 automation attention resolution and schema
-            // 33 lineage predecessors; none backfills records for this fixture.
+            // history, schema 32 automation attention resolution, schema 33
+            // lineage predecessors, schema 34 project order, schema 35
+            // chat-pane successions, schema 37 agent run continuations and
+            // schema 39 agent browser panes. These start empty for this
+            // fixture.
             for table in [
                 "pane_chat_starts",
                 "pane_chat_allocations",
@@ -827,6 +805,13 @@ mod tests {
                 "automation_attention_resolution",
                 "session_lineage_predecessors",
                 "project_order",
+                "chat_pane_successions",
+                "agent_run_continuations",
+                "browser_owners",
+                "browser_closes",
+                "agent_run_update_suspensions",
+                "agent_run_update_resumptions",
+                "agent_run_update_forgone",
             ] {
                 assert_eq!(after.remove(table).unwrap(), Vec::<Vec<_>>::new());
             }

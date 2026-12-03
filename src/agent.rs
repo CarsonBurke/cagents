@@ -4,13 +4,13 @@ use crate::model::LaunchRecipe;
 use serde::{Deserialize, Serialize};
 use std::path::{Path, PathBuf};
 
-mod claude;
+pub mod claude;
 // The window reads a conversation's opening to name its channel; the daemon
 // reads whole transcripts to resume and observe them.
 #[cfg(any(feature = "ui", feature = "host"))]
 pub use claude::transcript as claude_transcript;
 #[cfg(feature = "host")]
-pub(crate) use claude::transcript_exists as claude_transcript_exists;
+pub use claude::transcript_exists as claude_transcript_exists;
 #[cfg(feature = "host")]
 pub use claude::{
     TranscriptError as ClaudeTranscriptError, transcript_for_start as claude_transcript_for_start,
@@ -20,16 +20,34 @@ mod codex;
 pub use codex::archived_rollout as codex_archived_rollout;
 #[cfg(any(feature = "ui", feature = "host"))]
 pub use codex::rollout as codex_rollout;
-pub(crate) mod antigravity;
+pub mod antigravity;
 #[cfg(feature = "host")]
-pub(crate) use antigravity::MODES as ANTIGRAVITY_MODES;
-mod muse;
+pub use antigravity::MODES as ANTIGRAVITY_MODES;
+pub mod muse;
 #[cfg(any(feature = "ui", feature = "host"))]
-pub(crate) use muse::offers_model as muse_offers_model;
+pub use muse::offers_model as muse_offers_model;
 mod omp;
 
 #[cfg(feature = "host")]
 pub mod observe;
+
+/// The provider-owned transcript of the exact conversation this launch names.
+#[cfg(feature = "ui")]
+pub fn native_history_path(launch: &crate::chat::Launch) -> Option<PathBuf> {
+    let id = launch.session_id.as_deref()?;
+    let home = launch.provider.session_root(&launch.recipe)?;
+    match launch.provider {
+        Provider::Claude => {
+            let directory = &launch.recipe.working_directory;
+            let cwd = directory
+                .canonicalize()
+                .unwrap_or_else(|_| directory.clone());
+            claude_transcript(&home, &cwd, id).ok()
+        }
+        Provider::Codex => codex_rollout(&home, id).ok(),
+        _ => None,
+    }
+}
 
 /// Where Omp keeps its data - its sessions and its agent database - for
 /// `launch`, resolved as Omp resolves it: its profile, its configuration
@@ -124,13 +142,32 @@ pub enum ActivityState {
     Approval,
     /// Waiting for the user to answer a question.
     Question,
+    /// Waiting for the user to review the plan it made, and approve it or
+    /// keep it planning.
+    Plan,
 }
 
 impl ActivityState {
     /// Whether the agent is held up until the user does something, whatever
     /// the provider says it waits for.
     pub const fn waits_on_user(self) -> bool {
-        matches!(self, Self::Waiting | Self::Approval | Self::Question)
+        matches!(
+            self,
+            Self::Waiting | Self::Approval | Self::Question | Self::Plan
+        )
+    }
+
+    /// The state of a terminal or chat as far as anyone can tell, which is
+    /// none for a terminal where no agent has been observed (`provider` is
+    /// `None`): an agent may run there unobserved, but nothing it is doing
+    /// is known, so there is no state to report rather than an unknown one.
+    /// `Unknown` is left for an observed agent that has not said what it is
+    /// doing.
+    pub const fn observed(self, provider: Option<Provider>) -> Option<Self> {
+        match provider {
+            Some(_) => Some(self),
+            None => None,
+        }
     }
 
     /// The state in a sentence's words, as the CLI lists it.
@@ -141,21 +178,22 @@ impl ActivityState {
             Self::Working => "working",
             // One word for every wait, as listings have always read it; what
             // a wait is for is the request's to say (`cagents agent requests`).
-            Self::Waiting | Self::Approval | Self::Question => "waiting",
+            Self::Waiting | Self::Approval | Self::Question | Self::Plan => "waiting",
         }
     }
 }
 
 /// As derived, except that a client from before the kinds of wait were named
-/// is sent `Waiting`, which is what it was told before.
+/// is sent `Waiting`, which is what it was told before, and one from before
+/// plan waits is sent one as `Approval`, the permission it was told of.
 impl Serialize for ActivityState {
     fn serialize<S: serde::Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+        use crate::terminal_ipc::{PLAN_WAITS, WAIT_KINDS, encoding_before};
         let state = match self {
-            Self::Approval | Self::Question
-                if crate::terminal_ipc::encoding_before(crate::terminal_ipc::WAIT_KINDS) =>
-            {
+            Self::Approval | Self::Question | Self::Plan if encoding_before(WAIT_KINDS) => {
                 Self::Waiting
             }
+            Self::Plan if encoding_before(PLAN_WAITS) => Self::Approval,
             state => *state,
         };
         let name = match state {
@@ -165,6 +203,7 @@ impl Serialize for ActivityState {
             Self::Waiting => "Waiting",
             Self::Approval => "Approval",
             Self::Question => "Question",
+            Self::Plan => "Plan",
         };
         serializer.serialize_unit_variant("ActivityState", state as u32, name)
     }
@@ -231,16 +270,6 @@ struct ProviderAdapter {
     acp: Option<Acp>,
     #[cfg(feature = "host")]
     forwards_to_native_child: bool,
-    #[cfg(feature = "host")]
-    create_chat: fn(
-        &crate::chat::Launch,
-    ) -> Result<
-        (
-            crate::chat::protocol::ProcessSpec,
-            Box<dyn crate::chat::protocol::Adapter>,
-        ),
-        String,
-    >,
 }
 
 /// How a provider that serves the Agent Client Protocol spells its session
@@ -546,17 +575,20 @@ impl Provider {
     pub fn launched(launch: &LaunchRecipe) -> Option<(Self, &[String])> {
         if Self::is_interpreter(&launch.program) {
             let script = Path::new(launch.arguments.first()?);
-            let provider = ADAPTERS
-                .iter()
-                .find(|adapter| (adapter.recognizes_script)(script))?
-                .provider;
-            Some((provider, &launch.arguments[1..]))
+            Some((Self::from_script(script)?, &launch.arguments[1..]))
         } else {
             Some((
                 Self::from_program(&launch.program)?,
                 launch.arguments.as_slice(),
             ))
         }
+    }
+
+    pub(crate) fn from_script(script: &Path) -> Option<Self> {
+        ADAPTERS
+            .iter()
+            .find(|adapter| (adapter.recognizes_script)(script))
+            .map(|adapter| adapter.provider)
     }
 
     /// Preserve the existing process-recovery normalization without granting an ID.
@@ -579,7 +611,7 @@ impl Provider {
     }
 
     #[cfg(feature = "host")]
-    pub(crate) fn forwards_to_native_child(self) -> bool {
+    pub fn forwards_to_native_child(self) -> bool {
         self.adapter().forwards_to_native_child
     }
 
@@ -602,7 +634,7 @@ impl Provider {
     /// Read only the canonical selector position in an already normalized recipe.
     /// Shared checkpoint validation uses this parser before any daemon starts.
     pub fn resume_id(self, arguments: &[String]) -> Option<&str> {
-        let (selector, id) = if self.adapter().resume_precedes_options {
+        let (selector, id) = if self.resume_precedes_options() {
             match arguments {
                 [selector, id, ..] => (selector, id),
                 _ => return None,
@@ -631,9 +663,13 @@ impl Provider {
         self.adapter().resume_picker
     }
 
-    pub(crate) fn append_resume(self, arguments: &mut Vec<String>, id: String) {
+    pub(crate) fn resume_precedes_options(self) -> bool {
+        self.adapter().resume_precedes_options
+    }
+
+    pub fn append_resume(self, arguments: &mut Vec<String>, id: String) {
         let resume = [self.resume_flag().into(), id];
-        if self.adapter().resume_precedes_options {
+        if self.resume_precedes_options() {
             arguments.splice(0..0, resume);
         } else {
             arguments.extend(resume);
@@ -642,7 +678,7 @@ impl Provider {
 
     /// Open the provider's own conversation picker rather than naming one.
     pub(crate) fn append_resume_picker(self, arguments: &mut Vec<String>) {
-        if self.adapter().resume_precedes_options {
+        if self.resume_precedes_options() {
             arguments.insert(0, self.resume_flag().into());
         } else {
             arguments.push(self.resume_flag().into());
@@ -676,6 +712,11 @@ impl Provider {
     /// Relative environment paths are interpreted by the child in its own cwd,
     /// never in the cwd of the UI or daemon reading its history.
     pub fn session_root(self, launch: &LaunchRecipe) -> Option<PathBuf> {
+        if self == Self::Antigravity
+            && let Some(home) = antigravity::selected_home(&launch.arguments).ok()?
+        {
+            return Some(home.join("antigravity-cli"));
+        }
         let home = launch
             .working_directory
             .join(launch.environment.get("HOME")?);
@@ -697,7 +738,7 @@ impl Provider {
     }
 
     #[cfg(feature = "host")]
-    pub(crate) fn session_directory(self) -> &'static str {
+    pub fn session_directory(self) -> &'static str {
         self.adapter().session_directory
     }
 
@@ -754,20 +795,6 @@ impl Provider {
             return None;
         }
         Some(label)
-    }
-
-    #[cfg(feature = "host")]
-    pub(crate) fn create_chat(
-        self,
-        launch: &crate::chat::Launch,
-    ) -> Result<
-        (
-            crate::chat::protocol::ProcessSpec,
-            Box<dyn crate::chat::protocol::Adapter>,
-        ),
-        String,
-    > {
-        (self.adapter().create_chat)(launch)
     }
 }
 

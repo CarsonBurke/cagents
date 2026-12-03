@@ -339,7 +339,7 @@ fn each_missing_global_is_exact_and_engine_registration_is_refused() {
             viewport: PhysicalViewport::new(200, 100),
         };
         assert!(
-            matches!(crate::browser::BrowserHandle::spawn(restore, true, Some(factory.clone())),
+            matches!(crate::browser::BrowserHandle::spawn(restore, None, true, Some(factory.clone())),
             Err(BrowserError::Capability(BrowserUnavailable::MissingProtocols(actual))) if actual == missing)
         );
         factory.release_parent();

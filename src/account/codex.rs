@@ -101,6 +101,7 @@ pub fn parse_rate_limits(result: &Value, observed_at: u64) -> UsageSnapshot {
         ordinary_usage_allowed,
         observed_at,
         source: UsageSource::Probe,
+        codex_plan_observed_at: plan.as_ref().map(|_| observed_at),
         plan,
         plan_display_name: None,
         rate_limit_tier: None,
@@ -154,6 +155,7 @@ pub fn parse_resets(result: &Value) -> Vec<super::UsageReset> {
                     .get("expiresAt")
                     .is_none_or(|value| value.is_null() || value.as_i64().is_some()),
             unused_limit_hold: None,
+            claude_usage: None,
         });
     }
     if count > available_details {
@@ -165,6 +167,7 @@ pub fn parse_resets(result: &Value) -> Vec<super::UsageReset> {
             expires_at: None,
             usable: true,
             unused_limit_hold: None,
+            claude_usage: None,
         });
     }
     resets
@@ -243,13 +246,83 @@ pub fn parse_update(params: &Value) -> Option<LimitsUpdate> {
             .map(str::to_owned),
         limited: bucket["rateLimitReachedType"].is_string() && id == DEFAULT_LIMIT_ID,
     };
-    (!update.windows.is_empty() || update.credits.is_some() || update.limited).then_some(update)
+    (update.plan.is_some() || update.has_usage()).then_some(update)
 }
 
-/// Folds a rate-limit update into a snapshot: only what it names replaces
-/// what was known. Returns whether it renews account-wide eligibility evidence.
-/// Percentages cannot renew an explicit permission from an older probe.
-pub fn merge_update(snapshot: &mut UsageSnapshot, update: LimitsUpdate, observed_at: u64) -> bool {
+impl LimitsUpdate {
+    fn has_usage(&self) -> bool {
+        !self.windows.is_empty() || self.credits.is_some() || self.limited
+    }
+}
+
+/// Whether the named Codex plan supersedes the other observation. Plans
+/// restored from older caches have no known observation time.
+pub fn plan_is_newer(snapshot: &UsageSnapshot, observed_at: Option<u64>, now: u64) -> bool {
+    let latest = now.saturating_add(super::schedule::CLOCK_SLACK);
+    snapshot.plan.is_some()
+        && snapshot.codex_plan_observed_at.is_some_and(|seen| {
+            seen <= latest && observed_at.is_none_or(|at| seen > at || at > latest)
+        })
+}
+
+/// Whether the reading reports usage on a ChatGPT login.
+pub fn is_chatgpt_usage(snapshot: &UsageSnapshot) -> bool {
+    matches!(
+        snapshot.status,
+        UsageStatus::Ok | UsageStatus::Warning | UsageStatus::Limited
+    )
+}
+
+/// Whether usage came back without an identity that binds it to a login.
+pub fn has_unidentified_usage(snapshot: &UsageSnapshot, identity: Option<&Identity>) -> bool {
+    is_chatgpt_usage(snapshot) && !super::resets::may_act_for(identity, identity)
+}
+
+/// The auth mode an identified reading or explicit sign-out establishes.
+/// Unavailable usage alone can mean an unsupported RPC or a missing CLI.
+pub fn verified_login_mode(
+    snapshot: Option<&UsageSnapshot>,
+    identity: Option<&Identity>,
+) -> Option<bool> {
+    if snapshot.is_some_and(|snapshot| snapshot.status == UsageStatus::NeedsLogin) {
+        Some(false)
+    } else {
+        super::resets::may_act_for(identity, identity).then_some(true)
+    }
+}
+
+/// Keeps newer plan evidence from another reading of the same login.
+pub fn retain_newer_plan(snapshot: &mut UsageSnapshot, other: &UsageSnapshot, now: u64) -> bool {
+    if !is_chatgpt_usage(snapshot) || !plan_is_newer(other, snapshot.codex_plan_observed_at, now) {
+        return false;
+    }
+    snapshot.plan.clone_from(&other.plan);
+    snapshot.codex_plan_observed_at = other.codex_plan_observed_at;
+    true
+}
+
+/// Folds the plan and usage a sparse report names into their respective
+/// readings, returning whether any usage (windows, credits, or a rejection)
+/// was accepted.
+pub(super) fn merge_update(
+    snapshot: &mut UsageSnapshot,
+    mut update: LimitsUpdate,
+    observed_at: u64,
+    now: u64,
+) -> bool {
+    if let Some(plan) = update.plan.take()
+        && !plan_is_newer(snapshot, Some(observed_at), now)
+    {
+        snapshot.plan = Some(plan);
+        snapshot.codex_plan_observed_at = Some(observed_at);
+    }
+    if !update.has_usage()
+        || snapshot.observed_at > observed_at
+            && snapshot.observed_at <= now.saturating_add(super::schedule::CLOCK_SLACK)
+    {
+        return false;
+    }
+
     let account_limits_changed = update.limited
         || update
             .windows
@@ -270,11 +343,8 @@ pub fn merge_update(snapshot: &mut UsageSnapshot, update: LimitsUpdate, observed
     if let Some(credits) = update.credits {
         snapshot.credits = Some(credits);
     }
-    if let Some(plan) = update.plan {
-        snapshot.plan = Some(plan);
-    }
     if eligibility_observed {
-        snapshot.observed_at = snapshot.observed_at.max(observed_at);
+        snapshot.observed_at = observed_at;
     }
     snapshot.source = UsageSource::Live;
     snapshot.detail = None;
@@ -294,7 +364,7 @@ pub fn merge_update(snapshot: &mut UsageSnapshot, update: LimitsUpdate, observed
         // permission for ordinary usage. Credits alone prove no recovery.
         snapshot.status = UsageStatus::Warning;
     }
-    eligibility_observed
+    true
 }
 
 /// The login an `account/updated` notification reports.
@@ -318,10 +388,7 @@ impl LoginUpdate {
         let Some(snapshot) = snapshot else {
             return true;
         };
-        let signed_in = !matches!(
-            snapshot.status,
-            UsageStatus::NeedsLogin | UsageStatus::Unavailable
-        );
+        let signed_in = is_chatgpt_usage(snapshot);
         let plan = snapshot
             .plan
             .as_deref()
@@ -681,7 +748,7 @@ mod tests {
     fn a_sparse_update_replaces_only_what_it_names() {
         let mut usage = parse_rate_limits(&fixture("codex-rate-limits-read.json")["result"], 3);
         let update = parse_update(&fixture("codex-rate-limits-updated.json")["params"]).unwrap();
-        merge_update(&mut usage, update, 9);
+        assert!(merge_update(&mut usage, update, 9, 9));
         assert_eq!(usage.windows.len(), 3);
         assert!((usage.windows[0].used - 0.57).abs() < 1e-6);
         assert!((usage.windows[1].used - 0.81).abs() < 1e-6, "weekly kept");
@@ -694,6 +761,48 @@ mod tests {
             None,
             "an update naming nothing states nothing"
         );
+    }
+
+    #[test]
+    fn codex_plan_and_usage_updates_are_ordered_independently() {
+        let mut reading = parse_rate_limits(
+            &json!({"ordinaryUsageAllowed": true, "rateLimits": {"planType": "plus"}}),
+            100,
+        );
+        assert_eq!(reading.codex_plan_observed_at, Some(100));
+        let report = |limits| parse_update(&json!({"rateLimits": limits})).unwrap();
+        let team = report(json!({
+            "planType": "team",
+            "primary": {"usedPercent": 30},
+        }));
+        assert!(merge_update(&mut reading, team, 130, 150));
+        assert_eq!(reading.observed_at, 100);
+        assert_eq!(reading.codex_plan_observed_at, Some(130));
+        let rejection = report(json!({
+            "planType": "plus",
+            "primary": {"usedPercent": 100},
+            "rateLimitReachedType": "primary",
+        }));
+        assert!(merge_update(&mut reading, rejection, 120, 150));
+        assert_eq!(reading.observed_at, 120);
+        assert_eq!(reading.plan.as_deref(), Some("team"));
+        let rejection = report(json!({"rateLimitReachedType": "primary"}));
+        assert!(merge_update(&mut reading, rejection, 150, 150));
+        assert_eq!(reading.codex_plan_observed_at, Some(130));
+
+        let pro = report(json!({"planType": "pro", "primary": {"usedPercent": 10}}));
+        assert!(!merge_update(&mut reading, pro, 140, 150));
+        assert_eq!(reading.plan.as_deref(), Some("pro"));
+        assert_eq!(reading.codex_plan_observed_at, Some(140));
+        assert_eq!(reading.observed_at, 150);
+        assert_eq!(reading.windows[0].used, 1.0);
+
+        let repeated = report(json!({"planType": "pro"}));
+        assert!(!merge_update(&mut reading, repeated, 145, 150));
+        assert_eq!(reading.codex_plan_observed_at, Some(145));
+        let stale = report(json!({"planType": "plus"}));
+        assert!(!merge_update(&mut reading, stale, 144, 150));
+        assert_eq!(reading.plan.as_deref(), Some("pro"));
     }
 
     #[test]
@@ -759,7 +868,7 @@ mod tests {
                 "primary": {"usedPercent": used, "windowDurationMins": 300},
             }}))
             .unwrap();
-            assert!(!merge_update(&mut usage, update, 1_001));
+            assert!(merge_update(&mut usage, update, 1_001, 1_001));
             assert_eq!(usage.status, expected);
             assert_eq!(usage.ordinary_usage_allowed, Some(allowed));
             assert_eq!(super::super::routing::available(&usage, 1_001), allowed);
@@ -778,7 +887,7 @@ mod tests {
                 "rateLimitReachedType": "rate_limit_reached",
             }}))
             .unwrap();
-            assert!(merge_update(&mut usage, rejection, 1_002));
+            assert!(merge_update(&mut usage, rejection, 1_002, 1_002));
             assert_eq!(usage.status, UsageStatus::Limited);
             assert_eq!(usage.ordinary_usage_allowed, Some(false));
         }
@@ -805,7 +914,7 @@ mod tests {
             "primary": {"usedPercent": 100, "windowDurationMins": 300},
         }}))
         .unwrap();
-        assert!(merge_update(&mut usage, update, 1_001));
+        assert!(merge_update(&mut usage, update, 1_001, 1_001));
         assert_eq!(usage.status, UsageStatus::Limited);
         assert_eq!(usage.ordinary_usage_allowed, None);
     }
@@ -924,7 +1033,7 @@ mod tests {
                     "primary": {"usedPercent": 10, "windowDurationMins": 300},
                 }}))
                 .unwrap();
-                assert!(!merge_update(&mut usage, update, 1_001));
+                assert!(merge_update(&mut usage, update, 1_001, 1_001));
                 assert_eq!(usage.observed_at, 1_000);
                 assert_eq!(usage.ordinary_usage_allowed, Some(allowed));
                 assert_eq!(super::super::routing::available(&usage, 1_001), allowed);

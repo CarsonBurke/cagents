@@ -28,16 +28,20 @@ use serde_json::{Value, json};
 use tokio::{
     io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt, BufReader},
     process::{Child, ChildStdin, ChildStdout, Command},
+    time::Instant,
 };
 
 use super::{
     Account, Identity, UsageSnapshot, UsageSource, UsageStatus,
-    cache::{Cache, Catalog, Entry},
+    cache::{Cache, Catalog, CatalogObservation, Entry},
     schedule::STALE_AFTER,
 };
 use crate::{agent::Provider, chat::Model};
 
 mod acp;
+#[cfg(feature = "host")]
+pub use acp::{AntigravitySignInCheck, AntigravitySignInLaunch};
+mod antigravity_usage;
 pub mod conversations;
 mod inputs;
 pub mod login_path;
@@ -72,6 +76,8 @@ const EXIT_GRACE: Duration = Duration::from_secs(2);
 const MODELS_GRACE: Duration = Duration::from_secs(3);
 /// How often `finish` looks for the CLI to have exited on its own.
 const EXIT_POLL: Duration = Duration::from_millis(20);
+/// Async Antigravity probes wait this long between unsuccessful lock attempts.
+const ANTIGRAVITY_LOCK_RETRY: Duration = Duration::from_millis(100);
 
 /// Variables that would make a probe behave unlike the user's own shell:
 /// cagents' own launch handshake. A provider session's markers, such as
@@ -124,23 +130,7 @@ const SHELL_SCRUBBED_ENVIRONMENT: &[&str] = &[
     "WAYLAND_DISPLAY",
 ];
 
-/// What a probe learned.
-#[derive(Debug, Clone, PartialEq, serde::Serialize, serde::Deserialize)]
-pub enum Outcome {
-    /// The account's state, which may be "signed out" or "not installed".
-    Answered {
-        identity: Option<Identity>,
-        snapshot: Box<UsageSnapshot>,
-        /// The models the CLI listed while it was asked, which a cached
-        /// answer does not repeat: the cache holds its own list.
-        catalog: Option<Catalog>,
-    },
-    /// The CLI gave no usable answer. The message is cagents' own summary of
-    /// the failure, never the CLI's output.
-    Failed(String),
-    /// Another window is probing this provider right now.
-    Busy,
-}
+pub use super::observations::{Outcome, cli_name};
 
 /// Probes `account`, sharing the answer with other windows through `cache`.
 ///
@@ -155,7 +145,7 @@ pub async fn run(account: Account, cache: Option<Cache>, force: bool) -> Outcome
     if force {
         run_forced(account, cache, second_home, TIMEOUT).await
     } else {
-        run_reading(account, cache, Reuse::Reading, second_home).await
+        run_reading(account, cache, Reuse::Reading, second_home, None).await
     }
 }
 
@@ -165,7 +155,7 @@ pub async fn run(account: Account, cache: Option<Cache>, force: bool) -> Outcome
 /// reading, because the login it names is current either way.
 pub async fn login(account: Account, cache: Option<Cache>) -> Outcome {
     let second_home = second_home(&account, &|name| std::env::var(name).ok());
-    run_reading(account, cache, Reuse::Login, second_home).await
+    run_reading(account, cache, Reuse::Login, second_home, None).await
 }
 
 /// Which cached answer a probe may return instead of running the CLI.
@@ -186,6 +176,7 @@ async fn run_forced(
     second_home: Option<PathBuf>,
     timeout: Duration,
 ) -> Outcome {
+    let deadline = Instant::now() + timeout;
     let reading = async {
         loop {
             let outcome = run_reading(
@@ -193,6 +184,7 @@ async fn run_forced(
                 cache.clone(),
                 Reuse::Never,
                 second_home.clone(),
+                Some(deadline),
             )
             .await;
             if !matches!(outcome, Outcome::Busy) {
@@ -202,7 +194,7 @@ async fn run_forced(
             tokio::time::sleep(Duration::from_millis(50)).await;
         }
     };
-    tokio::time::timeout(timeout, reading)
+    tokio::time::timeout_at(deadline, reading)
         .await
         .unwrap_or_else(|_| {
             Outcome::Failed(format!(
@@ -220,6 +212,7 @@ async fn run_reading(
     cache: Option<Cache>,
     reuse: Reuse,
     second_home: Option<PathBuf>,
+    force_deadline: Option<Instant>,
 ) -> Outcome {
     let now = now_ms();
     let search_path = search_path().await;
@@ -242,19 +235,34 @@ async fn run_reading(
         }) => (program, key, lock, fingerprint),
         Err(_) => return Outcome::Failed("The probe could not be prepared".into()),
     };
-    let probed = tokio::time::timeout(
-        TIMEOUT,
-        probe_cli(&account, &program, search_path.as_deref(), cache.as_ref()),
+    let probe_deadline = Instant::now() + TIMEOUT;
+    let result_deadline = force_deadline.map_or(probe_deadline, |limit| limit.min(probe_deadline));
+    let probed = tokio::time::timeout_at(
+        probe_deadline,
+        probe_cli(
+            &account,
+            &program,
+            search_path.as_deref(),
+            cache.as_ref(),
+            result_deadline,
+        ),
     )
     .await;
-    let mut outcome = match probed {
-        Ok(result) => completed_probe(result),
-        Err(_) => Outcome::Failed(format!(
-            "{} did not answer within {} seconds",
-            cli_name(account.provider),
-            TIMEOUT.as_secs()
-        )),
+    let mut result = match probed {
+        Ok(result) => result,
+        Err(_) => {
+            return Outcome::Failed(format!(
+                "{} did not answer within {} seconds",
+                cli_name(account.provider),
+                TIMEOUT.as_secs()
+            ));
+        }
     };
+    let antigravity = result
+        .as_mut()
+        .ok()
+        .and_then(|probed| probed.antigravity.take());
+    let mut outcome = completed_probe(result);
     if let (
         Outcome::Answered {
             identity: Some(identity),
@@ -288,8 +296,15 @@ async fn run_reading(
         for reset in &mut snapshot.resets {
             reset.usable = false;
             reset.unused_limit_hold = None;
+            reset.claude_usage = None;
         }
     }
+    // Scheduled checks keep previous quota through transient failures. An
+    // explicit refresh or sign-in check reports its own answer instead.
+    let retryable_quota_error = antigravity
+        .as_ref()
+        .and_then(|agy| agy.quota_error)
+        .filter(|error| reuse == Reuse::Reading && error.retryable());
     if let (
         Outcome::Answered {
             identity,
@@ -311,11 +326,38 @@ async fn run_reading(
         // caller receives Answered. Returning earlier lets an immediate
         // post-consume refresh collide with this probe's unfinished write.
         // A cache write failure still leaves the observed answer usable.
-        let _ = tokio::task::spawn_blocking(move || {
-            cache.store_probe(&key, entry, fingerprint, provider, catalog);
+        let published = tokio::task::spawn_blocking(move || {
+            let retained_error = retryable_quota_error.filter(|_| {
+                cache.retain_antigravity_quota(
+                    &key,
+                    entry.snapshot.observed_at,
+                    entry.snapshot.plan_display_name.clone(),
+                    catalog.clone(),
+                )
+            });
+            if retained_error.is_none() {
+                let quota = antigravity
+                    .filter(|agy| agy.quota_complete)
+                    .and_then(|agy| {
+                        Some(super::cache::CompleteAntigravityQuota {
+                            observed_at: entry.snapshot.observed_at,
+                            sign_in: agy.sign_in?,
+                            models: agy
+                                .catalog
+                                .as_ref()
+                                .map(super::cache::model_levels)
+                                .unwrap_or_default(),
+                        })
+                    });
+                cache.store_probe(&key, entry, fingerprint, provider, catalog, quota);
+            }
             drop(lock);
+            retained_error
         })
         .await;
+        if let Ok(Some(error)) = published {
+            return Outcome::Failed(error.detail().into());
+        }
     }
     outcome
 }
@@ -412,7 +454,7 @@ fn prepare(
     if reuse != Reuse::Never
         && let (Some(key), Some(fingerprint)) = (&key, &fingerprint)
         && let Some(entry) = cache.unchanged(key, fingerprint, now, inputs::UNCHANGED_FOR)
-        && inputs::vouches_for(account.provider, entry.snapshot.status)
+        && inputs::vouches_for(entry.snapshot.status)
     {
         // Nothing the answer depends on has changed, which is as good as
         // asking again now, without starting the CLI.
@@ -444,7 +486,15 @@ struct Probed {
     /// Raw plan observations used only to merge verified profile metadata.
     plan_metadata: super::claude::PlanMetadata,
     /// A model response has its own observation, independent of quota.
-    catalog: Option<Catalog>,
+    catalog: Option<CatalogObservation>,
+    antigravity: Option<AntigravityProbe>,
+}
+
+struct AntigravityProbe {
+    quota_error: Option<antigravity_usage::ReadError>,
+    quota_complete: bool,
+    catalog: Option<CatalogObservation>,
+    sign_in: Option<super::cache::AntigravitySignIn>,
 }
 
 impl Probed {
@@ -452,13 +502,14 @@ impl Probed {
         status: UsageStatus,
         detail: &str,
         observed_at: u64,
-        catalog: Option<Catalog>,
+        catalog: Option<CatalogObservation>,
     ) -> Self {
         Self {
             identity: None,
             snapshot: UsageSnapshot::state(status, detail, observed_at),
             plan_metadata: Default::default(),
             catalog,
+            antigravity: None,
         }
     }
 
@@ -487,12 +538,15 @@ struct Observed<T> {
     observed_at: u64,
 }
 
-fn observed_catalog(models: Vec<Model>, observed_at: u64) -> Option<Catalog> {
-    (!models.is_empty()).then_some(Catalog {
-        models,
-        observed_at,
-        default_model: None,
-        reasoning_defaults: Default::default(),
+fn observed_catalog(models: Vec<Model>, observed_at: u64) -> Option<CatalogObservation> {
+    (!models.is_empty()).then(|| {
+        Catalog {
+            models,
+            observed_at,
+            default_model: None,
+            reasoning_defaults: Default::default(),
+        }
+        .into()
     })
 }
 
@@ -500,16 +554,6 @@ fn observed_catalog(models: Vec<Model>, observed_at: u64) -> Option<Catalog> {
 async fn after_close<T>(result: T, close: impl std::future::Future<Output = ()>) -> T {
     close.await;
     result
-}
-
-pub fn cli_name(provider: Provider) -> &'static str {
-    match provider {
-        Provider::Claude => "Claude Code",
-        Provider::Codex => "Codex",
-        Provider::Omp => "Omp",
-        Provider::Antigravity => "Antigravity",
-        Provider::Muse => "Muse",
-    }
 }
 
 fn now_ms() -> u64 {
@@ -521,12 +565,15 @@ async fn probe_cli(
     program: &Path,
     search_path: Option<&OsStr>,
     cache: Option<&Cache>,
+    deadline: Instant,
 ) -> Result<Probed, String> {
     match account.provider {
         Provider::Claude => probe_claude_with_path(account, program, search_path, cache).await,
         Provider::Codex => probe_codex_with_path(account, program, search_path).await,
         Provider::Omp => Err("Omp does not report account usage".into()),
-        Provider::Antigravity => acp::probe_antigravity(account, program, search_path).await,
+        Provider::Antigravity => {
+            acp::probe_antigravity(account, program, search_path, deadline).await
+        }
         Provider::Muse => muse::probe_muse(account, program, search_path).await,
     }
 }
@@ -643,7 +690,11 @@ pub async fn refresh_search_path() -> Option<OsString> {
 
 async fn read_search_path() -> Option<OsString> {
     #[cfg(target_os = "linux")]
-    return read_linux_search_path(login_path::launcher_path()).await;
+    return read_linux_search_path(
+        login_path::launcher_path(),
+        std::env::var_os("XDG_CONFIG_HOME"),
+    )
+    .await;
     #[cfg(not(target_os = "linux"))]
     {
         let shell = crate::model::login_shell().ok()?;
@@ -652,22 +703,44 @@ async fn read_search_path() -> Option<OsString> {
 }
 
 #[cfg(target_os = "linux")]
-async fn read_linux_search_path(inherited: Option<OsString>) -> Option<OsString> {
-    tokio::task::spawn_blocking(move || login_path::discovery_path(inherited.as_deref()))
-        .await
-        .ok()
-        .flatten()
+async fn read_linux_search_path(
+    inherited: Option<OsString>,
+    config_home: Option<OsString>,
+) -> Option<OsString> {
+    tokio::task::spawn_blocking(move || {
+        login_path::discovery_path(inherited.as_deref(), config_home.as_deref())
+    })
+    .await
+    .ok()
+    .flatten()
 }
 
-/// A local client can have a different launcher PATH from the daemon. Use it
-/// as the input to the same shell read Accounts makes in that client. Keep the
-/// daemon's shared discovery cache scoped to its own launcher environment.
+/// Use the local client's launcher PATH and XDG profile as Accounts does.
+/// Remote windows and daemon-owned launches supply no caller environment.
+/// Preserve the daemon cache for its own profile only.
 #[cfg(all(feature = "host", target_os = "linux"))]
-pub async fn launch_shell_search_path(caller: Option<&str>, refresh: bool) -> Option<OsString> {
-    if let Some(path) = caller.map(OsStr::new)
-        && Some(path) != login_path::launcher_path().as_deref()
-    {
-        return read_linux_search_path(Some(path.to_owned())).await;
+pub async fn launch_shell_search_path(
+    caller: Option<&std::collections::BTreeMap<String, String>>,
+    refresh: bool,
+) -> Option<OsString> {
+    let daemon_path = login_path::launcher_path();
+    let daemon_config = std::env::var_os("XDG_CONFIG_HOME");
+    if let Some(caller) = caller {
+        let caller_path = caller.get("PATH").map(OsStr::new);
+        let caller_config = caller.get("XDG_CONFIG_HOME").map(OsStr::new);
+        let path = caller_path.or(daemon_path.as_deref());
+        // A launcher snapshot can select the shell's default XDG profile by
+        // leaving the variable unset. A request supplying only credentials
+        // does not carry a launcher snapshot.
+        let config = if caller_path.is_some() || caller_config.is_some() {
+            caller_config
+        } else {
+            daemon_config.as_deref()
+        };
+        if path != daemon_path.as_deref() || config != daemon_config.as_deref() {
+            return read_linux_search_path(path.map(OsStr::to_owned), config.map(OsStr::to_owned))
+                .await;
+        }
     }
     if refresh {
         refresh_search_path().await;
@@ -799,6 +872,23 @@ pub fn find_executable(name: &str, search_path: Option<&OsStr>) -> Option<PathBu
         .find(|candidate| is_executable(candidate))
 }
 
+/// CLI availability from the search path on the machine that will launch it.
+pub fn provider_installations(
+    search_path: Option<&OsStr>,
+) -> std::collections::BTreeMap<Provider, bool> {
+    Provider::ALL
+        .into_iter()
+        .map(|provider| {
+            (
+                provider,
+                provider
+                    .programs()
+                    .any(|program| find_executable(program, search_path).is_some()),
+            )
+        })
+        .collect()
+}
+
 fn is_executable(path: &Path) -> bool {
     use std::os::unix::fs::PermissionsExt;
     std::fs::metadata(path)
@@ -848,6 +938,68 @@ fn command_with_path(account: &Account, program: &Path, search_path: Option<&OsS
     command
 }
 
+/// Check the installed CLI before linking an existing Antigravity home.
+pub async fn require_installed_antigravity_account_home() -> Result<(), String> {
+    let search_path = search_path().await;
+    let search_path = search_path.as_deref();
+    let program = find_executable(Provider::Antigravity.executable(), search_path)
+        .ok_or_else(|| "Install the Antigravity CLI (agy) 1.5.22 or later and retry.".to_owned())?;
+    require_antigravity_account_home(&program, search_path).await
+}
+
+/// Check the CLI before using a separate account home. Old versions can use
+/// the system keyring, which cannot attest this account home.
+pub async fn require_antigravity_account_home(
+    program: &Path,
+    search_path: Option<&OsStr>,
+) -> Result<(), String> {
+    use crate::agent::antigravity::{ACCOUNT_HOME_UNSUPPORTED, supports_account_home};
+    let mut command = command_with_path(
+        &Account::system(Provider::Antigravity),
+        program,
+        search_path,
+    );
+    command
+        .arg("--version")
+        .env("AGY_CLI_DISABLE_AUTO_UPDATE", "true");
+    let result = tokio::time::timeout(Duration::from_secs(5), async {
+        let mut group = Group::spawn(command).await?;
+        let mut output = Vec::new();
+        group
+            .stdout()?
+            .take(4096)
+            .read_to_end(&mut output)
+            .await
+            .map_err(|_| ACCOUNT_HOME_UNSUPPORTED.to_owned())?;
+        group.finish().await;
+        Ok::<_, String>(output)
+    })
+    .await
+    .map_err(|_| ACCOUNT_HOME_UNSUPPORTED.to_owned())??;
+    let text = std::str::from_utf8(&result).unwrap_or_default();
+    if text.split_ascii_whitespace().any(supports_account_home) {
+        Ok(())
+    } else {
+        Err(ACCOUNT_HOME_UNSUPPORTED.into())
+    }
+}
+
+fn antigravity_command(
+    account: &Account,
+    program: &Path,
+    search_path: Option<&OsStr>,
+) -> Result<Command, String> {
+    let mut command = command_with_path(account, program, search_path);
+    if let Some(home) = account.launch_home() {
+        let home = home
+            .to_str()
+            .filter(|home| Path::new(home).is_absolute() && !home.contains('\0'))
+            .ok_or("Antigravity needs an absolute account home")?;
+        command.args([crate::agent::antigravity::HOME_OPTION, home]);
+    }
+    Ok(command)
+}
+
 /// Runs the entry point that a new launch uses, or a staged binary awaiting
 /// installation. Merely asking for the version should never trigger an update.
 #[cfg(feature = "host")]
@@ -856,11 +1008,46 @@ pub async fn provider_version(
     program: &Path,
     search_path: Option<&OsStr>,
 ) -> Result<String, String> {
+    provider_version_inner(provider, program, search_path, None).await
+}
+
+#[cfg(feature = "host")]
+pub async fn managed_provider_version(
+    install: &super::provider_install::managed::Install,
+    program: &Path,
+    search_path: Option<&OsStr>,
+) -> Result<String, String> {
+    let cache = (install.method.provider() == Provider::Omp).then(|| {
+        if let Ok(version) = install.selected_version(program) {
+            install.root.join("native-cache").join(version.to_string())
+        } else {
+            program.parent().unwrap().join("native-cache")
+        }
+    });
+    provider_version_inner(
+        install.method.provider(),
+        program,
+        search_path,
+        cache.as_deref(),
+    )
+    .await
+}
+
+#[cfg(feature = "host")]
+async fn provider_version_inner(
+    provider: Provider,
+    program: &Path,
+    search_path: Option<&OsStr>,
+    natives: Option<&Path>,
+) -> Result<String, String> {
     let mut command = command_with_path(&Account::system(provider), program, search_path);
     command.arg("--version");
+    if let Some(natives) = natives {
+        command.env("PI_NATIVES_DIR", natives);
+    }
     match provider {
         Provider::Claude => {
-            command.env("DISABLE_AUTOUPDATER", "1");
+            command.env("DISABLE_UPDATES", "1");
         }
         Provider::Muse => {
             command
@@ -900,10 +1087,40 @@ fn version_number(word: &str) -> Option<&str> {
 /// Its process group is killed and reaped before an updater can roll back.
 #[cfg(feature = "host")]
 pub async fn run_provider_command(
-    mut command: Command,
+    command: Command,
     timeout: Duration,
 ) -> Result<(std::process::ExitStatus, Vec<u8>), String> {
-    const CAPTURE_LIMIT: usize = 32 * 1024;
+    let mut captured = Vec::new();
+    let status =
+        run_provider_command_with_output(command, timeout, &mut captured, 32 * 1024, false, None)
+            .await?;
+    Ok((status, captured))
+}
+
+/// Streams a maintenance download into a private staging directory. An
+/// oversized reply stops the command before the extra bytes reach disk.
+#[cfg(feature = "host")]
+pub async fn run_provider_download(
+    command: Command,
+    timeout: Duration,
+    path: &Path,
+    max_bytes: u64,
+) -> Result<std::process::ExitStatus, String> {
+    let mut file = tokio::fs::File::create(path)
+        .await
+        .map_err(|error| error.to_string())?;
+    run_provider_command_with_output(command, timeout, &mut file, max_bytes, true, None).await
+}
+
+#[cfg(feature = "host")]
+async fn run_provider_command_with_output(
+    mut command: Command,
+    timeout: Duration,
+    output: &mut (impl tokio::io::AsyncWrite + Unpin),
+    mut remaining: u64,
+    reject_overflow: bool,
+    signing_out: Option<(Provider, uuid::Uuid)>,
+) -> Result<std::process::ExitStatus, String> {
     scrub(&mut command, SHELL_SCRUBBED_ENVIRONMENT);
     command
         .stdin(Stdio::null())
@@ -921,14 +1138,14 @@ pub async fn run_provider_command(
         });
     }
 
-    let mut group = Group::spawn(command).await?;
+    let admission = signing_out.map_or(AccountAdmission::Launch, AccountAdmission::SignOut);
+    let mut group = Group::spawn_inner(command, false, admission).await?;
     let read = tokio::time::timeout(timeout, async {
         let mut stdout = group
             .child
             .stdout
             .take()
             .ok_or("The CLI's output could not be read")?;
-        let mut captured = Vec::new();
         let mut buffer = [0; 8192];
         loop {
             let count = stdout
@@ -938,13 +1155,23 @@ pub async fn run_provider_command(
             if count == 0 {
                 break;
             }
-            let capture = count.min(CAPTURE_LIMIT - captured.len());
-            captured.extend_from_slice(&buffer[..capture]);
+            if reject_overflow && count as u64 > remaining {
+                return Err("The download exceeded its size limit".into());
+            }
+            let capture = remaining.min(count as u64) as usize;
+            if capture != 0 {
+                output
+                    .write_all(&buffer[..capture])
+                    .await
+                    .map_err(|error| error.to_string())?;
+                remaining -= capture as u64;
+            }
         }
+        output.flush().await.map_err(|error| error.to_string())?;
         while !group.leader_exited() {
             tokio::time::sleep(EXIT_POLL).await;
         }
-        Ok::<_, String>(captured)
+        Ok::<_, String>(())
     })
     .await;
     group.kill();
@@ -953,13 +1180,13 @@ pub async fn run_provider_command(
         .wait()
         .await
         .map_err(|error| error.to_string())?;
-    let captured = read.map_err(|_| {
+    read.map_err(|_| {
         format!(
             "The CLI did not finish within {} seconds",
             timeout.as_secs()
         )
     })??;
-    Ok((status, captured))
+    Ok(status)
 }
 
 /// A spawned CLI and the process group it leads, which goes with it: when
@@ -972,16 +1199,29 @@ struct Group {
     temp_dir: Option<crate::daemon::codex_temp::PrivateDir>,
 }
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum AccountAdmission {
+    Launch,
+    #[cfg(feature = "host")]
+    SignOut((Provider, uuid::Uuid)),
+    /// Only used under the enclosing Antigravity probe deadline.
+    Probe,
+}
+
 impl Group {
     /// Starts `command`. An executable that is still open for writing -
     /// just installed or updated, or inherited for an instant by a process
     /// another thread is forking - is busy rather than missing, so it is
     /// tried again a few times before the start counts as failed.
     async fn spawn(command: Command) -> Result<Self, String> {
-        Self::spawn_inner(command, false).await
+        Self::spawn_inner(command, false, AccountAdmission::Launch).await
     }
 
-    async fn spawn_inner(mut command: Command, codex_temp: bool) -> Result<Self, String> {
+    async fn spawn_inner(
+        mut command: Command,
+        codex_temp: bool,
+        admission: AccountAdmission,
+    ) -> Result<Self, String> {
         use crate::daemon::codex_temp::{PrivateDir, TEMP_ENV_KEYS};
 
         let mut delay = Duration::from_millis(10);
@@ -989,8 +1229,30 @@ impl Group {
             let (returned, spawned) = tokio::task::spawn_blocking(move || {
                 // The blocking attempt can outlive its caller. Create the
                 // directory here so the spawned group's owner always has it.
-                let _account = super::registry::authorize_command(command.as_std())
-                    .map_err(|error| error.to_string())?;
+                let authorized = match admission {
+                    AccountAdmission::Launch => {
+                        super::registry::authorize_command(command.as_std())
+                    }
+                    #[cfg(feature = "host")]
+                    AccountAdmission::SignOut(account) => {
+                        super::registry::authorize_sign_out_command(command.as_std(), account)
+                    }
+                    AccountAdmission::Probe => {
+                        super::registry::try_authorize_command(command.as_std())
+                    }
+                };
+                let _account = match authorized {
+                    Ok(lease) => lease,
+                    Err(error) => {
+                        let error = error.into_io();
+                        if admission == AccountAdmission::Probe
+                            && error.kind() == io::ErrorKind::WouldBlock
+                        {
+                            return Ok((command, None));
+                        }
+                        return Err(error.to_string());
+                    }
+                };
                 let mut temp_dir = if codex_temp {
                     let inherited = command
                         .as_std()
@@ -1020,11 +1282,15 @@ impl Group {
                         temp_dir,
                     }
                 });
-                Ok::<_, String>((command, spawned))
+                Ok::<_, String>((command, Some(spawned)))
             })
             .await
             .map_err(|error| error.to_string())??;
             command = returned;
+            let Some(spawned) = spawned else {
+                tokio::time::sleep(ANTIGRAVITY_LOCK_RETRY).await;
+                continue;
+            };
             match spawned {
                 Ok(group) => return Ok(group),
                 Err(error)
@@ -1135,7 +1401,17 @@ impl Session {
 
     async fn spawn_inner(mut command: Command, codex_temp: bool) -> Result<Self, String> {
         command.stdin(Stdio::piped());
-        let mut group = Group::spawn_inner(command, codex_temp).await?;
+        Self::from_group(Group::spawn_inner(command, codex_temp, AccountAdmission::Launch).await?)
+    }
+
+    /// Used only under the enclosing Antigravity probe deadline.
+    async fn spawn_waiting_for_account(mut command: Command) -> Result<Self, String> {
+        command.stdin(Stdio::piped());
+        let group = Group::spawn_inner(command, false, AccountAdmission::Probe).await?;
+        Self::from_group(group)
+    }
+
+    fn from_group(mut group: Group) -> Result<Self, String> {
         let stdin = group.child.stdin.take();
         let stdout = group.stdout()?;
         Ok(Self {
@@ -1222,53 +1498,59 @@ fn observed_json(bytes: &[u8], now: impl FnOnce() -> u64) -> Result<Observed<Val
     })
 }
 
-/// Signs `account` out through its own CLI - `claude auth logout`, `codex
-/// logout` - before its home is deleted, so a login kept outside the home,
-/// in a system keyring, goes with it.
-///
-/// A CLI that is missing, fails, or says there was nothing to sign out of is
-/// not an error: the home is going regardless, and only the CLI knows where
-/// else its login lived. Only a managed account is ever signed out here; the
-/// system account's login is the reader's own.
-#[cfg(test)]
-pub async fn logout(account: Account) -> Result<(), String> {
-    if account.is_system() {
-        return Err("The system account is not signed out by cagents".into());
+/// Signs out a managed home through the provider CLI, including when its login
+/// lives in the system keyring. A failed or unknown result cannot settle an archive.
+#[cfg(feature = "host")]
+pub(crate) async fn logout(account: Account) -> Result<(), String> {
+    let super::AccountHome::Managed { key, .. } = account.home else {
+        return Err("Only managed accounts can be signed out by cagents".into());
+    };
+    let search_path = search_path().await;
+    let executable = account.provider.executable();
+    let lookup_path = search_path.clone();
+    let program =
+        tokio::task::spawn_blocking(move || find_executable(executable, lookup_path.as_deref()))
+            .await
+            .map_err(|error| error.to_string())?
+            .ok_or_else(|| {
+                format!(
+                    "{} is required to sign this account out",
+                    cli_name(account.provider)
+                )
+            })?;
+    let command = logout_command(&account, &program, search_path.as_deref())?;
+    let status = run_provider_command_with_output(
+        command,
+        TIMEOUT,
+        &mut tokio::io::sink(),
+        0,
+        false,
+        Some((account.provider, key)),
+    )
+    .await?;
+    if !status.success() {
+        return Err(format!(
+            "{} could not confirm sign-out ({status})",
+            cli_name(account.provider)
+        ));
     }
+    Ok(())
+}
+
+#[cfg(feature = "host")]
+fn logout_command(
+    account: &Account,
+    program: &Path,
+    search_path: Option<&OsStr>,
+) -> Result<Command, String> {
     let arguments: &[&str] = match account.provider {
         Provider::Claude => &["auth", "logout"],
         Provider::Codex => &["logout"],
-        Provider::Omp | Provider::Antigravity | Provider::Muse => return Ok(()),
+        _ => return Err("This provider manages its own logins".into()),
     };
-    let executable = account.provider.executable();
-    let search_path = search_path().await;
-    let lookup_path = search_path.clone();
-    let Some(program) =
-        tokio::task::spawn_blocking(move || find_executable(executable, lookup_path.as_deref()))
-            .await
-            .ok()
-            .flatten()
-    else {
-        return Ok(());
-    };
-    let mut command = command_with_path(&account, &program, search_path.as_deref());
+    let mut command = command_with_path(account, program, search_path);
     command.args(arguments);
-    let mut group = Group::spawn(command).await?;
-    let finished = tokio::time::timeout(TIMEOUT, async {
-        let mut discard = Vec::new();
-        let _ = group.stdout()?.read_to_end(&mut discard).await;
-        Ok::<(), String>(())
-    })
-    .await;
-    group.finish().await;
-    match finished {
-        Ok(_) => Ok(()),
-        Err(_) => Err(format!(
-            "{} did not sign out within {} seconds",
-            cli_name(account.provider),
-            TIMEOUT.as_secs()
-        )),
-    }
+    Ok(command)
 }
 
 /// Claude Code: `claude auth status --json` for the identity, and the
@@ -1397,8 +1679,13 @@ async fn read_claude_cli(
 ) -> Result<Probed, String> {
     let mut status = command_with_path(account, program, search_path);
     status.args(["auth", "status", "--json"]);
-    let mut usage = command_with_path(account, program, search_path);
-    usage.args([
+    let usage = claude_usage_command(account, program, search_path);
+    join_claude(run_json(status), claude_usage(usage)).await
+}
+
+fn claude_usage_command(account: &Account, program: &Path, search_path: Option<&OsStr>) -> Command {
+    let mut command = command_with_path(account, program, search_path);
+    command.args([
         "-p",
         "--input-format",
         "stream-json",
@@ -1411,7 +1698,40 @@ async fn read_claude_cli(
         "",
         "--disable-slash-commands",
     ]);
-    join_claude(run_json(status), claude_usage(usage)).await
+    command
+}
+
+/// Refreshes draft model choices from the newly selected Claude executable.
+/// An account reader already in flight gets to finish publishing first.
+#[cfg(feature = "host")]
+pub async fn refresh_claude_catalog(
+    account: &Account,
+    program: &Path,
+    search_path: Option<&OsStr>,
+    cache: &Cache,
+    version: &str,
+) -> Result<(), String> {
+    let result = tokio::time::timeout(TIMEOUT, async {
+        let _lock = loop {
+            if let Some(lock) = cache
+                .try_probe_lock(&account.lock_name())
+                .map_err(|error| error.to_string())?
+            {
+                break lock;
+            }
+            tokio::time::sleep(Duration::from_millis(50)).await;
+        };
+        let mut session =
+            Session::spawn(claude_usage_command(account, program, search_path)).await?;
+        let catalog = claude_initialize(&mut session).await;
+        let (_, catalog) = after_close(catalog, session.close()).await?;
+        let catalog = catalog.ok_or("Claude Code did not list available models")?;
+        cache
+            .store_managed_claude_catalog(catalog, version)
+            .map_err(|error| error.to_string())
+    })
+    .await;
+    result.map_err(|_| "Claude Code did not list models in time".to_owned())?
 }
 
 async fn invalidate_claude_plan(account: &Account, cache: Option<&Cache>) -> Result<(), String> {
@@ -1597,13 +1917,14 @@ fn finish_claude_probe(
         snapshot,
         plan_metadata,
         catalog,
+        antigravity: None,
     })
 }
 
 /// What the usage session answered.
 struct ClaudeSession {
     /// The models `initialize` listed.
-    catalog: Option<Catalog>,
+    catalog: Option<CatalogObservation>,
     /// The `get_usage` control response's inner `response`, or the error
     /// message Claude answered either request with.
     usage: Observed<Result<Value, String>>,
@@ -1615,15 +1936,22 @@ async fn claude_usage(command: Command) -> Result<ClaudeSession, String> {
     after_close(result, session.close()).await
 }
 
-async fn claude_exchange(session: &mut Session) -> Result<ClaudeSession, String> {
+async fn claude_initialize(
+    session: &mut Session,
+) -> Result<(Observed<Result<Value, String>>, Option<CatalogObservation>), String> {
     const INITIALIZE: &str = "cagents-usage-initialize";
-    const USAGE: &str = "cagents-usage";
     session
         .send(&json!({"type": "control_request", "request_id": INITIALIZE,
             "request": {"subtype": "initialize"}}))
         .await?;
     let initialized = claude_response(session, INITIALIZE).await?;
     let catalog = claude_catalog(&initialized);
+    Ok((initialized, catalog))
+}
+
+async fn claude_exchange(session: &mut Session) -> Result<ClaudeSession, String> {
+    const USAGE: &str = "cagents-usage";
+    let (initialized, catalog) = claude_initialize(session).await?;
     if initialized.value.is_err() {
         return Ok(ClaudeSession {
             catalog,
@@ -1640,7 +1968,7 @@ async fn claude_exchange(session: &mut Session) -> Result<ClaudeSession, String>
     })
 }
 
-fn claude_catalog(initialized: &Observed<Result<Value, String>>) -> Option<Catalog> {
+fn claude_catalog(initialized: &Observed<Result<Value, String>>) -> Option<CatalogObservation> {
     initialized.value.as_ref().ok().and_then(|value| {
         let entries = value["models"].as_array();
         let mut listed = models(entries, Model::from_claude);
@@ -1734,7 +2062,7 @@ async fn probe_codex_with_path(
 fn codex_catalog(
     answer: &Observed<RpcResult>,
     config: Option<&Observed<RpcResult>>,
-) -> Option<Catalog> {
+) -> Option<CatalogObservation> {
     let result = answer.value.as_ref().ok()?;
     let entries = result["data"].as_array();
     let mut catalog =
@@ -1749,6 +2077,7 @@ fn codex_catalog(
         }
         if let Some(effort) = entry["defaultReasoningEffort"].as_str() {
             catalog
+                .catalog
                 .reasoning_defaults
                 .insert(id.to_owned(), effort.to_owned());
         }
@@ -1757,12 +2086,13 @@ fn codex_catalog(
         return Some(catalog);
     };
     let configured = |key: &str| config[key].as_str();
-    catalog.default_model = configured("model").or(flagged).map(str::to_owned);
+    catalog.catalog.default_model = configured("model").or(flagged).map(str::to_owned);
     // A configured effort applies to every model that offers it.
     if let Some(effort) = configured("model_reasoning_effort") {
-        for model in &catalog.models {
+        for model in &catalog.catalog.models {
             if model.reasoning.iter().any(|level| level == effort) {
                 catalog
+                    .catalog
                     .reasoning_defaults
                     .insert(model.id.clone(), effort.to_owned());
             }
@@ -1800,7 +2130,7 @@ fn finish_codex_probe(result: Result<CodexSession, String>) -> Result<Probed, St
         Err(_) => None,
     };
     let observed_at = limits_read.observed_at;
-    let snapshot = match limits_read.value {
+    let mut snapshot = match limits_read.value {
         Ok(result) => super::codex::probe_rate_limits(&result, observed_at)?,
         Err(error) => match super::codex::error_status(&error) {
             Some(UsageStatus::NeedsLogin) => UsageSnapshot::state(
@@ -1816,11 +2146,30 @@ fn finish_codex_probe(result: Result<CodexSession, String>) -> Result<Probed, St
             None => return Err("Codex could not read usage just now".into()),
         },
     };
+    if matches!(
+        snapshot.status,
+        UsageStatus::Ok | UsageStatus::Warning | UsageStatus::Limited
+    ) && let Some(plan) = identity
+        .as_ref()
+        .and_then(|identity| identity.plan.as_ref())
+    {
+        match snapshot.plan.as_ref() {
+            None => {
+                snapshot.plan = Some(plan.clone());
+                snapshot.codex_plan_observed_at = Some(account_read.observed_at);
+            }
+            Some(usage_plan) if usage_plan == plan => {
+                snapshot.codex_plan_observed_at = Some(observed_at.max(account_read.observed_at));
+            }
+            Some(_) => {}
+        }
+    }
     Ok(Probed {
         identity,
         snapshot,
         plan_metadata: Default::default(),
         catalog,
+        antigravity: None,
     })
 }
 
@@ -2626,6 +2975,7 @@ mod tests {
                 assert_eq!(snapshot.observed_at, if signed_in { 10 } else { 15 });
                 if signed_in {
                     assert_eq!(identity.unwrap().plan.as_deref(), Some("prolite"));
+                    assert_eq!(snapshot.codex_plan_observed_at, Some(15));
                     assert_eq!(snapshot.ordinary_usage_allowed, Some(true));
                     assert!(!snapshot.windows.is_empty());
                 } else {
@@ -2669,6 +3019,29 @@ mod tests {
                     Some("Codex could not read usage just now")
                 );
             }
+        }
+    }
+
+    #[test]
+    fn codex_probe_stamps_the_response_that_actually_named_the_plan() {
+        for (usage_plan, plan_at, plan) in [(None, 10, "plus"), (Some("team"), 20, "team")] {
+            let mut answers = CodexAnswers::default();
+            answers.take(
+                json!({"id": 2, "result": {"account": {
+                    "type": "chatgpt", "email": "user@example.com", "planType": "plus",
+                }}}),
+                || 10,
+            );
+            answers.take(
+                json!({"id": 3, "result": {
+                    "ordinaryUsageAllowed": true, "rateLimits": {"planType": usage_plan},
+                }}),
+                || 20,
+            );
+            let snapshot = finish_codex_probe(Ok(answers.finish())).unwrap().snapshot;
+            assert_eq!(snapshot.observed_at, 20);
+            assert_eq!(snapshot.plan.as_deref(), Some(plan));
+            assert_eq!(snapshot.codex_plan_observed_at, Some(plan_at));
         }
     }
 
@@ -2983,7 +3356,7 @@ sleep 30
             catalog,
             ..
         } = probe_claude(&account, &script).await.unwrap();
-        let models = catalog.unwrap().models;
+        let models = catalog.unwrap().catalog.models;
         assert_eq!(identity.unwrap().email.as_deref(), Some("user@example.com"));
         assert_eq!(models.len(), 1, "initialize listed one model");
         assert_eq!(snapshot.windows.len(), 1);
@@ -3048,7 +3421,7 @@ cat >/dev/null
         } = probe_codex(&Account::system(Provider::Codex), &script)
             .await
             .unwrap();
-        let models = catalog.unwrap().models;
+        let models = catalog.unwrap().catalog.models;
         assert_eq!(identity.unwrap().plan.as_deref(), Some("plus"));
         assert_eq!(models.len(), 1, "a signed-out Codex still lists its models");
         assert_eq!(snapshot.status, UsageStatus::NeedsLogin);
@@ -3127,31 +3500,22 @@ exec /bin/cat >/dev/null
 
     /// Signing a managed account out runs its CLI's own logout in its home,
     /// and never touches the system account.
+    #[cfg(feature = "host")]
     #[tokio::test]
-    async fn logout_runs_the_cli_in_the_managed_home_only() {
+    async fn logout_selects_the_managed_home_and_refuses_the_system_account() {
         let directory = tempfile::tempdir().unwrap();
-        let bin = directory.path().join("bin");
-        std::fs::create_dir_all(&bin).unwrap();
-        let record = directory.path().join("record");
-        let script = bin.join("codex");
-        std::fs::write(
-            &script,
-            format!(
-                "#!/bin/sh\necho \"$CODEX_HOME $*\" > '{}'\n",
-                record.display()
-            ),
-        )
-        .unwrap();
-        make_executable(&script);
         let home = directory.path().join("home");
         let account = Account::managed(Provider::Codex, uuid::Uuid::new_v4(), home.clone());
-        let mut command = command(&account, &script);
-        command.arg("logout");
-        let mut group = Group::spawn(command).await.unwrap();
-        group.finish().await;
+        let program = directory.path().join("codex");
+        let command = logout_command(&account, &program, None).unwrap();
+        let command = command.as_std();
+        assert_eq!(command.get_program(), program.as_os_str());
+        assert!(command.get_args().eq(["logout"]));
         assert_eq!(
-            std::fs::read_to_string(&record).unwrap().trim(),
-            format!("{} logout", home.display())
+            command
+                .get_envs()
+                .find_map(|(name, value)| (name == "CODEX_HOME").then_some(value)),
+            Some(Some(home.as_os_str()))
         );
         assert!(logout(Account::system(Provider::Codex)).await.is_err());
     }
@@ -3417,24 +3781,101 @@ PATH=/fixture/bin eval "$3"
             prepare(&agy, Some(&cache), Reuse::Never, now, path),
             Prepared::Probe { .. }
         ));
-        // Once such a check has answered, its answer stands rather than the
-        // missing home: a later scheduled read asks the agent again.
-        let mut snapshot = UsageSnapshot::state(UsageStatus::Ok, "probed", observed_at);
+        // A cached sign-in stands when the home is absent. Once the usage
+        // schedule is due, even an old input fingerprint cannot skip the probe.
+        let mut snapshot = UsageSnapshot::state(
+            UsageStatus::Ok,
+            "Antigravity does not report usage limits",
+            observed_at,
+        );
         snapshot.source = UsageSource::Probe;
+        let key = agy.cache_key().unwrap();
         cache
-            .store(
-                &agy.cache_key().unwrap(),
+            .store_observed(
+                &key,
                 Entry {
                     identity: None,
-                    snapshot,
+                    snapshot: snapshot.clone(),
                     inventory_observed_at: Some(observed_at),
+                },
+                Some("old probe inputs".into()),
+            )
+            .unwrap();
+        assert!(matches!(
+            prepare(&agy, Some(&cache), Reuse::Reading, now, path),
+            Prepared::Probe {
+                fingerprint: None,
+                ..
+            }
+        ));
+        // A recent check is shared with other windows on the ordinary schedule.
+        snapshot.observed_at = now - 1;
+        cache
+            .store(
+                &key,
+                Entry {
+                    identity: None,
+                    inventory_observed_at: Some(snapshot.observed_at),
+                    snapshot,
                 },
             )
             .unwrap();
         assert!(matches!(
             prepare(&agy, Some(&cache), Reuse::Reading, now, path),
-            Prepared::Probe { .. }
+            Prepared::Done(Outcome::Answered { snapshot, .. })
+                if snapshot.source == UsageSource::Cache
         ));
+    }
+
+    #[test]
+    fn a_failed_quota_read_keeps_earlier_figures_and_publishes_the_new_plan_and_catalog() {
+        let directory = tempfile::tempdir().unwrap();
+        let cache = Cache::at(directory.path().join("cache"));
+        let key = "agy:fixture";
+        let now = now_ms();
+        let mut snapshot = UsageSnapshot::state(UsageStatus::Ok, "", now);
+        assert!(!cache.retain_antigravity_quota(key, now, None, None));
+        snapshot.windows.push(crate::account::UsageWindow {
+            key: "agy:Gemini Models:gemini-5h".into(),
+            kind: crate::account::WindowKind::Scoped,
+            label: "Gemini Models · 5-hour".into(),
+            used: 0.3,
+            resets_at: None,
+            span_secs: Some(18_000),
+            binding: false,
+        });
+        let mut entry = Entry {
+            identity: Some(Identity::default()),
+            snapshot,
+            inventory_observed_at: Some(now),
+        };
+        cache
+            .store_observed(key, entry.clone(), Some("fixture".into()))
+            .unwrap();
+        let catalog = Catalog {
+            models: vec![Model {
+                id: "gemini-fixture".into(),
+                label: "Test model".into(),
+                reasoning: Vec::new(),
+            }],
+            observed_at: now,
+            default_model: None,
+            reasoning_defaults: Default::default(),
+        };
+        assert!(cache.retain_antigravity_quota(
+            key,
+            now + 1,
+            Some("Fixture Plan".into()),
+            Some(catalog.clone().into())
+        ));
+        entry.snapshot.plan_display_name = Some("Fixture Plan".into());
+        entry.identity.as_mut().unwrap().plan = Some("Fixture Plan".into());
+        assert_eq!(cache.load(now).get(key), Some(&entry));
+        assert_eq!(cache.unchanged(key, "fixture", now + 1, 2), Some(entry));
+        assert_eq!(
+            cache.catalogs(now).get(&Provider::Antigravity),
+            Some(&catalog)
+        );
     }
 
     /// The system Claude login's two records, as the probe reads them: the

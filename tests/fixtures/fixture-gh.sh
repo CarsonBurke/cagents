@@ -13,20 +13,35 @@
 #       headRepository. Each repository lists
 #       those whose url is under https://github.com/OWNER/NAME/pull/, in file
 #       order. An optional fixtureReviewRequests counts the times the viewer
-#       was asked to review it.
+#       was asked to review it. A fixtureReviewFiles array enables that PR's
+#       review context, file and discussion reads. fixtureReviewThreads
+#       supplies the review threads, when present.
+#   home/.config/fixture-forge-canonical-repository  The canonical OWNER/NAME
+#       to return for case-insensitive matches in repo view.
 #   home/.config/fixture-forge-delay  Seconds every answer waits first.
 #   home/.config/fixture-forge-graphql-reset  A Unix timestamp. GraphQL
 #       fails with exhausted primary quota until then; REST still answers.
+#   home/.config/fixture-forge-listing-error  What gh says on stderr as the
+#       Work board's authored listing fails; every other read still answers.
+#   home/.config/fixture-forge-daemon-error  What gh says on stderr as every
+#       read by the daemon fails; the windows' reads still answer.
+#   home/.config/fixture-forge-discussion-error  What gh says on stderr
+#       when loading discussion, while the review context and files still load.
 #   avatars/OWNER.image  Copied into the app's avatar cache, with a fresh
 #       modification time, whenever the app resolves a repository. Any PNG,
 #       JPEG, GIF or WebP up to 1 MiB and 1024x1024 pixels.
 set -eu
+. "$(dirname -- "$(readlink -f -- "$0")")/lib/fixture-home.sh"
+require_fixture_home HOME
 
 # Installed as $FIXTURE/bin/gh. Its own location is the root: gh runs from
 # the app and from the daemon, and neither promises to pass the fixture's
 # CAGENTS_EVIDENCE_FIXTURE on to what it starts.
 fixture=$(CDPATH='' cd -- "$(dirname -- "$0")/.." && pwd)
 config=$fixture/home/.config
+require_fixture_home XDG_CONFIG_HOME "$config"
+require_fixture_home HOME "$fixture/home"
+require_fixture_home XDG_CACHE_HOME "${XDG_CACHE_HOME:-$HOME/.cache}"
 if [ ! -e "$config/fixture-forge" ]; then
     printf '%s\n' 'gh: the fixture has no forge access' >&2
     exit 1
@@ -43,6 +58,15 @@ if [ -e "$delay_file" ]; then
         exit 1
     fi
     sleep "$delay"
+fi
+
+daemon_error=$config/fixture-forge-daemon-error
+reader=$(readlink -- "/proc/$PPID/exe" 2>/dev/null || :)
+# A rebuilt executable's running process reads as deleted.
+reader=${reader% (deleted)}
+if [ -f "$daemon_error" ] && [ "${reader##*/}" = cagentsd ]; then
+    cat -- "$daemon_error" >&2
+    exit 1
 fi
 
 login=fixture
@@ -134,6 +158,14 @@ github_slug() {
 }
 
 repository_json() {
+    canonical_file=$config/fixture-forge-canonical-repository
+    if [ -f "$canonical_file" ]; then
+        canonical=$(cat -- "$canonical_file")
+        if [ -n "$canonical" ] && [ "$(github_slug "https://github.com/$canonical")" = "$canonical" ] &&
+            [ "$(printf '%s' "$canonical" | tr '[:upper:]' '[:lower:]')" = "$(printf '%s' "$1" | tr '[:upper:]' '[:lower:]')" ]; then
+            set -- "$canonical"
+        fi
+    fi
     printf '{"nameWithOwner":"%s","url":"https://github.com/%s"}\n' "$1" "$1"
 }
 
@@ -194,7 +226,8 @@ repo_view() {
         sed -n 's/^remote\.\(.*\)\.gh-resolved base$/\1/p' || :)
     for name in $resolved upstream github origin $(printf '%s\n' "$remotes" | grep -vx -e upstream -e github -e origin || :); do
         printf '%s\n' "$remotes" | grep -qxF -- "$name" || continue
-        slug=$(github_slug "$(git remote get-url -- "$name")")
+        # Read the configured URL before any offline file transport rewrite.
+        slug=$(github_slug "$(git config --get-all "remote.$name.url" | sed -n '1p')")
         if [ -n "$slug" ]; then
             repository_json "$slug"
             return
@@ -359,9 +392,54 @@ pr() {
     esac
 }
 
+review_read() {
+    review_section=$1
+    case $review_section in
+        reviewThreads | comments | reviews)
+            if [ -f "$config/fixture-forge-discussion-error" ]; then
+                cat -- "$config/fixture-forge-discussion-error" >&2
+                exit 1
+            fi
+            ;;
+    esac
+    check_seed
+    found=$(seeded "$owner/$name" | jq -c --argjson number "${number:-0}" '
+        first(.[] | select(.number == $number and (.fixtureReviewFiles | type) == "array")) // empty')
+    if [ -z "$found" ]; then
+        review_not_found
+    fi
+    ! "$include" || headers '200 OK' graphql
+    printf '%s\n' "$found" | jq -c --arg login "$login" --arg section "$review_section" --argjson offset "${cursor:-0}" '
+        def connection($nodes; $next):
+            {nodes: $nodes, pageInfo: {hasNextPage: ($next != null), endCursor: $next}};
+        def files: .fixtureReviewFiles
+            | connection(.[$offset:$offset + 100];
+                if length > $offset + 100 then ($offset + 100 | tostring) else null end);
+        (if $section == "context" then
+            del(.fixtureReviewFiles, .fixtureReviewThreads) + {viewerDidAuthor: (.author.login == $login),
+                reviews: connection([]; null), files: files}
+         elif $section == "files" then
+            {files: files}
+         elif $section == "reviewThreads" then
+            {reviewThreads: connection(.fixtureReviewThreads // []; null)}
+         else
+            {($section): connection([]; null)}
+         end) as $pr
+        | {data: {viewer: {login: $login}, repository: {pullRequest: $pr}}}'
+}
+
+review_not_found() {
+    # GitHub answers 200 with an error; gh prints it and fails.
+    message="Could not resolve to a PullRequest with the number of ${number:-0}."
+    ! "$include" || headers '200 OK' graphql
+    printf '{"data":{"repository":{"pullRequest":null}},"errors":[{"type":"NOT_FOUND","path":["repository","pullRequest"],"locations":[{"line":1,"column":1}],"message":"%s"}]}\n' "$message"
+    printf 'gh: %s\n' "$message" >&2
+    exit 1
+}
+
 api() {
     include=false method= endpoint= query= number= cursor= fields=false owner= name= limit=50
-    search_open= search_all= open_limit=50 all_limit=100 if_none_match=
+    search_open= search_all= open_cursor= open_limit=50 all_limit=100 if_none_match=
     while [ "$#" -gt 0 ]; do
         case $1 in
             -i | --include) include=true ;;
@@ -387,6 +465,7 @@ api() {
                     open=*) search_open=${1#open=} ;;
                     all=*) search_all=${1#all=} ;;
                     openLimit=*) open_limit=${1#openLimit=} ;;
+                    openCursor=*) open_cursor=${1#openCursor=} ;;
                     allLimit=*) all_limit=${1#allLimit=} ;;
                 esac
                 fields=true
@@ -400,25 +479,44 @@ api() {
     if [ -z "$method" ]; then
         if "$fields"; then method=POST; else method=GET; fi
     fi
-    if [ "$endpoint" = graphql ] && [ -n "$search_all" ]; then
+    if [ "$endpoint" = graphql ] && [ -n "$search_open" ]; then
         # The Work board's authored listing: both searches name the
-        # repository as repo:OWNER/NAME and the viewer as @me.
-        slug=$(printf '%s\n' "$search_all" | sed -nE 's#.*repo:([^ ]+).*#\1#p')
-        trace "api graphql CagentsAuthoredPullRequests repository=$slug"
+        # repository as repo:OWNER/NAME and the viewer as @me. Its first
+        # request holds both searches; the open search's further pages come
+        # alone, from the offset its cursor names.
+        slug=$(printf '%s\n' "$search_open" | sed -nE 's#.*repo:([^ ]+).*#\1#p')
+        first=false
+        [ -z "$search_all" ] || first=true
+        if "$first"; then
+            trace "api graphql CagentsAuthoredPullRequests repository=$slug"
+        else
+            trace "api graphql CagentsAuthoredOpenPullRequests repository=$slug cursor=$open_cursor"
+        fi
+        if [ -f "$config/fixture-forge-listing-error" ]; then
+            cat -- "$config/fixture-forge-listing-error" >&2
+            exit 1
+        fi
         require_graphql_quota "$include"
         check_seed
         ! "$include" || headers '200 OK' graphql
-        seeded "$slug" | jq -c --arg login "$login" --argjson open "$open_limit" --argjson all "$all_limit" "$checks_jq"'
+        seeded "$slug" | jq -c --arg login "$login" --argjson open "$open_limit" \
+            --argjson all "${all_limit:-0}" --argjson from "${open_cursor:-0}" \
+            --argjson first "$first" "$checks_jq"'
             map(select(.author.login == $login)) | sort_by(.updatedAt) | reverse
             | def identity: {number, title, state, isDraft, headRefName, headRefOid,
                 headRepository, headRepositoryOwner, baseRefName, updatedAt, mergedAt, closedAt, url};
-            {data: {viewer: {login: $login},
-                open: {nodes: (map(select(.state == "OPEN")) | .[:$open] | map(identity + {
+            (map(select(.state == "OPEN"))) as $opened
+            | {open: {
+                pageInfo: {hasNextPage: (($opened | length) > $from + $open),
+                    endCursor: (($from + $open) | tostring)},
+                nodes: ($opened | .[$from:$from + $open] | map(identity + {
                     reviewDecision, additions, deletions,
                     commits: {nodes: [{commit: {statusCheckRollup:
                         (if (.statusCheckRollup // [] | length) == 0 then null
-                         else .statusCheckRollup | {state: aggregate, contexts: contexts(0)} end)}}]}}))},
-                all: {nodes: (.[:$all] | map(identity))}}}'
+                         else .statusCheckRollup | {state: aggregate, contexts: contexts(0)} end)}}]}}))}} as $page
+            | if $first then
+                {data: ({viewer: {login: $login}, all: {nodes: (.[:$all] | map(identity))}} + $page)}
+              else {data: ({viewer: {login: $login}} + $page)} end'
         return
     fi
     if [ "$endpoint" = graphql ]; then
@@ -515,14 +613,12 @@ api() {
                         statusCheckRollup: {contexts: (.statusCheckRollup // [] | contexts($from)
                             | del(.totalCount))}}}]}}}}}'
                 ;;
-            *'pullRequest(number:'*)
-                # GitHub answers 200 with an error; gh prints it and fails.
-                message="Could not resolve to a PullRequest with the number of ${number:-0}."
-                ! "$include" || headers '200 OK' graphql
-                printf '{"data":{"repository":{"pullRequest":null}},"errors":[{"type":"NOT_FOUND","path":["repository","pullRequest"],"locations":[{"line":1,"column":1}],"message":"%s"}]}\n' "$message"
-                printf 'gh: %s\n' "$message" >&2
-                exit 1
-                ;;
+            'query('*'pullRequest(number:$number){'*'reviews(first:10,'*) review_read context ;;
+            'query('*'pullRequest(number:$number){files(first:100,'*) review_read files ;;
+            'query('*'pullRequest(number:$number){reviewThreads(first:50,'*) review_read reviewThreads ;;
+            'query('*'pullRequest(number:$number){comments(first:50,'*) review_read comments ;;
+            'query('*'pullRequest(number:$number){reviews(first:50,'*) review_read reviews ;;
+            *'pullRequest(number:'*) review_not_found ;;
             *) unsupported api graphql ;;
         esac
         return

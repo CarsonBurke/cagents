@@ -8,11 +8,15 @@ use std::{
     time::{Duration, Instant},
 };
 
+use rustix::fs as rfs;
 use uuid::Uuid;
 
 use super::{
     notification_event, notifications,
-    precheck::worker::{LaunchError, Request, Status, Worker},
+    precheck::worker::{
+        LaunchError, Request, Status, Worker, is_retirement_staging_name, open_precheck_census,
+        reclaim_retirement_staging,
+    },
     schedule::Compiled,
     service,
 };
@@ -72,8 +76,8 @@ struct Inner {
     // published. Only this daemon's exact in-flight launches defer recovery.
     launching: Mutex<BTreeSet<Uuid>>,
     // One lazy startup census catches receipts left after a committed result
-    // followed by daemon loss. Each wake visits at most 32 owned directories.
-    cleanup: Mutex<Option<std::fs::ReadDir>>,
+    // followed by daemon loss. Each wake visits at most 32 entries.
+    cleanup: Mutex<Option<rfs::Dir>>,
     // Only transactionally pending source edges are transferred. Original
     // journal receipts stay owned until exact source acknowledgement succeeds.
     attention: Mutex<AttentionTransfer>,
@@ -164,7 +168,7 @@ fn warn_history_maintenance(error: &str) {
 
 impl Broker {
     pub(super) fn start(host: &SharedHost, root: PathBuf) -> Result<Self, String> {
-        let cleanup = std::fs::read_dir(&root).map_err(|error| error.to_string())?;
+        let cleanup = open_precheck_census(&root).map_err(|error| error.to_string())?;
         let registry = agent_execution::registry(host)?;
         // Registry admission already succeeded. Optional history housekeeping
         // must not prevent durable delivery or normal coordinator startup.
@@ -258,7 +262,7 @@ impl Handle {
         revision: u64,
         request: Uuid,
         confirmed: bool,
-    ) -> Result<Firing, String> {
+    ) -> Result<Firing, service::Error> {
         if !confirmed {
             return Err(
                 "Confirm this automation's target, account and permissions before running it"
@@ -275,6 +279,11 @@ impl Handle {
             return Ok(previous);
         }
         let host = self.0.host.upgrade().ok_or("The daemon is stopping")?;
+        // A run started now would be a new turn a confirmed update has to
+        // wait for or interrupt, as a person's new agent launch would.
+        if agent_execution::mailbox::defers_for_update(&host) {
+            return Err(service::Error::UpdateInProgress);
+        }
         let (automation, identity) = self
             .0
             .registry
@@ -304,6 +313,7 @@ impl Handle {
             .lock()
             .unwrap_or_else(|p| p.into_inner())
             .automation_firing(firing.id)
+            .map_err(Into::into)
     }
 
     fn claim_manual(
@@ -595,7 +605,15 @@ impl Handle {
         let Some(_control) = control.try_shared() else {
             return Ok(Some(Duration::from_millis(250)));
         };
-        if crate::host::client::ensure_control_open(host).is_err() {
+        // A confirmed update's drain lets firings already claimed finish,
+        // since the update waits for their prechecks and runs, but claims
+        // no new one (below). Only its launch fence stops them all.
+        if crate::host::client::ensure_control_open(host).is_err()
+            || agent_execution::mailbox::refuses_for_update(host)
+        {
+            // The updater takes the launch fence before draining control
+            // admission. Leave scheduled claims, slot retries and precheck
+            // receipts pending until it releases that fence.
             return Ok(Some(Duration::from_millis(250)));
         }
         let now = service::now()?;
@@ -650,7 +668,7 @@ impl Handle {
             let Some(revision) = revision else {
                 continue;
             };
-            self.retire_precheck(id, revision)?;
+            self.maintain_precheck_retirement(id, revision);
         }
         checking |= self.sweep_prechecks()?;
         for firing in active {
@@ -670,6 +688,12 @@ impl Handle {
             ) {
                 checking |= self.observe_precheck(host, &firing, now)?;
             }
+        }
+        // A firing waiting for an agent slot, or one newly due, would start
+        // a new turn. While a confirmed update drains, both stay pending,
+        // durably, for whichever daemon serves next; recheck until it ends.
+        if agent_execution::mailbox::defers_for_update(host) {
+            return Ok(Some(Duration::from_millis(250)));
         }
         // Before this wake's claims, so a freed slot goes to the firing that
         // has waited for it rather than to a later occurrence.
@@ -1051,6 +1075,14 @@ impl Handle {
         Ok(false)
     }
 
+    fn maintain_precheck_retirement(&self, id: Uuid, revision: u64) {
+        if let Err(error) = self.retire_precheck(id, revision) {
+            // Keep custody when verification is unavailable. Other firings
+            // can proceed without relying on this receipt or issuing an ACK.
+            tracing::warn!(%id, %error, "precheck retirement could not be verified");
+        }
+    }
+
     fn retire_precheck(&self, id: Uuid, revision: u64) -> Result<(), String> {
         // Neither an absent active-census entry nor a missing proof directory
         // authorizes retirement. Distinguish the exact durable model states.
@@ -1075,7 +1107,7 @@ impl Handle {
                 .map_err(|error| error.to_string())?
                 .is_none()
         {
-            // A census can contain both names, or a cached DirEntry already
+            // A census can contain both names, or a cached directory entry already
             // removed by the first pass. Absence skips work; it proves no ACK.
             return Ok(());
         }
@@ -1110,11 +1142,18 @@ impl Handle {
         // survives both directory deletion and ACK-triggered compaction.
         drop(workers);
         if state.needs_ack() {
-            self.0
+            let acknowledged = self
+                .0
                 .registry
                 .lock()
                 .unwrap_or_else(|p| p.into_inner())
-                .confirm_retired_automation_precheck(id, revision, service::now()?)?;
+                .confirm_retired_automation_precheck(id, revision, service::now()?);
+            if let Err(error) = acknowledged {
+                // The mapped worker still owns this receipt. Retry its ACK
+                // on the normal retirement cadence while scheduling other work.
+                tracing::warn!(%id, %error, "precheck retirement could not be acknowledged");
+                return Ok(());
+            }
         }
         let mut workers = self.0.workers.lock().unwrap_or_else(|p| p.into_inner());
         let worker = workers
@@ -1123,20 +1162,33 @@ impl Handle {
         if worker.revision() != revision {
             return Err("Precheck retirement does not match its mapped worker".into());
         }
-        worker
-            .forget_retirement()
-            .map_err(|error| error.to_string())?;
+        if let Err(error) = worker.forget_retirement() {
+            // Only receipt reclamation remains. Keep the mapped worker so
+            // another tick can retry, including an unlink whose fsync failed.
+            tracing::warn!(%id, %error, "retired precheck receipt could not be reclaimed");
+            return Ok(());
+        }
         workers.remove(&id);
         Ok(())
     }
 
     fn sweep_prechecks(&self) -> Result<bool, String> {
-        let (entries, more) = {
+        let (directory, entries, more) = {
             let mut scan = self.0.cleanup.lock().unwrap_or_else(|p| p.into_inner());
             let Some(iterator) = scan.as_mut() else {
                 return Ok(false);
             };
+            let directory = iterator
+                .fd()
+                .and_then(|fd| rustix::io::fcntl_dupfd_cloexec(fd, 0))
+                .map_err(|error| error.to_string())?;
             let entries = iterator
+                .by_ref()
+                .filter(|result| {
+                    !result
+                        .as_ref()
+                        .is_ok_and(|entry| matches!(entry.file_name().to_bytes(), b"." | b".."))
+                })
                 .take(32)
                 .collect::<Result<Vec<_>, _>>()
                 .map_err(|error| error.to_string())?;
@@ -1144,11 +1196,22 @@ impl Handle {
             if !more {
                 *scan = None;
             }
-            (entries, more)
+            (directory, entries, more)
         };
         for entry in entries {
-            let name = entry.file_name();
-            let Some(name) = name.to_str() else { continue };
+            let Ok(name) = entry.file_name().to_str() else {
+                continue;
+            };
+            if is_retirement_staging_name(name) {
+                let _workers = self.0.workers.lock().unwrap_or_else(|p| p.into_inner());
+                if let Err(error) =
+                    reclaim_retirement_staging(&directory, entry.file_name(), entry.ino())
+                    && error.kind() != std::io::ErrorKind::NotFound
+                {
+                    tracing::warn!(%name, %error, "precheck retirement staging file could not be reclaimed");
+                }
+                continue;
+            }
             let (id, revision) = if let Some(id) = name
                 .strip_suffix(".retired")
                 .and_then(|name| Uuid::parse_str(name).ok())
@@ -1162,10 +1225,24 @@ impl Handle {
                     }
                 };
                 (id, revision)
-            } else if entry.file_type().is_ok_and(|kind| kind.is_dir()) {
+            } else {
                 let Some(id) = Uuid::parse_str(name).ok() else {
                     continue;
                 };
+                let kind = match entry.file_type() {
+                    rfs::FileType::Unknown => rfs::statat(
+                        &directory,
+                        entry.file_name(),
+                        rfs::AtFlags::SYMLINK_NOFOLLOW,
+                    )
+                    .map_or(rfs::FileType::Unknown, |stat| {
+                        rfs::FileType::from_raw_mode(stat.st_mode)
+                    }),
+                    kind => kind,
+                };
+                if kind != rfs::FileType::Directory {
+                    continue;
+                }
                 let Some(revision) = self
                     .0
                     .registry
@@ -1176,10 +1253,8 @@ impl Handle {
                     continue;
                 };
                 (id, revision)
-            } else {
-                continue;
             };
-            self.retire_precheck(id, revision)?;
+            self.maintain_precheck_retirement(id, revision);
         }
         Ok(more)
     }
@@ -1439,6 +1514,69 @@ mod tests {
     }
 
     #[test]
+    fn staging_census_waits_for_publication_to_release_workers() {
+        use std::os::unix::fs::OpenOptionsExt;
+
+        let (_directory, _host, handle, _) = manual_precheck_fixture();
+        let root = &handle.0.root;
+        crate::secure_file::prepare_private_directory(root).unwrap();
+        let firing = Uuid::new_v4();
+        let stage = root.join(format!(".{firing}.retired-{}", Uuid::new_v4()));
+        let receipt = root.join(format!("{firing}.retired"));
+        let publisher = handle.0.workers.lock().unwrap();
+        std::fs::OpenOptions::new()
+            .create_new(true)
+            .write(true)
+            .mode(0o600)
+            .open(&stage)
+            .unwrap();
+        *handle.0.cleanup.lock().unwrap() = Some(open_precheck_census(root).unwrap());
+
+        std::thread::scope(|scope| {
+            let (finished, done) = std::sync::mpsc::channel();
+            let handle = &handle;
+            let sweep = scope.spawn(move || {
+                assert!(!handle.sweep_prechecks().unwrap());
+                finished.send(()).unwrap();
+            });
+            let deadline = Instant::now() + Duration::from_secs(5);
+            while handle.0.cleanup.lock().unwrap().is_some() && Instant::now() < deadline {
+                std::thread::sleep(Duration::from_millis(10));
+            }
+            let enumerated = handle.0.cleanup.lock().unwrap().is_none();
+            let waited = done.recv_timeout(Duration::from_millis(100))
+                == Err(std::sync::mpsc::RecvTimeoutError::Timeout);
+            let published = std::fs::rename(&stage, &receipt);
+            drop(publisher);
+            sweep.join().unwrap();
+            assert!(enumerated, "the census never reached the staging entry");
+            assert!(
+                waited,
+                "the census completed while the publisher held the lock"
+            );
+            published.unwrap();
+        });
+        assert!(receipt.is_file());
+    }
+
+    fn overdue_daily_schedule(
+        definition: &mut crate::automations::Definition,
+        now: u64,
+    ) -> crate::automations::Occurrence {
+        let minute = (now / 60_000 + 12 * 60) % (24 * 60);
+        definition.schedule.pattern = crate::automations::SchedulePattern::Daily {
+            hour: (minute / 60).try_into().unwrap(),
+            minute: (minute % 60).try_into().unwrap(),
+        };
+        let previous = Compiled::new(&definition.schedule)
+            .unwrap()
+            .next_after(now - 24 * 60 * 60 * 1000)
+            .unwrap();
+        assert!(previous.due_ms < now);
+        previous
+    }
+
+    #[test]
     fn manual_precheck_claim_defers_only_its_own_recovery_until_worker_publication() {
         use std::os::{fd::AsRawFd, unix::fs::OpenOptionsExt};
 
@@ -1633,6 +1771,190 @@ mod tests {
         let automation = registry.automation(automation.id).unwrap();
         assert!(!automation.enabled);
         assert!(automation.next.is_none());
+    }
+
+    #[test]
+    fn an_unremovable_retired_precheck_receipt_does_not_block_due_work() {
+        retired_precheck_receipt_does_not_block_due_work(true);
+    }
+
+    #[test]
+    fn an_unverifiable_retired_precheck_receipt_does_not_block_due_work() {
+        retired_precheck_receipt_does_not_block_due_work(false);
+    }
+
+    fn retired_precheck_receipt_does_not_block_due_work(block_unlink: bool) {
+        use std::os::unix::fs::{DirBuilderExt, PermissionsExt};
+
+        let (_directory, host, handle, automation) = manual_precheck_fixture();
+        let now = service::now().unwrap();
+        let mut definition = automation.definition;
+        let previous = overdue_daily_schedule(&mut definition, now);
+        {
+            let mut registry = handle.0.registry.lock().unwrap();
+            let (_, identity) = registry.automation_for_start(automation.id).unwrap();
+            let automation = registry
+                .edit_automation(
+                    automation.id,
+                    automation.revision,
+                    definition,
+                    now,
+                    identity,
+                )
+                .unwrap();
+            registry
+                .set_automation_enabled(
+                    automation.id,
+                    automation.revision,
+                    Some(previous.clone()),
+                    true,
+                    now,
+                )
+                .unwrap();
+        }
+
+        // The firing row has already been pruned after its durable cleanup
+        // ACK. Its exact on-disk retirement receipt is all that remains.
+        let root = &handle.0.root;
+        std::fs::DirBuilder::new().mode(0o700).create(root).unwrap();
+        let firing = Uuid::new_v4();
+        let receipt = root.join(format!("{firing}.retired"));
+        let bytes = serde_json::to_vec(&serde_json::json!({
+            "version": 1, "firing": firing, "revision": 1, "device": 2, "inode": 3
+        }))
+        .unwrap();
+        std::fs::write(&receipt, &bytes).unwrap();
+        if block_unlink {
+            std::fs::set_permissions(&receipt, std::fs::Permissions::from_mode(0o600)).unwrap();
+            std::fs::set_permissions(root, std::fs::Permissions::from_mode(0o500)).unwrap();
+        } else {
+            // The receipt is present, but opening it as a private proof must fail.
+            std::fs::set_permissions(&receipt, std::fs::Permissions::from_mode(0o644)).unwrap();
+        }
+        handle
+            .0
+            .workers
+            .lock()
+            .unwrap()
+            .insert(firing, Worker::recover(root, firing, 1));
+        let tick = handle.tick(&host);
+        std::fs::set_permissions(root, std::fs::Permissions::from_mode(0o700)).unwrap();
+        std::fs::set_permissions(&receipt, std::fs::Permissions::from_mode(0o600)).unwrap();
+        tick.expect("receipt collection must not block other automations");
+        assert_eq!(std::fs::read(&receipt).unwrap(), bytes);
+        let next = handle
+            .0
+            .registry
+            .lock()
+            .unwrap()
+            .automation(automation.id)
+            .unwrap()
+            .next
+            .unwrap();
+        assert!(next.due_ms > now, "overdue schedule did not advance");
+        handle.tick(&host).unwrap();
+        assert!(
+            !receipt.exists(),
+            "the next tick should reclaim the receipt"
+        );
+    }
+
+    #[test]
+    fn a_failed_precheck_retirement_ack_does_not_block_due_work() {
+        use std::os::unix::fs::{DirBuilderExt, OpenOptionsExt};
+
+        for startup in [false, true] {
+            let (_directory, host, handle, original) = manual_precheck_fixture();
+            let now = service::now().unwrap();
+            let (firing, due) = {
+                let mut registry = handle.0.registry.lock().unwrap();
+                let firing = registry
+                    .claim_automation(
+                        original.id,
+                        original.execution_revision,
+                        None,
+                        Trigger::Manual {
+                            request: Uuid::new_v4(),
+                        },
+                        None,
+                        true,
+                        now,
+                    )
+                    .unwrap()
+                    .firing;
+                registry
+                    .finish_automation_precheck(
+                        firing.id,
+                        super::super::precheck::Outcome::Stopped {
+                            state: FiringState::Skipped,
+                            skip: Some(crate::automations::SkipReason::PrecheckExit),
+                            diagnostic: "fixture precheck completed".into(),
+                        },
+                        now,
+                    )
+                    .unwrap();
+                let mut definition = original.definition;
+                let previous = overdue_daily_schedule(&mut definition, now);
+                let due = registry
+                    .create_automation(definition, now, original.target_identity)
+                    .unwrap();
+                registry
+                    .set_automation_enabled(due.id, due.revision, Some(previous), true, now)
+                    .unwrap();
+                registry
+                    .set_automation_history_ack_failure_for_test(true)
+                    .unwrap();
+                (firing, due.id)
+            };
+
+            let root = &handle.0.root;
+            std::fs::DirBuilder::new().mode(0o700).create(root).unwrap();
+            let receipt = root.join(format!("{}.retired", firing.id));
+            serde_json::to_writer(
+                std::fs::OpenOptions::new()
+                    .create_new(true)
+                    .write(true)
+                    .mode(0o600)
+                    .open(&receipt)
+                    .unwrap(),
+                &serde_json::json!({
+                    "version": 1,
+                    "firing": firing.id,
+                    "revision": firing.revision,
+                    "device": 2,
+                    "inode": 3,
+                }),
+            )
+            .unwrap();
+            if startup {
+                *handle.0.cleanup.lock().unwrap() = Some(open_precheck_census(root).unwrap());
+            } else {
+                handle
+                    .0
+                    .workers
+                    .lock()
+                    .unwrap()
+                    .insert(firing.id, Worker::recover(root, firing.id, firing.revision));
+            }
+
+            handle
+                .tick(&host)
+                .expect("retirement ACK must not gate scheduling");
+            assert!(receipt.exists(), "failed ACK must retain exact custody");
+            {
+                let registry = handle.0.registry.lock().unwrap();
+                let next = registry.automation(due).unwrap().next.unwrap();
+                assert!(
+                    next.due_ms > now,
+                    "unrelated overdue schedule did not advance"
+                );
+                registry
+                    .set_automation_history_ack_failure_for_test(false)
+                    .unwrap();
+            }
+            handle.tick(&host).unwrap();
+            assert!(!receipt.exists(), "a successful ACK allows retirement");
+        }
     }
 
     #[test]
@@ -1872,7 +2194,7 @@ mod tests {
         let told = |delivery: &crate::host::delivery::DeliveryQueue| {
             delivery.close_after_drain();
             std::iter::from_fn(|| delivery.pop())
-                .filter_map(|envelope| match envelope.message {
+                .filter_map(|envelope| match envelope.into_message() {
                     crate::terminal_ipc::ServerMessage::AutomationProposalsChanged {
                         repository,
                     } => Some(repository),

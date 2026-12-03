@@ -3,9 +3,11 @@
 run directly: no app, daemon or real provider."""
 
 import json
+import os
 from pathlib import Path
 import shutil
 import subprocess
+import sys
 import tempfile
 import time
 import unittest
@@ -22,7 +24,8 @@ def prompt(number):
 
 class Provider(unittest.TestCase):
     def setUp(self):
-        self.root = Path(tempfile.mkdtemp(prefix="chat-provider-contract-"))
+        self.root = Path(tempfile.mkdtemp(prefix="chat-provider-contract-", dir="/var/tmp"))
+        (self.root / ".cagents-fixture-root").touch()
         self.addCleanup(shutil.rmtree, self.root, True)
         self.config = self.root / "home/.claude"
         self.config.mkdir(parents=True)
@@ -47,12 +50,46 @@ class Provider(unittest.TestCase):
         return [block.get("text") for frame in output if frame.get("type") == "assistant"
                 for block in frame["message"]["content"] if block.get("type") == "text"]
 
-    def test_auth_status_uses_each_accounts_config_with_the_existing_default(self):
+    def test_side_question_is_answered_beside_a_running_turn_and_never_recorded(self):
+        def side(request_id, question, history=()):
+            return {"type": "control_request", "request_id": request_id,
+                    "request": {"subtype": "side_question", "question": question,
+                                "history": list(history)}}
+
+        def answer(output, request_id):
+            return next(frame["response"] for frame in output
+                        if frame.get("type") == "control_response"
+                        and frame["response"]["request_id"] == request_id)
+
+        interrupt = {"type": "control_request", "request_id": "stop",
+                     "request": {"subtype": "interrupt"}}
+        earlier = [{"question": "first?", "response": "yes"}]
+        result, output, _ = self.run_provider(
+            frames=(prompt(1), side("side-1", "Which file?", earlier), interrupt))
+        self.assertEqual(result.returncode, 0, result.stderr)
+        reply = answer(output, "side-1")
+        self.assertEqual(reply["subtype"], "success")
+        self.assertIn("Which file?", reply["response"]["response"])
+        self.assertIn("1 earlier side question", reply["response"]["response"])
+        # Asked while the first turn ran, which the interrupt still ends.
+        self.assertTrue(any(frame.get("type") == "result" for frame in output))
+        history = next(self.config.glob("projects/*/*.jsonl")).read_text()
+        self.assertNotIn("Which file?", history)
+
+        (self.config / "fixture-side-answer.md").write_text("**Fixture** answer\n")
+        result, output, _ = self.run_provider(frames=(side("side-2", "Again?"),))
+        self.assertEqual(answer(output, "side-2")["response"]["response"], "**Fixture** answer\n")
+
+        (self.config / "fixture-side-error").write_text("Overloaded\n")
+        result, output, _ = self.run_provider(frames=(side("side-3", "Again?"),))
+        self.assertEqual(answer(output, "side-3"), {"subtype": "error", "request_id": "side-3",
+                                                    "error": "Overloaded"})
+
+    def test_auth_status_uses_each_accounts_explicit_config_with_the_fixture_default(self):
         def status(config=None):
             environment = {"HOME": str(self.root / "home"),
+                           "CLAUDE_CONFIG_DIR": str(self.config if config is None else config),
                            "PATH": "/usr/local/bin:/usr/bin:/bin"}
-            if config is not None:
-                environment["CLAUDE_CONFIG_DIR"] = str(config)
             result = subprocess.run(
                 [str(SCRIPT), "auth", "status", "--json"], cwd=self.project,
                 capture_output=True, text=True, timeout=HANG_GUARD, env=environment)
@@ -199,6 +236,94 @@ class Provider(unittest.TestCase):
         ids = [record["uuid"] for record in records + later]
         self.assertEqual(len(ids), len(set(ids)), ids)
 
+    def test_a_plan_waits_for_its_answer_and_goes_on_in_the_mode_approved(self):
+        (self.config / "fixture-plan.md").write_text("# Plan\n\n1. Edit\n")
+
+        def answer(request, response):
+            return {"type": "control_response", "response": {
+                "subtype": "success", "request_id": f"fixture-plan-{request}", "response": response}}
+        approve = {"behavior": "allow", "updatedInput": {}, "updatedPermissions": [
+            {"type": "setMode", "mode": "acceptEdits", "destination": "session"}]}
+        keep = {"behavior": "deny", "message": "Keep planning.\n\nWhat they want changed:\nSmaller steps"}
+        result, output, _ = self.run_provider(
+            frames=(prompt(1), answer("1-1", approve), prompt(2), answer("2-1", keep), answer("2-2", approve)))
+        self.assertEqual(result.returncode, 0, result.stderr)
+        asked = [frame["request"] for frame in output if frame.get("type") == "control_request"]
+        self.assertEqual([request["tool_name"] for request in asked], ["ExitPlanMode"] * 3)
+        self.assertTrue(all(request["requires_user_interaction"] for request in asked))
+        plan = self.config / "plans" / "fixture-plan.md"
+        self.assertEqual(asked[0]["input"], {"plan": "# Plan\n\n1. Edit\n", "planFilePath": str(plan)})
+        # Keeping it planning revises the plan with what was asked for.
+        self.assertEqual(asked[2]["input"]["plan"], "# Plan\n\n1. Edit\n\n## Revised\n\nSmaller steps\n")
+        self.assertEqual(plan.read_text(), asked[2]["input"]["plan"])
+        calls = [block for frame in output if frame.get("type") == "assistant"
+                 for block in frame["message"]["content"] if block.get("type") == "tool_use"]
+        # As Claude Code's model does, the call itself carries no plan.
+        self.assertEqual([(call["name"], call["input"]) for call in calls if "PlanMode" in call["name"]], [
+            ("EnterPlanMode", {}), ("ExitPlanMode", {}),
+            ("EnterPlanMode", {}), ("ExitPlanMode", {}), ("ExitPlanMode", {})])
+        self.assertEqual([call["name"] for call in calls if call["name"] == "Write"], ["Write"] * 3)
+        modes = [frame["permissionMode"] for frame in output
+                 if frame.get("type") == "system" and "permissionMode" in frame]
+        self.assertEqual(modes, ["plan", "acceptEdits", "plan", "acceptEdits"])
+        results = {block["tool_use_id"]: block for frame in output if frame.get("type") == "user"
+                   for block in frame["message"]["content"]
+                   if isinstance(block, dict) and block.get("type") == "tool_result"}
+        approved = results["fixture-plan-tool-1-1"]
+        self.assertFalse(approved.get("is_error", False))
+        self.assertTrue(approved["content"].startswith("User has approved your plan."), approved)
+        self.assertTrue(approved["content"].endswith("## Approved Plan:\n# Plan\n\n1. Edit\n"), approved)
+        kept = results["fixture-plan-tool-2-1"]
+        self.assertEqual((kept["is_error"], kept["content"]), (True, keep["message"]))
+        settled = [frame for frame in output if frame.get("type") == "result"]
+        self.assertEqual(len(settled), 2)
+        self.assertEqual([denial["tool_use_id"] for denial in settled[1]["permission_denials"]],
+                         ["fixture-plan-tool-2-1"])
+
+    def test_a_plan_proposed_in_plan_mode_does_not_enter_it_again(self):
+        (self.config / "fixture-plan.md").write_text("# Plan\n")
+        result, output, _ = self.run_provider("--permission-mode", "plan", frames=(prompt(1),))
+        self.assertEqual(result.returncode, 0, result.stderr)
+        calls = [block["name"] for frame in output if frame.get("type") == "assistant"
+                 for block in frame["message"]["content"] if block.get("type") == "tool_use"]
+        self.assertEqual(calls, ["Write", "ExitPlanMode"])
+
+    def test_a_denied_tool_call_is_reported_blocked_and_fails_with_its_reason(self):
+        (self.config / "fixture-tools.jsonl").write_text(
+            json.dumps({"name": "Read", "input": {"file_path": "README.md"}, "result": "# Project"})
+            + "\n"
+            + json.dumps({"name": "Bash", "input": {"command": "git push"},
+                          "result": "Everything up-to-date",
+                          "denied": "Pushing needs your approval"})
+            + "\n")
+        result, output, _ = self.run_provider()
+        self.assertEqual(result.returncode, 0, result.stderr)
+        denials = [frame for frame in output if frame.get("subtype") == "permission_denied"]
+        self.assertEqual(len(denials), 1, output)
+        denial = denials[0]
+        self.assertEqual((denial["tool_name"], denial["decision_reason"]),
+                         ("Bash", "Pushing needs your approval"))
+        # Claude Code checks the call before running it, and names only the
+        # call: the adapter takes its input from the call itself.
+        calls = [block["id"] for frame in output if frame.get("type") == "assistant"
+                 for block in frame["message"]["content"] if block.get("type") == "tool_use"]
+        self.assertIn(denial["tool_use_id"], calls)
+        self.assertNotIn("tool_input", denial)
+        result_at = next(at for at, frame in enumerate(output) if frame.get("type") == "user"
+                         and any(isinstance(block, dict) and block.get("tool_use_id") == denial["tool_use_id"]
+                                 for block in frame["message"]["content"]))
+        self.assertLess(output.index(denial), result_at)
+        history = "".join(path.read_text() for path in (self.config / "projects").rglob("*.jsonl"))
+        self.assertIn(denial["tool_use_id"], history)
+        self.assertNotIn("permission_denied", history)
+        results = {block["tool_use_id"]: block for frame in output if frame.get("type") == "user"
+                   for block in frame["message"]["content"] if isinstance(block, dict)
+                   and block.get("type") == "tool_result"}
+        self.assertEqual(results[denial["tool_use_id"]]["is_error"], True)
+        self.assertEqual(results[denial["tool_use_id"]]["content"], "Pushing needs your approval")
+        allowed = [block for block in results.values() if block["tool_use_id"] != denial["tool_use_id"]]
+        self.assertEqual([block["is_error"] for block in allowed], [False])
+
     def test_an_exit_line_ends_the_provider_mid_turn_without_a_result(self):
         self.frames({"type": "assistant", "uuid": "partial-@TURN@",
                      "message": {"id": "partial-@TURN@", "role": "assistant",
@@ -312,6 +437,143 @@ class Provider(unittest.TestCase):
         self.assertEqual([frame["uuid"] for frame in output if frame.get("isReplay")],
                          ["queued-a", "queued-b"])
 
+    def test_every_turn_takes_its_set_time_and_the_turn_log_names_its_process_and_prompts(self):
+        (self.config / "fixture-turn-seconds").write_text("1\n")
+        (self.config / "fixture-turns.jsonl").touch()
+        provider = subprocess.Popen(
+            [str(SCRIPT)], cwd=self.project, stdin=subprocess.PIPE, stdout=subprocess.PIPE,
+            stderr=subprocess.PIPE, text=True,
+            env={"HOME": str(self.root / "home"), "CLAUDE_CONFIG_DIR": str(self.config),
+                 "PATH": "/usr/local/bin:/usr/bin:/bin"})
+        self.addCleanup(provider.kill)
+
+        def send(*frames):
+            provider.stdin.write("".join(json.dumps(frame) + "\n" for frame in frames))
+            provider.stdin.flush()
+
+        def result():
+            for line in provider.stdout:
+                frame = json.loads(line)
+                if frame.get("type") == "result":
+                    return frame
+            self.fail("the provider ended before its result")
+
+        def numbered(number):
+            return dict(prompt(number), message={"role": "user", "content": f"Queued prompt {number}"})
+
+        # A later turn takes the set time too, unlike the default fixture's.
+        for number in (1, 2):
+            started = time.monotonic()
+            send(numbered(number))
+            self.assertFalse(result()["is_error"])
+            self.assertGreaterEqual(time.monotonic() - started, 1)
+        send(numbered(3), {"type": "control_request", "request_id": "stop",
+                           "request": {"subtype": "interrupt"}})
+        self.assertTrue(result()["is_error"])
+        provider.stdin.close()
+        self.assertEqual(provider.wait(timeout=HANG_GUARD), 0, provider.stderr.read())
+        log = [json.loads(line) for line in (self.config / "fixture-turns.jsonl").read_text().splitlines()]
+        self.assertEqual([(row["event"], row["turn"]) for row in log],
+                         [("started", 1), ("succeeded", 1), ("started", 2), ("succeeded", 2),
+                          ("started", 3), ("interrupted", 3)])
+        self.assertEqual([row["prompts"] for row in log if row["event"] == "started"],
+                         [["Queued prompt 1"], ["Queued prompt 2"], ["Queued prompt 3"]])
+        self.assertEqual({row["pid"] for row in log}, {provider.pid})
+        # The test runner started the provider, so it heads the processes above it.
+        self.assertEqual(log[0]["ancestors"][0]["pid"], os.getpid())
+        self.assertEqual(log[0]["ancestors"][0]["executable"], os.path.realpath(sys.executable))
+        self.assertGreaterEqual(log[1]["time"] - log[0]["time"], 1)
+
+    def test_turn_seconds_that_are_not_whole_seconds_are_refused(self):
+        (self.config / "fixture-turn-seconds").write_text("1.5\n")
+        result, _, _ = self.run_provider()
+        self.assertEqual(result.returncode, 2)
+        self.assertIn("fixture-turn-seconds must hold whole seconds", result.stderr)
+
+    def test_next_input_joins_the_running_turn_at_its_next_step_and_later_input_waits(self):
+        (self.config / "fixture-first-turn-seconds").write_text("2\n")
+        self.frames({"type": "assistant", "uuid": "build-@TURN@", "message": {
+                        "id": "build-@TURN@", "role": "assistant", "content": [
+                            {"type": "tool_use", "id": "build", "name": "Bash",
+                             "input": {"command": "make release"}}]}},
+                    {"_sleep": 1},
+                    {"type": "assistant", "uuid": "built-@TURN@", "message": {
+                        "id": "built-@TURN@", "role": "assistant",
+                        "content": [{"type": "text", "text": "The build finished."}]}})
+        steer = dict(prompt(2), uuid="steer-a", priority="next")
+        later = dict(prompt(3), uuid="later-a", priority="later")
+        provider = subprocess.Popen(
+            [str(SCRIPT)], cwd=self.project, stdin=subprocess.PIPE, stdout=subprocess.PIPE,
+            stderr=subprocess.PIPE, text=True,
+            env={"HOME": str(self.root / "home"), "CLAUDE_CONFIG_DIR": str(self.config),
+                 "PATH": "/usr/local/bin:/usr/bin:/bin"})
+        self.addCleanup(provider.kill)
+        provider.stdin.write("".join(json.dumps(frame) + "\n" for frame in (prompt(1), steer, later)))
+        provider.stdin.flush()
+        # The input stays open until both turns end, as the app keeps it.
+        output = []
+        deadline = time.monotonic() + HANG_GUARD
+        while sum(frame.get("type") == "result" for frame in output) < 2:
+            self.assertLess(time.monotonic(), deadline, output)
+            line = provider.stdout.readline()
+            self.assertTrue(line, output)
+            output.append(json.loads(line))
+        _, stderr = provider.communicate(timeout=HANG_GUARD)
+        self.assertEqual(provider.returncode, 0, stderr)
+        lifecycle = [(frame["command_uuid"], frame["state"]) for frame in output
+                     if frame.get("type") == "command_lifecycle" and frame["command_uuid"] != "prompt-1"]
+        self.assertEqual(lifecycle, [("steer-a", "queued"), ("later-a", "queued"),
+                                     ("steer-a", "started"), ("steer-a", "completed"),
+                                     ("later-a", "started"), ("later-a", "completed")])
+        texts = self.texts(output)
+        answered = next(index for index, text in enumerate(texts) if text.startswith("Thanks"))
+        self.assertLess(answered, texts.index("The build finished."))
+        # Both turns' results: the steer ended none of its own.
+        self.assertEqual(len([frame for frame in output if frame.get("type") == "result"]), 2)
+        self.assertEqual([frame["uuid"] for frame in output if frame.get("isReplay")],
+                         ["steer-a", "later-a"])
+
+    def test_a_stop_can_take_a_steer_into_its_turn_and_answer_after_its_record(self):
+        (self.config / "fixture-stop-takes-steers").touch()
+        (self.config / "fixture-stop-answer-seconds").write_text("1.5\n")
+        self.frames({"_sleep": 30})
+        steer = dict(prompt(2), uuid="steer-a", priority="next")
+        later = dict(prompt(3), uuid="later-a", priority="later")
+        interrupt = {"type": "control_request", "request_id": "stop",
+                     "request": {"subtype": "interrupt"}}
+        started = time.monotonic()
+        result, output, _ = self.run_provider(frames=(prompt(1), steer, later, interrupt))
+        self.assertEqual(result.returncode, 0, result.stderr)
+        # The record, then the answer, which lists neither message, then the
+        # result; nothing says the steer started.
+        record = next(index for index, frame in enumerate(output) if frame.get("uuid") == "fixture-stop-1")
+        self.assertEqual(output[record]["message"]["content"][0]["text"], "[Request interrupted by user]")
+        answer = next(index for index, frame in enumerate(output)
+                      if frame.get("type") == "control_response")
+        settled = next(index for index, frame in enumerate(output) if frame.get("type") == "result")
+        self.assertLess(record, answer)
+        self.assertLess(answer, settled)
+        self.assertEqual(output[answer]["response"]["response"], {"still_queued": []})
+        self.assertGreaterEqual(time.monotonic() - started, 1.5)
+        self.assertFalse(any(frame.get("isReplay") for frame in output))
+        self.assertEqual([(frame["command_uuid"], frame["state"]) for frame in output
+                          if frame.get("type") == "command_lifecycle" and frame["command_uuid"] != "prompt-1"],
+                         [("steer-a", "queued"), ("later-a", "queued")])
+        # The steer is recorded in the stopped turn, ahead of its stop; the
+        # later message is dropped.
+        history = next((self.config / "projects").glob("*/*.jsonl"))
+        records = [json.loads(line) for line in history.read_text().splitlines()]
+        self.assertEqual([record.get("uuid") for record in records[-2:]], ["steer-a", "fixture-stop-1"])
+        self.assertNotIn("later-a", [record.get("uuid") for record in records])
+
+    def test_a_stop_answer_delay_that_is_not_seconds_is_refused(self):
+        (self.config / "fixture-stop-answer-seconds").write_text("soon\n")
+        interrupt = {"type": "control_request", "request_id": "stop",
+                     "request": {"subtype": "interrupt"}}
+        result, _, _ = self.run_provider(frames=(prompt(1), interrupt))
+        self.assertEqual(result.returncode, 2)
+        self.assertIn("fixture-stop-answer-seconds must hold seconds", result.stderr)
+
     def test_send_now_is_advertised_only_with_its_switch(self):
         _, output, _ = self.run_provider()
         init = next(frame for frame in output if frame.get("subtype") == "init")
@@ -334,6 +596,23 @@ class Provider(unittest.TestCase):
         self.assertEqual(after[-1]["terminal_reason"], "completed")
         # Subagents keep running: none is stopped.
         self.assertFalse(any(frame.get("subtype") == "task_notification" for frame in after))
+
+    def test_stop_without_record_saves_only_the_conversation_messages(self):
+        (self.config / "fixture-stop-without-record").touch()
+        (self.config / "fixture-session-idle").touch()
+        interrupt = {"type": "control_request", "request_id": "stop",
+                     "request": {"subtype": "interrupt"}}
+        result, output, _ = self.run_provider(frames=(prompt(1), interrupt))
+        self.assertEqual(result.returncode, 0, result.stderr)
+        response, settled, idle = output[-3:]
+        self.assertEqual(response["response"]["request_id"], "stop")
+        self.assertEqual(response["response"]["subtype"], "success")
+        self.assertEqual((settled["type"], settled["subtype"], settled["is_error"]),
+                         ("result", "success", False))
+        self.assertEqual(idle["state"], "idle")
+        history = next((self.config / "projects").glob("*/*.jsonl"))
+        self.assertEqual([json.loads(line)["type"] for line in history.read_text().splitlines()],
+                         ["user", "assistant"])
 
     def test_send_now_stopped_records_a_stop_then_starts_the_queue(self):
         _, answer, after = self.send_now("stopped")

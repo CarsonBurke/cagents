@@ -54,12 +54,20 @@ nothing can activate. A disabled button now reports its focus state through a
 wrapper whose `Focusable::is_focus_stop` is false (see
 `vendor/iced-core/README.cagents.md`), so traversal passes it over. It is still
 reported, because the app locates buttons such as a selected tab through focus
-operations. A button disabled while focused keeps its focus, as Refresh does
-while it runs, and Tab moves on from it.
+operations. A button disabled while focused keeps its focus, and Tab moves on
+from it. Where its style rings focus with an outline, it also keeps that
+ring: the disabled style takes the outline of the focused active one, so the
+keyboard isn't left where it can't be seen. A release clears the pressed state
+of a button disabled since its press.
+
+`Button::focus_stop` keeps a disabled button a stop, for one that is disabled
+for a moment, such as Refresh while its check runs and shortly after, so a
+popover still opens on it.
 
 The application regression `disabled_buttons_are_not_focus_stops` in
-`src/ui_controls/button.rs` covers traversal in both directions, locating, and
-disabling a focused button.
+`crates/cagents-ui-kit/src/ui_controls/button.rs` covers traversal in both
+directions, locating, disabling a focused button and one kept a stop. Those in
+`icon_button.rs` there cover a disabled button's focus and release.
 
 # The settings portal reconnects with a backoff
 
@@ -72,3 +80,21 @@ after each consecutive failure up to a minute, as it already did when the
 proxy could not be created. Reading a setting resets the wait. Without the
 `tokio` feature there is no timer, so the subscription stops there instead, as
 the proxy failure path already did.
+
+# Menu shortcut hints read as the application's chords
+
+`KeyBind`'s `Display`, which a menu prints beside each item, wrote every
+modifier by its `Debug` name joined with ` + ` in the order they were listed,
+so Command read as `Super` on macOS and arrows as `ArrowLeft`. It now writes
+the text form of the key caps the application draws for the same chord:
+`Ctrl+Shift+T` with modifiers in a fixed order, arrows as `←`, and on macOS
+the menu symbols in Apple's order, `⇧⌘T`.
+
+The application's `menu_hints_name_keys_as_their_key_caps_do` regression
+compares each hint with the label of the chord it was built from.
+
+# Popups name whether they take the keyboard without a grab
+
+`SctkPopupSettings` has a `takes_keyboard` field in the vendored runtime (see
+`vendor/iced-runtime/README.cagents.md`). Every popup libcosmic creates sets
+it to false, so they behave as before: they grab, or they don't take keys.

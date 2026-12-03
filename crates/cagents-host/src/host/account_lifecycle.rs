@@ -4,12 +4,15 @@
 //! This foundation issues no deletion permit. Managed removal refuses and
 //! pending/failed homes remain intact. Historical namespace enrollment and
 //! complete actor/reader retirement census belong to that separate cut.
+mod removal;
+pub(super) use removal::admit_pane_edit;
+
 use super::state::SharedHost;
 use crate::chat::protocol::SetupError;
 use crate::{
     account::{
         Account,
-        registry::{Registry, Store},
+        registry::{ArchiveState, Registry, Store},
     },
     terminal_ipc::{ProtocolError, ProtocolErrorCode},
 };
@@ -28,6 +31,7 @@ type Map = BTreeMap<uuid::Uuid, Arc<Reserved>>;
 #[derive(Clone)]
 pub(super) struct Reserved {
     homes: Vec<Home>,
+    removing: bool,
     /// The unregistered home this reservation restores, if that is what it
     /// is for. A restore changes no home and writes the list only under its
     /// locks, so it does not hold up a shutdown, an upgrade or a chat's
@@ -71,6 +75,7 @@ fn startup_failure(error: SetupError) -> ProtocolError {
         SetupError::Unavailable(message) => {
             ProtocolError::new(ProtocolErrorCode::InvalidRequest, message, true)
         }
+        SetupError::Refused(error) => error,
     }
 }
 
@@ -301,6 +306,7 @@ pub(crate) struct Reservation {
     accounts: Vec<Account>,
     create: Option<(crate::agent::Provider, uuid::Uuid)>,
     store: Store,
+    sign_out_pending: Mutex<Option<uuid::Uuid>>,
     /// How long each step asks again for an account-list lock another
     /// process holds. See [`crate::account::registry::patiently`].
     patience: std::time::Duration,
@@ -310,15 +316,22 @@ pub(crate) struct Reservation {
         uuid::Uuid,
         Option<crate::account::registry::Registered>,
         Option<crate::account::registry::Pending>,
-        bool,
+        Option<ArchiveState>,
     )>,
 }
 impl Drop for Reservation {
     fn drop(&mut self) {
-        self.map
+        let changed = self
+            .map
             .lock()
             .unwrap_or_else(|p| p.into_inner())
-            .remove(&self.token);
+            .remove(&self.token)
+            .is_some_and(|entry| entry.restores.is_none());
+        if changed && let Some(host) = self.host.upgrade() {
+            host.lock()
+                .unwrap_or_else(|p| p.into_inner())
+                .recheck_history_readers();
+        }
     }
 }
 impl Reservation {
@@ -330,6 +343,7 @@ impl Reservation {
         host: &SharedHost,
         accounts: &[Account],
         restores: Option<(crate::agent::Provider, uuid::Uuid)>,
+        removing: bool,
     ) -> Result<Self, ProtocolError> {
         let store = Store::installation().ok_or_else(|| refusal("Account registry unavailable"))?;
         Self::install_with_store(
@@ -338,6 +352,7 @@ impl Reservation {
             store,
             crate::account::home::Homes::installation().as_ref(),
             restores,
+            removing,
             crate::account::registry::LIST_PATIENCE,
         )
     }
@@ -348,6 +363,7 @@ impl Reservation {
         store: Store,
         installed_homes: Option<&crate::account::home::Homes>,
         restores: Option<(crate::agent::Provider, uuid::Uuid)>,
+        removing: bool,
         patience: std::time::Duration,
     ) -> Result<Self, ProtocolError> {
         let gate = host
@@ -371,6 +387,12 @@ impl Reservation {
             })
             .collect::<Result<Vec<_>, _>>()
             .map_err(refusal)?;
+        if removing
+            && let [source, target] = homes.as_slice()
+            && source.overlaps(target)
+        {
+            return Err(refusal("Choose a target with a separate account home"));
+        }
         // Nothing is held yet: no lease, no control admission.
         let registry = crate::account::registry::patiently(patience, || store.try_load())
             .map_err(|error| super::client::lifecycle_refusal(error.into()))?;
@@ -409,7 +431,7 @@ impl Reservation {
                         .iter()
                         .find(|pending| pending.key == key)
                         .cloned(),
-                    registry.is_archived(key),
+                    registry.archive_state(key),
                 )
             })
             .collect();
@@ -448,7 +470,14 @@ impl Reservation {
                 "An operation is already changing this account home. Wait for it to finish, then retry.",
             ));
         }
-        entries.insert(token, Arc::new(Reserved { homes, restores }));
+        entries.insert(
+            token,
+            Arc::new(Reserved {
+                homes,
+                restores,
+                removing,
+            }),
+        );
         drop(entries);
         drop(writer);
         let reservation = Self {
@@ -459,6 +488,7 @@ impl Reservation {
             create: None,
             registered,
             store,
+            sign_out_pending: Default::default(),
             patience,
         };
         // No effects have happened. Refuse any filesystem/registration change
@@ -489,6 +519,7 @@ impl Reservation {
             store,
             Some(homes),
             None,
+            false,
             crate::account::registry::LIST_PATIENCE,
         )
     }
@@ -546,6 +577,8 @@ impl Reservation {
                             .unwrap_or_else(|| launch.environment.clone()),
                         crate::account::launch_credential_overrides(launch),
                         record.execution_environment.is_none(),
+                        crate::agent::antigravity::launch_home(launch)
+                            .map(|path| path.map(Path::to_path_buf)),
                     )
                 })
                 .collect::<Vec<_>>();
@@ -562,12 +595,15 @@ impl Reservation {
                                 &record.session.launch.recipe,
                             ),
                             false,
+                            crate::agent::antigravity::launch_home(&record.session.launch.recipe)
+                                .map(|path| path.map(Path::to_path_buf)),
                         )
                     }),
             );
             owners
         };
-        for (cwd, environment, unset, inherit) in owners {
+        for (cwd, environment, unset, inherit, antigravity_home) in owners {
+            ensure_paths(host, antigravity_home.map_err(refusal)?)?;
             require_absolute_roots(&environment, &unset, inherit)?;
             ensure_credential_roots(host, &cwd, &environment, &unset, inherit)?;
         }
@@ -596,7 +632,18 @@ impl Reservation {
             crate::account::remote::Operation::Restore { provider, key } => Some((*provider, *key)),
             _ => None,
         };
-        let mut reservation = Self::install_restoring(host, &accounts, restores)?;
+        let removing = matches!(
+            operation,
+            crate::account::remote::Operation::Remove { .. }
+                | crate::account::remote::Operation::Archive { .. }
+        );
+        let mut reservation = Self::install_restoring(host, &accounts, restores, removing)?;
+        if removing {
+            let held = reservation.current().map_err(refusal)?;
+            if let Some((source, target)) = held.homes.split_first() {
+                removal::ensure_unoccupied(host, accounts[0].provider, source, target)?;
+            }
+        }
         if create.is_some()
             && reservation
                 .current()
@@ -950,10 +997,19 @@ impl Reservation {
         for home in &current.homes {
             home.verify()?;
         }
-        for (key, account, pending, archived) in &self.registered {
+        let sign_out_pending = *self
+            .sign_out_pending
+            .lock()
+            .unwrap_or_else(|p| p.into_inner());
+        for (key, account, pending, archive) in &self.registered {
+            let expected_archive = if sign_out_pending == Some(*key) {
+                Some(ArchiveState::SignOutPending)
+            } else {
+                *archive
+            };
             if registry.find(*key) != account.as_ref()
                 || registry.pending().iter().find(|value| value.key == *key) != pending.as_ref()
-                || registry.is_archived(*key) != *archived
+                || registry.archive_state(*key) != expected_archive
             {
                 return Err(
                     "The affected account registration changed; reload accounts before retrying"
@@ -997,6 +1053,21 @@ impl crate::account::remote::Reservation for Reservation {
 
     fn patiently<T>(&self, attempt: impl FnMut() -> std::io::Result<T>) -> std::io::Result<T> {
         Reservation::patiently(self, attempt)
+    }
+
+    fn record_sign_out_pending(
+        &self,
+        store: &Store,
+        key: uuid::Uuid,
+    ) -> Result<(), crate::account::remote::LifecycleError> {
+        self.commit(|| {
+            store.try_update_reserved(self, |registry| registry.record_sign_out_pending(key))
+        })?;
+        *self
+            .sign_out_pending
+            .lock()
+            .unwrap_or_else(|p| p.into_inner()) = Some(key);
+        Ok(())
     }
 
     fn commit<T>(
@@ -1159,7 +1230,7 @@ pub(super) fn restore_pass(
     ) else {
         return false;
     };
-    let registry = match store.load() {
+    let registry = match store.load_for_restore(&homes) {
         Ok(registry) if !registry.is_newer() => registry,
         Ok(_) => return host.strong_count() > 0,
         Err(error) => {
@@ -1168,24 +1239,13 @@ pub(super) fn restore_pass(
         }
     };
     for (provider, key, _) in homes.unregistered(&registry) {
-        if sweep.defers((provider, key)) {
+        if registry.is_released(key) {
+            // The marker is still missing. Keep excluding this home even
+            // if the list disappears before backfill can mark it.
+            sweep.examined.insert((provider, key));
             continue;
         }
-        if registry.is_released(key) {
-            // Released before releases were marked beside their homes, or its
-            // marker could not be written then. The list never forgets a
-            // release whose home is kept, so record it where it survives the
-            // list's loss. A home whose marker cannot be written is retried
-            // by the next daemon.
-            if let Err(error) = homes.mark_released(provider, key) {
-                sweep.examined.insert((provider, key));
-                tracing::warn!(
-                    provider = provider.executable(),
-                    %key,
-                    %error,
-                    "could not mark a released sign-in's home"
-                );
-            }
+        if sweep.defers((provider, key)) {
             continue;
         }
         let operation = crate::account::remote::Operation::Restore { provider, key };
@@ -1296,6 +1356,14 @@ pub(super) fn ensure_paths(
         }
     }
     Ok(())
+}
+
+pub(super) fn ensure_antigravity_launch(
+    host: &SharedHost,
+    recipe: &crate::model::LaunchRecipe,
+) -> Result<(), ProtocolError> {
+    let selected = crate::agent::antigravity::launch_home(recipe).map_err(refusal)?;
+    ensure_paths(host, selected.map(Path::to_path_buf))
 }
 
 /// Admits a launch at `cwd`: outside any worktree being removed, and with
@@ -1516,10 +1584,13 @@ pub(super) fn ensure_terminal(
                 environment,
                 crate::account::launch_credential_overrides(launch),
                 record.execution_environment.is_none(),
+                crate::agent::antigravity::launch_home(launch)
+                    .map(|path| path.map(Path::to_path_buf)),
             )
         })
     };
-    if let Some((cwd, environment, unset, inherit)) = selected {
+    if let Some((cwd, environment, unset, inherit, antigravity_home)) = selected {
+        ensure_paths(host, antigravity_home.map_err(refusal)?)?;
         ensure_terminal_adoption(host, (!inherit).then_some(&environment), &unset)?;
         ensure_launch(host, &cwd, &environment, &unset, inherit)?;
     }
@@ -1537,7 +1608,8 @@ pub(super) fn admit(
         | ClientRequest::ChatReleaseInspect { .. }
         | ClientRequest::ChatRelease { .. }
         | ClientRequest::ChatReturnTerminal { .. }
-        | ClientRequest::ChatRecoverAccount { .. } => ensure_idle(host)?,
+        | ClientRequest::ChatRecoverAccount { .. }
+        | ClientRequest::ChatResumeDirect { .. } => ensure_idle(host)?,
         ClientRequest::PrepareUpgrade { .. }
         | ClientRequest::PrepareConfirmedUpgrade { .. }
         | ClientRequest::Shutdown
@@ -2104,6 +2176,7 @@ pub(crate) mod tests {
             store.clone(),
             None,
             None,
+            false,
             std::time::Duration::from_millis(30),
         ) {
             Err(refusal) => refusal,
@@ -2123,6 +2196,7 @@ pub(crate) mod tests {
                     store.clone(),
                     None,
                     None,
+                    false,
                     std::time::Duration::from_secs(30),
                 )
                 .map(drop)

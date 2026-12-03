@@ -70,10 +70,13 @@ pub(super) enum Content {
 impl Prepared {
     pub(super) fn install(self) -> Content {
         match self {
-            Self::Search(data) => Content::Search(prose_document::Document::new(data)),
+            Self::Search(data) => Content::Search(prose_document::Document::new(
+                data,
+                preparation::retire_document,
+            )),
             Self::Notice(data) => Content::Notice(Notice(Some(data))),
             Self::Image { document, url } => Content::Image {
-                document: prose_document::Document::new(document),
+                document: prose_document::Document::new(document, preparation::retire_document),
                 url,
             },
         }
@@ -250,7 +253,7 @@ impl Content {
             }
             Self::Notice(notice) => {
                 let text = notice.data().body.shown(expanded);
-                if text.len() != 0 {
+                if !text.is_empty() {
                     builder.indexed(&item.id, &[2], text.plain(), text.plain_prefixes());
                 }
             }
@@ -267,7 +270,7 @@ impl Content {
 }
 impl Runtime {
     pub(super) fn prepared_literal(&self, item: &chat::Item) -> Option<&Content> {
-        let cached = self.presentation_cache().get(&item.id)?;
+        let cached = self.presentation_cache().get(self.cache_key(item))?;
         (!cached.placeholder
             && cached
                 .item
@@ -416,7 +419,7 @@ pub(super) fn notice_body(
     let Some(notice) = runtime.prepared_literal(item).and_then(Content::notice) else {
         return design::caption("Loading notice…").into();
     };
-    let text = notice.body.shown(runtime.item_expanded(&item.id));
+    let text = notice.body.shown(runtime.row_expanded(item));
     settings.text_size = design::TEXT_CAPTION.into();
     settings.style.font = iced::Font::MONOSPACE;
     let identity = selection::logical_identity(&item.id, &[2]);

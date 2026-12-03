@@ -17,17 +17,17 @@ import subprocess
 import tempfile
 import tomllib
 import unittest
+from unittest.mock import patch
 
 ROOT = Path(__file__).resolve().parents[1]
 CONFIG = ROOT / "mise.toml"
 SCRIPT = re.compile(r"\bscripts/[A-Za-z0-9_.-]+")
 LANES = {"cli": set(), "host": {"host"}, "ui": {"ui"}, "browser": {"browser-protocol-fixture"}, "editor": set(),
          "dictate": {"engine"}}
-# The application and its widget kit are packages of their own; the UI lanes
-# select both, and `ui` the shared library with them. No packages means the
-# root's default member.
-PACKAGES = {"cli": set(), "host": {"cagents", "cagents-host"}, "ui": {"cagents", "cagents-ui", "cagents-ui-kit"},
-            "browser": {"cagents-ui", "cagents-ui-kit"},
+# The UI lanes select the application and its view packages. The CLI, host
+# and browserless UI lanes also select their shared library tests.
+PACKAGES = {"cli": {"cagents", "cagents-cli"}, "host": {"cagents", "cagents-chat-host", "cagents-terminal-host", "cagents-git-watch", "cagents-source-control", "cagents-fixture-workspace", "cagents-window-store", "cagents-host", "ghostty-vt"}, "ui": {"cagents", "cagents-ui", "cagents-ui-accounts", "cagents-ui-composer", "cagents-ui-kit", "cagents-ui-settings", "cagents-ui-transcript", "cagents-git-watch", "cagents-source-control", "cagents-fixture-workspace", "cagents-window-store"},
+            "browser": {"cagents-ui", "cagents-ui-accounts", "cagents-ui-composer", "cagents-ui-kit", "cagents-ui-settings", "cagents-ui-transcript", "cagents-git-watch", "cagents-source-control", "cagents-fixture-workspace"},
             "editor": {"ceditor"}, "dictate": {"cagents-dictate"}}
 
 
@@ -37,21 +37,15 @@ ALL_TARGETS = ('arg "[cargo_args]..." var=#true double_dash="required" default="
                'help="Cargo arguments, after --; they replace the default --all-targets"')
 NO_ARGUMENTS = 'arg "[unexpected]..." var=#true hide=#true'
 SENTINEL_LANES = {"cli": "cli", "host": "host", "daemon": "host", "ui": "ui", "app": "ui",
-                  "browser": "browser", "dictate": "dictate", "editor": "editor"}
+                  "browser": "browser", "dictate": "dictate", "editor": "editor", "transcript": "ui",
+                  "cef": "cef"}
 
 
-def sentinel_lanes():
+def load_sentinel():
     loader = importlib.machinery.SourceFileLoader("main_build_sentinel", str(ROOT / "scripts/main-build-sentinel"))
     module = importlib.util.module_from_spec(importlib.util.spec_from_loader(loader.name, loader))
     loader.exec_module(module)
-    return module.LANES
-
-
-def sentinel_test_lanes():
-    loader = importlib.machinery.SourceFileLoader("main_build_sentinel", str(ROOT / "scripts/main-build-sentinel"))
-    module = importlib.util.module_from_spec(importlib.util.spec_from_loader(loader.name, loader))
-    loader.exec_module(module)
-    return module.TEST_LANES
+    return module
 
 
 def load():
@@ -107,7 +101,7 @@ class Structure(unittest.TestCase):
 
     def test_the_check_lanes_cover_every_lane_of_mains_build_check(self):
         # What main's build check compiles, an author's lane checks first.
-        lanes = sentinel_lanes()
+        lanes = load_sentinel().LANES
         self.assertEqual(set(SENTINEL_LANES), set(lanes))
         variables = self.config["vars"]
         for sentinel, lane in SENTINEL_LANES.items():
@@ -123,7 +117,7 @@ class Structure(unittest.TestCase):
 
     def test_mains_test_lanes_run_every_lanes_tests(self):
         # The verdict a release requires runs at least what each lane task tests.
-        lanes = sentinel_test_lanes()
+        lanes = load_sentinel().TEST_LANES
         variables = self.config["vars"]
         for lane in LANES:
             with self.subTest(lane=lane):
@@ -134,7 +128,7 @@ class Structure(unittest.TestCase):
                 self.assertLessEqual(features(arguments), features(selection))
 
     def test_lane_and_aggregate_tasks_repeat_one_usage_spec(self):
-        for name in ("check:cli", "check:host", "check:ui", "check:browser", "test:cli", "test:host", "test:ui"):
+        for name in ("check:cli", "check:host", "check:ui", "check:accounts", "check:composer", "check:settings", "check:browser", "test:cli", "test:host", "test:ui"):
             with self.subTest(task=name):
                 self.assertEqual(self.tasks[name].get("usage"), ALL_TARGETS)
         for name in ("check", "test", "ci"):
@@ -291,18 +285,52 @@ class Behavior(unittest.TestCase):
         self.assertEqual({task["name"] for task in json.loads(result.stdout)}, set(load()["tasks"]))
 
     def test_a_lane_defaults_to_all_targets(self):
-        result = self.mise_run("check:host")
+        result = self.mise_run("check:cli")
         self.assertEqual(result.returncode, 0, result.stderr)
         self.assertEqual(self.calls(), [
-            ["cargo-lane", "clippy", "--locked", "--no-default-features", "--package", "cagents", "--package", "cagents-host",
-             "--features", "cagents/host", "--all-targets"],
+            ["cargo-lane", "clippy", "--locked", "--no-default-features", "--package", "cagents", "--package", "cagents-cli",
+             "--all-targets"],
         ])
+
+    def test_settings_checks_only_its_own_targets(self):
+        result = self.mise_run("check:settings")
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertEqual(self.calls(), [
+            ["cargo-lane", "clippy", "--locked", "--no-default-features", "--package",
+             "cagents-ui-settings", "--all-targets"],
+        ])
+
+    def test_the_host_check_also_lints_the_opt_in_codex_qualification(self):
+        # Only the default selection adds its feature, so a narrowed check
+        # stays narrow.
+        host = ["cargo-lane", "clippy", *load()["vars"]["host"].split()]
+        result = self.mise_run("check:host")
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertEqual(self.calls(), [[*host, "--all-targets", "--features", "cagents-host/qualification"]])
+        self.log.unlink()
+        result = self.mise_run("check:host", "--", "--bin", "cagentsd")
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertEqual(self.calls(), [[*host, "--bin", "cagentsd"]])
+
+    def test_accounts_check_selects_only_the_renderer_free_owner(self):
+        result = self.mise_run("check:accounts", "--", "--lib")
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertEqual(self.calls(), [
+            ["cargo-lane", "clippy", "--locked", "--no-default-features",
+             "--package", "cagents-ui-accounts", "--lib"],
+        ])
+
+    def test_the_ui_check_also_lints_the_opt_in_measurements(self):
+        ui = ["cargo-lane", "clippy", *load()["vars"]["ui"].split()]
+        result = self.mise_run("check:ui")
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertEqual(self.calls(), [[*ui, "--all-targets", "--features", "cagents-ui/measurements"]])
 
     def test_forwarded_arguments_replace_the_target_selection_and_keep_quoting(self):
         result = self.mise_run("test:ui", "--", "--lib", "app::chat ui", "--", "--exact")
         self.assertEqual(result.returncode, 0, result.stderr)
         lane = ["--locked", "--no-default-features", "--package", "cagents", "--package", "cagents-ui",
-                "--package", "cagents-ui-kit", "--features", "cagents/ui"]
+                "--package", "cagents-ui-accounts", "--package", "cagents-ui-composer", "--package", "cagents-ui-kit", "--package", "cagents-ui-settings", "--package", "cagents-ui-transcript", "--package", "cagents-git-watch", "--package", "cagents-source-control", "--package", "cagents-fixture-workspace", "--package", "cagents-window-store", "--features", "cagents/ui"]
         self.assertEqual(self.calls(), [
             ["cargo-lane", "test", *lane, "--lib", "app::chat ui", "--", "--exact"],
             # Narrowed, it then lints what its tests' build may have hidden.
@@ -314,8 +342,8 @@ class Behavior(unittest.TestCase):
         # build check, of every target, says otherwise.
         self.assertEqual(self.mise_run("test:host").returncode, 0)
         self.assertEqual(self.calls(), [
-            ["cargo-lane", "test", "--locked", "--no-default-features", "--package", "cagents", "--package", "cagents-host",
-             "--features", "cagents/host", "--all-targets"],
+            ["cargo-lane", "test", "--locked", "--no-default-features", "--package", "cagents", "--package", "cagents-chat-host", "--package", "cagents-terminal-host",
+             "--package", "cagents-git-watch", "--package", "cagents-source-control", "--package", "cagents-fixture-workspace", "--package", "cagents-window-store", "--package", "cagents-host", "--package", "ghostty-vt", "--features", "cagents/host", "--all-targets"],
         ])
         self.log.unlink()
         # Failing tests are the news; the check waits for them.
@@ -324,8 +352,10 @@ class Behavior(unittest.TestCase):
         self.log.unlink()
         self.assertEqual(self.mise_run("test:cli", "--", "--test", "cli", clippy=1).returncode, 1)
         self.assertEqual(self.calls(), [
-            ["cargo-lane", "test", "--locked", "--no-default-features", "--test", "cli"],
-            ["cargo-lane", "clippy", "--locked", "--no-default-features", "--lib", "--bins", "--examples"],
+            ["cargo-lane", "test", "--locked", "--no-default-features", "--package", "cagents", "--package", "cagents-cli",
+             "--test", "cli"],
+            ["cargo-lane", "clippy", "--locked", "--no-default-features", "--package", "cagents", "--package",
+             "cagents-cli", "--lib", "--bins", "--examples"],
         ])
 
     def test_lane_arguments_without_the_separator_are_refused_before_anything_runs(self):
@@ -341,10 +371,32 @@ class Behavior(unittest.TestCase):
         self.assertEqual(self.mise_run("check:editor").returncode, 0)
         self.assertEqual(self.calls(), [
             ["cargo-lane", "clippy", "--locked", "--no-default-features", "--package", "cagents-ui",
-             "--package", "cagents-ui-kit", "--features", "cagents-ui/browser-protocol-fixture",
+             "--package", "cagents-ui-accounts", "--package", "cagents-ui-composer", "--package", "cagents-ui-kit", "--package", "cagents-ui-settings", "--package", "cagents-ui-transcript", "--package", "cagents-git-watch", "--package", "cagents-source-control", "--package", "cagents-fixture-workspace",
+             "--features", "cagents-ui/browser-protocol-fixture",
              "--all-targets"],
             ["cargo-lane", "clippy", "--locked", "--package", "ceditor", "--bin=ceditor"],
         ])
+
+    def test_macos_sentinel_forwards_cargo_json_format_through_mise(self):
+        sentinel = load_sentinel()
+        (self.checkout / "Cargo.toml").write_text('[package]\nname = "cagents"\n')
+        for script in ("check-macos", "cargo-lane", "cargo_warnings.py"):
+            shutil.copy(ROOT / "scripts" / script, self.checkout / "scripts" / script)
+        gate = self.checkout / "scripts/cargo-gate"
+        gate.write_text(RECORDER)
+        gate.chmod(0o755)
+        self.git("add", ".")
+        self.git("commit", "-qm", "macOS tasks fixture")
+
+        with patch.dict(os.environ, self.environment, clear=True):
+            statuses, warnings = sentinel.check_commit(self.checkout, self.root, "HEAD", sentinel.MACOS_CHECKS)
+        self.assertEqual(statuses, dict.fromkeys(sentinel.MACOS_CHECKS, 0))
+        self.assertEqual(warnings, statuses)
+        calls = self.calls()
+        self.assertEqual(len(calls), 3)
+        for call in calls:
+            self.assertEqual(call[:4], ["cargo-gate", "clippy", "--target", "aarch64-apple-darwin"])
+            self.assertEqual(call[-4:], ["--lib", "--bins", "--message-format", "json"])
 
     def test_a_failure_keeps_its_exit_status(self):
         result = self.mise_run("check:cli", status=7)
@@ -361,9 +413,10 @@ class Behavior(unittest.TestCase):
         self.assertEqual(self.mise_run("check").returncode, 0)
         isolation, *builds = self.calls()
         self.assertEqual(isolation, ["check-lane-isolation"])
-        lanes = sorted(tuple(features(call)) for call in builds)
-        self.assertEqual(lanes, [(), ("host",), ("ui",)])
-        self.assertTrue(all(call[-1] == "--all-targets" for call in builds))
+        lanes = sorted(tuple(sorted(features(call))) for call in builds)
+        # The host and UI checks add their opt-in test code's features.
+        self.assertEqual(lanes, [(), ("host", "qualification"), ("measurements", "ui")])
+        self.assertTrue(all("--all-targets" in call for call in builds))
         self.log.unlink()
         # A leaked graph stops it before any build.
         self.assertEqual(self.mise_run("check", status=1).returncode, 1)
@@ -377,11 +430,14 @@ class Behavior(unittest.TestCase):
             ["run-development", "--dictation", "--instance", "a b"],
         ])
 
-    def test_script_contracts_run_every_job_or_the_one_named(self):
+    def test_script_contracts_run_every_group_the_one_named_or_a_ci_jobs_units(self):
+        units = '[["native evidence", "2/3"]]'
         self.assertEqual(self.mise_run("test:scripts").returncode, 0)
-        self.assertEqual(self.mise_run("test:scripts", "native evidence", "2/3").returncode, 0)
+        self.assertEqual(self.mise_run("test:scripts", "native evidence").returncode, 0)
+        self.assertEqual(self.mise_run("test:scripts", "--units", units).returncode, 0)
         recorded = [call[1:] for call in self.calls()]
-        self.assertEqual(recorded, [["verify"], ["run"], ["verify"], ["run", "native evidence", "2/3"]])
+        self.assertEqual(recorded, [["verify"], ["run"], ["verify"], ["run", "native evidence"],
+                                    ["verify"], ["run", "--units", units]])
 
     def test_aggregates_refuse_arguments_instead_of_running_every_lane_whole(self):
         for task in ("check", "test", "ci"):
@@ -398,7 +454,7 @@ class Behavior(unittest.TestCase):
         self.assertEqual(result.returncode, 0, result.stderr)
         self.assertEqual(sorted(call[0] for call in self.calls()), sorted([
             "check-format", "check-protocol-contract", "check-older-clients", "check-update-sources",
-            "script-contracts", "script-contracts",
+            "check-bundled-assets", "script-contracts", "script-contracts",
         ]))
 
     def test_setup_installs_the_toolchain_rust_toolchain_toml_names_then_runs_the_doctor(self):

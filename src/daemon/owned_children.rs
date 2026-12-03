@@ -20,7 +20,7 @@ pub enum DetachedWork {
 }
 
 /// Establish the process boundary before a dedicated provider helper spawns.
-pub(crate) fn initialize_provider_owner() -> io::Result<()> {
+pub fn initialize_provider_owner() -> io::Result<()> {
     #[cfg(target_os = "linux")]
     {
         crate::process::become_subreaper()
@@ -144,7 +144,7 @@ impl OwnedChildren {
 
     /// Start an exact owned root. Darwin registers its fork and exit watch
     /// before the child can exec into provider code.
-    pub(crate) fn spawn(command: std::process::Command) -> io::Result<Self> {
+    pub fn spawn(command: std::process::Command) -> io::Result<Self> {
         #[cfg(target_os = "linux")]
         {
             let mut command = command;
@@ -162,7 +162,7 @@ impl OwnedChildren {
     /// Darwin can prove exact cleanup only for a root watched before exec
     /// that never forked. This is the only Darwin evidence for exit 73.
     #[cfg(target_os = "macos")]
-    pub(crate) fn cleanup_proved(&mut self) -> bool {
+    pub fn cleanup_proved(&mut self) -> bool {
         self.child.is_none()
             && !self.provider.remain()
             && self
@@ -172,7 +172,7 @@ impl OwnedChildren {
     }
 
     #[cfg(target_os = "macos")]
-    pub(crate) fn release_complete(&mut self) -> bool {
+    pub fn release_complete(&mut self) -> bool {
         if self.detached == DetachedWork::Spare {
             // This request authorized leaving detached work alive.
             self.child.is_none() && !self.provider.remain()
@@ -184,7 +184,7 @@ impl OwnedChildren {
     /// Names the server the provider's launcher started. If it becomes this
     /// process's child and is killed, the kill is remembered when it is
     /// reaped, as its status is gone afterwards.
-    pub(crate) fn watch_server(&mut self, server: Process) {
+    pub fn watch_server(&mut self, server: Process) {
         self.server = Some(server);
     }
 
@@ -195,7 +195,7 @@ impl OwnedChildren {
     /// A provider something outside this process killed, such as the system
     /// for memory, spares nothing: what it left would hold the memory it
     /// needed, with no agent left to use it.
-    pub(crate) fn decide_detached(
+    pub fn decide_detached(
         &mut self,
         detached: DetachedWork,
         provider: &[Process],
@@ -223,13 +223,13 @@ impl OwnedChildren {
     /// Set the extra pinned provider peer independently of the eventual
     /// release scope. A wrapper may have started it in another process group.
     #[cfg(target_os = "macos")]
-    pub(crate) fn record_update_server(&mut self, server: &Process) -> io::Result<()> {
+    pub fn record_update_server(&mut self, server: &Process) -> io::Result<()> {
         self.provider = Pinned::pin(std::slice::from_ref(server))?;
         Ok(())
     }
 
     #[cfg(target_os = "macos")]
-    pub(crate) fn spare_update_server(&mut self) {
+    pub fn spare_update_server(&mut self) {
         self.detached = DetachedWork::Spare;
     }
 
@@ -245,12 +245,12 @@ impl OwnedChildren {
             .any(killed_unreaped)
     }
 
-    pub(crate) fn id(&self) -> i32 {
+    pub fn id(&self) -> i32 {
         self.child.as_ref().expect("owned provider").id() as i32
     }
 
     /// A Darwin watch wakes a dedicated holder when a provider forks.
-    pub(crate) fn descendant_events(&self) -> Option<std::os::fd::RawFd> {
+    pub fn descendant_events(&self) -> Option<std::os::fd::RawFd> {
         #[cfg(target_os = "linux")]
         return None;
         #[cfg(target_os = "macos")]
@@ -260,7 +260,7 @@ impl OwnedChildren {
             .map(|tracker| tracker.borrow().fd());
     }
 
-    pub(crate) fn exited(&self) -> bool {
+    pub fn exited(&self) -> bool {
         let Some(child) = &self.child else {
             return true;
         };
@@ -279,7 +279,7 @@ impl OwnedChildren {
     /// Reap adopted tools without consuming the provider leader's exit status.
     /// Keeping that leader unreaped also reserves its process-group identifier
     /// until `terminate` has sent the group's final signal.
-    pub(crate) fn reap_exited_descendants(&self) -> io::Result<()> {
+    pub fn reap_exited_descendants(&self) -> io::Result<()> {
         #[cfg(target_os = "macos")]
         if let Some(tracker) = &self.descendants {
             tracker.borrow_mut().observe()?;
@@ -488,7 +488,7 @@ fn killed_unreaped(pid: i32) -> bool {
 }
 
 #[cfg(target_os = "linux")]
-pub(crate) fn direct_children() -> io::Result<std::collections::BTreeSet<i32>> {
+pub fn direct_children() -> io::Result<std::collections::BTreeSet<i32>> {
     let mut children = std::collections::BTreeSet::new();
     for task in std::fs::read_dir("/proc/self/task")? {
         let path = task?.path().join("children");
@@ -506,15 +506,17 @@ pub(crate) fn direct_children() -> io::Result<std::collections::BTreeSet<i32>> {
 }
 
 #[cfg(target_os = "macos")]
-pub(crate) fn direct_children() -> io::Result<std::collections::BTreeSet<i32>> {
+pub fn direct_children() -> io::Result<std::collections::BTreeSet<i32>> {
     Ok(crate::pinned_process::children_of(std::process::id())?
         .into_iter()
         .filter_map(|pid| i32::try_from(pid).ok())
         .collect())
 }
 
-#[cfg(all(test, target_os = "linux"))] // Adopts work through the Linux subreaper.
-pub(crate) mod tests {
+/// A provider's detached work, for tests of what an owner's teardown leaves.
+#[cfg(all(any(test, feature = "test-support"), target_os = "linux"))]
+#[doc(hidden)]
+pub mod test_support {
     use super::*;
     use std::{os::unix::process::CommandExt, path::Path, process::Command};
 
@@ -523,7 +525,7 @@ pub(crate) mod tests {
     /// - `running`: a command it runs in a session of its own, as Claude Code
     ///   runs each Bash command, and stops itself when it is told to quit;
     /// - `left`: a process it started and leaves running when it quits.
-    pub(crate) fn provider_with_detached_work(root: &Path) -> Command {
+    pub fn provider_with_detached_work(root: &Path) -> Command {
         let mut command = Command::new("/bin/sh");
         command
             .arg("-c")
@@ -546,13 +548,13 @@ record "$3" $left; record "$2" $running
         command
     }
 
-    pub(crate) struct Work {
-        pub(crate) detached: i32,
-        pub(crate) running: i32,
-        pub(crate) left: i32,
+    pub struct Work {
+        pub detached: i32,
+        pub running: i32,
+        pub left: i32,
     }
 
-    pub(crate) fn parent(pid: i32) -> Option<i32> {
+    pub fn parent(pid: i32) -> Option<i32> {
         let stat = std::fs::read_to_string(format!("/proc/{pid}/stat")).ok()?;
         stat[stat.rfind(')')? + 2..].split(' ').nth(1)?.parse().ok()
     }
@@ -564,7 +566,7 @@ record "$3" $left; record "$2" $running
 
     /// The provider's work, once its detached process is adopted by `owner`
     /// and it is ready to stop its command.
-    pub(crate) fn detached_work_under(root: &Path, owner: i32) -> Work {
+    pub fn detached_work_under(root: &Path, owner: i32) -> Work {
         let deadline = Instant::now() + Duration::from_secs(10);
         loop {
             let pid = |name| {
@@ -595,17 +597,17 @@ record "$3" $left; record "$2" $running
     }
 
     #[cfg(target_os = "linux")]
-    pub(crate) fn detached_work(root: &Path) -> Work {
+    pub fn detached_work(root: &Path) -> Work {
         detached_work_under(root, std::process::id() as i32)
     }
 
     #[cfg(target_os = "linux")]
-    pub(crate) fn exists(pid: i32) -> bool {
+    pub fn exists(pid: i32) -> bool {
         Path::new(&format!("/proc/{pid}")).exists()
     }
 
     /// Whether `pid` is still running: neither gone nor an unreaped zombie.
-    pub(crate) fn alive(pid: i32) -> bool {
+    pub fn alive(pid: i32) -> bool {
         std::fs::read_to_string(format!("/proc/{pid}/stat"))
             .is_ok_and(|stat| !stat[stat.rfind(')').unwrap() + 2..].starts_with('Z'))
     }
@@ -613,7 +615,7 @@ record "$3" $left; record "$2" $running
     /// Whether `pid` is gone once `reap` has collected what has exited: a
     /// signalled process exits, and is adopted here, only shortly after.
     #[cfg(target_os = "linux")]
-    pub(crate) fn ends(pid: i32, mut reap: impl FnMut()) -> bool {
+    pub fn ends(pid: i32, mut reap: impl FnMut()) -> bool {
         let deadline = Instant::now() + Duration::from_secs(10);
         while exists(pid) && Instant::now() < deadline {
             reap();
@@ -621,6 +623,13 @@ record "$3" $left; record "$2" $running
         }
         !exists(pid)
     }
+}
+
+#[cfg(all(test, target_os = "linux"))] // Adopts work through the Linux subreaper.
+mod tests {
+    use super::test_support::*;
+    use super::*;
+    use std::{path::Path, process::Command};
 
     // These stand in for the native holder as a Linux subreaper, which adopts
     // what the provider detaches; Darwin has no subreaper to stand in for.

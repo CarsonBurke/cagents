@@ -28,12 +28,12 @@ HANG_GUARD = 60
 INCLUDED = (
     "src/modules.rs",
     "crates/cagents-ui/src/modules.rs",
+    "crates/cagents-window-store/src/persistence/core.rs",
     "build/stated_version.rs",
     "crates/cagents-ui/src/app/repository_clone_lsp_ownership_tests.rs",
     "src/control/handshake_deadline_tests.rs",
-    "src/terminal/worker/bounded_input_tests.rs",
+    "crates/cagents-terminal-host/src/terminal/worker/bounded_input_tests.rs",
     "tests/support/iced_tree.rs",
-    "tests/support/repository_scale.rs",
 )
 
 
@@ -133,7 +133,7 @@ sys.exit({status})
                 self.assertEqual(
                     [json.loads(line) for line in log.read_text().splitlines()],
                     [
-                        [str(self.root), "cargo", "fmt", "--check", "-p", "cagents", "-p", "cagents-host", "-p", "cagents-ui", "-p", "cagents-ui-kit", "-p", "cagents-dictate", "-p", "cagents-browser-import"],
+                        [str(self.root), "cargo", "fmt", "--check", "-p", "cagents", "-p", "cagents-cli", "-p", "cagents-chat-host", "-p", "cagents-terminal-host", "-p", "cagents-git-watch", "-p", "cagents-source-control", "-p", "cagents-fixture-workspace", "-p", "cagents-window-store", "-p", "cagents-host", "-p", "cagents-ui", "-p", "cagents-ui-accounts", "-p", "cagents-ui-composer", "-p", "cagents-ui-kit", "-p", "cagents-ui-settings", "-p", "cagents-ui-transcript", "-p", "cagents-dictate", "-p", "cagents-browser", "-p", "cagents-browser-import"],
                         [str(self.root), "rustfmt", "--edition", "2024", "--check", *INCLUDED],
                     ],
                 )
@@ -154,7 +154,7 @@ sys.exit({status})
                 self.assertEqual(
                     [json.loads(line) for line in log.read_text().splitlines()],
                     [
-                        [str(self.root), "cargo", "fmt", "-p", "cagents", "-p", "cagents-host", "-p", "cagents-ui", "-p", "cagents-ui-kit", "-p", "cagents-dictate", "-p", "cagents-browser-import"],
+                        [str(self.root), "cargo", "fmt", "-p", "cagents", "-p", "cagents-cli", "-p", "cagents-chat-host", "-p", "cagents-terminal-host", "-p", "cagents-git-watch", "-p", "cagents-source-control", "-p", "cagents-fixture-workspace", "-p", "cagents-window-store", "-p", "cagents-host", "-p", "cagents-ui", "-p", "cagents-ui-accounts", "-p", "cagents-ui-composer", "-p", "cagents-ui-kit", "-p", "cagents-ui-settings", "-p", "cagents-ui-transcript", "-p", "cagents-dictate", "-p", "cagents-browser", "-p", "cagents-browser-import"],
                         [str(self.root), "rustfmt", "--edition", "2024", *INCLUDED],
                     ],
                 )
@@ -635,7 +635,7 @@ sys.exit({status})
         self.exercise_included_sources(env)
 
         # Workspace members outside the default set are checked by name.
-        for member in ("crates/cagents-dictate/src/main.rs", "crates/browser-import/src/lib.rs"):
+        for member in ("crates/cagents-cli/src/lib.rs", "crates/cagents-chat-host/src/lib.rs", "crates/cagents-terminal-host/src/lib.rs", "crates/cagents-git-watch/src/lib.rs", "crates/cagents-source-control/src/lib.rs", "crates/cagents-fixture-workspace/src/lib.rs", "crates/cagents-window-store/src/lib.rs", "crates/cagents-dictate/src/main.rs", "crates/cagents-browser/src/lib.rs", "crates/browser-import/src/lib.rs"):
             with self.subTest(member=member):
                 original = (self.root / member).read_text()
                 malformed = "fn   main( ) { }\n"
@@ -648,28 +648,64 @@ sys.exit({status})
 
     def exercise_included_sources(self, env):
         self.write("Cargo.toml", """[workspace]
-members = [".", "crates/cagents-host", "crates/cagents-ui", "crates/cagents-ui-kit", "crates/cagents-dictate", "crates/browser-import"]
+members = [".", "crates/cagents-cli", "crates/cagents-chat-host", "crates/cagents-terminal-host", "crates/cagents-git-watch", "crates/cagents-source-control", "crates/cagents-fixture-workspace", "crates/cagents-window-store", "crates/cagents-host", "crates/cagents-ui", "crates/cagents-ui-accounts", "crates/cagents-ui-composer", "crates/cagents-ui-kit", "crates/cagents-ui-settings", "crates/cagents-ui-transcript", "crates/cagents-dictate", "crates/cagents-browser", "crates/browser-import"]
 [package]
 name = "cagents"
 version = "0.0.0"
 edition = "2024"
 """)
+        self.write("crates/cagents-cli/Cargo.toml", """[package]
+name = "cagents-cli"
+version = "0.0.0"
+edition = "2024"
+""")
+        self.write("crates/cagents-cli/src/lib.rs", "pub fn cli() {}\n")
         self.write("crates/cagents-ui/Cargo.toml", """[package]
 name = "cagents-ui"
 version = "0.0.0"
 edition = "2024"
 """)
+        self.write("crates/cagents-ui-accounts/Cargo.toml", """[package]
+name = "cagents-ui-accounts"
+version = "0.1.0"
+edition = "2024"
+""")
+        self.write("crates/cagents-ui-accounts/src/lib.rs", "pub fn accounts() {}\n")
+        self.write("crates/cagents-ui-composer/Cargo.toml", """[package]
+name = "cagents-ui-composer"
+version = "0.0.0"
+edition = "2024"
+""")
+        self.write("crates/cagents-ui-composer/src/lib.rs", "pub fn composer() {}\n")
         self.write("crates/cagents-ui-kit/Cargo.toml", """[package]
 name = "cagents-ui-kit"
 version = "0.0.0"
 edition = "2024"
 """)
+        self.write("crates/cagents-ui-settings/Cargo.toml", """[package]
+name = "cagents-ui-settings"
+version = "0.0.0"
+edition = "2024"
+""")
+        self.write("crates/cagents-ui-settings/src/lib.rs", "pub fn settings() {}\n")
+        self.write("crates/cagents-ui-transcript/Cargo.toml", """[package]
+name = "cagents-ui-transcript"
+version = "0.0.0"
+edition = "2024"
+""")
+        self.write("crates/cagents-ui-transcript/src/lib.rs", "pub fn transcript() {}\n")
         self.write("crates/cagents-dictate/Cargo.toml", """[package]
 name = "cagents-dictate"
 version = "0.0.0"
 edition = "2024"
 """)
         self.write("crates/cagents-dictate/src/main.rs", "fn main() {}\n")
+        self.write("crates/cagents-browser/Cargo.toml", """[package]
+name = "cagents-browser"
+version = "0.0.0"
+edition = "2024"
+""")
+        self.write("crates/cagents-browser/src/lib.rs", "pub fn browser() {}\n")
         self.write("crates/browser-import/Cargo.toml", """[package]
 name = "cagents-browser-import"
 version = "0.0.0"
@@ -683,6 +719,42 @@ version = "0.0.0"
 edition = "2024"
 """)
         self.write("crates/cagents-host/src/lib.rs", "pub fn host() {}\n")
+        self.write("crates/cagents-chat-host/Cargo.toml", """[package]
+name = "cagents-chat-host"
+version = "0.0.0"
+edition = "2024"
+""")
+        self.write("crates/cagents-chat-host/src/lib.rs", "pub fn chat_host() {}\n")
+        self.write("crates/cagents-terminal-host/Cargo.toml", """[package]
+name = "cagents-terminal-host"
+version = "0.0.0"
+edition = "2024"
+""")
+        self.write("crates/cagents-terminal-host/src/lib.rs", "pub fn terminal_host() {}\n")
+        self.write("crates/cagents-git-watch/Cargo.toml", """[package]
+name = "cagents-git-watch"
+version = "0.0.0"
+edition = "2024"
+""")
+        self.write("crates/cagents-git-watch/src/lib.rs", "pub fn git_watch() {}\n")
+        self.write("crates/cagents-source-control/Cargo.toml", """[package]
+name = "cagents-source-control"
+version = "0.0.0"
+edition = "2024"
+""")
+        self.write("crates/cagents-source-control/src/lib.rs", "pub fn source_control() {}\n")
+        self.write("crates/cagents-fixture-workspace/Cargo.toml", """[package]
+name = "cagents-fixture-workspace"
+version = "0.0.0"
+edition = "2024"
+""")
+        self.write("crates/cagents-fixture-workspace/src/lib.rs", "pub fn fixture_workspace() {}\n")
+        self.write("crates/cagents-window-store/Cargo.toml", """[package]
+name = "cagents-window-store"
+version = "0.0.0"
+edition = "2024"
+""")
+        self.write("crates/cagents-window-store/src/lib.rs", "pub fn store() {}\n")
         self.write("src/lib.rs", 'include!("modules.rs");\n')
         self.write("crates/cagents-ui/src/lib.rs", 'include!("modules.rs");\n')
         self.write("src/modules.rs", '#[cfg(feature = "ui")]\nmod gated;\n')
@@ -693,7 +765,6 @@ edition = "2024"
         self.write("src/gated.rs", """pub fn gated() {}
 include!("terminal/worker/bounded_input_tests.rs");
 include!("../tests/support/iced_tree.rs");
-include!("../tests/support/repository_scale.rs");
 """)
         clean = self.run_checker(env)
         self.assertEqual(clean.returncode, 0, clean.stdout + clean.stderr)
@@ -704,7 +775,7 @@ include!("../tests/support/repository_scale.rs");
                 path.write_text(original + "fn   malformed( ) { }\n")
                 before = {path: path.read_bytes() for path in self.root.rglob("*.rs")}
                 cargo = subprocess.run(
-                    ["cargo", "fmt", "--check", "-p", "cagents", "-p", "cagents-host", "-p", "cagents-ui", "-p", "cagents-ui-kit", "-p", "cagents-dictate", "-p", "cagents-browser-import"],
+                    ["cargo", "fmt", "--check", "-p", "cagents", "-p", "cagents-cli", "-p", "cagents-chat-host", "-p", "cagents-terminal-host", "-p", "cagents-git-watch", "-p", "cagents-source-control", "-p", "cagents-fixture-workspace", "-p", "cagents-window-store", "-p", "cagents-host", "-p", "cagents-ui", "-p", "cagents-ui-accounts", "-p", "cagents-ui-composer", "-p", "cagents-ui-kit", "-p", "cagents-ui-settings", "-p", "cagents-ui-transcript", "-p", "cagents-dictate", "-p", "cagents-browser", "-p", "cagents-browser-import"],
                     cwd=self.root, env=env,
                     capture_output=True, text=True, timeout=HANG_GUARD,
                 )

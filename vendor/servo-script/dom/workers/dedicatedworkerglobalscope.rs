@@ -16,6 +16,7 @@ use js::jsval::UndefinedValue;
 use js::rust::{CustomAutoRooter, CustomAutoRooterGuard, HandleValue};
 use net_traits::image_cache::ImageCache;
 use net_traits::policy_container::{PolicyContainer, RequestPolicyContainer};
+use net_traits::pub_domains::is_same_site;
 use net_traits::request::{
     CredentialsMode, Destination, InsecureRequestsPolicy, Origin, ParserMetadata,
     PreloadedResources, Referrer, RequestBuilder, RequestClient, RequestMode,
@@ -480,6 +481,11 @@ impl DedicatedWorkerGlobalScope {
                         init.origin = ImmutableOrigin::new_opaque();
                     }
                 }
+                let site_for_cookies = if is_same_site(&init.origin, &site_for_cookies) {
+                    site_for_cookies
+                } else {
+                    ImmutableOrigin::new_opaque()
+                };
 
                 let worker_id = init.worker_id;
                 let global = DedicatedWorkerGlobalScope::new(

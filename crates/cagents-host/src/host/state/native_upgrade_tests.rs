@@ -8,7 +8,7 @@ use crate::{
     upgrade::handoff::{Phase, Store},
 };
 use serde_json::{Value, json};
-use std::{os::unix::fs::PermissionsExt, process::Command, time::Duration};
+use std::{os::unix::fs::PermissionsExt, time::Duration};
 
 const TEST: &str = "host::state::native_upgrade_tests::committed_upgrade_shutdown_preserves_real_native_owner_even_if_final_save_fails";
 const MODE: &str = "CAGENTS_UPGRADE_NATIVE_TEST";
@@ -17,18 +17,16 @@ const ROLLOUT_MISSING: &str = "no rollout found for thread id";
 
 #[cfg(target_os = "macos")]
 fn run_darwin_native_fixture(test: &str, mode: &str) {
-    let fixture = tempfile::Builder::new()
-        .prefix("cp.")
-        .tempdir_in("/private/tmp")
-        .unwrap();
+    use crate::{host::fixture_test, process::CommandSpec};
+
+    let fixture = fixture_test::root("cp.", std::path::Path::new("/private/tmp"));
     let root = fixture.path();
     for path in ["home/.codex", "project", "run", "bin"] {
         fs::create_dir_all(root.join(path)).unwrap();
     }
     fs::set_permissions(root.join("run"), fs::Permissions::from_mode(0o700)).unwrap();
     let executable = std::env::current_exe().unwrap();
-    let output = Command::new(&executable)
-        .args(["--exact", test, "--nocapture"])
+    let command = fixture_test::exact(CommandSpec::new(&executable), test)
         .env(MODE, mode)
         .env("CAGENTS_UPGRADE_ROOT", root)
         .env("CAGENTS_UPGRADE_EXE", &executable)
@@ -36,20 +34,12 @@ fn run_darwin_native_fixture(test: &str, mode: &str) {
         .env("CODEX_HOME", root.join("home/.codex"))
         .env("XDG_RUNTIME_DIR", root.join("run"))
         .env(crate::instance::DEVELOPMENT_INSTANCE_ENV, "pair")
-        .output()
-        .unwrap();
-    assert!(
-        output.status.success(),
-        "Darwin native fixture failed ({mode}):\n{}\n{}",
-        String::from_utf8_lossy(&output.stdout),
-        String::from_utf8_lossy(&output.stderr)
-    );
+        .timeout(Duration::from_secs(180));
+    fixture_test::run(&command);
 }
 
-#[cfg(target_os = "macos")]
 struct CloseFixtureChat<'a>(&'a SharedHost, ClientId, Option<TerminalId>);
 
-#[cfg(target_os = "macos")]
 impl Drop for CloseFixtureChat<'_> {
     fn drop(&mut self) {
         if let Some(chat_id) = self.2 {
@@ -60,6 +50,250 @@ impl Drop for CloseFixtureChat<'_> {
             );
         }
     }
+}
+
+#[cfg(target_os = "linux")]
+#[test]
+fn update_impact_settles_a_lost_codex_holder_only_after_the_provider_exits() {
+    let (provider_alive, durable) = match std::env::var(MODE).as_deref() {
+        Ok("lost-holder-live") => (true, false),
+        Ok("lost-durable-holder-live") => (true, true),
+        Ok("lost-holder-ended") => (false, false),
+        Ok("lost-durable-holder-ended") => (false, true),
+        _ => {
+            let test = thread::current().name().unwrap().to_owned();
+            run_isolated(&test, "lost-holder-ended");
+            run_isolated(&test, "lost-durable-holder-ended");
+            run_isolated(&test, "lost-holder-live");
+            run_isolated(&test, "lost-durable-holder-live");
+            return;
+        }
+    };
+    lost_codex_holder_fixture(provider_alive, durable, LostHolderObserver::UpdateImpact);
+}
+
+#[cfg(target_os = "linux")]
+#[test]
+fn session_inventory_settles_lost_codex_holder_after_observed_provider_exit() {
+    if std::env::var(MODE).as_deref() != Ok("lost-holder-inventory") {
+        let test = thread::current().name().unwrap().to_owned();
+        run_isolated(&test, "lost-holder-inventory");
+        return;
+    }
+    lost_codex_holder_fixture(true, false, LostHolderObserver::SessionInventory);
+}
+
+#[cfg(target_os = "linux")]
+enum LostHolderObserver {
+    UpdateImpact,
+    SessionInventory,
+}
+
+#[cfg(target_os = "linux")]
+fn lost_codex_holder_fixture(provider_alive: bool, durable: bool, observer: LostHolderObserver) {
+    use crate::agent_execution::{Authority, Operation, Reply, directory::Scope};
+    use crate::daemon::PinnedProcess;
+    use crate::terminal_ipc::{ClientRequest, ServerResponse};
+    use crate::update::impact::{Disposition, Policy, SessionCause};
+
+    let inventory_only = matches!(observer, LostHolderObserver::SessionInventory);
+    // The isolated test owns the orphan's wait and holds the zombie until
+    // after the daemon has published its exit.
+    assert_eq!(unsafe { libc::prctl(libc::PR_SET_CHILD_SUBREAPER, 1) }, 0);
+    let root = PathBuf::from(std::env::var_os("CAGENTS_UPGRADE_ROOT").unwrap());
+    let program = install_provider(&root);
+    let proof = HostSessionProof {
+        host_session_id: HostSessionId::new("lost-holder-fixture"),
+        host_incarnation: HostIncarnation::new("source"),
+        boot_id: crate::daemon::read_boot_id().unwrap(),
+    };
+    let paths = crate::daemon::RuntimePaths::discover().unwrap();
+    let _lease = crate::daemon::HostLease::acquire(&paths, &proof).unwrap();
+    let host = Arc::new(HostLock::new(HostState::new(proof.clone())));
+    host.lock().unwrap().register_client(0);
+    if inventory_only {
+        assert!(
+            host.lock().unwrap().install_model(
+                crate::host::model::Registry::at(&root.join("model.sqlite3")).unwrap()
+            )
+        );
+    }
+    let mut source = provider_session(&root, &program, &proof);
+    if !durable {
+        source
+            .launch
+            .recipe
+            .environment
+            .insert("CAGENTS_UPGRADE_CODEX_VERSION".into(), "0.169.0".into());
+    }
+    if provider_alive {
+        source
+            .launch
+            .recipe
+            .environment
+            .insert("CAGENTS_UPGRADE_DROP_SOCKET".into(), "1".into());
+    }
+    let chat_id = source.id;
+    super::super::chat::start_execution(
+        &host,
+        0,
+        source,
+        Arc::new(crate::chat::protocol::ExecutionContext::default()),
+    )
+    .unwrap();
+    let _close = CloseFixtureChat(&host, 0, Some(chat_id));
+    let handle = host.lock().unwrap().chats[&chat_id].handle.clone();
+    wait_until(
+        || {
+            handle.confirmed_session_id().as_deref() == Some(THREAD)
+                && handle.check_update_readiness()
+                    == Ok(crate::chat::runtime::UpdateReadiness::Idle)
+        },
+        "the original chat did not become idle",
+    );
+    assert_eq!(handle.native_continuity().retains_provider(), durable);
+    let directory = registry::directory(Kind::Native).unwrap();
+    let socket = registry::socket(&directory, chat_id);
+    let record = registry::evidence(&socket, Kind::Native).unwrap().unwrap();
+    let pin = |identity: &registry::Process| {
+        let pin = PinnedProcess::open(identity.pid as u32).unwrap();
+        assert_eq!(registry::Process::read(identity.pid).unwrap(), *identity);
+        pin
+    };
+    let holder = pin(&record.holder);
+    let provider = pin(&record.root);
+    assert!(holder.signal(libc::SIGKILL).unwrap());
+    wait_until(|| holder.exited().unwrap(), "the holder did not exit");
+    struct Orphan(PinnedProcess, i32);
+    impl Drop for Orphan {
+        fn drop(&mut self) {
+            let _ = self.0.signal(libc::SIGKILL);
+            while unsafe { libc::waitpid(self.1, std::ptr::null_mut(), 0) } < 0
+                && std::io::Error::last_os_error().kind() == std::io::ErrorKind::Interrupted
+            {
+            }
+        }
+    }
+    let provider = Orphan(provider, record.root.pid);
+    let inventory = || {
+        let (response, _, _) = super::super::client::process_request(
+            &host,
+            0,
+            ClientRequest::Agent {
+                authority: Authority::default(),
+                operation: Operation::Context {
+                    scope: Scope::All,
+                    standing: true,
+                },
+            },
+        )
+        .unwrap();
+        let ServerResponse::Agent(Reply::Context(context)) = response else {
+            panic!("unexpected sessions response: {response:?}");
+        };
+        context
+            .into_sessions()
+            .sessions
+            .into_iter()
+            .find(|member| member.session.id == chat_id)
+            .map(|member| member.exited)
+    };
+    let review = || {
+        let (response, _, _) = super::super::client::process_request(
+            &host,
+            0,
+            ClientRequest::UpgradeImpact {
+                policy: Policy::WhenIdle,
+            },
+        )
+        .unwrap();
+        let ServerResponse::UpgradeImpact(impact) = response else {
+            panic!("unexpected upgrade impact response: {response:?}");
+        };
+        let [session] = impact.sessions.as_slice() else {
+            panic!("expected one conversation: {impact:?}");
+        };
+        assert_eq!(session.id, chat_id);
+        (session.disposition, session.reason.clone())
+    };
+    if provider_alive {
+        handle
+            .command(crate::chat::Command::Prompt {
+                text: "Disconnect the fixture socket".into(),
+                attachments: Vec::new(),
+                mode: crate::chat::PromptMode::Send,
+            })
+            .unwrap();
+        wait_until(
+            || {
+                handle
+                    .snapshot(None)
+                    .is_some_and(|snapshot| snapshot.exited)
+            },
+            "the chat worker did not stop after its socket closed",
+        );
+        if inventory_only {
+            assert_eq!(inventory(), Some(false));
+        } else {
+            assert_eq!(
+                review(),
+                (Disposition::Blocked, SessionCause::UnsettledProvider)
+            );
+        }
+        assert!(!provider.0.exited().unwrap());
+        assert_eq!(
+            registry::execution_record(&socket).unwrap().as_ref(),
+            Some(&record)
+        );
+    }
+    let lifecycle_wait = inventory_only.then(|| {
+        let mut lifecycle = super::super::lifecycle::Lifecycle::new();
+        wait_until(
+            || {
+                lifecycle.maintain(&host, true);
+                lifecycle.waiting_holders().len() == 1
+            },
+            "lifecycle did not watch the surviving provider",
+        );
+        let listener = std::os::unix::net::UnixListener::bind(root.join("wait.sock")).unwrap();
+        // Drain any worker wake already queued. The listener stays quiet.
+        crate::daemon::wait_for_activity_until(&listener, Some(Instant::now()), &[]).unwrap();
+        (lifecycle, listener)
+    });
+    assert!(provider.0.signal(libc::SIGKILL).unwrap());
+    if let Some((mut lifecycle, listener)) = lifecycle_wait {
+        let deadline = Instant::now() + Duration::from_secs(10);
+        crate::daemon::wait_for_activity_until(
+            &listener,
+            Some(deadline),
+            lifecycle.waiting_holders(),
+        )
+        .unwrap();
+        assert!(
+            Instant::now() < deadline,
+            "provider exit did not wake lifecycle"
+        );
+        assert!(provider.0.exited().unwrap());
+        lifecycle.maintain(&host, true);
+        assert_ne!(
+            inventory(),
+            Some(false),
+            "session inventory still lists the exact exited provider as live"
+        );
+    } else {
+        wait_until(|| provider.0.exited().unwrap(), "the provider did not exit");
+        wait_until(
+            || review() == (Disposition::Resumes, SessionCause::ProviderEnded),
+            "update impact never settled the exact exited provider",
+        );
+    }
+    assert!(handle.is_completed());
+    assert_eq!(handle.native_continuity(), NativeContinuity::ReconnectOnly);
+    assert_eq!(
+        registry::Process::read(record.root.pid).unwrap(),
+        record.root
+    );
+    assert!(registry::execution_record(&socket).unwrap().is_none());
 }
 
 #[cfg(target_os = "macos")]
@@ -227,14 +461,31 @@ fn paired_codex_close_prepares_floor_resume_with_exact_receipts() {
             .contains("console's end could not be proved")
     );
 
-    let native_receipt = native_directory.join(format!(
-        "{}-{}-{}.closed",
-        chat_id, native_owner.holder.pid, native_owner.holder.start
-    ));
-    let scoped_receipt = native_receipt.with_extension("spared");
-    fs::rename(&native_receipt, &scoped_receipt).unwrap();
+    let set_close_scope = |scope: &str| {
+        let ledger = native_directory.join("close-receipts.sqlite");
+        let connection = rusqlite::Connection::open_with_flags(
+            crate::secure_file::sqlite_path(&ledger),
+            rusqlite::OpenFlags::SQLITE_OPEN_READ_WRITE | rusqlite::OpenFlags::SQLITE_OPEN_NOFOLLOW,
+        )
+        .unwrap();
+        assert_eq!(
+            connection
+                .execute(
+                    "UPDATE receipts SET scope = ?1 WHERE terminal = ?2 AND pid = ?3 AND start = ?4",
+                    rusqlite::params![
+                        scope,
+                        chat_id.to_string(),
+                        native_owner.holder.pid,
+                        native_owner.holder.start.to_be_bytes()
+                    ],
+                )
+                .unwrap(),
+            1
+        );
+    };
+    set_close_scope("spared");
     let rejected = resume();
-    fs::rename(scoped_receipt, native_receipt).unwrap();
+    set_close_scope("closed");
     assert!(
         rejected
             .unwrap_err()
@@ -269,6 +520,12 @@ fn paired_codex_close_prepares_floor_resume_with_exact_receipts() {
     assert!(matches!(resumed, ServerResponse::ChatAttached { .. }));
     let resumed_handle = host.lock().unwrap().chats[&resumed_id].handle.clone();
     wait_durable(&resumed_handle);
+    let current_proof = host.lock().unwrap().proof().clone();
+    assert_eq!(
+        crate::chat::native_holder::closed_source(&issued, &current_proof).unwrap(),
+        Some((native_owner, true)),
+        "a saved predecessor can still retry after the successor starts"
+    );
     let resumed_control = registry::socket(&native_directory, resumed_id);
     let resumed_owner = registry::evidence(&resumed_control, Kind::Native)
         .unwrap()
@@ -431,7 +688,7 @@ fi";
     );
     if original_forks {
         assert_eq!(
-            execution_end(&saved.source, &original.boot_id, Ok(Vec::new())),
+            execution_end(&saved.source, &original.boot_id, Ok(Vec::new()), None),
             ExecutionEnd::Unproved,
             "scoped evidence must never stand in for whole-tree cleanup"
         );
@@ -524,11 +781,106 @@ fi";
     ignore = "the retained fixture adopts escaped descendants as a subreaper, which Darwin lacks (#4045)"
 )]
 fn committed_upgrade_shutdown_preserves_real_native_owner_even_if_final_save_fails() {
-    match std::env::var(MODE).as_deref() {
-        Ok("provider") => return provider(),
-        Ok("fixture") => {}
-        _ => return run_isolated(TEST, "fixture"),
+    if std::env::var(MODE).as_deref() == Ok("provider") {
+        return provider();
     }
+    if enter_committed_upgrade_fixture("fixture") {
+        committed_upgrade_fixture(false);
+    }
+}
+
+#[test]
+#[cfg_attr(
+    target_os = "macos",
+    ignore = "the retained fixture adopts escaped descendants as a subreaper, which Darwin lacks (#4045)"
+)]
+fn failed_native_upgrade_fixture_reaps_detached_holder_and_provider() {
+    if !enter_committed_upgrade_fixture("fixture-close-refusal") {
+        return;
+    }
+    let failure = std::panic::catch_unwind(|| committed_upgrade_fixture(true))
+        .expect_err("the fixture must reach the injected failure after close refusal");
+    let refusal = failure
+        .downcast::<InjectedCloseFailure>()
+        .unwrap_or_else(|other| std::panic::resume_unwind(other));
+
+    // Observe the result while the fixture worker is still running. The
+    // supervisor's final descendant sweep has not run, so it cannot hide
+    // a broken guard. is_current also counts an unreaped zombie as present.
+    for identity in &refusal.0 {
+        assert!(
+            !identity.is_current(),
+            "fixture process survived unwind: {identity:?}"
+        );
+    }
+}
+
+struct InjectedCloseFailure([registry::Process; 2]);
+
+fn enter_committed_upgrade_fixture(mode: &str) -> bool {
+    let thread = thread::current();
+    let test = thread.name().expect("named native upgrade fixture");
+    if std::env::var(MODE).as_deref() == Ok(mode) {
+        assert_eq!(
+            std::env::var(crate::retained_fixture::OWNER_ENV).as_deref(),
+            Ok(format!("worker:{test}").as_str()),
+            "the native upgrade fixture must run under its retained supervisor"
+        );
+        return true;
+    }
+    if !crate::retained_fixture::run_isolated() {
+        run_isolated(test, mode);
+    }
+    false
+}
+
+struct NativeFixtureProcesses([crate::daemon::PinnedProcess; 2]);
+
+impl NativeFixtureProcesses {
+    fn pin(record: &registry::Record) -> Self {
+        Self([&record.root, &record.holder].map(|identity| {
+            let pin = crate::daemon::PinnedProcess::open_unreaped(identity.pid as u32).unwrap();
+            assert!(identity.is_current(), "lost fixture process {identity:?}");
+            pin
+        }))
+    }
+}
+
+impl Drop for NativeFixtureProcesses {
+    fn drop(&mut self) {
+        // The fixture runs normal holder enrollment, including real user
+        // scopes where available. Bound cleanup to these two pinned owners,
+        // then let the already-running subreaper reap any adopted processes.
+        for process in &self.0 {
+            if let Err(error) = process.signal(libc::SIGKILL) {
+                eprintln!(
+                    "cannot stop native fixture process {}: {error}",
+                    process.pid()
+                );
+            }
+        }
+        let deadline = Instant::now() + Duration::from_secs(10);
+        for process in &self.0 {
+            loop {
+                match process.reaped() {
+                    Ok(true) => break,
+                    Ok(false) if Instant::now() < deadline => {
+                        thread::sleep(Duration::from_millis(10));
+                    }
+                    result => {
+                        eprintln!(
+                            "native fixture process {} did not reap: {result:?}",
+                            process.pid()
+                        );
+                        break;
+                    }
+                }
+            }
+        }
+    }
+}
+
+fn committed_upgrade_fixture(inject_close_failure: bool) {
     let root = std::path::PathBuf::from(std::env::var_os("CAGENTS_UPGRADE_ROOT").unwrap());
     let program = install_provider(&root);
     let proof = HostSessionProof {
@@ -538,8 +890,12 @@ fn committed_upgrade_shutdown_preserves_real_native_owner_even_if_final_save_fai
     };
     let paths = crate::daemon::RuntimePaths::discover().unwrap();
     let mut lease = Some(crate::daemon::HostLease::acquire(&paths, &proof).unwrap());
-    let cleanup_proof = Arc::new(Mutex::new(proof.clone()));
-    for fail_final_save in [false, true] {
+    let save_failure_cases: &[bool] = if inject_close_failure {
+        &[true]
+    } else {
+        &[false, true]
+    };
+    for &fail_final_save in save_failure_cases {
         let ownership_path = root.join(format!("ownership-{fail_final_save}.sqlite3"));
         let host = Arc::new(crate::host::state::HostLock::new(HostState::new(
             proof.clone(),
@@ -554,30 +910,6 @@ fn committed_upgrade_shutdown_preserves_real_native_owner_even_if_final_save_fai
         )
         .unwrap();
         let handle = host.lock().unwrap().chats[&id].handle.clone();
-        // Always reclaim on a failed assertion; preservation is deliberately
-        // exercised below, so merely dropping the handle is not cleanup.
-        struct Cleanup {
-            handle: Option<crate::chat::runtime::Handle>,
-            source: Session,
-            proof: Arc<Mutex<HostSessionProof>>,
-        }
-        impl Drop for Cleanup {
-            fn drop(&mut self) {
-                if let Some(handle) = &self.handle
-                    && handle.close().is_err()
-                {
-                    let host = Arc::new(crate::host::state::HostLock::new(HostState::new(
-                        self.proof.lock().unwrap().clone(),
-                    )));
-                    let _ = super::super::chat::close_retained_native(&host, &self.source);
-                }
-            }
-        }
-        let mut cleanup = Cleanup {
-            handle: Some(handle.clone()),
-            source: host.lock().unwrap().chats[&id].session.clone(),
-            proof: cleanup_proof.clone(),
-        };
         wait_durable(&handle);
         // A committed upgrade transfers delegated capability ownership; the
         // normal-shutdown retirement hook must not erase this live source.
@@ -595,6 +927,7 @@ fn committed_upgrade_shutdown_preserves_real_native_owner_even_if_final_save_fai
             .unwrap();
         let socket = registry::socket(&registry::directory(Kind::Native).unwrap(), id);
         let record = registry::evidence(&socket, Kind::Native).unwrap().unwrap();
+        let _processes = NativeFixtureProcesses::pin(&record);
         assert!(record.root.is_current());
         for policy in [
             crate::update::impact::Policy::WhenIdle,
@@ -684,7 +1017,6 @@ fn committed_upgrade_shutdown_preserves_real_native_owner_even_if_final_save_fai
                 ..proof.clone()
             };
             lease = Some(crate::daemon::HostLease::acquire(&paths, &next).unwrap());
-            *cleanup_proof.lock().unwrap() = next.clone();
             let mut state = HostState::new(next);
             state.install_model(crate::host::model::Registry::at(&ownership_path).unwrap());
             state.register_client(0);
@@ -836,6 +1168,13 @@ fn committed_upgrade_shutdown_preserves_real_native_owner_even_if_final_save_fai
                 .close_with_receipt(&replacement.session, &current_proof)
                 .unwrap();
             successor.lock().unwrap().retire_terminal(id);
+            if inject_close_failure {
+                assert!(record.holder.is_current() && record.root.is_current());
+                std::panic::panic_any(InjectedCloseFailure([
+                    record.holder.clone(),
+                    record.root.clone(),
+                ]));
+            }
             // Closing the replaced views must retain that exact successor
             // authority. A retry through an old alias must reconcile it too.
             assert_eq!(
@@ -863,7 +1202,6 @@ fn committed_upgrade_shutdown_preserves_real_native_owner_even_if_final_save_fai
                 ..proof.clone()
             };
             lease = Some(crate::daemon::HostLease::acquire(&paths, &retry_proof).unwrap());
-            *cleanup_proof.lock().unwrap() = retry_proof.clone();
             let mut state = HostState::new(retry_proof);
             state.install_model(crate::host::model::Registry::at(&ownership_path).unwrap());
             let successor = Arc::new(crate::host::state::HostLock::new(state));
@@ -889,7 +1227,6 @@ fn committed_upgrade_shutdown_preserves_real_native_owner_even_if_final_save_fai
             fault
                 .execute_batch("DROP TRIGGER refuse_native_retirement;")
                 .unwrap();
-            cleanup.handle.take(); // The authoritative receipt now owns cleanup proof.
             drop(successor);
             drop(lease.take());
             let last = HostSessionProof {
@@ -897,7 +1234,6 @@ fn committed_upgrade_shutdown_preserves_real_native_owner_even_if_final_save_fai
                 ..proof.clone()
             };
             lease = Some(crate::daemon::HostLease::acquire(&paths, &last).unwrap());
-            *cleanup_proof.lock().unwrap() = last.clone();
             let mut state = HostState::new(last);
             state.install_model(crate::host::model::Registry::at(&ownership_path).unwrap());
             let restarted = Arc::new(crate::host::state::HostLock::new(state));
@@ -936,18 +1272,69 @@ fn committed_upgrade_shutdown_preserves_real_native_owner_even_if_final_save_fai
                     .is_none(),
                 "a close receipt must not authorize a changed conversation"
             );
+            // Ordinary close receipts live in the indexed ledger; flat files
+            // appear only while publishing for a rollback daemon. Snapshot both.
             let receipts = || {
-                let mut files = fs::read_dir(registry::directory(Kind::Native).unwrap())
+                let directory = registry::directory(Kind::Native).unwrap();
+                let mut flat = fs::read_dir(&directory)
                     .unwrap()
                     .map(Result::unwrap)
                     .filter(|entry| entry.path().extension().is_some_and(|ext| ext == "closed"))
                     .map(|entry| (entry.file_name(), fs::read(entry.path()).unwrap()))
                     .collect::<Vec<_>>();
-                files.sort_by(|a, b| a.0.cmp(&b.0));
-                files
+                flat.sort_by(|a, b| a.0.cmp(&b.0));
+                let ledger = directory.join("close-receipts.sqlite");
+                let (format, indexed) = if ledger.exists() {
+                    let connection = rusqlite::Connection::open_with_flags(
+                        crate::secure_file::sqlite_path(&ledger),
+                        rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY
+                            | rusqlite::OpenFlags::SQLITE_OPEN_NOFOLLOW,
+                    )
+                    .unwrap();
+                    let format = connection
+                        .query_row("SELECT flat FROM publication_format", [], |row| {
+                            row.get::<_, bool>(0)
+                        })
+                        .unwrap();
+                    let mut statement = connection
+                        .prepare(
+                            "SELECT r.boot, r.terminal, r.pid, r.start, r.scope, r.payload,
+                                    r.paired_closed, r.unindexed,
+                                    (SELECT group_concat(hex(s.digest)) FROM
+                                        (SELECT digest FROM sources WHERE receipt = r.id
+                                         ORDER BY digest) s)
+                             FROM receipts r
+                             ORDER BY r.boot, r.terminal, r.pid, r.start, r.scope",
+                        )
+                        .unwrap();
+                    let rows = statement
+                        .query_map([], |row| {
+                            Ok((
+                                row.get::<_, String>(0)?,
+                                row.get::<_, String>(1)?,
+                                row.get::<_, i64>(2)?,
+                                row.get::<_, Vec<u8>>(3)?,
+                                row.get::<_, String>(4)?,
+                                row.get::<_, Vec<u8>>(5)?,
+                                row.get::<_, bool>(6)?,
+                                row.get::<_, bool>(7)?,
+                                row.get::<_, Option<String>>(8)?,
+                            ))
+                        })
+                        .unwrap()
+                        .collect::<Result<Vec<_>, _>>()
+                        .unwrap();
+                    (Some(format), rows)
+                } else {
+                    (None, Vec::new())
+                };
+                (flat, format, indexed)
             };
             let receipts_before = receipts();
-            assert!(!receipts_before.is_empty());
+            assert!(
+                !receipts_before.2.is_empty(),
+                "the completed paired close must have published an indexed receipt"
+            );
             let authority_before = serde_json::to_vec(
                 &execution
                     .lock()
@@ -1068,8 +1455,8 @@ fn committed_upgrade_shutdown_preserves_real_native_owner_even_if_final_save_fai
             );
         }
         wait_until(
-            || !record.root.is_current(),
-            "explicit Close did not reap provider",
+            || !record.root.is_current() && !record.holder.is_current(),
+            "explicit Close did not reap the holder and provider",
         );
         assert!(registry::evidence(&socket, Kind::Native).unwrap().is_none());
     }
@@ -1643,7 +2030,7 @@ fn upgrade_restore_isolates_a_retained_conversation_whose_rollout_is_missing() {
         || !record.root.is_current(),
         "explicit Close did not reap provider",
     );
-    let registry_directory = tempfile::tempdir_in("/var/tmp").unwrap();
+    let registry_directory = crate::test_fixture::tempdir().unwrap();
     rollback.lock().unwrap().install_model(
         super::super::model::Registry::at(&registry_directory.path().join("registry.sqlite3"))
             .unwrap(),
@@ -1800,9 +2187,18 @@ fn upgrade_restore_stops_only_the_conversations_whose_restart_fails() {
         track(id);
         ids.insert(thread, id);
     }
+    let pane_session = host.lock().unwrap().chats[&ids[stalled]].current_session();
+    assert_eq!(pane_session.proof.as_ref(), Some(&proof));
+    assert_eq!(pane_session.launch.session_id.as_deref(), Some(stalled));
+    assert_eq!(
+        pane_session.native_continuity,
+        NativeContinuity::ReconnectOnly
+    );
     use crate::update::impact::Disposition;
-    verify_agent_run_warning(&host, &root, ids[retained], Disposition::Continues, &[]);
-    let (agent, queued) = verify_agent_run_warning(
+    let (_, carried_on, drain) =
+        verify_agent_run_warning(&host, &root, ids[retained], Disposition::Continues, &[]);
+    drop(drain);
+    let (agent, mut queued, drain) = verify_agent_run_warning(
         &host,
         &root,
         ids[restarted],
@@ -1827,6 +2223,7 @@ fn upgrade_restore_stops_only_the_conversations_whose_restart_fails() {
     ));
     super::super::finish_chat_shutdown(&host).unwrap();
     drop(host);
+    drop(drain);
     let store = || Store::discover().unwrap();
     let checkpoint = store().load().unwrap().unwrap();
     assert_eq!(checkpoint.phase, Phase::Ready);
@@ -1903,6 +2300,7 @@ fn upgrade_restore_stops_only_the_conversations_whose_restart_fails() {
             assert!(registry.agent_run_is_queued(*run).unwrap());
         }
     }
+    queued.extend(carried_on);
     let courier = super::super::agent_execution::mailbox::Courier::start(&updated).unwrap();
     wait_until(
         || {
@@ -1915,13 +2313,26 @@ fn upgrade_restore_stops_only_the_conversations_whose_restart_fails() {
     );
     courier.wake_and_wait_for_scan();
     let delivered = fs::read_to_string(root.join("queued-provider-inputs")).unwrap();
+    let sent_to = |thread: &str| {
+        delivered
+            .lines()
+            .filter(|line| line.split_once(' ').is_some_and(|(to, _)| to == thread))
+            .collect::<Vec<_>>()
+    };
     assert_eq!(
-        delivered.lines().collect::<Vec<_>>(),
+        sent_to(restarted),
         [
-            format!("{restarted} first accepted message"),
-            format!("{restarted} second accepted message"),
+            format!("{restarted} {CONTINUED}"),
+            format!("{restarted} {FIRST_MESSAGE}"),
+            format!("{restarted} {QUEUED_PROMPT}"),
+            format!("{restarted} {SECOND_MESSAGE}"),
         ],
-        "the restored provider must get each message once, on the exact conversation and in order",
+        "the restored provider must carry on the stopped turn, then get each queued prompt and message once, on the exact conversation and in order",
+    );
+    assert_eq!(
+        sent_to(retained),
+        [format!("{retained} {CONTINUED}")],
+        "the conversation kept running must carry on its stopped turn once",
     );
     drop(courier);
     // The two that failed were stopped, down to the stalled server, and are
@@ -1963,7 +2374,6 @@ fn upgrade_restore_stops_only_the_conversations_whose_restart_fails() {
                 crate::terminal::ipc::ClientRequest::ResolveUpgradeChat { source },
             )
             .unwrap_err()
-            .message
         };
         // The descriptor was issued before its thread was named; the pane
         // saved the confirmed alias once it was. Both learn why it stopped.
@@ -1974,38 +2384,56 @@ fn upgrade_restore_stops_only_the_conversations_whose_restart_fails() {
         assert_eq!(confirmed.launch.session_id.as_deref(), Some(thread));
         for source in [issued.source.clone(), confirmed.clone()] {
             let refusal = resolve(source);
-            assert!(
-                refusal.starts_with(crate::chat::UPDATE_RESTART_STOPPED)
-                    && refusal.contains(reason),
-                "{refusal:?}"
+            assert_eq!(refusal.code, ProtocolErrorCode::UpdateRestartStopped);
+            assert!(refusal.retryable);
+            assert_eq!(
+                refusal.message,
+                crate::chat::update_restart_stopped(&entry.reason)
             );
         }
         // Another thread under the same pane is not the one that stopped.
         let mut other = confirmed;
         other.launch.session_id = Some(uuid::Uuid::new_v4().to_string());
         let refusal = resolve(other);
-        assert!(
-            !refusal.starts_with(crate::chat::UPDATE_RESTART_STOPPED),
-            "{refusal:?}"
-        );
+        assert_ne!(refusal.code, ProtocolErrorCode::UpdateRestartStopped);
     }
 
-    // Reopening a stopped conversation starts it again, and it no longer
-    // needs attention.
+    // Use the framed client that the pane uses. Its ordinary restore only
+    // attaches, and Reopen sends an explicit Start with the saved descriptor.
+    let connect = |session, intent| {
+        let (stream, peer) = std::os::unix::net::UnixStream::pair().unwrap();
+        let host = updated.clone();
+        let serving =
+            thread::spawn(move || super::super::client::serve_fixture_user(peer, 1, host));
+        let result =
+            crate::chat::client::ClientHandle::fixture_connect(stream, session, intent, None);
+        (result, serving)
+    };
     fs::remove_file(root.join(format!("stall-{stalled}"))).unwrap();
-    let mut reopen = saved(stalled).source;
-    reopen.proof = None;
-    super::super::client::process_request(
-        &updated,
-        0,
-        crate::terminal::ipc::ClientRequest::ChatStart {
-            session: reopen,
-            source: None,
-            terminate_source: false,
-            execution_environment: Default::default(),
-        },
-    )
-    .unwrap();
+    let (restored, serving) = connect(pane_session.clone(), crate::chat::Intent::RestoreExisting);
+    let refused_restore = restored.err().expect("the update stopped this pane");
+    assert_eq!(
+        refused_restore.recovery,
+        crate::chat::Recovery::UpdateStopped
+    );
+    serving.join().unwrap();
+
+    // A stale Codex pane can still claim durable continuity and match its
+    // stopped identity. The durable path must refuse to start another owner.
+    let mut durable_alias = pane_session.clone();
+    durable_alias.native_continuity = saved(retained).source.native_continuity;
+    assert!(durable_alias.native_continuity.retains_provider());
+    assert!(durable_alias.has_valid_native_continuity());
+    let (stale, serving) = connect(durable_alias, crate::chat::Intent::Start);
+    let refused_start = stale.err().expect("a durable start must not relaunch");
+    assert_eq!(refused_start.recovery, crate::chat::Recovery::Blocked);
+    assert_eq!(refused_start.message, refused_restore.message);
+    serving.join().unwrap();
+    assert!(!updated.lock().unwrap().chats.contains_key(&ids[stalled]));
+    assert_eq!(store().unattached().unwrap().len(), 2);
+
+    let (reopened, serving) = connect(pane_session, crate::chat::Intent::Start);
+    let reopened = reopened.unwrap();
     let handle = updated.lock().unwrap().chats[&ids[stalled]].handle.clone();
     track(ids[stalled]);
     wait_until(
@@ -2015,6 +2443,10 @@ fn upgrade_restore_stops_only_the_conversations_whose_restart_fails() {
     let unattached = store().unattached().unwrap();
     assert_eq!(unattached.len(), 1);
     assert_eq!(unattached[0].id, ids[refused]);
+    assert_eq!(reopened.session().id, ids[stalled]);
+    reopened.close().unwrap();
+    drop(reopened);
+    serving.join().unwrap();
 
     // The restored ones are attached as their panes would attach them.
     for thread in [retained, restarted] {
@@ -2038,7 +2470,7 @@ fn upgrade_restore_stops_only_the_conversations_whose_restart_fails() {
         )
         .unwrap();
     }
-    for thread in [retained, restarted, stalled] {
+    for thread in [retained, restarted] {
         assert!(matches!(
             super::super::client::process_request(
                 &updated,
@@ -2061,6 +2493,10 @@ fn upgrade_restore_stops_only_the_conversations_whose_restart_fails() {
 const HELD_PROMPT: &str = "Work until this test interrupts the turn";
 const FIRST_MESSAGE: &str = "first accepted message";
 const SECOND_MESSAGE: &str = "second accepted message";
+/// A prompt the person queued behind the run the update stops.
+const QUEUED_PROMPT: &str = "queued direct prompt";
+/// How the fake provider logs the prompt that carries on the stopped turn.
+const CONTINUED: &str = "carried on";
 
 fn verify_agent_run_warning(
     host: &SharedHost,
@@ -2068,7 +2504,11 @@ fn verify_agent_run_warning(
     id: TerminalId,
     disposition: crate::update::impact::Disposition,
     messages: &[&str],
-) -> (crate::model::AgentId, Vec<crate::model::RunId>) {
+) -> (
+    crate::model::AgentId,
+    Vec<crate::model::RunId>,
+    crate::instance::UpdateDrain,
+) {
     use super::super::agent_execution as execution;
     use crate::agent_execution::{
         Authority, Destination, HostedSession, Origin, Spec, Start, State, Submit, Surface, Target,
@@ -2110,17 +2550,14 @@ fn verify_agent_run_warning(
         .unwrap();
     let agent = accepted.agent.id;
     let run = accepted.run.id;
-    let handle = {
+    {
         let mut state = host.lock().unwrap();
-        let record = &state.chats[&id];
-        let session = HostedSession::Chat(record.session.clone());
-        let handle = record.handle.clone();
+        let session = HostedSession::Chat(state.chats[&id].session.clone());
         registry.reserve_agent_launch(agent, &session).unwrap();
         registry.bind_agent(agent, None, session).unwrap();
         accepted.agent = registry.agent(agent).unwrap();
         state.install_model(registry);
-        handle
-    };
+    }
     let registry = execution::registry(host).unwrap();
     let state = || registry.lock().unwrap().agent_run(run).unwrap().state;
     execution::dispatch_accepted(host, accepted).unwrap();
@@ -2129,9 +2566,28 @@ fn verify_agent_run_warning(
         "the original turn did not start",
     );
 
+    // With messages queued, the person also queues a prompt of their own
+    // between them, which the update must keep as it keeps the messages.
+    let direct = |body: &str| {
+        let (accepted, start) = execution::prompt(
+            host,
+            &Authority::default(),
+            Submit {
+                name: None,
+                destination: Destination::Existing(agent),
+                prompt: body.into(),
+                idempotency_key: format!("queued-prompt-{id}"),
+            },
+            false,
+        )
+        .unwrap();
+        assert!(matches!(start, Start::Queued { .. }), "{start:?}");
+        accepted.run.id
+    };
     let queued: Vec<_> = messages
         .iter()
-        .map(|&body| {
+        .enumerate()
+        .flat_map(|(index, &body)| {
             let handed = execution::mailbox::hand(
                 host,
                 &Authority::default(),
@@ -2154,11 +2610,11 @@ fn verify_agent_run_warning(
                 );
             };
             assert!(registry.lock().unwrap().agent_run_is_queued(run).unwrap());
-            run
+            std::iter::once(run).chain((index == 0).then(|| direct(QUEUED_PROMPT)))
         })
         .collect();
 
-    use crate::update::impact::{Disposition, Policy, SessionCause};
+    use crate::update::impact::{Disposition, Policy, QueuedPrompts, SessionCause};
     let idle_disposition = if disposition == Disposition::Interrupted {
         Disposition::WaitsForIdle
     } else {
@@ -2172,61 +2628,404 @@ fn verify_agent_run_warning(
         assert!(!impact.blocked(), "{impact:?}");
         let session = impact.sessions.iter().find(|item| item.id == id).unwrap();
         assert_eq!(session.disposition, expected);
+        // A turn the update carries goes on, its end unrecorded; one it
+        // stops carries on after the update.
+        let (queued_prompts, says) = if expected == Disposition::Continues {
+            (
+                QueuedPrompts::None,
+                "ends this agent’s current run as stopped",
+            )
+        } else {
+            (
+                QueuedPrompts::ContinuesWithQueue,
+                "after the update it carries on from where it stopped, where its conversation can, then takes the prompts queued behind it, in order",
+            )
+        };
         assert_eq!(
             session.reason,
-            SessionCause::AgentRunUnconfirmed {
-                queued_prompts: false
-            }
+            SessionCause::AgentRunUnconfirmed { queued_prompts }
         );
         let reason = session.review().reason;
-        assert!(reason.contains("without a confirmed result"), "{reason}");
-        assert!(!reason.contains("queued prompts"), "{reason}");
+        assert!(reason.contains(says), "{reason}");
     }
-    // Interrupt the exact active run. The held message runs stay unclaimed.
-    handle.interrupt_run(run).unwrap();
+    // Only an update the person confirmed suspends a run for it.
+    let suspend = || {
+        execution::process(
+            host,
+            Authority::default(),
+            crate::agent_execution::Operation::SuspendForUpdate { chat: id },
+        )
+    };
+    let refused = suspend().unwrap_err();
+    assert!(refused.contains("No confirmed update"), "{refused}");
+    assert_eq!(state(), State::Running);
+    // The update stops the exact active run as its worker does. The run goes
+    // back to the head of its agent's queue, to carry on its turn, and every
+    // prompt and message queued behind it waits for the next daemon.
+    let drain = crate::instance::UpdateDrain::acquire().unwrap();
+    // First the update stops the turn's background subagents on their own,
+    // with a plain chat command from a client attached to the conversation.
+    // That is the update's stop, not a person taking the agent over, so the
+    // run's warning and the scope the person confirmed are unchanged (#5793).
+    let confirmed = super::update::inspect(host, Policy::Interrupt, false).unwrap();
+    const UPDATER: u64 = 23;
+    host.lock()
+        .unwrap()
+        .chats
+        .get_mut(&id)
+        .unwrap()
+        .subscribers
+        .insert(UPDATER, false);
+    execution::interactive(
+        host,
+        UPDATER,
+        crate::terminal_ipc::ClientRequest::ChatCommand {
+            chat_id: id,
+            command: crate::chat::Command::StopSubagent {
+                id: "background-child".into(),
+            },
+        },
+        |_| Ok(crate::terminal_ipc::ServerResponse::Accepted),
+    )
+    .unwrap();
+    host.lock()
+        .unwrap()
+        .chats
+        .get_mut(&id)
+        .unwrap()
+        .subscribers
+        .remove(&UPDATER);
+    assert!(
+        !registry
+            .lock()
+            .unwrap()
+            .agent_is_interactive(agent)
+            .unwrap()
+    );
+    let observed = super::update::inspect(host, Policy::Interrupt, false).unwrap();
+    assert_eq!(confirmed.uncovered(&observed), None);
+    assert!(matches!(
+        suspend().unwrap(),
+        crate::agent_execution::Reply::Requests(requests) if requests.is_empty()
+    ));
     wait_until(
-        || state() == State::Cancelled,
+        || {
+            registry
+                .lock()
+                .unwrap()
+                .agent_run_resumes_after_update(run)
+                .unwrap()
+        },
         "the provider did not confirm interruption",
     );
-    (agent, queued)
+    let stopped = registry.lock().unwrap().agent_run(run).unwrap();
+    assert_eq!(stopped.state, State::Accepted);
+    assert_eq!(stopped.result.diagnostic, None);
+    let queued: Vec<_> = std::iter::once(run).chain(queued).collect();
+    for run in &queued {
+        assert!(registry.lock().unwrap().agent_run_is_queued(*run).unwrap());
+    }
+    (agent, queued, drain)
+}
+
+#[cfg(target_os = "linux")]
+#[test]
+fn cli_resume_reopens_the_pair_from_a_mounted_floor_history() {
+    use crate::{
+        agent_execution::{Authority, Operation, Reply},
+        model::{CardId, CardKind, TerminalContinuity, TerminalSession},
+        terminal_ipc::{ClientRequest, ServerResponse},
+        upgrade::floor::{Record, StoppedSnapshot},
+        workspace_model::{
+            ModelEdit,
+            views::{Pane, Scope},
+        },
+    };
+
+    let retry = match std::env::var(MODE).as_deref() {
+        Ok("floor-resume-original") => false,
+        Ok("floor-resume-retry") => true,
+        _ => {
+            if crate::retained_fixture::run_isolated() {
+                return;
+            }
+            let test = thread::current().name().unwrap().to_owned();
+            run_isolated(&test, "floor-resume-original");
+            run_isolated(&test, "floor-resume-retry");
+            return;
+        }
+    };
+    let root = PathBuf::from(std::env::var_os("CAGENTS_UPGRADE_ROOT").unwrap());
+    let program = install_provider(&root);
+    let old = HostSessionProof {
+        host_session_id: HostSessionId::new("floor-resume-fixture"),
+        host_incarnation: HostIncarnation::new("source"),
+        boot_id: crate::model::BootId::new("earlier-boot"),
+    };
+    let proof = HostSessionProof {
+        host_incarnation: HostIncarnation::new("successor"),
+        boot_id: crate::daemon::read_boot_id().unwrap(),
+        ..old.clone()
+    };
+    let mut source = provider_session(&root, &program, &old);
+    source.proof = Some(old.clone());
+    source.launch.session_id = Some(THREAD.into());
+    source.terminal = Some(Box::new(TerminalSession {
+        id: source.id,
+        launch: source.launch.terminal_recipe().unwrap(),
+        owned_codex_listener: source.owned_codex_listener.clone(),
+        continuity: TerminalContinuity::Live {
+            host_session_id: old.host_session_id.clone(),
+            boot_id: old.boot_id.clone(),
+            host_incarnation: old.host_incarnation.clone(),
+        },
+        recovery_origin: None,
+        predecessor: None,
+        transcript_path: None,
+        resume_hint: None,
+    }));
+    let mut floor = Record::new(old.clone(), vec![source.clone()], vec![source.id]);
+    floor.snapshots.push(StoppedSnapshot {
+        source: source.clone(),
+        snapshot: crate::chat::Snapshot {
+            session_id: source.launch.session_id.clone(),
+            ..Default::default()
+        },
+        limitation: None,
+    });
+    floor.save().unwrap();
+    // An earlier unpaired capture can project to the same reader. The
+    // mounted reader's origin distinguishes the exact pair we resume.
+    let previous = HostSessionProof {
+        host_incarnation: HostIncarnation::new("previous"),
+        ..old
+    };
+    let mut unpaired = source.clone();
+    unpaired.proof = Some(previous.clone());
+    unpaired.reset_owned_codex_listener();
+    unpaired.terminal = None;
+    Record::new(previous, vec![unpaired.clone()], vec![])
+        .save()
+        .unwrap();
+
+    let paths = crate::daemon::RuntimePaths::discover().unwrap();
+    let _lease = crate::daemon::HostLease::acquire(&paths, &proof).unwrap();
+    let mut state = HostState::new(proof);
+    state.enable_holder_recovery();
+    state.install_model(super::super::model::Registry::at(&root.join("registry.sqlite3")).unwrap());
+    state.register_client(1);
+    let host = Arc::new(HostLock::new(state));
+    let request = |request| {
+        super::super::client::process_request(&host, 1, request)
+            .unwrap()
+            .0
+    };
+    let ServerResponse::UpgradeChatResolved { session } =
+        request(ClientRequest::ResolveUpgradeChat {
+            source: source.clone(),
+        })
+    else {
+        panic!("expected the stopped history resolution");
+    };
+    let ServerResponse::ChatAttached {
+        session: reader_session,
+        ..
+    } = request(ClientRequest::ChatAttach { session })
+    else {
+        panic!("expected the stopped history attachment");
+    };
+    assert!(reader_session.terminal.is_none());
+    let floor = crate::upgrade::floor::load().unwrap();
+    assert!(floor.history_replacement(&source, &reader_session));
+    assert!(floor.history_replacement(&unpaired, &reader_session));
+    let history = host.lock().unwrap().chats[&source.id].handle.clone();
+    crate::test_timing::wait_for("the floor reader to finish loading", || {
+        history.snapshot(None).filter(|snapshot| snapshot.exited)
+    });
+    assert!(history.is_read_only_history());
+
+    let registry = super::super::agent_execution::registry(&host).unwrap();
+    let saved = if retry {
+        reader_session
+    } else {
+        source.clone()
+    };
+    let channel = crate::model::ChannelId::new();
+    let mut model = registry.lock().unwrap();
+    model
+        .apply(&ModelEdit::OpenProject {
+            repository: root.join("project"),
+            name: "Recovery".into(),
+            kind: Default::default(),
+        })
+        .unwrap();
+    model
+        .apply(&ModelEdit::CreateChannel {
+            id: channel,
+            repository: root.join("project"),
+            title: "Recovery".into(),
+            title_source: Default::default(),
+            checkout: None,
+        })
+        .unwrap();
+    model
+        .apply(&ModelEdit::SeedView {
+            scope: Scope::Channel(channel),
+            closed: vec![],
+            panes: vec![Pane {
+                id: CardId::new(),
+                title: "Paused Codex".into(),
+                user_title: None,
+                kind: CardKind::Chat(saved.clone()),
+                width_fraction: 1.0,
+                pending_terminal_start: false,
+                scope: None,
+            }],
+        })
+        .unwrap();
+    drop(model);
+    let resume = || {
+        let ServerResponse::Agent(Reply::Resumed(resumed)) = request(ClientRequest::Agent {
+            authority: Authority::default(),
+            operation: Operation::Resume(source.id.to_string()),
+        }) else {
+            panic!("expected a resumed conversation")
+        };
+        resumed
+    };
+    let exec = super::super::agent_execution::EXECUTION_CLIENT;
+    let mut close = CloseFixtureChat(&host, exec, None);
+    let partial = if retry {
+        // Force a terminal admission refusal without spawning extra workers.
+        let reservations: Vec<_> = (0..MAX_TERMINALS).map(|_| TerminalId::new()).collect();
+        host.lock()
+            .unwrap()
+            .spawning
+            .extend(reservations.iter().copied());
+        let partial = resume();
+        close.2 = Some(partial.session);
+        let mut state = host.lock().unwrap();
+        for id in reservations {
+            state.spawning.remove(&id);
+        }
+        assert!(
+            partial
+                .note
+                .as_deref()
+                .is_some_and(|note| note.contains("terminal limit")),
+            "{partial:?}"
+        );
+        assert!(!state.terminals.contains_key(&partial.session));
+        drop(state);
+        assert_eq!(
+            registry
+                .lock()
+                .unwrap()
+                .chat_pane_descriptor(source.id)
+                .unwrap(),
+            Some(saved)
+        );
+        Some(partial.session)
+    } else {
+        None
+    };
+    let resumed = resume();
+    close.2 = Some(resumed.session);
+    assert_eq!(resumed.stopped, source.id);
+    assert_ne!(resumed.session, source.id);
+    assert_eq!(resumed.already_running, retry);
+    assert_eq!(
+        resumed.note.as_deref(),
+        retry.then_some("Reopened its paired terminal.")
+    );
+    if let Some(partial) = partial {
+        assert_eq!(resumed.session, partial);
+    }
+    wait_until(
+        || root.join("console-ready").is_file(),
+        "the paired CLI did not start",
+    );
+    let reopened = {
+        let state = host.lock().unwrap();
+        let record = &state.chats[&resumed.session];
+        assert_eq!(
+            record.handle.confirmed_session_id().as_deref(),
+            Some(THREAD)
+        );
+        assert!(
+            record
+                .paired_terminal
+                .as_ref()
+                .unwrap()
+                .same_worker(&state.terminals[&resumed.session].handle)
+        );
+        record.current_session()
+    };
+    let model = registry.lock().unwrap();
+    assert_eq!(model.chat_pane_descriptor(source.id).unwrap(), None);
+    assert_eq!(
+        model.chat_pane_descriptor(resumed.session).unwrap(),
+        Some(reopened)
+    );
+    drop(model);
+    assert_eq!(
+        fs::read_to_string(root.join("provider-launches")).unwrap(),
+        "launch\n"
+    );
+    let requests = fs::read_to_string(root.join("provider-requests")).unwrap();
+    assert_eq!(
+        requests
+            .lines()
+            .filter(|method| *method == "thread/resume")
+            .count(),
+        1
+    );
+    assert!(!requests.lines().any(|method| method == "thread/start"));
+
+    super::super::client::process_request(
+        &host,
+        exec,
+        ClientRequest::ChatClose {
+            chat_id: resumed.session,
+        },
+    )
+    .unwrap();
+    close.2 = None;
 }
 
 /// Runs `test` again in a private runtime, data and provider home, in `mode`.
 fn run_isolated(test: &str, mode: &str) {
-    let directory = tempfile::tempdir_in("/var/tmp").unwrap();
+    use crate::{host::fixture_test, process::CommandSpec};
+
+    let directory = crate::test_fixture::try_tempdir_in(&std::env::temp_dir(), "nu.")
+        .expect("create private native upgrade fixture root");
     let root = directory.path();
-    for path in [
-        "home/.codex",
-        "project",
-        "run",
-        "data",
-        "config",
-        "cache",
-        "bin",
-    ] {
+    for path in ["home/.codex", "project", "bin"] {
         fs::create_dir_all(root.join(path)).unwrap();
     }
-    let output = Command::new(std::env::current_exe().unwrap())
-        .args(["--exact", test, "--nocapture"])
-        .env_clear()
+    let executable = std::env::current_exe().unwrap();
+    let command = fixture_test::retain_env(
+        CommandSpec::new(&executable),
+        &[
+            fixture_test::MATCHED_HELPER,
+            crate::retained_fixture::OWNER_ENV,
+        ],
+    );
+    let command = fixture_test::private_paths(command, root, &root.join("run"));
+    let command = fixture_test::exact(command, test)
         .env(MODE, mode)
         .env("CAGENTS_UPGRADE_ROOT", root)
-        .env("CAGENTS_UPGRADE_EXE", std::env::current_exe().unwrap())
-        .env("HOME", root.join("home"))
+        .env("CAGENTS_UPGRADE_EXE", &executable)
         .env("CODEX_HOME", root.join("home/.codex"))
-        .env("XDG_RUNTIME_DIR", root.join("run"))
-        .env("XDG_DATA_HOME", root.join("data"))
-        .env("XDG_CONFIG_HOME", root.join("config"))
-        .env("XDG_CACHE_HOME", root.join("cache"))
+        .env("TMPDIR", root)
         .env("PATH", "/usr/bin:/bin")
-        .output()
-        .unwrap();
-    assert!(
-        output.status.success(),
-        "isolated native upgrade failed:\n{}\n{}",
-        String::from_utf8_lossy(&output.stdout),
-        String::from_utf8_lossy(&output.stderr)
-    );
+        .timeout(Duration::from_secs(180));
+    if crate::retained_fixture::owner_env().is_some() {
+        fixture_test::run_logged(&command, root, "fixture.stdout", "fixture.stderr")
+            .assert_passed(&command);
+    } else {
+        fixture_test::run(&command);
+    }
 }
 
 /// Installs the fixture Codex executable, whose server is [`provider`].
@@ -2428,6 +3227,10 @@ fn provider() {
                     json!({"thread":{"id":thread,"canAcceptDirectInput":true,"status":{"type":"idle"}},"model":"fixture-model"})
                 }
                 "turn/start" => {
+                    if std::env::var_os("CAGENTS_UPGRADE_DROP_SOCKET").is_some() {
+                        websocket.close(None).unwrap();
+                        break;
+                    }
                     assert_eq!(frame["params"]["threadId"], thread);
                     turns += 1;
                     let turn = format!("{}-{turns}", std::process::id());
@@ -2439,10 +3242,14 @@ fn provider() {
                             .append(true)
                             .open(root.join("queued-provider-inputs"))
                             .unwrap();
-                        let mut bodies = [FIRST_MESSAGE, SECOND_MESSAGE]
+                        let mut bodies = [FIRST_MESSAGE, SECOND_MESSAGE, QUEUED_PROMPT]
                             .into_iter()
                             .filter(|body| text.contains(body));
-                        let body = bodies.next().expect("one accepted message per prompt");
+                        let body = if text == super::super::agent_execution::CONTINUE_AFTER_UPDATE {
+                            CONTINUED
+                        } else {
+                            bodies.next().expect("one accepted message per prompt")
+                        };
                         assert!(
                             bodies.next().is_none(),
                             "two messages in one provider prompt"

@@ -1,6 +1,8 @@
 #!/bin/sh
 set -eu
 
+unset CAGENTS_INSTALL_CANDIDATE_DAEMON
+
 # Recovery carries high descriptors that POSIX-only shells cannot close. Move
 # that transport into Bash before running any utility; ordinary installs retain
 # the portable sh path. The recovery worker must preflight this capability before
@@ -53,12 +55,32 @@ installer_tool() (
     exec "$@"
 )
 installer_start_candidate() (
-    if [ "${CAGENTS_UPDATE_RECOVERY_FD:-}" = 193 ]; then
-        # current could have changed independently to an older CLI that cannot
-        # seal this bundle. Only the extracted target may validate/forward it.
-        exec "$NEW_VERSION_DIR/bin/cagents" daemon start
+    if [ "$#" -gt 0 ]; then
+        start_cli=$1
+    elif [ "${CAGENTS_UPDATE_RECOVERY_FD:-}" = 193 ] \
+        || [ "${CAGENTS_DAEMON_LEASE_FD:-}" = 3 ]; then
+        # Only the extracted target may receive the release worker's handoff.
+        start_cli=$NEW_VERSION_DIR/bin/cagents
+    else
+        start_cli=$PREFIX/current/bin/cagents
     fi
-    exec "$PREFIX/current/bin/cagents" daemon start
+    # Probe and execute the same CLI. A saved installer can start an older
+    # release whose CLI and daemon do not strip this marker from child jobs.
+    start_cli=$(installer_tool readlink -f -- "$start_cli") || exit 1
+    [ "$start_cli" -ef "$NEW_VERSION_DIR/bin/cagents" ] \
+        || fail 'the selected version changed before candidate startup'
+    if [ "${CAGENTS_DAEMON_LEASE_FD:-}" != 3 ]; then
+        if start_help=$(installer_tool "$start_cli" daemon start --help 2>/dev/null); then
+            case "$start_help" in
+                *'Installer handoff: CAGENTS_INSTALL_CANDIDATE_DAEMON'*)
+                    export CAGENTS_INSTALL_CANDIDATE_DAEMON="$NEW_VERSION_DIR/bin/cagentsd" ;;
+            esac
+        else
+            printf '%s: managed daemon startup support check failed (exit %s). Starting without the optional workspace marker.\n' \
+                "$PROGRAM" "$?" >&2
+        fi
+    fi
+    exec "$start_cli" daemon start
 )
 if [ "${CAGENTS_DAEMON_LEASE_FD:-}" = 3 ] \
     || [ "${CAGENTS_UPDATE_RECOVERY_FD:-}" = 193 ]; then
@@ -68,7 +90,7 @@ if [ "${CAGENTS_DAEMON_LEASE_FD:-}" = 3 ] \
     # Preserve command -v detection for optional and missing tools. Aliases
     # apply inside functions and command substitutions too.
     for installer_utility in awk cat chmod cp curl find flock getconf gh \
-        gtk-update-icon-cache id ln mkdir mktemp mv readlink rm rmdir sed \
+        gtk-update-icon-cache id ln mkdir mktemp mv od readlink rm rmdir sed \
         sha256sum shasum sleep sync tar uname update-desktop-database; do
         if command -v "$installer_utility" >/dev/null 2>&1; then
             alias "$installer_utility=installer_tool $installer_utility"
@@ -126,6 +148,7 @@ REQUIRE_EMPTY_DAEMON=0
 RELAUNCH_AGENTS=
 PREPARE_CANDIDATE=
 PREPARED_CANDIDATE=
+APPIMAGE_CURRENT=
 
 while [ "$#" -gt 0 ]; do
     case $1 in
@@ -147,6 +170,11 @@ while [ "$#" -gt 0 ]; do
             STAGE_ONLY=1
             STAGE_FOR_UPGRADE=1
             shift
+            ;;
+        --appimage-current)
+            [ "$#" -ge 2 ] && [ -n "$2" ] || fail '--appimage-current requires the current target'
+            APPIMAGE_CURRENT=$2
+            shift 2
             ;;
         --prepare-candidate|--prepared-candidate)
             [ "$#" -ge 2 ] || fail "$1 requires a job UUID"
@@ -224,6 +252,19 @@ if [ "$STAGE_ONLY" -eq 1 ]; then
     [ "$RESTART_DAEMON" -eq 0 ] && [ "$UNINSTALL" -eq 0 ] \
         && [ "$REQUIRE_EMPTY_DAEMON" -eq 0 ] && [ -z "$RELAUNCH_AGENTS" ] \
         || fail '--stage-only cannot be combined with restart, relaunch, uninstall or purge options'
+fi
+if [ -n "$APPIMAGE_CURRENT" ]; then
+    [ "$STAGE_ONLY" -eq 1 ] && [ "$STAGE_FOR_UPGRADE" -eq 0 ] && [ -z "$SELECT_VERSION" ] \
+        && [ -n "${CAGENTS_ARCHIVE:-}" ] && [ -n "${CAGENTS_CHECKSUMS:-}" ] \
+        || fail '--appimage-current requires a local archive, checksums and --stage-only'
+    case $APPIMAGE_CURRENT in
+        -) ;;
+        versions/[0-9]*)
+            case ${APPIMAGE_CURRENT#versions/} in
+                *..*|*[!0-9A-Za-z.+~-]*) fail 'unsafe AppImage source version' ;;
+            esac ;;
+        *) fail 'unsafe AppImage current target' ;;
+    esac
 fi
 
 [ -z "$RELAUNCH_AGENTS" ] || [ "$RESTART_DAEMON" -eq 1 ] \
@@ -333,6 +374,69 @@ remove_owned_link() {
     fi
 }
 
+# busctl's terse string array quotes spaces and uses C escapes. Translate its
+# quoted strings to POSIX printf %b arguments, keeping each path on one line.
+boot_manager_paths() (
+    suffix=$1
+    verb=$2
+    shift 2
+    query_manager() {
+        busctl --user --no-pager --timeout=2s "$verb" org.freedesktop.systemd1 \
+            /org/freedesktop/systemd1 org.freedesktop.systemd1.Manager "$@" 2>/dev/null 9>&-
+    }
+    # Match systemctl's preference for this runtime directory's manager over
+    # a session bus address inherited from another login.
+    if [ -n "${DBUS_SESSION_BUS_ADDRESS:-}" ] && [ -n "${XDG_RUNTIME_DIR:-}" ] \
+        && [ -S "$XDG_RUNTIME_DIR/bus" ] \
+        && reply=$(unset DBUS_SESSION_BUS_ADDRESS; query_manager "$@"); then
+        :
+    else
+        reply=$(query_manager "$@") || return 1
+    fi
+    printf '%s\n' "$reply" | LC_ALL=C awk -v suffix="$suffix" -v property="$1" '
+            /^as [0-9]+ / {
+                sub(/^as [0-9]+ /, "")
+                while (match($0, /^"([^"\\]|\\.)*"( |$)/)) {
+                    path = substr($0, 2, RLENGTH - 1)
+                    $0 = substr($0, RLENGTH + 1)
+                    sub(/" ?$/, "", path)
+                    if (property == "Environment") {
+                        if (path ~ /^XDG_CONFIG_HOME=\//) name = "XDG_CONFIG_HOME"
+                        else if (path ~ /^HOME=\//) name = "HOME"
+                        else continue
+                        path = substr(path, length(name) + 2)
+                    }
+                    encoded = ""
+                    while (match(path, /\\([0-7][0-7][0-7]|.)/)) {
+                        escape = substr(path, RSTART + 1, RLENGTH - 1)
+                        encoded = encoded substr(path, 1, RSTART - 1)
+                        if (length(escape) == 3)
+                            encoded = encoded "\\0" escape
+                        else if (escape == "\"" || escape == "\047")
+                            encoded = encoded escape
+                        else
+                            encoded = encoded "\\" escape
+                        path = substr(path, RSTART + RLENGTH)
+                    }
+                    if (property == "Environment") directory[name] = encoded path
+                    else print encoded path suffix
+                }
+            }
+            END {
+                if (directory["XDG_CONFIG_HOME"] != "")
+                    print directory["XDG_CONFIG_HOME"] "/systemd/user" suffix
+                else if (directory["HOME"] != "")
+                    print directory["HOME"] "/.config/systemd/user" suffix
+            }'
+)
+
+# A name-only disable can remove unrelated links with the same name.
+# This unit owns only its link from default.target.
+remove_owned_boot_link() {
+    [ -L "$1" ] && [ "$(readlink -f -- "$1" && printf .)" = "$local_fragment" ] || return 1
+    rm -f -- "$1" || fail "cannot remove $1"
+}
+
 # The unit `cagents daemon boot enable` wrote, recognized by its first line;
 # a unit of the same name someone else wrote stays.
 remove_boot_unit() {
@@ -340,11 +444,63 @@ remove_boot_unit() {
     [ -f "$unit" ] && [ ! -L "$unit" ] || return 0
     [ "$(sed -n '1{p;q;}' "$unit")" = '# Installed by `cagents daemon boot enable`; `cagents daemon boot disable` removes it.' ] \
         || return 0
-    if command -v systemctl >/dev/null 2>&1; then
-        systemctl --user disable dev.cagents.Cagents.Daemon.service >/dev/null 2>&1 || :
+    unit_name=${unit##*/}
+    # Keep trailing newlines in paths during command substitution.
+    local_fragment=$(readlink -f -- "$unit" && printf .) || return 0
+    reload_user_manager=false
+    if fragment=$(systemctl --user show --property=FragmentPath --value "$unit_name" 2>/dev/null && printf .); then
+        newline='
+'
+        fragment=${fragment%"$newline."}
+        case $fragment in
+            /*)
+                if [ "$(readlink -f -- "$fragment" && printf .)" = "$local_fragment" ]; then
+                    reload_user_manager=true
+                fi
+                ;;
+        esac
     fi
-    rm -f "$unit" "$CONFIG_HOME/systemd/user/default.target.wants/dev.cagents.Cagents.Daemon.service"
-    if command -v systemctl >/dev/null 2>&1; then
+    # The managed fragment can be on an extra search path while systemd puts
+    # the link in its own config root. Older systemd versions report system
+    # links from GetUnitFileLinks, so also check the user manager's UnitPath.
+    # If the manager omits its default search paths, its service environment
+    # can still supply a candidate. Every candidate is checked against the unit.
+    manager_paths_available=false
+    if direct=$(boot_manager_paths '' call GetUnitFileLinks sb "$unit_name" false) && [ -n "$direct" ]; then
+        manager_paths_available=true
+    fi
+    if searched=$(boot_manager_paths "/default.target.wants/$unit_name" get-property UnitPath); then
+        manager_paths_available=true
+    fi
+    if from_environment=$(boot_manager_paths "/default.target.wants/$unit_name" get-property Environment) \
+        && [ -n "$from_environment" ]; then
+        manager_paths_available=true
+    fi
+    case $fragment in
+        /*)
+            if [ "$manager_paths_available" = false ]; then
+                printf '%s: could not inspect the systemd user manager for boot links outside %s\n' \
+                    "$PROGRAM" "$CONFIG_HOME/systemd/user" >&2
+            fi
+            ;;
+    esac
+    while IFS= read -r encoded; do
+        wants=$(printf '%b' "$encoded")
+        case $wants in
+            /*/default.target.wants/"$unit_name")
+                if remove_owned_boot_link "$wants"; then
+                    reload_user_manager=true
+                fi
+                ;;
+        esac
+    done <<EOF
+$direct
+$searched
+$from_environment
+EOF
+    remove_owned_boot_link "$CONFIG_HOME/systemd/user/default.target.wants/$unit_name" || :
+    rm -f "$unit"
+    if [ "$reload_user_manager" = true ]; then
         systemctl --user daemon-reload >/dev/null 2>&1 || :
     fi
 }
@@ -357,19 +513,30 @@ is_managed_editor_launcher() {
 remove_editor_launchers() {
     editor_link=$HOME/.local/bin/ceditor
     editor_launcher=$PREFIX/.ceditor-launcher
-    if is_managed_editor_launcher "$editor_launcher" && [ -L "$editor_link" ] \
-        && [ "$(readlink "$editor_link")" = "$editor_launcher" ]; then
-        legacy_bin=$HOME/.local/lib/ceditor/current/bin
-        if [ -x "$legacy_bin/ceditor" ] \
-            && [ "$(cat "$legacy_bin/.ceditor-companions" 2>/dev/null)" = 'ceditor companions v1' ]; then
-            ln -sTf ../lib/ceditor/current/bin/ceditor "$editor_link"
-        else
-            rm -f "$editor_link"
-        fi
+    # The installed updater publishes from its physical installation layout.
+    editor_prefix=$(readlink -f -- "$PREFIX") || editor_prefix=$PREFIX
+    if is_managed_editor_launcher "$editor_launcher" && [ -L "$editor_link" ]; then
+        case $(readlink "$editor_link") in
+            "$editor_launcher"|"$editor_prefix/.ceditor-launcher")
+                legacy_bin=$HOME/.local/lib/ceditor/current/bin
+                if [ -x "$legacy_bin/ceditor" ] \
+                    && [ "$(cat "$legacy_bin/.ceditor-companions" 2>/dev/null)" = 'ceditor companions v1' ]; then
+                    ln -sTf ../lib/ceditor/current/bin/ceditor "$editor_link"
+                else
+                    rm -f "$editor_link"
+                fi
+                ;;
+        esac
     fi
     if is_managed_editor_launcher "$editor_launcher"; then rm -f "$editor_launcher"; fi
-    remove_owned_link "$DATA_HOME/applications/io.github.cagents.ceditor.desktop"
-    remove_owned_link "$DATA_HOME/icons/hicolor/scalable/apps/io.github.cagents.ceditor.svg"
+    for editor_asset in applications/io.github.cagents.ceditor.desktop \
+        icons/hicolor/scalable/apps/io.github.cagents.ceditor.svg; do
+        remove_owned_link "$DATA_HOME/$editor_asset"
+        if [ -L "$DATA_HOME/$editor_asset" ] \
+            && [ "$(readlink "$DATA_HOME/$editor_asset")" = "$editor_prefix/current/share/$editor_asset" ]; then
+            rm -f "$DATA_HOME/$editor_asset"
+        fi
+    done
 }
 
 # Interpret one `cagents --json daemon status` reply. A daemon process that is
@@ -642,6 +809,8 @@ need_command awk
 need_command mktemp
 need_command sed
 need_command tar
+# Archive validation and extraction use the options selected by this installer.
+unset TAR_OPTIONS
 need_command readlink
 [ -z "$PREPARE_CANDIDATE" ] || need_command sync
 
@@ -652,7 +821,8 @@ private_hint() {
         || printf '; for a private repository, sign in with gh auth login --hostname github.com'
 }
 
-CURL_OPTIONS="--proto =https --tlsv1.2 --fail --location --silent --show-error"
+# curl only skips its default configuration when --disable is first.
+CURL_OPTIONS="--disable --proto =https --tlsv1.2 --fail --location --silent --show-error"
 AUTHENTICATED_GH=0
 if [ -z "$VERSION" ] || [ -z "$LOCAL_ARCHIVE" ] || [ -z "$LOCAL_CHECKSUMS" ]; then
     validate_repository
@@ -698,6 +868,9 @@ INSTALL_STAGE=
 NEW_VERSION_DIR=
 NEW_VERSION_PREPARED=0
 NEW_VERSION_LOCAL_STAGE=0
+NEW_VERSION_LOCAL_RECEIPT=
+PRIVATE_LOCAL_STAGE=0
+APPIMAGE_FIRST_INSTALL=0
 NEW_VERSION_EXISTING=0
 NEW_VERSION_FRESH=0
 NEW_VERSION_RETAINED=0
@@ -721,6 +894,7 @@ INSTALL_CENSUS_PATH=${CAGENTS_INSTALL_CENSUS_PATH:-$DOWNLOAD_DIR/update-census.j
 INSTALL_OUTCOME_PATH=${CAGENTS_INSTALL_OUTCOME_PATH:-$DOWNLOAD_DIR/update-outcome.json}
 DAEMON_CHECKPOINTED=0
 OLD_DAEMON_WAS_RUNNING=0
+KEEP_COMPATIBLE_DAEMON=0
 DAEMON_STARTED=0
 DAEMON_START_FAILED=0
 PREUPDATE_NO_SOURCE=0
@@ -753,6 +927,7 @@ METAINFO_TARGET=$PREFIX/current/$METAINFO_MEMBER
 AUTOSTART_TARGET=$PREFIX/current/$AUTOSTART_MEMBER
 EDITOR_BIN_LINK=$HOME/.local/bin/ceditor
 EDITOR_LAUNCHER=$PREFIX/.ceditor-launcher
+EDITOR_LAUNCHER_VERSION=2
 EDITOR_DESKTOP_MEMBER=share/applications/io.github.cagents.ceditor.desktop
 EDITOR_ICON_MEMBER=share/icons/hicolor/scalable/apps/io.github.cagents.ceditor.svg
 EDITOR_DESKTOP_LINK=$DATA_HOME/${EDITOR_DESKTOP_MEMBER#share/}
@@ -835,7 +1010,6 @@ remove_editor_link_temp() {
 }
 
 settle_editor_launchers() {
-    if [ -n "$EDITOR_LAUNCHER_TEMP" ]; then rm -f "$EDITOR_LAUNCHER_TEMP" || :; fi
     remove_editor_link_temp
     if [ "$TRANSACTION_COMMITTED" -eq 0 ] && [ "$ROLLBACK_OK" -eq 1 ]; then
         remove_created_link "$EDITOR_BIN_LINK_CREATED" "$EDITOR_BIN_LINK" "$EDITOR_LAUNCHER"
@@ -849,17 +1023,31 @@ settle_editor_launchers() {
         fi
         if [ "$EDITOR_LAUNCHER_CREATED" -eq 1 ] \
             && { [ ! -L "$EDITOR_BIN_LINK" ] || [ "$(readlink "$EDITOR_BIN_LINK" 2>/dev/null || :)" != "$EDITOR_LAUNCHER" ]; } \
-            && is_managed_editor_launcher "$EDITOR_LAUNCHER"; then
+            && [ ! -L "$EDITOR_LAUNCHER" ] && [ "$EDITOR_LAUNCHER" -ef "$EDITOR_LAUNCHER_TEMP" ]; then
             rm -f "$EDITOR_LAUNCHER" || :
         fi
     fi
+    [ -n "$EDITOR_LAUNCHER_TEMP" ] || return 0
+
+    editor_launcher_backup=$EDITOR_LAUNCHER_TEMP.previous
+    if [ -f "$editor_launcher_backup" ]; then
+        if [ "$TRANSACTION_COMMITTED" -eq 1 ] || [ "$ROLLBACK_OK" -eq 0 ] \
+            || [ "$EDITOR_LAUNCHER" -ef "$editor_launcher_backup" ]; then
+            rm -f "$editor_launcher_backup" || :
+        elif ! { [ ! -L "$EDITOR_LAUNCHER" ] && [ "$EDITOR_LAUNCHER" -ef "$EDITOR_LAUNCHER_TEMP" ] \
+            && mv -fT "$editor_launcher_backup" "$EDITOR_LAUNCHER"; }; then
+            printf '%s: could not restore %s; the original file is at %s\n' \
+                "$PROGRAM" "$EDITOR_LAUNCHER" "$editor_launcher_backup" >&2
+        fi
+    fi
+    rm -f "$EDITOR_LAUNCHER_TEMP" "$EDITOR_LAUNCHER_TEMP.next" || :
 }
 
 # These commands belong to the verified candidate, including after current
 # rolls back to a release that cannot report recovery inventory itself.
 verify_update_census() {
     set -- daemon verify-update-census --census "$INSTALL_CENSUS_PATH" \
-        --outcome "$INSTALL_OUTCOME_PATH"
+        --outcome "$INSTALL_OUTCOME_PATH" "$@"
     [ "$STAGE_ONLY" -eq 0 ] || set -- "$@" --allow-absent
     installer_tool "$CANDIDATE_COORDINATOR" "$@" >/dev/null
 }
@@ -881,7 +1069,9 @@ inspect_update_recovery() {
         --candidate-cli "$NEW_VERSION_DIR/bin/cagents" >/dev/null
 }
 mark_retained_candidate() {
-    if [ "$NEW_VERSION_FRESH" -eq 1 ] && [ "$NEW_VERSION_PREPARED" -eq 0 ]; then
+    if [ "$NEW_VERSION_FRESH" -eq 1 ] && [ "$NEW_VERSION_PREPARED" -eq 0 ] \
+        && [ -z "$NEW_VERSION_LOCAL_RECEIPT" ] \
+        && [ "$NEW_VERSION_RETAINED" -eq 0 ]; then
         # This private marker permits only a later archive/tree revalidation.
         # It grants neither recovery custody nor authority over a daemon.
         retained_temp=$NEW_VERSION_DIR/.retained-marker.$$
@@ -987,7 +1177,7 @@ cleanup() {
                     print_candidate_start_command
                 else
                     candidate_start_completed=0
-                    if installer_tool "$NEW_VERSION_DIR/bin/cagents" daemon start >/dev/null; then
+                    if installer_start_candidate "$NEW_VERSION_DIR/bin/cagents" >/dev/null; then
                         candidate_start_completed=1
                     fi
                     if ! verify_update_census; then
@@ -1198,26 +1388,86 @@ file_sha256() {
 ACTUAL_HASH=$(file_sha256 "$ARCHIVE_PATH")
 [ "$ACTUAL_HASH" = "$EXPECTED_HASH" ] || fail 'archive SHA-256 verification failed'
 
+LOCAL_STAGE_ARCHIVE_MARKER=.cagents-local-stage-archive-v1
+LOCAL_FIRST_INSTALL_MARKER=.cagents-local-first-install-v1
+check_local_stage_directories() {
+    local_stage_uid=$(id -u)
+    for directory do
+        [ "$(find "$directory" -maxdepth 0 -type d -uid "$local_stage_uid" ! -perm /022 -print)" = "$directory" ] \
+            || fail 'unsafe local stage archive receipt'
+    done
+}
+check_local_stage_archive() {
+    NEW_VERSION_LOCAL_RECEIPT=
+    for receipt_name in "$LOCAL_STAGE_ARCHIVE_MARKER" "$LOCAL_FIRST_INSTALL_MARKER"; do
+        receipt=$PREFIX/versions/$VERSION/$receipt_name
+        [ -e "$receipt" ] || [ -L "$receipt" ] || continue
+        [ "$STAGE_FOR_UPGRADE" -eq 1 ] && [ "$NEW_VERSION_PREPARED" -eq 0 ] \
+            || fail 'the private stage requires the local installer and its verified archive'
+        check_local_stage_directories "$PREFIX" "$PREFIX/versions" "$PREFIX/versions/$VERSION"
+        [ -z "$NEW_VERSION_LOCAL_RECEIPT" ] \
+            && [ "$(find "$receipt" -maxdepth 0 -type f -uid "$local_stage_uid" -perm 0600 -print)" = "$receipt" ] \
+            || fail 'unsafe local stage archive receipt'
+        [ "$(cat "$receipt")" = "$ACTUAL_HASH" ] \
+            || fail 'the staged archive differs from the original private stage'
+        NEW_VERSION_LOCAL_RECEIPT=$receipt_name
+    done
+}
+
+if [ "$STAGE_FOR_UPGRADE" -eq 1 ]; then
+    # The wrapper pins the saved input across the copy. Check the installer's
+    # own receipt as well, before extracting or executing any coordinator.
+    [ "${CAGENTS_LOCAL_STAGE_SHA256:-$ACTUAL_HASH}" = "$ACTUAL_HASH" ] \
+        || fail 'the staged archive differs from the original private stage'
+    check_local_stage_archive
+fi
+
 ARCHIVE_LIST=$DOWNLOAD_DIR/archive.list
 ARCHIVE_VERBOSE=$DOWNLOAD_DIR/archive.verbose
-LC_ALL=C tar -tzf "$ARCHIVE_PATH" > "$ARCHIVE_LIST" || fail 'archive cannot be listed'
-LC_ALL=C tar -tvzf "$ARCHIVE_PATH" > "$ARCHIVE_VERBOSE" || fail 'archive metadata cannot be listed'
-awk '
-    {
-        type = substr($1, 1, 1)
-        last = substr($NF, length($NF), 1)
-        if (type != "d" && type != "-") exit 1
-        if (type == "d" && last != "/") exit 1
-        if (type == "-" && last == "/") exit 1
-    }
-' "$ARCHIVE_VERBOSE" || fail 'archive contains links, special files, or invalid entry types'
+write_archive_inventory() {
+    case $(LC_ALL=C tar --version 2>/dev/null || :) in
+        'tar (GNU tar) '*)
+            # Numeric owners leave the first double quote to the member name.
+            # C quoting preserves whitespace and escapes embedded record separators.
+            LC_ALL=C tar -tvzf "$1" --numeric-owner --quoting-style=c > "$3" \
+                || fail 'archive metadata cannot be listed'
+            quoted_names=1
+            names_output=$2
+            ;;
+        *)
+            LC_ALL=C tar -tzf "$1" > "$2" || fail 'archive cannot be listed'
+            LC_ALL=C tar -tvzf "$1" > "$3" || fail 'archive metadata cannot be listed'
+            quoted_names=0
+            names_output=/dev/null
+            ;;
+    esac
+    LC_ALL=C awk -v quoted="$quoted_names" '
+        {
+            type = substr($1, 1, 1)
+            if (type != "d" && type != "-") exit 1
+            name = $NF
+            if (quoted) {
+                start = index($0, "\"")
+                if (!start || substr($0, length($0), 1) != "\"") exit 1
+                name = substr($0, start + 1, length($0) - start - 1)
+                # The exact allowlist below contains no names requiring escapes.
+                if (name == "" || index(name, "\"") || index(name, "\\")) exit 1
+            }
+            last = substr(name, length(name), 1)
+            if (type == "d" && last != "/") exit 1
+            if (type == "-" && last == "/") exit 1
+            if (quoted) print name
+        }
+    ' "$3" > "$names_output" || fail 'archive contains links, special files, or invalid entry types'
+}
 PREPARED_MARKER=.cagents-prepared-candidate-v1.json
 LOCAL_CANDIDATE_MARKER=.cagents-local-candidate-v1
 LOCAL_SOURCE_MARKER=.cagents-local-source-v1
 RETAINED_MARKER=.cagents-retained-candidate-v1.json
 validate_version_members() {
     awk -v top="$1" -v installed="$2" -v prepared="$PREPARED_MARKER" -v retained="$RETAINED_MARKER" \
-        -v staged="$LOCAL_CANDIDATE_MARKER" -v source="$LOCAL_SOURCE_MARKER" '
+        -v staged="$LOCAL_CANDIDATE_MARKER" -v source="$LOCAL_SOURCE_MARKER" \
+        -v local_archive="$LOCAL_STAGE_ARCHIVE_MARKER" -v local_first="$LOCAL_FIRST_INSTALL_MARKER" '
     function allowed(path) {
         return path == top "/" ||
             path == top "/bin/" ||
@@ -1251,7 +1501,8 @@ validate_version_members() {
             path == top "/share/doc/cagents/THIRD-PARTY-NOTICES" ||
             (installed && (path == top "/.deferred-owner.json" ||
                 path == top "/" prepared || path == top "/" retained ||
-                path == top "/" staged || path == top "/" source))
+                path == top "/" staged || path == top "/" source ||
+                path == top "/" local_archive || path == top "/" local_first))
     }
     !allowed($0) || seen[$0]++ { exit 1 }
     $0 == top "/bin/cagents" { required[1] = 1 }
@@ -1280,6 +1531,7 @@ validate_version_members() {
     }
     '
 }
+write_archive_inventory "$ARCHIVE_PATH" "$ARCHIVE_LIST" "$ARCHIVE_VERBOSE"
 validate_version_members "$TOP_LEVEL" 0 < "$ARCHIVE_LIST" \
     || fail 'archive has an unexpected or incomplete entry structure'
 
@@ -1287,13 +1539,14 @@ validate_version_members "$TOP_LEVEL" 0 < "$ARCHIVE_LIST" \
 # mutation. Re-entry reuses these downloaded assets and is authorized only by
 # the actual inherited lock, never by this environment marker alone.
 CANDIDATE_COORDINATOR=$DOWNLOAD_DIR/cagents-install-coordinator
-tar -xOzf "$ARCHIVE_PATH" -- "$TOP_LEVEL/bin/cagents" > "$CANDIDATE_COORDINATOR" \
-    || fail 'could not extract the verified update coordinator'
 # Source-pane preflight runs the matched host beside the selected coordinator.
 # A fresh install (or an old CLI without the guard) uses this extracted pair.
 CANDIDATE_INSPECTOR=$DOWNLOAD_DIR/cagentsd
-tar -xOzf "$ARCHIVE_PATH" -- "$TOP_LEVEL/bin/cagentsd" > "$CANDIDATE_INSPECTOR" \
-    || fail 'could not extract the verified source inspector'
+tar --no-same-owner --no-same-permissions -xzf "$ARCHIVE_PATH" \
+    --strip-components=2 -C "$DOWNLOAD_DIR" -- "$TOP_LEVEL/bin/cagents" "$TOP_LEVEL/bin/cagentsd" \
+    || fail 'could not extract the verified update coordinator and source inspector'
+mv -T -- "$DOWNLOAD_DIR/cagents" "$CANDIDATE_COORDINATOR" \
+    || fail 'could not name the verified update coordinator'
 chmod 0700 "$CANDIDATE_COORDINATOR" "$CANDIDATE_INSPECTOR"
 supports_install_guard() {
     [ -x "$1" ] \
@@ -1361,6 +1614,17 @@ if [ -n "${CAGENTS_UI_UPDATE_GUARD_FD:-}" ]; then
     fi
     installer_tool "$COORDINATOR" "$@" >/dev/null \
         || fail 'inherited application update fence is invalid; installation was not changed'
+    # AppRun compared the installed version before raising its window. Check
+    # the exact selection again under the install guard before staging files.
+    if [ -n "$APPIMAGE_CURRENT" ]; then
+        if [ "$APPIMAGE_CURRENT" = - ]; then
+            [ ! -e "$PREFIX/current" ] && [ ! -L "$PREFIX/current" ] \
+                || fail 'the installed version changed; open the AppImage again'
+        else
+            [ "$(readlink "$PREFIX/current" 2>/dev/null || :)" = "$APPIMAGE_CURRENT" ] \
+                || fail 'the installed version changed; open the AppImage again'
+        fi
+    fi
 else
     INSTALLER_SOURCE=$0
     if [ ! -f "$INSTALLER_SOURCE" ] || [ ! -r "$INSTALLER_SOURCE" ]; then
@@ -1384,6 +1648,7 @@ else
     elif [ "$STAGE_ONLY" -eq 1 ]; then
         set -- "$@" --stage-only
     fi
+    [ -z "$APPIMAGE_CURRENT" ] || set -- "$@" --appimage-current "$APPIMAGE_CURRENT"
     [ -z "$SELECT_VERSION" ] || set -- "$@" --select "$SELECT_VERSION"
     [ "$RESTART_DAEMON" -eq 0 ] || set -- "$@" --restart-daemon
     [ "$REQUIRE_EMPTY_DAEMON" -eq 0 ] || set -- "$@" --require-empty-daemon
@@ -1491,28 +1756,40 @@ prune_installed_versions() (
     if [ -n "${CAGENTS_INSTALL_OWNER_CLI:-}" ]; then
         owner_root=$(readlink -f -- "${CAGENTS_INSTALL_OWNER_CLI%/bin/cagents}") || exit 0
     fi
-    in_use='|'
-    for process_exe in /proc/[0-9]*/exe; do
-        if ! process_image=$(readlink -- "$process_exe" 2>/dev/null); then
+    # A version is in use while a process runs from its tree. One find lists
+    # every process's executable, rather than a readlink each: a busy desktop
+    # runs a thousand processes. A hidden process that may be one of ours, or
+    # a scan that misses this installer itself, keeps every version.
+    in_use=$(find /proc -mindepth 2 -maxdepth 2 -path '/proc/[0-9]*/exe' -printf '%h\t%l\n' 2>/dev/null |
+        CAGENTS_RETENTION_VERSIONS_ROOT=$versions_root CAGENTS_RETENTION_SELF=/proc/$$ \
+            CAGENTS_RETENTION_UID=$owner_uid awk -F '\t' '
+        BEGIN { root = ENVIRON["CAGENTS_RETENTION_VERSIONS_ROOT"] "/"; versions = "|" }
+        $1 == ENVIRON["CAGENTS_RETENTION_SELF"] { listed = 1 }
+        {
+            image = substr($0, length($1) + 2)
+            if (image != "") {
+                if (index(image, root) == 1) {
+                    rest = substr(image, length(root) + 1)
+                    slash = index(rest, "/")
+                    if (slash) versions = versions substr(rest, 1, slash - 1) "|"
+                }
+                next
+            }
             # A non-dumpable process can hide exe from its own user. Its
             # status still reports credentials and the kernel executable name.
-            if awk -v uid="$owner_uid" '
-                $1 == "Uid:" { owned = ($3 == uid) }
-                $1 == "State:" { live = ($2 !~ /^[ZXx]$/) }
-                $1 == "Name:" { candidate = ($2 == "ceditor" || $2 ~ /^cagents(d|-ui|-dictate|-uninsta)?$/) }
-                END { exit !(owned && live && candidate) }
-            ' "${process_exe%/exe}/status" 2>/dev/null; then
-                exit 0
-            fi
-            continue
-        fi
-        case $process_image in
-            "$versions_root"/*/*)
-                process_version=${process_image#"$versions_root/"}
-                in_use=$in_use${process_version%%/*}'|'
-                ;;
-        esac
-    done
+            status = $1 "/status"
+            owned = live = candidate = 0
+            while ((getline line < status) > 0) {
+                split(line, field, /[ \t]+/)
+                if (field[1] == "Uid:") owned = (field[3] == ENVIRON["CAGENTS_RETENTION_UID"])
+                if (field[1] == "State:") live = (field[2] !~ /^[ZXx]$/)
+                if (field[1] == "Name:") candidate = (field[2] == "ceditor" || field[2] ~ /^cagents(d|-ui|-dictate|-uninsta)?$/)
+            }
+            close(status)
+            if (owned && live && candidate) hidden = 1
+        }
+        END { if (hidden || !listed) exit 1; print versions }
+    ') || exit 0
     for old_tree in "$versions_root"/[0-9]*; do
         name=${old_tree##*/}
         case $name in
@@ -1550,19 +1827,117 @@ prune_installed_versions() (
     exit 0
 )
 
+prepare_link_parent() {
+    link_directory=${1%/*}
+    mkdir -p "$link_directory" || fail "cannot create link directory $link_directory"
+    [ -d "$link_directory" ] || fail "link parent is not a directory: $link_directory"
+}
+
+# The ownership marker stays compatible with earlier uninstallers. The
+# optional third line versions the launcher implementation independently.
+editor_launcher_version() (
+    is_managed_editor_launcher "$1" || exit 1
+    version=$(sed -n '3s/^# cagents ceditor launcher revision //p; 3q' "$1") || exit 1
+    case $version in ''|0*|*[!0-9]*) version=1 ;; esac
+    [ "${#version}" -le 9 ] || exit 1
+    printf '%s\n' "$version"
+)
+
+prepare_editor_launchers() {
+    if [ -e "$EDITOR_LAUNCHER" ] || [ -L "$EDITOR_LAUNCHER" ]; then
+        is_managed_editor_launcher "$EDITOR_LAUNCHER" && [ -x "$EDITOR_LAUNCHER" ] \
+            || fail "refusing to replace existing file $EDITOR_LAUNCHER"
+    fi
+    prepare_link_parent "$EDITOR_BIN_LINK"
+    prepare_link_parent "$EDITOR_DESKTOP_LINK"
+    prepare_link_parent "$EDITOR_ICON_LINK"
+}
+
+publish_editor_launchers() {
+    editor_launcher_installed=$(editor_launcher_version "$EDITOR_LAUNCHER" || printf '0')
+    if [ "$editor_launcher_installed" -lt "$EDITOR_LAUNCHER_VERSION" ]; then
+        EDITOR_LAUNCHER_TEMP=$(mktemp "$PREFIX/.ceditor-launcher.XXXXXX")
+        # Keep this indirection across current switches, including a rollback
+        # to a release from before the editor was bundled.
+        cat > "$EDITOR_LAUNCHER_TEMP" <<'CAGENTS_CEDITOR_LAUNCHER'
+#!/bin/sh
+# cagents managed ceditor launcher v1
+# cagents ceditor launcher revision 2
+launcher=$(readlink -f -- "$0") || exit 1
+editor=${launcher%/*}/current/bin/ceditor
+source_build=$HOME/.local/lib/ceditor/current
+if { [ -f "$source_build/.prefer-source" ] || [ ! -x "$editor" ]; } \
+    && [ -x "$source_build/bin/ceditor" ] \
+    && [ "$(cat "$source_build/bin/.ceditor-companions" 2>/dev/null)" = 'ceditor companions v1' ]; then
+    exec "$source_build/bin/ceditor" "$@"
+fi
+if [ -x "$editor" ]; then exec "$editor" "$@"; fi
+printf '%s\n' 'ceditor is unavailable in the selected cagents release' >&2
+exit 1
+CAGENTS_CEDITOR_LAUNCHER
+        chmod 0755 "$EDITOR_LAUNCHER_TEMP"
+        if [ "$editor_launcher_installed" -eq 0 ]; then
+            EDITOR_LAUNCHER_CREATED=1
+            ln -T "$EDITOR_LAUNCHER_TEMP" "$EDITOR_LAUNCHER" \
+                || fail "cannot publish $EDITOR_LAUNCHER"
+        else
+            ln -T "$EDITOR_LAUNCHER" "$EDITOR_LAUNCHER_TEMP.previous" \
+                && [ "$(editor_launcher_version "$EDITOR_LAUNCHER_TEMP.previous")" = "$editor_launcher_installed" ] \
+                && ln -T "$EDITOR_LAUNCHER_TEMP" "$EDITOR_LAUNCHER_TEMP.next" \
+                && [ ! -L "$EDITOR_LAUNCHER" ] && [ "$EDITOR_LAUNCHER" -ef "$EDITOR_LAUNCHER_TEMP.previous" ] \
+                && mv -fT "$EDITOR_LAUNCHER_TEMP.next" "$EDITOR_LAUNCHER" \
+                || fail "cannot replace $EDITOR_LAUNCHER"
+        fi
+    fi
+
+    if [ -L "$EDITOR_BIN_LINK" ] && [ "$(readlink "$EDITOR_BIN_LINK")" = "$LEGACY_EDITOR_LINK" ] \
+        && [ ! -f "$HOME/.local/lib/ceditor/current/.prefer-source" ]; then
+        EDITOR_BIN_LINK_MIGRATED=1
+        replace_editor_bin_link "$LEGACY_EDITOR_LINK" "$EDITOR_LAUNCHER" \
+            || fail "cannot migrate $EDITOR_BIN_LINK"
+        remove_editor_link_temp
+    elif [ ! -e "$EDITOR_BIN_LINK" ] && [ ! -L "$EDITOR_BIN_LINK" ]; then
+        EDITOR_BIN_LINK_CREATED=1
+        ln -sT "$EDITOR_LAUNCHER" "$EDITOR_BIN_LINK" || fail "cannot create $EDITOR_BIN_LINK"
+    fi
+
+    # Existing source installs own copies of these files. Keep them so their
+    # menu entry and icon still work if the selected bundle has no editor.
+    editor_desktop_target=$PREFIX/current/$EDITOR_DESKTOP_MEMBER
+    if [ ! -e "$EDITOR_DESKTOP_LINK" ] && [ ! -L "$EDITOR_DESKTOP_LINK" ]; then
+        EDITOR_DESKTOP_LINK_CREATED=1
+        ln -sT "$editor_desktop_target" "$EDITOR_DESKTOP_LINK" || fail "cannot create $EDITOR_DESKTOP_LINK"
+    else
+        refresh_desktop_link "$EDITOR_DESKTOP_LINK" "$editor_desktop_target" \
+            || fail "cannot refresh $EDITOR_DESKTOP_LINK"
+    fi
+    if [ ! -e "$EDITOR_ICON_LINK" ] && [ ! -L "$EDITOR_ICON_LINK" ]; then
+        EDITOR_ICON_LINK_CREATED=1
+        ln -sT "$PREFIX/current/$EDITOR_ICON_MEMBER" "$EDITOR_ICON_LINK" || fail "cannot create $EDITOR_ICON_LINK"
+    fi
+}
+
 if [ -n "$SELECT_VERSION" ]; then
-    # Nothing from this release is installed: its coordinator only switches
-    # current, under the held launch fence and staging ownership checks, to a
-    # complete version that is already installed in this prefix.
+    # The coordinator switches current under the held launch fence and staging
+    # ownership checks, to a complete version already installed in this prefix.
     [ ! -L "$PREFIX" ] || fail "refusing to install through symlink $PREFIX"
     [ -L "$PREFIX/current" ] || fail "no installed version to select from at $PREFIX"
+    if [ -x "$PREFIX/versions/$SELECT_VERSION/bin/ceditor" ]; then
+        prepare_editor_launchers
+        publish_editor_launchers
+    fi
     SELECTED_FROM=$(readlink "$PREFIX/current") || fail "cannot inspect $PREFIX/current"
     "$COORDINATOR" select-install --prefix "$PREFIX" \
         --version-root "$PREFIX/versions/$SELECT_VERSION" \
         --expect-current "$SELECTED_FROM" >/dev/null \
         || fail "version $SELECT_VERSION was not selected"
+    TRANSACTION_COMMITTED=1
     refresh_desktop_link "$DESKTOP_LINK" "$DESKTOP_TARGET" || :
-    refresh_desktop_link "$EDITOR_DESKTOP_LINK" "$PREFIX/current/$EDITOR_DESKTOP_MEMBER" || :
+    if [ -x "$PREFIX/current/bin/ceditor" ]; then
+        refresh_desktop_link "$EDITOR_DESKTOP_LINK" "$PREFIX/current/$EDITOR_DESKTOP_MEMBER" || :
+    else
+        remove_editor_launchers || :
+    fi
     refresh_launcher_caches
     printf 'Serving installed cagents %s; running windows and daemon were preserved. Windows offer an update only while it differs from the version they run.\n' "$SELECT_VERSION"
     exit 0
@@ -1574,20 +1949,110 @@ fi
 if [ -e "$PREFIX" ] && [ ! -d "$PREFIX" ]; then
     fail "installation root is not a directory: $PREFIX"
 fi
-if [ -d "$PREFIX" ] && [ ! -e "$PREFIX/.cagents-install-root" ]; then
-    if [ -n "$(find "$PREFIX" -mindepth 1 -maxdepth 1 -print -quit)" ]; then
-        fail "refusing to use non-empty unowned directory $PREFIX"
+install_root_marker_bytes() {
+    # Read one bounded snapshot that preserves every byte, including the
+    # newline. A concurrent write can extend a prefix while we read it.
+    od -An -v -tx1 -w"$marker_limit" -N "$marker_limit" "$@"
+}
+
+install_root_marker_published() {
+    [ -f "$marker" ] && [ ! -L "$marker" ] || return 1
+    published_bytes=$(install_root_marker_bytes "$marker") || return 1
+    [ "$published_bytes" = "$marker_expected" ]
+}
+
+private_install_directory() {
+    [ "$(find "$1" -maxdepth 0 -type d -uid "$marker_uid" ! -perm /022 -print 2>/dev/null)" = "$1" ]
+}
+
+recoverable_install_root_marker() {
+    [ "$(find "$1" -maxdepth 0 -type f -uid "$marker_uid" -links 1 -perm 0600 -print)" = "$1" ] \
+        || return 1
+    partial_bytes=$(install_root_marker_bytes "$1" 2>/dev/null) || return 1
+    case "$marker_expected" in "$partial_bytes"*) return 0 ;; esac
+    return 1
+}
+
+legacy_install_root_marker() {
+    recoverable_install_root_marker "$marker" || return 1
+    # Older installers ignored the final newline and could publish a version
+    # while leaving the interrupted marker in place. Repair those bytes only
+    # when the prefix still selects a complete, privately owned version.
+    [ "$partial_bytes" = "$marker_without_newline" ] || return 1
+    [ -L "$PREFIX/current" ] || return 1
+    marker_selection=$(readlink "$PREFIX/current") || return 1
+    case $marker_selection in versions/[0-9]*) ;; *) return 1 ;; esac
+    case ${marker_selection#versions/} in *..*|*[!0-9A-Za-z.+~-]*) return 1 ;; esac
+    marker_version_root=$PREFIX/$marker_selection
+    for marker_directory in "$PREFIX/versions" "$marker_version_root" "$marker_version_root/bin"; do
+        private_install_directory "$marker_directory" || return 1
+    done
+    [ "$PREFIX/current" -ef "$marker_version_root" ] || return 1
+    for marker_binary in cagents cagentsd cagents-ui; do
+        marker_program=$marker_version_root/bin/$marker_binary
+        [ -x "$marker_program" ] && [ "$(find "$marker_program" -maxdepth 0 \
+            -type f -uid "$marker_uid" ! -perm /022 -print 2>/dev/null)" = "$marker_program" ] || return 1
+    done
+}
+
+publish_install_root_marker() {
+    if [ -e "$marker" ] || [ -L "$marker" ]; then
+        [ -f "$marker" ] && [ ! -L "$marker" ] || fail "unsafe installation marker at $PREFIX"
+        if install_root_marker_published; then return 0; fi
+        recoverable_install_root_marker "$marker" || fail "unrecognized installation marker at $PREFIX"
     fi
-fi
-mkdir -p "$PREFIX"
-if [ -e "$PREFIX/.cagents-install-root" ]; then
-    [ -f "$PREFIX/.cagents-install-root" ] && [ ! -L "$PREFIX/.cagents-install-root" ] \
-        || fail "unsafe installation marker at $PREFIX"
-    [ "$(cat "$PREFIX/.cagents-install-root")" = 'cagents install root' ] \
-        || fail "unrecognized installation marker at $PREFIX"
-else
-    printf '%s\n' 'cagents install root' > "$PREFIX/.cagents-install-root"
-fi
+    mkdir -p "$PREFIX" || fail "cannot create the installation directory at $PREFIX"
+    private_install_directory "$PREFIX" || fail 'refusing to initialize an installation marker in a directory you do not privately own'
+    entries=$(find "$PREFIX" -mindepth 1 -maxdepth 1 \
+        ! -name "${marker##*/}" ! -name "${marker##*/}.pending.$marker_suffix" -print -quit) \
+        || fail "cannot inspect $PREFIX"
+    if [ -n "$entries" ] && ! legacy_install_root_marker; then
+        # Another installer may have published the marker and begun staging.
+        install_root_marker_published || fail "refusing to use non-empty unowned directory $PREFIX"
+        return 0
+    fi
+    for pending in "$marker".pending.$marker_suffix; do
+        [ -e "$pending" ] || [ -L "$pending" ] || continue
+        if ! recoverable_install_root_marker "$pending"; then
+            [ ! -e "$pending" ] && [ ! -L "$pending" ] \
+                || fail "unsafe pending installation marker at $PREFIX"
+        fi
+    done
+    # Each installer writes its own temporary file on the prefix's volume.
+    marker_temp=$(mktemp "$marker.pending.XXXXXX") || fail "cannot stage the installation marker at $PREFIX"
+    printf '%s' "$marker_text" > "$marker_temp" || fail "cannot write the installation marker at $PREFIX"
+    if ! move_error=$(mv -Tf "$marker_temp" "$marker" 2>&1); then
+        # A concurrent installer can collect this path after publishing.
+        if [ -e "$marker_temp" ] || [ -L "$marker_temp" ] || ! install_root_marker_published; then
+            [ -z "$move_error" ] || printf '%s\n' "$move_error" >&2
+            fail "cannot publish the installation marker at $PREFIX"
+        fi
+    fi
+}
+
+prepare_install_root_marker() (
+    marker=$PREFIX/.cagents-install-root
+    marker_text='cagents install root
+'
+    marker_limit=$((${#marker_text} + 1))
+    marker_expected=$(printf '%s' "$marker_text" | install_root_marker_bytes) \
+        || fail 'cannot prepare installation marker bytes'
+    marker_without_newline=${marker_expected% 0a}
+    marker_uid=$(id -u) || fail 'cannot determine the installer user'
+    alphanumeric='[0123456789ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz]'
+    marker_suffix=$alphanumeric$alphanumeric$alphanumeric$alphanumeric$alphanumeric$alphanumeric
+    install_root_marker_published || publish_install_root_marker
+
+    # Once the canonical marker exists, remove only known staging residue.
+    for pending in "$marker".pending.$marker_suffix; do
+        [ -e "$pending" ] || continue
+        private_install_directory "$PREFIX" || break
+        if recoverable_install_root_marker "$pending"; then
+            rm -f "$pending" || :
+        fi
+    done
+)
+prepare_install_root_marker || exit 1
 if [ -L "$PREFIX/versions" ] || { [ -e "$PREFIX/versions" ] && [ ! -d "$PREFIX/versions" ]; }; then
     fail "unsafe versions path at $PREFIX"
 fi
@@ -1597,6 +2062,9 @@ prepared_marker_contents() {
 }
 retained_marker_contents() {
     printf '{"version":1,"archive_sha256":"%s"}\n' "$ACTUAL_HASH"
+}
+appimage_first_install_receipt() {
+    printf '{"version":1,"archive_sha256":"%s","appimage_first_install":true}\n' "$ACTUAL_HASH"
 }
 if [ -n "$PREPARED_CANDIDATE" ] || [ -e "$PREFIX/versions/$VERSION" ] || [ -L "$PREFIX/versions/$VERSION" ]; then
     prepared_root=$PREFIX/versions/$VERSION
@@ -1640,7 +2108,14 @@ if [ -n "$PREPARED_CANDIDATE" ] || [ -e "$PREFIX/versions/$VERSION" ] || [ -L "$
         [ -f "$retained_marker" ] && [ ! -L "$retained_marker" ] \
             && [ "$(find "$retained_marker" -maxdepth 0 -type f -uid "$(id -u)" -perm 0600 -print)" = "$retained_marker" ] \
             || fail 'the retained candidate does not match this verified archive'
-        if [ "$(cat "$retained_marker")" != "$(retained_marker_contents)" ]; then
+        retained_receipt=$(cat "$retained_marker")
+        if [ "$retained_receipt" = "$(appimage_first_install_receipt)" ]; then
+            case $APPIMAGE_CURRENT in
+                -|"versions/$VERSION") APPIMAGE_FIRST_INSTALL=1 ;;
+                *) fail 'the interrupted first AppImage install requires its original selection and verified archive' ;;
+            esac
+            check_local_stage_directories "$PREFIX" "$PREFIX/versions" "$prepared_root"
+        elif [ "$retained_receipt" != "$(retained_marker_contents)" ]; then
             [ -z "$PREPARE_CANDIDATE$PREPARED_CANDIDATE" ] \
                 || fail 'the retained candidate does not match this verified archive'
             CANDIDATE_MARKER_MISMATCH=1
@@ -1648,14 +2123,16 @@ if [ -n "$PREPARED_CANDIDATE" ] || [ -e "$PREFIX/versions/$VERSION" ] || [ -L "$
         NEW_VERSION_RETAINED=1
     fi
     local_marker=$prepared_root/$LOCAL_CANDIDATE_MARKER
+    check_local_stage_archive
     if [ -e "$local_marker" ] || [ -L "$local_marker" ]; then
         [ "$STAGE_FOR_UPGRADE" -eq 1 ] && [ "$NEW_VERSION_PREPARED" -eq 0 ] \
-            && [ "$NEW_VERSION_RETAINED" -eq 0 ] \
+            && { [ "$NEW_VERSION_RETAINED" -eq 0 ] || [ -n "$NEW_VERSION_LOCAL_RECEIPT" ]; } \
             && [ "$(find "$local_marker" -maxdepth 0 -type f -uid "$(id -u)" -perm 0600 -print)" = "$local_marker" ] \
             || fail 'the private stage requires the local installer and its verified archive'
         NEW_VERSION_LOCAL_STAGE=1
     fi
-    if [ "$NEW_VERSION_PREPARED" -eq 0 ] && [ "$NEW_VERSION_RETAINED" -eq 0 ] && [ "$NEW_VERSION_LOCAL_STAGE" -eq 0 ]; then
+    if [ "$NEW_VERSION_PREPARED" -eq 0 ] && [ "$NEW_VERSION_RETAINED" -eq 0 ] \
+        && [ "$NEW_VERSION_LOCAL_STAGE" -eq 0 ] && [ -z "$NEW_VERSION_LOCAL_RECEIPT" ]; then
         [ -z "$PREPARE_CANDIDATE$PREPARED_CANDIDATE" ] \
             || fail 'the prepared candidate does not match this private job and verified archive'
         EXISTING_INSTALLED=1
@@ -1676,6 +2153,28 @@ if [ -z "$PREPARE_CANDIDATE" ]; then
             /*) PREVIOUS_VERSION_DIR=$PREVIOUS_CURRENT_TARGET ;;
             *) PREVIOUS_VERSION_DIR=$PREFIX/$PREVIOUS_CURRENT_TARGET ;;
         esac
+    fi
+fi
+if [ "$APPIMAGE_CURRENT" = "versions/$VERSION" ] && [ "$APPIMAGE_FIRST_INSTALL" -eq 0 ]; then
+    fail 'there is no matching first AppImage install to finish; open the AppImage again'
+fi
+if [ "$STAGE_FOR_UPGRADE" -eq 1 ]; then
+    if [ "$NEW_VERSION_LOCAL_RECEIPT" = "$LOCAL_FIRST_INSTALL_MARKER" ]; then
+        [ "$NEW_VERSION_LOCAL_STAGE" -eq 0 ] || fail 'unsafe local stage archive receipt'
+        if [ "$HAD_CURRENT" -eq 1 ]; then
+            # The retry may finish publishing launchers for its own selector.
+            # A different installation may have won the fence in the meantime.
+            [ "$PREVIOUS_CURRENT_TARGET" = "versions/$VERSION" ] \
+                || fail 'a different version is already selected; retained the first install candidate'
+        fi
+    elif [ "$HAD_CURRENT" -eq 0 ]; then
+        [ -z "$NEW_VERSION_LOCAL_RECEIPT" ] && [ "$NEW_VERSION_LOCAL_STAGE" -eq 0 ] \
+            || fail 'the private stage no longer has a selected installation'
+    else
+        PRIVATE_LOCAL_STAGE=1
+        stage_source=$(readlink -f -- "$PREFIX/current") || fail 'cannot resolve the selected version'
+        [ "${stage_source%/*}" = "$(readlink -f -- "$PREFIX/versions")" ] \
+            || fail 'the selected version belongs to another installation'
     fi
 fi
 
@@ -1710,12 +2209,6 @@ check_link_destination() {
         is_managed_copy "$link" "$link_member" "$@" \
             || fail "refusing to replace existing file $link"
     fi
-}
-
-prepare_link_parent() {
-    link_directory=${1%/*}
-    mkdir -p "$link_directory" || fail "cannot create link directory $link_directory"
-    [ -d "$link_directory" ] || fail "link parent is not a directory: $link_directory"
 }
 
 desktop_exec_escape() {
@@ -1817,7 +2310,15 @@ fi
 find "$INSTALL_STAGE/$TOP_LEVEL/share" -type d -exec chmod 0755 {} +
 find "$INSTALL_STAGE/$TOP_LEVEL/share" -type f -exec chmod 0644 {} +
 
+local_source=
 if [ "$NEW_VERSION_EXISTING" -eq 1 ]; then
+    # A standby can exit after publishing its selector and retiring the
+    # stage marker. If rollback restores another selection, the archive
+    # receipt permits revalidation without relying on the retired marker.
+    if [ "$NEW_VERSION_LOCAL_RECEIPT" = "$LOCAL_STAGE_ARCHIVE_MARKER" ] \
+        && [ "$PRIVATE_LOCAL_STAGE" -eq 1 ] && ! [ "$PREFIX/current" -ef "$NEW_VERSION_DIR" ]; then
+        local_source=$LOCAL_SOURCE_MARKER
+    fi
     # Re-extract the authenticated archive and repeat desktop normalization.
     # A private marker alone is not evidence that its executable tree survived.
     find "$INSTALL_STAGE/$TOP_LEVEL" -printf '%P\n' > "$DOWNLOAD_DIR/expected-tree"
@@ -1840,22 +2341,59 @@ if [ "$NEW_VERSION_EXISTING" -eq 1 ]; then
     # name must not split it into two apparently valid archive members.
     find "$NEW_VERSION_DIR" -mindepth 1 -exec sh -c '
         prepared_root=$1 expected_root=$2 marker=$3 retained=$4 staged=$5
-        shift 5
+        local_archive=$6 local_source=$7 appimage_first_install=$8 owner_uid=$(id -u)
+        shift 8
         for actual do
             member=${actual#"$prepared_root/"}
-            { [ "$member" = "$marker" ] || [ "$member" = "$retained" ] || [ "$member" = "$staged" ]; } && continue
+            case "$member" in
+                "$marker"|"$retained"|"$staged"|"$local_archive") continue ;;
+                "$local_source")
+                    [ "$(find "$actual" -maxdepth 0 -type f -uid "$owner_uid" -perm 0600 -links 1 -print)" = "$actual" ] || exit 1
+                    continue ;;
+                .deferred-owner.json)
+                    [ -n "$local_archive" ] || [ "$appimage_first_install" -eq 1 ] || exit 1
+                    [ -f "$actual" ] && [ ! -L "$actual" ] || exit 1
+                    continue ;;
+            esac
             [ -e "$expected_root/$member" ] || exit 1
         done
     ' cagents-prepared-tree "$NEW_VERSION_DIR" "$INSTALL_STAGE/$TOP_LEVEL" \
         "$( [ "$NEW_VERSION_PREPARED" -eq 0 ] || printf '%s' "$PREPARED_MARKER" )" \
         "$( [ "$NEW_VERSION_RETAINED" -eq 0 ] || printf '%s' "$RETAINED_MARKER" )" \
-        "$( [ "$NEW_VERSION_LOCAL_STAGE" -eq 0 ] || printf '%s' "$LOCAL_CANDIDATE_MARKER" )" {} + \
+        "$( [ "$NEW_VERSION_LOCAL_STAGE" -eq 0 ] || printf '%s' "$LOCAL_CANDIDATE_MARKER" )" \
+        "$NEW_VERSION_LOCAL_RECEIPT" "$local_source" "$APPIMAGE_FIRST_INSTALL" {} + \
         || fail 'the prepared candidate contains unexpected entries'
     rm -rf "$INSTALL_STAGE"
 else
     if [ -n "$PREPARE_CANDIDATE" ]; then
         prepared_marker_contents > "$INSTALL_STAGE/$TOP_LEVEL/$PREPARED_MARKER"
         chmod 0600 "$INSTALL_STAGE/$TOP_LEVEL/$PREPARED_MARKER"
+    elif [ "$STAGE_FOR_UPGRADE" -eq 1 ]; then
+        check_local_stage_directories "$PREFIX" "$PREFIX/versions"
+        # Older selectors already exclude trees with the retained marker.
+        # Keep it until staging is complete.
+        if [ "$PRIVATE_LOCAL_STAGE" -eq 1 ]; then
+            NEW_VERSION_LOCAL_RECEIPT=$LOCAL_STAGE_ARCHIVE_MARKER
+        else
+            NEW_VERSION_LOCAL_RECEIPT=$LOCAL_FIRST_INSTALL_MARKER
+        fi
+        printf '%s\n' "$ACTUAL_HASH" > "$INSTALL_STAGE/$TOP_LEVEL/$NEW_VERSION_LOCAL_RECEIPT"
+        retained_marker_contents > "$INSTALL_STAGE/$TOP_LEVEL/$RETAINED_MARKER"
+        sync -f "$INSTALL_STAGE" || fail 'could not durably prepare the private stage'
+        NEW_VERSION_RETAINED=1
+    elif [ "$APPIMAGE_CURRENT" = - ]; then
+        check_local_stage_directories "$PREFIX" "$PREFIX/versions"
+        # Publish the receipt with the tree, before routing or current can
+        # change. Older selectors already treat this marker as unverified.
+        appimage_first_install_receipt > "$INSTALL_STAGE/$TOP_LEVEL/$RETAINED_MARKER"
+        sync -f "$INSTALL_STAGE" || fail 'could not durably prepare the first AppImage installation'
+        APPIMAGE_FIRST_INSTALL=1
+        NEW_VERSION_RETAINED=1
+    elif [ "$STAGE_ONLY" -eq 0 ]; then
+        # Publish retry metadata with the tree. An interruption after the
+        # rename can then revalidate the archive and reuse the exact files.
+        retained_marker_contents > "$INSTALL_STAGE/$TOP_LEVEL/$RETAINED_MARKER"
+        NEW_VERSION_RETAINED=1
     fi
     NEW_VERSION_DIR=$PREFIX/versions/$VERSION
     mv -T "$INSTALL_STAGE/$TOP_LEVEL" "$NEW_VERSION_DIR"
@@ -1971,68 +2509,11 @@ ensure_link() {
     ln -sT "$link_target" "$link_path" || fail "cannot create link $link_path"
 }
 
-prepare_editor_launchers() {
-    if [ -e "$EDITOR_LAUNCHER" ] || [ -L "$EDITOR_LAUNCHER" ]; then
-        is_managed_editor_launcher "$EDITOR_LAUNCHER" && [ -x "$EDITOR_LAUNCHER" ] \
-            || fail "refusing to replace existing file $EDITOR_LAUNCHER"
-    fi
-    prepare_link_parent "$EDITOR_BIN_LINK"
-    prepare_link_parent "$EDITOR_DESKTOP_LINK"
-    prepare_link_parent "$EDITOR_ICON_LINK"
-}
-
-publish_editor_launchers() {
-    if ! is_managed_editor_launcher "$EDITOR_LAUNCHER"; then
-        EDITOR_LAUNCHER_TEMP=$(mktemp "$PREFIX/.ceditor-launcher.XXXXXX")
-        # Keep this indirection across current switches, including a rollback
-        # to a release from before the editor was bundled.
-        cat > "$EDITOR_LAUNCHER_TEMP" <<'EOF'
-#!/bin/sh
-# cagents managed ceditor launcher v1
-launcher=$(readlink -f -- "$0") || exit 1
-editor=${launcher%/*}/current/bin/ceditor
-if [ -x "$editor" ]; then exec "$editor" "$@"; fi
-legacy_bin=$HOME/.local/lib/ceditor/current/bin
-if [ -x "$legacy_bin/ceditor" ] \
-    && [ "$(cat "$legacy_bin/.ceditor-companions" 2>/dev/null)" = 'ceditor companions v1' ]; then
-    exec "$legacy_bin/ceditor" "$@"
+PUBLISH_EDITOR=0
+if [ -x "$NEW_VERSION_DIR/bin/ceditor" ] && [ "$PRIVATE_LOCAL_STAGE" -eq 0 ]; then
+    prepare_editor_launchers
+    PUBLISH_EDITOR=1
 fi
-printf '%s\n' 'ceditor is unavailable in the selected cagents release' >&2
-exit 1
-EOF
-        chmod 0755 "$EDITOR_LAUNCHER_TEMP"
-        ln -T "$EDITOR_LAUNCHER_TEMP" "$EDITOR_LAUNCHER" \
-            || fail "cannot publish $EDITOR_LAUNCHER"
-        EDITOR_LAUNCHER_CREATED=1
-    fi
-
-    if [ -L "$EDITOR_BIN_LINK" ] && [ "$(readlink "$EDITOR_BIN_LINK")" = "$LEGACY_EDITOR_LINK" ]; then
-        EDITOR_BIN_LINK_MIGRATED=1
-        replace_editor_bin_link "$LEGACY_EDITOR_LINK" "$EDITOR_LAUNCHER" \
-            || fail "cannot migrate $EDITOR_BIN_LINK"
-        remove_editor_link_temp
-    elif [ ! -e "$EDITOR_BIN_LINK" ] && [ ! -L "$EDITOR_BIN_LINK" ]; then
-        EDITOR_BIN_LINK_CREATED=1
-        ln -sT "$EDITOR_LAUNCHER" "$EDITOR_BIN_LINK" || fail "cannot create $EDITOR_BIN_LINK"
-    fi
-
-    # Existing source installs own copies of these files. Keep them so their
-    # menu entry and icon still work if the selected bundle has no editor.
-    editor_desktop_target=$PREFIX/current/$EDITOR_DESKTOP_MEMBER
-    if [ ! -e "$EDITOR_DESKTOP_LINK" ] && [ ! -L "$EDITOR_DESKTOP_LINK" ]; then
-        EDITOR_DESKTOP_LINK_CREATED=1
-        ln -sT "$editor_desktop_target" "$EDITOR_DESKTOP_LINK" || fail "cannot create $EDITOR_DESKTOP_LINK"
-    else
-        refresh_desktop_link "$EDITOR_DESKTOP_LINK" "$editor_desktop_target" \
-            || fail "cannot refresh $EDITOR_DESKTOP_LINK"
-    fi
-    if [ ! -e "$EDITOR_ICON_LINK" ] && [ ! -L "$EDITOR_ICON_LINK" ]; then
-        EDITOR_ICON_LINK_CREATED=1
-        ln -sT "$PREFIX/current/$EDITOR_ICON_MEMBER" "$EDITOR_ICON_LINK" || fail "cannot create $EDITOR_ICON_LINK"
-    fi
-}
-
-[ ! -x "$NEW_VERSION_DIR/bin/ceditor" ] || prepare_editor_launchers
 
 # A reviewed worker supplies its pre-shutdown census. A standalone installer
 # captures the authenticated source before it can prepare or stop that source.
@@ -2066,11 +2547,28 @@ if [ "$STAGE_ONLY" -eq 0 ]; then
 fi
 OWNER_CLI=${CAGENTS_INSTALL_OWNER_CLI:-$PREFIX/current/bin/cagents}
 if [ "$STAGE_ONLY" -eq 1 ]; then
+    if [ "$APPIMAGE_CURRENT" = - ] && [ "$APPIMAGE_FIRST_INSTALL" -eq 0 ]; then
+        # An ordinary installer may have left this verified tree before
+        # selecting it. Record recovery before starting deferred publication.
+        check_local_stage_directories "$PREFIX" "$PREFIX/versions" "$NEW_VERSION_DIR"
+        PREPARED_MARKER_TEMP=$(mktemp "$PREFIX/.appimage-first-install.XXXXXX")
+        appimage_first_install_receipt > "$PREPARED_MARKER_TEMP"
+        mv -Tf "$PREPARED_MARKER_TEMP" "$NEW_VERSION_DIR/$RETAINED_MARKER"
+        PREPARED_MARKER_TEMP=
+        sync -f "$NEW_VERSION_DIR" || fail 'could not durably prepare the first AppImage installation'
+        APPIMAGE_FIRST_INSTALL=1
+        NEW_VERSION_RETAINED=1
+    fi
     # Private routing is recorded in the complete candidate tree BEFORE it can
     # become current. The coordinator authenticates the unchanged live owner.
+    if [ -n "$NEW_VERSION_LOCAL_RECEIPT" ] || [ "$APPIMAGE_FIRST_INSTALL" -eq 1 ]; then
+        # An interrupted candidate may have left this transient routing.
+        # The archive and executable tree have both passed revalidation.
+        rm -f "$NEW_VERSION_DIR/.deferred-owner.json"
+    fi
     installer_tool "$COORDINATOR" record-deferred-install --stage-only --prefix "$PREFIX" --version-root "$NEW_VERSION_DIR" >/dev/null \
         || fail 'cannot preserve the running owner for this staged update; installation was not changed'
-    if [ "$STAGE_FOR_UPGRADE" -eq 1 ] && [ "$HAD_CURRENT" -eq 1 ]; then
+    if [ "$PRIVATE_LOCAL_STAGE" -eq 1 ]; then
         # Only legacy publishes have a routing marker that permits selecting
         # them over a live source. The coordinator has received its receipt.
         rm -f "$NEW_VERSION_DIR/.deferred-owner.json"
@@ -2114,6 +2612,7 @@ elif [ "$HAD_CURRENT" -eq 1 ]; then
         case $DAEMON_STATUS in
             running)
                 OLD_DAEMON_WAS_RUNNING=1
+                KEEP_COMPATIBLE_DAEMON=1
                 ;;
             stopped) ;;
             *)
@@ -2154,7 +2653,8 @@ fi
 # commands is asked. Its daemon is never run directly: releases before the
 # options ignore arguments and would start serving. A replacement without
 # them predates every conversion, so it has nothing to undo.
-if [ "$HAD_CURRENT" -eq 1 ] && [ "$RESTART_DAEMON" -eq 1 ] && [ "$DAEMON_DEFERRED" -eq 0 ] \
+if [ "$HAD_CURRENT" -eq 1 ] && [ "$DAEMON_DEFERRED" -eq 0 ] \
+    && [ "$KEEP_COMPATIBLE_DAEMON" -eq 0 ] \
     && supports_store_conversion "$NEW_VERSION_DIR/bin/cagents"; then
     STORE_SCHEMA_BEFORE=$(installer_lease_tool "$NEW_VERSION_DIR/bin/cagents" daemon store-schema) \
         || fail 'cannot read the shared-model store schema; installation was not changed'
@@ -2163,21 +2663,7 @@ if [ "$HAD_CURRENT" -eq 1 ] && [ "$RESTART_DAEMON" -eq 1 ] && [ "$DAEMON_DEFERRE
         *[!0-9]*) fail 'the shared-model store schema is unreadable; installation was not changed' ;;
     esac
 fi
-if [ "$STAGE_FOR_UPGRADE" -eq 1 ] && [ "$HAD_CURRENT" -eq 1 ]; then
-    # Only the reviewed worker may publish this tree. Bind it to the installed
-    # source that owns the public launchers at the time of staging.
-    selected_root=$(readlink -f -- "$PREFIX/current") \
-        || fail 'cannot resolve the selected version'
-    [ "${selected_root%/*}" = "$(readlink -f -- "$PREFIX/versions")" ] \
-        || fail 'the selected version belongs to another installation'
-    PREPARED_MARKER_TEMP=$NEW_VERSION_DIR/.local-candidate.$$
-    (set -C; printf '%s\n' "${selected_root##*/}" > "$PREPARED_MARKER_TEMP") \
-        || fail 'cannot mark the staged local build'
-    mv -Tf "$PREPARED_MARKER_TEMP" "$NEW_VERSION_DIR/$LOCAL_CANDIDATE_MARKER" \
-        || fail 'cannot refresh the staged local build'
-    PREPARED_MARKER_TEMP=
-    sync -f "$PREFIX/versions" || fail 'could not durably stage the local build'
-else
+if [ "$HAD_CURRENT" -eq 0 ] || { [ "$STAGE_FOR_UPGRADE" -eq 0 ] && [ "$APPIMAGE_FIRST_INSTALL" -eq 0 ]; }; then
     CURRENT_TEMP=$PREFIX/.current.$$
     rm -f "$CURRENT_TEMP"
     ln -s "versions/$VERSION" "$CURRENT_TEMP"
@@ -2193,12 +2679,16 @@ ensure_link "$ICON_MEMBER" "$ICON_LINK" icon
 ensure_link "$RASTER_ICON_MEMBER" "$RASTER_ICON_LINK" raster_icon
 ensure_link "$METAINFO_MEMBER" "$METAINFO_LINK" metainfo
 ensure_link "$AUTOSTART_MEMBER" "$AUTOSTART_LINK" autostart
-[ ! -x "$NEW_VERSION_DIR/bin/ceditor" ] || publish_editor_launchers
+[ "$PUBLISH_EDITOR" -eq 0 ] || publish_editor_launchers
 # Startup exit status alone says nothing about retained terminals. Commit only
 # after the candidate proves serving readiness and the captured census matches.
 # The sole file-only exception is a proven absent source on an ordinary install.
 if [ "$DAEMON_DEFERRED" -eq 1 ]; then
     : # The installed candidate must not try to start beside the older daemon.
+elif [ "$KEEP_COMPATIBLE_DAEMON" -eq 1 ]; then
+    # The source could exit at any time after the compatibility probe. We
+    # did not capture its store schema, so keep this path free of startup.
+    :
 elif DAEMON_START_ATTEMPTED=1 && installer_start_candidate >/dev/null; then
     :
 else
@@ -2222,15 +2712,61 @@ else
     fi
 fi
 if [ "$DAEMON_START_FAILED" -eq 0 ]; then
-    if ! verify_update_census; then
+    set --
+    if [ "$KEEP_COMPATIBLE_DAEMON" -eq 1 ]; then
+        set -- --require-original
+    fi
+    if ! verify_update_census "$@"; then
         retain_recovery_evidence
         fail 'the installation did not prove that the terminal service and its sessions are ready'
     fi
     if [ "$DAEMON_DEFERRED" -eq 0 ]; then DAEMON_STARTED=1; fi
 fi
+# A same-protocol update can put the previous tree back after the installer
+# exits if its worker cannot reopen any windows. The first bundled editor needs
+# its launchers settled even when the worker came from a pre-Ceditor release.
+if [ "$STAGE_ONLY" -eq 0 ] && [ "$RESTART_DAEMON" -eq 0 ] \
+    && [ -n "${CAGENTS_INSTALL_CENSUS_PATH:-}" ] && [ -z "${CAGENTS_INSTALL_RESULT_FD:-}" ] \
+    && [ "$OLD_DAEMON_WAS_RUNNING" -eq 1 ] \
+    && [ "$HAD_CURRENT" -eq 1 ] && [ ! -x "$PREVIOUS_VERSION_DIR/bin/ceditor" ] \
+    && [ -x "$NEW_VERSION_DIR/bin/ceditor" ]; then
+    installer_tool "$NEW_VERSION_DIR/bin/cagents" settle-editor-install "$PREVIOUS_VERSION_DIR" >/dev/null \
+        || fail 'cannot prepare Ceditor launcher rollback'
+fi
+if [ "$PRIVATE_LOCAL_STAGE" -eq 1 ]; then
+    # Publish readiness only after the routing and source census have settled.
+    # Keep the temp file outside the candidate so an interrupted rename can't
+    # invalidate the candidate's file inventory.
+    [ "$(readlink "$PREFIX/current" 2>/dev/null || :)" = "$PREVIOUS_CURRENT_TARGET" ] \
+        && [ "$(readlink -f -- "$PREFIX/current" 2>/dev/null || :)" = "$stage_source" ] \
+        || fail 'current installation changed during private staging; retained the candidate for retry'
+    write_local_stage_marker() {
+        PREPARED_MARKER_TEMP=$(mktemp "$PREFIX/.local-stage.XXXXXX")
+        printf '%s\n' "$1" > "$PREPARED_MARKER_TEMP"
+        mv -Tf "$PREPARED_MARKER_TEMP" "$NEW_VERSION_DIR/$2" || fail 'cannot mark the staged local build'
+        PREPARED_MARKER_TEMP=
+    }
+    if [ -z "$NEW_VERSION_LOCAL_RECEIPT" ]; then
+        write_local_stage_marker "$ACTUAL_HASH" "$LOCAL_STAGE_ARCHIVE_MARKER"
+    fi
+    write_local_stage_marker "${stage_source##*/}" "$LOCAL_CANDIDATE_MARKER"
+    sync -f "$PREFIX/versions" || fail 'could not durably stage the local build'
+    if [ -n "$local_source" ]; then
+        rm -f "$NEW_VERSION_DIR/$local_source" || fail 'could not remove the previous local selection marker'
+    fi
+elif [ "$NEW_VERSION_LOCAL_RECEIPT" = "$LOCAL_FIRST_INSTALL_MARKER" ]; then
+    sync -f "$PREFIX/versions" || fail 'could not durably publish the first local installation'
+elif [ "$APPIMAGE_FIRST_INSTALL" -eq 1 ]; then
+    sync -f "$PREFIX" "${BIN_LINK%/*}" "${DESKTOP_LINK%/*}" "${AUTOSTART_LINK%/*}" \
+        || fail 'could not durably publish the first AppImage installation'
+fi
 TRANSACTION_COMMITTED=1
 if [ "$NEW_VERSION_RETAINED" -eq 1 ]; then
     rm -f "$NEW_VERSION_DIR/$RETAINED_MARKER"
+fi
+if [ "$NEW_VERSION_LOCAL_RECEIPT" = "$LOCAL_FIRST_INSTALL_MARKER" ]; then
+    # The wrapper can take the already-current path once publication settles.
+    rm -f "$NEW_VERSION_DIR/$LOCAL_FIRST_INSTALL_MARKER"
 fi
 # A published candidate is an ordinary installed tree. Markers left on a tree
 # that failed or rolled back keep it from being selected without revalidation.
@@ -2241,7 +2777,7 @@ prune_installed_versions
 refresh_launcher_caches
 
 
-if [ "$STAGE_FOR_UPGRADE" -eq 1 ] && [ "$HAD_CURRENT" -eq 1 ]; then
+if [ "$PRIVATE_LOCAL_STAGE" -eq 1 ]; then
     printf 'Staged cagents %s. Your current installation is still serving.\n' "$VERSION"
 elif [ "$STAGE_FOR_UPGRADE" -eq 1 ]; then
     printf 'Installed cagents %s. The terminal service starts when you open cagents.\n' "$VERSION"

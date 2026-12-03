@@ -6,6 +6,7 @@ publication without compiling Rust, opening windows or starting a real daemon.
 They do not replace the Rust source-inspection or install-guard contracts.
 """
 import fcntl
+import gzip
 import hashlib
 import json
 import os
@@ -13,11 +14,13 @@ from pathlib import Path
 import platform
 import shutil
 import signal
+import socket
 import stat
 import subprocess
 import sys
 import tarfile
 import tempfile
+import textwrap
 import time
 import unittest
 
@@ -26,7 +29,7 @@ ROOT = Path(__file__).resolve().parents[1]
 VERSION = "9.9.9"
 JOB = "00000000-0000-4000-8000-000000000001"
 TOP = f"cagents-{VERSION}"
-ARCHIVE_NAME = f"{TOP}-x86_64-unknown-linux-gnu.tar.gz"
+SOURCE_EDITOR_LINK = "../lib/ceditor/current/bin/ceditor"
 EDITOR_MEMBERS = (
     "bin/ceditor",
     "share/applications/io.github.cagents.ceditor.desktop",
@@ -37,7 +40,7 @@ EDITOR_MEMBERS = (
 INSTALL_TIMEOUT_SECONDS = 60
 
 COORDINATOR = r'''
-import json, os, pathlib, subprocess, sys
+import hashlib, json, os, pathlib, subprocess, sys
 args = sys.argv[1:]
 log = pathlib.Path(os.environ['FIXTURE_CALLS'])
 def record(event, **fields):
@@ -51,21 +54,36 @@ if forbidden and pathlib.Path(sys.argv[0]).resolve() == pathlib.Path(forbidden):
 # serving socket. Census/receipt envelopes still use the production schema.
 fixture_proof = {'host_session_id': 'fixture-daemon', 'boot_id': 'fixture-boot',
                  'host_incarnation': 'fixture-incarnation'}
+replacement_proof = dict(fixture_proof, host_session_id='fixture-replacement',
+                         host_incarnation='fixture-replacement-incarnation')
+replace_after_compatibility = os.environ.get('FIXTURE_REPLACE_AFTER_COMPATIBLE_STATUS')
 commands = ('coordinate-install', 'verify-install-guard', 'record-deferred-install', 'select-install')
 if len(args) == 2 and args[0] in commands and args[1] == '--help':
     print('Options:\n  --stage-only  Preserve the running application')
 elif args[0] == 'coordinate-install':
-    helper = pathlib.Path(sys.argv[0]).resolve().with_name('cagentsd')
+    executable = pathlib.Path(sys.argv[0]).resolve()
+    helper = executable.with_name('cagentsd')
     # The real coordinator resolves this exact sibling, never a PATH fallback.
     inspected = subprocess.run([str(helper), '--inspect-upgrade-source', 'fixture'],
                                check=True, capture_output=True, text=True)
     assert json.loads(inspected.stdout) == {'Ok': {'stopped': [], 'stopped_windows': [], 'labels': {}}}
-    record('coordinate', executable=str(pathlib.Path(sys.argv[0]).resolve()),
-           helper=str(helper), mode=helper.stat().st_mode & 0o777)
+    record('coordinate', executable=str(executable), helper=str(helper),
+           mode=helper.stat().st_mode & 0o777,
+           executable_sha256=hashlib.sha256(executable.read_bytes()).hexdigest(),
+           helper_sha256=hashlib.sha256(helper.read_bytes()).hexdigest())
     installer = args[args.index('--installer') + 1]
     child_args = args[args.index('--') + 1:]
     environment = dict(os.environ, CAGENTS_UI_UPDATE_GUARD_FD='fixture-only')
-    sys.exit(subprocess.run(['/bin/sh', installer, *child_args], env=environment).returncode)
+    result = subprocess.run(['/bin/sh', installer, *child_args], env=environment)
+    if result.returncode == 0 and os.environ.get('FIXTURE_SELECT_BEFORE_RETIRING_STAGE'):
+        assert '--stage-for-upgrade' in child_args
+        prefix = pathlib.Path(child_args[child_args.index('--prefix') + 1])
+        version = child_args[child_args.index('--version') + 1]
+        assert (prefix / 'versions' / version / '.cagents-local-candidate-v1').is_file()
+        selected = prefix / '.fixture-selection'
+        selected.symlink_to(f'versions/{version}')
+        selected.replace(prefix / 'current')
+    sys.exit(result.returncode)
 elif args[0] == 'verify-install-guard':
     assert args in (['verify-install-guard'], ['verify-install-guard', '--stage-only'])
     assert os.environ['CAGENTS_UI_UPDATE_GUARD_FD'] == 'fixture-only'
@@ -80,7 +98,14 @@ elif args[:2] == ['record-deferred-install', '--stage-only']:
     version_root = pathlib.Path(args[5])
     assert version_root.parent == pathlib.Path(args[3]) / 'versions'
     assert (version_root / 'bin/cagents').is_file()
-    (version_root / '.deferred-owner.json').write_text('{"version":1,"owner_version":null}\n')
+    routing = version_root / '.deferred-owner.json'
+    with routing.open('x') as marker:
+        marker.write('{"version":1,"owner_version":null}\n')
+    routing.chmod(0o600)
+    if os.environ.get('FIXTURE_INTERRUPT_AFTER_ROUTING'):
+        os.kill(os.getppid(), 9)
+elif args[:1] == ['ui']:
+    record('open-ui', executable=str(pathlib.Path(sys.argv[0]).resolve()))
 elif args[0] == 'select-install':
     assert args[1::2] == ['--prefix', '--version-root', '--expect-current']
     assert os.environ['CAGENTS_UI_UPDATE_GUARD_FD'] == 'fixture-only'
@@ -90,12 +115,18 @@ elif args[0] == 'select-install':
     switch = prefix / '.select-fixture'
     switch.symlink_to(selected.relative_to(prefix))
     switch.replace(prefix / 'current')
+elif args[0] == 'settle-editor-install':
+    assert len(args) == 2 and os.environ.get('FIXTURE_COMPATIBLE_WORKER')
+    record('settle-editor-install', previous=args[1])
 elif args[:2] == ['daemon', 'capture-update-census']:
     assert args[2] == '--output' and args[4] == '--candidate-cli' and len(args) == 6
     assert pathlib.Path(args[5]).is_file()
+    if replace_after_compatibility:
+        assert pathlib.Path(os.environ['FIXTURE_DAEMON_STATE']).read_text() == 'original\n'
     record('census-capture')
     pathlib.Path(args[3]).write_text(json.dumps({'version': 1, 'transaction': '00000000-0000-4000-8000-000000000001',
-                                               'source': None, 'terminals': [], 'chats': [],
+                                               'source': fixture_proof if replace_after_compatibility else None,
+                                               'terminals': [], 'chats': [],
                                                'checkpoint_before': os.environ.get('FIXTURE_CHECKPOINT_BEFORE')}, separators=(',', ':')))
 elif args[:2] == ['daemon', 'inspect-pending-update-recovery']:
     assert args[2] == '--candidate-cli' and len(args) in (4, 6)
@@ -110,7 +141,8 @@ elif args[:2] in (['daemon', 'verify-update-census'], ['daemon', 'inspect-update
     assert args[2] == '--census' and args[4] == '--outcome'
     census_path, outcome_path = pathlib.Path(args[3]), pathlib.Path(args[5])
     census = json.loads(census_path.read_text())
-    assert census == {'version': 1, 'transaction': '00000000-0000-4000-8000-000000000001', 'source': None, 'terminals': [], 'chats': [],
+    assert census == {'version': 1, 'transaction': '00000000-0000-4000-8000-000000000001',
+                      'source': fixture_proof if replace_after_compatibility else None, 'terminals': [], 'chats': [],
                       'checkpoint_before': os.environ.get('FIXTURE_CHECKPOINT_BEFORE')}
     assert not census_path.stat().st_mode & 0o077
     if args[1] == 'inspect-update-recovery':
@@ -119,7 +151,13 @@ elif args[:2] in (['daemon', 'verify-update-census'], ['daemon', 'inspect-update
     else:
         flags = set(args[6:])
     assert flags <= {'--allow-absent', '--require-original', '--require-absent', '--validate-only'}
-    ready = pathlib.Path(os.environ['FIXTURE_DAEMON_STATE']).exists()
+    daemon_state = pathlib.Path(os.environ['FIXTURE_DAEMON_STATE'])
+    if args[1] == 'verify-update-census' and not flags and os.environ.get('FIXTURE_EXIT_BEFORE_FINAL_CENSUS'):
+        daemon_state.unlink(missing_ok=True)
+    ready = daemon_state.exists()
+    serving = fixture_proof if ready else None
+    if ready and replace_after_compatibility and daemon_state.read_text() == 'replacement\n':
+        serving = replacement_proof
     if '--require-absent' in flags:
         state, accepted = ('no_source', True) if not ready and census['checkpoint_before'] is None else ('unverified', False)
     elif args[1] == 'inspect-update-recovery':
@@ -127,7 +165,10 @@ elif args[:2] in (['daemon', 'verify-update-census'], ['daemon', 'inspect-update
     elif '--validate-only' in flags:
         state, accepted = 'unverified', True
     elif '--require-original' in flags:
-        state, accepted = ('no_source', True) if not ready and '--allow-absent' in flags else ('unverified', False)
+        if ready and (census['source'] == serving or os.environ.get('FIXTURE_COMPATIBLE_WORKER')):
+            state, accepted = 'usable', True
+        else:
+            state, accepted = ('no_source', True) if not ready and '--allow-absent' in flags else ('unverified', False)
     elif ready and not os.environ.get('FIXTURE_CENSUS_VERIFICATION_FAILS'):
         state, accepted = 'usable', True
     elif '--allow-absent' in flags:
@@ -137,9 +178,9 @@ elif args[:2] in (['daemon', 'verify-update-census'], ['daemon', 'inspect-update
     record('census-inspect' if args[1] == 'inspect-update-recovery' else 'census-verify', state=state)
     outcome = {'state': state}
     if state == 'usable':
-        outcome.update(serving=fixture_proof, terminals=0, chats=0)
+        outcome.update(serving=serving, terminals=0, chats=0)
     elif state == 'unverified':
-        outcome.update(serving=fixture_proof if ready else None,
+        outcome.update(serving=serving,
                        readiness='ready' if ready else None,
                        surviving_terminals=0, expected_terminals=0,
                        missing=[], unexpected=[], changed=[],
@@ -164,7 +205,18 @@ elif args == ['--json', 'daemon', 'status']:
         path.unlink()
         path.write_text('written during the installation\n')
         rewritten.write_text('done\n')
-    print(json.dumps({'ok': True, 'command': 'daemon.status', 'data': {'running': pathlib.Path(os.environ['FIXTURE_DAEMON_STATE']).exists()}},
+    daemon_state = pathlib.Path(os.environ['FIXTURE_DAEMON_STATE'])
+    data = {'running': daemon_state.exists()}
+    if data['running'] and os.environ.get('FIXTURE_EXIT_AFTER_COMPATIBLE_STATUS'):
+        data['daemon_version'] = 'old'
+        daemon_state.unlink()
+        record('compatible-daemon-exited')
+    elif data['running'] and replace_after_compatibility:
+        data['daemon_version'] = 'old'
+        if daemon_state.read_text() == 'original\n':
+            daemon_state.write_text('replacement\n')
+            record('compatible-daemon-replaced')
+    print(json.dumps({'ok': True, 'command': 'daemon.status', 'data': data},
                      separators=(',', ':')))
 elif args == ['daemon', 'stop', '--require-empty']:
     record('daemon-stop')
@@ -183,14 +235,22 @@ elif args == ['daemon', 'stop', '--require-empty']:
             record('update-started')
         except BlockingIOError:
             record('update-busy')
+elif args == ['daemon', 'start', '--help']:
+    if os.environ.get('FIXTURE_WORKSPACE_START_PROBE_FAILS'):
+        sys.exit(75)
+    if not os.environ.get('FIXTURE_LEGACY_WORKSPACE_START'):
+        print('Installer handoff: CAGENTS_INSTALL_CANDIDATE_DAEMON')
 elif args == ['daemon', 'start']:
-    record('daemon-start-fixture', executable=str(pathlib.Path(sys.argv[0]).resolve()))
+    record('daemon-start-fixture', executable=str(pathlib.Path(sys.argv[0]).resolve()),
+           workspace_candidate=os.environ.get('CAGENTS_INSTALL_CANDIDATE_DAEMON'))
     starts = sum(json.loads(line)['event'] == 'daemon-start-fixture' for line in log.read_text().splitlines())
     if os.environ.get('FIXTURE_DAEMON_START_FAILS') and (not os.environ.get('FIXTURE_FAIL_FIRST_DAEMON_START') or starts == 1):
         sys.exit(1)
     pathlib.Path(os.environ['FIXTURE_DAEMON_STATE']).write_text('ready\n')
     if os.environ.get('FIXTURE_START_NONZERO_AFTER_READY'):
         sys.exit(1)
+elif args[:2] == ['daemon', 'upgrade']:
+    record('upgrade', executable=str(pathlib.Path(sys.argv[0]).resolve()), arguments=args[2:])
 elif args[:2] in (['daemon', 'store-schema'], ['daemon', 'downgrade-store']) \
         and not os.environ.get('FIXTURE_CLI_PREDATES_STORE_COMMANDS'):
     if args[2:] == ['--help']:
@@ -220,6 +280,9 @@ if args == ['--stored-schema']:
     # Empty when there is no store yet.
     print(os.environ.get('FIXTURE_STORED_SCHEMA', '22'))
 elif args[:1] == ['--downgrade-store']:
+    selection = os.environ.get('FIXTURE_SELECTION_AT_DOWNGRADE')
+    if selection:
+        assert pathlib.Path(selection).resolve() == pathlib.Path(sys.argv[0]).resolve().parents[1]
     record('downgrade-store', target=args[1])
     if os.environ.get('FIXTURE_DOWNGRADE_FAILS'):
         sys.exit(1)
@@ -273,8 +336,26 @@ class InstallerCoordinator(unittest.TestCase):
         self.executable(self.tools / "cagentsd", '#!/bin/sh\nexit 96\n')
         # The real user manager must never see a fixture's boot unit.
         self.systemctl_calls = self.directory / "systemctl-calls"
-        self.executable(self.tools / "systemctl",
-                        f'#!/bin/sh\nprintf "%s\\n" "$*" >> \'{self.systemctl_calls}\'\n')
+        self.executable(
+            self.tools / "systemctl",
+            f'#!/bin/sh\nprintf "%s\\n" "$*" >> \'{self.systemctl_calls}\'\n'
+            'if [ "$2" = show ]; then printf "%s\\n" "${FIXTURE_SYSTEMD_FRAGMENT-}"; fi\n',
+        )
+        self.executable(
+            self.tools / "busctl",
+            '#!/bin/sh\n'
+            'case "${DBUS_SESSION_BUS_ADDRESS-}" in\n'
+            '    "unix:path=/fixture/session-bus") ;;\n'
+            '    "") [ "${FIXTURE_BUS_RUNTIME_UNAVAILABLE-0}" = 0 ] || exit 1 ;;\n'
+            '    *) exit 1 ;;\n'
+            'esac\n'
+            'case "$4 $8" in\n'
+            '    "call GetUnitFileLinks") printf "%s\\n" "${FIXTURE_SYSTEMD_LINKS-as 0}" ;;\n'
+            '    "get-property UnitPath") printf "%s\\n" "${FIXTURE_SYSTEMD_PATHS-as 0}" ;;\n'
+            '    "get-property Environment") printf "%s\\n" "${FIXTURE_SYSTEMD_ENVIRONMENT-as 0}" ;;\n'
+            '    *) exit 2 ;;\n'
+            'esac\n',
+        )
         self.payload = self.directory / TOP
         self.python(self.payload / "bin/cagents", COORDINATOR)
         self.python(self.payload / "bin/cagentsd", "SOURCE = 'candidate'\n" + INSPECTOR)
@@ -294,17 +375,20 @@ class InstallerCoordinator(unittest.TestCase):
             path = self.payload / "share" / name
             path.parent.mkdir(parents=True, exist_ok=True)
             shutil.copyfile(ROOT / source, path)
-        self.archive = self.directory / ARCHIVE_NAME
         self.checksums = self.directory / "SHA256SUMS"
         self.package()
-        self.environment.update(CAGENTS_ARCHIVE=str(self.archive), CAGENTS_CHECKSUMS=str(self.checksums))
 
-    def package(self, *, exclude=()):
-        excluded = {f"{TOP}/{member}" for member in ((exclude,) if isinstance(exclude, str) else exclude)}
+    def package(self, *, exclude=(), version=VERSION, extra_members=()):
+        top = f"cagents-{version}"
+        self.archive = self.directory / f"{top}-x86_64-unknown-linux-gnu.tar.gz"
+        excluded = {f"{top}/{member}" for member in ((exclude,) if isinstance(exclude, str) else exclude)}
         with tarfile.open(self.archive, "w:gz") as archive:
-            archive.add(self.payload, arcname=TOP,
+            archive.add(self.payload, arcname=top,
                         filter=lambda entry: None if entry.name in excluded else entry)
-        self.checksums.write_text(f"{hashlib.sha256(self.archive.read_bytes()).hexdigest()}  {ARCHIVE_NAME}\n")
+            for entry in extra_members:
+                archive.addfile(entry)
+        self.checksums.write_text(f"{hashlib.sha256(self.archive.read_bytes()).hexdigest()}  {self.archive.name}\n")
+        self.environment.update(CAGENTS_ARCHIVE=str(self.archive), CAGENTS_CHECKSUMS=str(self.checksums))
 
     @staticmethod
     def write(path, text):
@@ -318,9 +402,11 @@ class InstallerCoordinator(unittest.TestCase):
     def python(self, path, body):
         self.executable(path, f"#!{sys.executable}\n" + body)
 
-    def install(self, *options):
-        command = ["/bin/sh", str(ROOT / "install.sh"), "--version", VERSION, "--prefix", str(self.prefix),
-                   *options]
+    def install(self, *options, version=VERSION):
+        command = ["/bin/sh", str(ROOT / "install.sh"), "--prefix", str(self.prefix)]
+        if version is not None:
+            command.extend(("--version", version))
+        command.extend(options)
         with subprocess.Popen(command, env=self.environment, cwd=self.directory,
                               stdout=subprocess.PIPE, stderr=subprocess.PIPE,
                               text=True, start_new_session=True) as process:
@@ -402,6 +488,46 @@ class InstallerCoordinator(unittest.TestCase):
                          {VERSION, '9.9.1', '9.9.2', '9.9.3', '9.9.4', '9.9.8'})
         self.assertEqual((versions / '9.9.3/notes.txt').read_text(), 'keep my notes\n')
 
+    def test_a_hidden_process_that_may_be_ours_keeps_every_release_tree(self):
+        versions = self.prefix / 'versions'
+        for name in ('9.9.0', '9.9.1'):
+            shutil.copytree(self.payload, versions / name)
+        self.write(self.prefix / '.cagents-install-root', 'cagents install root\n')
+        (self.prefix / 'current').symlink_to('versions/9.9.1')
+        # Non-dumpable, so its own user cannot read its executable, and named
+        # as one of ours, so it could be running from the tree.
+        hidden = textwrap.dedent("""\
+            import ctypes, sys
+            libc = ctypes.CDLL(None, use_errno=True)
+            if libc.prctl(4, 0, 0, 0, 0) or libc.prctl(15, b"cagentsd", 0, 0, 0):
+                raise SystemExit("prctl failed")
+            print("hidden", flush=True)
+            sys.stdin.read()
+        """)
+        with subprocess.Popen([sys.executable, '-c', hidden], stdin=subprocess.PIPE, stdout=subprocess.PIPE,
+                              text=True) as process:
+            try:
+                self.assertEqual(process.stdout.readline(), 'hidden\n')
+                with self.assertRaises(PermissionError):
+                    os.readlink(f'/proc/{process.pid}/exe')
+                self.assert_installed(self.install(), 'candidate')
+            finally:
+                process.stdin.close()
+        # Without it, as test_install_prunes_only_unneeded_release_trees shows, 9.9.0 would go.
+        self.assertEqual({path.name for path in versions.iterdir()}, {VERSION, '9.9.0', '9.9.1'})
+
+    def test_a_process_scan_that_misses_the_installer_keeps_every_release_tree(self):
+        versions = self.prefix / 'versions'
+        for name in ('9.9.0', '9.9.1'):
+            shutil.copytree(self.payload, versions / name)
+        self.write(self.prefix / '.cagents-install-root', 'cagents install root\n')
+        (self.prefix / 'current').symlink_to('versions/9.9.1')
+        # A find that lists no process, as a restricted /proc would.
+        find = shutil.which('find', path=os.defpath)
+        self.executable(self.tools / 'find', f'#!/bin/sh\n[ "$1" != /proc ] || exit 0\nexec {find} "$@"\n')
+        self.assert_installed(self.install(), 'candidate')
+        self.assertEqual({path.name for path in versions.iterdir()}, {VERSION, '9.9.0', '9.9.1'})
+
     def test_staging_prunes_obsolete_versions_only_after_publication(self):
         self.installed_cli(guarded=True)
         obsolete = self.prefix / 'versions/9.9.0'
@@ -417,6 +543,136 @@ class InstallerCoordinator(unittest.TestCase):
         self.assertEqual(os.readlink(self.prefix / 'current'), f'versions/{VERSION}')
         self.assertTrue((self.prefix / 'versions/old').is_dir())
         self.assertFalse(obsolete.exists())
+
+    def test_appimage_stages_only_over_the_selection_it_opened(self):
+        self.installed_cli(guarded=True, version='9.9.8')
+        for source in ('-', 'versions/9.9.7'):
+            failed = self.install('--stage-only', '--appimage-current', source)
+            self.assertNotEqual(failed.returncode, 0, failed.stdout + failed.stderr)
+            self.assertIn('the installed version changed', failed.stderr)
+            self.assertEqual((self.prefix / 'current').readlink(), Path('versions/9.9.8'))
+            self.assertFalse((self.prefix / 'versions' / VERSION).exists())
+        staged = self.install('--stage-only', '--appimage-current', 'versions/9.9.8')
+        self.assertEqual(staged.returncode, 0, staged.stdout + staged.stderr)
+        self.assertEqual((self.prefix / 'current').readlink(), Path(f'versions/{VERSION}'))
+        self.assertFalse(any(event['event'] == 'daemon-start-fixture' for event in self.events()))
+
+    def appimage(self):
+        self.prefix = Path(self.environment['XDG_DATA_HOME']) / 'cagents-install'
+        appdir = self.directory / 'AppDir'
+        appdir.mkdir()
+        shutil.copy2(ROOT / 'packaging/appimage/AppRun', appdir)
+        shutil.copy2(ROOT / 'install.sh', appdir)
+        shutil.copy2(self.archive, appdir)
+        shutil.copy2(self.checksums, appdir)
+        (appdir / 'VERSION').write_text(VERSION + '\n')
+        return appdir / 'AppRun'
+
+    def assert_appimage_retries_first_install(self, *, after_selector):
+        appimage = self.appimage()
+        move = self.tools / 'mv'
+        if after_selector:
+            self.executable(move, '''#!/bin/sh
+/usr/bin/mv "$@" || exit
+for destination do :; done
+case "$destination" in
+    */current) kill -KILL "$PPID" ;;
+esac
+''')
+        else:
+            self.environment['FIXTURE_INTERRUPT_AFTER_ROUTING'] = '1'
+
+        def launch():
+            return subprocess.run([appimage], env=self.environment, text=True, capture_output=True,
+                                  timeout=INSTALL_TIMEOUT_SECONDS)
+
+        interrupted = launch()
+        self.assertNotEqual(interrupted.returncode, 0, interrupted.stdout + interrupted.stderr)
+        move.unlink(missing_ok=True)
+        self.environment.pop('FIXTURE_INTERRUPT_AFTER_ROUTING', None)
+
+        current = self.prefix / 'current'
+        candidate = self.prefix / 'versions' / VERSION
+        executable = candidate / 'bin/cagents'
+        original = executable.stat()
+        public = self.home / '.local/bin/cagents'
+        self.assertEqual(current.is_symlink(), after_selector)
+        self.assertTrue((candidate / '.deferred-owner.json').is_file())
+        self.assertFalse(public.is_symlink())
+
+        if after_selector:
+            receipt = candidate / '.cagents-retained-candidate-v1.json'
+            saved = receipt.read_text()
+            marker = json.loads(saved)
+            marker['archive_sha256'] = '0' * 64
+            receipt.write_text(json.dumps(marker, separators=(',', ':')) + '\n')
+            refused = launch()
+            self.assertNotEqual(refused.returncode, 0, refused.stdout + refused.stderr)
+            self.assertIn('no matching first AppImage install', refused.stderr)
+            self.assertEqual(current.readlink(), Path(f'versions/{VERSION}'))
+            self.assertFalse(any(event['event'] == 'open-ui' for event in self.events()))
+            receipt.write_text(saved)
+
+            self.write(public, 'unrelated command\n')
+            refused = launch()
+            self.assertNotEqual(refused.returncode, 0, refused.stdout + refused.stderr)
+            self.assertIn('refusing to replace existing file', refused.stderr)
+            self.assertEqual(public.read_text(), 'unrelated command\n')
+            self.assertFalse(any(event['event'] == 'open-ui' for event in self.events()))
+            public.unlink()
+
+        retried = launch()
+        self.assertEqual(retried.returncode, 0, retried.stdout + retried.stderr)
+        self.assertEqual(current.readlink(), Path(f'versions/{VERSION}'))
+        self.assertEqual(public.resolve(), executable)
+        self.assertTrue(os.path.samestat(original, executable.stat()))
+        for link in ('applications/dev.cagents.Cagents.desktop',
+                     'icons/hicolor/scalable/apps/dev.cagents.Cagents.svg',
+                     'icons/hicolor/128x128/apps/dev.cagents.Cagents.png',
+                     'metainfo/dev.cagents.Cagents.metainfo.xml'):
+            self.assertTrue((self.home / 'data' / link).is_file(), link)
+        self.assertTrue((self.home / 'config/autostart/dev.cagents.Cagents.Daemon.desktop').is_file())
+        self.assertFalse((candidate / '.cagents-retained-candidate-v1.json').exists())
+
+        self.assertEqual(self.events()[-1], {'event': 'open-ui', 'executable': str(executable)})
+        before_reopen = len(self.events())
+        reopened = launch()
+        self.assertEqual(reopened.returncode, 0, reopened.stdout + reopened.stderr)
+        self.assertEqual(self.events()[before_reopen:], [
+            {'event': 'open-ui', 'executable': str(executable)},
+        ])
+        self.assertFalse(any(event['event'] == 'daemon-start-fixture' for event in self.events()))
+
+    def test_appimage_retries_first_install_interrupted_after_routing(self):
+        self.assert_appimage_retries_first_install(after_selector=False)
+
+    def test_appimage_retries_first_install_interrupted_after_selection(self):
+        self.assert_appimage_retries_first_install(after_selector=True)
+
+    def test_appimage_can_finish_a_first_install_started_by_the_ordinary_installer(self):
+        appimage = self.appimage()
+        rmdir = self.tools / 'rmdir'
+        self.executable(rmdir, '''#!/bin/sh
+/usr/bin/rmdir "$@" || exit
+case "${1##*/}" in
+    .staging.*) kill -KILL "$PPID" ;;
+esac
+''')
+        interrupted = self.install()
+        self.assertNotEqual(interrupted.returncode, 0, interrupted.stdout + interrupted.stderr)
+        rmdir.unlink()
+
+        candidate = self.prefix / 'versions' / VERSION
+        executable = candidate / 'bin/cagents'
+        original = executable.stat()
+        self.assertFalse((self.prefix / 'current').is_symlink())
+        self.assertTrue((candidate / '.cagents-retained-candidate-v1.json').is_file())
+        retried = subprocess.run([appimage], env=self.environment, text=True, capture_output=True,
+                                 timeout=INSTALL_TIMEOUT_SECONDS)
+        self.assertEqual(retried.returncode, 0, retried.stdout + retried.stderr)
+        self.assertTrue(os.path.samestat(original, executable.stat()))
+        self.assertEqual((self.home / '.local/bin/cagents').resolve(), executable)
+        self.assertEqual(self.events()[-1], {'event': 'open-ui', 'executable': str(executable)})
 
     def test_staging_for_upgrade_keeps_the_public_cli_on_the_source(self):
         previous = self.installed_cli(guarded=True, version='9.9.8')
@@ -494,6 +750,21 @@ class InstallerCoordinator(unittest.TestCase):
         self.assertEqual(self.managed_link('bin/cagents').resolve(), previous / 'cagents')
         self.assertTrue(os.access(self.managed_link('bin/cagents'), os.X_OK))
         self.assertTrue((self.prefix / 'versions' / VERSION / 'bin/ceditor').is_file())
+        self.assertFalse((self.prefix / '.ceditor-launcher').exists())
+        for member in EDITOR_MEMBERS:
+            self.assertFalse(os.path.lexists(self.managed_link(member)), member)
+
+    def test_private_stage_leaves_the_standalone_editor_callable(self):
+        self.installed_cli(guarded=True, version='9.9.8')
+        self.install_source_editor()
+        self.add_editor_to_archive()
+        staged = self.install('--stage-for-upgrade')
+        self.assertEqual(staged.returncode, 0, staged.stdout + staged.stderr)
+        self.assertEqual(self.managed_link('bin/ceditor').readlink(), Path(SOURCE_EDITOR_LINK))
+        self.assert_editor_launches('source')
+        self.assertFalse((self.prefix / '.ceditor-launcher').exists())
+        for member in EDITOR_MEMBERS[1:]:
+            self.assertFalse(os.path.lexists(self.managed_link(member)), member)
 
     def test_install_defers_pruning_when_a_live_cagents_executable_cannot_be_read(self):
         self.installed_cli(guarded=True)
@@ -553,11 +824,72 @@ exec /usr/bin/awk "$@"
         self.assertTrue(rollback.is_dir())
 
     def test_fresh_prefix_uses_the_verified_candidate_pair(self):
+        real_tar = shutil.which("tar")
+        version = subprocess.run([real_tar, "--version"], env={"LC_ALL": "C"}, capture_output=True)
+        listings = ["-tvzf"] if version.stdout.startswith(b"tar (GNU tar) ") else ["-tzf", "-tvzf"]
+        members = (f"{TOP}/bin/cagents", f"{TOP}/bin/cagentsd")
+        self.python(self.tools / "tar", f'''
+import json, os, sys
+
+args = sys.argv[1:]
+requested = [arg for arg in args if arg in {members!r}]
+if requested:
+    with open(os.environ["FIXTURE_CALLS"], "a") as calls:
+        calls.write(json.dumps(dict(event="bootstrap-extract", members=requested)) + "\\n")
+elif args[0] in ("-tzf", "-tvzf"):
+    with open(os.environ["FIXTURE_CALLS"], "a") as calls:
+        calls.write(json.dumps(dict(event="inventory", mode=args[0])) + "\\n")
+os.execv({real_tar!r}, [{real_tar!r}, *args])
+''')
         self.assertFalse(self.prefix.exists())
         coordinator = self.assert_installed(self.install(), 'candidate')
-        self.assertEqual(Path(coordinator['executable']).parent, Path(coordinator['helper']).parent)
-        self.assertEqual(Path(coordinator['helper']).name, 'cagentsd')
+        executable = Path(coordinator['executable'])
+        self.assertEqual(executable.name, 'cagents-install-coordinator')
+        self.assertEqual(Path(coordinator['helper']), executable.with_name('cagentsd'))
         self.assertEqual(coordinator['mode'], 0o700)
+        for role, name in (("executable", "cagents"), ("helper", "cagentsd")):
+            digest = hashlib.sha256((self.payload / "bin" / name).read_bytes()).hexdigest()
+            self.assertEqual(coordinator[f'{role}_sha256'], digest)
+        events = self.events()
+        self.assertEqual([event["members"] for event in events
+                          if event["event"] == "bootstrap-extract"], [list(members)] * 2)
+        # The outer installer validates before invoking the coordinator,
+        # then the guarded installer re-entry validates its own archive copy.
+        self.assertEqual([event["mode"] if event["event"] == "inventory" else event["event"] for event in events
+                          if event["event"] in ("inventory", "coordinate", "verify")],
+                         [*listings, "coordinate", *listings, "verify"])
+
+    def test_public_downloads_disable_curl_configuration(self):
+        self.environment.update(
+            CAGENTS_REPOSITORY="CarsonBurke/cagents",
+            FIXTURE_ARCHIVE=self.environment.pop("CAGENTS_ARCHIVE"),
+            FIXTURE_CHECKSUMS=self.environment.pop("CAGENTS_CHECKSUMS"),
+        )
+        self.python(self.tools / "curl", fr'''
+import json
+import os
+import shutil
+import sys
+
+args = sys.argv[1:]
+url = args[-1]
+with open(os.environ["FIXTURE_CALLS"], "a") as calls:
+    calls.write(json.dumps(dict(event="curl", option=args[0], url=url)) + "\n")
+if url.endswith("/latest"):
+    print(url.removesuffix("/latest") + "/tag/v{VERSION}", end="")
+else:
+    key = "FIXTURE_CHECKSUMS" if url.endswith("/SHA256SUMS") else "FIXTURE_ARCHIVE"
+    shutil.copyfile(os.environ[key], args[args.index("-o") + 1])
+''')
+        self.assert_installed(self.install(version=None), 'candidate')
+        requests = [(event['option'], event['url']) for event in self.events()
+                    if event['event'] == 'curl']
+        base = "https://github.com/CarsonBurke/cagents/releases"
+        self.assertEqual(requests, [
+            ("--disable", f"{base}/latest"),
+            ("--disable", f"{base}/download/v{VERSION}/{self.archive.name}"),
+            ("--disable", f"{base}/download/v{VERSION}/SHA256SUMS"),
+        ])
 
     def test_old_cli_without_install_guard_uses_the_verified_candidate_pair(self):
         previous = self.installed_cli(guarded=False)
@@ -573,16 +905,19 @@ exec /usr/bin/awk "$@"
 
     def test_source_inspector_extraction_failure_stops_before_publication(self):
         real_tar = shutil.which("tar")
+        members = [f"{TOP}/bin/cagents", f"{TOP}/bin/cagentsd"]
         self.python(self.tools / "tar", f'''
-import os, sys
+import os, subprocess, sys
 args = sys.argv[1:]
-if args[0] == '-xOzf' and args[-1] == '{TOP}/bin/cagentsd':
+if args[-2:] == {members!r}:
+    # Leave only the coordinator extracted, as a mid-extraction error would.
+    subprocess.run([{real_tar!r}, *args[:-1]], check=True)
     sys.exit(23)
 os.execv({real_tar!r}, [{real_tar!r}, *args])
 ''')
         result = self.install()
         self.assertNotEqual(result.returncode, 0)
-        self.assertIn('could not extract the verified source inspector', result.stderr)
+        self.assertIn('could not extract the verified update coordinator and source inspector', result.stderr)
         self.assertFalse(self.prefix.exists())
         self.assertFalse(self.calls.exists())
         self.assertEqual(list(self.downloads.iterdir()), [])
@@ -600,15 +935,70 @@ os.execv({real_tar!r}, [{real_tar!r}, *args])
     def assert_missing_member_rejected(self, member):
         # Recompute the checksum so this reaches the archive completeness gate.
         self.package(exclude=member)
+        self.assert_archive_refused('archive has an unexpected or incomplete entry structure')
+
+    def assert_archive_refused(self, reason):
         result = self.install()
         self.assertNotEqual(result.returncode, 0)
-        self.assertIn('archive has an unexpected or incomplete entry structure', result.stderr)
+        self.assertRegex(result.stderr, reason)
         self.assertFalse(self.prefix.exists())
         self.assertFalse(self.calls.exists(), 'an incomplete archive executed its coordinator')
         self.assertEqual(list(self.downloads.iterdir()), [])
 
     def test_archive_requires_the_ui_lease_marker_independently_of_autostart(self):
         self.assert_missing_member_rejected('bin/.cagents-ui-lease-v1')
+
+    def test_archive_validation_ignores_user_tar_options(self):
+        self.environment["TAR_OPTIONS"] = "--quoting-style=shell-always"
+        self.assert_installed(self.install(), 'candidate')
+
+    def test_archive_validation_keeps_the_legacy_listing_for_other_tar_implementations(self):
+        real_tar = shutil.which("tar")
+        self.python(self.tools / "tar", f'''
+import os, sys
+
+args = sys.argv[1:]
+if args == ["--version"]:
+    print("compatible fixture tar")
+    sys.exit(0)
+if any(arg.startswith("--quoting-style=") or arg == "--numeric-owner" for arg in args):
+    sys.exit(97)
+os.execv({real_tar!r}, [{real_tar!r}, *args])
+''')
+        self.assert_installed(self.install(), 'candidate')
+
+    def test_archive_refuses_duplicate_members_and_ambiguous_names(self):
+        member = f"{TOP}/bin/cagents"
+        bad_structure = 'unexpected or incomplete entry structure'
+        bad_name = bad_structure + '|archive contains links, special files, or invalid entry types'
+        self.package(extra_members=(tarfile.TarInfo(member),))
+        self.assert_archive_refused(bad_structure)
+        for name in (f" {member}", f"{member} ", f"{member}\n{member}", f'{member}"'):
+            with self.subTest(name=name):
+                self.package(exclude="bin/cagents", extra_members=(tarfile.TarInfo(name),))
+                self.assert_archive_refused(bad_name)
+
+    def test_archive_refuses_links_and_special_files_before_bootstrap(self):
+        for kind in (tarfile.SYMTYPE, tarfile.LNKTYPE, tarfile.FIFOTYPE, tarfile.CHRTYPE, tarfile.BLKTYPE):
+            with self.subTest(kind=kind):
+                entry = tarfile.TarInfo(f"{TOP}/bin/cagents")
+                entry.type = kind
+                entry.linkname = f"{TOP}/bin/cagentsd"
+                self.package(exclude="bin/cagents", extra_members=(entry,))
+                self.assert_archive_refused('archive contains links, special files, or invalid entry types')
+
+    def test_archive_refuses_a_failed_listing_even_if_it_printed_the_inventory(self):
+        real_tar = shutil.which("tar")
+        self.python(self.tools / "tar", f'''
+import os, subprocess, sys
+
+args = sys.argv[1:]
+if args[0] == "-tvzf":
+    subprocess.run([{real_tar!r}, *args], check=True)
+    sys.exit(23)
+os.execv({real_tar!r}, [{real_tar!r}, *args])
+''')
+        self.assert_archive_refused('archive metadata cannot be listed')
 
     def test_archive_requires_autostart_independently_of_the_ui_lease_marker(self):
         self.assert_missing_member_rejected('share/autostart/dev.cagents.Cagents.Daemon.desktop')
@@ -642,7 +1032,7 @@ os.execv({real_tar!r}, [{real_tar!r}, *args])
         (private / "current").symlink_to("releases/build.fixture")
         launcher = self.managed_link("bin/ceditor")
         launcher.parent.mkdir(parents=True, exist_ok=True)
-        launcher.symlink_to("../lib/ceditor/current/bin/ceditor")
+        launcher.symlink_to(SOURCE_EDITOR_LINK)
         return product
 
     def assert_editor_launches(self, edition, launcher=None):
@@ -676,6 +1066,34 @@ os.execv({real_tar!r}, [{real_tar!r}, *args])
         for member in EDITOR_MEMBERS:
             self.assertFalse(self.managed_link(member).is_symlink())
 
+    def test_uninstall_recognizes_editor_links_published_from_the_physical_prefix(self):
+        physical = self.prefix
+        alias = self.directory / 'alias'
+        alias.symlink_to(self.directory, target_is_directory=True)
+        self.prefix = alias / physical.name
+        self.install_source_editor()
+        self.add_editor_to_archive()
+        installed = self.install()
+        self.assertEqual(installed.returncode, 0, installed.stdout + installed.stderr)
+
+        # The native updater uses the canonical prefix even when the caller
+        # of install.sh used an alias in one of its ancestors.
+        public = self.managed_link('bin/ceditor')
+        public.unlink()
+        public.symlink_to(physical / '.ceditor-launcher')
+        for member in EDITOR_MEMBERS[1:]:
+            asset = self.managed_link(member)
+            asset.unlink()
+            asset.symlink_to(physical / 'current' / member)
+        self.assert_editor_launches('bundled')
+
+        removed = self.uninstall('packaged helper')
+        self.assertEqual(removed.returncode, 0, removed.stdout + removed.stderr)
+        self.assert_editor_launches('source')
+        self.assertFalse(physical.exists())
+        for member in EDITOR_MEMBERS[1:]:
+            self.assertFalse(os.path.lexists(self.managed_link(member)))
+
     def test_staging_and_selecting_older_release_routes_editor_through_current(self):
         self.environment["XDG_DATA_HOME"] = str(self.home / ".local/share")
         source = self.install_source_editor()
@@ -697,6 +1115,45 @@ os.execv({real_tar!r}, [{real_tar!r}, *args])
         self.assertEqual(selected.returncode, 0, selected.stdout + selected.stderr)
         self.assert_editor_launches("bundled")
         self.assertTrue(source.is_file())
+
+    def test_withdrawal_retires_editor_links_and_reselection_restores_them(self):
+        self.installed_cli(guarded=True, version="9.9.8")
+        self.add_editor_to_archive()
+        staged = self.install("--stage-only")
+        self.assertEqual(staged.returncode, 0, staged.stdout + staged.stderr)
+        withdrawn = self.install("--stage-only", "--select", "9.9.8")
+        self.assertEqual(withdrawn.returncode, 0, withdrawn.stdout + withdrawn.stderr)
+        self.assertFalse((self.prefix / ".ceditor-launcher").exists())
+        for member in EDITOR_MEMBERS:
+            self.assertFalse(self.managed_link(member).is_symlink())
+
+        selected = self.install("--stage-only", "--select", VERSION)
+        self.assertEqual(selected.returncode, 0, selected.stdout + selected.stderr)
+        self.assert_editor_launches("bundled")
+        for asset in EDITOR_MEMBERS[1:]:
+            self.assertEqual(self.managed_link(asset).readlink(), self.prefix / "current" / asset)
+
+    def test_first_bundled_editor_schedules_cleanup_for_compatible_update_worker(self):
+        previous = self.installed_cli(guarded=True).parent
+        self.add_editor_to_archive()
+        census = self.prefix / ".update" / f"{JOB}.census.json"
+        self.write(census, json.dumps({"version": 1, "transaction": JOB, "source": None,
+                                       "terminals": [], "chats": [], "checkpoint_before": None}))
+        census.chmod(0o600)
+        Path(self.environment["FIXTURE_DAEMON_STATE"]).touch()
+        self.environment.update(
+            CAGENTS_UI_UPDATE_GUARD_FD="fixture-only",
+            CAGENTS_INSTALL_CENSUS_PATH=str(census),
+            CAGENTS_INSTALL_OUTCOME_PATH=str(census.with_suffix(".outcome.json")),
+            FIXTURE_COMPATIBLE_WORKER="1",
+            FIXTURE_STATUS_REPLY='{"ok":true,"command":"daemon.status","data":'
+                                 '{"running":true,"daemon_version":"old"}}',
+        )
+        result = self.install()
+        self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+        self.assert_editor_launches("bundled")
+        self.assertEqual([event["previous"] for event in self.events()
+                          if event["event"] == "settle-editor-install"], [str(previous)])
 
     def test_source_launcher_and_data_survive_failed_update_and_uninstall(self):
         source = self.install_source_editor()
@@ -730,6 +1187,92 @@ os.execv({real_tar!r}, [{real_tar!r}, *args])
         self.assertEqual(desktop.read_text(), "source desktop configuration\n")
         for item in (config, state):
             self.assertEqual(item.read_text(), "editor data\n")
+
+    def test_explicit_source_reinstall_survives_signed_updates(self):
+        source = self.install_source_editor()
+        self.add_editor_to_archive()
+        self.assert_installed(self.install(), "candidate")
+        self.assert_editor_launches("bundled")
+        public = self.managed_link("bin/ceditor")
+        managed = self.prefix / ".ceditor-launcher"
+        self.assertEqual(public.readlink(), managed)
+
+        # A source reinstall selects a private build with a preference marker.
+        # A managed desktop entry in XDG_DATA_HOME still calls the same script.
+        preference = source.parent.parent / ".prefer-source"
+        preference.touch()
+        public.unlink()
+        public.symlink_to(SOURCE_EDITOR_LINK)
+        self.package(version="9.10.0")
+        result = self.install("--stage-only", version="9.10.0")
+        self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+        self.assertEqual(public.readlink(), Path(SOURCE_EDITOR_LINK))
+        self.assert_editor_launches("source")
+        self.assert_editor_launches("source", managed)
+
+        preference.unlink()
+        self.package(version="9.10.1")
+        result = self.install("--stage-only", version="9.10.1")
+        self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+        self.assertEqual(public.readlink(), managed)
+        self.assert_editor_launches("bundled")
+
+    def test_managed_launcher_upgrade_is_atomic_and_rolls_back_on_failure(self):
+        self.installed_cli(guarded=True)
+        self.add_editor_to_archive()
+        managed = self.prefix / ".ceditor-launcher"
+        v1 = '#!/bin/sh\n# cagents managed ceditor launcher v1\nprintf "%s\\n" old "$@"\n'
+        self.executable(managed, v1)
+        public = self.managed_link("bin/ceditor")
+        public.parent.mkdir(parents=True, exist_ok=True)
+        public.symlink_to(managed)
+        inode = managed.stat().st_ino
+
+        self.environment.update(FIXTURE_DAEMON_START_FAILS="1", FIXTURE_CHECKPOINT_BEFORE="a" * 64)
+        failed = self.install("--restart-daemon")
+        self.assertNotEqual(failed.returncode, 0, failed.stdout + failed.stderr)
+        self.assertIn("replacement daemon startup failed", failed.stderr)
+        self.assertEqual(managed.stat().st_ino, inode)
+        self.assertEqual(managed.read_text(), v1)
+        self.assert_editor_launches("old")
+        self.assertEqual(list(self.prefix.glob(".ceditor-launcher.*")), [])
+
+        del self.environment["FIXTURE_DAEMON_START_FAILS"], self.environment["FIXTURE_CHECKPOINT_BEFORE"]
+        result = self.install("--stage-only")
+        self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+        self.assertNotEqual(managed.stat().st_ino, inode)
+        self.assertEqual(managed.read_text().splitlines()[1:3], [
+            "# cagents managed ceditor launcher v1", "# cagents ceditor launcher revision 2",
+        ])
+        self.assertEqual(public.readlink(), managed)
+        self.assert_editor_launches("bundled")
+        self.assertEqual(list(self.prefix.glob(".ceditor-launcher.*")), [])
+
+    def test_installer_keeps_newer_managed_launcher_and_uninstaller_recognizes_it(self):
+        self.installed_cli(guarded=True)
+        self.add_editor_to_archive()
+        managed = self.prefix / ".ceditor-launcher"
+        future = '#!/bin/sh\n# cagents managed ceditor launcher v1\n# cagents ceditor launcher revision 3\nprintf "%s\\n" future "$@"\n'
+        self.executable(managed, future)
+        self.assert_installed(self.install(), "installed")
+        self.assertEqual(managed.read_text(), future)
+        self.assert_editor_launches("future")
+
+        result = self.uninstall("packaged helper")
+        self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+        self.assertFalse(managed.exists())
+        self.assertFalse(self.managed_link("bin/ceditor").is_symlink())
+
+    def test_installer_refuses_an_unowned_file_at_managed_launcher_path(self):
+        self.installed_cli(guarded=True)
+        self.add_editor_to_archive()
+        managed = self.prefix / ".ceditor-launcher"
+        content = "#!/bin/sh\n# cagents managed ceditor launcher v1 unrelated\nexit 1\n"
+        self.executable(managed, content)
+        result = self.install()
+        self.assertNotEqual(result.returncode, 0, result.stdout + result.stderr)
+        self.assertIn(f"refusing to replace existing file {managed}", result.stderr)
+        self.assertEqual(managed.read_text(), content)
 
     def test_bundled_editor_preserves_an_unrelated_public_launcher(self):
         self.add_editor_to_archive()
@@ -882,6 +1425,52 @@ os.execv({real_tar!r}, [{real_tar!r}, *args])
         self.assertTrue((self.prefix / "versions" / VERSION).exists(),
                         "unverified service availability must retain its recovery target")
 
+    def test_stopped_upgrade_restores_the_store_schema_if_the_candidate_disappears(self):
+        self.installed_cli(guarded=True)
+        self.environment.update(FIXTURE_STORED_SCHEMA="34", FIXTURE_EXIT_BEFORE_FINAL_CENSUS="1",
+                                FIXTURE_SELECTION_AT_DOWNGRADE=str(self.prefix / "current"))
+        result = self.install()
+
+        self.assertNotEqual(result.returncode, 0)
+        self.assertIn("the installation did not prove that the terminal service", result.stderr)
+        conversion = [(event["event"], event.get("source"), event.get("target")) for event in self.events()
+                      if event["event"] in ("stored-schema", "daemon-start-fixture", "downgrade-store")]
+        self.assertEqual(conversion, [("stored-schema", "candidate", None), ("daemon-start-fixture", None, None),
+                                      ("downgrade-store", "candidate", "34")])
+        self.assertEqual(os.readlink(self.prefix / "current"), "versions/old")
+
+    def test_compatible_upgrade_does_not_start_a_replacement_if_the_daemon_exits(self):
+        self.installed_cli(guarded=True)
+        Path(self.environment["FIXTURE_DAEMON_STATE"]).touch()
+        self.environment.update(FIXTURE_EXIT_AFTER_COMPATIBLE_STATUS="1",
+                                FIXTURE_EXIT_BEFORE_FINAL_CENSUS="1")
+
+        result = self.install()
+
+        self.assertNotEqual(result.returncode, 0, result.stdout + result.stderr)
+        self.assertIn("the installation did not prove that the terminal service", result.stderr)
+        events = [event["event"] for event in self.events()]
+        self.assertEqual(events.count("compatible-daemon-exited"), 1)
+        self.assertNotIn("daemon-start-fixture", events)
+        self.assertEqual(os.readlink(self.prefix / "current"), "versions/old")
+
+    def test_compatible_upgrade_rejects_a_different_ready_daemon(self):
+        self.installed_cli(guarded=True)
+        daemon_state = Path(self.environment['FIXTURE_DAEMON_STATE'])
+        daemon_state.write_text('original\n')
+        self.environment['FIXTURE_REPLACE_AFTER_COMPATIBLE_STATUS'] = '1'
+
+        result = self.install()
+
+        self.assertNotEqual(result.returncode, 0, result.stdout + result.stderr)
+        self.assertIn('the installation did not prove that the terminal service', result.stderr)
+        self.assertIn('the original terminal service could not be verified', result.stderr)
+        events = [event['event'] for event in self.events()]
+        self.assertEqual(events.count('compatible-daemon-replaced'), 1)
+        self.assertNotIn('daemon-start-fixture', events)
+        self.assertEqual(daemon_state.read_text(), 'replacement\n')
+        self.assertEqual(os.readlink(self.prefix / 'current'), f'versions/{VERSION}')
+
     def test_failed_update_converts_a_store_the_replacement_created_back_to_the_oldest_schema(self):
         _, conversion = self.failed_update(FIXTURE_STORED_SCHEMA="")
         self.assertEqual(conversion[-1], ("downgrade-store", "candidate", "22"))
@@ -954,6 +1543,35 @@ os.execv({real_tar!r}, [{real_tar!r}, *args])
         self.environment["FIXTURE_DAEMON_START_FAILS"] = "1"
         self.assert_files_installed_for_login(self.install())
 
+    def test_legacy_candidate_starts_without_the_workspace_marker(self):
+        self.environment.update(
+            FIXTURE_LEGACY_WORKSPACE_START='1',
+            CAGENTS_INSTALL_CANDIDATE_DAEMON='/stale/cagentsd',
+        )
+
+        result = self.install()
+
+        self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+        starts = [e for e in self.events() if e['event'] == 'daemon-start-fixture']
+        self.assertEqual(len(starts), 1)
+        self.assertIsNone(starts[0]['workspace_candidate'])
+
+    def test_candidate_starts_unmarked_when_the_workspace_marker_probe_fails(self):
+        self.environment.update(
+            FIXTURE_WORKSPACE_START_PROBE_FAILS='1',
+            CAGENTS_INSTALL_CANDIDATE_DAEMON='/stale/cagentsd',
+        )
+
+        result = self.install()
+
+        self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+        starts = [event for event in self.events() if event['event'] == 'daemon-start-fixture']
+        self.assertEqual(len(starts), 1)
+        self.assertIsNone(starts[0]['workspace_candidate'])
+        self.assertIn('managed daemon startup support check failed', result.stderr)
+        self.assertIn('usable', [event['state'] for event in self.events()
+                                 if event['event'] == 'census-verify'])
+
     def test_absent_source_install_keeps_files_and_login_autostart_when_daemon_start_fails(self):
         self.installed_cli(guarded=True)
         self.environment["FIXTURE_DAEMON_START_FAILS"] = "1"
@@ -990,6 +1608,9 @@ os.execv({real_tar!r}, [{real_tar!r}, *args])
         self.assertNotIn(f"'{cli}' daemon start", result.stderr)
         starts = [e['executable'] for e in self.events() if e['event'] == 'daemon-start-fixture']
         self.assertEqual(starts, [str(cli), str(cli)], 'a completed target start must not be retried or replaced')
+        workspace_candidates = [e['workspace_candidate'] for e in self.events()
+                                if e['event'] == 'daemon-start-fixture']
+        self.assertEqual(workspace_candidates, [str(cli.with_name('cagentsd'))] * 2)
         self.assertTrue(Path(self.environment['FIXTURE_DAEMON_STATE']).exists())
         self.assertEqual(os.readlink(self.prefix / 'current'), f'versions/{VERSION}')
         paths = list(self.downloads.glob('*/update-outcome.json'))
@@ -1043,6 +1664,536 @@ os.execv({real_tar!r}, [{real_tar!r}, *args])
         self.assertEqual((candidate / 'bin/cagents').stat().st_ino, inode)
         self.assertTrue(Path(self.environment['FIXTURE_DAEMON_STATE']).exists())
         self.assertFalse(marker.exists(), 'a verified completed install clears failure bookkeeping')
+
+    def test_interrupted_first_marker_write_allows_an_ordinary_install_retry(self):
+        marker = self.prefix / ".cagents-install-root"
+        self.write(marker, "")
+        marker.chmod(0o600)
+
+        retry = self.install()
+
+        self.assertEqual(retry.returncode, 0, retry.stdout + retry.stderr)
+        self.assertEqual(marker.read_text(), "cagents install root\n")
+        self.assertEqual((self.prefix / "current").readlink(), Path(f"versions/{VERSION}"))
+        self.assertTrue((self.home / ".local/bin/cagents").is_file())
+
+    def test_upgrade_repairs_the_marker_of_an_existing_legacy_install(self):
+        previous = "9.9.8"
+        self.package(version=previous)
+        first = self.install(version=previous)
+        self.assertEqual(first.returncode, 0, first.stdout + first.stderr)
+        marker = self.prefix / ".cagents-install-root"
+        # The old comparison stripped trailing newlines and let this
+        # interrupted marker survive a successful install.
+        marker.write_text("cagents install root")
+        Path(self.environment["FIXTURE_DAEMON_STATE"]).unlink()
+        self.package()
+
+        upgrade = self.install()
+
+        self.assertEqual(upgrade.returncode, 0, upgrade.stdout + upgrade.stderr)
+        self.assertEqual(marker.read_bytes(), b"cagents install root\n")
+        self.assertEqual((self.prefix / "current").readlink(), Path(f"versions/{VERSION}"))
+        self.assertTrue((self.prefix / "versions" / previous / "bin/cagents").is_file())
+
+    def test_legacy_marker_does_not_claim_a_prefix_with_an_aliased_version(self):
+        first = self.install()
+        self.assertEqual(first.returncode, 0, first.stdout + first.stderr)
+        marker = self.prefix / ".cagents-install-root"
+        marker.write_text("cagents install root")
+        selected = self.prefix / "versions" / VERSION
+        unrelated = self.directory / "another version"
+        selected.rename(unrelated)
+        selected.symlink_to(unrelated)
+
+        retry = self.install()
+
+        self.assertNotEqual(retry.returncode, 0, retry.stdout + retry.stderr)
+        self.assertIn("refusing to use non-empty unowned directory", retry.stderr)
+        self.assertEqual(marker.read_bytes(), b"cagents install root")
+        self.assertEqual(selected.readlink(), unrelated)
+
+    def test_interrupted_marker_publication_leaves_a_recoverable_pending_file(self):
+        move = self.tools / "mv"
+        self.executable(move, '''#!/bin/sh
+for argument do destination=$argument; done
+case $destination in
+    */.cagents-install-root) exit 7 ;;
+esac
+exec /usr/bin/mv "$@"
+''')
+        marker = self.prefix / ".cagents-install-root"
+
+        interrupted = self.install()
+
+        self.assertNotEqual(interrupted.returncode, 0, interrupted.stdout + interrupted.stderr)
+        self.assertIn("cannot publish the installation marker", interrupted.stderr)
+        self.assertFalse(marker.exists())
+        pending, = self.prefix.glob(".cagents-install-root.pending.??????")
+        self.assertEqual(pending.read_text(), "cagents install root\n")
+        self.assertEqual(pending.stat().st_mode & 0o777, 0o600)
+        self.assertFalse((self.prefix / "current").exists())
+        move.unlink()
+
+        retry = self.install()
+
+        self.assertEqual(retry.returncode, 0, retry.stdout + retry.stderr)
+        self.assertEqual(marker.read_text(), "cagents install root\n")
+        self.assertFalse(pending.exists())
+        self.assertEqual((self.prefix / "current").readlink(), Path(f"versions/{VERSION}"))
+
+    def test_incomplete_first_marker_does_not_claim_a_prefix_with_user_files(self):
+        marker = self.prefix / ".cagents-install-root"
+        unrelated = self.prefix / "unrelated"
+        self.write(marker, "cagents install root")
+        marker.chmod(0o600)
+        self.write(unrelated, "fixture user file\n")
+
+        result = self.install()
+
+        self.assertNotEqual(result.returncode, 0, result.stdout + result.stderr)
+        self.assertEqual(marker.read_text(), "cagents install root")
+        self.assertIn("refusing to use non-empty unowned directory", result.stderr)
+        self.assertEqual(unrelated.read_text(), "fixture user file\n")
+        self.assertFalse((self.prefix / "current").exists())
+
+    def test_incomplete_first_marker_does_not_claim_a_shared_prefix(self):
+        marker = self.prefix / ".cagents-install-root"
+        self.write(marker, "cagents install")
+        marker.chmod(0o600)
+        self.prefix.chmod(0o775)
+
+        result = self.install()
+
+        self.assertNotEqual(result.returncode, 0, result.stdout + result.stderr)
+        self.assertIn("directory you do not privately own", result.stderr)
+        self.assertEqual(marker.read_text(), "cagents install")
+        self.assertFalse((self.prefix / "current").exists())
+
+    def test_first_marker_refuses_an_unsafe_pending_path(self):
+        marker = self.prefix / ".cagents-install-root"
+        pending = marker.with_name(".cagents-install-root.pending.AbCd12")
+        unrelated = self.directory / "user file outside the prefix"
+        self.write(unrelated, "")
+        unrelated.chmod(0o600)
+        self.prefix.mkdir()
+        pending.symlink_to(unrelated)
+
+        result = self.install()
+
+        self.assertNotEqual(result.returncode, 0, result.stdout + result.stderr)
+        self.assertIn("unsafe pending installation marker", result.stderr)
+        self.assertEqual(pending.readlink(), unrelated)
+        self.assertEqual(unrelated.read_text(), "")
+        self.assertFalse(marker.exists())
+        self.assertFalse((self.prefix / "current").exists())
+
+    def test_first_marker_can_be_published_while_another_pending_file_is_written(self):
+        marker = self.prefix / ".cagents-install-root"
+        pending = marker.with_name(".cagents-install-root.pending.AbCd12")
+        self.write(pending, "")
+        pending.chmod(0o600)
+        self.executable(self.tools / "find", '''#!/bin/sh
+/usr/bin/find "$@" || exit
+case $1 in
+    */.cagents-install-root.pending.AbCd12) printf '%s\\n' 'cagents install root' > "$1" ;;
+esac
+''')
+
+        result = self.install()
+
+        self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+        self.assertEqual(marker.read_text(), "cagents install root\n")
+        self.assertFalse(pending.exists())
+        self.assertEqual((self.prefix / "current").readlink(), Path(f"versions/{VERSION}"))
+
+    def test_competing_publication_can_collect_a_pending_marker_before_rename(self):
+        self.executable(self.tools / "mv", '''#!/bin/sh
+set -eu
+for argument do destination=$argument; done
+case $destination in
+    */.cagents-install-root)
+        competing=$(mktemp "$destination.pending.XXXXXX")
+        cat "$2" > "$competing"
+        /usr/bin/mv -Tf "$competing" "$destination"
+        rm -f "$2"
+        exit 7
+        ;;
+esac
+exec /usr/bin/mv "$@"
+''')
+        marker = self.prefix / ".cagents-install-root"
+
+        result = self.install()
+
+        self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+        self.assertEqual(marker.read_text(), "cagents install root\n")
+        self.assertEqual(list(self.prefix.glob(".cagents-install-root.pending.*")), [])
+        self.assertEqual((self.prefix / "current").readlink(), Path(f"versions/{VERSION}"))
+
+    def test_published_marker_retry_only_cleans_its_own_pending_names(self):
+        marker = self.prefix / ".cagents-install-root"
+        residue = self.prefix / ".cagents-install-root.pending.AbCd12"
+        foreign = self.prefix / ".cagents-install-root.pending.!!!!!!"
+        self.write(marker, "cagents install root\n")
+        self.write(residue, "cagents install")
+        self.write(foreign, "")
+        residue.chmod(0o600)
+        foreign.chmod(0o600)
+
+        retry = self.install()
+
+        self.assertEqual(retry.returncode, 0, retry.stdout + retry.stderr)
+        self.assertFalse(residue.exists())
+        self.assertEqual(foreign.read_text(), "")
+        self.assertEqual((self.prefix / "current").readlink(), Path(f"versions/{VERSION}"))
+
+    def test_interrupted_candidate_move_allows_an_ordinary_install_retry(self):
+        rmdir = self.tools / 'rmdir'
+        self.executable(rmdir, '''#!/bin/sh
+/usr/bin/rmdir "$@" || exit
+case ${1##*/} in
+    .staging.*) kill -KILL "$PPID" ;;
+esac
+''')
+        interrupted = self.install()
+        self.assertNotEqual(interrupted.returncode, 0, interrupted.stdout + interrupted.stderr)
+        rmdir.unlink()
+        candidate = self.prefix / 'versions' / VERSION
+        executable = candidate / 'bin/cagents'
+        original = executable.stat()
+        self.assertFalse((self.prefix / 'current').is_symlink())
+        self.assertFalse(Path(self.environment['FIXTURE_DAEMON_STATE']).exists())
+
+        retry = self.install()
+        self.assertEqual(retry.returncode, 0, retry.stdout + retry.stderr)
+        self.assertTrue(os.path.samestat(original, executable.stat()))
+        self.assertEqual((self.prefix / 'current').readlink(), Path(f'versions/{VERSION}'))
+        self.assertTrue((self.home / '.local/bin/cagents').is_file())
+        self.assertFalse((candidate / '.cagents-retained-candidate-v1.json').exists())
+
+    def local_install_fixture(self):
+        self.prefix = self.home / 'data/cagents-install'
+        checkout = self.directory / 'checkout'
+        scripts = checkout / 'scripts'
+        scripts.mkdir(parents=True)
+        shutil.copy2(ROOT / 'install.sh', checkout / 'install.sh')
+        shutil.copy2(ROOT / 'scripts/install-local', scripts / 'install-local')
+        self.write(checkout / 'Cargo.toml', '[package]\nname = "fixture"\nversion = "9.9.9"\n')
+        self.write(checkout / 'mise.toml', '')
+        builds = self.directory / 'builds'
+        self.executable(scripts / 'package-linux.sh', '''#!/bin/sh
+set -eu
+printf '%s\n' "$VERSION" >> "$FIXTURE_BUILDS"
+cp "$CAGENTS_ARCHIVE" "$CAGENTS_CHECKSUMS" "$CAGENTS_DIST_DIR/"
+''')
+        self.executable(self.tools / 'readelf', '#!/bin/sh\necho GLIBC_2.35\n')
+        self.environment.update(GIT_CONFIG_GLOBAL=os.devnull, GIT_CONFIG_NOSYSTEM='1',
+                                GIT_AUTHOR_NAME='Fixture', GIT_AUTHOR_EMAIL='fixture@example.invalid',
+                                GIT_COMMITTER_NAME='Fixture', GIT_COMMITTER_EMAIL='fixture@example.invalid',
+                                FIXTURE_BUILDS=str(builds))
+
+        def git(*arguments):
+            return subprocess.run(['git', *arguments], cwd=checkout, env=self.environment,
+                                  check=True, text=True, capture_output=True).stdout.strip()
+
+        git('init', '-q', '--initial-branch=main')
+        git('add', '.')
+        git('commit', '-qm', 'fixture')
+        def run(*arguments):
+            return subprocess.run(['bash', str(scripts / 'install-local'), '--this-commit', *arguments],
+                                  cwd=checkout, env=self.environment, text=True, capture_output=True,
+                                  timeout=INSTALL_TIMEOUT_SECONDS)
+
+        version = f'{VERSION}+local.{git("rev-parse", "--short=9", "HEAD")}'
+        self.package(version=version)
+        return version, builds, git, run
+
+    def local_archive_cache(self):
+        cache_key = hashlib.sha256(os.fsencode(self.prefix.resolve()) + b'\n').hexdigest()
+        return self.downloads / 'cagents-install-local' / cache_key
+
+    def assert_first_local_install_retries(self, *, after_selector):
+        self.add_editor_to_archive()
+        version, builds, _, run = self.local_install_fixture()
+        if after_selector:
+            interruption_tool = self.tools / 'mv'
+            self.executable(interruption_tool, '''#!/bin/sh
+/usr/bin/mv "$@" || exit
+for destination do :; done
+case "$destination" in
+    */current) kill -KILL "$PPID" ;;
+esac
+''')
+        else:
+            interruption_tool = self.tools / 'rmdir'
+            self.executable(interruption_tool, '''#!/bin/sh
+/usr/bin/rmdir "$@" || exit
+case ${1##*/} in
+    .staging.*) kill -KILL "$PPID" ;;
+esac
+''')
+        interrupted = run('--stage-only')
+        self.assertNotEqual(interrupted.returncode, 0, interrupted.stdout + interrupted.stderr)
+        interruption_tool.unlink()
+
+        current = self.prefix / 'current'
+        candidate = self.prefix / 'versions' / version
+        executable = candidate / 'bin/cagents'
+        original = executable.stat()
+        public = self.home / '.local/bin/cagents'
+        self.assertFalse(public.is_symlink())
+        self.assertEqual(current.is_symlink(), after_selector)
+        receipt = candidate / '.cagents-local-first-install-v1'
+        self.assertEqual(receipt.read_text().strip(), hashlib.sha256(self.archive.read_bytes()).hexdigest())
+        self.assertEqual(stat.S_IMODE(receipt.stat().st_mode), 0o600)
+        if not after_selector:
+            self.installed_cli(guarded=True, version='9.9.8')
+            refused = run('--stage-only')
+            self.assertNotEqual(refused.returncode, 0, refused.stdout + refused.stderr)
+            self.assertIn('a different version is already selected', refused.stderr)
+            self.assertEqual(current.readlink(), Path('versions/9.9.8'))
+            self.assertFalse(public.is_symlink())
+            self.assertTrue(receipt.exists())
+            current.unlink()
+
+        retried = run('--yes')
+        self.assertEqual(retried.returncode, 0, retried.stdout + retried.stderr)
+        self.assertIn('The terminal service starts when you open cagents.', retried.stdout)
+        self.assertEqual(current.readlink(), Path(f'versions/{version}'))
+        self.assertEqual(public.resolve(), executable)
+        self.assertTrue(os.path.samestat(original, executable.stat()))
+        self.assertTrue((self.home / 'config/autostart/dev.cagents.Cagents.Daemon.desktop').is_file())
+        self.assert_editor_launches('bundled')
+        self.assertEqual(builds.read_text().splitlines(), [version])
+        self.assertFalse((self.local_archive_cache() / version).exists())
+        self.assertFalse(receipt.exists())
+        self.assertFalse((candidate / '.cagents-local-candidate-v1').exists())
+        self.assertFalse((candidate / '.cagents-retained-candidate-v1.json').exists())
+        self.assertFalse(any(e['event'] in ('daemon-start-fixture', 'daemon-stop', 'upgrade')
+                             for e in self.events()))
+
+    def test_install_local_retries_a_first_install_interrupted_after_tree_publication(self):
+        self.assert_first_local_install_retries(after_selector=False)
+
+    def test_install_local_retries_a_first_install_interrupted_after_selector_publication(self):
+        self.assert_first_local_install_retries(after_selector=True)
+
+    def test_install_local_retries_an_interrupted_private_stage(self):
+        version, builds, git, run = self.local_install_fixture()
+        previous = self.installed_cli(guarded=True, version='9.9.8')
+        daemon = Path(self.environment['FIXTURE_DAEMON_STATE'])
+        daemon.write_text('original owner\n')
+        original_daemon = daemon.stat()
+        public = self.home / '.local/bin/cagents'
+        public.parent.mkdir(parents=True)
+        public.symlink_to(self.prefix / 'current/bin/cagents')
+        output = self.local_archive_cache() / version
+        candidate = self.prefix / 'versions' / version
+        receipt = candidate / '.cagents-local-stage-archive-v1'
+        marker = candidate / '.cagents-local-candidate-v1'
+        pending = candidate / '.cagents-retained-candidate-v1.json'
+
+        rmdir = self.tools / 'rmdir'
+        self.executable(rmdir, '''#!/bin/sh
+/usr/bin/rmdir "$@" || exit
+case ${1##*/} in
+    .staging.*) kill -KILL "$PPID" ;;
+esac
+''')
+        interrupted = run('--stage-only')
+        self.assertNotEqual(interrupted.returncode, 0, interrupted.stdout + interrupted.stderr)
+        rmdir.unlink()
+        original = (candidate / 'bin/cagents').stat()
+        self.assertEqual(public.resolve(), previous / 'cagents')
+        self.assertFalse(marker.exists())
+        self.assertEqual(json.loads(pending.read_text())['archive_sha256'],
+                         hashlib.sha256(self.archive.read_bytes()).hexdigest())
+        self.assertTrue(os.path.samestat(original_daemon, daemon.stat()))
+
+        current = self.prefix / 'current'
+        prior_target = current.readlink()
+        current.unlink()
+        refused = run('--stage-only')
+        self.assertNotEqual(refused.returncode, 0, refused.stdout + refused.stderr)
+        self.assertIn('the private stage no longer has a selected installation', refused.stderr)
+        self.assertFalse(current.is_symlink())
+        self.assertTrue(pending.exists())
+        current.symlink_to(prior_target)
+
+        legacy = self.install('--stage-only', version=version)
+        self.assertNotEqual(legacy.returncode, 0, legacy.stdout + legacy.stderr)
+        self.assertIn('the private stage requires the local installer and its verified archive', legacy.stderr)
+        self.assertEqual(public.resolve(), previous / 'cagents')
+
+        # A self-consistent replacement manifest does not authenticate the old
+        # stage. Refuse before either installer coordinator can run.
+        saved = output / self.archive.name
+        saved_manifest = output / self.checksums.name
+        contents, manifest = saved.read_bytes(), saved_manifest.read_bytes()
+        saved.write_bytes(gzip.compress(gzip.decompress(contents), compresslevel=1, mtime=1))
+        self.assertNotEqual(saved.read_bytes(), contents)
+        saved_manifest.write_text(f'{hashlib.sha256(saved.read_bytes()).hexdigest()}  {saved.name}\n')
+        calls_before = self.calls.read_bytes()
+        rejected = run('--stage-only')
+        self.assertNotEqual(rejected.returncode, 0, rejected.stdout + rejected.stderr)
+        self.assertIn('staged archive differs', rejected.stderr)
+        self.assertEqual(self.calls.read_bytes(), calls_before)
+        self.environment.update(CAGENTS_ARCHIVE=str(saved), CAGENTS_CHECKSUMS=str(saved_manifest))
+        direct = self.install('--stage-for-upgrade', version=version)
+        self.assertNotEqual(direct.returncode, 0, direct.stdout + direct.stderr)
+        self.assertIn('staged archive differs', direct.stderr)
+        self.assertEqual(self.calls.read_bytes(), calls_before)
+        self.environment.update(CAGENTS_ARCHIVE=str(self.archive), CAGENTS_CHECKSUMS=str(self.checksums))
+        saved.write_bytes(contents)
+        saved_manifest.write_bytes(manifest)
+
+        receipt.chmod(0o644)
+        rejected = run('--stage-only')
+        self.assertNotEqual(rejected.returncode, 0, rejected.stdout + rejected.stderr)
+        self.assertIn('unsafe local stage archive receipt', rejected.stderr)
+        self.assertEqual(self.calls.read_bytes(), calls_before)
+        receipt.chmod(0o600)
+
+        # A later interruption can leave the private routing write behind.
+        routing = candidate / '.deferred-owner.json'
+        self.write(routing, '{"version":1,"owner_version":null}\n')
+        routing.chmod(0o600)
+        # A stage created by an earlier install-local still uses its original
+        # archives, provided the installed receipt authenticates them.
+        legacy_output = self.downloads / 'cagents-install-local' / version
+        output.rename(legacy_output)
+        retried = run('--stage-only')
+        self.assertEqual(retried.returncode, 0, retried.stdout + retried.stderr)
+        legacy_output.rename(output)
+        self.assertFalse(routing.exists())
+        self.assertFalse(pending.exists())
+        self.assertTrue(os.path.samestat(original, (candidate / 'bin/cagents').stat()))
+        self.assertEqual(marker.read_text(), '9.9.8\n')
+        self.assertEqual(receipt.read_text(), f'{hashlib.sha256(contents).hexdigest()}\n')
+        self.assertEqual(public.resolve(), previous / 'cagents')
+        self.assertEqual(builds.read_text().splitlines(), [version])
+        self.assertFalse(any(e['event'] in ('daemon-start-fixture', 'daemon-stop') for e in self.events()))
+        self.assertTrue(os.path.samestat(original_daemon, daemon.stat()))
+
+        upgraded = run('--yes')
+        self.assertEqual(upgraded.returncode, 0, upgraded.stdout + upgraded.stderr)
+        self.assertEqual(self.events()[-1], {'event': 'upgrade',
+                                             'executable': str(candidate / 'bin/cagents'),
+                                             'arguments': ['--yes']})
+        (candidate / 'bin/cagents').write_text('#!/bin/sh\nexit 97\n')
+        rejected = run('--yes')
+        self.assertNotEqual(rejected.returncode, 0, rejected.stdout + rejected.stderr)
+        self.assertIn('the prepared candidate contents changed', rejected.stderr)
+        self.assertEqual(sum(e['event'] == 'upgrade' for e in self.events()), 1)
+        self.assertEqual(public.resolve(), previous / 'cagents')
+
+        # Model a standby publishing its selection before reporting readiness.
+        shutil.copyfile(self.payload / 'bin/cagents', candidate / 'bin/cagents')
+        self.environment['FIXTURE_SELECT_BEFORE_RETIRING_STAGE'] = '1'
+        staged = run('--stage-only')
+        del self.environment['FIXTURE_SELECT_BEFORE_RETIRING_STAGE']
+        self.assertEqual(staged.returncode, 0, staged.stdout + staged.stderr)
+        self.assertEqual(current.readlink(), Path(f'versions/{version}'))
+        self.assertTrue(saved.exists())
+        marker.rename(candidate / '.cagents-local-source-v1')
+        # The standby exits, and rollback restores the original installation.
+        current.unlink()
+        current.symlink_to(prior_target)
+        git('commit', '-q', '--allow-empty', '-m', 'next fixture build')
+        following = f'{VERSION}+local.{git("rev-parse", "--short=9", "HEAD")}'
+        self.package(version=following)
+
+        next_stage = run('--stage-only')
+
+        self.assertEqual(next_stage.returncode, 0, next_stage.stdout + next_stage.stderr)
+        self.assertEqual(current.readlink(), prior_target)
+        self.assertTrue((self.prefix / 'versions' / following / marker.name).is_file())
+        self.assertEqual(receipt.read_text(), f'{hashlib.sha256(contents).hexdigest()}\n')
+        self.assertTrue(saved.is_file(), 'rollback lost the cached retry archive')
+        self.assertEqual(saved.read_bytes(), contents)
+        self.assertEqual(saved_manifest.read_bytes(), manifest)
+
+    def test_install_local_restages_the_same_archive_after_stopped_candidate_rollback(self):
+        version, builds, _, run = self.local_install_fixture()
+        previous = self.installed_cli(guarded=True, version='9.9.8')
+        daemon = Path(self.environment['FIXTURE_DAEMON_STATE'])
+        daemon.write_text('recovered owner\n')
+        original_daemon = daemon.stat()
+        staged = run('--stage-only')
+        self.assertEqual(staged.returncode, 0, staged.stdout + staged.stderr)
+
+        current = self.prefix / 'current'
+        public = self.home / '.local/bin/cagents'
+        candidate = self.prefix / 'versions' / version
+        cli = candidate / 'bin/cagents'
+        original_cli = cli.stat()
+        stage = candidate / '.cagents-local-candidate-v1'
+        source = candidate / '.cagents-local-source-v1'
+        routing = candidate / '.deferred-owner.json'
+        receipt = candidate / '.cagents-local-stage-archive-v1'
+        digest = receipt.read_bytes()
+        # Reproduce the on-disk state left by publication and selector rollback.
+        selection = self.prefix / '.fixture-selection'
+        selection.symlink_to(f'versions/{version}')
+        selection.replace(current)
+        stage.rename(source)
+        selection.symlink_to('versions/9.9.8')
+        selection.replace(current)
+        self.write(routing, '{"version":1,"owner_version":"9.9.8"}\n')
+        routing.chmod(0o600)
+
+        cached = self.local_archive_cache() / version
+        archive = cached / self.archive.name
+        manifest = cached / self.checksums.name
+        original_archive, original_manifest = archive.read_bytes(), manifest.read_bytes()
+        repacked = gzip.compress(gzip.decompress(original_archive), compresslevel=1, mtime=1)
+        self.assertNotEqual(repacked, original_archive)
+        archive.write_bytes(repacked)
+        manifest.write_text(f'{hashlib.sha256(repacked).hexdigest()}  {archive.name}\n')
+        rejected = run('--stage-only')
+        self.assertNotEqual(rejected.returncode, 0)
+        self.assertIn('staged archive differs', rejected.stderr)
+        archive.write_bytes(original_archive)
+        manifest.write_bytes(original_manifest)
+
+        extra = candidate / 'unexpected'
+        extra.write_text('keep this file\n')
+        rejected = run('--stage-only')
+        self.assertNotEqual(rejected.returncode, 0)
+        self.assertIn('the prepared candidate contains unexpected entries', rejected.stderr)
+        self.assertEqual(extra.read_text(), 'keep this file\n')
+        extra.unlink()
+
+        source.chmod(0o644)
+        rejected = run('--stage-only')
+        self.assertNotEqual(rejected.returncode, 0)
+        self.assertIn('the prepared candidate contains unexpected entries', rejected.stderr)
+        source.chmod(0o600)
+
+        self.environment['FIXTURE_PENDING_RECOVERY'] = '1'
+        rejected = run('--stage-only')
+        self.assertNotEqual(rejected.returncode, 0)
+        self.assertIn('retained recovery requires the explicit command', rejected.stderr)
+        del self.environment['FIXTURE_PENDING_RECOVERY']
+        self.assertFalse(stage.exists())
+        self.assertEqual(source.read_text(), '9.9.8\n')
+        self.assertTrue(routing.is_file())
+        self.assertEqual(public.resolve(), previous / 'cagents')
+
+        retried = run('--stage-only')
+        self.assertEqual(retried.returncode, 0, retried.stdout + retried.stderr)
+        self.assertIn('Your current installation is still serving', retried.stdout)
+        self.assertEqual(stage.read_text(), '9.9.8\n')
+        self.assertFalse(source.exists())
+        self.assertFalse(routing.exists())
+        self.assertEqual(receipt.read_bytes(), digest)
+        self.assertTrue(os.path.samestat(original_cli, cli.stat()))
+        self.assertTrue(os.path.samestat(original_daemon, daemon.stat()))
+        self.assertEqual(public.resolve(), previous / 'cagents')
+        self.assertEqual(builds.read_text().splitlines(), [version])
+        self.assertFalse(any(event['event'] in ('daemon-start-fixture', 'daemon-stop', 'upgrade')
+                             for event in self.events()))
 
     def test_standalone_retry_can_resume_a_verified_prepared_candidate(self):
         candidate = self.prepare_candidate()
@@ -1393,25 +2544,129 @@ os.execv({real_tar!r}, [{real_tar!r}, *args])
 
     def boot_unit(self, header):
         units = self.home / "config/systemd/user"
-        self.write(units / self.BOOT_UNIT, header + "[Service]\nType=oneshot\n")
+        self.write(units / self.BOOT_UNIT, header + "[Service]\nType=oneshot\n"
+                   "ExecStart=/bin/true\n[Install]\nWantedBy=default.target\n")
         (units / "default.target.wants").mkdir(exist_ok=True)
         wants = units / "default.target.wants" / self.BOOT_UNIT
         wants.symlink_to(units / self.BOOT_UNIT)
         return units / self.BOOT_UNIT, wants
+
+    @staticmethod
+    def bus_string_array(*paths):
+        # Match busctl's terse output, including quoting and octal C escapes.
+        def escape(path):
+            return '"' + ''.join(
+                "\\" + chr(byte) if byte in b'"\'\\' else
+                chr(byte) if 32 <= byte < 127 else f"\\{byte:03o}"
+                for byte in os.fsencode(path)
+            ) + '"'
+        return " ".join(("as", str(len(paths)), *(escape(path) for path in paths)))
+
+    def test_uninstall_removes_an_owned_enablement_from_the_managers_config_root(self):
+        systemctl = shutil.which("systemctl", path=os.defpath)
+        if not systemctl:
+            self.skipTest("offline systemctl enable requires systemd")
+        manager_config = self.directory / "manager's \"config\" \\ with café\n"
+        extra_root = self.directory / "foreign config/systemd/user"
+        foreign = extra_root / self.BOOT_UNIT
+        self.write(foreign, "# Foreign\n")
+        foreign_link = extra_root / "default.target.wants" / self.BOOT_UNIT
+        foreign_link.parent.mkdir()
+        foreign_link.symlink_to(foreign)
+        manager_root = manager_config / "systemd/user"
+        manager_link = manager_root / "default.target.wants" / self.BOOT_UNIT
+        runtime_fd = os.open(self.runtime, os.O_DIRECTORY)
+        try:
+            with socket.socket(socket.AF_UNIX) as bus:
+                bus.bind(f"/proc/self/fd/{runtime_fd}/bus")
+        finally:
+            os.close(runtime_fd)
+        for uninstaller in self.UNINSTALLERS:
+            for discovery in ("unit paths", "reported links", "legacy environment"):
+                with self.subTest(uninstaller=uninstaller, discovery=discovery):
+                    self.install_serving()
+                    unit, local_link = self.boot_unit(self.BOOT_UNIT_HEADER)
+                    local_link.unlink()
+                    unit_path = str(unit.parent) + (":" if discovery == "unit paths" else "")
+                    enabled = subprocess.run(
+                        [systemctl, "--user", "--no-reload", "enable", self.BOOT_UNIT],
+                        env=dict(self.environment, SYSTEMD_OFFLINE="1", SYSTEMD_UNIT_PATH=unit_path,
+                                 XDG_CONFIG_HOME=str(manager_config)),
+                        capture_output=True, text=True, timeout=INSTALL_TIMEOUT_SECONDS,
+                    )
+                    self.assertEqual(enabled.returncode, 0, enabled.stderr)
+                    self.assertEqual(manager_link.resolve(strict=True), unit.resolve(strict=True))
+                    paths = [unit.parent, extra_root]
+                    if discovery == "unit paths":
+                        paths.append(manager_root)
+                    result = self.uninstall(uninstaller, environment=dict(
+                        self.environment, FIXTURE_SYSTEMD_FRAGMENT=str(unit),
+                        DBUS_SESSION_BUS_ADDRESS=("unix:path=/fixture/session-bus"
+                                                  if discovery == "legacy environment"
+                                                  else "unix:path=/stale/session-bus"),
+                        FIXTURE_BUS_RUNTIME_UNAVAILABLE=str(int(discovery == "legacy environment")),
+                        FIXTURE_SYSTEMD_PATHS=self.bus_string_array(*paths),
+                        FIXTURE_SYSTEMD_LINKS=self.bus_string_array(
+                            *((manager_link,) if discovery == "reported links" else ())),
+                        FIXTURE_SYSTEMD_ENVIRONMENT=self.bus_string_array(
+                            *((f"XDG_CONFIG_HOME={manager_config}",)
+                              if discovery == "legacy environment" else ())),
+                    ))
+                    self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+                    self.assertFalse(unit.exists())
+                    self.assertFalse(manager_link.is_symlink())
+                    self.assertEqual(foreign_link.readlink(), foreign)
+                    self.assertTrue(foreign.is_file())
+                    self.systemctl_calls.unlink()
+                    self.calls.unlink()
 
     def test_uninstall_disables_and_removes_the_boot_unit_cagents_installed(self):
         for uninstaller in self.UNINSTALLERS:
             with self.subTest(uninstaller=uninstaller):
                 self.install_serving()
                 unit, wants = self.boot_unit(self.BOOT_UNIT_HEADER)
-                result = self.uninstall(uninstaller)
+                result = self.uninstall(uninstaller, environment=dict(
+                    self.environment, FIXTURE_SYSTEMD_FRAGMENT=str(unit)))
                 self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
                 self.assertFalse(unit.exists())
                 self.assertFalse(wants.is_symlink())
                 self.assertEqual(self.systemctl_calls.read_text().splitlines(),
-                                 [f"--user disable {self.BOOT_UNIT}", "--user daemon-reload"])
+                                 [f"--user show --property=FragmentPath --value {self.BOOT_UNIT}",
+                                  "--user daemon-reload"])
                 self.systemctl_calls.unlink()
                 self.calls.unlink()
+
+    def test_uninstall_keeps_a_managers_unit_from_a_different_config_root(self):
+        foreign = self.directory / "manager config/systemd/user" / self.BOOT_UNIT
+        self.write(foreign, "# Foreign\n[Service]\nType=oneshot\n")
+        for uninstaller in self.UNINSTALLERS:
+            for link_kind in ("owned", "foreign", "trailing newline"):
+                with self.subTest(uninstaller=uninstaller, link_kind=link_kind):
+                    self.install_serving()
+                    unit, wants = self.boot_unit(self.BOOT_UNIT_HEADER)
+                    wants.unlink()
+                    if link_kind == "owned":
+                        target = Path("..") / self.BOOT_UNIT
+                    elif link_kind == "trailing newline":
+                        target = unit.with_name(unit.name + "\n")
+                        self.write(target, "# Other unit\n")
+                    else:
+                        target = foreign
+                    wants.symlink_to(target)
+                    result = self.uninstall(uninstaller, environment=dict(
+                        self.environment, FIXTURE_SYSTEMD_FRAGMENT=str(foreign)))
+                    self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+                    self.assertTrue(foreign.is_file())
+                    self.assertFalse(unit.exists())
+                    if link_kind == "owned":
+                        self.assertFalse(wants.is_symlink())
+                    else:
+                        self.assertEqual(wants.readlink(), target)
+                        wants.unlink()
+                    self.assertEqual(self.systemctl_calls.read_text().splitlines(),
+                                     [f"--user show --property=FragmentPath --value {self.BOOT_UNIT}"])
+                    self.systemctl_calls.unlink()
+                    self.calls.unlink()
 
     def test_uninstall_keeps_a_boot_unit_someone_else_wrote(self):
         for uninstaller in self.UNINSTALLERS:

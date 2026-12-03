@@ -2,7 +2,9 @@
 //! HostClientWire runs the actual client server, registration and delivery.
 //! Provider fixtures are offline, receive no prompts, and run in a private home.
 use super::*;
-use crate::{chat::client::ClientHandle, model::LaunchRecipe};
+use crate::{
+    chat::client::ClientHandle, host::fixture_test, model::LaunchRecipe, process::CommandSpec,
+};
 use std::{
     fs,
     os::unix::{fs::PermissionsExt, process::CommandExt},
@@ -22,78 +24,44 @@ fn isolated(name: &str) -> Option<PathBuf> {
         );
     }
     #[cfg(target_os = "linux")]
-    let directory = tempfile::tempdir().unwrap();
+    let parent = std::env::temp_dir();
     #[cfg(target_os = "macos")]
-    let directory = tempfile::tempdir_in("/var/tmp").unwrap();
-    #[cfg(target_os = "linux")]
+    let parent = PathBuf::from("/var/tmp");
+    let directory = fixture_test::root(".tmp", &parent);
     let root = directory.path();
-    #[cfg(target_os = "macos")]
-    let canonical = directory.path().canonicalize().unwrap();
-    #[cfg(target_os = "macos")]
-    let root = canonical.as_path();
-    fs::set_permissions(root, fs::Permissions::from_mode(0o700)).unwrap();
-    for path in [
-        "home/.codex",
-        "home/.claude",
-        "r",
-        "data",
-        "config",
-        "cache",
-        "bin",
-        "project",
-    ] {
+    fs::write(root.join(".cagents-fixture-root"), "").unwrap();
+    fs::create_dir(root.join("scripts")).unwrap();
+    fs::write(
+        root.join("scripts/fixture_home.py"),
+        include_str!("../../../../../scripts/fixture_home.py"),
+    )
+    .unwrap();
+    for path in ["home/.codex", "home/.claude", "bin", "project"] {
         fs::create_dir_all(root.join(path)).unwrap();
     }
-    fs::set_permissions(root.join("r"), fs::Permissions::from_mode(0o700)).unwrap();
-    let mut child = Command::new(std::env::current_exe().unwrap())
-        .args([
-            "--exact",
-            &format!("host::chat::start_retryability_tests::{name}"),
-            "--nocapture",
-        ])
-        .env_clear()
-        .envs(crate::retained_fixture::owner_env())
-        .envs(
-            std::env::var_os(crate::agent_execution::AUTHORITY_ENV)
-                .map(|authority| (crate::agent_execution::AUTHORITY_ENV, authority)),
-        )
+    let selector = format!("host::chat::start_retryability_tests::{name}");
+    let command = fixture_test::exact(
+        CommandSpec::new(std::env::current_exe().unwrap()),
+        &selector,
+    );
+    let command = fixture_test::retain_env(
+        command,
+        &[
+            crate::agent_execution::AUTHORITY_ENV,
+            crate::retained_fixture::OWNER_ENV,
+        ],
+    );
+    let command = fixture_test::private_paths(command, root, &root.join("r"))
         .env(MODE, name)
         .env("CAGENTS_START_RETRYABILITY_ROOT", root)
-        .env("HOME", root.join("home"))
         .env("CODEX_HOME", root.join("home/.codex"))
-        .env("XDG_RUNTIME_DIR", root.join("r"))
-        .env("XDG_DATA_HOME", root.join("data"))
-        .env("XDG_CONFIG_HOME", root.join("config"))
-        .env("XDG_CACHE_HOME", root.join("cache"))
         .env("TMPDIR", root)
         .env(
             "PATH",
             format!("{}:/usr/bin:/bin", root.join("bin").display()),
         )
-        .stdout(fs::File::create(root.join("stdout")).unwrap())
-        .stderr(fs::File::create(root.join("stderr")).unwrap())
-        .spawn()
-        .unwrap();
-    let deadline = Instant::now() + Duration::from_secs(90);
-    let status = loop {
-        if let Some(status) = child.try_wait().unwrap() {
-            break Some(status);
-        }
-        if Instant::now() >= deadline {
-            child.kill().unwrap();
-            child.wait().unwrap();
-            break None;
-        }
-        thread::sleep(Duration::from_millis(10));
-    };
-    let output = fs::read_to_string(root.join("stdout")).unwrap();
-    assert!(
-        status.is_some_and(|status| status.success())
-            && output.contains("test result: ok. 1 passed"),
-        "isolated startup fixture failed, selected no test, or timed out:\n{}\n{}",
-        output,
-        fs::read_to_string(root.join("stderr")).unwrap(),
-    );
+        .timeout(Duration::from_secs(90));
+    fixture_test::run_logged(&command, root, "stdout", "stderr").assert_passed(&command);
     None
 }
 
@@ -468,6 +436,7 @@ fn ended_claude_census(
     let scope = crate::account::scope::LaunchAccountScope::resolve(
         Provider::Claude,
         &source.launch.recipe.working_directory,
+        &source.launch.recipe.arguments,
         |name| source.launch.recipe.environment.get(name).map(Into::into),
     )
     .unwrap();
@@ -653,6 +622,7 @@ fn an_unmatched_ended_actor_waits_for_a_restart_rather_than_a_retry() {
         },
     )
     .expect_err("a daemon restart within the boot proves nothing");
+    assert_eq!(refusal.code, ProtocolErrorCode::UnprovenChatOwner);
     assert_eq!(refusal.message, chat::UNPROVEN_OWNER_REFUSAL);
     drop(lease);
     drop(host);

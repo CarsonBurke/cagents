@@ -246,12 +246,7 @@ fn only_the_daemons_busy_refusal_is_typed_busy() {
         ))
         .recovery
     };
-    // As `host::control_gate::busy` refuses; its own tests pin that.
-    let busy = start_failure(ipc::ProtocolError::new(
-        ProtocolErrorCode::Internal,
-        ipc::DAEMON_BUSY,
-        true,
-    ));
+    let busy = start_failure(ipc::ProtocolError::daemon_busy());
     assert_eq!(busy.recovery, Recovery::Busy);
     assert_eq!(busy.message, ipc::DAEMON_BUSY);
     assert!(!Recovery::Busy.is_blocked());
@@ -274,7 +269,7 @@ fn only_the_startup_recovery_refusal_waits_on_update_recovery() {
         "{STARTUP_RECOVERY_REFUSAL}; inspect available sessions or explicitly Close the original actor: Codex server did not open its local socket within 15 seconds"
     );
     let failure = start_failure(ipc::ProtocolError::new(
-        ProtocolErrorCode::TerminalUnavailable,
+        ProtocolErrorCode::StartupRecoveryHeld,
         held.clone(),
         false,
     ));
@@ -310,7 +305,7 @@ fn only_the_stopped_restart_refusal_reads_as_stopped_by_the_update() {
 
     let stopped = update_restart_stopped("Codex server exited before opening its local socket");
     let failure = start_failure(ipc::ProtocolError::new(
-        ProtocolErrorCode::TerminalUnavailable,
+        ProtocolErrorCode::UpdateRestartStopped,
         stopped.clone(),
         true,
     ));
@@ -361,7 +356,7 @@ fn recovery_restore_reports_a_conversation_the_update_stopped() {
                 },
                 (1, ClientRequest::ResolveUpgradeChat { source }) if source == expected => {
                     ServerMessage::Error(ipc::ProtocolError::new(
-                        ipc::ProtocolErrorCode::TerminalUnavailable,
+                        ipc::ProtocolErrorCode::UpdateRestartStopped,
                         refusal.clone(),
                         true,
                     ))
@@ -435,20 +430,25 @@ fn a_switch_whose_handshake_timed_out_is_unanswered_not_busy() {
             .message
             .contains("did not answer within 30 s")
     );
-    let refused = |message: &str, retryable| {
+    let refused = |code, message: &str, retryable| {
         switch_unadmitted(HostedTerminalStartError::Connect(
             crate::control::ControlError::Remote {
-                code: ipc::ProtocolErrorCode::Internal,
+                code,
                 message: message.into(),
                 retryable,
             },
         ))
     };
-    let busy = refused(ipc::DAEMON_BUSY, true);
+    let busy = refused(ipc::ProtocolErrorCode::DaemonBusy, ipc::DAEMON_BUSY, true);
     assert_eq!(busy.recovery, Recovery::Busy);
     assert_eq!(busy.message, ipc::DAEMON_BUSY);
     assert_eq!(
-        refused("refused before any effect", false).recovery,
+        refused(
+            ipc::ProtocolErrorCode::Internal,
+            "refused before any effect",
+            false
+        )
+        .recovery,
         Recovery::NotAdmitted
     );
     for unreachable in [
@@ -514,7 +514,7 @@ fn a_refusal_before_any_effect_is_typed_not_admitted_with_its_reason() {
             true,
         ))
         .recovery,
-        Recovery::Busy
+        Recovery::NotAdmitted
     );
 }
 
@@ -548,12 +548,7 @@ fn a_switch_that_failed_before_its_request_asked_nothing() {
         assert_eq!(switch_unasked(unreached).recovery, Recovery::Unreached);
     }
     assert_eq!(
-        switch_unasked(HandshakeError::Protocol(ProtocolError::new(
-            ProtocolErrorCode::Internal,
-            ipc::DAEMON_BUSY,
-            true,
-        )))
-        .recovery,
+        switch_unasked(HandshakeError::Protocol(ProtocolError::daemon_busy())).recovery,
         Recovery::Busy
     );
     for code in [
@@ -596,16 +591,194 @@ fn a_switch_handshake_that_times_out_or_closes_is_typed_by_how_it_ended() {
     for (closes, expected) in [(false, Recovery::Unresponsive), (true, Recovery::Unreached)] {
         let (mut client, server) = UnixStream::pair().unwrap();
         client
-            .set_read_timeout(Some(Duration::from_millis(50)))
+            .set_read_timeout(Some(Duration::from_secs(2)))
             .unwrap();
         if closes {
             drop(server);
         }
         let mut codec = FrameCodec::new(ipc::MAX_FRAME_BYTES);
-        let failure = receive_handshake(&mut client, &mut codec, 1, None)
-            .map_err(switch_unasked)
-            .unwrap_err();
+        let failure =
+            receive_handshake(&mut client, &mut codec, 1, None, Duration::from_millis(50))
+                .map_err(switch_unasked)
+                .unwrap_err();
         assert_eq!(failure.recovery, expected, "{failure:?}");
+    }
+}
+
+/// A daemon fixture for one automatic account switch on `peer`: it answers
+/// the handshake once `proceed` says so, then hands each later frame (or
+/// the end of the client's writing) to `then`.
+fn switch_daemon(
+    mut peer: UnixStream,
+    proceed: std::sync::mpsc::Receiver<()>,
+    then: impl FnOnce(&mut UnixStream, &HostSessionProof) + Send + 'static,
+) -> JoinHandle<()> {
+    use ipc::{read_frame, write_frame};
+    peer.set_read_timeout(Some(Duration::from_secs(5))).unwrap();
+    thread::spawn(move || {
+        let proof = host_proof("switch");
+        let hello: ClientEnvelope = read_frame(&mut peer).unwrap().unwrap();
+        proceed.recv().unwrap();
+        write_frame(
+            &mut peer,
+            &ServerEnvelope {
+                version: PROTOCOL_VERSION,
+                request_id: Some(hello.request_id),
+                proof: proof.clone(),
+                message: ServerMessage::Response {
+                    response: ServerResponse::Connected {
+                        proof: proof.clone(),
+                        resumed: vec![],
+                    },
+                },
+            },
+        )
+        .unwrap();
+        then(&mut peer, &proof);
+    })
+}
+
+/// Starts an automatic switch of a conversation to another account on
+/// `stream`, on a thread of its own as the window does.
+fn switch_on(
+    stream: UnixStream,
+    cancel: SwitchCancel,
+) -> JoinHandle<Result<ClientHandle, StartFailure>> {
+    let source = omp_card(Some(CONVERSATION), Some(host_proof("switch")));
+    let mut replacement = source.clone();
+    replacement.id = TerminalId::new();
+    replacement.proof = None;
+    thread::spawn(move || {
+        ClientHandle::connect_on(
+            stream,
+            replacement,
+            Intent::Start,
+            None,
+            false,
+            None,
+            Some((source, Some((7, cancel)))),
+            None,
+            |_| {},
+        )
+    })
+}
+
+/// A send cancelled while its switch was still connecting never asks the
+/// daemon for the switch, however late the connection is made.
+#[test]
+fn a_switch_cancelled_while_connecting_asks_the_daemon_nothing() {
+    let (stream, peer) = UnixStream::pair().unwrap();
+    let (proceed, connected) = std::sync::mpsc::channel();
+    let cancel = SwitchCancel::default();
+    let daemon = switch_daemon(peer, connected, |peer, _| {
+        assert!(
+            ipc::read_frame::<ClientEnvelope>(peer).unwrap().is_none(),
+            "a cancelled switch writes no request"
+        );
+    });
+    let switch = switch_on(stream, cancel.clone());
+    assert_eq!(cancel.cancel(), Cancelled::BeforeAsking);
+    proceed.send(()).unwrap();
+    let failure = switch.join().unwrap().err().expect("nothing was switched");
+    assert_eq!(failure.recovery, super::super::Recovery::NotAdmitted);
+    daemon.join().unwrap();
+}
+
+/// A send cancelled once the daemon has the switch request closes only the
+/// connection's write side, which is how the daemon learns to withdraw a
+/// switch still waiting for admission, and still reads the daemon's answer.
+/// Once that answer is in, cancelling leaves the connection alone.
+#[test]
+fn a_switch_cancelled_while_waiting_is_withdrawn_through_its_write_side() {
+    use ipc::{ProtocolError, ProtocolErrorCode, read_frame, write_frame};
+    const WITHDRAWN: &str = "The client withdrew the request while it was waiting for the daemon";
+    let (stream, peer) = UnixStream::pair().unwrap();
+    let (proceed, connected) = std::sync::mpsc::channel();
+    let (asked, request_read) = std::sync::mpsc::channel();
+    let (cancelled, withdrawn) = std::sync::mpsc::channel::<()>();
+    let cancel = SwitchCancel::default();
+    let daemon = switch_daemon(peer, connected, move |peer, proof| {
+        let request: ClientEnvelope = read_frame(peer).unwrap().unwrap();
+        assert!(matches!(
+            request.request,
+            ClientRequest::ChatRecoverAccount {
+                idle_generation: Some(7),
+                ..
+            }
+        ));
+        asked.send(()).unwrap();
+        withdrawn.recv().unwrap();
+        assert!(
+            read_frame::<ClientEnvelope>(peer).unwrap().is_none(),
+            "cancelling ends what the client writes"
+        );
+        write_frame(
+            peer,
+            &ServerEnvelope {
+                version: PROTOCOL_VERSION,
+                request_id: Some(request.request_id),
+                proof: proof.clone(),
+                message: ServerMessage::Error(ProtocolError::new(
+                    ProtocolErrorCode::NotAdmitted,
+                    WITHDRAWN,
+                    false,
+                )),
+            },
+        )
+        .unwrap();
+    });
+    let switch = switch_on(stream, cancel.clone());
+    proceed.send(()).unwrap();
+    request_read.recv().unwrap();
+    assert_eq!(cancel.cancel(), Cancelled::WhileWaiting);
+    cancelled.send(()).unwrap();
+    let failure = switch
+        .join()
+        .unwrap()
+        .err()
+        .expect("the switch was withdrawn");
+    assert_eq!(failure.recovery, super::super::Recovery::NotAdmitted);
+    assert_eq!(failure.message, WITHDRAWN);
+    assert_eq!(cancel.cancel(), Cancelled::AfterAnswer);
+    daemon.join().unwrap();
+}
+
+/// A cancel that comes after the daemon answered leaves the connection
+/// alone, since a switch that went ahead goes on using it.
+#[test]
+fn a_switch_cancelled_after_its_answer_keeps_its_connection() {
+    use std::io::{Read as _, Write as _};
+    let (mut stream, mut peer) = UnixStream::pair().unwrap();
+    let cancel = SwitchCancel::default();
+    drop(cancel.ask(&stream).unwrap());
+    assert_eq!(cancel.cancel(), Cancelled::AfterAnswer);
+    stream.write_all(b"still open").unwrap();
+    let mut written = [0; 10];
+    peer.read_exact(&mut written).unwrap();
+    assert_eq!(&written, b"still open");
+}
+
+#[test]
+fn a_partial_connect_reply_obeys_the_chat_deadline() {
+    use std::io::Write;
+
+    for bytes in [&[0, 0][..], &[0, 0, 0, 32, 0][..]] {
+        let (mut client, mut server) = UnixStream::pair().unwrap();
+        client
+            .set_read_timeout(Some(Duration::from_secs(2)))
+            .unwrap();
+        server.write_all(bytes).unwrap();
+
+        let started = Instant::now();
+        let result = connect_handshake(
+            &mut client,
+            &mut FrameCodec::new(ipc::MAX_FRAME_BYTES),
+            None,
+            Duration::from_millis(50),
+        );
+
+        assert!(matches!(result, Err(HandshakeError::Unanswered(_))));
+        assert!(started.elapsed() < Duration::from_secs(1));
     }
 }
 
@@ -641,7 +814,7 @@ fn a_connected_reply_whose_body_proof_differs_from_its_envelope_is_refused() {
         )
         .unwrap();
     assert!(matches!(
-        receive_handshake(&mut client, &mut codec, 1, None),
+        receive_handshake(&mut client, &mut codec, 1, None, Duration::from_millis(50)),
         Err(HandshakeError::ProofChanged(None))
     ));
 }
@@ -674,41 +847,36 @@ fn a_connected_reply_with_matching_proofs_is_accepted() {
         )
         .unwrap();
     assert!(matches!(
-        receive_handshake(&mut client, &mut codec, 1, None),
+        receive_handshake(&mut client, &mut codec, 1, None, Duration::from_millis(50)),
         Ok(ServerResponse::Connected { .. })
     ));
 }
 
 #[test]
-fn only_the_daemons_whole_unproven_owner_refusal_waits_for_a_restart() {
+fn unproven_owner_recovery_depends_on_the_code() {
     use super::super::{Recovery, UNPROVEN_OWNER_REFUSAL};
-    use ipc::ProtocolErrorCode;
+    use ipc::{ProtocolError, ProtocolErrorCode};
 
-    let recovery = |message: &str, retryable| {
-        start_failure(ipc::ProtocolError::new(
+    let failure = start_failure(ProtocolError::new(
+        ProtocolErrorCode::UnprovenChatOwner,
+        "A prior actor still has unverified ownership.",
+        false,
+    ));
+    assert_eq!(failure.recovery, Recovery::AfterRestart);
+    assert!(failure.recovery.is_blocked());
+    assert_eq!(
+        failure.message,
+        "A prior actor still has unverified ownership."
+    );
+    assert_eq!(
+        start_failure(ProtocolError::new(
             ProtocolErrorCode::InvalidRequest,
-            message,
-            retryable,
+            UNPROVEN_OWNER_REFUSAL,
+            false,
         ))
-        .recovery
-    };
-    assert_eq!(
-        recovery(UNPROVEN_OWNER_REFUSAL, false),
-        Recovery::AfterRestart
+        .recovery,
+        Recovery::Blocked,
     );
-    assert!(Recovery::AfterRestart.is_blocked());
-    // A daemon still running from before the sentence was reworded.
-    assert_eq!(
-        recovery(super::EARLIER_UNPROVEN_OWNER_REFUSAL, false),
-        Recovery::AfterRestart
-    );
-    // A provider or wrapper quoting the sentence names no restart.
-    assert_eq!(
-        recovery(&format!("Provider said: {UNPROVEN_OWNER_REFUSAL}"), false),
-        Recovery::Blocked
-    );
-    // Retryability still wins: a retry is a nearer way back.
-    assert_eq!(recovery(UNPROVEN_OWNER_REFUSAL, true), Recovery::Retry);
 }
 
 #[test]
@@ -2970,7 +3138,7 @@ fn recovery_restore_keeps_permanent_attach_refusals_as_they_are() {
             Recovery::Blocked,
         ),
         (
-            ipc::ProtocolErrorCode::InvalidRequest,
+            ipc::ProtocolErrorCode::UnprovenChatOwner,
             UNPROVEN_OWNER_REFUSAL,
             false,
             Recovery::AfterRestart,
@@ -5371,7 +5539,17 @@ fn paused_wire_publication(visibility: Option<bool>) {
             loop {
                 let request: ClientEnvelope = codec.read(&mut server).unwrap().unwrap();
                 match request.request {
-                    ClientRequest::ChatVisibility { .. } => {}
+                    ClientRequest::ChatVisibility { visible: true, .. } => {
+                        // A read deferred while the daemon sees the chat as
+                        // hidden resumes on its presentation notification.
+                        respond(
+                            &mut codec,
+                            &mut server,
+                            None,
+                            ServerMessage::ChatChanged { chat_id },
+                        );
+                    }
+                    ClientRequest::ChatVisibility { visible: false, .. } => {}
                     ClientRequest::ChatRead {
                         after_generation, ..
                     } => {
@@ -5651,7 +5829,15 @@ fn second_hide_reveal_fences_full_hydration_derived_from_metadata() {
         loop {
             let request: ClientEnvelope = codec.read(&mut server).unwrap().unwrap();
             match request.request {
-                ClientRequest::ChatVisibility { .. } => {}
+                ClientRequest::ChatVisibility { visible: true, .. } => {
+                    respond(
+                        &mut codec,
+                        &mut server,
+                        None,
+                        ServerMessage::ChatChanged { chat_id },
+                    );
+                }
+                ClientRequest::ChatVisibility { visible: false, .. } => {}
                 ClientRequest::ChatRead {
                     after_generation, ..
                 } => {

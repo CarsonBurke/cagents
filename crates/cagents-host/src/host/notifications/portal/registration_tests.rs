@@ -1,7 +1,7 @@
 //! Real private D-Bus calls exercise registration before notification delivery.
 use super::super::*;
 use super::*;
-use crate::process::ProcessExecutor;
+use crate::{host::fixture_test, process::CommandSpec};
 use std::collections::HashMap;
 
 #[derive(Default)]
@@ -78,17 +78,12 @@ impl Notifications {
 }
 
 fn isolated(name: &str) -> bool {
-    let name = name
-        .strip_prefix(concat!(env!("CARGO_CRATE_NAME"), "::"))
-        .unwrap_or(name);
+    let name = fixture_test::libtest_name(name);
     const MARKER: &str = "CAGENTS_NOTIFICATION_REGISTRATION_TEST";
-    if std::env::var_os(MARKER).as_deref() == Some(std::ffi::OsStr::new(name)) {
+    if std::env::var(MARKER).as_deref() == Ok(name) {
         return false;
     }
-    let root = tempfile::tempdir().unwrap();
-    for leaf in ["home", "run", "config", "data", "cache"] {
-        crate::secure_file::prepare_private_directory(&root.path().join(leaf)).unwrap();
-    }
+    let root = fixture_test::root(".tmp", &std::env::temp_dir());
     // The default bus configuration binds under /tmp. A relative socket in
     // this private working directory also fits under a long TMPDIR.
     std::fs::write(
@@ -105,38 +100,22 @@ fn isolated(name: &str) -> bool {
 </busconfig>"#,
     )
     .unwrap();
-    let mut command = crate::process::CommandSpec::new("/usr/bin/dbus-run-session")
+    let command = CommandSpec::new("/usr/bin/dbus-run-session")
         .cwd(root.path())
         .arg("--config-file=bus.conf")
         .arg("--")
-        .arg(std::env::current_exe().unwrap())
-        .args(["--exact", name, "--nocapture"]);
-    for (key, _) in std::env::vars_os() {
-        command = command.env_remove(key);
-    }
-    command = command
+        .arg(std::env::current_exe().unwrap());
+    let command = fixture_test::retain_env(fixture_test::exact(command, name), &[]);
+    let command = fixture_test::private_paths(command, root.path(), &root.path().join("run"))
         .env(MARKER, name)
         .env("PATH", "/usr/bin:/bin")
         // This is the real ashpd shortcut that used to return a false success.
         .env("GTK_USE_PORTAL", "1")
-        .env("HOME", root.path().join("home"))
-        .env("XDG_RUNTIME_DIR", root.path().join("run"))
-        .env("XDG_CONFIG_HOME", root.path().join("config"))
-        .env("XDG_DATA_HOME", root.path().join("data"))
-        .env("XDG_CACHE_HOME", root.path().join("cache"));
-    command.timeout = Some(Duration::from_secs(20));
-    let output = crate::process::SystemProcessExecutor
-        .execute(&command, &crate::repository::CancellationToken::new())
-        .unwrap();
-    assert!(
-        output.success,
-        "{}",
-        String::from_utf8_lossy(&output.stderr)
-    );
+        .timeout(Duration::from_secs(20));
+    let output = fixture_test::run(&command);
     let stdout = String::from_utf8_lossy(&output.stdout);
     assert!(
-        stdout.contains("test result: ok. 1 passed; 0 failed")
-            && stdout.contains("notification-registration-body-complete"),
+        stdout.contains("notification-registration-body-complete"),
         "selected body must actually complete: {stdout}"
     );
     println!("{stdout}");

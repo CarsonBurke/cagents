@@ -66,7 +66,11 @@ fn access(request: &ClientRequest) -> Access<'_> {
         | R::ProviderStatus
         | R::List
         | R::ListPage { .. }
+        | R::ReadTerminalLineage { .. }
+        | R::ReserveTerminalIds
         | R::ChatList
+        | R::ChatListPage { .. }
+        | R::VerifyChatTerminalHandoff { .. }
         | R::Attach { .. }
         | R::Detach { .. }
         | R::Snapshot { .. }
@@ -76,6 +80,8 @@ fn access(request: &ClientRequest) -> Access<'_> {
         | R::CopyTerminalSelection { .. }
         | R::WatchTerminals
         | R::WatchMobile { .. }
+        | R::RegisterMobileBridge(_)
+        | R::ReadMobileBridges { .. }
         | R::WatchWorkspaceModel
         | R::ReadWorkspaceModel
         | R::ReadWorkspaceView { .. }
@@ -95,6 +101,7 @@ fn access(request: &ClientRequest) -> Access<'_> {
         | R::NotificationPreferencesChanged { .. }
         | R::AcknowledgeNotification { .. }
         | R::SendTestNotification
+        | R::SendTestMobileNotification
         | R::WatchWork
         | R::WatchDeviceStats
         | R::WatchConversationPullRequests { .. }
@@ -102,7 +109,8 @@ fn access(request: &ClientRequest) -> Access<'_> {
             crate::work::Request::Board { .. }
             | crate::work::Request::RemovalPlan { .. }
             | crate::work::Request::Snapshots { .. }
-            | crate::work::Request::Pin { .. },
+            | crate::work::Request::Pin { .. }
+            | crate::work::Request::PinCard { .. },
         )
         // Admitted only so its handler can explain that it was removed.
         | R::RetiredChannelWork
@@ -112,7 +120,10 @@ fn access(request: &ClientRequest) -> Access<'_> {
         | R::ChatQueueRecipientScope { .. }
         | R::ChatReadExitedQueuePage { .. }
         | R::ChatReadExitedQueue { .. }
+        | R::ChatReadRetiredQueueAttestation { .. }
         | R::ChatCommitExitedQueue { .. }
+        | R::ReadChatClose { .. }
+        | R::AcknowledgeChatClose { .. }
         // Device links name no hosted process.
         | R::DeviceTrust { .. }
         | R::PeerChallenge
@@ -122,12 +133,15 @@ fn access(request: &ClientRequest) -> Access<'_> {
         // A channel creation and a view change, both open as edits; when the
         // move fails it retires its own channel as `RetireEmptyChannel` does.
         R::MovePane { .. } => Access::Open,
+        // A browser pane names no hosted process; opening and closing one are
+        // view changes, open as edits.
+        R::Browser(_) => Access::Open,
         // Closing an original the reader is still attached to, as when the
         // hold is raised while it runs, is the Close the refusal offers.
         R::ChatClose { chat_id } => Access::Close(Some(*chat_id)),
         R::CloseTerminalChecked { terminal_id, .. } => Access::Close(Some(*terminal_id)),
         R::CloseTerminalSource { session, .. } => Access::Close(Some(session.id)),
-        R::ChatCloseRetained { session } => Access::Close(Some(session.id)),
+        R::ChatCloseRetained { session } | R::BeginChatClose { session, .. } => Access::Close(Some(session.id)),
         R::Shutdown | R::ShutdownV1 { .. } => Access::Shutdown,
         R::ChatStart {
             session,
@@ -136,7 +150,9 @@ fn access(request: &ClientRequest) -> Access<'_> {
             ..
         }
         | R::ChatStartInPane { session, .. } => Access::StartChat(session),
-        R::ChatPrepareResume { source } | R::ChatPrepareResumeWithQueue { source } => {
+        R::ChatPrepareResume { source }
+        | R::ChatPrepareResumeWithQueue { source }
+        | R::ChatResumeDirect { source, .. } => {
             Access::PrepareResume(source.id)
         }
         R::ChatRecoverAccount {
@@ -184,8 +200,11 @@ fn access(request: &ClientRequest) -> Access<'_> {
         | R::ChatStartSelected { .. }
         | R::ResolveUpgradeChat { .. }
         | R::CompletePendingTerminal { .. }
+        | R::SpawnTerminalRetry { .. }
         | R::RetryPendingTerminalSave { .. }
         | R::PrepareUpgrade { .. }
+        | R::ProviderUpdate { .. }
+        | R::ProviderManage { .. }
         | R::PrepareConfirmedUpgrade { .. }
         | R::ChatCapacitySet { .. }
         | R::Work(crate::work::Request::Remove(_))
@@ -243,17 +262,24 @@ fn agent_access(operation: &AgentOperation) -> Access<'static> {
         | O::Transcript(_)
         | O::Members(_)
         | O::Sessions(_)
+        | O::SessionsWithPlacement(_)
         | O::Context { .. }
-        | O::Stopped(_) => Access::Open,
+        | O::Stopped(_)
+        | O::CompactionStatus(_) => Access::Open,
         O::Submit(_)
         | O::Close(_)
+        | O::CloseInterrupted { .. }
         | O::Console { .. }
         | O::Control { .. }
         | O::SendMessage(_)
         | O::Send(_)
         | O::Prompt { .. }
+        | O::ContinueInterrupted { .. }
+        | O::SuspendForUpdate { .. }
         | O::Deliver(_)
-        | O::Resume(_) => Access::Held,
+        | O::Resume(_)
+        | O::Compact(_)
+        | O::CompactTracked(_) => Access::Held,
     }
 }
 
@@ -290,6 +316,7 @@ fn device_access(operation: &DeviceOperation) -> Access<'static> {
         O::Home
         | O::ProjectNavigation { .. }
         | O::AccountsRead
+        | O::AccountsRefresh
         | O::AccountsCache { .. }
         | O::Skills { .. }
         | O::AccountLogin { .. }
@@ -302,12 +329,17 @@ fn device_access(operation: &DeviceOperation) -> Access<'static> {
         | O::AccountDefault { .. }
         | O::ReadImage { .. }
         | O::ReadImageAsset { .. }
+        | O::StageImagePart(_)
         | O::AccountReset { .. }
+        // The proof checks StartupState and reports that it cannot establish
+        // absence while the daemon's inventory is incomplete.
+        | O::CloseTerminalProof(_)
         // Source control reads and changes the index, as Git's Stage and
         // Commit above do, and removes nothing a recovery holds.
         | O::Repository(_) => Access::Open,
         O::Git { operation, .. } => match operation {
-            GitOperation::RemoveWorktree { .. } => Access::Held,
+            GitOperation::RemoveWorktree { .. }
+            | GitOperation::CloseAndRemoveWorktree { .. } => Access::Held,
             GitOperation::Status
             | GitOperation::Worktrees
             | GitOperation::CreateWorktree { .. }
@@ -319,10 +351,20 @@ fn device_access(operation: &DeviceOperation) -> Access<'static> {
             | GitOperation::CheckWorktreeRemoval { .. } => Access::Open,
         },
         O::RemoveMergedWorktree { .. }
+        | O::CloseTerminalRetained(_)
         | O::AccountLifecycle { .. }
         | O::AccountsUpdate { .. }
         | O::CloseSessions(_) => Access::Held,
     }
+}
+
+#[cfg(target_os = "macos")]
+pub(super) fn restoring_terminals() -> ProtocolError {
+    ProtocolError::new(
+        ProtocolErrorCode::TerminalUnavailable,
+        "The application update is still restoring its terminals",
+        true,
+    )
 }
 
 /// Refuses what startup recovery's hold on original ownership does not admit.
@@ -332,6 +374,29 @@ pub(super) fn admit(host: &SharedHost, request: &ClientRequest) -> Result<(), Pr
     let access = access(request);
     let mut guard = host.lock().unwrap_or_else(|p| p.into_inner());
     let mut state: &mut HostState = &mut guard;
+    #[cfg(target_os = "macos")]
+    if state.has_parked_update()
+        && !matches!(
+            request,
+            ClientRequest::Connect { .. }
+                | ClientRequest::Authenticate { .. }
+                | ClientRequest::BuildInfo
+                | ClientRequest::StartupState
+                | ClientRequest::List
+                | ClientRequest::ListPage { .. }
+                | ClientRequest::ReadTerminalLineage { .. }
+                | ClientRequest::ChatList
+                | ClientRequest::ChatListPage { .. }
+                // Bridge presence concerns only this daemon's live connections.
+                | ClientRequest::WatchMobile {
+                    topic: crate::terminal_ipc::MobileWatch::BridgePresence,
+                }
+                | ClientRequest::RegisterMobileBridge(_)
+                | ClientRequest::ReadMobileBridges { .. }
+        )
+    {
+        return Err(restoring_terminals());
+    }
     #[cfg(any(target_os = "linux", target_os = "macos"))]
     if state.publishing_startup && !matches!(access, Access::Open | Access::Close(_)) {
         return Err(ProtocolError::new(
@@ -416,12 +481,10 @@ pub(super) fn admit(host: &SharedHost, request: &ClientRequest) -> Result<(), Pr
     Err(refusal(&detail))
 }
 
-/// The hold's refusal. A client recognises it by
-/// [`crate::chat::STARTUP_RECOVERY_REFUSAL`]; the rest names the daemon's
-/// retained reason for the person reading it.
+/// Refuses a request while startup recovery retains the original owner.
 pub(super) fn refusal(detail: &str) -> ProtocolError {
     ProtocolError::new(
-        ProtocolErrorCode::TerminalUnavailable,
+        ProtocolErrorCode::StartupRecoveryHeld,
         format!(
             "{}; inspect available sessions or explicitly Close the original actor: {detail}",
             crate::chat::STARTUP_RECOVERY_REFUSAL

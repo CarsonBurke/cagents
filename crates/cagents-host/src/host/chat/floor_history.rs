@@ -53,13 +53,110 @@ impl Adapter for StoppedAdapter {
     }
 }
 
+/// The mounted reader carries an exact origin, provided its descriptor still
+/// matches and the durable record still recognizes that source.
+pub(in crate::host) fn resume_source<'a>(
+    host: &SharedHost,
+    ledger: &'a crate::upgrade::floor::Ledger,
+    requested: &'a Session,
+) -> Result<Option<&'a Session>, &'static str> {
+    ledger.resolve_resume_source(requested, || {
+        let state = host.lock().unwrap_or_else(|p| p.into_inner());
+        state
+            .chats
+            .get(&requested.id)
+            .filter(|record| record.handle.is_read_only_history() && record.session == *requested)
+            .and_then(|_| state.upgrade_chats.get(&requested.id)?.first())
+            .map(|entry| entry.source.clone())
+    })
+}
+
 pub(super) fn recover(host: &SharedHost, requested: &Session) -> Result<(), String> {
     let ledger = crate::upgrade::floor::load()?;
-    let original = ledger
-        .resume_source(requested)
+    let original = resume_source(host, &ledger, requested)?
         .ok_or("The stopped update source changed its saved conversation")?;
     let saved = crate::upgrade::floor::snapshot(original)?;
     install(host, &saved, requested)
+}
+
+pub(super) fn recover_attachment(host: &SharedHost, requested: &Session) -> Result<bool, String> {
+    // A malformed floor ledger must leave ordinary provider-saved history
+    // attachable through its own proof and transcript.
+    let Ok(ledger) = crate::upgrade::floor::load() else {
+        return Ok(false);
+    };
+    let Some(original) = resume_source(host, &ledger, requested)?
+        .filter(|original| ledger.history_replacement(original, requested))
+    else {
+        return Ok(false);
+    };
+    install(host, &crate::upgrade::floor::snapshot(original)?, requested)?;
+    Ok(true)
+}
+
+fn projection(
+    host: &SharedHost,
+    saved: &crate::upgrade::floor::StoppedSnapshot,
+    session: &Session,
+) -> Result<(ProcessSpec, Step, chat::runtime::Store), String> {
+    let mut spec = ProcessSpec::from(&session.launch.recipe);
+    spec.transport = TransportSpec::History;
+    spec.messages = crate::host::agent_execution::mailbox::recognizer(host, saved.source.id);
+    let mut events = vec![chat::Event::History {
+        items: saved
+            .snapshot
+            .items
+            .iter()
+            .map(|item| (**item).clone())
+            .collect(),
+        has_earlier: false,
+        unfetched: None,
+    }];
+    if let Some(id) = &session.launch.session_id {
+        events.push(chat::Event::Session {
+            id: id.clone(),
+            title: saved.snapshot.title.clone(),
+        });
+    }
+    events.push(chat::Event::ReadOnlyHistory {
+        reason: saved
+            .limitation
+            .clone()
+            .unwrap_or_else(|| crate::upgrade::floor::default_limitation(&saved.source).into()),
+    });
+    events.push(chat::Event::Exited { code: None });
+    let mut initial = Step {
+        events,
+        ..Step::default()
+    };
+    let store = chat::runtime::preflight(&spec, &mut initial)?;
+    Ok((spec, initial, store))
+}
+
+pub(super) fn reload(
+    host: &SharedHost,
+    session: &Session,
+) -> Result<Option<chat::runtime::Store>, String> {
+    // install records the exact captured source first, before any issued
+    // aliases. Several update epochs can name the same allocation.
+    let original = host
+        .lock()
+        .unwrap_or_else(|p| p.into_inner())
+        .upgrade_chats
+        .get(&session.id)
+        .and_then(|sources| sources.first())
+        .map(|entry| entry.source.clone());
+    let Some(original) = original else {
+        return Ok(None);
+    };
+    let ledger = crate::upgrade::floor::load()?;
+    if !ledger.history_replacement(&original, session)
+        || ledger.resume_source(&original) != Some(&original)
+    {
+        return Ok(None);
+    }
+    let saved = crate::upgrade::floor::snapshot(&original)?;
+    projection(host, &saved, session).map(|(_, _, store)| Some(store))
 }
 
 fn install(
@@ -74,49 +171,31 @@ fn install(
         .clone();
     {
         let id = saved.source.id;
-        if host
-            .lock()
-            .unwrap_or_else(|p| p.into_inner())
-            .chats
-            .contains_key(&id)
-        {
-            return Ok(());
-        }
         let mut session = saved.source.clone();
         session.proof = Some(proof.clone());
         session.reset_owned_codex_listener();
         session.native_continuity = chat::NativeContinuity::ReconnectOnly;
         session.terminal = None;
         session.owned_codex_listener = None;
-        let mut spec = ProcessSpec::from(&session.launch.recipe);
-        spec.transport = TransportSpec::History;
-        let mut events = vec![chat::Event::History {
-            items: saved
-                .snapshot
-                .items
-                .iter()
-                .map(|item| (**item).clone())
-                .collect(),
-            has_earlier: false,
-        }];
-        if let Some(id) = &session.launch.session_id {
-            events.push(chat::Event::Session {
-                id: id.clone(),
-                title: saved.snapshot.title.clone(),
-            });
+        let mut admission = None;
+        {
+            let mut state = host.lock().unwrap_or_else(|p| p.into_inner());
+            if state.chats.contains_key(&id) {
+                return Ok(());
+            }
+            if state.shutting_down
+                || state.chat_spawning.contains_key(&id)
+                || state.native_closing.contains_key(&id)
+                || state.native_actor_startups.contains_key(&id)
+                || state.chat_handoffs.contains_key(&id)
+            {
+                return Err("The conversation is changing; its saved history was kept".into());
+            }
+            capacity::Reservation::install(&mut admission, host, &mut state, &session)
+                .map_err(|error| error.message)?;
+            state.inventory_changed();
         }
-        events.push(chat::Event::ReadOnlyHistory {
-            reason: saved
-                .limitation
-                .clone()
-                .unwrap_or_else(|| crate::upgrade::floor::default_limitation(&saved.source).into()),
-        });
-        events.push(chat::Event::Exited { code: None });
-        let mut initial = Step {
-            events,
-            ..Step::default()
-        };
-        let store = chat::runtime::preflight(&spec, &mut initial)?;
+        let (spec, initial, store) = projection(host, saved, &session)?;
         let environment = spec.environment.clone();
         let weak = Arc::downgrade(host);
         let handle = Handle::start_owned(
@@ -126,27 +205,31 @@ fn install(
             store,
             session.clone(),
             environment,
+            None,
             move |update| changed(&weak, id, update),
         )?;
         let mut state = host.lock().unwrap_or_else(|p| p.into_inner());
-        state
-            .upgrade_chats
-            .entry(id)
-            .or_default()
-            .push(crate::upgrade::handoff::ChatSource {
-                source: saved.source.clone(),
-                launch: saved.source.launch.clone(),
-            });
-        if requested != &saved.source {
-            state
-                .upgrade_chats
-                .entry(id)
-                .or_default()
-                .push(crate::upgrade::handoff::ChatSource {
-                    source: requested.clone(),
-                    launch: requested.launch.clone(),
-                });
+        if state.shutting_down
+            || state.chats.contains_key(&id)
+            || !admission
+                .as_ref()
+                .is_some_and(|admission| admission.holds(&state, id))
+        {
+            drop(state);
+            handle.close()?;
+            return Err("The conversation changed while its saved history opened".into());
         }
+        let mut sources = vec![crate::upgrade::handoff::ChatSource {
+            source: saved.source.clone(),
+            launch: saved.source.launch.clone(),
+        }];
+        if requested != &saved.source {
+            sources.push(crate::upgrade::handoff::ChatSource {
+                source: requested.clone(),
+                launch: requested.launch.clone(),
+            });
+        }
+        state.upgrade_chats.insert(id, sources);
         state.chats.insert(
             id,
             Record {
@@ -174,16 +257,14 @@ fn install(
 pub(super) fn prepare_resume(
     host: &SharedHost,
     requested: &Session,
-) -> Result<Option<Session>, String> {
-    let ledger = crate::upgrade::floor::load()?;
-    let Some(source) = ledger.resume_source(requested) else {
+) -> Result<Option<Session>, ProtocolError> {
+    let ledger = crate::upgrade::floor::load().map_err(unavailable)?;
+    let Some(source) = resume_source(host, &ledger, requested).map_err(unavailable)? else {
         return Ok(None);
     };
-    let conversation = source
-        .launch
-        .session_id
-        .as_deref()
-        .ok_or("This pane has no recorded conversation; start a new conversation instead")?;
+    let conversation = source.launch.session_id.as_deref().ok_or_else(|| {
+        unavailable("This pane has no recorded conversation; start a new conversation instead")
+    })?;
     let proof = host
         .lock()
         .unwrap_or_else(|p| p.into_inner())
@@ -200,56 +281,76 @@ pub(super) fn prepare_resume(
                     && record.handle.session_id().as_deref() == Some(conversation)
             })
         {
-            return Err("This conversation still has a provider or a transition in progress; nothing was started".into());
+            return Err(unavailable(
+                "This conversation still has a provider or a transition in progress; nothing was started",
+            ));
         }
     }
-    if has_native_owner(source).map_err(|error| error.message)? {
-        return Err("This conversation is still running, not attached; stop its earlier provider before resuming".into());
+    if has_native_owner(source).map_err(|error| unavailable(error.message))? {
+        return Err(unavailable(
+            "This conversation is still running, not attached; stop its earlier provider before resuming",
+        ));
     }
     if let Some(listener) = &source.owned_codex_listener
-        && owned_listener::served(&listener.socket).map_err(|error| error.to_string())?
+        && owned_listener::served(&listener.socket)
+            .map_err(|error| unavailable(error.to_string()))?
     {
-        return Err("This conversation is still running, not attached; stop its earlier provider before resuming".into());
+        return Err(unavailable(
+            "This conversation is still running, not attached; stop its earlier provider before resuming",
+        ));
     }
     if source
         .proof
         .as_ref()
         .is_some_and(|old| old.boot_id == proof.boot_id)
     {
-        verify_resume_processes(host, source, &proof)?;
+        verify_resume_processes(host, source, &proof).map_err(unavailable)?;
         if matches!(
             source.native_continuity,
             chat::NativeContinuity::RetainedClaudeActor { .. }
         ) {
-            let retirement = retained_resume::inspect_resume_retirement(host, source)?;
-            if !retained_resume::prepare_resume_verified(host, source, retirement.verified())? {
-                return Err(
-                    "The earlier Claude provider's end could not be proved; nothing was started"
-                        .into(),
-                );
+            let retirement =
+                retained_resume::inspect_resume_retirement(host, source).map_err(unavailable)?;
+            if !retained_resume::prepare_resume_verified(host, source, retirement.verified())
+                .map_err(unavailable)?
+            {
+                return Err(unavailable(
+                    "The earlier Claude provider's end could not be proved; nothing was started",
+                ));
             }
         }
+    } else if source.launch.provider == Provider::Claude {
+        // The next ID has no ownership rows for the old account home.
+        retained_resume::ensure_prior_boot_account_for_start(host, source).map_err(setup_error)?;
     }
-    super::super::agent_execution::stopped(host, source)?;
+    super::super::agent_execution::stopped(host, source).map_err(unavailable)?;
     let mut successor = source.clone();
     successor.reset_owned_codex_listener();
     successor.id = TerminalId::new();
     successor.proof = None;
     successor.terminal = None;
+    // The client starts the successor in a later request, which refuses it
+    // if its pane has moved on (`pane_start::validate_known_allocation`).
     if let Ok(registry) = super::super::agent_execution::registry(host) {
-        registry.lock().unwrap_or_else(|p| p.into_inner()).succeed(
-            successor.id,
-            source.id,
-            source
-                .terminal
-                .as_ref()
-                .and_then(|terminal| terminal.recovery_origin),
-            |members| {
-                host.lock()
-                    .unwrap_or_else(|p| p.into_inner())
-                    .any_other_live(members, source.id)
-            },
-        )?;
+        drop(
+            registry
+                .lock()
+                .unwrap_or_else(|p| p.into_inner())
+                .succeed(
+                    successor.id,
+                    source.id,
+                    source
+                        .terminal
+                        .as_ref()
+                        .and_then(|terminal| terminal.recovery_origin),
+                    |members| {
+                        host.lock()
+                            .unwrap_or_else(|p| p.into_inner())
+                            .any_other_live(members, source.id)
+                    },
+                )
+                .map_err(unavailable)?,
+        );
     }
     Ok(Some(successor))
 }
@@ -443,6 +544,247 @@ mod tests {
 #[cfg(test)]
 mod flow_tests {
     use super::*;
+    use crate::model::{CardId, CardKind};
+    use crate::workspace_model::{
+        ModelEdit,
+        views::{Change, Pane, Scope},
+    };
+
+    fn provider_history_ignores_unreadable_floor(root: &Path, proof: HostSessionProof) {
+        let cwd = root.join("missing-project");
+        let config = root.join("claude-fixture");
+        let thread = uuid::Uuid::new_v4().to_string();
+        let project: String = cwd
+            .to_str()
+            .unwrap()
+            .chars()
+            .map(|c| if c.is_ascii_alphanumeric() { c } else { '-' })
+            .collect();
+        let project = config.join("projects").join(project);
+        std::fs::create_dir_all(&project).unwrap();
+        let item = serde_json::json!({
+            "type": "user", "uuid": "kept-message", "parentUuid": null, "sessionId": thread,
+            "message": { "role": "user", "content": "Ordinary provider history" }
+        });
+        std::fs::write(project.join(format!("{thread}.jsonl")), format!("{item}\n")).unwrap();
+        let source = Session {
+            id: TerminalId::new(),
+            launch: chat::Launch {
+                provider: Provider::Claude,
+                recipe: crate::model::LaunchRecipe {
+                    program: "/must-not-execute-provider-recipe".into(),
+                    arguments: vec![],
+                    working_directory: cwd,
+                    environment: BTreeMap::from([(
+                        "CLAUDE_CONFIG_DIR".into(),
+                        config.to_str().unwrap().into(),
+                    )]),
+                    unset_environment: Default::default(),
+                },
+                session_id: Some(thread),
+                draft_model: None,
+            },
+            proof: Some(proof.clone()),
+            terminal: None,
+            owned_codex_listener: None,
+            native_continuity: chat::NativeContinuity::ReconnectOnly,
+        };
+        let mut state = HostState::new(proof);
+        state.install_model(
+            crate::host::model::Registry::at(&root.join("provider-history.sqlite3")).unwrap(),
+        );
+        state.register_client(1);
+        let host = Arc::new(HostLock::new(state));
+        let id = source.id;
+        let response = crate::host::client::process_request(
+            &host,
+            1,
+            ClientRequest::ChatAttach { session: source },
+        )
+        .unwrap()
+        .0;
+        assert!(matches!(response, ServerResponse::ChatAttached { .. }));
+        let handle = host.lock().unwrap().chats[&id].handle.clone();
+        let snapshot =
+            crate::test_timing::wait_for("the provider history reader to settle", || {
+                handle.snapshot(None).filter(|snapshot| snapshot.exited)
+            });
+        assert!(snapshot.items.iter().any(|item| matches!(&item.content,
+            chat::ItemContent::Text { text, .. } if text == "Ordinary provider history"
+        )));
+        handle.close().unwrap();
+    }
+
+    fn verify_history_retirement(host: &SharedHost, original: &Session) {
+        use crate::host::client::process_request;
+        let id = original.id;
+        let request = |client, request| process_request(host, client, request).unwrap().0;
+        let resolve = |client| {
+            let ServerResponse::UpgradeChatResolved { session } = request(
+                client,
+                ClientRequest::ResolveUpgradeChat {
+                    source: original.clone(),
+                },
+            ) else {
+                panic!("resolve did not return the saved history");
+            };
+            session
+        };
+        let resolved = resolve(1);
+        let handle = host.lock().unwrap().chats[&id].handle.clone();
+        crate::test_timing::wait_for("the resolved history reader to settle", || {
+            handle.snapshot(None).filter(|snapshot| snapshot.exited)
+        });
+        let collect = || crate::host::chat::history_retirement::collect(host).unwrap();
+        collect();
+        assert!(
+            host.lock().unwrap().chats.contains_key(&id),
+            "A pending Resolve pins its reader"
+        );
+        upgrade_resolution::expire_for_test(host, 1);
+        collect();
+        {
+            let state = host.lock().unwrap();
+            assert!(state.clients.contains_key(&1));
+            assert!(
+                !state.chats.contains_key(&id),
+                "an abandoned Resolve expires"
+            );
+        }
+        assert!(handle.is_completed());
+
+        // A delayed Attach can reopen the durable source, even if the original
+        // reader has already been released.
+        request(
+            1,
+            ClientRequest::ChatAttach {
+                session: resolved.clone(),
+            },
+        );
+        let handle = host.lock().unwrap().chats[&id].handle.clone();
+        host.lock().unwrap().register_client(2);
+        request(
+            2,
+            ClientRequest::ChatAttach {
+                session: resolved.clone(),
+            },
+        );
+        request(1, ClientRequest::ChatDetach { chat_id: id });
+        collect();
+        assert!(
+            host.lock().unwrap().chats.contains_key(&id),
+            "a hidden subscriber still pins its reader"
+        );
+
+        let repository = original.launch.recipe.working_directory.clone();
+        let scope = Scope::Worktree {
+            repository: repository.clone(),
+            path: repository,
+        };
+        let pane = Pane {
+            id: CardId::new(),
+            title: "Paused history".into(),
+            user_title: None,
+            pending_terminal_start: false,
+            width_fraction: 1.0,
+            kind: CardKind::Chat(resolved.clone()),
+            scope: None,
+        };
+        let edit = |edit| request(1, ClientRequest::ApplyWorkspaceEdit { edit });
+        edit(ModelEdit::OpenProject {
+            repository: original.launch.recipe.working_directory.clone(),
+            name: "Project".into(),
+            kind: Default::default(),
+        });
+        let ServerResponse::WorkspaceEdit(seeded) = edit(ModelEdit::SeedView {
+            scope: scope.clone(),
+            panes: vec![pane.clone()],
+            closed: vec![],
+        }) else {
+            panic!("seed did not commit");
+        };
+        host.lock().unwrap().unregister_client(2);
+        collect();
+        assert!(
+            host.lock().unwrap().chats.contains_key(&id),
+            "the saved pane alone pins its reader"
+        );
+
+        crate::host::chat::history_retirement::start(host).unwrap();
+        edit(ModelEdit::ChangeView {
+            scope,
+            expected_revision: seeded.effects.views[0].after.unwrap(),
+            operation: uuid::Uuid::new_v4(),
+            change: Change::Remove { id: pane.id },
+        });
+        let wait_for_release = || {
+            crate::test_timing::wait_for("the unreferenced reader to retire", || {
+                (!host.lock().unwrap().chats.contains_key(&id)).then_some(())
+            });
+            assert!(crate::upgrade::floor::snapshot(original).is_ok());
+        };
+        wait_for_release();
+        assert!(handle.is_completed());
+        assert!(!host.lock().unwrap().upgrade_chats.contains_key(&id));
+
+        // A previously issued current descriptor can still reopen the exact
+        // paused page after automatic release.
+        request(1, ClientRequest::ChatAttach { session: resolved });
+        request(1, ClientRequest::ChatDetach { chat_id: id });
+        wait_for_release();
+
+        // Two source epochs can issue the same projection. Only the
+        // exact Resolve can establish which transcript the reader represents.
+        let other_proof = HostSessionProof {
+            host_incarnation: crate::model::HostIncarnation::new("competing-source"),
+            ..original.proof.clone().unwrap()
+        };
+        let mut competing = original.clone();
+        competing.proof = Some(other_proof.clone());
+        competing.reset_owned_codex_listener();
+        crate::upgrade::floor::Record::new(other_proof, vec![competing.clone()], vec![])
+            .save()
+            .unwrap();
+        let resolved = resolve(1);
+        let ledger = crate::upgrade::floor::load().unwrap();
+        assert!(ledger.history_replacement(&competing, &resolved));
+        assert_eq!(resume_source(host, &ledger, &resolved), Ok(Some(original)));
+        let handle = host.lock().unwrap().chats[&id].handle.clone();
+        crate::test_timing::wait_for("the resolved history reader to settle", || {
+            handle.snapshot(None).filter(|snapshot| snapshot.exited)
+        });
+        upgrade_resolution::expire_for_test(host, 1);
+        collect();
+        wait_for_release();
+
+        for request in [
+            ClientRequest::ChatAttach {
+                session: resolved.clone(),
+            },
+            ClientRequest::ChatPrepareResume {
+                source: resolved.clone(),
+            },
+            ClientRequest::ResolveUpgradeChat { source: resolved },
+        ] {
+            let failure = process_request(host, 1, request).unwrap_err();
+            assert!(
+                failure
+                    .message
+                    .contains("More than one stopped update source"),
+                "{failure:?}"
+            );
+            assert!(!host.lock().unwrap().chats.contains_key(&id));
+        }
+
+        // A watcher may resolve and then go away without ever attaching.
+        let release_initial =
+            chat::runtime::hold_history_reader(&original.launch.recipe.working_directory);
+        resolve(1);
+        host.lock().unwrap().unregister_client(1);
+        drop(release_initial);
+        wait_for_release();
+    }
+
     #[test]
     fn recorded_floor_resolves_stopped_and_explicit_resume_requires_a_new_quiet_allocation() {
         const ROOT: &str = "CAGENTS_FLOOR_HISTORY_FLOW_ROOT";
@@ -568,6 +910,7 @@ mod flow_tests {
             &published,
             &crate::upgrade::floor::display_snapshot()
         ));
+        provider_history_ignores_unreadable_floor(&root, new.clone());
         std::fs::remove_file(&invalid).unwrap();
         let path = std::fs::read_dir(invalid.parent().unwrap())
             .unwrap()
@@ -711,9 +1054,8 @@ mod flow_tests {
             assert!(successor.proof.is_none());
             assert!(chat::is_retained_resume_successor(&reader, &successor));
         }
-        // A process outside this host still names the old exact conversation.
-        // This is parsed by the production census against an owned proc fixture,
-        // avoiding unrelated protected processes on a shared build machine.
+        // Use the production census with a private process table so a real
+        // transcript reader outside the daemon is represented without starting it.
         let source = &record.chats[0];
         let pid = std::process::id() + 1;
         let process = processes.join(pid.to_string());
@@ -729,15 +1071,43 @@ mod flow_tests {
             format!("{pid} (old-provider) {}", fields.join(" ")),
         )
         .unwrap();
+        std::fs::write(process.join("environ"), b"PATH=/usr/bin\0").unwrap();
+        let conversation = source.launch.session_id.as_ref().unwrap();
+        for (executable, argv) in [
+            (
+                "/usr/bin/tail",
+                format!("tail\0-f\0/tmp/{conversation}.jsonl\0"),
+            ),
+            (
+                "/usr/bin/watch",
+                format!("watch\0--exec\0cat\0/tmp/{conversation}.jsonl\0"),
+            ),
+        ] {
+            std::os::unix::fs::symlink(executable, process.join("exe")).unwrap();
+            std::fs::write(process.join("cmdline"), argv).unwrap();
+            assert!(
+                matches!(
+                    super::super::process(
+                        &host,
+                        1,
+                        ClientRequest::ChatPrepareResume {
+                            source: source.clone()
+                        },
+                    ),
+                    Ok(ServerResponse::ChatResumePrepared { .. })
+                ),
+                "{executable} blocked a stopped conversation"
+            );
+            std::fs::remove_file(process.join("exe")).unwrap();
+        }
+
+        // The matching provider selector still fences the same resume.
         std::fs::write(
             process.join("cmdline"),
-            format!(
-                "claude\0--resume\0{}\0",
-                source.launch.session_id.as_ref().unwrap()
-            ),
+            format!("claude\0--resume\0{conversation}\0"),
         )
         .unwrap();
-        std::fs::write(process.join("environ"), b"PATH=/usr/bin\0").unwrap();
+        std::os::unix::fs::symlink("/usr/bin/claude", process.join("exe")).unwrap();
         let failure = super::super::process(
             &host,
             1,
@@ -771,6 +1141,7 @@ mod flow_tests {
             store,
             live.clone(),
             Default::default(),
+            None,
             |_| {},
         )
         .unwrap();
@@ -793,6 +1164,7 @@ mod flow_tests {
         assert!(
             prepare_resume(&host, source)
                 .unwrap_err()
+                .message
                 .contains("still has a provider")
         );
         live_handle.close().unwrap();
@@ -806,5 +1178,20 @@ mod flow_tests {
         for handle in handles {
             handle.close().unwrap();
         }
+        let mut state = HostState::new(proof("retirement", boot.as_str()));
+        state.install_model(
+            crate::host::model::Registry::at(&root.join("retirement.sqlite3")).unwrap(),
+        );
+        state.register_client(1);
+        let host = Arc::new(HostLock::new(state));
+        let unnamed_codex = record
+            .chats
+            .iter()
+            .find(|source| {
+                source.launch.provider == Provider::Codex && source.launch.session_id.is_none()
+            })
+            .unwrap();
+        verify_history_retirement(&host, unnamed_codex);
+        super::super::lost_agent_close_tests::stopped_update_resume_keeps_the_prior_boot_account();
     }
 }

@@ -31,7 +31,7 @@ pub(super) fn transcript<'a>(
         subagent,
         anchors,
         follow_end,
-        items,
+        Rc::new(Aliases::new(items)),
         None,
         Memory::default(),
         false,
@@ -91,13 +91,30 @@ impl Memory {
         anchor.contexts[index].used = anchor.clock;
         anchor.contexts[index].edge = Some(edge);
     }
-    pub(super) fn clear_latest(&self) {
+    /// Have the conversation's item at `index` start `at` below the
+    /// viewport's top once a window holding it is laid out. Moving to history
+    /// that is not loaded replaces every row, so no row survives to anchor the
+    /// reader: this is the place they asked for instead.
+    pub(super) fn land(&self, index: u64, at: f32) {
+        self.0.borrow_mut().landing = Some(Landing { index, at });
+    }
+    /// Forget where the reader asked to land: they are back in loaded rows.
+    pub(super) fn cancel_landing(&self) {
+        self.0.borrow_mut().landing = None;
+    }
+    /// The conversation index the reader is waiting to land on.
+    pub(super) fn landing(&self) -> Option<u64> {
+        self.0.borrow().landing.map(|landing| landing.index)
+    }
+    /// Let the main transcript's reader go from `edge`, if they are held
+    /// there.
+    pub(super) fn release(&self, edge: Edge) {
         if let Some(context) = self
             .0
             .borrow_mut()
             .contexts
             .iter_mut()
-            .find(|context| context.subagent.is_none() && context.edge == Some(Edge::Latest))
+            .find(|context| context.subagent.is_none() && context.edge == Some(edge))
         {
             context.edge = None;
         }
@@ -160,6 +177,48 @@ impl Memory {
     pub fn clear(&self) {
         *self.0.borrow_mut() = Anchor::default();
         *self.1.borrow_mut() = block::Positions::default();
+    }
+    pub(super) fn move_child(&self, from: &str, into: &str) {
+        let mut state = self.0.borrow_mut();
+        let active = state
+            .active
+            .and_then(|index| state.contexts.get(index))
+            .map(|context| context.subagent.clone());
+        state.contexts.retain_mut(|context| {
+            if context.subagent.as_deref() == Some(into) {
+                return false;
+            }
+            if context.subagent.as_deref() == Some(from) {
+                context.subagent = Some(into.to_owned());
+            }
+            true
+        });
+        // Layout must restore the renamed anchor before accepting geometry
+        // from the native scrollable under its new scope.
+        let moved = |id: Option<&str>| id == Some(from) || id == Some(into);
+        state.active = active.filter(|id| !moved(id.as_deref())).and_then(|id| {
+            state
+                .contexts
+                .iter()
+                .position(|context| context.subagent == id)
+        });
+        if state
+            .reported
+            .as_ref()
+            .is_some_and(|report| moved(report.subagent.as_deref()))
+        {
+            state.reported = None;
+        }
+        let mut positions = self.1.borrow_mut();
+        positions
+            .entries
+            .retain(|(id, _), _| id.as_deref() != Some(into));
+        let moved: Vec<_> = positions
+            .entries
+            .extract_if(|(id, _), _| id.as_deref() == Some(from))
+            .map(|((_, block), saved)| ((Some(into.to_owned()), block), saved))
+            .collect();
+        positions.entries.extend(moved);
     }
     pub fn retain_children(&self, children: &[chat::Subagent]) {
         let mut state = self.0.borrow_mut();
@@ -315,6 +374,7 @@ impl Memory {
     }
 }
 
+#[cfg(test)]
 pub(super) fn transcript_observed<'a>(
     content: impl Into<Element<'a, Message>>,
     target: Target,
@@ -327,7 +387,37 @@ pub(super) fn transcript_observed<'a>(
     restoration_pending: bool,
     preparing: HashSet<&'a str>,
     find_intent: Option<find_navigation::Intent>,
-    history: History,
+    history: History<'a>,
+) -> Element<'a, Message> {
+    transcript_observed_with_aliases(
+        content,
+        target,
+        subagent,
+        anchors,
+        follow_end,
+        Rc::new(Aliases::new(items)),
+        observations,
+        memory,
+        restoration_pending,
+        preparing,
+        find_intent,
+        history,
+    )
+}
+
+pub(super) fn transcript_observed_with_aliases<'a>(
+    content: impl Into<Element<'a, Message>>,
+    target: Target,
+    subagent: Option<&'a str>,
+    anchors: Vec<(usize, &'a str)>,
+    follow_end: bool,
+    items: Rc<Aliases>,
+    observations: Observations,
+    memory: Memory,
+    restoration_pending: bool,
+    preparing: HashSet<&'a str>,
+    find_intent: Option<find_navigation::Intent>,
+    history: History<'a>,
 ) -> Element<'a, Message> {
     transcript_impl(
         content.into(),
@@ -347,11 +437,17 @@ pub(super) fn transcript_observed<'a>(
 
 /// The history around the loaded window that the transcript stands in for.
 #[derive(Clone, Copy, Default)]
-pub(super) struct History {
+pub(super) struct History<'a> {
     /// Whether there is history before and after the loaded window.
     pub pages: Pages,
     /// The item a page slides the window around.
     pub pivot: Option<Pivot>,
+    /// The space standing for history before and after the window.
+    pub unloaded: view::Unloaded,
+    /// The loaded item the reader asked to land on, see [`Memory::land`].
+    pub landing: Option<&'a str>,
+    /// The provider extent when a page failure can be retried in its placeholder.
+    pub earlier_failure: Option<crate::chat::HistoryExtent>,
 }
 
 /// The item a page slides the window around, by its place among the
@@ -375,13 +471,13 @@ fn transcript_impl<'a>(
     subagent: Option<&'a str>,
     anchors: Vec<(usize, &'a str)>,
     follow_end: bool,
-    items: Vec<(Id, &'a str)>,
+    items: Rc<Aliases>,
     observations: Option<Observations>,
     memory: Memory,
     restoration_pending: bool,
     preparing: HashSet<&'a str>,
     find_intent: Option<find_navigation::Intent>,
-    history: History,
+    history: History<'a>,
 ) -> Element<'a, Message> {
     let captured = Rc::new(Cell::new(false));
     let content = widget::scrollable(Element::new(InputCapture {
@@ -428,7 +524,7 @@ pub(super) fn tool_output<'a>(content: impl Into<Element<'a, Message>>) -> Eleme
         subagent: None,
         anchors: Vec::new(),
         follow_end: true,
-        items: Vec::new(),
+        items: Rc::default(),
         observations: None,
         memory: Memory::default(),
         restoration_pending: false,
@@ -616,6 +712,10 @@ impl Operation<Option<LogicalLocation>> for LocateLogical {
             return;
         }
         if !self.scope.active {
+            return;
+        }
+        if let Some(policy) = state.downcast_mut::<virtualized::PlaceholderPolicy>() {
+            policy.wanted = Some(self.item.clone());
             return;
         }
         if let Some((bounds, stage)) =
@@ -870,6 +970,10 @@ pub(super) fn find_anchor(
         fn custom(&mut self, _: Option<&Id>, _: Rectangle, state: &mut dyn std::any::Any) {
             if let Some(marker) = state.downcast_ref::<FindCorrection>() {
                 self.scope.authorize(marker.target, self.target);
+            } else if self.scope.active
+                && let Some(policy) = state.downcast_mut::<virtualized::PlaceholderPolicy>()
+            {
+                policy.wanted = Some(self.anchor.clone());
             }
         }
         fn container(&mut self, id: Option<&Id>, bounds: Rectangle) {
@@ -926,39 +1030,41 @@ pub(super) fn find_anchor(
 /// process-local, so a fast hasher serves, as in [`crate::fingerprint`].
 type Names<'a> = HashSet<&'a str, foldhash::fast::RandomState>;
 
-/// The transcript's items by the ids that report their bounds. Every pass of
-/// a layout asks for every row's bounds, so this is built once per layout.
-struct Aliases<'a> {
-    items: &'a [(Id, &'a str)],
+/// The stable mapping from native widget IDs to transcript items. The
+/// native layout can measure a folded strip once for several source items.
+#[derive(Default)]
+pub(super) struct Aliases {
+    items: Vec<(Id, Arc<str>)>,
     /// The first entry of `items` each id names.
-    first: std::collections::HashMap<&'a Id, usize, foldhash::fast::RandomState>,
+    first: HashMap<Id, usize, foldhash::fast::RandomState>,
     /// The next entry with the same id, or `usize::MAX`.
     next: Vec<usize>,
     /// The first entry naming each entry's item: an item several ids name,
     /// such as a step in an exchange's strip, is one row of the anchor.
     slot: Vec<usize>,
 }
-impl<'a> Aliases<'a> {
-    fn new(items: &'a [(Id, &'a str)]) -> Self {
-        let mut first = std::collections::HashMap::with_capacity_and_hasher(
-            items.len(),
-            foldhash::fast::RandomState::default(),
-        );
+impl Aliases {
+    pub(super) fn new<'a>(items: impl IntoIterator<Item = (Id, &'a str)>) -> Self {
+        let mut names = HashMap::<&str, (usize, Arc<str>), foldhash::fast::RandomState>::default();
+        let mut slot = Vec::new();
+        let items: Vec<_> = items
+            .into_iter()
+            .enumerate()
+            .map(|(index, (id, item))| {
+                let (first, item) = names
+                    .entry(item)
+                    .or_insert_with(|| (index, Arc::from(item)));
+                slot.push(*first);
+                (id, item.clone())
+            })
+            .collect();
+        let mut first = HashMap::with_capacity_and_hasher(items.len(), Default::default());
         let mut next = vec![usize::MAX; items.len()];
         for (index, (id, _)) in items.iter().enumerate().rev() {
-            if let Some(later) = first.insert(id, index) {
+            if let Some(later) = first.insert(id.clone(), index) {
                 next[index] = later;
             }
         }
-        let mut slots = std::collections::HashMap::with_capacity_and_hasher(
-            items.len(),
-            foldhash::fast::RandomState::default(),
-        );
-        let slot = items
-            .iter()
-            .enumerate()
-            .map(|(index, (_, item))| *slots.entry(*item).or_insert(index))
-            .collect();
         Self {
             items,
             first,
@@ -969,8 +1075,8 @@ impl<'a> Aliases<'a> {
 }
 
 /// Row bounds for anchoring, and which of them only a placeholder reported.
-struct ItemBounds<'b, 'a> {
-    aliases: &'b Aliases<'a>,
+struct ItemBounds<'a> {
+    aliases: &'a Aliases,
     /// Each item's bounds by its slot in [`Aliases`], and whether only a
     /// placeholder reported them: an unmounted row's estimate, or the whole
     /// virtual row for each item it aliases.
@@ -982,14 +1088,15 @@ struct ItemBounds<'b, 'a> {
     /// [`virtualized::PlaceholderPolicy`] and its traversal of mounted rows.
     in_placeholders: bool,
 }
-impl Operation for ItemBounds<'_, '_> {
+impl Operation for ItemBounds<'_> {
     fn traverse(&mut self, visit: &mut dyn FnMut(&mut dyn Operation)) {
         self.in_placeholders = false;
         visit(self);
         self.in_placeholders = false;
     }
     fn custom(&mut self, _: Option<&Id>, bounds: Rectangle, state: &mut dyn std::any::Any) {
-        if state.is::<virtualized::PlaceholderPolicy>() {
+        if let Some(policy) = state.downcast_mut::<virtualized::PlaceholderPolicy>() {
+            policy.visit = true;
             self.in_placeholders = true;
             return;
         }
@@ -1024,13 +1131,13 @@ struct Anchored<'a> {
     subagent: Option<&'a str>,
     anchors: Vec<(usize, &'a str)>,
     follow_end: bool,
-    items: Vec<(Id, &'a str)>,
+    items: Rc<Aliases>,
     observations: Option<Observations>,
     memory: Memory,
     restoration_pending: bool,
     preparing: HashSet<&'a str>,
     find_intent: Option<find_navigation::Intent>,
-    history: History,
+    history: History<'a>,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq)]
@@ -1063,6 +1170,8 @@ struct Position {
     /// layout, while it was measured where the reader left it. Once the
     /// viewport moves there, the row is mounted and the place can be exact.
     estimated: bool,
+    /// The place is the one the reader asked to land on.
+    landed: bool,
 }
 
 impl Position {
@@ -1070,6 +1179,7 @@ impl Position {
         Self {
             top,
             estimated: false,
+            landed: false,
         }
     }
 }
@@ -1093,11 +1203,17 @@ struct Context {
     follow_end: bool,
     edge: Option<Edge>,
     preserve: Option<PreserveRefresh>,
+    /// Space stood for unloaded history around the window where the reader
+    /// was placed, so their distance from the top is a place in the whole
+    /// conversation.
+    spaced: bool,
 }
 impl Context {
     /// The saved rows that intersected the saved viewport.
     fn shown_rows(&self) -> impl Iterator<Item = &Row> {
-        let window = self.geometry.zip(self.top);
+        // A row outside the painted viewport cannot anchor what the reader
+        // sees, even when it overlaps the logical viewport.
+        let window = self.geometry.zip(self.top.map(f32::round));
         self.rows.iter().filter(move |row| {
             window.is_some_and(|(geometry, top)| {
                 row.bounds.y + row.bounds.height > top
@@ -1114,6 +1230,7 @@ impl Context {
         rows: &[(&str, Rectangle)],
         placeholders: &Names<'_>,
         follow_end: bool,
+        landing: Option<(&str, f32)>,
     ) -> Position {
         let Some((previous, top)) = self.geometry.zip(self.top) else {
             return Position::exact(if self.subagent.is_some() {
@@ -1164,12 +1281,7 @@ impl Context {
             rows.iter().copied().collect();
         // Preserve the first visible surviving exchange, not the transcript's
         // total height: a page may arrive while the live answer also grows.
-        let visible = || {
-            self.rows.iter().filter(|row| {
-                row.bounds.y + row.bounds.height > top
-                    && row.bounds.y < top + previous.viewport.height
-            })
-        };
+        let visible = || self.shown_rows();
         // A row measured where the reader left it, but only a placeholder
         // now, gives an estimated place.
         fn surviving<'r>(
@@ -1202,23 +1314,49 @@ impl Context {
                     .find(|(.., estimated)| !estimated)
             })
             .or_else(|| visible().filter(chunk).filter_map(surviving).next())
-            .or_else(|| visible().filter_map(surviving).next())
-            .or_else(|| {
-                // Front eviction can remove every visible exchange. Keep the
-                // nearest surviving boundary instead of jumping to live output.
-                // Its row was not in view, so mounting it would not refine
-                // the reader's place.
-                self.rows
-                    .iter()
-                    .filter_map(surviving)
-                    .min_by(|(a, ..), (b, ..)| {
-                        (a.bounds.y - top)
-                            .abs()
-                            .total_cmp(&(b.bounds.y - top).abs())
-                    })
-                    .map(|(row, bounds, _)| (row, bounds, false))
-            });
-        let fallback = if self.preserve.is_some_and(|preserve| preserve.arrived) {
+            .or_else(|| visible().filter_map(surviving).next());
+        // No row the reader sees survives when they moved into history that
+        // was not loaded. The item they asked for places them, where the
+        // window that arrived holds it.
+        if overlap.is_none()
+            && let Some((id, at)) = landing
+            && let Some(bounds) = next_rows.get(id)
+        {
+            return Position {
+                top: (bounds.y - at).clamp(0.0, next.travel()),
+                estimated: placeholders.contains(id),
+                landed: true,
+            };
+        }
+        // A reader who saw only the space standing for unloaded history is
+        // kept at their distance from the conversation's start, so that the
+        // space stays still while history loads around them. What the space
+        // was estimated wrong by moves the rows below them instead.
+        let in_space = self.spaced && visible().next().is_none();
+        let overlap = overlap.or_else(|| {
+            if in_space {
+                return None;
+            }
+            // Front eviction can remove every visible exchange. Keep the
+            // nearest surviving boundary instead of jumping to live output.
+            // Its row was not in view, so mounting it would not refine
+            // the reader's place.
+            let painted_top = top.round();
+            self.rows
+                .iter()
+                .filter_map(surviving)
+                .min_by(|(a, ..), (b, ..)| {
+                    (a.bounds.y - painted_top)
+                        .abs()
+                        .total_cmp(&(b.bounds.y - painted_top).abs())
+                })
+                .map(|(row, bounds, _)| (row, bounds, false))
+        });
+        // With history space around the window, a distance from the top is
+        // still about the same place in the conversation when no row the
+        // reader saw survives, as when a track click moved them into history
+        // that has now loaded. Without it, the end is the only place known.
+        let fallback = if self.spaced || self.preserve.is_some_and(|preserve| preserve.arrived) {
             top.clamp(0.0, next.travel())
         } else {
             next.travel()
@@ -1235,6 +1373,7 @@ impl Context {
             Position {
                 top: (new.y + within).clamp(0.0, next.travel()),
                 estimated,
+                landed: false,
             }
         })
     }
@@ -1290,6 +1429,14 @@ struct Anchor {
     /// The primary button is held down over the transcript, as while its
     /// scrollbar thumb is dragged.
     held: bool,
+    landing: Option<Landing>,
+}
+
+/// Where the reader asked to be in history that was not loaded yet.
+#[derive(Clone, Copy, Debug)]
+struct Landing {
+    index: u64,
+    at: f32,
 }
 
 impl Anchor {
@@ -1306,7 +1453,7 @@ impl Anchor {
     fn kept(
         &self,
         subagent: Option<&str>,
-        items: &[(Id, &str)],
+        items: &[(Id, impl AsRef<str>)],
         pivot: Pivot,
     ) -> Option<view::Kept> {
         if self.held {
@@ -1320,7 +1467,7 @@ impl Anchor {
             .iter()
             .take(pivot.items)
             .enumerate()
-            .map(|(index, (_, id))| (*id, index))
+            .map(|(index, (_, id))| (id.as_ref(), index))
             .collect();
         let mut older_end = None::<f32>;
         let mut newer_start = None::<f32>;
@@ -1344,7 +1491,8 @@ impl Anchor {
     /// A wheel heading for an edge asks for its page once: further notches
     /// toward the same edge, before the page moves the window, would only
     /// cost the model an update each. A reader who turns back, or a window
-    /// around another item, asks again.
+    /// around another item, asks again. In unloaded history every notch is
+    /// reported, since each moves where the window has to go.
     fn ahead_once(
         &mut self,
         direction: Option<view::Page>,
@@ -1352,7 +1500,7 @@ impl Anchor {
         scroll: Scroll,
         pivot: Option<&str>,
     ) -> Option<view::Page> {
-        if !wheel || scroll.at_top() || scroll.at_bottom() {
+        if !wheel || scroll.at_top() || scroll.at_bottom() || scroll.unseen().is_some() {
             return direction;
         }
         let Some(page) = direction else {
@@ -1441,6 +1589,7 @@ impl Anchor {
             current_top,
             follow_end,
             true,
+            History::default(),
         ) {
             Placement::Settled(bottom) => bottom,
             Placement::Estimated(_) => unreachable!("a settling pass decides"),
@@ -1460,6 +1609,7 @@ impl Anchor {
         current_top: Option<f32>,
         follow_end: bool,
         settle: bool,
+        history: History<'_>,
     ) -> Placement {
         if let Some(index) = self.active
             && let Some(top) = current_top
@@ -1470,6 +1620,7 @@ impl Anchor {
         let index = self.context_index(subagent);
         self.clock += 1;
         let seed = self.seed.take();
+        let landing = self.landing;
         let context = &mut self.contexts[index];
         if context.geometry.is_none()
             && let Some(seed) = seed
@@ -1491,11 +1642,19 @@ impl Anchor {
         let freeze_reading = old_bottom.is_some_and(|bottom| bottom > 0.5)
             && context.geometry.is_some_and(|previous| previous != next);
         let edge = context.edge;
+        let landing = history
+            .landing
+            .zip(landing)
+            .map(|(id, landing)| (id, landing.at));
         let position = match edge {
             Some(Edge::Start) => Position::exact(0.0),
             Some(Edge::End | Edge::Latest) => Position::exact(next.travel()),
-            None => context.position(next, rows, placeholders, follow_end),
+            None => context.position(next, rows, placeholders, follow_end, landing),
         };
+        // Once the window holds the item, the reader is placed: by it, or
+        // by rows they still see.
+        let landing_used = position.landed
+            || landing.is_some_and(|(id, _)| rows.iter().any(|(row, _)| *row == id));
         if position.estimated && !settle {
             // Remembering this pass would replace the measured place with the
             // estimate, and the next pass would faithfully keep the estimate.
@@ -1506,10 +1665,15 @@ impl Anchor {
             return Placement::Estimated(next.travel() - position.top);
         }
         let top = position.top;
+        // The place is now one in this layout, and the space in it.
+        context.spaced = history.unloaded != view::Unloaded::default();
         // Either explicit edge remains deliberate while a nonempty prepared
         // source fits, including a child that would otherwise start on growth.
-        // A genuine empty reset consumes it.
-        if next.travel() > 0.0 || rows.is_empty() {
+        // A genuine empty reset consumes it. The start is not here yet while
+        // space stands for history before the window: the reader waits at
+        // its top as each page arrives, until moving lets them go.
+        let start_pending = edge == Some(Edge::Start) && history.unloaded.before > 0.0;
+        if (next.travel() > 0.0 || rows.is_empty()) && !start_pending {
             context.edge = None;
         }
         context.follow_end = follow_end && (rows.is_empty() || edge != Some(Edge::Start));
@@ -1529,11 +1693,18 @@ impl Anchor {
         if switched {
             self.pending_input = None;
         }
+        if landing_used {
+            self.landing = None;
+        }
+        // The next layout reads the native offset back. Leaving a fractional
+        // correction unapplied loses it, so repeated changes can drift by
+        // whole pixels even when the total height stays unchanged.
         Placement::Settled(
-            (edge.is_some()
+            (position.landed
+                || edge.is_some()
                 || switched
                 || freeze_reading
-                || old_bottom.is_none_or(|old| (old - bottom).abs() > 0.5))
+                || old_bottom != Some(bottom))
             .then_some(bottom),
         )
     }
@@ -1558,12 +1729,19 @@ fn navigation_input(
             } else {
                 // A wheel within reach of a loaded edge is a reader heading
                 // there: the page they are heading for is fetched ahead of
-                // them. Elsewhere a notch is only reading, and asks nothing
-                // of the model.
+                // them, and past it the window moves to them. Elsewhere a
+                // notch is only reading, and asks nothing of the model,
+                // except the one that leaves the newest end: the window
+                // there follows a turn's new items, and a reader who has
+                // left it would see what they read pushed out of it.
+                let unseen = scroll.unseen().is_some();
                 before.and_then(|old| {
-                    if pages.earlier && top < old && scroll.prefetch_earlier() {
+                    let leaves_end = scroll.at(old).at_bottom() && !scroll.at_bottom();
+                    if top < old
+                        && (unseen || leaves_end || (pages.earlier && scroll.prefetch_earlier()))
+                    {
                         Some(view::Page::Earlier)
-                    } else if pages.later && top > old && scroll.prefetch_later() {
+                    } else if top > old && (unseen || (pages.later && scroll.prefetch_later())) {
                         Some(view::Page::Newer)
                     } else {
                         None
@@ -1712,6 +1890,33 @@ impl Operation for ReadTop {
     }
 }
 
+/// The logical viewport top for anchoring. Both transcript and tool readers
+/// anchor their native scrollables at the bottom. The painted top is rounded
+/// for drawing and hit testing, but anchoring must keep fractional movement.
+#[derive(Default)]
+struct ReadAnchorTop(Option<f32>);
+
+impl Operation for ReadAnchorTop {
+    fn traverse(&mut self, _: &mut dyn FnMut(&mut dyn Operation)) {}
+
+    fn scrollable(
+        &mut self,
+        _: Option<&Id>,
+        bounds: Rectangle,
+        content_bounds: Rectangle,
+        translation: Vector,
+        state: &mut dyn operation::Scrollable,
+    ) {
+        self.0 = Some(
+            state
+                .absolute_offset(bounds, content_bounds)
+                .map_or(translation.y, |offset| {
+                    ((content_bounds.height - bounds.height).max(0.0) - offset.y).max(0.0)
+                }),
+        );
+    }
+}
+
 struct SetBottom(f32);
 
 impl Operation for SetBottom {
@@ -1733,18 +1938,54 @@ impl Operation for SetBottom {
 }
 
 impl Anchored<'_> {
+    fn report_scroll(
+        &self,
+        shell: &mut Shell<'_, Message>,
+        scroll: Scroll,
+        direction: Option<view::Page>,
+    ) {
+        let subagent = self.subagent.map(str::to_owned);
+        let retry_changed = self.observations.as_ref().is_some_and(|observations| {
+            let previous = observations.borrow_mut().insert(subagent.clone(), scroll);
+            self.history.earlier_failure.is_some_and(|history| {
+                previous
+                    .and_then(|scroll| scroll.unfetched_target(history))
+                    .is_some()
+                    != scroll.unfetched_target(history).is_some()
+            })
+        });
+        // Geometry is shared without a model update except when a reading
+        // gesture needs history or crosses the recovery control's boundary.
+        if let Some(target) = self.target {
+            if self.observations.is_none() || direction.is_some() {
+                shell.publish(action(Action::Scrolled(
+                    target, subagent, scroll, direction,
+                )));
+            } else if retry_changed {
+                shell.publish(action(Action::HistoryRetryViewportChanged(target)));
+            }
+        }
+    }
+
     /// The item a page slides this transcript's window around.
     fn pivot_id(&self) -> Option<&str> {
         let pivot = self.history.pivot?;
         self.items
+            .items
             .get(..pivot.items)?
             .get(pivot.index)
-            .map(|(_, id)| *id)
+            .map(|(_, id)| id.as_ref())
     }
 
     /// What of the window a page keeps, see [`Anchor::kept`].
-    fn kept(&self, anchor: &Anchor) -> Option<view::Kept> {
-        anchor.kept(self.subagent, &self.items, self.history.pivot?)
+    fn with_page_geometry(&self, scroll: Scroll, anchor: &Anchor) -> Scroll {
+        let scroll = scroll.with_unloaded(self.history.unloaded);
+        let kept = self
+            .history
+            .pivot
+            .filter(|_| scroll.within_prefetch_reach())
+            .and_then(|pivot| anchor.kept(self.subagent, &self.items.items, pivot));
+        scroll.with_kept(kept)
     }
 }
 
@@ -1838,7 +2079,7 @@ impl Widget<Message, cosmic::Theme, cosmic::Renderer> for Anchored<'_> {
             });
         }
         let child = &mut tree.children[0];
-        let mut top = ReadTop::default();
+        let mut top = ReadAnchorTop::default();
         let read_part = layout_part("anchored read");
         if let Some(previous) = anchor.geometry().filter(|_| !restore) {
             self.content.as_widget_mut().operate(
@@ -1852,7 +2093,7 @@ impl Widget<Message, cosmic::Theme, cosmic::Renderer> for Anchored<'_> {
         let content_part = layout_part("anchored content");
         let mut node = self.content.as_widget_mut().layout(child, renderer, limits);
         drop(content_part);
-        let aliases = Aliases::new(&self.items);
+        let aliases = &self.items;
         const PASSES: usize = 4;
         let mut settle = false;
         for pass in 0..PASSES {
@@ -1882,7 +2123,7 @@ impl Widget<Message, cosmic::Theme, cosmic::Renderer> for Anchored<'_> {
                 })
                 .collect();
             let mut measured = ItemBounds {
-                aliases: &aliases,
+                aliases,
                 found: vec![None; aliases.items.len()],
                 wanted,
                 virtual_rows: vec![],
@@ -1897,7 +2138,7 @@ impl Widget<Message, cosmic::Theme, cosmic::Renderer> for Anchored<'_> {
             let mut placeholders = Names::default();
             for (slot, found) in measured.found.iter().enumerate() {
                 if let Some((bounds, placeholder)) = found {
-                    let item = aliases.items[slot].1;
+                    let item = aliases.items[slot].1.as_ref();
                     rows.push((item, *bounds));
                     if *placeholder {
                         placeholders.insert(item);
@@ -1932,14 +2173,15 @@ impl Widget<Message, cosmic::Theme, cosmic::Renderer> for Anchored<'_> {
                 })
                 .map(|context| {
                     context
-                        .position(next, &rows, &placeholders, self.follow_end)
+                        .position(next, &rows, &placeholders, self.follow_end, None)
                         .top
                 })
                 .filter(|top| {
+                    let top = top.round();
                     rows.iter().any(|(id, bounds)| {
                         self.preparing.contains(id)
-                            && bounds.y + bounds.height > *top
-                            && bounds.y < *top + next.viewport.height
+                            && bounds.y + bounds.height > top
+                            && bounds.y < top + next.viewport.height
                     })
                 });
             if let Some(top) = pending_window_top {
@@ -1980,6 +2222,7 @@ impl Widget<Message, cosmic::Theme, cosmic::Renderer> for Anchored<'_> {
                 top.0,
                 self.follow_end,
                 settle || pass + 1 == PASSES,
+                self.history,
             );
             let estimated = matches!(placement, Placement::Estimated(_));
             let offset = match placement {
@@ -2116,7 +2359,8 @@ impl Widget<Message, cosmic::Theme, cosmic::Renderer> for Anchored<'_> {
                 anchor.pending_input = navigation_input(
                     before.0,
                     top,
-                    Scroll::new(top, geometry.content.height, geometry.viewport.height),
+                    Scroll::new(top, geometry.content.height, geometry.viewport.height)
+                        .with_unloaded(self.history.unloaded),
                     None,
                     false,
                     self.history.pages,
@@ -2302,12 +2546,14 @@ impl Widget<Message, cosmic::Theme, cosmic::Renderer> for Anchored<'_> {
                     let top = (saved_top + top - before.0.unwrap_or(top))
                         .clamp(0.0, saved_geometry.travel());
                     context.top = Some(top);
-                    let scroll = Scroll::new(
-                        top,
-                        saved_geometry.content.height,
-                        saved_geometry.viewport.height,
-                    )
-                    .with_kept(self.kept(&anchor));
+                    let scroll = self.with_page_geometry(
+                        Scroll::new(
+                            top,
+                            saved_geometry.content.height,
+                            saved_geometry.viewport.height,
+                        ),
+                        &anchor,
+                    );
                     let wheel = match event {
                         Event::Mouse(mouse::Event::WheelScrolled { delta }) => Some(match *delta {
                             mouse::ScrollDelta::Lines { x, y } => {
@@ -2338,22 +2584,7 @@ impl Widget<Message, cosmic::Theme, cosmic::Renderer> for Anchored<'_> {
                         top,
                         geometry: saved_geometry,
                     });
-                    if let Some(observations) = &self.observations {
-                        observations
-                            .borrow_mut()
-                            .insert(self.subagent.map(str::to_owned), scroll);
-                    }
-                    if let Some(target) = self
-                        .target
-                        .filter(|_| self.observations.is_none() || direction.is_some())
-                    {
-                        shell.publish(action(Action::Scrolled(
-                            target,
-                            self.subagent.map(str::to_owned),
-                            scroll,
-                            direction,
-                        )));
-                    }
+                    self.report_scroll(shell, scroll, direction);
                 }
                 // Preserve row-relative restoration across the remaining cold
                 // measurements, including a fitting placeholder's zero delta.
@@ -2368,13 +2599,19 @@ impl Widget<Message, cosmic::Theme, cosmic::Renderer> for Anchored<'_> {
                     .captured
                     .as_ref()
                     .is_some_and(|captured| captured.get());
-            if (moved || wheel_intent)
-                && let Some(context) = anchor
+            if moved || wheel_intent {
+                // The reader moved on from where they asked to land; a
+                // window still on its way is placed by what they see now.
+                if self.subagent.is_none() {
+                    anchor.landing = None;
+                }
+                if let Some(context) = anchor
                     .contexts
                     .iter_mut()
                     .find(|context| context.subagent.as_deref() == self.subagent)
-            {
-                context.edge = None;
+                {
+                    context.edge = None;
+                }
             }
             if state.restore && self.restoration_pending && !moved {
                 return;
@@ -2400,8 +2637,6 @@ impl Widget<Message, cosmic::Theme, cosmic::Renderer> for Anchored<'_> {
                     || previous.top != top
                     || previous.geometry != geometry
             });
-            let scroll = Scroll::new(top, geometry.content.height, geometry.viewport.height)
-                .with_kept(self.kept(&anchor));
             // Only navigation toward an edge can request its page. Content
             // scrollables own their gestures, including retries at their ends.
             let wheel = match event {
@@ -2425,6 +2660,15 @@ impl Widget<Message, cosmic::Theme, cosmic::Renderer> for Anchored<'_> {
                 .captured
                 .as_ref()
                 .is_some_and(|captured| captured.get());
+            // Hover and other input without scroll intent or a geometry
+            // change neither request a page nor report a new observation.
+            if !changed && !moved && wheel.is_none() && anchor.pending_input.is_none() {
+                return;
+            }
+            let scroll = self.with_page_geometry(
+                Scroll::new(top, geometry.content.height, geometry.viewport.height),
+                &anchor,
+            );
             let direction = navigation_input(
                 before.0,
                 top,
@@ -2443,25 +2687,7 @@ impl Widget<Message, cosmic::Theme, cosmic::Renderer> for Anchored<'_> {
                     top,
                     geometry,
                 });
-                if let Some(observations) = &self.observations {
-                    observations
-                        .borrow_mut()
-                        .insert(self.subagent.map(str::to_owned), scroll);
-                }
-                // Native geometry is shared directly with the Runtime. Only
-                // navigation needs a model message; a streamed height change
-                // must not cause another complete update/view/layout cycle.
-                if let Some(target) = self
-                    .target
-                    .filter(|_| self.observations.is_none() || direction.is_some())
-                {
-                    shell.publish(action(Action::Scrolled(
-                        target,
-                        self.subagent.map(str::to_owned),
-                        scroll,
-                        direction,
-                    )));
-                }
+                self.report_scroll(shell, scroll, direction);
             }
         }
     }

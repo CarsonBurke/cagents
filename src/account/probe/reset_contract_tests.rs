@@ -24,6 +24,13 @@ async fn reads_consumes_refreshes_and_reuses_keys_against_fake_providers() {
         let physical = fixture.path().canonicalize().unwrap();
         std::fs::set_permissions(&physical, std::fs::Permissions::from_mode(0o700)).unwrap();
         let root = physical.as_path();
+        std::fs::write(root.join(".cagents-fixture-root"), "").unwrap();
+        std::fs::create_dir(root.join("scripts")).unwrap();
+        std::fs::write(
+            root.join("scripts/fixture_home.py"),
+            include_str!("../../../scripts/fixture_home.py"),
+        )
+        .unwrap();
         let helper =
             Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/usage-reset-fixture.py");
         let seed = StdCommand::new("/usr/bin/python3")
@@ -42,7 +49,10 @@ async fn reads_consumes_refreshes_and_reuses_keys_against_fake_providers() {
         let claude = bin.join("claude");
         std::fs::write(&claude, r#"#!/usr/bin/python3
 import json,os,pathlib,sys
-home=pathlib.Path(os.environ['CLAUDE_CONFIG_DIR'])
+sys.dont_write_bytecode=True
+sys.path.insert(0,str(pathlib.Path(__file__).resolve().parents[1]/'scripts'))
+from fixture_home import require_fixture_home
+home=require_fixture_home('CLAUDE_CONFIG_DIR')
 if '--version' in sys.argv:
  print('2.1.296 (fixture)');sys.exit()
 if sys.argv[1:3]==['auth','status']:
@@ -93,13 +103,17 @@ for line in sys.stdin:
             tokio::time::sleep(Duration::from_millis(10)).await;
         }
         assert!(marker.is_file(), "fake Claude HTTP server did not start");
+        // The private Claude home is an explicit system selection even
+        // when the test runs inside a hosted conversation.
+        let claude_home = root.join("home/.claude");
         let output = StdCommand::new(std::env::current_exe().unwrap())
             .args(["--exact","account::probe::reset_contract_tests::reads_consumes_refreshes_and_reuses_keys_against_fake_providers","--nocapture"])
             .env(CHILD, root).env("HOME",root.join("home"))
             .env("XDG_DATA_HOME",root.join("data")).env("XDG_CONFIG_HOME",root.join("config"))
             .env("XDG_CACHE_HOME",root.join("cache")).env("XDG_STATE_HOME",root.join("state"))
             .env("SHELL","/bin/sh").env("PATH",format!("{}:/usr/bin:/bin",bin.display()))
-            .env("CLAUDE_CONFIG_DIR",root.join("home/.claude")).env("CODEX_HOME",root.join("home/.codex"))
+            .env("CLAUDE_CONFIG_DIR", &claude_home).env("CODEX_HOME",root.join("home/.codex"))
+            .env(super::super::SYSTEM_HOME_MARKER, format!("CLAUDE_CONFIG_DIR={}", claude_home.display()))
             .env("CAGENTS_USAGE_RESETS_FIXTURE_ROOT",root)
             .output().unwrap();
         assert!(
@@ -337,8 +351,23 @@ for line in sys.stdin:
     .await;
     assert_eq!(
         replay.status,
-        ConsumeStatus::NoCredit,
-        "the replay reports an already-used claim, not a new reset"
+        ConsumeStatus::Reset,
+        "the replay confirms the original reset was applied"
+    );
+    assert_eq!(
+        replay.message.as_deref(),
+        Some("The original reset was already applied. Usage refreshed.")
+    );
+    assert_eq!(
+        replay
+            .snapshot
+            .unwrap()
+            .windows
+            .iter()
+            .find(|window| window.key == "weekly_scoped:Fable")
+            .unwrap()
+            .used,
+        0.0
     );
     assert_eq!(
         state(&root, "claude")["consume_count"],
@@ -439,8 +468,8 @@ for line in sys.stdin:
         .await
         .unwrap();
     assert_eq!(
-        reset_consume::claude_status(&spent),
-        ConsumeStatus::NoCredit
+        reset_consume::claude_result(&spent, false),
+        (ConsumeStatus::NoCredit, None)
     );
     std::fs::write(
         root.join("home/.claude/fixture-auth-email"),
@@ -473,6 +502,7 @@ for line in sys.stdin:
         expires_at: None,
         usable: true,
         unused_limit_hold: None,
+        claude_usage: None,
     });
     previous.resets.push(super::super::UsageReset {
         id: "held-for-unused-limits".into(),

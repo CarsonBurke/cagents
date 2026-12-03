@@ -9,8 +9,16 @@ set -euo pipefail
 self=$(readlink -f "$0")
 tool_root=${self%/scripts/*}
 source "$tool_root/scripts/git-ancestry.sh"
+. "$tool_root/tests/fixtures/lib/fixture-home.sh"
 session_name=evidence
 native_lock=${CAGENTS_EVIDENCE_NATIVE_LOCK:-/var/tmp/cagents-fw16-native.lock}
+# How long clearing the last session's files, or the harness's stop, may take
+# before it is killed; a stuck mount shows itself this way.
+clear_seconds=${CAGENTS_EVIDENCE_CLEAR_SECONDS:-30}
+case $clear_seconds in
+    [1-9] | [1-9][0-9] | [1-9][0-9][0-9]) ;;
+    *) printf 'native-evidence: CAGENTS_EVIDENCE_CLEAR_SECONDS must be 1 to 999\n' >&2; exit 2 ;;
+esac
 # A session holds one of the host's few native slots while it runs, so it is
 # short by default and can never run long enough to keep the others waiting.
 default_limit=900
@@ -40,7 +48,7 @@ Usage: scripts/native-evidence --task DIR COMMAND
 Sides are "before" and "after". Each has its own checkout and target directory;
 both use the same fixture data and selected providers.
 
-  build SIDE CHECKOUT [--integrated | --executables DIR]
+  build SIDE CHECKOUT [--integrated | --cef | --executables DIR]
                   Build the runner's three browserless executables in one of
                   the build host's shared slots, and keep them in the side's
                   target. A clean checkout of a main commit that
@@ -49,13 +57,15 @@ both use the same fixture data and selected providers.
                   built elsewhere from exactly this checkout, into the target.
                   --integrated builds the UI with the embedded browser instead,
                   always in a slot, and the side's sessions run the runner
-                  without --browserless. scripts/prune-build-dirs reclaims a task's targets
-                  once no build or session has used them for 12 hours, or 1
-                  hour while the disk is low.
+                  without --browserless. --cef also builds the CEF browser
+                  host, and the side's sessions run the runner with --cef.
+                  scripts/prune-build-dirs reclaims a task's targets once no
+                  build or session has used them for 12 hours, or 1 hour
+                  while the disk is low.
   start SIDE [--width PX] [--height PX] [--keep-state] [--wait-lock SECONDS] [--limit SECONDS]
         [--startup-timeout SECONDS]
         [--portal gtk|kde|gnome|cosmic] [--codex tool-rows|child-errors|terminal-escape|usage-resets]
-        [--acp] [--instance NAME] [--ui-trace] [--workspace-trace] [--daemon-trace FILTER]
+        [--acp] [--omp] [--instance NAME] [--ui-trace] [--workspace-trace] [--daemon-trace FILTER]
         [--ui-scoped-fixture]
         [--projection-oracle] [--wayland-debug] [--restore-existing-only]
         [--launch-handshake]
@@ -75,6 +85,9 @@ both use the same fixture data and selected providers.
                   and muse-upstream, with a muse wrapper that runs it as the
                   reader's does; tests/fixtures/fixture-acp.sh says how to sign
                   either out. Without it, neither is installed.
+                  --omp installs the offline Oh My Pi peer as the fixture's omp:
+                  one conversation whose two subagents failed with oversized
+                  diagnostics. Without it, omp is not installed.
                   --ui-trace has the UI log a summary of its UI-thread work
                   every 5 seconds: updates by message, view, subscription,
                   layout, draw, events, overlays and the rest of the widget
@@ -88,8 +101,9 @@ both use the same fixture data and selected providers.
                   options persist through relaunch, until the session stops.
                   --daemon-trace FILTER writes the daemon's tracing to
                   logs/daemon-SIDE.log, at FILTER, a RUST_LOG directive such
-                  as cagents::chat::runtime=debug,warn. The app takes the same
-                  filter. It persists like the traces.
+                  as cagents_chat_host::chat::runtime=debug,warn. The app takes the same
+                  filter. The filter is combined with --workspace-trace when
+                  both are supplied. It persists like the traces.
                   --projection-oracle has every update that projects less than
                   the whole workspace check that against the full projection,
                   logging what it left stale (cagents::projection_oracle) to
@@ -113,13 +127,31 @@ both use the same fixture data and selected providers.
   drive ARGS...   Run niri-harness against the session (observe, click, key...).
   nested CMD...   Run a command in the nested compositor's environment, on the
                   app's bus, so with --portal, gsettings set changes what the
-                  session's portal reports to the app.
-  shot NAME [--lossless]
+                  session's portal reports to the app. To shoot a state held
+                  by a key, such as Alt held across a Tab, run the hold in the
+                  background: `nested wtype -M alt -k Tab -s 9000 -m alt &`.
+                  A shot takes several seconds, so hold well past the shots
+                  meant to land within it.
+  notification wait [--timeout SECONDS]
+                  Wait for the next desktop notification no earlier wait
+                  printed, up to SECONDS (default 30, at most 600), and print
+                  its title, body, sender and buttons. A recorder owns the
+                  notification server name on the session's bus; start with
+                  --portal gtk so the daemon's notices reach it through the
+                  portal. Exits 1 when none arrives in time.
+  notification list
+                  Print every notification and withdrawal the session's
+                  recorder received, as JSON lines; after stop, the last
+                  session's.
+  shot NAME [--lossless] [--notification]
                   Capture shots/SIDE-NAME.webp and record its source revision.
                   The capture also goes to raw/; a shot edited since the last
                   capture is kept, the new one waits in raw/, and shot exits 4.
                   --lossless keeps every pixel, for comparing edges, borders
                   and fades pixel by pixel; the default is smaller and lossy.
+                  --notification draws the notification the last wait printed,
+                  or the newest, over the app's top right corner as a desktop
+                  would, from exactly the title and body it was sent with.
   open-window SLOT
                   Open a saved secondary window in this session through the
                   matched development runner. Waits for a new mapped window,
@@ -200,10 +232,15 @@ select_task() {
     compositor_home=$task/compositor
     # Sessions replace their fixture and runtime directories, so never adopt a
     # directory that holds anything else.
-    if [ ! -e "$task/.native-evidence" ]; then
+    [ ! -L "$task/.native-evidence" ] || die "native-evidence task marker must be a regular file" 2
+    if [ ! -f "$task/.native-evidence" ]; then
         [ -z "$(ls -A -- "$task")" ] || die "not a native-evidence task directory, and not empty: $task" 2
         touch -- "$task/.native-evidence"
     fi
+    mark_fixture_root "$task"
+    require_task_path 'session logs' "$logs"
+    require_task_path 'session state' "$state"
+    require_task_path 'session shots' "$shots"
     mkdir -p -- "$logs" "$state" "$shots"
     instance_name=$(cat "$state/instance" 2>/dev/null) || instance_name=
 }
@@ -260,16 +297,20 @@ zig_executable() (
 )
 
 # What `build` compiles, and all a session's cargo accepts, for the lane in $1:
-# browserless, or integrated for the UI with the embedded browser, in the
+# browserless, integrated for the UI with the embedded browser, or cef for
+# that UI with the CEF browser host beside it, in the
 # checkout in $2, by default the current directory. Keep these in step with
 # scripts/run-development's builds, which cannot be asked to only build: the
 # before side may predate any option. A real-runner test fails if they drift.
-# A checkout from before the UI or the daemon became its own package builds it
-# from the root package.
+# Older checkouts build the CLI, daemon or UI from the root package.
 build_arguments() {
     local lane=${1:-browserless} checkout=${2:-.} ui
     local common='--locked --profile dev-runtime --no-default-features --features'
-    printf '%s\n' "$common development --bin cagents"
+    if [ -e "$checkout/crates/cagents-cli/Cargo.toml" ]; then
+        printf '%s\n' '--locked --profile dev-runtime --no-default-features -p cagents-cli --features development --bin cagents'
+    else
+        printf '%s\n' "$common development --bin cagents"
+    fi
     if [ -e "$checkout/crates/cagents-host/Cargo.toml" ]; then
         printf '%s\n' '--locked --profile dev-runtime --no-default-features -p cagents-host --features development --bin cagentsd'
     else
@@ -277,8 +318,8 @@ build_arguments() {
     fi
     if [ -e "$checkout/crates/cagents-ui/Cargo.toml" ]; then
         ui='--locked --profile dev-runtime -p cagents-ui --features development'
-        [ "$lane" != integrated ] || ui+=',integrated-browser'
-    elif [ "$lane" = integrated ]; then
+        [ "$lane" = browserless ] || ui+=',integrated-browser'
+    elif [ "$lane" != browserless ]; then
         ui='--locked --profile dev-runtime --features development,integrated-browser'
     else
         ui="$common development,ui"
@@ -287,6 +328,9 @@ build_arguments() {
     # Dictation's helper, beside the UI that starts it, once the UI does.
     if grep -qs '^cagents-dictate *=' "$checkout/crates/cagents-ui/Cargo.toml"; then
         printf '%s\n' '--locked --profile dev-runtime -p cagents-dictate --features engine --bin cagents-dictate'
+    fi
+    if [ "$lane" = cef ]; then
+        printf '%s\n' '--locked --profile dev-runtime --no-default-features -p cagents-browser --features engine --bin cagents-browser'
     fi
 }
 
@@ -372,6 +416,7 @@ cmd_build() {
     while [ "$#" -gt 0 ]; do
         case $1 in
             --integrated) lane=integrated; shift ;;
+            --cef) lane=cef; shift ;;
             --executables)
                 executables=${2:?--executables needs a directory}
                 shift 2
@@ -391,6 +436,8 @@ cmd_build() {
     refuse_running_side "$side"
     checkout=$(cd -- "$checkout" && pwd -P)
     git -C "$checkout" rev-parse --git-dir >/dev/null
+    [ "$lane" != cef ] || [ -e "$checkout/crates/cagents-browser/Cargo.toml" ] ||
+        die 'this checkout has no CEF browser host to build with --cef' 2
     local target zig cargo_path
     target=$(target_of "$side")
     zig=$(zig_executable "$checkout")
@@ -526,7 +573,7 @@ load_side() {
         read -r lane || :
     } <"$record"
     lane=${lane#lane }
-    [ "$lane" = integrated ] || lane=browserless
+    case $lane in integrated | cef) ;; *) lane=browserless ;; esac
     target=$(target_of "$side")
 }
 
@@ -536,6 +583,13 @@ live_session() {
     local arguments
     arguments=$(tr '\0' '\n' 2>/dev/null <"/proc/$pid/cmdline") || return 1
     grep -qxF -- "$task" <<<"$arguments" && grep -qxF -- __session <<<"$arguments"
+}
+
+lock_fixture_lifecycle() {
+    # Serialize publication, teardown and replacement of this fixture.
+    # The detached supervisor starts without this lock, so stop can cancel it.
+    exec 5>"$state/fixture-lifecycle.lock"
+    flock 5
 }
 
 current_side() {
@@ -553,11 +607,32 @@ current_side() {
 # remote, which the offline forge needs, is never fetched from or pushed to.
 session_variables=
 session_path=
+require_task_path() {
+    require_fixture_home "$1" "$2"
+    case "$fixture_home_resolved/" in
+        "$task/"*) ;;
+        *) die "fixture path must stay under its task: $2" ;;
+    esac
+}
+
+require_fixture_environment() {
+    require_task_path HOME "$fixture/home"
+    require_task_path CLAUDE_CONFIG_DIR "$fixture/home/.claude"
+    require_task_path CODEX_HOME "$fixture/home/.codex"
+    require_task_path XDG_DATA_HOME "$fixture/data"
+    require_task_path XDG_CONFIG_HOME "$fixture/config"
+    require_task_path XDG_CACHE_HOME "$fixture/cache"
+    require_task_path XDG_STATE_HOME "$fixture/state"
+    require_task_path XDG_RUNTIME_DIR "$runtime"
+}
+
 fixture_env() {
     local name passed=()
+    require_fixture_environment
     # WGPU_BACKEND picks the app's graphics backend, such as `gl` for the
     # OpenGL fallback a machine without a working Vulkan driver renders with.
-    for name in LANG LC_ALL LC_CTYPE TERM WGPU_BACKEND $session_variables; do
+    # CEF_PATH is where the CEF browser host's runtime was prepared.
+    for name in LANG LC_ALL LC_CTYPE TERM WGPU_BACKEND CEF_PATH $session_variables; do
         if [ "${!name+x}" ]; then
             passed+=("$name=${!name}")
         fi
@@ -567,8 +642,14 @@ fixture_env() {
     if [ -f "$fixture/dictation-input.wav" ]; then
         passed+=("CAGENTS_DICTATION_INPUT=wav:$fixture/dictation-input.wav")
     fi
+    # The device's load the status bar shows, fixed in place of this
+    # machine's, such as `cpu=18,memory=42,disk=57` (src/device_stats.rs).
+    if [ -f "$fixture/device-stats" ]; then
+        passed+=("CAGENTS_DEVELOPMENT_DEVICE_STATS=$(<"$fixture/device-stats")")
+    fi
     env -i "${passed[@]}" \
         HOME="$fixture/home" XDG_RUNTIME_DIR="$runtime" \
+        CLAUDE_CONFIG_DIR="$fixture/home/.claude" CODEX_HOME="$fixture/home/.codex" \
         XDG_DATA_HOME="$fixture/data" XDG_CONFIG_HOME="$fixture/config" \
         XDG_CACHE_HOME="$fixture/cache" XDG_STATE_HOME="$fixture/state" \
         CARGO_HOME="${CARGO_HOME:-$real_home/.cargo}" RUSTUP_HOME="${RUSTUP_HOME:-$real_home/.rustup}" \
@@ -586,6 +667,8 @@ seeded_home_identity() {
 
 # Keep the stopped fixture as the seed every later start restores.
 save_seed() {
+    require_task_path HOME "$fixture"
+    require_fixture_environment
     rm -rf -- "$seed" "$seed_home"
     cp -a --reflink=auto -- "$fixture" "$seed"
     seeded_home_identity >"$seed_home"
@@ -597,6 +680,9 @@ restore_seed_in_place() {
 
 prepare_fixture() {
     local keep_state=$1
+    require_task_path HOME "$fixture"
+    require_task_path 'fixture seed' "$seed"
+    require_fixture_environment
     if [ "$keep_state" = false ]; then
         if [ -d "$seed" ] && [ -d "$fixture" ]; then
             # Restore the seed into the fixture rather than replacing it: a
@@ -622,7 +708,18 @@ prepare_fixture() {
     fi
     # home/.config holds the forge's switch and avatars its seeds; a steps file
     # writes into both without creating them.
+    require_fixture_environment
+    local path
+    for path in bin bin/lib bin/curl bin/muse bin/ssh devices home/.config home/.gemini avatars project \
+                libexec libexec/claude-terminal libexec/omp scripts acp/agy acp/muse; do
+        require_task_path 'fixture state' "$fixture/$path"
+    done
+    require_task_path 'fixture sign-in record' "$fixture/config/muse/auth.json"
+    require_task_path 'fixture device home' "$fixture/devices/fixture-device/home"
     mkdir -p "$fixture"/{bin,home/.claude,home/.config,avatars,data,config,cache,state,project}
+    mkdir -p "$fixture/bin/lib" "$fixture/scripts"
+    install -m 644 "$tool_root/tests/fixtures/lib/fixture-home.sh" "$fixture/bin/lib/fixture-home.sh"
+    install -m 644 "$tool_root/scripts/fixture_home.py" "$fixture/scripts/fixture_home.py"
     # The Codex peers refuse a root others can read; so would a seed's mode.
     chmod 700 -- "$fixture"
     # Both sides get this tool's synthetic provider: the data must not differ
@@ -631,6 +728,8 @@ prepare_fixture() {
     # Its interactive terminal form, which it runs under node in a terminal pane.
     install -D -m 755 "$tool_root/tests/fixtures/claude-terminal.js" \
         "$fixture/libexec/claude-terminal/claude"
+    install -m 644 "$tool_root/tests/fixtures/lib/fixture-home.js" \
+        "$fixture/libexec/claude-terminal/fixture-home.js"
     # Refuses everything until home/.config/fixture-forge exists; see docs/fixtures.md.
     install -m 755 "$tool_root/tests/fixtures/fixture-gh.sh" "$fixture/bin/gh"
     # Avatars come only from the seeds the forge copies into the app's cache.
@@ -638,8 +737,13 @@ prepare_fixture() {
     chmod 755 "$fixture/bin/curl"
     # Links the app opens are recorded in state/opened-urls, not shown in a browser.
     install -m 755 "$tool_root/tests/fixtures/fixture-xdg-open.sh" "$fixture/bin/xdg-open"
+    # SSH reaches only the devices under devices/, each a second daemon on
+    # this computer: save a device whose host is `fixture-device`.
+    install -m 755 "$tool_root/tests/fixtures/fixture-ssh.sh" "$fixture/bin/ssh"
+    mkdir -p "$fixture/devices/fixture-device/home"
     install_codex
     install_acp
+    install_omp
     if [ ! -e "$fixture/project/.git" ]; then
         (
             export GIT_CONFIG_GLOBAL=/dev/null GIT_CONFIG_NOSYSTEM=1
@@ -763,6 +867,10 @@ install_codex() {
     install -m 644 -t "$peers" -- "$tool_root"/tests/fixtures/{terminal-escape-codex,codex-tool-rows,codex-child-errors,codex-usage-resets,usage-reset-fixture}.py
     printf '%s\n' "$peer" >"$peers/peer"
     install -m 755 "$tool_root/tests/fixtures/fixture-codex.sh" "$fixture/bin/codex"
+    # Its interactive terminal form, which it runs under node in a terminal pane.
+    rm -rf -- "$fixture/libexec/codex-terminal"
+    install -D -m 755 "$tool_root/tests/fixtures/codex-terminal.js" "$fixture/libexec/codex-terminal/codex"
+    install -m 644 "$tool_root/tests/fixtures/lib/fixture-home.js" "$fixture/libexec/codex-terminal/fixture-home.js"
 }
 
 # An agy or muse on PATH makes the app list Antigravity or Muse as
@@ -788,28 +896,129 @@ install_acp() {
     fi
 }
 
-# The fixture's runtime directory and HOME are the proof of ownership: nothing else
-# on the host carries either. Providers rebuild their environment, so check both.
-session_processes() {
-    grep -lFxz -e "XDG_RUNTIME_DIR=$runtime" -e "HOME=$fixture/home" /proc/[0-9]*/environ 2>/dev/null |
-        sed -E 's#^/proc/([0-9]+)/environ$#\1#' | grep -vxF -e "$$" -e "$BASHPID" || true
+# An omp on PATH makes the app list Oh My Pi as installed, so the offline
+# peer is installed only when --omp asks.
+install_omp() {
+    rm -rf -- "$fixture/libexec/omp"
+    rm -f -- "$fixture/bin/omp"
+    [ "$(cat -- "$state/omp" 2>/dev/null)" = 1 ] || return 0
+    mkdir -p -- "$fixture/libexec/omp"
+    install -m 644 -t "$fixture/libexec/omp" -- "$tool_root/tests/fixtures/omp-child-errors.py"
+    install -m 755 "$tool_root/tests/fixtures/fixture-omp.sh" "$fixture/bin/omp"
 }
 
-settle_session_processes() {
-    local remaining attempt
-    remaining=$(session_processes)
-    [ -n "$remaining" ] || return 0
-    printf 'ending leftover fixture processes: %s\n' "$(tr '\n' ' ' <<<"$remaining")"
-    # shellcheck disable=SC2086
-    kill -TERM $remaining 2>/dev/null || true
-    for attempt in 1 2 3 4 5 6 7 8 9 10; do
-        remaining=$(session_processes)
-        [ -n "$remaining" ] || return 0
-        sleep 0.5
-    done
-    remaining=$(session_processes)
-    # shellcheck disable=SC2086
-    [ -z "$remaining" ] || kill -KILL $remaining 2>/dev/null || true
+# Retained actors may already have moved into their own session and scope.
+# Use the fixture paths their environments carry as proof of ownership.
+session_processes() {
+    /usr/bin/python3 -I - "$1" "$task" "$$" "$BASHPID" <<'PYTHON'
+import os
+from pathlib import Path
+import select
+import signal
+import sys
+import time
+
+
+def private_path(value, root):
+    if value == root:
+        return True
+    return value.startswith(root + b"/") and b".." not in value.split(b"/")
+
+
+def fixture_processes(task, excluded, owned=None):
+    task = os.fsencode(task)
+    fixture = task + b"/fixture"
+    home = fixture + b"/home"
+    paths = {
+        b"XDG_RUNTIME_DIR": task + b"/rt",
+        b"HOME": home,
+        b"CLAUDE_CONFIG_DIR": home,
+        b"CODEX_HOME": home,
+        b"XDG_DATA_HOME": fixture + b"/data",
+        b"XDG_STATE_HOME": fixture + b"/state",
+    }
+    device = b"CAGENTS_FIXTURE_DEVICE_OF=" + fixture
+    found = []
+    for entry in Path("/proc").iterdir():
+        if not entry.name.isdecimal() or (pid := int(entry.name)) in excluded:
+            continue
+        if owned is not None and pid in owned:
+            continue
+        fd = None
+        try:
+            # Pin before reading environ. If the PID is reused during the scan,
+            # the descriptor can only signal the original process.
+            if owned is not None:
+                fd = os.pidfd_open(pid)
+            try:
+                environment = (entry / "environ").read_bytes().split(b"\0")
+            except PermissionError:
+                continue
+            for variable in environment:
+                key, _, value = variable.partition(b"=")
+                root = paths.get(key)
+                if variable == device or (root is not None and private_path(value, root)):
+                    if fd is not None:
+                        owned[pid], fd = fd, None
+                    found.append(pid)
+                    break
+        except (FileNotFoundError, ProcessLookupError):
+            pass
+        finally:
+            if fd is not None:
+                os.close(fd)
+    return sorted(found)
+
+
+def settle(task, excluded):
+    owned = {}
+    poller = select.poll()
+    try:
+        for signum in (signal.SIGTERM, signal.SIGKILL):
+            deadline = time.monotonic() + 5
+            pending = sorted(owned)
+            while True:
+                # A process can clear its environment or begin to exit after
+                # the first signal. Keep its identity until the kernel reports
+                # exit, and rescan for any children it launched meanwhile.
+                found = fixture_processes(task, excluded, owned)
+                if found:
+                    print("ending leftover fixture processes:", *found, flush=True)
+                for pid in found:
+                    poller.register(owned[pid], select.POLLIN)
+                for pid in [*pending, *found]:
+                    try:
+                        signal.pidfd_send_signal(owned[pid], signum)
+                    except ProcessLookupError:
+                        pass
+                pending = []
+                if not owned:
+                    return
+                remaining_ms = max(0, int((deadline - time.monotonic()) * 1000))
+                exited = {fd for fd, _ in poller.poll(min(200, remaining_ms))}
+                for pid, fd in tuple(owned.items()):
+                    if fd in exited:
+                        poller.unregister(fd)
+                        os.close(owned.pop(pid))
+                if owned and remaining_ms == 0:
+                    break
+        raise RuntimeError(f"fixture processes survived cleanup: {', '.join(map(str, sorted(owned)))}")
+    finally:
+        for fd in owned.values():
+            os.close(fd)
+
+
+action, task, *shells = sys.argv[1:]
+excluded = {os.getpid(), *map(int, shells)}
+try:
+    if action == "list":
+        for pid in fixture_processes(task, excluded):
+            print(pid)
+    else:
+        settle(task, excluded)
+except (OSError, RuntimeError) as error:
+    sys.exit(f"native-evidence: {error}")
+PYTHON
 }
 
 stop_fixture_daemon() {
@@ -822,20 +1031,27 @@ end_compositor() {
     local attempt
     [ -n "${compositor:-}" ] || return 0
     kill -TERM "$compositor" 2>/dev/null || true
-    for attempt in 1 2 3 4 5 6 7 8 9 10; do
+    # Up to 10 seconds, noticed within a tenth of one.
+    for attempt in $(seq 100); do
         kill -0 "$compositor" 2>/dev/null || break
-        sleep 1
+        sleep 0.1
     done
     kill -KILL "$compositor" 2>/dev/null || true
     wait "$compositor" 2>/dev/null || true
 }
 
-end_session() {
+finish_session() {
+    local status=$1
+    trap ':' TERM INT HUP
     {
         end_compositor
         stop_fixture_daemon
-        settle_session_processes
+        if ! session_processes settle; then
+            status=1
+        fi
     } 9>&-
+    mark_used
+    exit "$status"
 }
 
 # A mise shim looks for its target on PATH. Under a private XDG_DATA_HOME it no
@@ -956,11 +1172,16 @@ run_session() {
     compositor=
     lock_waiter=
     # A waiter left in the queue would take the lock for a moment later on.
-    trap '[ -z "$lock_waiter" ] || kill -KILL "$lock_waiter" 2>/dev/null; end_session; mark_used; exit 143' TERM INT HUP
+    trap '[ -z "$lock_waiter" ] || kill -KILL "$lock_waiter" 2>/dev/null; exit 143' TERM INT HUP
     wait_for_native_lock "$wait_lock" "$starter" || return 1
+    trap 'exit 143' TERM INT HUP
     # The limit runs from taking the slot, so preparing the session counts.
     local deadline=$((SECONDS + limit)) stop_deadline=
-    settle_session_processes 9>&-
+    if ! session_processes settle 9>&-; then
+        printf 'could not settle the previous fixture processes; see %s\n' "$logs/session-$side.log" >"$state/failed"
+        return 1
+    fi
+    trap 'finish_session "$?"' EXIT
     # A document portal can leave a FUSE mount in the runtime directory.
     if [ -d "$runtime" ]; then
         {
@@ -972,11 +1193,11 @@ run_session() {
         } 9>&-
     fi
     local clear_status=0
-    timeout -k 5 30 rm -rf -- "$runtime" "$harness_root" "$compositor_home" "$logs/ui-$side.log" "$logs/daemon-$side.log" \
-        2>"$logs/clear-$side.log" 9>&- || clear_status=$?
+    timeout -k 5 "$clear_seconds" rm -rf -- "$runtime" "$harness_root" "$compositor_home" "$logs/ui-$side.log" "$logs/daemon-$side.log" \
+        "$logs/notifications-$side.jsonl" "$logs/notifications-$side.log" 2>"$logs/clear-$side.log" 9>&- || clear_status=$?
     if [ "$clear_status" -eq 124 ] || [ "$clear_status" -eq 137 ]; then
-        printf 'could not clear the last session: it was still going after 30 seconds, so a mount in %s may be stuck\n' \
-            "$runtime" >"$state/failed"
+        printf 'could not clear the last session: it was still going after %s seconds, so a mount in %s may be stuck\n' \
+            "$clear_seconds" "$runtime" >"$state/failed"
         return 1
     elif [ "$clear_status" -ne 0 ]; then
         printf 'could not clear the last session; see %s\n' "$logs/clear-$side.log" >"$state/failed"
@@ -1038,15 +1259,11 @@ RULES
         elif [ "$SECONDS" -ge "$stop_deadline" ]; then
             break
         fi
-        sleep 1
+        sleep 0.1
     done
-    trap - TERM INT HUP
     report_over_limit "$side"
     [ -e "$state/ready" ] || [ -e "$state/failed" ] ||
         printf 'the compositor exited before the session was ready; see %s\n' "$logs/kwin-$side.log" >"$state/failed"
-    end_session
-    # Unused from now on, as far as the pruner can tell.
-    mark_used
 }
 
 run_inner() {
@@ -1075,8 +1292,8 @@ run_inner() {
         } >"$state/env"
         touch "$state/ready"
     fi
-    while [ ! -e "$state/stop" ] && kill -0 "$PPID" 2>/dev/null; do sleep 0.5; done
-    timeout -k 5 30 niri-harness stop "$session_name" >>"$logs/harness-$side.log" 2>&1 || true
+    while [ ! -e "$state/stop" ] && kill -0 "$PPID" 2>/dev/null; do sleep 0.1; done
+    timeout -k 5 "$clear_seconds" niri-harness stop "$session_name" >>"$logs/harness-$side.log" 2>&1 || true
 }
 
 # The session's cargo, until the harness reports it ready, shortly after its window
@@ -1141,8 +1358,30 @@ CARGO
     chmod +x "$state/session-bin/cargo"
 }
 
+# Both sides and all relaunches use the same key. Publish the completed
+# file atomically in case two windows start together.
+account_alias_key() {
+    local file=$task/.account-alias-key temporary key
+    if [ ! -e "$file" ]; then
+        temporary=$(mktemp -- "$task/.account-alias-key.XXXXXXXX") || return 1
+        if ! od -An -v -tx1 -N32 /dev/urandom | tr -d ' \n' >"$temporary"; then
+            rm -f -- "$temporary"
+            return 1
+        fi
+        ln -T -- "$temporary" "$file" 2>/dev/null || [ -f "$file" ] || {
+            rm -f -- "$temporary"
+            return 1
+        }
+        rm -f -- "$temporary"
+    fi
+    [ ! -L "$file" ] && [ -f "$file" ] || return 1
+    key=$(cat -- "$file") || return 1
+    [[ $key =~ ^[0-9a-f]{64}$ ]] || return 1
+    printf '%s' "$key"
+}
+
 run_app() {
-    local side=$1 slot=${2:-} restore_existing_only=${3:-} ui_log
+    local side=$1 slot=${2:-} restore_existing_only=${3:-} ui_log alias_key
     ui_log=$logs/ui-$side${slot:+-$slot}.log
     load_side "$side" "$state/source"
     # A session holds the native lock while others queue, so it must not wait on
@@ -1150,6 +1389,10 @@ run_app() {
     if ! source_is_current; then
         printf '%s changed while waiting for the native lock; run: build %s %s\n' \
             "$checkout" "$side" "$checkout" >"$state/failed"
+        exit 1
+    fi
+    if ! alias_key=$(account_alias_key); then
+        printf '%s\n' 'could not read or create the account alias key for this task' >"$state/failed"
         exit 1
     fi
     cd -- "$checkout"
@@ -1165,7 +1408,10 @@ run_app() {
     # sync the file system for each one while the disk is low. Builds run
     # inside the session once it is ready are not disk-guarded either.
     local status=0 stage_environment=() runner_instance=() runner_lifecycle=() window_arguments=() runner_lane=(--browserless)
-    [ "$lane" != integrated ] || runner_lane=()
+    case $lane in
+        integrated) runner_lane=() ;;
+        cef) runner_lane=(--cef) ;;
+    esac
     [ -z "$instance_name" ] || runner_instance=(--instance "$instance_name" --in-session)
     [ -z "$slot" ] || window_arguments=(--window "$slot")
     # From relaunch: open the window as the update's recovery window does.
@@ -1212,16 +1458,18 @@ run_app() {
         fi
         [ -z "$scoped_ui" ] || stage_environment+=(CAGENTS_AGENT_AUTHORITY=native-evidence-invalid-session)
     fi
-    [ "$(cat "$state/workspace-trace" 2>/dev/null)" != 1 ] || stage_environment+=(
-        RUST_LOG=cagents=debug,cagentsd=debug,cagents::workspace_pipeline=debug,cagents::workspace_projection=trace,warn
-    )
-    local daemon_trace runner_daemon_log=()
+    local trace_filter= daemon_trace runner_daemon_log=()
+    if [ "$(cat "$state/workspace-trace" 2>/dev/null)" = 1 ]; then
+        trace_filter=cagents=debug,cagentsd=debug,cagents::workspace_pipeline=debug,cagents::workspace_projection=trace,warn
+    fi
     daemon_trace=$(cat "$state/daemon-trace" 2>/dev/null) || daemon_trace=
     if [ -n "$daemon_trace" ]; then
-        stage_environment+=("RUST_LOG=$daemon_trace")
+        trace_filter="${trace_filter:+$trace_filter,}$daemon_trace"
         runner_daemon_log=(--daemon-log "$logs/daemon-$side.log")
     fi
-    fixture_env env "${stage_environment[@]}" CAGENTS_BUILD_LOCK="$state/session-build.lock" CAGENTS_BUILD_SLOTS=1 CAGENTS_BUILD_SEED=0 \
+    [ -z "$trace_filter" ] || stage_environment+=("RUST_LOG=$trace_filter")
+    fixture_env env "CAGENTS_EVIDENCE_ACCOUNT_KEY=$alias_key" "${stage_environment[@]}" \
+        CAGENTS_BUILD_LOCK="$state/session-build.lock" CAGENTS_BUILD_SLOTS=1 CAGENTS_BUILD_SEED=0 \
         CAGENTS_BUILD_REMOTE=local CAGENTS_BUILD_SCOPE=0 CAGENTS_BUILD_FREE_FLOOR_GIB=0 \
         scripts/run-development "${runner_lane[@]}" "${runner_instance[@]}" "${runner_lifecycle[@]}" \
             "${runner_daemon_log[@]}" --debug --log-file "$ui_log" "${window_arguments[@]}" || status=$?
@@ -1229,6 +1477,28 @@ run_app() {
     if [ ! -e "$state/ready" ] && [ ! -e "$state/failed" ]; then
         printf 'the runner exited with status %s before the app window appeared; see %s and %s\n' \
             "$status" "$harness_root/session.log" "$logs/ui-$side.log" >"$state/failed"
+    fi
+    return "$status"
+}
+
+# The harness keeps the session's private bus for as long as its program, this,
+# runs. The daemon, the portal and the notification recorder are on that bus,
+# and a relaunched app joins it again, so the first window closing must not end
+# it: this says the app exited and stays until the session stops.
+run_first_app() {
+    local side=$1 status supervisor
+    record_notifications "$side"
+    # run_app relies on errexit, which || would suspend for all of it.
+    set +e
+    (
+        set -e
+        run_app "$side" "" "$(cat -- "$state/start-restore-existing-only" 2>/dev/null)"
+    )
+    status=$?
+    set -e
+    printf '%s\n' "$status" >"$state/app-exited"
+    if [ -e "$state/ready" ] && [ ! -e "$state/failed" ] && supervisor=$(cat "$state/pid" 2>/dev/null); then
+        while [ ! -e "$state/stop" ] && [ -d "/proc/$supervisor" ]; do sleep 0.5; done
     fi
     return "$status"
 }
@@ -1272,25 +1542,31 @@ cmd_open_window() {
     [ "$#" -eq 1 ] && [[ $slot =~ ^[A-Za-z0-9_-]{1,40}$ ]] && [ "$slot" != primary ] && [ "$slot" != update ] && [[ $slot != device-* ]] ||
         die 'open-window needs a secondary slot: 1-40 letters, digits, underscores or hyphens; primary, update and device-* are reserved' 2
     side=$(current_side)
+    # Keep one command responsible for each slot's receipt even after it
+    # releases the launch lock to let another window start.
+    exec 8>"$state/open-window-$slot.lock"
+    flock -n 8 || die "window $slot is already open or launching"
     exec 7>"$state/relaunch.lock"
     flock -n 7 || die 'another window launch or relaunch is active'
     nested_session_env
     local session_environment
     session_environment=$(timeout -k 5 30 niri-harness --session "$session_name" env)
     eval "$session_environment"
+    # The app's own bus, which the harness's environment does not name.
+    join_app_env
     original=$(app_window_ids) || die 'could not observe the current native windows'
-    # Probe the actual window lease before launching: a duplicate slot would
-    # activate its existing window and could never produce a new native ID.
+    # Only an exclusive lease names an existing window. Other observers
+    # use shared locks and can inspect this slot alongside us.
     if [ -e "$runtime/cagents-development-ui.lock.$slot" ]; then
         exec 6<"$runtime/cagents-development-ui.lock.$slot"
-        flock -n -x 6 || die "window $slot is already open"
+        flock -n -s 6 || die "window $slot is already open"
         exec 6<&-
     fi
     rm -f -- "$state/window-$slot"
     receipt=$state/window-$slot.new-$$
     # Product-only targets have no dependency lists. Replay only the exact
     # builds already recorded by build, as for relaunch; never join Cargo here.
-    touch "$state/replaying"
+    printf '%s\n' "$receipt" >"$state/replaying"
     (
         local ids identity
         for _ in {1..300}; do
@@ -1301,6 +1577,7 @@ cmd_open_window() {
                     printf '%s\n' "$identity" >"$receipt"
                     rm -f -- "$state/replaying"
                     mv -f -- "$receipt" "$state/window-$slot"
+                    flock -u 7
                     printf 'window %s ready: native ID %s; log %s\n' "$slot" "$identity" "$logs/ui-$side-$slot.log"
                     exit 0
                 fi
@@ -1309,11 +1586,20 @@ cmd_open_window() {
         done
         printf 'the additional window did not appear; see %s\n' "$logs/ui-$side-$slot.log" >"$state/failed"
         touch "$state/stop"
-    ) 7>&- &
+    ) 8>&- &
     watcher=$!
-    trap 'kill "$watcher" 2>/dev/null || :; rm -f -- "$state/replaying" "$receipt" "$state/window-$slot"' EXIT
+    trap '
+        kill "$watcher" 2>/dev/null || :
+        wait "$watcher" 2>/dev/null || :
+        # A mapped window can exit after another launch took over replay,
+        # even after a new session removed its readiness receipt.
+        if flock -n 7 && [ "$(cat "$state/replaying" 2>/dev/null)" = "$receipt" ]; then
+            rm -f -- "$state/replaying"
+        fi
+        rm -f -- "$receipt" "$state/window-$slot"
+    ' EXIT
     trap 'exit 143' TERM HUP
-    run_app "$side" "$slot" 7>&- || status=$?
+    run_app "$side" "$slot" 7>&- 8>&- || status=$?
     kill "$watcher" 2>/dev/null || :
     wait "$watcher" 2>/dev/null || :
     if [ ! -s "$state/window-$slot" ]; then
@@ -1339,7 +1625,7 @@ cmd_relaunch() {
         esac
         shift
     done
-    [ -f "$harness_root/session.rc" ] || die 'close the app window before relaunching it'
+    [ -f "$state/app-exited" ] || die 'close the app window before relaunching it'
     exec 7>"$state/relaunch.lock"
     flock -n 7 || die 'a relaunched app is already running'
     nested_session_env
@@ -1381,7 +1667,7 @@ cmd_relaunch() {
 }
 
 cmd_start() {
-    local side=${1:-} width=1500 height=900 keep_state=false wait_lock=1800 limit=$default_limit startup_timeout=180 portal= codex= codex_executable= acp= ui_trace= ui_scoped_fixture= workspace_trace= daemon_trace= projection_oracle= wayland_debug= restore_existing_only= launch_handshake=
+    local side=${1:-} width=1500 height=900 keep_state=false wait_lock=1800 limit=$default_limit startup_timeout=180 portal= codex= codex_executable= acp= omp= ui_trace= ui_scoped_fixture= workspace_trace= daemon_trace= projection_oracle= wayland_debug= restore_existing_only= launch_handshake=
     require_side "$side"
     shift
     while [ "$#" -gt 0 ]; do
@@ -1399,6 +1685,7 @@ cmd_start() {
             --codex) codex=${2:?--codex needs a peer: tool-rows, child-errors, terminal-escape or usage-resets}; shift 2 ;;
             --codex-executable) codex_executable=${2:?--codex-executable needs an absolute ELF path}; shift 2 ;;
             --acp) acp=1; shift ;;
+            --omp) omp=1; shift ;;
             --ui-trace) ui_trace=1; shift ;;
             --ui-scoped-fixture) ui_scoped_fixture=1; shift ;;
             --workspace-trace) workspace_trace=1; shift ;;
@@ -1426,6 +1713,7 @@ cmd_start() {
     [[ $self =~ ^/[A-Za-z0-9._/-]+$ ]] || die "the tool's path has unsupported characters: $self" 2
     [[ -z $instance_name || $instance_name =~ ^[A-Za-z0-9][A-Za-z0-9-]{0,23}$ ]] ||
         die 'instance names must be 1-24 ASCII letters, digits or hyphens, starting with a letter or digit' 2
+    lock_fixture_lifecycle
     if [ -f "$state/instance" ] && [ "$(cat "$state/instance")" != "$instance_name" ]; then
         die 'this task already selected another instance; use a new task to change it' 2
     fi
@@ -1443,7 +1731,8 @@ cmd_start() {
         rm -f -- "$state/codex-executable" "$state/codex-executable.json"
     fi
     rm -f -- "$state/codex-executable-installed.json"
-    rm -f -- "$state/ready" "$state/failed" "$state/stop" "$state/env" "$state/app-env" "$state/over-limit" "$state/notice"
+    rm -f -- "$state/ready" "$state/failed" "$state/stop" "$state/env" "$state/app-env" "$state/over-limit" "$state/notice" \
+        "$state/notifications-seen" "$state/app-exited"
     # Readiness belongs to one live session and one additional-window command.
     # A previous side must not satisfy a caller waiting for this side to map.
     rm -f -- "$state"/window-* "$state/replaying"
@@ -1458,6 +1747,7 @@ cmd_start() {
     printf '%s\n' "$portal" >"$state/portal"
     printf '%s\n' "$codex" >"$state/codex"
     printf '%s\n' "$acp" >"$state/acp"
+    printf '%s\n' "$omp" >"$state/omp"
     printf '%s\n' "$ui_trace" >"$state/ui-trace"
     printf '%s\n' "$ui_scoped_fixture" >"$state/ui-scoped-fixture"
     printf '%s\n' "$workspace_trace" >"$state/workspace-trace"
@@ -1469,22 +1759,25 @@ cmd_start() {
     printf 'waiting for the native session (lock wait up to %ss)\n' "$wait_lock"
     # The session outlives this command, so it starts in its own process session.
     setsid nohup "$self" --task "$task" __session "$side" "$width" "$keep_state" "$wait_lock" "$limit" "$$" "$height" "$startup_timeout" \
-        >>"$logs/session-$side.log" 2>&1 </dev/null &
+        >>"$logs/session-$side.log" 2>&1 </dev/null 5>&- &
     local pid=$!
     printf '%s\n' "$pid" >"$state/pid"
+    # The background child briefly has this starter's command line after fork.
+    while kill -0 "$pid" 2>/dev/null && ! live_session; do sleep 0.05; done
+    exec 5>&-
     while [ ! -e "$state/ready" ] && [ ! -e "$state/failed" ]; do
         if ! kill -0 "$pid" 2>/dev/null; then
             [ -e "$state/failed" ] && break
             die "the session exited early; see $logs/session-$side.log"
         fi
-        sleep 1
+        sleep 0.1
     done
     if [ -e "$state/failed" ]; then
         # The next step is usually a build, which a running side refuses.
-        local attempt
-        for attempt in $(seq 1 120); do
+        local stopped_by=$((SECONDS + 120))
+        while [ "$SECONDS" -lt "$stopped_by" ]; do
             live_session || die "$(cat "$state/failed")"
-            sleep 1
+            sleep 0.1
         done
         die "$(cat "$state/failed"); it is still stopping, see $logs/session-$side.log"
     fi
@@ -1493,6 +1786,14 @@ cmd_start() {
     if [ -s "$state/notice" ]; then
         sed 's/^/native-evidence: /' "$state/notice" >&2
     fi
+}
+
+require_stopped_fixture() {
+    local remaining
+    lock_fixture_lifecycle
+    live_session && die 'stop the session before changing its fixture'
+    remaining=$(session_processes list) || return
+    [ -z "$remaining" ] || die 'processes of a lost session still use the fixture; run: stop'
 }
 
 cmd_seed() {
@@ -1508,11 +1809,7 @@ cmd_seed() {
     [ -n "$profile" ] || die 'seed needs --profile NAME; scripts/fixture-workspace generate --help lists them' 2
     [[ $number =~ ^[0-9]+$ ]] || die '--seed must be a whole number' 2
     require_side "$side"
-    live_session && die 'stop the session before seeding its fixture'
-    # A lost session's daemon or window may still have the fixture's stores
-    # open; replacing them underneath it would hand it another workspace.
-    [ -z "$(session_processes)" ] ||
-        die 'processes of a lost session still use the fixture; run: stop'
+    require_stopped_fixture
     mark_used
     load_side "$side"
     source_is_current || die "$checkout changed since its build; run: build $side $checkout"
@@ -1522,13 +1819,13 @@ cmd_seed() {
     # The fixture's own directories hold every store, and nothing from this
     # shell reaches the generator or the executables beyond fixture_env's.
     rm -rf -- "$fixture"
-    fixture_env "$generator" generate --profile "$profile" --seed "$number" --root "$fixture" ||
+    fixture_env "$generator" generate --profile "$profile" --seed "$number" --root "$fixture" 5>&- ||
         die "generating the $profile workspace failed; the fixture is incomplete, so seed again"
     # A task that selected a named instance starts that instance's stores, so
     # the seed must write them; fixture_env keeps them inside the fixture.
     local seed_instance=()
     [ -z "$instance_name" ] || seed_instance=(--instance "$instance_name")
-    fixture_env "$generator" apply --root "$fixture" --bin-dir "$target/dev-runtime" "${seed_instance[@]}" ||
+    fixture_env "$generator" apply --root "$fixture" --bin-dir "$target/dev-runtime" "${seed_instance[@]}" 5>&- ||
         die "loading the $profile workspace through $side's executables failed; the fixture is incomplete, so seed again"
     save_seed
     printf 'seeded %s with the %s workspace (seed %s) through %s at %s\n' \
@@ -1563,6 +1860,56 @@ join_app_env() {
     done <"$state/app-env"
 }
 
+# Nothing on the session's private bus draws notifications, so the daemon's
+# notices would go nowhere. A recorder from this tool, the same on both sides,
+# owns org.freedesktop.Notifications there for the whole session, starting
+# before the app, which must not activate the host's notification service
+# there first.
+record_notifications() {
+    local side=$1 diagnostics=$logs/notifications-$1.log
+    [ -n "${DBUS_SESSION_BUS_ADDRESS:-}" ] || return 0
+    /usr/bin/python3 -I "$tool_root/tests/fixtures/notification-server.py" serve "$logs/notifications-$side.jsonl" \
+        >>"$diagnostics" 2>&1 </dev/null 7>&- 8<&- 9>&- &
+    local recorder=$! _
+    for _ in {1..50}; do
+        grep -qs '^recording notifications' "$diagnostics" && return 0
+        kill -0 "$recorder" 2>/dev/null || break
+        sleep 0.1
+    done
+    # start reports it with the session.
+    printf 'notifications will not be recorded this session; see %s\n' "$diagnostics" >>"$state/notice"
+}
+
+cmd_notification() {
+    local action=${1:-} side timeout=30
+    [ "$#" -eq 0 ] || shift
+    case $action in
+    wait)
+        side=$(current_side)
+        case $# in
+        0) ;;
+        2) [ "$1" = --timeout ] && [[ $2 =~ ^[1-9][0-9]{0,2}$ ]] && [ "$2" -le 600 ] ||
+            die 'notification wait takes --timeout SECONDS, 1 to 600' 2
+            timeout=$2 ;;
+        *) die 'notification wait takes --timeout SECONDS, 1 to 600' 2 ;;
+        esac
+        /usr/bin/python3 -I "$tool_root/tests/fixtures/notification-server.py" wait \
+            "$logs/notifications-$side.jsonl" "$state/notifications-seen" --timeout "$timeout"
+        ;;
+    list)
+        [ "$#" -eq 0 ] || die 'notification list takes no options' 2
+        # Like env, it reads the last session's side once that has stopped.
+        if live_session || [ ! -f "$state/side" ]; then
+            side=$(current_side)
+        else
+            side=$(cat "$state/side")
+        fi
+        /usr/bin/python3 -I "$tool_root/tests/fixtures/notification-server.py" list "$logs/notifications-$side.jsonl"
+        ;;
+    *) die 'notification needs wait [--timeout SECONDS] or list' 2 ;;
+    esac
+}
+
 cmd_drive() {
     current_side >/dev/null
     nested_session_env
@@ -1581,18 +1928,22 @@ cmd_nested() {
 }
 
 cmd_shot() {
-    local name=${1:-} side encoding=(-quality 92)
+    local name=${1:-} side encoding=(-quality 92) notification= output_width
     [[ $name =~ ^[A-Za-z0-9][A-Za-z0-9-]*$ ]] || die 'shot name must use letters, digits and hyphens' 2
     shift
-    [ "$#" -le 1 ] || die 'shot takes a name and at most one option' 2
-    case ${1:-} in
-    '') ;;
-    --lossless) encoding=(-define webp:lossless=true) ;;
-    *) die "unknown shot option: $1" 2 ;;
-    esac
+    while [ "$#" -gt 0 ]; do
+        case $1 in
+        --lossless) encoding=(-define webp:lossless=true) ;;
+        --notification) notification=1 ;;
+        *) die "unknown shot option: $1" 2 ;;
+        esac
+        shift
+    done
     side=$(current_side)
     load_side "$side" "$state/source"
-    (
+    output_width=$(
+        # A command substitution does not inherit errexit.
+        set -e
         nested_session_env
         local observed
         observed=$(timeout -k 5 30 niri-harness --no-heal --session "$session_name" --json observe --no-text) ||
@@ -1608,20 +1959,35 @@ width, height = viewport["width"], viewport["height"]
 w, h = window["size"]
 if w > width + 2 or h > height + 2:
     sys.exit(f"native-evidence: app window {w}x{h} exceeds viewport {width}x{height}; restart with a larger --width/--height")
+# niri-harness captures the whole output.
+print(width)
 ' <<<"$observed"
         timeout -k 5 60 niri-harness --no-heal --session "$session_name" shot "$side-$name" >/dev/null
     )
-    local webp="$shots/$side-$name.webp" manifest="$shots/manifest.tsv" incoming
+    local webp="$shots/$side-$name.webp" manifest="$shots/manifest.tsv" incoming capture
     # The capture lands in raw/ and replaces the shot only while that is
     # missing or still the last capture, so a retake never overwrites a shot
     # edited since, such as one with an address masked out.
     incoming=$(mktemp -d -- "$task/.incoming.XXXXXXXX")
-    if ! magick "$harness_root/shots/$side-$name.png" "${encoding[@]}" "$incoming/$side-$name.webp" ||
+    capture=$harness_root/shots/$side-$name.png
+    # The notification the last wait printed, drawn over the app as a
+    # desktop would show it, from exactly what the daemon sent.
+    if [ -n "$notification" ]; then
+        # Beside incoming/, whose every file is delivered as a shot.
+        cp -- "$capture" "$incoming.png"
+        capture=$incoming.png
+        if ! /usr/bin/python3 -I "$tool_root/tests/fixtures/notification-server.py" draw \
+            "$logs/notifications-$side.jsonl" "$state/notifications-seen" "$capture" --output-width "$output_width"; then
+            rm -rf -- "$incoming" "$incoming.png"
+            die "could not draw the notification on the shot $side-$name"
+        fi
+    fi
+    if ! magick "$capture" "${encoding[@]}" "$incoming/$side-$name.webp" ||
         ! /usr/bin/python3 -I "$tool_root/scripts/native-evidence-shots.py" deliver "$task" "$incoming"; then
-        rm -rf -- "$incoming"
+        rm -rf -- "$incoming" "$incoming.png"
         die "could not save the shot $side-$name"
     fi
-    rm -rf -- "$incoming"
+    rm -rf -- "$incoming" "$incoming.png"
     # A retake replaces its row, so each image has one record of its source.
     {
         grep -vF -- "$side-$name.webp"$'\t' "$manifest" 2>/dev/null || true
@@ -1638,40 +2004,48 @@ if w > width + 2 or h > height + 2:
 }
 
 cmd_stop() {
-    if ! live_session; then
-        if [ -n "$(session_processes)" ] && [ -f "$state/source" ]; then
-            load_side "$(cat "$state/side")" "$state/source"
-            stop_fixture_daemon
-            settle_session_processes
-            printf 'ended what remained of a lost session\n'
-        else
-            printf 'no session is running\n'
-        fi
-        return 0
+    local pid attempt remaining
+    lock_fixture_lifecycle
+    if live_session; then
+        pid=$(cat "$state/pid")
+        touch "$state/stop"
+        local stopped_by=$((SECONDS + 120))
+        while [ "$SECONDS" -lt "$stopped_by" ] && live_session; do
+            sleep 0.1
+        done
+        live_session && die "session $pid has not stopped after 120 seconds; see $logs"
     fi
-    local pid
-    pid=$(cat "$state/pid")
-    touch "$state/stop"
-    local attempt
-    for attempt in $(seq 1 120); do
-        live_session || {
-            printf 'stopped\n'
-            return 0
-        }
-        sleep 1
-    done
-    die "session $pid has not stopped after 120 seconds; see $logs"
+    remaining=$(session_processes list) || return
+    if [ -n "$remaining" ]; then
+        if [ -f "$state/source" ] && [ -f "$state/side" ]; then
+            (
+                instance_name=$(cat "$state/instance" 2>/dev/null) || instance_name=
+                load_side "$(cat "$state/side")" "$state/source"
+                stop_fixture_daemon
+            ) 5>&- || :
+        fi
+        session_processes settle || return
+        printf 'ended what remained of a lost session\n'
+    elif [ -n "${pid:-}" ]; then
+        printf 'stopped\n'
+    else
+        printf 'no session is running\n'
+    fi
 }
 
 cmd_status() {
+    local remaining
     if live_session; then
         printf 'session: %s, pid %s, %s\n' "$(cat "$state/side")" "$(cat "$state/pid")" \
             "$([ -e "$state/ready" ] && echo ready || echo starting)"
-    elif [ -n "$(session_processes)" ]; then
-        printf 'session: lost, its supervisor is gone but processes remain; run: stop\n'
     else
-        printf 'session: none\n'
-        [ ! -e "$state/over-limit" ] || printf 'last session: %s\n' "$(cat "$state/over-limit")"
+        remaining=$(session_processes list) || return
+        if [ -n "$remaining" ]; then
+            printf 'session: lost, its supervisor is gone but processes remain; run: stop\n'
+        else
+            printf 'session: none\n'
+            [ ! -e "$state/over-limit" ] || printf 'last session: %s\n' "$(cat "$state/over-limit")"
+        fi
     fi
     local paths busy count
     paths=$(native_slot_paths) || die 'could not list the native slots'
@@ -1739,10 +2113,11 @@ case $command in
         ;;
     drive) cmd_drive "$@" ;;
     nested) cmd_nested "$@" ;;
+    notification) cmd_notification "$@" ;;
     shot) cmd_shot "$@" ;;
     stop) cmd_stop ;;
     save-seed)
-        live_session && die 'stop the session before saving its fixture'
+        require_stopped_fixture
         [ -d "$fixture" ] || die 'there is no fixture to save yet'
         save_seed
         printf 'saved %s\n' "$seed"
@@ -1753,7 +2128,7 @@ case $command in
     __session) run_session "$@" ;;
     __inner) run_inner "$@" ;;
     # Only the session's first window takes start's --restore-existing-only.
-    __app) run_app "$1" "" "$(cat -- "$state/start-restore-existing-only" 2>/dev/null)" ;;
+    __app) run_first_app "$1" ;;
     *) usage >&2; exit 2 ;;
 esac
 exit

@@ -7,6 +7,9 @@ use crate::{
     terminal_ipc::{
         self as ipc, ClientEnvelope, ClientRequest, FrameCodec, PROTOCOL_VERSION, ServerEnvelope,
         ServerMessage, ServerResponse,
+        client_session::{
+            DeadlineReader, DeadlineWriter, ReplyError, connect_until, validate_reply,
+        },
     },
 };
 use arc_swap::ArcSwap;
@@ -32,6 +35,8 @@ mod append;
 /// shows that it is not responding.
 const UNANSWERED_GRACE: Duration = Duration::from_secs(15);
 const CHAT_ATTACH_TIMEOUT: Duration = Duration::from_secs(70);
+const CHAT_IO_TIMEOUT: Duration = Duration::from_secs(5);
+const CHAT_LOOKUP_TIMEOUT: Duration = Duration::from_secs(20);
 
 pub fn restore_intent(intent: Intent, policy: crate::instance::WindowRestorePolicy) -> Intent {
     if intent == Intent::Restore && policy == crate::instance::WindowRestorePolicy::ExistingOnly {
@@ -129,40 +134,25 @@ fn switch_unadmitted(error: crate::terminal::HostedTerminalStartError) -> StartF
     }
 }
 
-/// [`super::UNPROVEN_OWNER_REFUSAL`] as an earlier daemon worded it. A
-/// daemon outlives the client upgrades it serves, so a client still meets
-/// this sentence until that daemon is replaced.
-const EARLIER_UNPROVEN_OWNER_REFUSAL: &str = "This conversation's earlier Claude process ended without recording its close, and cagents cannot prove that nothing else still holds the conversation, so nothing was started in its place. It can be resumed after this computer restarts";
-
 fn start_failure(error: ipc::ProtocolError) -> StartFailure {
-    let recovery = match error.code {
-        ipc::ProtocolErrorCode::AccountRemoved => super::Recovery::Account,
-        ipc::ProtocolErrorCode::ChatCapacity => super::Recovery::Capacity,
-        _ if error.is_daemon_busy() => super::Recovery::Busy,
-        ipc::ProtocolErrorCode::NotAdmitted => super::Recovery::NotAdmitted,
-        // The daemon words this refusal retryable, but repeating the same
-        // attachment only meets it again: only a start reopens it.
-        ipc::ProtocolErrorCode::TerminalUnavailable
-            if error.message.starts_with(super::UPDATE_RESTART_STOPPED) =>
-        {
-            super::Recovery::UpdateStopped
-        }
-        _ if error.retryable => super::Recovery::Retry,
-        ipc::ProtocolErrorCode::TerminalUnavailable
-            if error.message.starts_with(super::STARTUP_RECOVERY_REFUSAL) =>
-        {
-            super::Recovery::UpdateRecovery
-        }
-        // Only the daemon's own whole sentence, never text that quotes it.
-        _ if [
-            super::UNPROVEN_OWNER_REFUSAL,
-            EARLIER_UNPROVEN_OWNER_REFUSAL,
-        ]
-        .contains(&error.message.as_str()) =>
-        {
-            super::Recovery::AfterRestart
-        }
-        _ => super::Recovery::Blocked,
+    use super::Recovery;
+    use ipc::{ProtocolErrorCode, RetryAdvice};
+
+    let class = error.failure_class();
+    let recovery = match class.reason {
+        ProtocolErrorCode::AccountRemoved => Recovery::Account,
+        ProtocolErrorCode::ChatCapacity => Recovery::Capacity,
+        ProtocolErrorCode::DaemonBusy if class.is_daemon_busy() => Recovery::Busy,
+        ProtocolErrorCode::NotAdmitted => Recovery::NotAdmitted,
+        ProtocolErrorCode::AccountSwitchSourceClosed => Recovery::AccountSwitchSourceClosed,
+        ProtocolErrorCode::TerminalHandoffSourceClosed => Recovery::TerminalHandoffSourceClosed,
+        _ => match class.retry_advice() {
+            RetryAdvice::Retry => Recovery::Retry,
+            RetryAdvice::AfterStartupRecovery => Recovery::UpdateRecovery,
+            RetryAdvice::Reopen => Recovery::UpdateStopped,
+            RetryAdvice::AfterRestart => Recovery::AfterRestart,
+            RetryAdvice::None => Recovery::Blocked,
+        },
     };
     StartFailure {
         message: error.message,
@@ -204,7 +194,7 @@ fn trace_worker_stack(role: &'static str) {
 fn connect_daemon(path: &std::path::Path) -> io::Result<UnixStream> {
     #[cfg(feature = "ui")]
     let health_request = crate::daemon_health::begin();
-    let result = crate::descriptor::connect_settled(path);
+    let result = connect_until(path, Instant::now() + CHAT_IO_TIMEOUT, || false);
     #[cfg(feature = "ui")]
     crate::daemon_health::connection_io(path, &result, health_request);
     result
@@ -222,18 +212,13 @@ fn frame_timed_out(error: &ipc::FrameError) -> bool {
     )
 }
 
-fn frame_read_error(error: ipc::FrameError, timeout: Option<Duration>) -> String {
+fn frame_read_error(error: ipc::FrameError, timeout: Duration) -> String {
     if !frame_timed_out(&error) {
         return format!("Cannot decode matched daemon protocol: {error}");
     }
-    timeout.map_or_else(
-        || "Timed out waiting for the daemon response".into(),
-        |timeout| {
-            format!(
-                "the daemon did not answer within {}",
-                crate::control::reply_budget(timeout)
-            )
-        },
+    format!(
+        "the daemon did not answer within {}",
+        crate::control::reply_budget(timeout)
     )
 }
 
@@ -273,6 +258,9 @@ pub enum Wake {
     /// The daemon said how the provider addresses more of the conversation's
     /// subagents; read them with `agent_addresses`.
     AgentAddresses,
+    /// The answer to a side question. Only the surface that asked knows its
+    /// identifier; any other leaves it alone.
+    SideAnswer(super::SideAnswer),
     Disconnected(String),
     ExitedQueue(TerminalId, Vec<super::QueuedMessage>),
     /// The authenticated source and whole queue of an attached or archived
@@ -414,7 +402,7 @@ struct Wire {
 }
 struct PendingCommand {
     prompt: bool,
-    reply: crossbeam_channel::Sender<Result<Option<crate::model::TerminalSession>, String>>,
+    reply: crossbeam_channel::Sender<Result<Option<crate::model::TerminalSession>, StartFailure>>,
 }
 type Pending = Arc<Mutex<BTreeMap<u64, PendingCommand>>>;
 type FilePending =
@@ -1492,12 +1480,20 @@ fn receive(
     codec: &mut FrameCodec,
     request_id: u64,
     proof: Option<&HostSessionProof>,
+    timeout: Duration,
 ) -> Result<ServerResponse, String> {
-    receive_handshake(stream, codec, request_id, proof).map_err(|error| match error {
-        HandshakeError::Protocol(error) => error.message,
-        HandshakeError::ProofChanged(_) => "Daemon proof changed".into(),
-        HandshakeError::Unanswered(message) | HandshakeError::Transport(message) => message,
-    })
+    receive_handshake(stream, codec, request_id, proof, timeout)
+        .map_err(HandshakeError::into_message)
+}
+
+impl HandshakeError {
+    fn into_message(self) -> String {
+        match self {
+            Self::Protocol(error) => error.message,
+            Self::ProofChanged(_) => "Daemon proof changed".into(),
+            Self::Unanswered(message) | Self::Transport(message) => message,
+        }
+    }
 }
 fn receive_start(
     stream: &mut UnixStream,
@@ -1505,7 +1501,17 @@ fn receive_start(
     request_id: u64,
     proof: Option<&HostSessionProof>,
 ) -> Result<ServerResponse, StartFailure> {
-    receive_handshake(stream, codec, request_id, proof).map_err(|error| match error {
+    receive_start_with_timeout(stream, codec, request_id, proof, CHAT_ATTACH_TIMEOUT)
+}
+
+fn receive_start_with_timeout(
+    stream: &mut UnixStream,
+    codec: &mut FrameCodec,
+    request_id: u64,
+    proof: Option<&HostSessionProof>,
+    timeout: Duration,
+) -> Result<ServerResponse, StartFailure> {
+    receive_handshake(stream, codec, request_id, proof, timeout).map_err(|error| match error {
         HandshakeError::Protocol(error) => start_failure(error),
         HandshakeError::ProofChanged(error) => StartFailure::retry(
             error.map_or_else(|| "Daemon proof changed".into(), |error| error.message),
@@ -1522,7 +1528,7 @@ fn receive_connect(
     request_id: u64,
     expected: Option<&HostSessionProof>,
 ) -> Result<ServerResponse, StartFailure> {
-    receive_handshake(stream, codec, request_id, expected)
+    receive_handshake(stream, codec, request_id, expected, CHAT_ATTACH_TIMEOUT)
         .map_err(|error| connect_failure(error, expected.is_some()))
 }
 /// Why a native chat connection could not be opened, for a start whose
@@ -1569,17 +1575,118 @@ fn switch_unasked(error: HandshakeError) -> StartFailure {
     };
     StartFailure { message, recovery }
 }
+/// Lets the person take back the send that started an automatic account
+/// switch while the switch waits for the daemon.
+///
+/// Until the switch's request is written, cancelling keeps it from being
+/// written at all. Once it is written, cancelling closes the connection's
+/// write side: the daemon withdraws a switch still waiting for admission and
+/// refuses it as [`super::Recovery::NotAdmitted`] over the read side, which
+/// stays open, while a switch it had already admitted finishes and is
+/// answered as usual on a connection that then closes.
+#[derive(Clone, Debug, Default)]
+pub struct SwitchCancel(Arc<Mutex<SwitchRequest>>);
+
+#[derive(Debug, Default)]
+struct SwitchRequest {
+    cancelled: bool,
+    /// The switch's connection, from just before its request is written
+    /// until its answer is read.
+    asked: Option<UnixStream>,
+    answered: bool,
+}
+
+/// How far a switch had gone when the person cancelled it.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Cancelled {
+    /// Nothing was asked of the daemon, and nothing will be.
+    BeforeAsking,
+    /// The daemon was asked. Its answer says whether the switch was
+    /// withdrawn in time; a switch that went ahead arrives on a connection
+    /// that can no longer send.
+    WhileWaiting,
+    /// The daemon had already answered; its answer stands.
+    AfterAnswer,
+}
+
+impl SwitchCancel {
+    pub fn cancel(&self) -> Cancelled {
+        let mut request = self.0.lock().unwrap_or_else(|p| p.into_inner());
+        let first = !std::mem::replace(&mut request.cancelled, true);
+        if request.answered {
+            Cancelled::AfterAnswer
+        } else if let Some(stream) = &request.asked {
+            if first {
+                // Only the write side: the answer is still to be read.
+                let _ = stream.shutdown(Shutdown::Write);
+            }
+            Cancelled::WhileWaiting
+        } else {
+            Cancelled::BeforeAsking
+        }
+    }
+
+    /// Records that the switch's request is about to be written on `stream`,
+    /// unless it was cancelled first. The returned guard records the answer
+    /// once dropped, after which cancelling leaves the connection alone.
+    fn ask(&self, stream: &UnixStream) -> Result<SwitchAsked<'_>, StartFailure> {
+        let mut request = self.0.lock().unwrap_or_else(|p| p.into_inner());
+        if request.cancelled {
+            return Err(switch_withdrawn());
+        }
+        request.asked = Some(stream.try_clone().map_err(|error| StartFailure {
+            message: error.to_string(),
+            recovery: super::Recovery::NotAdmitted,
+        })?);
+        Ok(SwitchAsked(self))
+    }
+
+    fn cancelled(&self) -> bool {
+        self.0.lock().unwrap_or_else(|p| p.into_inner()).cancelled
+    }
+
+    /// Plays the switch's request having been written on `stream`, and, with
+    /// `answered`, its answer having been read, for a window's tests that
+    /// answer the switch themselves.
+    #[cfg(any(test, feature = "test-support"))]
+    #[doc(hidden)]
+    pub fn reached_for_test(&self, stream: &UnixStream, answered: bool) {
+        let asked = self.ask(stream).expect("the switch was not cancelled");
+        if !answered {
+            std::mem::forget(asked);
+        }
+    }
+}
+
+struct SwitchAsked<'a>(&'a SwitchCancel);
+
+impl Drop for SwitchAsked<'_> {
+    fn drop(&mut self) {
+        let mut request = self.0.0.lock().unwrap_or_else(|p| p.into_inner());
+        request.asked = None;
+        request.answered = true;
+    }
+}
+
+/// A switch cancelled before anything was asked of the daemon.
+fn switch_withdrawn() -> StartFailure {
+    StartFailure {
+        message: "The send was cancelled before the account changed.".into(),
+        recovery: super::Recovery::NotAdmitted,
+    }
+}
+
 /// Opens a native chat connection with its `Connect` handshake, and returns
 /// the daemon's proof. No request has been written yet when this fails.
 fn connect_handshake(
     stream: &mut UnixStream,
     codec: &mut FrameCodec,
     expected: Option<&HostSessionProof>,
+    timeout: Duration,
 ) -> Result<HostSessionProof, HandshakeError> {
-    set_chat_timeouts(stream)?;
     codec
         .write(
-            stream,
+            &mut DeadlineWriter::new(stream, Instant::now() + CHAT_IO_TIMEOUT),
             &ClientEnvelope {
                 version: PROTOCOL_VERSION,
                 request_id: 1,
@@ -1591,11 +1698,8 @@ fn connect_handshake(
             },
         )
         .map_err(|e| e.to_string())?;
-    match receive_handshake(stream, codec, 1, expected)? {
-        ServerResponse::Connected { proof, .. } if proof.is_complete() => Ok(proof),
-        ServerResponse::Connected { .. } => {
-            Err("Daemon returned an incomplete native chat ownership proof".into())
-        }
+    match receive_handshake(stream, codec, 1, expected, timeout)? {
+        ServerResponse::Connected { proof, .. } => Ok(proof),
         _ => Err("Daemon did not complete native chat handshake".into()),
     }
 }
@@ -1607,26 +1711,27 @@ fn chat_handshake(
     codec: &mut FrameCodec,
     expected: Option<&HostSessionProof>,
 ) -> Result<(UnixStream, HostSessionProof), HandshakeError> {
-    match stream {
+    let (stream, proof) = match stream {
         ChatStream::Bare(mut stream) => {
-            connect_handshake(&mut stream, codec, expected).map(|proof| (stream, proof))
+            let proof = connect_handshake(&mut stream, codec, expected, CHAT_ATTACH_TIMEOUT)?;
+            (stream, proof)
         }
         ChatStream::Proven { stream, proof } => {
-            set_chat_timeouts(&stream)?;
             if let Some(expected) = expected {
                 ipc::validate_proof(Some(expected), &proof)
                     .map_err(|error| HandshakeError::ProofChanged(Some(error)))?;
             }
-            Ok((stream, proof))
+            (stream, proof)
         }
-    }
+    };
+    set_chat_timeouts(&stream)?;
+    Ok((stream, proof))
 }
+
 fn set_chat_timeouts(stream: &UnixStream) -> Result<(), String> {
-    stream
-        .set_read_timeout(Some(CHAT_ATTACH_TIMEOUT))
+    crate::descriptor::set_read_timeout_or_hangup(stream, Some(CHAT_ATTACH_TIMEOUT))
         .map_err(|e| e.to_string())?;
-    stream
-        .set_write_timeout(Some(Duration::from_secs(5)))
+    crate::descriptor::set_write_timeout_or_hangup(stream, Some(CHAT_IO_TIMEOUT))
         .map_err(|e| e.to_string())
 }
 
@@ -1635,20 +1740,26 @@ fn receive_handshake(
     codec: &mut FrameCodec,
     request_id: u64,
     proof: Option<&HostSessionProof>,
+    timeout: Duration,
 ) -> Result<ServerResponse, HandshakeError> {
     #[cfg(feature = "ui")]
     let health_request = crate::daemon_health::begin();
-    let frame = codec.read(stream);
+    let frame = codec.read(&mut DeadlineReader::new(stream, Instant::now() + timeout));
     #[cfg(feature = "ui")]
     match &frame {
-        Err(error) => crate::daemon_health::frame(stream, Some(error), health_request),
+        Err(error) => crate::daemon_health::frame_with_budget(
+            stream,
+            Some(error),
+            health_request,
+            Some(timeout),
+        ),
         Ok(None) => crate::daemon_health::disconnected(stream, health_request),
         _ => {}
     }
     let envelope: ServerEnvelope = frame
         .map_err(|error| {
             let unanswered = frame_timed_out(&error);
-            let message = frame_read_error(error, stream.read_timeout().ok().flatten());
+            let message = frame_read_error(error, timeout);
             if unanswered {
                 HandshakeError::Unanswered(message)
             } else {
@@ -1656,16 +1767,21 @@ fn receive_handshake(
             }
         })?
         .ok_or("Daemon disconnected")?;
-    if envelope.version != PROTOCOL_VERSION {
-        #[cfg(feature = "ui")]
-        crate::daemon_health::incompatible_stream(stream, envelope.version, health_request);
-        return Err("Daemon version mismatch; use matched cagents executables".into());
-    }
-    if !envelope.proof.is_complete() {
-        return Err(HandshakeError::ProofChanged(None));
-    }
-    if envelope.request_id != Some(request_id) {
-        return Err("Unexpected daemon response ordering".into());
+    match validate_reply(&envelope, PROTOCOL_VERSION, request_id) {
+        Ok(()) => {}
+        Err(ReplyError::UnsupportedVersion { actual }) => {
+            #[cfg(feature = "ui")]
+            crate::daemon_health::incompatible_stream(stream, actual, health_request);
+            #[cfg(not(feature = "ui"))]
+            let _ = actual;
+            return Err("Daemon version mismatch; use matched cagents executables".into());
+        }
+        Err(ReplyError::RequestIdMismatch { .. }) => {
+            return Err("Unexpected daemon response ordering".into());
+        }
+        Err(ReplyError::IncompleteProof | ReplyError::ProofMismatch) => {
+            return Err(HandshakeError::ProofChanged(None));
+        }
     }
     if proof.is_some_and(|proof| proof != &envelope.proof) {
         return Err(HandshakeError::ProofChanged(match envelope.message {
@@ -1675,11 +1791,6 @@ fn receive_handshake(
     }
     match envelope.message {
         ServerMessage::Response { response } => {
-            if let ServerResponse::Connected { proof, .. } = &response
-                && *proof != envelope.proof
-            {
-                return Err(HandshakeError::ProofChanged(None));
-            }
             #[cfg(feature = "ui")]
             crate::daemon_health::frame(stream, None, health_request);
             Ok(response)
@@ -1751,23 +1862,34 @@ fn restore(
         // Shared panes can be published before their first attachment records
         // ownership. Recover the daemon's exact descriptor before considering
         // a restart; a missing presentation proof does not mean no writer exists.
-        let request_id = *attach_request;
-        *attach_request += 1;
-        codec
-            .write(
-                stream,
-                &ClientEnvelope {
-                    version: PROTOCOL_VERSION,
-                    request_id,
-                    proof: Some(proof.clone()),
-                    request: ClientRequest::ChatList,
-                },
-            )
-            .map_err(|error| error.to_string())?;
-        let sessions = match receive_start(stream, codec, request_id, Some(proof))? {
-            ServerResponse::ChatListed { sessions } => sessions,
-            _ => return Err("Daemon did not return its native chat inventory".into()),
-        };
+        let inventory_deadline = Instant::now() + CHAT_ATTACH_TIMEOUT;
+        let sessions = crate::terminal_ipc::ChatInventoryPage::collect(
+            |request| {
+                let request_id = *attach_request;
+                *attach_request += 1;
+                codec
+                    .write(
+                        &mut DeadlineWriter::new(
+                            stream,
+                            inventory_deadline.min(Instant::now() + CHAT_IO_TIMEOUT),
+                        ),
+                        &ClientEnvelope {
+                            version: PROTOCOL_VERSION,
+                            request_id,
+                            proof: Some(proof.clone()),
+                            request,
+                        },
+                    )
+                    .map_err(|error| error.to_string())?;
+                let remaining = inventory_deadline.saturating_duration_since(Instant::now());
+                if remaining.is_zero() {
+                    return Err(StartFailure::retry("Timed out reading the chat inventory"));
+                }
+                receive_start_with_timeout(stream, codec, request_id, Some(proof), remaining)
+            },
+            StartFailure::from,
+        )?;
+        set_chat_timeouts(stream)?;
         if let Some(hosted) = sessions.into_iter().find(|hosted| hosted.id == session.id) {
             if hosted.proof.as_ref() != Some(proof)
                 || hosted.launch.provider != session.launch.provider
@@ -1990,6 +2112,65 @@ fn startup_request(
     receive_start(stream, codec, request_id, Some(proof))
 }
 
+/// A linked daemon can speak this wire version without enforcing a saved
+/// Antigravity policy. Check the connection that will actually start the
+/// provider, keeping the saved recipe and any confirmed mode intact.
+fn require_antigravity_resume_policy(
+    stream: &mut UnixStream,
+    codec: &mut FrameCodec,
+    next: &mut u64,
+    proof: &HostSessionProof,
+    request: &ClientRequest,
+) -> Result<(), StartFailure> {
+    use crate::{
+        agent::Provider,
+        device_service::{Operation, Reply},
+    };
+
+    let (session, from_terminal) = match request {
+        ClientRequest::ChatStart {
+            session, source, ..
+        } => (session, source.is_some()),
+        ClientRequest::ChatStartInPane { session, .. } => (session, false),
+        _ => return Ok(()),
+    };
+    if session.launch.provider != Provider::Antigravity {
+        return Ok(());
+    }
+    // A terminal handoff replaces the client's recipe with the live worker's.
+    // The old adapter rejects the review marker before a source-free start. A
+    // bare --mode leaves tool approval at the account policy, and a saved
+    // bypass recipe can have a newer, narrower permission record.
+    if !from_terminal
+        && (session.launch.session_id.is_none()
+            || crate::agent::antigravity::terminal_permission_override(
+                &session.launch.recipe.arguments,
+            )
+            .is_some())
+    {
+        return Ok(());
+    }
+    let response = startup_request(
+        stream,
+        codec,
+        next,
+        proof,
+        ClientRequest::DeviceOperation {
+            operation: Operation::AccountsRead,
+        },
+    )?;
+    if let ServerResponse::DeviceOperation {
+        reply: Reply::Accounts(accounts),
+    } = response
+        && accounts["supports_antigravity_resume_policy"].as_bool() == Some(true)
+    {
+        return Ok(());
+    }
+    Err(StartFailure::retry(
+        "This device cannot preserve the Antigravity permission mode. Update cagents on the device and try again.",
+    ))
+}
+
 fn read_queue_before_direct_restart(
     stream: &mut UnixStream,
     codec: &mut FrameCodec,
@@ -2014,6 +2195,36 @@ fn read_queue_before_direct_restart(
         wake(Wake::ExitedQueue(expected, queue.messages));
     }
     Ok(())
+}
+
+fn resume_direct(
+    stream: &mut UnixStream,
+    codec: &mut FrameCodec,
+    next: &mut u64,
+    proof: &HostSessionProof,
+    source: &Session,
+    wake: &dyn Fn(Wake),
+) -> Result<ClientRequest, StartFailure> {
+    if source.proof.as_ref() != Some(proof) {
+        return Err(StartFailure::retry(
+            "The daemon changed after stopping the conversation. Reopen it from Resume.",
+        ));
+    }
+    read_queue_before_direct_restart(stream, codec, next, proof, source, wake)?;
+    Ok(ClientRequest::ChatResumeDirect {
+        source: source.clone(),
+        execution_environment: native_environment(source, true),
+    })
+}
+
+fn matches_direct_resume(source: &Session, attached: &Session, snapshot: &Snapshot) -> bool {
+    source.id == attached.id
+        && source.proof == attached.proof
+        && source.launch == attached.launch
+        && source.terminal == attached.terminal
+        && source.owned_codex_listener == attached.owned_codex_listener
+        && attached.has_valid_native_continuity()
+        && snapshot.session_id == source.launch.session_id
 }
 
 /// A retained Claude card whose helper no daemon hosts any more, typically
@@ -2287,7 +2498,7 @@ impl ClientHandle {
         let next = update
             .apply(&base.snapshot)
             .expect("fixture publication obeys production fences");
-        lineage.record(candidates, &next);
+        lineage.record(candidates, &base.snapshot, &next);
         let full = Publication::next(&base, next, true, lineage);
         let metadata = full.hidden.as_ref().unwrap().clone();
         self.inner.publication.publish(
@@ -2466,34 +2677,12 @@ impl ClientHandle {
     ) -> Result<super::BindingPreview, String> {
         let socket = ipc::daemon_socket_path().map_err(|error| error.to_string())?;
         let mut stream = connect_daemon(&socket).map_err(|error| error.to_string())?;
-        stream
-            .set_read_timeout(Some(Duration::from_secs(20)))
-            .map_err(|error| error.to_string())?;
-        stream
-            .set_write_timeout(Some(Duration::from_secs(5)))
-            .map_err(|error| error.to_string())?;
         let mut codec = FrameCodec::new(ipc::MAX_FRAME_BYTES);
+        connect_handshake(&mut stream, &mut codec, Some(&source), CHAT_LOOKUP_TIMEOUT)
+            .map_err(HandshakeError::into_message)?;
         codec
             .write(
-                &mut stream,
-                &ClientEnvelope {
-                    version: PROTOCOL_VERSION,
-                    request_id: 1,
-                    proof: None,
-                    request: ClientRequest::Connect {
-                        expected_host: Some(source.clone()),
-                        resume: Vec::new(),
-                    },
-                },
-            )
-            .map_err(|error| error.to_string())?;
-        match receive(&mut stream, &mut codec, 1, Some(&source))? {
-            ServerResponse::Connected { proof, .. } if proof == source => {}
-            _ => return Err("The source daemon did not confirm its identity".into()),
-        }
-        codec
-            .write(
-                &mut stream,
+                &mut DeadlineWriter::new(&mut stream, Instant::now() + CHAT_IO_TIMEOUT),
                 &ClientEnvelope {
                     version: PROTOCOL_VERSION,
                     request_id: 2,
@@ -2505,7 +2694,13 @@ impl ClientHandle {
                 },
             )
             .map_err(|error| error.to_string())?;
-        match receive(&mut stream, &mut codec, 2, Some(&source))? {
+        match receive(
+            &mut stream,
+            &mut codec,
+            2,
+            Some(&source),
+            CHAT_LOOKUP_TIMEOUT,
+        )? {
             ServerResponse::ChatPreviewed { preview } => Ok(preview),
             _ => Err("The daemon did not return a verified conversation preview".into()),
         }
@@ -2519,34 +2714,12 @@ impl ClientHandle {
     ) -> Result<Vec<super::BindingCandidate>, String> {
         let socket = ipc::daemon_socket_path().map_err(|error| error.to_string())?;
         let mut stream = connect_daemon(&socket).map_err(|error| error.to_string())?;
-        stream
-            .set_read_timeout(Some(Duration::from_secs(20)))
-            .map_err(|error| error.to_string())?;
-        stream
-            .set_write_timeout(Some(Duration::from_secs(5)))
-            .map_err(|error| error.to_string())?;
         let mut codec = FrameCodec::new(ipc::MAX_FRAME_BYTES);
+        connect_handshake(&mut stream, &mut codec, Some(&source), CHAT_LOOKUP_TIMEOUT)
+            .map_err(HandshakeError::into_message)?;
         codec
             .write(
-                &mut stream,
-                &ClientEnvelope {
-                    version: PROTOCOL_VERSION,
-                    request_id: 1,
-                    proof: None,
-                    request: ClientRequest::Connect {
-                        expected_host: Some(source.clone()),
-                        resume: Vec::new(),
-                    },
-                },
-            )
-            .map_err(|error| error.to_string())?;
-        match receive(&mut stream, &mut codec, 1, Some(&source))? {
-            ServerResponse::Connected { proof, .. } if proof == source => {}
-            _ => return Err("The source daemon did not confirm its identity".into()),
-        }
-        codec
-            .write(
-                &mut stream,
+                &mut DeadlineWriter::new(&mut stream, Instant::now() + CHAT_IO_TIMEOUT),
                 &ClientEnvelope {
                     version: PROTOCOL_VERSION,
                     request_id: 2,
@@ -2558,7 +2731,13 @@ impl ClientHandle {
                 },
             )
             .map_err(|error| error.to_string())?;
-        match receive(&mut stream, &mut codec, 2, Some(&source))? {
+        match receive(
+            &mut stream,
+            &mut codec,
+            2,
+            Some(&source),
+            CHAT_LOOKUP_TIMEOUT,
+        )? {
             ServerResponse::ChatCandidates { candidates } => Ok(candidates),
             _ => Err("The daemon did not return a verified conversation list".into()),
         }
@@ -2664,10 +2843,13 @@ impl ClientHandle {
         )
     }
 
+    /// Moves the idle conversation `source` to `replacement`'s account
+    /// before a send, unless `cancel` takes the send back first.
     pub fn switch_account(
         source: Session,
         replacement: Session,
         generation: u64,
+        cancel: SwitchCancel,
         wake: impl Fn(Wake) + Send + Sync + 'static,
     ) -> Result<Self, StartFailure> {
         if !super::is_account_recovery(&source, &replacement) {
@@ -2676,8 +2858,15 @@ impl ClientHandle {
                 recovery: super::Recovery::NotAdmitted,
             });
         }
+        if cancel.cancelled() {
+            return Err(switch_withdrawn());
+        }
         let ready = crate::terminal::connect_ready_daemon_for_explicit_action()
             .map_err(switch_unadmitted)?;
+        // Reaching a busy daemon can take a while.
+        if cancel.cancelled() {
+            return Err(switch_withdrawn());
+        }
         Self::connect_on(
             ready,
             replacement,
@@ -2685,7 +2874,7 @@ impl ClientHandle {
             None,
             false,
             None,
-            Some((source, Some(generation))),
+            Some((source, Some((generation, cancel)))),
             None,
             wake,
         )
@@ -2745,7 +2934,7 @@ impl ClientHandle {
         source: Option<HostSessionProof>,
         terminate_source: bool,
         selection: Option<String>,
-        account_recovery: Option<(Session, Option<u64>)>,
+        account_recovery: Option<(Session, Option<(u64, SwitchCancel)>)>,
         upgrade_expected: Option<Session>,
         wake: impl Fn(Wake) + Send + Sync + 'static,
     ) -> Result<Self, StartFailure> {
@@ -2770,7 +2959,7 @@ impl ClientHandle {
         source: Option<HostSessionProof>,
         terminate_source: bool,
         selection: Option<String>,
-        account_recovery: Option<(Session, Option<u64>)>,
+        account_recovery: Option<(Session, Option<(u64, SwitchCancel)>)>,
         upgrade_expected: Option<Session>,
         pane: Option<ipc::PaneChatStart>,
         wake: impl Fn(Wake) + Send + Sync + 'static,
@@ -2778,6 +2967,10 @@ impl ClientHandle {
         // Nothing has been asked of the daemon until the request below is
         // written. A switch that fails before then moved nothing.
         let unasked = account_recovery.is_some();
+        let switch_cancel = account_recovery
+            .as_ref()
+            .and_then(|(_, automatic)| automatic.as_ref())
+            .map(|(_, cancel)| cancel.clone());
         let retirement = ClientRetirement::for_client(session.id).map_err(|message| {
             if unasked {
                 StartFailure {
@@ -2808,20 +3001,29 @@ impl ClientHandle {
         {
             return Err("Only an exact explicit history start can be retried".into());
         }
+        let retained_resume = matches!(
+            session.native_continuity,
+            super::NativeContinuity::RetainedClaudeActor { .. }
+        ) && session.launch.provider == crate::agent::Provider::Claude;
         if intent == Intent::Resume
             && (source.is_some()
                 || terminate_source
                 || selection.is_some()
                 || account_recovery.is_some()
                 || upgrade_expected.is_some()
-                || session.launch.provider != crate::agent::Provider::Claude
-                || !matches!(
-                    session.native_continuity,
-                    super::NativeContinuity::RetainedClaudeActor { .. }
-                ))
+                || (!retained_resume
+                    && (!matches!(
+                        session.launch.provider,
+                        crate::agent::Provider::Claude
+                            | crate::agent::Provider::Codex
+                            | crate::agent::Provider::Muse
+                    ) || session.launch.session_id.is_none()
+                        || session.proof.is_none()
+                        || (session.terminal.is_some()
+                            && session.launch.provider != crate::agent::Provider::Muse))))
         {
             return Err(StartFailure::from(
-                "Only a Claude conversation whose provider stopped can be resumed in its card",
+                "Only an exact stopped conversation can be resumed in its card",
             ));
         }
         if let Some(expected) = &upgrade_expected
@@ -2862,6 +3064,7 @@ impl ClientHandle {
         let mut attach_request = 2;
         let mut upgrade_recovery = None;
         let mut resumed_from = None;
+        let direct_resume = (intent == Intent::Resume && !retained_resume).then(|| session.clone());
         let request = if let Some(expected) = upgrade_expected {
             if expected.proof.as_ref() != Some(&proof) {
                 return Err("The canonical chat belongs to a different daemon".into());
@@ -2888,12 +3091,12 @@ impl ClientHandle {
             }
             upgrade_recovery = Some((session, expected.clone()));
             ClientRequest::ChatAttach { session: expected }
-        } else if let Some((source, idle_generation)) = account_recovery {
+        } else if let Some((source, automatic)) = account_recovery {
             let execution_environment = native_environment(&session, true);
             ClientRequest::ChatRecoverAccount {
                 source,
                 replacement: session,
-                idle_generation,
+                idle_generation: automatic.map(|(generation, _)| generation),
                 execution_environment,
             }
         } else if let Some(token) = selection {
@@ -2906,6 +3109,15 @@ impl ClientHandle {
                     .ok_or("Selected conversation activation requires a proven source terminal")?,
                 token,
             }
+        } else if let Some(source) = &direct_resume {
+            resume_direct(
+                &mut stream,
+                &mut codec,
+                &mut attach_request,
+                &proof,
+                source,
+                wake.as_ref(),
+            )?
         } else if intent == Intent::Resume {
             // Only this daemon's own proof names the ended actor it still
             // holds. A card from an earlier incarnation has no actor here to
@@ -2935,9 +3147,11 @@ impl ClientHandle {
                 )?
             }
         } else if intent == Intent::Start
-            && let Ok(ledger) = crate::upgrade::floor::load()
-            && let Some(original) = ledger.resume_source(&session).cloned()
+            && crate::upgrade::floor::load()
+                .is_ok_and(|ledger| ledger.resume_source(&session).is_some())
         {
+            // A history projection can match several stopped sources. Only
+            // the daemon can verify the exact origin of its mounted reader.
             let request_id = attach_request;
             attach_request += 1;
             codec
@@ -2947,11 +3161,19 @@ impl ClientHandle {
                         version: PROTOCOL_VERSION,
                         request_id,
                         proof: Some(proof.clone()),
-                        request: ClientRequest::ChatPrepareResume { source: original },
+                        request: ClientRequest::ChatPrepareResume {
+                            source: session.clone(),
+                        },
                     },
                 )
                 .map_err(|error| error.to_string())?;
-            let prepared = match receive(&mut stream, &mut codec, request_id, Some(&proof))? {
+            let prepared = match receive(
+                &mut stream,
+                &mut codec,
+                request_id,
+                Some(&proof),
+                CHAT_ATTACH_TIMEOUT,
+            )? {
                 ServerResponse::ChatResumePrepared { session: prepared }
                     if super::is_retained_resume_successor(&session, &prepared) =>
                 {
@@ -3016,6 +3238,15 @@ impl ClientHandle {
                 wake.as_ref(),
             )?
         };
+        if crate::device::is_remote() {
+            require_antigravity_resume_policy(
+                &mut stream,
+                &mut codec,
+                &mut attach_request,
+                &proof,
+                &request,
+            )?;
+        }
         if let ClientRequest::ChatStart { session, .. } = &request
             && resumed_from.is_some()
         {
@@ -3027,9 +3258,15 @@ impl ClientHandle {
             matches!(&request, ClientRequest::ChatStartInPane { .. }).then(|| request.clone());
         let pane_deadline = Instant::now() + Duration::from_secs(15);
         let mut pane_wait = Duration::from_millis(50);
+        // A switch cancelled by now is never asked for; one cancelled from
+        // here on is withdrawn through this connection until it is answered.
+        let switch_asked = switch_cancel
+            .as_ref()
+            .map(|cancel| cancel.ask(&stream))
+            .transpose()?;
         codec
             .write(
-                &mut stream,
+                &mut DeadlineWriter::new(&mut stream, Instant::now() + CHAT_IO_TIMEOUT),
                 &ClientEnvelope {
                     version: PROTOCOL_VERSION,
                     request_id: attach_request,
@@ -3037,7 +3274,15 @@ impl ClientHandle {
                     request,
                 },
             )
-            .map_err(|e| e.to_string())?;
+            .map_err(|error| {
+                // Cancelling closed the write side under the request, so
+                // the daemon read at most part of it and did nothing.
+                if switch_cancel.as_ref().is_some_and(SwitchCancel::cancelled) {
+                    switch_withdrawn()
+                } else {
+                    error.to_string().into()
+                }
+            })?;
         // Activity can race the attach response after subscription is installed.
         // Keep only the newest scalar state; the snapshot generation fences any
         // edge older than the handshake snapshot.
@@ -3049,18 +3294,24 @@ impl ClientHandle {
         let mut early_model = None;
         let mut ended_queues = VecDeque::new();
         let mut seen_queue_executions = [None; 2];
+        let mut attach_deadline = Instant::now() + CHAT_ATTACH_TIMEOUT;
         let (session, mut initial) = loop {
             #[cfg(feature = "ui")]
             let health_request = crate::daemon_health::begin();
-            let frame = codec.read(&mut stream);
+            let frame = codec.read(&mut DeadlineReader::new(&mut stream, attach_deadline));
             #[cfg(feature = "ui")]
             match &frame {
-                Err(error) => crate::daemon_health::frame(&stream, Some(error), health_request),
+                Err(error) => crate::daemon_health::frame_with_budget(
+                    &stream,
+                    Some(error),
+                    health_request,
+                    Some(CHAT_ATTACH_TIMEOUT),
+                ),
                 Ok(None) => crate::daemon_health::disconnected(&stream, health_request),
                 _ => {}
             }
             let envelope: ServerEnvelope = frame
-                .map_err(|error| frame_read_error(error, stream.read_timeout().ok().flatten()))?
+                .map_err(|error| frame_read_error(error, CHAT_ATTACH_TIMEOUT))?
                 .ok_or("Daemon disconnected")?;
             if envelope.version != PROTOCOL_VERSION {
                 #[cfg(feature = "ui")]
@@ -3151,7 +3402,10 @@ impl ClientHandle {
                         pane_wait = (pane_wait * 2).min(Duration::from_millis(200));
                         codec
                             .write(
-                                &mut stream,
+                                &mut DeadlineWriter::new(
+                                    &mut stream,
+                                    Instant::now() + CHAT_IO_TIMEOUT,
+                                ),
                                 &ClientEnvelope {
                                     version: PROTOCOL_VERSION,
                                     request_id: attach_request,
@@ -3160,9 +3414,16 @@ impl ClientHandle {
                                 },
                             )
                             .map_err(|error| error.to_string())?;
+                        attach_deadline = Instant::now() + CHAT_ATTACH_TIMEOUT;
                         continue;
                     }
                     let mut failure = start_failure(error);
+                    if intent == Intent::Start && failure.recovery == super::Recovery::UpdateStopped
+                    {
+                        // This was already an explicit start of the saved
+                        // conversation. The same action cannot recover it.
+                        failure.recovery = super::Recovery::Blocked;
+                    }
                     if intent == Intent::RestoreExisting && !failure.recovery.is_blocked() {
                         // An ordinary recovery attachment cannot enter the
                         // account-recovery path, whose callback starts a
@@ -3177,6 +3438,17 @@ impl ClientHandle {
                 _ => return Err("Daemon did not attach the exact native chat".into()),
             }
         };
+        drop(switch_asked);
+        if let Some(source) = direct_resume
+            && (!matches_direct_resume(&source, &session, &initial)
+                || initial.exited
+                || !initial.ready
+                || initial.read_only_reason.is_some())
+        {
+            return Err(StartFailure::retry(
+                "The original conversation did not reopen.",
+            ));
+        }
         if let Some((revision, model)) = early_model {
             initial.active_model_revision = revision;
             initial.active_model = model;
@@ -3198,6 +3470,8 @@ impl ClientHandle {
             })
             .transpose()?;
         crate::descriptor::set_read_timeout_or_hangup(&stream, None).map_err(|e| e.to_string())?;
+        crate::descriptor::set_write_timeout_or_hangup(&stream, Some(CHAT_IO_TIMEOUT))
+            .map_err(|e| e.to_string())?;
         let mut reader_stream = stream.try_clone().map_err(|e| e.to_string())?;
         let cancel = stream.try_clone().map_err(|error| error.to_string())?;
         let body_requested = Arc::new(AtomicBool::new(true));
@@ -3439,7 +3713,7 @@ impl ClientHandle {
                     if reply.prompt && matches!(&envelope.message, ServerMessage::Response { response: ServerResponse::Accepted }) {
                         prompt_accepted.store(true, Ordering::Release);
                     }
-                    let result = match &envelope.message { ServerMessage::Response { response: ServerResponse::Accepted | ServerResponse::Detached } => Ok(None), ServerMessage::Error(error) => Err(error.message.clone()), _ => Err("Unexpected chat command response".into()) };
+                    let result = match envelope.message { ServerMessage::Response { response: ServerResponse::Accepted | ServerResponse::Detached } => Ok(None), ServerMessage::Error(error) => Err(start_failure(error)), _ => Err("Unexpected chat command response".into()) };
                     let _ = reply.reply.try_send(result);
                     // Request-specific command failures are delivered to the
                     // caller; they do not make presentation unavailable.
@@ -3507,6 +3781,9 @@ impl ClientHandle {
                         );
                         if learned { wake(Wake::AgentAddresses); }
                     },
+                    ServerMessage::ChatSideAnswer { chat_id, answer } if chat_id == id => {
+                        wake(Wake::SideAnswer(answer));
+                    },
                     ServerMessage::Response { response: ServerResponse::ChatSnapshot { chat_id, snapshot: update } } if chat_id == id => {
                         read_pending = false;
                         unanswered = None;
@@ -3542,7 +3819,7 @@ impl ClientHandle {
                         let derived = if retain_body {
                             let candidates = append::Lineage::candidates(&update, &base.snapshot);
                             update.apply(&base.snapshot).map(|next| {
-                                let mut lineage = base.lineage.clone(); lineage.record(candidates, &next);
+                                let mut lineage = base.lineage.clone(); lineage.record(candidates, &base.snapshot, &next);
                                 let full = Publication::next(&base, next, true, lineage);
                                 let metadata = full.hidden.as_ref().unwrap().clone();
                                 (Some(full), metadata)
@@ -3603,7 +3880,7 @@ impl ClientHandle {
                         if !quiet { loop {
                             let (base, revision) = publication.capture();
                             let mut snapshot = (*base.snapshot).clone();
-                            if error.code == ipc::ProtocolErrorCode::TerminalUnavailable { snapshot.ready = false; }
+                            if error.code.legacy_code() == ipc::ProtocolErrorCode::TerminalUnavailable { snapshot.ready = false; }
                             snapshot.error = Some(error.message.clone());
                             let mut proposed = Some(if base.resident {
                                 Publication::resident(snapshot, base.clock, base.lineage.clone(), base.source_thread.clone())
@@ -3645,7 +3922,7 @@ impl ClientHandle {
             }
             let _=visibility_stop.try_send(());
             for (_, reply) in std::mem::take(&mut *pending.lock().unwrap_or_else(|p| p.into_inner())) {
-                let _ = reply.reply.try_send(Err(failure.clone()));
+                let _ = reply.reply.try_send(Err(failure.clone().into()));
             }
             for (_,reply) in std::mem::take(&mut *file_pending.lock().unwrap_or_else(|p|p.into_inner())) {
                 let _=reply.try_send(Err(failure.clone()));
@@ -3811,7 +4088,7 @@ impl ClientHandle {
     fn request_response(
         &self,
         request: ClientRequest,
-    ) -> Result<Option<crate::model::TerminalSession>, String> {
+    ) -> Result<Option<crate::model::TerminalSession>, StartFailure> {
         if !self.inner.alive.load(Ordering::Acquire) {
             return Err("Chat is disconnected; exact reattachment is required".into());
         }
@@ -3839,13 +4116,15 @@ impl ClientHandle {
                 },
             );
         }
-        let result = transmit(&self.inner.wire, &self.inner.proof, id, request).and_then(|()| {
-            response
-                .recv_timeout(Duration::from_secs(40))
-                .map_err(|_| {
-                    "Chat request acknowledgement timed out; do not retry blindly".to_string()
-                })?
-        });
+        let result = transmit(&self.inner.wire, &self.inner.proof, id, request)
+            .map_err(StartFailure::from)
+            .and_then(|()| {
+                response
+                    .recv_timeout(Duration::from_secs(40))
+                    .map_err(|_| {
+                        "Chat request acknowledgement timed out; do not retry blindly".to_string()
+                    })?
+            });
         self.inner
             .pending
             .lock()
@@ -3854,12 +4133,14 @@ impl ClientHandle {
         result
     }
     fn request(&self, request: ClientRequest) -> Result<(), String> {
-        self.request_response(request).map(|_| ())
+        self.request_response(request)
+            .map(|_| ())
+            .map_err(|failure| failure.message)
     }
 
     /// The daemon retains and replays the resulting terminal across lost replies.
     /// Credentials stay entirely within the host's native/PTY execution context.
-    pub fn return_terminal(&self) -> Result<crate::model::TerminalSession, String> {
+    pub fn return_terminal(&self) -> Result<crate::model::TerminalSession, StartFailure> {
         let terminal = self
             .request_response(ClientRequest::ChatReturnTerminal {
                 chat_id: self.inner.id,
@@ -4012,6 +4293,20 @@ impl ClientHandle {
             .load()
             .lineage
             .proves(previous, current)
+    }
+
+    /// Validated observation-time changes preserve the exact action owner.
+    pub fn known_timestamp_update(
+        &self,
+        previous: &Arc<super::Item>,
+        current: &Arc<super::Item>,
+    ) -> bool {
+        self.inner
+            .publication
+            .current
+            .load()
+            .lineage
+            .proves_timestamp(previous, current)
     }
 
     pub fn set_visible(&self, visible: bool) -> Result<(), String> {
@@ -4430,5 +4725,7 @@ pub mod fixture {
     }
 }
 
+#[cfg(test)]
+mod antigravity_resume_tests;
 #[cfg(test)]
 mod tests;

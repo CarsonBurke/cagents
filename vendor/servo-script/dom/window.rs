@@ -3150,6 +3150,7 @@ impl Window {
             source_document.has_trustworthy_ancestor_origin(),
             source_document.creation_sandboxing_flag_set_considering_parent_iframe(),
         )
+        .with_site_for_cookies(source_document.site_for_cookies())
     }
 
     /// Handle a potential change to the [`ViewportDetails`] of this [`Window`],

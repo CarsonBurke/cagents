@@ -2,7 +2,7 @@ use super::*;
 use crate::model::{ChannelId, ProjectChannel};
 use crate::sidebar::SidebarChannel;
 use crate::workspace_model::ModelEdit;
-use std::collections::{BTreeMap, hash_map::Entry};
+use std::collections::BTreeMap;
 
 mod checkout;
 pub(in crate::app) mod missing_checkout;
@@ -38,19 +38,33 @@ pub(super) fn close_sessions_sparing_agents(sessions: Vec<CardKind>) -> Result<(
 /// Fresh can be attempted again; inventory alone cannot authorize that change.
 pub(super) fn close_captured_chat(source: crate::chat::Session) -> Result<(), String> {
     let socket = crate::terminal::ipc::daemon_socket_path().map_err(|error| error.to_string())?;
-    let Some(mut client) = connect(&socket)? else {
-        return no_daemon_captured_close_result(&source);
+    let Some(mut client) = connect_for_chat_close(&socket, &source)? else {
+        return Ok(());
     };
     close_captured_chat_with(&mut client, &source)
 }
 
+pub(super) fn connect_for_chat_close(
+    socket: &std::path::Path,
+    source: &crate::chat::Session,
+) -> Result<Option<crate::control::ControlClient>, String> {
+    let client = connect(socket)?;
+    if client.is_none() {
+        no_daemon_captured_close_result(source)?;
+    }
+    Ok(client)
+}
+
 fn no_daemon_captured_close_result(source: &crate::chat::Session) -> Result<(), String> {
-    if source.terminal.is_some() {
+    if source.terminal.is_some()
+        || source.owned_codex_listener.is_some()
+        || source.native_continuity.retains_provider()
+    {
         return Err(
             "Reconnect the daemon to confirm the retained native provider has stopped".into(),
         );
     }
-    no_daemon_close_result(&[CardKind::Chat(source.clone())])
+    Ok(())
 }
 
 fn close_captured_chat_with(
@@ -450,6 +464,8 @@ pub struct State {
     closing: HashMap<ChannelId, ChannelCloseAttempt>,
     /// Deletions that failed, with why, until retried or declined.
     failed: HashMap<ChannelId, String>,
+    /// Registry-removed channels still waiting for a local editor or move.
+    deferred_project_deletions: HashSet<ChannelId>,
     /// Channels this window has deleted.
     ///
     /// A window is not sent the echo of its own edits, so its cached copy of
@@ -500,6 +516,12 @@ pub struct State {
     /// Whether a complete model or a worktree listing arrived since this
     /// window last moved its strip-only panes into channels.
     pub(in crate::app) strip_adoption_pending: bool,
+    pub(in crate::app) pending_worktree_owners: Option<worktree_ui::PassiveOwnerRead>,
+    pub(super) superseded_worktree_owners: Option<u64>,
+    pub(super) queued_worktree_owners: Option<worktree_ui::PassiveOwnerSelection>,
+    /// Projects of worktrees already retired when the window loaded. Their
+    /// rows are gone, but older window-only panes can still be filed there.
+    pub(in crate::app) retired_worktree_projects: HashMap<PathBuf, ProjectId>,
     /// The branch each worktree this window has listed was on, by folder, so
     /// a channel whose worktree is removed can recreate it on that branch:
     /// once Git forgets the worktree, nothing else records it.
@@ -1048,8 +1070,10 @@ impl Cagents {
         // Its new panes start in this directory, so it must not be removed
         // while the channel is being made.
         let directory = match &checkout {
-            Some(checkout) => checkout.clone(),
-            None => self.project_primary_worktree(project_id)?,
+            Some(checkout) if super::worktree_ui::worktree_directory_available(checkout) => {
+                checkout.clone()
+            }
+            _ => super::worktree_ui::project_main_checkout(project),
         };
         if let Err(error) = self.worktree_protections.protect_next(&directory) {
             self.status = Some(TransientNotice::warning(format!(
@@ -1588,7 +1612,15 @@ impl Cagents {
     /// registry clears a title its conversation suggested when that
     /// conversation leaves.
     fn channel_retires_unattended(&self, id: ChannelId) -> bool {
-        !self.channel_is_named(id) && self.channel_holds_nothing(id)
+        let parked = self.durable.channels.iter().any(|channel| {
+            channel.id == id
+                && (self.project_ui.closing.contains_key(&channel.project_id)
+                    || self
+                        .project_ui
+                        .parked_channels
+                        .contains_key(&channel.project_id))
+        });
+        !parked && !self.channel_is_named(id) && self.channel_holds_nothing(id)
     }
 
     /// Whether `id` carries a name given to it rather than one suggested by
@@ -2038,7 +2070,10 @@ impl Cagents {
     fn channel_deletion_blocker(&self, cards: &[CardId]) -> Option<&'static str> {
         if cards.iter().any(|card| self.pane_transfer_pending(*card)) {
             Some("Wait for the pane move to finish before deleting this channel.")
-        } else if !self.unsaved_channel_editors(cards).is_empty() {
+        } else if cards
+            .iter()
+            .any(|&card| self.editor_holds_unsaved_work(card))
+        {
             Some("Save or discard the unsaved editor changes in this channel before deleting it.")
         } else {
             None
@@ -2110,9 +2145,13 @@ impl Cagents {
     /// shows them all deleting, the workspace leaves the active one for a
     /// channel that stays, and the channels with no session to close retire
     /// together, with one projection and one save.
-    pub(super) fn delete_channels(&mut self, ids: Vec<ChannelId>) -> Task<Message> {
+    fn delete_channels(&mut self, ids: Vec<ChannelId>) -> Task<Message> {
         let mut started = Vec::with_capacity(ids.len());
         for id in ids {
+            if self.channel_ui.is_deleting(id) {
+                self.channel_ui.deferred_project_deletions.remove(&id);
+                continue;
+            }
             let Some(cards) = self
                 .durable
                 .channels
@@ -2120,17 +2159,16 @@ impl Cagents {
                 .find(|channel| channel.id == id)
                 .map(|channel| channel.cards.clone())
             else {
+                self.channel_ui.deferred_project_deletions.remove(&id);
                 continue;
             };
             if let Some(blocker) = self.channel_deletion_blocker(&cards) {
                 self.status = Some(TransientNotice::warning(blocker));
                 continue;
             }
-            let Entry::Vacant(deletion) = self.channel_ui.deleting.entry(id) else {
-                continue;
-            };
+            self.channel_ui.deferred_project_deletions.remove(&id);
             let deadline = Instant::now() + CHANNEL_DELETE_START_TIMEOUT;
-            deletion.insert(deadline);
+            self.channel_ui.deleting.insert(id, deadline);
             // A channel the user deleted stays deleted; reopening one of its
             // cards does not bring it back.
             self.fail_channel_reopen(
@@ -2403,10 +2441,44 @@ impl Cagents {
         self.retire_channel(id, true)
     }
 
-    /// A closing project has already lost its registry channels. Keep a
-    /// failed local deletion available to retry while the project waits for it.
+    /// The registry already removed these identities. Keep any failed
+    /// checked cleanup reachable even after the project opens again.
+    pub(super) fn delete_project_channels(&mut self, ids: Vec<ChannelId>) -> Task<Message> {
+        self.channel_ui.deleted.extend(ids.iter().copied());
+        self.channel_ui
+            .deferred_project_deletions
+            .extend(ids.iter().copied());
+        self.delete_channels(ids)
+    }
+
+    /// Resume checked cleanup once the local blocker clears. A replacement
+    /// registry clears `shared`, so its silence cannot authorize cleanup.
+    pub(super) fn resume_project_channel_deletions(&mut self) -> Option<Task<Message>> {
+        let deferred = &self.channel_ui.deferred_project_deletions;
+        // Leaving the channel rebuilds the strip. Let a pane's accepted close
+        // commit or release its reservation before changing the strip.
+        if deferred.is_empty() || self.update_prepared || self.workspace.pending_close().is_some() {
+            return None;
+        }
+        let ready = self
+            .durable
+            .channels
+            .iter()
+            .filter(|channel| {
+                channel.shared
+                    && deferred.contains(&channel.id)
+                    && self.channel_deletion_blocker(&channel.cards).is_none()
+            })
+            .map(|channel| channel.id)
+            .collect::<Vec<_>>();
+        (!ready.is_empty()).then(|| self.delete_channels(ready))
+    }
+
+    /// A closing project has already lost its registry channels. Keep local
+    /// cleanup available until it succeeds.
     pub(super) fn keeps_registry_removed_channel(&self, id: ChannelId) -> bool {
         self.channel_ui.is_deleting(id)
+            || self.channel_ui.was_deleted(id)
             || (self.channel_ui.failed.contains_key(&id)
                 && self.durable.channels.iter().any(|channel| {
                     channel.id == id && self.project_ui.closing.contains_key(&channel.project_id)
@@ -2496,6 +2568,7 @@ impl Cagents {
         let focused = self.durable.channels[index].focused;
         let mut retained_scope = None;
         let channel = Arc::make_mut(&mut self.durable).channels.remove(index);
+        self.channel_ui.deferred_project_deletions.remove(&id);
         // Every window loses the channel, not only this one. A deletion that
         // arrived from the registry publishes it right back, which the registry
         // answers as a no-op because the channel is already gone - cheaper than
@@ -2510,6 +2583,7 @@ impl Cagents {
             self.channel_ui.emptied.retain(|emptied| emptied.id != id);
         }
         let mut freed_utility = false;
+        let mut kept = false;
         for card in channel.cards {
             // A utility pane outlives the channel it was visiting: it leaves
             // with no channel, which every worktree strip shows, and opening
@@ -2565,6 +2639,12 @@ impl Cagents {
                 // finds nothing to start.
                 self.forget_reopening(card);
             } else {
+                if self
+                    .card_state(card)
+                    .is_some_and(|state| state.existence.is_open())
+                {
+                    kept |= self.keep_unsent_on_close(card);
+                }
                 self.chat_discard(card);
             }
             self.cards.remove(&card);
@@ -2572,6 +2652,9 @@ impl Cagents {
             if let Some(state) = self.card_state_mut(card) {
                 state.existence = super::project_ui::removed_existence("channel deleted by user");
             }
+        }
+        if kept {
+            self.report_kept_chat_work();
         }
         if retained_scope.is_some() {
             self.status = Some(TransientNotice::warning(
@@ -3123,6 +3206,7 @@ pub(in crate::app) mod tests {
                 revision: 7,
                 panes: vec![],
                 retired: vec![],
+                chat_pane_successions: Vec::new(),
             }],
             ..Default::default()
         }
@@ -3145,7 +3229,7 @@ pub(in crate::app) mod tests {
             let mut app = super::super::tests::context_inspector_test_app(false);
             let (send, received) = test_model_channel();
             app.workspace_model_tx = send;
-            app.workspace_model = model_with_empty_channel(current);
+            app.workspace_model = model_with_empty_channel(current).into();
             app.channel_ui
                 .retire_candidates
                 .insert(original, Retirement::Closed);
@@ -3181,7 +3265,8 @@ pub(in crate::app) mod tests {
                 model_with_empty_channel(crate::workspace_model::ChannelIncarnation {
                     creation_ordinal: ordinal,
                     ..original
-                });
+                })
+                .into();
             Arc::make_mut(&mut app.durable)
                 .channels
                 .push(crate::model::ProjectChannel {
@@ -3527,6 +3612,7 @@ pub(in crate::app) mod tests {
                     .unwrap(),
                 ],
                 retired: Vec::new(),
+                chat_pane_successions: Vec::new(),
             });
         let prompt = format!("Explain the parser {}", "with detailed context ".repeat(12));
         let expected =
@@ -3582,6 +3668,7 @@ pub(in crate::app) mod tests {
                 Pane::from_card(&b, Some("/repo".into())).unwrap(),
             ],
             retired: Vec::new(),
+            chat_pane_successions: Vec::new(),
         });
         assert_eq!(
             app.channel_primary_chat(&app.durable.channels[0]),
@@ -4400,6 +4487,11 @@ pub(in crate::app) mod tests {
                 });
             channels.push(id);
         }
+        for channel in &mut Arc::make_mut(&mut app.durable).channels {
+            if channel.project_id == project {
+                channel.shared = true;
+            }
+        }
         app.refresh_sidebar_channels();
         (app, channels, conversation)
     }
@@ -4463,7 +4555,7 @@ pub(in crate::app) mod tests {
                 .cards
                 .retain(|card| *card != conversation);
             let (saved, refreshed) = (persists(), sidebar_refreshes());
-            drop(app.close_shared_project(Path::new("/repo")));
+            drop(app.close_shared_project(Path::new("/repo"), &[]));
             let counts = (persists() - saved, sidebar_refreshes() - refreshed);
             assert!(channels.iter().all(|id| !channel_exists(&app, *id)));
             assert!(
@@ -4528,8 +4620,14 @@ pub(in crate::app) mod tests {
     #[test]
     fn a_timed_out_channel_survives_reconciliation_during_project_removal() {
         let (mut app, doomed, card) = channel_with_starting_terminal();
+        Arc::make_mut(&mut app.durable)
+            .channels
+            .iter_mut()
+            .find(|channel| channel.id == doomed)
+            .unwrap()
+            .shared = true;
         app.workspace_model.identity = uuid::Uuid::new_v4();
-        drop(app.close_shared_project(Path::new("/repo")));
+        drop(app.close_shared_project(Path::new("/repo"), &[]));
         let deadline = app.channel_ui.deleting[&doomed];
         drop(app.poll_channel_deletion(doomed, deadline, deadline));
         drop(app.reconcile_workspace_model());
@@ -4551,7 +4649,7 @@ pub(in crate::app) mod tests {
         let (mut app, channels, conversation) = project_of_channels(2);
         let doomed = channels[0];
         let project = app.sidebar_model.projects.last().unwrap().id;
-        drop(app.close_shared_project(Path::new("/repo")));
+        drop(app.close_shared_project(Path::new("/repo"), &[]));
         assert!(channel_exists(&app, doomed) && app.channel_ui.is_deleting(doomed));
         assert!(channels[1..].iter().all(|id| !channel_exists(&app, *id)));
         assert_eq!(app.active_workspace.as_deref(), Some(Path::new("/repo")));
@@ -4584,6 +4682,97 @@ pub(in crate::app) mod tests {
         );
     }
 
+    #[test]
+    fn peer_project_close_resumes_after_channel_editor_is_clean() {
+        use crate::repository_widget::{EditorAction, EditorEdit, RepositoryRuntime};
+
+        let (mut app, registered, conversation, editor) = channel_with_an_editor(|card| {
+            RepositoryRuntime::open_fixture(card, "notes.txt", "saved\n").0
+        });
+        let project = app.sidebar_model.projects.last().unwrap().id;
+        let repository = PathBuf::from("/repo");
+        let unpublished = app.durable.channels[1].id;
+        let unpublished_card = CardId::new();
+        let mut unpublished_state = app.card_state(conversation).unwrap().clone();
+        unpublished_state.id = unpublished_card;
+        unpublished_state.kind = CardKind::Chat(chat_session());
+        let durable = Arc::make_mut(&mut app.durable);
+        durable.cards.push(unpublished_state.clone());
+        durable.channels[1].cards.push(unpublished_card);
+        durable.channels[1].focused = Some(unpublished_card);
+        drop(
+            app.update(Message::Repository(RepositoryAction::EditorAction {
+                card: editor,
+                action: EditorAction::Edit(EditorEdit::Insert('!')),
+            })),
+        );
+        assert!(app.editor_holds_unsaved_work(editor));
+
+        drop(app.close_shared_project(&repository, &[registered]));
+        drop(app.retire_registry_removed_channel(registered));
+        assert!(app.channel_ui.was_deleted(registered));
+        assert!(app.editor_holds_unsaved_work(editor));
+        assert!(!app.channel_ui.is_deleting(registered));
+        assert!(!app.channel_ui.failed.contains_key(&registered));
+        assert!(!app.project_ui.close_in_flight.contains(&project));
+
+        drop(app.update(Message::Repository(RepositoryAction::Undo { card: editor })));
+        assert!(!app.editor_holds_unsaved_work(editor));
+        assert!(app.channel_ui.closing_sessions(registered));
+
+        drop(app.handle_channel_ui(Action::SessionsClosed(
+            registered,
+            app.channel_ui.close_operation(registered),
+            Ok(()),
+        )));
+        assert!(!channel_exists(&app, registered));
+        assert!(app.project_ui.close_in_flight.contains(&project));
+        let generation = app.project_ui.close_generation[&project];
+        drop(
+            app.handle_project_action(project_ui::Action::ProjectSessionsClosed(
+                project,
+                generation,
+                Ok(project_ui::ProjectSessionClosure::for_roots(vec![
+                    repository,
+                ])),
+            )),
+        );
+        assert!(app.sidebar_model.project(project).is_none());
+        assert!(app.channel_ui.was_deleted(registered));
+        assert!(channel_exists(&app, unpublished));
+        assert_eq!(app.card_state(unpublished_card), Some(&unpublished_state));
+    }
+
+    #[test]
+    fn peer_project_close_waits_for_an_accepted_pane_close() {
+        use crate::repository_widget::{EditorAction, EditorEdit, RepositoryRuntime};
+
+        let (mut app, registered, _, editor) = channel_with_an_editor(|card| {
+            RepositoryRuntime::open_fixture(card, "notes.txt", "saved\n").0
+        });
+        let pane = WorkspaceCard::new(editor, "Editor", CardWidth::Fraction(0.5)).unwrap();
+        app.workspace.add_card(pane, 1, true).unwrap();
+        drop(
+            app.update(Message::Repository(RepositoryAction::EditorAction {
+                card: editor,
+                action: EditorAction::Edit(EditorEdit::Insert('!')),
+            })),
+        );
+        assert!(app.editor_holds_unsaved_work(editor));
+        drop(app.close_shared_project(Path::new("/repo"), &[registered]));
+        // A pane's ordinary close has reserved the strip but has yet to run
+        // CommitClose when the editor reports that its buffer is clean.
+        app.workspace.request_close(editor).unwrap();
+        drop(app.update(Message::Repository(RepositoryAction::Undo { card: editor })));
+        assert!(!app.editor_holds_unsaved_work(editor));
+        assert!(!app.channel_ui.is_deleting(registered));
+        assert_eq!(app.workspace.pending_close().unwrap().unmounting, editor);
+
+        drop(app.update(Message::CommitClose(editor)));
+        assert!(!app.card_state(editor).unwrap().existence.is_open());
+        assert!(app.channel_ui.closing_sessions(registered));
+    }
+
     /// Removing a project removes its channels from the registry while this
     /// window is still closing their sessions. The window's own deletion
     /// finishes each one, rather than retiring it as a peer's deletion and
@@ -4596,7 +4785,7 @@ pub(in crate::app) mod tests {
         let doomed = channels[0];
         let project = app.sidebar_model.projects.last().unwrap().id;
         let repository = PathBuf::from("/repo");
-        drop(app.close_shared_project(&repository));
+        drop(app.close_shared_project(&repository, &[]));
         assert!(app.channel_ui.closing_sessions(doomed));
         let operation = app.channel_ui.close_operation(doomed);
         let sequence = app.workspace_model.sequence + 1;
@@ -4633,6 +4822,51 @@ pub(in crate::app) mod tests {
         );
     }
 
+    #[test]
+    fn a_replayed_creation_of_a_closed_project_channel_closes_its_session() {
+        use super::super::workspace_model_sync::ModelUpdate;
+        use crate::workspace_model::delta::{EditEffects, EditReceipt};
+
+        let (mut app, id, _, card) = channel_with_a_conversation();
+        app.workspace_model.identity = uuid::Uuid::new_v4();
+        drop(app.apply_workspace_model_update(ModelUpdate::Committed {
+            receipt: EditReceipt {
+                identity: app.workspace_model.identity,
+                sequence: app.workspace_model.sequence + 1,
+                effects: EditEffects {
+                    removed_channels: vec![id],
+                    ..Default::default()
+                },
+            },
+            edit: ModelEdit::CreateChannel {
+                id,
+                repository: "/repo".into(),
+                title: String::new(),
+                title_source: Default::default(),
+                checkout: None,
+            },
+            views: Default::default(),
+        }));
+        assert!(app.channel_ui.closing_sessions(id));
+        assert!(app.card_state(card).unwrap().existence.is_open());
+        drop(app.handle_channel_ui(Action::SessionsClosed(
+            id,
+            app.channel_ui.close_operation(id),
+            Err("fixture refused the close".into()),
+        )));
+        drop(app.reconcile_workspace_model());
+        assert!(channel_exists(&app, id));
+        assert!(app.card_state(card).unwrap().existence.is_open());
+        drop(app.handle_channel_ui(Action::RetryFailed(id)));
+        drop(app.handle_channel_ui(Action::SessionsClosed(
+            id,
+            app.channel_ui.close_operation(id),
+            Ok(()),
+        )));
+        assert!(!channel_exists(&app, id));
+        assert!(!app.card_state(card).unwrap().existence.is_open());
+    }
+
     /// Another window can delete a channel, or remove its project, while
     /// this window is already deleting it. The registry drops the channel's
     /// shared view with it, after this window captured its panes as shared;
@@ -4652,6 +4886,7 @@ pub(in crate::app) mod tests {
             revision: 1,
             panes: vec![Pane::from_card(&card, Some("/repo".into())).unwrap()],
             retired: Vec::new(),
+            chat_pane_successions: Vec::new(),
         });
         drop(app.delete_channel(doomed));
         assert!(app.channel_ui.closing_sessions(doomed));
@@ -4695,7 +4930,7 @@ pub(in crate::app) mod tests {
     fn a_channel_retired_while_its_sessions_close_is_not_refused_as_changed() {
         let (mut app, channels, _) = project_of_channels(0);
         let doomed = channels[0];
-        drop(app.close_shared_project(Path::new("/repo")));
+        drop(app.close_shared_project(Path::new("/repo"), &[]));
         let operation = app.channel_ui.close_operation(doomed);
         drop(app.retire_peer_channel(doomed));
         app.status = None;
@@ -4706,7 +4941,7 @@ pub(in crate::app) mod tests {
         // retry.
         let (mut app, channels, _) = project_of_channels(0);
         let doomed = channels[0];
-        drop(app.close_shared_project(Path::new("/repo")));
+        drop(app.close_shared_project(Path::new("/repo"), &[]));
         let operation = app.channel_ui.close_operation(doomed);
         drop(app.retire_peer_channel(doomed));
         drop(app.handle_channel_ui(Action::SessionsClosed(
@@ -4831,6 +5066,10 @@ pub(in crate::app) mod tests {
     fn deleting_the_active_channel_retires_its_chats_and_lands_on_a_survivor() {
         let (mut app, doomed, survivor, conversation) = channel_with_a_conversation();
         assert_eq!(app.sidebar_model.projects[0].channels.len(), 2);
+        app.chat_ui = super::super::chat_ui::State::with_drafts(HashMap::from([(
+            conversation,
+            "Channel draft".to_owned(),
+        )]));
 
         // Asking is not doing: a channel holding a live conversation says what
         // it is about to close before it closes anything.
@@ -4867,6 +5106,10 @@ pub(in crate::app) mod tests {
         assert!(
             !chat.existence.is_open(),
             "a conversation that lived only in the channel goes with it"
+        );
+        assert_eq!(
+            app.persistent_workspace().kept_chat_drafts[&conversation].text,
+            "Channel draft"
         );
         assert_eq!(app.sidebar_model.projects[0].channels.len(), 1);
         assert_eq!(
@@ -5409,6 +5652,22 @@ pub(in crate::app) mod close_tests {
             },
         }));
         source
+    }
+
+    #[test]
+    fn pane_close_without_a_daemon_only_settles_an_unretained_chat() {
+        let root = tempfile::tempdir().unwrap();
+        let socket = root.path().join("daemon.sock");
+        let mut source = captured_source();
+        assert!(connect_for_chat_close(&socket, &source).unwrap().is_none());
+        source.native_continuity = crate::chat::NativeContinuity::Durable {
+            provider_version: "fixture".into(),
+        };
+        assert!(connect_for_chat_close(&socket, &source).is_err());
+        source.native_continuity =
+            crate::chat::NativeContinuity::RetainedClaudeActor { protocol: 2 };
+        assert!(connect_for_chat_close(&socket, &source).is_err());
+        assert!(connect_for_chat_close(&socket, &paired_source()).is_err());
     }
 
     #[test]

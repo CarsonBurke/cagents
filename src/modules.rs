@@ -21,17 +21,19 @@ pub mod names;
 #[doc(hidden)]
 pub mod native_chat_capacity;
 pub mod search_match;
-// The repository fixtures the UI crate's tests share allocate through this;
-// that build uses only part of it.
+// Workspace fixtures share this support. Dependency builds use only part of it.
 #[cfg(any(test, feature = "test-support"))]
 #[cfg_attr(not(test), allow(dead_code))]
-pub(crate) mod test_fixture;
+#[doc(hidden)]
+pub mod test_fixture;
 
 pub mod account;
 pub mod agent;
 pub mod agent_execution;
 pub mod automations;
+pub mod browser_agent;
 pub mod chat;
+pub mod close_proof;
 pub mod companion;
 pub mod control;
 #[doc(hidden)]
@@ -41,9 +43,9 @@ pub mod daemon;
 pub mod daemon_health;
 #[doc(hidden)]
 pub mod descriptor;
-pub(crate) mod descriptor_frame;
-/// The daemon's open-descriptor limit, which the processes it starts never inherit.
-#[cfg(feature = "host")]
+pub mod descriptor_frame;
+/// The open-descriptor limit of a process that holds many daemon connections:
+/// the daemon, and any process connected to a device through SSH.
 pub mod descriptor_limit;
 #[cfg(feature = "ui")]
 pub mod design;
@@ -54,6 +56,8 @@ pub mod device_trust;
 pub mod diagnostics;
 #[cfg(feature = "ui")]
 pub mod document_link;
+#[cfg(any(feature = "ui", feature = "host"))]
+pub mod file_read;
 #[cfg(any(feature = "ui", feature = "host"))]
 #[doc(hidden)]
 pub mod file_url;
@@ -66,19 +70,15 @@ pub mod filesystem_recovery_context;
 ))]
 #[doc(hidden)]
 pub mod fixture_startup;
-#[cfg(any(feature = "ui", feature = "host"))]
-pub mod fixture_workspace;
 #[doc(hidden)]
 pub mod flock;
 pub mod fs_safety;
 /// Watches on open files that wake only the subscribers of the changed inode.
-#[cfg(any(feature = "host", target_os = "macos"))]
-pub(crate) mod fs_watch;
+pub mod fs_watch;
 pub mod git_marker;
 #[cfg(any(feature = "ui", feature = "host"))]
-pub mod git_watch;
-#[cfg(any(feature = "ui", feature = "host"))]
 pub mod github;
+pub(crate) mod github_failure;
 pub mod github_identity;
 pub(crate) mod github_rate_limit;
 pub mod github_status;
@@ -96,10 +96,15 @@ pub mod location;
 pub mod mobile;
 pub mod model;
 pub mod notifications;
+#[doc(hidden)]
+pub mod path_watch;
 pub mod performance;
-#[cfg(any(feature = "ui", feature = "host"))]
-pub mod persistence;
-pub(crate) mod pinned_process;
+// Unit tests that exercise private repository and recovery paths use the
+// window store source directly to avoid a dependency back to this crate.
+#[cfg(all(test, any(feature = "ui", feature = "host")))]
+#[path = "persistence_fixture.rs"]
+mod persistence;
+pub mod pinned_process;
 pub mod process;
 pub mod project_location;
 pub mod project_sessions;
@@ -110,11 +115,14 @@ pub mod recovery_authority;
 pub mod repository;
 #[cfg(feature = "ui")]
 pub mod review_cache;
+pub mod revision;
 #[doc(hidden)]
 pub mod secure_file;
 mod selected_file_path;
 #[cfg(feature = "ui")]
 mod separator;
+#[cfg(feature = "host")]
+pub mod session_environment;
 pub mod settings;
 #[cfg(feature = "ui")]
 pub mod splitter;
@@ -138,7 +146,6 @@ pub mod unified_diff;
 pub mod update;
 pub mod upgrade;
 pub mod work;
-pub mod worktree_branch;
 pub mod worktree_cleanup;
 pub mod worktree_content;
 #[cfg(any(feature = "ui", feature = "host"))]

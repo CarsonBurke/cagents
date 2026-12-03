@@ -142,3 +142,12 @@ bounds (vendor/iced-graphics/README.cagents.md), and iced_widget's
 code editor measure edits, keep `[Image N]` references whole and place late
 insertions from it. `attachment_draft::tests::word_and_line_selections_report_and_edit_the_span_they_cover`
 covers it.
+
+## Shared descendants for retained layouts
+
+`layout::Node::share_children` lets retained transcript rows keep the
+descendants of a cached layout in shared storage. A clone can be positioned
+independently in its parent column without copying the layout below it.
+Ordinary layout construction continues to store descendants in a vector.
+The chat UI's retained-layout tests cover reuse and recomputation at a
+different width.

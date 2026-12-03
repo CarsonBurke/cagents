@@ -526,8 +526,8 @@ impl Cagents {
         // replace the daemon.
         if self.update_prepared
             || !runtime.commands.is_idle()
-            || runtime.attachment_chooser_pending.is_some()
-            || runtime.pastes_pending > 0
+            || runtime.choosing_attachments()
+            || runtime.attachment_inserts.count() > 0
         {
             return Readiness::Later;
         }
@@ -1011,14 +1011,19 @@ mod tests {
         let card = live_chat(&mut app, Some("thread"));
         lose(&mut app, card, Instant::now());
         let target = chat_runtime(&app, card).target;
-        app.chat_runtime_mut(target).unwrap().pastes_pending = 1;
+        let ticket = app
+            .chat_runtime_mut(target)
+            .unwrap()
+            .begin_attachment_insert();
         let due = app.chat_ui.reattach.due(card).unwrap();
         drop(app.pump_reattach(due));
         assert!(attempt(&app, card).is_none());
         assert_eq!(app.chat_ui.reattach.attempts(card), Some(0));
         assert_eq!(app.chat_ui.reattach.due(card), Some(due + RECHECK));
         assert!(chat_runtime(&app, card).reattaching);
-        app.chat_runtime_mut(target).unwrap().pastes_pending = 0;
+        app.chat_runtime_mut(target)
+            .unwrap()
+            .cancel_attachment_insert(ticket.id(), None);
         make_attempt(&mut app, card);
     }
 

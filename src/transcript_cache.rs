@@ -3,7 +3,7 @@
 #[cfg(feature = "host")]
 mod actor_journal;
 #[cfg(feature = "host")]
-pub(crate) use actor_journal::ActorJournalRetention;
+pub use actor_journal::ActorJournalRetention;
 use std::{
     fs, io,
     os::unix::fs::MetadataExt,
@@ -50,7 +50,7 @@ fn private_file(path: &Path) -> io::Result<File> {
 }
 
 #[cfg(feature = "host")]
-pub(crate) fn create(root: &Path) -> io::Result<(PathBuf, crate::instance::OwnedLock)> {
+pub fn create(root: &Path) -> io::Result<(PathBuf, crate::instance::OwnedLock)> {
     let _gate = crate::instance::owned_file_lock(
         private_file(&root.join("transcript-cache.lock"))?,
         libc::LOCK_SH,
@@ -73,7 +73,7 @@ pub(crate) fn create(root: &Path) -> io::Result<(PathBuf, crate::instance::Owned
 /// The caller owns this cache's lease. A dead helper's semantic journal is
 /// evidence, not disposable transcript data, until explicitly sealed/drained.
 #[cfg(feature = "host")]
-pub(crate) fn remove_if_reclaimable(directory: &Path) -> io::Result<bool> {
+pub fn remove_if_reclaimable(directory: &Path) -> io::Result<bool> {
     if !actor_journal::reclaimable(directory)? {
         return Ok(false);
     }

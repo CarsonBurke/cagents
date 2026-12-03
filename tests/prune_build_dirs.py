@@ -18,8 +18,10 @@ import unittest
 
 ROOT = Path(__file__).resolve().parents[1]
 PRUNER = ROOT / "scripts/prune-build-dirs"
-# Build output counts as idle after IDLE seconds here, so tests wait
-# SETTLE seconds instead of faking times: a change time cannot be faked.
+# A change time cannot be faked, so time passes for real. Most tests need
+# build output only to count as idle, and prune with no idle time at all;
+# those that tell an idle entry from a recent one call real_idle(), which
+# makes output idle after IDLE seconds and has settle() wait SETTLE.
 IDLE = 1.0
 SETTLE = 2.0
 # Bounds only a hang: every wait it guards returns as soon as what it waits for happens.
@@ -40,11 +42,20 @@ class PruneBuildDirs(unittest.TestCase):
                     if not key.startswith("CAGENTS_BUILD_")}
         # Only private directories are ever searched.
         self.env |= {"HOME": str(self.home), "CAGENTS_BUILD_PRUNE_ROOTS": str(self.roots)}
+        self.idle = self.settle_seconds = 0.0
 
-    def prune(self, *arguments, apply=True, status=0):
-        command = [str(PRUNER), "--lock", str(self.root / "lock"), "--log", str(self.log),
+    def real_idle(self):
+        """Count only output unwritten for IDLE seconds as idle."""
+        self.idle, self.settle_seconds = IDLE, SETTLE
+
+    def prune(self, *arguments, apply=True, status=0, managed_log=False, limit_writes=False):
+        log_option = "--managed-log" if managed_log else "--log"
+        command = [str(PRUNER), "--lock", str(self.root / "lock"), log_option, str(self.log),
                    "--mirror", str(self.roots / "cargo-build"), "--verbose",
-                   "--max-idle", str(IDLE / 86400), "--orphan-hours", str(IDLE / 3600)]
+                   "--max-idle", str(self.idle / 86400), "--orphan-hours", str(self.idle / 3600)]
+        if limit_writes:
+            # Turn a file size limit into a write error instead of a signal.
+            command = ["sh", "-c", 'trap "" XFSZ; ulimit -f 1; exec "$@"', "sh", *command]
         result = subprocess.run(command + (["--apply"] if apply else []) + list(arguments),
                                 env=self.env, capture_output=True, text=True, timeout=HANG_GUARD)
         self.assertEqual(result.returncode, status, result.stderr)
@@ -74,7 +85,7 @@ class PruneBuildDirs(unittest.TestCase):
         return path
 
     def settle(self):
-        time.sleep(SETTLE)
+        time.sleep(self.settle_seconds)
 
     def test_removes_idle_build_output_wherever_it_is(self):
         worktree = self.target(self.roots / "repo/.worktrees/old/target")
@@ -90,23 +101,119 @@ class PruneBuildDirs(unittest.TestCase):
         self.assertTrue((self.roots / "repo/.worktrees/old").is_dir())
         self.assertEqual(len(self.log.read_text().splitlines()), 4)
 
+    def test_managed_removal_log_rotates_and_retains_recent_complete_rows(self):
+        limit = 1 << 20
+        oldest = b"old record\n"
+        latest = b"most recent record\n"
+        middle = b"intervening record\n"
+        repetitions = (limit - len(oldest + latest)) // len(middle)
+        self.log.write_bytes(oldest + middle * repetitions + latest)
+        self.assertLessEqual(self.log.stat().st_size, limit)
+        self.assertLess(limit - self.log.stat().st_size, 50)
+        path = self.target(self.roots / "lane/target")
+        self.settle()
+
+        self.prune(managed_log=True)
+
+        self.assertFalse(path.exists())
+        rows = self.log.read_bytes().splitlines(keepends=True)
+        self.assertLessEqual(self.log.stat().st_size, limit)
+        self.assertEqual(rows[0], middle)
+        self.assertEqual(rows[-2], latest)
+        self.assertIn(os.fsencode(path), rows[-1])
+
+    def test_oversized_legacy_log_is_bounded_even_without_a_removal(self):
+        recent = b"recent record\n"
+        self.log.write_bytes(b"older content\n" * (1 << 17) + recent)
+        previous_size = self.log.stat().st_size
+        with (self.root / "lock").open("w") as lock:
+            fcntl.flock(lock, fcntl.LOCK_EX)
+            self.prune(managed_log=True, status=75)
+        self.assertEqual(self.log.stat().st_size, previous_size)
+        self.prune(apply=False, managed_log=True)
+        self.assertEqual(self.log.stat().st_size, previous_size)
+
+        self.prune(managed_log=True)
+
+        self.assertLessEqual(self.log.stat().st_size, 1 << 20)
+        self.assertTrue(self.log.read_bytes().endswith(recent))
+
+    def test_explicit_removal_log_remains_append_only(self):
+        old_row = b"kept old record\n"
+        self.log.write_bytes(old_row * (1 << 17))
+        previous_size = self.log.stat().st_size
+        path = self.target(self.roots / "lane/target")
+        self.settle()
+
+        self.prune()
+
+        with self.log.open("rb") as log:
+            self.assertEqual(log.readline(), old_row)
+            log.seek(previous_size)
+            self.assertIn(os.fsencode(path), log.read())
+
+    def test_managed_log_write_failure_does_not_stop_pruning(self):
+        legacy = b"existing log record\n" * (1 << 16)
+        self.log.write_bytes(legacy)
+        path = self.target(self.roots / "lane/target")
+        self.settle()
+
+        output = self.prune(managed_log=True, limit_writes=True)
+
+        self.assertFalse(path.exists())
+        self.assertEqual(self.log.read_bytes(), legacy)
+        self.assertIn(f"removed {path}", output)
+
+    def test_managed_log_short_append_preserves_complete_rows(self):
+        # Leave less room than one removal row under the shell's 512-byte limit.
+        existing = b"previous record\n" * 31
+        self.log.write_bytes(existing)
+        first = self.target(self.roots / "first/target")
+        self.settle()
+
+        self.prune(managed_log=True, limit_writes=True)
+
+        self.assertFalse(first.exists())
+        self.assertEqual(self.log.read_bytes(), existing)
+
+        second = self.target(self.roots / "second/target")
+        self.settle()
+        self.prune(managed_log=True)
+        row, = self.log.read_bytes()[len(existing):].splitlines()
+        self.assertIn(os.fsencode(second), row)
+
+    def test_managed_log_repairs_an_incomplete_tail_before_appending(self):
+        existing = b"previous record\n"
+        self.log.write_bytes(existing + b"interrupted record")
+        target = self.target(self.roots / "lane/target")
+        self.settle()
+
+        self.prune(managed_log=True)
+
+        prior, removed = self.log.read_bytes().splitlines(keepends=True)
+        self.assertEqual(prior, existing)
+        self.assertNotIn(b"interrupted record", removed)
+        self.assertIn(os.fsencode(target), removed)
+
     def test_a_recent_write_anywhere_inside_keeps_it(self):
         path = self.target(self.roots / "lane/target")
-        time.sleep(7)
+        self.real_idle()
+        self.settle()
         (path / "debug/deps/libcrate.rlib").touch()
-        # Older entries are idle at 6 seconds; the one just written is not.
-        self.prune("--max-idle", str(6 / 86400))
+        # Older entries are idle; the one just written is not.
+        self.prune()
         self.assertTrue(path.exists())
 
     def test_a_copy_that_kept_its_sources_times_is_recent(self):
         path = self.target(self.roots / "lane/target")
-        time.sleep(7)
+        self.real_idle()
+        self.settle()
         # As `cp -p` leaves it: an old modification time, a new change time.
         copied = path / "debug/deps/libcopied.rlib"
         copied.write_bytes(b"x")
         os.utime(copied, (time.time() - 30 * 86400,) * 2)
-        # Older entries are idle at 6 seconds; the copy is not.
-        self.prune("--max-idle", str(6 / 86400))
+        # Older entries are idle; the copy is not.
+        self.prune()
         self.assertTrue(path.exists())
 
     def test_idle_days_are_configurable(self):
@@ -169,6 +276,17 @@ class PruneBuildDirs(unittest.TestCase):
         self.assertTrue(evidence.exists())
         self.assertTrue(cache.exists())
 
+    def test_a_tagged_cache_does_not_own_all_files_beside_a_nested_cargo_target(self):
+        cache = self.roots / "state/generic-cache"
+        self.target(cache / "saved-workspace", marker="fingerprint")
+        (cache / "CACHEDIR.TAG").write_text("Signature: 8a477f597d28d172789f06886806bc55\n")
+        unrelated = cache / "other-output"
+        unrelated.write_text("different cache")
+        self.settle()
+        self.prune()
+        self.assertFalse((cache / "saved-workspace").exists())
+        self.assertEqual(unrelated.read_text(), "different cache")
+
     def evidence_task(self, path):
         """A native-evidence task whose after side was built in a shared slot:
         its target holds only the executables that came back."""
@@ -193,7 +311,7 @@ class PruneBuildDirs(unittest.TestCase):
         # A week's grace for other build output, an hour for these.
         self.prune("--max-idle", "7", "--evidence-hours", "1")
         self.assertTrue(target.exists())
-        output = self.prune("--max-idle", "7", "--evidence-hours", str(IDLE / 3600))
+        output = self.prune("--max-idle", "7", "--evidence-hours", str(self.idle / 3600))
         for path in (target, private):
             self.assertFalse(path.exists(), path)
             self.assertIn(f"removed {path}", output)
@@ -370,6 +488,7 @@ print(json.dumps([[str(path) for path in pruner.default_roots()],
         self.assertTrue(mirrored.exists())
 
     def test_another_main_checkouts_build_waits_longer_and_a_worktrees_goes(self):
+        self.real_idle()
         main = self.roots / "other-repo"
         (main / ".git").mkdir(parents=True)
         kept = self.target(main / "target")
@@ -384,7 +503,7 @@ print(json.dumps([[str(path) for path in pruner.default_roots()],
         self.assertTrue(mirrored.exists())
         self.assertFalse(removed.exists())
         # Four times the idle limit later, it goes too.
-        output = self.prune("--max-idle", str(IDLE / 8 / 86400))
+        output = self.prune("--max-idle", str(self.idle / 8 / 86400))
         self.assertFalse(kept.exists())
         self.assertFalse(mirrored.exists())
         self.assertIn("main checkout's", output)
@@ -485,6 +604,157 @@ print(json.dumps([[str(path) for path in pruner.default_roots()],
         self.assertFalse(leftover.exists())
         self.assertTrue(live.exists())
 
+    def incremental(self, target, crate, profile="debug", lock=True):
+        """A crate's incremental directory as rustc leaves it: a finalized
+        session beside its lock file."""
+        session = target / profile / "incremental" / crate / "s-h0abc1def-1x2y3z-0123456789abcdef"
+        session.mkdir(parents=True)
+        (target / profile / ".fingerprint").mkdir(exist_ok=True)
+        if lock:
+            (target / profile / ".cargo-lock").write_text("")
+        (session / "query-cache.bin").write_bytes(b"x" * 8192)
+        (session.parent / "s-h0abc1def-1x2y3z.lock").write_text("")
+        return session.parent
+
+    def test_stale_incremental_state_goes_from_a_build_directory_in_use(self):
+        self.real_idle()
+        target = self.target(self.roots / "repo/.worktrees/sentinel/target")
+        stale = self.incremental(target, "cagents-0aaaaaaaaaaaaaaa")
+        triple = self.incremental(target / "x86_64-unknown-linux-gnu", "cagents-0bbbbbbbbbbbbbbb")
+        self.settle()
+        fresh = self.incremental(target, "cagents-0ccccccccccccccc")
+        output = self.prune()
+        self.assertTrue(target.exists())
+        self.assertTrue(fresh.exists())
+        self.assertTrue((target / "debug/deps/libcrate.rlib").exists())
+        for crate in (stale, triple):
+            self.assertFalse(crate.exists(), crate)
+            self.assertIn(f"removed {crate}", output)
+        self.assertEqual(len(self.log.read_text().splitlines()), 2)
+        self.assertIn("and 2 crates' stale incremental state", output)
+
+    def test_incremental_state_a_rustc_holds_stays(self):
+        self.real_idle()
+        target = self.target(self.roots / "lane/target")
+        crate = self.incremental(target, "cagents-0aaaaaaaaaaaaaaa")
+        with open(crate / "s-h0abc1def-1x2y3z.lock") as lock:
+            fcntl.flock(lock, fcntl.LOCK_EX)
+            self.settle()
+            (target / "debug/deps/fresh.rmeta").write_text("")
+            output = self.prune()
+        self.assertTrue(crate.exists())
+        self.assertIn(f"keep {crate}: a rustc compiles it", output)
+
+    def test_a_dry_run_keeps_stale_incremental_state(self):
+        self.real_idle()
+        target = self.target(self.roots / "lane/target")
+        crate = self.incremental(target, "cagents-0aaaaaaaaaaaaaaa")
+        self.settle()
+        (target / "debug/deps/fresh.rmeta").write_text("")
+        output = self.prune(apply=False)
+        self.assertTrue(crate.exists())
+        self.assertIn(f"would remove {crate}", output)
+
+    def test_a_main_checkouts_incremental_state_waits_longer(self):
+        checkout = self.roots / "repo"
+        (checkout / ".git").mkdir(parents=True)
+        target = self.target(checkout / "target")
+        crate = self.incremental(target, "cagents-0aaaaaaaaaaaaaaa")
+        self.settle()
+        (target / "debug/deps/fresh.rmeta").write_text("")
+        # Idle for twice IDLE, but not for MAIN_CHECKOUT_IDLE_FACTOR times it.
+        self.prune("--max-idle", str(1.5 / 86400))
+        self.assertTrue(crate.exists())
+
+    def test_incremental_state_beyond_the_budget_goes_oldest_first(self):
+        target = self.target(self.roots / "repo/.worktrees/sentinel/target")
+        oldest = self.incremental(target, "cagents-0aaaaaaaaaaaaaaa")
+        time.sleep(1.1)
+        older = self.incremental(target, "cagents-0bbbbbbbbbbbbbbb")
+        time.sleep(1.1)
+        newest = self.incremental(target, "cagents-0ccccccccccccccc")
+        self.settle()
+        (target / "debug/deps/fresh.rmeta").write_text("")
+        # Nothing is idle for an hour; one crate's state fills a byte's budget.
+        arguments = ("--max-idle", str(3600 / 86400), "--incremental-gib", str(1 / 2**30))
+        output = self.prune(*arguments, "--incremental-grace-hours", str(1 / 3600))
+        self.assertTrue(newest.exists())
+        for crate in (oldest, older):
+            self.assertFalse(crate.exists(), crate)
+            self.assertIn(f"removed {crate}", output)
+        self.assertIn("beyond the", output)
+
+    def test_recent_incremental_state_stays_beyond_the_budget(self):
+        target = self.target(self.roots / "lane/target")
+        crates = [self.incremental(target, f"cagents-0{letter * 15}") for letter in "abc"]
+        self.settle()
+        (target / "debug/deps/fresh.rmeta").write_text("")
+        self.prune("--max-idle", str(3600 / 86400), "--incremental-gib", str(1 / 2**30))
+        for crate in crates:
+            self.assertTrue(crate.exists(), crate)
+
+    def test_incremental_state_stays_while_a_build_holds_its_profile(self):
+        self.real_idle()
+        target = self.target(self.roots / "lane/target")
+        crate = self.incremental(target, "cagents-0aaaaaaaaaaaaaaa")
+        self.settle()
+        (target / "debug/deps/fresh.rmeta").write_text("")
+        with open(target / "debug/.cargo-lock") as lock:
+            fcntl.flock(lock, fcntl.LOCK_EX)
+            output = self.prune()
+        self.assertTrue(crate.exists())
+        self.assertIn(f"keep {crate}: a build holds its profile's lock", output)
+
+    def test_incremental_state_through_a_symlink_or_outside_a_profile_stays(self):
+        self.real_idle()
+        target = self.target(self.roots / "lane/target")
+        separate = self.target(self.roots / "lane/intermediates", marker="fingerprint")
+        elsewhere = self.target(self.root / "elsewhere/target")
+        linked = self.incremental(elsewhere, "cagents-0aaaaaaaaaaaaaaa", profile="release")
+        (target / "release").symlink_to(elsewhere / "release")
+        (separate / "release").symlink_to(elsewhere / "release")
+        unrelated = self.roots / "cache"
+        unrelated.mkdir()
+        (unrelated / "CACHEDIR.TAG").write_bytes((separate / "CACHEDIR.TAG").read_bytes())
+        (unrelated / "release").symlink_to(elsewhere / "release")
+        stale = [self.incremental(build, "cagents-0bbbbbbbbbbbbbbb")
+                 for build in (target, separate)]
+        # Cargo 1.100 keeps a package named `incremental` in a profile's build/.
+        package = target / "debug/build/incremental/0123456789abcdef"
+        (package / "fingerprint").mkdir(parents=True)
+        nested = target / "aarch64-unknown-linux-gnu/debug"
+        (nested / ".fingerprint").mkdir(parents=True)
+        (nested / ".cargo-lock").write_text("")
+        (nested / "incremental").symlink_to(linked.parent)
+        self.settle()
+        (target / "debug/deps/fresh.rmeta").write_text("")
+        (separate / "debug/deps/fresh.rmeta").write_text("")
+        output = self.prune()
+        self.assertTrue(unrelated.exists())
+        self.assertTrue(linked.exists())
+        self.assertTrue(package.exists())
+        for crate in stale:
+            self.assertFalse(crate.exists(), output)
+            self.assertIn(f"removed {crate}", output)
+
+    def test_incremental_state_in_a_profile_without_a_build_lock_stays(self):
+        self.real_idle()
+        target = self.target(self.roots / "lane/target")
+        crate = self.incremental(target, "cagents-0aaaaaaaaaaaaaaa", profile="release", lock=False)
+        self.settle()
+        (target / "debug/deps/fresh.rmeta").write_text("")
+        output = self.prune()
+        self.assertTrue(crate.exists())
+        self.assertIn(f"keep {crate}: its profile has no build lock", output)
+
+    def test_an_interrupted_incremental_removal_is_finished(self):
+        target = self.target(self.roots / "lane/target")
+        leftover = self.incremental(target, ".cagents-0aaaaaaaaaaaaaaa.cagents-pruned-999999999")
+        (target / "debug/deps/fresh.rmeta").write_text("")
+        output = self.prune("--max-idle", str(60 / 86400))
+        self.assertFalse(leftover.exists())
+        self.assertIn(f"removed {leftover}", output)
+
     def test_a_checkout_is_never_taken_for_build_output(self):
         # As a target directory configured to be the checkout would leave it.
         checkout = self.target(self.roots / "lane/checkout")
@@ -556,10 +826,14 @@ sys.exit(pruner.main())
 
     def race(self, moment, recreate=""):
         path = self.target(self.roots / "lane/target")
+        # A write in the race must read as later than the scan; a change time
+        # from the kernel's coarse clock can trail it by a tick, so not by a
+        # cutoff of now.
+        self.real_idle()
         self.settle()
         command = [sys.executable, "-I", "-B", "-c", self.DRIVER, str(PRUNER), recreate, moment,
                    "--lock", str(self.root / "lock"), "--mirror", str(self.roots / "cargo-build"),
-                   "--verbose", "--apply", "--max-idle", str(IDLE / 86400)]
+                   "--verbose", "--apply", "--max-idle", str(self.idle / 86400)]
         result = subprocess.run(command, env=self.env, capture_output=True, text=True,
                                 timeout=HANG_GUARD)
         self.assertEqual(result.returncode, 0, result.stderr)

@@ -1,26 +1,17 @@
+use super::tests::card_view;
 use super::*;
+use crate::app::chat_ui::test_support::{
+    a11y_nodes, centre, laid_out, mount_focused, operated, said,
+};
+use crate::app::chat_ui::tests::chat_runtime;
 use crate::chat::{Role, ToolStatus};
 use iced::advanced::{
     Layout, layout,
     widget::{self, Operation, Tree},
 };
 
-fn item(id: &str, role: Role, text: &str) -> chat::Item {
-    chat::Item {
-        id: id.into(),
-        role,
-        at: None,
-        started_at: None,
-        content: ItemContent::Text {
-            text: text.into(),
-            thinking: false,
-            phase: chat::Phase::Final,
-        },
-    }
-}
-
 fn provider_error(id: &str, provider: Provider, text: &str) -> chat::Item {
-    let mut error = item(id, Role::System, text);
+    let mut error = said(id, Role::System, text);
     assert!(chat::failure::mark_provider_error(provider, &mut error));
     error
 }
@@ -40,6 +31,16 @@ fn child(id: &str, status: ToolStatus, waiting: bool) -> chat::Subagent {
     }
 }
 
+/// The daemon's judgment that a usage limit stops the conversation, which
+/// its tab and its own status both follow.
+fn judged_limit() -> Option<crate::agent_execution::directory::UsageLimit> {
+    Some(crate::agent_execution::directory::UsageLimit {
+        summary: "Claude limit reached".into(),
+        reset: None,
+        resets_at: None,
+    })
+}
+
 fn quota(reset: &str, request: &str) -> String {
     format!(
         "You've hit your limit · resets {reset} (America/Los_Angeles)\nAPI Error: 429\nrequest-id: {request}\nmodel: disposable-fixture"
@@ -51,7 +52,7 @@ fn equivalent_provider_failures_and_replay_have_one_projection_and_keep_original
     let a = quota("1:30pm", "first");
     let b = quota("1:30pm", "second");
     let (mut runtime, handle) = frame_cost::live_runtime(&[
-        item("prompt", Role::User, "Review this change"),
+        said("prompt", Role::User, "Review this change"),
         provider_error("a", Provider::Claude, &a),
         provider_error("b", Provider::Claude, &b),
     ]);
@@ -83,10 +84,10 @@ fn different_resets_and_separate_user_exchanges_keep_distinct_history() {
     let early = quota("1:30pm", "early");
     let later = quota("2:30pm", "later");
     let (runtime, _) = frame_cost::live_runtime(&[
-        item("p1", Role::User, "First request"),
+        said("p1", Role::User, "First request"),
         provider_error("e1", Provider::Claude, &early),
         provider_error("e2", Provider::Claude, &later),
-        item("p2", Role::User, "A later request"),
+        said("p2", Role::User, "A later request"),
         provider_error("e3", Provider::Claude, &early),
     ]);
     assert_eq!(runtime.failure_ui.incidents.len(), 3);
@@ -101,7 +102,7 @@ fn different_resets_and_separate_user_exchanges_keep_distinct_history() {
 
 #[test]
 fn tool_service_errors_and_quoted_provider_errors_do_not_become_account_failures() {
-    let mut service = item("service", Role::Assistant, "");
+    let mut service = said("service", Role::Assistant, "");
     service.content = ItemContent::Tool {
         name: "Bash".into(),
         input: "run-service".into(),
@@ -111,9 +112,9 @@ fn tool_service_errors_and_quoted_provider_errors_do_not_become_account_failures
     let quoted = quota("1:30pm", "quoted");
     let (runtime, _) = frame_cost::live_runtime(&[
         service,
-        item("user", Role::User, &quoted),
-        item("answer", Role::Assistant, &quoted),
-        item("system-quotation", Role::System, &quoted),
+        said("user", Role::User, &quoted),
+        said("answer", Role::Assistant, &quoted),
+        said("system-quotation", Role::System, &quoted),
     ]);
     assert!(runtime.failure_ui.incidents.is_empty());
     assert!(!runtime.cache["service"].diagnostic);
@@ -456,10 +457,11 @@ fn a_usage_limited_main_conversation_marks_its_tab() {
     snapshot.error = Some(quota("1:30pm", "parent-tab"));
     snapshot.generation += 1;
     handle.publish_snapshot_for_test(snapshot);
+    runtime.usage_limit = judged_limit();
     runtime.refresh();
     assert_eq!(
         runtime.parent_tab_state(),
-        Some((Icon::UsageLimit, "Account limit reached".to_owned()))
+        Some((Icon::UsageLimit, "Stopped by a usage limit".to_owned()))
     );
 }
 
@@ -491,12 +493,13 @@ fn one_working_child_remains_in_the_footer_while_the_parent_waits_or_is_blocked(
     let (mut runtime, handle) = frame_cost::live_runtime(&[]);
     let mut snapshot = runtime.snapshot.as_ref().clone();
     snapshot.subagents = vec![child("only-worker", ToolStatus::Running, false)];
-    let mut publish = |snapshot: &mut chat::Snapshot| {
+    let publish_to = |runtime: &mut Runtime, snapshot: &mut chat::Snapshot| {
         snapshot.generation += 1;
         handle.publish_snapshot_for_test(snapshot.clone());
         runtime.refresh();
         runtime.conversation_status(false)
     };
+    let mut publish = |snapshot: &mut chat::Snapshot| publish_to(&mut runtime, snapshot);
     assert_eq!(
         publish(&mut snapshot),
         (Some(Icon::AgentWorking), "1 subagent working".into())
@@ -505,7 +508,7 @@ fn one_working_child_remains_in_the_footer_while_the_parent_waits_or_is_blocked(
     snapshot.waiting = true;
     let parent_and_child = (
         Some(Icon::AgentWorking),
-        "Waiting for you · 1 subagent working".to_owned(),
+        "Waiting for your input · 1 subagent working".to_owned(),
     );
     assert_eq!(publish(&mut snapshot), parent_and_child);
     snapshot.detail = "Background command completed".into();
@@ -529,12 +532,17 @@ fn one_working_child_remains_in_the_footer_while_the_parent_waits_or_is_blocked(
         )
     );
 
+    // A usage limit stops the parent while its child works on. The limit
+    // outranks the child's work, as it does on the tab; the child is named.
+    let question = snapshot.requests.pop().expect("the parent's question");
     snapshot.error = Some(quota("1:30pm", "single-child-parent"));
+    runtime.usage_limit = judged_limit();
+    let mut publish = |snapshot: &mut chat::Snapshot| publish_to(&mut runtime, snapshot);
     assert_eq!(
         publish(&mut snapshot),
         (
-            Some(Icon::AgentWorking),
-            "Account limit reached · 1 subagent working".into(),
+            Some(Icon::UsageLimit),
+            "Stopped by a usage limit · 1 subagent working".into(),
         )
     );
     snapshot.subagents[0].waiting = true;
@@ -542,16 +550,24 @@ fn one_working_child_remains_in_the_footer_while_the_parent_waits_or_is_blocked(
         publish(&mut snapshot),
         (
             Some(Icon::UsageLimit),
-            "Account limit reached · 1 subagent waiting".into(),
+            "Stopped by a usage limit · 1 subagent waiting".into(),
         )
     );
     snapshot.subagents[0].status = ToolStatus::Succeeded;
     snapshot.subagents[0].waiting = false;
     assert_eq!(
         publish(&mut snapshot),
-        (Some(Icon::UsageLimit), "Account limit reached".into())
+        (Some(Icon::UsageLimit), "Stopped by a usage limit".into())
+    );
+    // A question outranks the limit, as on the tab.
+    snapshot.requests.push(question);
+    assert_eq!(
+        publish(&mut snapshot),
+        (Some(Icon::Question), "Waiting for your answer".into())
     );
     snapshot.error = None;
+    runtime.usage_limit = None;
+    let mut publish = |snapshot: &mut chat::Snapshot| publish_to(&mut runtime, snapshot);
     for status in [
         ToolStatus::Succeeded,
         ToolStatus::Stopped,
@@ -591,11 +607,12 @@ fn mixed_blocked_waiting_and_working_children_do_not_hide_real_work_or_clear_par
         child("failed", ToolStatus::Failed, false),
     ];
     handle.publish_snapshot_for_test(snapshot.clone());
+    runtime.usage_limit = judged_limit();
     runtime.refresh();
     let (icon, status) = runtime.conversation_status(false);
-    assert_eq!(icon, Some(Icon::AgentWorking));
+    assert_eq!(icon, Some(Icon::UsageLimit), "as its tab marks it");
     for text in [
-        "Account limit reached",
+        "Stopped by a usage limit",
         "1 subagent working",
         "1 waiting",
         "1 failed:",
@@ -613,7 +630,7 @@ fn mixed_blocked_waiting_and_working_children_do_not_hide_real_work_or_clear_par
     runtime.refresh();
     let (icon, status) = runtime.conversation_status(false);
     assert_ne!(icon, Some(Icon::AgentWorking));
-    assert!(status.contains("Account limit reached"));
+    assert!(status.contains("Stopped by a usage limit"));
     assert!(!status.contains("working"));
 }
 
@@ -622,28 +639,44 @@ fn generic_local_error_does_not_mask_an_active_provider_failure_in_the_footer() 
     let local =
         "The image insertion point changed while loading. Attach the image again at the new caret.";
     let local_capacity = "overloaded_error: provider temporarily at capacity";
-    for (provider_error, label) in [
-        (quota("1:30pm", "snapshot-quota"), "Account limit reached"),
+    // A usage limit the daemon judges is said as its tab says it, ahead of
+    // any local failure; the others keep their precedence.
+    for (provider_error, label, limited) in [
+        (
+            quota("1:30pm", "snapshot-quota"),
+            "Stopped by a usage limit",
+            true,
+        ),
         (
             "authentication_error: invalid credentials".into(),
             "Sign-in required",
+            false,
         ),
-        ("connection reset by peer".into(), "Connection interrupted"),
+        (
+            "connection reset by peer".into(),
+            "Connection interrupted",
+            false,
+        ),
     ] {
+        let icon = Some(if limited {
+            Icon::UsageLimit
+        } else {
+            Icon::AgentWorking
+        });
         let (mut runtime, handle) = frame_cost::live_runtime(&[]);
         let mut snapshot = runtime.snapshot.as_ref().clone();
         snapshot.generation += 1;
         snapshot.error = Some(provider_error.clone());
         snapshot.subagents = vec![child("independent-worker", ToolStatus::Running, false)];
         runtime.error = Some(local.into());
+        if limited {
+            runtime.usage_limit = judged_limit();
+        }
         handle.publish_snapshot_for_test(snapshot.clone());
         runtime.refresh();
         assert_eq!(
             runtime.conversation_status(false),
-            (
-                Some(Icon::AgentWorking),
-                format!("{label} · 1 subagent working")
-            )
+            (icon, format!("{label} · 1 subagent working"))
         );
         let details: Vec<_> = runtime
             .failure_ui
@@ -660,10 +693,14 @@ fn generic_local_error_does_not_mask_an_active_provider_failure_in_the_footer() 
         runtime.reconcile_failure_ui();
         assert_eq!(
             runtime.conversation_status(false),
-            (
-                Some(Icon::AgentWorking),
-                "Provider at capacity · 1 subagent working".into(),
-            )
+            if limited {
+                (icon, format!("{label} · 1 subagent working"))
+            } else {
+                (
+                    Some(Icon::AgentWorking),
+                    "Provider at capacity · 1 subagent working".into(),
+                )
+            }
         );
         assert!(runtime.failure_ui.incidents.iter().any(|incident| {
             runtime.failure_details(&incident.key).as_deref() == Some(provider_error.as_str())
@@ -672,10 +709,7 @@ fn generic_local_error_does_not_mask_an_active_provider_failure_in_the_footer() 
         runtime.reconcile_failure_ui();
         assert_eq!(
             runtime.conversation_status(false),
-            (
-                Some(Icon::AgentWorking),
-                format!("{label} · 1 subagent working")
-            )
+            (icon, format!("{label} · 1 subagent working"))
         );
 
         // Clearing provider state must not promote a historical failure into
@@ -683,6 +717,8 @@ fn generic_local_error_does_not_mask_an_active_provider_failure_in_the_footer() 
         runtime.error = Some(local.into());
         snapshot.generation += 1;
         snapshot.error = None;
+        // The daemon judges a limit lifted once the provider stops reporting it.
+        runtime.usage_limit = None;
         handle.publish_snapshot_for_test(snapshot.clone());
         runtime.refresh();
         assert_eq!(
@@ -745,10 +781,10 @@ fn historical_auth_diagnostics_survive_without_reactivating_recovery_after_new_w
     let mut snapshot = runtime.snapshot.as_ref().clone();
     snapshot.generation += 1;
     snapshot.items = vec![
-        Arc::new(item("p1", Role::User, "Earlier request")),
+        Arc::new(said("p1", Role::User, "Earlier request")),
         Arc::new(provider_error("auth-old", Provider::Codex, raw)),
-        Arc::new(item("p2", Role::User, "A later request after recovery")),
-        Arc::new(item("answer", Role::Assistant, "Retained successful work")),
+        Arc::new(said("p2", Role::User, "A later request after recovery")),
+        Arc::new(said("answer", Role::Assistant, "Retained successful work")),
     ];
     handle.publish_snapshot_for_test(snapshot.clone());
     runtime.refresh();
@@ -824,32 +860,8 @@ fn held_child_diagnostic_controls_do_not_retarget_a_replacement_incident() {
     use iced::futures::StreamExt;
     use iced::runtime::user_interface::{Cache, UserInterface};
 
-    fn runtime(app: &Cagents, target: Target) -> &Runtime {
-        match app.cards.get(&target.card) {
-            Some(CardRuntime::Chat(runtime)) => runtime,
-            _ => panic!("the diagnostic fixture remains mounted"),
-        }
-    }
-    fn view(app: &Cagents, target: Target) -> Element<'_, Message> {
-        runtime(app, target).view(
-            None,
-            false,
-            true,
-            &app.settings.keyboard_shortcuts,
-            640.0,
-            0.0,
-            Place { branch: None },
-            true,
-            None,
-            Vec::new(),
-            true,
-        )
-    }
     fn control_bounds(tree: &iced_accessibility::A11yTree, name: &str) -> iced::Rectangle {
-        let matches: Vec<_> = tree
-            .root()
-            .iter()
-            .chain(tree.children())
+        let matches: Vec<_> = a11y_nodes(tree)
             .filter(|node| {
                 node.node().role() == iced_accessibility::accesskit::Role::Button
                     && node.node().label() == Some(name)
@@ -893,14 +905,9 @@ fn held_child_diagnostic_controls_do_not_retarget_a_replacement_incident() {
             live.refresh();
 
             let mut app = crate::app::tests::context_inspector_test_app(true);
-            let mut target = live.target;
-            target.card = app.workspace.focused().unwrap();
-            live.target = target;
-            app.card_state_mut(target.card).unwrap().kind = CardKind::Chat(live.session.clone());
-            app.cards
-                .insert(target.card, CardRuntime::Chat(Box::new(live)));
+            let mut target = mount_focused(&mut app, live);
             drop(app.handle_chat_ui(Action::SelectSubagent(target, Some("same-child".into()))));
-            let live = runtime(&app, target);
+            let live = chat_runtime(&app, target.card);
             assert_eq!(live.selected_subagent.as_deref(), Some("same-child"));
             assert!(live.snapshot.subagents[0].items.is_empty());
             assert_eq!(live.failure_ui.incidents.len(), 1);
@@ -915,16 +922,31 @@ fn held_child_diagnostic_controls_do_not_retarget_a_replacement_incident() {
                 Some(original.as_str())
             );
 
+            // A notice offers Copy details once it is open.
+            if copy {
+                drop(app.handle_chat_ui(Action::ToggleFailure(target, original_key.clone())));
+            }
             let mut renderer = crate::app::tests::headless_renderer();
             let size = iced::Size::new(640.0, 800.0);
+            let mut ui = UserInterface::build(
+                card_view(&app, target, 640.0),
+                size,
+                Cache::new(),
+                &mut renderer,
+            );
+            let accessible = ui.a11y_nodes(iced::mouse::Cursor::Unavailable);
+            // The notice's line is named by what happened, and by what to do
+            // next while that holds.
             let name = if copy {
                 format!("Copy original diagnostics for {summary}")
             } else {
-                format!("Show technical details for {summary}")
+                a11y_nodes(&accessible)
+                    .filter_map(|node| node.node().label())
+                    .find(|label| label.starts_with(summary.as_str()))
+                    .unwrap_or_else(|| panic!("a line named for {summary}"))
+                    .to_owned()
             };
-            let mut ui =
-                UserInterface::build(view(&app, target), size, Cache::new(), &mut renderer);
-            let bounds = control_bounds(&ui.a11y_nodes(iced::mouse::Cursor::Unavailable), &name);
+            let bounds = control_bounds(&accessible, &name);
             let pointer = bounds.center();
             let mut messages = Vec::new();
             for event in [
@@ -948,7 +970,7 @@ fn held_child_diagnostic_controls_do_not_retarget_a_replacement_incident() {
             // Publish with the same heading/geometry and no transcript item
             // whose named anchor could otherwise discard the held press.
             // Only the chosen detail or runtime owner changes below.
-            let mut snapshot = runtime(&app, target).snapshot.as_ref().clone();
+            let mut snapshot = chat_runtime(&app, target.card).snapshot.as_ref().clone();
             snapshot.generation += 1;
             if change_details {
                 snapshot.subagents[0].detail = replacement.clone();
@@ -963,11 +985,22 @@ fn held_child_diagnostic_controls_do_not_retarget_a_replacement_incident() {
                 live.target.generation += 1;
                 target = live.target;
             }
-            let live = runtime(&app, target);
+            let live = chat_runtime(&app, target.card);
             assert_eq!(live.failure_ui.incidents.len(), 1);
             let current_key = live.failure_ui.incidents[0].key.clone();
             assert_eq!(original_key == current_key, !replace_incident);
-            assert!(!live.failure_ui.expanded.contains(&current_key));
+            assert_eq!(
+                live.failure_ui.expanded.contains(&current_key),
+                copy && !replace_incident
+            );
+            if copy && replace_incident {
+                // The replacement is open too, so a same-shaped Copy sits
+                // under the held press.
+                let live = app.chat_runtime_mut(target).unwrap();
+                live.failure_ui.expanded.edit().insert(current_key.clone());
+                live.refresh_failure_previews();
+            }
+            let live = chat_runtime(&app, target.card);
             assert_eq!(
                 live.failure_details(&current_key).as_deref(),
                 Some(if change_details {
@@ -977,7 +1010,8 @@ fn held_child_diagnostic_controls_do_not_retarget_a_replacement_incident() {
                 })
             );
 
-            let mut ui = UserInterface::build(view(&app, target), size, cache, &mut renderer);
+            let mut ui =
+                UserInterface::build(card_view(&app, target, 640.0), size, cache, &mut renderer);
             assert_eq!(
                 control_bounds(&ui.a11y_nodes(iced::mouse::Cursor::Unavailable), &name),
                 bounds,
@@ -1008,11 +1042,12 @@ fn held_child_diagnostic_controls_do_not_retarget_a_replacement_incident() {
                     actions.is_empty(),
                     "a held press must not invoke a replacement owner, copy={copy}, scenario={scenario}"
                 );
-                assert!(
-                    !runtime(&app, target)
+                assert_eq!(
+                    chat_runtime(&app, target.card)
                         .failure_ui
                         .expanded
-                        .contains(&current_key)
+                        .contains(&current_key),
+                    copy
                 );
                 if replace_runtime {
                     // Also reject an already-queued action from the old
@@ -1026,19 +1061,24 @@ fn held_child_diagnostic_controls_do_not_retarget_a_replacement_incident() {
                             0,
                             "an old runtime must not publish a clipboard effect"
                         );
-                        assert!(
-                            !runtime(&app, target)
+                        assert_eq!(
+                            chat_runtime(&app, target.card)
                                 .failure_ui
                                 .expanded
-                                .contains(&current_key)
+                                .contains(&current_key),
+                            copy
                         );
                     }
                 }
                 // Cancelling an old press must leave the replacement usable.
                 // Retain the real widget cache after release so this checks
                 // recovery of the same mounted controls, not a fresh tree.
-                let mut ui =
-                    UserInterface::build(view(&app, target), size, released_cache, &mut renderer);
+                let mut ui = UserInterface::build(
+                    card_view(&app, target, 640.0),
+                    size,
+                    released_cache,
+                    &mut renderer,
+                );
                 let pointer =
                     control_bounds(&ui.a11y_nodes(iced::mouse::Cursor::Unavailable), &name)
                         .center();
@@ -1115,7 +1155,7 @@ fn held_child_diagnostic_controls_do_not_retarget_a_replacement_incident() {
             } else {
                 drop(app.handle_chat_ui(action));
                 assert!(
-                    runtime(&app, target)
+                    chat_runtime(&app, target.card)
                         .failure_ui
                         .expanded
                         .contains(&current_key)
@@ -1173,7 +1213,7 @@ fn child_picker_filters_full_names_and_keeps_order_during_status_changes() {
 
 #[test]
 fn narrow_child_navigation_stays_bounded_with_a_thousand_long_names() {
-    use iced::advanced::{layout, widget::Tree};
+    use iced::advanced::widget::Tree;
     fn nodes(tree: &Tree) -> usize {
         1 + tree.children.iter().map(nodes).sum::<usize>()
     }
@@ -1215,14 +1255,10 @@ fn narrow_child_navigation_stays_bounded_with_a_thousand_long_names() {
                 let mut element = if open {
                     runtime.child_picker_view().expect("open chooser")
                 } else {
-                    runtime.child_navigation(width)
+                    runtime.child_navigation(width, true)
                 };
-                let mut tree = Tree::new(element.as_widget());
-                let node = element.as_widget_mut().layout(
-                    &mut tree,
-                    &renderer,
-                    &layout::Limits::new(iced::Size::ZERO, iced::Size::new(width, height)),
-                );
+                let (tree, node) =
+                    laid_out(&mut element, &renderer, iced::Size::new(width, height));
                 assert!(
                     node.size().width <= width && node.size().height <= height,
                     "pane {width}×{height}: {:?}",
@@ -1237,10 +1273,7 @@ fn narrow_child_navigation_stays_bounded_with_a_thousand_long_names() {
                     &tree,
                     iced::mouse::Cursor::Unavailable,
                 );
-                let choices: Vec<_> = accessible
-                    .root()
-                    .iter()
-                    .chain(accessible.children())
+                let choices: Vec<_> = a11y_nodes(&accessible)
                     .filter(|node| {
                         node.node().role() == iced_accessibility::accesskit::Role::Button
                     })
@@ -1287,38 +1320,16 @@ fn narrow_child_navigation_stays_bounded_with_a_thousand_long_names() {
 #[test]
 fn child_chooser_actions_preserve_reader_and_cover_transcript_until_closed() {
     use iced::runtime::user_interface::{Cache, UserInterface};
-    fn runtime(app: &Cagents, target: Target) -> &Runtime {
-        match app.cards.get(&target.card) {
-            Some(CardRuntime::Chat(runtime)) => runtime,
-            _ => panic!("fixture chat remains mounted"),
-        }
-    }
     fn labels(app: &Cagents, target: Target, cache: Cache) -> (Vec<String>, Cache) {
-        let live = runtime(app, target);
         let mut renderer = crate::app::tests::headless_renderer();
         let ui = UserInterface::build(
-            live.view(
-                None,
-                false,
-                true,
-                &app.settings.keyboard_shortcuts,
-                360.0,
-                0.0,
-                Place { branch: None },
-                true,
-                None,
-                Vec::new(),
-                true,
-            ),
+            card_view(app, target, 360.0),
             iced::Size::new(360.0, 720.0),
             cache,
             &mut renderer,
         );
         let accessible = ui.a11y_nodes(iced::mouse::Cursor::Unavailable);
-        let labels = accessible
-            .root()
-            .iter()
-            .chain(accessible.children())
+        let labels = a11y_nodes(&accessible)
             .filter_map(|node| node.node().label().map(str::to_owned))
             .collect();
         (labels, ui.into_cache())
@@ -1329,7 +1340,7 @@ fn child_chooser_actions_preserve_reader_and_cover_transcript_until_closed() {
     snapshot.busy = true;
     snapshot.has_later = true;
     let mut selected = child("chosen-worker", ToolStatus::Running, false);
-    selected.items.push(Arc::new(item(
+    selected.items.push(Arc::new(said(
         "child-answer",
         Role::Assistant,
         "Retain this child's reading position.",
@@ -1343,12 +1354,7 @@ fn child_chooser_actions_preserve_reader_and_cover_transcript_until_closed() {
     handle.publish_snapshot_for_test(snapshot);
     live.refresh();
     let mut app = crate::app::tests::context_inspector_test_app(true);
-    let mut target = live.target;
-    target.card = app.workspace.focused().unwrap();
-    live.target = target;
-    app.card_state_mut(target.card).unwrap().kind = CardKind::Chat(live.session.clone());
-    app.cards
-        .insert(target.card, CardRuntime::Chat(Box::new(live)));
+    let target = mount_focused(&mut app, live);
     let main_reader = Scroll::new(321.0, 4000.0, 600.0);
     let child_reader = Scroll::new(173.0, 3000.0, 600.0);
     drop(app.handle_chat_ui(Action::Scrolled(
@@ -1364,13 +1370,26 @@ fn child_chooser_actions_preserve_reader_and_cover_transcript_until_closed() {
         child_reader,
         Some(Page::Earlier),
     )));
-    let publication = runtime(&app, target).snapshot.clone();
+    let publication = chat_runtime(&app, target.card).snapshot.clone();
     let (before, mut cache) = labels(&app, target, Cache::new());
-    // Diagnostic controls are ordinary buttons; prose Copy is hover-only.
-    let copy_labels: Vec<_> = before
+    // A notice's disclosure is an ordinary button, named by what happened;
+    // prose Copy is hover-only.
+    let summaries: Vec<String> = chat_runtime(&app, target.card)
+        .failure_ui
+        .incidents
         .iter()
-        .filter(|label| label.starts_with("Copy original diagnostics for "))
+        .map(|incident| incident.summary.clone())
         .collect();
+    // Its button and the summary it holds read the same.
+    let mut copy_labels: Vec<_> = before
+        .iter()
+        .filter(|label| {
+            summaries
+                .iter()
+                .any(|summary| label.starts_with(summary.as_str()))
+        })
+        .collect();
+    copy_labels.dedup();
     assert_eq!(copy_labels.len(), 1, "{before:?}");
     let diagnostic_copy = copy_labels[0].to_string();
     for action in [
@@ -1380,7 +1399,7 @@ fn child_chooser_actions_preserve_reader_and_cover_transcript_until_closed() {
         Action::SubagentPicker(target, false),
     ] {
         drop(app.handle_chat_ui(action));
-        let live = runtime(&app, target);
+        let live = chat_runtime(&app, target.card);
         assert_eq!(live.selected_subagent.as_deref(), Some("chosen-worker"));
         assert_eq!(live.scroll, main_reader);
         assert_eq!(live.active_scroll(), child_reader);
@@ -1399,7 +1418,7 @@ fn child_chooser_actions_preserve_reader_and_cover_transcript_until_closed() {
         cache = next_cache;
         if let Some(picker) = &live.child_picker {
             assert_eq!(live.focus_control(), "chat-subagent-search");
-            assert!(current.iter().any(|label| label == "Close subagents (Esc)"));
+            assert!(current.iter().any(|label| label == "Close subagents"));
             assert!(
                 !current.iter().any(|label| label == &diagnostic_copy),
                 "covered transcript actions must be absent from AX"
@@ -1433,7 +1452,7 @@ fn child_chooser_actions_preserve_reader_and_cover_transcript_until_closed() {
     app.chat_runtime_mut(target).unwrap().refresh();
     let (empty, _) = labels(&app, target, cache);
     assert!(
-        empty.iter().any(|label| label == "Close subagents (Esc)"),
+        empty.iter().any(|label| label == "Close subagents"),
         "{empty:?}"
     );
     assert!(
@@ -1442,8 +1461,11 @@ fn child_chooser_actions_preserve_reader_and_cover_transcript_until_closed() {
             .any(|label| label.starts_with("All subagents:"))
     );
     drop(app.handle_chat_ui(Action::SubagentPicker(target, false)));
-    assert!(runtime(&app, target).child_picker.is_none());
-    assert_eq!(runtime(&app, target).focus_control(), "chat-composer");
+    assert!(chat_runtime(&app, target.card).child_picker.is_none());
+    assert_eq!(
+        chat_runtime(&app, target.card).focus_control(),
+        "chat-composer"
+    );
 }
 
 #[test]
@@ -1672,24 +1694,19 @@ fn report_surface(runtime: &Runtime, id: &str) -> ReportSurface {
         &runtime.presentation_cache()[id],
         design::markdown_settings(&cosmic::theme::active(), design::TEXT_TRANSCRIPT),
     );
-    let mut tree = Tree::new(element.as_widget());
-    let node = element.as_widget_mut().layout(
+    let (mut tree, node) = laid_out(&mut element, &renderer, iced::Size::new(360.0, 12000.0));
+    let mut result = operated(
+        &mut element,
         &mut tree,
+        &node,
         &renderer,
-        &layout::Limits::new(iced::Size::ZERO, iced::Size::new(360.0, 12000.0)),
+        ReportSurface::default(),
     );
-    let mut result = ReportSurface::default();
-    element
-        .as_widget_mut()
-        .operate(&mut tree, Layout::new(&node), &renderer, &mut result);
     let accessible =
         element
             .as_widget()
             .a11y_nodes(Layout::new(&node), &tree, iced::mouse::Cursor::Unavailable);
-    result.accessible = accessible
-        .root()
-        .iter()
-        .chain(accessible.children())
+    result.accessible = a11y_nodes(&accessible)
         .flat_map(|node| [node.node().label(), node.node().value()])
         .flatten()
         .map(str::to_owned)
@@ -1714,19 +1731,13 @@ fn message_copy_action(runtime: &Runtime, id: &str) -> Action {
         footer
             .as_widget()
             .a11y_nodes(Layout::new(&node), &tree, iced::mouse::Cursor::Unavailable);
-    let bounds = accessible
-        .root()
-        .iter()
-        .chain(accessible.children())
+    let bounds = a11y_nodes(&accessible)
         .find(|node| node.node().label() == Some("Copy this message"))
         .expect("the message's actions include Copy")
         .node()
         .bounds()
         .unwrap();
-    let cursor = iced::mouse::Cursor::Available(iced::Point::new(
-        ((bounds.x0 + bounds.x1) / 2.0) as f32,
-        ((bounds.y0 + bounds.y1) / 2.0) as f32,
-    ));
+    let cursor = iced::mouse::Cursor::Available(centre(bounds));
     let mut messages = Vec::new();
     for event in [
         iced::mouse::Event::ButtonPressed(iced::mouse::Button::Left),
@@ -2247,7 +2258,7 @@ fn open_deliveries_show_no_sender_address() {
         let mut app = crate::app::tests::context_inspector_test_app(false);
         app.cards
             .insert(target.card, CardRuntime::Chat(Box::new(runtime)));
-        drop(app.handle_chat_ui(Action::Toggle(target, delivered.id.clone())));
+        drop(app.handle_chat_ui(Action::Toggle(target, delivered.id.clone().into())));
         let live = app.chat_runtime_mut(target).unwrap();
         preparation::drain_fixture(live);
         assert!(live.item_expanded(&delivered.id));
@@ -2538,10 +2549,7 @@ fn busy_report_ready_and_collapse_release_actual_worker_canonical_and_palette() 
 
 #[test]
 fn diagnostic_preview_widget_and_catalog_share_bounded_text_but_copy_keeps_full_original() {
-    use iced::advanced::{
-        Layout, layout,
-        widget::{Operation, Tree},
-    };
+    use iced::advanced::widget::Operation;
     use iced::futures::StreamExt;
     let raw = format!(
         "{}\n{}\nFULL_ORIGINAL_END",
@@ -2581,12 +2589,7 @@ fn diagnostic_preview_widget_and_catalog_share_bounded_text_but_copy_keeps_full_
             bookmark,
         );
         let renderer = crate::app::tests::headless_renderer();
-        let mut tree = Tree::new(element.as_widget());
-        let node = element.as_widget_mut().layout(
-            &mut tree,
-            &renderer,
-            &layout::Limits::new(iced::Size::ZERO, iced::Size::new(480.0, 900.0)),
-        );
+        let (mut tree, node) = laid_out(&mut element, &renderer, iced::Size::new(480.0, 900.0));
         #[derive(Default)]
         struct PreviewNodes(Vec<(u64, String)>);
         impl Operation for PreviewNodes {
@@ -2606,10 +2609,13 @@ fn diagnostic_preview_widget_and_catalog_share_bounded_text_but_copy_keeps_full_
                 }
             }
         }
-        let mut actual = PreviewNodes::default();
-        element
-            .as_widget_mut()
-            .operate(&mut tree, Layout::new(&node), &renderer, &mut actual);
+        let actual = operated(
+            &mut element,
+            &mut tree,
+            &node,
+            &renderer,
+            PreviewNodes::default(),
+        );
         assert_eq!(actual.0, vec![(identity, preview)]);
         weak
     };

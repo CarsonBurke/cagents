@@ -28,6 +28,7 @@ pub(crate) fn run(
     }
     let cli = fs::canonicalize(crate::process::current_executable()?)?;
     let layout = locate(&cli)?;
+    layout.validated_programs()?;
     let daemon = layout.version_root.join("bin/cagentsd");
     let ui = layout.version_root.join("bin/cagents-ui");
     let state = layout.prefix.join(".update");
@@ -97,7 +98,7 @@ pub(crate) fn run(
     if let Some(settled) = settled_job {
         let Some(mut job) = incomplete_settled_job(&state, &settled.job)? else {
             // Another update or a completed job owns the current window state.
-            return Ok(report(&settled.outcome));
+            return verify_completion(&pending, &daemon).map(|(_, outcome)| report(&outcome));
         };
         if cfg!(target_os = "linux") && !archived {
             let switch = staged_selection(&layout)?
@@ -118,12 +119,12 @@ pub(crate) fn run(
             drop(retirement);
             guard.relaunch_missing_windows(&settled.windows, &ui)?;
         }
-        let outcome = verify(&pending, &daemon, None).and_then(|(serving, outcome)| {
+        let outcome = verify_completion(&pending, &daemon).and_then(|(serving, outcome)| {
             if archived {
                 return Ok((serving, outcome));
             }
             recovery::retire_current_service(source::BusyPatience::for_one_run())?;
-            verify(&pending, &daemon, None)
+            verify_completion(&pending, &daemon)
         });
         return match outcome {
             Ok((_, outcome)) => {
@@ -138,7 +139,7 @@ pub(crate) fn run(
         };
     }
     drop(retirement);
-    let before = candidate_stamp(&layout.version_root)?;
+    let before = installed::stamp_with_limit(&layout.version_root, RECOVERY_BINARY_LIMIT)?;
     #[cfg(target_os = "linux")]
     let selection = staged_selection(&layout)?;
     #[cfg(target_os = "linux")]
@@ -197,11 +198,11 @@ pub(crate) fn run(
         in_flight: Vec::new(),
         recorded_by: Some(crate::version().into()),
     };
-    write_job(&state, &job)?;
+    write_new_job(&state, &job)?;
     let result = (|| {
         // The sealed receipt binds the target path/hash and exact checkpoint.
         // Verify the entire matched set again before routing current to it.
-        if candidate_stamp(&layout.version_root)? != before {
+        if installed::stamp_with_limit(&layout.version_root, RECOVERY_BINARY_LIMIT)? != before {
             return Err(invalid(
                 "The selected candidate changed before recovery; nothing was started",
             ));
@@ -315,9 +316,9 @@ pub(crate) fn run(
         let pending = PendingRecovery::inspect()
             .map_err(invalid)?
             .ok_or_else(|| invalid("The recovery checkpoint disappeared while reopening panes"))?;
-        verify(&pending, &daemon, None)?;
+        verify_completion(&pending, &daemon)?;
         recovery::retire_current_service(source::BusyPatience::for_one_run())?;
-        verify(&pending, &daemon, None)
+        verify_completion(&pending, &daemon)
     });
     match result {
         Ok((_, outcome)) => {
@@ -387,7 +388,6 @@ fn recovery_window_slots(pending: &[String], current: &[String]) -> Vec<String> 
 struct Settled {
     job: String,
     windows: Vec<String>,
-    outcome: recovery::Receipt,
 }
 
 fn verify_settled(
@@ -395,7 +395,7 @@ fn verify_settled(
     daemon: &Path,
     checkpoint: &Path,
 ) -> Result<Settled, UpdateError> {
-    let (_, outcome) = verify(pending, daemon, None)?;
+    verify(pending, daemon, None)?;
     let settled = pending_retirement(checkpoint, daemon)
         .map_err(invalid)?
         .ok_or_else(|| invalid("The installed recovery has no settled Prepared record"))?;
@@ -403,7 +403,6 @@ fn verify_settled(
     Ok(Settled {
         job: settled.job,
         windows: settled.windows,
-        outcome,
     })
 }
 
@@ -414,6 +413,22 @@ fn verify(
     pending: &PendingRecovery,
     daemon: &Path,
     pid: Option<u32>,
+) -> Result<(HostSessionProof, recovery::Receipt), UpdateError> {
+    verify_mode(pending, daemon, pid, false)
+}
+
+fn verify_completion(
+    pending: &PendingRecovery,
+    daemon: &Path,
+) -> Result<(HostSessionProof, recovery::Receipt), UpdateError> {
+    verify_mode(pending, daemon, None, true)
+}
+
+fn verify_mode(
+    pending: &PendingRecovery,
+    daemon: &Path,
+    pid: Option<u32>,
+    completing_update: bool,
 ) -> Result<(HostSessionProof, recovery::Receipt), UpdateError> {
     let busy = source::BusyPatience::for_one_run();
     let socket = crate::terminal_ipc::daemon_socket_path()?;
@@ -431,7 +446,11 @@ fn verify(
     // which refuses it before issuing anything, rather than failing recovery.
     let generation = client.inventory_generation()?;
     let original = recovery::Census::from_pending(uuid::Uuid::new_v4().to_string(), pending)?;
-    let receipt = original.verify(busy)?;
+    let receipt = if completing_update {
+        original.verify_completion(busy)?
+    } else {
+        original.verify(busy)?
+    };
     if let Some(error) = receipt.still_busy() {
         return Err(error);
     }
@@ -479,33 +498,7 @@ fn report(receipt: &recovery::Receipt) -> String {
     }
 }
 
-#[derive(PartialEq, Eq)]
-struct CandidateStamp(Vec<(u64, u64, u64, i64, i64, i64, i64)>);
-fn candidate_stamp(root: &Path) -> Result<CandidateStamp, UpdateError> {
-    let mut entries = Vec::new();
-    for name in ["cagents", "cagentsd", "cagents-ui"] {
-        let metadata = fs::symlink_metadata(root.join("bin").join(name))?;
-        if !metadata.is_file()
-            || metadata.uid() != crate::daemon::current_uid()
-            || metadata.mode() & 0o022 != 0
-            || metadata.len() > 512 * 1024 * 1024
-        {
-            return Err(invalid(
-                "The selected candidate is not a privately owned matched executable set",
-            ));
-        }
-        entries.push((
-            metadata.dev(),
-            metadata.ino(),
-            metadata.len(),
-            metadata.mtime(),
-            metadata.mtime_nsec(),
-            metadata.ctime(),
-            metadata.ctime_nsec(),
-        ));
-    }
-    Ok(CandidateStamp(entries))
-}
+const RECOVERY_BINARY_LIMIT: u64 = 512 * 1024 * 1024;
 
 fn select_target(layout: &InstallLayout) -> Result<(), UpdateError> {
     let current = layout.prefix.join("current");
@@ -659,6 +652,15 @@ mod tests {
                 Path::new("versions/old")
             );
             assert_eq!(fs::read(&store.path).unwrap(), before);
+            return;
+        }
+
+        // Another harness thread can fork while the candidate copy is open for
+        // writing and keep it busy even after our thread closes the descriptor.
+        if crate::test_fixture::isolated_case::isolated_fixture_case(concat!(
+            module_path!(),
+            "::refused_start_transport_keeps_current"
+        )) {
             return;
         }
 

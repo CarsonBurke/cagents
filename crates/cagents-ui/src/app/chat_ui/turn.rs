@@ -252,8 +252,14 @@ impl Turn {
                 }),
                 None => "1 step".to_owned(),
             },
-            steps => summarize_steps(steps, items, presented, self.failed + self.denied > 0)
-                .unwrap_or_else(|| format!("{} steps", steps.len())),
+            steps => summarize_steps(
+                steps,
+                items,
+                presented,
+                self.failed + self.denied > 0,
+                self.denied >= steps.len(),
+            )
+            .unwrap_or_else(|| format!("{} steps", steps.len())),
         };
         self.summary.push_str(&self.state_suffix());
     }
@@ -436,6 +442,85 @@ fn speaks(item: &Item) -> bool {
     )
 }
 
+/// The title and outcome of a background command's notice, as the chat host
+/// heads it: `Run the tests · failed (exit 2)`, or `Background command
+/// finished` for a command it has no description of.
+pub(super) fn command_outcome(heading: &str) -> Option<(&str, &str)> {
+    let (title, outcome) = heading
+        .strip_prefix("Background command ")
+        .map(|outcome| ("Background command", outcome))
+        .or_else(|| heading.rsplit_once(" · "))?;
+    let known = matches!(outcome, "finished" | "stopped" | "failed")
+        || outcome
+            .strip_prefix("failed (exit ")
+            .and_then(|code| code.strip_suffix(')'))
+            .and_then(|code| code.parse::<i32>().ok())
+            .is_some();
+    known.then_some((title, outcome))
+}
+
+/// Whether `items[index]` is the notice that a background command ended
+/// whose launch is among `open`'s steps, with a row that already shows the
+/// same ending. The notice names the command by what was run, or by its
+/// description when the chat host knew no more; the latest launch so named
+/// is the one it is taken to settle.
+///
+/// While a turn goes on, Claude Code can tell of one command ending twice:
+/// as it ends, and again as the news reaches the model. Drawn, the notice
+/// then appeared twice between the steps it split apart.
+fn settles_launch_in<T: Borrow<Item>>(open: &Turn, items: &[T], index: usize) -> bool {
+    let ItemContent::Delivery {
+        kind: chat::DeliveryKind::Notice,
+        from,
+        summary,
+        body,
+        ..
+    } = &items[index].borrow().content
+    else {
+        return false;
+    };
+    let ran = body.trim();
+    let Some((_, outcome)) = command_outcome(summary) else {
+        return false;
+    };
+    if !from.is_empty() || ran.is_empty() {
+        return false;
+    }
+    open.steps
+        .iter()
+        .rev()
+        .find_map(|step| match &items[step.index].borrow().content {
+            ItemContent::Command {
+                action: chat::CommandAction::Run,
+                command,
+                label,
+                status,
+                exit_code,
+                ..
+            } if command.trim() == ran || label.trim() == ran => Some((*status, *exit_code)),
+            _ => None,
+        })
+        .is_some_and(|(status, exit_code)| shows_outcome(outcome, status, exit_code))
+}
+
+/// Whether a command row with `status` and `exit_code` says what a notice's
+/// `outcome` does. A row that ended some other way, or with no outcome, leaves
+/// the notice as the only record of how the command ended.
+fn shows_outcome(outcome: &str, status: ToolStatus, exit_code: Option<i32>) -> bool {
+    match outcome {
+        "finished" => status == ToolStatus::Succeeded,
+        "stopped" => status == ToolStatus::Stopped,
+        "failed" => status == ToolStatus::Failed,
+        failed => {
+            let code = failed
+                .strip_prefix("failed (exit ")
+                .and_then(|code| code.strip_suffix(')'))
+                .and_then(|code| code.parse::<i32>().ok());
+            status == ToolStatus::Failed && code.is_some() && code == exit_code
+        }
+    }
+}
+
 /// Whether a group is still taking steps, and if not, what closed it.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum Open {
@@ -512,6 +597,20 @@ pub(super) fn group<'c, T: Borrow<Item>>(
     // The group a hidden thought at the very end was counted toward.
     let mut thinking_in = None;
     for (index, item) in items.iter().map(Borrow::borrow).enumerate() {
+        // A background command that ends while the agent works on, launched
+        // among the steps of the group it lands in, says nothing that row
+        // does not show by then, so it is neither drawn nor treated as a
+        // message that starts other work. Once the agent has handed back,
+        // the notice is what it resumed for, and opens that work as any
+        // message does.
+        if state == Open::Taking
+            && !asked_after.contains(item.id.as_str())
+            && turns
+                .last()
+                .is_some_and(|open| settles_launch_in(open, items, index))
+        {
+            continue;
+        }
         thinking_in = None;
         if !renders(&item.content) {
             if matches!(item.content, ItemContent::Text { thinking: true, .. }) {
@@ -561,6 +660,9 @@ pub(super) fn group<'c, T: Borrow<Item>>(
                 thinking = None;
                 // The agent is waiting on the reader now, not thinking.
                 thinking_in = None;
+                // Nor is thinking before the question part of the work the
+                // answer leads to: that work starts once the reader answers.
+                unplaced = None;
             }
             continue;
         }
@@ -1021,6 +1123,28 @@ pub(super) fn shown_path<'a>(path: &'a str, working_directory: &std::path::Path)
     }
 }
 
+/// Where a command ran, as its caption shows it, or `None` when it ran in the
+/// conversation's own directory, where commands run unless they say
+/// otherwise. Naming that directory on every command would repeat one long
+/// path down the whole conversation.
+pub(super) fn command_directory<'a>(
+    working_directory: &'a str,
+    conversation_directory: &std::path::Path,
+) -> Option<Cow<'a, str>> {
+    (!working_directory.is_empty()
+        && lexical(std::path::Path::new(working_directory)) != lexical(conversation_directory))
+    .then(|| shown_path(working_directory, conversation_directory))
+}
+
+/// The caption over an expanded command: where it ran, when that is
+/// somewhere else (see [`command_directory`]), and otherwise what it is.
+pub(super) fn command_caption<'a>(
+    working_directory: &'a str,
+    conversation_directory: &std::path::Path,
+) -> Cow<'a, str> {
+    command_directory(working_directory, conversation_directory).unwrap_or(Cow::Borrowed("Command"))
+}
+
 /// `path` with `.`, `..` and repeated separators taken out, as written.
 fn lexical(path: &std::path::Path) -> std::path::PathBuf {
     use std::path::Component;
@@ -1091,7 +1215,11 @@ fn summarize_steps<'c, T: Borrow<Item>>(
     items: &[T],
     presented: &impl Presented<'c>,
     counts_steps: bool,
+    // Every step was refused, so none of them happened: the line says what
+    // they tried, "Tried to run 2 commands", and its end says why.
+    tried: bool,
 ) -> Option<String> {
+    let said = |done: &'static str, tried_to: &'static str| if tried { tried_to } else { done };
     let mut edited = std::collections::BTreeSet::new();
     // Edits are named by the files they changed, which is not how many
     // edits there were: a failed edit retried on the same file is two.
@@ -1153,13 +1281,21 @@ fn summarize_steps<'c, T: Borrow<Item>>(
             edits => format!("{edits} edits"),
         };
         // An edit that named no file says only that it was made.
+        let made = said("made", "make");
         parts.push(if edited.is_empty() {
-            format!("made {edits}")
+            format!("{made} {edits}")
         } else {
-            format!("made {edits} to {}", counted(edited.len(), "file", "files"))
+            format!(
+                "{made} {edits} to {}",
+                counted(edited.len(), "file", "files")
+            )
         });
     } else if !edited.is_empty() {
-        parts.push(format!("edited {}", counted(edited.len(), "file", "files")));
+        parts.push(format!(
+            "{} {}",
+            said("edited", "edit"),
+            counted(edited.len(), "file", "files")
+        ));
     }
     if preparing > 0 {
         parts.push(match preparing {
@@ -1168,7 +1304,11 @@ fn summarize_steps<'c, T: Borrow<Item>>(
         });
     }
     if ran > 0 {
-        parts.push(format!("ran {}", counted(ran, "command", "commands")));
+        parts.push(format!(
+            "{} {}",
+            said("ran", "run"),
+            counted(ran, "command", "commands")
+        ));
     }
     match (read, skills) {
         (0, 0) => {}
@@ -1181,39 +1321,58 @@ fn summarize_steps<'c, T: Borrow<Item>>(
         )),
     }
     if searched > 0 {
-        parts.push(format!("ran {}", counted(searched, "search", "searches")));
+        parts.push(format!(
+            "{} {}",
+            said("ran", "run"),
+            counted(searched, "search", "searches")
+        ));
     }
     if listed > 0 {
         parts.push(format!(
-            "listed {}",
+            "{} {}",
+            said("listed", "list"),
             counted(listed, "directory", "directories")
         ));
     }
     if web > 0 {
+        let searched = said("searched", "search");
         parts.push(match web {
-            1 => "searched the web".to_owned(),
-            count => format!("searched the web {count} times"),
+            1 => format!("{searched} the web"),
+            count => format!("{searched} the web {count} times"),
         });
     }
     if used > 0 {
-        parts.push(format!("used {}", counted(used, "tool", "tools")));
+        parts.push(format!(
+            "{} {}",
+            said("used", "use"),
+            counted(used, "tool", "tools")
+        ));
     }
     if viewed > 0 {
-        parts.push(format!("viewed {}", counted(viewed, "image", "images")));
+        parts.push(format!(
+            "{} {}",
+            said("viewed", "view"),
+            counted(viewed, "image", "images")
+        ));
     }
     if context > 0 {
+        let added = said("added", "add");
         parts.push(match context {
-            1 => "added context".to_owned(),
-            count => format!("added context {count} times"),
+            1 => format!("{added} context"),
+            count => format!("{added} context {count} times"),
         });
     }
     if coordinating > 0 {
+        let worked = said("worked", "work");
         parts.push(match coordinating {
-            1 => "worked with another agent".to_owned(),
-            count => format!("worked with other agents {count} times"),
+            1 => format!("{worked} with another agent"),
+            count => format!("{worked} with other agents {count} times"),
         });
     }
     let mut summary = parts.join(", ");
+    if tried {
+        summary.insert_str(0, "tried to ");
+    }
     let first = summary.get(..1)?.to_uppercase();
     summary.replace_range(..1, &first);
     Some(summary)
@@ -1350,6 +1509,212 @@ mod tests {
         let resolved = vec![Arc::new(command("step", ToolStatus::Succeeded))];
         assert!(!same_structure(&running, &resolved));
         assert!(same_structure(&running, &running));
+    }
+
+    /// A command started in the background, described as `label`.
+    fn launched(id: &str, ran: &str, described: &str, status: ToolStatus) -> Item {
+        let mut item = command(id, status);
+        let ItemContent::Command { command, label, .. } = &mut item.content else {
+            unreachable!()
+        };
+        *command = ran.into();
+        *label = described.into();
+        item
+    }
+
+    /// A command row that ended with `code`.
+    fn exited(mut item: Item, code: i32) -> Item {
+        let ItemContent::Command { exit_code, .. } = &mut item.content else {
+            unreachable!()
+        };
+        *exit_code = Some(code);
+        item
+    }
+
+    /// The chat host's notice that a background command ended.
+    fn ended(id: &str, summary: &str, body: &str) -> Item {
+        Item {
+            id: id.into(),
+            role: Role::User,
+            content: ItemContent::Delivery {
+                kind: chat::DeliveryKind::Notice,
+                from: String::new(),
+                sender: "b1".into(),
+                summary: summary.into(),
+                body: body.into(),
+            },
+            started_at: None,
+            at: None,
+        }
+    }
+
+    /// The reported transcript: two commands, one of them in the background,
+    /// its notice twice, four more commands and the answer. The notices
+    /// split one stretch of work into "Ran 2 commands", two rows repeating
+    /// the background command's description, and "Ran 4 commands".
+    #[test]
+    fn a_background_commands_notice_during_work_leaves_its_group_whole() {
+        let tests = "cargo test -p device --test load --test inspector";
+        let described = "Run device load and inspector tests";
+        let heading = format!("{described} · finished");
+        let mut items = vec![
+            text("u1", Role::User, Phase::Final, false),
+            command("c1", ToolStatus::Succeeded),
+            launched("bg", tests, described, ToolStatus::Succeeded),
+            ended("live-notice", &heading, tests),
+            ended("recorded-notice", &heading, tests),
+        ];
+        for at in 0..4 {
+            items.push(command(&format!("more{at}"), ToolStatus::Succeeded));
+        }
+        items.push(text("a1", Role::Assistant, Phase::Final, false));
+        let turns = group(&items, &unasked(), plain);
+        assert_eq!(turns.len(), 1, "{turns:#?}");
+        assert_eq!(turns[0].prompt, [0]);
+        assert_eq!(steps(&turns[0]), [1, 2, 5, 6, 7, 8]);
+        assert_eq!(slots(&turns[0]), [(9, Slot::Prose)]);
+
+        // A notice the chat host could not match to a description names the
+        // command by what its summary quoted, the description or the command.
+        for body in [described, tests] {
+            items[3] = ended("live-notice", "Background command finished", body);
+            items[4] = ended("recorded-notice", "Background command finished", body);
+            let turns = group(&items, &unasked(), plain);
+            assert_eq!(turns.len(), 1, "{body}: {turns:#?}");
+            assert_eq!(steps(&turns[0]), [1, 2, 5, 6, 7, 8], "{body}");
+        }
+
+        // A failure the row shows, down to its exit code.
+        let heading = format!("{described} · failed (exit 2)");
+        items[2] = exited(launched("bg", tests, described, ToolStatus::Failed), 2);
+        items[3] = ended("live-notice", &heading, tests);
+        items[4] = ended("recorded-notice", &heading, tests);
+        let turns = group(&items, &unasked(), plain);
+        assert_eq!(turns.len(), 1, "{turns:#?}");
+        assert_eq!(steps(&turns[0]), [1, 2, 5, 6, 7, 8]);
+    }
+
+    /// A notice still stands where the launch's row does not already show how
+    /// it ended nearby, or where it is what the agent resumed for.
+    #[test]
+    fn a_command_notice_still_stands_where_it_says_something_new() {
+        let tests = "cargo test";
+        let notice = || ended("notice", "Run tests · failed (exit 2)", tests);
+        let opens_group = |items: &[Item], case: &str| {
+            let at = items.iter().position(|item| item.id == "notice").unwrap();
+            let turns = group(items, &unasked(), plain);
+            assert!(
+                turns.iter().any(|turn| turn.prompt.contains(&at)),
+                "{case}: {turns:#?}"
+            );
+        };
+        // The agent ended its turn waiting; the notice resumed it.
+        opens_group(
+            &[
+                text("u1", Role::User, Phase::Final, false),
+                exited(launched("bg", tests, "Run tests", ToolStatus::Failed), 2),
+                text("a1", Role::Assistant, Phase::Final, false),
+                notice(),
+                command("c1", ToolStatus::Succeeded),
+            ],
+            "after the agent spoke",
+        );
+        // The launch's row still says it runs.
+        opens_group(
+            &[
+                text("u1", Role::User, Phase::Final, false),
+                launched("bg", tests, "Run tests", ToolStatus::Running),
+                notice(),
+                command("c1", ToolStatus::Succeeded),
+            ],
+            "launch not settled",
+        );
+        // The launch answered an earlier message, far above.
+        opens_group(
+            &[
+                text("u1", Role::User, Phase::Final, false),
+                exited(launched("bg", tests, "Run tests", ToolStatus::Failed), 2),
+                text("a1", Role::Assistant, Phase::Final, false),
+                text("u2", Role::User, Phase::Final, false),
+                command("c1", ToolStatus::Succeeded),
+                notice(),
+                command("c2", ToolStatus::Succeeded),
+            ],
+            "launched before the reader's latest message",
+        );
+        // Another command's notice.
+        opens_group(
+            &[
+                text("u1", Role::User, Phase::Final, false),
+                exited(
+                    launched("bg", "make docs", "Build docs", ToolStatus::Failed),
+                    2,
+                ),
+                notice(),
+                command("c1", ToolStatus::Succeeded),
+            ],
+            "a different command",
+        );
+        // The row ended some other way, or with no outcome to show.
+        for (status, code) in [
+            (ToolStatus::Ended, None),
+            (ToolStatus::Stopped, None),
+            (ToolStatus::Failed, None),
+            (ToolStatus::Failed, Some(1)),
+            (ToolStatus::Succeeded, Some(0)),
+        ] {
+            let mut launch = launched("bg", tests, "Run tests", status);
+            if let Some(code) = code {
+                launch = exited(launch, code);
+            }
+            opens_group(
+                &[
+                    text("u1", Role::User, Phase::Final, false),
+                    launch,
+                    notice(),
+                    command("c1", ToolStatus::Succeeded),
+                ],
+                &format!("the row says {status:?} {code:?}"),
+            );
+        }
+        // The same command started again, and still running: the notice is
+        // taken to be about the latest launch.
+        opens_group(
+            &[
+                text("u1", Role::User, Phase::Final, false),
+                exited(launched("bg1", tests, "Run tests", ToolStatus::Failed), 2),
+                launched("bg2", tests, "Run tests", ToolStatus::Running),
+                notice(),
+                command("c1", ToolStatus::Succeeded),
+            ],
+            "a later launch still running",
+        );
+        // Launched for the same message, but before the agent last spoke:
+        // its row is in a group further up.
+        opens_group(
+            &[
+                text("u1", Role::User, Phase::Final, false),
+                exited(launched("bg", tests, "Run tests", ToolStatus::Failed), 2),
+                text("a1", Role::Assistant, Phase::Final, false),
+                command("c1", ToolStatus::Succeeded),
+                notice(),
+                command("c2", ToolStatus::Succeeded),
+            ],
+            "launched in an earlier group",
+        );
+        // The agent asked the reader something after it.
+        let items = [
+            text("u1", Role::User, Phase::Final, false),
+            exited(launched("bg", tests, "Run tests", ToolStatus::Failed), 2),
+            notice(),
+        ];
+        let at = items.len() - 1;
+        let asked = HashSet::from(["notice".to_owned()]);
+        let turns = group(&items, &asked, plain);
+        assert!(
+            turns.iter().any(|turn| turn.prompt.contains(&at)),
+            "asked after: {turns:#?}"
+        );
     }
 
     #[test]
@@ -1767,7 +2132,11 @@ mod tests {
                 "later success must not hide a refused step, in words or in its mark"
             );
         }
-        assert_eq!(summary(&[Denied, Denied]), "Ran 2 commands · all denied");
+        // None of them ran.
+        assert_eq!(
+            summary(&[Denied, Denied]),
+            "Tried to run 2 commands · all denied"
+        );
         assert_eq!(
             summary_and_glyph(&[Failed, Denied, Succeeded]),
             (
@@ -2359,6 +2728,37 @@ mod tests {
             assert_eq!(steps(last), [6, 7], "{said}");
             assert_eq!(pauses(last), [(0, 5, 5_000)], "{said}");
         }
+    }
+
+    #[test]
+    fn a_question_ends_the_thinking_counted_toward_the_next_group() {
+        let items = vec![
+            text("prompt", Role::User, Phase::Final, false),
+            timed(
+                text("answer", Role::Assistant, Phase::Final, false),
+                1_000,
+                2_000,
+            ),
+            thought("before", "", 2_000, 5_000),
+            // Answered a minute later.
+            thought("after", "", 60_000, 63_000),
+            timed(command("c", ToolStatus::Succeeded), 63_000, 64_000),
+        ];
+        let asked = HashSet::from(["before".to_owned()]);
+        let turns = group(&items, &asked, plain);
+        let last = turns.last().expect("the work after the question");
+        assert_eq!(steps(last), [4]);
+        // Neither the thought before the question nor the reader's minute
+        // counts toward the work the answer led to.
+        assert_eq!(last.working_for(u64::MAX), Some(4_000));
+        assert_eq!(
+            group(&items, &unasked(), plain)
+                .last()
+                .expect("the work after the answer")
+                .working_for(u64::MAX),
+            Some(62_000),
+            "unasked, the same thinking leads to the work after it"
+        );
     }
 
     #[test]
@@ -2969,6 +3369,27 @@ mod tests {
         assert_eq!(shown_path("../other/a.rs", root), "../other/a.rs");
     }
 
+    #[test]
+    fn a_command_names_its_directory_only_when_it_ran_elsewhere() {
+        let root = std::path::Path::new("/home/user/project");
+        assert_eq!(command_caption("", root), "Command");
+        assert_eq!(command_caption("/home/user/project", root), "Command");
+        assert_eq!(command_caption("/home/user/project/", root), "Command");
+        assert_eq!(
+            command_caption("/home/user/project/crates/../", root),
+            "Command"
+        );
+        assert_eq!(
+            command_caption("/home/user/project/crates/ui", root),
+            "crates/ui"
+        );
+        assert_eq!(
+            command_caption("/home/user/project-two", root),
+            "/home/user/project-two"
+        );
+        assert_eq!(command_caption("/tmp", root), "/tmp");
+    }
+
     /// A message sent with a provider's own tool, as the step's reading
     /// gives it: to `to`, saying `body`, queued for that agent.
     fn sent(to: &str, body: &str) -> Coordinated {
@@ -3395,10 +3816,25 @@ mod tests {
         )
         .expect("a run of messages");
         let tip = run.tip();
-        assert!(tip.starts_with("Messaged 3 agents\n\n"), "{tip}");
-        assert!(tip.contains("\ntriage: Not sent"), "{tip}");
+        assert_eq!(tip.title(), "Messaged 3 agents");
+        let row = |label: &str| {
+            tip.detail_rows()
+                .iter()
+                .find(|row| row.label() == label)
+                .unwrap_or_else(|| panic!("{label}: {}", tip.plain()))
+        };
+        assert_eq!(row("triage").value(), "Not sent");
+        assert_eq!(row("triage").tone(), crate::interaction::TipTone::Warning);
         // A reason that opens with its state says it once.
-        assert!(tip.contains("\nui-tests, packaging: Queued for"), "{tip}");
-        assert!(tip.ends_with("\n\nRebase."), "{tip}");
+        let queued = row("ui-tests, packaging");
+        assert_eq!(queued.value(), "Queued");
+        assert!(
+            queued
+                .detail_text()
+                .is_some_and(|detail| detail.starts_with("for ")),
+            "{}",
+            tip.plain()
+        );
+        assert_eq!(tip.notes().last(), Some("Rebase."));
     }
 }

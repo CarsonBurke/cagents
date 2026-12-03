@@ -1,8 +1,14 @@
 #!/usr/bin/python3
-"""Give a native-evidence fixture a cached pull request review GitHub can't refresh.
+"""Seed a native pull request review with an offline GitHub stand-in.
 
 Run it in a session, once the app has started, before opening the review:
     scripts/native-evidence env python3 tests/fixtures/offline-review-cache.py
+
+Pass --live to open the review without a cached snapshot. The forge serves
+the review and its Git refs offline, with a different URL casing than Git.
+Add --website, with --live in a fresh fixture, for the website's review: the
+pull request also keys src/handler.rs and adds tests/cache.rs, and GitHub
+reports docs/caching.md and src/handler.rs as already viewed.
 
 It commits a base and a pull request head to the fixture project, checks the
 head out as the worktree .worktrees/cache-key on fix/cache-key, gives the
@@ -30,7 +36,13 @@ import subprocess
 import sys
 import time
 
-REMOTE = "https://github.com/octo-org/fixture-app"
+sys.dont_write_bytecode = True
+sys.path.insert(0, str(Path(__file__).resolve().parents[2] / "scripts"))
+from fixture_home import require_fixture_home
+
+CANONICAL_SLUG = "octo-org/fixture-app"
+REMOTE = f"https://github.com/{CANONICAL_SLUG}"
+MIXED_CASE_REMOTE = "https://github.com/Octo-Org/Fixture-App"
 REPOSITORY = {"host": "github.com", "port": None, "owner": "octo-org", "name": "fixture-app"}
 # How src/github_identity.rs's gh_selector names the repository, lowercased,
 # in the review_cache tables' key.
@@ -41,6 +53,7 @@ VIEWER = "fixture"
 # Not the store's clock domain, so the app's own next save supersedes it.
 WRITE_EPOCH = "fixture-offline-review"
 GIT_ENVIRONMENT = {
+    "GIT_ALLOW_PROTOCOL": "file",
     "GIT_CONFIG_GLOBAL": "/dev/null",
     "GIT_CONFIG_NOSYSTEM": "1",
     "GIT_AUTHOR_NAME": "Fixture",
@@ -99,6 +112,46 @@ fn key(locale: &str, path: &str) -> String {
     format!("{locale}:{path}")
 }
 """
+HANDLER = """use crate::cache::Cache;
+
+pub fn respond(cache: &mut Cache, path: &str) -> String {
+    if let Some(body) = cache.get(path) {
+        return body.clone();
+    }
+    let body = render(path);
+    cache.insert(path, body.clone());
+    body
+}
+
+fn render(path: &str) -> String {
+    format!("<h1>{path}</h1>")
+}
+"""
+HANDLER_KEYED = """use crate::cache::Cache;
+
+pub fn respond(cache: &mut Cache, locale: &str, path: &str) -> String {
+    if let Some(body) = cache.get(locale, path) {
+        return body.clone();
+    }
+    let body = render(locale, path);
+    cache.insert(locale, path, body.clone());
+    body
+}
+
+fn render(locale: &str, path: &str) -> String {
+    format!("<h1 lang=\\"{locale}\\">{path}</h1>")
+}
+"""
+CACHE_TESTS = """use app::cache::Cache;
+
+#[test]
+fn a_page_cached_in_one_locale_is_not_served_in_another() {
+    let mut cache = Cache::new();
+    cache.insert("en", "/pricing", "Pricing".into());
+    assert_eq!(cache.get("de", "/pricing"), None);
+    assert_eq!(cache.get("en", "/pricing").map(String::as_str), Some("Pricing"));
+}
+"""
 CACHING = "# Caching\n\nResponses are cached per locale and path, so a page never comes back in another language.\n"
 # The draft's line, on the head side of src/cache.rs.
 ANCHORED = '    format!("{locale}:{path}")'
@@ -111,6 +164,7 @@ def fail(message):
 
 
 def git(directory, *arguments, date="2026-11-18T10:00:00Z"):
+    directory = require_fixture_home("fixture repository", directory)
     environment = {**os.environ, **GIT_ENVIRONMENT, "GIT_AUTHOR_DATE": date, "GIT_COMMITTER_DATE": date}
     return subprocess.run(["git", "-C", str(directory), *arguments], env=environment, check=True,
                           stdout=subprocess.PIPE, text=True).stdout.strip()
@@ -118,7 +172,7 @@ def git(directory, *arguments, date="2026-11-18T10:00:00Z"):
 
 def commit(directory, files, message, date):
     for name, content in files.items():
-        path = directory / name
+        path = require_fixture_home("fixture repository file", directory / name)
         path.parent.mkdir(parents=True, exist_ok=True)
         path.write_text(content)
     git(directory, "add", "--", *files)
@@ -126,7 +180,7 @@ def commit(directory, files, message, date):
     return git(directory, "rev-parse", "HEAD")
 
 
-def prepare_commits(project):
+def prepare_commits(project, website=False):
     """The pull request's base and head, made once. Returns their oids."""
     worktree = project / ".worktrees" / "cache-key"
     if not git(project, "for-each-ref", f"refs/heads/{BRANCH}"):
@@ -141,17 +195,25 @@ def prepare_commits(project):
         if ".worktrees/" not in excluded:
             with exclude.open("a") as file:
                 file.write(".worktrees/\n")
-        base = commit(project, {"src/cache.rs": CACHE}, "Cache responses by path", "2026-11-18T09:00:00Z")
+        base_files = {"src/cache.rs": CACHE}
+        head_files = {"src/cache.rs": CACHE_KEYED, "docs/caching.md": CACHING}
+        if website:
+            base_files["src/handler.rs"] = HANDLER
+            head_files |= {"src/handler.rs": HANDLER_KEYED, "tests/cache.rs": CACHE_TESTS}
+        base = commit(project, base_files, "Cache responses by path", "2026-11-18T09:00:00Z")
         git(project, "update-ref", "refs/remotes/origin/main", base)
         git(project, "worktree", "add", "--quiet", "-b", BRANCH, str(worktree), base)
-        head = commit(worktree, {"src/cache.rs": CACHE_KEYED, "docs/caching.md": CACHING},
-                      "Key the response cache by locale", "2026-11-18T09:40:00Z")
+        head = commit(worktree, head_files, "Key the response cache by locale", "2026-11-18T09:40:00Z")
         # Pushed to origin, so the forge's seed is this worktree's pull request.
         git(project, "config", f"branch.{BRANCH}.remote", "origin")
         git(project, "config", f"branch.{BRANCH}.merge", f"refs/heads/{BRANCH}")
         git(project, "update-ref", f"refs/remotes/origin/{BRANCH}", head)
     head = git(project, "rev-parse", BRANCH)
     base = git(project, "rev-parse", "refs/remotes/origin/main")
+    website_head = bool(git(project, "ls-tree", "--name-only", head, "--", "tests/cache.rs"))
+    if website != website_head:
+        fail(f"{BRANCH} was made {'with' if website_head else 'without'} --website; "
+             "use a fresh native-evidence fixture")
     # The private mirrors a review's fetch writes; they keep both reachable.
     git(project, "update-ref", f"refs/cagents/pull/{NUMBER}/head", head)
     git(project, "update-ref", f"refs/cagents/pull/{NUMBER}/base", base)
@@ -198,6 +260,31 @@ def diff_entries(project, oids):
     return entries
 
 
+def seed_live_review(fixture, project, config, oids, entries, viewed=()):
+    """Serve the actual Git refs without changing the configured GitHub identity."""
+    upstream = fixture / "review-upstream.git"
+    if require_fixture_home("fixture Git remote", upstream) != upstream:
+        fail(f"{upstream} must be inside this fixture")
+    if not upstream.exists():
+        git(fixture, "init", "--quiet", "--bare", str(upstream))
+    git(project, "push", "--quiet", upstream.as_uri(), f"+{oids['base']}:refs/heads/main",
+        f"+{oids['head']}:refs/pull/{NUMBER}/head")
+    git(project, "config", "--replace-all", f"url.{upstream.as_uri()}.insteadOf", MIXED_CASE_REMOTE)
+    write(config / "fixture-forge-canonical-repository", CANONICAL_SLUG + "\n")
+
+    seed = pull_request(oids)
+    seed["fixtureReviewFiles"] = [
+        {"path": os.fsdecode(bytes(entry["path"])), "changeType": entry["kind"].upper(),
+         "additions": entry["added_lines"], "deletions": entry["removed_lines"],
+         "viewerViewedState": "VIEWED" if os.fsdecode(bytes(entry["path"])) in viewed else "UNVIEWED"}
+        for entry in entries
+    ]
+    seed["additions"] = sum(entry["added_lines"] for entry in entries)
+    seed["deletions"] = sum(entry["removed_lines"] for entry in entries)
+    seed["changedFiles"] = len(entries)
+    return seed
+
+
 def snapshot(oids):
     """src/review_cache.rs's Snapshot without its files, as the store keeps it."""
     range_ = {
@@ -239,7 +326,7 @@ def store_path(fixture):
 
 
 def write_cache(database, oids, entries):
-    """One transaction, as src/persistence/review_cache.rs's save makes it."""
+    """One transaction, as the window store's review-cache adapter's save makes it."""
     record = json.dumps(snapshot(oids), separators=(",", ":"))
     files = [json.dumps(entry, separators=(",", ":")) for entry in entries]
     byte_size = len(record.encode()) + sum(len(entry.encode()) for entry in files)
@@ -272,43 +359,83 @@ def write_cache(database, oids, entries):
 def write(path, content):
     """Whole or not at all: the forge reads it on every call."""
     partial = path.with_name(path.name + ".next")
-    partial.write_text(content)
+    require_fixture_home("fixture output", partial).write_text(content)
     partial.replace(path)
 
 
 def main():
-    if len(sys.argv) > 1:
-        fail(f"takes no arguments; run it as: scripts/native-evidence env python3 {sys.argv[0]}")
+    if sys.argv[1:] not in ([], ["--live"], ["--live", "--website"]):
+        fail(f"usage: scripts/native-evidence env python3 {sys.argv[0]} [--live [--website]]")
+    live = bool(sys.argv[1:])
+    website = "--website" in sys.argv[2:]
     fixture = os.environ.get("CAGENTS_EVIDENCE_FIXTURE")
     if not fixture:
         fail("run it in a native-evidence fixture: scripts/native-evidence env python3 " + sys.argv[0])
-    fixture = Path(fixture).resolve()
+    fixture = require_fixture_home("CAGENTS_EVIDENCE_FIXTURE", fixture)
     project = fixture / "project"
     home = fixture / "home"
     # Never write a store or forge files except inside an evidence fixture's HOME.
     if not ((fixture / "bin").is_dir() and (project / ".git").exists() and home.is_dir()
             and Path.home().resolve() == home):
         fail(f"{fixture} is not a native-evidence fixture whose HOME is this one; start a session first")
-    database = store_path(fixture)
-    if fixture not in database.resolve().parents:
-        fail(f"{database} is outside the fixture {fixture}")
-    if not database.is_file():
-        fail(f"{database} does not exist yet; start a session with this side's app first")
-    oids = prepare_commits(project)
-    config = home / ".config"
+    project = require_fixture_home("fixture repository", project)
+    config = require_fixture_home("XDG_CONFIG_HOME", home / ".config")
+    has_origin = "origin" in git(project, "remote").split()
+    if live:
+        if has_origin:
+            origin = git(project, "config", "--get", "remote.origin.url")
+            if origin.lower() != REMOTE:
+                fail(f"{project} already has a different origin; use a fresh native-evidence fixture")
+    else:
+        database = store_path(fixture)
+        if fixture not in database.resolve().parents:
+            fail(f"{database} is outside the fixture {fixture}")
+        if not database.is_file():
+            fail(f"{database} does not exist yet; start a session with this side's app first")
+        database = require_fixture_home("workspace database", database)
+    oids = prepare_commits(project, website)
+    entries = diff_entries(project, oids)
     config.mkdir(exist_ok=True)
     # The switch goes on before the remote appears: a failed read while the
     # remote is there makes the app wait before asking again.
-    (config / "fixture-forge").touch()
+    require_fixture_home("fixture forge", config / "fixture-forge").touch()
     seeds = config / "fixture-forge-prs.json"
     others = [seed for seed in (json.loads(seeds.read_text()) if seeds.exists() else [])
-              if seed.get("number") != NUMBER or not seed.get("url", "").startswith(REMOTE + "/")]
-    write(seeds, json.dumps([*others, pull_request(oids)], indent=1) + "\n")
-    if "origin" not in git(project, "remote").split():
-        git(project, "remote", "add", "origin", REMOTE)
-    write_cache(database, oids, diff_entries(project, oids))
-    print(json.dumps({"project": str(project), "worktree": str(project / ".worktrees" / "cache-key"),
-                      "pull_request": f"{REMOTE}/pull/{NUMBER}", "store": str(database), **oids}))
+              if seed.get("number") != NUMBER or not seed.get("url", "").lower().startswith(REMOTE + "/")]
+    summary = {"project": str(project), "worktree": str(project / ".worktrees" / "cache-key"),
+               "pull_request": f"{REMOTE}/pull/{NUMBER}", **oids}
+    if live:
+        pr = seed_live_review(fixture, project, config, oids, entries,
+                              {"docs/caching.md", "src/handler.rs"} if website else ())
+        if not website:
+            pr["fixtureReviewThreads"] = [{
+                "id": "PRRT_fixture57",
+                "path": "src/cache.rs",
+                "line": None,
+                "originalLine": None,
+                "isOutdated": False,
+                "isResolved": False,
+                "comments": {
+                    "nodes": [{
+                        "id": "PRRC_fixture57",
+                        "author": {"login": "fixture-reviewer"},
+                        "body": "Please keep the locale in the cache key.",
+                        "createdAt": pr["updatedAt"],
+                        "url": pr["url"] + "#discussion_r57",
+                    }],
+                    "pageInfo": {"hasNextPage": False, "endCursor": None},
+                },
+            }]
+    else:
+        pr = pull_request(oids)
+        write_cache(database, oids, entries)
+        summary["store"] = str(database)
+    write(seeds, json.dumps([*others, pr], indent=1) + "\n")
+    if not has_origin:
+        git(project, "remote", "add", "origin", MIXED_CASE_REMOTE if live else REMOTE)
+    elif live:
+        git(project, "remote", "set-url", "origin", MIXED_CASE_REMOTE)
+    print(json.dumps(summary))
 
 
 if __name__ == "__main__":

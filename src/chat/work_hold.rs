@@ -1,10 +1,11 @@
 //! What keeps a conversation from settling, told in the terms its reader
 //! knows it by: the turn they can see, and the subagents by their tasks.
 //!
-//! A subagent waiting on background work of its own leaves its conversation
-//! looking finished, and that work, such as a dev server, may never end. Every
-//! surface that waits for or refuses such a conversation names what holds it
-//! and how to let it go, rather than leaving the hold unexplained.
+//! A subagent waiting on background work of its own holds its conversation
+//! after the turn has ended, and that work, such as a dev server, may never
+//! end. Every surface that waits for or refuses such a conversation names
+//! what holds it and how to let it go, rather than leaving the hold
+//! unexplained.
 use super::{Snapshot, Subagent, ToolStatus};
 use serde::{Deserialize, Serialize};
 
@@ -19,6 +20,47 @@ pub struct WorkHold {
     /// Its subagents that outlive a turn and have yet to end, in the
     /// provider's order.
     pub subagents: Vec<HeldSubagent>,
+}
+
+/// A conversation's live background subagents, and how an update that
+/// interrupts it can stop them before its provider's process ends.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct BackgroundStops {
+    /// Running or waiting on work of their own, by the IDs the provider
+    /// lists them under.
+    pub subagents: Vec<String>,
+    /// The provider stops a subagent on its own.
+    pub separately: bool,
+    /// The provider's interrupt also stops them.
+    pub with_turn: bool,
+    /// A provider turn is under way, so its interrupt can take them.
+    pub turn: bool,
+}
+
+impl BackgroundStops {
+    pub fn of(snapshot: &Snapshot) -> Self {
+        Self {
+            subagents: snapshot
+                .subagents
+                .iter()
+                .filter(|agent| agent.background && agent.is_live())
+                .map(|agent| agent.id.clone())
+                .collect(),
+            separately: snapshot.capabilities.stop_subagent,
+            with_turn: snapshot.capabilities.interrupt_stops_background,
+            turn: snapshot.busy,
+        }
+    }
+
+    /// Whether the update can stop them all: each on its own, or with the
+    /// turn still under way. An update that `suspends` an agent's run for
+    /// itself never takes a background subagent with it. The review, the
+    /// updater and the source all decide by this, from the same snapshot
+    /// fields, so a conversation the update cannot stop waits for them
+    /// rather than refusing once the person confirmed.
+    pub fn stoppable(&self, suspends: bool) -> bool {
+        self.subagents.is_empty() || self.separately || (self.with_turn && self.turn && !suspends)
+    }
 }
 
 /// A subagent as a person knows it.
@@ -89,6 +131,10 @@ impl<'a> FromIterator<&'a HeldSubagent> for Held<'a> {
 impl Held<'_> {
     pub fn is_empty(&self) -> bool {
         self.0.is_empty()
+    }
+
+    pub fn len(&self) -> usize {
+        self.0.len()
     }
 
     fn split(&self) -> (Vec<&HeldSubagent>, Vec<&HeldSubagent>) {
@@ -170,6 +216,11 @@ impl Held<'_> {
         }
     }
 
+    /// Their known names, bounded: “A”, “B”, “C” and 2 more.
+    pub fn names(&self) -> Option<String> {
+        names(&self.0)
+    }
+
     /// What to stop, and where: "it from its tab" or "them from their tabs".
     pub fn where_to_stop(&self) -> &'static str {
         if self.0.len() > 1 {
@@ -204,7 +255,7 @@ fn names(agents: &[&HeldSubagent]) -> Option<String> {
     })
 }
 
-#[cfg(test)]
+#[cfg(all(test, not(any(feature = "host", feature = "ui"))))]
 mod tests {
     use super::*;
 
@@ -321,5 +372,54 @@ mod tests {
         let hold = snapshot.work_hold();
         assert!(hold.turn);
         assert_eq!(hold.beyond_turn().count(), "1 waiting background subagent");
+    }
+
+    /// The update stops a waiting background subagent too, and decides
+    /// whether it can from how the provider stops them, the same way in the
+    /// review, the updater and the source.
+    #[test]
+    fn background_stops_list_live_background_work_and_how_it_can_be_stopped() {
+        let subagent = |id: &str, status, background| Subagent {
+            id: id.into(),
+            kind: String::new(),
+            description: String::new(),
+            status,
+            model: None,
+            waiting: false,
+            detail: String::new(),
+            background,
+            items: Vec::new(),
+        };
+        let mut snapshot = Snapshot {
+            subagents: vec![
+                subagent("waiting", ToolStatus::Waiting, true),
+                subagent("running", ToolStatus::Running, true),
+                subagent("foreground", ToolStatus::Running, false),
+                subagent("done", ToolStatus::Succeeded, true),
+            ],
+            ..Default::default()
+        };
+        snapshot.busy = true;
+        let stops = BackgroundStops::of(&snapshot);
+        assert_eq!(stops.subagents, ["waiting", "running"]);
+        assert!(stops.turn);
+        assert!(!stops.stoppable(false), "nothing stops them");
+        snapshot.capabilities.interrupt_stops_background = true;
+        let stops = BackgroundStops::of(&snapshot);
+        assert!(stops.stoppable(false), "the turn's interrupt takes them");
+        assert!(!stops.stoppable(true), "a suspension spares them");
+        // A turn waiting on the person is not under way: the provider's
+        // interrupt has nothing to take them with.
+        snapshot.busy = false;
+        snapshot.waiting = true;
+        assert!(
+            !BackgroundStops::of(&snapshot).stoppable(false),
+            "with no turn under way to interrupt"
+        );
+        snapshot.capabilities.stop_subagent = true;
+        assert!(BackgroundStops::of(&snapshot).stoppable(true));
+        snapshot.subagents.truncate(0);
+        snapshot.capabilities = Default::default();
+        assert!(BackgroundStops::of(&snapshot).stoppable(true));
     }
 }

@@ -22,9 +22,11 @@ use crate::{
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 use std::{
+    borrow::Cow,
     collections::BTreeSet,
     fs::{self, File, OpenOptions},
     io::{self, Read, Write},
+    ops::{Deref, DerefMut},
     os::{
         fd::{AsRawFd, BorrowedFd},
         unix::{
@@ -34,7 +36,7 @@ use std::{
     },
     path::{Path, PathBuf},
     process::Command,
-    sync::{Mutex, OnceLock},
+    sync::{Arc, Mutex, OnceLock},
 };
 #[cfg(target_os = "linux")]
 use std::{os::fd::FromRawFd, os::unix::process::CommandExt};
@@ -81,6 +83,105 @@ pub struct Census {
     pub in_flight: Vec<crate::update::in_flight::InFlight>,
 }
 
+/// A census embedded in durable JSON evidence. Carry the original JSON value
+/// through receipts and records so every reader verifies the same bytes.
+#[derive(Clone)]
+pub struct StoredCensus {
+    value: Census,
+    original: Option<Arc<serde_json::value::RawValue>>,
+}
+
+impl std::fmt::Debug for StoredCensus {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        std::fmt::Debug::fmt(&self.value, formatter)
+    }
+}
+
+impl From<Census> for StoredCensus {
+    fn from(value: Census) -> Self {
+        Self {
+            value,
+            original: None,
+        }
+    }
+}
+
+impl StoredCensus {
+    fn hash(&self) -> Result<String, serde_json::Error> {
+        match &self.original {
+            Some(original) => Ok(digest(original.get().as_bytes())),
+            None => serde_json::to_vec(&self.value).map(|bytes| digest(&bytes)),
+        }
+    }
+
+    pub(crate) fn same_bytes(&self, other: &Self) -> Result<bool, serde_json::Error> {
+        match (&self.original, &other.original) {
+            (Some(left), Some(right)) => Ok(left.get() == right.get()),
+            _ => Ok(self.hash()? == other.hash()?),
+        }
+    }
+
+    fn freeze(&mut self) -> Result<(), serde_json::Error> {
+        if self.original.is_none() {
+            self.original = Some(serde_json::value::to_raw_value(&self.value)?.into());
+        }
+        Ok(())
+    }
+}
+
+impl Deref for StoredCensus {
+    type Target = Census;
+
+    fn deref(&self) -> &Census {
+        &self.value
+    }
+}
+
+impl DerefMut for StoredCensus {
+    fn deref_mut(&mut self) -> &mut Census {
+        self.original = None;
+        &mut self.value
+    }
+}
+
+impl PartialEq for StoredCensus {
+    fn eq(&self, other: &Self) -> bool {
+        self.value == other.value
+    }
+}
+
+impl Serialize for StoredCensus {
+    fn serialize<S: serde::Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+        match &self.original {
+            Some(original) => original.serialize(serializer),
+            None => self.value.serialize(serializer),
+        }
+    }
+}
+
+impl<'de> Deserialize<'de> for StoredCensus {
+    fn deserialize<D: serde::Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        let original = Box::<serde_json::value::RawValue>::deserialize(deserializer)?;
+        let value = serde_json::from_str(original.get()).map_err(serde::de::Error::custom)?;
+        Ok(Self {
+            value,
+            original: Some(original.into()),
+        })
+    }
+}
+
+#[cfg(all(feature = "host", any(test, target_os = "macos")))]
+impl Census {
+    fn can_park_carried_work(&self) -> bool {
+        !self.terminals.is_empty()
+            && self.chats.iter().all(|chat| {
+                chat.launch.provider == crate::agent::Provider::Codex
+                    && chat.terminal.is_none()
+                    && chat.native_continuity.retains_provider()
+            })
+    }
+}
+
 /// Transcript pages captured before preparation. [`Census::fit_pages`] fits
 /// their total to the evidence; a long conversation is never refused.
 #[derive(Default)]
@@ -114,11 +215,7 @@ impl SnapshotCapture {
             return Err("The captured conversation changed from its reviewed identity; the source was not prepared".into());
         }
         super::floor::retain_reader_fields(&mut snapshot);
-        let continuation = if source.launch.session_id.is_some() {
-            "Resume explicitly to inspect whether the recorded conversation can continue."
-        } else {
-            "No conversation identity was recorded; start a new conversation explicitly to continue."
-        };
+        let continuation = super::floor::paused_continuation(&source);
         let saved = super::floor::StoppedSnapshot {
             source,
             snapshot,
@@ -258,13 +355,15 @@ impl Census {
             .iter_mut()
             .for_each(super::floor::empty_page);
         let receipt = Authority::provisional(source, reviewed, windows, &minimal);
-        let record = minimal.record(source);
+        let mut record = minimal.record(source);
+        let captured_floor_size = encoded_size(&record, usize::MAX)?;
+        record.confirm_captured_identities()?;
         Ok([
             Bound::pages(encoded_size(&minimal, usize::MAX)?, SNAPSHOT_LIMIT),
-            Bound::pages(encoded_size(&record, usize::MAX)?, SNAPSHOT_LIMIT),
+            Bound::pages(captured_floor_size, SNAPSHOT_LIMIT),
             Bound::pages(preparation_size(&receipt)?, PREPARATION_LIMIT),
             Bound {
-                needed: record.retained_identity_size()?,
+                needed: record.retained_identity_size(&[])?,
                 limit: super::floor::LIMIT as usize,
                 carries_pages: false,
             },
@@ -320,18 +419,69 @@ impl Census {
         record
     }
 
+    /// Qualify the original evidence before deriving pages for the stopped
+    /// ledger, which can shorten transcript entries around the added pages.
+    fn historical_recovery_census(
+        &self,
+        source: &HostSessionProof,
+    ) -> Result<(Cow<'_, Self>, Vec<TerminalId>), String> {
+        self.validate_captured_evidence(source)?;
+        let mut census = Cow::Borrowed(self);
+        let mut fallbacks = Vec::new();
+        for chat in self
+            .chats
+            .iter()
+            .filter(|chat| !self.snapshots.iter().any(|saved| &saved.source == *chat))
+        {
+            fallbacks.push(chat.id);
+            census.to_mut().snapshots.push(super::floor::StoppedSnapshot {
+                source: chat.clone(),
+                snapshot: crate::chat::Snapshot::default(),
+                limitation: Some(format!(
+                    "Paused after an incomplete update. No transcript page was captured for this update. No provider was started. {}",
+                    super::floor::paused_continuation(chat)
+                )),
+            });
+        }
+        census.validate_page_coverage()?;
+        Ok((census, fallbacks))
+    }
+
+    fn validate_capture(&self, source: &HostSessionProof) -> Result<(), String> {
+        self.validate_evidence(source)?;
+        self.validate_floor_identity(source, &[])
+    }
+
     /// Recovery later saves this capture's pages beside the stopped-pane
     /// evidence already retained for its source, shortening pages to fit.
     /// Its identity evidence must fit there unshortened.
-    fn validate_capture(&self, source: &HostSessionProof) -> Result<(), String> {
-        self.validate_evidence(source)?;
-        if self.record(source).retained_identity_size()? > super::floor::LIMIT as usize {
+    fn validate_floor_identity(
+        &self,
+        source: &HostSessionProof,
+        fallback_pages: &[TerminalId],
+    ) -> Result<(), String> {
+        if self.retained_floor_identity(source, fallback_pages)? > super::floor::LIMIT as usize {
             return Err("Stopped update pane identities exceed their durable limit; the source was not prepared".into());
         }
         Ok(())
     }
 
+    fn retained_floor_identity(
+        &self,
+        source: &HostSessionProof,
+        fallback_pages: &[TerminalId],
+    ) -> Result<usize, String> {
+        let mut record = self.record(source);
+        record.confirm_captured_identities()?;
+        record.retained_identity_size(fallback_pages)
+    }
+
     fn validate_evidence(&self, source: &HostSessionProof) -> Result<(), String> {
+        self.validate_page_coverage()?;
+        self.validate_captured_evidence(source)
+    }
+
+    fn validate_page_coverage(&self) -> Result<(), String> {
         if self.snapshots.len() != self.chats.len()
             || self.chats.iter().any(|chat| {
                 self.snapshots
@@ -346,6 +496,10 @@ impl Census {
                     .into(),
             );
         }
+        Ok(())
+    }
+
+    fn validate_captured_evidence(&self, source: &HostSessionProof) -> Result<(), String> {
         let terminals: BTreeSet<_> = self.terminals.iter().map(|item| item.id).collect();
         let chats: BTreeSet<_> = self.chats.iter().map(|item| item.id).collect();
         if !source.is_complete()
@@ -446,7 +600,7 @@ pub(crate) struct Authority {
     #[serde(default)]
     reviewed: Option<DaemonImpact>,
     source: HostSessionProof,
-    census: Census,
+    census: StoredCensus,
     #[serde(default)]
     windows: Vec<String>,
     expected: Vec<(SessionKind, TerminalId)>,
@@ -458,6 +612,13 @@ pub(crate) struct Authority {
     daemon_path: PathBuf,
     target: PathBuf,
     target_hash: String,
+}
+
+#[cfg(any(all(target_os = "macos", feature = "host"), test))]
+impl Authority {
+    fn same_evidence(&self, other: &Self) -> bool {
+        self == other && self.census.same_bytes(&other.census).unwrap_or(false)
+    }
 }
 
 /// Disk evidence alone never grants the automatic prepare/ACK authority.
@@ -479,7 +640,7 @@ struct CapturedCensus {
     source: HostSessionProof,
     #[serde(default)]
     checkpoint_hash: Option<String>,
-    census: Census,
+    census: StoredCensus,
     windows: Vec<String>,
 }
 
@@ -523,7 +684,7 @@ impl CaptureProducer {
 pub(crate) struct PendingRecovery {
     pub source: HostSessionProof,
     pub checkpoint_hash: String,
-    pub census: Census,
+    pub census: StoredCensus,
     pub windows: Vec<String>,
     pub original_census_complete: bool,
     producer: Option<CaptureProducer>,
@@ -594,11 +755,31 @@ impl ManualRequest {
 const FUTURE_METADATA: usize = 1024 * 1024;
 const PREPARATION_LIMIT: usize = LIMIT as usize - SNAPSHOT_LIMIT - FUTURE_METADATA;
 
-fn preflight_preparation_size(authority: &Authority) -> Result<(), String> {
+fn preflight_preparation_size(
+    authority: &Authority,
+    prepared: Option<&[u8]>,
+) -> Result<(), String> {
+    let mut limit = PREPARATION_LIMIT;
+    if let Some(bytes) = prepared {
+        let checkpoint: CheckpointIndex =
+            serde_json::from_slice(bytes).map_err(|error| error.to_string())?;
+        // A retained chat can recover a console from its holder even if the
+        // checkpoint's descriptor has none. Use the extra room for immutable
+        // evidence only when this Prepared checkpoint enables no adoption.
+        if checkpoint.terminals.is_empty()
+            && checkpoint.carried.is_empty()
+            && checkpoint
+                .chats
+                .iter()
+                .all(|chat| !chat.source.native_continuity.retains_provider())
+        {
+            limit = LIMIT as usize - FUTURE_METADATA;
+        }
+    }
     let size = preparation_size(authority)?;
-    if size > PREPARATION_LIMIT {
+    if size > limit {
         return Err(format!(
-            "Recovery evidence exceeds its {PREPARATION_LIMIT}-byte limit; the source was not prepared"
+            "Recovery evidence exceeds its {limit}-byte limit; the source was not prepared"
         ));
     }
     Ok(())
@@ -662,7 +843,7 @@ impl Authority {
             job_request_hash: hash(),
             reviewed: Some(reviewed.clone()),
             source: source.clone(),
-            census: census.clone(),
+            census: census.clone().into(),
             windows: windows.to_vec(),
             expected: checkpointed_owners(reviewed),
             checkpoint_path: path(),
@@ -788,10 +969,11 @@ pub(crate) struct Receipt {
     authority: Authority,
 }
 
-#[derive(Debug)]
+#[derive(Debug, Default)]
 pub(crate) struct RecoveryOutcome {
     pub paused_terminals: Vec<TerminalId>,
     pub paused_chats: Vec<TerminalId>,
+    pub adopted_chats: Vec<TerminalId>,
 }
 
 #[cfg(any(target_os = "linux", feature = "host"))]
@@ -856,6 +1038,34 @@ fn bound_capture_path(checkpoint: &Path, hash: &str) -> PathBuf {
     checkpoint.with_file_name(format!("daemon-upgrade.capture-checkpoint.{hash}.json"))
 }
 
+/// Reporting-only evidence for an earlier worker that did not record its
+/// dispositions. The Accepted handoff supplies the exact original scope.
+#[cfg(target_os = "linux")]
+pub(crate) fn acknowledged_conversation_census(
+    checkpoint: &Path,
+    checkpoint_hash: &str,
+    source: &HostSessionProof,
+    job: &str,
+    request_hash: &str,
+) -> Result<Option<StoredCensus>, String> {
+    if !valid_hash(checkpoint_hash) {
+        return Err("Invalid acknowledged checkpoint hash".into());
+    }
+    let Some(bytes) = read_checkpoint(&bound_capture_path(checkpoint, checkpoint_hash))? else {
+        return Ok(None);
+    };
+    let capture: CapturedCensus = serde_json::from_slice(&bytes).map_err(|e| e.to_string())?;
+    if capture.source != *source
+        || capture.checkpoint_hash.as_deref() != Some(checkpoint_hash)
+        || !matches!(capture.producer, Some(CaptureProducer::Acknowledged {job: captured, request_hash: hash})
+            if captured == job && hash == request_hash)
+    {
+        return Err("The original conversation census belongs to a different update".into());
+    }
+    capture.census.validate_capture(source)?;
+    Ok(Some(capture.census))
+}
+
 fn persist_bound_capture(checkpoint: &Path, capture: &CapturedCensus) -> Result<(), String> {
     let hash = capture
         .checkpoint_hash
@@ -906,12 +1116,21 @@ fn persist_bound_capture(checkpoint: &Path, capture: &CapturedCensus) -> Result<
     result
 }
 
-fn persist_capture(checkpoint: &Path, capture: &CapturedCensus) -> Result<(), String> {
+/// Where [`persist_capture`] writes `capture` and what, or why it cannot.
+fn capture_bytes(
+    checkpoint: &Path,
+    capture: &CapturedCensus,
+) -> Result<(PathBuf, Vec<u8>), String> {
     let path = capture_path(checkpoint, &capture.source)?;
     let bytes = serde_json::to_vec(capture).map_err(|e| e.to_string())?;
     if bytes.len() as u64 > LIMIT {
         return Err("Original recovery census exceeds its private size limit".into());
     }
+    Ok((path, bytes))
+}
+
+fn persist_capture(checkpoint: &Path, capture: &CapturedCensus) -> Result<(), String> {
+    let (path, bytes) = capture_bytes(checkpoint, capture)?;
     let parent = path.parent().ok_or("Recovery capture has no directory")?;
     let temporary = parent.join(format!(".recovery-capture-{}", uuid::Uuid::new_v4()));
     let result = (|| {
@@ -937,6 +1156,69 @@ fn persist_capture(checkpoint: &Path, capture: &CapturedCensus) -> Result<(), St
     result
 }
 
+pub(crate) const EARLIER_CHECKPOINT_PRESENT: &str = "An earlier upgrade checkpoint already exists. Its bytes were preserved and this update did not prepare the source; resolve that checkpoint before attempting another preparation.";
+
+/// What [`capture_before_floor`] would refuse of `census` that the update
+/// can know before it interrupts anything: an earlier checkpoint still
+/// present, evidence that cannot be retained or is too large, or a missing
+/// request. It writes no capture; as the capture itself would, it completes
+/// a checkpoint archival an interrupted helper left unfinished.
+pub(crate) fn preflight_capture(
+    source: &HostSessionProof,
+    census: &Census,
+    guard: &UiUpdateGuard,
+    state: &Path,
+    job: &str,
+) -> Result<(), String> {
+    let store = super::handoff::Store::discover()?;
+    preflight_capture_at(
+        &store.path,
+        source,
+        census,
+        guard.prepared_window_slots(),
+        state,
+        job,
+    )
+}
+
+fn preflight_capture_at(
+    checkpoint: &Path,
+    source: &HostSessionProof,
+    census: &Census,
+    windows: &[String],
+    state: &Path,
+    job: &str,
+) -> Result<(), String> {
+    let capture = floor_capture(checkpoint, source, census, windows, state, job)?;
+    capture_bytes(checkpoint, &capture).map(drop)
+}
+
+/// The capture [`capture_before_floor`] retains, once nothing refuses it.
+fn floor_capture(
+    checkpoint: &Path,
+    source: &HostSessionProof,
+    census: &Census,
+    windows: &[String],
+    state: &Path,
+    job: &str,
+) -> Result<CapturedCensus, String> {
+    require_absent_checkpoint(checkpoint)?;
+    census.validate_capture(source)?;
+    Ok(CapturedCensus {
+        producer: Some(CaptureProducer::Proposed {
+            job: job.into(),
+            request_hash: digest(
+                &read_checkpoint(&state.join(format!("{job}.request")))?
+                    .ok_or("Original update request disappeared before census capture")?,
+            ),
+        }),
+        source: source.clone(),
+        checkpoint_hash: None,
+        census: census.clone().into(),
+        windows: windows.to_vec(),
+    })
+}
+
 /// Durable full original scope before either legacy floor closure or prepare.
 /// This grants no automatic recovery authority and never changes a checkpoint.
 pub(crate) fn capture_before_floor(
@@ -947,24 +1229,15 @@ pub(crate) fn capture_before_floor(
     job: &str,
 ) -> Result<(), String> {
     let store = super::handoff::Store::discover()?;
-    require_absent_checkpoint(&store.path)?;
-    census.validate_capture(source)?;
-    persist_capture(
+    let capture = floor_capture(
         &store.path,
-        &CapturedCensus {
-            producer: Some(CaptureProducer::Proposed {
-                job: job.into(),
-                request_hash: digest(
-                    &read_checkpoint(&state.join(format!("{job}.request")))?
-                        .ok_or("Original update request disappeared before census capture")?,
-                ),
-            }),
-            source: source.clone(),
-            checkpoint_hash: None,
-            census: census.clone(),
-            windows: guard.prepared_window_slots().to_vec(),
-        },
-    )
+        source,
+        census,
+        guard.prepared_window_slots(),
+        state,
+        job,
+    )?;
+    persist_capture(&store.path, &capture)
 }
 
 impl PendingRecovery {
@@ -1090,7 +1363,7 @@ impl PendingRecovery {
                         .collect(),
                     ..Default::default()
                 };
-                (census, Vec::new())
+                (census.into(), Vec::new())
             }
         };
         let pending = Self {
@@ -1107,7 +1380,7 @@ impl PendingRecovery {
     }
 
     fn validate(&self, bytes: &[u8]) -> Result<(), String> {
-        super::handoff::validate_checkpoint_bytes(bytes)?;
+        super::handoff::validate_checkpoint_at(&self.checkpoint_path, bytes)?;
         let terminals: BTreeSet<_> = self.census.terminals.iter().map(|item| item.id).collect();
         let chats: BTreeSet<_> = self.census.chats.iter().map(|item| item.id).collect();
         if terminals.len() != self.census.terminals.len()
@@ -1242,21 +1515,13 @@ impl PendingRecovery {
                 self.windows = capture.windows;
             }
         }
-        self.census.terminals = original.terminals;
-        self.census.chats = original.chats;
-        for source in &self.census.chats {
-            if !self
-                .census
-                .snapshots
-                .iter()
-                .any(|saved| saved.source == *source)
-            {
-                self.census.snapshots.push(super::floor::StoppedSnapshot {
-                    source: source.clone(), snapshot: crate::chat::Snapshot::default(),
-                    limitation: Some("Paused after an incomplete update. No transcript page was captured for this exact update request. The conversation identity remains available for explicit continuation; no provider was started.".into()),
-                });
-            }
+        if self.census.terminals != original.terminals || self.census.chats != original.chats {
+            self.census.terminals = original.terminals;
+            self.census.chats = original.chats;
         }
+        // A matching Proposed capture already carries the original bytes.
+        // Derive its historical pages only for recovery.
+        self.census.freeze().map_err(|error| error.to_string())?;
         self.producer = Some(CaptureProducer::ExplicitCensus {
             transaction: original.transaction,
             census_hash: digest(&bytes),
@@ -1273,16 +1538,7 @@ impl PendingRecovery {
             return Ok(None);
         };
         let pending = pending.with_original_census(path)?;
-        persist_bound_capture(
-            &pending.checkpoint_path,
-            &CapturedCensus {
-                producer: pending.producer.clone(),
-                source: pending.source.clone(),
-                checkpoint_hash: Some(pending.checkpoint_hash.clone()),
-                census: pending.census.clone(),
-                windows: pending.windows.clone(),
-            },
-        )?;
+        pending.bind_manual_census()?;
         let bytes =
             read_checkpoint(&pending.checkpoint_path)?.ok_or("Recovery checkpoint disappeared")?;
         pending.validate(&bytes)?;
@@ -1301,8 +1557,23 @@ impl PendingRecovery {
         .is_some())
     }
 
+    fn bind_manual_census(&self) -> Result<(), String> {
+        let (census, fallback_pages) = self.census.historical_recovery_census(&self.source)?;
+        census.validate_floor_identity(&self.source, &fallback_pages)?;
+        persist_bound_capture(
+            &self.checkpoint_path,
+            &CapturedCensus {
+                producer: self.producer.clone(),
+                source: self.source.clone(),
+                checkpoint_hash: Some(self.checkpoint_hash.clone()),
+                census: self.census.clone(),
+                windows: self.windows.clone(),
+            },
+        )
+    }
+
     pub(crate) fn authorize_manual(
-        mut self,
+        self,
         selected_hash: &str,
         yes: bool,
         state: &Path,
@@ -1333,32 +1604,7 @@ impl PendingRecovery {
         let bytes =
             read_checkpoint(&self.checkpoint_path)?.ok_or("Recovery checkpoint disappeared")?;
         self.validate(&bytes)?;
-        // Missing historical transcript capture is represented honestly. This
-        // creates a paused history descriptor, never a provider launch recipe.
-        for source in &self.census.chats {
-            if !self
-                .census
-                .snapshots
-                .iter()
-                .any(|saved| saved.source == *source)
-            {
-                self.census.snapshots.push(super::floor::StoppedSnapshot {
-                    source: source.clone(), snapshot: crate::chat::Snapshot::default(),
-                    limitation: Some("Paused after an incomplete update. A transcript page was not captured before shutdown. The original conversation identity is retained; no provider was started. Resume explicitly to inspect its stored history.".into()),
-                });
-            }
-        }
-        self.census.validate_capture(&self.source)?;
-        persist_bound_capture(
-            &self.checkpoint_path,
-            &CapturedCensus {
-                producer: self.producer.clone(),
-                source: self.source.clone(),
-                checkpoint_hash: Some(self.checkpoint_hash.clone()),
-                census: self.census.clone(),
-                windows: self.windows.clone(),
-            },
-        )?;
+        self.bind_manual_census()?;
         let target = fs::canonicalize(target).map_err(|e| e.to_string())?;
         let layout = crate::update::locate(&target).map_err(|e| e.to_string())?;
         let cli =
@@ -1404,7 +1650,7 @@ impl PendingRecovery {
             source: self.source.clone(),
             target: target.clone(),
             target_hash: target_hash.clone(),
-            census_hash: digest(&serde_json::to_vec(&self.census).map_err(|e| e.to_string())?),
+            census_hash: self.census.hash().map_err(|e| e.to_string())?,
             windows: windows.to_vec(),
         };
         let carried = request.carried_windows(state)?;
@@ -1442,7 +1688,7 @@ impl PendingRecovery {
         authority.target = target;
         authority.target_hash = target_hash;
         validate_request_origin(&authority, &request)?;
-        preflight_preparation_size(&authority)?;
+        preflight_preparation_size(&authority, Some(&bytes))?;
         Ok(Receipt {
             #[cfg(target_os = "linux")]
             receipt: sealed_receipt(&authority).map_err(|e| e.to_string())?,
@@ -1469,6 +1715,54 @@ impl Preparation {
         census: Census,
         guard: &UiUpdateGuard,
     ) -> Result<Self, String> {
+        let preparation = Self::assemble(state, job, daemon, census, guard)?;
+        // Retain the original pages before shutdown. This file is evidence for
+        // an explicitly authorized retry, never an automatic prepare receipt.
+        persist_capture(
+            &preparation.authority.checkpoint_path,
+            &preparation.capture(),
+        )?;
+        Ok(preparation)
+    }
+
+    fn capture(&self) -> CapturedCensus {
+        CapturedCensus {
+            producer: Some(CaptureProducer::Proposed {
+                job: self.authority.job.clone(),
+                request_hash: self.authority.job_request_hash.clone(),
+            }),
+            source: self.authority.source.clone(),
+            checkpoint_hash: None,
+            census: self.authority.census.clone(),
+            windows: self.authority.windows.clone(),
+        }
+    }
+
+    /// Whatever [`Self::begin`] would refuse, refused before the update
+    /// interrupts anything. It writes no capture; as `begin` would, it
+    /// completes a checkpoint archival an interrupted helper left unfinished.
+    pub(crate) fn preflight(
+        state: &Path,
+        job: &str,
+        daemon: &DaemonImpact,
+        census: Census,
+        guard: &UiUpdateGuard,
+    ) -> Result<(), String> {
+        let preparation = Self::assemble(state, job, daemon, census, guard)?;
+        capture_bytes(
+            &preparation.authority.checkpoint_path,
+            &preparation.capture(),
+        )
+        .map(drop)
+    }
+
+    fn assemble(
+        state: &Path,
+        job: &str,
+        daemon: &DaemonImpact,
+        census: Census,
+        guard: &UiUpdateGuard,
+    ) -> Result<Self, String> {
         let store = super::handoff::Store::discover()?;
         require_absent_checkpoint(&store.path)?;
         census.validate_capture(&daemon.capability.proof)?;
@@ -1488,21 +1782,6 @@ impl Preparation {
             &read_checkpoint(&state.join(format!("{job}.request")))?
                 .ok_or("The update's exact request is unavailable")?,
         );
-        // Retain the original pages before shutdown. This file is evidence for
-        // an explicitly authorized retry, never an automatic prepare receipt.
-        persist_capture(
-            &store.path,
-            &CapturedCensus {
-                producer: Some(CaptureProducer::Proposed {
-                    job: job.into(),
-                    request_hash: job_request_hash.clone(),
-                }),
-                source: daemon.capability.proof.clone(),
-                checkpoint_hash: None,
-                census: census.clone(),
-                windows: guard.prepared_window_slots().to_vec(),
-            },
-        )?;
         let preparation = Self {
             authority: Authority {
                 version: 1,
@@ -1512,7 +1791,7 @@ impl Preparation {
                 job_request_hash,
                 reviewed: Some(daemon.clone()),
                 source: daemon.capability.proof.clone(),
-                census,
+                census: census.into(),
                 windows: guard.prepared_window_slots().to_vec(),
                 expected: checkpointed_owners(daemon),
                 checkpoint_path: store.path,
@@ -1528,7 +1807,7 @@ impl Preparation {
             fence,
             legacy,
         };
-        preflight_preparation_size(&preparation.authority)?;
+        preflight_preparation_size(&preparation.authority, None)?;
         Ok(preparation)
     }
 
@@ -1736,7 +2015,7 @@ impl ReadyPlanEvidence<'_> {
 
     #[cfg(feature = "host")]
     pub(crate) fn same_authority(&self, authority: &Authority) -> bool {
-        self.authority.as_ref() == authority
+        self.authority.same_evidence(authority)
     }
 
     pub(crate) fn claim_exists(&self) -> Result<bool, String> {
@@ -1857,6 +2136,8 @@ impl ReadyPlanEvidence<'_> {
             "retry-effects",
             "init-start",
             "init-complete",
+            "retry-init-start",
+            "retry-init-complete",
             "restore",
             "return-claim",
             "return-effects",
@@ -2089,6 +2370,21 @@ impl ReadyPlanEvidence<'_> {
         Ok((claim, fingerprint))
     }
 
+    #[cfg(feature = "host")]
+    pub(crate) fn verify_unmodified_checkpoint(&self) -> Result<(), String> {
+        self.exact_checkpoint().map(drop)
+    }
+
+    #[cfg(feature = "host")]
+    pub(crate) fn verify_parked_workspace_initialization(&self) -> Result<(), String> {
+        let (first, _) = self.first_claim()?;
+        verify_ready_initialization(&self.authority, &first, false)?;
+        if ready_evidence_exists(&self.authority, "retry-claim")? {
+            verify_ready_initialization(&self.authority, &self.latest_claim()?, true)?;
+        }
+        Ok(())
+    }
+
     fn exact_checkpoint(&self) -> Result<File, String> {
         let original = open_checkpoint(&self.authority.checkpoint_path)?
             .ok_or("The approved Ready checkpoint disappeared")?;
@@ -2312,6 +2608,7 @@ impl Receipt {
         Ok(RecoveryOutcome {
             paused_terminals: record.paused_terminals,
             paused_chats: record.paused_chats,
+            adopted_chats: record.adopted_chats,
         })
     }
 }
@@ -2346,7 +2643,7 @@ fn read_verified_record_identity(
     checkpoint_path: &Path,
     checkpoint_hash: &str,
     source: &HostSessionProof,
-    census: &Census,
+    census: &StoredCensus,
     target: &Path,
     request: Option<&Authority>,
     target_hash: Option<&str>,
@@ -2354,7 +2651,7 @@ fn read_verified_record_identity(
 ) -> Result<RecoveryRecord, String> {
     let path = checkpoint_path.with_file_name(recovery_name(checkpoint_hash));
     let bytes = read_checkpoint(&path)?.ok_or("The recovery daemon has no durable outcome")?;
-    let record: RecoveryRecord = serde_json::from_slice(&bytes).map_err(|e| e.to_string())?;
+    let record = decode_recovery_record(checkpoint_path, &bytes)?;
     let checkpoint = read_settled_checkpoint(checkpoint_path, checkpoint_hash, &digest(&bytes))?;
     validate_settled_record(&record, &checkpoint, checkpoint_path, target)?;
     if !record.settled
@@ -2373,7 +2670,10 @@ fn read_verified_record_identity(
         || target_hash.is_some_and(|hash| record.target_hash != hash)
         || record.target.as_deref() != Some(target)
         || executable_hash(target)? != record.target_hash
-        || &record.census != census
+        || !record
+            .census
+            .same_bytes(census)
+            .map_err(|error| error.to_string())?
         || record.successor.as_ref() != Some(serving)
         || !serving.is_complete()
     {
@@ -2397,7 +2697,7 @@ fn read_verified_record(
     checkpoint_path: &Path,
     checkpoint_hash: &str,
     source: &HostSessionProof,
-    census: &Census,
+    census: &StoredCensus,
     target: &Path,
     request: Option<&Authority>,
     target_hash: Option<&str>,
@@ -2479,8 +2779,22 @@ fn same_adopted_terminal(
     // terminal's issued allocation or authenticated ownership.
     before.continuity = after.continuity.clone();
     before == after
-        && issued.upgrade_sources == actual.upgrade_sources
-        && issued.upgrade_relaunches == actual.upgrade_relaunches
+        && match (issued.lineage, actual.lineage) {
+            (Some(expected), Some(observed)) => {
+                observed == expected
+                    && crate::terminal_ipc::TerminalLineage::from_history(
+                        expected.token,
+                        &issued.upgrade_sources,
+                        &issued.upgrade_relaunches,
+                    )
+                    .is_ok_and(|contents| contents == expected)
+            }
+            (None, None) => {
+                issued.upgrade_sources == actual.upgrade_sources
+                    && issued.upgrade_relaunches == actual.upgrade_relaunches
+            }
+            _ => false,
+        }
 }
 
 fn recovered_terminal(known: &TerminalSession, actual: &TerminalSession) -> bool {
@@ -2650,7 +2964,7 @@ pub(crate) fn require_ready(daemon: &DaemonImpact, census: &Census) -> Result<()
         job_request_hash: String::new(),
         reviewed: Some(daemon.clone()),
         source: daemon.capability.proof.clone(),
-        census: census.clone(),
+        census: census.clone().into(),
         windows: Vec::new(),
         expected: checkpointed_owners(daemon),
         checkpoint_path: PathBuf::new(),
@@ -2821,25 +3135,64 @@ fn read_checkpoint_input(file: &File) -> Result<Vec<u8>, String> {
     Ok(bytes)
 }
 
+const CHECKPOINT_CUSTODY_PREFIX: &str = ".checkpoint-retirement.";
+
 fn require_absent_checkpoint(path: &Path) -> Result<(), String> {
     if read_checkpoint(path)?.is_some() {
-        return Err("An earlier upgrade checkpoint already exists. Its bytes were preserved and this update did not prepare the source; resolve that checkpoint before attempting another preparation.".into());
+        return Err(EARLIER_CHECKPOINT_PRESENT.into());
     }
-    let directory = path.parent().ok_or("Upgrade checkpoint has no directory")?;
-    for entry in fs::read_dir(directory).map_err(|e| e.to_string())? {
-        let entry = entry.map_err(|e| e.to_string())?;
-        if entry
-            .file_name()
-            .to_string_lossy()
-            .starts_with(".checkpoint-retirement.")
-        {
-            return Err(format!(
-                "An earlier checkpoint remains in retirement custody at {}. Its bytes were preserved; inspect that evidence and the serving daemon before another preparation",
-                entry.path().display()
-            ));
+    let Some(custody) = checkpoint_custody(path)?.next().transpose()? else {
+        return Ok(());
+    };
+    // The preparation caller can try mechanical completion without waiting
+    // for a verifier that may itself be reading the serving daemon.
+    match RetirementGuard::acquire_for(path, std::time::Duration::ZERO)? {
+        RetirementAcquisition::Acquired(guard) => {
+            guard.replay_checkpoint_claims(path, RetirementClaimScope::Any)?;
+            if let Some(retained) = checkpoint_custody(path)?.next().transpose()? {
+                return Err(unfinished_checkpoint_claim(&retained));
+            }
+            if read_checkpoint(path)?.is_some() {
+                return Err(
+                    "An upgrade checkpoint appeared during archival; its bytes were preserved"
+                        .into(),
+                );
+            }
+            Ok(())
         }
+        RetirementAcquisition::Busy => Err(format!(
+            "Another update helper is still retiring the earlier checkpoint in custody at {}. Its bytes were preserved; retry once that helper finishes",
+            custody.display()
+        )),
     }
-    Ok(())
+}
+
+fn checkpoint_custody(
+    checkpoint: &Path,
+) -> Result<impl Iterator<Item = Result<PathBuf, String>>, String> {
+    let directory = checkpoint
+        .parent()
+        .ok_or("Upgrade checkpoint has no directory")?;
+    let entries = fs::read_dir(directory).map_err(|error| error.to_string())?;
+    Ok(entries.filter_map(|entry| match entry {
+        Ok(entry)
+            if entry
+                .file_name()
+                .to_string_lossy()
+                .starts_with(CHECKPOINT_CUSTODY_PREFIX) =>
+        {
+            Some(Ok(entry.path()))
+        }
+        Ok(_) => None,
+        Err(error) => Some(Err(error.to_string())),
+    }))
+}
+
+fn unfinished_checkpoint_claim(custody: &Path) -> String {
+    format!(
+        "An earlier checkpoint remains in retirement custody at {}. Its bytes were preserved; inspect that evidence and the serving daemon before another preparation",
+        custody.display()
+    )
 }
 
 fn executable_hash(path: &Path) -> Result<String, String> {
@@ -3198,13 +3551,18 @@ pub struct RecoveryRecord {
     windows: Vec<String>,
     pub source: HostSessionProof,
     pub checkpoint_hash: String,
-    pub census: Census,
+    pub census: StoredCensus,
     pub adopted_terminals: Vec<TerminalId>,
     pub adopted_chats: Vec<TerminalId>,
     #[serde(default)]
     pub adopted_chat_descriptors: Vec<Session>,
     #[serde(default)]
     pub adopted_terminal_descriptors: Vec<crate::terminal_ipc::TerminalDescriptor>,
+    #[serde(
+        default,
+        skip_serializing_if = "super::handoff::TerminalHistories::is_empty"
+    )]
+    terminal_histories: super::handoff::TerminalHistories,
     pub paused_terminals: Vec<TerminalId>,
     pub paused_chats: Vec<TerminalId>,
     pub settled: bool,
@@ -3217,6 +3575,16 @@ pub struct RecoveryRecord {
     #[cfg(feature = "host")]
     #[serde(skip)]
     authority: Option<Continuity>,
+}
+
+fn decode_recovery_record(checkpoint: &Path, bytes: &[u8]) -> Result<RecoveryRecord, String> {
+    let mut record: RecoveryRecord = serde_json::from_slice(bytes).map_err(|e| e.to_string())?;
+    super::handoff::Store::expand_terminal_witnesses(
+        checkpoint,
+        &mut record.adopted_terminal_descriptors,
+        std::mem::take(&mut record.terminal_histories),
+    )?;
+    Ok(record)
 }
 
 fn valid_recovery_windows(windows: &[String]) -> bool {
@@ -3251,7 +3619,7 @@ pub struct AlreadyRecovered {
     pub(crate) job: String,
     pub(crate) windows: Vec<String>,
     pub source: HostSessionProof,
-    pub census: Census,
+    pub census: StoredCensus,
     pub paused_terminals: Vec<TerminalId>,
     pub paused_chats: Vec<TerminalId>,
     pub witness: SettledWitness,
@@ -3270,7 +3638,7 @@ fn validate_settled_record(
     checkpoint_path: &Path,
     target: &Path,
 ) -> Result<(), String> {
-    super::handoff::validate_checkpoint_bytes(checkpoint)?;
+    super::handoff::validate_checkpoint_at(checkpoint_path, checkpoint)?;
     let index: CheckpointIndex = serde_json::from_slice(checkpoint).map_err(|e| e.to_string())?;
     if record.checkpoint_hash != digest(checkpoint)
         || record.source != index.proof
@@ -3282,6 +3650,9 @@ fn validate_settled_record(
     if validate_checkpoint(&authority, checkpoint)? != Phase::Prepared {
         return Err("Settled recovery no longer names a Prepared checkpoint".into());
     }
+    // Historical outcomes and completed archives can lack this capture. When
+    // it exists, it is independent evidence for the outcome's original census.
+    read_matching_acknowledged_capture(&authority)?;
     Ok(())
 }
 
@@ -3312,7 +3683,7 @@ fn validate_settled_identity(
             .parent()
             .ok_or("Prepared checkpoint has no directory")?,
     )?;
-    record.census.validate_evidence(&record.source)?;
+    let _ = record.recovery_census()?;
     record.validate_census()?;
     let layout = crate::update::locate(target).map_err(|e| e.to_string())?;
     let state = layout.prefix.join(".update");
@@ -3411,7 +3782,7 @@ pub fn classify_retained_prepared(
     let bytes = read_checkpoint(&checkpoint_path.with_file_name(recovery_name(&hash)))?.ok_or(
         "Prepared checkpoint has no matching settled recovery record; evidence was preserved",
     )?;
-    let record: RecoveryRecord = serde_json::from_slice(&bytes).map_err(|e| e.to_string())?;
+    let record = decode_recovery_record(checkpoint_path, &bytes)?;
     let target = fs::canonicalize(daemon_binary).map_err(|e| e.to_string())?;
     validate_settled_record(&record, &checkpoint, checkpoint_path, &target)?;
     // Extra issued aliases are optional historical hints. The exact canonical
@@ -3468,6 +3839,8 @@ struct Retirement {
     request_identity: String,
     archive_path: PathBuf,
     adopted_chat_descriptors: Vec<Session>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    chat_history: Option<String>,
     previous: Option<String>,
 }
 
@@ -3526,7 +3899,18 @@ fn load_retirement(
     if digest(&bytes) != active.retirement_hash {
         return Err("Immutable retirement record changed".into());
     }
-    let retired: Retirement = serde_json::from_slice(&bytes).map_err(|e| e.to_string())?;
+    let mut retired: Retirement = serde_json::from_slice(&bytes).map_err(|e| e.to_string())?;
+    if let Some(history) = retired.chat_history.take() {
+        if !retired.adopted_chat_descriptors.is_empty() {
+            return Err("Retirement is inconsistent about its historical owners".into());
+        }
+        let directory = checkpoint
+            .parent()
+            .ok_or("Recovery storage has no directory")?;
+        let store = super::handoff::Store::observe_directory(directory)?
+            .ok_or("Recovery lineage store disappeared")?;
+        retired.adopted_chat_descriptors = store.read_recovery_chats(history)?;
+    }
     if retired.version != 1
         || retired.checkpoint_hash != active.checkpoint_hash
         || !valid_hash(&retired.outcome_hash)
@@ -3544,7 +3928,7 @@ fn load_retirement(
     if digest(&bytes) != retired.outcome_hash {
         return Err("Retirement's immutable original outcome changed".into());
     }
-    let record: RecoveryRecord = serde_json::from_slice(&bytes).map_err(|e| e.to_string())?;
+    let record = decode_recovery_record(checkpoint, &bytes)?;
     if active
         .target
         .as_ref()
@@ -3897,7 +4281,7 @@ impl AlreadyRecovered {
         if digest(&bytes) != self.outcome_hash {
             return Err("Original settled outcome changed before completion".into());
         }
-        let record: RecoveryRecord = serde_json::from_slice(&bytes).map_err(|e| e.to_string())?;
+        let record = decode_recovery_record(&self.checkpoint_path, &bytes)?;
         let checkpoint = read_settled_checkpoint(
             &self.checkpoint_path,
             &self.checkpoint_hash,
@@ -3973,7 +4357,7 @@ impl AlreadyRecovered {
         if digest(&bytes) != self.outcome_hash {
             return Err("Original settled outcome changed before completion".into());
         }
-        let record: RecoveryRecord = serde_json::from_slice(&bytes).map_err(|e| e.to_string())?;
+        let record = decode_recovery_record(&self.checkpoint_path, &bytes)?;
         let checkpoint = read_settled_checkpoint(
             &self.checkpoint_path,
             &self.checkpoint_hash,
@@ -4022,7 +4406,93 @@ pub(crate) enum RetirementAcquisition {
     Busy,
 }
 
+pub(crate) enum RetirementClaimScope<'a> {
+    Any,
+    Source(&'a HostSessionProof),
+    #[cfg(feature = "host")]
+    Target(&'a Path),
+}
+
+/// Finish an interrupted move or find the archive a concurrent verifier placed.
+/// An available archive permits a fresh verification of the serving inventory.
+pub(crate) fn retirement_archive_available_for_source(
+    checkpoint: &Path,
+    source: &HostSessionProof,
+) -> Result<bool, String> {
+    if checkpoint_custody(checkpoint)?
+        .next()
+        .transpose()?
+        .is_some()
+        && let RetirementAcquisition::Acquired(guard) = RetirementGuard::acquire(checkpoint)?
+        && guard.replay_checkpoint_claims(checkpoint, RetirementClaimScope::Source(source))?
+    {
+        return Ok(true);
+    }
+
+    // The other verifier may have finished before we scanned custody, or
+    // while we waited on its lock. The retry will read and verify the archive.
+    let Some((_, proof, record)) = load_retirement(checkpoint, None)? else {
+        return Ok(false);
+    };
+    Ok(&record.source == source && open_checkpoint(&proof.archive_path)?.is_some())
+}
+
+// A child that another thread forks while the guard is held shares the
+// lock's open file description until it reaches exec. Closing only this
+// descriptor would leave the retirement lock held for that long.
+impl Drop for RetirementGuard {
+    fn drop(&mut self) {
+        // SAFETY: the guard owns this open descriptor.
+        unsafe { libc::flock(self.lock.as_raw_fd(), libc::LOCK_UN) };
+    }
+}
+
 impl RetirementGuard {
+    /// Complete the filesystem move after a verifier held custody of the
+    /// exact settled checkpoint. This only completes archival.
+    pub(crate) fn replay_checkpoint_claims(
+        &self,
+        checkpoint: &Path,
+        scope: RetirementClaimScope<'_>,
+    ) -> Result<bool, String> {
+        let mut replayed = false;
+        for custody in checkpoint_custody(checkpoint)? {
+            let custody = custody?;
+            let Some(hash) = checkpoint_claim_hash(&custody) else {
+                continue;
+            };
+            let Some((_, proof, record)) = load_retirement(checkpoint, Some(hash))? else {
+                continue;
+            };
+            let target = record
+                .target
+                .as_deref()
+                .ok_or("Settled target is missing")?;
+            match scope {
+                RetirementClaimScope::Source(source) if &record.source != source => continue,
+                #[cfg(feature = "host")]
+                RetirementClaimScope::Target(expected) if target != expected => continue,
+                _ => (),
+            }
+            let Some(bytes) = read_checkpoint(&custody)? else {
+                continue;
+            };
+            if digest(&bytes) != proof.checkpoint_sha256 {
+                continue;
+            }
+            self.matches(checkpoint)?;
+            validate_settled_record(&record, &bytes, checkpoint, target)?;
+            place_checkpoint_claim(&custody, &proof.archive_path, &bytes)?;
+            sync_directory(
+                checkpoint
+                    .parent()
+                    .ok_or("Checkpoint custody has no directory")?,
+            )?;
+            replayed = true;
+        }
+        Ok(replayed)
+    }
+
     pub(crate) fn acquire(checkpoint: &Path) -> Result<RetirementAcquisition, String> {
         Self::acquire_for(checkpoint, std::time::Duration::from_secs(2))
     }
@@ -4321,7 +4791,7 @@ fn archive_claimed_checkpoint(
     expected: &[u8],
 ) -> Result<(), String> {
     let custody = checkpoint.with_file_name(format!(
-        ".checkpoint-retirement.{}.{}.json",
+        "{CHECKPOINT_CUSTODY_PREFIX}{}.{}.json",
         digest(expected),
         uuid::Uuid::new_v4()
     ));
@@ -4341,29 +4811,13 @@ fn archive_claimed_checkpoint(
     let directory = checkpoint
         .parent()
         .ok_or("Checkpoint custody has no directory")?;
-    // The custody entry must be durable before a crash can remove the only
-    // canonical name. It is intentionally never swept or replayed.
+    // Make custody durable before removing its name. Replay requires the
+    // exact original bytes and the already-published retirement proof.
     let result = (|| {
         sync_directory(directory)?;
         #[cfg(any(test, feature = "test-support"))]
         archive_test_hook("after-claim");
-        let bytes = read_checkpoint(&custody)?.ok_or("Claimed checkpoint disappeared")?;
-        if bytes != expected {
-            return Err("Canonical checkpoint changed before the archive claim".into());
-        }
-        super::handoff::validate_checkpoint_bytes(&bytes)?;
-        match rename_noreplace(&custody, archive) {
-            Ok(()) => {}
-            Err(error) if error.kind() == io::ErrorKind::AlreadyExists => {
-                if read_checkpoint(archive)?.as_deref() != Some(expected) {
-                    return Err("Archive destination contains different evidence".into());
-                }
-                // Both copies are fully verified and identical; only the
-                // duplicate claimed inode can now be discarded.
-                fs::remove_file(&custody).map_err(|e| e.to_string())?;
-            }
-            Err(error) => return Err(error.to_string()),
-        }
+        place_checkpoint_claim(&custody, archive, expected)?;
         sync_directory(directory)
     })();
     if let Err(error) = result {
@@ -4387,6 +4841,36 @@ fn archive_claimed_checkpoint(
         return Err(error);
     }
     Ok(())
+}
+
+fn checkpoint_claim_hash(custody: &Path) -> Option<&str> {
+    let (hash, nonce) = custody
+        .file_name()?
+        .to_str()?
+        .strip_prefix(CHECKPOINT_CUSTODY_PREFIX)?
+        .strip_suffix(".json")?
+        .split_once('.')?;
+    (valid_hash(hash) && uuid::Uuid::parse_str(nonce).is_ok_and(|id| id.to_string() == nonce))
+        .then_some(hash)
+}
+
+fn place_checkpoint_claim(custody: &Path, archive: &Path, expected: &[u8]) -> Result<(), String> {
+    let bytes = read_checkpoint(custody)?.ok_or("Claimed checkpoint disappeared")?;
+    if bytes != expected {
+        return Err("Canonical checkpoint changed before the archive claim".into());
+    }
+    super::handoff::validate_checkpoint_at(custody, &bytes)?;
+    match rename_noreplace(custody, archive) {
+        Ok(()) => Ok(()),
+        Err(error) if error.kind() == io::ErrorKind::AlreadyExists => {
+            if read_checkpoint(archive)?.as_deref() != Some(expected) {
+                return Err("Archive destination contains different evidence".into());
+            }
+            // Both copies are fully verified and identical.
+            fs::remove_file(custody).map_err(|error| error.to_string())
+        }
+        Err(error) => Err(error.to_string()),
+    }
 }
 
 fn valid_hash(hash: &str) -> bool {
@@ -4503,6 +4987,16 @@ fn commit_archive(
     let retirement_hash = if same {
         previous.unwrap()
     } else {
+        let directory = checkpoint
+            .parent()
+            .ok_or("Recovery storage has no directory")?;
+        let store = super::handoff::Store::observe_directory(directory)?
+            .ok_or("Recovery lineage store disappeared")?;
+        let chat_history = if additional.is_empty() {
+            None
+        } else {
+            store.archive_recovery_chats(&additional)?
+        };
         let retired = Retirement {
             version: 1,
             checkpoint_hash: record.checkpoint_hash.clone(),
@@ -4511,7 +5005,8 @@ fn commit_archive(
             job: record.job.clone(),
             request_identity: record.request_identity.clone(),
             archive_path: archive.clone(),
-            adopted_chat_descriptors: additional,
+            adopted_chat_descriptors: Vec::new(),
+            chat_history,
             previous,
         };
         encoded_size(&retired, LIMIT as usize)?;
@@ -4607,6 +5102,16 @@ fn validate_reviewed(
 }
 
 impl RecoveryRecord {
+    /// Derive the paused view and identify its placeholder pages, preserving
+    /// the stored census that authorizes the request.
+    pub fn recovery_census(&self) -> Result<(Cow<'_, Census>, Vec<TerminalId>), String> {
+        if matches!(self.origin, Origin::ExplicitRecovery { .. }) {
+            return self.census.historical_recovery_census(&self.source);
+        }
+        self.census.validate_evidence(&self.source)?;
+        Ok((Cow::Borrowed(&self.census), Vec::new()))
+    }
+
     fn normalized_issued_chat(&self, descriptor: &Session) -> Session {
         let mut normalized = descriptor.clone();
         let Some(after) = normalized.terminal.as_mut() else {
@@ -4740,6 +5245,7 @@ pub fn take_for_host() -> Result<Option<RecoveryRecord>, String> {
     let authority = inherited.take_authority()?;
     let record = RecoveryRecord {
         version: 2,
+        terminal_histories: Default::default(),
         origin: authority.origin,
         job: authority.job,
         request_identity: authority.request_identity,
@@ -4864,14 +5370,14 @@ impl Inherited {
     }
 }
 
-#[cfg(target_os = "macos")]
-fn validate_acknowledged_capture(authority: &Authority) -> Result<Option<String>, String> {
+fn read_matching_acknowledged_capture(authority: &Authority) -> Result<Option<Vec<u8>>, String> {
     if !matches!(authority.origin, Origin::AcknowledgedPrepare) {
         return Ok(None);
     }
     let path = bound_capture_path(&authority.checkpoint_path, &authority.checkpoint_hash);
-    let bytes = read_checkpoint(&path)?
-        .ok_or("Prepared authority has no acknowledged inventory capture")?;
+    let Some(bytes) = read_checkpoint(&path)? else {
+        return Ok(None);
+    };
     let capture: CapturedCensus =
         serde_json::from_slice(&bytes).map_err(|error| error.to_string())?;
     if !matches!(capture.producer, Some(CaptureProducer::Acknowledged { job, request_hash })
@@ -4879,13 +5385,25 @@ fn validate_acknowledged_capture(authority: &Authority) -> Result<Option<String>
         || capture.source != authority.source
         || capture.checkpoint_hash.as_deref() != Some(authority.checkpoint_hash.as_str())
         || capture.windows != authority.windows
-        || capture.census != authority.census
+        || !capture
+            .census
+            .same_bytes(&authority.census)
+            .map_err(|error| error.to_string())?
     {
         return Err(
             "Prepared authority changed its acknowledged inventory or saved windows".into(),
         );
     }
-    Ok(Some(digest(&bytes)))
+    Ok(Some(bytes))
+}
+
+#[cfg(any(target_os = "macos", test))]
+fn validate_acknowledged_capture(authority: &Authority) -> Result<Option<String>, String> {
+    let capture = read_matching_acknowledged_capture(authority)?;
+    if capture.is_none() && matches!(authority.origin, Origin::AcknowledgedPrepare) {
+        return Err("Prepared authority has no acknowledged inventory capture".into());
+    }
+    Ok(capture.map(|bytes| digest(&bytes)))
 }
 
 #[cfg(all(target_os = "macos", feature = "host"))]
@@ -5015,21 +5533,23 @@ impl ReadyAdmission {
     }
 
     pub fn begin_workspace_initialization(&self) -> io::Result<()> {
-        if self.is_held_return() {
-            self.record_workspace_stage("return-init-start")?;
-        } else if self.retry_predecessor.is_none() {
-            self.record_workspace_stage("init-start")?;
-        }
-        Ok(())
+        self.record_workspace_stage(if self.is_held_return() {
+            "return-init-start"
+        } else if self.retry_predecessor.is_some() {
+            "retry-init-start"
+        } else {
+            "init-start"
+        })
     }
 
     pub fn finish_workspace_initialization(&self) -> io::Result<()> {
-        if self.is_held_return() {
-            self.record_workspace_stage("return-init-complete")?;
-        } else if self.retry_predecessor.is_none() {
-            self.record_workspace_stage("init-complete")?;
-        }
-        Ok(())
+        self.record_workspace_stage(if self.is_held_return() {
+            "return-init-complete"
+        } else if self.retry_predecessor.is_some() {
+            "retry-init-complete"
+        } else {
+            "init-complete"
+        })
     }
 
     pub fn begin_workspace_restore(&self) -> io::Result<()> {
@@ -5059,6 +5579,7 @@ impl ReadyAdmission {
         &self,
         successor: &HostSessionProof,
         restored_checkpoint_digest: Option<&str>,
+        parked_ready: bool,
     ) -> Result<(), String> {
         let authority = &self.authority;
         let retry_of = self
@@ -5074,6 +5595,7 @@ impl ReadyAdmission {
                 source: &authority.source,
                 inventory: &authority.census,
                 restored_checkpoint_digest,
+                parked_ready,
                 retry_of,
             },
             successor,
@@ -5087,16 +5609,9 @@ impl ReadyAdmission {
         serving: &HostSessionProof,
         terminals: &[crate::terminal_ipc::TerminalDescriptor],
         chats: &[Session],
+        completed: &std::collections::BTreeSet<TerminalId>,
     ) -> Result<(), String> {
-        for (file, path) in [
-            (&self.custody.worker, &self.authority.worker_path),
-            (&self.custody.fence, &self.authority.fence_path),
-            (&self.custody.daemon, &self.authority.daemon_path),
-        ] {
-            validate_lock(file, path).map_err(|error| error.to_string())?;
-        }
-        validate_lock_mode(&self.custody.legacy, &self.authority.legacy_path, "READ")
-            .map_err(|error| error.to_string())?;
+        self.verify_custody()?;
         let store = super::handoff::Store::discover()?;
         let lineage = store.recovered_chats()?;
         crate::update::recovery::verify_ready_inventory(
@@ -5107,7 +5622,55 @@ impl ReadyAdmission {
             terminals,
             chats,
             &lineage,
+            completed,
         )
+    }
+
+    /// Verify the exact terminal portion of the acknowledged census before
+    /// selection. The native holders are still detached and checked separately.
+    pub fn verify_parked_terminals(
+        &self,
+        terminals: &[crate::terminal_ipc::TerminalDescriptor],
+    ) -> Result<(), String> {
+        if !self.has_carried_work() {
+            return Err(
+                "Parked admission requires carried terminals and retained providers".into(),
+            );
+        }
+        self.verify_custody()?;
+        crate::update::recovery::verify_ready_inventory(
+            &self.authority.job,
+            &self.authority.source,
+            &Census {
+                terminals: self.authority.census.terminals.clone(),
+                ..Default::default()
+            },
+            &self.successor,
+            terminals,
+            &[],
+            &Default::default(),
+            &Default::default(),
+        )
+    }
+
+    pub fn can_park_checkpoint(&self) -> Result<bool, String> {
+        crate::update::admits_parked(&self.authority).map_err(|error| error.to_string())
+    }
+
+    pub fn has_carried_work(&self) -> bool {
+        self.authority.census.can_park_carried_work()
+    }
+
+    fn verify_custody(&self) -> Result<(), String> {
+        for (file, path) in [
+            (&self.custody.worker, &self.authority.worker_path),
+            (&self.custody.fence, &self.authority.fence_path),
+            (&self.custody.daemon, &self.authority.daemon_path),
+        ] {
+            validate_lock(file, path).map_err(|error| error.to_string())?;
+        }
+        validate_lock_mode(&self.custody.legacy, &self.authority.legacy_path, "READ")
+            .map_err(|error| error.to_string())
     }
 }
 
@@ -5155,6 +5718,8 @@ fn require_no_ready_effects_or_retry(authority: &Authority) -> Result<(), String
         "retry-effects",
         "init-start",
         "init-complete",
+        "retry-init-start",
+        "retry-init-complete",
         "restore",
     ] {
         if ready_evidence_exists(authority, marker)? {
@@ -5196,6 +5761,15 @@ fn verify_ready_workspace_retry(authority: &Authority, claim: &ReadyClaim) -> Re
     {
         return Err("The installed successor began restoring or already used its retry".into());
     }
+    verify_ready_initialization(authority, claim, false)
+}
+
+#[cfg(target_os = "macos")]
+fn verify_ready_initialization(
+    authority: &Authority,
+    claim: &ReadyClaim,
+    retry: bool,
+) -> Result<(), String> {
     let claimant = claim
         .successor_proof
         .as_ref()
@@ -5214,9 +5788,14 @@ fn verify_ready_workspace_retry(authority: &Authority, claim: &ReadyClaim) -> Re
         }
         Ok(true)
     };
-    let effects = read("effects")?;
-    let start = read("init-start")?;
-    let complete = read("init-complete")?;
+    let (effects, start, complete) = if retry {
+        ("retry-effects", "retry-init-start", "retry-init-complete")
+    } else {
+        ("effects", "init-start", "init-complete")
+    };
+    let effects = read(effects)?;
+    let start = read(start)?;
+    let complete = read(complete)?;
     if start != complete || (!effects && start) {
         return Err("The installed successor did not finish workspace initialization".into());
     }
@@ -5455,7 +6034,7 @@ fn validate_received_checkpoint(authority: &Authority, phase: Phase) -> Result<(
     #[cfg(not(target_os = "macos"))]
     let checkpoint =
         read_checkpoint(&authority.checkpoint_path)?.ok_or("Recovery checkpoint disappeared")?;
-    super::handoff::validate_checkpoint_bytes(&checkpoint)?;
+    super::handoff::validate_checkpoint_at(&authority.checkpoint_path, &checkpoint)?;
     if validate_checkpoint(authority, &checkpoint)? != phase
         || digest(&checkpoint) != authority.checkpoint_hash
     {
@@ -5522,6 +6101,7 @@ fn validate_request_origin(authority: &Authority, request: &[u8]) -> Result<(), 
             validate_reviewed(reviewed, &authority.source, &authority.request_identity)?;
         }
         (Origin::ExplicitRecovery { checkpoint }, None) => {
+            let request_hash = digest(request);
             let request: ManualRequest =
                 serde_json::from_slice(request).map_err(|e| e.to_string())?;
             if request.version != 1
@@ -5531,11 +6111,9 @@ fn validate_request_origin(authority: &Authority, request: &[u8]) -> Result<(), 
                 || request.source != authority.source
                 || request.target != authority.target
                 || request.target_hash != authority.target_hash
-                || request.census_hash
-                    != digest(&serde_json::to_vec(&authority.census).map_err(|e| e.to_string())?)
+                || request.census_hash != authority.census.hash().map_err(|e| e.to_string())?
                 || request.windows != authority.windows
-                || digest(&serde_json::to_vec(&request).map_err(|e| e.to_string())?)
-                    != authority.request_identity
+                || request_hash != authority.request_identity
             {
                 return Err("Explicit recovery does not match its exact authorized checkpoint, request and target".into());
             }
@@ -5569,12 +6147,20 @@ impl RecoveryRecord {
         validate_lock_mode(&held.inherited.legacy, &held.paths[2], "READ")
             .map_err(|e| e.to_string())
     }
-    pub(crate) fn save(&self) -> Result<(), String> {
-        let bytes = serde_json::to_vec(self).map_err(|e| e.to_string())?;
+    fn save(&mut self) -> Result<(), String> {
+        let store = super::handoff::Store::discover()?;
+        let mut descriptors = self.adopted_terminal_descriptors.clone();
+        let histories = store.compact_terminal_witnesses(&mut descriptors)?;
+        let original = std::mem::replace(&mut self.adopted_terminal_descriptors, descriptors);
+        self.terminal_histories = histories;
+        let bytes = serde_json::to_vec(self);
+        self.terminal_histories.clear();
+        self.adopted_terminal_descriptors = original;
+        let bytes = bytes.map_err(|e| e.to_string())?;
         if bytes.len() as u64 > LIMIT {
             return Err("Recovery evidence exceeds its byte limit".into());
         }
-        super::handoff::Store::discover()?.write_named(&self.name(), &bytes)
+        store.write_named(&self.name(), &bytes)
     }
     fn claim(&self) -> Result<(), String> {
         let store = super::handoff::Store::discover()?;
@@ -5617,8 +6203,11 @@ pub fn fixture_settled_outcome(
     chats: &[Session],
 ) -> Result<PathBuf, String> {
     let bytes = read_checkpoint(checkpoint)?.ok_or("Fixture has no checkpoint")?;
-    super::handoff::validate_checkpoint_bytes(&bytes)?;
+    super::handoff::validate_checkpoint_at(checkpoint, &bytes)?;
     census.validate_evidence(source)?;
+    let mut census = StoredCensus::from(census);
+    census.freeze().map_err(|error| error.to_string())?;
+    let census_hash = census.hash().map_err(|error| error.to_string())?;
     let target = fs::canonicalize(target).map_err(|e| e.to_string())?;
     let state = crate::update::locate(&target)
         .map_err(|e| e.to_string())?
@@ -5634,7 +6223,7 @@ pub fn fixture_settled_outcome(
         source: source.clone(),
         target: target.clone(),
         target_hash: executable_hash(&target)?,
-        census_hash: digest(&serde_json::to_vec(&census).map_err(|e| e.to_string())?),
+        census_hash: census_hash.clone(),
         windows: Vec::new(),
     };
     let request = serde_json::to_vec(&request).map_err(|e| e.to_string())?;
@@ -5656,6 +6245,7 @@ pub fn fixture_settled_outcome(
     let live_chats: BTreeSet<_> = chats.iter().map(|chat| chat.id).collect();
     let record = RecoveryRecord {
         version: 2,
+        terminal_histories: Default::default(),
         origin: Origin::ExplicitRecovery {
             checkpoint: hash.clone(),
         },
@@ -5698,7 +6288,7 @@ pub fn fixture_settled_outcome(
         &CapturedCensus {
             producer: Some(CaptureProducer::ExplicitCensus {
                 transaction: job,
-                census_hash: digest(&serde_json::to_vec(&census).map_err(|e| e.to_string())?),
+                census_hash,
             }),
             source: source.clone(),
             checkpoint_hash: Some(hash.clone()),

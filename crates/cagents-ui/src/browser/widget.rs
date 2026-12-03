@@ -1,4 +1,8 @@
-use std::{collections::BTreeSet, marker::PhantomData, sync::Arc};
+use std::{
+    collections::{BTreeSet, HashSet},
+    marker::PhantomData,
+    sync::Arc,
+};
 
 use cosmic::iced::{
     Event, Length, Point, Rectangle, Size,
@@ -22,11 +26,10 @@ use super::{
 
 #[derive(Default)]
 struct WidgetState {
-    shortcut_keys: Vec<keyboard::key::Physical>,
     focused: bool,
     focus_requested: bool,
     cursor_inside: bool,
-    pointer_capture: u8,
+    pointer_capture: HashSet<Button>,
     touch_capture: BTreeSet<u64>,
     last_cursor: Option<Point>,
     last_geometry: Option<(PhysicalViewport, SurfacePlacement)>,
@@ -107,6 +110,7 @@ fn native_placement(
             source_y,
             source_width: source.width.min(buffer.width - source_x),
             source_height: source.height.min(buffer.height - source_y),
+            scrolled_by: (virtual_offset * ui_scale).round() as i32,
         },
         presented,
     }
@@ -117,12 +121,18 @@ type ErrorMapper<Message> = dyn Fn(BrowserError) -> Message + Send + Sync + 'sta
 pub struct BrowserWidget<'a, Message> {
     handle: &'a BrowserHandle,
     ime: Option<InputMethodState>,
+    cursor: Option<mouse::Interaction>,
     scale_factor: f32,
     ui_scale: f32,
     model_focused: bool,
+    /// The pane has the keyboard but a control beside the page, such as
+    /// the address bar, takes the typing: the pane's shortcuts still work.
+    shortcuts_focused: bool,
     obscured: bool,
+    inert: bool,
     virtual_offset: f32,
     on_focus: Option<Message>,
+    on_direct_input: Option<Message>,
     on_shortcut: Option<Box<dyn Fn(keyboard::Event) -> Option<Message> + 'a>>,
     on_error: Option<Arc<ErrorMapper<Message>>>,
     _message: PhantomData<fn() -> Message>,
@@ -143,12 +153,16 @@ impl<'a, Message> BrowserWidget<'a, Message> {
         Self {
             handle,
             ime: None,
+            cursor: None,
             scale_factor: 1.0,
             ui_scale: 1.0,
             virtual_offset: 0.0,
             model_focused: false,
+            shortcuts_focused: false,
             obscured: false,
+            inert: false,
             on_focus: None,
+            on_direct_input: None,
             on_shortcut: None,
             on_error: None,
             _message: PhantomData,
@@ -189,8 +203,21 @@ impl<'a, Message> BrowserWidget<'a, Message> {
         self
     }
 
+    /// The pointer's shape over the page, if the engine reports one.
+    pub fn cursor(mut self, cursor: Option<mouse::Interaction>) -> Self {
+        self.cursor = cursor;
+        self
+    }
+
     pub fn model_focused(mut self, focused: bool) -> Self {
         self.model_focused = focused;
+        self
+    }
+
+    /// Whether the pane's shortcuts answer even while the page doesn't
+    /// take the typing.
+    pub fn shortcuts_focused(mut self, focused: bool) -> Self {
+        self.shortcuts_focused = focused;
         self
     }
 
@@ -200,6 +227,19 @@ impl<'a, Message> BrowserWidget<'a, Message> {
     pub fn obscured(mut self, obscured: bool) -> Self {
         self.obscured = obscured;
         self
+    }
+
+    /// The page stays shown but takes no input, as while a popup drawn
+    /// above it as a surface of its own has the window's keys and its
+    /// presses close the popup.
+    pub fn inert(mut self, inert: bool) -> Self {
+        self.inert = inert;
+        self
+    }
+
+    /// Whether the page takes no input now: covered, or inert.
+    fn refuses_input(&self) -> bool {
+        self.obscured || self.inert
     }
 
     fn synchronize_presentation(&self, state: &mut WidgetState) -> Result<(), BrowserError> {
@@ -214,6 +254,23 @@ impl<'a, Message> BrowserWidget<'a, Message> {
     pub fn on_focus(mut self, message: Message) -> Self {
         self.on_focus = Some(message);
         self
+    }
+
+    /// Published when the person presses in the page, touches it, or types
+    /// or commits text into it, before the input reaches the page. Moving
+    /// the pointer over the page or scrolling it doesn't count.
+    pub fn on_direct_input(mut self, message: Option<Message>) -> Self {
+        self.on_direct_input = message;
+        self
+    }
+
+    fn publish_direct_input(&self, shell: &mut Shell<'_, Message>)
+    where
+        Message: Clone,
+    {
+        if let Some(message) = self.on_direct_input.clone() {
+            shell.publish(message);
+        }
     }
 
     pub fn on_error(
@@ -237,13 +294,20 @@ impl<'a, Message> BrowserWidget<'a, Message> {
     }
 
     fn synchronize_focus(&self, state: &mut WidgetState) -> Result<(), BrowserError> {
-        let focused = self.model_focused && !self.obscured;
-        if self.obscured {
+        let focused = self.model_focused && !self.refuses_input();
+        if self.refuses_input() {
             // A pointer press can request model focus one message before the
             // model grants it. Covering that pending request must release its
             // capture even if the browser had not become focused yet.
+            if !state.focused
+                && (state.focus_requested
+                    || !state.pointer_capture.is_empty()
+                    || !state.touch_capture.is_empty())
+            {
+                self.handle.abandon_input();
+            }
             state.focus_requested = false;
-            state.pointer_capture = 0;
+            state.pointer_capture.clear();
             state.touch_capture.clear();
             state.preedit = None;
         }
@@ -256,7 +320,7 @@ impl<'a, Message> BrowserWidget<'a, Message> {
         self.handle.set_focused(focused)?;
         state.focused = focused;
         if !focused {
-            state.pointer_capture = 0;
+            state.pointer_capture.clear();
             state.touch_capture.clear();
             state.preedit = None;
         }
@@ -290,6 +354,53 @@ impl<'a, Message> BrowserWidget<'a, Message> {
             preedit: state.preedit.as_ref().map(Preedit::as_ref),
         });
     }
+}
+
+/// Whether pressing `key`, as the layout names it without modifiers, at
+/// `physical` with `modifiers` held, is direct input in the page: typing,
+/// deleting, submitting, pasting, cutting or undoing. Reading it isn't:
+/// moving the caret or the view, selecting, copying, finding, a modifier
+/// alone, or a function key.
+fn edits(
+    key: &keyboard::Key,
+    physical: keyboard::key::Physical,
+    modifiers: keyboard::Modifiers,
+) -> bool {
+    use keyboard::{
+        Key,
+        key::{Code, Named, Physical},
+    };
+    let editing = matches!(
+        key,
+        Key::Named(
+            Named::Enter
+                | Named::Backspace
+                | Named::Delete
+                | Named::Paste
+                | Named::Cut
+                | Named::Undo
+                | Named::Redo
+        )
+    );
+    if modifiers.control() || modifiers.logo() {
+        // A shortcut is the letter a Latin layout names; on any other, the
+        // one a US layout has at that key, as the page reads it.
+        return editing
+            || match key {
+                Key::Character(character) if character.is_ascii() => {
+                    matches!(character.to_lowercase().as_str(), "v" | "x" | "z" | "y")
+                }
+                _ => matches!(
+                    physical,
+                    Physical::Code(Code::KeyV | Code::KeyX | Code::KeyZ | Code::KeyY)
+                ),
+            };
+    }
+    // Space scrolls a page, so it counts as reading; iced names it as the
+    // character.
+    editing
+        || matches!(key, Key::Character(character) if character.as_str() != " ")
+        || (modifiers.shift() && matches!(key, Key::Named(Named::Insert)))
 }
 
 impl<Message: Clone> Widget<Message, Theme, Renderer> for BrowserWidget<'_, Message> {
@@ -371,18 +482,29 @@ impl<Message: Clone> Widget<Message, Theme, Renderer> for BrowserWidget<'_, Mess
             self.publish_error(error, shell);
         }
 
-        if self.obscured {
+        if self.refuses_input() {
+            // The page hears no more of the pointer, so it must not keep
+            // hovering what the pointer was over.
+            if state.cursor_inside {
+                state.cursor_inside = false;
+                self.send(BrowserInput::MouseLeave, shell);
+            }
             return;
         }
 
+        // A scrollable, such as the workspace strip, translates the cursor it
+        // passes down into its content's coordinates, where `bounds` are, but
+        // not the points events carry, which stay in the window's.
+        let in_layout = |position: Point| position + layout.virtual_offset();
         match event {
             Event::Mouse(cosmic::iced::mouse::Event::CursorMoved { position }) => {
-                state.last_cursor = Some(*position);
-                let inside = bounds.contains(*position);
-                if inside || state.pointer_capture != 0 {
+                let position = in_layout(*position);
+                state.last_cursor = Some(position);
+                let inside = bounds.contains(position);
+                if inside || !state.pointer_capture.is_empty() {
                     self.send(
                         BrowserInput::MouseMove {
-                            point: self.device_point(bounds, *position),
+                            point: self.device_point(bounds, position),
                         },
                         shell,
                     );
@@ -406,7 +528,8 @@ impl<Message: Clone> Widget<Message, Theme, Renderer> for BrowserWidget<'_, Mess
                         state.focus_requested = true;
                         shell.publish(message);
                     }
-                    state.pointer_capture |= button_bit(*button);
+                    self.publish_direct_input(shell);
+                    state.pointer_capture.insert(*button);
                     state.last_cursor =
                         Some(Point::new(bounds.x + position.x, bounds.y + position.y));
                     self.send(
@@ -424,9 +547,8 @@ impl<Message: Clone> Widget<Message, Theme, Renderer> for BrowserWidget<'_, Mess
                 }
             }
             Event::Mouse(cosmic::iced::mouse::Event::ButtonReleased(button))
-                if state.pointer_capture & button_bit(*button) != 0 =>
+                if state.pointer_capture.remove(button) =>
             {
-                state.pointer_capture &= !button_bit(*button);
                 if let Some(position) = state.last_cursor {
                     self.send(
                         BrowserInput::MouseButton {
@@ -463,7 +585,10 @@ impl<Message: Clone> Widget<Message, Theme, Renderer> for BrowserWidget<'_, Mess
             }
             Event::Touch(event) => {
                 let (touch_state, id, position) = match event {
-                    touch::Event::FingerPressed { id, position } if bounds.contains(*position) => {
+                    touch::Event::FingerPressed { id, position }
+                        if bounds.contains(in_layout(*position)) =>
+                    {
+                        self.publish_direct_input(shell);
                         state.touch_capture.insert(id.0);
                         (TouchState::Down, id.0, *position)
                     }
@@ -487,33 +612,44 @@ impl<Message: Clone> Widget<Message, Theme, Renderer> for BrowserWidget<'_, Mess
                 self.send(
                     BrowserInput::Touch {
                         state: touch_state,
-                        id: id.min(i32::MAX as u64) as i32,
-                        point: self.device_point(bounds, position),
+                        // Wayland finger IDs are signed i32 values carried as u64 by iced.
+                        id: id as i32,
+                        point: self.device_point(bounds, in_layout(position)),
                     },
                     shell,
                 );
                 shell.capture_event();
             }
+            // The page's `key` is what the key means with the modifiers
+            // held, such as "A" with Shift; iced's `key` leaves them out.
             Event::Keyboard(keyboard::Event::KeyPressed {
-                key,
+                key: plain_key,
+                modified_key: key,
                 physical_key,
                 location,
                 modifiers,
                 repeat,
                 ..
-            }) if self.model_focused => {
+            }) if self.model_focused || self.shortcuts_focused => {
                 if let Some(message) = self.on_shortcut.as_ref().and_then(|callback| {
                     let Event::Keyboard(event) = event else {
                         return None;
                     };
                     callback(event.clone())
                 }) {
-                    if !state.shortcut_keys.contains(physical_key) {
-                        state.shortcut_keys.push(*physical_key);
+                    // Only a page that saw the press has a release to hold.
+                    if !repeat && self.model_focused {
+                        self.handle.shortcut_pressed(*physical_key);
                     }
                     shell.publish(message);
                     shell.capture_event();
                     return;
+                }
+                if !self.model_focused {
+                    return;
+                }
+                if !repeat && edits(plain_key, *physical_key, *modifiers) {
+                    self.publish_direct_input(shell);
                 }
                 self.send(
                     iced_key(
@@ -530,21 +666,12 @@ impl<Message: Clone> Widget<Message, Theme, Renderer> for BrowserWidget<'_, Mess
                 shell.capture_event();
             }
             Event::Keyboard(keyboard::Event::KeyReleased {
-                key,
+                modified_key: key,
                 physical_key,
                 location,
                 modifiers,
                 ..
             }) if self.model_focused => {
-                if let Some(index) = state
-                    .shortcut_keys
-                    .iter()
-                    .position(|key| key == physical_key)
-                {
-                    state.shortcut_keys.swap_remove(index);
-                    shell.capture_event();
-                    return;
-                }
                 self.send(
                     iced_key(
                         ButtonState::Released,
@@ -580,6 +707,7 @@ impl<Message: Clone> Widget<Message, Theme, Renderer> for BrowserWidget<'_, Mess
                         );
                     }
                     input_method::Event::Commit(text) => {
+                        self.publish_direct_input(shell);
                         state.preedit = None;
                         self.send(BrowserInput::Ime(ImeInput::Commit(text.clone())), shell);
                     }
@@ -592,7 +720,7 @@ impl<Message: Clone> Widget<Message, Theme, Renderer> for BrowserWidget<'_, Mess
             }
             Event::Window(window::Event::Unfocused) if state.focused => {
                 state.focused = false;
-                state.pointer_capture = 0;
+                state.pointer_capture.clear();
                 state.touch_capture.clear();
                 state.preedit = None;
                 if let Err(error) = self.handle.set_focused(false) {
@@ -615,7 +743,7 @@ impl<Message: Clone> Widget<Message, Theme, Renderer> for BrowserWidget<'_, Mess
         _renderer: &Renderer,
     ) -> mouse::Interaction {
         if tree.state.downcast_ref::<WidgetState>().cursor_inside {
-            mouse::Interaction::Pointer
+            self.cursor.unwrap_or(mouse::Interaction::Pointer)
         } else {
             mouse::Interaction::default()
         }
@@ -632,18 +760,6 @@ impl<Message: Clone> Widget<Message, Theme, Renderer> for BrowserWidget<'_, Mess
         _viewport: &Rectangle,
     ) {
         // Servo renders directly into the positioned Wayland child surface.
-    }
-}
-
-fn button_bit(button: Button) -> u8 {
-    match button {
-        Button::Left => 1,
-        Button::Right => 2,
-        Button::Middle => 4,
-        Button::Back => 8,
-
-        Button::Forward => 16,
-        Button::Other(_) => 32,
     }
 }
 
@@ -722,7 +838,7 @@ mod tests {
         // outside the browser or inside the portion clipped by the workspace.
         let state = tree.state.downcast_mut::<WidgetState>();
         state.cursor_inside = true;
-        state.pointer_capture = 1;
+        state.pointer_capture.insert(Button::Left);
         state.last_cursor = Some(Point::new(60.0, 80.0));
         for cursor in [
             mouse::Cursor::Available(Point::new(250.0, 80.0)),
@@ -757,7 +873,297 @@ mod tests {
         let commands = handle.mailbox.drain_coalesced();
         assert_eq!(commands.presented, Some(false));
         assert!(commands.wheel.is_none());
-        assert_eq!(tree.state.downcast_ref::<WidgetState>().pointer_capture, 0);
+        assert!(
+            tree.state
+                .downcast_ref::<WidgetState>()
+                .pointer_capture
+                .is_empty()
+        );
+    }
+
+    #[test]
+    fn pointer_moves_in_a_scrolled_strip_land_where_the_pointer_is() {
+        let renderer = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .unwrap()
+            .block_on(Renderer::new(
+                cosmic::iced::Font::default(),
+                cosmic::iced::Pixels(14.0),
+                Some("tiny-skia"),
+            ))
+            .unwrap();
+        let handle = BrowserHandle::fixture();
+        let mut widget = BrowserWidget::<()>::new(&handle).virtual_offset(600.0);
+        let mut tree = Tree::new(&widget as &dyn Widget<(), Theme, Renderer>);
+        // The pane sits at 800 in the strip, which is scrolled by 600: on
+        // screen it starts at 200.
+        let node = layout::Node::new(Size::new(400.0, 300.0)).move_to(Point::new(800.0, 0.0));
+        let offset = cosmic::iced::Vector::new(600.0, 0.0);
+        let layout = || Layout::new(&node).with_virtual_offset(offset);
+        let clip = Rectangle::new(Point::new(600.0, 0.0), Size::new(1000.0, 300.0));
+        let mut messages = Vec::new();
+        let mut update = |widget: &mut BrowserWidget<'_, ()>, event: Event, window: Point| {
+            widget.update(
+                &mut tree,
+                &event,
+                layout(),
+                mouse::Cursor::Available(window + offset),
+                &renderer,
+                &mut cosmic::iced::advanced::clipboard::Null,
+                &mut Shell::new(&mut messages),
+                &clip,
+            );
+        };
+        let moved = |x, y| {
+            Event::Mouse(mouse::Event::CursorMoved {
+                position: Point::new(x, y),
+            })
+        };
+        update(&mut widget, moved(250.0, 40.0), Point::new(250.0, 40.0));
+        assert_eq!(
+            handle.mailbox.drain_coalesced().pointer_motion,
+            Some(BrowserInput::MouseMove {
+                point: super::super::DevicePoint { x: 50.0, y: 40.0 },
+            })
+        );
+        // Over what is on screen to the pane's right, it is outside the pane,
+        // though that point would be inside it before the strip's scroll.
+        update(&mut widget, moved(900.0, 40.0), Point::new(900.0, 40.0));
+        assert!(handle.mailbox.drain_coalesced().pointer_motion.is_none());
+        let commands: Vec<_> = std::iter::from_fn(|| handle.mailbox.try_recv()).collect();
+        assert!(
+            commands.iter().any(|command| matches!(
+                command,
+                super::super::handle::Command::Input(BrowserInput::MouseLeave)
+            )),
+            "{commands:?}"
+        );
+    }
+
+    #[test]
+    fn only_editing_keys_are_direct_input() {
+        use keyboard::{
+            Key, Modifiers,
+            key::{Named, NativeCode, Physical},
+        };
+        let character = |c: &str| Key::Character(c.into());
+        let none = Modifiers::empty();
+        let edits = |key: &Key, modifiers| {
+            edits(
+                key,
+                Physical::Unidentified(NativeCode::Unidentified),
+                modifiers,
+            )
+        };
+        for (key, modifiers) in [
+            (character("a"), none),
+            (character("A"), Modifiers::SHIFT),
+            (character("é"), Modifiers::ALT),
+            (Key::Named(Named::Enter), none),
+            (Key::Named(Named::Backspace), none),
+            (Key::Named(Named::Backspace), Modifiers::CTRL),
+            (Key::Named(Named::Delete), none),
+            (Key::Named(Named::Paste), none),
+            (Key::Named(Named::Insert), Modifiers::SHIFT),
+            (character("v"), Modifiers::CTRL),
+            (character("V"), Modifiers::CTRL | Modifiers::SHIFT),
+            (character("x"), Modifiers::CTRL),
+            (character("z"), Modifiers::LOGO),
+            (character("y"), Modifiers::CTRL),
+        ] {
+            assert!(edits(&key, modifiers), "{key:?} with {modifiers:?}");
+        }
+        for (key, modifiers) in [
+            (character("c"), Modifiers::CTRL),
+            (character("c"), Modifiers::LOGO),
+            (character("a"), Modifiers::CTRL),
+            (character("f"), Modifiers::CTRL),
+            (character("C"), Modifiers::CTRL | Modifiers::SHIFT),
+            (Key::Named(Named::Insert), Modifiers::CTRL),
+            (Key::Named(Named::Insert), none),
+            (character(" "), none),
+            (Key::Named(Named::Tab), none),
+            (Key::Named(Named::Escape), none),
+            (Key::Named(Named::ArrowDown), none),
+            (Key::Named(Named::ArrowLeft), Modifiers::SHIFT),
+            (Key::Named(Named::PageUp), none),
+            (Key::Named(Named::PageDown), none),
+            (Key::Named(Named::Home), none),
+            (Key::Named(Named::End), Modifiers::CTRL),
+            (Key::Named(Named::F5), none),
+            (Key::Named(Named::Shift), Modifiers::SHIFT),
+            (Key::Named(Named::Control), Modifiers::CTRL),
+            (Key::Named(Named::Alt), Modifiers::ALT),
+            (Key::Unidentified, none),
+        ] {
+            assert!(!edits(&key, modifiers), "{key:?} with {modifiers:?}");
+        }
+    }
+
+    #[test]
+    fn a_shortcut_on_a_non_latin_layout_is_the_key_a_us_layout_has_there() {
+        use keyboard::{
+            Key, Modifiers,
+            key::{Code, Physical},
+        };
+        // Russian: the key that is V on a US layout types "м".
+        let ru = |c: &str| Key::Character(c.into());
+        assert!(edits(&ru("м"), Physical::Code(Code::KeyV), Modifiers::CTRL));
+        assert!(edits(&ru("я"), Physical::Code(Code::KeyZ), Modifiers::CTRL));
+        assert!(!edits(
+            &ru("с"),
+            Physical::Code(Code::KeyC),
+            Modifiers::CTRL
+        ));
+        // Dvorak: a Latin layout's own letter decides, wherever it is.
+        assert!(edits(
+            &ru("v"),
+            Physical::Code(Code::Period),
+            Modifiers::CTRL
+        ));
+        assert!(!edits(
+            &ru("j"),
+            Physical::Code(Code::KeyC),
+            Modifiers::CTRL
+        ));
+    }
+
+    #[test]
+    fn only_edits_and_presses_in_a_page_are_direct_input() {
+        let renderer = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .unwrap()
+            .block_on(Renderer::new(
+                cosmic::iced::Font::default(),
+                cosmic::iced::Pixels(14.0),
+                Some("tiny-skia"),
+            ))
+            .unwrap();
+        let handle = BrowserHandle::fixture();
+        let mut widget = BrowserWidget::<&'static str>::new(&handle)
+            .model_focused(true)
+            .on_direct_input(Some("direct"));
+        let mut tree = Tree::new(&widget as &dyn Widget<&'static str, Theme, Renderer>);
+        let node = layout::Node::new(Size::new(200.0, 200.0));
+        let bounds = Rectangle::new(Point::ORIGIN, Size::new(200.0, 200.0));
+        let press = |key: keyboard::Key, modifiers, repeat| {
+            Event::Keyboard(keyboard::Event::KeyPressed {
+                key: key.clone(),
+                modified_key: key,
+                physical_key: keyboard::key::Physical::Code(keyboard::key::Code::KeyC),
+                location: keyboard::Location::Standard,
+                modifiers,
+                text: None,
+                repeat,
+            })
+        };
+        let mut update = |widget: &mut BrowserWidget<&'static str>, event: &Event| {
+            let mut messages = Vec::new();
+            widget.update(
+                &mut tree,
+                event,
+                Layout::new(&node),
+                mouse::Cursor::Available(Point::new(20.0, 20.0)),
+                &renderer,
+                &mut cosmic::iced::advanced::clipboard::Null,
+                &mut Shell::new(&mut messages),
+                &bounds,
+            );
+            messages
+        };
+        let copy = press(
+            keyboard::Key::Character("c".into()),
+            keyboard::Modifiers::CTRL,
+            false,
+        );
+        let down = press(
+            keyboard::Key::Named(keyboard::key::Named::ArrowDown),
+            keyboard::Modifiers::empty(),
+            false,
+        );
+        let typed = press(
+            keyboard::Key::Character("c".into()),
+            keyboard::Modifiers::empty(),
+            false,
+        );
+        let held = press(
+            keyboard::Key::Character("c".into()),
+            keyboard::Modifiers::empty(),
+            true,
+        );
+        assert!(update(&mut widget, &copy).is_empty());
+        assert!(update(&mut widget, &down).is_empty());
+        assert!(update(&mut widget, &held).is_empty());
+        assert_eq!(update(&mut widget, &typed), ["direct"]);
+        let pressed = Event::Mouse(mouse::Event::ButtonPressed(mouse::Button::Left));
+        assert!(update(&mut widget, &pressed).contains(&"direct"));
+    }
+
+    #[test]
+    fn the_address_bar_keeps_the_typing_but_not_the_pane_shortcuts() {
+        let renderer = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .unwrap()
+            .block_on(Renderer::new(
+                cosmic::iced::Font::default(),
+                cosmic::iced::Pixels(14.0),
+                Some("tiny-skia"),
+            ))
+            .unwrap();
+        let handle = BrowserHandle::fixture();
+        // Ctrl+R is the pane's reload; anything else is typing.
+        let mut widget = BrowserWidget::<&'static str>::new(&handle)
+            .model_focused(false)
+            .shortcuts_focused(true)
+            .on_shortcut(|event| match event {
+                keyboard::Event::KeyPressed { modifiers, .. } if modifiers.control() => {
+                    Some("reload")
+                }
+                _ => None,
+            });
+        let mut tree = Tree::new(&widget as &dyn Widget<&'static str, Theme, Renderer>);
+        let node = layout::Node::new(Size::new(200.0, 200.0));
+        let press = |character: &str, modifiers| {
+            Event::Keyboard(keyboard::Event::KeyPressed {
+                key: keyboard::Key::Character(character.into()),
+                modified_key: keyboard::Key::Character(character.into()),
+                physical_key: keyboard::key::Physical::Code(keyboard::key::Code::KeyR),
+                location: keyboard::Location::Standard,
+                modifiers,
+                text: None,
+                repeat: false,
+            })
+        };
+        let mut messages = Vec::new();
+        for event in [
+            press("r", keyboard::Modifiers::CTRL),
+            press("r", keyboard::Modifiers::empty()),
+        ] {
+            widget.update(
+                &mut tree,
+                &event,
+                Layout::new(&node),
+                mouse::Cursor::Unavailable,
+                &renderer,
+                &mut cosmic::iced::advanced::clipboard::Null,
+                &mut Shell::new(&mut messages),
+                &Rectangle::new(Point::ORIGIN, Size::new(200.0, 200.0)),
+            );
+        }
+        assert_eq!(messages, ["reload"]);
+        while let Some(command) = handle.mailbox.try_recv() {
+            assert!(
+                !matches!(
+                    command,
+                    super::super::handle::Command::Input(_)
+                        | super::super::handle::Command::Keys(_)
+                ),
+                "the page got a key"
+            );
+        }
     }
 
     #[test]
@@ -770,7 +1176,7 @@ mod tests {
             state.geometry_presented = true;
             state.last_presented = Some(true);
             state.focused = true;
-            state.pointer_capture = 1;
+            state.pointer_capture.insert(Button::Left);
             state.touch_capture.insert(7);
             state.preedit = Some(Preedit::new());
         }
@@ -781,7 +1187,7 @@ mod tests {
         assert_eq!(commands.focused, Some(false));
         let state = tree.state.downcast_ref::<WidgetState>();
         assert!(!state.focused);
-        assert_eq!(state.pointer_capture, 0);
+        assert!(state.pointer_capture.is_empty());
         assert!(state.touch_capture.is_empty());
         assert!(state.preedit.is_none());
         covered.diff(&mut tree);
@@ -789,6 +1195,30 @@ mod tests {
 
         widget.diff(&mut tree);
         assert_eq!(handle.mailbox.drain_coalesced().presented, Some(true));
+    }
+
+    #[test]
+    fn an_inert_page_stays_shown_but_gives_up_the_keyboard() {
+        let handle = BrowserHandle::fixture();
+        let widget = BrowserWidget::<()>::new(&handle).model_focused(true);
+        let mut tree = Tree::new(&widget as &dyn Widget<(), Theme, Renderer>);
+        {
+            let state = tree.state.downcast_mut::<WidgetState>();
+            state.geometry_presented = true;
+            state.last_presented = Some(true);
+            state.focused = true;
+            state.pointer_capture.insert(Button::Left);
+        }
+        let mut inert = BrowserWidget::<()>::new(&handle)
+            .model_focused(true)
+            .inert(true);
+        inert.diff(&mut tree);
+        let commands = handle.mailbox.drain_coalesced();
+        assert_eq!(commands.presented, None, "the page stays shown");
+        assert_eq!(commands.focused, Some(false));
+        let state = tree.state.downcast_ref::<WidgetState>();
+        assert!(!state.focused);
+        assert!(state.pointer_capture.is_empty());
     }
 
     #[test]
@@ -948,6 +1378,7 @@ mod tests {
                 source_y: 19,
                 source_width: 600,
                 source_height: 469,
+                scrolled_by: 125,
             }
         );
     }

@@ -10,6 +10,7 @@ set -euo pipefail
 self=$(readlink -f "$0")
 tool_root=${self%/scripts/*}
 source "$tool_root/scripts/git-ancestry.sh"
+. "$tool_root/tests/fixtures/lib/fixture-home.sh"
 native_lock=${CAGENTS_EVIDENCE_NATIVE_LOCK:-/var/tmp/cagents-fw16-native.lock}
 real_home=$HOME
 
@@ -30,12 +31,14 @@ DIR holds one private user. Its path must be short (sockets live below it).
   run --old-dir DIR --old-version V --old-installer FILE
       --new-dir DIR --new-version V --new-installer FILE [OPTIONS]
                        Fresh-root scenario; always saves report.txt and stops.
-                       --ceditor BIN_DIR, --answer TEXT (default yes), --yes,
+                       --ceditor BIN_DIR, --bundled-ceditor,
+                       --answer TEXT (default yes), --yes,
                        --working TEXT, --stop TEXT, --require-working,
                        --upgrade-arg=--interrupt, --untitled 0|1|2, --no-codex,
                        --no-child, --ignore-term, --no-init, --exit-mid-turn,
                        --uncarryable, --unreachable, --reopen-existing-only,
                        --new-terminal-after-restore, --natural-idle,
+                       --successor-fault sqlite|fence,
                        --expect-terminal-restart-failure (before example).
                        See run --help.
   feed DIR             Serve updates from the file feed DIR (see
@@ -50,6 +53,8 @@ DIR holds one private user. Its path must be short (sockets live below it).
                        Open a named installed UI window on the desktop.
   wm ARGS...           Private compositor IPC (niri msg).
   ceditor start DIR    Launch DIR/ceditor with its matched companions.
+  ceditor start-installed
+                       Launch the private user's installed ceditor command.
   seed [OPTIONS]       Open two projects and create channels, agents (chat and
                        console, named and untitled) and terminals through the
                        installed CLI.
@@ -80,7 +85,8 @@ DIR holds one private user. Its path must be short (sockets live below it).
   env CMD...           Run CMD as the private user, without the desktop.
   app CMD...           Run CMD as the private user inside the desktop.
   drive ARGS...        niri-harness against the desktop (observe, click, ...).
-  shot NAME            Capture DIR/shots/NAME.webp.
+  shot NAME [--frame DRIVER_FRAME]
+                       Capture DIR/shots/NAME.webp or save an observed frame.
   record NAME          Write DIR/records/NAME/: daemon status, terminals,
                        sessions, channels, saved panes and their processes.
   stop                 End everything the private user runs, the daemon too.
@@ -139,8 +145,20 @@ session_name=rehearsal-${root##*/}
 
 # The private user's environment: nothing from this shell beyond locale and
 # terminal, and the toolchain locations a later build may want.
+require_fixture_environment() {
+    require_fixture_home HOME "$user_home"
+    require_fixture_home CLAUDE_CONFIG_DIR "$user_home/.claude"
+    require_fixture_home CODEX_HOME "$user_home/.codex"
+    require_fixture_home XDG_DATA_HOME "$user_home/.local/share"
+    require_fixture_home XDG_CONFIG_HOME "$user_home/.config"
+    require_fixture_home XDG_CACHE_HOME "$user_home/.cache"
+    require_fixture_home XDG_STATE_HOME "$user_home/.local/state"
+    require_fixture_home XDG_RUNTIME_DIR "$runtime"
+}
+
 user_env() {
     local name passed=()
+    require_fixture_environment
     for name in LANG LC_ALL LC_CTYPE TERM; do
         [ -z "${!name+x}" ] || passed+=("$name=${!name}")
     done
@@ -182,24 +200,35 @@ require_init() {
     [ -f "$root/.rehearse-update" ] && [ ! -L "$root/.rehearse-update" ] &&
         [ "$(cat -- "$root/.rehearse-update")" = "$root" ] ||
         die "not initialized with a matching root marker; run: --root $root init"
+    mark_fixture_root "$root"
 }
 
 cmd_init() {
     if [ -e "$root" ] && [ ! -e "$root/.rehearse-update" ]; then
         [ -z "$(ls -A -- "$root")" ] || die "not a rehearsal root, and not empty: $root" 2
     fi
-    if [ -e "$root/.rehearse-update" ] || [ -L "$root/.rehearse-update" ]; then
-        require_init
-    fi
     # Recovery storage refuses to live inside a Git checkout.
     local marker
     if marker=$(find_git_marker_in_ancestry "$root"); then
         die "root must be outside Git ancestry; found $marker" 2
     fi
+    if [ -e "$root/.rehearse-update" ] || [ -L "$root/.rehearse-update" ]; then
+        require_init
+    fi
     mkdir -p -- "$root"
     chmod 700 "$root"
     printf '%s\n' "$root" >"$root/.rehearse-update"
+    mark_fixture_root "$root"
+    require_fixture_environment
+    local path
+    for path in "$bin/lib" "$bin/curl" "$logs" "$root/records" "$root/shots" "$root/scripts" \
+                "$root/libexec/codex" "$user_home/.local/bin" "$user_home/src/alpha" "$user_home/src/beta"; do
+        require_fixture_home 'rehearsal state' "$path"
+    done
     mkdir -p -- "$bin" "$logs" "$root/records" "$root/shots" "$user_home"/{.claude,.codex,.config,.cache,.local/bin,.local/share,.local/state}
+    mkdir -p -- "$bin/lib" "$root/scripts"
+    install -m 644 "$tool_root/tests/fixtures/lib/fixture-home.sh" "$bin/lib/fixture-home.sh"
+    install -m 644 "$tool_root/scripts/fixture_home.py" "$root/scripts/fixture_home.py"
     mkdir -m 700 -p -- "$runtime"
     # The fixture ignores probes in this counter; real chat starts append once.
     [ ! -L "$user_home/.claude/fixture-launches" ] \
@@ -258,6 +287,8 @@ cmd_feed() {
     [ -f "$sums" ] || die "the feed's latest release $latest has no SHA256SUMS" 2
     grep -q '  install\.sh$' "$sums" ||
         die "$sums does not cover install.sh; package the release without --archive-only" 2
+    require_fixture_home 'rehearsal feed' "$root/feed"
+    require_fixture_home 'rehearsal curl' "$bin/curl"
     printf '%s\n' "$feed" >"$root/feed"
     { printf '#!/bin/bash\nfeed=%s\n' "$feed"; cat <<'CURL'
 # Only this feed's file:// URLs, and github.com's release URLs it stands in for.
@@ -573,6 +604,15 @@ run_inner() {
         printf 'DBUS_SESSION_BUS_ADDRESS=%s\n' "${DBUS_SESSION_BUS_ADDRESS:-}"
         printf 'XDG_RUNTIME_DIR=%s\n' "$XDG_RUNTIME_DIR"
     } >"$desktop/env"
+    # These sockets belong to the one nested session, which lives until stop.
+    # Resolve them once before launching the app or issuing compositor IPC.
+    if ! timeout -k 5 30 niri-harness --session "$session_name" env |
+        sed -n 's/^export //p' |
+        grep -E '^(WAYLAND_DISPLAY|NIRI_SOCKET|XDG_CURRENT_DESKTOP|XDG_SESSION_TYPE)=' >"$desktop/app-env"; then
+        printf 'the nested desktop did not report its environment\n' >"$desktop/failed"
+        timeout -k 5 30 niri-harness stop "$session_name" >>"$logs/harness.log" 2>&1 || :
+        return 1
+    fi
     touch -- "$desktop/ready"
     while [ ! -e "$desktop/stop" ] && kill -0 "$PPID" 2>/dev/null; do sleep 0.5; done
     timeout -k 5 30 niri-harness stop "$session_name" >>"$logs/harness.log" 2>&1 || :
@@ -601,27 +641,29 @@ desktop_env() {
 # runtime directory stays the desktop's: the app's is the private user's.
 desktop_variables() {
     desktop_live && [ -e "$desktop/ready" ] || die 'no desktop is running; run: desktop start'
-    local harness
-    harness=$(resolve_niri_harness)
-    desktop_env timeout -k 5 30 "$harness" --session "$session_name" env | sed -n 's/^export //p' | grep -E '^(WAYLAND_DISPLAY|NIRI_SOCKET|XDG_CURRENT_DESKTOP|XDG_SESSION_TYPE)='
+    cat -- "$desktop/app-env"
 }
 
 cmd_app() {
     require_init
-    local variables=() line display_runtime
-    display_runtime=$(sed -n 's/^XDG_RUNTIME_DIR=//p' "$desktop/env" 2>/dev/null) || :
+    local variables=() line display= socket= nested_env
+    nested_env=$(desktop_variables) || return
     while IFS= read -r line; do
         line=${line//\'/}
         line=${line//\"/}
         # A relative Wayland display resolves against the desktop's runtime.
         case $line in
-            WAYLAND_DISPLAY=/*) ;;
-            WAYLAND_DISPLAY=*) line=WAYLAND_DISPLAY=$display_runtime/${line#WAYLAND_DISPLAY=} ;;
-            NIRI_SOCKET=*) ;;
+            WAYLAND_DISPLAY=/*) display=${line#WAYLAND_DISPLAY=} ;;
+            WAYLAND_DISPLAY=*) display=$desktop/rt/${line#WAYLAND_DISPLAY=} ;;
+            NIRI_SOCKET=*) socket=${line#NIRI_SOCKET=} ;;
+            XDG_CURRENT_DESKTOP=* | XDG_SESSION_TYPE=*) variables+=("$line") ;;
         esac
-        variables+=("$line")
-    done < <(desktop_variables)
-    user_env "${variables[@]}" "$@"
+    done <<<"$nested_env"
+    display=$(realpath -m -- "$display") || return
+    socket=$(realpath -m -- "$socket") || return
+    [ "${display%/*}" = "$desktop/rt" ] && [ "${socket%/*}" = "$desktop/rt" ] ||
+        die 'nested display and niri socket must belong to the rehearsal desktop'
+    user_env WAYLAND_DISPLAY="$display" NIRI_SOCKET="$socket" "${variables[@]}" "$@"
 }
 
 cmd_drive() {
@@ -631,11 +673,31 @@ cmd_drive() {
     desktop_env timeout -k 5 300 "$harness" --no-heal --session "$session_name" "$@"
 }
 
+cmd_native_observe() {
+    require_init
+    desktop_live && [ -e "$desktop/ready" ] || die 'no desktop is running'
+    local harness
+    harness=$(resolve_niri_harness)
+    desktop_env timeout -k 2 25 /usr/bin/python3 -I -B "$tool_root/scripts/rehearse_update_driver.py" \
+        "$harness" "$session_name" "$harness_root" "$@"
+}
+
 cmd_shot() {
+    require_init
     local name=${1:?shot needs a name}
     [[ $name =~ ^[A-Za-z0-9][A-Za-z0-9-]*$ ]] || die 'shot names use letters, digits and hyphens' 2
-    cmd_drive shot "$name" >/dev/null
-    magick "$harness_root/shots/$name.png" -quality 92 "$root/shots/$name.webp"
+    local frame=$harness_root/shots/$name.png
+    if [ "$#" -eq 1 ]; then
+        cmd_drive shot "$name" >/dev/null
+    elif [ "$#" -eq 3 ] && [ "$2" = --frame ]; then
+        # Only accept a frame the private driver captured inside this session.
+        frame=$(realpath -e -- "$3") || die 'observed frame is missing'
+        [ "${frame%/*}" = "$harness_root/shots" ] && [ -f "$frame" ] ||
+            die 'observed frame is outside the rehearsal desktop'
+    else
+        die 'shot NAME [--frame DRIVER_FRAME]' 2
+    fi
+    magick "$frame" -quality 92 "$root/shots/$name.webp"
     printf '%s\n' "$root/shots/$name.webp"
 }
 
@@ -732,16 +794,20 @@ cmd_launch() {
 
 cmd_ceditor() {
     require_init
-    [ "${1:-}" = start ] || die 'ceditor start BIN_DIR' 2
-    local editor_bin
-    editor_bin=$(realpath -- "${2:?ceditor start needs a binary directory}")
-    local exe
-    for exe in ceditor cagents cagentsd; do
-        [ -x "$editor_bin/$exe" ] || die "missing executable $editor_bin/$exe" 2
-    done
-    # Its companions are selected beside the editor executable. Its private
-    # service shares only this rehearsal's runtime namespace, never real HOME.
-    (exec </dev/null; cmd_app "$editor_bin/ceditor" "$user_home/src/alpha") >"$logs/ceditor.log" 2>&1 &
+    local program editor_bin exe
+    case ${1:-} in
+        start)
+            editor_bin=$(realpath -- "${2:?ceditor start needs a binary directory}")
+            for exe in ceditor cagents cagentsd; do
+                [ -x "$editor_bin/$exe" ] || die "missing executable $editor_bin/$exe" 2
+            done
+            program=$editor_bin/ceditor ;;
+        start-installed)
+            program=$user_home/.local/bin/ceditor
+            [ -x "$program" ] || die "missing executable $program" ;;
+        *) die 'ceditor start BIN_DIR | start-installed' 2 ;;
+    esac
+    (exec </dev/null; cmd_app "$program" "$user_home/src/alpha") >"$logs/ceditor.log" 2>&1 &
     printf '%s\n' "$!" >"$root/ceditor.pid"
     /usr/bin/python3 "$tool_root/scripts/rehearse_update_run.py" "$root" "$self" wait ceditor
 }
@@ -879,6 +945,7 @@ case $command in
     env) require_init; user_env "$@" ;;
     app) cmd_app "$@" ;;
     drive) cmd_drive "$@" ;;
+    __native-observe) cmd_native_observe "$@" ;;
     shot) cmd_shot "$@" ;;
     record) cmd_record "$@" ;;
     stop) cmd_stop ;;

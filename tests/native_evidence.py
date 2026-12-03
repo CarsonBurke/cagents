@@ -5,9 +5,12 @@ from __future__ import annotations
 
 import fcntl
 import hashlib
+import importlib.machinery
+import importlib.util
 import json
 import os
 import re
+import select
 import shlex
 import signal
 import shutil
@@ -25,8 +28,11 @@ SCRIPT = REPOSITORY / "scripts" / "native-evidence"
 AUTHORITY_NAMES = ("CAGENTS_AGENT_AUTHORITY", "CAGENTS_AGENT_TOKEN", "CAGENTS_SESSION_TOKEN")
 # Bounds only a hang: every wait it guards returns as soon as its event happens.
 HANG_GUARD = 60
-# What the script's 30-second clear and harness-stop timeouts take, with their 5-second kill.
-WEDGED_STOP_SECONDS = 35
+# The clear and harness-stop timeout the wedge tests give the script (30 seconds by
+# default), and what such a timeout takes with its 5-second kill.
+WEDGED_CLEAR_SECONDS = 2
+WEDGED_CLEAR = {"CAGENTS_EVIDENCE_CLEAR_SECONDS": str(WEDGED_CLEAR_SECONDS)}
+WEDGED_STOP_SECONDS = WEDGED_CLEAR_SECONDS + 5
 # The script's default --startup-timeout, how long it waits for the harness to show a window.
 HARNESS_STARTUP_TIMEOUT = 180
 # How long a harness told to wait never shows one: past the startup timeout, so only the
@@ -103,6 +109,8 @@ STUBS = {
         done
         if [ "$1" = start ] && [ "${#program[@]}" -gt 0 ]; then
             [ -z "${STUB_APP_FAILS:-}" ] || exit 3
+            # The last session's window is no window of this one.
+            rm -f "$STUB_LOG/ui-ran"
             mkdir -p "$root"
             # Like the real harness, a portal session runs the app on its own bus.
             [ -z "${portal:-}" ] || export DBUS_SESSION_BUS_ADDRESS=stub-portal-bus XDG_CONFIG_HOME=$root/xdg-config
@@ -144,11 +152,16 @@ STUBS = {
                 printf '[]'
             fi
         else
-            if [ -f "$STUB_LOG/ui-peer-pid" ] && kill -0 "$(cat "$STUB_LOG/ui-peer-pid")" 2>/dev/null && [ ! -f "$STUB_LOG/hide-peer" ]; then
-                printf '[{"id":1,"app_id":"dev.cagents.Cagents.Development"},{"id":2,"app_id":"dev.cagents.Cagents.Development"}]'
-            else
-                printf '[{"id":1,"app_id":"dev.cagents.Cagents.Development"}]'
-            fi
+            printf '[{"id":1,"app_id":"dev.cagents.Cagents.Development"}'
+            for peer in "$STUB_LOG"/ui-peer-window-*.pid; do
+                [ -f "$peer" ] || continue
+                id=${peer##*/ui-peer-window-}
+                id=${id%.pid}
+                if [ ! -e "$STUB_LOG/hide-window-$id" ] && kill -0 "$(cat "$peer")" 2>/dev/null; then
+                    printf ',{"id":%s,"app_id":"dev.cagents.Cagents.Development"}' "$id"
+                fi
+            done
+            printf ']'
         fi
     """,
     "magick": """
@@ -184,7 +197,7 @@ STUBS = {
         printf '%s\\n' "${CAGENTS_BUILD_SEED:-unset}" >> "$STUB_LOG/cargo-seed"
         printf '%s\\n' "${CAGENTS_BUILD_REMOTE_LOOPBACK:-unset}" >> "$STUB_LOG/cargo-loopback"
         mkdir -p "$CARGO_TARGET_DIR/dev-runtime"
-        for name in cagents cagentsd cagents-ui cagents-dictate; do
+        for name in cagents cagentsd cagents-ui cagents-dictate cagents-browser; do
             cp "$STUB_BIN/fixture-cli" "$CARGO_TARGET_DIR/dev-runtime/$name"
         done
     """,
@@ -205,17 +218,18 @@ STUBS = {
                     *) echo "unsupported UI argument: $1" >&2; exit 2 ;;
                 esac
             done
-            rm -f "$STUB_LOG/ui-absent"
-            # Replace atomically: a polling reader must never see it empty.
-            if [ -n "$slot" ]; then
-                printf '%s\\n' "$$" > "$STUB_LOG/ui-peer-pid.$$" && mv -f "$STUB_LOG/ui-peer-pid.$$" "$STUB_LOG/ui-peer-pid"
-            else
-                printf '%s\\n' "$$" > "$STUB_LOG/ui-pid.$$" && mv -f "$STUB_LOG/ui-pid.$$" "$STUB_LOG/ui-pid"
-            fi
-            printf '%s\\n' "${arguments[*]}" > "$STUB_LOG/ui-ran"
+            # Publish this launch's diagnostics before the harness can see its window.
             printf '%s\\n' "${CAGENTS_UI_TRACE:-unset}" > "$STUB_LOG/ui-trace"
             env > "$STUB_LOG/ui-env"
             printf '%s\\n' "${RUST_LOG:-unset}" > "$STUB_LOG/ui-rust-log"
+            # Replace atomically: a polling reader must never see it empty.
+            if [ -n "$slot" ]; then
+                printf '%s\\n' "$$" > "$STUB_LOG/ui-peer-$slot.$$" && mv -f "$STUB_LOG/ui-peer-$slot.$$" "$STUB_LOG/ui-peer-$slot.pid"
+            else
+                printf '%s\\n' "$$" > "$STUB_LOG/ui-pid.$$" && mv -f "$STUB_LOG/ui-pid.$$" "$STUB_LOG/ui-pid"
+            fi
+            rm -f "$STUB_LOG/ui-absent"
+            printf '%s\\n' "${arguments[*]}" > "$STUB_LOG/ui-ran"
             exec sleep STUB_UI_SECONDS
         fi
         printf '%s\\n' "$*" >> "$STUB_LOG/cli"
@@ -304,10 +318,9 @@ class GitAncestry(unittest.TestCase):
 
 class Evidence(unittest.TestCase):
     def setUp(self) -> None:
-        # Use the native evidence task's usual base, short enough for sockets.
-        state = Path.home() / ".local" / "state"
-        state.mkdir(parents=True, exist_ok=True)
-        self.root = Path(tempfile.mkdtemp(prefix="ne-", dir=state))
+        # Keep fixture paths short even when the caller's isolated HOME is long;
+        # the native runner's socket path limit remains part of the contract.
+        self.root = Path(tempfile.mkdtemp(prefix="ne-", dir="/var/tmp"))
         self.addCleanup(shutil.rmtree, self.root, ignore_errors=True)
         self.task = self.root / "task"
         self.logs = self.root / "logs"
@@ -379,6 +392,18 @@ class Evidence(unittest.TestCase):
             self.fail(f"{args} exited {result.returncode}:\n{result.stdout}\n{result.stderr}")
         return result
 
+    def test_cli_build_arguments_follow_the_source_checkout_layout(self):
+        checkout = self.checkout()
+        old = self.run_tool("__build-arguments", cwd=checkout).stdout.splitlines()
+        self.assertEqual(old[0], "--locked --profile dev-runtime --no-default-features --features development --bin cagents")
+
+        manifest = checkout / "crates/cagents-cli/Cargo.toml"
+        manifest.parent.mkdir(parents=True)
+        manifest.write_text('[package]\nname = "cagents-cli"\n')
+        new = self.run_tool("__build-arguments", cwd=checkout).stdout.splitlines()
+        self.assertEqual(new[0], "--locked --profile dev-runtime --no-default-features -p cagents-cli --features development --bin cagents")
+        self.assertEqual(new[1:], old[1:])
+
     def checkout(self, name: str = "after") -> Path:
         path = self.root / name
         (path / "scripts").mkdir(parents=True)
@@ -388,7 +413,9 @@ class Evidence(unittest.TestCase):
             """
             #!/bin/bash
             printf '%s\\n' "$*" >> "$STUB_LOG/runner"
-            env >> "$STUB_LOG/runner-env"
+            # Whole, so a test that waits for the file never reads it half written.
+            { cat "$STUB_LOG/runner-env" 2>/dev/null; env; } > "$STUB_LOG/runner-env.$$"
+            mv "$STUB_LOG/runner-env.$$" "$STUB_LOG/runner-env"
             [ ! -e "$STUB_LOG/runner-checks" ] || cargo check --locked
             [ ! -e "$STUB_LOG/runner-exits" ] || exit 7
             common="--locked --profile dev-runtime --no-default-features --features"
@@ -480,6 +507,55 @@ class Evidence(unittest.TestCase):
         self.assertIn("size=900,800", rules)
         self.assertIn("sizerule=2", rules)
         self.assertIn("--width 900 --height 800", (self.logs / "kwin").read_text())
+        self.run_tool("stop")
+
+    def test_notifications_are_waited_for_in_order_and_drawn_over_the_app(self) -> None:
+        self.built()
+        self.run_tool("start", "after", "--portal", "gtk")
+        # The recorder starts with the app, on the app's bus.
+        diagnostics = self.task / "logs/notifications-after.log"
+        self.wait_for(diagnostics.exists, "the notification recorder to start")
+        record = self.task / "logs/notifications-after.jsonl"
+
+        def arrive(sequence: int, summary: str, body: str) -> None:
+            with record.open("a") as output:
+                output.write(json.dumps({
+                    "sequence": sequence, "event": "notify", "id": sequence, "app": "cagents",
+                    "summary": summary, "body": body,
+                    "actions": [["default", ""], ["app.open-notification", "Open"]], "hints": {},
+                }) + "\n")
+
+        arrive(1, "Tidy the settings loader", "Claude finished")
+        self.assertEqual(self.run_tool("notification", "wait").stdout,
+                         "title: Tidy the settings loader\nbody: Claude finished\nfrom: cagents\nbuttons: Open\n")
+        waited = self.run_tool("notification", "wait", "--timeout", "1", check=False)
+        self.assertEqual(waited.returncode, 1)
+        self.assertIn("no new notification within 1 seconds (1 arrived before)", waited.stderr)
+        arrive(2, "Review the parser", "Claude needs your input")
+        self.assertIn("title: Review the parser\n", self.run_tool("notification", "wait").stdout)
+        refused = self.run_tool("notification", "wait", "--timeout", "601", check=False)
+        self.assertEqual(refused.returncode, 2)
+
+        if notification_drawing_unavailable():
+            self.skipTest(notification_drawing_unavailable())
+        (self.logs / "shot-text").write_bytes(plain_png(900, 600))
+        self.run_tool("shot", "alert", "--notification")
+        self.assertEqual(sorted(path.name for path in (self.task / "shots").iterdir()),
+                         ["after-alert.webp", "manifest.tsv"])
+        # The stub encoder copies its input, so the shot is the drawn capture.
+        top_right, bottom_left = corner_pixels(self.task / "shots/after-alert.webp")
+        self.assertNotEqual(top_right, bottom_left)
+        self.run_tool("shot", "plain")
+        self.assertEqual(len(set(corner_pixels(self.task / "shots/after-plain.webp"))), 1)
+        self.run_tool("stop")
+
+        # After stop, list still reads that session's notifications.
+        listed = [json.loads(line) for line in self.run_tool("notification", "list").stdout.splitlines()]
+        self.assertEqual([entry["summary"] for entry in listed], ["Tidy the settings loader", "Review the parser"])
+        self.run_tool("start", "after", "--portal", "gtk")
+        self.assertEqual(self.run_tool("notification", "list").stdout, "")
+        waited = self.run_tool("notification", "wait", "--timeout", "1", check=False)
+        self.assertIn("(0 arrived before)", waited.stderr)
         self.run_tool("stop")
 
     def test_shot_refuses_a_window_cropped_by_its_viewport(self):
@@ -939,18 +1015,21 @@ class Evidence(unittest.TestCase):
             (state / "failed").unlink(missing_ok=True)
         self.run_tool("stop")
 
-    def test_the_repositorys_own_runner_starts_through_the_session_cargo(self) -> None:
+    def checkout_with_repository_runner(self) -> Path:
         checkout = self.checkout("after")
         shutil.copytree(REPOSITORY / "scripts", checkout / "scripts", dirs_exist_ok=True)
-        # The runner builds the UI and the daemon as their own packages, as this
-        # repository lays them out.
-        for package in ("cagents-ui", "cagents-host"):
+        # Native evidence selects each product's build from its manifest.
+        for package in ("cagents-cli", "cagents-ui", "cagents-host", "cagents-browser"):
             (checkout / "crates" / package).mkdir(parents=True)
             shutil.copy(REPOSITORY / "crates" / package / "Cargo.toml", checkout / "crates" / package)
         (checkout / "mise.toml").write_text('[tools]\nzig = "0.15.2"\n')
         git = ["git", "-C", str(checkout), "-c", "user.name=t", "-c", "user.email=t@example.invalid"]
         subprocess.run([*git, "add", "."], check=True, env=self.env)
         subprocess.run([*git, "commit", "-qm", "real runner"], check=True, env=self.env)
+        return checkout
+
+    def test_the_repositorys_own_runner_starts_through_the_session_cargo(self) -> None:
+        checkout = self.checkout_with_repository_runner()
         self.run_tool("build", "after", str(checkout))
         built = (self.logs / "cargo").read_text()
         metadata = (self.logs / "cargo-metadata").read_text()
@@ -962,18 +1041,42 @@ class Evidence(unittest.TestCase):
         self.assertEqual((self.logs / "cargo-metadata").read_text(), metadata)
         self.run_tool("stop")
 
+    def test_a_cef_side_needs_a_checkout_with_the_browser_host(self) -> None:
+        checkout = self.checkout("before")
+        result = self.run_tool("build", "before", str(checkout), "--cef", check=False)
+        self.assertEqual(result.returncode, 2)
+        self.assertIn("no CEF browser host", result.stderr)
+        self.assertFalse((self.logs / "cargo").exists())
+
+    def test_a_cef_side_builds_the_browser_host_and_runs_the_runner_with_cef(self) -> None:
+        checkout = self.checkout_with_repository_runner()
+        # A distribution scripts/cef-dist accepts as prepared, so the runner
+        # downloads nothing.
+        loader = importlib.machinery.SourceFileLoader("cef_dist", str(REPOSITORY / "scripts/cef-dist"))
+        cef_dist = importlib.util.module_from_spec(importlib.util.spec_from_loader("cef_dist", loader))
+        loader.exec_module(cef_dist)
+        root = self.root / "cef"
+        prepared = cef_dist.directory(root)
+        prepared.mkdir(parents=True)
+        (prepared / "archive.json").write_text(
+            json.dumps({"sha256": cef_dist.SHA256[cef_dist.target()[1]]})
+        )
+        self.env["CEF_PATH"] = str(root)
+        self.run_tool("build", "after", str(checkout), "--cef")
+        built = (self.logs / "cargo").read_text()
+        self.assertIn("-p cagents-ui --features development,integrated-browser --bin cagents-ui", built)
+        self.assertIn("-p cagents-browser --features engine --bin cagents-browser", built)
+        self.assertIn("lane cef", (self.task / "target-after" / "evidence-source").read_text())
+        started = self.run_tool("start", "after", "--instance", "native-review", check=False)
+        self.assertEqual(started.returncode, 0, (self.logs / "app-output").read_text())
+        self.wait_for(lambda: (self.logs / "ui-ran").exists(), '(self.logs / "ui-ran").exists()')
+        # The runner built nothing more than the side did, with --cef.
+        self.assertTrue((self.logs / "ui-ran").exists(), "the runner did not start the recorded UI")
+        self.assertEqual((self.logs / "cargo").read_text(), built)
+        self.run_tool("stop")
+
     def test_an_integrated_side_builds_and_runs_the_embedded_browser_lane(self) -> None:
-        checkout = self.checkout("after")
-        shutil.copytree(REPOSITORY / "scripts", checkout / "scripts", dirs_exist_ok=True)
-        # The runner builds the UI and the daemon as their own packages, as this
-        # repository lays them out.
-        for package in ("cagents-ui", "cagents-host"):
-            (checkout / "crates" / package).mkdir(parents=True)
-            shutil.copy(REPOSITORY / "crates" / package / "Cargo.toml", checkout / "crates" / package)
-        (checkout / "mise.toml").write_text('[tools]\nzig = "0.15.2"\n')
-        git = ["git", "-C", str(checkout), "-c", "user.name=t", "-c", "user.email=t@example.invalid"]
-        subprocess.run([*git, "add", "."], check=True, env=self.env)
-        subprocess.run([*git, "commit", "-qm", "real runner"], check=True, env=self.env)
+        checkout = self.checkout_with_repository_runner()
         self.run_tool("build", "after", str(checkout), "--integrated")
         built = (self.logs / "cargo").read_text()
         self.assertIn("-p cagents-ui --features development,integrated-browser --bin cagents-ui", built)
@@ -1134,7 +1237,7 @@ class Evidence(unittest.TestCase):
     def test_daemon_trace_logs_the_daemon_of_only_the_session_that_asked_for_it(self) -> None:
         self.built()
         log = str(self.task / "logs/daemon-after.log")
-        for options, expected in (([], None), (["--daemon-trace", "cagents::chat::runtime=debug,warn"], log), ([], None)):
+        for options, expected in (([], None), (["--daemon-trace", "cagents_chat_host::chat::runtime=debug,warn"], log), ([], None)):
             with self.subTest(options=options):
                 (self.logs / "ui-ran").unlink(missing_ok=True)
                 self.run_tool("start", "after", *options)
@@ -1144,11 +1247,25 @@ class Evidence(unittest.TestCase):
                     self.assertEqual((self.logs / "ui-rust-log").read_text(), "unset\n")
                 else:
                     self.assertEqual(arguments[arguments.index("--daemon-log") + 1], expected)
-                    self.assertEqual((self.logs / "ui-rust-log").read_text(), "cagents::chat::runtime=debug,warn\n")
+                    self.assertEqual((self.logs / "ui-rust-log").read_text(), "cagents_chat_host::chat::runtime=debug,warn\n")
                 self.run_tool("stop")
         missing = self.run_tool("start", "after", "--daemon-trace", check=False)
         self.assertEqual(missing.returncode, 2)
         self.assertIn("--daemon-trace needs a RUST_LOG filter", missing.stderr)
+
+    def test_workspace_and_daemon_trace_share_a_filter(self) -> None:
+        self.built()
+        daemon_filter = "cagents_chat_host::chat::runtime=debug,warn"
+        self.run_tool("start", "after", "--workspace-trace", "--daemon-trace", daemon_filter)
+        self.assertEqual(
+            (self.logs / "ui-rust-log").read_text(),
+            "cagents=debug,cagentsd=debug,cagents::workspace_pipeline=debug,"
+            f"cagents::workspace_projection=trace,warn,{daemon_filter}\n",
+        )
+        arguments = shlex.split((self.logs / "runner").read_text().splitlines()[-1])
+        self.assertEqual(arguments[arguments.index("--daemon-log") + 1], str(self.task / "logs/daemon-after.log"))
+        self.assertNotIn("RUST_LOG=", self.run_tool("cli", "print-env").stdout)
+        self.run_tool("stop")
 
     def test_startup_timeout_rejects_invalid_or_missing_seconds_before_launch(self) -> None:
         for value in ("0", "-1", "+1", "01", "1.5", "3601", "10000", "99999999999999999999", "", "1+2", "1\n2"):
@@ -1223,9 +1340,10 @@ class Evidence(unittest.TestCase):
             """,
             self.logs,
         )
-        result = self.run_tool("start", "after", check=False, timeout=WEDGED_STOP_SECONDS + HANG_GUARD)
+        result = self.run_tool("start", "after", check=False, extra=WEDGED_CLEAR,
+                               timeout=WEDGED_STOP_SECONDS + HANG_GUARD)
         self.assertEqual(result.returncode, 1)
-        self.assertIn("still going after 30 seconds", result.stderr)
+        self.assertIn(f"still going after {WEDGED_CLEAR_SECONDS} seconds", result.stderr)
         self.assertTrue(self.lock_is_free(self.native_lock))
 
     def test_a_wedged_clear_gives_up_and_does_not_hold_the_lock(self) -> None:
@@ -1253,9 +1371,10 @@ class Evidence(unittest.TestCase):
         )
         # The mount scan runs only over a runtime left by an earlier session.
         (self.task / "rt").mkdir(exist_ok=True)
-        result = self.run_tool("start", "after", check=False, timeout=WEDGED_STOP_SECONDS + HANG_GUARD)
+        result = self.run_tool("start", "after", check=False, extra=WEDGED_CLEAR,
+                               timeout=WEDGED_STOP_SECONDS + HANG_GUARD)
         self.assertEqual(result.returncode, 1)
-        self.assertIn("still going after 30 seconds", result.stderr)
+        self.assertIn(f"still going after {WEDGED_CLEAR_SECONDS} seconds", result.stderr)
         self.assertNotIn(str(self.native_lock), (self.logs / "rm-fds").read_text())
         self.assertNotIn(str(self.native_lock), (self.logs / "awk-fds").read_text())
         self.assertTrue(self.lock_is_free(self.native_lock))
@@ -1290,9 +1409,16 @@ class Evidence(unittest.TestCase):
         self.assertEqual((self.logs / "cargo").read_text(), before)
         self.run_tool("stop")
 
+    def test_the_clear_timeout_must_be_a_whole_number_of_seconds(self) -> None:
+        for value in ("0", "1.5", "1000", "x"):
+            with self.subTest(value=value):
+                result = self.run_tool("status", check=False, extra={"CAGENTS_EVIDENCE_CLEAR_SECONDS": value})
+                self.assertEqual(result.returncode, 2)
+                self.assertIn("CAGENTS_EVIDENCE_CLEAR_SECONDS must be 1 to 999", result.stderr)
+
     def test_a_wedged_harness_stop_cannot_keep_the_lock(self) -> None:
         self.built()
-        self.run_tool("start", "after")
+        self.run_tool("start", "after", extra=WEDGED_CLEAR)
         (self.logs / "stop-wedges").touch()
         self.run_tool("stop", check=False)
         self.wait_for(lambda: self.lock_is_free(self.native_lock), "the lock's release",
@@ -1344,6 +1470,29 @@ class Evidence(unittest.TestCase):
         self.assertIn("WAYLAND_DISPLAY=evidence\n", runner)
         self.assertIn(f"CARGO_HOME={self.root}/real-home/.cargo\n", runner)
 
+    def test_account_alias_key_is_private_and_matches_across_sides(self) -> None:
+        self.built("before")
+        self.built("after")
+        self.env["CAGENTS_EVIDENCE_ACCOUNT_KEY"] = "caller-key"
+        key_path = self.task / ".account-alias-key"
+
+        for side in ("before", "after"):
+            self.run_tool("start", side)
+            self.wait_for(lambda: (self.logs / "runner-env").exists(), "runner environment")
+            runner_env = (self.logs / "runner-env").read_text()
+            key = key_path.read_text()
+            self.assertRegex(key, r"^[0-9a-f]{64}$")
+            self.assertEqual(stat.S_IMODE(key_path.stat().st_mode), 0o600)
+            self.assertIn(f"CAGENTS_EVIDENCE_ACCOUNT_KEY={key}\n", runner_env)
+            self.assertNotIn("caller-key", runner_env)
+            self.assertNotIn("CAGENTS_EVIDENCE_ACCOUNT_KEY=", self.run_tool("cli", "print-env").stdout)
+            if side == "before":
+                before = key
+            else:
+                self.assertEqual(key, before)
+            self.run_tool("stop")
+            (self.logs / "runner-env").unlink()
+
     def test_ui_fixture_rejects_unsupported_window_arguments(self) -> None:
         self.built()
         executable = self.task / "target-after/dev-runtime/cagents-ui"
@@ -1353,7 +1502,7 @@ class Evidence(unittest.TestCase):
                     stdin=subprocess.DEVNULL, capture_output=True, text=True, timeout=HANG_GUARD)
                 self.assertEqual(result.returncode, 2)
                 self.assertFalse((self.logs / "ui-pid").exists())
-                self.assertFalse((self.logs / "ui-peer-pid").exists())
+                self.assertFalse(list(self.logs.glob("ui-peer-*.pid")))
 
     def test_open_window_uses_built_products_and_a_new_native_identity(self) -> None:
         self.assert_open_window_uses_built_products()
@@ -1361,9 +1510,13 @@ class Evidence(unittest.TestCase):
     def test_scoped_ui_fixture_applies_to_additional_windows(self) -> None:
         self.assert_open_window_uses_built_products(scoped=True)
 
-    def assert_open_window_uses_built_products(self, scoped=False) -> None:
+    def test_additional_windows_stay_on_the_apps_bus(self) -> None:
+        self.assert_open_window_uses_built_products(portal=True)
+
+    def assert_open_window_uses_built_products(self, scoped=False, portal=False) -> None:
         self.built()
-        self.run_tool("start", "after", "--workspace-trace", *(["--ui-scoped-fixture"] if scoped else []))
+        self.run_tool("start", "after", "--workspace-trace", *(["--ui-scoped-fixture"] if scoped else []),
+                      *(["--portal", "gtk"] if portal else []))
         primary = int((self.logs / "ui-pid").read_text())
         cargo_before = (self.logs / "cargo").read_text()
         receipt = self.task / "session/window-window-2"
@@ -1394,6 +1547,10 @@ class Evidence(unittest.TestCase):
                     self.assertNotIn(f"{name}=", (self.logs / "daemon-start-env").read_text())
                     self.assertNotIn(f"{name}=", self.run_tool("cli", "print-env").stdout)
             self.assertIn(str(self.task / "logs/ui-after-window-2.log"), (self.logs / "runner").read_text())
+            if portal:
+                # A relaunch after it, and nested, still join the app's bus.
+                self.assertIn("DBUS_SESSION_BUS_ADDRESS=stub-portal-bus\n", (self.logs / "ui-env").read_text())
+                self.assertIn("DBUS_SESSION_BUS_ADDRESS=stub-portal-bus\n", (self.task / "session/app-env").read_text())
             os.kill(primary, 0)
             self.assertFalse((self.task / "session/replaying").exists())
             self.assertFalse(self.lock_is_free(self.native_lock))
@@ -1412,6 +1569,72 @@ class Evidence(unittest.TestCase):
         self.run_tool("start", "after")
         self.assertFalse(list(state.glob("window-*")))
         self.assertFalse((state / "replaying").exists())
+
+    def test_mapped_secondary_allows_another_launch_before_it_exits(self) -> None:
+        self.built()
+        self.run_tool("start", "after")
+        state = self.task / "session"
+        children = []
+
+        def launch(slot):
+            log = self.logs / f"open-{slot}"
+            with log.open("w") as output:
+                child = subprocess.Popen([str(SCRIPT), "open-window", slot], env=self.env,
+                                         stdin=subprocess.DEVNULL, stdout=output, stderr=output)
+            children.append(child)
+            return child, log
+
+        try:
+            first, first_log = launch("window-2")
+            self.wait_for(lambda: "window window-2 ready" in first_log.read_text()
+                          or first.poll() is not None, "window-2 readiness")
+            self.assertIsNone(first.poll(), first_log.read_text())
+            self.assertEqual((state / "window-window-2").read_text().strip(), "2")
+            duplicate = self.run_tool("open-window", "window-2", check=False)
+            self.assertNotEqual(duplicate.returncode, 0)
+
+            hidden = self.logs / "hide-window-3"
+            hidden.touch()
+            third_pid = self.logs / "ui-peer-window-3.pid"
+            third, third_log = launch("window-3")
+            self.wait_for(lambda: third_pid.exists() or third.poll() is not None,
+                          "window-3 to launch")
+            self.assertIsNone(third.poll(), third_log.read_text())
+            self.assertTrue((state / "replaying").exists())
+            self.assertFalse((state / "window-window-3").exists())
+            concurrent = self.run_tool("open-window", "window-4", check=False)
+            self.assertIn("another window launch or relaunch is active", concurrent.stderr)
+
+            # A new session clears public receipts even if an old launch
+            # command has yet to run its EXIT trap.
+            (state / "window-window-2").unlink()
+            os.kill(int((self.logs / "ui-peer-window-2.pid").read_text()), signal.SIGTERM)
+            first.wait(timeout=HANG_GUARD)
+            self.assertFalse((state / "window-window-2").exists())
+            self.assertTrue((state / "replaying").exists())
+
+            hidden.unlink()
+            self.wait_for(lambda: "window window-3 ready" in third_log.read_text()
+                          or third.poll() is not None, "window-3 readiness")
+            self.assertIsNone(third.poll(), third_log.read_text())
+            self.assertEqual((state / "window-window-3").read_text().strip(), "3")
+            self.assertFalse((state / "replaying").exists())
+        finally:
+            self.run_tool("stop", check=False)
+            for child in children:
+                child.wait(timeout=HANG_GUARD)
+
+    def test_open_window_proceeds_with_a_shared_slot_observer(self) -> None:
+        self.built()
+        self.run_tool("start", "after")
+        (self.logs / "runner-exits").touch()
+        lease = self.task / "rt/cagents-development-ui.lock.window-2"
+        with lease.open("w") as observed:
+            fcntl.flock(observed, fcntl.LOCK_SH | fcntl.LOCK_NB)
+            result = self.run_tool("open-window", "window-2", check=False)
+        self.assertIn("before a new window appeared", result.stderr)
+        arguments = shlex.split((self.logs / "runner").read_text().splitlines()[-1])
+        self.assertEqual(arguments[-3:], ["--", "--window", "window-2"])
 
     def test_open_window_cannot_use_the_existing_primary_as_readiness(self) -> None:
         self.built()
@@ -1461,6 +1684,39 @@ class Evidence(unittest.TestCase):
                 finally:
                     failed.unlink()
         self.run_tool("stop")
+
+    def test_the_sessions_bus_outlives_its_first_window(self) -> None:
+        self.built()
+        self.run_tool("start", "after", "--portal", "gtk")
+
+        def first_app() -> list[int]:
+            found = []
+            for entry in Path("/proc").iterdir():
+                try:
+                    arguments = (entry / "cmdline").read_bytes().split(b"\0")
+                except (OSError, ValueError):
+                    continue
+                if b"__app" in arguments and os.fsencode(self.task) in arguments:
+                    found.append(int(entry.name))
+            return found
+
+        os.kill(int((self.logs / "ui-pid").read_text()), 15)
+        (self.logs / "ui-absent").touch()
+        self.wait_for((self.task / "session/app-exited").exists, "the first app to report its exit")
+        # The harness's program, which its private bus lasts as long as,
+        # still runs, and relaunch needs no word from the harness.
+        self.assertTrue(first_app())
+        self.assertFalse((self.task / "niri" / "session.rc").exists())
+        relaunched = subprocess.Popen([str(SCRIPT), "relaunch"], env=self.env, stdin=subprocess.DEVNULL,
+                                      stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+        try:
+            self.wait_for(lambda: not (self.logs / "ui-absent").exists(), "the relaunched app")
+            self.assertEqual(self.run_tool("nested", "sh", "-c", 'printf %s "$DBUS_SESSION_BUS_ADDRESS"').stdout,
+                             "stub-portal-bus")
+        finally:
+            self.run_tool("stop")
+            relaunched.wait(timeout=HANG_GUARD)
+        self.assertEqual(first_app(), [])
 
     def test_relaunch_keeps_the_session_and_replays_only_the_built_products(self) -> None:
         self.assert_relaunch_keeps_built_products()
@@ -1601,8 +1857,7 @@ class Evidence(unittest.TestCase):
 
     def test_terminating_the_supervisor_ends_the_whole_session(self) -> None:
         self.killed_supervisor_processes(15)
-        # Settling sends its KILL without waiting for the processes to go.
-        self.wait_for(lambda: self.fixture_process_count() == 0, 'self.fixture_process_count() == 0')
+        self.assertEqual(self.fixture_process_count(), 0)
         self.assertIn("none", self.run_tool("status").stdout)
 
     def test_a_killed_supervisor_takes_the_session_with_it_without_stop(self) -> None:
@@ -1624,6 +1879,86 @@ class Evidence(unittest.TestCase):
         self.assertIn("lost", self.run_tool("status").stdout)
         self.assertIn("lost session", self.run_tool("stop").stdout)
         self.assertEqual(self.fixture_process_count(), 0)
+
+    def test_stop_waits_for_the_detached_actor_and_provider_without_a_build_record(self) -> None:
+        self.run_tool("status")
+        fixture = self.task / "fixture"
+        (fixture / "home" / ".claude").mkdir(parents=True)
+        receipt = self.logs / "provider-pid"
+        actor = subprocess.Popen(
+            ["/usr/bin/python3", "-I", "-c", textwrap.dedent("""
+                import signal, subprocess, sys
+                from pathlib import Path
+
+                signal.signal(signal.SIGTERM, signal.SIG_IGN)
+                provider = subprocess.Popen(
+                    ["/usr/bin/sleep", "infinity"],
+                    env={"CLAUDE_CONFIG_DIR": sys.argv[1]},
+                    start_new_session=True,
+                )
+                receipt = Path(sys.argv[2])
+                temporary = receipt.with_suffix(".new")
+                temporary.write_text(str(provider.pid))
+                temporary.replace(receipt)
+                provider.wait()
+                signal.pause()
+            """), str(fixture / "home" / ".claude"), str(receipt)],
+            env={"XDG_RUNTIME_DIR": str(self.task / "rt" / "dev-fixture-device")},
+            start_new_session=True,
+        )
+        self.addCleanup(actor.wait)
+        self.addCleanup(lambda: actor.poll() is not None or actor.kill())
+        self.wait_for(receipt.exists, "detached provider to start")
+        actor_fd = os.pidfd_open(actor.pid)
+        self.addCleanup(os.close, actor_fd)
+        provider_fd = os.pidfd_open(int(receipt.read_text()))
+        self.addCleanup(os.close, provider_fd)
+
+        def kill_provider():
+            try:
+                signal.pidfd_send_signal(provider_fd, signal.SIGKILL)
+            except ProcessLookupError:
+                pass
+
+        self.addCleanup(kill_provider)
+        self.assertIn("session: lost", self.run_tool("status").stdout)
+        refused = self.run_tool("save-seed", check=False)
+        self.assertNotEqual(refused.returncode, 0)
+        self.assertIn("processes of a lost session still use the fixture", refused.stderr)
+        self.assertIn("lost session", self.run_tool("stop").stdout)
+        poller = select.poll()
+        for fd in (actor_fd, provider_fd):
+            poller.register(fd, select.POLLIN)
+        self.assertEqual({fd for fd, _ in poller.poll(0)}, {actor_fd, provider_fd})
+        self.assertIn("session: none", self.run_tool("status").stdout)
+
+    def test_start_waits_for_stop_to_settle_the_old_fixture(self) -> None:
+        self.built()
+        self.run_tool("start", "after")
+        ready = self.logs / "old-process-ready"
+        leftover = subprocess.Popen(
+            ["/bin/bash", "-c", 'trap "" TERM; touch "$1"; exec /usr/bin/sleep infinity',
+             "old-fixture", str(ready)],
+            env={"XDG_RUNTIME_DIR": str(self.task / "rt")},
+            start_new_session=True,
+        )
+        self.addCleanup(leftover.wait)
+        self.addCleanup(lambda: leftover.poll() is not None or leftover.kill())
+        self.wait_for(ready.exists, "the old fixture process to ignore TERM")
+        stop = subprocess.Popen(
+            [str(SCRIPT), "stop"], env=self.env, stdin=subprocess.DEVNULL,
+            stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True,
+        )
+        self.addCleanup(stop.stdout.close)
+        self.addCleanup(stop.wait)
+        self.addCleanup(lambda: stop.poll() is not None or stop.kill())
+        self.wait_for((self.task / "session" / "stop").exists, "stop to request teardown")
+        self.assertFalse(self.lock_is_free(self.task / "session" / "fixture-lifecycle.lock"))
+        self.run_tool("start", "after")
+        output, _ = stop.communicate(timeout=HANG_GUARD)
+        self.assertEqual(stop.returncode, 0, output)
+        self.assertEqual(leftover.poll(), -signal.SIGKILL)
+        self.assertIn("ready", self.run_tool("status").stdout)
 
     def test_a_portal_runs_inside_the_session_only_when_asked(self) -> None:
         self.built()
@@ -1735,7 +2070,9 @@ class Evidence(unittest.TestCase):
         fixture = self.task / "fixture"
         self.assertIn(f"HOME={fixture}/home\n", environment)
         self.assertIn(f"XDG_RUNTIME_DIR={self.task}/rt\n", environment)
-        self.assertNotIn("CLAUDE_CONFIG_DIR", environment)
+        self.assertIn(f"CLAUDE_CONFIG_DIR={fixture}/home/.claude\n", environment)
+        self.assertIn(f"CODEX_HOME={fixture}/home/.codex\n", environment)
+        self.assertTrue((self.task / ".cagents-fixture-root").is_file())
         self.assertTrue((fixture / "bin" / "claude").is_file())
         self.assertFalse((fixture / "bin" / "claude").is_symlink())
         self.assertEqual(
@@ -1817,6 +2154,33 @@ class Evidence(unittest.TestCase):
         self.assertIn("daemon stop --confirm capability", (self.logs / "cli").read_text())
         self.assertEqual(self.run_tool("cli", "print-env", check=False).returncode, 1)
 
+    def test_fixture_symlink_cannot_mark_or_install_providers_into_another_home(self) -> None:
+        self.built("after")
+        outside = self.root / "outside"
+        outside.mkdir()
+        (outside / "account.json").write_text("outside the fixture")
+        fixture = self.task / "fixture"
+        fixture.symlink_to(outside, target_is_directory=True)
+        started = self.run_tool("start", "after", "--keep-state", check=False)
+        self.assertNotEqual(started.returncode, 0)
+        self.assertTrue(fixture.is_symlink())
+        self.assertEqual(sorted(p.name for p in outside.iterdir()), ["account.json"])
+        self.assertIn("fixture-home: refusing", (self.task / "logs/session-after.log").read_text())
+
+    def test_fixture_cannot_create_device_home_in_another_marked_task(self) -> None:
+        self.built()
+        other = self.root / "other"
+        other.mkdir()
+        (other / ".cagents-fixture-root").touch()
+        devices = self.task / "fixture/devices"
+        devices.mkdir(parents=True)
+        (devices / "fixture-device").symlink_to(other, target_is_directory=True)
+
+        result = self.run_tool("start", "after", "--keep-state", check=False)
+        self.assertEqual(result.returncode, 1)
+        self.assertIn("fixture path must stay under its task", (self.task / "logs/session-after.log").read_text())
+        self.assertEqual(list(other.iterdir()), [other / ".cagents-fixture-root"])
+
     def test_seed_restores_identical_data_for_each_side(self) -> None:
         self.built("after")
         self.built("before")
@@ -1869,11 +2233,12 @@ class Evidence(unittest.TestCase):
         # A transcript keeps its file, which its location records.
         self.assertEqual((provider_home / "session.jsonl").stat().st_ino, session_file)
 
-        # A fixture removed meanwhile can't keep them, and every start says so
-        # until the seed is saved again.
-        shutil.rmtree(fixture)
+        # Keep the old directory alive so the replacement cannot reuse its
+        # inode. Every start warns until the seed is saved again.
+        fixture.rename(self.task / "previous-fixture")
         for _ in range(2):
             result = self.run_tool("start", "before")
+            self.assertFalse(os.path.samestat(recorded, provider_home.stat()))
             self.assertIn("the provider home is not the one the seed was saved from", result.stderr)
             self.assertEqual((provider_home / "session.jsonl").read_text(), "seeded\n")
             self.run_tool("stop")
@@ -2679,9 +3044,8 @@ REMOTE_TOOL = """
 
 class RemoteEvidence(unittest.TestCase):
     def setUp(self) -> None:
-        state = Path.home() / ".local" / "state"
-        state.mkdir(parents=True, exist_ok=True)
-        self.root = Path(tempfile.mkdtemp(prefix="ner-", dir=state))
+        # Remote task names also obey the native runner's socket path limit.
+        self.root = Path(tempfile.mkdtemp(prefix="ner-", dir="/var/tmp"))
         self.addCleanup(shutil.rmtree, self.root, ignore_errors=True)
         self.logs = self.root / "logs"
         self.logs.mkdir()
@@ -3557,6 +3921,92 @@ class RemoteEvidence(unittest.TestCase):
         self.assertFalse((self.logs / "ssh").exists())
 
 
+NOTIFIER = REPOSITORY / "tests" / "fixtures" / "notification-server.py"
+
+
+def notification_drawing_unavailable() -> str | None:
+    probe = subprocess.run(
+        ["/usr/bin/python3", "-I", "-c",
+         "import cairo, gi; gi.require_version('PangoCairo', '1.0'); from gi.repository import PangoCairo"],
+        capture_output=True)
+    return "the host has no cairo or PangoCairo for Python" if probe.returncode else None
+
+
+def plain_png(width: int, height: int) -> bytes:
+    script = ("import cairo, sys; s = cairo.ImageSurface(cairo.FORMAT_RGB24, int(sys.argv[1]), int(sys.argv[2])); "
+              "c = cairo.Context(s); c.set_source_rgb(0.9, 0.9, 0.9); c.paint(); s.write_to_png(sys.stdout.buffer)")
+    return subprocess.run(["/usr/bin/python3", "-I", "-c", script, str(width), str(height)],
+                          check=True, capture_output=True).stdout
+
+
+def corner_pixels(image: Path) -> tuple[bytes, bytes]:
+    """The pixel where a desktop draws a notification, and one it never covers."""
+    script = ("import cairo, sys; s = cairo.ImageSurface.create_from_png(sys.argv[1]); d = s.get_data(); "
+              "w, h, r = s.get_width(), s.get_height(), s.get_stride(); "
+              "at = lambda x, y: d[y * r + x * 4:y * r + x * 4 + 3].hex(); print(at(w - 60, 40), at(10, h - 10))")
+    first, second = subprocess.run(["/usr/bin/python3", "-I", "-c", script, str(image)],
+                                   check=True, capture_output=True, text=True).stdout.split()
+    return bytes.fromhex(first), bytes.fromhex(second)
+
+
+@unittest.skipUnless(shutil.which("dbus-run-session") and shutil.which("gdbus"), "needs dbus-run-session and gdbus")
+class NotificationRecorder(unittest.TestCase):
+    """The recorder on a real private bus, as the notification portal reaches it."""
+
+    def setUp(self) -> None:
+        probe = subprocess.run(["/usr/bin/python3", "-I", "-c", "from gi.repository import Gio"], capture_output=True)
+        if probe.returncode:
+            self.skipTest("the host has no PyGObject")
+        self.root = Path(tempfile.mkdtemp(prefix="ne-notify-", dir="/var/tmp"))
+        self.addCleanup(shutil.rmtree, self.root, ignore_errors=True)
+
+    def test_records_what_was_sent_and_leaves_a_second_recorder_idle(self) -> None:
+        record, cursor = self.root / "notifications.jsonl", self.root / "seen"
+        recorder = shlex.join(["/usr/bin/python3", "-I", str(NOTIFIER), "serve", str(record)])
+        call = "gdbus call --session --dest org.freedesktop.Notifications --object-path /org/freedesktop/Notifications"
+        session = textwrap.dedent(f"""
+            {recorder} 2>"$ROOT/first.log" &
+            for _ in $(seq 100); do
+                gdbus introspect --session --dest org.freedesktop.Notifications --object-path / >/dev/null 2>&1 && break
+                sleep 0.05
+            done
+            {recorder} 2>"$ROOT/second.log"; echo "second: $?"
+            {call} --method org.freedesktop.Notifications.Notify -- cagents 0 '' 'Tidy the settings loader' \
+                'Claude finished' "['default', '', 'app.open-notification', 'Open']" \
+                "{{'desktop-entry': <'dev.cagents.Cagents.Development'>, 'image-data': <'large'>}}" -1
+            {call} --method org.freedesktop.Notifications.CloseNotification 1
+            {call} --method org.freedesktop.Notifications.GetServerInformation
+        """)
+        result = subprocess.run(["dbus-run-session", "--", "bash", "-c", session], env={**os.environ, "ROOT": str(self.root)},
+                                capture_output=True, text=True, timeout=HANG_GUARD)
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertIn("second: 0", result.stdout)
+        self.assertIn("(uint32 1,)", result.stdout)
+        self.assertIn("evidence-notifications", result.stdout)
+        self.assertIn("already being recorded", (self.root / "second.log").read_text())
+        notify, close = [json.loads(line) for line in record.read_text().splitlines()]
+        self.assertEqual((notify["event"], notify["summary"], notify["body"]),
+                         ("notify", "Tidy the settings loader", "Claude finished"))
+        self.assertEqual(notify["actions"], [["default", ""], ["app.open-notification", "Open"]])
+        # Only small hints are kept.
+        self.assertEqual(notify["hints"], {"desktop-entry": "dev.cagents.Cagents.Development"})
+        self.assertEqual((close["event"], close["id"]), ("close", 1))
+        waited = subprocess.run(["/usr/bin/python3", "-I", str(NOTIFIER), "wait", str(record), str(cursor), "--timeout", "1"],
+                                capture_output=True, text=True, timeout=HANG_GUARD)
+        self.assertEqual(waited.stdout, "title: Tidy the settings loader\nbody: Claude finished\nfrom: cagents\nbuttons: Open\n")
+        if notification_drawing_unavailable():
+            return
+        image = self.root / "shot.png"
+        image.write_bytes(plain_png(1200, 800))
+        drawn = subprocess.run(["/usr/bin/python3", "-I", str(NOTIFIER), "draw", str(record), str(cursor), str(image),
+                                "--output-width", "600"], capture_output=True, text=True, timeout=HANG_GUARD)
+        self.assertEqual(drawn.returncode, 0, drawn.stderr)
+        # It was closed since, which a desktop would no longer show.
+        self.assertIn("was withdrawn or replaced since", drawn.stderr)
+        top_right, bottom_left = corner_pixels(image)
+        self.assertNotEqual(top_right, bottom_left)
+
+
 class SeedRestore(unittest.TestCase):
     def test_read_only_files_restore_bytes_modes_and_inodes(self):
         # Root bypasses read-only modes, so use an unprivileged child there.
@@ -3566,6 +4016,9 @@ class SeedRestore(unittest.TestCase):
                     prefix="native-seed-", dir="/var/tmp") as temporary:
                 root = Path(temporary)
                 seed, fixture = root / "seed", root / "fixture"
+                for parent in (seed, fixture):
+                    parent.mkdir()
+                    (parent / ".cagents-fixture-root").touch()
                 relatives = ("project/.git/objects/4b/object", "home/.claude/session.jsonl")
                 original = {}
                 for relative in relatives:
@@ -3578,6 +4031,12 @@ class SeedRestore(unittest.TestCase):
                     target = fixture / relative
                     os.utime(target, (1, 1))
                     original[relative] = target.stat().st_ino
+                # Both names of the transcript belong to the restored tree.
+                alias = "state/session.jsonl"
+                for parent in (seed, fixture):
+                    (parent / alias).parent.mkdir()
+                    (parent / alias).hardlink_to(parent / relatives[1])
+                original[alias] = original[relatives[1]]
                 provider = fixture / "home/.claude"
                 provider_identity = (provider.stat().st_dev, provider.stat().st_ino)
                 unrelated = root / "unrelated"
@@ -3587,6 +4046,7 @@ class SeedRestore(unittest.TestCase):
                     (parent / "external").symlink_to(unrelated)
                 helper = root / "restore.py"
                 shutil.copyfile(REPOSITORY / "scripts/native-evidence-seed.py", helper)
+                shutil.copyfile(REPOSITORY / "scripts/fixture_home.py", root / "fixture_home.py")
                 credentials = {}
                 if os.geteuid() == 0:
                     for directory, subdirs, files in os.walk(root):
@@ -3598,7 +4058,7 @@ class SeedRestore(unittest.TestCase):
                     env={"PATH": "/usr/bin:/bin", "HOME": str(root)},
                     capture_output=True, text=True, timeout=HANG_GUARD, **credentials)
                 self.assertEqual(result.returncode, 0, result.stderr)
-                for relative in relatives:
+                for relative in original:
                     path = fixture / relative
                     self.assertEqual(path.read_text(), "saved")
                     self.assertEqual(stat.S_IMODE(path.stat().st_mode), saved_mode)
@@ -3607,12 +4067,52 @@ class SeedRestore(unittest.TestCase):
                 self.assertEqual(unrelated.read_text(), "outside the fixture")
                 self.assertEqual(stat.S_IMODE(unrelated.stat().st_mode), 0o444)
 
+    def test_external_hard_links_refuse_restore_before_changes(self):
+        for mode in (0o444, 0o644):
+            with self.subTest(mode=oct(mode)), tempfile.TemporaryDirectory(
+                    prefix="native-seed-external-link-", dir="/var/tmp") as temporary:
+                root = Path(temporary)
+                seed, fixture = root / "seed", root / "fixture"
+                for parent in (seed, fixture):
+                    parent.mkdir()
+                    (parent / ".cagents-fixture-root").touch()
+                    (parent / "nested").mkdir()
+                    (parent / "ordinary").write_text("saved" if parent == seed else "changed")
+                # A root-first walk sees this chmod candidate before the linked files.
+                ordinary = fixture / "ordinary"
+                ordinary.chmod(0o444)
+                outside = seed / "outside-fixture"
+                outside.write_text("external bytes")
+                outside.chmod(mode)
+                (seed / "nested/shared").write_text("saved bytes")
+                (fixture / "nested/shared").hardlink_to(outside)
+                (fixture / "nested/alias").hardlink_to(outside)
+                before = {path: (path.stat(), path.read_text()) for path in (ordinary, outside)}
+
+                result = subprocess.run(
+                    ["/usr/bin/python3", "-I", str(REPOSITORY / "scripts/native-evidence-seed.py"),
+                     str(seed), str(fixture)],
+                    env={"PATH": "/usr/bin:/bin", "HOME": str(root)},
+                    capture_output=True, text=True, timeout=HANG_GUARD)
+
+                self.assertEqual(result.returncode, 1, result.stderr)
+                self.assertIn("hard links reach outside the fixture", result.stderr)
+                self.assertIn(str(fixture), result.stderr)
+                for path, (previous, contents) in before.items():
+                    current = path.stat()
+                    self.assertEqual(current.st_ctime_ns, previous.st_ctime_ns)
+                    self.assertEqual(current.st_mode, previous.st_mode)
+                    self.assertEqual(current.st_nlink, previous.st_nlink)
+                    self.assertEqual(path.read_text(), contents)
+
     def test_failed_restore_returns_the_original_file_permissions(self):
         with tempfile.TemporaryDirectory(prefix="native-seed-failure-", dir="/var/tmp") as temporary:
             root = Path(temporary)
             seed, fixture, binaries = root / "seed", root / "fixture", root / "bin"
             for directory in (seed, fixture, binaries):
                 directory.mkdir()
+            for parent in (seed, fixture):
+                (parent / ".cagents-fixture-root").touch()
             (seed / "file").write_text("saved")
             target = fixture / "file"
             target.write_text("changed")

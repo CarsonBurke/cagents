@@ -48,6 +48,11 @@ With CODEX_HOME/fixture-turn.json present, the thread takes its "name" and
 each prompt instead plays that file's "items", completed app-server items such
 as commandExecution and fileChange, then answers with its "answer" text, with
 no child or other rows, so a capture can show an ordinary Codex turn.
+An optional "threadId" UUID gives that conversation the same ID across captures.
+With CODEX_HOME/fixture-elicitation.json present, each prompt instead asks
+the client that file's MCP form, its "message" and "requestedSchema", as
+Codex relays an MCP server's elicitation, and the turn answers with the reply
+once the client gives it.
 With CODEX_HOME/fixture-unnamed-child present, the collaboration calls and the
 thread listing report the child without a nickname, as Codex can before it has
 named one; only the child's own thread read reports it as Quinn.
@@ -59,16 +64,38 @@ them, waits for both to report, then answers. The thread listing names each
 child, with its agent path, once its turn has started.
 With CODEX_HOME/fixture-running-child-past-window present, thread/list exposes
 33 active children, with the oldest on the second page. Their turns stay open.
+With CODEX_HOME/fixture-command-pid present, the socket server starts one
+sleeping command and writes its PID there for the native memory-stop fixture.
+With CODEX_HOME/fixture-many-settled-children present, the conversation opens
+as a new server reopens one whose only turn started 100 children, all long
+settled: its history names each, and thread/list reports them as notLoaded,
+newest first in pages of 32. Reading one finds it idle; Task 4's turn was cut
+off, so its history has it interrupted.
 """
+
+import sys
+from pathlib import Path
+
+sys.dont_write_bytecode = True
+for _fixture_parent in Path(__file__).resolve().parents:
+    if (_fixture_parent / "scripts/fixture_home.py").is_file():
+        sys.path.insert(0, str(_fixture_parent / "scripts"))
+        break
+from fixture_home import (
+    atomic_fixture_write,
+    open_fixture_write,
+    require_fixture_home,
+    require_fixture_write_target,
+    unlink_fixture_file,
+)
+
 import copy
 import fcntl
 import importlib.util
 import json
 import os
-from pathlib import Path
 import socket
-import sys
-import tempfile
+import subprocess
 import threading
 import time
 import uuid
@@ -193,6 +220,17 @@ def scripted_turn(codex_home):
     return turn
 
 
+def elicitation(codex_home):
+    """The MCP form CODEX_HOME/fixture-elicitation.json asks, if any."""
+    path = Path(codex_home) / "fixture-elicitation.json"
+    if not path.is_file():
+        return None
+    form = json.loads(path.read_text())
+    if not (isinstance(form.get("message"), str) and isinstance(form.get("requestedSchema"), dict)):
+        raise ValueError('fixture-elicitation.json needs a "message" and a "requestedSchema" object')
+    return {"message": form["message"], "requestedSchema": form["requestedSchema"]}
+
+
 def echoes(codex_home):
     """Whether this home's peer reports each prompt and steer as a userMessage
     item of its turn, as Codex does."""
@@ -201,7 +239,14 @@ def echoes(codex_home):
 
 def rollout(codex_home, thread):
     """The rollout Codex keeps for `thread` under this home, if any."""
-    return next(iter(sorted((Path(codex_home) / "sessions").glob(f"*/*/*/rollout-*-{thread}.jsonl"))), None)
+    sessions = Path(codex_home) / "sessions"
+    pattern = f"*/*/*/rollout-*-{thread}.jsonl"
+    path = next(iter(sorted(sessions.glob(pattern))), None)
+    if path is None:
+        path = next(iter(sorted(sessions.glob(pattern + ".zst"))), None)
+    if path is not None:
+        require_fixture_home("CODEX_HOME", path)
+    return path
 
 
 def write_rollout(codex_home, thread, cwd):
@@ -211,15 +256,37 @@ def write_rollout(codex_home, thread, cwd):
         return
     started = time.localtime()  # Codex dates its rollouts locally.
     directory = Path(codex_home) / "sessions" / time.strftime("%Y/%m/%d", started)
-    directory.mkdir(parents=True, exist_ok=True)
     stamp = time.strftime("%Y-%m-%dT%H:%M:%S", started)
     meta = {"timestamp": stamp, "type": "session_meta", "payload": {
         "id": thread, "timestamp": stamp, "cwd": cwd or str(Path(codex_home).parent),
         "originator": "codex_cli_rs", "cli_version": "0.162.0", "source": "cli",
         "model_provider": "openai"}}
     path = directory / f"rollout-{stamp.replace(':', '-')}-{thread}.jsonl"
-    path.write_text(json.dumps(meta, separators=(",", ":")) + "\n")
-    path.chmod(0o600)
+    with open_fixture_write("CODEX_HOME", path, "w", permissions=0o600) as rollout_file:
+        rollout_file.write(json.dumps(meta, separators=(",", ":")) + "\n")
+        os.fchmod(rollout_file.fileno(), 0o600)
+
+
+def fail_handoff_on_close(codex_home, thread):
+    """Append the final rollout entry and race the staged alternate copy."""
+    home = Path(codex_home)
+    marker = home / "fixture-fail-handoff-on-close"
+    if not marker.is_file():
+        return
+    path = rollout(home, thread)
+    if path is None:
+        return
+    alternate = require_fixture_home("alternate Codex home", home.parent / "alt-codex")
+    destination = alternate / path.relative_to(home)
+    destination = require_fixture_write_target("alternate Codex home", destination)
+    if not destination.parent.is_dir():
+        return
+    path = require_fixture_write_target("CODEX_HOME", path)
+    unlink_fixture_file("CODEX_HOME", marker)
+    with open_fixture_write("CODEX_HOME", path, "a") as history:
+        history.write('{"type":"fixture_shutdown"}\n')
+    with open_fixture_write("alternate Codex home", destination, "w") as history:
+        history.write('{"fixture_conflict":true}\n')
 
 
 def saved_state_path(codex_home, thread):
@@ -233,13 +300,8 @@ def save_state(codex_home, state):
     path = saved_state_path(codex_home, state["thread"])
     if path is None:
         return
-    pending = path.with_name(f".{path.name}.{os.getpid()}")
-    try:
-        pending.write_text(json.dumps(state, separators=(",", ":")))
-        pending.chmod(0o600)
-        pending.replace(path)
-    finally:
-        pending.unlink(missing_ok=True)
+    with atomic_fixture_write("CODEX_HOME", path) as pending:
+        json.dump(state, pending, separators=(",", ":"))
 
 
 def saved_state(codex_home, thread):
@@ -247,7 +309,7 @@ def saved_state(codex_home, thread):
     played it is gone, and so is whatever it was still running."""
     path = saved_state_path(codex_home, thread)
     try:
-        state = json.loads(path.read_text()) if path else None
+        state = json.loads(require_fixture_home("CODEX_HOME", path).read_text()) if path else None
     except (OSError, ValueError):
         return None
     if not isinstance(state, dict) or state.get("thread") != thread:
@@ -286,6 +348,8 @@ class Scenario:
         # Replayed once, by the thread's first turn.
         self.history = long_history()
         self.interrupting = set()
+        # The elicitation a turn waits on: its request ID and turn.
+        self.asking = None
         self._generation = 0
         self._generations = {}
         self._published = set()
@@ -631,6 +695,37 @@ class Scenario:
             "nextCursor": None if params.get("cursor") == "older" else "older",
         }
 
+    def _settled_children(self):
+        """100 children whose server is gone, oldest first."""
+        return [{"id": f"00000000-0000-4000-8000-{index:012d}", "parentThreadId": self.thread,
+                 "agentNickname": f"Reviewer {index}", "agentPath": f"/root/task_{index}",
+                 "status": {"type": "notLoaded"}} for index in range(1, 101)]
+
+    def _many_settled(self, method, params):
+        """The reply of a conversation with many settled children, where it differs."""
+        children = self._settled_children()
+        if method == "thread/list" and params.get("ancestorThreadId"):
+            start, limit = int(params.get("cursor") or 0), params.get("limit", 32)
+            end = start + limit
+            return {"data": children[::-1][start:end],
+                    "nextCursor": str(end) if end < len(children) else None}
+        child = next((child for child in children if child["id"] == params.get("threadId")), None)
+        if child is None or method not in ("thread/resume", "thread/read"):
+            return None
+        status = "interrupted" if child["agentPath"] == "/root/task_4" else "completed"
+        return {"thread": {**child, "status": {"type": "idle"}}, "model": self.model,
+                "initialTurnsPage": {"data": [
+                    {"id": f"{child['id']}-turn", "status": status, "itemsView": "full", "items": [
+                        {"id": "answer", "type": "agentMessage", "text": "Nothing to change."}]}],
+                    "nextCursor": None}}
+
+    def _spawning_turn(self):
+        """The finished turn that started the settled children."""
+        return {"id": "settled-children", "status": "completed", "itemsView": "full", "items": [
+            {"id": f"spawn-{child['id']}", "type": "subAgentActivity", "kind": "started",
+             "agentThreadId": child["id"], "agentPath": child["agentPath"]}
+            for child in self._settled_children()]}
+
     def request(self, frame, codex_home):
         with self._changed:
             return self._request(frame, codex_home)
@@ -641,6 +736,9 @@ class Scenario:
         params = frame.get("params", {})
         if identifier is None:
             return []
+        if method is None:
+            # The client's reply to a request of the fixture's own.
+            return self._replied(identifier, frame)
         after = []
         script = scripted_turn(codex_home)
         if script:
@@ -659,8 +757,15 @@ class Scenario:
             (child for child in self.large_children if child["id"] == params.get("threadId")),
             None,
         ) if large_listing else None
+        settled = (Path(codex_home) / "fixture-many-settled-children").is_file()
+        settled_reply = self._many_settled(method, params) if settled else None
         if method == "initialize":
-            result = {"userAgent": "cagents-offline-tool-rows", "codexHome": codex_home}
+            user_agent = "cagents-offline-tool-rows"
+            if (Path(codex_home) / "fixture-command-pid").is_file():
+                user_agent = "cagents/0.162.0 offline memory-stop fixture"
+            result = {"userAgent": user_agent, "codexHome": codex_home}
+        elif settled_reply is not None:
+            result = settled_reply
         elif large_child is not None and method in ("thread/resume", "thread/read"):
             result = {
                 "thread": large_child,
@@ -670,7 +775,14 @@ class Scenario:
         elif method == "thread/list" and large_listing and params.get("ancestorThreadId"):
             result = self._large_child_listing(params)
         elif method in ("thread/start", "thread/resume"):
+            if method == "thread/start" and script and "threadId" in script and not self.loaded:
+                self.thread = str(uuid.UUID(script["threadId"]))
             thread = params.get("threadId", self.thread)
+            refused_resume = Path(codex_home) / "fixture-refuse-thread-resume"
+            if method == "thread/resume" and refused_resume.is_file():
+                with open_fixture_write("CODEX_HOME", refused_resume, "a") as receipt:
+                    receipt.write(thread + "\n")
+                return [{"id": identifier, "error": {"code": -32602, "message": "Fixture refused resume"}}]
             if method == "thread/resume" and thread not in self._threads() \
                     and rollout(codex_home, thread) is not None:
                 # An account switch copied this thread's rollout into this
@@ -691,6 +803,8 @@ class Scenario:
                          "is not loaded; resume the parent first"}}]
             self.loaded.add(thread)
             latest = self._latest(thread)
+            if settled and latest is None and thread == self.thread:
+                latest = self._spawning_turn()
             if method == "thread/start":
                 catalog = self.models(codex_home)["data"]
                 default = next((model for model in catalog if model.get("isDefault")), catalog[0])
@@ -703,6 +817,10 @@ class Scenario:
                       "initialTurnsPage": {"data": [latest] if latest else [], "nextCursor": None}}
             if (Path(codex_home) / "fixture-unconfirmed-model").is_file():
                 del result["model"]
+            resume_audit = Path(codex_home) / "fixture-resume-audit"
+            if method == "thread/resume" and resume_audit.is_file():
+                with open_fixture_write("CODEX_HOME", resume_audit, "a") as audit:
+                    audit.write(thread + "\n")
             if method == "thread/start" and (Path(codex_home) / "fixture-rollouts").is_file():
                 write_rollout(codex_home, self.thread, params.get("cwd"))
         elif method == "thread/read":
@@ -741,6 +859,9 @@ class Scenario:
         elif method in ("skills/list", "thread/queue/list"):
             result = {"data": [], "nextCursor": None}
         elif method == "account/read":
+            # Keep limits available when the account lookup alone fails.
+            if (Path(codex_home) / "fixture-account-read-error").is_file():
+                return [{"id": identifier, "error": {"code": -32000, "message": "Fixture account lookup failed"}}]
             # CODEX_HOME/fixture-account-email gives an account home its own
             # login, so a second linked home is a different account.
             email = Path(codex_home) / "fixture-account-email"
@@ -776,24 +897,17 @@ class Scenario:
             turn = str(uuid.uuid4())
             audit = Path(codex_home) / "fixture-turn-audit.json"
             if audit.is_file():
-                with audit.with_suffix(".lock").open("a") as lock:
+                require_fixture_home("CODEX_HOME", audit)
+                with open_fixture_write("CODEX_HOME", audit.with_suffix(".lock"), "a") as lock:
                     fcntl.flock(lock, fcntl.LOCK_EX)
-                    records = json.loads(audit.read_text().strip() or "[]")
+                    records = json.loads(require_fixture_home("CODEX_HOME", audit).read_text().strip() or "[]")
                     if not isinstance(records, list):
                         raise ValueError("fixture-turn-audit.json must hold an array")
                     records = records[-15:] + [{"turnId": turn,
                                                **{field: params[field] for field in ("model", "effort")
                                                   if field in params}}]
-                    pending = None
-                    try:
-                        with tempfile.NamedTemporaryFile(mode="w", dir=audit.parent,
-                                                         prefix=".fixture-turn-audit-", delete=False) as output:
-                            pending = Path(output.name)
-                            output.write(json.dumps(records) + "\n")
-                        pending.replace(audit)
-                    finally:
-                        if pending is not None:
-                            pending.unlink(missing_ok=True)
+                    with atomic_fixture_write("CODEX_HOME", audit) as output:
+                        output.write(json.dumps(records) + "\n")
             if params.get("model"):
                 self.model = params["model"]
             if "effort" in params:
@@ -808,6 +922,14 @@ class Scenario:
                 return [{"id": identifier, "result": result},
                         *self.v2_notifications(turn, pause=pause,
                                                user=params.get("input", []) if echoes(codex_home) else None)]
+            form = elicitation(codex_home)
+            if form is not None:
+                self.asking = (f"{turn}-elicitation", turn)
+                return [{"id": identifier, "result": result},
+                        {"method": "turn/started", "params": {"threadId": self.thread, "turn": result["turn"]}},
+                        {"id": self.asking[0], "method": "mcpServer/elicitation/request",
+                         "params": {"threadId": self.thread, "turnId": turn, "serverName": "fixture",
+                                    "mode": "form", **form}}]
             web_rows = (Path(codex_home) / "fixture-web-rows").is_file()
             diagnostics = (Path(codex_home) / "fixture-row-diagnostics").is_file()
             starts_child = not (web_rows or diagnostics or script) and (not self.child_latest or self.child_latest["status"] != "inProgress")
@@ -865,12 +987,30 @@ class Scenario:
                         item["status"] = "interrupted"
                 after = [{"method": "turn/completed", "params": {"threadId": thread, "turn": interrupted}},
                          {"method": "thread/status/changed", "params": {"threadId": thread, "status": {"type": "idle"}}}]
+            if self.asking is not None and self.asking[1] == latest["id"]:
+                # Codex withdraws the form a stopped turn was waiting on.
+                after.insert(0, {"method": "serverRequest/resolved",
+                                 "params": {"threadId": thread, "requestId": self.asking[0]}})
+                self.asking = None
             result = {}
         elif method == "thread/unsubscribe":
             result = {}
         else:
             return [{"id": identifier, "error": {"code": -32601, "message": "Unsupported offline fixture method"}}]
         return [{"id": identifier, "result": result}, *after]
+
+    def _replied(self, identifier, frame):
+        """Finish the turn that asked, saying what the client replied."""
+        if self.asking is None or identifier != self.asking[0]:
+            return []
+        _, turn = self.asking
+        self.asking = None
+        reply = frame.get("result", frame.get("error"))
+        answer = {"id": "answer", "type": "agentMessage", "phase": None,
+                  "text": f"The form came back with {json.dumps(reply, sort_keys=True)}."}
+        return [{"method": "item/completed", "params": {"threadId": self.thread, "turnId": turn, "item": answer}},
+                {"method": "turn/completed", "params": {"threadId": self.thread, "turn": {
+                    "id": turn, "status": "completed", "items": [answer]}}}]
 
     def config(self, codex_home):
         """The home's config.toml, as Codex reads it."""
@@ -917,6 +1057,7 @@ def serve(connection, codex_home, scenario, request_lock, notifications=None):
             try:
                 request = transport.receive(connection, lambda payload: send_response(payload, opcode=10))
             except EOFError:
+                fail_handoff_on_close(codex_home, scenario.thread)
                 if scenario.never_confirm_close:
                     # A Close frame leaves the transport connected. Withhold its
                     # handshake until the peer disconnects; EOF returns immediately.
@@ -955,11 +1096,12 @@ def serve(connection, codex_home, scenario, request_lock, notifications=None):
 
 
 def main():
+    home = require_fixture_home("CODEX_HOME")
     if "--version" in sys.argv:
         print("codex-cli 0.162.0 (offline tool-rows fixture)")
         return
     root = Path(os.environ["CAGENTS_TOOL_ROWS_FIXTURE_ROOT"]).resolve(strict=True)
-    home = Path(os.environ["CODEX_HOME"]).resolve(strict=True)
+    home = home.resolve(strict=True)
     runtime = Path(os.environ["XDG_RUNTIME_DIR"]).resolve(strict=True)
     for private in (root, runtime):
         if private.stat().st_uid != os.getuid() or private.stat().st_mode & 0o077:
@@ -987,12 +1129,17 @@ def main():
     listener = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
     listener.bind(str(path))
     listener.listen()
+    command_pid = home / "fixture-command-pid"
+    if command_pid.is_file():
+        with atomic_fixture_write("CODEX_HOME", command_pid) as output:
+            command = subprocess.Popen(["/bin/sleep", "300"])
+            output.write(f"{command.pid}\n")
     scenario, request_lock = Scenario(), threading.Lock()
     while True:
         connection, _ = listener.accept()
         def worker(connection=connection):
             try:
-                serve(connection, os.environ["CODEX_HOME"], scenario, request_lock)
+                serve(connection, str(home), scenario, request_lock)
             except (EOFError, ConnectionError):
                 pass
             finally:

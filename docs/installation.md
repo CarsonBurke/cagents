@@ -3,8 +3,11 @@
 - [Requirements](#requirements)
 - [Install with the verified installer](#install-with-the-verified-installer)
 - [Convenience install](#convenience-install)
+- [Linux AppImage](#linux-appimage)
 - [Debian packages](#debian-packages)
 - [Portable archive](#portable-archive)
+- [Install standalone Ceditor on Linux](#install-standalone-ceditor-on-linux)
+- [Install on Apple Silicon macOS](#install-on-apple-silicon-macos)
 - [What the installer does](#what-the-installer-does)
 - [Updating](#updating)
 - [Uninstall or purge](#uninstall-or-purge)
@@ -21,9 +24,11 @@ refuse there even when you type them yourself.
 
 ## Requirements
 
-The supported release target is **Linux x86_64 with glibc**, built on Ubuntu
-22.04, running in a **Wayland** session. X11, musl, ARM, and other operating
-systems or package formats are not supported yet. A normal graphical login
+The main release target is **Linux x86_64 with glibc**, built on Ubuntu
+22.04, running in a **Wayland** session. Release 0.2.4 introduced a preview
+for **Apple Silicon Macs** running macOS 11 or newer. See
+[Install on Apple Silicon macOS](#install-on-apple-silicon-macos). X11, musl,
+ARM Linux, Intel Macs, Windows, and other package formats are not supported yet. A normal graphical login
 provides an absolute `XDG_RUNTIME_DIR`, which cagents uses for the private
 daemon socket. The archive installer rejects glibc versions older than 2.35
 and unknown version results before installing or updating. Existing installations
@@ -65,8 +70,7 @@ capability; refreshing or signing in again does not add it.
 
 This flow resolves the latest release once, pins that exact tag for every
 download, verifies both the installer and archive against the release checksum
-manifest, and hands the verified archive back to the installer. It is also the
-command shown on the website:
+manifest, and hands the verified archive back to the installer:
 
 ```sh
 (
@@ -151,6 +155,37 @@ that tag's installer and name the version:
 )
 ```
 
+## Linux AppImage
+
+Download [cagents-x86_64.AppImage](https://github.com/CarsonBurke/cagents/releases/latest/download/cagents-x86_64.AppImage).
+In your file manager, allow it to run as a program, then open it. The first
+launch installs cagents for your account and opens the installed app. It uses
+the same files and launchers as the script installer, so the download can be
+deleted after installation. Later updates are available inside cagents.
+
+Opening an older or equal AppImage opens your installed app. A newer AppImage
+opens the installed app and stages the files if it supports staged update review.
+For an installation without that support, follow the
+[cold installation steps](#cold-installation-for-older-linux-installs).
+
+The AppImage uses the static type-2 runtime with FUSE 3. If FUSE is unavailable,
+mark the file executable and run it with `--appimage-extract-and-run`. That
+opens the same installer after extracting the files to a temporary directory.
+
+### Cold installation for older Linux installs
+
+Save your work, finish or close every hosted session, and quit all cagents
+windows. Use the installed build's CLI to stop the daemon and check its status.
+
+```sh
+cagents daemon stop --require-empty
+cagents daemon status
+```
+
+Once the status reports that the daemon is stopped, use the
+[verified installer](#install-with-the-verified-installer) for the release you
+downloaded. Run the installer without `--restart-daemon`, then reopen cagents.
+
 ## Debian packages
 
 Download the package and checksum manifest, verify the package, then let APT
@@ -194,9 +229,9 @@ How Debian upgrades treat a running daemon is described in
 
 ## Portable archive
 
-The archive is self-contained as a directory layout, not as a static
-executable. Keep its `bin` directory intact: `cagents`, `cagents-ui`,
-`cagentsd`, and the dictation helper `cagents-dictate` must stay together.
+The archive uses a self-contained directory layout. Keep its `bin` directory
+intact so `cagents`, `cagents-ui`, `cagentsd`, `ceditor`, and the dictation helper
+`cagents-dictate` can find companions from the same release.
 `share/doc/cagents/THIRD-PARTY-NOTICES` lists the open-source libraries the
 helper includes and their licenses.
 
@@ -210,15 +245,178 @@ tar -xzf "cagents-${VERSION}-x86_64-unknown-linux-gnu.tar.gz"
 "./cagents-${VERSION}/bin/cagents" ui
 ```
 
+## Install standalone Ceditor on Linux
+
+Starting with 0.2.6, the verified installer, the AppImage and the portable
+archive include the `ceditor` command. To use the editor without cagents,
+download its own archive. It has the same requirements as cagents: x86_64 Linux with Wayland.
+
+```sh
+VERSION='0.2.6'
+base="https://github.com/CarsonBurke/cagents/releases/download/v${VERSION}"
+curl -fsSL --proto '=https' --fail-early --remote-name-all \
+  "$base/ceditor-${VERSION}-x86_64-unknown-linux-gnu.tar.gz" "$base/SHA256SUMS-ceditor"
+sha256sum --check --strict SHA256SUMS-ceditor
+tar -xzf "ceditor-${VERSION}-x86_64-unknown-linux-gnu.tar.gz"
+"./ceditor-${VERSION}/bin/ceditor"
+```
+
+Keep the `bin` and `lib` directories of `ceditor-VERSION` together.
+
+## Install on Apple Silicon macOS
+
+The macOS build is a preview. It runs the same workspace, agents, terminals
+and command line as on Linux, with these gaps:
+
+- there is no integrated browser, so links open in your default browser;
+- the standalone `ceditor` is Linux-only;
+- 0.2.4 cannot update itself while agents and terminals keep running. To
+  update, you finish or close every session first (see below).
+
+It needs an Apple Silicon Mac with macOS 11 or newer and Git 2.36 or newer.
+Check with `git --version`; if Git is missing or older, install a current one,
+for example with the Xcode Command Line Tools (`xcode-select --install`) or
+Homebrew.
+
+**Install from a disk image.** On the [Releases](https://github.com/CarsonBurke/cagents/releases)
+page, choose a release with a `Cagents-arm64.dmg` asset. Download and open it.
+
+1. Drag Cagents to Applications. In Finder, open the copy in Applications.
+2. If macOS blocks the ad hoc signed app, dismiss the alert. Open **System
+   Settings → Privacy & Security**, scroll down to **Security**, and click
+   **Open Anyway** for Cagents. On macOS 11 and 12, go to **System Preferences
+   → Security & Privacy → General**.
+3. When the warning reappears, click **Open**. The first launch installs the
+   command-line tool and the daemon login item, then starts the daemon.
+
+After that, double-click Cagents to open it. [Apple’s first-open instructions](https://support.apple.com/en-us/102445)
+
+A disk image never replaces an existing installation by itself. If you open a
+newer disk image's app, it asks before any window opens. With 0.2.6 or later
+installed, **Update** opens Terminal and runs the installed release's
+`cagents daemon upgrade --version`, which downloads the release, shows which
+terminals and agents the update stops or restarts, and asks you to confirm.
+0.2.4 cannot update itself, so Terminal runs the disk image's installer
+instead: close every terminal and agent session and quit cagents first, then
+Terminal stops the daemon (which refuses while sessions remain) and installs
+the new release. Either way, Cagents then opens on the new release. If you
+open the installed release instead, 0.2.6 and later still offer the update in
+the app. An older disk image says the newer installed release opens, and opens
+it. A prerelease or local build only says it cannot replace the installed
+release. A launch outside the graphical session, such as over SSH, doesn't
+wait for an answer: it logs the message and opens the installed release.
+
+**Install from Terminal.** Use this method for releases without a disk image,
+or to verify the installer and archive before running them. The command below
+uses v0.2.4. To use another release, change `tag` to a version with an Apple
+Silicon archive, `install-macos.sh` and `SHA256SUMS-macos`.
+
+```sh
+(
+  set -eu
+  releases='https://github.com/CarsonBurke/cagents/releases'
+  tag='v0.2.4'
+  version="${tag#v}"
+  download_dir="$(mktemp -d)"
+  trap 'rm -rf "$download_dir"' 0
+  trap 'exit 1' HUP INT TERM
+  archive="cagents-${version}-aarch64-apple-darwin.tar.gz"
+
+  (
+    cd "$download_dir"
+    curl -fsSL --proto '=https' --fail-early --remote-name-all \
+      "$releases/download/$tag/install-macos.sh" "$releases/download/$tag/SHA256SUMS-macos" \
+      "$releases/download/$tag/$archive"
+    awk -v archive="$archive" \
+      '$2 == "install-macos.sh" { print; installer++ } $2 == archive { print; payload++ }
+       END { exit(installer != 1 || payload != 1) }' \
+      SHA256SUMS-macos > selected-checksums
+    shasum -a 256 -c selected-checksums
+  )
+
+  CAGENTS_ARCHIVE="$download_dir/$archive" \
+  CAGENTS_CHECKSUMS="$download_dir/SHA256SUMS-macos" \
+    sh "$download_dir/install-macos.sh" --version "$version"
+)
+```
+
+To inspect the installer first, add `less "$download_dir/install-macos.sh"`
+just before the `CAGENTS_ARCHIVE` line. As on Linux, SHA-256 confirms that the
+files match the release manifest; it does not protect against a compromised
+repository or release.
+
+It installs as your user, without `sudo`:
+
+- the app as `Cagents.app` in the Applications folder of your home folder
+  (`~/Applications`, not the system `/Applications`). It links to the stable
+  bundle under `~/Library/Application Support/cagents-install`. Spotlight and
+  Launchpad may not list a link, so open it with
+  `open ~/Applications/Cagents.app` or keep it in the Dock;
+- the `cagents` command as `~/.local/bin/cagents`. A new Mac doesn't have
+  `~/.local/bin` on its `PATH`; add it for zsh, then open a new Terminal
+  window:
+
+  ```sh
+  echo 'export PATH="$HOME/.local/bin:$PATH"' >> ~/.zprofile
+  ```
+
+- a login item that starts the cagents daemon when you log in. The installer
+  also starts it now unless you pass `--no-start`.
+
+**Updating or reinstalling.** When a newer release is out, cagents says so
+and shows its installer command; copy it and run it in Terminal. The installer
+won't replace a running installation. First save your work, finish or close
+every agent and terminal, and quit every cagents window. Then stop the daemon
+and check that it stopped:
+
+```sh
+cagents --no-start daemon stop --require-empty
+cagents --no-start daemon status
+```
+
+`--require-empty` refuses while sessions remain, so nothing is ended by
+accident. To end the remaining sessions on purpose, use
+`cagents daemon stop --confirm` instead.
+
+**Removing.** The install command deletes its downloads, so fetch the
+installer again to remove cagents. `--uninstall` removes the app, its links and
+the login item and keeps your settings, sessions and transcripts; `--purge`
+removes those too. Stop the daemon first, as for an update.
+If you dragged Cagents from a disk image, move that copy to the Trash as well.
+Set `tag` to the macOS release you installed.
+
+```sh
+(
+  set -eu
+  tag='v0.2.4'
+  download_dir="$(mktemp -d)"
+  trap 'rm -rf "$download_dir"' 0
+  trap 'exit 1' HUP INT TERM
+  cd "$download_dir"
+  release="https://github.com/CarsonBurke/cagents/releases/download/$tag"
+  curl -fsSL --proto '=https' --fail-early --remote-name-all \
+    "$release/install-macos.sh" "$release/SHA256SUMS-macos"
+  awk '$2 == "install-macos.sh" { print; found++ } END { exit(found != 1) }' \
+    SHA256SUMS-macos > installer-checksum
+  shasum -a 256 -c installer-checksum
+  sh ./install-macos.sh --uninstall
+)
+```
+
+Replace `--uninstall` with `--help` to list the options. The sections below describe the
+Linux installer.
+
 ## What the installer does
+
+This section and the next two cover Linux. On a Mac, see
+[Install on Apple Silicon macOS](#install-on-apple-silicon-macos).
 
 `install.sh` never uses `sudo` and refuses to run as root. It installs an
 immutable version below `${XDG_DATA_HOME:-$HOME/.local/share}/cagents-install/`
 (or `--prefix PATH`), switches the `current` symlink atomically, creates desktop
-metadata links under `${XDG_DATA_HOME:-$HOME/.local/share}`, and exposes only
-`$HOME/.local/bin/cagents` on `PATH`. The application menu entry uses the
-installed binary and icon by absolute path, so launching from the desktop does
-not depend on `PATH`; using `cagents` from a terminal does.
+metadata under `${XDG_DATA_HOME:-$HOME/.local/share}`, and exposes `cagents` and
+`ceditor` in `$HOME/.local/bin`. New application menu entries use absolute paths
+so they work on desktops that omit this directory from `PATH`.
 
 Those links point into `current`, so an update reaches them. If a desktop
 tool has replaced one with a plain copy, and the copy is byte-for-byte the
@@ -235,7 +433,29 @@ chats and agents then too (see [Starting at boot](daemon.md#starting-at-boot)).
 See [Daemon and upgrades](daemon.md) for how the daemon, sessions, and upgrades
 interact.
 
+The first full release with Ceditor migrates the default-prefix launcher created
+by older versions of `scripts/install-ceditor`. It preserves the editor's
+settings, saved state, and private builds. The launcher follows `current` and
+can still open the previous source build if you return to a release that
+predates the bundled editor. Close and reopen an existing Ceditor window to
+use an updated build. During a protocol-changing staged update, Ceditor opens
+the build that matches the running daemon when available. If the previous
+release has no bundled editor, you can edit files and finish the staged update
+to connect review alerts.
+
+To keep a source build, run `scripts/install-ceditor` from your checkout at the
+default prefix. Later signed Cagents updates honor that choice for both the
+command and the menu entry. To switch back, remove
+`$HOME/.local/lib/ceditor/current/.prefer-source` and rerun the signed Cagents
+installer.
+
 ## Updating
+
+A manual downgrade to v0.2.4 is unsupported after an archive on v0.2.6 starts
+signing out a managed account. Pending and completed sign-outs require an
+account registry format that v0.2.4 refuses for managed launches and account
+edits. Automatic update rollback can restore the prior installation before the
+replacement admits sign-outs.
 
 ### In-app updates
 
@@ -293,8 +513,8 @@ without replacing the running daemon; saved windows reopen with that daemon's
 matching UI. Finish the staged update with `cagents daemon upgrade`, or with
 the application's update control (see [In-app updates](#in-app-updates)). The
 command displays the same impact, asks for approval, and waits for completion.
-`--yes` skips the prompt; `--interrupt` additionally permits active native
-turns to stop. The review groups panes by what happens after the update. Panes
+`--yes` skips the prompt; active native turns are interrupted and resumed
+after the update unless you pass `--wait-for-idle`. The review groups panes by what happens after the update. Panes
 that cannot reconnect reopen stopped; each lists how to reopen its conversation
 or restart its terminal. The update keeps the saved panes and their files.
 If the running service still reports an item that needs attention, resolve it

@@ -4,135 +4,18 @@ use super::*;
 mod canvas;
 pub(super) mod clipboard;
 pub(super) mod figure;
-pub(super) mod preview;
+pub(super) use cagents_ui_transcript::chat_ui::image_preview as preview;
 pub(super) mod tiles;
+#[cfg(test)]
+pub(in crate::app) use cagents_ui_transcript::chat_ui::image_decode::bytes_handle;
+pub(in crate::app) use cagents_ui_transcript::chat_ui::image_decode::{
+    Budget, DECODE_BUDGET, DecodeAdmission, Loaded, Pressure, bounded_handle, budget,
+    decode_handle, read_file, thumbnail,
+};
 pub(in crate::app) use clipboard::{ImageCommand, ImageRef};
 
-// Keep the pixel lease in the decoded buffer itself: cached turns, galleries,
-// detached widget trees and renderer host buffers all clone it. Counting cache
-// entries alone would release their budget while those clones still exist.
-const MAX_PIXELS: u64 = 16 * 1024 * 1024;
-const ENCODED_BUDGET: usize = 64 * 1024 * 1024;
-// Retained RGBA buffers share this budget, including renderer host clones. GPU
-// atlas allocations follow iced's separate lifecycle. Decoder-internal scratch
-// obeys its best-effort limit; this does not cap total process/renderer memory.
-const PIXEL_BUDGET: usize = 128 * 1024 * 1024;
-const DECODE_BUDGET: usize = 512 * 1024 * 1024;
-const MAX_DECODE_BYTES: u64 = MAX_PIXELS * 16;
 // Tiles are decoded small, so a turn's gallery stays loaded as a whole.
 pub(super) const RECENT_IMAGES: usize = 16;
-
-pub(super) struct Budget {
-    encoded: Arc<tokio::sync::Semaphore>,
-    pixels: Arc<tokio::sync::Semaphore>,
-    decode: Arc<tokio::sync::Semaphore>,
-}
-impl Budget {
-    pub(super) fn new(encoded: usize, pixels: usize) -> Self {
-        Self {
-            encoded: Arc::new(tokio::sync::Semaphore::new(encoded)),
-            pixels: Arc::new(tokio::sync::Semaphore::new(pixels)),
-            decode: Arc::new(tokio::sync::Semaphore::new(DECODE_BUDGET)),
-        }
-    }
-    #[cfg(test)]
-    pub(super) fn block_decoder(&self) -> tokio::sync::OwnedSemaphorePermit {
-        self.decode
-            .clone()
-            .try_acquire_many_owned(DECODE_BUDGET as u32)
-            .unwrap()
-    }
-}
-fn budget() -> &'static Budget {
-    static BUDGET: std::sync::OnceLock<Budget> = std::sync::OnceLock::new();
-    BUDGET.get_or_init(|| Budget::new(ENCODED_BUDGET, PIXEL_BUDGET))
-}
-struct Pixels {
-    bytes: Box<[u8]>,
-    _pixels: tokio::sync::OwnedSemaphorePermit,
-}
-/// The exact resource that prevented admission. Waiting does not occupy an
-/// image worker, and only real permit release (including last widget/gallery
-/// owners) can satisfy it. Semaphore admission remains the memory authority.
-#[derive(Clone)]
-pub struct Pressure {
-    resource: Arc<tokio::sync::Semaphore>,
-    permits: u32,
-    retained: bool,
-}
-impl Pressure {
-    /// How much more of the budget the deferred read needs than is free now.
-    fn missing(&self) -> usize {
-        (self.permits as usize).saturating_sub(self.resource.available_permits())
-    }
-    pub(super) async fn available(&self) {
-        let permit = self.resource.clone().acquire_many_owned(self.permits).await;
-        drop(permit);
-    }
-}
-impl PartialEq for Pressure {
-    fn eq(&self, other: &Self) -> bool {
-        Arc::ptr_eq(&self.resource, &other.resource)
-            && self.permits == other.permits
-            && self.retained == other.retained
-    }
-}
-impl Eq for Pressure {}
-impl std::hash::Hash for Pressure {
-    fn hash<H: std::hash::Hasher>(&self, state: &mut H) {
-        Arc::as_ptr(&self.resource).hash(state);
-        self.permits.hash(state);
-        self.retained.hash(state);
-    }
-}
-#[cfg(test)]
-impl Pressure {
-    /// A read deferred for `permits` bytes of pixels, none of them free.
-    pub(in crate::app) fn on_pixels(permits: u32) -> Self {
-        Self {
-            resource: Arc::new(tokio::sync::Semaphore::new(0)),
-            permits,
-            retained: true,
-        }
-    }
-}
-fn reserve(
-    resource: &Arc<tokio::sync::Semaphore>,
-    permits: u32,
-    retained: bool,
-) -> Result<tokio::sync::OwnedSemaphorePermit, Loaded> {
-    resource
-        .clone()
-        .try_acquire_many_owned(permits)
-        .map_err(|_| {
-            Loaded::Deferred(Pressure {
-                resource: resource.clone(),
-                permits,
-                retained,
-            })
-        })
-}
-impl AsRef<[u8]> for Pixels {
-    fn as_ref(&self) -> &[u8] {
-        &self.bytes
-    }
-}
-#[derive(Clone)]
-pub enum Loaded {
-    Ready(iced::widget::image::Handle),
-    Unavailable,
-    Failed(String),
-    Deferred(Pressure),
-}
-pub(super) fn bounded_handle(bytes: Vec<u8>, budget: &Budget) -> Loaded {
-    bounded_handle_size(bytes, budget, None)
-}
-fn bounded_handle_size(bytes: Vec<u8>, budget: &Budget, edge: Option<u32>) -> Loaded {
-    bounded_handle_within(bytes, budget, edge.map(|edge| (edge, edge)))
-}
-fn bounded_handle_within(bytes: Vec<u8>, budget: &Budget, bound: Option<(u32, u32)>) -> Loaded {
-    decode_handle(&bytes, budget, bound, chat::MAX_INLINE_IMAGE_BYTES)
-}
 
 /// How large a transcript image is decoded: as large as the place it is drawn
 /// needs on a display of up to twice the logical resolution, so a preview
@@ -166,126 +49,6 @@ impl Fit {
     }
 }
 
-fn decode_handle(
-    bytes: &[u8],
-    budget: &Budget,
-    bound: Option<(u32, u32)>,
-    max_bytes: usize,
-) -> Loaded {
-    if bytes.len() > max_bytes {
-        return Loaded::Unavailable;
-    }
-    let Some((width, height)) = image::ImageReader::new(std::io::Cursor::new(&bytes))
-        .with_guessed_format()
-        .ok()
-        .and_then(|reader| reader.into_dimensions().ok())
-    else {
-        return Loaded::Unavailable;
-    };
-    let pixels = u64::from(width) * u64::from(height);
-    if width == 0 || height == 0 || pixels > MAX_PIXELS {
-        return Loaded::Unavailable;
-    }
-    let encoded = match reserve(&budget.encoded, bytes.len() as u32, false) {
-        Ok(permit) => permit,
-        Err(deferred) => return deferred,
-    };
-    // Reserve before decode so temporary budget pressure can retry without
-    // repeatedly spending the two workers on full-size pixel conversion. The
-    // thumbnail never upscales and fits inside the bound's area, even after
-    // orientation.
-    let retained_pixels = bound.map_or(pixels, |(bound_width, bound_height)| {
-        pixels.min(u64::from(bound_width) * u64::from(bound_height))
-    });
-    let mut pixels = match reserve(&budget.pixels, (retained_pixels * 4) as u32, true) {
-        Ok(permit) => permit,
-        Err(deferred) => return deferred,
-    };
-    use image::ImageDecoder;
-    let mut reader =
-        match image::ImageReader::new(std::io::Cursor::new(&bytes)).with_guessed_format() {
-            Ok(reader) => reader,
-            Err(_) => return Loaded::Unavailable,
-        };
-    let mut limits = image::Limits::default();
-    limits.max_image_width = Some(width);
-    limits.max_image_height = Some(height);
-    limits.max_alloc = Some(MAX_DECODE_BYTES);
-    reader.limits(limits);
-    let Ok(mut decoder) = reader.into_decoder() else {
-        return Loaded::Unavailable;
-    };
-    let decoded_bytes = decoder.total_bytes();
-    if decoder.dimensions() != (width, height) || decoded_bytes > MAX_DECODE_BYTES {
-        return Loaded::Unavailable;
-    }
-    // Account for the decoder's output and simultaneous RGBA conversion/rotation
-    // buffers. This bounds known pixel buffers across both workers, rather than
-    // assuming a four-byte pixel for 16-bit or floating-point source formats.
-    let rgba_bytes = u64::from(width) * u64::from(height) * 4;
-    let Some(decode_bytes) = decoded_bytes
-        .checked_add(rgba_bytes * 2)
-        .and_then(|total| u32::try_from(total).ok())
-    else {
-        return Loaded::Unavailable;
-    };
-    let _decode = match reserve(&budget.decode, decode_bytes, false) {
-        Ok(permit) => permit,
-        Err(deferred) => return deferred,
-    };
-    let orientation = decoder
-        .orientation()
-        .unwrap_or(image::metadata::Orientation::NoTransforms);
-    let Ok(decoded) = image::DynamicImage::from_decoder(decoder) else {
-        return Loaded::Unavailable;
-    };
-    // Convert before rotating so orientation scratch always uses RGBA8, even
-    // for high-depth input. Both operations remain in the bounded worker.
-    let mut decoded = image::DynamicImage::ImageRgba8(decoded.into_rgba8());
-    decoded.apply_orientation(orientation);
-    let rgba = if let Some((bound_width, bound_height)) = bound
-        && (decoded.width() > bound_width || decoded.height() > bound_height)
-    {
-        decoded.thumbnail(bound_width, bound_height).into_rgba8()
-    } else {
-        decoded.into_rgba8()
-    };
-    let (width, height) = rgba.dimensions();
-    let Some(excess) = pixels.num_permits().checked_sub(rgba.len()) else {
-        return Loaded::Unavailable;
-    };
-    // Renderer clones retain exactly the actual thumbnail allocation, rather
-    // than its conservative square admission reservation.
-    drop(pixels.split(excess));
-    let _ = bytes;
-    drop(encoded);
-    let bytes = iced::advanced::graphics::core::Bytes::from_owner(Pixels {
-        bytes: rgba.into_raw().into_boxed_slice(),
-        _pixels: pixels,
-    });
-    Loaded::Ready(iced::widget::image::Handle::from_rgba(width, height, bytes))
-}
-fn read_file(path: impl AsRef<Path>) -> Option<Vec<u8>> {
-    use std::io::Read;
-    use std::os::unix::fs::OpenOptionsExt;
-    // A provider can supply arbitrary paths, including FIFOs. Nonblocking open
-    // followed by descriptor metadata rejects special files without waiting.
-    let file = std::fs::OpenOptions::new()
-        .read(true)
-        .custom_flags(libc::O_NONBLOCK)
-        .open(path)
-        .ok()?;
-    let metadata = file.metadata().ok()?;
-    if !metadata.is_file() || metadata.len() > chat::MAX_INLINE_IMAGE_BYTES as u64 {
-        return None;
-    }
-    let mut bytes = Vec::new();
-    file.take(chat::MAX_INLINE_IMAGE_BYTES as u64 + 1)
-        .read_to_end(&mut bytes)
-        .ok()?;
-    (bytes.len() <= chat::MAX_INLINE_IMAGE_BYTES).then_some(bytes)
-}
-
 pub(super) async fn open_external(url: Url) -> Result<(), String> {
     open_external_with(url, crate::file_manager::open_system_url).await
 }
@@ -300,15 +63,12 @@ where
             .to_file_path()
             .map_err(|_| "The image link does not name a local file".to_owned())?;
         tokio::task::spawn_blocking(move || {
-            use std::os::unix::fs::OpenOptionsExt;
             let checked = || -> std::io::Result<()> {
-                let file = std::fs::OpenOptions::new().read(true)
-                    .custom_flags(libc::O_NONBLOCK | libc::O_CLOEXEC).open(&path)?;
-                let metadata = file.metadata()?;
-                if !metadata.is_file() {
+                let file = crate::file_read::Reader::open_nonblocking(&path)?;
+                if !file.info.regular {
                     return Err(std::io::Error::other("the image is not a regular file"));
                 }
-                if metadata.len() > chat::MAX_INLINE_IMAGE_BYTES as u64 {
+                if file.info.bytes > chat::MAX_INLINE_IMAGE_BYTES as u64 {
                     return Err(std::io::Error::other("the image exceeds the preview file limit"));
                 }
                 Ok(())
@@ -333,8 +93,8 @@ impl Origin {
         }
     }
 }
-fn load(item: &chat::Item, origin: &Origin, fit: Fit) -> Loaded {
-    load_fit_with_request(item, origin, fit, crate::device_service::request)
+fn load(item: &chat::Item, origin: &Origin, fit: Fit, admission: DecodeAdmission) -> Loaded {
+    load_fit_with_request(item, origin, fit, admission, crate::device_service::request)
 }
 #[cfg(test)]
 fn load_with_request(
@@ -344,12 +104,15 @@ fn load_with_request(
         crate::device_service::Operation,
     ) -> Result<crate::device_service::Reply, String>,
 ) -> Loaded {
-    load_fit_with_request(item, origin, Fit::Full, request)
+    // These fixtures assert the result after decoding, as the viewer does.
+    // Other tests in this process can temporarily hold the shared decoder.
+    load_fit_with_request(item, origin, Fit::Full, DecodeAdmission::Wait, request)
 }
 fn load_fit_with_request(
     item: &chat::Item,
     origin: &Origin,
     fit: Fit,
+    admission: DecodeAdmission,
     request: impl FnOnce(
         crate::device_service::Operation,
     ) -> Result<crate::device_service::Reply, String>,
@@ -361,7 +124,13 @@ fn load_fit_with_request(
         return Loaded::Unavailable;
     };
     if let Some(reference) = reference {
-        return managed_with_request(reference, origin.device.is_some(), fit.bound(), request);
+        return managed_with_request(
+            reference,
+            origin.device.is_some(),
+            fit.bound(),
+            admission,
+            request,
+        );
     }
     if path.starts_with("data:image/") {
         let bytes = (path.len() <= chat::MAX_INLINE_IMAGE_URL_BYTES)
@@ -373,21 +142,34 @@ fn load_fit_with_request(
                     .ok()
             });
         return bytes.map_or(Loaded::Unavailable, |bytes| {
-            bounded_handle_within(bytes, budget(), fit.bound())
+            decode_handle(
+                &bytes,
+                budget(),
+                fit.bound(),
+                chat::MAX_INLINE_IMAGE_BYTES,
+                admission,
+            )
         });
     }
-    load_file_with_request(Path::new(path), origin, fit, request)
+    load_file_with_request(Path::new(path), origin, fit, admission, request)
 }
 fn load_file_with_request(
     path: &Path,
     origin: &Origin,
     fit: Fit,
+    admission: DecodeAdmission,
     request: impl FnOnce(
         crate::device_service::Operation,
     ) -> Result<crate::device_service::Reply, String>,
 ) -> Loaded {
     match file_bytes_with_request(path, origin, request) {
-        Ok(bytes) => match bounded_handle_within(bytes, budget(), fit.bound()) {
+        Ok(bytes) => match decode_handle(
+            &bytes,
+            budget(),
+            fit.bound(),
+            chat::MAX_INLINE_IMAGE_BYTES,
+            admission,
+        ) {
             Loaded::Unavailable => Loaded::Failed(format!(
                 "Cannot preview {path:?} on {}: unsupported, damaged or oversized image.",
                 origin.device.as_deref().unwrap_or("this device")
@@ -482,7 +264,13 @@ pub(in crate::app) async fn file_preview(
         ));
     }
     match worker(move || {
-        load_file_with_request(&path, &origin, Fit::Full, crate::device_service::request)
+        load_file_with_request(
+            &path,
+            &origin,
+            Fit::Full,
+            DecodeAdmission::Wait,
+            crate::device_service::request,
+        )
     })
     .await
     {
@@ -502,6 +290,7 @@ fn managed_with_request(
     reference: &chat::ImageReference,
     remote: bool,
     bound: Option<(u32, u32)>,
+    admission: DecodeAdmission,
     request: impl FnOnce(
         crate::device_service::Operation,
     ) -> Result<crate::device_service::Reply, String>,
@@ -519,7 +308,13 @@ fn managed_with_request(
         chat::attachment_assets::read(reference, crate::device_service::MAX_DEVICE_IMAGE_BYTES)
     };
     match bytes {
-        Ok(bytes) => match bounded_handle_within(bytes, budget(), bound) {
+        Ok(bytes) => match decode_handle(
+            &bytes,
+            budget(),
+            bound,
+            chat::MAX_INLINE_IMAGE_BYTES,
+            admission,
+        ) {
             Loaded::Unavailable => Loaded::Failed(format!(
                 "Cannot preview {}: unsupported, damaged, or larger than the 16 MiB preview limit.",
                 reference.label()
@@ -542,19 +337,26 @@ pub(super) fn attachment_preview(attachment: &chat::Attachment) -> Loaded {
             reference,
             crate::device::is_remote(),
             None,
+            DecodeAdmission::Wait,
             crate::device_service::request,
         );
     }
     if crate::device::is_remote() {
         return Loaded::Failed(
-            "The image belongs to another device; local transfer is unavailable.".into(),
+            "This image is on another computer, so it can't be shown here.".into(),
         );
     }
     if let Err(error) = chat::attachment_assets::validate(attachment) {
         return Loaded::Failed(error);
     }
     read_file(&attachment.path).map_or(Loaded::Unavailable, |bytes| {
-        bounded_handle_size(bytes, budget(), None)
+        decode_handle(
+            &bytes,
+            budget(),
+            None,
+            chat::MAX_INLINE_IMAGE_BYTES,
+            DecodeAdmission::Wait,
+        )
     })
 }
 pub(super) fn managed_thumbnail(reference: &chat::ImageReference) -> Loaded {
@@ -562,16 +364,9 @@ pub(super) fn managed_thumbnail(reference: &chat::ImageReference) -> Loaded {
         reference,
         crate::device::is_remote(),
         Some((128, 128)),
+        DecodeAdmission::Defer,
         crate::device_service::request,
     )
-}
-
-#[cfg(test)]
-fn bytes_handle(bytes: Vec<u8>) -> Option<iced::widget::image::Handle> {
-    match bounded_handle(bytes, budget()) {
-        Loaded::Ready(handle) => Some(handle),
-        _ => None,
-    }
 }
 
 #[derive(Clone)]
@@ -612,7 +407,8 @@ fn stream(source: &Source) -> Pin<Box<dyn iced::futures::Stream<Item = Message> 
             pressure.available().await;
         }
         let item = source.item.clone();
-        let loaded = worker(move || load(&item, &source.origin, source.fit)).await;
+        let loaded =
+            worker(move || load(&item, &source.origin, source.fit, DecodeAdmission::Defer)).await;
         action(Action::ImageLoaded(
             source.target,
             source.item,
@@ -633,7 +429,29 @@ pub(super) async fn run_worker<T: Send + 'static>(
     load: impl FnOnce() -> T + Send + 'static,
 ) -> Result<T, String> {
     static WORKERS: std::sync::OnceLock<Arc<tokio::sync::Semaphore>> = std::sync::OnceLock::new();
-    let workers = WORKERS.get_or_init(|| Arc::new(tokio::sync::Semaphore::new(2)));
+    run_admitted(&WORKERS, load).await
+}
+
+/// Staging an image: in a device window that includes sending it, which
+/// can take minutes on a slow link, so those transfers take turns among
+/// themselves rather than holding the slots previews and thumbnails share.
+/// Decoding keeps its memory admission either way.
+pub(super) async fn run_staging<T: Send + 'static>(
+    load: impl FnOnce() -> T + Send + 'static,
+) -> Result<T, String> {
+    static TRANSFERS: std::sync::OnceLock<Arc<tokio::sync::Semaphore>> = std::sync::OnceLock::new();
+    if crate::device::is_remote() {
+        run_admitted(&TRANSFERS, load).await
+    } else {
+        run_worker(load).await
+    }
+}
+
+async fn run_admitted<T: Send + 'static>(
+    workers: &std::sync::OnceLock<Arc<tokio::sync::Semaphore>>,
+    load: impl FnOnce() -> T + Send + 'static,
+) -> Result<T, String> {
+    let workers = workers.get_or_init(|| Arc::new(tokio::sync::Semaphore::new(2)));
     let permit = workers
         .clone()
         .acquire_owned()
@@ -645,47 +463,6 @@ pub(super) async fn run_worker<T: Send + 'static>(
     })
     .await
     .map_err(|error| format!("Image processing failed: {error}"))
-}
-
-/// Fully decode before publishing durable bytes, with the existing global
-/// admission limits. Only a 1-pixel temporary preview is retained and dropped.
-pub(super) fn validate_attachment(
-    bytes: &[u8],
-    max_bytes: u64,
-) -> Result<image::ImageFormat, String> {
-    if bytes.is_empty()
-        || bytes.len() as u64 > max_bytes.min(chat::attachment_assets::MAX_IMAGE_BYTES)
-    {
-        return Err("Image exceeds this provider's image size limit.".into());
-    }
-    let format = image::guess_format(bytes).map_err(|_| "The file is not a supported image.")?;
-    if !matches!(
-        format,
-        image::ImageFormat::Png
-            | image::ImageFormat::Jpeg
-            | image::ImageFormat::Gif
-            | image::ImageFormat::WebP
-    ) {
-        return Err("The file is not a supported attachment image.".into());
-    }
-    match decode_handle(
-        bytes,
-        budget(),
-        Some((1, 1)),
-        chat::attachment_assets::MAX_IMAGE_BYTES as usize,
-    ) {
-        Loaded::Ready(_) => Ok(format),
-        Loaded::Deferred(_) => Err("Image memory is busy. Try attaching the image again.".into()),
-        Loaded::Unavailable | Loaded::Failed(_) => {
-            Err("The image is damaged or exceeds the image dimensions limit.".into())
-        }
-    }
-}
-
-pub(super) fn thumbnail(path: &Path) -> Loaded {
-    read_file(path).map_or(Loaded::Unavailable, |bytes| {
-        bounded_handle_size(bytes, budget(), Some(128))
-    })
 }
 
 fn items(runtime: &Runtime) -> &[Arc<chat::Item>] {
@@ -702,6 +479,12 @@ fn items(runtime: &Runtime) -> &[Arc<chat::Item>] {
         })
         .unwrap_or(&runtime.snapshot.items)
 }
+fn image_item<'a>(runtime: &'a Runtime, key: &str) -> Option<&'a Arc<chat::Item>> {
+    items(runtime).iter().find(|item| {
+        matches!(item.content, ItemContent::Image { .. }) && runtime.cache_key(item) == key
+    })
+}
+
 fn recent(runtime: &Runtime) -> Vec<&Arc<chat::Item>> {
     items(runtime)
         .iter()
@@ -719,18 +502,19 @@ fn interest(runtime: &Runtime) -> Vec<&Arc<chat::Item>> {
     }
     let requested = runtime
         .preview_request
-        .as_deref()
-        .and_then(|id| items(runtime).iter().find(|item| item.id == id));
+        .as_ref()
+        .and_then(|row| runtime.action_item(row));
     // The requested picture's gallery comes next, in its own order.
     let gallery = requested.into_iter().flat_map(|_| {
-        items(runtime)
+        runtime
+            .preview_gallery
             .iter()
-            .filter(|item| runtime.preview_gallery.contains(&item.id))
+            .filter_map(|row| runtime.action_item(row))
     });
     let explicit: Vec<_> = requested.into_iter().chain(gallery).collect();
     let recent = recent(runtime)
         .into_iter()
-        .filter(|item| !explicit.iter().any(|chosen| chosen.id == item.id));
+        .filter(|item| !explicit.iter().any(|chosen| Arc::ptr_eq(chosen, item)));
     explicit.iter().copied().chain(recent).collect()
 }
 fn retire(cached: &mut CachedItem, evicted: bool) {
@@ -746,8 +530,11 @@ impl Runtime {
     /// Opens `gallery` in this pane's viewer. It is what the reader asked
     /// for last, so a draft image still loading from an earlier press on
     /// its tile stays closed when it arrives.
-    pub(super) fn show_image(&mut self, gallery: Gallery) {
+    pub(super) fn show_image(&mut self, mut gallery: Gallery) {
         self.opening_attachment = None;
+        if !self.is_visible() {
+            gallery.suspend();
+        }
         self.image_viewer = Some(gallery);
     }
 }
@@ -763,7 +550,11 @@ pub(super) fn sync_viewer(runtime: &mut Runtime) {
     if let Some(mut gallery) = runtime.image_viewer.take()
         && gallery.transcript == runtime.selected_subagent
     {
-        gallery.refresh(runtime);
+        if !runtime.is_visible() {
+            gallery.suspend();
+        } else if !gallery.suspended {
+            gallery.refresh(runtime);
+        }
         runtime.image_viewer = Some(gallery);
     }
 }
@@ -772,8 +563,8 @@ pub(super) fn sync(runtime: &mut Runtime) {
     if !runtime.visible.load(Ordering::Relaxed)
         || runtime
             .preview_request
-            .as_deref()
-            .is_some_and(|id| !items(runtime).iter().any(|item| item.id == id))
+            .as_ref()
+            .is_some_and(|row| runtime.action_item(row).is_none())
     {
         runtime.preview_request = None;
     }
@@ -782,7 +573,10 @@ pub(super) fn sync(runtime: &mut Runtime) {
     }
     let fits: HashMap<_, _> = interest(runtime)
         .into_iter()
-        .map(|item| (item.id.clone(), runtime.image_fit(&item.id)))
+        .map(|item| {
+            let key = runtime.cache_key(item);
+            (key.to_owned(), runtime.image_fit(key))
+        })
         .collect();
     let parent = runtime.selected_subagent.is_none();
     for (active, id, cached) in runtime
@@ -838,21 +632,20 @@ pub(super) fn request(runtime: &mut Runtime, id: &str) {
     if !runtime.visible.load(Ordering::Relaxed) {
         return;
     }
-    let Some(item) = items(runtime)
-        .iter()
-        .find(|item| item.id == id && matches!(item.content, ItemContent::Image { .. }))
-        .cloned()
-    else {
+    let Some(item) = image_item(runtime, id).cloned() else {
         return;
     };
     if !runtime.presentation_cache().contains_key(id) {
         return;
     }
-    runtime.preview_request = Some(id.to_owned());
+    runtime.preview_request = Some(runtime.row_target(&item));
     // At most as many beside it as the newest pictures, nearest first.
-    let gallery: Vec<String> = {
+    let gallery: Vec<_> = {
         let run = runtime.image_run(id);
-        let at = run.iter().position(|item| item.id == id).unwrap_or(0);
+        let at = run
+            .iter()
+            .position(|item| runtime.cache_key(item) == id)
+            .unwrap_or(0);
         let mut nearest: Vec<_> = run
             .iter()
             .enumerate()
@@ -862,10 +655,10 @@ pub(super) fn request(runtime: &mut Runtime, id: &str) {
         nearest
             .into_iter()
             .take(RECENT_IMAGES)
-            .map(|(_, item)| item.id.clone())
+            .map(|(_, item)| (runtime.cache_key(item).to_owned(), runtime.row_target(item)))
             .collect()
     };
-    for member in &gallery {
+    for (member, _) in &gallery {
         // Pictures set aside for newer ones are wanted again.
         if let Some(cached) = runtime.presentation_cache_mut().get_mut(member)
             && cached.image.is_none()
@@ -873,7 +666,7 @@ pub(super) fn request(runtime: &mut Runtime, id: &str) {
             cached.image_evicted = false;
         }
     }
-    runtime.preview_gallery = gallery;
+    runtime.preview_gallery = gallery.into_iter().map(|(_, row)| row).collect();
     if let Some(cached) = runtime.presentation_cache_mut().get_mut(id) {
         cached.image_item = Some(item.clone());
         if cached.image.is_none() {
@@ -899,7 +692,7 @@ fn pixel_bytes(cached: &CachedItem) -> usize {
 pub(super) fn evict_ready(runtime: &mut Runtime, mut missing: usize) -> usize {
     let order: Vec<_> = interest(runtime)
         .into_iter()
-        .map(|item| item.id.clone())
+        .map(|item| runtime.cache_key(item).to_owned())
         .collect();
     let mut evicted = false;
     for id in order.iter().rev() {
@@ -932,9 +725,25 @@ pub(super) fn complete(
     {
         return None;
     }
-    let order: Vec<_> = interested.into_iter().map(|item| item.id.clone()).collect();
-    let priority = order.iter().position(|id| *id == item.id)?;
-    let cached = runtime.presentation_cache().get(&item.id)?;
+    let order: Vec<_> = interested
+        .into_iter()
+        .map(|item| runtime.cache_key(item).to_owned())
+        .collect();
+    // The cache may retain an equivalent new publication of the image.
+    // Resolve its exact admitted decoder source before applying a result.
+    let key = order.iter().find(|key| {
+        runtime
+            .presentation_cache()
+            .get(*key)
+            .is_some_and(|cached| {
+                cached
+                    .image_source
+                    .as_ref()
+                    .is_some_and(|source| Arc::ptr_eq(source, item))
+            })
+    })?;
+    let priority = order.iter().position(|id| id == key)?;
+    let cached = runtime.presentation_cache().get(key)?;
     if cached.image_attempt != attempt
         || cached
             .image_source
@@ -947,20 +756,24 @@ pub(super) fn complete(
     {
         return None;
     }
-    let explicit = runtime.preview_request.as_deref() == Some(item.id.as_str());
+    let explicit = runtime
+        .preview_request
+        .as_ref()
+        .and_then(|row| runtime.action_item(row))
+        .is_some_and(|item| runtime.cache_key(item) == key);
     if let Loaded::Deferred(pressure) = loaded {
         if cached.image.is_some() {
             // Reading a shown picture again at another size waits for the
             // memory without displacing anything; the pixels it has are
             // still the right picture meanwhile.
-            let cached = runtime.presentation_cache_mut().get_mut(&item.id).unwrap();
+            let cached = runtime.presentation_cache_mut().get_mut(key).unwrap();
             cached.image_wait = Some(pressure);
             cached.image_attempt = cached.image_attempt.wrapping_add(1);
             return None;
         }
         let mut missing = pressure.missing();
         let mut evicted = false;
-        if pressure.retained {
+        if pressure.retained() {
             for id in order[priority + 1..].iter().rev() {
                 if missing == 0 {
                     break;
@@ -974,8 +787,8 @@ pub(super) fn complete(
                 }
             }
         }
-        let cached = runtime.presentation_cache_mut().get_mut(&item.id).unwrap();
-        if !pressure.retained || explicit || evicted || cached.image_wait.is_some() {
+        let cached = runtime.presentation_cache_mut().get_mut(key).unwrap();
+        if !pressure.retained() || explicit || evicted || cached.image_wait.is_some() {
             cached.image_wait = Some(pressure);
             cached.image_attempt = cached.image_attempt.wrapping_add(1);
         } else {
@@ -983,14 +796,18 @@ pub(super) fn complete(
             // already admitted. They stay available through Load preview.
             retire(cached, true);
         }
-        let waiting =
-            explicit && missing > 0 && cached.image_wait.as_ref().is_some_and(|wait| wait.retained);
+        let waiting = explicit
+            && missing > 0
+            && cached
+                .image_wait
+                .as_ref()
+                .is_some_and(|wait| wait.retained());
         if evicted {
             sync_viewer(runtime);
         }
         return waiting.then_some(missing);
     }
-    let cached = runtime.presentation_cache_mut().get_mut(&item.id).unwrap();
+    let cached = runtime.presentation_cache_mut().get_mut(key).unwrap();
     cached.image_source = None;
     cached.image_wait = None;
     cached.image_unavailable = matches!(loaded, Loaded::Unavailable | Loaded::Failed(_));
@@ -1015,10 +832,15 @@ fn pixel_size(handle: &iced::widget::image::Handle) -> Option<(u32, u32)> {
     }
 }
 pub(super) fn subscriptions(runtime: &Runtime) -> Vec<Subscription<Message>> {
+    let resume = runtime
+        .image_viewer
+        .as_ref()
+        .filter(|gallery| runtime.is_visible() && gallery.suspended)
+        .map(|gallery| Subscription::run_with((runtime.target, gallery.serial), resume_viewer));
     interest(runtime)
         .into_iter()
         .find_map(|item| {
-            let cached = runtime.presentation_cache().get(&item.id)?;
+            let cached = runtime.presentation_cache().get(runtime.cache_key(item))?;
             let source = cached.image_source.as_ref()?;
             Some(Subscription::run_with(
                 Source {
@@ -1033,11 +855,22 @@ pub(super) fn subscriptions(runtime: &Runtime) -> Vec<Subscription<Message>> {
             ))
         })
         .into_iter()
+        .chain(resume)
         .collect()
+}
+
+fn resume_viewer(
+    (target, serial): &(Target, u64),
+) -> iced::futures::stream::Once<std::future::Ready<Message>> {
+    iced::futures::stream::once(std::future::ready(action(Action::ResumeImageViewer(
+        *target, *serial,
+    ))))
 }
 
 struct Entry {
     id: String,
+    /// The mounted image this entry may borrow previews from.
+    row: Option<RowTarget>,
     managed: bool,
     path: String,
     label: String,
@@ -1062,11 +895,12 @@ impl Entry {
         else {
             return None;
         };
-        let cached = runtime.presentation_cache().get(&item.id);
+        let cached = runtime.presentation_cache().get(runtime.cache_key(item));
         let preview = cached.and_then(|cached| cached.image.clone());
         let whole = preview.is_some() && cached.is_some_and(|cached| cached.image_whole);
         Some(Self {
-            id: item.id.clone(),
+            id: runtime.cache_key(item).to_owned(),
+            row: Some(runtime.row_target(item)),
             managed: reference.is_some(),
             path: if Path::new(path).is_absolute() || path.starts_with("data:image/") {
                 path.clone()
@@ -1084,7 +918,7 @@ impl Entry {
             full: preview.clone().filter(|_| whole),
             preview,
             error: None,
-            source: (!whole).then(|| item.clone()),
+            source: Some(item.clone()),
         })
     }
     /// The entry's literal file path, for Copy image path. Managed snapshot
@@ -1100,11 +934,40 @@ impl Entry {
         self.full.as_ref().or(self.preview.as_ref())
     }
 }
+#[derive(Clone)]
+enum ViewerSource {
+    Transcript(Arc<chat::Item>, Origin),
+    Attachment(chat::Attachment),
+    File(PathBuf, Origin),
+}
+
+impl ViewerSource {
+    fn read(&self) -> Loaded {
+        match self {
+            Self::Transcript(item, origin) => load(item, origin, Fit::Full, DecodeAdmission::Wait),
+            Self::Attachment(attachment) => attachment_preview(attachment),
+            Self::File(path, origin) => load_file_with_request(
+                path,
+                origin,
+                Fit::Full,
+                DecodeAdmission::Wait,
+                crate::device_service::request,
+            ),
+        }
+    }
+}
+
+fn next_viewer_serial() -> u64 {
+    static SERIAL: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
+    SERIAL.fetch_add(1, Ordering::Relaxed)
+}
+
 pub(in crate::app) struct Gallery {
     entries: Vec<Entry>,
     selected: usize,
     remote: bool,
     pub(super) reset: u64,
+    geometry: canvas::Geometry,
     /// The subagent whose transcript the images came from, `None` for the
     /// conversation's own. A pane viewer belongs to that transcript and
     /// closes when the pane shows another ([`sync`]).
@@ -1114,10 +977,12 @@ pub(in crate::app) struct Gallery {
     from_transcript: bool,
     /// Where the conversation's pictures are read from.
     origin: Option<Origin>,
-    /// Tells this gallery's reads from those of one opened before it.
+    /// The pending read or reveal ticket. Zero accepts no completion.
     serial: u64,
     /// The read of the shown entry's whole picture, stopped with the gallery.
     reading: Option<iced::task::Handle>,
+    reload: Option<ViewerSource>,
+    suspended: bool,
 }
 impl Gallery {
     pub(in crate::app) fn file(
@@ -1128,6 +993,7 @@ impl Gallery {
         Self {
             entries: vec![Entry {
                 id: "file".into(),
+                row: None,
                 managed: false,
                 // Keep non-UTF8 filenames and literal URL characters exact.
                 path: Url::from_file_path(&path)
@@ -1142,27 +1008,45 @@ impl Gallery {
             selected: 0,
             remote: device.is_some(),
             reset: 0,
+            geometry: Default::default(),
             transcript: None,
             from_transcript: false,
             origin: None,
             serial: 0,
             reading: None,
+            reload: None,
+            suspended: false,
         }
     }
+    /// A decoded figure opened from this transcript, with its resolved read
+    /// source kept for a reveal after the pane releases its pixels.
+    fn figure(
+        transcript: Option<String>,
+        path: PathBuf,
+        origin: Origin,
+        handle: iced::widget::image::Handle,
+    ) -> Self {
+        let mut gallery = Self::file(path.clone(), origin.device.as_deref(), handle);
+        gallery.transcript = transcript;
+        gallery.reload = Some(ViewerSource::File(path, origin));
+        gallery
+    }
+
     /// An image the draft holds, opened from the composer's tray over the
     /// transcript the pane shows (`transcript`, as [`Self::new`] records it).
     /// Its path is the draft's, never handed to another application.
     pub(in crate::app) fn attachment(
         transcript: Option<String>,
-        label: String,
+        attachment: chat::Attachment,
         handle: iced::widget::image::Handle,
     ) -> Self {
         Self {
             entries: vec![Entry {
                 id: "attachment".into(),
+                row: None,
                 managed: true,
                 path: String::new(),
-                label,
+                label: attachment.label(),
                 preview: None,
                 full: Some(handle),
                 error: None,
@@ -1171,11 +1055,14 @@ impl Gallery {
             selected: 0,
             remote: crate::device::is_remote(),
             reset: 0,
+            geometry: Default::default(),
             transcript,
             from_transcript: false,
             origin: None,
             serial: 0,
             reading: None,
+            reload: Some(ViewerSource::Attachment(attachment)),
+            suspended: false,
         }
     }
     /// The gallery the picture `id` names is drawn in, opened at it. Its
@@ -1183,7 +1070,9 @@ impl Gallery {
     /// reader means by "the next one".
     pub(super) fn new(runtime: &Runtime, id: &str) -> Option<Self> {
         let pictures = runtime.image_run(id);
-        let selected = pictures.iter().position(|item| item.id == id)?;
+        let selected = pictures
+            .iter()
+            .position(|item| runtime.cache_key(item) == id)?;
         Self::of(runtime, &pictures, selected)
     }
     /// The viewer over `pictures`, a gallery of the transcript, opened at the
@@ -1193,24 +1082,26 @@ impl Gallery {
         pictures: &[&Arc<chat::Item>],
         selected: usize,
     ) -> Option<Self> {
-        static SERIAL: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
-        let id = &pictures.get(selected)?.id;
+        let id = runtime.cache_key(pictures.get(selected)?);
         let entries: Vec<_> = pictures
             .iter()
             .enumerate()
             .filter_map(|(position, item)| Entry::of(runtime, item, position))
             .collect();
-        let selected = entries.iter().position(|entry| entry.id == *id)?;
+        let selected = entries.iter().position(|entry| entry.id == id)?;
         Some(Self {
             entries,
             selected,
             remote: crate::device::is_remote(),
             reset: 0,
+            geometry: Default::default(),
             transcript: runtime.selected_subagent.clone(),
             from_transcript: true,
             origin: Some(Origin::of(runtime)),
-            serial: SERIAL.fetch_add(1, Ordering::Relaxed),
+            serial: 0,
             reading: None,
+            reload: None,
+            suspended: false,
         })
     }
     /// The items of the transcript `runtime` shows, `None` when the selected
@@ -1241,7 +1132,7 @@ impl Gallery {
         if !self.from_transcript {
             return;
         }
-        if Self::transcript(runtime).is_none() {
+        if Self::transcript(runtime).is_none_or(<[_]>::is_empty) {
             return;
         }
         let mut old: Vec<_> = std::mem::take(&mut self.entries)
@@ -1249,12 +1140,15 @@ impl Gallery {
             .map(Some)
             .collect();
         let mut shown = old[self.selected].take();
-        let id = shown
-            .as_ref()
-            .map(|entry| entry.id.clone())
-            .unwrap_or_default();
+        let run_for = |entry: &Entry| {
+            entry
+                .row
+                .as_ref()
+                .and_then(|row| runtime.action_item(row))
+                .map_or_else(Vec::new, |item| runtime.image_run(runtime.cache_key(item)))
+        };
         let mut entries = Vec::with_capacity(old.len());
-        let run = runtime.image_run(&id);
+        let run = shown.as_ref().map_or_else(Vec::new, run_for);
         if run.is_empty() {
             // The shown picture was paged out of the transcript. It keeps its
             // place among what remains of its gallery, which still takes the
@@ -1262,16 +1156,18 @@ impl Gallery {
             let rest = old
                 .iter()
                 .flatten()
-                .map(|entry| runtime.image_run(&entry.id))
+                .map(run_for)
                 .find(|run| !run.is_empty())
                 .unwrap_or_default();
             let before = rest
                 .iter()
                 .filter(|item| {
-                    old[..self.selected]
-                        .iter()
-                        .flatten()
-                        .any(|entry| entry.id == item.id)
+                    old[..self.selected].iter().flatten().any(|entry| {
+                        entry
+                            .row
+                            .as_ref()
+                            .is_some_and(|row| runtime.owns_row(row, item))
+                    })
                 })
                 .count();
             for (index, item) in rest.into_iter().enumerate() {
@@ -1287,7 +1183,11 @@ impl Gallery {
             }
         } else {
             for (position, item) in run.into_iter().enumerate() {
-                if item.id == id {
+                if shown
+                    .as_ref()
+                    .and_then(|entry| entry.row.as_ref())
+                    .is_some_and(|row| runtime.owns_row(row, item))
+                {
                     self.selected = entries.len();
                     let mut entry = shown.take();
                     // A picture shown while it was still decoding takes the
@@ -1307,6 +1207,37 @@ impl Gallery {
         }
         self.entries = entries;
     }
+    /// Keep the source and selection while returning the pane's pixel budget.
+    fn suspend(&mut self) {
+        if self.suspended {
+            return;
+        }
+        self.suspended = true;
+        self.serial = next_viewer_serial();
+        self.reading = None;
+        for entry in &mut self.entries {
+            entry.preview = None;
+            entry.full = None;
+            entry.error = None;
+        }
+    }
+
+    fn resume(&mut self, serial: u64, visible: bool) -> bool {
+        if !self.suspended || self.serial != serial {
+            return false;
+        }
+        if !visible {
+            // A reveal can be followed by a hide in the same update batch.
+            // The one-shot subscription has answered, so the next reveal
+            // needs a fresh subscription identity.
+            self.serial = next_viewer_serial();
+            return false;
+        }
+        self.suspended = false;
+        self.serial = 0;
+        true
+    }
+
     /// Read the whole of the shown picture, unless it is already. The viewer
     /// `host` shows is told when it is, or, the first time, that the read
     /// waits for memory, so previews can make room for it.
@@ -1315,17 +1246,23 @@ impl Gallery {
     }
     fn read_whole(&mut self, host: ViewerHost, patient: bool) -> Task<Message> {
         let entry = &self.entries[self.selected];
-        let (Some(item), Some(origin), None, None) =
-            (&entry.source, &self.origin, &entry.full, &entry.error)
-        else {
+        if self.suspended || entry.full.is_some() || entry.error.is_some() {
+            return Task::none();
+        }
+        let source = if let Some(source) = &self.reload {
+            source.clone()
+        } else if let (Some(item), Some(origin)) = (&entry.source, &self.origin) {
+            ViewerSource::Transcript(item.clone(), origin.clone())
+        } else {
             return Task::none();
         };
-        let (item, origin, serial, id) =
-            (item.clone(), origin.clone(), self.serial, entry.id.clone());
+        let serial = next_viewer_serial();
+        self.serial = serial;
+        let id = entry.id.clone();
         let (task, handle) = cosmic::task::future(async move {
             let loaded = loop {
-                let (item, origin) = (item.clone(), origin.clone());
-                match worker(move || load(&item, &origin, Fit::Full)).await {
+                let source = source.clone();
+                match worker(move || source.read()).await {
                     // Once previews have made what room they can, the reader
                     // asked for it, so it waits for the rest.
                     Loaded::Deferred(pressure) if patient => pressure.available().await,
@@ -1346,7 +1283,10 @@ impl Gallery {
     /// Whether the read of the entry `id`, as this gallery opened `serial`,
     /// is for the picture it shows now: one it has moved on from is not kept.
     fn awaits(&self, serial: u64, id: &str) -> bool {
-        serial == self.serial && self.entries[self.selected].id == id
+        !self.suspended
+            && serial != 0
+            && serial == self.serial
+            && self.entries[self.selected].id == id
     }
     /// The whole picture of the entry `id`, read for this gallery.
     pub(in crate::app) fn loaded(&mut self, serial: u64, id: &str, loaded: Loaded) {
@@ -1371,7 +1311,7 @@ impl Gallery {
     pub(in crate::app) fn next(&mut self, host: ViewerHost, forward: bool) -> Task<Message> {
         // A lone picture has nowhere to go; moving "to" it again would drop
         // its pixels and the reader's zoom only to read it back.
-        if self.entries.len() < 2 {
+        if self.suspended || self.entries.len() < 2 {
             return Task::none();
         }
         // Only the shown picture is held whole, unless it is all there is.
@@ -1380,16 +1320,22 @@ impl Gallery {
             entry.full = None;
         }
         self.reading = None;
+        self.serial = 0;
         self.selected = if forward {
             (self.selected + 1) % self.entries.len()
         } else {
             (self.selected + self.entries.len() - 1) % self.entries.len()
         };
-        self.reset = self.reset.wrapping_add(1);
+        self.reset_view();
         // A picture that could not be read is tried again on return.
         self.entries[self.selected].error = None;
         self.read(host)
     }
+    fn reset_view(&mut self) {
+        self.reset = self.reset.wrapping_add(1);
+        self.geometry.set(Default::default());
+    }
+
     pub(super) fn url(&self) -> Option<Url> {
         self.entry_url(&self.entries[self.selected])
     }
@@ -1522,7 +1468,7 @@ impl Gallery {
         let navigation = self.entries.len() > 1;
         let command = |glyph: Icon,
                        label: &'static str,
-                       tip: &'static str,
+                       tip: crate::interaction::TipBody<'static>,
                        message: Option<Action>|
          -> Element<'_, Message> {
             if compact {
@@ -1544,7 +1490,7 @@ impl Gallery {
             toolbar.extend([
                 icon(
                     Icon::ChevronLeft,
-                    "Previous image (Left)",
+                    crate::interaction::RichTip::new("Previous image").shortcut("Left"),
                     true,
                     Action::ImageNext(host, false),
                 ),
@@ -1553,7 +1499,7 @@ impl Gallery {
                     .into(),
                 icon(
                     Icon::ChevronRight,
-                    "Next image (Right)",
+                    crate::interaction::RichTip::new("Next image").shortcut("Right"),
                     true,
                     Action::ImageNext(host, true),
                 ),
@@ -1564,28 +1510,26 @@ impl Gallery {
             command(
                 Icon::Copy,
                 "Copy",
-                if cfg!(target_os = "macos") {
-                    "Copy image (Cmd+C)"
-                } else {
-                    "Copy image (Ctrl+C)"
-                },
+                crate::interaction::RichTip::new("Copy image")
+                    .shortcut(copy_chord())
+                    .into(),
                 image.map(|image| Action::Image(image, ImageCommand::Copy)),
             ),
             command(
                 Icon::Compress,
                 "Fit",
-                "Fit the image to the viewer",
+                "Fit the image to the viewer".into(),
                 Some(Action::ImageFit(host)),
             ),
             command(
                 Icon::PopOut,
                 "Open externally",
-                "Open in another app",
+                "Open in another app".into(),
                 self.url().map(|_| Action::ImageExternal(host)),
             ),
             icon(
                 Icon::Close,
-                "Close image (Esc)",
+                crate::interaction::RichTip::new("Close image").shortcut("Escape"),
                 true,
                 Action::CloseImage(host),
             ),
@@ -1603,7 +1547,7 @@ impl Gallery {
                     .max_scale(20.0)
                     .into();
                 crate::interaction::context_menu(
-                    canvas::resettable(self.reset, viewer),
+                    canvas::resettable(self.reset, self.geometry.clone(), viewer),
                     clipboard::menu(
                         image,
                         entry.file_path().is_some(),
@@ -1627,23 +1571,29 @@ impl Gallery {
             }
             _ => design::caption(entry.label.as_str()).into(),
         };
-        [
-            toolbar.into(),
-            label,
-            canvas,
-            design::caption(match (self.entries.len() > 1, cfg!(target_os = "macos")) {
-                (true, true) => {
-                    "Scroll to zoom · Drag to pan · Left / Right to browse · Cmd+C to copy"
-                }
-                (true, false) => {
-                    "Scroll to zoom · Drag to pan · Left / Right to browse · Ctrl+C to copy"
-                }
-                (false, true) => "Scroll to zoom · Drag to pan · Cmd+C to copy",
-                (false, false) => "Scroll to zoom · Drag to pan · Ctrl+C to copy",
-            })
-            .into(),
-        ]
+        [toolbar.into(), label, canvas, {
+            let copy = copy_chord();
+            let copy = [copy.as_str()];
+            let browse = ["Left", "Right"];
+            let mut hints: Vec<(&[&str], &str)> = Vec::with_capacity(2);
+            if self.entries.len() > 1 {
+                hints.push((&browse, "browse"));
+            }
+            hints.push((&copy, "copy"));
+            widget::row::with_children(vec![
+                design::caption("Scroll to zoom · Drag to pan").into(),
+                crate::interaction::key_hints(hints),
+            ])
+            .spacing(space::M)
+            .align_y(iced::Alignment::Center)
+            .into()
+        }]
     }
+}
+
+/// The chord that copies the image: the platform's command key with C.
+fn copy_chord() -> String {
+    format!("{}+C", crate::settings::ModifierNames::CURRENT.primary)
 }
 
 /// Below this width of its row the viewer's toolbar names its commands by
@@ -1688,9 +1638,10 @@ impl Cagents {
     /// Answers a viewer control or key: `None` for an action that isn't one.
     pub(super) fn image_viewer_action(&mut self, action: &Action) -> Option<Task<Message>> {
         match *action {
-            Action::OpenImage(target, ref id) => {
+            Action::OpenImage(target, ref row) => {
                 let runtime = self.chat_runtime_mut(target)?;
-                let Some(mut gallery) = Gallery::new(runtime, id) else {
+                let item = runtime.action_item(row)?;
+                let Some(mut gallery) = Gallery::new(runtime, runtime.cache_key(item)) else {
                     return Some(Task::none());
                 };
                 let read = gallery.read(ViewerHost::Pane(target));
@@ -1698,6 +1649,18 @@ impl Cagents {
                 // The keyboard moves to the viewer, as a press on the image
                 // would leave it, unless the pane doesn't hold it.
                 Some(Task::batch([read, self.focus_image_viewer(target)]))
+            }
+            Action::ResumeImageViewer(target, serial) => {
+                let runtime = self.chat_card_runtime_mut(target)?;
+                let mut gallery = runtime.image_viewer.take()?;
+                let read = if gallery.resume(serial, runtime.is_visible()) {
+                    gallery.refresh(runtime);
+                    gallery.read(ViewerHost::Pane(target))
+                } else {
+                    Task::none()
+                };
+                runtime.image_viewer = Some(gallery);
+                Some(read)
             }
             Action::FocusImage(target) => Some(self.focus_image_viewer(target)),
             Action::CloseImage(host) => {
@@ -1743,7 +1706,7 @@ impl Cagents {
                 {
                     return Some(Task::none());
                 }
-                if pressure.retained {
+                if pressure.retained() {
                     let own = match host {
                         ViewerHost::Pane(target) => Some(target),
                         ViewerHost::Dialog => None,
@@ -1778,7 +1741,7 @@ impl Cagents {
             }
             Action::ImageFit(host) => {
                 if let Some(gallery) = self.image_viewer_mut(host) {
-                    gallery.reset = gallery.reset.wrapping_add(1);
+                    gallery.reset_view();
                 }
                 Some(Task::none())
             }
@@ -1927,15 +1890,18 @@ impl Runtime {
             } else if cached.image_source.is_some()
                 && interest(self)
                     .iter()
-                    .any(|candidate| candidate.id == item.id)
+                    .any(|candidate| std::ptr::eq(candidate.as_ref(), item))
             {
                 room("Loading preview…")
             } else {
                 widget::column::with_children(vec![
                     design::caption(label).into(),
-                    crate::ui_controls::button::secondary("Load preview")
-                        .on_press(action(Action::LoadImage(self.target, item.id.clone())))
-                        .into(),
+                    crate::ui_controls::owned(
+                        self.row_target(item),
+                        crate::ui_controls::button::secondary("Load preview").on_press(action(
+                            Action::LoadImage(self.target, self.row_target(item)),
+                        )),
+                    ),
                 ])
                 .spacing(step::GAP_XS)
                 .into()
@@ -1951,46 +1917,29 @@ impl Runtime {
                 .name(label.clone())
                 .class(crate::ui_controls::control_style(false, None))
                 .padding(tiles::INSET)
-                .on_press(action(Action::OpenImage(self.target, item.id.clone()))),
+                .on_press(action(Action::OpenImage(
+                    self.target,
+                    self.row_target(item),
+                ))),
         );
-        crate::interaction::context_menu_lazy(
-            crate::interaction::tooltip(button, label),
-            move || clipboard::menu(image, path, false),
+        crate::ui_controls::owned(
+            self.row_target(item),
+            crate::interaction::context_menu_lazy(
+                crate::interaction::tooltip(button, label),
+                move || clipboard::menu(image, path, false),
+            ),
         )
     }
 }
 
 #[cfg(test)]
 pub(super) fn deferred_for_test() -> Loaded {
-    Loaded::Deferred(Pressure {
-        resource: Arc::new(tokio::sync::Semaphore::new(0)),
-        permits: 1,
-        retained: true,
-    })
+    Loaded::Deferred(Pressure::on_pixels(1))
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
-    #[test]
-    fn image_headers_bound_pixel_memory_and_reject_invalid_data() {
-        let mut bytes = Vec::new();
-        image::write_buffer_with_format(
-            &mut std::io::Cursor::new(&mut bytes),
-            &[0, 0, 0, 255],
-            1,
-            1,
-            image::ExtendedColorType::Rgba8,
-            image::ImageFormat::Png,
-        )
-        .unwrap();
-        assert!(bytes_handle(bytes).is_some());
-        assert!(bytes_handle(b"not an image".to_vec()).is_none());
-        // GIF dimensions live in the small logical-screen header. This needs
-        // no huge pixel buffer to check a highly compressed image's bound.
-        let huge = b"GIF89a\xff\xff\xff\xff\x00\x00\x00;";
-        assert!(bytes_handle(huge.to_vec()).is_none());
-    }
     fn png() -> Vec<u8> {
         let mut bytes = Vec::new();
         image::write_buffer_with_format(
@@ -2157,6 +2106,7 @@ mod tests {
             &path,
             &origin,
             Fit::Full,
+            DecodeAdmission::Wait,
             |operation| {
                 assert!(
                     matches!(operation, crate::device_service::Operation::ReadImage { root, path: sent }
@@ -2224,12 +2174,22 @@ mod tests {
             Loaded::Failed(error) if error.contains("child conversation's working directory"))
         );
         assert!(matches!(
-            load(&image_item("../image.png".into()), &origin, Fit::Full),
+            load(
+                &image_item("../image.png".into()),
+                &origin,
+                Fit::Full,
+                DecodeAdmission::Wait
+            ),
             Loaded::Ready(_)
         ));
         for path in ["docs/image-*.png", "docs/image-{a,b}.png"] {
             assert!(matches!(
-                load(&image_item(path.into()), &origin, Fit::Full),
+                load(
+                    &image_item(path.into()),
+                    &origin,
+                    Fit::Full,
+                    DecodeAdmission::Wait
+                ),
                 Loaded::Failed(_)
             ));
         }
@@ -2319,6 +2279,61 @@ mod tests {
     }
 
     #[test]
+    fn opening_a_picture_with_a_shared_id_keeps_the_clicked_occurrence() {
+        let mut app = crate::app::tests::context_inspector_test_app(false);
+        drop(app.new_native_chat(Provider::Codex, Some(PathBuf::from("/fixture"))));
+        let card = app.workspace.focused().unwrap();
+        let Some(CardRuntime::Chat(runtime)) = app.cards.get_mut(&card) else {
+            panic!("draft chat")
+        };
+        let target = runtime.target;
+        let first = Arc::new(image_item("/fixture/first.png".into()));
+        let second = Arc::new(image_item("/fixture/second.png".into()));
+        let mut snapshot = (*runtime.snapshot).clone();
+        snapshot.items = vec![first.clone()];
+        let snapshot = Arc::new(snapshot);
+        runtime.prepare_transcript_cache(&snapshot);
+        runtime.snapshot = snapshot;
+        runtime.visible.store(true, Ordering::Relaxed);
+        let row = runtime.row_target(&first);
+        request(runtime, &first.id);
+        drop(app.image_viewer_action(&Action::OpenImage(target, row.clone())));
+        let path = |app: &Cagents| {
+            let gallery = app.image_viewer(ViewerHost::Pane(target)).unwrap();
+            gallery.entries[gallery.selected].path.clone()
+        };
+        assert_eq!(path(&app), "/fixture/first.png");
+
+        // A later publication gives the second picture the old cache key.
+        let runtime = app.chat_runtime_mut(target).unwrap();
+        let mut snapshot = (*runtime.snapshot).clone();
+        snapshot.items.push(second.clone());
+        let snapshot = Arc::new(snapshot);
+        runtime.prepare_transcript_cache(&snapshot);
+        runtime.snapshot = snapshot;
+        let second_key = runtime.cache_key(&second).to_owned();
+        let replacement = bytes_handle(png()).unwrap();
+        let cached = runtime.cache.get_mut(&second_key).unwrap();
+        cached.image = Some(replacement);
+        cached.image_whole = true;
+        sync(runtime);
+        assert!(runtime.preview_requested(&first));
+        assert!(!runtime.preview_requested(&second));
+        let gallery = runtime.image_viewer.as_ref().unwrap();
+        assert!(gallery.entries[gallery.selected].preview.is_none());
+        assert_eq!(path(&app), "/fixture/first.png");
+        drop(app.image_viewer_action(&Action::OpenImage(target, row.clone())));
+        assert_eq!(path(&app), "/fixture/first.png");
+        let runtime = app.chat_runtime_mut(target).unwrap();
+        Arc::make_mut(&mut runtime.snapshot).items.remove(0);
+        assert!(
+            app.image_viewer_action(&Action::OpenImage(target, row))
+                .is_none()
+        );
+        assert_eq!(path(&app), "/fixture/first.png");
+    }
+
+    #[test]
     fn inline_image_gallery_never_offers_a_filesystem_external_link() {
         let mut app = crate::app::tests::context_inspector_test_app(false);
         drop(app.new_native_chat(Provider::Codex, Some(PathBuf::from("/tmp/gallery"))));
@@ -2344,268 +2359,12 @@ mod tests {
             "inline pixels are not a local filename"
         );
     }
-    #[test]
-    fn file_preview_rejects_fifos_without_waiting_for_a_writer() {
-        let directory = tempfile::tempdir().unwrap();
-        let path = directory.path().join("provider-image");
-        let name = std::ffi::CString::new(path.as_os_str().as_encoded_bytes()).unwrap();
-        assert_eq!(unsafe { libc::mkfifo(name.as_ptr(), 0o600) }, 0);
-        let (sender, receiver) = std::sync::mpsc::channel();
-        let task = std::thread::spawn(move || {
-            sender.send(read_file(path.to_str().unwrap())).unwrap();
-        });
-        assert!(
-            receiver
-                .recv_timeout(Duration::from_secs(2))
-                .expect("FIFO preview must not block")
-                .is_none()
-        );
-        task.join().unwrap();
-        assert!(read_file(directory.path().to_str().unwrap()).is_none());
-    }
-    #[test]
-    fn file_preview_retains_the_validated_bytes_after_path_replacement() {
-        let directory = tempfile::tempdir().unwrap();
-        let path = directory.path().join("image.png");
-        let original = png();
-        std::fs::write(&path, &original).unwrap();
-        let bytes = read_file(path.to_str().unwrap()).unwrap();
-        std::fs::remove_file(&path).unwrap();
-        std::fs::write(&path, b"different bytes after validation").unwrap();
-        let Loaded::Ready(iced::widget::image::Handle::Rgba {
-            width,
-            height,
-            pixels: actual,
-            ..
-        }) = bounded_handle(bytes, &Budget::new(1024, 4))
-        else {
-            panic!("file previews must retain bytes, never reopen paths")
-        };
-        assert_eq!((width, height), (1, 1));
-        assert_eq!(actual.as_ref(), &[1, 2, 3, 255]);
-    }
-    #[test]
-    fn composer_thumbnail_retains_only_small_exact_rgba_and_immutable_pixels() {
-        let mut bytes = Vec::new();
-        image::write_buffer_with_format(
-            &mut std::io::Cursor::new(&mut bytes),
-            &vec![127; 512 * 256 * 4],
-            512,
-            256,
-            image::ExtendedColorType::Rgba8,
-            image::ImageFormat::Png,
-        )
-        .unwrap();
-        let budget = Budget::new(bytes.len(), 128 * 128 * 4);
-        let Loaded::Ready(handle) = bounded_handle_size(bytes.clone(), &budget, Some(128)) else {
-            panic!("thumbnail fits although full pixels do not fit retained budget")
-        };
-        let iced::widget::image::Handle::Rgba {
-            width,
-            height,
-            pixels,
-            ..
-        } = &handle
-        else {
-            panic!("renderer must not open a path or decode bytes")
-        };
-        assert_eq!((*width, *height), (128, 64));
-        assert_eq!(pixels.as_ref().len(), 128 * 64 * 4);
-        assert!(pixels.as_ref().iter().all(|byte| *byte == 127));
-        assert_eq!(budget.pixels.available_permits(), 128 * 64 * 4);
-        assert_eq!(budget.encoded.available_permits(), bytes.len());
-        assert_eq!(budget.decode.available_permits(), DECODE_BUDGET);
-        let retained = handle.clone();
-        drop(handle);
-        assert_eq!(budget.pixels.available_permits(), 128 * 64 * 4);
-        drop(retained);
-        assert_eq!(budget.pixels.available_permits(), 128 * 128 * 4);
-    }
-    #[test]
-    fn composer_thumbnail_rejects_fifo_and_reads_exact_file_names() {
-        #[cfg(target_os = "linux")]
-        use std::os::unix::ffi::OsStringExt;
-        let directory = tempfile::tempdir().unwrap();
-        let fifo = directory.path().join("fifo.png");
-        let name = std::ffi::CString::new(fifo.as_os_str().as_encoded_bytes()).unwrap();
-        assert_eq!(unsafe { libc::mkfifo(name.as_ptr(), 0o600) }, 0);
-        let (sender, receiver) = std::sync::mpsc::channel();
-        let task = std::thread::spawn(move || sender.send(thumbnail(&fifo)).unwrap());
-        assert!(matches!(
-            receiver
-                .recv_timeout(Duration::from_secs(2))
-                .expect("FIFO thumbnail cannot block"),
-            Loaded::Unavailable
-        ));
-        task.join().unwrap();
-        #[cfg(target_os = "linux")]
-        let filename = std::ffi::OsString::from_vec(b"image-\xff.png".to_vec());
-        #[cfg(target_os = "macos")] // APFS requires valid UTF-8 filenames.
-        let filename = std::ffi::OsString::from("image-雪.png");
-        let path = directory.path().join(filename);
-        std::fs::write(&path, png()).unwrap();
-        assert!(matches!(
-            thumbnail(&path),
-            Loaded::Ready(iced::widget::image::Handle::Rgba {
-                width: 1,
-                height: 1,
-                ..
-            })
-        ));
-    }
-    #[test]
-    fn image_budget_covers_every_handle_clone_and_releases_after_the_last() {
-        let bytes = png();
-        let budget = Budget::new(bytes.len(), 4);
-        let Loaded::Ready(handle) = bounded_handle(bytes.clone(), &budget) else {
-            panic!("first image fits")
-        };
-        let retained = handle.clone();
-        drop(handle);
-        assert!(matches!(
-            bounded_handle(bytes.clone(), &budget),
-            Loaded::Deferred(_)
-        ));
-        assert_eq!(budget.encoded.available_permits(), bytes.len());
-        assert_eq!(budget.pixels.available_permits(), 0);
-        drop(retained);
-        assert_eq!(budget.encoded.available_permits(), bytes.len());
-        assert_eq!(budget.pixels.available_permits(), 4);
-        assert!(matches!(
-            bounded_handle(bytes.clone(), &budget),
-            Loaded::Ready(_)
-        ));
-        // Failed pixel reservation must return its encoded-byte reservation.
-        let budget = Budget::new(bytes.len(), 3);
-        assert!(matches!(
-            bounded_handle(bytes.clone(), &budget),
-            Loaded::Deferred(_)
-        ));
-        assert_eq!(budget.encoded.available_permits(), bytes.len());
-        assert_eq!(budget.pixels.available_permits(), 3);
-    }
-    #[test]
-    fn decoded_preview_preserves_all_pinned_exif_orientations() {
-        let mut jpeg = Vec::new();
-        image::write_buffer_with_format(
-            &mut std::io::Cursor::new(&mut jpeg),
-            &[
-                255, 0, 0, 0, 0, 255, 0, 255, 0, 255, 255, 0, 0, 255, 255, 255, 0, 255,
-            ],
-            2,
-            3,
-            image::ExtendedColorType::Rgb8,
-            image::ImageFormat::Jpeg,
-        )
-        .unwrap();
-        for orientation in 1..=8 {
-            // APP1 Exif: little-endian TIFF with one SHORT Orientation entry.
-            let mut exif =
-                *b"Exif\0\0II\x2a\0\x08\0\0\0\x01\0\x12\x01\x03\0\x01\0\0\0\x06\0\0\0\0\0\0\0";
-            exif[24] = orientation;
-            let mut oriented = jpeg[..2].to_vec();
-            oriented.extend_from_slice(&[0xff, 0xe1]);
-            oriented.extend_from_slice(&((exif.len() + 2) as u16).to_be_bytes());
-            oriented.extend_from_slice(&exif);
-            oriented.extend_from_slice(&jpeg[2..]);
-            let expected = iced::advanced::graphics::image::load(
-                &iced::widget::image::Handle::from_bytes(oriented.clone()),
-            )
-            .unwrap();
-            let Loaded::Ready(iced::widget::image::Handle::Rgba {
-                width,
-                height,
-                pixels,
-                ..
-            }) = bounded_handle(oriented.clone(), &Budget::new(1024, 24))
-            else {
-                panic!("valid oriented JPEG must decode in the worker")
-            };
-            assert_eq!(
-                (width, height),
-                expected.dimensions(),
-                "orientation {orientation}"
-            );
-            assert_eq!(
-                pixels.as_ref(),
-                expected.as_raw().as_ref(),
-                "orientation {orientation}"
-            );
-            let Loaded::Ready(iced::widget::image::Handle::Rgba {
-                width,
-                height,
-                pixels,
-                ..
-            }) = bounded_handle_size(oriented, &Budget::new(1024, 24), Some(128))
-            else {
-                panic!("small oriented thumbnail must fit without upscaling")
-            };
-            assert_eq!((width, height), expected.dimensions());
-            assert_eq!(pixels.as_ref(), expected.as_raw().as_ref());
-        }
-    }
-    #[test]
-    fn decoded_preview_converts_high_depth_pixels_and_releases_transient_leases() {
-        let mut bytes = Vec::new();
-        image::write_buffer_with_format(
-            &mut std::io::Cursor::new(&mut bytes),
-            &[65535u16, 0, 0, 65535]
-                .into_iter()
-                .flat_map(u16::to_ne_bytes)
-                .collect::<Vec<_>>(),
-            1,
-            1,
-            image::ExtendedColorType::Rgba16,
-            image::ImageFormat::Png,
-        )
-        .unwrap();
-        let budget = Budget::new(bytes.len(), 4);
-        let Loaded::Ready(iced::widget::image::Handle::Rgba { pixels, .. }) =
-            bounded_handle(bytes.clone(), &budget)
-        else {
-            panic!("16-bit PNG must produce an already decoded RGBA handle")
-        };
-        assert_eq!(pixels.as_ref(), &[255, 0, 0, 255]);
-        assert_eq!(budget.encoded.available_permits(), bytes.len());
-        assert_eq!(budget.decode.available_permits(), DECODE_BUDGET);
-        assert_eq!(budget.pixels.available_permits(), 0);
-        drop(pixels);
-        assert_eq!(budget.pixels.available_permits(), 4);
-        let mut budget = Budget::new(bytes.len(), 4);
-        budget.decode = Arc::new(tokio::sync::Semaphore::new(15));
-        assert!(matches!(
-            bounded_handle(bytes.clone(), &budget),
-            Loaded::Deferred(_)
-        ));
-        assert_eq!(budget.encoded.available_permits(), bytes.len());
-        assert_eq!(budget.pixels.available_permits(), 4);
-        assert_eq!(budget.decode.available_permits(), 15);
-        let budget = Budget::new(1024, 4);
-        assert!(matches!(
-            bounded_handle(png()[..40].to_vec(), &budget),
-            Loaded::Unavailable
-        ));
-        assert_eq!(budget.encoded.available_permits(), 1024);
-        assert_eq!(budget.pixels.available_permits(), 4);
-        assert_eq!(budget.decode.available_permits(), DECODE_BUDGET);
-    }
-    #[test]
-    fn file_preview_rejects_compressed_bytes_over_the_bound() {
-        let directory = tempfile::tempdir().unwrap();
-        let path = directory.path().join("too-large.png");
-        let file = std::fs::File::create(&path).unwrap();
-        file.set_len(chat::MAX_INLINE_IMAGE_BYTES as u64 + 1)
-            .unwrap();
-        assert!(read_file(path.to_str().unwrap()).is_none());
-        assert!(matches!(
-            bounded_handle(vec![0; chat::MAX_INLINE_IMAGE_BYTES + 1], budget()),
-            Loaded::Unavailable
-        ));
-    }
+
     #[test]
     fn gallery_navigation_wraps_and_resets_pan_and_zoom() {
         let entry = |id: &str| Entry {
             id: id.into(),
+            row: None,
             managed: false,
             path: format!("/fixture/{id}.png"),
             label: id.into(),
@@ -2623,15 +2382,21 @@ mod tests {
             selected: 0,
             remote: false,
             reset: 0,
+            geometry: Default::default(),
             transcript: None,
             from_transcript: false,
             origin: None,
             serial: 1,
             reading: None,
+            reload: None,
+            suspended: false,
         };
+        gallery.entries[1].id = gallery.entries[0].id.clone();
         drop(gallery.next(ViewerHost::Dialog, false));
         assert_eq!(gallery.selected, 1);
         assert_eq!(gallery.reset, 1);
+        gallery.loaded(1, "a", Loaded::Failed("old decode".into()));
+        assert!(gallery.entries[1].error.is_none());
         drop(gallery.next(ViewerHost::Dialog, true));
         assert_eq!(gallery.selected, 0);
         assert_eq!(gallery.url().unwrap().as_str(), "file:///fixture/a.png");
@@ -2647,10 +2412,84 @@ mod tests {
         );
     }
     #[test]
+    fn a_suspended_attachment_returns_pixels_and_rejects_an_older_read() {
+        let bytes = png();
+        let budget = Budget::new(bytes.len(), 4);
+        let Loaded::Ready(pixels) = bounded_handle(bytes.clone(), &budget) else {
+            panic!("the fixture fits the pixel budget");
+        };
+        let attachment = chat::Attachment::file("/fixture/picture.png");
+        let mut gallery = Gallery::attachment(None, attachment.clone(), pixels);
+        assert_eq!(budget.available_pixels(), 0);
+        gallery.suspend();
+        assert_eq!(budget.available_pixels(), 4);
+        assert!(
+            matches!(&gallery.reload, Some(ViewerSource::Attachment(source)) if source == &attachment)
+        );
+        assert_eq!(gallery.position(), (1, 1));
+
+        let (resume, _) = gallery.awaiting();
+        assert!(
+            !gallery.resume(resume, false),
+            "the pane hid before the reply"
+        );
+        let (next_resume, _) = gallery.awaiting();
+        assert_ne!(resume, next_resume);
+        assert!(!gallery.resume(resume, true));
+        assert!(gallery.resume(next_resume, true));
+        drop(gallery.read(ViewerHost::Dialog));
+        let (previous_read, id) = gallery.awaiting();
+
+        gallery.suspend();
+        let (resume, _) = gallery.awaiting();
+        assert!(gallery.resume(resume, true));
+        drop(gallery.read(ViewerHost::Dialog));
+        assert_ne!(gallery.awaiting().0, previous_read);
+        gallery.loaded(previous_read, &id, bounded_handle(bytes.clone(), &budget));
+        assert!(gallery.selected_image(ViewerHost::Dialog).is_none());
+        assert_eq!(budget.available_pixels(), 4);
+        let (serial, id) = gallery.awaiting();
+        gallery.loaded(serial, &id, bounded_handle(bytes, &budget));
+        assert!(gallery.selected_image(ViewerHost::Dialog).is_some());
+    }
+
+    #[test]
+    fn a_figure_viewer_reloads_its_file_after_suspension() {
+        let directory = tempfile::tempdir().unwrap();
+        let path = directory.path().join("figure.png");
+        let bytes = png();
+        std::fs::write(&path, &bytes).unwrap();
+        let budget = Budget::new(bytes.len(), 4);
+        let Loaded::Ready(handle) = bounded_handle(bytes, &budget) else {
+            panic!("the fixture fits the pixel budget");
+        };
+        let origin = Origin {
+            root: directory.path().to_owned(),
+            child: false,
+            device: None,
+        };
+        let mut gallery = Gallery::figure(None, path, origin, handle);
+        assert_eq!(budget.available_pixels(), 0);
+        gallery.suspend();
+        assert_eq!(budget.available_pixels(), 4);
+        let (resume, _) = gallery.awaiting();
+        assert!(gallery.resume(resume, true));
+        drop(gallery.read(ViewerHost::Dialog));
+        let (serial, id) = gallery.awaiting();
+        let result = gallery.reload.as_ref().unwrap().read();
+        gallery.loaded(serial, &id, result);
+        assert_eq!(
+            pixel_size(gallery.entries[0].shown().unwrap()),
+            Some((1, 1))
+        );
+    }
+
+    #[test]
     fn the_viewer_keeps_only_the_shown_pictures_whole_read() {
         let pixels = || iced::widget::image::Handle::from_rgba(1, 1, vec![0, 0, 0, 255]);
         let entry = |id: &str| Entry {
             id: id.into(),
+            row: None,
             managed: false,
             path: format!("/fixture/{id}.png"),
             label: id.into(),
@@ -2674,24 +2513,36 @@ mod tests {
             selected: 0,
             remote: false,
             reset: 0,
+            geometry: Default::default(),
             transcript: None,
             from_transcript: false,
-            origin: None,
-            serial: 7,
+            origin: Some(Origin {
+                root: "/fixture".into(),
+                child: false,
+                device: None,
+            }),
+            serial: 0,
             reading: None,
+            reload: None,
+            suspended: false,
         };
         // A read the viewer has moved on from, or one for an earlier viewer,
         // is not kept.
-        gallery.loaded(7, "b", Loaded::Ready(pixels()));
-        gallery.loaded(6, "a", Loaded::Ready(pixels()));
+        drop(gallery.read(ViewerHost::Dialog));
+        let (serial, first) = gallery.awaiting();
+        gallery.loaded(serial, "b", Loaded::Ready(pixels()));
+        gallery.loaded(serial + 1, &first, Loaded::Ready(pixels()));
         assert!(gallery.entries.iter().all(|entry| entry.full.is_none()));
-        gallery.loaded(7, "a", Loaded::Failed("gone".into()));
+        gallery.loaded(serial, &first, Loaded::Failed("gone".into()));
         assert_eq!(gallery.entries[0].error.as_deref(), Some("gone"));
         // Browsing away and back tries a failed picture again.
         drop(gallery.next(ViewerHost::Dialog, true));
         drop(gallery.next(ViewerHost::Dialog, false));
         assert_eq!(gallery.entries[0].error, None);
-        gallery.loaded(7, "a", Loaded::Ready(pixels()));
+        gallery.loaded(serial, &first, Loaded::Ready(pixels()));
+        assert!(gallery.entries[0].full.is_none());
+        let (current, shown) = gallery.awaiting();
+        gallery.loaded(current, &shown, Loaded::Ready(pixels()));
         assert!(gallery.entries[0].full.is_some());
         // Only the shown picture is held whole.
         drop(gallery.next(ViewerHost::Dialog, true));

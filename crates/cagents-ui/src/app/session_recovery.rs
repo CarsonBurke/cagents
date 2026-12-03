@@ -889,19 +889,10 @@ mod tests {
     }
 
     fn key(key: keyboard::key::Named, shift: bool) -> keyboard::Event {
-        keyboard::Event::KeyPressed {
-            key: keyboard::Key::Named(key),
-            modified_key: keyboard::Key::Named(key),
-            physical_key: keyboard::key::Physical::Code(keyboard::key::Code::Tab),
-            location: keyboard::Location::Standard,
-            modifiers: if shift {
-                keyboard::Modifiers::SHIFT
-            } else {
-                keyboard::Modifiers::empty()
-            },
-            text: None,
-            repeat: false,
-        }
+        crate::app::tests::KeyPress::named(key)
+            .code(keyboard::key::Code::Tab)
+            .shift(shift)
+            .event()
     }
 
     #[test]

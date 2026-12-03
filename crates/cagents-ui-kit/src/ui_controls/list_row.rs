@@ -23,6 +23,12 @@ pub struct ListRow<'a, Message> {
     label: Element<'a, Message>,
     caption: Option<Element<'a, Message>>,
     trailing: Vec<Element<'a, Message>>,
+    marks: Option<Element<'a, Message>>,
+    actions: Option<(
+        Element<'a, Message>,
+        super::hover_reveal::Region,
+        fn(&cosmic::Theme) -> cosmic::iced::Color,
+    )>,
     name: Option<Cow<'a, str>>,
     selected: bool,
     on_press: Option<Message>,
@@ -42,6 +48,8 @@ pub fn list_row<'a, Message: Clone + 'a>(
         label: row_label(label),
         caption: None,
         trailing: Vec::new(),
+        marks: None,
+        actions: None,
         selected: false,
         on_press: None,
         height: design::ROW_HEIGHT,
@@ -103,6 +111,29 @@ impl<'a, Message: Clone + 'a> ListRow<'a, Message> {
     /// Trailing elements end at the row's inset.
     pub fn trailing(mut self, element: impl Into<Element<'a, Message>>) -> Self {
         self.trailing.push(element.into());
+        self
+    }
+
+    /// Ends the label with marks, such as a pull request's checks and state.
+    /// The label runs up to them, and to the row's end while there are none.
+    /// They come before any [`ListRow::trailing`] element.
+    pub fn marks(mut self, marks: impl Into<Element<'a, Message>>) -> Self {
+        self.marks = Some(marks.into());
+        self
+    }
+
+    /// Shows `actions` over the end of the label and its marks, on the row's
+    /// own fill over `ground`, while the pointer is over `region` or one of
+    /// them has keyboard focus; see [`row_end`](super::row_end). Wrap the
+    /// mounted row in [`hover_reveal::region`](super::hover_reveal::region)
+    /// with the same `region`.
+    pub fn hover_actions(
+        mut self,
+        actions: impl Into<Element<'a, Message>>,
+        region: &super::hover_reveal::Region,
+        ground: fn(&cosmic::Theme) -> cosmic::iced::Color,
+    ) -> Self {
+        self.actions = Some((actions.into(), region.clone(), ground));
         self
     }
 
@@ -168,6 +199,22 @@ impl<'a, Message: Clone + 'a> ListRow<'a, Message> {
                 .width(Length::Fill)
                 .into(),
             None => self.label,
+        };
+        let text = if self.marks.is_some() || self.actions.is_some() {
+            let mut end = super::row_end(text, self.marks).gap(list::GAP);
+            if let Some((actions, region, ground)) = self.actions {
+                end = end.actions(
+                    actions,
+                    &region,
+                    super::RowFill {
+                        ground,
+                        selected: self.selected,
+                    },
+                );
+            }
+            end.into()
+        } else {
+            text
         };
         children.push(centred(text, Length::Fill));
         for element in self.trailing {

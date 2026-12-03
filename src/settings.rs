@@ -386,6 +386,15 @@ pub struct KeyboardShortcuts {
     /// Starts or stops dictating into a chat's composer; held, it dictates
     /// until it is let go.
     pub dictate: Vec<String>,
+    /// Narrows the Projects sidebar to the projects needing attention, or
+    /// shows them all again.
+    pub filter_attention: Vec<String>,
+    /// Opens a folder as a new project.
+    pub open_project: Vec<String>,
+    /// Shows or hides every project's checkouts in the sidebar. Unbound by
+    /// default: it changes a lasting preference rather than the moment's
+    /// view.
+    pub toggle_checkouts: Vec<String>,
 }
 
 impl Default for KeyboardShortcuts {
@@ -417,7 +426,7 @@ impl KeyboardShortcuts {
                 find_in_pane: chords(&["Ctrl+F"]),
                 previous_column: chords(&["Alt+Q", "Ctrl+PageUp"]),
                 next_column: chords(&["Alt+R", "Ctrl+PageDown"]),
-                cycle_pane_width: chords(&["Alt+Shift+R"]),
+                cycle_pane_width: chords(&["Alt+W"]),
                 previous_workspace: chords(&["Alt+Shift+Tab", "Ctrl+Alt+PageUp"]),
                 next_workspace: chords(&["Alt+Tab", "Ctrl+Alt+PageDown"]),
                 review_toggle_viewed: chords(&["Alt+V"]),
@@ -430,8 +439,12 @@ impl KeyboardShortcuts {
                 new_native_thread: chords(&["Ctrl+T", "Ctrl+Shift+N"]),
                 chat_permissions: chords(&["Ctrl+O"]),
                 chat_model: chords(&["Ctrl+M"]),
-                chat_account: chords(&["Ctrl+Shift+A"]),
-                toggle_inspector: chords(&["Ctrl+Shift+I"]),
+                // `Ctrl+A` still selects a message being written: the
+                // workspace leaves the chord to a focused text field or
+                // editor first, and opens the picker only when nothing there
+                // took it, such as from an empty message.
+                chat_account: chords(&["Ctrl+A"]),
+                toggle_inspector: chords(&["Alt+I"]),
                 open_settings: chords(&["Ctrl+Comma"]),
                 move_pane_left: chords(&["Alt+Shift+Left"]),
                 move_pane_right: chords(&["Alt+Shift+Right"]),
@@ -449,6 +462,13 @@ impl KeyboardShortcuts {
                 rename_pane: chords(&["F2"]),
                 open_worktrees: chords(&["Ctrl+Shift+E"]),
                 dictate: chords(&["Ctrl+Shift+Space"]),
+                // `Alt` letters are the workspace's own, as for the inspector.
+                filter_attention: chords(&["Alt+A"]),
+                // `Ctrl+O` is the chat's permissions and a shell's own, so
+                // opening a project takes the `Ctrl+Shift` form the other
+                // workspace commands use.
+                open_project: chords(&["Ctrl+Shift+O"]),
+                toggle_checkouts: Vec::new(),
             },
             ShortcutPlatform::MacOs => Self {
                 new_terminal: chords(&["Cmd+Shift+T"]),
@@ -474,7 +494,9 @@ impl KeyboardShortcuts {
                 // keeps the pickers off both.
                 chat_permissions: chords(&["Cmd+Shift+O"]),
                 chat_model: chords(&["Cmd+Shift+M"]),
-                chat_account: chords(&["Cmd+Shift+A"]),
+                // Select All yields to the picker only where nothing is
+                // being written, as on Linux.
+                chat_account: chords(&["Cmd+A"]),
                 toggle_inspector: chords(&["Cmd+Option+I"]),
                 open_settings: chords(&["Cmd+Comma"]),
                 move_pane_left: chords(&["Cmd+Option+Shift+Left"]),
@@ -493,6 +515,10 @@ impl KeyboardShortcuts {
                 rename_pane: chords(&["F2"]),
                 open_worktrees: chords(&["Cmd+Shift+E"]),
                 dictate: chords(&["Cmd+Shift+Space"]),
+                filter_attention: chords(&["Cmd+Option+A"]),
+                // Command+O is the platform's Open.
+                open_project: chords(&["Cmd+O"]),
+                toggle_checkouts: Vec::new(),
             },
         }
     }
@@ -646,7 +672,7 @@ impl KeyboardShortcuts {
     }
 
     /// Every action's chord list, in the order the dialog presents them.
-    pub fn actions(&self) -> [&Vec<String>; 40] {
+    pub fn actions(&self) -> [&Vec<String>; 43] {
         [
             &self.new_terminal,
             &self.new_channel,
@@ -688,6 +714,9 @@ impl KeyboardShortcuts {
             &self.rename_pane,
             &self.open_worktrees,
             &self.dictate,
+            &self.filter_attention,
+            &self.open_project,
+            &self.toggle_checkouts,
         ]
     }
 
@@ -734,6 +763,9 @@ impl KeyboardShortcuts {
             37 => self.rename_pane = chords,
             38 => self.open_worktrees = chords,
             39 => self.dictate = chords,
+            40 => self.filter_attention = chords,
+            41 => self.open_project = chords,
+            42 => self.toggle_checkouts = chords,
             _ => panic!("unknown shortcut action"),
         }
     }
@@ -806,7 +838,7 @@ impl KeyboardShortcuts {
 }
 
 /// The serialized name of each action, in `KeyboardShortcuts::actions` order.
-const SHORTCUT_ACTIONS: [&str; 40] = [
+const SHORTCUT_ACTIONS: [&str; 43] = [
     "new_terminal",
     "new_channel",
     "clone_pane",
@@ -847,6 +879,9 @@ const SHORTCUT_ACTIONS: [&str; 40] = [
     "rename_pane",
     "open_worktrees",
     "dictate",
+    "filter_attention",
+    "open_project",
+    "toggle_checkouts",
 ];
 
 /// An action a shortcut table cannot bind.
@@ -1107,83 +1142,14 @@ pub enum ShortcutKey {
 }
 
 pub fn parse_shortcut(raw: &str) -> Result<ShortcutBinding, &'static str> {
-    let mut control = false;
-    let mut alt = false;
-    let mut shift = false;
-    let mut logo = false;
-    let mut key = None;
-    for token in raw.trim().split('+').map(str::trim) {
-        if token.eq_ignore_ascii_case("ctrl") || token.eq_ignore_ascii_case("control") {
-            if std::mem::replace(&mut control, true) {
-                return Err("keyboard shortcut repeats a modifier");
-            }
-        } else if token.eq_ignore_ascii_case("alt")
-            || token.eq_ignore_ascii_case("option")
-            || token.eq_ignore_ascii_case("opt")
-        {
-            if std::mem::replace(&mut alt, true) {
-                return Err("keyboard shortcut repeats a modifier");
-            }
-        } else if token.eq_ignore_ascii_case("shift") {
-            if std::mem::replace(&mut shift, true) {
-                return Err("keyboard shortcut repeats a modifier");
-            }
-        } else if ["super", "meta", "cmd", "command"]
-            .iter()
-            .any(|name| token.eq_ignore_ascii_case(name))
-        {
-            if std::mem::replace(&mut logo, true) {
-                return Err("keyboard shortcut repeats a modifier");
-            }
-        } else {
-            if key.is_some() {
-                return Err("keyboard shortcut must contain exactly one key");
-            }
-            key = if token.eq_ignore_ascii_case("left") {
-                Some(ShortcutKey::ArrowLeft)
-            } else if token.eq_ignore_ascii_case("right") {
-                Some(ShortcutKey::ArrowRight)
-            } else if token.eq_ignore_ascii_case("up") {
-                Some(ShortcutKey::ArrowUp)
-            } else if token.eq_ignore_ascii_case("down") {
-                Some(ShortcutKey::ArrowDown)
-            } else if token.eq_ignore_ascii_case("tab") {
-                Some(ShortcutKey::Tab)
-            } else if token.eq_ignore_ascii_case("space") {
-                Some(ShortcutKey::Space)
-            } else if token.eq_ignore_ascii_case("pageup") {
-                Some(ShortcutKey::PageUp)
-            } else if token.eq_ignore_ascii_case("pagedown") {
-                Some(ShortcutKey::PageDown)
-            } else if token.eq_ignore_ascii_case("comma") {
-                Some(ShortcutKey::Character(','))
-            } else if token.eq_ignore_ascii_case("plus") {
-                Some(ShortcutKey::Character('+'))
-            } else if token
-                .to_ascii_lowercase()
-                .strip_prefix('f')
-                .and_then(|number| number.parse::<u8>().ok())
-                .is_some_and(|number| (1..=12).contains(&number))
-            {
-                Some(ShortcutKey::Function(
-                    token[1..].parse().expect("validated function key"),
-                ))
-            } else {
-                let mut characters = token.chars();
-                match (characters.next(), characters.next()) {
-                    (Some(character), None) if character.is_ascii_graphic() => {
-                        Some(ShortcutKey::Character(character.to_ascii_lowercase()))
-                    }
-                    _ => {
-                        return Err(
-                            "keyboard shortcut key must be a letter, digit, punctuation, arrow, Tab, Space, PageUp, PageDown, or F1-F12 (use Comma and Plus for separator keys)",
-                        );
-                    }
-                }
-            };
-        }
-    }
-    if !(control || alt || logo) && !matches!(key, Some(ShortcutKey::Function(_))) {
+    let (chord, key) = lex_chord(raw, true)?;
+    let key = match key {
+        Some(ShownKey::Bound(key)) => Some(key),
+        Some(_) => return Err(UNBINDABLE_KEY),
+        None => None,
+    };
+    if !(chord.control || chord.alt || chord.logo) && !matches!(key, Some(ShortcutKey::Function(_)))
+    {
         return Err(if cfg!(target_os = "macos") {
             "keyboard shortcut must include Cmd, Ctrl, or Option"
         } else {
@@ -1191,12 +1157,256 @@ pub fn parse_shortcut(raw: &str) -> Result<ShortcutBinding, &'static str> {
         });
     }
     Ok(ShortcutBinding {
+        control: chord.control,
+        alt: chord.alt,
+        shift: chord.shift,
+        logo: chord.logo,
+        key: key.ok_or("keyboard shortcut must contain a key")?,
+    })
+}
+
+const UNBINDABLE_KEY: &str = "keyboard shortcut key must be a letter, digit, punctuation, arrow, Tab, Space, PageUp, PageDown, or F1-F12 (use Comma and Plus for separator keys)";
+
+/// Reads a chord in the grammar shortcuts are written in, without asking
+/// whether a binding could take it: `Shift+Enter` is a find field's chord,
+/// though no action may be bound to it.
+fn parse_chord(raw: &str) -> Result<ShownChord, &'static str> {
+    let (chord, key) = lex_chord(raw, false)?;
+    Ok(ShownChord {
+        key: key.ok_or("keyboard shortcut must contain a key")?,
+        ..chord
+    })
+}
+
+/// [`parse_chord`]'s modifiers, with its key where it names one; the chord
+/// returned holds a placeholder key. With `bindable`, a key no binding takes
+/// is refused where it is read, ahead of any later error in the chord.
+fn lex_chord(raw: &str, bindable: bool) -> Result<(ShownChord, Option<ShownKey>), &'static str> {
+    let mut control = false;
+    let mut alt = false;
+    let mut shift = false;
+    let mut logo = false;
+    let mut key = None;
+    for token in raw.trim().split('+').map(str::trim) {
+        let modifier =
+            if token.eq_ignore_ascii_case("ctrl") || token.eq_ignore_ascii_case("control") {
+                Some(&mut control)
+            } else if token.eq_ignore_ascii_case("alt")
+                || token.eq_ignore_ascii_case("option")
+                || token.eq_ignore_ascii_case("opt")
+            {
+                Some(&mut alt)
+            } else if token.eq_ignore_ascii_case("shift") {
+                Some(&mut shift)
+            } else if ["super", "meta", "cmd", "command"]
+                .iter()
+                .any(|name| token.eq_ignore_ascii_case(name))
+            {
+                Some(&mut logo)
+            } else {
+                None
+            };
+        if let Some(held) = modifier {
+            if std::mem::replace(held, true) {
+                return Err("keyboard shortcut repeats a modifier");
+            }
+            continue;
+        }
+        if key.is_some() {
+            return Err("keyboard shortcut must contain exactly one key");
+        }
+        key = match parse_key(token) {
+            Some(ShownKey::Bound(key)) => Some(ShownKey::Bound(key)),
+            Some(key) if !bindable => Some(key),
+            _ => return Err(UNBINDABLE_KEY),
+        };
+    }
+    let chord = ShownChord {
         control,
         alt,
         shift,
         logo,
-        key: key.ok_or("keyboard shortcut must contain a key")?,
-    })
+        key: ShownKey::Escape,
+    };
+    Ok((chord, key))
+}
+
+/// One key of a chord by the name it is written with.
+fn parse_key(token: &str) -> Option<ShownKey> {
+    let named = |name: &str| token.eq_ignore_ascii_case(name);
+    let bound = if named("left") {
+        ShortcutKey::ArrowLeft
+    } else if named("right") {
+        ShortcutKey::ArrowRight
+    } else if named("up") {
+        ShortcutKey::ArrowUp
+    } else if named("down") {
+        ShortcutKey::ArrowDown
+    } else if named("tab") {
+        ShortcutKey::Tab
+    } else if named("space") {
+        ShortcutKey::Space
+    } else if named("pageup") {
+        ShortcutKey::PageUp
+    } else if named("pagedown") {
+        ShortcutKey::PageDown
+    } else if named("comma") {
+        ShortcutKey::Character(',')
+    } else if named("plus") {
+        ShortcutKey::Character('+')
+    } else if named("enter") || named("return") {
+        return Some(ShownKey::Enter);
+    } else if named("escape") || named("esc") {
+        return Some(ShownKey::Escape);
+    } else if named("backspace") {
+        return Some(ShownKey::Backspace);
+    } else if named("delete") {
+        return Some(ShownKey::Delete);
+    } else if let Some(number) = token
+        .to_ascii_lowercase()
+        .strip_prefix('f')
+        .and_then(|number| number.parse::<u8>().ok())
+        .filter(|number| (1..=12).contains(number))
+    {
+        ShortcutKey::Function(number)
+    } else {
+        let mut characters = token.chars();
+        match (characters.next(), characters.next()) {
+            (Some(character), None) if character.is_ascii_graphic() => {
+                ShortcutKey::Character(character.to_ascii_lowercase())
+            }
+            _ => return None,
+        }
+    };
+    Some(ShownKey::Bound(bound))
+}
+
+/// A chord as people read it: the modifiers held and the key pressed with
+/// them. Beside every chord a binding can take, it covers the fixed ones
+/// controls answer, such as Enter or Escape in a find field.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct ShownChord {
+    pub control: bool,
+    pub alt: bool,
+    pub shift: bool,
+    pub logo: bool,
+    pub key: ShownKey,
+}
+
+/// The key of a [`ShownChord`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ShownKey {
+    /// A key a shortcut can be bound to.
+    Bound(ShortcutKey),
+    Enter,
+    Escape,
+    Backspace,
+    Delete,
+}
+
+impl ShownChord {
+    /// Reads `raw` in the grammar shortcuts are written in, such as
+    /// `Ctrl+Shift+T`, `cmd+comma` or `Shift+Enter`.
+    pub fn parse(raw: &str) -> Option<Self> {
+        parse_chord(raw).ok()
+    }
+
+    /// The keys as `platform`'s keyboards print them, one per key cap, in the
+    /// order its menus give them: `Ctrl`, `Shift`, `T` on Linux, and `⇧`,
+    /// `⌘`, `T` on macOS.
+    pub fn keys(self, platform: ShortcutPlatform) -> Vec<&'static str> {
+        let mut keys: Vec<&'static str> = match platform {
+            ShortcutPlatform::Linux => [
+                (self.control, "Ctrl"),
+                (self.alt, "Alt"),
+                (self.logo, "Super"),
+                (self.shift, "Shift"),
+            ]
+            .into_iter()
+            .filter_map(|(held, name)| held.then_some(name))
+            .collect(),
+            // Apple's order: Control, Option, Shift, Command.
+            ShortcutPlatform::MacOs => [
+                (self.control, "⌃"),
+                (self.alt, "⌥"),
+                (self.shift, "⇧"),
+                (self.logo, "⌘"),
+            ]
+            .into_iter()
+            .filter_map(|(held, name)| held.then_some(name))
+            .collect(),
+        };
+        keys.push(self.key.name(platform));
+        keys
+    }
+
+    /// The chord as one line of text, as a menu prints it: `Ctrl+Shift+T` on
+    /// Linux and `⇧⌘T` on macOS.
+    pub fn label(self, platform: ShortcutPlatform) -> String {
+        let keys = self.keys(platform);
+        match platform {
+            ShortcutPlatform::Linux => keys.join("+"),
+            ShortcutPlatform::MacOs => keys.concat(),
+        }
+    }
+}
+
+impl From<ShortcutBinding> for ShownChord {
+    fn from(binding: ShortcutBinding) -> Self {
+        Self {
+            control: binding.control,
+            alt: binding.alt,
+            shift: binding.shift,
+            logo: binding.logo,
+            key: ShownKey::Bound(binding.key),
+        }
+    }
+}
+
+impl ShownKey {
+    /// The key as `platform`'s keyboards print it.
+    pub fn name(self, platform: ShortcutPlatform) -> &'static str {
+        let mac = platform == ShortcutPlatform::MacOs;
+        match self {
+            Self::Bound(ShortcutKey::Character(character)) => character_name(character),
+            Self::Bound(ShortcutKey::ArrowLeft) => "←",
+            Self::Bound(ShortcutKey::ArrowRight) => "→",
+            Self::Bound(ShortcutKey::ArrowUp) => "↑",
+            Self::Bound(ShortcutKey::ArrowDown) => "↓",
+            Self::Bound(ShortcutKey::Tab) if mac => "⇥",
+            Self::Bound(ShortcutKey::Tab) => "Tab",
+            Self::Bound(ShortcutKey::Space) => "Space",
+            Self::Bound(ShortcutKey::PageUp) if mac => "⇞",
+            Self::Bound(ShortcutKey::PageUp) => "Page Up",
+            Self::Bound(ShortcutKey::PageDown) if mac => "⇟",
+            Self::Bound(ShortcutKey::PageDown) => "Page Down",
+            Self::Bound(ShortcutKey::Function(number)) => FUNCTION_KEYS
+                .get(usize::from(number).wrapping_sub(1))
+                .copied()
+                .unwrap_or("F?"),
+            Self::Enter if mac => "↩",
+            Self::Enter => "Enter",
+            Self::Escape => "Esc",
+            Self::Backspace if mac => "⌫",
+            Self::Backspace => "Backspace",
+            Self::Delete if mac => "⌦",
+            Self::Delete => "Delete",
+        }
+    }
+}
+
+const FUNCTION_KEYS: [&str; 12] = [
+    "F1", "F2", "F3", "F4", "F5", "F6", "F7", "F8", "F9", "F10", "F11", "F12",
+];
+
+/// A printable ASCII key as its key cap prints it: letters in capitals.
+fn character_name(character: char) -> &'static str {
+    const PRINTABLE: &str =
+        "!\"#$%&'()*+,-./0123456789:;<=>?@ABCDEFGHIJKLMNOPQRSTUVWXYZ[\\]^_`{|}~";
+    let character = character.to_ascii_uppercase();
+    PRINTABLE
+        .find(character)
+        .map_or("?", |index| &PRINTABLE[index..index + character.len_utf8()])
 }
 
 /// Canonical keys for searching bindings accepted with aliases, whitespace or
@@ -1379,6 +1589,10 @@ pub fn save_resume_sessions_after_reboot(
 
 const fn default_work_stale_after_days() -> u16 {
     crate::work::DEFAULT_STALE_AFTER_DAYS
+}
+
+const fn default_provider_cli_storage_limit_mib() -> u32 {
+    8192
 }
 
 const fn default_check_for_updates() -> bool {
@@ -1746,6 +1960,12 @@ pub struct AppSettings {
     /// every few hours. A check the user asks for runs either way.
     #[serde(default = "default_check_for_updates")]
     pub check_for_updates: bool,
+    /// Schedule updates for provider CLIs enrolled in this cagents instance.
+    #[serde(default = "default_check_for_updates")]
+    pub update_providers_automatically: bool,
+    /// Upper bound on published executables in a managed provider install.
+    #[serde(default = "default_provider_cli_storage_limit_mib")]
+    pub provider_cli_storage_limit_mib: u32,
     /// Days without activity after which a Work board card is stale. The
     /// daemon reads it from this file too; see `crate::work::stale_after_days`.
     #[serde(default = "default_work_stale_after_days")]
@@ -1874,6 +2094,8 @@ impl Default for AppSettings {
             relaunch_agents_on_upgrade: default_relaunch_agents_on_upgrade(),
             resume_sessions_after_reboot: false,
             check_for_updates: default_check_for_updates(),
+            update_providers_automatically: default_check_for_updates(),
+            provider_cli_storage_limit_mib: default_provider_cli_storage_limit_mib(),
             work_stale_after_days: default_work_stale_after_days(),
             shortcut_defaults_revision: SHORTCUT_DEFAULTS_REVISION,
             preference_defaults_revision: PREFERENCE_DEFAULTS_REVISION,
@@ -2077,7 +2299,7 @@ struct V2TomlSettings {
 /// `shortcut_defaults_revision`; one without it predates the first change of
 /// defaults and is at revision 1. Loading a file at an older revision moves
 /// every action still bound to that revision's default onto this build's.
-pub const SHORTCUT_DEFAULTS_REVISION: u32 = 7;
+pub const SHORTCUT_DEFAULTS_REVISION: u32 = 9;
 
 /// The first revision, and the one a file without a recorded revision is at.
 const FIRST_SHORTCUT_DEFAULTS_REVISION: u32 = 1;
@@ -2156,6 +2378,14 @@ struct RetiredShortcutDefault {
 /// Revision 7 puts pane navigation under the left hand, on `Alt+Q` and
 /// `Alt+R` beside `Ctrl+PageUp`/`Ctrl+PageDown`, and moves width cycling to
 /// `Alt+Shift+R`.
+/// Revision 8 drops Shift where it kept a chord apart from nothing: width
+/// cycling and the inspector join the workspace's `Alt` letters on `Alt+W`
+/// and `Alt+I`, and the account picker joins `Ctrl+M` and `Ctrl+O` on
+/// `Ctrl+U`. Creating a terminal, clone or channel keeps `Ctrl+Shift`, as a
+/// family beside `Ctrl+T` for a thread.
+/// Revision 9 moves the account picker to `Ctrl+A`, which the workspace now
+/// leaves to a focused text field or editor first, so it still selects what
+/// is being written.
 const LINUX_RETIRED_SHORTCUT_DEFAULTS: &[RetiredShortcutDefault] = &[
     RetiredShortcutDefault {
         action: "new_terminal",
@@ -2237,12 +2467,38 @@ const LINUX_RETIRED_SHORTCUT_DEFAULTS: &[RetiredShortcutDefault] = &[
         retired_in: 7,
         chords: &["Alt+R"],
     },
+    RetiredShortcutDefault {
+        action: "cycle_pane_width",
+        retired_in: 8,
+        chords: &["Alt+Shift+R"],
+    },
+    RetiredShortcutDefault {
+        action: "chat_account",
+        retired_in: 8,
+        chords: &["Ctrl+Shift+A"],
+    },
+    RetiredShortcutDefault {
+        action: "toggle_inspector",
+        retired_in: 8,
+        chords: &["Ctrl+Shift+I"],
+    },
+    RetiredShortcutDefault {
+        action: "chat_account",
+        retired_in: 9,
+        chords: &["Ctrl+U"],
+    },
 ];
 
 /// macOS's table first shipped with revision 6, so no file holds an earlier
 /// macOS default to move off. A revision that changes it records the chords it
 /// replaces here, as Linux's history does.
-const MACOS_RETIRED_SHORTCUT_DEFAULTS: &[RetiredShortcutDefault] = &[];
+///
+/// Revision 9 moves the account picker to `Cmd+A`, as on Linux.
+const MACOS_RETIRED_SHORTCUT_DEFAULTS: &[RetiredShortcutDefault] = &[RetiredShortcutDefault {
+    action: "chat_account",
+    retired_in: 9,
+    chords: &["Cmd+Shift+A"],
+}];
 
 /// Every default a revision replaced on this platform, oldest revision first.
 const RETIRED_SHORTCUT_DEFAULTS: &[RetiredShortcutDefault] = match ShortcutPlatform::CURRENT {
@@ -2318,9 +2574,12 @@ fn free_defaults(chords: Vec<String>, bound: &[ShortcutBinding]) -> Vec<String> 
 /// have moved to.
 ///
 /// An action the table lacks was on its default too, and the user chose the
-/// table's chords around it, so it takes part as if it held its old default.
-/// One introduced after the table was written never had one; it is left to
-/// `preserve_existing_shortcut`.
+/// table's chords around it, so it takes part as if it held its old default:
+/// it moves where its new chords are free and keeps the old ones where they
+/// are not, rather than ending up unbound. It is not implied onto a chord the
+/// table gives another action, and one whose old chords the table gives away
+/// entirely, like one the build that wrote the table may not have had, is
+/// left to `preserve_existing_shortcut`.
 fn adopt_shortcut_defaults(
     shortcuts: &mut toml::Table,
     revision: u32,
@@ -2337,19 +2596,31 @@ fn adopt_shortcut_defaults(
             && left.iter().all(|chord| right.contains(chord))
             && right.iter().all(|chord| left.contains(chord))
     };
+    let listed = bound_chords(shortcuts, &[]);
     let mut implied = Vec::new();
     for action in SHORTCUT_ACTIONS {
         if !shortcuts.contains_key(action)
-            && !INTRODUCED_SHORTCUT_ACTIONS.contains(&action)
+            && every_table_had(action, revision)
             && let Some(retired) = retired_default(action, revision)
         {
-            shortcuts.insert(action.into(), retired.to_vec().into());
-            implied.push(action);
+            // A chord the table gives another action was the user's choice
+            // over this default, so it is not implied back.
+            let free = free_defaults(
+                retired.iter().map(|chord| (*chord).to_owned()).collect(),
+                &listed,
+            );
+            if !free.is_empty() {
+                shortcuts.insert(action.into(), free.into());
+                implied.push(action);
+            }
         }
     }
     let mut moving: Vec<&str> = SHORTCUT_ACTIONS
         .into_iter()
         .filter(|action| {
+            if implied.contains(action) {
+                return true;
+            }
             let Some(chords) = shortcuts.get(*action).and_then(parsed_chords) else {
                 return false;
             };
@@ -2404,7 +2675,7 @@ fn preserve_existing_shortcut(shortcuts: &mut toml::Table, action: &str) {
 
 /// The actions added after the shortcut table was introduced, each of which
 /// an older table may lack.
-const INTRODUCED_SHORTCUT_ACTIONS: [&str; 35] = [
+const INTRODUCED_SHORTCUT_ACTIONS: [&str; 38] = [
     "find_in_pane",
     "toggle_projects",
     "rename_pane",
@@ -2440,7 +2711,33 @@ const INTRODUCED_SHORTCUT_ACTIONS: [&str; 35] = [
     "review_previous_change",
     "open_worktrees",
     "dictate",
+    "filter_attention",
+    "open_project",
+    "toggle_checkouts",
 ];
+
+/// Introduced actions that every build writing a table at the paired
+/// revision or later had: the revision after the one their builds started at.
+/// A table there that lacks one left it on that revision's default.
+const SHORTCUT_ACTIONS_IN_EVERY_TABLE_FROM: &[(&str, u32)] = &[
+    ("cycle_pane_width", 2),
+    ("clone_pane", 2),
+    ("new_channel", 2),
+    ("new_native_thread", 3),
+    ("toggle_inspector", 3),
+    ("chat_permissions", 5),
+    ("chat_model", 5),
+    ("chat_account", 5),
+];
+
+/// Whether every build that wrote a table at `revision` had `action`, so one
+/// the table lacks was on its default rather than unknown to it.
+fn every_table_had(action: &str, revision: u32) -> bool {
+    !INTRODUCED_SHORTCUT_ACTIONS.contains(&action)
+        || SHORTCUT_ACTIONS_IN_EVERY_TABLE_FROM
+            .iter()
+            .any(|(name, from)| *name == action && revision >= *from)
+}
 
 fn preserve_introduced_shortcuts(shortcuts: &mut toml::Table) {
     for action in INTRODUCED_SHORTCUT_ACTIONS {
@@ -3173,9 +3470,30 @@ fn save_unlocked(path: &Path, settings: &AppSettings) -> Result<(), SettingsErro
     Ok(())
 }
 
+/// Reads the storage limit from a single TOML snapshot. Legacy JSON predates
+/// this setting, so an absent TOML file supplies the default.
+pub(crate) fn provider_cli_storage_limit_mib(path: &Path) -> Result<u32, SettingsError> {
+    reject_symlink_components(path)?;
+    let read = validate_owned_directory(settings_parent(path)?)
+        .and_then(|()| crate::secure_file::open_owned_regular_file_readonly(path));
+    let mut file = match read {
+        Ok((file, _)) => file,
+        Err(error) if error.kind() == io::ErrorKind::NotFound => {
+            return Ok(default_provider_cli_storage_limit_mib());
+        }
+        Err(error) => return Err(error.into()),
+    };
+    let mut bytes = Vec::new();
+    file.read_to_end(&mut bytes)?;
+    Ok(parse_toml(&bytes)?.settings.provider_cli_storage_limit_mib)
+}
+
 fn load_toml(path: &Path) -> Result<Loaded, SettingsError> {
-    let bytes = read_private_file(path)?;
-    let document = std::str::from_utf8(&bytes)?;
+    parse_toml(&read_private_file(path)?)
+}
+
+fn parse_toml(bytes: &[u8]) -> Result<Loaded, SettingsError> {
+    let document = std::str::from_utf8(bytes)?;
     let settings = match toml::from_str::<SettingsHeader>(document)?.schema_version {
         LEGACY_SETTINGS_SCHEMA_VERSION => {
             AppSettings::from(toml::from_str::<V1TomlSettings>(document)?)
@@ -5300,10 +5618,7 @@ next_column = ["Alt+W", "Alt+Right"]
             ["Alt+R", "Ctrl+PageDown"]
         );
         assert!(migrated.editor_auto_save);
-        assert_eq!(
-            migrated.keyboard_shortcuts.cycle_pane_width,
-            ["Alt+Shift+R"]
-        );
+        assert_eq!(migrated.keyboard_shortcuts.cycle_pane_width, ["Alt+W"]);
         save(&path, &migrated).unwrap();
         assert_eq!(load(&path).unwrap(), migrated);
     }
@@ -5376,6 +5691,10 @@ next_column = ["Alt+W", "Alt+Right"]
             let mut document = toml::Table::try_from(AppSettings::default()).unwrap();
             document.insert("shortcut_defaults_revision".into(), 5.into());
             let shortcuts = document["keyboard_shortcuts"].as_table_mut().unwrap();
+            // A revision-5 table predates the sidebar's actions.
+            for action in ["filter_attention", "open_project", "toggle_checkouts"] {
+                shortcuts.remove(action);
+            }
             shortcuts.insert("chat_model".into(), model.into());
             shortcuts.insert("chat_permissions".into(), permissions.into());
             shortcuts.insert("new_terminal".into(), vec![occupied].into());
@@ -5390,6 +5709,258 @@ next_column = ["Alt+W", "Alt+Right"]
             save(&path, &loaded).unwrap();
             assert_eq!(load(&path).unwrap(), loaded);
         }
+    }
+
+    /// Revision 8 moves the chords that held Shift without needing it, and
+    /// only those still on their revision-7 default.
+    #[cfg(target_os = "linux")] // Linux's defaults history
+    #[test]
+    fn revision_8_moves_shortcuts_still_on_their_default_off_shift() {
+        let revision_7 = [
+            ("cycle_pane_width", "Alt+Shift+R", "Alt+W"),
+            ("chat_account", "Ctrl+Shift+A", "Ctrl+A"),
+            ("toggle_inspector", "Ctrl+Shift+I", "Alt+I"),
+        ];
+        let load_revision_7 = |extend: &dyn Fn(&mut toml::Table)| {
+            let directory = tempfile::tempdir().unwrap();
+            let path = path_in(&directory);
+            let mut document = toml::Table::try_from(AppSettings::default()).unwrap();
+            document.insert("shortcut_defaults_revision".into(), 7.into());
+            let shortcuts = document["keyboard_shortcuts"].as_table_mut().unwrap();
+            for (action, old, _) in revision_7 {
+                shortcuts.insert(action.into(), vec![old].into());
+            }
+            extend(shortcuts);
+            fs::write(&path, toml::to_string(&document).unwrap()).unwrap();
+            let loaded = load(&path).unwrap();
+            save(&path, &loaded).unwrap();
+            assert_eq!(load(&path).unwrap(), loaded);
+            loaded
+        };
+
+        // Every action on its old default moves.
+        let loaded = load_revision_7(&|_| {});
+        assert_eq!(loaded.keyboard_shortcuts, KeyboardShortcuts::default());
+        assert_eq!(
+            loaded.shortcut_defaults_revision,
+            SHORTCUT_DEFAULTS_REVISION
+        );
+
+        // A chord the user changed or added to stays as they set it.
+        let loaded = load_revision_7(&|shortcuts| {
+            shortcuts.insert("chat_account".into(), vec!["Ctrl+Shift+A", "Alt+U"].into());
+            shortcuts.insert("toggle_inspector".into(), vec!["F12"].into());
+        });
+        let shortcuts = &loaded.keyboard_shortcuts;
+        assert_eq!(shortcuts.chat_account, ["Ctrl+Shift+A", "Alt+U"]);
+        assert_eq!(shortcuts.toggle_inspector, ["F12"]);
+        assert_eq!(shortcuts.cycle_pane_width, ["Alt+W"]);
+
+        // A new chord another action holds stays with it, and the action
+        // that would have moved onto it keeps its old chord.
+        let loaded = load_revision_7(&|shortcuts| {
+            shortcuts.insert("new_terminal".into(), vec!["Ctrl+A"].into());
+            shortcuts.insert("open_settings".into(), vec!["Alt+I"].into());
+        });
+        let shortcuts = &loaded.keyboard_shortcuts;
+        assert_eq!(shortcuts.new_terminal, ["Ctrl+A"]);
+        assert_eq!(shortcuts.chat_account, ["Ctrl+Shift+A"]);
+        assert_eq!(shortcuts.open_settings, ["Alt+I"]);
+        assert_eq!(shortcuts.toggle_inspector, ["Ctrl+Shift+I"]);
+        assert_eq!(shortcuts.cycle_pane_width, ["Alt+W"]);
+    }
+
+    /// Revision 9 moves the account picker from `Ctrl+U` to `Ctrl+A` when it
+    /// is still on that default, keeps a chord the user chose, and gives the
+    /// sidebar's new actions their defaults only where no action holds them.
+    #[cfg(target_os = "linux")] // Linux's defaults history
+    #[test]
+    fn revision_9_moves_the_account_picker_to_ctrl_a() {
+        let load_revision_8 = |listed: &[(&str, &[&str])]| {
+            let directory = tempfile::tempdir().unwrap();
+            let path = path_in(&directory);
+            let mut document = toml::Table::try_from(AppSettings::default()).unwrap();
+            document.insert("shortcut_defaults_revision".into(), 8.into());
+            let shortcuts = document["keyboard_shortcuts"].as_table_mut().unwrap();
+            // What a revision-8 build wrote: no sidebar actions yet.
+            for action in ["filter_attention", "open_project", "toggle_checkouts"] {
+                shortcuts.remove(action);
+            }
+            shortcuts.insert("chat_account".into(), vec!["Ctrl+U"].into());
+            for (action, chords) in listed {
+                shortcuts.insert((*action).into(), chords.to_vec().into());
+            }
+            fs::write(&path, toml::to_string(&document).unwrap()).unwrap();
+            let loaded = load(&path).unwrap();
+            save(&path, &loaded).unwrap();
+            assert_eq!(load(&path).unwrap(), loaded);
+            loaded
+        };
+
+        // On its old default, with nothing else changed, the table reads as
+        // this build's defaults.
+        let loaded = load_revision_8(&[]);
+        assert_eq!(loaded.keyboard_shortcuts, KeyboardShortcuts::default());
+        assert_eq!(loaded.keyboard_shortcuts.chat_account, ["Ctrl+A"]);
+        assert_eq!(loaded.keyboard_shortcuts.filter_attention, ["Alt+A"]);
+        assert_eq!(loaded.keyboard_shortcuts.open_project, ["Ctrl+Shift+O"]);
+        assert!(loaded.keyboard_shortcuts.toggle_checkouts.is_empty());
+        assert_eq!(
+            loaded.shortcut_defaults_revision,
+            SHORTCUT_DEFAULTS_REVISION
+        );
+
+        // A rebind stays as the user set it.
+        let loaded = load_revision_8(&[("chat_account", &["F9"])]);
+        assert_eq!(loaded.keyboard_shortcuts.chat_account, ["F9"]);
+
+        // Another action the user put on `Ctrl+A` keeps it, and the picker
+        // keeps `Ctrl+U`; one on `Alt+A` or `Ctrl+Shift+O` keeps that, and
+        // the new action starts unbound rather than take it.
+        let loaded = load_revision_8(&[
+            ("new_terminal", &["Ctrl+A"]),
+            ("clone_pane", &["Alt+A"]),
+            ("new_channel", &["Ctrl+Shift+O"]),
+        ]);
+        let shortcuts = &loaded.keyboard_shortcuts;
+        assert_eq!(shortcuts.new_terminal, ["Ctrl+A"]);
+        assert_eq!(shortcuts.chat_account, ["Ctrl+U"]);
+        assert_eq!(shortcuts.clone_pane, ["Alt+A"]);
+        assert!(shortcuts.filter_attention.is_empty());
+        assert_eq!(shortcuts.new_channel, ["Ctrl+Shift+O"]);
+        assert!(shortcuts.open_project.is_empty());
+    }
+
+    /// macOS's account picker moved off `Cmd+Shift+A` at revision 9, and the
+    /// chord it left is free in the table that replaced it.
+    #[test]
+    fn macos_retires_the_account_pickers_shift_chord_at_revision_9() {
+        let retired = MACOS_RETIRED_SHORTCUT_DEFAULTS
+            .iter()
+            .find(|retired| retired.action == "chat_account" && retired.retired_in == 9)
+            .expect("the macOS account picker's revision-8 chord is retired");
+        assert_eq!(retired.chords, ["Cmd+Shift+A"]);
+        let mac = KeyboardShortcuts::for_platform(ShortcutPlatform::MacOs);
+        assert_eq!(mac.chat_account, ["Cmd+A"]);
+        assert!(
+            mac.actions()
+                .iter()
+                .all(|chords| !chords.iter().any(|chord| chord == "Cmd+Shift+A")),
+            "no macOS default holds the retired chord"
+        );
+        assert_eq!(
+            mac.fault_on(ShortcutPlatform::MacOs).map(|f| f.action),
+            None
+        );
+    }
+
+    /// Key caps come from the parsed chord: aliases and case read alike, and
+    /// each platform names and orders the keys as its keyboards and menus do.
+    #[test]
+    fn a_chord_shows_as_the_keys_its_platform_prints() {
+        let keys = |raw: &str, platform| ShownChord::parse(raw).unwrap().keys(platform);
+        let label = |raw: &str, platform| ShownChord::parse(raw).unwrap().label(platform);
+        let linux = ShortcutPlatform::Linux;
+        let mac = ShortcutPlatform::MacOs;
+        assert_eq!(keys("Ctrl+M", linux), ["Ctrl", "M"]);
+        assert_eq!(
+            keys("shift+control+space", linux),
+            ["Ctrl", "Shift", "Space"]
+        );
+        assert_eq!(keys("Super+Alt+t", linux), ["Alt", "Super", "T"]);
+        assert_eq!(keys("Ctrl+Comma", linux), ["Ctrl", ","]);
+        assert_eq!(keys("Ctrl+Plus", linux), ["Ctrl", "+"]);
+        assert_eq!(keys("Alt+PageUp", linux), ["Alt", "Page Up"]);
+        assert_eq!(keys("Alt+Shift+Down", linux), ["Alt", "Shift", "↓"]);
+        assert_eq!(keys("Shift+F8", linux), ["Shift", "F8"]);
+        assert_eq!(keys("Escape", linux), ["Esc"]);
+        assert_eq!(keys("Shift+Enter", linux), ["Shift", "Enter"]);
+        assert_eq!(label("Ctrl+Shift+T", linux), "Ctrl+Shift+T");
+        assert_eq!(label("Option+Shift+Tab", linux), "Alt+Shift+Tab");
+
+        assert_eq!(keys("Cmd+Shift+P", mac), ["⇧", "⌘", "P"]);
+        assert_eq!(
+            keys("ctrl+option+cmd+shift+k", mac),
+            ["⌃", "⌥", "⇧", "⌘", "K"]
+        );
+        assert_eq!(keys("Cmd+Enter", mac), ["⌘", "↩"]);
+        assert_eq!(keys("Option+Tab", mac), ["⌥", "⇥"]);
+        assert_eq!(label("Cmd+Shift+T", mac), "⇧⌘T");
+        assert_eq!(label("Cmd+Comma", mac), "⌘,");
+
+        assert_eq!(ShownChord::parse("Hyper+X"), None);
+        assert_eq!(ShownChord::parse("Ctrl+Shift"), None);
+        // A key a binding can't take still parses as a chord, but no
+        // shortcut may hold it.
+        assert!(ShownChord::parse("Ctrl+Enter").is_some());
+        assert!(parse_shortcut("Ctrl+Enter").is_err());
+        assert_eq!(
+            ShownChord::from(parse_shortcut("alt+q").unwrap()),
+            ShownChord::parse("Alt+Q").unwrap()
+        );
+    }
+
+    /// A hand-written revision-7 table that lists only some actions leaves the
+    /// rest on their revision-7 defaults, so revision 8 moves those as it
+    /// moves listed ones: onto the new chord when it is free, and otherwise
+    /// keeping the old one rather than losing the shortcut.
+    #[cfg(target_os = "linux")] // Linux's defaults history
+    #[test]
+    fn revision_8_moves_the_shortcuts_a_sparse_revision_7_table_leaves_out() {
+        let load_sparse = |listed: &[(&str, &[&str])]| {
+            let directory = tempfile::tempdir().unwrap();
+            let path = path_in(&directory);
+            let mut shortcuts = toml::Table::new();
+            for (action, chords) in listed {
+                shortcuts.insert((*action).into(), chords.to_vec().into());
+            }
+            let mut document = toml::Table::try_from(AppSettings::default()).unwrap();
+            document.insert("shortcut_defaults_revision".into(), 7.into());
+            document.insert("keyboard_shortcuts".into(), shortcuts.into());
+            fs::write(&path, toml::to_string(&document).unwrap()).unwrap();
+            let loaded = load(&path).unwrap();
+            save(&path, &loaded).unwrap();
+            assert_eq!(load(&path).unwrap(), loaded);
+            loaded
+        };
+
+        // Nothing holds the new chords: every omitted action moves.
+        let loaded = load_sparse(&[("chat_model", &["Alt+M"])]);
+        let shortcuts = &loaded.keyboard_shortcuts;
+        assert_eq!(shortcuts.chat_model, ["Alt+M"]);
+        assert_eq!(shortcuts.chat_account, ["Ctrl+A"]);
+        assert_eq!(shortcuts.toggle_inspector, ["Alt+I"]);
+        assert_eq!(shortcuts.cycle_pane_width, ["Alt+W"]);
+        assert_eq!(
+            loaded.shortcut_defaults_revision,
+            SHORTCUT_DEFAULTS_REVISION
+        );
+
+        // A listed action holds the new chords: the omitted actions keep the
+        // chords they had at revision 7 rather than ending up unbound.
+        let loaded = load_sparse(&[
+            ("new_terminal", &["Ctrl+A"]),
+            ("open_settings", &["Alt+I"]),
+            ("next_workspace", &["Alt+W"]),
+        ]);
+        let shortcuts = &loaded.keyboard_shortcuts;
+        assert_eq!(shortcuts.new_terminal, ["Ctrl+A"]);
+        assert_eq!(shortcuts.open_settings, ["Alt+I"]);
+        assert_eq!(shortcuts.next_workspace, ["Alt+W"]);
+        assert_eq!(shortcuts.chat_account, ["Ctrl+Shift+A"]);
+        assert_eq!(shortcuts.toggle_inspector, ["Ctrl+Shift+I"]);
+        assert_eq!(shortcuts.cycle_pane_width, ["Alt+Shift+R"]);
+
+        // A listed action holds the old chord too: the user's choice stands,
+        // and the omitted action takes no chord rather than share it.
+        let loaded = load_sparse(&[
+            ("new_terminal", &["Alt+I"]),
+            ("open_settings", &["Ctrl+Shift+I"]),
+        ]);
+        let shortcuts = &loaded.keyboard_shortcuts;
+        assert_eq!(shortcuts.new_terminal, ["Alt+I"]);
+        assert_eq!(shortcuts.open_settings, ["Ctrl+Shift+I"]);
+        assert!(shortcuts.toggle_inspector.is_empty());
     }
 
     #[test]
@@ -5407,7 +5978,7 @@ next_column = ["Alt+W", "Alt+Right"]
     fn introducing_pane_cycling_preserves_an_existing_binding_of_its_default() {
         let directory = tempfile::tempdir().unwrap();
         let path = directory.path().join("settings.toml");
-        for (version, binding) in [(2, "\"Alt+Shift+R\""), (3, "[\"Alt+Shift+R\"]")] {
+        for (version, binding) in [(2, "\"Alt+W\""), (3, "[\"Alt+W\"]")] {
             let inspector = if version == 3 {
                 "inspector_width = 380.0\n"
             } else {
@@ -5415,7 +5986,7 @@ next_column = ["Alt+W", "Alt+Right"]
             };
             fs::write(&path, format!("schema_version = {version}\nmax_hot_cards = 6\nhibernation_delay_ms = 30000\nterminal_font_size = 14.0\nsidebar_width = 280.0\ndefault_column_fraction = 0.72\n{inspector}[keyboard_shortcuts]\nnew_terminal = {binding}\n")).unwrap();
             let migrated = load(&path).unwrap();
-            assert_eq!(migrated.keyboard_shortcuts.new_terminal, ["Alt+Shift+R"]);
+            assert_eq!(migrated.keyboard_shortcuts.new_terminal, ["Alt+W"]);
             assert!(migrated.keyboard_shortcuts.cycle_pane_width.is_empty());
             save(&path, &migrated).unwrap();
             assert_eq!(load(&path).unwrap(), migrated);
@@ -5532,7 +6103,7 @@ next_column = ["Alt+W", "Alt+Right"]
                     close
                 };
                 let expected_width = if matches!(revision, 2 | 3) && width == ["Ctrl+Shift+R"] {
-                    vec!["Alt+Shift+R"]
+                    vec!["Alt+W"]
                 } else {
                     width
                 };
@@ -5564,10 +6135,10 @@ next_column = ["Alt+W", "Alt+Right"]
         shortcuts.remove("chat_account");
         shortcuts.remove("chat_model");
         shortcuts.insert("chat_permissions".into(), Vec::<String>::new().into());
-        shortcuts.insert("new_terminal".into(), vec!["Ctrl+Shift+A"].into());
+        shortcuts.insert("new_terminal".into(), vec!["Ctrl+A"].into());
         fs::write(&path, toml::to_string_pretty(&document).unwrap()).unwrap();
         let loaded = load(&path).unwrap();
-        assert_eq!(loaded.keyboard_shortcuts.new_terminal, ["Ctrl+Shift+A"]);
+        assert_eq!(loaded.keyboard_shortcuts.new_terminal, ["Ctrl+A"]);
         assert!(loaded.keyboard_shortcuts.chat_account.is_empty());
         assert_eq!(loaded.keyboard_shortcuts.chat_model, ["Ctrl+M"]);
         assert!(loaded.keyboard_shortcuts.chat_permissions.is_empty());
@@ -5587,7 +6158,7 @@ next_column = ["Alt+W", "Alt+Right"]
             shortcuts.insert("close_focused_column".into(), vec!["Ctrl+Shift+W"].into());
             shortcuts.insert("cycle_pane_width".into(), vec!["Ctrl+Shift+R"].into());
             shortcuts.insert("new_channel".into(), vec!["Ctrl+W"].into());
-            shortcuts.insert("clone_pane".into(), vec!["Alt+Shift+R"].into());
+            shortcuts.insert("clone_pane".into(), vec!["Alt+W"].into());
             fs::write(&path, toml::to_string_pretty(&document).unwrap()).unwrap();
             let loaded = load_detailed(&path).unwrap();
             assert_eq!(loaded.set_aside().count(), 0, "revision {revision}");
@@ -5595,7 +6166,7 @@ next_column = ["Alt+W", "Alt+Right"]
             assert_eq!(shortcuts.close_focused_column, ["Ctrl+Shift+W"]);
             assert_eq!(shortcuts.cycle_pane_width, ["Ctrl+Shift+R"]);
             assert_eq!(shortcuts.new_channel, ["Ctrl+W"]);
-            assert_eq!(shortcuts.clone_pane, ["Alt+Shift+R"]);
+            assert_eq!(shortcuts.clone_pane, ["Alt+W"]);
             save(&path, &loaded.settings).unwrap();
             assert_eq!(load(&path).unwrap(), loaded.settings);
         }
@@ -5637,11 +6208,11 @@ next_column = ["Alt+W", "Alt+Right"]
         shortcuts.insert("next_column".into(), vec!["Ctrl+PageDown"].into());
         shortcuts.insert("cycle_pane_width".into(), vec!["Alt+R"].into());
         shortcuts.insert("clone_pane".into(), vec!["Alt+Q"].into());
-        shortcuts.insert("open_settings".into(), vec!["Alt+Shift+R"].into());
+        shortcuts.insert("open_settings".into(), vec!["Alt+W"].into());
         fs::write(&path, toml::to_string_pretty(&document).unwrap()).unwrap();
         let shortcuts = load(&path).unwrap().keyboard_shortcuts;
         assert_eq!(shortcuts.clone_pane, ["Alt+Q"]);
-        assert_eq!(shortcuts.open_settings, ["Alt+Shift+R"]);
+        assert_eq!(shortcuts.open_settings, ["Alt+W"]);
         assert_eq!(shortcuts.previous_column, ["Ctrl+PageUp"]);
         // Its new default taken, width cycling keeps Alt+R, so next pane
         // cannot have it.

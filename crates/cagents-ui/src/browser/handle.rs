@@ -1,23 +1,30 @@
 use std::{
-    collections::VecDeque,
+    collections::{HashSet, VecDeque},
     path::PathBuf,
     pin::Pin,
     sync::{
-        Arc, Mutex,
+        Arc, Mutex, OnceLock,
         atomic::{AtomicBool, AtomicU64, Ordering},
     },
 };
 
-use crossbeam_channel::{Receiver, Sender, TrySendError};
+use cosmic::iced::keyboard::key::Physical as PhysicalKey;
+use crossbeam_channel::{Receiver, Sender};
 use url::Url;
 
 use super::{
-    BrowserError, BrowserEvent, BrowserInput, BrowserRestoreState, DelegateRequest,
-    DelegateRequestId, PhysicalViewport, SurfacePlacement, fallback::WaylandSubsurfaceFactory,
+    BrowserError, BrowserEvent, BrowserInput, BrowserMouseButton, BrowserRestoreState, ButtonState,
+    DelegateRequest, DelegateRequestId, PhysicalViewport, SurfacePlacement, TouchState,
+    fallback::{SubsurfacePosition, WaylandSubsurfaceFactory},
     runtime,
 };
 
 const COMMAND_CAPACITY: usize = 64;
+// Count dispatches, so mixed input cannot queue more engine work than a burst
+// of keys. Keep navigation and replies on their own budget.
+const INPUT_COMMAND_CAPACITY: usize = 64;
+// Give other cards and Servo wakeups a turn between batches.
+const KEY_BATCH_SIZE: usize = 32;
 const EVENT_CAPACITY: usize = 128;
 const CRITICAL_EVENT_RESERVE: usize = 8;
 static EVENT_SOURCE_ID: AtomicU64 = AtomicU64::new(1);
@@ -26,13 +33,19 @@ static EVENT_SOURCE_ID: AtomicU64 = AtomicU64::new(1);
 pub(crate) enum Command {
     Import(super::ImportRequest),
     Navigate(Url),
+    /// As [`Command::Navigate`], after forgetting what an agent may have left
+    /// for the new address: see [`BrowserHandle::navigate_fresh`].
+    FreshNavigate(Url),
     Back,
     Forward,
     Reload,
+    /// See [`BrowserHandle::reload_fresh`].
+    FreshReload,
     Stop,
     Hibernate,
     Restore,
     Input(BrowserInput),
+    Keys(Vec<BrowserInput>),
     ClipboardText {
         id: DelegateRequestId,
         result: Result<String, String>,
@@ -41,7 +54,11 @@ pub(crate) enum Command {
         id: DelegateRequestId,
         paths: Option<Vec<PathBuf>>,
     },
-    Shutdown,
+    /// What the person chose from the page's context menu `id`.
+    ContextMenu {
+        id: u64,
+        command: super::ContextMenuCommand,
+    },
     WakeCoalesced,
 }
 
@@ -57,60 +74,215 @@ pub(crate) struct CoalescedCommands {
     /// Widget-owned real geometry; see [`BrowserHandle::set_presented`].
     pub presented: Option<bool>,
     pub focused: Option<bool>,
+    /// Whether an agent controls the pane; see [`BrowserHandle::set_driven`].
+    pub driven: Option<bool>,
     pub pointer_motion: Option<BrowserInput>,
     pub wheel: Option<BrowserInput>,
-    pub touch_motion: Option<BrowserInput>,
 }
 
 #[derive(Debug)]
 pub(crate) struct CommandMailbox {
-    tx: Sender<Command>,
-    rx: Receiver<Command>,
-    coalesced: Mutex<CoalescedCommands>,
-    /// A [`Command::WakeCoalesced`] is queued or owed for the values in
-    /// `coalesced`, so a producer need not send another.
-    wake_pending: AtomicBool,
-    /// The wake `wake_pending` promises could not be queued because the queue
-    /// was full. [`Self::try_recv`] delivers it in place of a queued command.
-    wake_owed: AtomicBool,
+    ready_tx: Sender<()>,
+    ready_rx: Receiver<()>,
+    pending: Mutex<PendingCommands>,
     shutdown_requested: AtomicBool,
     /// Set by the engine once this card can never be serviced again: it was
     /// closed, or the engine thread unwound out from under it. Commands then
     /// fail loudly instead of accumulating in a queue that has no reader.
     engine_gone: AtomicBool,
+    /// Also called whenever the receiver becomes ready, for an engine that
+    /// waits on file descriptors rather than on channels.
+    waker: OnceLock<Waker>,
+    /// Where the card's child surface sits, which the UI thread sets itself
+    /// rather than queueing for the engine.
+    position: Arc<SubsurfacePosition>,
+}
+
+/// Wakes an engine's loop.
+pub(crate) struct Waker(pub Box<dyn Fn() + Send + Sync>);
+
+impl std::fmt::Debug for Waker {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        formatter.write_str("Waker")
+    }
+}
+
+#[derive(Debug, Default)]
+struct PendingCommands {
+    // One FIFO keeps discrete input in order with clicks, navigation and the
+    // wake for coalesced state, even though they have separate capacity limits.
+    queue: VecDeque<Command>,
+    commands: usize,
+    inputs: usize,
+    // Each admitted press reserves one input dispatch for its release, even
+    // after the engine takes the press. Queued dispatches and reservations
+    // together fit in INPUT_COMMAND_CAPACITY.
+    pressed: HashSet<PressedInput>,
+    // Keep the last abandoned capture's identities for real releases that
+    // arrive after refocus. They no longer reserve dispatches.
+    abandoned: HashSet<PressedInput>,
+    coalesced: Option<CoalescedCommands>,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+enum PressedInput {
+    Key(PhysicalKey),
+    Mouse(BrowserMouseButton),
+    Touch(i32),
+}
+
+impl PendingCommands {
+    fn admit_input(&mut self, input: &BrowserInput, needs_dispatch: bool) -> bool {
+        let used = self.inputs + self.pressed.len() + usize::from(needs_dispatch);
+        let (identity, state) = match *input {
+            BrowserInput::Key {
+                state,
+                physical_key,
+                repeat,
+                ..
+            } => {
+                let identity = PressedInput::Key(physical_key);
+                if state == ButtonState::Pressed && repeat {
+                    return used <= INPUT_COMMAND_CAPACITY && self.pressed.contains(&identity);
+                }
+                (identity, state)
+            }
+            BrowserInput::MouseButton { state, button, .. } => (PressedInput::Mouse(button), state),
+            BrowserInput::Touch { state, id, .. } => {
+                let identity = PressedInput::Touch(id);
+                match state {
+                    TouchState::Down => (identity, ButtonState::Pressed),
+                    TouchState::Up | TouchState::Cancel => (identity, ButtonState::Released),
+                    TouchState::Move => {
+                        return used <= INPUT_COMMAND_CAPACITY && self.pressed.contains(&identity);
+                    }
+                }
+            }
+            _ => return used <= INPUT_COMMAND_CAPACITY,
+        };
+
+        match state {
+            ButtonState::Pressed => {
+                self.abandoned.remove(&identity);
+                used < INPUT_COMMAND_CAPACITY && self.pressed.insert(identity)
+            }
+            ButtonState::Released => {
+                self.pressed.remove(&identity)
+                    || (self.abandoned.remove(&identity) && used <= INPUT_COMMAND_CAPACITY)
+            }
+        }
+    }
+
+    fn abandon_input(&mut self) {
+        if !self.pressed.is_empty() {
+            std::mem::swap(&mut self.pressed, &mut self.abandoned);
+            self.pressed.clear();
+        }
+    }
 }
 
 impl CommandMailbox {
     pub(crate) fn new() -> Arc<Self> {
-        let (tx, rx) = crossbeam_channel::bounded(COMMAND_CAPACITY);
+        let (ready_tx, ready_rx) = crossbeam_channel::bounded(1);
         Arc::new(Self {
-            tx,
-            rx,
-            coalesced: Mutex::new(CoalescedCommands::default()),
-            wake_pending: AtomicBool::new(false),
-            wake_owed: AtomicBool::new(false),
+            ready_tx,
+            ready_rx,
+            pending: Mutex::new(PendingCommands::default()),
             shutdown_requested: AtomicBool::new(false),
             engine_gone: AtomicBool::new(false),
+            waker: OnceLock::new(),
+            position: Arc::default(),
         })
     }
 
-    /// What the engine selects on to learn that this card has work.
-    pub(crate) fn receiver(&self) -> &Receiver<Command> {
-        &self.rx
+    /// Where the card's child surface sits in its window.
+    pub(crate) fn position(&self) -> &Arc<SubsurfacePosition> {
+        &self.position
     }
 
-    /// The engine's next command for this card: an owed coalesced wake first,
-    /// then the queue.
-    pub(crate) fn try_recv(&self) -> Option<Command> {
-        if self.wake_owed.swap(false, Ordering::AcqRel) {
-            return Some(Command::WakeCoalesced);
+    /// Calls `waker` from now on whenever this card has new work. An engine
+    /// sets it once, when it takes the card.
+    pub(crate) fn set_waker(&self, waker: Waker) {
+        let _ = self.waker.set(waker);
+        // Work queued before the waker existed still needs a turn.
+        self.wake();
+    }
+
+    fn wake(&self) {
+        if let Some(Waker(wake)) = self.waker.get() {
+            wake();
         }
-        self.rx.try_recv().ok()
+    }
+
+    /// What the engine selects on to learn that this card has work.
+    pub(crate) fn receiver(&self) -> &Receiver<()> {
+        &self.ready_rx
+    }
+
+    pub(crate) fn try_recv(&self) -> Option<Command> {
+        let mut pending = self.pending();
+        let command = pending.queue.pop_front();
+        match &command {
+            Some(Command::Keys(_) | Command::Input(_)) => pending.inputs -= 1,
+            Some(Command::WakeCoalesced) | None => {}
+            Some(_) => pending.commands -= 1,
+        }
+        if pending.queue.is_empty() {
+            // Keep the receiver ready until the last command has been taken.
+            // Clearing and publishing readiness use the same queue lock.
+            let _ = self.ready_rx.try_recv();
+        }
+        command
     }
 
     pub(crate) fn send(&self, command: Command) -> Result<(), BrowserError> {
         self.check_live()?;
-        self.tx.try_send(command).map_err(map_send_error)
+        let mut pending = self.pending();
+        if pending.commands == COMMAND_CAPACITY {
+            return Err(BrowserError::CommandQueueFull);
+        }
+        pending.commands += 1;
+        self.enqueue(&mut pending, command);
+        Ok(())
+    }
+
+    fn send_input(&self, input: BrowserInput) -> Result<(), BrowserError> {
+        self.check_live()?;
+        let mut pending = self.pending();
+        let is_key = matches!(input, BrowserInput::Key { .. });
+        let append_key = matches!(pending.queue.back(), Some(Command::Keys(keys)) if is_key && keys.len() < KEY_BATCH_SIZE);
+        // Motion may replace the preceding motion of the same contact. Keep
+        // it in the FIFO so it cannot overtake the contact's Down or Up.
+        let replace_touch_motion = matches!(
+            (&input, pending.queue.back()),
+            (
+                BrowserInput::Touch { state: TouchState::Move, id, .. },
+                Some(Command::Input(BrowserInput::Touch { state: TouchState::Move, id: queued_id, .. }))
+            ) if id == queued_id
+        );
+        if !pending.admit_input(&input, !(append_key || replace_touch_motion)) {
+            drop(pending);
+            tracing::debug!("dropped browser input");
+            return Ok(());
+        }
+        if append_key && let Some(Command::Keys(keys)) = pending.queue.back_mut() {
+            keys.push(input);
+            return Ok(());
+        }
+
+        if replace_touch_motion && let Some(command) = pending.queue.back_mut() {
+            *command = Command::Input(input);
+            return Ok(());
+        }
+
+        pending.inputs += 1;
+        let command = if is_key {
+            Command::Keys(vec![input])
+        } else {
+            Command::Input(input)
+        };
+        self.enqueue(&mut pending, command);
+        Ok(())
     }
 
     pub(crate) fn update_coalesced(
@@ -118,75 +290,55 @@ impl CommandMailbox {
         update: impl FnOnce(&mut CoalescedCommands),
     ) -> Result<(), BrowserError> {
         self.check_live()?;
-        update(&mut self.coalesced());
-        if !self.wake_pending.swap(true, Ordering::AcqRel)
-            && let Err(error) = self.queue_wake()
-        {
-            self.wake_pending.store(false, Ordering::Release);
-            return Err(error);
+        let mut pending = self.pending();
+        self.coalesce(&mut pending, update);
+        Ok(())
+    }
+
+    fn coalesce(&self, pending: &mut PendingCommands, update: impl FnOnce(&mut CoalescedCommands)) {
+        if pending.coalesced.is_none() {
+            self.enqueue(pending, Command::WakeCoalesced);
         }
+        update(
+            pending
+                .coalesced
+                .get_or_insert_with(CoalescedCommands::default),
+        );
+    }
+
+    fn update_capture(
+        &self,
+        active: bool,
+        update: impl FnOnce(&mut CoalescedCommands),
+    ) -> Result<(), BrowserError> {
+        self.check_live()?;
+        let mut pending = self.pending();
+        if !active {
+            pending.abandon_input();
+        }
+        self.coalesce(&mut pending, update);
         Ok(())
     }
 
     pub(crate) fn drain_coalesced(&self) -> CoalescedCommands {
-        let drained = std::mem::take(&mut *self.coalesced());
-        self.wake_pending.store(false, Ordering::Release);
-        self.wake_for_late_deposits();
-        drained
+        self.pending().coalesced.take().unwrap_or_default()
     }
 
-    /// A producer can race between the take and clearing `wake_pending`: it saw
-    /// the flag still set and sent nothing. Its values need another wake.
-    fn wake_for_late_deposits(&self) {
-        let has_more = {
-            let state = self.coalesced();
-            state.viewport.is_some()
-                || state.placement.is_some()
-                || state.scale_factor.is_some()
-                || state.residency.is_some()
-                || state.presented.is_some()
-                || state.focused.is_some()
-                || state.pointer_motion.is_some()
-                || state.wheel.is_some()
-                || state.touch_motion.is_some()
-        };
-        if has_more && !self.wake_pending.swap(true, Ordering::AcqRel) {
-            // Only disconnection fails, and then nothing is left to wake.
-            let _ = self.queue_wake();
-        }
-    }
-
-    /// Delivers the wake the caller just claimed through `wake_pending`.
-    ///
-    /// A full queue does not lose it: the wake is owed instead, and the engine
-    /// collects it through [`Self::try_recv`] while it works through the queued
-    /// commands. Dropping it would leave `wake_pending` set with nothing to
-    /// clear it, so every later update would skip its wake and the coalesced
-    /// pointer, focus, viewport and placement state would never be applied.
-    fn queue_wake(&self) -> Result<(), BrowserError> {
-        match self.tx.try_send(Command::WakeCoalesced) {
-            Ok(()) => Ok(()),
-            Err(TrySendError::Full(_)) => {
-                self.wake_owed.store(true, Ordering::Release);
-                // The engine may have emptied the queue between the failed send
-                // and that store, leaving no queued command to make it read
-                // the owed wake. Sending again settles it: success queues a
-                // wake (a duplicate drains nothing), and a full queue proves
-                // commands remain after the store for the engine to receive.
-                match self.tx.try_send(Command::WakeCoalesced) {
-                    Ok(()) | Err(TrySendError::Full(_)) => Ok(()),
-                    Err(TrySendError::Disconnected(_)) => Err(BrowserError::ThreadStopped),
-                }
-            }
-            Err(TrySendError::Disconnected(_)) => Err(BrowserError::ThreadStopped),
+    fn enqueue(&self, pending: &mut PendingCommands, command: Command) {
+        let was_empty = pending.queue.is_empty();
+        pending.queue.push_back(command);
+        if was_empty {
+            let _ = self.ready_tx.try_send(());
+            self.wake();
         }
     }
 
     pub(crate) fn request_shutdown(&self) {
         self.shutdown_requested.store(true, Ordering::Release);
-        // The flag is authoritative. This packet only shortens the engine's
-        // bounded select timeout when there is room in the command queue.
-        let _ = self.tx.try_send(Command::Shutdown);
+        // The engine checks the flag after every dispatch, including a wake
+        // with an empty queue.
+        let _ = self.ready_tx.try_send(());
+        self.wake();
     }
 
     pub(crate) fn shutdown_requested(&self) -> bool {
@@ -208,23 +360,12 @@ impl CommandMailbox {
         Ok(())
     }
 
-    /// Locks the coalescing slot, ignoring poisoning.
-    ///
-    /// The slot is a set of `Option`s that no panic can leave half-updated, and
-    /// one shared engine thread now services every card: treating a poisoned
-    /// lock as fatal would let one panicking producer escalate into a panic on
-    /// the engine thread, which would take every other card down with it.
-    fn coalesced(&self) -> std::sync::MutexGuard<'_, CoalescedCommands> {
-        self.coalesced
+    // Do not escalate a panicking producer into a failure of the engine that
+    // serves every card.
+    fn pending(&self) -> std::sync::MutexGuard<'_, PendingCommands> {
+        self.pending
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner)
-    }
-}
-
-fn map_send_error<T>(error: TrySendError<T>) -> BrowserError {
-    match error {
-        TrySendError::Full(_) => BrowserError::CommandQueueFull,
-        TrySendError::Disconnected(_) => BrowserError::ThreadStopped,
     }
 }
 
@@ -236,12 +377,15 @@ enum EventKind {
     Load,
     Focus,
     InputMethod,
+    Cursor,
     Error,
     ClipboardMutation,
     Ready,
     Crashed,
     Closed,
     Lifecycle,
+    Refused,
+    AgentConnected,
 }
 
 fn supersedable_kind(event: &BrowserEvent) -> Option<EventKind> {
@@ -252,7 +396,10 @@ fn supersedable_kind(event: &BrowserEvent) -> Option<EventKind> {
         BrowserEvent::LoadStateChanged(_) => Some(EventKind::Load),
         BrowserEvent::FocusChanged(_) => Some(EventKind::Focus),
         BrowserEvent::InputMethod(_) => Some(EventKind::InputMethod),
+        BrowserEvent::CursorChanged(_) => Some(EventKind::Cursor),
         BrowserEvent::Error(_) => Some(EventKind::Error),
+        BrowserEvent::Refused { .. } => Some(EventKind::Refused),
+        BrowserEvent::AgentConnected(_) => Some(EventKind::AgentConnected),
         BrowserEvent::Delegate(
             DelegateRequest::ClipboardClear | DelegateRequest::ClipboardWrite { .. },
         ) => Some(EventKind::ClipboardMutation),
@@ -410,7 +557,12 @@ pub struct BrowserHandle {
 }
 
 #[cfg(all(test, feature = "browser-protocol-fixture"))]
-type RecordedSpawns = std::rc::Rc<std::cell::RefCell<Vec<(BrowserRestoreState, bool)>>>;
+type RecordedSpawns = std::rc::Rc<std::cell::RefCell<Vec<RecordedSpawn>>>;
+
+/// What one spawn asked for: the page, the agent profile, and whether it
+/// was visible.
+#[cfg(all(test, feature = "browser-protocol-fixture"))]
+pub(crate) type RecordedSpawn = (BrowserRestoreState, Option<super::Profile>, bool);
 
 #[cfg(all(test, feature = "browser-protocol-fixture"))]
 thread_local! {
@@ -423,7 +575,7 @@ pub(crate) struct SpawnFixture(RecordedSpawns);
 
 #[cfg(all(test, feature = "browser-protocol-fixture"))]
 impl SpawnFixture {
-    pub(crate) fn spawns(&self) -> Vec<(BrowserRestoreState, bool)> {
+    pub(crate) fn spawns(&self) -> Vec<RecordedSpawn> {
         self.0.borrow().clone()
     }
 }
@@ -467,10 +619,16 @@ impl BrowserHandle {
     pub fn import_cookies(&self, request: super::ImportRequest) -> Result<(), BrowserError> {
         self.mailbox.send(Command::Import(request))
     }
-    /// Registers a browser card on the shared Servo engine thread, starting
-    /// that thread if it is not already running.
+    /// Registers a browser card on the shared Servo engine thread, or the
+    /// CEF client thread when CEF is selected, starting that thread if it is
+    /// not already running.
+    ///
+    /// `agent` names the agent's pane this is, whose page runs in the
+    /// agent's profile, apart from the person's; only an engine that
+    /// [separates profiles](super::separates_profiles) opens one.
     pub fn spawn(
         restore: BrowserRestoreState,
+        agent: Option<super::AgentPane>,
         visible: bool,
         fallback: Option<Arc<dyn WaylandSubsurfaceFactory>>,
     ) -> Result<Self, BrowserError> {
@@ -487,20 +645,28 @@ impl BrowserHandle {
         }
         #[cfg(all(test, feature = "browser-protocol-fixture"))]
         if let Some(spawns) = SPAWN_FIXTURE.with(|active| active.borrow().clone()) {
-            spawns.borrow_mut().push((restore, visible));
+            let profile = agent.map(|agent| agent.profile);
+            spawns.borrow_mut().push((restore, profile, visible));
             return Ok(Self::fixture());
         }
         let mailbox = CommandMailbox::new();
         let events = EventBus::new();
         let (teardown, teardown_done) = crossbeam_channel::bounded(0);
-        runtime::register(runtime::Registration {
+        let registration = runtime::Registration {
             mailbox: mailbox.clone(),
             events: events.clone(),
             restore,
             visible,
             fallback_factory: fallback,
             teardown,
-        })?;
+        };
+        if super::cef::selected() {
+            super::cef::register(registration, agent)?;
+        } else if agent.is_some() {
+            return Err(BrowserError::Host(super::AGENT_ENGINE_NEEDED.into()));
+        } else {
+            runtime::register(registration)?;
+        }
         Ok(Self {
             mailbox,
             events,
@@ -524,8 +690,42 @@ impl BrowserHandle {
         self.mailbox.send(Command::Reload)
     }
 
+    /// Reloads a page an agent ran scripts in, forgetting the service
+    /// workers its origin has, which would outlive them, and loading past
+    /// the cache. Servo, which runs no agent's page, just reloads.
+    pub fn reload_fresh(&self) -> Result<(), BrowserError> {
+        self.mailbox.send(Command::FreshReload)
+    }
+
+    /// Goes to `url` from a page an agent ran scripts in, forgetting the
+    /// service workers `url`'s origin has first, as
+    /// [`BrowserHandle::reload_fresh`] does.
+    pub fn navigate_fresh(&self, url: Url) -> Result<(), BrowserError> {
+        self.mailbox.send(Command::FreshNavigate(url))
+    }
+
     pub fn stop(&self) -> Result<(), BrowserError> {
         self.mailbox.send(Command::Stop)
+    }
+
+    /// Answers the page's context menu `id`, which waits for it.
+    pub fn context_menu(
+        &self,
+        id: u64,
+        command: super::ContextMenuCommand,
+    ) -> Result<(), BrowserError> {
+        self.mailbox.send(Command::ContextMenu { id, command })
+    }
+
+    /// The context menu answers sent to the page so far, in order.
+    #[cfg(test)]
+    pub(crate) fn sent_context_menu_answers(&self) -> Vec<(u64, super::ContextMenuCommand)> {
+        std::iter::from_fn(|| self.mailbox.try_recv())
+            .filter_map(|command| match command {
+                Command::ContextMenu { id, command } => Some((id, command)),
+                _ => None,
+            })
+            .collect()
     }
 
     /// Sets the full physical size Servo renders at, independently of how much
@@ -539,11 +739,21 @@ impl BrowserHandle {
     /// presents. Servo keeps rendering the whole `buffer`, so panning a card
     /// past the edge of its clip crops the presented pixels without reflowing
     /// the page.
+    ///
+    /// Called on the UI thread before the frame that shows the placement: the
+    /// position is sent from here, so that frame's commit applies it, and the
+    /// engine sizes, clips and commits the child on its own thread. See
+    /// [`SubsurfacePosition`].
     pub fn place(
         &self,
         buffer: PhysicalViewport,
         placement: SurfacePlacement,
     ) -> Result<(), BrowserError> {
+        // First: the engine commits the child once it reads the placement,
+        // and that commit must follow the position.
+        self.mailbox
+            .position()
+            .place((placement.logical_x, placement.logical_y));
         self.mailbox.update_coalesced(|state| {
             state.viewport = Some(buffer);
             state.placement = Some(placement);
@@ -553,6 +763,14 @@ impl BrowserHandle {
     pub fn set_scale_factor(&self, scale_factor: f32) -> Result<(), BrowserError> {
         self.mailbox
             .update_coalesced(|state| state.scale_factor = Some(scale_factor))
+    }
+
+    /// Whether the agent whose pane this is controls it, rather than the
+    /// person. A driven pane stays open and rendering while off screen, and
+    /// opens no input method, dialog or prompt on the person's desktop.
+    pub fn set_driven(&self, driven: bool) -> Result<(), BrowserError> {
+        self.mailbox
+            .update_coalesced(|state| state.driven = Some(driven))
     }
 
     /// Application-layer residency: whether this card is allowed to hold live
@@ -566,7 +784,7 @@ impl BrowserHandle {
     /// other's decision by writing last in a frame.
     pub fn set_visible(&self, visible: bool) -> Result<(), BrowserError> {
         self.mailbox
-            .update_coalesced(|state| state.residency = Some(visible))
+            .update_capture(visible, |state| state.residency = Some(visible))
     }
 
     /// Widget-layer presentation: whether any part of this card's rectangle
@@ -584,7 +802,22 @@ impl BrowserHandle {
 
     pub fn set_focused(&self, focused: bool) -> Result<(), BrowserError> {
         self.mailbox
-            .update_coalesced(|state| state.focused = Some(focused))
+            .update_capture(focused, |state| state.focused = Some(focused))
+    }
+
+    /// Ends input capture before the widget has obtained model focus. No
+    /// physical releases will be routed to this capture after an overlay wins.
+    pub(crate) fn abandon_input(&self) {
+        self.mailbox.pending().abandon_input();
+    }
+
+    /// A fresh shortcut starts a new sequence even though its press bypasses
+    /// browser input, so its release cannot complete an abandoned press.
+    pub(crate) fn shortcut_pressed(&self, key: PhysicalKey) {
+        self.mailbox
+            .pending()
+            .abandoned
+            .remove(&PressedInput::Key(key));
     }
 
     pub fn input(&self, input: BrowserInput) -> Result<(), BrowserError> {
@@ -614,13 +847,7 @@ impl BrowserHandle {
                     state.wheel = Some(input);
                 }
             }),
-            BrowserInput::Touch {
-                state: super::TouchState::Move,
-                ..
-            } => self
-                .mailbox
-                .update_coalesced(|commands| commands.touch_motion = Some(input)),
-            _ => self.mailbox.send(Command::Input(input)),
+            _ => self.mailbox.send_input(input),
         }
     }
 
@@ -724,11 +951,8 @@ mod tests {
                 })
                 .unwrap();
         }
-        assert!(matches!(
-            mailbox.receiver().try_recv(),
-            Ok(Command::WakeCoalesced)
-        ));
-        assert!(mailbox.receiver().try_recv().is_err());
+        assert!(matches!(mailbox.try_recv(), Some(Command::WakeCoalesced)));
+        assert!(mailbox.try_recv().is_none());
         let commands = mailbox.drain_coalesced();
         assert_eq!(commands.viewport, Some(PhysicalViewport::new(1000, 1001)));
         assert!(matches!(
@@ -755,30 +979,26 @@ mod tests {
     }
 
     #[test]
-    fn a_replacement_wake_refused_by_a_full_queue_is_still_delivered() {
+    fn coalesced_updates_around_the_take_are_never_stranded() {
         let mailbox = CommandMailbox::new();
-        fill_queue(&mailbox);
-        // A producer deposited focus after the engine took the previous batch
-        // but before it cleared `wake_pending`, so the producer sent nothing
-        // and the engine's replacement wake is the only one. The queue is full.
-        mailbox.coalesced().focused = Some(true);
-        mailbox.wake_for_late_deposits();
-
-        let drained = engine_drain(&mailbox);
-        assert!(
-            drained
-                .iter()
-                .any(|commands| commands.focused == Some(true)),
-            "the deposited focus was never applied"
-        );
-
-        // Nothing is left claiming a wake, so the next update queues its own.
+        mailbox
+            .update_coalesced(|commands| commands.focused = Some(true))
+            .unwrap();
+        assert!(matches!(mailbox.try_recv(), Some(Command::WakeCoalesced)));
+        assert!(mailbox.receiver().is_empty());
+        // The engine has removed the wake but will still take its values.
         mailbox
             .update_coalesced(|commands| commands.focused = Some(false))
             .unwrap();
+        assert!(mailbox.receiver().is_empty());
+        assert_eq!(mailbox.drain_coalesced().focused, Some(false));
+        mailbox
+            .update_coalesced(|commands| commands.focused = Some(true))
+            .unwrap();
+        assert!(!mailbox.receiver().is_empty());
         let drained = engine_drain(&mailbox);
         assert_eq!(drained.len(), 1);
-        assert_eq!(drained[0].focused, Some(false));
+        assert_eq!(drained[0].focused, Some(true));
     }
 
     #[test]
@@ -787,7 +1007,7 @@ mod tests {
         fill_queue(&mailbox);
         mailbox
             .update_coalesced(|commands| commands.viewport = Some(PhysicalViewport::new(640, 480)))
-            .expect("a full queue owes the wake instead of rejecting the update");
+            .unwrap();
 
         let drained = engine_drain(&mailbox);
         assert!(
@@ -796,6 +1016,338 @@ mod tests {
                 .any(|commands| commands.viewport == Some(PhysicalViewport::new(640, 480))),
             "the viewport waited for a producer that never came"
         );
+    }
+
+    fn key_event(index: usize) -> BrowserInput {
+        BrowserInput::Key {
+            state: if index.is_multiple_of(2) {
+                super::super::ButtonState::Pressed
+            } else {
+                super::super::ButtonState::Released
+            },
+            key: (index / 2).to_string(),
+            physical_key: PhysicalKey::Unidentified(cosmic::iced::keyboard::key::NativeCode::Xkb(
+                (index / 2) as u32,
+            )),
+            location: super::super::BrowserKeyLocation::Standard,
+            modifiers: super::super::BrowserModifiers::default(),
+            repeat: false,
+            composing: false,
+        }
+    }
+
+    #[test]
+    fn typing_burst_preserves_key_edges_and_command_order_with_a_full_command_queue() {
+        let handle = BrowserHandle::fixture();
+        fill_queue(&handle.mailbox);
+        let keys: Vec<_> = (0..COMMAND_CAPACITY * 3).map(key_event).collect();
+        let split = KEY_BATCH_SIZE + 2;
+        for key in &keys[..split] {
+            handle.input(key.clone()).unwrap();
+        }
+        handle.set_focused(false).unwrap();
+        handle.input(BrowserInput::MouseLeave).unwrap();
+        for key in &keys[split..] {
+            handle.input(key.clone()).unwrap();
+        }
+
+        for _ in 0..COMMAND_CAPACITY {
+            assert!(!handle.mailbox.receiver().is_empty());
+            assert!(matches!(handle.mailbox.try_recv(), Some(Command::Reload)));
+        }
+        let Some(Command::Keys(first)) = handle.mailbox.try_recv() else {
+            panic!("expected the first batch of keys");
+        };
+        assert_eq!(first, keys[..KEY_BATCH_SIZE]);
+        let Some(Command::Keys(second)) = handle.mailbox.try_recv() else {
+            panic!("expected the remaining keys before the focus update");
+        };
+        assert_eq!(second, keys[KEY_BATCH_SIZE..split]);
+        assert!(matches!(
+            handle.mailbox.try_recv(),
+            Some(Command::WakeCoalesced)
+        ));
+        assert_eq!(handle.mailbox.drain_coalesced().focused, Some(false));
+        assert!(matches!(
+            handle.mailbox.try_recv(),
+            Some(Command::Input(BrowserInput::MouseLeave))
+        ));
+
+        let mut tail = Vec::new();
+        while !handle.mailbox.receiver().is_empty() {
+            let Some(Command::Keys(batch)) = handle.mailbox.try_recv() else {
+                panic!("expected a batch of keys after the focus update and mouse event");
+            };
+            assert!(batch.len() <= KEY_BATCH_SIZE);
+            tail.extend(batch);
+        }
+        assert_eq!(tail, keys[split..]);
+    }
+
+    #[test]
+    fn excess_input_does_not_use_control_capacity_and_recovers_after_drain() {
+        let handle = BrowserHandle::fixture();
+        // Starting the last batch would leave no room for its first key's
+        // release if another command arrived before it.
+        let key_capacity = (INPUT_COMMAND_CAPACITY - 1) * KEY_BATCH_SIZE;
+        for index in 0..=key_capacity {
+            handle.input(key_event(index)).unwrap();
+        }
+        handle.back().unwrap();
+
+        let Some(Command::Keys(first)) = handle.mailbox.try_recv() else {
+            panic!("expected the first batch of keys");
+        };
+        let next = key_event(key_capacity + 2);
+        handle.input(key_event(key_capacity + 1)).unwrap();
+        handle.input(next.clone()).unwrap();
+        let next_up = key_event(key_capacity + 3);
+        handle.input(next_up.clone()).unwrap();
+
+        let mut accepted = first;
+        loop {
+            match handle.mailbox.try_recv() {
+                Some(Command::Keys(keys)) => accepted.extend(keys),
+                Some(Command::Back) => break,
+                other => panic!("expected keys or Back, got {other:?}"),
+            }
+        }
+        assert_eq!(
+            accepted,
+            (0..key_capacity).map(key_event).collect::<Vec<_>>()
+        );
+        let Some(Command::Keys(keys)) = handle.mailbox.try_recv() else {
+            panic!("expected the key queued after Back");
+        };
+        assert_eq!(keys, [next, next_up]);
+        assert!(handle.mailbox.receiver().is_empty());
+
+        handle.mailbox.mark_engine_gone();
+        assert_eq!(handle.input(key_event(0)), Err(BrowserError::ThreadStopped));
+    }
+
+    fn mouse(button: BrowserMouseButton, state: ButtonState) -> BrowserInput {
+        BrowserInput::MouseButton {
+            button,
+            state,
+            point: super::super::DevicePoint { x: 10.0, y: 20.0 },
+        }
+    }
+
+    fn touch(id: i32, state: TouchState) -> BrowserInput {
+        BrowserInput::Touch {
+            id,
+            state,
+            point: super::super::DevicePoint { x: 10.0, y: 20.0 },
+        }
+    }
+
+    fn dispatched_input(command: Option<Command>) -> Vec<BrowserInput> {
+        match command {
+            Some(Command::Input(input)) => vec![input],
+            Some(Command::Keys(keys)) => keys,
+            other => panic!("expected input, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn saturated_queue_keeps_releases_for_queued_and_dispatched_presses() {
+        let handle = BrowserHandle::fixture();
+        let dispatched = [
+            key_event(0),
+            mouse(BrowserMouseButton::Other(7), ButtonState::Pressed),
+            touch(1, TouchState::Down),
+        ];
+        for input in &dispatched {
+            handle.input(input.clone()).unwrap();
+            assert_eq!(dispatched_input(handle.mailbox.try_recv()), [input.clone()]);
+        }
+        let queued = [
+            key_event(2),
+            mouse(BrowserMouseButton::Other(8), ButtonState::Pressed),
+            touch(2, TouchState::Down),
+        ];
+        for input in &queued {
+            handle.input(input.clone()).unwrap();
+        }
+
+        let filler = INPUT_COMMAND_CAPACITY - dispatched.len() - 2 * queued.len();
+        for _ in 0..filler {
+            handle.input(BrowserInput::MouseLeave).unwrap();
+        }
+        handle.back().unwrap();
+        handle.input(BrowserInput::MouseLeave).unwrap();
+
+        let mut key_up = key_event(1);
+        if let BrowserInput::Key { key, .. } = &mut key_up {
+            // Modifiers can change the logical key while it is held.
+            *key = "changed".into();
+        }
+        let releases = [
+            key_up,
+            mouse(BrowserMouseButton::Other(7), ButtonState::Released),
+            touch(1, TouchState::Up),
+            key_event(3),
+            mouse(BrowserMouseButton::Other(8), ButtonState::Released),
+            touch(2, TouchState::Cancel),
+        ];
+        for input in &releases {
+            handle.input(input.clone()).unwrap();
+        }
+
+        for input in queued {
+            assert_eq!(dispatched_input(handle.mailbox.try_recv()), [input]);
+        }
+        for _ in 0..filler {
+            assert_eq!(
+                dispatched_input(handle.mailbox.try_recv()),
+                [BrowserInput::MouseLeave]
+            );
+        }
+        assert!(matches!(handle.mailbox.try_recv(), Some(Command::Back)));
+        for input in releases {
+            assert_eq!(dispatched_input(handle.mailbox.try_recv()), [input]);
+        }
+        assert!(handle.mailbox.try_recv().is_none());
+        assert!(handle.mailbox.receiver().is_empty());
+    }
+
+    #[test]
+    fn a_rejected_press_cannot_leak_motion_repeat_or_release_after_space_opens() {
+        let handle = BrowserHandle::fixture();
+        for _ in 0..INPUT_COMMAND_CAPACITY {
+            handle.input(BrowserInput::MouseLeave).unwrap();
+        }
+        let presses = [
+            key_event(0),
+            mouse(BrowserMouseButton::Left, ButtonState::Pressed),
+            touch(1, TouchState::Down),
+        ];
+        for input in &presses {
+            handle.input(input.clone()).unwrap();
+        }
+        for _ in 0..INPUT_COMMAND_CAPACITY {
+            assert_eq!(
+                dispatched_input(handle.mailbox.try_recv()),
+                [BrowserInput::MouseLeave]
+            );
+        }
+
+        let mut repeat = key_event(0);
+        if let BrowserInput::Key { repeat, .. } = &mut repeat {
+            *repeat = true;
+        }
+        let releases = [
+            key_event(1),
+            mouse(BrowserMouseButton::Left, ButtonState::Released),
+            touch(1, TouchState::Up),
+        ];
+        handle.input(repeat).unwrap();
+        handle.input(touch(1, TouchState::Move)).unwrap();
+        for input in &releases {
+            handle.input(input.clone()).unwrap();
+        }
+        assert!(handle.mailbox.try_recv().is_none());
+
+        for (press, release) in presses.into_iter().zip(releases) {
+            handle.input(press.clone()).unwrap();
+            assert_eq!(dispatched_input(handle.mailbox.try_recv()), [press]);
+            handle.input(release.clone()).unwrap();
+            assert_eq!(dispatched_input(handle.mailbox.try_recv()), [release]);
+        }
+        assert!(handle.mailbox.receiver().is_empty());
+    }
+
+    #[test]
+    fn touch_motion_coalesces_between_its_press_and_cancel() {
+        let handle = BrowserHandle::fixture();
+        handle.set_focused(true).unwrap();
+        let down = touch(1, TouchState::Down);
+        let cancel = touch(1, TouchState::Cancel);
+        let latest_motion = BrowserInput::Touch {
+            id: 1,
+            state: TouchState::Move,
+            point: super::super::DevicePoint { x: 30.0, y: 40.0 },
+        };
+        for input in [
+            down.clone(),
+            touch(1, TouchState::Move),
+            latest_motion.clone(),
+            cancel.clone(),
+        ] {
+            handle.input(input).unwrap();
+        }
+
+        assert!(matches!(
+            handle.mailbox.try_recv(),
+            Some(Command::WakeCoalesced)
+        ));
+        for input in [down, latest_motion, cancel] {
+            assert_eq!(dispatched_input(handle.mailbox.try_recv()), [input]);
+        }
+        assert!(handle.mailbox.try_recv().is_none());
+    }
+
+    #[test]
+    fn a_key_released_after_refocus_still_reaches_the_browser() {
+        let handle = BrowserHandle::fixture();
+        let down = key_event(0);
+        handle.input(down.clone()).unwrap();
+        assert_eq!(dispatched_input(handle.mailbox.try_recv()), [down.clone()]);
+
+        handle.set_focused(false).unwrap();
+        assert!(matches!(
+            handle.mailbox.try_recv(),
+            Some(Command::WakeCoalesced)
+        ));
+        assert_eq!(handle.mailbox.drain_coalesced().focused, Some(false));
+        handle.set_focused(true).unwrap();
+        assert!(matches!(
+            handle.mailbox.try_recv(),
+            Some(Command::WakeCoalesced)
+        ));
+        assert_eq!(handle.mailbox.drain_coalesced().focused, Some(true));
+
+        let up = key_event(1);
+        handle.input(up.clone()).unwrap();
+        assert_eq!(dispatched_input(handle.mailbox.try_recv()), [up]);
+    }
+
+    #[test]
+    fn a_shortcut_release_cannot_complete_an_abandoned_key_press() {
+        let handle = BrowserHandle::fixture();
+        let down = key_event(0);
+        let BrowserInput::Key { physical_key, .. } = down else {
+            unreachable!();
+        };
+        handle.input(down).unwrap();
+        dispatched_input(handle.mailbox.try_recv());
+        handle.set_focused(false).unwrap();
+        engine_drain(&handle.mailbox);
+
+        handle.shortcut_pressed(physical_key);
+        handle.input(key_event(1)).unwrap();
+        assert!(handle.mailbox.try_recv().is_none());
+    }
+
+    #[test]
+    fn a_remounted_card_accepts_a_fresh_press_after_losing_capture() {
+        let handle = BrowserHandle::fixture();
+        let down = mouse(BrowserMouseButton::Left, ButtonState::Pressed);
+        handle.input(down.clone()).unwrap();
+        assert_eq!(dispatched_input(handle.mailbox.try_recv()), [down.clone()]);
+        handle.set_visible(false).unwrap();
+        handle.set_visible(true).unwrap();
+        assert!(matches!(
+            handle.mailbox.try_recv(),
+            Some(Command::WakeCoalesced)
+        ));
+
+        let up = mouse(BrowserMouseButton::Left, ButtonState::Released);
+        handle.input(down.clone()).unwrap();
+        handle.input(up.clone()).unwrap();
+        assert_eq!(dispatched_input(handle.mailbox.try_recv()), [down]);
+        assert_eq!(dispatched_input(handle.mailbox.try_recv()), [up]);
     }
 
     #[test]
@@ -816,10 +1368,10 @@ mod tests {
                 .unwrap();
         }
         assert!(matches!(
-            handle.mailbox.receiver().try_recv(),
-            Ok(Command::WakeCoalesced)
+            handle.mailbox.try_recv(),
+            Some(Command::WakeCoalesced)
         ));
-        assert!(handle.mailbox.receiver().try_recv().is_err());
+        assert!(handle.mailbox.try_recv().is_none());
         assert_eq!(
             handle.mailbox.drain_coalesced().wheel,
             Some(BrowserInput::Wheel {
@@ -852,6 +1404,7 @@ mod tests {
                 })
                 .unwrap();
         }
+        assert!(matches!(mailbox.try_recv(), Some(Command::WakeCoalesced)));
         let commands = mailbox.drain_coalesced();
         assert!(matches!(
             commands.wheel,
@@ -870,6 +1423,16 @@ mod tests {
             mailbox.send(Command::Reload).unwrap();
         }
         mailbox.request_shutdown();
+        assert!(mailbox.shutdown_requested());
+    }
+
+    #[test]
+    fn shutdown_wakes_an_idle_engine() {
+        let mailbox = CommandMailbox::new();
+        assert!(mailbox.receiver().is_empty());
+        mailbox.request_shutdown();
+        assert!(!mailbox.receiver().is_empty());
+        assert!(mailbox.try_recv().is_none());
         assert!(mailbox.shutdown_requested());
     }
 

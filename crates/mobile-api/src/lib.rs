@@ -22,7 +22,7 @@
 //!   which may be omitted when it would be empty.
 //!
 //! A change that can't be made this way needs a new API version, which the
-//! `hello` / `welcome` exchange negotiates. `tests/mobile_api_contract.rs` in
+//! `hello` / `welcome` exchange negotiates. `tests/shared_contracts/mobile_api_contract.rs` in
 //! the root package holds every recorded message to this.
 //!
 //! [`Unknown`]: Activity::Unknown

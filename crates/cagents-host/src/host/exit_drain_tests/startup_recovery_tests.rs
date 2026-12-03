@@ -132,7 +132,7 @@ fn unknown_pin_close_retains_original(
     assert!(original.owner.root.is_current() && original.owner.holder.is_current());
 }
 
-fn origin_body(root: &Path, count: usize) {
+fn origin_body(root: &Path, count: usize, reserve_terminal_id: bool) {
     assert!((1..=2).contains(&count));
     let paths = RuntimePaths::discover().unwrap();
     let proof = HostSessionProof {
@@ -153,12 +153,24 @@ fn origin_body(root: &Path, count: usize) {
         fs::create_dir(&directory).unwrap();
         let mut source = session(&directory);
         // One actual process, no shell descendants or provider invocation.
-        source.launch.program = "/usr/bin/python3".into();
-        source.launch.arguments = vec![
-            "-u".into(),
-            "-c".into(),
-            "import pathlib,time\nwith open('launches','a') as f: f.write('launch\\n')\nprint('ORIGINAL_READY',flush=True)\nwhile not pathlib.Path('release').exists(): time.sleep(.005)".into(),
-        ];
+        let program = "import pathlib,time\nwith open('launches','a') as f: f.write('launch\\n')\nprint('ORIGINAL_READY',flush=True)\nwhile not pathlib.Path('release').exists(): time.sleep(.005)";
+        if reserve_terminal_id {
+            use std::os::unix::fs::PermissionsExt;
+            let executable = directory.join("shell");
+            fs::write(&executable, format!("#!/usr/bin/python3 -u\n{program}\n")).unwrap();
+            fs::set_permissions(&executable, fs::Permissions::from_mode(0o700)).unwrap();
+            source.id = super::super::agent_execution::registry(&host)
+                .unwrap()
+                .lock()
+                .unwrap()
+                .reserve_terminal_ids()
+                .unwrap()[0];
+            source.launch.program = executable.to_str().unwrap().into();
+            source.launch.arguments.clear();
+        } else {
+            source.launch.program = "/usr/bin/python3".into();
+            source.launch.arguments = vec!["-u".into(), "-c".into(), program.into()];
+        }
         source.continuity = TerminalContinuity::RelaunchAvailable {
             recipe: source.launch.clone(),
             last_exit: None,
@@ -418,7 +430,7 @@ fn prove_reply_admission_closed(host: &SharedHost) {
     let mut state = host.lock().unwrap();
     let count = state.terminals.len();
     assert_eq!(
-        state.begin_checked_close_reply(u64::MAX).unwrap_err().code,
+        state.begin_custody_reply(u64::MAX).unwrap_err().code,
         ProtocolErrorCode::TerminalUnavailable,
         "sealed exit must refuse a new reply obligation before any handler effects"
     );
@@ -446,7 +458,7 @@ fn startup_recovery_and_exit_pending_keep_exact_close_available_until_foreign_ow
         return;
     };
     if let Ok(count) = std::env::var(ORIGIN) {
-        origin_body(&root, count.parse().unwrap());
+        origin_body(&root, count.parse().unwrap(), false);
         return;
     }
     let (originals, mut pins) = foreign_originals(&root, NAME, 1);
@@ -484,7 +496,9 @@ fn startup_recovery_and_exit_pending_keep_exact_close_available_until_foreign_ow
         detail.contains("The issuing capability belongs to another session lineage"),
         "{detail}"
     );
-    let drain = begin_ordinary_exit(&host).expect("ordinary, not committed successor transfer");
+    let OrdinaryExit::Draining(drain) = begin_ordinary_exit(&host, false) else {
+        panic!("ordinary fixture must enter cleanup");
+    };
     daemon::wake();
     wait_for(|| host.lock().unwrap().ordinary_exit_cleanup_pending());
     assert!(
@@ -528,13 +542,69 @@ fn startup_recovery_and_exit_pending_keep_exact_close_available_until_foreign_ow
 }
 
 #[test]
+fn reserved_terminal_keeps_its_same_boot_holder_and_capability() {
+    let name = thread::current().name().unwrap().to_owned();
+    let Some(root) = private_runtime(&name) else {
+        return;
+    };
+    if let Ok(count) = std::env::var(ORIGIN) {
+        origin_body(&root, count.parse().unwrap(), true);
+        return;
+    }
+    let (originals, mut pins) = foreign_originals(&root, &name, 1);
+    let original = &originals[0];
+    let id = original.session.id;
+    let authority = model::Registry::open()
+        .unwrap()
+        .retained_agent_authority(id)
+        .unwrap();
+    assert!(authority != Default::default());
+    let paths = RuntimePaths::discover().unwrap();
+    let (host, completed, running) = run_host();
+    same_original(&host, original);
+    let (_, caller) = super::super::agent_execution::caller(&host, &authority).unwrap();
+    assert_eq!(caller, Some(id));
+
+    let mut rpc = Rpc::connect(&paths.socket);
+    assert!(matches!(
+        rpc.request(ClientRequest::Attach {
+            terminal_id: id,
+            after_generation: 0,
+            after_event_sequence: 0,
+        })
+        .unwrap(),
+        ServerResponse::Attached { terminal } if terminal.session.id == id
+    ));
+    assert!(matches!(
+        rpc.request(ClientRequest::CloseTerminalChecked {
+            terminal_id: id,
+            allow_active: true
+        })
+        .unwrap(),
+        ServerResponse::TerminalCloseChecked {
+            outcome: crate::terminal_ipc::TerminalCloseResult::Closed,
+            ..
+        }
+    ));
+    prove_foreign_reaped(&mut pins[0].0);
+    prove_foreign_reaped(&mut pins[0].1);
+    assert!(matches!(
+        rpc.request(ClientRequest::Shutdown).unwrap(),
+        ServerResponse::ShutdownAccepted
+    ));
+    assert!(completed.recv_timeout(EVENTUALLY).unwrap().is_ok());
+    running.join().unwrap();
+    prove_released(&paths);
+}
+
+#[test]
 fn final_foreign_worker_completion_wakes_exit_after_other_recovery_owner_checked_close() {
     const NAME: &str = "host::exit_drain_tests::startup_recovery_tests::final_foreign_worker_completion_wakes_exit_after_other_recovery_owner_checked_close";
     let Some(root) = private_runtime(NAME) else {
         return;
     };
     if let Ok(count) = std::env::var(ORIGIN) {
-        origin_body(&root, count.parse().unwrap());
+        origin_body(&root, count.parse().unwrap(), false);
         return;
     }
     let (originals, mut pins) = foreign_originals(&root, NAME, 2);
@@ -560,7 +630,9 @@ fn final_foreign_worker_completion_wakes_exit_after_other_recovery_owner_checked
     assert!(state::restore_orphaned_holders(&host).is_err());
     let retained = same_original(&host, &originals[1]);
     assert!(host.lock().unwrap().startup_blocks_shutdown());
-    let drain = begin_ordinary_exit(&host).unwrap();
+    let OrdinaryExit::Draining(drain) = begin_ordinary_exit(&host, false) else {
+        panic!("ordinary fixture must enter cleanup");
+    };
     daemon::wake();
     assert!(
         drain.try_seal_absence(),
@@ -622,7 +694,7 @@ fn completed_failed_startup_metadata_waits_for_exact_host_close_before_retiremen
         return;
     };
     if let Ok(count) = std::env::var(ORIGIN) {
-        origin_body(&root, count.parse().unwrap());
+        origin_body(&root, count.parse().unwrap(), false);
         return;
     }
     // SAFETY: configure only this exact isolated child before its HOST threads.

@@ -4,11 +4,13 @@
 A fixture repository carries the real script and a packaging stub that records
 the build and stops it, so nothing is compiled, staged or installed.
 """
+import hashlib
 import os
 from pathlib import Path
 import shutil
 import subprocess
 import tempfile
+import time
 import unittest
 
 
@@ -105,7 +107,30 @@ class InstallLocalHead(unittest.TestCase):
         self.assert_built(result)
         self.assertIn(f"Building main at {self.short()}.\n", result.stdout)
 
-    def test_a_staged_build_is_reused_through_its_own_cli(self):
+    def test_bundled_editor_can_raise_the_destination_glibc_requirement(self):
+        package = self.checkout / "scripts/package-linux.sh"
+        package.write_text(
+            '#!/bin/sh\nset -eu\n'
+            'payload=cagents-$VERSION/bin\n'
+            'cd "$CAGENTS_DIST_DIR"\n'
+            'mkdir -p "$payload"\n'
+            'touch "$payload/cagents" "$payload/cagentsd" "$payload/cagents-ui" "$payload/ceditor"\n'
+            'tar -czf "cagents-$VERSION-x86_64-unknown-linux-gnu.tar.gz" "$payload"\n'
+        )
+        self.git(self.checkout, "commit", "--quiet", "-am", "include bundled editor fixture")
+        tools = self.directory / "tools"
+        (tools / "getconf").write_text('#!/bin/sh\nprintf "%s\\n" "glibc 2.35"\n')
+        (tools / "readelf").write_text(
+            '#!/bin/sh\ncase "$3" in */ceditor) echo GLIBC_2.39 ;; *) echo GLIBC_2.35 ;; esac\n'
+        )
+        for tool in ("getconf", "readelf"):
+            (tools / tool).chmod(0o755)
+
+        result = self.run_script("--this-commit", "--stage-only")
+        self.assertEqual(result.returncode, 1, result.stdout + result.stderr)
+        self.assertIn("the build requires glibc 2.39; this host has 2.35", result.stderr)
+
+    def test_a_legacy_stage_is_rebuilt_before_using_its_cli(self):
         prefix = self.home / "data/cagents-install"
         version = f"1.2.3+local.{self.short()}"
         staged = prefix / "versions" / version
@@ -117,16 +142,60 @@ class InstallLocalHead(unittest.TestCase):
         cli.write_text('#!/bin/sh\nprintf "%s\\n" "$@"\n')
         cli.chmod(0o755)
 
-        result = self.run_script("--stage-only")
-        self.assertEqual(result.returncode, 0, result.stderr)
-        self.assertIn(f"{cli} daemon upgrade", result.stdout)
         result = self.run_script("--yes", "--interrupt")
-        self.assertEqual(result.returncode, 0, result.stderr)
-        self.assertTrue(result.stdout.endswith("daemon\nupgrade\n--yes\n--interrupt\n"))
+        self.assert_built(result)
+        self.assertNotIn("daemon\nupgrade", result.stdout)
         self.assertEqual((prefix / "current").readlink(), Path("versions/source"))
-        self.assertFalse(self.builds.exists())
-        (staged / ".cagents-local-candidate-v1").write_text("previous-source\n")
-        self.assert_built(self.run_script())
+
+    def test_retired_archives_are_collected_without_losing_retry_inputs(self):
+        prefix = self.home / "data/cagents-install"
+        versions = prefix / "versions"
+        (versions / "1.2.4").mkdir(parents=True)
+        (prefix / "current").symlink_to("versions/1.2.4")
+        cache = self.directory / "cagents-install-local"
+        cache_key = hashlib.sha256(os.fsencode(prefix.resolve()) + b"\n").hexdigest()
+        own_cache = cache / cache_key
+        older = time.time() - 15 * 24 * 60 * 60
+
+        def cached(digest, *, root=own_cache, age=None):
+            version = f"1.2.3+local.{digest * 9}"
+            output = root / version
+            output.mkdir(parents=True)
+            (output / f"cagents-{version}-x86_64-unknown-linux-gnu.tar.gz").write_text("archive")
+            (output / "SHA256SUMS").write_text("checksum")
+            if age is not None:
+                os.utime(output, (age, age))
+            return version, output
+
+        published, published_cache = cached("a", age=older)
+        published_tree = versions / published
+        published_tree.mkdir()
+        publication = published_tree / ".cagents-local-source-v1"
+        publication.write_text("1.2.2\n")
+        _, unpublished_cache = cached("c")
+        pending, pending_cache = cached("d", age=older)
+        (versions / pending).mkdir()
+        (versions / pending / ".cagents-local-candidate-v1").write_text("1.2.4\n")
+        _, other_cache = cached("f", root=cache / ("0" * 64), age=older)
+        _, legacy_cache = cached("f", root=cache, age=older)
+
+        versions.chmod(0o600)
+        try:
+            self.assert_built(self.run_script("--stage-only"))
+            self.assertTrue(pending_cache.exists())
+        finally:
+            versions.chmod(0o755)
+        self.builds.unlink()
+
+        self.assert_built(self.run_script("--stage-only"))
+        for output in (published_cache, pending_cache, unpublished_cache, other_cache, legacy_cache):
+            self.assertEqual(len(list(output.iterdir())), 2, output)
+
+        publication.unlink()
+        published_tree.rmdir()
+        self.builds.unlink()
+        self.assert_built(self.run_script("--stage-only"))
+        self.assertFalse(published_cache.exists())
 
     def test_stale_detached_head_is_refused_with_the_update_command(self):
         stale = self.short()

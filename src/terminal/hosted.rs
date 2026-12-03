@@ -17,7 +17,16 @@ use arc_swap::{ArcSwap, ArcSwapOption};
 use crossbeam_channel::{Receiver, Sender, TryRecvError, TrySendError};
 use thiserror::Error;
 
-use crate::model::{HostSessionProof, TerminalId, TerminalSession};
+use crate::{
+    model::{HostSessionProof, TerminalId, TerminalSession},
+    upgrade::handoff::{STARTUP_BASE, StartupInventory},
+};
+
+#[cfg(any(
+    target_os = "macos",
+    all(test, not(any(feature = "host", feature = "ui")))
+))]
+use super::ipc::client_session::connect_until_with_owner;
 
 use super::{
     KeyInput, MouseInput, PasteOrigin, RenderSnapshot, TerminalEvent, TerminalSendError,
@@ -26,8 +35,12 @@ use super::{
         ClientEnvelope, ClientRequest, FrameCodec, FrameError, MAX_FRAME_BYTES, MAX_INPUT_BYTES,
         PROTOCOL_VERSION, ProtocolError, ProtocolErrorCode, ResumeCursor, SUPPRESS_GRID_REPLAY,
         ServerEnvelope, ServerMessage, ServerResponse, TerminalScroll, TerminalSnapshot,
-        TerminalSpawnOptions, TerminalVisibility, WireTerminalSize, daemon_socket_path,
-        write_frame,
+        TerminalSpawnOptions, TerminalVisibility, WireTerminalSize,
+        client_session::{
+            DeadlineReader, DeadlineWriter, HandshakeError, ReplyError, connect_until,
+            validate_handshake,
+        },
+        daemon_socket_path, write_frame,
     },
 };
 
@@ -140,6 +153,8 @@ pub enum HostedTerminalStartError {
     CurrentExecutable(#[source] io::Error),
     #[error("the sibling cagentsd binary does not exist at {0}")]
     HostBinaryMissing(PathBuf),
+    #[error(transparent)]
+    EditorInstallation(io::Error),
     #[error("could not launch cagentsd at {path}: {source}")]
     LaunchHost {
         path: PathBuf,
@@ -1039,7 +1054,34 @@ impl HostedTerminalHandle {
         Self::start(
             socket.into(),
             terminal_id,
-            ConnectionIntent::Spawn(Box::new(SpawnIntent { session, options })),
+            ConnectionIntent::Spawn(Box::new(SpawnIntent {
+                session,
+                options,
+                retry_source: None,
+            })),
+            expected_host,
+            Arc::new(wake),
+        )
+    }
+
+    /// A shared pane may be closed by another window while Retry plans its
+    /// replacement. Carry the original pane through daemon spawn admission.
+    pub fn retry_shared_at(
+        socket: impl Into<PathBuf>,
+        session: TerminalSession,
+        options: impl Into<TerminalSpawnOptions>,
+        expected_host: Option<HostSessionProof>,
+        capture: crate::workspace_model::views::CapturedTerminalSource,
+        wake: impl Fn(TerminalWake) + Send + Sync + 'static,
+    ) -> Result<Self, HostedTerminalStartError> {
+        Self::start(
+            socket.into(),
+            session.id,
+            ConnectionIntent::Spawn(Box::new(SpawnIntent {
+                session,
+                options: options.into(),
+                retry_source: Some(capture),
+            })),
             expected_host,
             Arc::new(wake),
         )
@@ -1064,6 +1106,7 @@ impl HostedTerminalHandle {
                 spawn: Box::new(SpawnIntent {
                     session,
                     options: options.into(),
+                    retry_source: None,
                 }),
                 authority,
             },
@@ -1452,6 +1495,7 @@ enum ConnectionIntent {
 struct SpawnIntent {
     session: TerminalSession,
     options: TerminalSpawnOptions,
+    retry_source: Option<crate::workspace_model::views::CapturedTerminalSource>,
 }
 
 impl SpawnIntent {
@@ -1570,37 +1614,40 @@ fn ensure_daemon_ready_at(
     socket: &Path,
     application: crate::notifications::Application,
 ) -> Result<crate::control::ControlClient, HostedTerminalStartError> {
-    let started = Instant::now();
-    match crate::descriptor::connect_settled(socket) {
-        Ok(stream) => {
-            return verify_existing_startup_stream(socket, stream, started);
+    match connect_existing_daemon(socket, Instant::now()) {
+        Ok(Some(client)) => return Ok(client),
+        Ok(None) => {}
+        Err(error) => {
+            if application == crate::notifications::Application::Ceditor
+                && matches!(error, HostedTerminalStartError::HostIncompatible { .. })
+            {
+                let executable = crate::process::current_executable()
+                    .map_err(HostedTerminalStartError::CurrentExecutable)?;
+                validate_editor_daemon_installation(&executable)?;
+            }
+            return Err(error);
         }
-        Err(error)
-            if !matches!(
-                error.kind(),
-                io::ErrorKind::NotFound | io::ErrorKind::ConnectionRefused
-            ) =>
-        {
-            return Err(HostedTerminalStartError::HostSocket {
-                path: socket.to_owned(),
-                source: error,
-            });
-        }
-        Err(_) => {}
     }
 
     refuse_update_launch(socket)?;
 
-    let timeout = crate::upgrade::handoff::startup_timeout()
-        .map_err(HostedTerminalStartError::HostStartup)?;
     let current_exe = crate::process::current_executable()
         .map_err(HostedTerminalStartError::CurrentExecutable)?;
+    if application == crate::notifications::Application::Ceditor {
+        validate_editor_daemon_installation(&current_exe)?;
+    }
     let daemon_binary = crate::companion::Product::Daemon
         .beside(&current_exe)
         .map_err(|_| HostedTerminalStartError::HostBinaryMissing(current_exe))?;
     if !daemon_binary.is_file() {
         return Err(HostedTerminalStartError::HostBinaryMissing(daemon_binary));
     }
+    #[cfg(target_os = "macos")]
+    let timeout = crate::upgrade::handoff::startup_timeout_for(&daemon_binary)
+        .map_err(HostedTerminalStartError::HostStartup)?;
+    #[cfg(not(target_os = "macos"))]
+    let timeout = crate::upgrade::handoff::startup_timeout()
+        .map_err(HostedTerminalStartError::HostStartup)?;
 
     // User scopes execute the command locally and preserve explicitly
     // forwarded descriptors, including both update admission and inventory.
@@ -1642,24 +1689,135 @@ fn refuse_state_served_elsewhere(socket: &Path) -> Result<(), HostedTerminalStar
     }
 }
 
-/// A bound listener may still be restoring, or may belong to an older build.
-/// Prove its protocol and allow its full restore budget from connect start.
-fn verify_existing_startup_stream(
+/// A bound listener may still be restoring. A full backlog and a slow hello
+/// both draw from the same restoration allowance counted from connect start.
+fn connect_existing_daemon(
     socket: &Path,
+    started: Instant,
+) -> Result<Option<crate::control::ControlClient>, HostedTerminalStartError> {
+    // A restore may consume the checkpoint before the dial or hello completes.
+    let mut inventory = StartupInventory::capture().ok();
+    let mut dial = connect_until(socket, started + DAEMON_READY_TIMEOUT, || false);
+    let mut extended_deadline = None;
+    let extend = dial
+        .as_ref()
+        .is_err_and(|error| error.kind() == io::ErrorKind::TimedOut);
+    #[cfg(target_os = "macos")]
+    let selected = if dial.as_ref().is_err_and(|error| {
+        matches!(
+            error.kind(),
+            io::ErrorKind::ConnectionRefused | io::ErrorKind::TimedOut
+        )
+    }) {
+        crate::update::selected_listener_startup(socket, None)
+    } else {
+        None
+    };
+    #[cfg(target_os = "macos")]
+    let extend = extend || selected.is_some();
+    if extend {
+        refuse_update_launch(socket)?;
+        let deadline = startup_restore_deadline(started, inventory.take());
+        #[cfg(not(target_os = "macos"))]
+        let result = connect_until(socket, deadline, || false);
+        #[cfg(target_os = "macos")]
+        let (deadline, result) = match selected {
+            Some((owner, allowance)) => {
+                let deadline = deadline + allowance;
+                (deadline, connect_until_with_owner(socket, deadline, &owner))
+            }
+            None => (deadline, connect_until(socket, deadline, || false)),
+        };
+        dial = result;
+        if dial
+            .as_ref()
+            .is_err_and(|error| error.kind() == io::ErrorKind::TimedOut)
+        {
+            refuse_update_launch(socket)?;
+        }
+        extended_deadline = Some(deadline);
+    }
+    match dial {
+        Ok(stream) => {
+            #[cfg(target_os = "macos")]
+            let allowance = startup_allowance_for_stream(socket, &stream);
+            #[cfg(not(target_os = "macos"))]
+            let allowance = || Duration::ZERO;
+            verify_startup_stream(socket, stream, |stream| match extended_deadline {
+                Some(deadline) => crate::control::ControlClient::from_stream_with_startup_budget(
+                    stream,
+                    deadline.max(started + STARTUP_BASE + allowance()),
+                ),
+                None => {
+                    startup_hello_with_allowance(stream, started, started, inventory, allowance)
+                }
+            })
+            .map(Some)
+        }
+        Err(error)
+            if matches!(
+                error.kind(),
+                io::ErrorKind::NotFound | io::ErrorKind::ConnectionRefused
+            ) =>
+        {
+            Ok(None)
+        }
+        Err(source) => Err(HostedTerminalStartError::HostSocket {
+            path: socket.to_owned(),
+            source,
+        }),
+    }
+}
+
+fn startup_restore_deadline(started: Instant, inventory: Option<StartupInventory>) -> Instant {
+    started
+        + inventory
+            .and_then(|inventory| inventory.timeout().ok())
+            .unwrap_or(STARTUP_BASE)
+}
+
+#[cfg(target_os = "macos")]
+fn startup_allowance_for_stream<'a>(
+    socket: &'a Path,
+    stream: &UnixStream,
+) -> impl FnOnce() -> Duration + use<'a> {
+    let peer = crate::daemon::peer_credentials(stream).ok();
+    move || {
+        peer.and_then(|peer| crate::update::selected_listener_startup(socket, Some(peer)))
+            .map_or(Duration::ZERO, |(_, allowance)| allowance)
+    }
+}
+
+fn startup_hello_with_allowance(
     stream: UnixStream,
     started: Instant,
-) -> Result<crate::control::ControlClient, HostedTerminalStartError> {
-    use crate::upgrade::handoff::{STARTUP_BASE, StartupInventory};
-
-    let inventory = StartupInventory::capture();
-    verify_startup_stream(socket, stream, |stream| {
-        crate::control::ControlClient::from_stream_with_startup_deadline(stream, || {
-            started
-                + inventory
-                    .and_then(StartupInventory::timeout)
-                    .unwrap_or(STARTUP_BASE)
-        })
+    deadline_floor: Instant,
+    inventory: Option<StartupInventory>,
+    allowance: impl FnOnce() -> Duration,
+) -> Result<crate::control::ControlClient, crate::control::ControlError> {
+    crate::control::ControlClient::from_stream_with_startup_deadline(stream, || {
+        deadline_floor.max(startup_restore_deadline(started, inventory) + allowance())
     })
+}
+
+fn validate_editor_daemon_installation(executable: &Path) -> Result<(), HostedTerminalStartError> {
+    let editor_result = (|| {
+        crate::instance::validate_editor_daemon_version(executable)?;
+        if crate::install_guard::staged_owner_bin(
+            executable,
+            false,
+            #[cfg(target_os = "macos")]
+            None,
+        )?
+        .is_some()
+        {
+            return Err(io::Error::other(
+                "Finish the staged Cagents update to connect Ceditor review alerts.",
+            ));
+        }
+        Ok(())
+    })();
+    editor_result.map_err(HostedTerminalStartError::EditorInstallation)
 }
 
 /// The daemon binds its listener before restoring retained sessions and
@@ -1674,18 +1832,68 @@ fn start_and_verify_daemon_at(
     scoped: bool,
     launch: impl FnMut(bool) -> io::Result<Child>,
 ) -> Result<crate::control::ControlClient, HostedTerminalStartError> {
-    let deadline = Instant::now() + timeout;
-    start_daemon_at(socket, timeout, daemon_binary, scoped, launch)?;
-    // Another launcher can win the daemon lease while we wait for readiness;
-    // it must satisfy the same protocol contract as an existing daemon.
-    let stream = crate::descriptor::connect_settled(socket).map_err(|source| {
-        HostedTerminalStartError::HostSocket {
-            path: socket.to_owned(),
-            source,
+    let started = Instant::now();
+    let deadline = started + timeout;
+    let connection = start_daemon_at(socket, timeout, daemon_binary, scoped, launch);
+    #[cfg(target_os = "macos")]
+    if matches!(
+        &connection,
+        Err(HostedTerminalStartError::HostReadyTimeout { .. })
+    ) {
+        refuse_update_launch(socket)?;
+        if let Some((owner, allowance)) = crate::update::selected_listener_startup(socket, None) {
+            let deadline = deadline.max(started + STARTUP_BASE + allowance);
+            return join_selected_daemon(socket, &owner, started, deadline);
+        }
+    }
+    let stream = connection?;
+    #[cfg(target_os = "macos")]
+    let allowance = startup_allowance_for_stream(socket, &stream);
+    verify_startup_stream(socket, stream, |stream| {
+        #[cfg(target_os = "macos")]
+        {
+            // The winner may be the selected recovery daemon while our own
+            // companion (for example Ceditor's) has no selected inventory.
+            startup_hello_with_allowance(
+                stream,
+                started,
+                deadline,
+                StartupInventory::capture().ok(),
+                allowance,
+            )
+        }
+        #[cfg(not(target_os = "macos"))]
+        crate::control::ControlClient::from_stream_until(stream, deadline)
+    })
+}
+
+#[cfg(any(
+    target_os = "macos",
+    all(test, not(any(feature = "host", feature = "ui")))
+))]
+fn join_selected_daemon(
+    socket: &Path,
+    owner: &crate::pinned_process::PinnedProcess,
+    started: Instant,
+    deadline: Instant,
+) -> Result<crate::control::ControlClient, HostedTerminalStartError> {
+    let stream = connect_until_with_owner(socket, deadline, owner).map_err(|source| {
+        if source.kind() == io::ErrorKind::TimedOut {
+            HostedTerminalStartError::HostReadyTimeout {
+                path: socket.to_owned(),
+                timeout: deadline.duration_since(started),
+            }
+        } else {
+            HostedTerminalStartError::HostSocket {
+                path: socket.to_owned(),
+                source,
+            }
         }
     })?;
+    // The selected daemon can consume its recovery evidence before accepting
+    // the connection. Carry the admitted deadline into hello.
     verify_startup_stream(socket, stream, |stream| {
-        crate::control::ControlClient::from_stream_until(stream, deadline)
+        crate::control::ControlClient::from_stream_with_startup_budget(stream, deadline)
     })
 }
 
@@ -1762,7 +1970,7 @@ fn start_daemon_at(
     daemon_binary: &Path,
     mut scoped: bool,
     mut launch: impl FnMut(bool) -> io::Result<Child>,
-) -> Result<(), HostedTerminalStartError> {
+) -> Result<UnixStream, HostedTerminalStartError> {
     let launch_error = |source| HostedTerminalStartError::LaunchHost {
         path: daemon_binary.to_owned(),
         source,
@@ -1783,8 +1991,8 @@ fn start_daemon_at(
             Err(error) => break Err(HostedTerminalStartError::HostStartup(error.to_string())),
         };
         match daemon_startup_ready(socket, timeout, started.elapsed(), status) {
-            Ok(true) => break Ok(()),
-            Ok(false) => thread::sleep(
+            Ok(Some(stream)) => break Ok(stream),
+            Ok(None) => thread::sleep(
                 DAEMON_READY_POLL_INTERVAL.min(timeout.saturating_sub(started.elapsed())),
             ),
             // A user manager may disappear or reject transient units after
@@ -1856,7 +2064,8 @@ fn daemon_launch_command(
         // A scope executes locally, preserving this exact sanitized environment
         // instead of inheriting stale variables from the user service manager.
         .env_remove(crate::instance::UI_LAUNCH_HANDSHAKE_ENV)
-        .env_remove(crate::instance::UI_LAUNCH_RECOVERY_PROGRESS_ENV);
+        .env_remove(crate::instance::UI_LAUNCH_RECOVERY_PROGRESS_ENV)
+        .env_remove(crate::instance::DEVELOPMENT_UI_LOG_ENV);
     command
 }
 
@@ -1870,6 +2079,7 @@ fn spawn_daemon(
     unsafe {
         command.pre_exec(crate::daemon::seal_inherited_descriptors);
     }
+    crate::descriptor_limit::inherit(&mut command);
     crate::instance::inherit_daemon_fence(&mut command)?;
     crate::daemon::lease_handoff::inherit_target_daemon_lease(&mut command)?;
     command.spawn()
@@ -1880,13 +2090,21 @@ fn daemon_startup_ready(
     timeout: Duration,
     elapsed: Duration,
     child_status: Option<ExitStatus>,
-) -> Result<bool, HostedTerminalStartError> {
-    match crate::descriptor::connect_settled(socket) {
-        Ok(_) => return Ok(true),
+) -> Result<Option<UnixStream>, HostedTerminalStartError> {
+    let started = Instant::now();
+    let remaining = timeout.saturating_sub(elapsed);
+    match connect_until(
+        socket,
+        started + remaining.min(DAEMON_READY_TIMEOUT),
+        || false,
+    ) {
+        Ok(stream) => return Ok(Some(stream)),
         Err(error)
             if matches!(
                 error.kind(),
-                io::ErrorKind::NotFound | io::ErrorKind::ConnectionRefused
+                io::ErrorKind::NotFound
+                    | io::ErrorKind::ConnectionRefused
+                    | io::ErrorKind::TimedOut
             ) => {}
         Err(source) => {
             return Err(HostedTerminalStartError::HostSocket {
@@ -1910,13 +2128,13 @@ fn daemon_startup_ready(
             });
         }
     }
-    if elapsed >= timeout {
+    if started.elapsed() >= remaining {
         return Err(HostedTerminalStartError::HostReadyTimeout {
             path: socket.to_owned(),
             timeout,
         });
     }
-    Ok(false)
+    Ok(None)
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -2237,24 +2455,16 @@ fn serve_connection(
     if stop.is_requested() {
         return ConnectionEnd::Stop;
     }
-    let mut stream = match crate::descriptor::connect(socket) {
+    let handshake_deadline = connected_at + DAEMON_READY_TIMEOUT;
+    let mut stream = match connect_until(socket, handshake_deadline, || stop.is_requested()) {
         Ok(stream) => stream,
+        Err(_) if stop.is_requested() => return ConnectionEnd::Stop,
         Err(_) => return ConnectionEnd::Retry,
     };
     let _connection = match stop.register_connection(&stream) {
         Ok(registration) => registration,
         Err(_) => return ConnectionEnd::Retry,
     };
-    if stream
-        .set_read_timeout(Some(HANDSHAKE_POLL_INTERVAL))
-        .is_err()
-        || stream
-            .set_write_timeout(Some(Duration::from_secs(5)))
-            .is_err()
-    {
-        return ConnectionEnd::Retry;
-    }
-
     #[cfg(feature = "ui")]
     let health_request = crate::daemon_health::begin();
     let connect_id = 1;
@@ -2277,11 +2487,15 @@ fn serve_connection(
             },
         },
     };
-    if write_frame(&mut stream, &connect).is_err() {
+    if write_frame(
+        &mut DeadlineWriter::new(&mut stream, handshake_deadline),
+        &connect,
+    )
+    .is_err()
+    {
         return ConnectionEnd::Retry;
     }
 
-    let handshake_deadline = Instant::now() + DAEMON_READY_TIMEOUT;
     // Keep partially received frames across the short polling timeout. A
     // timeout can interrupt either the length prefix or its payload.
     let mut handshake_codec = FrameCodec::new(MAX_FRAME_BYTES);
@@ -2293,7 +2507,10 @@ fn serve_connection(
         if Instant::now() >= handshake_deadline {
             return ConnectionEnd::Retry;
         }
-        let envelope = match handshake_codec.read::<ServerEnvelope>(&mut stream) {
+        let envelope = match handshake_codec.read::<ServerEnvelope>(
+            &mut DeadlineReader::new(&mut stream, handshake_deadline)
+                .with_poll_interval(HANDSHAKE_POLL_INTERVAL),
+        ) {
             Ok(Some(envelope)) => envelope,
             Ok(None) => return ConnectionEnd::Retry,
             Err(FrameError::Io(error)) if is_timeout(&error) => {
@@ -2321,43 +2538,49 @@ fn serve_connection(
                 return ConnectionEnd::Retry;
             }
         };
-        if envelope.version != PROTOCOL_VERSION {
-            #[cfg(feature = "ui")]
-            crate::daemon_health::incompatible(socket, envelope.version, health_request);
-            crate::diagnostics::record(crate::diagnostics::Event::ProtocolMismatch);
-            tracing::warn!(
-                actual = envelope.version,
-                expected = PROTOCOL_VERSION,
-                "the daemon speaks an unsupported protocol version"
-            );
-            return ConnectionEnd::Retry;
+        // A capacity refusal can arrive before the daemon reads Connect.
+        if envelope.version == PROTOCOL_VERSION
+            && envelope.request_id.is_none()
+            && let ServerMessage::Error(error) = envelope.message
+        {
+            return reject_handshake(events, published, stop, error);
         }
-        // The daemon can refuse or sever a connection before it ever reads the
-        // connect frame — client capacity, for one — and that unsolicited error
-        // carries the only accurate reason this handle will ever see.
-        let unsolicited = envelope.request_id.is_none();
-        if envelope.request_id != Some(connect_id) {
-            if unsolicited && let ServerMessage::Error(error) = envelope.message {
-                return reject_handshake(events, published, stop, error);
+        let error = match validate_handshake(&envelope, PROTOCOL_VERSION, connect_id) {
+            Ok(proof) if published.pin_proof(proof) => None,
+            Ok(_)
+            | Err(HandshakeError::InvalidReply(
+                ReplyError::IncompleteProof | ReplyError::ProofMismatch,
+            )) => Some(ProtocolError::new(
+                ProtocolErrorCode::ProofMismatch,
+                "the daemon returned a different or incomplete session proof",
+                false,
+            )),
+            Err(HandshakeError::Remote(error)) => Some(error.clone()),
+            Err(HandshakeError::InvalidReply(ReplyError::UnsupportedVersion { actual })) => {
+                #[cfg(feature = "ui")]
+                crate::daemon_health::incompatible(socket, actual, health_request);
+                crate::diagnostics::record(crate::diagnostics::Event::ProtocolMismatch);
+                tracing::warn!(
+                    actual,
+                    expected = PROTOCOL_VERSION,
+                    "the daemon speaks an unsupported protocol version"
+                );
+                return ConnectionEnd::Retry;
             }
-            return ConnectionEnd::Retry;
+            Err(
+                HandshakeError::InvalidReply(ReplyError::RequestIdMismatch { .. })
+                | HandshakeError::UnexpectedMessage(_),
+            ) => {
+                return ConnectionEnd::Retry;
+            }
+        };
+        if let Some(error) = error {
+            return reject_handshake(events, published, stop, error);
         }
         match envelope.message {
             ServerMessage::Response {
                 response: ServerResponse::Connected { proof, resumed },
             } => {
-                if envelope.proof != proof || !published.pin_proof(&proof) {
-                    return reject_handshake(
-                        events,
-                        published,
-                        stop,
-                        ProtocolError::new(
-                            ProtocolErrorCode::ProofMismatch,
-                            "the daemon returned a different or incomplete session proof",
-                            false,
-                        ),
-                    );
-                }
                 if matches!(intent, ConnectionIntent::AuthorizedSpawn { .. }) && !resumed.is_empty()
                 {
                     return reject_handshake(
@@ -2397,10 +2620,7 @@ fn serve_connection(
                 crate::daemon_health::frame(&stream, None, health_request);
                 break (proof, attached);
             }
-            ServerMessage::Error(error) => {
-                return reject_handshake(events, published, stop, error);
-            }
-            _ => return ConnectionEnd::Retry,
+            _ => unreachable!("validated Connect reply"),
         }
     };
 
@@ -2413,7 +2633,7 @@ fn serve_connection(
             let request_id = next_request_id;
             next_request_id += 1;
             if write_frame(
-                &mut stream,
+                &mut DeadlineWriter::new(&mut stream, handshake_deadline),
                 &ClientEnvelope {
                     version: PROTOCOL_VERSION,
                     request_id,
@@ -2432,7 +2652,10 @@ fn serve_connection(
                 if Instant::now() >= handshake_deadline {
                     return Err(ConnectionEnd::Retry);
                 }
-                let envelope = match handshake_codec.read::<ServerEnvelope>(&mut stream) {
+                let envelope = match handshake_codec.read::<ServerEnvelope>(
+                    &mut DeadlineReader::new(&mut stream, handshake_deadline)
+                        .with_poll_interval(HANDSHAKE_POLL_INTERVAL),
+                ) {
                     Ok(Some(envelope)) => envelope,
                     Ok(None) => return Err(ConnectionEnd::Retry),
                     Err(FrameError::Io(error)) if is_timeout(&error) => continue,
@@ -2554,6 +2777,10 @@ fn serve_connection(
         }
     }
 
+    if crate::descriptor::set_write_timeout_or_hangup(&stream, Some(DAEMON_READY_TIMEOUT)).is_err()
+    {
+        return ConnectionEnd::Retry;
+    }
     let mut connection = match ConnectionIo::new(stream, terminal_id) {
         Ok(connection) => connection,
         Err(_) => return ConnectionEnd::Retry,
@@ -2593,13 +2820,16 @@ fn serve_connection(
             ConnectionIntent::Spawn(spawn) | ConnectionIntent::AuthorizedSpawn { spawn, .. } => {
                 let mut options = spawn.options.clone();
                 options.initially_visible = published.is_visible();
-                (
-                    PendingRequest::Spawn,
-                    ClientRequest::Spawn {
-                        session: spawn.session.clone(),
+                let session = spawn.session.clone();
+                let request = match &spawn.retry_source {
+                    Some(capture) => ClientRequest::SpawnTerminalRetry {
+                        capture: Box::new(capture.clone()),
+                        session,
                         options,
                     },
-                )
+                    None => ClientRequest::Spawn { session, options },
+                };
+                (PendingRequest::Spawn, request)
             }
         };
         if send_request(
@@ -3024,7 +3254,7 @@ fn serve_connection(
                         "refused"
                     });
                 }
-                if is_committed_daemon_shutdown(&error) {
+                if error.failure_class().reason == ProtocolErrorCode::DaemonShutdownCommitted {
                     // In-flight controls can reach the old daemon after its
                     // checkpoint commits. Keep the runtime alive until the
                     // reconnect handshake observes the replacement proof and
@@ -3058,23 +3288,25 @@ fn serve_connection(
                     continue;
                 }
                 if let Some(PendingRequest::Input(operation)) = &request {
-                    let refusal = match (error.code, error.retryable, error.message.as_str()) {
-                        (ProtocolErrorCode::QueueFull, true, _) => {
+                    let class = error.failure_class();
+                    let refusal = match class.reason {
+                        ProtocolErrorCode::QueueFull
+                            if class.retry_advice() == crate::terminal_ipc::RetryAdvice::Retry =>
+                        {
                             Some(InputRejectionReason::QueueFull)
                         }
-                        // These exact host admission errors precede any input
-                        // effect. Completion can race its response; keep the
+                        // Completion can race its response; keep the
                         // attachment to receive the actual Completed event.
-                        (
-                            ProtocolErrorCode::TerminalUnavailable,
-                            true,
-                            "the terminal worker has closed",
-                        )
-                        | (
-                            ProtocolErrorCode::TerminalUnavailable,
-                            false,
-                            "terminal output has completed",
-                        ) => Some(InputRejectionReason::WorkerClosed),
+                        ProtocolErrorCode::TerminalInputWorkerClosed
+                            if class.retry_advice() == crate::terminal_ipc::RetryAdvice::Retry =>
+                        {
+                            Some(InputRejectionReason::WorkerClosed)
+                        }
+                        ProtocolErrorCode::TerminalOutputCompleted
+                            if class.retry_advice() == crate::terminal_ipc::RetryAdvice::None =>
+                        {
+                            Some(InputRejectionReason::WorkerClosed)
+                        }
                         _ => None,
                     };
                     if let Some(reason) = refusal {
@@ -3309,23 +3541,13 @@ fn accept_server_event(
     Ok(())
 }
 
-fn is_committed_daemon_shutdown(error: &ProtocolError) -> bool {
-    // Installed daemons report this with retryable=false: that incarnation
-    // will never accept controls again. It is nevertheless transient for the
-    // UI. Match only this specific refusal, not other unavailable terminals,
-    // and retain compatibility without changing the wire protocol mid-upgrade.
-    error.code == ProtocolErrorCode::TerminalUnavailable
-        && error.message
-            == "Daemon upgrade/shutdown is committed; no further control mutations are accepted"
-}
-
 fn reject_handshake(
     events: &Sender<TerminalEvent>,
     published: &HostedPublishedState,
     stop: &WorkerStop,
     error: ProtocolError,
 ) -> ConnectionEnd {
-    if is_committed_daemon_shutdown(&error) {
+    if error.failure_class().reason == ProtocolErrorCode::DaemonShutdownCommitted {
         return ConnectionEnd::Retry;
     }
     // A reconnect can recover transport failures, but this handle may never
@@ -3561,9 +3783,77 @@ mod tests {
         let directory = tempfile::tempdir().unwrap();
         let socket = directory.path().join("daemon.sock");
         let timeout = Duration::from_secs(35);
-        assert!(!daemon_startup_ready(&socket, timeout, Duration::from_secs(6), None).unwrap());
+        assert!(
+            daemon_startup_ready(&socket, timeout, Duration::from_secs(6), None)
+                .unwrap()
+                .is_none()
+        );
         let _listener = crate::descriptor::bind(&socket).unwrap();
-        assert!(daemon_startup_ready(&socket, timeout, Duration::from_secs(6), None).unwrap());
+        assert!(
+            daemon_startup_ready(&socket, timeout, Duration::from_secs(6), None)
+                .unwrap()
+                .is_some()
+        );
+    }
+
+    #[test]
+    fn startup_backlog_pressure_uses_the_remaining_readiness_budget() {
+        use std::os::fd::AsRawFd;
+
+        let directory = tempfile::tempdir().unwrap();
+        let socket = directory.path().join("daemon.sock");
+        let listener = crate::descriptor::bind(&socket).unwrap();
+        // SAFETY: the fixture owns this listening descriptor.
+        assert_eq!(
+            unsafe { libc::listen(listener.as_raw_fd(), crate::descriptor::ONE_PENDING_BACKLOG) },
+            0
+        );
+        let _pending = UnixStream::connect(&socket).unwrap();
+        let (finished, wait) = crossbeam_channel::bounded::<()>(0);
+        let server = thread::spawn(move || {
+            // Release an accidentally blocking connect if the deadline regresses.
+            let _ = wait.recv_timeout(Duration::from_secs(3));
+            drop(listener);
+        });
+
+        let timeout = Duration::from_secs(30);
+        let started = Instant::now();
+        let result =
+            daemon_startup_ready(&socket, timeout, timeout - Duration::from_millis(50), None);
+        let elapsed = started.elapsed();
+        drop(finished);
+        server.join().unwrap();
+        assert!(matches!(
+            result,
+            Err(HostedTerminalStartError::HostReadyTimeout { .. })
+        ));
+        assert!(elapsed < Duration::from_secs(2));
+    }
+
+    #[test]
+    fn existing_daemon_can_dial_during_the_restore_allowance() {
+        use std::os::fd::AsRawFd;
+
+        let directory = tempfile::tempdir().unwrap();
+        let socket = directory.path().join("daemon.sock");
+        let listener = crate::descriptor::bind(&socket).unwrap();
+        // SAFETY: the fixture owns this listening descriptor.
+        assert_eq!(
+            unsafe { libc::listen(listener.as_raw_fd(), crate::descriptor::ONE_PENDING_BACKLOG) },
+            0
+        );
+        let _pending = UnixStream::connect(&socket).unwrap();
+        let server = thread::spawn(move || {
+            drop(accept_connection(&listener));
+            answer_ready_hello(&mut accept_connection(&listener));
+        });
+
+        // Even with the ordinary dial budget spent, the restoring daemon can
+        // drain its queue and prove readiness within the startup allowance.
+        let started = Instant::now() - DAEMON_READY_TIMEOUT;
+        let client = connect_existing_daemon(&socket, started).unwrap().unwrap();
+        assert_eq!(client.proof(), &proof("restored"));
+        server.join().unwrap();
     }
 
     fn hold_startup_lease(socket: &Path) -> crate::daemon::HostLease {
@@ -3606,6 +3896,10 @@ mod tests {
                 HostedTerminalStartError::UpdateInProgress(_)
             ));
             assert!(crate::instance::is_update_in_progress(&error));
+            assert!(matches!(
+                connect_existing_daemon(&socket, Instant::now() - DAEMON_READY_TIMEOUT),
+                Err(HostedTerminalStartError::UpdateInProgress(_))
+            ));
             // This is an already-dispatched launch: a failed child plus the
             // update worker's lease must not look like a restoring daemon.
             let result = start_daemon_at(
@@ -3664,15 +3958,37 @@ mod tests {
             drop(update);
             let _admission = crate::instance::AdmissionFence::acquire().unwrap();
             assert!(
-                !daemon_startup_ready(
+                daemon_startup_ready(
                     &socket,
                     Duration::from_secs(125),
                     Duration::from_secs(60),
                     Some(ExitStatus::from_raw(1 << 8)),
                 )
-                .unwrap(),
+                .unwrap()
+                .is_none(),
                 "a declared concurrent admission still owns its restoration allowance"
             );
+
+            let listener = crate::descriptor::bind(&socket).unwrap();
+            let (finished, wait) = crossbeam_channel::bounded::<()>(0);
+            let server = thread::spawn(move || {
+                let mut stream = accept_connection(&listener);
+                let _: ClientEnvelope = read_frame(&mut stream).unwrap().unwrap();
+                let _ = wait.recv_timeout(Duration::from_secs(6));
+            });
+            let now = Instant::now();
+            let started = now - (crate::upgrade::handoff::STARTUP_BASE - Duration::from_secs(1));
+            let result = connect_existing_daemon(&socket, started);
+            let elapsed = now.elapsed();
+            drop(finished);
+            server.join().unwrap();
+            assert!(matches!(
+                result,
+                Err(HostedTerminalStartError::HostProtocol(
+                    crate::control::ControlError::ReplyTimeout { .. }
+                ))
+            ));
+            assert!(elapsed < Duration::from_secs(3));
             return;
         }
         let root = tempfile::tempdir().unwrap();
@@ -3769,9 +4085,7 @@ mod tests {
                     let result = verify_startup_stream(
                         &socket,
                         UnixStream::connect(&socket).unwrap(),
-                        |stream| {
-                            crate::control::ControlClient::from_stream_until(stream, Instant::now())
-                        },
+                        crate::control::ControlClient::from_stream,
                     );
                     assert_eq!(result.is_ok(), answer, "{result:?}");
                     server.join()
@@ -3931,7 +4245,13 @@ mod tests {
         const CHILD: &str = "CAGENTS_TEST_EXISTING_DAEMON_RESTORE";
         const TEST: &str = "terminal::hosted::tests::existing_listener_handshake_waits_out_restoration_with_and_without_checkpoint";
         let Ok(checkpoint) = std::env::var(CHILD) else {
-            for checkpoint in ["absent", "damaged", "consumed"] {
+            for checkpoint in [
+                "absent",
+                "damaged",
+                "consumed",
+                "selected-reconnects",
+                "cold-deadline",
+            ] {
                 let root = tempfile::tempdir().unwrap();
                 std::fs::create_dir(root.path().join("tmp")).unwrap();
                 let mut command = Command::new(std::env::current_exe().unwrap());
@@ -3961,7 +4281,7 @@ mod tests {
             .join("daemon-upgrade");
         let checkpoint_path = upgrade.join("daemon-upgrade.json");
         let contents: &[u8] = match checkpoint.as_str() {
-            "absent" => b"",
+            "absent" | "selected-reconnects" | "cold-deadline" => b"",
             "damaged" => b"damaged checkpoint",
             "consumed" => br#"{"version":1,"terminals":[],"chats":[{}]}"#,
             _ => unreachable!("unknown checkpoint fixture"),
@@ -4013,19 +4333,35 @@ mod tests {
             thread::sleep(restore);
             let _ = stream.write_all(&reply[6..]);
         });
-        let result = if checkpoint == "consumed" {
+        let result = if matches!(
+            checkpoint.as_str(),
+            "consumed" | "selected-reconnects" | "cold-deadline"
+        ) {
             // Spend the base budget before the fixture starts. After the
-            // ordinary hello times out, only the captured restore allowance
-            // can still extend the deadline.
-            let started = Instant::now() - crate::upgrade::handoff::STARTUP_BASE;
-            verify_existing_startup_stream(&socket, UnixStream::connect(&socket).unwrap(), started)
+            // ordinary hello times out, let the checkpoint, actual listener,
+            // or captured cold deadline supply the rest of the wait.
+            let started = Instant::now() - STARTUP_BASE;
+            let (deadline_floor, reconnects) = match checkpoint.as_str() {
+                "selected-reconnects" => (started + STARTUP_BASE, 3),
+                "cold-deadline" => (started + STARTUP_BASE + Duration::from_secs(5), 0),
+                _ => (started, 0),
+            };
+            verify_startup_stream(&socket, UnixStream::connect(&socket).unwrap(), |stream| {
+                startup_hello_with_allowance(
+                    stream,
+                    started,
+                    deadline_floor,
+                    StartupInventory::capture().ok(),
+                    || crate::upgrade::handoff::selected_reconnect_allowance(reconnects),
+                )
+            })
         } else {
             ensure_daemon_ready_at(&socket, crate::notifications::Application::Cagents)
         };
         server.join().unwrap();
         result.unwrap();
         match checkpoint.as_str() {
-            "absent" => assert!(
+            "absent" | "selected-reconnects" | "cold-deadline" => assert!(
                 !upgrade.exists(),
                 "budget estimation must not create upgrade storage"
             ),
@@ -4046,33 +4382,56 @@ mod tests {
             let listener = crate::descriptor::bind(&socket).unwrap();
             thread::spawn(move || {
                 thread::sleep(restore);
-                // Readiness probes connect and close; answer the handshake.
-                loop {
-                    let mut stream = accept_connection(&listener);
-                    let Ok(Some(request)) = read_frame::<ClientEnvelope>(&mut stream) else {
-                        continue;
-                    };
-                    let proof = proof("restored");
-                    write_frame(
-                        &mut stream,
-                        &ServerEnvelope {
-                            version: PROTOCOL_VERSION,
-                            request_id: Some(request.request_id),
-                            proof: proof.clone(),
-                            message: ServerMessage::Response {
-                                response: ServerResponse::Connected {
-                                    proof,
-                                    resumed: Vec::new(),
-                                },
-                            },
-                        },
-                    )
-                    .unwrap();
-                    return;
-                }
+                answer_ready_hello(&mut accept_connection(&listener));
             });
             Command::new("true").spawn()
         }
+    }
+
+    fn answer_ready_hello(stream: &mut UnixStream) {
+        let request: ClientEnvelope = read_frame(stream).unwrap().unwrap();
+        let proof = proof("restored");
+        write_frame(
+            stream,
+            &ServerEnvelope {
+                version: PROTOCOL_VERSION,
+                request_id: Some(request.request_id),
+                proof: proof.clone(),
+                message: ServerMessage::Response {
+                    response: ServerResponse::Connected {
+                        proof,
+                        resumed: Vec::new(),
+                    },
+                },
+            },
+        )
+        .unwrap();
+    }
+
+    #[cfg(not(any(feature = "host", feature = "ui")))]
+    #[test]
+    fn selected_daemon_hello_keeps_the_admitted_deadline() {
+        let directory = tempfile::tempdir().unwrap();
+        let socket = directory.path().join("daemon.sock");
+        let listener = crate::descriptor::bind(&socket).unwrap();
+        let owner = crate::pinned_process::PinnedProcess::open(std::process::id()).unwrap();
+        let _budget = crate::control::ordinary_budget::quick();
+        let restore = crate::control::ordinary_budget::QUICK + Duration::from_millis(200);
+        let server = thread::spawn(move || {
+            let mut stream = accept_connection(&listener);
+            thread::sleep(restore);
+            answer_ready_hello(&mut stream);
+        });
+        let now = Instant::now();
+        let client = join_selected_daemon(
+            &socket,
+            &owner,
+            now - STARTUP_BASE,
+            now + Duration::from_secs(5),
+        )
+        .unwrap();
+        assert_eq!(client.proof(), &proof("restored"));
+        server.join().unwrap();
     }
 
     #[test]
@@ -4346,10 +4705,22 @@ mod tests {
         let loser = Some(ExitStatus::from_raw(1 << 8));
         // Two providers may each consume thirty seconds. The winner owns the
         // inventory throughout; even incomplete lease metadata is not failure.
-        assert!(!daemon_startup_ready(&socket, timeout, Duration::from_secs(30), loser).unwrap());
-        assert!(!daemon_startup_ready(&socket, timeout, Duration::from_secs(60), loser).unwrap());
+        assert!(
+            daemon_startup_ready(&socket, timeout, Duration::from_secs(30), loser)
+                .unwrap()
+                .is_none()
+        );
+        assert!(
+            daemon_startup_ready(&socket, timeout, Duration::from_secs(60), loser)
+                .unwrap()
+                .is_none()
+        );
         let _listener = crate::descriptor::bind(&socket).unwrap();
-        assert!(daemon_startup_ready(&socket, timeout, Duration::from_secs(61), loser).unwrap());
+        assert!(
+            daemon_startup_ready(&socket, timeout, Duration::from_secs(61), loser)
+                .unwrap()
+                .is_some()
+        );
     }
 
     #[test]
@@ -4803,6 +5174,7 @@ mod tests {
                 agent_activity: None,
                 upgrade_sources: Vec::new(),
                 upgrade_relaunches: Vec::new(),
+                lineage: None,
                 title: None,
                 oldest_event_sequence: 1,
                 attached: true,
@@ -4881,6 +5253,7 @@ mod tests {
                         agent_activity: None,
                         upgrade_sources: Vec::new(),
                         upgrade_relaunches: Vec::new(),
+                        lineage: None,
                         title: None,
                         oldest_event_sequence: 1,
                         attached: true,
@@ -4998,6 +5371,7 @@ mod tests {
             agent_activity: None,
             upgrade_sources: Vec::new(),
             upgrade_relaunches: Vec::new(),
+            lineage: None,
             title: None,
             oldest_event_sequence: 1,
             attached: true,
@@ -5083,7 +5457,7 @@ mod tests {
         ));
     }
 
-    fn assert_handshake_stops(message: ServerMessage) {
+    fn assert_handshake_stops(message: ServerMessage, correlated: bool) {
         let directory = tempfile::tempdir().unwrap();
         let socket = directory.path().join("daemon.sock");
         let listener = crate::descriptor::bind(&socket).unwrap();
@@ -5106,11 +5480,15 @@ mod tests {
             connect.request,
             ClientRequest::Connect { expected_host: Some(expected), .. } if expected == pinned
         ));
+        let expected_error = match &message {
+            ServerMessage::Error(error) => Some(error.message.clone()),
+            _ => None,
+        };
         write_frame(
             &mut stream,
             &ServerEnvelope {
                 version: PROTOCOL_VERSION,
-                request_id: Some(connect.request_id),
+                request_id: correlated.then_some(connect.request_id),
                 proof: proof("new"),
                 message,
             },
@@ -5122,8 +5500,8 @@ mod tests {
             events.recv_timeout(Duration::from_secs(2)).unwrap(),
             TerminalEvent::Error {
                 operation: "connect to cagents daemon",
-                ..
-            }
+                message,
+            } if expected_error.is_none_or(|expected| expected == message)
         ));
         wake_rx.recv_timeout(Duration::from_secs(2)).unwrap();
         // A second receive proves the worker exited, rather than backing off.
@@ -5144,30 +5522,51 @@ mod tests {
 
     #[test]
     fn stale_handshake_stops_even_when_an_older_daemon_marks_it_retryable() {
-        assert_handshake_stops(ServerMessage::Error(ProtocolError::new(
-            ProtocolErrorCode::ProofMismatch,
-            "the request targets a different cagents daemon incarnation",
+        assert_handshake_stops(
+            ServerMessage::Error(ProtocolError::new(
+                ProtocolErrorCode::ProofMismatch,
+                "the request targets a different cagents daemon incarnation",
+                true,
+            )),
             true,
-        )));
+        );
+    }
+
+    #[test]
+    fn unsolicited_capacity_refusal_reports_the_daemons_reason() {
+        assert_handshake_stops(
+            ServerMessage::Error(ProtocolError::new(
+                ProtocolErrorCode::QueueFull,
+                "the daemon is at client capacity",
+                false,
+            )),
+            false,
+        );
     }
 
     #[test]
     fn non_retryable_handshake_failure_stops_the_client() {
-        assert_handshake_stops(ServerMessage::Error(ProtocolError::new(
-            ProtocolErrorCode::PermissionDenied,
-            "terminal access denied",
-            false,
-        )));
+        assert_handshake_stops(
+            ServerMessage::Error(ProtocolError::new(
+                ProtocolErrorCode::PermissionDenied,
+                "terminal access denied",
+                false,
+            )),
+            true,
+        );
     }
 
     #[test]
     fn connected_response_cannot_repin_a_stale_terminal() {
-        assert_handshake_stops(ServerMessage::Response {
-            response: ServerResponse::Connected {
-                proof: proof("new"),
-                resumed: Vec::new(),
+        assert_handshake_stops(
+            ServerMessage::Response {
+                response: ServerResponse::Connected {
+                    proof: proof("new"),
+                    resumed: Vec::new(),
+                },
             },
-        });
+            true,
+        );
     }
 
     #[test]
@@ -5193,13 +5592,7 @@ mod tests {
                 )
                 .unwrap();
             };
-            let shutdown = || {
-                ServerMessage::Error(ProtocolError::new(
-                    ProtocolErrorCode::TerminalUnavailable,
-                    "Daemon upgrade/shutdown is committed; no further control mutations are accepted",
-                    false,
-                ))
-            };
+            let shutdown = || ServerMessage::Error(ProtocolError::daemon_shutdown_committed());
             let mut stream = accept_connection(&listener);
             let connect: ClientEnvelope = read_frame(&mut stream).unwrap().unwrap();
             send(
@@ -5239,6 +5632,7 @@ mod tests {
                                 agent_activity: None,
                                 upgrade_sources: Vec::new(),
                                 upgrade_relaunches: Vec::new(),
+                                lineage: None,
                                 title: None,
                             },
                         },
@@ -5312,15 +5706,6 @@ mod tests {
                 None
             );
         }
-    }
-
-    #[test]
-    fn unavailable_terminal_is_not_a_committed_daemon_shutdown() {
-        assert!(!is_committed_daemon_shutdown(&ProtocolError::new(
-            ProtocolErrorCode::TerminalUnavailable,
-            "terminal process is unavailable",
-            false,
-        )));
     }
 
     #[test]
@@ -5812,6 +6197,7 @@ mod tests {
                         agent_activity: None,
                         upgrade_sources: Vec::new(),
                         upgrade_relaunches: Vec::new(),
+                        lineage: None,
                         title: None,
                         oldest_event_sequence: 1,
                         attached: true,

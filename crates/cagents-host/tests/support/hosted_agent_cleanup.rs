@@ -1,5 +1,6 @@
 //! Explicit public cleanup after private retained-owner contract assertions.
-use cagents::process::{CancellationToken, CommandSpec, ProcessExecutor, SystemProcessExecutor};
+use super::private_cli_capture::{DEFAULT_CLI_ENVIRONMENT, PrivateEnvironment};
+use cagents::process::{CancellationToken, ProcessExecutor, SystemProcessExecutor};
 use serde_json::Value;
 use std::{
     collections::BTreeSet,
@@ -53,6 +54,10 @@ impl CleanupSpawner for ScopedCleanupSpawner {
 pub struct Agents(Mutex<BTreeSet<String>>);
 
 impl Agents {
+    pub fn has_accepted_agents(&self) -> bool {
+        !self.0.lock().unwrap_or_else(|p| p.into_inner()).is_empty()
+    }
+
     /// Accept only UUIDs returned by this fixture's matched public CLI. This
     /// avoids a truncated directory query and a large stdout pipe at 100 chats.
     pub fn observe(&self, output: &Output) {
@@ -235,34 +240,18 @@ pub fn cli(root: &Path, arguments: &[&str], deadline: Instant) -> Result<Value, 
     if remaining.is_zero() {
         return Err("Private cleanup command deadline expired".into());
     }
-    let program = crate::cli::cagents();
-    let mut spec = CommandSpec::new(program)
+    let program = super::cli::cagents();
+    let environment = PrivateEnvironment {
+        claude_config: false,
+        terminal: true,
+        ..DEFAULT_CLI_ENVIRONMENT
+    };
+    let spec = environment
+        .spec(root, program)
         .args(["--device", "local", "--no-start", "--json"])
         .args(arguments.iter().copied())
-        .cwd(root)
         .timeout(remaining)
         .output_limits(128 * 1024, 64 * 1024);
-    for (name, _) in std::env::vars_os() {
-        if name != cagents::agent_execution::AUTHORITY_ENV {
-            spec = spec.env_remove(name);
-        }
-    }
-    for (name, path) in [
-        ("HOME", "home"),
-        ("XDG_RUNTIME_DIR", "run"),
-        ("XDG_DATA_HOME", "data"),
-        ("XDG_CONFIG_HOME", "config"),
-        ("XDG_CACHE_HOME", "cache"),
-        ("TMPDIR", "tmp"),
-    ] {
-        spec = spec.env(name, root.join(path));
-    }
-    spec = spec
-        .env(
-            "PATH",
-            format!("{}:/usr/bin:/bin", root.join("bin").display()),
-        )
-        .env("TERM", "xterm-256color");
     let result = SystemProcessExecutor
         .execute(&spec, &CancellationToken::new())
         .and_then(|output| output.require_success(program))

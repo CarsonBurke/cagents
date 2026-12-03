@@ -300,7 +300,7 @@ fn current_projection_rebinds_real_paired_native_owner_without_relaunch() {
         let state = fixture.host.lock().unwrap();
         // Attaching the native chat did not attach observer 0 to its PTY.
         // Cleanup must use authenticated ownership, not change that observer.
-        let observer = state.descriptor(0, issued.id).unwrap();
+        let observer = state.descriptor_with_lineage(0, issued.id).unwrap();
         assert!(matches!(
             &observer.session.continuity,
             TerminalContinuity::DetachedSameBoot { .. }
@@ -889,7 +889,7 @@ fn retained_close_uses_exact_completed_receipt_for_an_issued_alias() {
     {
         let state = fixture.host.lock().unwrap();
         assert!(state.native_terminal_projection(terminal.id).is_err());
-        let observer = state.descriptor(0, terminal.id).unwrap();
+        let observer = state.descriptor_with_lineage(0, terminal.id).unwrap();
         assert_ne!(&observer.session, terminal);
         assert!(!observer.upgrade_sources.contains(terminal));
     }
@@ -908,10 +908,15 @@ fn retained_close_uses_exact_completed_receipt_for_an_issued_alias() {
         &acknowledged,
         "The completed native actor does not match this exact descriptor",
     );
-    let (recovery, exited) =
-        crate::chat::native_holder::inspect(&fixture.native, &fixture.proof).unwrap();
+    let (recovery, exited) = crate::chat::native_holder::inspect_sources(
+        &fixture.native,
+        &fixture.proof,
+        &[fixture.source.clone(), unissued.clone()],
+    )
+    .unwrap();
     assert!(!exited);
-    assert!(recovery.previous_sources.contains(&fixture.source));
+    assert_eq!(recovery.previous_sources, vec![fixture.source.clone()]);
+    assert!(!recovery.recognizes(&unissued));
     assert_ne!(fixture.source, acknowledged);
     // The old issued alias is authenticated by that same holder; cleanup uses
     // its current acknowledged pair and the exact original worker receipt.
@@ -931,6 +936,145 @@ fn retained_close_uses_exact_completed_receipt_for_an_issued_alias() {
     let state = fixture.host.lock().unwrap();
     assert!(!state.chats.contains_key(&acknowledged.id));
     assert!(!state.terminals.contains_key(&terminal.id));
+}
+
+#[cfg(target_os = "linux")]
+#[test]
+fn pending_paired_close_settles_after_native_holder_exits_without_receipt() {
+    if isolated("pending_paired_close_settles_after_native_holder_exits_without_receipt")
+        || crate::retained_fixture::run_isolated()
+    {
+        return;
+    }
+    crate::host::upgrade_inspect::wait_out_starting_processes_for_test();
+    let root = PathBuf::from(std::env::var_os(ROOT).unwrap());
+    fs::write(root.join("server-own-session"), []).unwrap();
+    let fixture = Fixture::new();
+    let source = fixture.acknowledged_for_retained_close();
+    let terminal = source.terminal.as_deref().unwrap();
+    let pair = fixture.worker.holder_identity().unwrap().clone();
+    let (holder, recovery) =
+        crate::chat::native_holder::adopt(&fixture.native, &source, &fixture.proof).unwrap();
+    let server = recovery.server_process.as_ref().unwrap();
+    assert_ne!(*server, fixture.native.root);
+    assert_eq!(unsafe { libc::getsid(server.pid) }, server.pid);
+    let pending = native_cleanup::NativeClose::adopted(source.clone(), holder.preserve(), false)
+        .with_pair(&fixture.host, &recovery);
+    fixture
+        .host
+        .lock()
+        .unwrap()
+        .native_closing
+        .insert(source.id, pending);
+    let close = || {
+        crate::host::client::process_request(
+            &fixture.host,
+            CLIENT,
+            crate::terminal::ipc::ClientRequest::ChatCloseRetained {
+                session: source.clone(),
+            },
+        )
+    };
+    let kill = |process: &registry::Process| {
+        let pinned = crate::daemon::PinnedProcess::open(process.pid as u32).unwrap();
+        assert!(process.is_current());
+        assert!(pinned.signal(libc::SIGKILL).unwrap());
+        wait_until(|| !process.is_current(), "fixture process did not exit");
+    };
+    kill(&fixture.native.holder);
+    kill(&fixture.native.root);
+    assert!(server.is_current(), "the app-server outlived its launcher");
+    let refusal = close().unwrap_err();
+    assert!(
+        refusal
+            .message
+            .contains("is still running for this conversation")
+    );
+    assert!(pair.root.is_current());
+    kill(server);
+    assert_eq!(
+        crate::chat::native_holder::closed_source_for_stop(&source, &fixture.proof).unwrap(),
+        None
+    );
+    let directory = registry::directory(Kind::Native).unwrap();
+    let socket = registry::socket(&directory, source.id);
+    assert_eq!(
+        registry::execution_record(&socket).unwrap().as_ref(),
+        Some(&fixture.native)
+    );
+
+    // Same-ID publication can win before the old Close is retried. Neither
+    // its native endpoint nor the original terminal may be touched then.
+    let original_socket = socket.with_extension("original");
+    fs::rename(&socket, &original_socket).unwrap();
+    fixture.native.remove_record(&directory).unwrap();
+    let listener = registry::bind(&socket).unwrap();
+    let current = registry::Process::read(std::process::id() as i32).unwrap();
+    let successor = registry::Record {
+        holder: current.clone(),
+        root: current,
+        ..fixture.native.clone()
+    };
+    successor.create(&directory).unwrap();
+    assert!(
+        close()
+            .unwrap_err()
+            .message
+            .contains("A native holder still claims this conversation")
+    );
+    assert!(pair.root.is_current());
+    assert!(
+        fixture
+            .host
+            .lock()
+            .unwrap()
+            .native_closing
+            .contains_key(&source.id)
+    );
+    assert_eq!(
+        registry::execution_record(&socket).unwrap(),
+        Some(successor.clone())
+    );
+    let peer = registry::with_socket_address(&socket, |address| {
+        std::os::unix::net::UnixStream::connect(address)
+    })
+    .unwrap();
+    drop(listener.accept().unwrap());
+    drop(peer);
+    drop(listener);
+
+    fs::remove_file(&socket).unwrap();
+    successor.remove_record(&directory).unwrap();
+    fs::rename(original_socket, &socket).unwrap();
+    fixture.native.create(&directory).unwrap();
+    let (response, _, _) = close().unwrap();
+    assert!(matches!(response, ServerResponse::Accepted));
+    assert!(registry::execution_record(&socket).unwrap().is_none());
+    assert!(!socket.exists());
+    assert!(!pair.root.is_current());
+    assert!(
+        crate::terminal::holder::cleanup::confirmed_with_role(
+            terminal,
+            &pair,
+            &fixture.proof,
+            None
+        )
+        .unwrap()
+    );
+    let state = fixture.host.lock().unwrap();
+    assert!(!state.chats.contains_key(&source.id));
+    assert!(!state.native_closing.contains_key(&source.id));
+    assert!(!state.terminals.contains_key(&terminal.id));
+    drop(state);
+    assert!(
+        crate::host::agent_execution::registry(&fixture.host)
+            .unwrap()
+            .lock()
+            .unwrap()
+            .retained_agent_sources(source.id)
+            .unwrap()
+            .is_empty()
+    );
 }
 
 #[test]
@@ -1894,60 +2038,32 @@ fn isolated(name: &str) -> bool {
         Ok("fixture") => return false,
         _ => {}
     }
-    use crate::process::{CancellationToken, CommandSpec, ProcessExecutor, SystemProcessExecutor};
-    let directory = tempfile::tempdir_in("/var/tmp").unwrap();
+    use crate::{
+        host::fixture_test,
+        process::{CancellationToken, CommandSpec, ProcessExecutor, SystemProcessExecutor},
+    };
+
+    let directory = fixture_test::root(".tmp", Path::new("/var/tmp"));
     let root = directory.path();
-    fs::set_permissions(root, fs::Permissions::from_mode(0o700)).unwrap();
-    for path in [
-        "home/.codex",
-        "project",
-        "run",
-        "data",
-        "config",
-        "cache",
-        "bin",
-        "tmp",
-    ] {
+    for path in ["home/.codex", "project", "bin", "tmp"] {
         fs::create_dir_all(root.join(path)).unwrap();
     }
     let exe = std::env::current_exe().unwrap();
-    fs::write(
-        root.join("test-name"),
-        format!("host::chat::native_recovery::paired_projection_tests::{name}"),
-    )
-    .unwrap();
-    let mut command = CommandSpec::new(&exe);
-    // Retain opaque inherited delegation and the actual same-head helper.
-    // Neither value enters the provider recipe, logs, or a replacement token.
-    for (key, _) in std::env::vars_os() {
-        if key != std::ffi::OsStr::new(crate::agent_execution::AUTHORITY_ENV)
-            && key != std::ffi::OsStr::new(crate::retained_fixture::OWNER_ENV)
-            && key != std::ffi::OsStr::new("CAGENTS_TEST_RETAINED_ACTOR_HELPER")
-        {
-            command = command.env_remove(key);
-        }
-    }
-    let command = command
-        .args([
-            "--exact",
-            &format!("host::chat::native_recovery::paired_projection_tests::{name}"),
-            "--nocapture",
-            "--test-threads=1",
-        ])
+    let test = format!("host::chat::native_recovery::paired_projection_tests::{name}");
+    fs::write(root.join("test-name"), &test).unwrap();
+    let command = fixture_test::retain_env(CommandSpec::new(&exe), fixture_test::RETAINED_ENV);
+    let command = fixture_test::private_paths(command, root, &root.join("run"));
+    let command = fixture_test::exact(command, &test)
         .cwd(root)
         .env(MODE, "fixture")
         .env(ROOT, root)
         .env(EXE, &exe)
-        .env("HOME", root.join("home"))
         .env("CODEX_HOME", root.join("home/.codex"))
-        .env("XDG_RUNTIME_DIR", root.join("run"))
-        .env("XDG_DATA_HOME", root.join("data"))
-        .env("XDG_CONFIG_HOME", root.join("config"))
-        .env("XDG_CACHE_HOME", root.join("cache"))
         .env("TMPDIR", root.join("tmp"))
         .env("PATH", "/usr/bin:/bin")
         .timeout(Duration::from_secs(90))
         .output_limits(1024 * 1024, 1024 * 1024);
+
     let result = SystemProcessExecutor.execute(&command, &CancellationToken::new());
     let (out, err) = match &result {
         Ok(output) => (&output.stdout, &output.stderr),
@@ -1956,15 +2072,16 @@ fn isolated(name: &str) -> bool {
     fs::write(root.join("child-stdout"), out).unwrap();
     fs::write(root.join("child-stderr"), err).unwrap();
     let retained = directory.keep();
-    let output = result.expect("bounded original fixture child must settle");
-    assert!(
-        output.success,
-        "paired projection child failed at {}:\n{}\n{}",
-        retained.display(),
-        String::from_utf8_lossy(&output.stdout),
-        String::from_utf8_lossy(&output.stderr)
-    );
-    assert!(String::from_utf8_lossy(&output.stdout).contains("1 passed; 0 failed"));
+    let output = result.unwrap_or_else(|error| {
+        panic!(
+            "bounded paired projection child failed at {}: {error}",
+            retained.display()
+        )
+    });
+    if !output.success {
+        eprintln!("paired projection evidence at {}", retained.display());
+    }
+    fixture_test::assert_passed(&command, output.success, &output.stdout, &output.stderr);
     true
 }
 
@@ -1980,6 +2097,11 @@ for arg in "$@"; do
 done
 echo launch >> "${ROOT}/provider-launches"
 export {MODE}=provider
+if [ -f "${ROOT}/server-own-session" ]; then
+  /usr/bin/setsid "${EXE}" --exact "${SELECTOR}" --nocapture --test-threads=1 &
+  wait "$!"
+  exit
+fi
 exec "${EXE}" --exact "${SELECTOR}" --nocapture --test-threads=1
 "#
         ),

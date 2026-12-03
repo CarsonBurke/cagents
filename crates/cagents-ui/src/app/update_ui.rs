@@ -1,6 +1,7 @@
 use super::*;
 use crate::model::ChannelId;
 use crate::update::{UpdateJob, UpdatePhase, UpdateState};
+use cagents_ui_settings::UpdateSummary;
 use cosmic::iced::futures::SinkExt;
 
 #[derive(Default)]
@@ -28,6 +29,10 @@ pub(super) struct State {
     restarting: bool,
     pub(super) confirmation: Option<crate::update::UpdateConfirmation>,
     submitted_confirmation: Option<String>,
+    /// The conversations a confirmed update holds new turns in, by job.
+    /// Kept here because the job gives its confirmation up once it has
+    /// prepared the windows, while they are still closing.
+    held_turns: Option<(String, HashSet<crate::model::TerminalId>)>,
     /// The waiting chip's label and its shaped width, measured as the wait
     /// changes rather than on every layout of the tab strip.
     waiting_chip: Option<(String, f32)>,
@@ -99,23 +104,6 @@ fn next_check_label(failures: u32) -> String {
         "Could not reach the release server; retrying in about {count} {unit}{}.",
         if count == 1 { "" } else { "s" }
     )
-}
-
-/// What the About settings page shows about updates.
-pub(super) struct UpdateSummary {
-    pub status: String,
-    /// Whether `status` reports a failed check.
-    pub failed: bool,
-    /// Whether "Check for updates" can run now.
-    pub can_check: bool,
-    /// A newer release: its version and release notes.
-    pub available: Option<(String, String)>,
-    /// A newer release installed by running its installer in a terminal:
-    /// its release notes and the command to copy.
-    pub installer: Option<(String, String)>,
-    /// Why this window would refuse to apply `available` right now.
-    pub apply_blocker: Option<&'static str>,
-    pub detail: String,
 }
 
 #[derive(Clone, Debug)]
@@ -209,7 +197,7 @@ fn confirm_id() -> widget::Id {
 }
 
 /// Opens a release's notes in the system browser.
-pub(super) fn release_notes_button<'a>(url: &str) -> Element<'a, Message> {
+fn release_notes_button<'a>(url: &str) -> Element<'a, Message> {
     crate::ui_controls::button::quiet("Release notes")
         .on_press(Message::UpdateUi(Action::OpenReleaseNotes(url.to_owned())))
         .into()
@@ -273,6 +261,13 @@ fn attention_summary(daemon: &crate::update::impact::DaemonImpact) -> Option<Str
         (Some(sessions), true) => format!("{sessions} is"),
         (Some(sessions), false) => format!("{sessions} and the terminal service are"),
     };
+    // Waiting never clears what only a service stop resolves, which a
+    // terminal reviews: say so rather than promise the update comes by itself.
+    if daemon.needs_service_stop_to_install() {
+        return Some(format!(
+            "{subject} holding this update back, and waiting will not clear it."
+        ));
+    }
     // The worker observes the daemon again twice a second, so resolving
     // these is all there is to do: there is nothing to retry, and the update
     // becomes available by itself.
@@ -348,7 +343,7 @@ struct Interruptions {
 fn interruptions_available(
     confirmation: &crate::update::UpdateConfirmation,
 ) -> Option<Interruptions> {
-    use crate::update::impact::{Disposition, Policy, SessionCause, SessionKind};
+    use crate::update::impact::{Policy, SessionKind, WaitReason};
 
     if confirmation.stop.is_some() {
         return None;
@@ -361,12 +356,18 @@ fn interruptions_available(
     let mut subagents = 0;
     let mut delivery_waits = false;
     let mut recovery_needed = false;
-    for session in daemon.sessions.iter().filter(|session| {
-        session.kind == SessionKind::NativeChat && session.disposition == Disposition::WaitsForIdle
-    }) {
-        if session.reason == SessionCause::PendingDelivery {
-            delivery_waits = true;
-            continue;
+    for session in daemon
+        .sessions
+        .iter()
+        .filter(|session| session.kind == SessionKind::NativeChat)
+    {
+        match session.wait_reason() {
+            Some(WaitReason::PendingDelivery) => {
+                delivery_waits = true;
+                continue;
+            }
+            Some(WaitReason::FinishingTurn) => {}
+            Some(WaitReason::TerminalInput) | None => continue,
         }
         recovery_needed |= confirmation
             .preview
@@ -419,6 +420,27 @@ fn interruption_choice_summary(impact: Interruptions) -> String {
     summary
 }
 
+/// The conversations a confirmed update replacing the daemon stops, whose
+/// new turns it holds until it is installed or given up.
+fn held_turns(
+    confirmation: &crate::update::UpdateConfirmation,
+) -> HashSet<crate::model::TerminalId> {
+    use crate::update::impact::{Disposition, SessionKind};
+    if !confirmation.preview.replaces_daemon {
+        return HashSet::new();
+    }
+    confirmation
+        .preview
+        .daemon
+        .iter()
+        .flat_map(|daemon| &daemon.sessions)
+        .filter(|session| {
+            session.kind == SessionKind::NativeChat && session.disposition != Disposition::Continues
+        })
+        .map(|session| session.id)
+        .collect()
+}
+
 /// The other way to treat conversations that are mid-turn, when any are.
 fn policy_choice(
     daemon: &crate::update::impact::DaemonImpact,
@@ -437,7 +459,7 @@ fn policy_choice(
             if daemon.policy == Policy::WhenIdle {
                 ("Review interruption instead", Policy::Interrupt)
             } else {
-                ("Wait for idle instead", Policy::WhenIdle)
+                ("Wait for turns to finish instead", Policy::WhenIdle)
             }
         })
 }
@@ -451,7 +473,11 @@ fn preview_details(preview: &crate::update::impact::Preview) -> String {
         preview_summary(preview)
     );
     if let Some(daemon) = &preview.daemon {
-        for session in daemon.sessions.iter().map(|session| session.review()) {
+        for session in daemon
+            .sessions
+            .iter()
+            .map(|session| preview.session_review(session))
+        {
             details.push_str(&format!(
                 "\n{} — {}\n{}\n",
                 session.title,
@@ -484,6 +510,52 @@ pub(super) struct IdleWait<'a> {
     pub confirmation: &'a crate::update::UpdateConfirmation,
 }
 
+/// What a waiting update says it waits for: `count` sessions, `terminals`
+/// of them terminals whose input has yet to reach their programs and the
+/// rest conversations finishing their work.
+fn waiting_summary(count: usize, terminals: usize) -> String {
+    let conversations = count - terminals;
+    let finishing = match conversations {
+        0 => None,
+        1 if terminals == 0 => Some("this conversation finishes its current work".to_owned()),
+        1 => Some("1 conversation finishes its current work".to_owned()),
+        count if terminals == 0 => Some(format!(
+            "these {count} conversations finish their current work"
+        )),
+        count => Some(format!("{count} conversations finish their current work")),
+    };
+    let delivered = match terminals {
+        0 => None,
+        1 if conversations == 0 => {
+            Some("the input sent to this terminal reaches its program".to_owned())
+        }
+        1 => Some("the input sent to 1 terminal reaches its program".to_owned()),
+        count if conversations == 0 => Some(format!(
+            "the input sent to these {count} terminals reaches their programs"
+        )),
+        count => Some(format!(
+            "the input sent to {count} terminals reaches their programs"
+        )),
+    };
+    let until = match (finishing, delivered) {
+        (None, None) => return "Nothing is left to wait for; the update is starting.".to_owned(),
+        (Some(finishing), Some(delivered)) => format!("{finishing} and {delivered}"),
+        (Some(only), None) | (None, Some(only)) => only,
+    };
+    let held = match conversations {
+        0 => "",
+        1 if terminals == 0 => "; new messages to it wait and are sent after the update",
+        _ if terminals == 0 => "; new messages to them wait and are sent after the update",
+        _ => "; new messages to the conversations wait and are sent after the update",
+    };
+    // Only turns can be interrupted; a wait for terminals alone may follow
+    // interruptions already made.
+    if conversations == 0 {
+        return format!("It starts as soon as {until}.");
+    }
+    format!("It starts as soon as {until}. Nothing has been interrupted{held}.")
+}
+
 impl IdleWait<'_> {
     fn sessions(&self) -> impl Iterator<Item = &crate::update::impact::SessionImpact> {
         self.confirmation
@@ -502,7 +574,7 @@ impl IdleWait<'_> {
         let mut rows: Vec<_> = self
             .sessions()
             .map(|session| {
-                let mut review = session.review();
+                let mut review = preview.session_review(session);
                 let stopped = preview.stopped.iter().find(|pane| pane.pane == session.id);
                 if let Some(stopped) = stopped {
                     review.reason.push(' ');
@@ -522,12 +594,21 @@ impl IdleWait<'_> {
         rows.into_iter().map(|(_, row)| row).collect()
     }
 
+    /// How many of those waited for are terminals whose input has yet to
+    /// reach their programs, rather than conversations' turns.
+    fn terminals(&self) -> usize {
+        self.sessions()
+            .filter(|session| {
+                session.wait_reason() == Some(crate::update::impact::WaitReason::TerminalInput)
+            })
+            .count()
+    }
+
     /// The header's compact account, which stays readable at a glance.
     fn label(&self) -> String {
-        match self.sessions().count() {
-            0 => "Update starting".into(),
-            count => format!("Update waiting for {count}"),
-        }
+        let terminals = self.terminals();
+        crate::update::impact::waiting_label(self.sessions().count() - terminals, terminals)
+            .unwrap_or_else(|| "Update starting".into())
     }
 
     /// When the worker stops waiting and gives the update up, as `14:32`.
@@ -758,7 +839,7 @@ impl Cagents {
             rows.extend(
                 sessions
                     .into_iter()
-                    .map(|session| self.update_session_row(session, choosing_when)),
+                    .map(|session| self.update_session_row(preview, session, choosing_when)),
             );
             rows.extend(daemon.review_notices().into_iter().map(notice_body));
         }
@@ -844,6 +925,7 @@ impl Cagents {
     /// window is the one holding its tab.
     fn update_session_row<'a>(
         &self,
+        preview: &crate::update::impact::Preview,
         session: &crate::update::impact::SessionImpact,
         choosing_when: bool,
     ) -> Element<'a, Message> {
@@ -851,7 +933,7 @@ impl Cagents {
         let working = choosing_when
             && session.kind == SessionKind::NativeChat
             && session.disposition == Disposition::WaitsForIdle;
-        let review = session.review();
+        let review = preview.session_review(session);
         let mut header = vec![
             widget::selectable_text(review.title)
                 .size(design::TEXT_HEADING)
@@ -1071,6 +1153,69 @@ impl Cagents {
         Some(IdleWait { job, confirmation })
     }
 
+    /// Whether a confirmed update holds new turns in the conversation `id`:
+    /// it replaces the daemon, which stops or waits for that conversation's
+    /// provider. A prompt written meanwhile waits in the composer's queue and
+    /// goes once the update is installed or given up. A provider that lives
+    /// through the update keeps taking prompts.
+    pub(super) fn update_holds_turns(&self, id: crate::model::TerminalId) -> bool {
+        self.update_held_turns()
+            .is_some_and(|held| held.contains(&id))
+    }
+
+    /// Whether a confirmed update holds new turns in any conversation.
+    fn update_holds_any_turns(&self) -> bool {
+        self.update_held_turns()
+            .is_some_and(|held| !held.is_empty())
+    }
+
+    /// The conversations whose new turns the update holds, from its
+    /// confirmation until it is installed or given up.
+    fn update_held_turns(&self) -> Option<&HashSet<crate::model::TerminalId>> {
+        let job = self.update_ui.job.as_ref()?;
+        // A confirmed update can ask again, after it has started holding
+        // turns: they stay held until it is installed or given up.
+        matches!(
+            job.phase,
+            UpdatePhase::AwaitingConfirmation
+                | UpdatePhase::WaitingForIdle
+                | UpdatePhase::ClosingWindows
+                | UpdatePhase::Installing
+        )
+        .then_some(())?;
+        self.update_ui
+            .held_turns
+            .as_ref()
+            .filter(|(held_by, _)| *held_by == job.id)
+            .map(|(_, held)| held)
+    }
+
+    /// Remembers what the update holds while its confirmation says, for the
+    /// windows' closing after it no longer does. Called on every change to
+    /// the job, so the queries above need not read the confirmation again.
+    fn remember_held_turns(&mut self) {
+        let Some(job) = self.update_ui.job.as_ref() else {
+            self.update_ui.held_turns = None;
+            return;
+        };
+        match job.phase {
+            UpdatePhase::WaitingForIdle | UpdatePhase::ClosingWindows | UpdatePhase::Installing => {
+                if let Some(confirmation) = &job.confirmation {
+                    self.update_ui.held_turns = Some((job.id.clone(), held_turns(confirmation)));
+                }
+            }
+            // Asked again after confirming, the same update keeps what it
+            // holds; a review never confirmed holds nothing.
+            UpdatePhase::AwaitingConfirmation
+                if self
+                    .update_ui
+                    .held_turns
+                    .as_ref()
+                    .is_some_and(|(held_by, _)| *held_by == job.id) => {}
+            _ => self.update_ui.held_turns = None,
+        }
+    }
+
     /// How wide the header's update control is, for the tab strip to leave
     /// room for it: an icon, or the waiting update's labelled chip.
     pub(super) fn update_control_width(&self) -> f32 {
@@ -1135,26 +1280,17 @@ impl Cagents {
         .padding([0.0, space::S])
         .id(widget::Id::new(WAITING_CONTROL_ID))
         .on_press_maybe(enabled.then_some(Message::ChromeUi(chrome_ui::Action::ToggleUpdate)));
-        let button: Element<'_, Message> = if enabled {
-            crate::interaction::hover(button)
-        } else {
-            button.into()
-        };
+        let button = crate::interaction::hover_while(button, enabled);
         let anchor = if open {
             button
         } else {
             crate::interaction::tooltip(button, tooltip)
         };
-        crate::ui_controls::popover(
-            anchor,
-            (open && enabled).then(|| self.waiting_popover(wait)),
-            widget::popover::Position::Bottom,
-            Message::ChromeUi(chrome_ui::Action::Close),
-        )
+        self.chrome_popover(chrome_ui::Popup::Update, anchor, open && enabled)
     }
 
     /// Who the update still waits for and what updating now would interrupt.
-    fn waiting_popover(&self, wait: &IdleWait<'_>) -> Element<'_, Message> {
+    pub(super) fn waiting_popover(&self, wait: &IdleWait<'_>) -> Element<'_, Message> {
         let remaining = wait.remaining();
         let heading = widget::row::with_children(vec![
             design::heading(format!("Update to {} is waiting", wait.job.version))
@@ -1162,18 +1298,12 @@ impl Cagents {
                 .into(),
             crate::ui_controls::icon_button(Icon::Close, "Close")
                 .id(widget::Id::new(WAITING_CLOSE_ID))
-                .on_press(Message::ChromeUi(chrome_ui::Action::Close))
+                .on_press(chrome_ui::Popup::Update.close().dismiss())
                 .into(),
         ])
         .align_y(Alignment::Center)
         .spacing(space::S);
-        let summary = match remaining.len() {
-            0 => "Nothing is left to wait for; the update is starting.".to_owned(),
-            1 => "It starts as soon as this conversation finishes its current work. Nothing has been interrupted.".to_owned(),
-            count => format!(
-                "It starts as soon as these {count} conversations finish their current work. Nothing has been interrupted."
-            ),
-        };
+        let summary = waiting_summary(remaining.len(), wait.terminals());
         let mut body = vec![heading.into(), notice_body(summary)];
         if !remaining.is_empty() {
             let rows: Vec<Element<'_, Message>> = remaining
@@ -1428,7 +1558,14 @@ impl Cagents {
                     ),
                     false,
                 ),
-                Some(UpdateState::Current { .. }) => ("cagents is up to date".to_owned(), false),
+                Some(UpdateState::Current { version }) => state
+                    .job
+                    .as_ref()
+                    .filter(|job| job.is_failed_newer_release(version))
+                    .map_or_else(
+                        || ("cagents is up to date".to_owned(), false),
+                        |job| (startup_gate::update_failure(&job.message).summary, true),
+                    ),
                 Some(UpdateState::Unsupported { reason }) => (reason.clone(), false),
                 None => ("Not checked yet".to_owned(), false),
             }
@@ -1468,7 +1605,17 @@ impl Cagents {
     /// later polls refresh it.
     pub(super) fn update_update_ui(&mut self, action: Action) -> Task<Message> {
         let asked = self.update_ui.confirmation.is_some();
+        let held = self.update_holds_any_turns();
         let task = self.apply_update_action(action);
+        self.remember_held_turns();
+        self.sync_chat_update_holds();
+        // An update given up, or installed while this window stayed open,
+        // lets the prompts it held go, in the order they were written.
+        let task = if held && !self.update_holds_any_turns() {
+            Task::batch([task, self.dispatch_followups_held_for_update()])
+        } else {
+            task
+        };
         // A wait that ended, or a review that came up, takes the popover.
         let task = Task::batch([task, self.reconcile_update_popup()]);
         let label = self.idle_wait().map(|wait| wait.label());
@@ -1774,20 +1921,28 @@ impl Cagents {
                             if self.startup_gate.reported_notice()
                                 != Some(failure.notice.message.as_str())
                             {
-                                self.status = Some(failure.notice);
+                                self.status = Some(
+                                    failure
+                                        .notice
+                                        .with_key(NoticeKey::UpdateVerification(job.id.clone())),
+                                );
                             }
-                        } else if job.phase == UpdatePhase::Complete
-                            && self.update_ui.job.as_ref().is_some_and(|shown| {
-                                shown.id == job.id && !shown.phase.is_terminal()
-                            })
-                        {
-                            self.notices.record(
-                                TransientNotice::success(format!(
-                                    "Updated to cagents {}",
-                                    job.version
-                                ))
-                                .with_details(job.message.clone()),
-                            );
+                        } else if job.phase == UpdatePhase::Complete {
+                            self.resolve_notice(NoticeKey::UpdateVerification(job.id.clone()));
+                            let rechecked = self.resolve_startup_recheck(&job.id);
+                            if rechecked
+                                || self.update_ui.job.as_ref().is_some_and(|shown| {
+                                    shown.id == job.id && shown.phase != UpdatePhase::Complete
+                                })
+                            {
+                                self.notices.record(
+                                    TransientNotice::success(format!(
+                                        "Updated to cagents {}",
+                                        job.version
+                                    ))
+                                    .with_details(job.message.clone()),
+                                );
+                            }
                         }
                         // A review set aside returns by itself once nothing
                         // blocks the update, and never outlives its job.
@@ -2054,6 +2209,66 @@ pub(in crate::app) mod tests {
         assert_eq!(entry.notice.details.as_deref(), Some(job.message.as_str()));
         assert_eq!(entry.repeats, 1);
         assert!(app.update_ui.error.is_none());
+    }
+
+    #[test]
+    fn about_keeps_the_rollback_failure_until_a_later_release_is_available() {
+        let mut app = crate::app::tests::context_inspector_test_app(false);
+        let rollback = "cagents 9.1.1 could not start, so cagents 9.1.0 was put back and your windows reopened with it.";
+        let job = UpdateJob {
+            id: "rolled-back".into(),
+            version: "9.1.1".into(),
+            phase: UpdatePhase::Failed,
+            message: rollback.into(),
+            log_path: "/nonexistent/update.log".into(),
+            confirmation: None,
+            refusal: None,
+            in_flight: Vec::new(),
+            recorded_by: None,
+        };
+        drop(app.update_update_ui(Action::Polled(None, Ok(Some(job)))));
+        // A manual check clears the transient header error before it runs.
+        app.update_ui.error = None;
+        drop(
+            app.update_update_ui(Action::Checked(Ok(UpdateState::Current {
+                version: "9.1.0".into(),
+            }))),
+        );
+        let summary = app.summarize_updates(false);
+        assert_eq!(summary.status, rollback.trim_end_matches('.'));
+        assert!(summary.failed);
+        assert!(summary.available.is_none());
+        assert!(summary.can_check);
+
+        let digest = [0u8; 32];
+        let asset = |name| serde_json::json!({"name": name, "size": 1, "sha256": digest});
+        let release = serde_json::from_value(serde_json::json!({
+            "version": "9.1.2",
+            "url": "https://example.invalid/release",
+            "metadata": digest,
+            "archive": asset("cagents.tar.gz"),
+            "checksums": asset("SHA256SUMS"),
+            "installer": asset("install.sh"),
+        }))
+        .unwrap();
+        drop(app.update_update_ui(Action::Checked(Ok(UpdateState::Available { release }))));
+        let summary = app.summarize_updates(false);
+        assert_eq!(summary.status, "cagents 9.1.2 is available");
+        assert!(!summary.failed);
+        assert_eq!(summary.available.unwrap().0, "9.1.2");
+
+        // An external installation can leave the failed job on disk.
+        for installed in ["9.1.1+local.abc", "9.1.10"] {
+            drop(
+                app.update_update_ui(Action::Checked(Ok(UpdateState::Current {
+                    version: installed.into(),
+                }))),
+            );
+            let summary = app.summarize_updates(false);
+            assert_eq!(summary.status, "cagents is up to date", "{installed}");
+            assert!(!summary.failed, "{installed}");
+            assert!(summary.available.is_none(), "{installed}");
+        }
     }
 
     /// A window reopened by an older worker can first read that worker's
@@ -2681,7 +2896,7 @@ pub(in crate::app) mod tests {
         assert_eq!(app.update_ui.job.as_ref().unwrap().message, job.message);
     }
 
-    fn daemon_preview(
+    pub(in crate::app) fn daemon_preview(
         sessions: Vec<crate::update::impact::SessionImpact>,
     ) -> crate::update::UpdateConfirmation {
         use crate::model::{BootId, HostIncarnation, HostSessionId, HostSessionProof};
@@ -2725,7 +2940,7 @@ pub(in crate::app) mod tests {
         }
     }
 
-    fn session(
+    pub(in crate::app) fn session(
         title: &str,
         disposition: crate::update::impact::Disposition,
     ) -> crate::update::impact::SessionImpact {
@@ -2740,7 +2955,7 @@ pub(in crate::app) mod tests {
         }
     }
 
-    fn awaiting(confirmation: &crate::update::UpdateConfirmation) -> UpdateJob {
+    pub(in crate::app) fn awaiting(confirmation: &crate::update::UpdateConfirmation) -> UpdateJob {
         UpdateJob {
             id: uuid::Uuid::new_v4().to_string(),
             version: "9.8.7".into(),
@@ -2837,6 +3052,55 @@ pub(in crate::app) mod tests {
         );
     }
 
+    /// A terminal the update waits for is named as one, with what it waits
+    /// for and how to end the wait; updating now interrupts no terminal, so
+    /// a wait for terminals alone offers no such choice.
+    #[test]
+    fn a_wait_for_terminal_input_says_so_and_offers_only_cancelling() {
+        use crate::update::impact::{Disposition, SessionCause, SessionKind};
+        let mut shell = session("zsh", Disposition::WaitsForIdle);
+        shell.kind = SessionKind::Terminal;
+        shell.reason = SessionCause::TerminalInputSettling;
+        let confirmation = daemon_preview(vec![shell.clone()]);
+        let mut job = awaiting(&confirmation);
+        job.phase = UpdatePhase::WaitingForIdle;
+        let wait = IdleWait {
+            job: &job,
+            confirmation: &confirmation,
+        };
+        assert_eq!(wait.label(), "1 terminal still delivering input");
+        let rows = wait.remaining();
+        assert_eq!(rows.len(), 1);
+        assert!(
+            rows[0].2.contains("hasn't reached its program yet"),
+            "{}",
+            rows[0].2
+        );
+        assert!(interruptions_available(wait.confirmation).is_none());
+        assert_eq!(
+            waiting_summary(1, 1),
+            "It starts as soon as the input sent to this terminal reaches its program."
+        );
+        let mixed = daemon_preview(vec![session("lead", Disposition::WaitsForIdle), shell]);
+        let job = awaiting(&mixed);
+        let wait = IdleWait {
+            job: &job,
+            confirmation: &mixed,
+        };
+        assert_eq!(
+            wait.label(),
+            "1 turn still finishing and 1 terminal still delivering input"
+        );
+        assert_eq!(
+            waiting_summary(2, 1),
+            "It starts as soon as 1 conversation finishes its current work and the input sent to 1 terminal reaches its program. Nothing has been interrupted; new messages to the conversations wait and are sent after the update."
+        );
+        assert_eq!(
+            waiting_summary(2, 0),
+            "It starts as soon as these 2 conversations finish their current work. Nothing has been interrupted; new messages to them wait and are sent after the update."
+        );
+    }
+
     /// After "Update when idle" the review goes away, and the header says the
     /// update is waiting and for how many. Its popover lists who remains,
     /// shrinking as each goes idle, and explains what updating now would
@@ -2875,8 +3139,11 @@ pub(in crate::app) mod tests {
         drop(other.update(poll_other));
         assert!(other.update_ui.confirmation.is_none());
         assert!(!other.modal_is_open());
-        assert_eq!(other.idle_wait().unwrap().label(), "Update waiting for 2");
-        assert_eq!(app.idle_wait().unwrap().label(), "Update waiting for 2");
+        assert_eq!(
+            other.idle_wait().unwrap().label(),
+            "2 turns still finishing"
+        );
+        assert_eq!(app.idle_wait().unwrap().label(), "2 turns still finishing");
         let ids = custom_widget_ids(&mut app.view());
         assert_eq!(
             ids.iter()
@@ -2907,7 +3174,7 @@ pub(in crate::app) mod tests {
         poll(&mut app, &job);
         assert!(app.update_popup_is_open());
         let wait = app.idle_wait().unwrap();
-        assert_eq!(wait.label(), "Update waiting for 1");
+        assert_eq!(wait.label(), "1 turn still finishing");
         assert_eq!(
             wait.remaining()
                 .into_iter()
@@ -3146,6 +3413,14 @@ pub(in crate::app) mod tests {
                 .unwrap()
                 .starts_with("1 session and the terminal service are holding this update back.")
         );
+        daemon
+            .blockers
+            .push(crate::update::impact::UNRESOLVED_CHECKPOINT.into());
+        assert_eq!(
+            attention_summary(daemon).unwrap(),
+            "1 session and the terminal service are holding this update back, and waiting will not clear it."
+        );
+        daemon.blockers.pop();
         daemon.sessions[1].disposition = Disposition::WaitsForIdle;
         let details = preview_details(&confirmation.preview);
         assert!(details.starts_with("Update to 9.8.7\n"));

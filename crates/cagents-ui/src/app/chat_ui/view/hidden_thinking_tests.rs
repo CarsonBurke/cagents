@@ -2,7 +2,8 @@
 
 use super::figure_tests::{texts, view};
 use super::*;
-use iced::advanced::{Layout, layout, widget::Tree};
+use crate::app::chat_ui::test_support::operated;
+use iced::advanced::{layout, widget::Tree};
 use iced::{Rectangle, Size};
 
 fn stamped(
@@ -106,19 +107,23 @@ fn an_open_group_says_how_long_it_spent_thinking_between_its_steps() {
 }
 
 #[test]
-fn a_subagent_that_has_only_thought_says_it_is_working() {
+fn a_subagent_that_has_only_thought_is_said_to_work_once() {
     let mut agent = chat::Subagent {
         items: vec![Arc::new(thought("child-thought", 1_000, 2_000))],
         status: chat::ToolStatus::Running,
         ..super::tests::native_child_fixture()
     };
+    // The closing line's spinner says it works; nothing above it waits.
+    assert_eq!(child_placeholder(&agent, true), None);
+    // Where nothing closes the transcript, such as while disconnected, the
+    // empty transcript still says it has nothing yet.
     assert_eq!(
-        child_placeholder(&agent),
-        Some("Waiting for subagent activity…")
+        child_placeholder(&agent, false),
+        Some("Nothing from this subagent yet.")
     );
     agent.status = chat::ToolStatus::Succeeded;
     assert_eq!(
-        child_placeholder(&agent),
+        child_placeholder(&agent, false),
         Some("No recent subagent activity is available here.")
     );
     // Its first row replaces the placeholder.
@@ -126,12 +131,12 @@ fn a_subagent_that_has_only_thought_says_it_is_working() {
     agent
         .items
         .push(Arc::new(command("child-command", 2_000, 3_000)));
-    assert_eq!(child_placeholder(&agent), None);
+    assert_eq!(child_placeholder(&agent, false), None);
     // A failure with its own detail says what happened instead.
     agent.items.truncate(1);
     agent.status = chat::ToolStatus::Failed;
     agent.detail = "The provider stopped.".into();
-    assert_eq!(child_placeholder(&agent), None);
+    assert_eq!(child_placeholder(&agent, false), None);
 }
 
 #[test]
@@ -212,10 +217,7 @@ fn placed_texts(runtime: &Runtime, tree: &mut Option<Tree>) -> Vec<(String, f32,
         element
             .as_widget_mut()
             .layout(tree, &renderer, &layout::Limits::new(Size::ZERO, size));
-    let mut placed = Placed(Vec::new());
-    element
-        .as_widget_mut()
-        .operate(tree, Layout::new(&node), &renderer, &mut placed);
+    let placed = operated(&mut element, tree, &node, &renderer, Placed(Vec::new()));
     placed.0
 }
 
@@ -332,5 +334,73 @@ fn a_lone_steps_open_choice_survives_its_strip() {
     assert!(
         runtime.group_open(&runtime.turns[0]),
         "the group follows its step"
+    );
+}
+
+/// The reported case: one command, then the agent thinks for long with
+/// nothing to read before it answers. While it thinks, the group counts on
+/// as its strip; once it has answered, the command's row is back where the
+/// strip was, with the command's own time, and a line under it says how long
+/// the agent thought. Thinking before the command is left out.
+#[test]
+fn a_lone_steps_long_thinking_still_shows_once_its_turn_ends() {
+    let (mut runtime, handle) = prepared_runtime_for_test(&[
+        prompt(),
+        thought("before", 500, 3_500),
+        command("c1", 4_000, 5_000),
+    ]);
+    let mut tree = None;
+    let publish = |runtime: &mut Runtime, tree: &mut Option<Tree>, item: chat::Item, busy: bool| {
+        let mut snapshot = (*handle.snapshot()).clone();
+        snapshot.generation += 1;
+        snapshot.busy = busy;
+        snapshot.items.push(Arc::new(item));
+        handle.publish_delta_snapshot_for_test(snapshot);
+        runtime.refresh();
+        preparation::drain_fixture(runtime);
+        placed_texts(runtime, tree);
+        placed_texts(runtime, tree)
+    };
+    let line = |shown: &[(String, f32, f32)], text: &str| {
+        shown
+            .iter()
+            .find(|(shown, ..)| shown == text)
+            .map(|(_, y, height)| (*y, *height))
+            .unwrap_or_else(|| panic!("no {text:?} line: {shown:?}"))
+    };
+    let thinking = publish(&mut runtime, &mut tree, thought("t", 5_000, 22_000), true);
+    assert!(runtime.strip_stands_for_step(&runtime.turns[0]));
+    let answered = publish(
+        &mut runtime,
+        &mut tree,
+        stamped(
+            "answer",
+            chat::Role::Assistant,
+            ItemContent::Text {
+                text: "The tests pass.".into(),
+                thinking: false,
+                phase: chat::Phase::Final,
+            },
+            22_000,
+            23_000,
+        ),
+        false,
+    );
+    let turn = &runtime.turns[0];
+    assert!(runtime.lone_step(turn).is_some(), "{turn:?}");
+    let (row, height) = line(&answered, "Ran cargo test c1");
+    assert_eq!((row, height), line(&thinking, "Ran cargo test c1"));
+    let (thought_at, _) = line(&answered, "Thought for 17s");
+    assert!(row < thought_at, "{answered:?}");
+    let thoughts: Vec<_> = answered
+        .iter()
+        .filter(|(text, ..)| text.starts_with("Thought for"))
+        .collect();
+    assert_eq!(thoughts.len(), 1, "only the thought after it: {answered:?}");
+    // The row's time is the command's own.
+    let command_time = disclosure::duration(1_000);
+    assert!(
+        answered.iter().any(|(text, ..)| *text == command_time),
+        "{answered:?}"
     );
 }

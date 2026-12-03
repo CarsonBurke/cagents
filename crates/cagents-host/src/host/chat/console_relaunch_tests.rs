@@ -17,7 +17,19 @@ use std::{fs, os::unix::fs::PermissionsExt, path::Path};
     ignore = "the retained fixture adopts escaped descendants as a subreaper, which Darwin lacks (#4045)"
 )]
 fn daemon_eof_relaunches_only_the_console_and_keeps_its_running_turn() {
-    run_case(None);
+    run_case(None, false);
+}
+
+#[test]
+#[cfg(target_os = "linux")]
+fn ready_rollback_restarts_only_the_source_console_and_keeps_its_running_turn() {
+    run_case(None, true);
+}
+
+#[test]
+#[cfg(target_os = "linux")]
+fn interrupted_rollback_recovers_the_exact_unpaired_console_from_its_journal() {
+    run_case(Some("unpair"), true);
 }
 
 #[test]
@@ -26,7 +38,7 @@ fn daemon_eof_relaunches_only_the_console_and_keeps_its_running_turn() {
     ignore = "the retained fixture adopts escaped descendants as a subreaper, which Darwin lacks (#4045)"
 )]
 fn console_replacement_recovers_a_crash_after_unpair_ack() {
-    run_case(Some("unpair"));
+    run_case(Some("unpair"), false);
 }
 
 #[test]
@@ -35,7 +47,7 @@ fn console_replacement_recovers_a_crash_after_unpair_ack() {
     ignore = "the retained fixture adopts escaped descendants as a subreaper, which Darwin lacks (#4045)"
 )]
 fn console_replacement_recovers_spawn_before_its_holder_receipt_is_saved() {
-    run_case(Some("spawn"));
+    run_case(Some("spawn"), false);
 }
 
 #[test]
@@ -44,7 +56,7 @@ fn console_replacement_recovers_spawn_before_its_holder_receipt_is_saved() {
     ignore = "the retained fixture adopts escaped descendants as a subreaper, which Darwin lacks (#4045)"
 )]
 fn console_replacement_recovers_pair_ack_before_registry_commit() {
-    run_case(Some("pair"));
+    run_case(Some("pair"), false);
 }
 
 fn wait(mut ready: impl FnMut() -> bool, message: &str) {
@@ -60,16 +72,22 @@ fn executable(path: &Path, source: &str) {
     fs::set_permissions(path, fs::Permissions::from_mode(0o700)).unwrap();
 }
 
-fn run_case(crash: Option<&'static str>) {
+fn run_case(crash: Option<&'static str>, rollback: bool) {
+    use crate::upgrade::handoff::{Phase, Store};
+
     if crate::retained_fixture::run_isolated() {
         return;
     }
+    let matched_cli_path = if rollback {
+        "old/cagents"
+    } else {
+        "new/cagents"
+    };
     const ROOT: &str = "CAGENTS_CONSOLE_RECOVERY_FIXTURE_ROOT";
     if std::env::var_os(ROOT).is_none() {
-        fs::create_dir_all("/var/tmp/cr").unwrap();
         let root = tempfile::Builder::new()
             .prefix("cvu")
-            .tempdir_in("/var/tmp/cr")
+            .tempdir_in("/var/tmp")
             .unwrap();
         for directory in [
             "home/.claude",
@@ -108,7 +126,10 @@ fn run_case(crash: Option<&'static str>) {
                 "PATH",
                 format!("{}:/usr/bin:/bin", root.path().join("bin").display()),
             )
-            .env("CAGENTS_TEST_CONSOLE_CLI", root.path().join("new/cagents"));
+            .env(
+                "CAGENTS_TEST_CONSOLE_CLI",
+                root.path().join(matched_cli_path),
+            );
         if let Some(authority) = std::env::var_os(crate::agent_execution::AUTHORITY_ENV) {
             command.env(crate::agent_execution::AUTHORITY_ENV, authority);
         }
@@ -124,27 +145,19 @@ fn run_case(crash: Option<&'static str>) {
     }
     let root = std::path::PathBuf::from(std::env::var_os(ROOT).unwrap());
     super::retained_actor_tests::install_provider(&root.join("bin/claude"));
-    executable(
-        &root.join("old/cagents"),
-        r#"#!/usr/bin/python3
-import os, pathlib, socket, sys
-assert sys.argv[1:3]==['agent','console']
-sock=socket.socket(socket.AF_UNIX)
-sock.connect(str(pathlib.Path(os.environ['HOME']).parent/'old.sock'))
-while sock.recv(1): pass
-print('cagents: daemon connection closed', flush=True)
-sys.exit(1)
-"#,
-    );
-    executable(
-        &root.join("new/cagents"),
-        r#"#!/usr/bin/python3
-import fcntl, json, os, pathlib, select, sys
+    let console_program = r#"#!/usr/bin/python3
+import fcntl, json, os, pathlib, select, socket, sys
 assert sys.argv[1:3]==['agent','console']
 root=pathlib.Path(os.environ['HOME']).parent
+owner=json.loads(os.environ['CAGENTS_CONSOLE_STARTUP_OWNER'])
+if owner['host_incarnation'] == 'first':
+    sock=socket.socket(socket.AF_UNIX)
+    sock.connect(str(root/'old.sock'))
+    while sock.recv(1): pass
+    print('cagents: daemon connection closed', flush=True)
+    sys.exit(1)
 with (root/'new-views').open('a') as log: log.write(str(os.getpid())+'\n')
 print('Console reconnected to the retained agent', flush=True)
-owner=json.loads(os.environ['CAGENTS_CONSOLE_STARTUP_OWNER'])
 lock=pathlib.Path((root/'console-lock-path').read_text())
 while True:
     try:
@@ -160,8 +173,9 @@ while True:
     except OSError:
         sys.exit(1)
     if select.select([sys.stdin],[],[],.02)[0] and not sys.stdin.buffer.read(1): break
-"#,
-    );
+"#;
+    executable(&root.join("old/cagents"), console_program);
+    executable(&root.join("new/cagents"), console_program);
     fs::write(root.join("lease-third-frame-gate"), b"hold").unwrap();
     let listener = crate::descriptor::bind(root.join("old.sock")).unwrap();
     listener.set_nonblocking(true).unwrap();
@@ -345,14 +359,48 @@ while True:
                 .state
                 == State::Running
                 && root.join("produced").exists()
+                && (!rollback || actor.confirmed_session_id().is_some())
         },
         "the accepted fixture turn never started",
     );
-    let before = Handle::inspect_remote(&identity.record, first.clone())
-        .unwrap()
-        .source;
-    console.preserve_for_restart().unwrap();
-    actor.preserve_for_restart().unwrap();
+    let inspection = Handle::inspect_remote(&identity.record, first.clone()).unwrap();
+    let before = if rollback {
+        let state = host.lock().unwrap();
+        let live = super::super::update_recovery::live_chat_descriptors(&state);
+        assert_eq!(live.len(), 1);
+        let source = live.into_iter().next().unwrap();
+        assert_eq!(source.id, id);
+        assert!(source.launch.session_id.is_some());
+        assert!(
+            source == inspection.source || inspection.previous_sources.contains(&source),
+            "the checkpoint source must be an alias recognized by the exact holder"
+        );
+        source
+    } else {
+        inspection.source
+    };
+    if rollback {
+        let gate = host.lock().unwrap().control_gate.clone();
+        let _control = gate.exclusive();
+        let capability = host
+            .lock()
+            .unwrap()
+            .shutdown_preflight(Instant::now())
+            .unwrap()
+            .capability;
+        super::super::state::prepare_preserving_upgrade(&host, capability, false).unwrap();
+        super::super::finish_chat_shutdown(&host).unwrap();
+        let checkpoint = Store::discover().unwrap().load().unwrap().unwrap();
+        assert_eq!(checkpoint.phase, Phase::Ready);
+        assert_eq!(checkpoint.proof, first);
+        assert_eq!(checkpoint.carried.len(), 1);
+        assert_eq!(checkpoint.carried[0].source.id, id);
+        assert_eq!(checkpoint.chats.len(), 1);
+        assert_eq!(checkpoint.chats[0].source, before);
+    } else {
+        console.preserve_for_restart().unwrap();
+        actor.preserve_for_restart().unwrap();
+    }
     drop(connection);
     wait(
         || !pair.root.is_current(),
@@ -380,10 +428,34 @@ while True:
         (host, notifications)
     };
     let (mut successor, mut notifications) = make_host(current.clone());
-    super::super::state::restore_orphaned_holders(&successor).unwrap();
+    if !rollback {
+        super::super::state::restore_orphaned_holders(&successor).unwrap();
+    }
     if let Some(point) = crash {
         super::console_relaunch::fail_after_for_test(point);
-        let error = super::native_recovery::restore(&successor, 0, &before).unwrap_err();
+        let error = if rollback {
+            use sha2::{Digest, Sha256};
+
+            let checkpoint = fs::read(Store::discover().unwrap().path).unwrap();
+            let digest = format!("{:x}", Sha256::digest(checkpoint));
+            let restored = super::super::state::restore_upgrade_with_digest(
+                &successor,
+                Path::new("/proc"),
+                Some(&digest),
+            )
+            .unwrap();
+            assert_eq!(restored.unattached, vec![id]);
+            // The first restore stopped before startup finalization. Leave its
+            // Restoring checkpoint and the exact unpair intent for the retry.
+            successor
+                .lock()
+                .unwrap()
+                .startup_recovery()
+                .unwrap()
+                .to_owned()
+        } else {
+            super::native_recovery::restore(&successor, 0, &before).unwrap_err()
+        };
         assert!(
             error.contains("fixture crash"),
             "expected crash after {point}, got: {error}"
@@ -399,6 +471,20 @@ while True:
             State::Running
         );
         assert!(identity.record.root.is_current());
+        if rollback {
+            let checkpoint = Store::discover().unwrap().load().unwrap().unwrap();
+            assert_eq!(checkpoint.phase, Phase::Restoring);
+            assert_eq!(checkpoint.proof, first);
+            let intent = registry
+                .lock()
+                .unwrap()
+                .console_relaunch(identity.instance)
+                .unwrap()
+                .unwrap();
+            assert_eq!(intent.owner, identity.record);
+            assert_eq!(intent.closed_holder, pair);
+            assert!(intent.replacement_holder.is_none());
+        }
         let previous_view = successor
             .lock()
             .unwrap()
@@ -426,12 +512,24 @@ while True:
         current = proof("third");
         lease = Some(crate::daemon::HostLease::acquire(&paths, &current).unwrap());
         (successor, notifications) = make_host(current.clone());
-        super::super::state::restore_orphaned_holders(&successor).unwrap();
+        if !rollback {
+            super::super::state::restore_orphaned_holders(&successor).unwrap();
+        }
     }
-    let request = Handle::inspect_remote(&identity.record, current.clone())
-        .unwrap()
-        .source;
-    super::native_recovery::restore(&successor, 0, &request).unwrap();
+    if rollback {
+        // The failed candidate never claimed Ready. Restore with the source build.
+        super::super::update_recovery::restore_ordinary(&successor).unwrap();
+        let store = Store::discover().unwrap();
+        assert!(store.load().unwrap().is_none());
+        let unattached = store.unattached().unwrap();
+        assert!(unattached.is_empty(), "{unattached:?}");
+        assert!(successor.lock().unwrap().startup_recovery().is_none());
+    } else {
+        let request = Handle::inspect_remote(&identity.record, current.clone())
+            .unwrap()
+            .source;
+        super::native_recovery::restore(&successor, 0, &request).unwrap();
+    }
     let retained = retained_actor::retained_runs(&successor);
     registry
         .lock()
@@ -453,22 +551,38 @@ while True:
     );
     let state = successor.lock().unwrap();
     let replacement = &state.terminals[&id];
+    let matched_cli = root.join(matched_cli_path);
     assert!(!replacement.handle.is_completed());
     assert_ne!(replacement.handle.holder_identity(), Some(&pair));
     assert_eq!(
         replacement.session.launch.program,
-        root.join("new/cagents").display().to_string()
+        matched_cli.display().to_string()
     );
     assert!(
         state
-            .descriptor(0, id)
+            .descriptor_with_lineage(0, id)
             .unwrap()
             .upgrade_sources
             .iter()
-            .any(|source| source.launch == descriptor.session.launch)
+            .any(|source| {
+                source.id == id
+                    && source.launch == descriptor.session.launch
+                    && source.continuity.live_proof().as_ref() == Some(&first)
+            })
     );
     let new_actor = state.chats[&id].handle.clone();
     assert_eq!(new_actor.actor_identity(), Some(identity.clone()));
+    if rollback {
+        let live = super::super::update_recovery::live_chat_descriptors(&state);
+        assert_eq!(live.len(), 1);
+        assert!(
+            Store::discover()
+                .unwrap()
+                .recovered_chats()
+                .unwrap()
+                .proves(&before, &live[0], &current)
+        );
+    }
     drop(state);
     let model = registry.lock().unwrap().model().unwrap();
     let saved = &model
@@ -487,7 +601,7 @@ while True:
         (pane.id, &pane.title, &pane.user_title, pane.width_fraction)
     );
     assert!(
-        matches!(&saved.kind, CardKind::Terminal(view) if view.id == id && view.launch.program == root.join("new/cagents").display().to_string())
+        matches!(&saved.kind, CardKind::Terminal(view) if view.id == id && view.launch.program == matched_cli.display().to_string())
     );
     assert!(!registry.lock().unwrap().has_console_relaunch(id).unwrap());
     let expected_views = if matches!(crash, Some("spawn" | "pair")) {

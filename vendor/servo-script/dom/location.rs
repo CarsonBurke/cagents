@@ -154,7 +154,8 @@ impl Location {
             Some(source_document.insecure_requests_policy()),
             source_document.has_trustworthy_ancestor_origin(),
             source_document.creation_sandboxing_flag_set_considering_parent_iframe(),
-        );
+        )
+        .with_site_for_cookies(source_document.site_for_cookies());
         navigate(
             cx,
             &self.window,

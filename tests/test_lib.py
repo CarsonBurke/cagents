@@ -53,7 +53,7 @@ def held():
         return False
 
 def record(**extra):
-    event = dict(phase=phase, program=program, pid=os.getpid(), arguments=sys.argv[1:],
+    event = dict(phase=phase, program=program, pid=os.getpid(), group=os.getpgrp(), arguments=sys.argv[1:],
                  cwd=os.getcwd(), held=held(),
                  protected={name: os.environ[name] for name in
                             ("HOME", "CODEX_HOME", "CAGENTS_AGENT_AUTHORITY")})
@@ -125,7 +125,7 @@ if phase == "cargo-run":
     key = "target.'cfg(all())'.runner="
     runners = [json.loads(value[len(key):]) for value in settings if value.startswith(key)]
     package = options[options.index("--package") + 1]
-    manifest = root / "crates" / package if package in ("cagents-host", "cagents-ui", "cagents-ui-kit") else root
+    manifest = root if package == "cagents" else root / "crates" / package
     variant = config.get("artifact", "valid")
     environment = dict(os.environ, CARGO_PKG_NAME=package, CARGO_MANIFEST_DIR=str(manifest))
     environment.update(config.get("cargo_environment", {}))
@@ -180,7 +180,7 @@ class TestLib(unittest.TestCase):
         self.root = Path(temporary.name)
         scripts = self.root / "scripts"
         scripts.mkdir()
-        for name in ("test-lib", "cargo-gate", "cargo-gate-command.py", "build-host"):
+        for name in ("test-lib", "cargo-gate", "cargo-gate-command.py", "cargo_build_layout.py", "build-host"):
             shutil.copy2(ROOT / "scripts" / name, scripts / name)
         for name in ("seed-build-dir", "build-disk-guard"):
             if (ROOT / "scripts" / name).exists():
@@ -202,8 +202,16 @@ class TestLib(unittest.TestCase):
         for name in ("private-home", "private-codex", "caller", "tmp"):
             (self.root / name).mkdir(mode=0o700)
         (self.root / "crates/cagents-ui").mkdir(parents=True)
+        (self.root / "crates/cagents-ui-accounts").mkdir(parents=True)
+        (self.root / "crates/cagents-ui-composer").mkdir(parents=True)
         (self.root / "crates/cagents-ui-kit").mkdir(parents=True)
+        (self.root / "crates/cagents-ui-settings").mkdir(parents=True)
+        (self.root / "crates/cagents-ui-transcript").mkdir(parents=True)
         (self.root / "crates/cagents-host").mkdir(parents=True)
+        (self.root / "crates/cagents-chat-host").mkdir(parents=True)
+        (self.root / "crates/cagents-terminal-host").mkdir(parents=True)
+        (self.root / "crates/cagents-window-store").mkdir(parents=True)
+        (self.root / "crates/cagents-cli").mkdir(parents=True)
         self.lock = self.root / "slot.lock"
         self.env = {
             "PATH": str(self.root / "bin") + ":/usr/bin:/bin",
@@ -331,20 +339,25 @@ class TestLib(unittest.TestCase):
         self.assert_one_build_then_harness_under_cargo()
 
     def test_isolated_lane_arguments_cwd_profile_and_admission_release(self):
-        for lane, profile in (("cli", None), ("host", "dev-runtime"), ("shared-host", None),
-                              ("shared-ui", "test"), ("ui", None), ("ui-kit", None), ("browser", None)):
+        for lane, profile in (("cli", None), ("shared-cli", None), ("host", "dev-runtime"), ("chat-host", None), ("terminal-host", None), ("shared-host", None),
+                              ("storage-host", None), ("storage-ui", None),
+                              ("shared-ui", "test"), ("ui", None), ("ui-accounts", None), ("ui-composer", None), ("ui-kit", None), ("ui-settings", None), ("ui-transcript", None),
+                              ("browser", None)):
             with self.subTest(lane=lane):
                 self.clear()
                 extra = [] if profile is None else ["--profile", profile]
                 result = self.invoke(lane, "module::one", "--test-threads", "2", *extra)
                 self.assertEqual(result.returncode, 0, result.stderr)
                 events = self.events()
-                package = {"host": "cagents-host", "ui": "cagents-ui", "ui-kit": "cagents-ui-kit",
-                           "browser": "cagents-ui"}.get(lane, "cagents")
+                package = {"cli": "cagents-cli", "host": "cagents-host", "chat-host": "cagents-chat-host", "terminal-host": "cagents-terminal-host", "ui": "cagents-ui", "ui-accounts": "cagents-ui-accounts", "ui-composer": "cagents-ui-composer", "ui-kit": "cagents-ui-kit",
+                           "storage-host": "cagents-window-store", "storage-ui": "cagents-window-store",
+                           "ui-settings": "cagents-ui-settings", "ui-transcript": "cagents-ui-transcript", "browser": "cagents-ui"}.get(lane, "cagents")
                 options = ["--locked", "--no-default-features", "--manifest-path",
                            str(self.root / "Cargo.toml"), "--package", package, "--lib"]
                 options += {"shared-host": ["--features", "host"],
                             "shared-ui": ["--features", "ui"],
+                            "storage-host": ["--features", "host"],
+                            "storage-ui": ["--features", "ui"],
                             "browser": ["--features", "browser-protocol-fixture"]}.get(lane, [])
                 options += ["--config", "target.'cfg(all())'.runner="
                             + json.dumps(self.runner(lane)), *extra]
@@ -359,10 +372,7 @@ class TestLib(unittest.TestCase):
                 metadata = self.events("metadata")[0]
                 self.assertEqual(metadata["arguments"], ["metadata", "--format-version", "1", "--no-deps"])
                 self.assertEqual(events[:2], [metadata, compiler])
-                manifest = {"host": self.root / "crates/cagents-host",
-                            "ui": self.root / "crates/cagents-ui",
-                            "ui-kit": self.root / "crates/cagents-ui-kit",
-                            "browser": self.root / "crates/cagents-ui"}.get(lane, self.root)
+                manifest = self.root if package == "cagents" else self.root / "crates" / package
                 for event in events:
                     # Cargo runs from the checkout; the tests from their package.
                     self.assertEqual(event["cwd"], str(manifest if event["program"] == "libtest"
@@ -389,7 +399,7 @@ class TestLib(unittest.TestCase):
                 pruner = str(self.root / "pruner")
                 self.assertEqual(self.events("prune")[0]["arguments"],
                                  ["--apply", "--max-idle", "7", "--lock", pruner + ".lock",
-                                  "--log", pruner + ".tsv", "--stamp", pruner + ".scheduled",
+                                  "--managed-log", pruner + ".tsv", "--stamp", pruner + ".scheduled",
                                   "--keep", str(self.root / "owned-build"),
                                   "--orphan-hours", "0", "--evidence-hours", "1", "--budget", "300", "--wait"])
                 self.assertEqual(self.events("disk")[0]["arguments"], ["-Pk", "--", str(self.root)])
@@ -583,31 +593,104 @@ class TestLib(unittest.TestCase):
         log = self.root / "checked.jsonl"
         return [json.loads(line) for line in log.read_text().splitlines()] if log.exists() else []
 
-    def test_passing_tests_are_followed_by_their_lanes_check(self):
+    def test_only_clippy_follows_passing_tests_with_their_lanes_check(self):
+        # The lane tasks check every target before review, so an iteration
+        # runs only its tests unless asked.
+        result = self.invoke("cli", "module::one")
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertEqual({tuple(event["arguments"]) for event in self.events("test")},
+                         {("--exact", "module::one")})
+        self.assertEqual(self.checks(), [])
+        self.configure(test_exit=43)
+        self.assertEqual(self.invoke("cli", "module::one").returncode, 43)
+        self.assertEqual(self.checks(), [])
+        self.configure()
         # Built only under cfg(test), an item only tests use looks used; main's
         # build check, of every target, says otherwise.
-        lanes = {"cli": ["--locked", "--no-default-features"],
+        lanes = {"cli": ["--locked", "--no-default-features", "--package", "cagents", "--package", "cagents-cli"],
                  "host": ["--locked", "--no-default-features", "--package", "cagents",
-                          "--package", "cagents-host", "--features", "cagents/host"],
+                          "--package", "cagents-chat-host", "--package", "cagents-terminal-host", "--package", "cagents-git-watch", "--package", "cagents-source-control", "--package", "cagents-fixture-workspace", "--package", "cagents-window-store", "--package", "cagents-host", "--package", "ghostty-vt",
+                          "--features", "cagents/host"],
                  "shared-ui": ["--locked", "--no-default-features", "--package", "cagents",
-                               "--package", "cagents-ui", "--package", "cagents-ui-kit",
-                               "--features", "cagents/ui"]}
-        lanes["shared-host"] = lanes["host"]
+                               "--package", "cagents-ui", "--package", "cagents-ui-accounts", "--package", "cagents-ui-composer", "--package", "cagents-ui-kit",
+                               "--package", "cagents-ui-settings", "--package", "cagents-ui-transcript", "--package", "cagents-git-watch", "--package", "cagents-source-control", "--package", "cagents-fixture-workspace", "--package", "cagents-window-store", "--features", "cagents/ui"]}
+        lanes["shared-cli"] = lanes["cli"]
+        lanes["shared-host"] = lanes["chat-host"] = lanes["terminal-host"] = lanes["host"]
+        lanes["storage-host"] = lanes["host"]
         lanes["ui"] = lanes["ui-kit"] = lanes["shared-ui"]
+        lanes["storage-ui"] = lanes["shared-ui"]
+        lanes["ui-accounts"] = ["--locked", "--no-default-features", "--package", "cagents-ui-accounts"]
+        lanes["ui-composer"] = ["--locked", "--no-default-features", "--package", "cagents-ui-composer"]
+        lanes["ui-settings"] = ["--locked", "--no-default-features", "--package", "cagents-ui-settings"]
+        lanes["ui-transcript"] = ["--locked", "--no-default-features", "--package", "cagents-ui-transcript"]
         lanes["browser"] = ["--locked", "--no-default-features", "--package", "cagents-ui",
-                            "--package", "cagents-ui-kit", "--features",
+                            "--package", "cagents-ui-accounts", "--package", "cagents-ui-composer", "--package", "cagents-ui-kit", "--package", "cagents-ui-settings", "--package", "cagents-ui-transcript", "--package", "cagents-git-watch", "--package", "cagents-source-control", "--package", "cagents-fixture-workspace", "--features",
                             "cagents-ui/browser-protocol-fixture"]
         for lane, selection in lanes.items():
             with self.subTest(lane=lane):
                 (self.root / "checked.jsonl").unlink(missing_ok=True)
-                result = self.invoke(lane, "module::one", "--profile", "dev-runtime")
+                result = self.invoke(lane, "module::one", "--profile", "dev-runtime", "--clippy")
                 self.assertEqual(result.returncode, 0, result.stderr)
                 self.assertEqual(self.checks(), [["clippy", *selection, "--lib", "--bins", "--examples"]])
         # Its status is the task's.
         (self.root / "checked.jsonl").unlink()
         self.configure(check_exit=1)
-        self.assertEqual(self.invoke("cli", "module::one").returncode, 1)
+        self.assertEqual(self.invoke("cli", "module::one", "--clippy").returncode, 1)
         self.assertEqual(len(self.checks()), 1)
+
+    def on_a_build_host(self):
+        """The environment of a caller whose gate builds on a build host."""
+        # A stand-in for the offload: a build host, a hold that runs its
+        # command with the marker, and builds run here with fixture Cargo.
+        offload = self.root / "scripts/cargo-offload"
+        offload.write_text(
+            "#!/usr/bin/python3\nimport json, os, subprocess, sys\nfrom pathlib import Path\n"
+            "root = Path(os.environ['TEST_ROOT'])\n"
+            "arguments = sys.argv[1:]\n"
+            "if arguments[:1] == ['--host']:\n"
+            "    if os.environ.get('CAGENTS_BUILD_REMOTE') == 'local':\n"
+            "        sys.exit(75)\n"
+            "    print('fixture-host')\n"
+            "    sys.exit(0)\n"
+            "with open(root / 'offloaded.jsonl', 'a') as log:\n"
+            "    log.write(json.dumps([arguments[0], os.environ.get('CAGENTS_BUILD_OFFLOAD_HELD')]) + '\\n')\n"
+            "if arguments[0] == '--hold':\n"
+            "    environment = dict(os.environ, CAGENTS_BUILD_OFFLOAD_HELD='fixture-hold')\n"
+            "    sys.exit(subprocess.run(arguments[1:], env=environment).returncode)\n"
+            "os.execvp('cargo', ['cargo', *arguments])\n")
+        offload.chmod(0o755)
+        lane = self.root / "scripts/cargo-lane"
+        lane.write_text(
+            "#!/usr/bin/python3\nimport json, os, sys\nfrom pathlib import Path\n"
+            "root = Path(os.environ['TEST_ROOT'])\n"
+            "with open(root / 'checked.jsonl', 'a') as log:\n"
+            "    log.write(json.dumps([os.environ.get('CAGENTS_BUILD_OFFLOAD_HELD'), *sys.argv[1:2]]) + '\\n')\n"
+            "sys.exit(json.loads((root / 'control.json').read_text()).get('check_exit', 0))\n")
+        env = dict(self.env)
+        del env["CAGENTS_BUILD_REMOTE"]
+        return env
+
+    def test_on_a_build_host_the_tests_and_their_check_share_one_held_slot(self):
+        env = self.on_a_build_host()
+        # Without a check, the test command leases its own slot.
+        result = self.invoke("cli", "module::one", env=env)
+        self.assertEqual(result.returncode, 0, result.stderr)
+        offloaded = [json.loads(line) for line in (self.root / "offloaded.jsonl").read_text().splitlines()]
+        self.assertEqual(offloaded, [["test", None]])
+        self.assertEqual(self.checks(), [])
+        (self.root / "offloaded.jsonl").unlink()
+        result = self.invoke("cli", "module::one", "--clippy", env=env)
+        self.assertEqual(result.returncode, 0, result.stderr)
+        offloaded = [json.loads(line) for line in (self.root / "offloaded.jsonl").read_text().splitlines()]
+        self.assertEqual(offloaded, [["--hold", None], ["test", "fixture-hold"]])
+        self.assertEqual(self.checks(), [["fixture-hold", "clippy"]])
+        self.assertEqual({tuple(event["arguments"]) for event in self.events("test")},
+                         {("--exact", "module::one")})
+        # The hold ends with the command, whose status is the task's.
+        (self.root / "offloaded.jsonl").unlink()
+        self.configure(test_exit=43)
+        self.assertEqual(self.invoke("cli", "module::one", "--clippy", env=env).returncode, 43)
+        self.assertEqual(len((self.root / "offloaded.jsonl").read_text().splitlines()), 2)
 
     def test_compile_diagnostics_and_failure_status_are_preserved(self):
         self.configure(diagnostics=True, build_exit=41)
@@ -949,8 +1032,9 @@ json.dump(dict(stopped=stopped, shell=os.getpgrp(), job=job.pid, resumed=resumed
                ended=os.tcgetpgrp(0), status=os.waitstatus_to_exitcode(status)),
           open(report, "w"))
 """)
-        for mode in ("bg", "fg"):
-            with self.subTest(mode=mode):
+        held = self.on_a_build_host()
+        for mode, env in (("bg", self.env), ("fg", self.env), ("fg", held), ("bg", held)):
+            with self.subTest(mode=mode, held=env is held):
                 self.clear()
                 self.configure(hold="test", no_stdin=True)
                 report = self.root / f"report-{mode}.json"
@@ -960,8 +1044,8 @@ json.dump(dict(stopped=stopped, shell=os.getpgrp(), job=job.pid, resumed=resumed
                     process = subprocess.Popen(
                         [sys.executable, "-I", "-B", str(shell), mode, str(report), str(HANG_GUARD / 2),
                          sys.executable, "-I", "-B", str(self.root / "scripts/test-lib"), "cli",
-                         "module::one"],
-                        cwd=self.root / "caller", env=self.env, stdin=terminal,
+                         "module::one", *(["--clippy"] if env is held else [])],
+                        cwd=self.root / "caller", env=env, stdin=terminal,
                         stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True,
                         start_new_session=True)
                 finally:
@@ -977,7 +1061,7 @@ json.dump(dict(stopped=stopped, shell=os.getpgrp(), job=job.pid, resumed=resumed
                 self.assertTrue(result["stopped"], result)
                 self.assertEqual(result["status"], 0, stderr)
                 self.assertEqual(result["resumed"], result["shell"] if mode == "bg" else
-                                 self.events("cargo-run")[0]["pid"], result)
+                                 self.events("cargo-run")[0]["group"], result)
                 # Ended, the job hands back only a terminal it held.
                 self.assertEqual(result["ended"], result["shell"] if mode == "bg" else result["job"],
                                  result)

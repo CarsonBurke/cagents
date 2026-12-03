@@ -37,8 +37,8 @@
 //!   they never hold anyone back; under steady traffic they may refuse at
 //!   their deadline instead.
 //!
-//! Every wait but daemon exit's, which has no client to ask to retry, ends at
-//! a deadline.
+//! Client requests have deadlines. Daemon exit and history retirement have
+//! no client to ask to retry.
 //!
 //! The gate sits first in the daemon's lock order: control gate, agent gate,
 //! registry, HostState. Its own mutex is held only to update the counts, never
@@ -51,10 +51,10 @@
 
 use std::{
     sync::{Condvar, Mutex, MutexGuard},
-    time::Instant,
+    time::{Duration, Instant},
 };
 
-use crate::terminal_ipc::{DAEMON_BUSY, ProtocolError, ProtocolErrorCode};
+use crate::terminal_ipc::ProtocolError;
 
 #[derive(Debug, Default)]
 struct Counts {
@@ -64,20 +64,23 @@ struct Counts {
     queued: usize,
     /// Exclusive requests waiting without queuing; nobody yields to them.
     unqueued: usize,
+    /// Once the current readers leave, reserve the empty gate for the
+    /// accept loop to start ordinary cleanup.
+    exit_waiting: bool,
 }
 
 impl Counts {
     fn admits_exclusive(&self) -> bool {
-        !self.exclusive && self.shared == 0
+        !self.exclusive && self.shared == 0 && !self.exit_waiting
     }
 
     fn admits_ordinary(&self) -> bool {
-        !self.exclusive && self.queued == 0
+        !self.exclusive && self.queued == 0 && !self.exit_waiting
     }
 
     /// An empty gate with a request queued is that request's to take.
     fn admits_terminal_io(&self) -> bool {
-        !self.exclusive && !(self.queued > 0 && self.shared == 0)
+        !self.exclusive && !(self.shared == 0 && (self.queued > 0 || self.exit_waiting))
     }
 
     fn waiters(&mut self, queued: bool) -> &mut usize {
@@ -103,6 +106,30 @@ pub(super) struct ControlGate {
 #[derive(Debug)]
 #[must_use = "admission ends when the guard is dropped"]
 pub(super) struct Shared<'gate>(&'gate ControlGate);
+
+/// Shared admission transferred to work that outlives its submitting request.
+#[must_use = "admission ends when the guard is dropped"]
+pub(super) struct OwnedShared(std::sync::Arc<ControlGate>);
+
+impl Shared<'_> {
+    pub(super) fn retain(&self, gate: std::sync::Arc<ControlGate>) -> OwnedShared {
+        assert!(std::ptr::eq(self.0, gate.as_ref()));
+        gate.counts().shared += 1;
+        OwnedShared(gate)
+    }
+}
+
+/// Why a client's request left the exclusive queue without admission.
+#[derive(Debug, PartialEq, Eq)]
+pub(super) enum WaitFailure {
+    Busy,
+    Abandoned,
+}
+
+// A condition variable wakes for gate changes, not socket changes. Sample
+// the peer while a request waits so a vanished writer stops holding back
+// ordinary requests even when the current holder is still inside.
+const PEER_CHECK_INTERVAL: Duration = Duration::from_millis(100);
 
 /// Exclusive admission, released on drop.
 #[derive(Debug)]
@@ -135,6 +162,20 @@ impl ControlGate {
         self.enter_shared(Counts::admits_ordinary)
     }
 
+    /// Inspection and connection teardown can proceed without admission once
+    /// ordinary exit reserves the gate.
+    pub(super) fn shared_or_exit(&self) -> Option<Shared<'_>> {
+        let mut counts = self.counts();
+        while !counts.admits_ordinary() {
+            if counts.exit_waiting {
+                return None;
+            }
+            counts = self.wait(counts);
+        }
+        counts.shared += 1;
+        Some(Shared(self))
+    }
+
     /// Shared admission for terminal I/O. Never waits behind the requests a
     /// queued exclusive request is waiting for, only for that request itself.
     pub(super) fn terminal_io(&self) -> Shared<'_> {
@@ -161,22 +202,59 @@ impl ControlGate {
         Some(Exclusive(self))
     }
 
+    /// Keep the accept loop responsive until the current holders leave,
+    /// while reserving the next empty gate for the daemon's exit barrier.
+    pub(super) fn exit_exclusive(&self, listener_available: bool) -> Option<Exclusive<'_>> {
+        if !listener_available {
+            // A fatal listener error leaves no socket to serve while waiting.
+            self.counts().exit_waiting = false;
+            return Some(self.exclusive());
+        }
+        let mut counts = self.counts();
+        if counts.exclusive || counts.shared != 0 {
+            if !counts.exit_waiting {
+                counts.exit_waiting = true;
+                self.changed.notify_all();
+            }
+            return None;
+        }
+        counts.exit_waiting = false;
+        counts.exclusive = true;
+        Some(Exclusive(self))
+    }
+
     /// Queued exclusive admission once the shared holders inside have left, or
     /// `None` at `deadline`. While it waits, new ordinary requests wait for it.
     pub(super) fn exclusive_until(&self, deadline: Instant) -> Option<Exclusive<'_>> {
-        self.enter_exclusive(Some(deadline), true)
+        self.enter_exclusive(Some(deadline), true, None).ok()
+    }
+
+    /// Queued admission for a wire request. The nonblocking peer check also
+    /// runs just before granting the gate, including when it is already free.
+    pub(super) fn exclusive_until_while_connected(
+        &self,
+        deadline: Instant,
+        abandoned: impl Fn() -> bool,
+    ) -> Result<Exclusive<'_>, WaitFailure> {
+        self.enter_exclusive(Some(deadline), true, Some(&abandoned))
     }
 
     /// Exclusive admission whenever the gate is next free, or `None` at
     /// `deadline`. It holds back no other request while it waits.
     pub(super) fn exclusive_when_free_until(&self, deadline: Instant) -> Option<Exclusive<'_>> {
-        self.enter_exclusive(Some(deadline), false)
+        self.enter_exclusive(Some(deadline), false, None).ok()
+    }
+
+    /// Background retirement waits for a gap without delaying new requests.
+    pub(super) fn exclusive_when_free(&self) -> Exclusive<'_> {
+        self.enter_exclusive(None, false, None)
+            .expect("an exclusive wait without a deadline cannot expire")
     }
 
     /// Queued exclusive admission without a deadline. Only for daemon exit,
     /// which must win and has no client to ask to retry.
     pub(super) fn exclusive(&self) -> Exclusive<'_> {
-        self.enter_exclusive(None, true)
+        self.enter_exclusive(None, true, None)
             .expect("an exclusive wait without a deadline cannot expire")
     }
 
@@ -187,14 +265,22 @@ impl ControlGate {
         self.counts().unqueued
     }
 
-    fn enter_exclusive(&self, deadline: Option<Instant>, queue: bool) -> Option<Exclusive<'_>> {
+    fn enter_exclusive(
+        &self,
+        deadline: Option<Instant>,
+        queue: bool,
+        abandoned: Option<&dyn Fn() -> bool>,
+    ) -> Result<Exclusive<'_>, WaitFailure> {
         let mut counts = self.counts();
         *counts.waiters(queue) += 1;
-        loop {
-            if counts.admits_exclusive() {
+        let failure = loop {
+            if abandoned.is_some_and(|abandoned| abandoned()) {
+                break WaitFailure::Abandoned;
+            }
+            if counts.admits_exclusive() && (queue || counts.queued == 0) {
                 *counts.waiters(queue) -= 1;
                 counts.exclusive = true;
-                return Some(Exclusive(self));
+                return Ok(Exclusive(self));
             }
             counts = match deadline {
                 None => self.wait(counts),
@@ -203,7 +289,12 @@ impl ControlGate {
                         .checked_duration_since(Instant::now())
                         .filter(|remaining| !remaining.is_zero())
                     else {
-                        break;
+                        break WaitFailure::Busy;
+                    };
+                    let remaining = if abandoned.is_some() {
+                        remaining.min(PEER_CHECK_INTERVAL)
+                    } else {
+                        remaining
                     };
                     self.changed
                         .wait_timeout(counts, remaining)
@@ -211,7 +302,7 @@ impl ControlGate {
                         .0
                 }
             };
-        }
+        };
         *counts.waiters(queue) -= 1;
         let released = queue && counts.queued == 0;
         drop(counts);
@@ -219,32 +310,55 @@ impl ControlGate {
             // Requests held back for this one may enter now.
             self.changed.notify_all();
         }
-        None
+        Err(failure)
+    }
+}
+
+impl ControlGate {
+    fn release_shared(&self) {
+        let mut counts = self.counts();
+        counts.shared -= 1;
+        let empty = counts.shared == 0;
+        let notify_waiters = empty && counts.exclusive_waiters();
+        let wake_exit = empty && counts.exit_waiting;
+        drop(counts);
+        if notify_waiters {
+            self.changed.notify_all();
+        }
+        if wake_exit {
+            crate::daemon::wake();
+        }
     }
 }
 
 impl Drop for Shared<'_> {
     fn drop(&mut self) {
-        let mut counts = self.0.counts();
-        counts.shared -= 1;
-        let empty = counts.shared == 0 && counts.exclusive_waiters();
-        drop(counts);
-        if empty {
-            self.0.changed.notify_all();
-        }
+        self.0.release_shared();
+    }
+}
+
+impl Drop for OwnedShared {
+    fn drop(&mut self) {
+        self.0.release_shared();
     }
 }
 
 impl Drop for Exclusive<'_> {
     fn drop(&mut self) {
-        self.0.counts().exclusive = false;
+        let mut counts = self.0.counts();
+        counts.exclusive = false;
+        let wake_exit = counts.exit_waiting;
+        drop(counts);
         self.0.changed.notify_all();
+        if wake_exit {
+            crate::daemon::wake();
+        }
     }
 }
 
 /// The retryable refusal for an exclusive request the gate did not admit.
 pub(super) fn busy() -> ProtocolError {
-    ProtocolError::new(ProtocolErrorCode::Internal, DAEMON_BUSY, true)
+    ProtocolError::daemon_busy()
 }
 
 #[cfg(test)]

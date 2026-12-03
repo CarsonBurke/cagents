@@ -10,6 +10,8 @@ VARIANT=full
 # Cargo profile for the packaged executables; `local` keeps release identity.
 PROFILE=${CAGENTS_CARGO_PROFILE:-release}
 ARCHIVE_ONLY=0
+EDITOR_DESKTOP_ID=io.github.cagents.ceditor
+BINARIES='cagents cagents-ui cagentsd cagents-dictate'
 STAGE=
 PACKAGE_STAGE=
 REUSE_DICTATE=
@@ -96,6 +98,7 @@ case $VARIANT in
         SIZE_NAME=cagents-$VERSION-sizes.txt
         EXTRA_DEPENDS=', libegl1'
         OTHER_PACKAGE=cagents-browserless
+        BINARIES="$BINARIES ceditor"
         ;;
     browserless)
         TARGET_DIR=${CARGO_TARGET_DIR:-"$ROOT_DIR/target/browserless"}
@@ -116,22 +119,30 @@ case $VARIANT in
     *) fail "unknown package variant: $VARIANT" ;;
 esac
 
-for command in awk cargo date gzip install mktemp readelf sed sha256sum sort strip tar touch wc; do
+for command in awk cargo date gzip install mktemp mv readelf sed sha256sum sort strip tar touch wc; do
     command -v "$command" >/dev/null 2>&1 || fail "required command not found: $command"
 done
 [ "$ARCHIVE_ONLY" = 1 ] || command -v dpkg-deb >/dev/null 2>&1 || fail 'required command not found: dpkg-deb'
 if [ "$ARCHIVE_ONLY" = 1 ]; then
     GZIP_LEVEL=-1
 else
-    GZIP_LEVEL=-9
+    GZIP_LEVEL=-8
 fi
 
 BUILD_SECONDS=skipped
+EDITOR_BUILD_SECONDS=0
 if [ -n "$PACKAGE_STAGE" ]; then
     CLI_BINARY=$PACKAGE_STAGE/cagents
     HOST_BINARY=$PACKAGE_STAGE/cagentsd
     UI_BINARY=$PACKAGE_STAGE/cagents-ui
     DICTATE_BINARY=$PACKAGE_STAGE/cagents-dictate
+    if [ "$VARIANT" = full ]; then
+        EDITOR_BINARY=$PACKAGE_STAGE/ceditor
+        EDITOR_BUILD_SECONDS=$(cat "$PACKAGE_STAGE/editor-build-seconds")
+        case $EDITOR_BUILD_SECONDS in
+            ''|*[!0-9]*) fail 'invalid staged editor build time' ;;
+        esac
+    fi
     BUILD_SECONDS=$(cat "$PACKAGE_STAGE/build-seconds")
     RESOLVED_PACKAGE_IDS=$(cat "$PACKAGE_STAGE/resolved-package-ids")
     case $BUILD_SECONDS in
@@ -187,13 +198,24 @@ elif [ "${CAGENTS_SKIP_BUILD:-0}" != 1 ]; then
     build_target() {
         product=$1
         shift
-        /usr/bin/python3 "$SCRIPT_DIR/build-ceditor-product" "$product" \
+        if [ -n "${CAGENTS_RELEASE_CARGO_TIMINGS_DIR:-}" ]; then
+            set -- "$@" --timings
+        fi
+        ghostty_guard=
+        if [ "$product" = cagentsd ] && [ -n "$STAGE" ]; then ghostty_guard=1; fi
+        artifact=$(/usr/bin/python3 "$SCRIPT_DIR/build-ceditor-product" "$product" \
+            ${ghostty_guard:+--check-ghostty-baseline} \
             --manifest-path "$ROOT_DIR/Cargo.toml" \
             --locked \
             --profile "$PROFILE" \
             --target-dir "$TARGET_DIR" \
             --target "$RELEASE_TARGET" \
-            "$@"
+            "$@") || return "$?"
+        if [ -n "${CAGENTS_RELEASE_CARGO_TIMINGS_DIR:-}" ]; then
+            cp -- "$TARGET_DIR/cargo-timings/cargo-timing.html" \
+                "$CAGENTS_RELEASE_CARGO_TIMINGS_DIR/$VARIANT-$product.html" || return "$?"
+        fi
+        printf '%s\n' "$artifact"
     }
 
     # Keep package feature sets disjoint. A single invocation would unify
@@ -201,11 +223,11 @@ elif [ "${CAGENTS_SKIP_BUILD:-0}" != 1 ]; then
     # Override config build.target with the validated native release target and
     # use Cargo's exact executable paths, including configured output layouts.
     if [ "$VARIANT" = browserless ]; then
-        CLI_BINARY=$(build_target cagents --no-default-features --bin cagents)
+        CLI_BINARY=$(build_target cagents --no-default-features -p cagents-cli --bin cagents)
         HOST_BINARY=$(build_target cagentsd --no-default-features -p cagents-host --bin cagentsd)
         UI_BINARY=$(build_target cagents-ui -p cagents-ui --bin cagents-ui)
     else
-        CLI_BINARY=$(build_target cagents --bin cagents)
+        CLI_BINARY=$(build_target cagents -p cagents-cli --bin cagents)
         HOST_BINARY=$(build_target cagentsd -p cagents-host --bin cagentsd)
         UI_BINARY=$(build_target cagents-ui -p cagents-ui --features integrated-browser --bin cagents-ui)
     fi
@@ -213,6 +235,17 @@ elif [ "${CAGENTS_SKIP_BUILD:-0}" != 1 ]; then
     DICTATE_BINARY=$REUSE_DICTATE
     if [ -z "$DICTATE_BINARY" ]; then
         DICTATE_BINARY=$(build_target cagents-dictate -p cagents-dictate --features engine --bin cagents-dictate)
+    fi
+    if [ "$VARIANT" = full ]; then
+        EDITOR_BUILD_STARTED=$(date +%s)
+        set --
+        if [ -n "$STAGE" ]; then
+            # The release builds browserless UI later. Match its Tokio features
+            # so Cargo can reuse the shared Cagents and libcosmic libraries.
+            set -- --features tokio/signal
+        fi
+        EDITOR_BINARY=$(build_target ceditor --package ceditor "$@" --bin ceditor)
+        EDITOR_BUILD_SECONDS=$(($(date +%s) - EDITOR_BUILD_STARTED))
     fi
     BUILD_FINISHED=$(date +%s)
     BUILD_SECONDS=$((BUILD_FINISHED - BUILD_STARTED))
@@ -222,6 +255,10 @@ else
     HOST_BINARY=$TARGET_DIR/$PROFILE/cagentsd
     UI_BINARY=$TARGET_DIR/$PROFILE/cagents-ui
     DICTATE_BINARY=$TARGET_DIR/$PROFILE/cagents-dictate
+    EDITOR_BINARY=$TARGET_DIR/$PROFILE/ceditor
+    if [ "$VARIANT" = full ]; then
+        EDITOR_BUILD_SECONDS=skipped
+    fi
 fi
 
 # Only the release size report reads this.
@@ -233,8 +270,8 @@ if [ "$ARCHIVE_ONLY" = 0 ] && [ -z "$PACKAGE_STAGE" ]; then
     if [ "$VARIANT" = browserless ]; then
         RESOLVED_PACKAGE_IDS=$(
             cargo tree --manifest-path "$ROOT_DIR/Cargo.toml" --locked \
-                -p cagents -p cagents-ui -p cagents-dictate --no-default-features \
-                --features cagents/host,cagents-dictate/engine \
+                -p cagents-cli -p cagents-host -p cagents-ui -p cagents-dictate --no-default-features \
+                --features cagents-dictate/engine \
                 --edges normal --prefix none |
                 sed -e 's/ (\*)$//' -e '/^$/d' |
                 LC_ALL=C sort -u |
@@ -243,8 +280,8 @@ if [ "$ARCHIVE_ONLY" = 0 ] && [ -z "$PACKAGE_STAGE" ]; then
     else
         RESOLVED_PACKAGE_IDS=$(
             cargo tree --manifest-path "$ROOT_DIR/Cargo.toml" --locked \
-                -p cagents -p cagents-ui -p cagents-dictate \
-                --features cagents/host,cagents-ui/integrated-browser,cagents-dictate/engine \
+                -p cagents-cli -p cagents-host -p cagents-ui -p cagents-dictate -p ceditor \
+                --features cagents-ui/integrated-browser,cagents-dictate/engine \
                 --edges normal --prefix none |
                 sed -e 's/ (\*)$//' -e '/^$/d' |
                 LC_ALL=C sort -u |
@@ -257,6 +294,9 @@ fi
 for binary in "$CLI_BINARY" "$UI_BINARY" "$HOST_BINARY" "$DICTATE_BINARY"; do
     [ -x "$binary" ] || fail "missing release binary: $binary"
 done
+if [ "$VARIANT" = full ]; then
+    [ -x "$EDITOR_BINARY" ] || fail "missing release binary: $EDITOR_BINARY"
+fi
 if [ -n "$STAGE" ]; then
     mkdir -- "$STAGE"
     # Cargo may overwrite a reported executable the next time its name
@@ -265,6 +305,10 @@ if [ -n "$STAGE" ]; then
     cp --reflink=auto -- "$HOST_BINARY" "$STAGE/cagentsd"
     cp --reflink=auto -- "$UI_BINARY" "$STAGE/cagents-ui"
     cp --reflink=auto -- "$DICTATE_BINARY" "$STAGE/cagents-dictate"
+    if [ "$VARIANT" = full ]; then
+        cp --reflink=auto -- "$EDITOR_BINARY" "$STAGE/ceditor"
+        printf '%s\n' "$EDITOR_BUILD_SECONDS" > "$STAGE/editor-build-seconds"
+    fi
     printf '%s\n' "$BUILD_SECONDS" > "$STAGE/build-seconds"
     printf '%s\n' "$RESOLVED_PACKAGE_IDS" > "$STAGE/resolved-package-ids"
     exit 0
@@ -284,6 +328,9 @@ if [ "${CAGENTS_SKIP_BUILD:-0}" = 1 ] || [ -n "$PACKAGE_STAGE" ]; then
     require_prebuilt_version cagents-ui "$UI_BINARY"
     require_prebuilt_version cagentsd "$HOST_BINARY"
     require_prebuilt_version cagents-dictate "$DICTATE_BINARY"
+    if [ "$VARIANT" = full ]; then
+        require_prebuilt_version ceditor "$EDITOR_BINARY"
+    fi
 fi
 
 PROTOCOL_VERSION=$("$CLI_BINARY" daemon protocol-version) \
@@ -293,8 +340,10 @@ case $PROTOCOL_VERSION in
 esac
 
 WORK_DIR=$(mktemp -d "${TMPDIR:-/tmp}/cagents-package.XXXXXX")
+OUTPUT_STAGE=
 cleanup() {
-    rm -rf "$WORK_DIR"
+    rm -rf -- "$WORK_DIR"
+    if [ -n "$OUTPUT_STAGE" ]; then rm -rf -- "$OUTPUT_STAGE"; fi
 }
 trap cleanup EXIT
 trap 'exit 1' HUP INT TERM
@@ -318,13 +367,16 @@ install -m 0755 "$DICTATE_BINARY" "$BIN_DIR/cagents-dictate"
 install -m 0644 /dev/null "$BIN_DIR/.cagents-ui-lease-v1"
 if [ "$VARIANT" = full ]; then
     install -m 0755 "$ROOT_DIR/packaging/cagents-uninstall" "$BIN_DIR/cagents-uninstall"
+    install -m 0755 "$EDITOR_BINARY" "$BIN_DIR/ceditor"
+    install -m 0644 "$ROOT_DIR/packaging/$EDITOR_DESKTOP_ID.desktop" "$SHARE_DIR/applications/$EDITOR_DESKTOP_ID.desktop"
+    install -m 0644 "$ROOT_DIR/packaging/$EDITOR_DESKTOP_ID.svg" "$SHARE_DIR/icons/hicolor/scalable/apps/$EDITOR_DESKTOP_ID.svg"
 else
     ln -s cagents "$BIN_DIR/cagents-browserless"
 fi
 # Opt in when repacking already-qualified executable bytes. Skipping the build
 # alone must retain the normal release stripping behavior.
 if [ "${CAGENTS_SKIP_STRIP:-0}" != 1 ]; then
-    strip --strip-unneeded "$BIN_DIR/cagents" "$BIN_DIR/cagents-ui" "$BIN_DIR/cagentsd" "$BIN_DIR/cagents-dictate"
+    (cd "$BIN_DIR" && strip --strip-unneeded $BINARIES)
 fi
 
 # Inspect the exact bytes about to enter both package formats, including
@@ -394,7 +446,7 @@ fi
 # packager host version or unrelated exported version definitions.
 GLIBC_REQUIREMENTS=$WORK_DIR/glibc-requirements
 printf '%s\n' 2.35 > "$GLIBC_REQUIREMENTS"
-for binary in cagents cagents-ui cagentsd cagents-dictate; do
+for binary in $BINARIES; do
     VERSION_INFO=$WORK_DIR/$binary-version-info
     VERSION_ERRORS=$WORK_DIR/$binary-version-errors
     LC_ALL=C readelf --wide --version-info "$BIN_DIR/$binary" \
@@ -455,26 +507,24 @@ install -m 0644 "$ROOT_DIR/packaging/THIRD-PARTY-NOTICES" "$SHARE_DIR/doc/cagent
 
 
 install -d -m 0755 "$DIST_DIR"
-PORTABLE_TAR=$WORK_DIR/portable.tar
-(
-    cd "$WORK_DIR"
-    tar \
-        --sort=name \
-        --mtime="@$SOURCE_DATE_EPOCH" \
-        --owner=0 \
-        --group=0 \
-        --numeric-owner \
-        --format=gnu \
-        -cf "$PORTABLE_TAR" \
-        "$TOP_LEVEL"
-)
-gzip -n "$GZIP_LEVEL" -c "$PORTABLE_TAR" > "$DIST_DIR/$ARCHIVE_NAME"
+OUTPUT_STAGE=$(mktemp -d -- "$DIST_DIR/.package-output.XXXXXX")
+# Build the complete variant privately on the destination filesystem. Put
+# the manifest in place after the finished files it describes.
+publish_outputs() {
+    for asset do
+        mv -fT -- "$OUTPUT_STAGE/$asset" "$DIST_DIR/$asset"
+    done
+}
+PACKAGE_STARTED=$(date +%s)
+"$SCRIPT_DIR/package-portable-linux" "$WORK_DIR" "$TOP_LEVEL" "$OUTPUT_STAGE/$ARCHIVE_NAME" \
+    "$SOURCE_DATE_EPOCH" "$GZIP_LEVEL"
 
 if [ "$ARCHIVE_ONLY" = 1 ]; then
     (
-        cd "$DIST_DIR"
+        cd "$OUTPUT_STAGE"
         sha256sum "$ARCHIVE_NAME" > "$CHECKSUM_NAME"
     )
+    publish_outputs "$ARCHIVE_NAME" "$CHECKSUM_NAME"
     printf 'Created %s archive:\n  %s\n  %s\n' \
         "$VARIANT" "$DIST_DIR/$ARCHIVE_NAME" "$DIST_DIR/$CHECKSUM_NAME"
     exit 0
@@ -491,16 +541,23 @@ install -d -m 0755 \
     "$DEB_ROOT/usr/share/icons/hicolor/128x128/apps" \
     "$DEB_ROOT/usr/share/metainfo" \
     "$DEB_ROOT/usr/share/doc/$PACKAGE_NAME"
-install -m 0755 "$BIN_DIR/cagents" "$DEB_ROOT/usr/libexec/$PACKAGE_NAME/cagents"
-install -m 0755 "$BIN_DIR/cagents-ui" "$DEB_ROOT/usr/libexec/$PACKAGE_NAME/cagents-ui"
-install -m 0755 "$BIN_DIR/cagentsd" "$DEB_ROOT/usr/libexec/$PACKAGE_NAME/cagentsd"
-install -m 0755 "$BIN_DIR/cagents-dictate" "$DEB_ROOT/usr/libexec/$PACKAGE_NAME/cagents-dictate"
+for binary in $BINARIES; do
+    install -m 0755 "$BIN_DIR/$binary" "$DEB_ROOT/usr/libexec/$PACKAGE_NAME/$binary"
+done
 install -m 0644 "$BIN_DIR/.cagents-ui-lease-v1" "$DEB_ROOT/usr/libexec/$PACKAGE_NAME/.cagents-ui-lease-v1"
 DAEMON_DIGEST=$(sha256sum "$DEB_ROOT/usr/libexec/$PACKAGE_NAME/cagentsd")
 DAEMON_DIGEST=${DAEMON_DIGEST%% *}
 printf '%s %s\n' "$PROTOCOL_VERSION" "$DAEMON_DIGEST" > "$DEB_ROOT/usr/libexec/$PACKAGE_NAME/.cagents-daemon-protocol"
 chmod 0644 "$DEB_ROOT/usr/libexec/$PACKAGE_NAME/.cagents-daemon-protocol"
 ln -s "../libexec/$PACKAGE_NAME/cagents" "$DEB_ROOT/usr/bin/$COMMAND_NAME"
+if [ "$VARIANT" = full ]; then
+    ln -s "../libexec/$PACKAGE_NAME/ceditor" "$DEB_ROOT/usr/bin/ceditor"
+    sed 's|^Exec=ceditor |Exec=/usr/bin/ceditor |' "$SHARE_DIR/applications/$EDITOR_DESKTOP_ID.desktop" \
+        > "$DEB_ROOT/usr/share/applications/$EDITOR_DESKTOP_ID.desktop"
+    chmod 0644 "$DEB_ROOT/usr/share/applications/$EDITOR_DESKTOP_ID.desktop"
+    install -m 0644 "$SHARE_DIR/icons/hicolor/scalable/apps/$EDITOR_DESKTOP_ID.svg" \
+        "$DEB_ROOT/usr/share/icons/hicolor/scalable/apps/$EDITOR_DESKTOP_ID.svg"
+fi
 sed \
     -e "s|^Exec=.*|Exec=/usr/bin/$COMMAND_NAME ui|" \
     -e "s|^TryExec=.*|TryExec=/usr/bin/$COMMAND_NAME|" \
@@ -548,33 +605,36 @@ for phase in preinst prerm; do
 done
 find "$DEB_ROOT" -exec touch -h -d "@$SOURCE_DATE_EPOCH" {} +
 
-SOURCE_DATE_EPOCH=$SOURCE_DATE_EPOCH dpkg-deb --root-owner-group --build "$DEB_ROOT" "$DIST_DIR/$DEB_NAME"
+SOURCE_DATE_EPOCH=$SOURCE_DATE_EPOCH dpkg-deb --root-owner-group --build "$DEB_ROOT" "$OUTPUT_STAGE/$DEB_NAME"
+printf '%s archive and Debian package took %ss\n' "$VARIANT" "$(($(date +%s) - PACKAGE_STARTED))"
 
 INSTALLED_BYTES=0
-for binary in cagents cagents-ui cagentsd cagents-dictate; do
+for binary in $BINARIES; do
     binary_bytes=$(wc -c < "$BIN_DIR/$binary")
     INSTALLED_BYTES=$((INSTALLED_BYTES + binary_bytes))
 done
-ARCHIVE_BYTES=$(wc -c < "$DIST_DIR/$ARCHIVE_NAME")
-DEB_BYTES=$(wc -c < "$DIST_DIR/$DEB_NAME")
-cat > "$DIST_DIR/$SIZE_NAME" <<EOF
+ARCHIVE_BYTES=$(wc -c < "$OUTPUT_STAGE/$ARCHIVE_NAME")
+DEB_BYTES=$(wc -c < "$OUTPUT_STAGE/$DEB_NAME")
+cat > "$OUTPUT_STAGE/$SIZE_NAME" <<EOF
 variant=$VARIANT
 target=$RELEASE_TARGET
 resolved_package_ids=$RESOLVED_PACKAGE_IDS
 build_seconds=$BUILD_SECONDS
+editor_build_seconds=$EDITOR_BUILD_SECONDS
 installed_binary_bytes=$INSTALLED_BYTES
 portable_archive_bytes=$ARCHIVE_BYTES
 debian_package_bytes=$DEB_BYTES
 EOF
-touch -d "@$SOURCE_DATE_EPOCH" "$DIST_DIR/$SIZE_NAME"
+touch -d "@$SOURCE_DATE_EPOCH" "$OUTPUT_STAGE/$SIZE_NAME"
 
 if [ "$VARIANT" = full ]; then
-    install -m 0755 "$ROOT_DIR/install.sh" "$DIST_DIR/install.sh"
-    touch -d "@$SOURCE_DATE_EPOCH" "$DIST_DIR/install.sh"
+    install -m 0755 "$ROOT_DIR/install.sh" "$OUTPUT_STAGE/install.sh"
+    touch -d "@$SOURCE_DATE_EPOCH" "$OUTPUT_STAGE/install.sh"
     (
-        cd "$DIST_DIR"
+        cd "$OUTPUT_STAGE"
         sha256sum "$ARCHIVE_NAME" "$DEB_NAME" "$SIZE_NAME" install.sh > "$CHECKSUM_NAME"
     )
+    publish_outputs "$ARCHIVE_NAME" "$DEB_NAME" "$SIZE_NAME" install.sh "$CHECKSUM_NAME"
     printf 'Created %s package:\n  %s\n  %s\n  %s\n  %s\n  %s\n' \
         "$VARIANT" \
         "$DIST_DIR/$ARCHIVE_NAME" \
@@ -584,9 +644,10 @@ if [ "$VARIANT" = full ]; then
         "$DIST_DIR/install.sh"
 else
     (
-        cd "$DIST_DIR"
+        cd "$OUTPUT_STAGE"
         sha256sum "$ARCHIVE_NAME" "$DEB_NAME" "$SIZE_NAME" > "$CHECKSUM_NAME"
     )
+    publish_outputs "$ARCHIVE_NAME" "$DEB_NAME" "$SIZE_NAME" "$CHECKSUM_NAME"
     printf 'Created %s package:\n  %s\n  %s\n  %s\n  %s\n' \
         "$VARIANT" \
         "$DIST_DIR/$ARCHIVE_NAME" \

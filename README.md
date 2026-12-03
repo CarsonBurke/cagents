@@ -4,7 +4,7 @@
 
 <h1 align="center">cagents</h1>
 
-<p align="center">A native Linux workspace for coding agents.</p>
+<p align="center">A native workspace for coding agents, on Linux and macOS.</p>
 
 <p align="center">
   <a href="https://cagents.carsonburke.com/">Website</a> ·
@@ -15,7 +15,10 @@
 > [!NOTE]
 > This product is in beta. Expect bugs.
 
-<img src="website/src/screens/workspace-dark.webp" width="1600" alt="The cagents window: a sidebar of worktrees with each agent's status, a Muse conversation beside a Claude Code conversation running on a work account.">
+<picture>
+  <source media="(prefers-color-scheme: light)" srcset="website/src/screens/workspace-light.webp">
+  <img src="website/src/screens/workspace-dark.webp" width="1600" alt="The cagents project sidebar beside chats about a token refresh fix and its regression test.">
+</picture>
 
 Sign in to as many Claude Code and Codex accounts as you have and run them side
 by side, each with its own allowance. Keep Claude Code, Codex, Antigravity,
@@ -40,7 +43,8 @@ restart the UI while your agents keep working.
 - **Keyboard navigation.** Move through a horizontal strip of chats, terminals,
   editors, and browsers. Resize panes without leaving the keyboard.
 - **Built-in editor.** Edit files and working-tree diffs with syntax highlighting,
-  autosave, and optional language servers. The editor also ships as `ceditor`.
+  autosave, and optional language servers. The full Linux release includes the
+  standalone `ceditor` app and updates it alongside Cagents.
 - **Browser panes.** Open pages in the optional Servo browser. Browserless
   builds open links in your system browser.
 - **Remote workspaces.** Connect to another machine's daemon over SSH for
@@ -55,41 +59,48 @@ restart the UI while your agents keep working.
 
 | | |
 | --- | --- |
-| ![Three Claude Code accounts and a Codex account, each with its session and weekly allowance](website/src/screens/accounts-dark.webp) | ![Codex and Antigravity chats side by side, with Muse and Claude Code tabs beside them](website/src/screens/agents-dark.webp) |
-| Every account and its allowance | Different providers' agents side by side |
-| ![Source control for a worktree next to a unified diff](website/src/screens/review-dark.webp) | ![The sidebar showing which worktrees' agents are working or have unread output](website/src/screens/worktrees-dark.webp) |
-| Review the diff and commit in place | A worktree per task, with each agent's status |
+| ![Three Claude Code accounts and a Codex account, each with its own usage allowances](website/src/screens/accounts-dark.webp) | ![A native chat with a command expanded to show its output](website/src/screens/agents-dark.webp) |
+| Every account and its allowance | Inspect a command in native chat |
+| ![Source control for a worktree next to a unified diff](website/src/screens/review-dark.webp) | ![Active branches and agent status in the Work board](website/src/screens/worktrees-dark.webp) |
+| Review the diff beside source control | Check active work across projects |
 
 ## Install
 
 cagents runs on **Linux x86_64 with Wayland**, glibc 2.35 or newer, and Git 2.36
-or newer. The installer downloads releases with `curl`; no GitHub account is
-needed.
+or newer. A preview for **Apple Silicon Macs** on macOS 11 or newer is available
+starting with release 0.2.4. The installers download releases with `curl`; no
+GitHub account is needed.
 
-Follow the [installation guide](docs/installation.md#install-with-the-verified-installer)
-for the checksum-verified installer. It installs as your user without root.
-You can also download full or browserless Debian packages and portable archives
-from [Releases](https://github.com/CarsonBurke/cagents/releases).
+Follow the installation guide for the checksum-verified installer
+[on Linux](docs/installation.md#install-with-the-verified-installer) or
+[on a Mac](docs/installation.md#install-on-apple-silicon-macos). Both install
+as your user without root. On Linux you can also download full or browserless
+Debian packages and portable archives from
+[Releases](https://github.com/CarsonBurke/cagents/releases).
 
 Install the agent CLIs you want to use and sign in with your own accounts.
 
 ## Your first session
 
-Launch **cagents** from your application menu, or run:
+Launch **cagents** from your application menu, open **Cagents** from
+Applications on a Mac, or run:
 
 ```sh
 cagents ui
 ```
 
-Add a repository in **Projects**, select a worktree, and press `Ctrl+Shift+T`
-to open a terminal. Start your agent there, or choose **New tab → New thread**
-for a native chat.
+Add a repository in **Projects**, select a worktree, and open a terminal with
+`Ctrl+Shift+T` on Linux or `Cmd+Shift+T` on a Mac. Start your agent there, or
+choose **New tab → New thread** for a native chat.
 
 Choose **New tab → Resume conversation** to reopen a saved chat, including
 conversations from configured provider history. Move between panes with
-`Alt+Q` and `Alt+R` (or `Ctrl+PageUp` and `Ctrl+PageDown`); resize the focused
-pane with `Alt+Shift+R`.
-The [user guide](docs/user-guide.md#navigation) covers the rest of the workspace
+`Alt+Q` and `Alt+R` (or `Ctrl+PageUp` and `Ctrl+PageDown`). Use the command
+palette's **Cycle pane width** action to resize the focused pane.
+On a Mac, move between panes with `Cmd+Option+Left` and `Cmd+Option+Right`,
+and change the focused pane's width with `Cmd+Option+R`. The command palette
+shows each action's shortcut, and the
+[user guide](docs/user-guide.md#navigation) covers the rest of the workspace
 and its shortcuts.
 
 To inspect the daemon and its terminals:
@@ -105,7 +116,7 @@ cagents --help
 You need [mise](https://mise.jdx.dev/getting-started.html),
 [rustup](https://rustup.rs/), and the
 [native build dependencies](docs/development.md#prerequisites). `mise run setup`
-installs the pinned Zig 0.15.2 with mise and Rust 1.93 with rustup.
+installs the pinned Zig 0.17.1 with mise and Rust 1.93 with rustup.
 
 ```sh
 git clone https://github.com/CarsonBurke/cagents.git

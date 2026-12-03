@@ -208,7 +208,7 @@ impl Ledger {
     /// marked with. `Err` means the launch can't be counted on: the caller
     /// closes the epoch.
     #[cfg(any(feature = "host", test))]
-    pub(crate) fn record_launch(
+    pub fn record_launch(
         &self,
         boot: &BootId,
         lineages: &[TerminalId],
@@ -241,7 +241,7 @@ impl Ledger {
     /// and no room, so it works when recording didn't: launches come only
     /// from the daemon holding the lease, which opened the epoch before any.
     #[cfg(any(feature = "host", test))]
-    pub(crate) fn close_epoch(&self) -> io::Result<()> {
+    pub fn close_epoch(&self) -> io::Result<()> {
         let epoch = self.directory.join(EPOCH);
         match fs::rename(&epoch, self.directory.join(CLOSED)) {
             Ok(()) => Ok(()),
@@ -364,7 +364,7 @@ pub(crate) fn placement(cgroup: &str, uid: u32) -> Placement {
 /// Where a launch from this process is born, for [`Ledger::record_launch`].
 /// Always `None` on Darwin, which has no cgroups; see [`cgroup_namespace`].
 #[cfg(feature = "host")]
-pub(crate) fn launch_containment() -> Option<String> {
+pub fn launch_containment() -> Option<String> {
     #[cfg(target_os = "linux")]
     {
         let listing = fs::read_to_string("/proc/self/cgroup").ok()?;
@@ -389,9 +389,7 @@ pub fn open_instance_epoch(boot: &BootId, first: bool) {
 /// launch can't go ahead: it could be recorded neither as a launch nor by
 /// closing the epoch, so the records would vouch for a lineage they miss.
 #[cfg(feature = "host")]
-pub(crate) fn record_instance_launch(
-    session: &crate::model::TerminalSession,
-) -> Result<(), String> {
+pub fn record_instance_launch(session: &crate::model::TerminalSession) -> Result<(), String> {
     if crate::test_binary::is_test_binary() {
         // Unit tests launch terminals without an instance of their own.
         return Ok(());

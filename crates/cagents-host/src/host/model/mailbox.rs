@@ -2,6 +2,10 @@
 //! A message is pending until the courier gives it to a live conversation or
 //! its recipient reads it; either settles it once.
 
+mod frames;
+
+pub(crate) use frames::DeliveredFrames;
+
 use super::Registry;
 use crate::{
     agent_execution::{
@@ -67,6 +71,21 @@ pub(super) fn return_run_message_in(
     .map_err(|error| error.to_string())
 }
 
+/// Marks message `?1` read by session `?2` at `?3`. One still pending is
+/// settled by the read; one already handed to a conversation keeps where and
+/// when it was given, and is read there: should that hand-over be refused
+/// afterwards, the courier must not give it again. Read before it arrived, a
+/// message a run was made of is returned to no queue either.
+const READ_UPDATE: &str = "UPDATE messages SET state = 'read',
+         delivered_session = CASE state WHEN 'pending' THEN ?2 ELSE delivered_session END,
+         settled_ms = CASE state WHEN 'pending' THEN ?3 ELSE settled_ms END
+     WHERE id = ?1 AND state IN ('pending', 'delivered')";
+/// [`READ_UPDATE`] for a message of recipient `?4` only.
+const READ_UPDATE_IN_LINEAGE: &str = "UPDATE messages SET state = 'read',
+         delivered_session = CASE state WHEN 'pending' THEN ?2 ELSE delivered_session END,
+         settled_ms = CASE state WHEN 'pending' THEN ?3 ELSE settled_ms END
+     WHERE id = ?1 AND state IN ('pending', 'delivered') AND recipient_lineage IS ?4";
+
 /// Whether message `m` already became an agent run once, which ended unsent
 /// and gave it back: it then arrives as a message, out of the order runs keep.
 /// The prefix condition lets SQLite seek by the computed key in the partial index.
@@ -80,6 +99,13 @@ const RETURNED: &str = "EXISTS(SELECT 1 FROM agent_runs given
 const ELIGIBLE_PENDING: &str = "m.state = 'pending'
     AND NOT EXISTS(SELECT 1 FROM messages asked WHERE asked.id = m.reply_to
         AND asked.wait_until_ms > :now)";
+
+fn prepare_delivery_claim(db: &Connection) -> rusqlite::Result<rusqlite::CachedStatement<'_>> {
+    db.prepare_cached(&format!(
+        "UPDATE messages AS m SET state = 'delivered', delivered_session = :session,
+             settled_ms = :now WHERE m.id = :id AND {ELIGIBLE_PENDING}"
+    ))
+}
 
 /// Whether a message to `agent`'s conversation waits to be delivered. A
 /// follow-up given to that agent then goes behind it, so messages and
@@ -124,8 +150,8 @@ fn earlier_message_waits(db: &Connection, id: MessageId, now: u64) -> Result<boo
 pub(crate) enum MessageHandoff {
     /// The message is settled and `Accepted` is the run it became.
     Accepted(Box<crate::agent_execution::Accepted>),
-    /// It was already settled, by another delivery or its recipient.
-    Settled,
+    /// The message is already settled or still held for a waiting asker.
+    Unavailable,
     /// An earlier message to the same recipient has not reached it yet.
     Behind,
     /// Every agent slot is taken.
@@ -363,6 +389,12 @@ fn select_messages(
 }
 
 impl Registry {
+    pub(crate) fn open_delivered_frames(&self) -> Result<DeliveredFrames, String> {
+        let path = self.path.with_extension("mailbox-frames.sqlite3");
+        super::schema::prepare_file(&path)?;
+        DeliveredFrames::open(&path).map_err(|e| e.to_string())
+    }
+
     /// The key that seals delivered messages, made when the store was.
     pub(crate) fn mailbox_key(&self) -> Result<[u8; 32], String> {
         let secret: Vec<u8> = self
@@ -648,10 +680,8 @@ impl Registry {
             .map_err(|error| error.to_string())
     }
 
-    /// Settles each of `ids` as given to `session`, together: either every
-    /// one still pending is settled or none is. Returns those it settled, in
-    /// the order given; the rest were already settled, by another delivery
-    /// or by their recipient reading them.
+    /// Atomically claims all eligible `ids` for `session` and returns them
+    /// in the order given. A reply held for a waiting asker stays pending.
     pub(crate) fn deliver_messages(
         &mut self,
         ids: &[MessageId],
@@ -664,15 +694,13 @@ impl Registry {
             .map_err(|error| error.to_string())?;
         let mut settled = Vec::with_capacity(ids.len());
         {
-            let mut update = tx
-                .prepare_cached(
-                    "UPDATE messages SET state = 'delivered', delivered_session = ?2, settled_ms = ?3
-                     WHERE id = ?1 AND state = 'pending'",
-                )
-                .map_err(|error| error.to_string())?;
+            let mut update = prepare_delivery_claim(&tx).map_err(|error| error.to_string())?;
+            let session = session.to_string();
             for id in ids {
                 if update
-                    .execute(params![id.to_string(), session.to_string(), now as i64])
+                    .execute(rusqlite::named_params! {
+                        ":id": id.to_string(), ":session": session, ":now": now as i64,
+                    })
                     .map_err(|error| error.to_string())?
                     == 1
                 {
@@ -734,16 +762,16 @@ impl Registry {
         if earlier_message_waits(&tx, id, now)? {
             return Ok(MessageHandoff::Behind);
         }
-        let claimed = tx
-            .execute(
-                "UPDATE messages SET state = 'delivered', delivered_session = ?2, settled_ms = ?3
-                 WHERE id = ?1 AND state = 'pending'",
-                params![id.to_string(), session.to_string(), now as i64],
-            )
+        let claimed = prepare_delivery_claim(&tx)
+            .and_then(|mut update| {
+                update.execute(rusqlite::named_params! {
+                    ":id": id.to_string(), ":session": session.to_string(), ":now": now as i64,
+                })
+            })
             .map_err(|error| error.to_string())?
             == 1;
         if !claimed {
-            return Ok(MessageHandoff::Settled);
+            return Ok(MessageHandoff::Unavailable);
         }
         // Dropping the transaction returns a message that cannot become a run
         // yet to its queue.
@@ -770,7 +798,8 @@ impl Registry {
     }
 
     /// Atomically validates the whole receipt against its recipient before
-    /// settling pending messages. Already settled or pruned IDs are harmless.
+    /// marking its messages read, pending or handed to a conversation, as
+    /// [`Self::read_messages`] does. Already read or pruned IDs are harmless.
     pub(crate) fn acknowledge_messages(
         &mut self,
         recipient: Option<Lineage>,
@@ -797,8 +826,7 @@ impl Registry {
         super::pause(super::Pause::MailboxRead);
         for id in &receipt.ids {
             tx.execute(
-                "UPDATE messages SET state = 'read', delivered_session = ?2, settled_ms = ?3
-                 WHERE id = ?1 AND state = 'pending' AND recipient_lineage IS ?4",
+                READ_UPDATE_IN_LINEAGE,
                 params![
                     id.to_string(),
                     session.map(|id| id.to_string()),
@@ -812,7 +840,9 @@ impl Registry {
     }
 
     /// The messages `recipient` asks for, oldest first. Those it had not yet
-    /// received are marked read, so the courier no longer delivers them.
+    /// received are marked read, so the courier no longer delivers them, and
+    /// so are those handed to its conversation, so that a hand-over refused
+    /// afterwards does not give them again.
     pub(crate) fn read_messages(
         &mut self,
         recipient: Option<Lineage>,
@@ -828,12 +858,11 @@ impl Registry {
         #[cfg(test)]
         super::pause(super::Pause::MailboxRead);
         for message in &mut messages {
-            if message.state != State::Pending {
+            if !matches!(message.state, State::Pending | State::Delivered) {
                 continue;
             }
             tx.execute(
-                "UPDATE messages SET state = 'read', delivered_session = ?2, settled_ms = ?3
-                 WHERE id = ?1 AND state = 'pending'",
+                READ_UPDATE,
                 params![
                     message.id.to_string(),
                     session.map(|id| id.to_string()),
@@ -841,8 +870,10 @@ impl Registry {
                 ],
             )
             .map_err(store_error)?;
+            if message.state == State::Pending {
+                message.to.session = session;
+            }
             message.state = State::Read;
-            message.to.session = session;
         }
         tx.commit().map_err(store_error)?;
         Ok(messages)
@@ -1776,6 +1807,9 @@ mod tests {
         assert_eq!(unread[0].state, State::Read);
         assert!(!registry.deliver_message(second.id, session, 14).unwrap());
         assert_eq!(ids(&registry, 15), [other.id]);
+        // Reading everything marks one delivered earlier read as well, so a
+        // courier that cannot tell whether it got there does not give it again,
+        // and it keeps the session it was delivered to.
         let all = registry
             .read_messages(
                 Some(b),
@@ -1789,7 +1823,7 @@ mod tests {
             .unwrap();
         assert_eq!(
             all.iter().map(|m| (m.id, m.state)).collect::<Vec<_>>(),
-            [(first.id, State::Delivered), (second.id, State::Read)]
+            [(first.id, State::Read), (second.id, State::Read)]
         );
         assert_eq!(
             registry.message(first.id).unwrap().unwrap().to.session,
@@ -1960,6 +1994,9 @@ mod tests {
             [question.id]
         );
         assert_eq!(released, Some(100));
+        // An immediate courier handover cannot claim a reply before its
+        // asker has had a chance to read it.
+        assert!(!registry.deliver_message(reply.id, a.0, 50).unwrap());
         // An unrelated read leaves the reply for its asker...
         let replies = Inbox {
             all: false,
@@ -1990,6 +2027,7 @@ mod tests {
         };
         assert!(!ids(99).contains(&late.id));
         assert!(ids(100).contains(&late.id));
+        assert!(registry.deliver_message(late.id, a.0, 100).unwrap());
     }
 
     #[test]

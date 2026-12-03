@@ -154,7 +154,7 @@ pub fn child_exit_status(
 /// contains only a zombie and when no member permits the signal. The caller
 /// confirms group exit with `finish_unreaped_group` before reaping.
 #[cfg(all(target_os = "macos", feature = "host"))]
-pub(crate) fn signal_unreaped_group(pid: i32, signal: libc::c_int) -> io::Result<()> {
+pub fn signal_unreaped_group(pid: i32, signal: libc::c_int) -> io::Result<()> {
     // SAFETY: caller owns the unreaped child that reserves this group ID.
     if unsafe { libc::kill(-pid, signal) } == 0 {
         return Ok(());
@@ -167,7 +167,7 @@ pub(crate) fn signal_unreaped_group(pid: i32, signal: libc::c_int) -> io::Result
 }
 
 #[cfg(all(target_os = "macos", feature = "host"))]
-pub(crate) fn finish_unreaped_group(pid: i32, timeout: std::time::Duration) -> io::Result<()> {
+pub fn finish_unreaped_group(pid: i32, timeout: std::time::Duration) -> io::Result<()> {
     use std::time::{Duration, Instant};
     let deadline = Instant::now() + timeout;
     // Check the leader's exit before taking the group snapshot. Every other
@@ -197,7 +197,7 @@ fn group_has_other_members(group: u32) -> io::Result<bool> {
 }
 
 #[cfg(all(target_os = "macos", feature = "host"))]
-pub(crate) fn group_members(group: u32) -> io::Result<Vec<libc::pid_t>> {
+pub fn group_members(group: u32) -> io::Result<Vec<libc::pid_t>> {
     // XNU's PROC_PGRP_ONLY lists the exact group even when a member changed
     // UID. A same-user census could miss a member that refused the signal.
     const PROC_PGRP_ONLY: u32 = 2;

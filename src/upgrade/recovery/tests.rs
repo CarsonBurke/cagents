@@ -42,9 +42,13 @@ fn reviewed(proof: &HostSessionProof, terminal: TerminalId) -> DaemonImpact {
 }
 
 pub(super) fn preparation(root: &Path) -> Preparation {
+    preparation_on_boot(root, BootId::new("boot"))
+}
+
+fn preparation_on_boot(root: &Path, boot_id: BootId) -> Preparation {
     let source = HostSessionProof {
         host_session_id: HostSessionId::new("acknowledged-source"),
-        boot_id: BootId::new("boot"),
+        boot_id,
         host_incarnation: HostIncarnation::new("exact-daemon"),
     };
     let terminal = TerminalSession {
@@ -96,7 +100,8 @@ pub(super) fn preparation(root: &Path) -> Preparation {
                 chats: Vec::new(),
                 snapshots: Vec::new(),
                 ..Default::default()
-            },
+            }
+            .into(),
             checkpoint_path: root.join("daemon-upgrade.json"),
             checkpoint_hash: String::new(),
             worker_path,
@@ -112,7 +117,7 @@ pub(super) fn preparation(root: &Path) -> Preparation {
 #[cfg(target_os = "macos")]
 #[test]
 fn standby_retry_requires_the_original_ready_inode_even_with_identical_bytes() {
-    let directory = tempfile::tempdir_in("/var/tmp").unwrap();
+    let directory = crate::test_fixture::tempdir().unwrap();
     let mut preparation = preparation(directory.path());
     let bytes = checkpoint(&preparation, "Ready");
     let canonical = preparation.authority.checkpoint_path.clone();
@@ -136,7 +141,7 @@ fn standby_retry_requires_the_original_ready_inode_even_with_identical_bytes() {
 #[cfg(all(target_os = "macos", feature = "host"))]
 #[test]
 fn ready_activation_claim_prevents_a_recipe_retry_before_checkpoint_mutation() {
-    let directory = tempfile::tempdir_in("/var/tmp").unwrap();
+    let directory = crate::test_fixture::tempdir().unwrap();
     let mut preparation = preparation(directory.path());
     let bytes = checkpoint(&preparation, "Ready");
     let canonical = preparation.authority.checkpoint_path.clone();
@@ -209,7 +214,7 @@ fn ready_pre_effects_retry_requires_a_dead_exact_first_attempt_and_one_unused_sl
     use crate::daemon::holder_registry::Process;
     use std::process::Stdio;
 
-    let directory = tempfile::tempdir_in("/var/tmp").unwrap();
+    let directory = crate::test_fixture::tempdir().unwrap();
     let mut preparation = preparation(directory.path());
     preparation.authority.source.boot_id = crate::daemon::read_boot_id().unwrap();
     let successor = |name| HostSessionProof {
@@ -638,6 +643,115 @@ fn explicit_recovery_request_binds_original_census_windows_and_typed_origin() {
 }
 
 #[test]
+fn explicit_recovery_uses_exact_census_bytes_with_unknown_fields() {
+    let root = crate::test_fixture::tempdir().unwrap();
+    let preparation = preparation(root.path());
+    let path = &preparation.authority.checkpoint_path;
+    let checkpoint = checkpoint(&preparation, "Prepared");
+    save(path, &checkpoint);
+    let original = serde_json::to_string(&preparation.authority.census).unwrap();
+    let extended = format!(r#"{{"future_field": {{"counter": 1}}, {}"#, &original[1..]);
+    let capture = CapturedCensus {
+        producer: Some(CaptureProducer::Acknowledged {
+            job: preparation.authority.job.clone(),
+            request_hash: preparation.authority.job_request_hash.clone(),
+        }),
+        source: preparation.authority.source.clone(),
+        checkpoint_hash: Some(digest(&checkpoint)),
+        census: serde_json::from_str(&extended).unwrap(),
+        windows: vec!["primary".into()],
+    };
+    persist_bound_capture(path, &capture).unwrap();
+    let pending = PendingRecovery::inspect_at(path).unwrap().unwrap();
+    assert_eq!(pending.census, preparation.authority.census);
+    assert_eq!(serde_json::to_string(&pending.census).unwrap(), extended);
+    let mut authority = pending.authority();
+    authority.job = uuid::Uuid::new_v4().to_string();
+    authority.target = PathBuf::from("/candidate/bin/cagentsd");
+    authority.target_hash = "b".repeat(64);
+    let request = serde_json::to_vec(&ManualRequest {
+        version: 1,
+        job: authority.job.clone(),
+        checkpoint: authority.checkpoint_hash.clone(),
+        source: authority.source.clone(),
+        target: authority.target.clone(),
+        target_hash: authority.target_hash.clone(),
+        census_hash: digest(extended.as_bytes()),
+        windows: authority.windows.clone(),
+    })
+    .unwrap();
+    authority.request_identity = digest(&request);
+    authority.job_request_hash = digest(&request);
+    let receipt = serde_json::to_vec(&authority).unwrap();
+    let mut received: Authority = serde_json::from_slice(&receipt).unwrap();
+    validate_request_origin(&received, &request).unwrap();
+    let changed = extended.replace("counter\": 1", "counter\": 2");
+    received.census = serde_json::from_str(&changed).unwrap();
+    assert_eq!(received.census, authority.census);
+    assert!(validate_request_origin(&received, &request).is_err());
+}
+
+fn census_with_extension(census: &StoredCensus, counter: u32) -> StoredCensus {
+    let original = serde_json::to_string(census).unwrap();
+    serde_json::from_str(&format!(
+        r#"{{"future_field": {{"counter": {counter}}}, {}"#,
+        &original[1..]
+    ))
+    .unwrap()
+}
+
+#[test]
+fn acknowledged_and_ready_authority_bind_the_exact_stored_census() {
+    let root = crate::test_fixture::tempdir().unwrap();
+    let mut preparation = preparation(root.path());
+    let census = preparation.authority.census.clone();
+    preparation.authority.census = census_with_extension(&census, 1);
+    let checkpoint = checkpoint(&preparation, "Prepared");
+    preparation
+        .bind_acknowledged_checkpoint(&checkpoint)
+        .unwrap();
+    let authority = &preparation.authority;
+    assert!(validate_acknowledged_capture(authority).unwrap().is_some());
+    assert!(authority.same_evidence(authority));
+
+    let mut changed = authority.clone();
+    changed.census = census_with_extension(&census, 2);
+    assert_eq!(
+        changed.census, authority.census,
+        "the decoded roster is identical"
+    );
+    assert_eq!(
+        (
+            validate_acknowledged_capture(&changed).is_err(),
+            authority.same_evidence(&changed),
+        ),
+        (true, false)
+    );
+}
+
+#[test]
+fn verified_successor_binds_the_exact_stored_census() {
+    let files = settled_files();
+    let verify = |census: &StoredCensus| {
+        read_verified_record_identity(
+            &files.checkpoint,
+            &files.record.checkpoint_hash,
+            &files.record.source,
+            census,
+            &files.target,
+            None,
+            Some(&files.record.target_hash),
+            files.record.successor.as_ref().unwrap(),
+        )
+    };
+    let original = &files.record.census;
+    let changed = census_with_extension(original, 1);
+    assert_eq!(&changed, original, "the decoded roster is identical");
+    assert!(verify(original).is_ok());
+    assert!(verify(&changed).is_err());
+}
+
+#[test]
 #[cfg_attr(
     not(target_os = "linux"),
     ignore = "self-update is Linux-only: it relies on memfd seals and /proc"
@@ -737,6 +851,60 @@ fn pending_original_census_rejects_foreign_source_and_preserves_prepared_bytes()
 }
 
 #[test]
+fn installer_binding_keeps_proposed_census_bytes_without_a_captured_page() {
+    let root = crate::test_fixture::tempdir().unwrap();
+    let preparation = preparation(root.path());
+    let path = &preparation.authority.checkpoint_path;
+    let bytes = checkpoint(&preparation, "Prepared");
+    save(path, &bytes);
+    let pending = PendingRecovery::inspect_at(path).unwrap().unwrap();
+    assert!(!pending.original_census_complete);
+
+    let (chat, _, _, _) = scale_chat(&preparation, 0, 0, 0);
+    let census = Census {
+        terminals: pending.census.terminals.clone(),
+        chats: vec![chat],
+        ..Default::default()
+    };
+    let encoded = serde_json::to_string(&census).unwrap();
+    let raw = format!(r#"{{"future_field": {{"counter": 1}}, {}"#, &encoded[1..]);
+    let job = uuid::Uuid::new_v4().to_string();
+    let request = b"private installer request";
+    let windows = vec!["primary".into()];
+    save(&root.path().join(format!("{job}.request")), request);
+    persist_capture(
+        path,
+        &CapturedCensus {
+            producer: Some(CaptureProducer::Proposed {
+                job: job.clone(),
+                request_hash: digest(request),
+            }),
+            source: pending.source.clone(),
+            checkpoint_hash: None,
+            census: serde_json::from_str(&raw).unwrap(),
+            windows: windows.clone(),
+        },
+    )
+    .unwrap();
+    let original_path = root.path().join("original.json");
+    let original = serde_json::json!({
+        "version":1, "transaction":job, "source":pending.source,
+        "terminals":census.terminals, "chats":census.chats, "checkpoint_before":null,
+    });
+    save(&original_path, &serde_json::to_vec(&original).unwrap());
+
+    let bound = pending.with_original_census(&original_path).unwrap();
+    assert!(bound.original_census_complete);
+    assert_eq!(bound.windows, windows);
+    assert_eq!(bound.census.hash().unwrap(), digest(raw.as_bytes()));
+    assert!(bound.census.snapshots.is_empty());
+    bound.bind_manual_census().unwrap();
+    let reloaded = PendingRecovery::inspect_at(path).unwrap().unwrap();
+    assert_eq!(serde_json::to_string(&reloaded.census).unwrap(), raw);
+    assert_eq!(fs::read(path).unwrap(), bytes);
+}
+
+#[test]
 fn exact_adopted_terminal_proof_ignores_output_but_not_allocation_changes() {
     let root = crate::test_fixture::tempdir().unwrap();
     let preparation = preparation(root.path());
@@ -761,6 +929,33 @@ fn exact_adopted_terminal_proof_ignores_output_but_not_allocation_changes() {
     actual = issued.clone();
     actual.upgrade_sources.push(issued.session.clone());
     assert!(!same_adopted_terminal(&issued, &actual, &source));
+}
+
+#[test]
+fn compact_terminal_inventory_binds_the_full_recovery_witness() {
+    use crate::terminal_ipc::{TerminalDescriptor, TerminalLineage};
+
+    let root = crate::test_fixture::tempdir().unwrap();
+    let preparation = preparation(root.path());
+    let source = preparation.authority.source;
+    let session = &preparation.authority.census.terminals[0];
+    let mut witness = TerminalDescriptor::relaunchable(session.id, session.launch.clone(), None);
+    witness.session = session.clone();
+    witness.upgrade_sources.push(session.clone());
+    witness.lineage = Some(
+        TerminalLineage::from_history(uuid::Uuid::new_v4(), &witness.upgrade_sources, &[]).unwrap(),
+    );
+
+    let mut current = witness.clone();
+    current.upgrade_sources.clear();
+    assert!(same_adopted_terminal(&witness, &current, &source));
+
+    let mut forged = witness;
+    forged.upgrade_sources[0]
+        .launch
+        .arguments
+        .push("changed".into());
+    assert!(!same_adopted_terminal(&forged, &current, &source));
 }
 
 #[test]
@@ -870,7 +1065,7 @@ fn census_work_in_flight_is_optional_and_names_only_its_own_conversations() {
     let root = crate::test_fixture::tempdir().unwrap();
     let preparation = preparation(root.path());
     let proof = &preparation.authority.source;
-    let mut census = preparation.authority.census.clone();
+    let mut census = preparation.authority.census.value.clone();
     let chat = Session {
         id: TerminalId::new(),
         launch: crate::chat::Launch {
@@ -905,6 +1100,37 @@ fn census_work_in_flight_is_optional_and_names_only_its_own_conversations() {
     census.validate_evidence(proof).unwrap();
     let bytes = serde_json::to_vec(&census).unwrap();
     assert_eq!(serde_json::from_slice::<Census>(&bytes).unwrap(), census);
+
+    #[cfg(target_os = "linux")]
+    {
+        let checkpoint = &preparation.authority.checkpoint_path;
+        let hash = "a".repeat(64);
+        let job = &preparation.authority.job;
+        let request = &preparation.authority.job_request_hash;
+        let load =
+            |job, request| acknowledged_conversation_census(checkpoint, &hash, proof, job, request);
+        assert!(
+            load(job, request).unwrap().is_none(),
+            "legacy Ready has no bound capture"
+        );
+        let capture = CapturedCensus {
+            producer: Some(CaptureProducer::Acknowledged {
+                job: job.clone(),
+                request_hash: request.clone(),
+            }),
+            source: proof.clone(),
+            checkpoint_hash: Some(hash.clone()),
+            census: census.clone().into(),
+            windows: Vec::new(),
+        };
+        persist_bound_capture(checkpoint, &capture).unwrap();
+        assert_eq!(
+            load(job, request).unwrap().unwrap().in_flight,
+            [working.clone()]
+        );
+        assert!(load("a different job", request).is_err());
+        assert!(load(job, "a different request").is_err());
+    }
 
     for invalid in [
         vec![InFlight {
@@ -1287,6 +1513,55 @@ fn frozen_source_checkpoint_binds_confirmed_thread_to_effective_launch_not_issue
     }
 }
 
+/// The update checks its census capture before interrupting anything. That
+/// check refuses what the capture would, and writes no capture of its own.
+#[test]
+fn the_capture_preflight_refuses_what_capture_would_and_writes_nothing() {
+    let root = crate::test_fixture::tempdir().unwrap();
+    let preparation = preparation(root.path());
+    let authority = &preparation.authority;
+    let path = &authority.checkpoint_path;
+    let capture = capture_path(path, &authority.source).unwrap();
+    let preflight = |job: &str| {
+        preflight_capture_at(
+            path,
+            &authority.source,
+            &authority.census,
+            &[],
+            root.path(),
+            job,
+        )
+    };
+    preflight(&authority.job).unwrap();
+    assert!(
+        preflight("another-job")
+            .unwrap_err()
+            .contains("Original update request disappeared")
+    );
+    let mut oversized = Census::clone(&authority.census);
+    oversized.terminals[0]
+        .launch
+        .environment
+        .insert("LARGE".into(), "x".repeat(LIMIT as usize));
+    assert!(
+        preflight_capture_at(
+            path,
+            &authority.source,
+            &oversized,
+            &[],
+            root.path(),
+            &authority.job
+        )
+        .is_err()
+    );
+    save(path, &checkpoint(&preparation, "Prepared"));
+    assert_eq!(
+        preflight(&authority.job).unwrap_err(),
+        EARLIER_CHECKPOINT_PRESENT
+    );
+    assert!(!capture.exists(), "a preflight never retains a capture");
+}
+
 #[test]
 fn preexisting_prepared_or_unknown_evidence_is_preserved_before_any_prepare() {
     let root = crate::test_fixture::tempdir().unwrap();
@@ -1433,7 +1708,7 @@ fn scale_census(
     chats: usize,
     page: impl Fn(usize) -> (usize, usize),
 ) -> Census {
-    let mut census = preparation.authority.census.clone();
+    let mut census = preparation.authority.census.value.clone();
     let mut captured = SnapshotCapture::default();
     let mut sessions = Vec::new();
     for index in 0..chats {
@@ -1487,8 +1762,8 @@ fn fit_long_transcripts(chats: usize, page: fn(usize) -> (usize, usize)) -> usiz
     let reviewed = preparation.authority.reviewed.clone().unwrap();
     census.fit_pages(&source, &reviewed, &[]).unwrap();
     census.validate_capture(&source).unwrap();
-    preparation.authority.census = census.clone();
-    preflight_preparation_size(&preparation.authority).unwrap();
+    preparation.authority.census = census.clone().into();
+    preflight_preparation_size(&preparation.authority, None).unwrap();
     // Recovery saves these pages without shortening them any further.
     let mut record = census.record(&source);
     serde_json::from_slice::<super::super::floor::Record>(&record.encode_capture().unwrap())
@@ -2302,6 +2577,7 @@ fn recovery_outcome_requires_disjoint_complete_inventory_including_paired_termin
     let terminal = preparation.authority.census.terminals[0].clone();
     let mut record = RecoveryRecord {
         version: 2,
+        terminal_histories: Default::default(),
         origin: preparation.authority.origin.clone(),
         job: preparation.authority.job.clone(),
         request_identity: preparation.authority.request_identity.clone(),
@@ -2392,6 +2668,7 @@ fn issued_chat_aliases_bind_the_original_allocation_and_each_serving_proof() {
     later.proof.as_mut().unwrap().host_incarnation = HostIncarnation::new("later-successor");
     let mut record = RecoveryRecord {
         version: 2,
+        terminal_histories: Default::default(),
         origin: Origin::AcknowledgedPrepare,
         windows: Vec::new(),
         adopted_terminal_descriptors: Vec::new(),
@@ -2405,7 +2682,8 @@ fn issued_chat_aliases_bind_the_original_allocation_and_each_serving_proof() {
         census: Census {
             chats: vec![known],
             ..Default::default()
-        },
+        }
+        .into(),
         adopted_terminals: Vec::new(),
         adopted_chats: vec![issued.id],
         adopted_chat_descriptors: vec![issued.clone()],
@@ -2632,10 +2910,10 @@ fn issued_chat_aliases_bind_the_original_allocation_and_each_serving_proof() {
 fn reviewed_payload_budget_is_rejected_before_source_preparation() {
     let root = crate::test_fixture::tempdir().unwrap();
     let mut preparation = preparation(root.path());
-    preflight_preparation_size(&preparation.authority).unwrap();
+    preflight_preparation_size(&preparation.authority, None).unwrap();
     preparation.authority.reviewed.as_mut().unwrap().sessions[0].reason =
         "x".repeat(LIMIT as usize).into();
-    let error = preflight_preparation_size(&preparation.authority).unwrap_err();
+    let error = preflight_preparation_size(&preparation.authority, None).unwrap_err();
     assert!(error.contains("byte limit"), "{error}");
     assert!(!preparation.authority.checkpoint_path.exists());
     assert!(preparation.authority.checkpoint_hash.is_empty());
@@ -2656,7 +2934,7 @@ fn preparation_budget_includes_future_adopted_descriptor_copies_and_checkpoint_l
     // allocation and checkpoint-issued sources, so preflight must reserve
     // those copies before any source shutdown can be requested.
     encoded_size(&preparation.authority, LIMIT as usize).unwrap();
-    assert!(preflight_preparation_size(&preparation.authority).is_err());
+    assert!(preflight_preparation_size(&preparation.authority, None).is_err());
     assert!(!preparation.authority.checkpoint_path.exists());
 }
 
@@ -2692,6 +2970,7 @@ fn settled_prepared_is_read_only_history_without_active_update_authority() {
     };
     let record = RecoveryRecord {
         version: 2,
+        terminal_histories: Default::default(),
         origin: authority.origin,
         job: authority.job,
         request_identity: digest(
@@ -2728,7 +3007,7 @@ fn settled_prepared_is_read_only_history_without_active_update_authority() {
             .unwrap()
             .unwrap();
         assert_eq!(classified.source, record.source);
-        assert_eq!(classified.census, record.census);
+        assert!(classified.census.same_bytes(&record.census).unwrap());
         assert_eq!(classified.paused_terminals, record.paused_terminals);
         assert!(classified.paused_chats.is_empty());
         assert_eq!(
@@ -2748,7 +3027,7 @@ fn settled_prepared_is_read_only_history_without_active_update_authority() {
         source: record.source.clone(),
         target: target.clone(),
         target_hash: record.target_hash.clone(),
-        census_hash: digest(&serde_json::to_vec(&record.census).unwrap()),
+        census_hash: digest(&serde_json::to_vec(&baseline["census"]).unwrap()),
         windows: record.windows.clone(),
     };
     let manual_request = serde_json::to_vec(&manual).unwrap();
@@ -2941,6 +3220,7 @@ fn settled_prepared_is_read_only_history_without_active_update_authority() {
     .unwrap();
     let earlier_bytes = serde_json::to_vec(&earlier).unwrap();
     let earlier_retired = Retirement {
+        chat_history: None,
         version: 1,
         checkpoint_hash: earlier.checkpoint_hash.clone(),
         outcome_hash: digest(&earlier_bytes),
@@ -2976,6 +3256,7 @@ fn settled_prepared_is_read_only_history_without_active_update_authority() {
     // Simulate a crash after the durable plan but before rename. Ordinary
     // classification remains retryable and nothing reads archive recipes.
     let planned = Retirement {
+        chat_history: None,
         version: 1,
         checkpoint_hash: record.checkpoint_hash.clone(),
         outcome_hash: digest(&original),
@@ -3074,9 +3355,15 @@ struct SettledFiles {
 }
 
 fn settled_files() -> SettledFiles {
+    settled_files_with_daemon(BootId::new("boot"), |daemon| {
+        fs::write(daemon, b"private cagentsd").unwrap();
+    })
+}
+
+fn settled_files_with_daemon(boot_id: BootId, install_daemon: impl FnOnce(&Path)) -> SettledFiles {
     let root = crate::test_fixture::tempdir().unwrap();
     fs::set_permissions(root.path(), fs::Permissions::from_mode(0o700)).unwrap();
-    let preparation = preparation(root.path());
+    let preparation = preparation_on_boot(root.path(), boot_id);
     let checkpoint_bytes = checkpoint(&preparation, "Prepared");
     let authority = preparation.authority.clone();
     drop(preparation);
@@ -3088,9 +3375,10 @@ fn settled_files() -> SettledFiles {
         "cagents install root\n",
     )
     .unwrap();
-    for name in ["cagents", "cagents-ui", "cagentsd"] {
+    for name in ["cagents", "cagents-ui"] {
         fs::write(bin.join(name), format!("private {name}")).unwrap();
     }
+    install_daemon(&bin.join("cagentsd"));
     let target = fs::canonicalize(bin.join("cagentsd")).unwrap();
     let state = prefix.join(".update");
     fs::create_dir(&state).unwrap();
@@ -3101,6 +3389,7 @@ fn settled_files() -> SettledFiles {
     successor.host_incarnation = HostIncarnation::new("settled-successor");
     let record = RecoveryRecord {
         version: 2,
+        terminal_histories: Default::default(),
         origin: Origin::AcknowledgedPrepare,
         job: authority.job,
         request_identity: digest(
@@ -3141,6 +3430,316 @@ fn settled_files() -> SettledFiles {
     }
 }
 
+#[test]
+fn historical_prepared_missing_page_keeps_exact_manual_census() {
+    if rerun_with_private_data() {
+        return;
+    }
+    let mut files = settled_files();
+    // Recovery has no eligible holder to adopt, so the receipt needs no
+    // terminal lineage reserve.
+    let mut checkpoint: serde_json::Value =
+        serde_json::from_slice(&files.checkpoint_bytes).unwrap();
+    checkpoint["carried"] = serde_json::json!([]);
+    files.checkpoint_bytes = serde_json::to_vec(&checkpoint).unwrap();
+    save(&files.checkpoint, &files.checkpoint_bytes);
+    files.record.checkpoint_hash = digest(&files.checkpoint_bytes);
+    files.record.census.terminals.clear();
+    files.record.paused_terminals.clear();
+
+    let chat_root = crate::test_fixture::tempdir().unwrap();
+    let preparation = preparation(chat_root.path());
+    let (mut chat, _, _, _) = scale_chat(&preparation, 0, 0, 0);
+    chat.launch.session_id = None;
+    let (captured_chat, snapshot, _, _) = scale_chat(&preparation, 1, 2, 8);
+    let mut pages = SnapshotCapture::default();
+    pages.push(captured_chat.clone(), snapshot).unwrap();
+    files.record.census.snapshots = pages.finish();
+    files
+        .record
+        .census
+        .chats
+        .extend([chat.clone(), captured_chat.clone()]);
+    let captured_size = encoded_size(&*files.record.census, usize::MAX).unwrap();
+    let floor_size = encoded_size(
+        &files.record.census.record(&files.record.source),
+        usize::MAX,
+    )
+    .unwrap();
+    let page = &mut files.record.census.snapshots[0];
+    let crate::chat::ItemContent::Text { text, .. } =
+        &mut std::sync::Arc::make_mut(&mut page.snapshot.items[0]).content
+    else {
+        panic!("the captured page starts with text");
+    };
+    text.push_str(&"x".repeat(SNAPSHOT_LIMIT - captured_size.max(floor_size) - 64));
+    let captured_page = page.clone();
+
+    let original = serde_json::to_string(&files.record.census).unwrap();
+    let raw = format!(r#"{{"future_field": {{"counter": 1}}, {}"#, &original[1..]);
+    files.record.census = serde_json::from_str(&raw).unwrap();
+
+    let capture = CapturedCensus {
+        producer: Some(CaptureProducer::Acknowledged {
+            job: files.record.job.clone(),
+            request_hash: files.record.job_request_hash.clone(),
+        }),
+        source: files.record.source.clone(),
+        checkpoint_hash: Some(files.record.checkpoint_hash.clone()),
+        census: files.record.census.clone(),
+        windows: files.record.windows.clone(),
+    };
+    persist_bound_capture(&files.checkpoint, &capture).unwrap();
+    let capture_path = bound_capture_path(&files.checkpoint, &files.record.checkpoint_hash);
+    let capture_before = fs::read(&capture_path).unwrap();
+    let pending = PendingRecovery::inspect_at(&files.checkpoint)
+        .unwrap()
+        .unwrap();
+    assert!(pending.original_census_complete);
+    assert_eq!(pending.census.snapshots, [captured_page.clone()]);
+    pending.bind_manual_census().unwrap();
+    let authority = pending.authority();
+    assert!(preparation_size(&authority).unwrap() > PREPARATION_LIMIT);
+    preflight_preparation_size(&authority, Some(&files.checkpoint_bytes)).unwrap();
+    // Even a checkpointed chat with no paired terminal could recover a
+    // console from a retained holder. Its lineage still needs the reserve.
+    let mut retained_chat = captured_chat.clone();
+    retained_chat.native_continuity =
+        crate::chat::NativeContinuity::RetainedClaudeActor { protocol: 2 };
+    checkpoint["version"] = serde_json::json!(5);
+    checkpoint["chats"] = serde_json::json!([{
+        "source": &retained_chat,
+        "launch": &retained_chat.launch,
+    }]);
+    let retained = serde_json::to_vec(&checkpoint).unwrap();
+    assert_eq!(
+        validate_checkpoint(&authority, &retained).unwrap(),
+        Phase::Prepared
+    );
+    assert!(preflight_preparation_size(&authority, Some(&retained)).is_err());
+    assert_eq!(fs::read(&capture_path).unwrap(), capture_before);
+    assert_eq!(pending.census.hash().unwrap(), digest(raw.as_bytes()));
+
+    assert!(files.record.recovery_census().is_err());
+    files.record.origin = Origin::ExplicitRecovery {
+        checkpoint: files.record.checkpoint_hash.clone(),
+    };
+    files.record.reviewed = None;
+    files
+        .record
+        .paused_chats
+        .extend([chat.id, captured_chat.id]);
+    let request = serde_json::to_vec(&ManualRequest {
+        version: 1,
+        job: files.record.job.clone(),
+        checkpoint: files.record.checkpoint_hash.clone(),
+        source: files.record.source.clone(),
+        target: files.target.clone(),
+        target_hash: files.record.target_hash.clone(),
+        census_hash: digest(raw.as_bytes()),
+        windows: files.record.windows.clone(),
+    })
+    .unwrap();
+    files.record.request_identity = digest(&request);
+    files
+        .record
+        .job_request_hash
+        .clone_from(&files.record.request_identity);
+    save(
+        &files
+            .root
+            .path()
+            .join("install/.update")
+            .join(format!("{}.request", files.record.job)),
+        &request,
+    );
+    validate_settled_record(
+        &files.record,
+        &files.checkpoint_bytes,
+        &files.checkpoint,
+        &files.target,
+    )
+    .unwrap();
+    let (paused_view, fallback_pages) = files.record.recovery_census().unwrap();
+    assert_eq!(fallback_pages, [chat.id]);
+    assert_eq!(paused_view.snapshots.len(), 2);
+    assert_eq!(paused_view.snapshots[0], captured_page);
+    let page = paused_view.snapshots[1].clone();
+    assert_eq!(page.source, chat);
+    assert!(page.snapshot.items.is_empty());
+    assert!(page.snapshot.session_id.is_none());
+    assert!(
+        page.limitation
+            .as_deref()
+            .unwrap()
+            .contains("No transcript page was captured")
+    );
+    assert!(page.limitation.as_deref().unwrap().ends_with(
+        "No conversation identity was recorded; start a new conversation explicitly to continue."
+    ));
+    assert!(encoded_size(paused_view.as_ref(), SNAPSHOT_LIMIT).is_err());
+    let paused = paused_view.record(&files.record.source);
+    assert!(encoded_size(&paused, SNAPSHOT_LIMIT).is_err());
+    paused.save_with_page_fallbacks(&fallback_pages).unwrap();
+    let saved = super::super::floor::record_for_source(&files.record.source)
+        .unwrap()
+        .unwrap();
+    assert_eq!(saved.chats, files.record.census.chats);
+    assert_eq!(saved.snapshots[1], page);
+    assert_eq!(saved.snapshots[0].source, captured_chat);
+    assert_eq!(
+        saved.snapshots[0].snapshot.items,
+        captured_page.snapshot.items[1..]
+    );
+    assert!(saved.snapshots[0].snapshot.has_earlier);
+    drop(paused_view);
+    assert_eq!(files.record.census.snapshots, [captured_page]);
+    assert_eq!(files.record.census.hash().unwrap(), digest(raw.as_bytes()));
+
+    let mut foreign = page.clone();
+    foreign.source.id = TerminalId::new();
+    for pages in [vec![page.clone(), page], vec![foreign]] {
+        files.record.census.snapshots = pages;
+        assert!(files.record.recovery_census().is_err());
+    }
+}
+
+#[test]
+fn historical_recovery_keeps_the_exact_page_already_on_disk() {
+    if rerun_with_private_data() {
+        return;
+    }
+    let root = crate::test_fixture::tempdir().unwrap();
+    let preparation = preparation(root.path());
+    let proof = preparation.authority.source.clone();
+    let (missing, mut saved_page, _, _) = scale_chat(&preparation, 0, 1, 8);
+    saved_page.title = Some("saved title ".repeat(80));
+    let (other, other_page, _, _) = scale_chat(&preparation, 1, 1, 8);
+    let (current, current_page, _, _) = scale_chat(&preparation, 2, 1, 8);
+    let mut different = other.clone();
+    different.launch.session_id = Some(uuid::Uuid::new_v4().to_string());
+
+    let mut previous = super::super::floor::Record::new(
+        proof.clone(),
+        vec![missing.clone(), different.clone(), current.clone()],
+        Vec::new(),
+    );
+    previous.protocol = 123;
+    let mut pages = SnapshotCapture::default();
+    pages.push(missing.clone(), saved_page.clone()).unwrap();
+    pages
+        .push(
+            different.clone(),
+            crate::chat::Snapshot {
+                session_id: different.launch.session_id.clone(),
+                ..other_page
+            },
+        )
+        .unwrap();
+    pages
+        .push(
+            current.clone(),
+            crate::chat::Snapshot {
+                title: Some("Older page".into()),
+                ..current_page.clone()
+            },
+        )
+        .unwrap();
+    previous.snapshots = pages.finish();
+    previous.save().unwrap();
+
+    let mut captured = SnapshotCapture::default();
+    captured.push(current.clone(), current_page).unwrap();
+    let stored = Census {
+        chats: vec![missing.clone(), other.clone(), current.clone()],
+        snapshots: captured.finish(),
+        ..Default::default()
+    };
+    let (census, fallback_pages) = stored.historical_recovery_census(&proof).unwrap();
+    assert_eq!(fallback_pages, [missing.id, other.id]);
+    let paused = census.record(&proof);
+    assert!(
+        paused.retained_identity_size(&fallback_pages).unwrap()
+            > paused.retained_identity_size(&[]).unwrap(),
+        "the preflight budget includes the earlier page's title"
+    );
+    paused.save_with_page_fallbacks(&fallback_pages).unwrap();
+
+    let saved = super::super::floor::record_for_source(&proof)
+        .unwrap()
+        .unwrap();
+    let page = |source: &Session| {
+        saved
+            .snapshots
+            .iter()
+            .find(|page| page.source == *source)
+            .unwrap()
+    };
+    assert_eq!(page(&missing), &previous.snapshots[0]);
+    assert_eq!(saved.protocol, previous.protocol);
+    assert!(page(&other).snapshot.items.is_empty());
+    assert!(
+        page(&other).limitation.as_deref().unwrap().ends_with(
+            "Resume explicitly to inspect whether the recorded conversation can continue."
+        )
+    );
+    assert_eq!(page(&current), &stored.snapshots[0]);
+}
+
+#[test]
+fn historical_floor_budget_counts_identity_confirmed_by_its_captured_page() {
+    if rerun_with_private_data() {
+        return;
+    }
+    let root = crate::test_fixture::tempdir().unwrap();
+    let preparation = preparation(root.path());
+    let proof = &preparation.authority.source;
+    let (missing, _, _, _) = scale_chat(&preparation, 0, 0, 0);
+    let (mut captured, snapshot, _, _) = scale_chat(&preparation, 1, 1, 8);
+    captured.launch.session_id = None;
+    let mut pages = SnapshotCapture::default();
+    pages.push(captured.clone(), snapshot).unwrap();
+    let stored = Census {
+        chats: vec![missing, captured],
+        snapshots: pages.finish(),
+        ..Default::default()
+    };
+    let (census, fallbacks) = stored.historical_recovery_census(proof).unwrap();
+    let (older, snapshot, _, _) = scale_chat(&preparation, 2, 0, 0);
+    let mut previous = super::super::floor::Record::new(proof.clone(), vec![older.clone()], vec![]);
+    previous.protocol = 123;
+    previous
+        .snapshots
+        .push(super::super::floor::StoppedSnapshot {
+            source: older,
+            snapshot,
+            limitation: None,
+        });
+    previous.save().unwrap();
+
+    let unconfirmed = census.record(proof);
+    let room = super::super::floor::LIMIT as usize
+        - unconfirmed.retained_identity_size(&fallbacks).unwrap();
+    previous.snapshots[0]
+        .snapshot
+        .title
+        .as_mut()
+        .unwrap()
+        .push_str(&"x".repeat(room));
+    previous.save().unwrap();
+
+    assert_eq!(
+        unconfirmed.retained_identity_size(&fallbacks).unwrap(),
+        super::super::floor::LIMIT as usize
+    );
+    assert!(
+        census
+            .validate_floor_identity(proof, &fallbacks)
+            .unwrap_err()
+            .contains("identities exceed their durable limit")
+    );
+}
+
 fn complete_files(files: &SettledFiles) {
     let recovered = pending_retirement(&files.checkpoint, &files.target)
         .unwrap()
@@ -3154,6 +3753,53 @@ fn complete_files(files: &SettledFiles) {
             &[],
         )
         .unwrap();
+}
+
+#[test]
+fn settled_prepared_checks_exact_acknowledged_capture_before_retirement() {
+    let files = settled_files();
+    let record = &files.record;
+    let mut capture = CapturedCensus {
+        producer: Some(CaptureProducer::Acknowledged {
+            job: record.job.clone(),
+            request_hash: record.job_request_hash.clone(),
+        }),
+        source: record.source.clone(),
+        checkpoint_hash: Some(record.checkpoint_hash.clone()),
+        census: record.census.clone(),
+        windows: record.windows.clone(),
+    };
+    persist_bound_capture(&files.checkpoint, &capture).unwrap();
+    let classify = || classify_retained_prepared(&files.checkpoint, &files.target);
+    let settled = classify().unwrap().unwrap();
+    let bound = bound_capture_path(&files.checkpoint, &record.checkpoint_hash);
+    let original = fs::read(&bound).unwrap();
+
+    capture.census = census_with_extension(&record.census, 1);
+    assert_eq!(capture.census, record.census, "the decoded roster agrees");
+    let changed = serde_json::to_vec(&capture).unwrap();
+    save(&bound, &changed);
+    assert!(classify().err().unwrap().contains("acknowledged inventory"));
+    let retire = || {
+        settled.archive_completed(
+            record.successor.as_ref().unwrap(),
+            &[],
+            &[],
+            &record.paused_terminals,
+            &[],
+        )
+    };
+    assert!(retire().unwrap_err().contains("acknowledged inventory"));
+    assert_eq!(fs::read(&files.checkpoint).unwrap(), files.checkpoint_bytes);
+    assert_eq!(fs::read(&files.outcome).unwrap(), files.outcome_bytes);
+    assert_eq!(fs::read(&bound).unwrap(), changed);
+    assert!(!files.checkpoint.with_file_name(ACTIVE_RECOVERY).exists());
+    assert!(!archive_path(&files.checkpoint, &record.checkpoint_hash).exists());
+
+    save(&bound, &original);
+    retire().unwrap();
+    fs::remove_file(bound).unwrap();
+    assert!(verified::completed_archive(&files.checkpoint, &files.target, &settled).unwrap());
 }
 
 #[test]
@@ -3266,7 +3912,7 @@ fn daemon_upgrade_retention_expires_only_unreferenced_captures() {
         producer: None,
         source: source.clone(),
         checkpoint_hash: None,
-        census: Census::default(),
+        census: Census::default().into(),
         windows: Vec::new(),
     };
     let proposed = capture_path(&files.checkpoint, source).unwrap();
@@ -3694,6 +4340,386 @@ fn archive_mismatch_retains_typed_custody_when_new_canonical_already_exists() {
             .unwrap_err()
             .contains(custody.to_str().unwrap())
     );
+}
+
+#[test]
+fn checkpoint_retirement_replays_the_exact_custody_after_interruption() {
+    for case in ["changed bytes", "next prepare", "same update"] {
+        let files = settled_files();
+        let recovered = pending_retirement(&files.checkpoint, &files.target)
+            .unwrap()
+            .unwrap();
+        let custody = interrupt_checkpoint_archive(&files);
+
+        if case == "changed bytes" {
+            save(&custody, b"different custody bytes");
+            assert!(require_absent_checkpoint(&files.checkpoint).is_err());
+            assert_eq!(fs::read(&custody).unwrap(), b"different custody bytes");
+            assert!(archived_proof(&files.checkpoint, &files.target).is_err());
+        } else {
+            if case == "next prepare" {
+                require_absent_checkpoint(&files.checkpoint).unwrap();
+            } else {
+                assert!(
+                    verified::completed_archive(&files.checkpoint, &files.target, &recovered)
+                        .is_err()
+                );
+                let mut other = files.record.source.clone();
+                other.host_incarnation = HostIncarnation::new("unrelated-source");
+                assert!(
+                    !retirement_archive_available_for_source(&files.checkpoint, &other).unwrap()
+                );
+                assert!(custody.exists());
+                assert!(
+                    retirement_archive_available_for_source(
+                        &files.checkpoint,
+                        &files.record.source
+                    )
+                    .unwrap()
+                );
+                assert!(
+                    verified::completed_archive(&files.checkpoint, &files.target, &recovered)
+                        .unwrap()
+                );
+            }
+            assert!(!custody.exists());
+            let proof = archived_proof(&files.checkpoint, &files.target)
+                .unwrap()
+                .unwrap();
+            assert_eq!(
+                fs::read(proof.archive_path).unwrap(),
+                files.checkpoint_bytes
+            );
+            require_absent_checkpoint(&files.checkpoint).unwrap();
+        }
+        assert_eq!(fs::read(&files.outcome).unwrap(), files.outcome_bytes);
+    }
+}
+
+#[test]
+fn next_prepare_is_not_blocked_by_a_released_guard_inherited_descriptor() {
+    let files = settled_files();
+    let custody = interrupt_checkpoint_archive(&files);
+    let RetirementAcquisition::Acquired(held) =
+        RetirementGuard::acquire(&files.checkpoint).unwrap()
+    else {
+        panic!("private retirement fixture unexpectedly busy");
+    };
+    let error = require_absent_checkpoint(&files.checkpoint).unwrap_err();
+    assert!(error.contains("still retiring"), "{error}");
+    assert!(error.contains(custody.to_str().unwrap()), "{error}");
+    assert_eq!(fs::read(&custody).unwrap(), files.checkpoint_bytes);
+
+    // A child spawned while the guard was held shares its open file
+    // description until that child reaches exec.
+    let inherited = held.lock.try_clone().unwrap();
+    drop(held);
+    require_absent_checkpoint(&files.checkpoint).unwrap();
+    drop(inherited);
+    assert!(!custody.exists());
+    let proof = archived_proof(&files.checkpoint, &files.target)
+        .unwrap()
+        .unwrap();
+    assert_eq!(
+        fs::read(proof.archive_path).unwrap(),
+        files.checkpoint_bytes
+    );
+}
+
+fn interrupt_checkpoint_archive(files: &SettledFiles) -> PathBuf {
+    ARCHIVE_TEST_HOOK.with(|hook| {
+        *hook.borrow_mut() = Some(Box::new(|stage| {
+            if stage == "after-claim" {
+                panic!("interrupted after the durable custody rename");
+            }
+        }));
+    });
+    let interrupted = std::panic::catch_unwind(|| complete_files(files));
+    ARCHIVE_TEST_HOOK.with(|hook| hook.borrow_mut().take());
+    assert!(interrupted.is_err());
+    let custody = checkpoint_custody(&files.checkpoint)
+        .unwrap()
+        .next()
+        .unwrap()
+        .unwrap();
+    assert!(!files.checkpoint.exists());
+    assert!(archived_proof(&files.checkpoint, &files.target).is_err());
+    assert_eq!(fs::read(&custody).unwrap(), files.checkpoint_bytes);
+    custody
+}
+
+#[test]
+fn retirement_retry_finds_the_archive_completed_after_its_first_observation() {
+    let files = settled_files();
+    let recovered = pending_retirement(&files.checkpoint, &files.target)
+        .unwrap()
+        .unwrap();
+    let custody = interrupt_checkpoint_archive(&files);
+    assert!(verified::completed_archive(&files.checkpoint, &files.target, &recovered).is_err());
+
+    let archive = archive_path(&files.checkpoint, &files.record.checkpoint_hash);
+    place_checkpoint_claim(&custody, &archive, &files.checkpoint_bytes).unwrap();
+    sync_directory(files.checkpoint.parent().unwrap()).unwrap();
+
+    assert!(
+        retirement_archive_available_for_source(&files.checkpoint, &files.record.source).unwrap()
+    );
+    assert!(verified::completed_archive(&files.checkpoint, &files.target, &recovered).unwrap());
+
+    let mut other = files.record.source.clone();
+    other.host_incarnation = HostIncarnation::new("unrelated-source");
+    assert!(!retirement_archive_available_for_source(&files.checkpoint, &other).unwrap());
+    fs::remove_file(&archive).unwrap();
+    assert!(
+        !retirement_archive_available_for_source(&files.checkpoint, &files.record.source).unwrap()
+    );
+}
+
+#[cfg(target_os = "linux")]
+#[test]
+fn retiring_verifier_recovers_interrupted_checkpoint_custody() {
+    use crate::terminal_ipc::{
+        ClientEnvelope, ClientRequest, PROTOCOL_VERSION, SHUTDOWN_VERSION, ServerEnvelope,
+        ServerMessage, ServerResponse, ShutdownCapability, ShutdownOperation, ShutdownPreflight,
+        StartupState,
+    };
+    use crate::update::recovery::{
+        Census as UpdateCensus, Outcome, Receipt, verify_file, verify_file_retiring,
+    };
+    use std::time::{Duration, Instant};
+
+    const PRIVATE: &str = "CAGENTS_TEST_RETIRING_VERIFIER_ROOT";
+    let Some(root) = std::env::var_os(PRIVATE) else {
+        let root = crate::test_fixture::tempdir_with_prefix("retire-").unwrap();
+        let runtime = root.path().join("run");
+        let home = root.path().join("home");
+        crate::secure_file::prepare_private_directory(&runtime).unwrap();
+        crate::secure_file::prepare_private_directory(&home).unwrap();
+        let output = Command::new(std::env::current_exe().unwrap())
+            .args([
+                "--exact",
+                std::thread::current().name().unwrap(),
+                "--nocapture",
+                "--test-threads=1",
+            ])
+            .env_clear()
+            .env(PRIVATE, root.path())
+            .env("XDG_RUNTIME_DIR", runtime)
+            .env("XDG_DATA_HOME", root.path().join("data"))
+            .env("TMPDIR", root.path())
+            .env("HOME", home)
+            .output()
+            .unwrap();
+        let stdout = String::from_utf8_lossy(&output.stdout);
+        assert!(
+            output.status.success() && stdout.contains("1 passed; 0 failed"),
+            "retirement verifier fixture failed ({}):\n{stdout}\n{}",
+            output.status,
+            String::from_utf8_lossy(&output.stderr)
+        );
+        return;
+    };
+    let root = PathBuf::from(root);
+    let mut files = settled_files_with_daemon(crate::daemon::read_boot_id().unwrap(), |daemon| {
+        fs::copy("/usr/bin/python3", daemon).unwrap();
+    });
+    let store = super::super::handoff::Store::discover().unwrap();
+    files.checkpoint = store.path;
+    files.outcome = files
+        .checkpoint
+        .with_file_name(recovery_name(&files.record.checkpoint_hash));
+    save(&files.checkpoint, &files.checkpoint_bytes);
+    save(&files.outcome, &files.outcome_bytes);
+    super::super::floor::Record::new(
+        files.record.source.clone(),
+        vec![],
+        files.record.paused_terminals.clone(),
+    )
+    .save()
+    .unwrap();
+    let custody = interrupt_checkpoint_archive(&files);
+    let census: UpdateCensus = serde_json::from_value(serde_json::json!({
+        "version": 1,
+        "transaction": files.record.job,
+        "source": files.record.source,
+        "terminals": files.record.census.terminals,
+        "chats": [],
+        "checkpoint_before": files.record.checkpoint_hash,
+    }))
+    .unwrap();
+    let census_path = root.join("census.json");
+    census.save(&census_path).unwrap();
+    let receipt_path = root.join("receipt.json");
+
+    let serving = files.record.successor.as_ref().unwrap();
+    let exchanges = [
+        (
+            ClientRequest::Connect {
+                expected_host: None,
+                resume: vec![],
+            },
+            ServerResponse::Connected {
+                proof: serving.clone(),
+                resumed: vec![],
+            },
+        ),
+        (
+            ClientRequest::ShutdownV1 {
+                version: SHUTDOWN_VERSION,
+                operation: ShutdownOperation::Preflight,
+            },
+            ServerResponse::ShutdownPreflight(ShutdownPreflight {
+                capability: ShutdownCapability {
+                    proof: serving.clone(),
+                    token: "private-verifier-fixture".into(),
+                    inventory_generation: 1,
+                    live_terminals: 0,
+                    background_subagents: 0,
+                    background_identity: String::new(),
+                    expires_at_unix_ms: i64::MAX,
+                },
+            }),
+        ),
+        (
+            ClientRequest::StartupState,
+            ServerResponse::StartupState(StartupState::Ready),
+        ),
+        (
+            ClientRequest::ListPage { after: None },
+            ServerResponse::ListedPage {
+                terminals: vec![],
+                complete: true,
+            },
+        ),
+        (
+            ClientRequest::ChatList,
+            ServerResponse::ChatListed { sessions: vec![] },
+        ),
+    ];
+    let frames: Vec<_> = (1..=8)
+        .flat_map(|request_id| {
+            exchanges.iter().map(move |(request, response)| {
+                let request = ClientEnvelope {
+                    version: PROTOCOL_VERSION,
+                    request_id,
+                    proof: (!matches!(request, ClientRequest::Connect { .. }))
+                        .then(|| serving.clone()),
+                    request: request.clone(),
+                };
+                let response = ServerEnvelope {
+                    version: PROTOCOL_VERSION,
+                    request_id: Some(request_id),
+                    proof: serving.clone(),
+                    message: ServerMessage::Response {
+                        response: response.clone(),
+                    },
+                };
+                (
+                    postcard::to_stdvec(&request).unwrap(),
+                    postcard::to_stdvec(&response).unwrap(),
+                )
+            })
+        })
+        .collect();
+    let paths = crate::daemon::RuntimePaths::discover().unwrap();
+    crate::secure_file::prepare_private_directory(&paths.directory).unwrap();
+    let config = root.join("server.json");
+    let ready = root.join("server.ready");
+    save(
+        &config,
+        &serde_json::to_vec(&serde_json::json!({
+            "lock": paths.lock, "socket": paths.socket, "proof": serving, "frames": frames, "ready": ready,
+        }))
+        .unwrap(),
+    );
+
+    // Serve from the authenticated daemon path with a small executable to
+    // keep hashing within the verifier's request budget. The fixture accepts
+    // only inventory requests and the read-only shutdown preflight.
+    struct PrivateDaemon(std::process::Child);
+    impl Drop for PrivateDaemon {
+        fn drop(&mut self) {
+            let _ = self.0.kill();
+            let _ = self.0.wait();
+        }
+    }
+    let mut daemon = PrivateDaemon(
+        Command::new(&files.target)
+            .args([
+                "-I",
+                "-c",
+                r#"
+import fcntl, json, os, socket, struct, sys, time
+with open(sys.argv[1]) as file:
+    fixture = json.load(file)
+frames = {bytes(request): bytes(response) for request, response in fixture['frames']}
+with open(fixture['lock'], 'x') as lock, socket.socket(socket.AF_UNIX) as listener:
+    os.fchmod(lock.fileno(), 0o600)
+    fcntl.flock(lock, fcntl.LOCK_EX)
+    json.dump(dict(pid=os.getpid(), proof=fixture['proof']), lock)
+    lock.flush()
+    listener.bind(fixture['socket'])
+    listener.listen()
+    open(fixture['ready'], 'x').close()
+    deadline = time.monotonic() + 30
+    while (remaining := deadline - time.monotonic()) > 0:
+        listener.settimeout(remaining)
+        connection, _ = listener.accept()
+        with connection, connection.makefile('rwb') as stream:
+            connection.settimeout(min(5, remaining))
+            while header := stream.read(4):
+                size, = struct.unpack('>I', header)
+                assert size <= 4096
+                response = frames[stream.read(size)]
+                stream.write(struct.pack('>I', len(response)) + response)
+                stream.flush()
+"#,
+            ])
+            .arg(&config)
+            .spawn()
+            .unwrap_or_else(|error| {
+                panic!(
+                    "cannot execute fixture daemon {}: {error}. Set TMPDIR to a filesystem that permits execution",
+                    files.target.display()
+                )
+            }),
+    );
+    let deadline = Instant::now() + Duration::from_secs(5);
+    while !ready.exists() {
+        assert!(daemon.0.try_wait().unwrap().is_none());
+        assert!(Instant::now() < deadline, "private daemon did not bind");
+        std::thread::sleep(Duration::from_millis(5));
+    }
+    assert!(verify_file(&census_path, &receipt_path, false, false, false, false).is_err());
+    let refused: Receipt = serde_json::from_slice(&fs::read(&receipt_path).unwrap()).unwrap();
+    refused.matches(&census).unwrap();
+    assert!(
+        matches!(&refused.outcome, Outcome::Unverified {
+            serving: Some(proof), readiness: Some(StartupState::Ready), detail, ..
+        } if proof == serving && detail.contains("no actual checkpoint archive")),
+        "{:?}",
+        refused.outcome
+    );
+    assert!(custody.exists());
+
+    let receipt = verify_file_retiring(&census_path, &receipt_path, false, false, false).unwrap();
+    receipt.matches(&census).unwrap();
+    assert!(
+        matches!(&receipt.outcome, Outcome::Usable { serving: proof, paused_terminals, .. }
+        if proof == serving && paused_terminals == &files.record.paused_terminals)
+    );
+    let saved: Receipt = serde_json::from_slice(&fs::read(&receipt_path).unwrap()).unwrap();
+    assert_eq!(saved, receipt);
+    assert!(!custody.exists());
+    assert_eq!(fs::read(&files.outcome).unwrap(), files.outcome_bytes);
+    let archive = archived_proof(&files.checkpoint, &files.target)
+        .unwrap()
+        .unwrap();
+    assert_eq!(
+        fs::read(archive.archive_path).unwrap(),
+        files.checkpoint_bytes
+    );
+    assert!(!files.checkpoint.exists());
 }
 
 #[test]

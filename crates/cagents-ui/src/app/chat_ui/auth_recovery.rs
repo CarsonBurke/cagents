@@ -59,7 +59,7 @@ impl Runtime {
             && self.commands.is_idle()
             && self.queued.is_none()
             && !self.snapshot.busy
-            && self.attachment_chooser_pending.is_none()
+            && !self.choosing_attachments()
     }
 }
 impl Cagents {
@@ -74,9 +74,19 @@ impl Cagents {
         // system account, which `chat_account` then requires to resolve
         // that default too. A provider with no home variable of its own
         // always resolves that default.
-        let bound = variable
-            .filter(|variable| !recipe.unset_environment.contains(*variable))
-            .and_then(|variable| recipe.environment.get(variable));
+        let bound = match launch.provider {
+            // Antigravity names its home on the command line.
+            Provider::Antigravity => {
+                match crate::agent::antigravity::selected_home(&recipe.arguments) {
+                    Ok(home) => home.map(|home| home.as_os_str().to_string_lossy()),
+                    Err(_) => return None,
+                }
+            }
+            _ => variable
+                .filter(|variable| !recipe.unset_environment.contains(*variable))
+                .and_then(|variable| recipe.environment.get(variable))
+                .map(|home| std::borrow::Cow::Borrowed(home.as_str())),
+        };
         match bound {
             Some(home) if home.is_empty() => return None,
             Some(_) => {}
@@ -93,6 +103,9 @@ impl Cagents {
         }
         let id = match variable {
             Some(_) => self.chat_account(launch.provider, recipe)?,
+            None if launch.provider == Provider::Antigravity => {
+                self.chat_account(launch.provider, recipe)?
+            }
             // Nothing tells its logins apart, so under this window's HOME it
             // runs on its system sign-in.
             None => Account::system(launch.provider).id(),

@@ -60,7 +60,7 @@ use std::ops::DerefMut;
 use std::sync::Arc;
 
 pub use text::editor::{
-    Action, Cursor, Edit, Line, LineEnding, Motion, Position, Selection,
+    Action, Cursor, Edit, EditChange, Line, LineEnding, Motion, Position, Selection,
 };
 
 /// cagents: where a [`TextEditor`] with this `padding` and `overscan` draws
@@ -518,6 +518,11 @@ where
         internal.editor.perform(action);
     }
 
+    /// Performs an edit and returns the native text operations, if supported.
+    pub fn perform_edit(&mut self, edit: Edit) -> Option<Vec<EditChange>> {
+        self.0.get_mut().editor.perform_edit(edit)
+    }
+
     /// Moves the current cursor to reflect the given one.
     pub fn move_to(&mut self, cursor: Cursor) {
         let internal = self.0.get_mut();
@@ -543,13 +548,15 @@ where
 
     /// Returns the text of the line at the given index, if it exists.
     pub fn line(&self, index: usize) -> Option<Line<'_>> {
-        let internal = self.0.borrow();
-        let line = internal.editor.line(index)?;
-
-        Some(Line {
+        self.with_line(index, |line| Line {
             text: Cow::Owned(line.text.into_owned()),
             ending: line.ending,
         })
+    }
+
+    /// Inspects one line without allocating a copy of its text.
+    pub fn with_line<T>(&self, index: usize, read: impl FnOnce(Line<'_>) -> T) -> Option<T> {
+        self.0.borrow().editor.line(index).map(read)
     }
 
     /// Returns an iterator of the text of the lines in the [`Content`].
@@ -562,8 +569,10 @@ where
 
     /// Returns the text of the [`Content`].
     pub fn text(&self) -> String {
+        let internal = self.0.borrow();
+        let editor = &internal.editor;
+        let mut lines = (0..).map_while(|index| editor.line(index)).peekable();
         let mut contents = String::new();
-        let mut lines = self.lines().peekable();
 
         while let Some(line) = lines.next() {
             contents.push_str(&line.text);

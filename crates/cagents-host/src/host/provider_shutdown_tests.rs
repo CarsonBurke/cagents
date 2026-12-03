@@ -202,6 +202,10 @@ impl Drop for ProcessPin {
 }
 
 fn quiet_chat(root: &Path) -> Handle {
+    quiet_chat_transport(root, TransportSpec::JsonLines)
+}
+
+fn quiet_chat_transport(root: &Path, transport: TransportSpec) -> Handle {
     struct Quiet;
     impl Adapter for Quiet {
         fn initialize(&mut self) -> Result<Step, String> {
@@ -214,13 +218,17 @@ fn quiet_chat(root: &Path) -> Handle {
             Ok(Step::default())
         }
     }
+    fixture_chat(root, transport, Quiet)
+}
+
+fn fixture_chat(root: &Path, transport: TransportSpec, adapter: impl Adapter + 'static) -> Handle {
     let spec = ProcessSpec {
         stdout_noise: None,
         followed: false,
         execution: None,
         messages: None,
         unset_environment: Default::default(),
-        transport: TransportSpec::JsonLines,
+        transport,
         program: "/bin/cat".into(),
         arguments: Vec::new(),
         working_directory: root.to_owned(),
@@ -228,7 +236,7 @@ fn quiet_chat(root: &Path) -> Handle {
     };
     let mut initial = Step::default();
     let store = chat::runtime::preflight(&spec, &mut initial).unwrap();
-    Handle::start(spec, Box::new(Quiet), initial, store, None, |_| {}).unwrap()
+    Handle::start(spec, Box::new(adapter), initial, store, None, |_| {}).unwrap()
 }
 
 fn record(session: chat::Session, handle: Handle) -> super::chat::Record {
@@ -244,6 +252,14 @@ fn record(session: chat::Session, handle: Handle) -> super::chat::Record {
         completion_observed: false,
         returning_terminal: false,
     }
+}
+
+fn publish_restart_fixture(host: &SharedHost, session: &chat::Session) {
+    let handle = quiet_chat(&session.launch.recipe.working_directory);
+    host.lock()
+        .unwrap()
+        .chats
+        .insert(session.id, record(session.clone(), handle));
 }
 
 fn terminal(root: &Path) -> TerminalSession {
@@ -315,6 +331,7 @@ fn listener_failure_precedes_real_holder_adoption_and_preserves_the_checkpoint()
                 options: Default::default(),
                 execution_environment: None,
                 execution_recipe: None,
+                archived_history: None,
             }),
             ..Default::default()
         },
@@ -1161,16 +1178,20 @@ fn ordinary_shutdown_keeps_managed_agents_with_their_panes_and_channels() {
         ..successor.clone()
     };
     let registry = agent_execution::registry(&host).unwrap();
-    registry
-        .lock()
-        .unwrap()
-        .succeed(successor.id, session.id, None, |_| false)
-        .unwrap();
+    drop(
+        registry
+            .lock()
+            .unwrap()
+            .succeed(successor.id, session.id, None, |_| false)
+            .unwrap(),
+    );
+    publish_restart_fixture(&host, &unrelated);
     assert!(
-        !agent_execution::adopt_resumed(&host, &unrelated).unwrap(),
+        !agent_execution::follow_restart(&host, &unrelated),
         "a session outside the lineage adopts nothing"
     );
-    assert!(agent_execution::adopt_resumed(&host, &successor).unwrap());
+    publish_restart_fixture(&host, &successor);
+    assert!(agent_execution::follow_restart(&host, &successor));
     let registry = registry.lock().unwrap();
     let agent = registry.agent(accepted.agent.id).unwrap();
     assert!(!agent.closed);
@@ -1191,7 +1212,8 @@ fn ordinary_shutdown_keeps_managed_agents_with_their_panes_and_channels() {
 
     // A successor given no work is only a reopening its card may give up:
     // ending it leaves the agent stopped, for the next resume to take over.
-    host.lock().unwrap().idle_adoptions.insert(successor.id);
+    let actor = host.lock().unwrap().remove_chat(successor.id).unwrap();
+    actor.handle.close().unwrap();
     agent_execution::retired(&host, &successor).unwrap();
     let agent = registry.lock().unwrap().agent(accepted.agent.id).unwrap();
     assert!(!agent.closed, "giving up a reopening keeps the agent");
@@ -1199,16 +1221,21 @@ fn ordinary_shutdown_keeps_managed_agents_with_their_panes_and_channels() {
         id: TerminalId::new(),
         ..successor.clone()
     };
-    registry
-        .lock()
-        .unwrap()
-        .succeed(again.id, successor.id, None, |_| false)
-        .unwrap();
-    assert!(agent_execution::adopt_resumed(&host, &again).unwrap());
+    drop(
+        registry
+            .lock()
+            .unwrap()
+            .succeed(again.id, successor.id, None, |_| false)
+            .unwrap(),
+    );
+    publish_restart_fixture(&host, &again);
+    assert!(agent_execution::follow_restart(&host, &again));
 
     // Once given work, ending it ends the agent's process and the agent.
-    host.lock().unwrap().idle_adoptions.insert(again.id);
-    agent_execution::given_work(&host, again.id);
+    let handle = host.lock().unwrap().chats[&again.id].handle.clone();
+    agent_execution::begin_work(&host, again.id, &handle).finish(true);
+    let actor = host.lock().unwrap().remove_chat(again.id).unwrap();
+    actor.handle.close().unwrap();
     agent_execution::retired(&host, &again).unwrap();
     assert!(
         registry
@@ -1395,7 +1422,8 @@ fn a_chat_reopened_in_place_after_a_reboot_keeps_its_agent_and_pane() {
         proof: Some(current),
         ..session.clone()
     };
-    assert!(agent_execution::adopt_resumed(&host, &reopened).unwrap());
+    publish_restart_fixture(&host, &reopened);
+    assert!(agent_execution::follow_restart(&host, &reopened));
 
     let registry = agent_execution::registry(&host).unwrap();
     let registry = registry.lock().unwrap();
@@ -1417,7 +1445,7 @@ fn a_chat_reopened_in_place_after_a_reboot_keeps_its_agent_and_pane() {
     assert!(pane_opens(&registry, agent.id));
     drop(registry);
     assert!(
-        !agent_execution::adopt_resumed(&host, &reopened).unwrap(),
+        !agent_execution::follow_restart(&host, &reopened),
         "adopting the running process again changes nothing"
     );
 }
@@ -1537,7 +1565,8 @@ fn a_chat_reopened_in_place_after_a_recorded_stop_keeps_its_agent() {
     let mut state = HostState::new(restarted);
     state.install_model(registry);
     let host = Arc::new(state::HostLock::new(state));
-    assert!(agent_execution::adopt_resumed(&host, &reopened).unwrap());
+    publish_restart_fixture(&host, &reopened);
+    assert!(agent_execution::follow_restart(&host, &reopened));
     let registry = agent_execution::registry(&host).unwrap();
     assert_eq!(
         registry.lock().unwrap().agent(agent.id).unwrap().session,
@@ -1571,7 +1600,8 @@ fn a_chat_reopened_in_place_after_its_daemon_was_lost_keeps_its_agent() {
         proof: Some(restarted),
         ..session.clone()
     };
-    assert!(agent_execution::adopt_resumed(&host, &reopened).unwrap());
+    publish_restart_fixture(&host, &reopened);
+    assert!(agent_execution::follow_restart(&host, &reopened));
 
     let registry = agent_execution::registry(&host).unwrap();
     let registry = registry.lock().unwrap();
@@ -1619,7 +1649,8 @@ fn a_retained_provider_from_an_earlier_daemon_keeps_its_agent() {
         native_continuity: chat::NativeContinuity::ReconnectOnly,
         ..session.clone()
     };
-    assert!(agent_execution::adopt_resumed(&host, &reopened).is_err());
+    publish_restart_fixture(&host, &reopened);
+    assert!(!agent_execution::follow_restart(&host, &reopened));
 
     let registry = agent_execution::registry(&host).unwrap();
     let registry = registry.lock().unwrap();
@@ -1707,11 +1738,271 @@ fn a_send_to_a_restarted_chat_lets_its_agent_follow() {
     );
     send_from_window(&host, reopened.id).unwrap();
     let registry = agent_execution::registry(&host).unwrap();
+    assert!(
+        host.lock()
+            .unwrap()
+            .idle_adoptions
+            .contains_key(&reopened.id)
+    );
     assert_eq!(
         registry.lock().unwrap().agent(agent.id).unwrap().session,
         Some(HostedSession::Chat(reopened))
     );
     handle.close().unwrap();
+}
+
+#[test]
+fn a_restart_closed_before_adoption_keeps_the_previous_binding() {
+    use crate::{
+        agent_execution::HostedSession,
+        terminal_ipc::{ClientRequest, ServerResponse},
+    };
+    let directory = tempfile::tempdir().unwrap();
+    let (host, agent, previous, reopened, handle) = restarted_beside_its_agent(
+        directory.path(),
+        crate::agent::Provider::Antigravity,
+        chat::NativeContinuity::ReconnectOnly,
+        true,
+    );
+    let capture = || {
+        agent_execution::RestartAttachment::capture(
+            &host.lock().unwrap(),
+            &reopened,
+            Some(17),
+            None,
+        )
+        .unwrap()
+    };
+    let reserved = capture();
+    // Paired terminal close first reserves the native actor while it is live.
+    host.lock()
+        .unwrap()
+        .chat_spawning
+        .insert(reopened.id, reopened.clone());
+    assert!(handle.owns_work());
+    assert!(!reserved.follow(&host));
+    assert!(host.lock().unwrap().clear_chat_reservation(&reopened));
+
+    let restart = capture();
+    // Close wins the dispatch gate after the send has captured its candidate.
+    let result = super::chat::process(
+        &host,
+        17,
+        ClientRequest::ChatClose {
+            chat_id: reopened.id,
+        },
+    )
+    .unwrap();
+    assert!(matches!(result, ServerResponse::ChatClosed { .. }));
+    assert!(handle.is_completed());
+    assert!(!restart.follow(&host));
+    let refused = send_from_window(&host, reopened.id).unwrap_err();
+    assert_eq!(refused.message, chat::failure::delivery::DETACHED_REQUEST);
+
+    let registry = agent_execution::registry(&host).unwrap();
+    let registry = registry.lock().unwrap();
+    assert_eq!(
+        registry.agent(agent.id).unwrap().session,
+        Some(HostedSession::Chat(previous))
+    );
+    assert!(!registry.agent_process_ended(agent.id).unwrap());
+    assert!(
+        !host
+            .lock()
+            .unwrap()
+            .idle_adoptions
+            .contains_key(&reopened.id)
+    );
+}
+
+#[test]
+fn a_read_only_history_reader_does_not_take_over_the_agent() {
+    use crate::agent_execution::HostedSession;
+    let directory = tempfile::tempdir().unwrap();
+    let (registry, agent, source, _) = reopenable_agent(
+        directory.path(),
+        crate::agent::Provider::Claude,
+        chat::NativeContinuity::ReconnectOnly,
+    );
+    let restarted = HostSessionProof {
+        host_session_id: HostSessionId::new("first-daemon-again"),
+        host_incarnation: HostIncarnation::new("first-incarnation-again"),
+        ..boot_proof("first")
+    };
+    let reader = chat::Session {
+        proof: Some(restarted.clone()),
+        ..source.clone()
+    };
+    let handle = quiet_chat_transport(directory.path(), TransportSpec::History);
+    assert!(handle.is_read_only_history());
+    assert!(!handle.is_completed());
+    let mut state = HostState::new(restarted);
+    state.install_model(registry);
+    let mut read_only = record(reader.clone(), handle.clone());
+    read_only.subscribers.insert(17, false);
+    state.chats.insert(reader.id, read_only);
+    let host = Arc::new(state::HostLock::new(state));
+
+    // The start callback and a subsequent window request must both leave
+    // the binding intact. The history reader is still available for reads.
+    assert!(!agent_execution::follow_restart(&host, &reader));
+    assert!(send_from_window(&host, reader.id).is_err());
+    let registry = agent_execution::registry(&host).unwrap();
+    let registry = registry.lock().unwrap();
+    assert_eq!(
+        registry.agent(agent.id).unwrap().session,
+        Some(HostedSession::Chat(source))
+    );
+    assert!(!registry.agent_process_ended(agent.id).unwrap());
+    drop(registry);
+    handle.close().unwrap();
+}
+
+#[test]
+fn a_stopped_chat_with_resident_history_can_adopt_a_running_successor() {
+    use crate::agent_execution::HostedSession;
+
+    let directory = tempfile::tempdir().unwrap();
+    let (mut registry, agent, source, _) = reopenable_codex_agent(directory.path());
+    let proof = source.proof.clone().unwrap();
+    let successor = chat::Session {
+        id: TerminalId::new(),
+        ..source.clone()
+    };
+    drop(
+        registry
+            .succeed(successor.id, source.id, None, |_| false)
+            .unwrap(),
+    );
+    let mut state = HostState::new(proof);
+    state.install_model(registry);
+    let reader = quiet_chat_transport(directory.path(), TransportSpec::History);
+    let mut read_only = record(source.clone(), reader.clone());
+    read_only.subscribers.insert(17, false);
+    state.chats.insert(source.id, read_only);
+    let host = Arc::new(state::HostLock::new(state));
+    publish_restart_fixture(&host, &successor);
+
+    // A reader alone does not supply proof that the earlier provider ended.
+    assert!(!agent_execution::follow_restart(&host, &successor));
+    agent_execution::stopped(&host, &source).unwrap();
+    assert!(agent_execution::follow_restart(&host, &successor));
+    let registry = agent_execution::registry(&host).unwrap();
+    assert_eq!(
+        registry.lock().unwrap().agent(agent.id).unwrap().session,
+        Some(HostedSession::Chat(successor.clone()))
+    );
+    assert!(!reader.is_completed());
+    let running = host.lock().unwrap().remove_chat(successor.id).unwrap();
+    running.handle.close().unwrap();
+    reader.close().unwrap();
+}
+
+#[test]
+fn work_delivered_before_restart_adoption_retires_the_agent_on_close() {
+    for keyed in [false, true] {
+        assert_close_after_work_before_adoption(true, keyed);
+    }
+}
+
+#[test]
+fn work_refused_before_restart_adoption_leaves_the_agent_stopped_on_close() {
+    for keyed in [false, true] {
+        assert_close_after_work_before_adoption(false, keyed);
+    }
+}
+
+fn assert_close_after_work_before_adoption(accepted: bool, keyed: bool) {
+    use crate::{
+        agent_execution::HostedSession,
+        terminal_ipc::{ClientRequest, ServerResponse},
+    };
+
+    struct PromptFixture(bool);
+    impl Adapter for PromptFixture {
+        fn initialize(&mut self) -> Result<Step, String> {
+            Ok(Step::default())
+        }
+        fn command(&mut self, command: chat::Command) -> Result<Step, String> {
+            assert!(matches!(command, chat::Command::Prompt { .. }));
+            self.0.then(Step::default).ok_or("Prompt refused".into())
+        }
+        fn receive(&mut self, _: serde_json::Value) -> Result<Step, String> {
+            Ok(Step::default())
+        }
+    }
+
+    let directory = tempfile::tempdir().unwrap();
+    let (mut registry, agent, previous, _) = reopenable_codex_agent(directory.path());
+    let proof = previous.proof.clone().unwrap();
+    let successor = chat::Session {
+        id: TerminalId::new(),
+        ..previous.clone()
+    };
+    registry
+        .stop_agent_process(&HostedSession::Chat(previous.clone()), 4)
+        .unwrap();
+    drop(
+        registry
+            .succeed(successor.id, previous.id, None, |_| false)
+            .unwrap(),
+    );
+
+    let handle = fixture_chat(
+        directory.path(),
+        TransportSpec::JsonLines,
+        PromptFixture(accepted),
+    );
+    let mut running = record(successor.clone(), handle);
+    let client = 17;
+    running.subscribers.insert(client, false);
+    let mut state = HostState::new(proof);
+    state.install_model(registry);
+    state.chat_deliveries = Some(Arc::new(chat::runtime::Deliveries::in_memory().unwrap()));
+    state.chats.insert(successor.id, running);
+    let host = Arc::new(state::HostLock::new(state));
+    let request = |request| super::chat::process(&host, client, request);
+
+    let command = chat::Command::Prompt {
+        text: "Carry on".into(),
+        mode: chat::PromptMode::Send,
+        attachments: Vec::new(),
+    };
+    let outcome = request(if keyed {
+        ClientRequest::ChatDeliver {
+            chat_id: successor.id,
+            command,
+            delivery: Uuid::new_v4(),
+        }
+    } else {
+        ClientRequest::ChatCommand {
+            chat_id: successor.id,
+            command,
+        }
+    });
+    if accepted {
+        assert!(matches!(outcome.unwrap(), ServerResponse::Accepted));
+    } else {
+        assert_eq!(outcome.unwrap_err().message, "Prompt refused");
+    }
+    let registry = agent_execution::registry(&host).unwrap();
+    assert_eq!(
+        registry.lock().unwrap().agent(agent.id).unwrap().session,
+        Some(HostedSession::Chat(previous))
+    );
+    assert!(agent_execution::follow_restart(&host, &successor));
+    assert!(matches!(
+        request(ClientRequest::ChatClose {
+            chat_id: successor.id,
+        })
+        .unwrap(),
+        ServerResponse::ChatClosed { .. }
+    ));
+    let store = registry.lock().unwrap();
+    assert_eq!(store.agent(agent.id).unwrap().closed, accepted);
+    if !accepted {
+        assert!(store.agent_process_ended(agent.id).unwrap());
+    }
 }
 
 /// A window that is not attached to the restarted chat neither moves its

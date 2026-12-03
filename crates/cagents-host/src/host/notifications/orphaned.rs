@@ -2,13 +2,22 @@
 use crate::{
     daemon::holder_registry::{self, Kind},
     model::TerminalId,
-    notifications::Target,
     terminal_ipc::StartupState,
 };
 
-use super::{super::model::Registry, SharedHost};
+use super::{super::model::Registry, SharedHost, journal::Journal};
 
-pub(in crate::host) fn collect(host: &SharedHost, model: &Registry) -> Result<usize, String> {
+#[derive(Default)]
+pub(in crate::host) struct Scan {
+    after: i64,
+    through: i64,
+}
+
+pub(in crate::host) fn collect(
+    host: &SharedHost,
+    model: &Registry,
+    scan: &mut Scan,
+) -> Result<usize, String> {
     let (notifications, generation, evidence) = {
         let state = host.lock().unwrap_or_else(|p| p.into_inner());
         if state.startup_state() != StartupState::Ready || state.shutting_down {
@@ -26,17 +35,40 @@ pub(in crate::host) fn collect(host: &SharedHost, model: &Registry) -> Result<us
     };
     // Choose exact IDs before the slower inventory reads. A replacement
     // notice that arrives during the pass has separate acknowledgement.
+    let Some(path) = super::journal_path() else {
+        return Ok(0);
+    };
     let sequence = model.saved_session_inventory_sequence()?;
-    let mut candidates = Vec::new();
-    for notice in notifications.snapshot().notices {
-        if !notice.acknowledged
-            && let Target::Session(session) = notice.event.target
-            && model.has_closed_session_for_attention(session)?
+    let mut journal = Journal::open_reader(&path)?;
+    // A fixed upper bound lets each sweep finish and revisit older sessions
+    // that closed after their last pass, even during continuous admissions.
+    let through = if scan.after == 0 {
+        journal
+            .latest_ordinal()
+            .map_err(|error| error.to_string())?
+    } else {
+        scan.through
+    };
+    let page = journal.unread_session_page(scan.after, through)?;
+    let next = match page.last() {
+        Some(&(ordinal, _, _))
+            if page.len() == super::journal::MAX_SESSIONS as usize && ordinal < through =>
         {
-            candidates.push((session, notice.id));
+            Scan {
+                after: ordinal,
+                through,
+            }
+        }
+        _ => Scan::default(),
+    };
+    let mut candidates = Vec::new();
+    for (_, session, id) in page {
+        if model.has_closed_session_for_attention(session)? {
+            candidates.push((session, id));
         }
     }
     if candidates.is_empty() {
+        *scan = next;
         return Ok(0);
     }
 
@@ -86,6 +118,7 @@ pub(in crate::host) fn collect(host: &SharedHost, model: &Registry) -> Result<us
             acknowledged += 1;
         }
     }
+    *scan = next;
     Ok(acknowledged)
 }
 

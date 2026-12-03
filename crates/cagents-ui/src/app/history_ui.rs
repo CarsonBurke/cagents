@@ -97,7 +97,7 @@ impl Cagents {
             let worktree = key.canonical_path.clone();
             let revision = oid.clone();
             let result = tokio::task::spawn_blocking(move || {
-                crate::device_service::answer_repository(
+                cagents_source_control::answer_repository(
                     RepositoryRequest::CommitFiles {
                         worktree,
                         oid: revision,

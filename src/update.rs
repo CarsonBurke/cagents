@@ -15,21 +15,36 @@ pub use cutover::{
     LiveInventory as CutoverLiveInventory, StartupCheckpoint as CutoverStartupCheckpoint,
     retire_completed_checkpoint as retire_completed_cutover_checkpoint,
     selected_reconnectable_codex, startup_checkpoint as cutover_startup_checkpoint,
+    verify_selected_parked_inventory,
 };
 #[cfg(all(target_os = "macos", feature = "host"))]
 pub(crate) use cutover::{Original as ReadyCutoverOriginal, record as record_ready_cutover};
+#[cfg(target_os = "macos")]
+pub(crate) use cutover::{selected_listener_startup, selected_startup_allowance};
 mod feed;
 mod floor;
 mod floor_display;
 mod floor_prediction;
 mod handoff;
+#[cfg(feature = "ui")]
+pub mod held_prompt_history;
 pub mod in_flight;
 mod installed;
+#[cfg(target_os = "linux")]
+mod linux_handoff;
+#[cfg(all(target_os = "linux", feature = "host"))]
+#[doc(hidden)]
+pub use linux_handoff::accept as accept_linux_update_handoff;
+
+#[cfg(target_os = "linux")]
+pub use linux_handoff::run_finisher as finish_linux_update_handoff;
 #[cfg(all(any(target_os = "linux", target_os = "macos"), feature = "host"))]
 mod publication;
 #[cfg(all(any(target_os = "linux", target_os = "macos"), feature = "host"))]
 #[doc(hidden)]
 pub use publication::LocalPublication;
+
+pub use installed::settle_editor_install;
 mod pending_recovery;
 pub mod progress;
 #[cfg(target_os = "macos")]
@@ -40,19 +55,21 @@ pub(crate) use ready_plan::HeldSourceReturn;
 pub(crate) use ready_plan::abandon_claimed as abandon_claimed_darwin_update;
 #[cfg(all(target_os = "macos", feature = "host"))]
 pub(crate) use ready_plan::admit_held_source_return;
-#[cfg(all(target_os = "macos", feature = "host"))]
-pub(crate) use ready_plan::admit_ready as admit_shared_ready;
 #[cfg(target_os = "macos")]
 #[doc(hidden)]
 pub use ready_plan::admit_saved_state as admit_darwin_saved_state;
 #[cfg(target_os = "macos")]
-pub(crate) use ready_plan::resume_selected as resume_darwin_update;
+pub use ready_plan::resume_selected as resume_darwin_update;
+#[cfg(all(target_os = "macos", feature = "host"))]
+pub(crate) use ready_plan::{admit_ready as admit_shared_ready, admits_parked};
 #[cfg(target_os = "macos")]
 pub(crate) use ready_plan::{begin_new_job as retire_completed_activation, require_no_activation};
 
 pub mod recovery;
 #[cfg(target_os = "macos")]
 mod release_stage;
+mod resume_census;
+mod resume_point;
 mod retention;
 #[cfg(all(feature = "ui", feature = "development"))]
 mod review_fixture;
@@ -66,8 +83,18 @@ mod review;
 pub mod source_inspection;
 pub use review::render_review;
 mod signature;
+mod windows;
+pub use windows::reopen as reopen_update_windows;
+#[cfg(feature = "ui")]
+#[doc(hidden)]
+pub use windows::{
+    PROBE_ARGUMENT as UI_FIRST_FRAME_PROBE, PROBE_RECEIPT as UI_FIRST_FRAME_RECEIPT,
+};
 #[cfg(feature = "ui")]
 pub mod startup;
+#[cfg(feature = "ui")]
+#[doc(hidden)]
+pub use startup::validate_probe_environment;
 use std::{
     fs::{self, File, OpenOptions},
     io::{self, Read, Seek, SeekFrom, Write},
@@ -175,6 +202,13 @@ pub enum UpdateError {
     ReleaseAssetMissing(String),
     #[error("another update is already running")]
     Busy,
+    #[error(
+        "The daemon is Ready and its original inventory was verified, but the update could not record recovery: {detail}. Run `cagents --no-start daemon status` and `cagents --no-start terminal list`; repair the update-state directory permissions or free disk space before retrying."
+    )]
+    RecoveryUnrecorded {
+        serving: Box<crate::model::HostSessionProof>,
+        detail: String,
+    },
     #[error(transparent)]
     TargetRecoveryRequired(Box<recovery::TargetRecoveryRequired>),
     #[error("Update cancelled")]
@@ -232,6 +266,9 @@ pub struct Release {
     /// SHA-256 of the signed metadata this release was read from, so the
     /// worker installs exactly the release the person chose.
     metadata: [u8; 32],
+    /// A device update must check the extracted CLI before moving any work.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    required_protocol: Option<u16>,
     archive: Asset,
     checksums: Asset,
     installer: Asset,
@@ -332,6 +369,15 @@ impl UpdateError {
 }
 
 impl UpdateJob {
+    /// Whether this recorded failure still concerns a release newer than the
+    /// installed build.
+    #[cfg(feature = "ui")]
+    pub fn is_failed_newer_release(&self, installed: &str) -> bool {
+        self.phase == UpdatePhase::Failed
+            && self.refusal.is_none()
+            && is_newer(&self.version, installed).unwrap_or(false)
+    }
+
     pub fn active_confirmation(&self) -> Option<&UpdateConfirmation> {
         matches!(
             self.phase,
@@ -356,6 +402,12 @@ pub(crate) struct InstallLayout {
     version: String,
 }
 
+impl InstallLayout {
+    pub(crate) fn validated_programs(&self) -> Result<&'static [&'static str], UpdateError> {
+        installed::validated_programs(&self.version_root)
+    }
+}
+
 pub(crate) fn locate(executable: &Path) -> Result<InstallLayout, UpdateError> {
     let executable = executable.canonicalize()?;
     let bin = executable.parent().ok_or_else(unsupported_install)?;
@@ -378,7 +430,9 @@ pub(crate) fn locate(executable: &Path) -> Result<InstallLayout, UpdateError> {
         || meta.uid() != unsafe { libc::geteuid() }
         || meta.len() > 64
         || fs::read_to_string(marker)?.trim_end_matches('\n') != "cagents install root"
-        || !matched_set(bin)
+        || !installed::CORE_PROGRAMS
+            .iter()
+            .all(|name| bin.join(name).is_file())
     {
         return Err(unsupported_install());
     }
@@ -438,14 +492,6 @@ pub(crate) fn stable_ui_bundle(
         return Ok(None);
     }
     Ok(Some(bundle))
-}
-
-/// The three executables are released, installed and spoken as one set: a
-/// version directory holding only some of them cannot host a window.
-fn matched_set(bin: &Path) -> bool {
-    ["cagents", "cagents-ui", "cagentsd"]
-        .iter()
-        .all(|name| bin.join(name).is_file())
 }
 
 struct Installation {
@@ -518,7 +564,15 @@ fn state_dir(prefix: &Path) -> Result<PathBuf, UpdateError> {
 pub(crate) fn exclude_update_jobs(
     prefix: &Path,
 ) -> Result<crate::instance::OwnedLock, UpdateError> {
-    acquire_lock(&state_dir(prefix)?)
+    let state = state_dir(prefix)?;
+    let lock = acquire_lock(&state)?;
+    #[cfg(target_os = "linux")]
+    if let Some(job) = read_job(&state)?
+        && linux_handoff::pending(&state, &job)?
+    {
+        return Err(UpdateError::Busy);
+    }
+    Ok(lock)
 }
 
 /// Left by `install.sh` in a version tree whose readiness it could not
@@ -555,22 +609,17 @@ fn holds_installed_tree(prefix: &Path, version: &str) -> bool {
 fn invalid(message: impl Into<String>) -> UpdateError {
     UpdateError::Invalid(message.into())
 }
-/// macOS cannot hand a running daemon's sessions to another version yet, so
-/// an installation there updates only through its installer, which a person
-/// runs once the daemon has stopped. The app finds a newer release and says
-/// so; it never stops the daemon or installs a release itself. The command
-/// ends the text, so it can be copied whole: for a verified release it runs
-/// that release's own installer for that version.
+/// Manual package changes on macOS use the installer from a system terminal.
 fn installer_updates(version: Option<&str>) -> String {
     format!(
-        "On macOS, update cagents by running its installer again from a system terminal. \
+        "Use the macOS installer from a system terminal to change the local cagents installation. \
          It says how to stop the running daemon first. Run:\n\n{}",
         installer_command(version)
     )
 }
 
 /// The terminal command that installs `version`, or the latest release.
-fn installer_command(version: Option<&str>) -> String {
+pub(crate) fn installer_command(version: Option<&str>) -> String {
     match version {
         Some(version) => format!(
             "curl -fsSL {}/download/v{version}/install-macos.sh | sh -s -- --version {version}",
@@ -583,17 +632,16 @@ fn installer_command(version: Option<&str>) -> String {
     }
 }
 
-/// Whether a check offers `version` to `installation`: a newer release,
-/// unless the updater would refuse it. Offering a version already unpacked
-/// would only end in the updater's refusal; that build is offered through
-/// `current`. The macOS installer reinstalls a retained version, such as the
-/// newer one a rollback left behind, so it is offered there.
+/// A newer release can be offered unless its installed tree needs the local
+/// update path. Darwin's signed staging path can reuse an identical tree
+/// left by an earlier attempt or rollback.
 fn offers_release(installation: &Installation, version: &str) -> Result<bool, UpdateError> {
     Ok(is_newer(version, &installation.version)?
         && (cfg!(target_os = "macos") || !holds_installed_tree(&installation.prefix, version)))
 }
 
 /// What a check reports about `release`, newer than the installation.
+#[cfg(all(feature = "ui", feature = "development"))]
 fn offered(release: Release, installer_only: bool) -> UpdateState {
     if installer_only {
         UpdateState::InstallerAvailable {
@@ -612,18 +660,6 @@ fn installer_updates_only(version: Option<&str>) -> Result<(), UpdateError> {
         return Err(invalid(installer_updates(version)));
     }
     Ok(())
-}
-
-/// Private rehearsal builds can exercise the real signed update worker from
-/// their local feed before installed Darwin builds offer it to users.
-fn requires_installer(rehearsal_key: bool, file_feed: bool) -> bool {
-    cfg!(target_os = "macos") && !(rehearsal_key && file_feed)
-}
-
-fn signed_update_requires_installer() -> bool {
-    let rehearsal_key = cfg!(target_os = "macos") && signature::rehearsal_build();
-    let file_feed = rehearsal_key && feed::Feed::configured().is_ok_and(|feed| feed.is_local());
-    requires_installer(rehearsal_key, file_feed)
 }
 
 fn unsupported_install() -> UpdateError {
@@ -656,11 +692,14 @@ fn installed_version(text: &str) -> Result<Version, UpdateError> {
 /// No installation or updater files are created by this call.
 pub fn check(cancellation: &CancellationToken) -> Result<UpdateState, UpdateError> {
     #[cfg(all(feature = "ui", feature = "development"))]
-    if let Some(root) = std::env::var_os("CAGENTS_EVIDENCE_FIXTURE")
-        && let Some(release) = review_fixture::release(Path::new(&root))?
-    {
-        let installer_only = review_fixture::offers_installer(Path::new(&root));
-        return Ok(offered(release, installer_only));
+    if let Some(root) = std::env::var_os("CAGENTS_EVIDENCE_FIXTURE") {
+        let root = Path::new(&root);
+        if let Some(release) = review_fixture::release(root)? {
+            return Ok(offered(release, review_fixture::offers_installer(root)));
+        }
+        if let Some(version) = review_fixture::current_version(root)? {
+            return Ok(UpdateState::Current { version });
+        }
     }
     let installation = match Installation::detect() {
         Ok(installation) => installation,
@@ -686,10 +725,9 @@ pub fn check(cancellation: &CancellationToken) -> Result<UpdateState, UpdateErro
         result => result?,
     };
     Ok(match release {
-        Some(release) => offered(
-            release,
-            requires_installer(signature::rehearsal_build(), feed.is_local()),
-        ),
+        Some(release) => UpdateState::Available {
+            release: Box::new(release),
+        },
         None => UpdateState::Current {
             version: installation.version,
         },
@@ -733,16 +771,22 @@ fn unmanaged_reason(error: UpdateError) -> String {
 enum UpdateRequest {
     Release(Release),
     ReleaseFromTerminal(Release),
-    Installed { root: PathBuf },
-    InstalledFromTerminal { root: PathBuf },
+    Installed {
+        root: PathBuf,
+    },
+    InstalledFromTerminal {
+        root: PathBuf,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        window_owner_bin: Option<PathBuf>,
+    },
 }
 
-/// Whether this build asks for newer releases. A development build never
-/// does, apart from offering the native evidence fixture's release.
+/// Whether this build checks for updates. Development only checks when
+/// the native evidence fixture supplies a result.
 pub fn discovers_releases() -> bool {
     #[cfg(all(feature = "ui", feature = "development"))]
     if std::env::var_os("CAGENTS_EVIDENCE_FIXTURE")
-        .is_some_and(|root| review_fixture::offers_release(Path::new(&root)))
+        .is_some_and(|root| review_fixture::has_check_result(Path::new(&root)))
     {
         return true;
     }
@@ -757,9 +801,6 @@ pub fn apply(release: &Release) -> Result<UpdateJob, UpdateError> {
         return Err(invalid(
             "a native evidence session never installs a release",
         ));
-    }
-    if signed_update_requires_installer() {
-        return Err(invalid(installer_updates(Some(&release.version))));
     }
     recovery::inspect_pending_current()?;
     let installation = Installation::detect()?;
@@ -803,19 +844,29 @@ fn apply_installed_from(window_candidate: Option<&Path>) -> Result<UpdateJob, Up
     } else {
         locate(&served.join("bin/cagents-ui"))?
     };
-    installation.version = installed_entry_worker(&source_layout, &candidate)?;
+    let (version, window_owner_bin) =
+        installed_entry_worker(&source_layout, &candidate, window_candidate.is_none())?;
+    installation.version = version;
     start_job(
         &installation,
         &installation.version,
         &if window_candidate.is_none() {
-            UpdateRequest::InstalledFromTerminal { root: candidate }
+            UpdateRequest::InstalledFromTerminal {
+                root: candidate,
+                window_owner_bin,
+            }
         } else {
             UpdateRequest::Installed { root: served }
         },
     )
 }
 
-fn installed_entry_worker(window: &InstallLayout, served: &Path) -> Result<String, UpdateError> {
+fn installed_entry_worker(
+    window: &InstallLayout,
+    served: &Path,
+    terminal: bool,
+) -> Result<(String, Option<PathBuf>), UpdateError> {
+    installed::validated_programs(served)?;
     let source = source::inspect_installed_identity()?;
     let owner = installed_daemon_owner(window)?;
     // A header cannot choose a coordinator. Keep the original socket peer's
@@ -824,13 +875,35 @@ fn installed_entry_worker(window: &InstallLayout, served: &Path) -> Result<Strin
         .as_ref()
         .map(|owner| owner.version_root.join("bin/cagentsd"));
     source.verify_owner(executable.as_deref())?;
-    installed_candidate_version(
-        window,
+    let window_owner = if terminal && source.proof.is_none() && window.version_root == served {
+        // Staging can select the target before replacing the windows. Only an
+        // authenticated window of this installation can supply that source.
+        let _launch = crate::instance::LaunchFence::recovery()?;
+        let windows = crate::instance::verified_running_windows()?;
+        let window_owner = crate::install_guard::window_owner_bin(&window.prefix, &windows)?;
+        if served_version_root(window)? != served {
+            return Err(invalid(
+                "the installed candidate changed; inspect the installation again",
+            ));
+        }
+        source.verify_owner(None)?;
+        window_owner
+            .map(|bin| locate(&bin.join("cagents-ui")))
+            .transpose()?
+    } else {
+        None
+    };
+    let version = installed_candidate_version(
+        window_owner.as_ref().unwrap_or(window),
         served,
         owner.as_ref(),
         source.protocol,
         source.proof.as_ref(),
-    )
+    )?;
+    Ok((
+        version,
+        window_owner.map(|owner| owner.version_root.join("bin")),
+    ))
 }
 
 /// Return the served candidate's version after source admission and the no-op
@@ -876,13 +949,13 @@ fn installed_daemon_owner(layout: &InstallLayout) -> Result<Option<InstallLayout
 
 /// CLI entry point for the same leased worker, exact preview and window fence
 /// used by the application. The served candidate always supplies the worker.
-pub fn upgrade_installed(yes: bool, interrupt: bool) -> Result<UpdateJob, UpdateError> {
+pub fn upgrade_installed(yes: bool, policy: impact::Policy) -> Result<UpdateJob, UpdateError> {
     let _interrupt = cancellation::Interrupt::install()?;
     if cancellation::requested() {
         return Err(UpdateError::Cancelled);
     }
     let initial = apply_installed_from(None)?;
-    drive_terminal_review(initial, yes, interrupt)
+    drive_terminal_review(initial, yes, policy)
 }
 
 fn installed_terminal_candidate(
@@ -902,20 +975,49 @@ fn installed_terminal_candidate(
     Ok(served.to_owned())
 }
 
+pub(crate) fn macos_device_release(version: &str) -> Result<(String, String), UpdateError> {
+    let version = installed_version(version)?.to_string();
+    let release = feed::Feed::configured()
+        .map_err(invalid)?
+        .macos_for_protocol(
+            &version,
+            crate::terminal_ipc::PROTOCOL_VERSION,
+            &CancellationToken::for_terminal(),
+        )?;
+    let digest = release
+        .metadata
+        .iter()
+        .map(|byte| format!("{byte:02x}"))
+        .collect();
+    Ok((version, digest))
+}
+
 pub fn upgrade_release(
     version: &str,
     yes: bool,
-    interrupt: bool,
+    policy: impact::Policy,
+    require_release: Option<(&str, u16)>,
 ) -> Result<UpdateJob, UpdateError> {
-    let _interrupt = cancellation::Interrupt::install()?;
-    if signed_update_requires_installer() {
-        // Offer the installer command for the release, once it is verified.
-        let selected = selected_upgrade(&Installation::detect()?, version)?;
-        return Err(invalid(installer_updates(Some(&selected.version))));
+    if require_release.is_some() && !cfg!(all(target_os = "macos", target_arch = "aarch64")) {
+        return Err(invalid(
+            "A required Apple Silicon release can only be installed on an Apple Silicon Mac",
+        ));
     }
+    let _interrupt = cancellation::Interrupt::install()?;
     recovery::inspect_pending_current()?;
     let installation = Installation::detect()?;
-    let selected = selected_upgrade(&installation, version)?;
+    let selected = selected_upgrade(
+        &installation,
+        version,
+        require_release.map(|(_, protocol)| protocol),
+    )?;
+    if let Some((digest, _)) = require_release
+        && selected.metadata != feed::parse_digest(digest)?
+    {
+        return Err(invalid(
+            "The signed release changed since it was checked on the controlling computer",
+        ));
+    }
     if cancellation::requested() {
         return Err(UpdateError::Cancelled);
     }
@@ -924,15 +1026,22 @@ pub fn upgrade_release(
         &selected.version,
         &UpdateRequest::ReleaseFromTerminal(selected.clone()),
     )?;
-    drive_terminal_review(initial, yes, interrupt)
+    drive_terminal_review(initial, yes, policy)
 }
 
 /// The verified release `version`, when it is newer than `installation`.
-fn selected_upgrade(installation: &Installation, version: &str) -> Result<Release, UpdateError> {
+fn selected_upgrade(
+    installation: &Installation,
+    version: &str,
+    required_protocol: Option<u16>,
+) -> Result<Release, UpdateError> {
     let parsed = stable_version(version)?;
-    let selected = feed::Feed::configured()
-        .map_err(invalid)?
-        .release(&parsed.to_string(), &CancellationToken::for_terminal())?;
+    let feed = feed::Feed::configured().map_err(invalid)?;
+    let cancellation = CancellationToken::for_terminal();
+    let selected = match required_protocol {
+        Some(protocol) => feed.macos_for_protocol(version, protocol, &cancellation)?,
+        None => feed.release(version, &cancellation)?,
+    };
     if stable_version(&selected.version)? != parsed
         || parsed <= installed_version(&installation.version)?
     {
@@ -963,12 +1072,12 @@ pub fn recover_pending(
 fn drive_terminal_review(
     initial: UpdateJob,
     yes: bool,
-    interrupt: bool,
+    policy: impact::Policy,
 ) -> Result<UpdateJob, UpdateError> {
     let mut terminal = NativeTerminalReview {
         progress: progress::TerminalChanges::watch().ok(),
     };
-    drive_terminal_review_with(initial, yes, interrupt, &mut terminal)
+    drive_terminal_review_with(initial, yes, policy, &mut terminal)
 }
 
 trait TerminalReview: Write {
@@ -1146,41 +1255,79 @@ impl TerminalReview for NativeTerminalReview {
     }
 }
 
-/// What a terminal says as an idle wait progresses: the conversations it
-/// waits for when it starts, then each one as it becomes idle and how many
-/// remain, so a long wait shows it is still moving and on what.
+/// What a terminal says as a confirmed update drains: the turns it waits
+/// for when it starts, then each one as it finishes and what remains, so a
+/// long wait shows it is still moving and on what.
 fn idle_wait_progress(
-    previous: Option<&Vec<(crate::model::TerminalId, String)>>,
-    current: &[(crate::model::TerminalId, String)],
+    previous: Option<&Vec<impact::Waiting>>,
+    current: &[impact::Waiting],
 ) -> Option<String> {
-    let names = |items: &[(crate::model::TerminalId, String)]| {
+    let names = |items: &[&impact::Waiting]| {
         items
             .iter()
-            .map(|(_, name)| name.as_str())
+            .map(|item| item.name.as_str())
             .collect::<Vec<_>>()
             .join("\n  ")
     };
     let Some(previous) = previous.filter(|previous| !previous.is_empty()) else {
-        return (!current.is_empty()).then(|| {
-            format!(
-                "Waiting for these conversations to finish their current work:\n  {}\nCtrl-C cancels the update; nothing has been ended or stopped.\n",
-                names(current)
-            )
+        if current.is_empty() {
+            return None;
+        }
+        let (terminals, turns): (Vec<_>, Vec<_>) = current.iter().partition(|item| item.terminal);
+        let mut started = String::new();
+        if !turns.is_empty() {
+            started.push_str(&format!(
+                "The update installs once these conversations finish their current turn:\n  {}\nNew messages to them wait and are sent after the update.",
+                names(&turns)
+            ));
+        }
+        if !terminals.is_empty() {
+            if !turns.is_empty() {
+                started.push('\n');
+            }
+            let (lead, what) = match (turns.is_empty(), terminals.len()) {
+                (true, 1) => (
+                    "The update installs once",
+                    "input sent to this terminal reaches its program",
+                ),
+                (true, _) => (
+                    "The update installs once",
+                    "input sent to these terminals reaches their programs",
+                ),
+                (false, 1) => (
+                    "It also waits until",
+                    "input sent to this terminal reaches its program",
+                ),
+                (false, _) => (
+                    "It also waits until",
+                    "input sent to these terminals reaches their programs",
+                ),
+            };
+            started.push_str(&format!("{lead} {what}:\n  {}\n", names(&terminals)));
+        }
+        // A wait for terminals alone may follow interruptions already made.
+        started.push_str(match (turns.is_empty(), terminals.is_empty()) {
+            (true, _) => "Ctrl-C cancels the update.\n",
+            (false, true) => " Ctrl-C cancels the update; nothing has been interrupted.\n",
+            (false, false) => "Ctrl-C cancels the update; nothing has been interrupted.\n",
         });
+        return Some(started);
     };
-    let held = |items: &[(crate::model::TerminalId, String)], id| {
-        items.iter().any(|(other, _)| *other == id)
-    };
+    let held = |items: &[impact::Waiting], id| items.iter().any(|other| other.id == id);
     let mut progress = String::new();
-    for (id, name) in previous {
-        if !held(current, *id) {
-            progress.push_str(&format!("{name} is idle.\n"));
+    for item in previous {
+        if !held(current, item.id) {
+            let ended = if item.terminal {
+                "'s program has read its input"
+            } else {
+                " finished"
+            };
+            progress.push_str(&format!("{}{ended}.\n", item.name));
         }
     }
     let joined: Vec<_> = current
         .iter()
-        .filter(|(id, _)| !held(previous, *id))
-        .cloned()
+        .filter(|item| !held(previous, item.id))
         .collect();
     if !joined.is_empty() {
         progress.push_str(&format!("Also waiting for:\n  {}\n", names(&joined)));
@@ -1188,10 +1335,8 @@ fn idle_wait_progress(
     if progress.is_empty() {
         return None;
     }
-    match current.len() {
-        0 => {}
-        1 => progress.push_str(&format!("Still waiting for {}.\n", current[0].1)),
-        count => progress.push_str(&format!("Still waiting for {count} conversations.\n")),
+    if let Some(finishing) = impact::finishing_summary(current) {
+        progress.push_str(&format!("{finishing}.\n"));
     }
     Some(progress)
 }
@@ -1199,17 +1344,20 @@ fn idle_wait_progress(
 fn drive_terminal_review_with(
     initial: UpdateJob,
     yes: bool,
-    interrupt: bool,
+    policy: impact::Policy,
     terminal: &mut impl TerminalReview,
 ) -> Result<UpdateJob, UpdateError> {
-    let mut choose_interrupt = interrupt;
+    // The policy asked for, until the first review shows which it uses.
+    let mut choose_policy = Some(policy);
     let mut submitted = std::collections::BTreeSet::new();
     let mut waiting = None;
     let mut reviewed = None;
     // The review the person confirmed. A renewal it still covers, by the same
     // rule the worker uses to keep an approval, needs no second answer.
     let mut confirmed: Option<impact::Preview> = None;
-    let deadline = Instant::now() + Duration::from_secs(45 * 60);
+    // The worker gives a confirmed wait for turns up to its own limit, and
+    // then needs time to install; follow it that long.
+    let deadline = Instant::now() + Duration::from_secs(45 * 60) + confirmation::DRAIN_LIMIT;
     let mut finishing_message_shown = false;
     #[cfg(target_os = "macos")]
     let mut tried_interrupted_installation = false;
@@ -1266,7 +1414,7 @@ fn drive_terminal_review_with(
             }
         } else if let Some(confirmation) = job.active_confirmation() {
             if job.phase == UpdatePhase::WaitingForIdle {
-                choose_interrupt = false;
+                choose_policy = None;
                 let labels = confirmation.preview.waiting_for_idle();
                 if let Some(progress) = idle_wait_progress(waiting.as_ref(), &labels) {
                     write!(terminal, "{progress}")?;
@@ -1276,17 +1424,17 @@ fn drive_terminal_review_with(
                 // it with a fresh nonce during its cancellable idle wait.
                 submitted.insert(confirmation.nonce.clone());
             }
-            if choose_interrupt
+            if let Some(policy) = choose_policy
                 && confirmation.stop.is_none()
                 && let Some(daemon) = &confirmation.preview.daemon
             {
-                choose_interrupt = false;
-                if daemon.policy != impact::Policy::Interrupt {
+                choose_policy = None;
+                if daemon.policy != policy {
                     submit_current_choice(
                         terminal,
                         &job.id,
                         &confirmation.nonce,
-                        UpdateChoice::Policy(impact::Policy::Interrupt),
+                        UpdateChoice::Policy(policy),
                     )?;
                     submitted.insert(confirmation.nonce.clone());
                     continue;
@@ -1350,7 +1498,7 @@ fn drive_terminal_review_with(
                 }
                 if confirmed
                     .as_ref()
-                    .is_some_and(|approved| approved.preserves_consent(&confirmation.preview))
+                    .is_some_and(|approved| approved.covers(&confirmation.preview))
                 {
                     submit_current_choice(
                         terminal,
@@ -1520,12 +1668,13 @@ fn prompt_review(
         .active_confirmation()
         .ok_or_else(|| io::Error::other(PromptChanged))?
         .preview;
+    // Interrupting finishes a turn sooner, but no terminal's input.
     let working = preview.daemon.as_ref().is_some_and(|daemon| {
         daemon.policy == impact::Policy::WhenIdle
-            && daemon
-                .sessions
-                .iter()
-                .any(|session| session.disposition == impact::Disposition::WaitsForIdle)
+            && daemon.sessions.iter().any(|session| {
+                session.disposition == impact::Disposition::WaitsForIdle
+                    && session.wait_reason() != Some(impact::WaitReason::TerminalInput)
+            })
     });
     let stops = preview
         .daemon
@@ -1567,7 +1716,7 @@ fn read_review_choice_from(
 ) -> io::Result<OrdinaryChoice> {
     loop {
         let prompt = if working && stops {
-            "Enter: review stops when they finish   i: interrupt them now   n: cancel\n"
+            "Enter: review stops when they finish   i: review stops now   n: cancel\n"
         } else if working {
             "Enter: update when they finish   i: interrupt them now   n: cancel\n"
         } else if stops {
@@ -1625,7 +1774,7 @@ fn start_job(
 
     recovery::inspect_pending_current()?;
     let state = installation.state_dir()?;
-    let lock = acquire_lock(&state)?;
+    let lock = exclude_update_jobs(&installation.prefix)?;
     #[cfg(target_os = "macos")]
     ready_plan::begin_new_job()?;
     #[cfg(target_os = "macos")]
@@ -1648,12 +1797,7 @@ fn start_job(
         in_flight: Vec::new(),
         recorded_by: Some(crate::version().into()),
     };
-    let log = private_create(&job.log_path)?;
-    confirmation::initialize(&state, &id)?;
-    write_job(&state, &job)?;
-    let request_file = private_create(&state.join(format!("{id}.request")))?;
-    serde_json::to_writer(&request_file, request)?;
-    request_file.sync_all()?;
+    let log = publish_worker_job(&state, &job, request)?;
     let executable = installation
         .prefix
         .join("versions")
@@ -1676,6 +1820,45 @@ fn start_job(
             write_job(&state, &failed)?;
             Err(error.into())
         }
+    }
+}
+
+/// The caller holds the worker lease from preparation through spawn.
+fn publish_worker_job(
+    state: &Path,
+    job: &UpdateJob,
+    request: &UpdateRequest,
+) -> Result<File, UpdateError> {
+    let bytes = serde_json::to_vec(request)?;
+    let request_path = state.join(format!("{}.request", job.id));
+    let mut request_file = private_create(&request_path)?;
+    let staged = (|| {
+        request_file.write_all(&bytes)?;
+        request_file.sync_all()?;
+        let log = private_create(&job.log_path)?;
+        // Initializing cancellation syncs the directory entries before status
+        // can point to the request or retire the previous job's resume data.
+        let nonce = confirmation::initialize(state, &job.id)
+            .inspect_err(|_| discard_unpublished_artifact(&job.log_path))?;
+        Ok::<_, UpdateError>((log, nonce))
+    })();
+    let (log, nonce) = staged.inspect_err(|_| discard_unpublished_artifact(&request_path))?;
+    if let Err(error) = write_new_job(state, job) {
+        // A rename can succeed before the status directory fails to sync.
+        // Keep the files when status names this job or cannot be read.
+        if read_job(state).is_ok_and(|current| current.is_none_or(|current| current.id != job.id)) {
+            for path in [&request_path, &job.log_path, &nonce] {
+                discard_unpublished_artifact(path);
+            }
+        }
+        return Err(error);
+    }
+    Ok(log)
+}
+
+fn discard_unpublished_artifact(path: &Path) {
+    if let Err(error) = fs::remove_file(path) {
+        tracing::warn!(%error, path = %path.display(), "could not remove an unpublished update file");
     }
 }
 
@@ -1766,6 +1949,10 @@ pub fn status() -> Result<Option<UpdateJob>, UpdateError> {
                     JOB_STATE_LIMIT,
                 )?)?;
                 if !job.phase.is_terminal() {
+                    #[cfg(target_os = "linux")]
+                    if linux_handoff::pending(&state, &job)? {
+                        return Ok(Some(job));
+                    }
                     #[cfg(target_os = "macos")]
                     {
                         let layout = locate(&installation.prefix.join("current/bin/cagents"))?;
@@ -1786,6 +1973,8 @@ pub fn status() -> Result<Option<UpdateJob>, UpdateError> {
             Err(error) => return Err(error),
         }
     }
+    #[cfg(feature = "ui")]
+    resume_census::enrich(&state, &mut job);
     Ok(Some(job))
 }
 
@@ -2205,14 +2394,8 @@ fn settle_under_worker_lease(
     Ok(true)
 }
 
-/// Run once by a daemon that has finished starting, serving as `serving`.
-///
-/// A 0.2.3 worker records its update failed after this build already took
-/// over, because it checks the successor through its own older protocol
-/// (#3877). The daemon of the target is the one process that can prove that
-/// record wrong without a window: it waits for that worker to finish, and if
-/// the worker's own verifier receipt names this daemon serving, it settles the
-/// job complete. Anything else leaves the record as it is.
+/// Finish an accepted handoff when the worker exits, or settle an older
+/// worker's protocol refusal against the target's own verifier receipt.
 #[cfg(feature = "host")]
 pub fn settle_as_successor(
     serving: crate::model::HostSessionProof,
@@ -2269,10 +2452,8 @@ fn settle_after_worker(
     // job cannot change status between reading and recording the outcome.
     let file = open_worker_lock(state)?;
     let _lease = crate::instance::owned_file_lock(file, libc::LOCK_EX)?;
-    let job: UpdateJob = match read_private(&state.join("status.json"), JOB_STATE_LIMIT) {
-        Ok(bytes) => serde_json::from_slice(&bytes)?,
-        Err(UpdateError::Io(error)) if error.kind() == io::ErrorKind::NotFound => return Ok(None),
-        Err(error) => return Err(error),
+    let Some(job) = read_job(state)? else {
+        return Ok(None);
     };
     #[cfg(target_os = "macos")]
     if let Some(completed) = cutover::finish(
@@ -2389,16 +2570,18 @@ fn daemon_protocol_mismatch() -> bool {
 fn superseding_ui_from(executable: &Path) -> Option<PathBuf> {
     let layout = locate(executable).ok()?;
     let served = served_version_root(&layout).ok()?;
-    (served != layout.version_root).then(|| served.join("bin/cagents-ui"))
+    if served == layout.version_root {
+        return None;
+    }
+    installed::validated_programs(&served).ok()?;
+    Some(served.join("bin/cagents-ui"))
 }
 
 /// The version directory this installation currently serves.
 ///
-/// The served tree must be another version of this same installation and as
-/// complete as the one running: closing every window in favour of a tree that
-/// cannot open one is far worse than staying stale. `install.sh` only ever
-/// renames `current` over a finished version directory, so an incomplete
-/// candidate means something else wrote the link.
+/// The served tree must belong to this installation and contain the core
+/// programs. Callers can still identify the served source during repair.
+/// Verify the candidate's full set before selecting a different tree.
 fn served_version_root(layout: &InstallLayout) -> Result<PathBuf, UpdateError> {
     let served = layout.prefix.join("current").canonicalize()?;
     let served_layout = locate(&served.join("bin/cagents-ui"))?;
@@ -2462,6 +2645,7 @@ pub fn restart_windows(instance: &str) -> Result<(), UpdateError> {
             "only the installed version may reopen saved windows",
         ));
     }
+    layout.validated_programs()?;
     let mut guard = crate::instance::UiUpdateGuard::acquire()?;
     let windows = guard
         .prepare_and_close_windows_with_preflight(Duration::from_secs(45), |guard| {
@@ -2593,7 +2777,11 @@ fn finish_worker(
             .push_str("\nStill running; attachment could not be checked:\n");
         job.message.push_str(&unchecked.join("\n"));
     }
-    job.in_flight = survivors.in_flight_outcomes(unattached_after_update);
+    #[cfg(target_os = "linux")]
+    let unattached = || survivors.ready_unattached();
+    #[cfg(not(target_os = "linux"))]
+    let unattached = unattached_after_update;
+    job.in_flight = survivors.in_flight_outcomes(unattached);
     if let Err(error) = write_job(state, job) {
         if result.is_ok() {
             return Err(error);
@@ -2634,18 +2822,22 @@ fn completion_message(
 /// What the serving daemon recorded of the conversations its restore could
 /// not reattach. A record that can't be read reports none: the fates it
 /// would refine are still the reviewed ones.
-fn unattached_after_update() -> Vec<crate::upgrade::handoff::UnattachedSummary> {
-    match crate::upgrade::handoff::Store::existing() {
-        Ok(Some(store)) => store.unattached().unwrap_or_else(|error| {
-            eprintln!("Could not read the conversations the update could not reattach: {error}");
-            Vec::new()
-        }),
-        Ok(None) => Vec::new(),
-        Err(error) => {
-            eprintln!("Could not read the conversations the update could not reattach: {error}");
-            Vec::new()
-        }
-    }
+fn unattached_after_update(
+    #[cfg(target_os = "linux")] source: &crate::model::HostSessionProof,
+) -> Vec<crate::upgrade::handoff::UnattachedSummary> {
+    let read = || {
+        let Some(store) = crate::upgrade::handoff::Store::existing()? else {
+            return Ok(Vec::new());
+        };
+        #[cfg(target_os = "linux")]
+        return store.unattached_from(source);
+        #[cfg(not(target_os = "linux"))]
+        store.unattached()
+    };
+    read().unwrap_or_else(|error| {
+        eprintln!("Could not read the conversations the update could not reattach: {error}");
+        Vec::new()
+    })
 }
 
 fn perform_update(
@@ -2680,7 +2872,13 @@ fn perform_update(
             installed::Candidate::Release(&candidate),
             handoff,
             survivors,
-            terminal,
+            if terminal {
+                installed::Origin::Terminal {
+                    window_owner_bin: None,
+                }
+            } else {
+                installed::Origin::Window
+            },
         );
     }
     let selected = match request {
@@ -2696,10 +2894,13 @@ fn perform_update(
                 installed::Candidate::Local(&root),
                 handoff,
                 survivors,
-                false,
+                installed::Origin::Window,
             );
         }
-        UpdateRequest::InstalledFromTerminal { root } => {
+        UpdateRequest::InstalledFromTerminal {
+            root,
+            window_owner_bin,
+        } => {
             return installed::perform(
                 installation,
                 state,
@@ -2707,18 +2908,21 @@ fn perform_update(
                 installed::Candidate::Local(&root),
                 handoff,
                 survivors,
-                true,
+                installed::Origin::Terminal {
+                    window_owner_bin: window_owner_bin.as_deref(),
+                },
             );
         }
     };
     let cancellation = CancellationToken::for_job(state, &job.id)?;
     let feed = feed::Feed::configured().map_err(invalid)?;
-    if requires_installer(signature::rehearsal_build(), feed.is_local()) {
-        return Err(invalid(
-            "this macOS build must be updated with the installer",
-        ));
-    }
-    let release = feed.release(&selected.version, &cancellation)?;
+    let release = match selected.required_protocol {
+        Some(protocol) if cfg!(target_os = "macos") => {
+            feed.macos_for_protocol(&selected.version, protocol, &cancellation)?
+        }
+        Some(_) => return Err(invalid("The required release is for Apple Silicon")),
+        None => feed.release(&selected.version, &cancellation)?,
+    };
     if release != selected || !is_newer(&release.version, &installation.version)? {
         return Err(invalid(
             "selected release changed or is no longer an upgrade; check again",
@@ -2754,21 +2958,20 @@ fn perform_update(
         archive,
         checksums,
     } = assets;
-    let archive_hash = release.archive.sha256;
-    let daemon_digest = archive_daemon_digest(&release, &archive, &cancellation)?;
-    let staged = candidate::Staged::from_archive(&release, &archive, &archive_hash, &cancellation)?;
+    let (staged, daemon_digest) =
+        candidate::Staged::from_archive(&release, &archive, &cancellation)?;
     let (source_protocol, _) = source::inspect_identity(None)?;
     if staged.identity.protocol == source_protocol {
         staged.verify_compatible_handshake(&cancellation)?;
     }
     let inspection = reconcile_saved_sources(staged.identity.protocol, false)?;
-    let context = ReviewContext::capture(&installation.version)?;
+    let context = ReviewContext::capture(&installation.version, None)?;
     let mut turns = source::TurnReview::default();
     let mut observe = |policy| {
         Installation::detect()?;
         turns.apply(observe_impact(&staged.identity, policy)?)
     };
-    let confirmed = confirmation::wait(state, job, terminal, |policy| {
+    let (confirmed, drain) = confirmation::wait_draining(state, job, terminal, |policy| {
         Ok(context.apply(observe(policy)?.with_inspection(&inspection)))
     })?;
     if confirmed.replaces_daemon {
@@ -2780,15 +2983,41 @@ fn perform_update(
     }
     let mut recovery = recovery::Context::default();
     recovery.capture(state, job)?;
+    let mut guard = crate::instance::UiUpdateGuard::acquire()?;
+    // The launch fence now holds new work, as the drain did until here.
+    drop(drain);
+    confirmation::check_cancelled(state, job)?;
+    #[cfg(target_os = "linux")]
+    guard.capture_window_displays()?;
+    let native_startup_verified = windows::verify_candidate(
+        state,
+        job,
+        guard.has_running_windows()?,
+        &cancellation,
+        || candidate::archive_binary(&release, &archive, "cagents-ui", &cancellation),
+        #[cfg(target_os = "linux")]
+        guard.window_displays(),
+    )?;
     set_phase(
         state,
         job,
         UpdatePhase::ClosingWindows,
         "Saving and closing all application windows",
     )?;
-    let mut guard = crate::instance::UiUpdateGuard::acquire()?;
-    confirmation::check_cancelled(state, job)?;
-    guard.prepare_windows(Duration::from_secs(45))?;
+    confirmation::check_before_window_preparation(state, job, || {
+        confirmation::check_window_checkpoint(terminal, &confirmed)
+    })?;
+    let prepared_slots = guard.prepare_windows(Duration::from_secs(45))?;
+    if native_startup_verified {
+        windows::remember_slots(
+            state,
+            job,
+            prepared_slots,
+            recovery.retained_source(confirmed.replaces_daemon),
+            #[cfg(target_os = "linux")]
+            guard.window_displays().cloned(),
+        )?;
+    }
     // The build these windows run, to return to if the new one cannot open.
     let previous = installation.prefix.join("current").canonicalize()?;
     // The daemon serving these windows; one still serving after the install
@@ -2811,12 +3040,16 @@ fn perform_update(
         )
         .map_err(io::Error::other)?
         .with_inspection(&inspected);
-        if !confirmed.preserves_consent(&context.apply(latest)) {
+        if !confirmed.covers(&context.apply(latest)) {
             return Err(invalid(
                 "Session ownership changed during pane inspection; existing windows were kept open",
             ));
         }
     }
+    let target_root = installation.prefix.join("versions").join(&release.version);
+    let target_daemon = target_root.join("bin/cagentsd");
+    #[cfg(target_os = "linux")]
+    let mut candidate_launch_dispatched = false;
     let mut install_result = (|| {
         if confirmed.replaces_daemon {
             // A failed prepare can strand an immutable Prepared checkpoint.
@@ -2855,11 +3088,6 @@ fn perform_update(
             survivors,
             &mut guard,
         )?;
-        let target_daemon = installation
-            .prefix
-            .join("versions")
-            .join(&release.version)
-            .join("bin/cagentsd");
         if confirmed.replaces_daemon {
             survivors.authorize_successor(
                 &target_daemon,
@@ -2876,6 +3104,22 @@ fn perform_update(
             UpdatePhase::Installing,
             "Checkpointing sessions and switching the installation",
         )?;
+        #[cfg(target_os = "linux")]
+        if handoff.is_some() {
+            linux_handoff::arm(
+                state,
+                job,
+                &target_daemon,
+                &recovery,
+                &guard,
+                None,
+                survivors,
+            )?;
+        }
+        #[cfg(target_os = "linux")]
+        {
+            candidate_launch_dispatched = confirmed.replaces_daemon || confirmed.daemon.is_none();
+        }
         run_installer(
             installation,
             &release,
@@ -2902,9 +3146,33 @@ fn perform_update(
         survivors,
         &guard,
     );
-    // Do not let a recovery UI autostart the frozen previous executable while
-    // ownership or Prepared recovery is unresolved.
-    recovery_result?;
+    #[cfg(target_os = "linux")]
+    let recovery_result = match recovery_result {
+        Err(error)
+            if windows::successor_may_hold_launch_fence(
+                &installation.prefix,
+                &target_root,
+                candidate_launch_dispatched,
+                crate::daemon::running_executable()
+                    .ok()
+                    .flatten()
+                    .as_deref(),
+            ) =>
+        {
+            survivors.finish_failed_window_handoff(handoff);
+            return windows::reopen_failed_successor(
+                state,
+                job,
+                &target_root,
+                recovery.census.as_ref(),
+                guard,
+                error,
+                None,
+            );
+        }
+        result => result,
+    };
+    let recording_error = recording_error_before_reopen(recovery_result)?;
     let slots = guard.reopened_slots();
     let reopen_result = guard
         .relaunch_closed_windows(&installation.prefix.join("current/bin/cagents-ui"))
@@ -2935,19 +3203,28 @@ fn perform_update(
                 &candidate,
                 &previous,
                 &slots,
+                #[cfg(target_os = "linux")]
+                (state, job),
             ))
         }
         _ => None,
     };
-    let handoff_kind = verify_reopened_service(
-        &recovery,
-        state,
-        job,
-        install_result.is_ok().then_some(survivors),
-    )?;
+    let handoff_kind = recording_error.map_or_else(
+        || {
+            verify_reopened_service(
+                &recovery,
+                state,
+                job,
+                install_result.is_ok().then_some(survivors),
+                reopen_result.is_ok(),
+            )
+        },
+        Err,
+    );
     let (new, old) = (&release.version, &installation.version);
     match restored {
         Some(Ok(Ok(()))) => {
+            handoff_kind.or_else(|error| report_recovery_failure(state, job, error))?;
             // The phase in progress no longer describes anything.
             job.message.clear();
             return report_recovery_failure(
@@ -2959,6 +3236,7 @@ fn perform_update(
             );
         }
         Some(Ok(Err(error))) => {
+            handoff_kind.or_else(|error| report_recovery_failure(state, job, error))?;
             eprintln!("cagents {old} could not reopen the windows: {error}");
             job.message.clear();
             return report_recovery_failure(
@@ -2979,24 +3257,26 @@ fn finish_reopening_windows(
     state: &Path,
     job: &mut UpdateJob,
     install_result: Result<(), UpdateError>,
-    handoff: Handoff,
+    handoff: Result<Handoff, UpdateError>,
     reopened: Result<Option<String>, UpdateError>,
 ) -> Result<Completion, UpdateError> {
     let pane_notes = match reopened {
         Ok(notes) => notes,
         Err(error) => {
-            if install_result.is_ok() {
+            let error = if install_result.is_ok() {
                 job.message.clear();
-            }
-            return report_recovery_failure(
-                state,
-                job,
-                invalid(format!(
-                    "Some saved windows did not reopen: {error}. Run `cagents ui` to reopen the saved workspace."
-                )),
-            );
+                windows::reopen_failure(state, job, error)
+            } else {
+                windows::unrecorded_reopen_failure(error)
+            };
+            let error = match handoff {
+                Ok(_) => error,
+                Err(service) => invalid(format!("{error} {service}")),
+            };
+            return report_recovery_failure(state, job, error);
         }
     };
+    let handoff = handoff.or_else(|error| report_recovery_failure(state, job, error))?;
     install_result.map(|()| Completion {
         handoff,
         pane_notes,
@@ -3030,6 +3310,7 @@ fn restore_previous_build(
     candidate: &Path,
     previous: &Path,
     slots: &[String],
+    #[cfg(target_os = "linux")] (state, job): (&Path, &UpdateJob),
 ) -> Result<io::Result<()>, UpdateError> {
     // A window or daemon starting this moment holds the launch fence briefly.
     let deadline = Instant::now() + Duration::from_secs(2);
@@ -3047,6 +3328,10 @@ fn restore_previous_build(
     if guard.has_running_windows()? {
         return Err(invalid("a window of the new build is open"));
     }
+    #[cfg(target_os = "linux")]
+    let mut guard = guard;
+    #[cfg(target_os = "linux")]
+    windows::restore_displays(&mut guard, state, job, slots)?;
     installed::restore_current(prefix, &candidate.canonicalize()?, previous)?;
     Ok(guard.relaunch_windows(slots, &previous.join("bin/cagents-ui")))
 }
@@ -3054,8 +3339,9 @@ fn restore_previous_build(
 fn verify_reopened_service(
     recovery: &recovery::Context,
     state: &Path,
-    job: &mut UpdateJob,
+    job: &UpdateJob,
     successor: Option<&mut floor::Survivors>,
+    windows_ready: bool,
 ) -> Result<Handoff, UpdateError> {
     let census = recovery
         .census
@@ -3064,32 +3350,44 @@ fn verify_reopened_service(
     let absence = (!recovery.shutdown_requested && census.source.is_none())
         .then(|| census.verify_absence().ok())
         .flatten();
-    let receipt = if let Some(absence) = absence {
-        absence
+    let (receipt, recording_error) = if let Some(absence) = absence {
+        (absence, None)
     } else {
-        census.verify_with_target_retiring(
-            &state
-                .parent()
-                .ok_or_else(|| invalid("Update state has no installation root"))?
-                .join("versions")
-                .join(&job.version),
-            state,
-            &job.id,
-        )?
+        let target = state
+            .parent()
+            .ok_or_else(|| invalid("Update state has no installation root"))?
+            .join("versions")
+            .join(&job.version);
+        let recorded = if windows_ready {
+            census.verify_with_target_retiring(&target, state, &job.id)
+        } else {
+            census.verify_with_target(&target, state, &job.id)
+        };
+        match recorded {
+            Ok(receipt) => (receipt, None),
+            #[cfg(target_os = "linux")]
+            Err(error) => (census.verify_with_target_transient(&target)?, Some(error)),
+            #[cfg(not(target_os = "linux"))]
+            Err(error) => return Err(error),
+        }
     };
-    receipt.save(&recovery::outcome_path(state, &job.id))?;
+    if receipt.usable()
+        && let Some(successor) = successor
+    {
+        successor.confirm_successor(&receipt)?;
+        successor.record_verified_pauses(&receipt.outcome, |id| census.has_recorded_chat(*id));
+    }
+    if let Some(error) =
+        recording_error.or_else(|| receipt.save(&recovery::outcome_path(state, &job.id)).err())
+    {
+        return finish_recording_recovery(&receipt, vec![error.to_string()]);
+    }
     if matches!(receipt.outcome, recovery::Outcome::NoSource) {
         Ok(Handoff::NoDaemon)
     } else if receipt.usable() {
-        if let Some(successor) = successor {
-            if let Err(error) = successor.confirm_successor(&receipt) {
-                return report_recovery_failure(state, job, error);
-            }
-            successor.record_verified_pauses(&receipt.outcome, |id| census.has_recorded_chat(*id));
-        }
         Ok(Handoff::Served)
     } else {
-        report_recovery_failure(state, job, receipt.failure())
+        Err(receipt.failure())
     }
 }
 
@@ -3099,10 +3397,16 @@ struct ReviewContext {
 }
 
 impl ReviewContext {
-    fn capture(selected_version: &str) -> Result<Self, UpdateError> {
+    fn capture(
+        selected_version: &str,
+        window_owner_bin: Option<&Path>,
+    ) -> Result<Self, UpdateError> {
         let guard = crate::instance::UiUpdateGuard::acquire()?;
         let windows = guard.verified_windows()?;
         let layout = locate(&crate::process::current_executable()?)?;
+        if let Some(expected) = window_owner_bin {
+            verify_installed_window_owner(&layout, expected, &windows)?;
+        }
         let from_version = installed_daemon_owner(&layout)?
             .map(|owner| owner.version)
             .or_else(|| {
@@ -3122,6 +3426,20 @@ impl ReviewContext {
         preview.windows = self.windows;
         preview
     }
+}
+
+fn verify_installed_window_owner(
+    layout: &InstallLayout,
+    expected: &Path,
+    windows: &[crate::instance::VerifiedWindow],
+) -> Result<(), UpdateError> {
+    if crate::install_guard::window_owner_bin(&layout.prefix, windows)?.as_deref() != Some(expected)
+    {
+        return Err(invalid(
+            "The application windows changed; review the staged update again",
+        ));
+    }
+    Ok(())
 }
 
 /// Invoke only the matched host implementation: SQLite stays out of the CLI
@@ -3481,6 +3799,8 @@ fn finish_handoff(
     // one permitted start after shutdown has already been requested.
     let mut recording_errors = Vec::new();
     let mut verified = probe_recovery(census, &target, state, &job.id, &mut recording_errors)?;
+    #[cfg(target_os = "linux")]
+    survivors.observe_restored_work(&verified);
     if !needed
         && census.source.is_none()
         && let Ok(absence) = census.verify_absence()
@@ -3501,7 +3821,17 @@ fn finish_handoff(
             job.message = NO_DAEMON_INSTALLED.into();
             recording_errors.extend(write_job(state, job).err().map(|e| e.to_string()));
         }
-        return finish_recording_recovery(state, job, recording_errors).map(|()| Handoff::NoDaemon);
+        if !recording_errors.is_empty() {
+            return report_recovery_failure(
+                state,
+                job,
+                invalid(format!(
+                    "No daemon was serving, but the update could not record that result: {}",
+                    recording_errors.join("; ")
+                )),
+            );
+        }
+        return Ok(Handoff::NoDaemon);
     }
     if verified.usable() {
         let saved = verified.save(&outcome_path);
@@ -3520,7 +3850,7 @@ fn finish_handoff(
         if require_successor(job, result, survivors, &verified) {
             recording_errors.extend(write_job(state, job).err().map(|e| e.to_string()));
         }
-        return finish_recording_recovery(state, job, recording_errors).map(|()| Handoff::Served);
+        return finish_recording_recovery(&verified, recording_errors);
     }
     if needed {
         let permission = match census.inspect_restart() {
@@ -3630,9 +3960,26 @@ fn finish_handoff(
             }
             return report_recovery_failure(state, job, invalid(error.to_string()));
         }
-        let mut command = Command::new(installation.prefix.join("current/bin/cagents"));
+        let cli = installation.prefix.join("current/bin/cagents");
+        #[cfg(target_os = "linux")]
+        let starting_candidate =
+            installed::selected_candidate(&installation.prefix, &target).is_ok();
+        #[cfg(target_os = "linux")]
+        let cli = if starting_candidate {
+            target.join("bin/cagents")
+        } else {
+            cli
+        };
+        let mut command = Command::new(&cli);
         command.args(["daemon", "start"]);
         crate::install_guard::sanitize_child_environment(&mut command);
+        #[cfg(target_os = "linux")]
+        if starting_candidate && supports_workspace_candidate(&cli) {
+            command.env(
+                crate::install_guard::INSTALL_CANDIDATE_DAEMON_ENV,
+                target.join("bin/cagentsd"),
+            );
+        }
         unsafe { command.pre_exec(crate::daemon::seal_inherited_descriptors) };
         guard.inherit_for_install(&mut command)?;
         let started = crate::install_guard::wait_daemon_start(
@@ -3640,6 +3987,8 @@ fn finish_handoff(
             crate::install_guard::daemon_start_timeout()?,
         );
         verified = probe_recovery(census, &target, state, &job.id, &mut recording_errors)?;
+        #[cfg(target_os = "linux")]
+        survivors.observe_restored_work(&verified);
         recording_errors.extend(recorded.err().map(|e| e.to_string()));
         recording_errors.extend(verified.save(&outcome_path).err().map(|e| e.to_string()));
         if !verified.usable() {
@@ -3660,7 +4009,7 @@ fn finish_handoff(
             " The terminal service is ready and its original terminal inventory was verified.",
         );
         recording_errors.extend(write_job(state, job).err().map(|e| e.to_string()));
-        finish_recording_recovery(state, job, recording_errors).map(|()| Handoff::Served)
+        finish_recording_recovery(&verified, recording_errors)
     } else {
         if let Err(error) = verified.save(&outcome_path) {
             eprintln!("Could not save recovery proof: {error}");
@@ -3710,27 +4059,43 @@ fn probe_recovery(
         Ok(receipt) => Ok(receipt),
         Err(error) => {
             errors.push(error.to_string());
+            #[cfg(target_os = "linux")]
+            if let Ok(receipt) = census.verify_with_target_transient(target) {
+                return Ok(receipt);
+            }
             census.unobserved(&error)
         }
     }
 }
 
 fn finish_recording_recovery(
-    state: &Path,
-    job: &mut UpdateJob,
+    verified: &recovery::Receipt,
     errors: Vec<String>,
-) -> Result<(), UpdateError> {
+) -> Result<Handoff, UpdateError> {
     if errors.is_empty() {
-        return Ok(());
-    }
-    report_recovery_failure(
-        state,
-        job,
-        invalid(format!(
-            "The daemon is Ready and its original inventory was verified, but the update could not record recovery: {}. Run `cagents --no-start daemon status` and `cagents --no-start terminal list`; repair the update-state directory permissions or free disk space before retrying.",
+        Ok(Handoff::Served)
+    } else if let recovery::Outcome::Usable { serving, .. } = &verified.outcome {
+        Err(UpdateError::RecoveryUnrecorded {
+            serving: Box::new(serving.clone()),
+            detail: errors.join("; "),
+        })
+    } else {
+        Err(invalid(format!(
+            "{} Could not record recovery: {}",
+            verified.failure(),
             errors.join("; ")
-        )),
-    )
+        )))
+    }
+}
+
+fn recording_error_before_reopen(
+    recovered: Result<Handoff, UpdateError>,
+) -> Result<Option<UpdateError>, UpdateError> {
+    match recovered {
+        Ok(_) => Ok(None),
+        Err(error @ UpdateError::RecoveryUnrecorded { .. }) => Ok(Some(error)),
+        Err(error) => Err(error),
+    }
 }
 
 fn report_recovery_failure<T>(
@@ -3748,38 +4113,6 @@ fn report_recovery_failure<T>(
         eprintln!("Could not record update failure: {record_error}. {error}");
     }
     Err(error)
-}
-
-fn archive_daemon_digest(
-    release: &Release,
-    archive: &File,
-    cancellation: &CancellationToken,
-) -> Result<String, UpdateError> {
-    let archive_fd = archive.as_raw_fd();
-    let mut extract = Command::new("tar");
-    extract
-        .args(["-xOz", "--file"])
-        .arg(format!("/proc/self/fd/{archive_fd}"))
-        .arg("--")
-        .arg(format!("cagents-{}/bin/cagentsd", release.version));
-    candidate::inherit(&mut extract, archive_fd);
-    let mut daemon = bounded_command(
-        &mut extract,
-        "candidate daemon extraction",
-        512 * 1024 * 1024,
-        Duration::from_secs(120),
-        cancellation,
-    )?;
-    let mut hash = Sha256::new();
-    let mut buffer = [0; 64 * 1024];
-    loop {
-        let count = daemon.read(&mut buffer)?;
-        if count == 0 {
-            break;
-        }
-        hash.update(&buffer[..count]);
-    }
-    Ok(format!("{:x}", hash.finalize()))
 }
 
 fn preflight_recovery_shell(shell: &Path) -> Result<(), UpdateError> {
@@ -3810,6 +4143,38 @@ fn preflight_recovery_shell(shell: &Path) -> Result<(), UpdateError> {
             "The update needs /bin/bash to preserve recovery ownership: {error}. The source daemon and panes are still running; nothing was changed in the installation"
         ))
     })
+}
+
+#[cfg(target_os = "linux")]
+fn supports_workspace_candidate(cli: &Path) -> bool {
+    let mut probe = Command::new(cli);
+    probe.args(["daemon", "start", "--help"]);
+    crate::install_guard::sanitize_child_environment(&mut probe);
+    // SAFETY: the probe takes no authority from this worker.
+    unsafe { probe.pre_exec(crate::daemon::seal_inherited_descriptors) };
+    let help = bounded_command(
+        &mut probe,
+        "Checking managed daemon startup support",
+        SMALL_ASSET_LIMIT,
+        Duration::from_secs(5),
+        &CancellationToken::new(),
+    )
+    .and_then(|mut output| {
+        let mut help = String::new();
+        output.read_to_string(&mut help)?;
+        Ok(help)
+    });
+    match help {
+        Ok(help) => help
+            .lines()
+            .any(|line| line.trim() == crate::install_guard::INSTALL_CANDIDATE_DAEMON_HELP),
+        Err(error) => {
+            eprintln!(
+                "Starting without the optional workspace marker because the capability check failed. {error}"
+            );
+            false
+        }
+    }
 }
 
 fn preflight_candidate_preparation(installer: &File) -> Result<(), UpdateError> {
@@ -3977,15 +4342,52 @@ fn read_private(path: &Path, limit: u64) -> Result<Vec<u8>, UpdateError> {
     }
     Ok(bytes)
 }
+fn read_job(state: &Path) -> Result<Option<UpdateJob>, UpdateError> {
+    match read_private(&state.join("status.json"), JOB_STATE_LIMIT) {
+        Ok(bytes) => Ok(Some(serde_json::from_slice(&bytes)?)),
+        Err(UpdateError::Io(error)) if error.kind() == io::ErrorKind::NotFound => Ok(None),
+        Err(error) => Err(error),
+    }
+}
+
 fn write_job(state: &Path, job: &UpdateJob) -> Result<(), UpdateError> {
-    let temporary = state.join(format!("status-{}.tmp", uuid::Uuid::new_v4()));
-    let mut file = private_create(&temporary)?;
-    serde_json::to_writer(&mut file, job)?;
-    file.write_all(b"\n")?;
-    file.sync_all()?;
-    fs::rename(&temporary, state.join("status.json"))?;
-    File::open(state)?.sync_all()?;
+    write_state_file(state, "status.json", job)
+}
+
+/// With the worker lease held, publish the replacement before retiring the
+/// optional details for the previous job.
+fn write_new_job(state: &Path, job: &UpdateJob) -> Result<(), UpdateError> {
+    write_job(state, job)?;
+    if let Err(error) = resume_census::clear(state) {
+        tracing::warn!(%error, "could not clear superseded update resume data");
+    }
     Ok(())
+}
+
+fn write_state_file(state: &Path, name: &str, value: &impl Serialize) -> Result<(), UpdateError> {
+    let temporary = state.join(format!("status-{}.tmp", uuid::Uuid::new_v4()));
+    write_state_file_through(state, name, &temporary, value)
+}
+
+fn write_state_file_through(
+    state: &Path,
+    name: &str,
+    temporary: &Path,
+    value: &impl Serialize,
+) -> Result<(), UpdateError> {
+    let mut file = private_create(temporary)?;
+    let result = (|| {
+        serde_json::to_writer(&mut file, value)?;
+        file.write_all(b"\n")?;
+        file.sync_all()?;
+        fs::rename(temporary, state.join(name))?;
+        File::open(state)?.sync_all()?;
+        Ok(())
+    })();
+    if result.is_err() {
+        let _ = fs::remove_file(temporary);
+    }
+    result
 }
 fn acquire_lock(state: &Path) -> Result<crate::instance::OwnedLock, UpdateError> {
     lock_file(open_worker_lock(state)?)
@@ -4100,7 +4502,6 @@ fn bounded_command_with_stderr(
         let start = Instant::now();
         let mut total = 0u64;
         let mut buffer = [0u8; 64 * 1024];
-        let mut eof = false;
         loop {
             if cancellation.cancelled() {
                 return Err(UpdateError::Cancelled);
@@ -4109,7 +4510,7 @@ fn bounded_command_with_stderr(
                 return Err(UpdateError::Timeout(operation));
             }
             match pipe.read(&mut buffer) {
-                Ok(0) => eof = true,
+                Ok(0) => (),
                 Ok(length) => {
                     total += length as u64;
                     if total > limit {
@@ -4118,16 +4519,33 @@ fn bounded_command_with_stderr(
                     file.write_all(&buffer[..length])?;
                     continue;
                 }
-                Err(error) if error.kind() == io::ErrorKind::WouldBlock => (),
+                Err(error) if error.kind() == io::ErrorKind::WouldBlock => {
+                    let mut watched = libc::pollfd {
+                        fd,
+                        events: libc::POLLIN,
+                        revents: 0,
+                    };
+                    // SAFETY: the pipe owns fd and watched holds one pollfd.
+                    // Recheck cancellation and the deadline after a bounded wait.
+                    if unsafe { libc::poll(&mut watched, 1, 20) } < 0 {
+                        let error = io::Error::last_os_error();
+                        if error.kind() != io::ErrorKind::Interrupted {
+                            return Err(error.into());
+                        }
+                    }
+                    continue;
+                }
                 Err(error) if error.kind() == io::ErrorKind::Interrupted => continue,
                 Err(error) => return Err(error.into()),
             }
-            if eof && let Some(status) = child.observed_exit_status()? {
+            if let Some(status) = child.observed_exit_status()? {
                 if !status.success() {
                     return Err(UpdateError::Exited { operation, status });
                 }
                 break;
             }
+            // Stdout reached EOF, but the child may still be running. A
+            // readability wait on a hung-up pipe would wake immediately.
             thread::sleep(Duration::from_millis(20));
         }
         let mut file = seal_file(file)?;
@@ -4433,6 +4851,7 @@ mod tests {
             for binary in ["cagents", "cagentsd", "cagents-ui"] {
                 fs::write(bin.join(binary), "fixture").unwrap();
             }
+            super::installed::write_dictation_fixture(&bin);
         }
         std::os::unix::fs::symlink("versions/1.2.3", prefix.join("current")).unwrap();
         let selected = prefix.join("versions/1.2.3/bin/cagents-ui");
@@ -4466,18 +4885,11 @@ mod tests {
     }
 
     #[test]
-    fn only_macos_sends_updates_to_its_installer() {
+    fn only_macos_requires_the_installer_for_local_package_switches() {
         assert_eq!(
             installer_updates_only(None).is_err(),
             cfg!(target_os = "macos")
         );
-        for (key, file_feed) in [(false, false), (true, false), (false, true)] {
-            assert_eq!(
-                requires_installer(key, file_feed),
-                cfg!(target_os = "macos")
-            );
-        }
-        assert!(!requires_installer(true, true));
         // Each command ends the text, so copying it takes nothing else.
         assert!(installer_updates(Some("0.2.5")).ends_with(
             "\n\ncurl -fsSL https://github.com/CarsonBurke/cagents/releases/download/v0.2.5/install-macos.sh | sh -s -- --version 0.2.5"
@@ -4488,19 +4900,23 @@ mod tests {
     }
 
     #[test]
-    fn an_idle_wait_names_each_conversation_as_it_becomes_idle() {
+    fn a_drain_names_each_conversation_as_its_turn_finishes() {
         use crate::model::TerminalId;
         let [lead, review, build] = [(); 3].map(|()| TerminalId::new());
         let named = |items: &[(TerminalId, &str)]| {
             items
                 .iter()
-                .map(|(id, name)| (*id, (*name).to_owned()))
+                .map(|(id, name)| impact::Waiting {
+                    id: *id,
+                    name: (*name).to_owned(),
+                    terminal: false,
+                })
                 .collect::<Vec<_>>()
         };
         let all = named(&[(lead, "lead"), (review, "review"), (build, "build")]);
         let started = idle_wait_progress(None, &all).unwrap();
         assert!(started.starts_with(
-            "Waiting for these conversations to finish their current work:\n  lead\n  review\n  build\n"
+            "The update installs once these conversations finish their current turn:\n  lead\n  review\n  build\n"
         ));
         assert!(started.contains("Ctrl-C cancels the update"));
         // An unchanged list says nothing more.
@@ -4508,21 +4924,46 @@ mod tests {
         let two = named(&[(lead, "lead"), (build, "build")]);
         assert_eq!(
             idle_wait_progress(Some(&all), &two).unwrap(),
-            "review is idle.\nStill waiting for 2 conversations.\n"
+            "review finished.\n2 turns still finishing: lead, build.\n"
         );
         let one = named(&[(lead, "lead")]);
         assert_eq!(
             idle_wait_progress(Some(&two), &one).unwrap(),
-            "build is idle.\nStill waiting for lead.\n"
+            "build finished.\n1 turn still finishing: lead.\n"
         );
         let joined = named(&[(lead, "lead"), (review, "review")]);
         assert_eq!(
             idle_wait_progress(Some(&one), &joined).unwrap(),
-            "Also waiting for:\n  review\nStill waiting for 2 conversations.\n"
+            "Also waiting for:\n  review\n2 turns still finishing: lead, review.\n"
         );
         assert_eq!(
             idle_wait_progress(Some(&one), &[]).unwrap(),
-            "lead is idle.\n"
+            "lead finished.\n"
+        );
+    }
+
+    #[test]
+    fn a_drain_says_a_terminal_waits_for_its_input_rather_than_a_turn() {
+        use crate::model::TerminalId;
+        let item = |name: &str, terminal| impact::Waiting {
+            id: TerminalId::new(),
+            name: name.into(),
+            terminal,
+        };
+        let shell = item("zsh", true);
+        let lead = item("lead", false);
+        assert_eq!(
+            idle_wait_progress(None, std::slice::from_ref(&shell)).unwrap(),
+            "The update installs once input sent to this terminal reaches its program:\n  zsh\nCtrl-C cancels the update.\n"
+        );
+        let both = vec![lead.clone(), shell.clone()];
+        assert_eq!(
+            idle_wait_progress(None, &both).unwrap(),
+            "The update installs once these conversations finish their current turn:\n  lead\nNew messages to them wait and are sent after the update.\nIt also waits until input sent to this terminal reaches its program:\n  zsh\nCtrl-C cancels the update; nothing has been interrupted.\n"
+        );
+        assert_eq!(
+            idle_wait_progress(Some(&both), std::slice::from_ref(&lead)).unwrap(),
+            "zsh's program has read its input.\n1 turn still finishing: lead.\n"
         );
     }
 
@@ -4653,41 +5094,6 @@ mod tests {
     }
 
     #[test]
-    #[cfg_attr(
-        not(target_os = "linux"),
-        ignore = "self-update is Linux-only: it relies on memfd seals and /proc"
-    )]
-    fn recovery_daemon_digest_uses_the_exact_verified_archive_member() {
-        let directory = tempfile::tempdir().unwrap();
-        let release = release("9.8.7");
-        let package = format!("cagents-{}", release.version);
-        let bin = directory.path().join(&package).join("bin");
-        fs::create_dir_all(&bin).unwrap();
-        fs::write(bin.join("cagentsd"), b"verified candidate daemon").unwrap();
-        fs::write(bin.join("cagents"), b"different CLI bytes").unwrap();
-        let archive = directory.path().join("release.tar.gz");
-        assert!(
-            Command::new("tar")
-                .args(["-czf"])
-                .arg(&archive)
-                .arg("-C")
-                .arg(directory.path())
-                .arg(&package)
-                .status()
-                .unwrap()
-                .success()
-        );
-        let archive = File::open(archive).unwrap();
-        assert_eq!(
-            archive_daemon_digest(&release, &archive, &CancellationToken::new()).unwrap(),
-            format!("{:x}", Sha256::digest(b"verified candidate daemon"))
-        );
-        let mut absent = release;
-        absent.version = "9.8.8".into();
-        assert!(archive_daemon_digest(&absent, &archive, &CancellationToken::new()).is_err());
-    }
-
-    #[test]
     fn working_floor_review_waits_before_the_destructive_list() {
         let mut output = Vec::new();
         assert_eq!(
@@ -4696,7 +5102,7 @@ mod tests {
         );
         assert_eq!(
             String::from_utf8(output).unwrap(),
-            "Enter: review stops when they finish   i: interrupt them now   n: cancel\n"
+            "Enter: review stops when they finish   i: review stops now   n: cancel\n"
         );
     }
 
@@ -4861,9 +5267,9 @@ mod tests {
         not(any(target_os = "linux", target_os = "macos")),
         ignore = "self-update runs only on Linux and macOS"
     )]
-    fn bounded_stream_preserves_success_and_size_failure() {
+    fn bounded_stream_preserves_delayed_output_and_size_failure() {
         let mut file = bounded_command(
-            Command::new("/bin/sh").args(["-c", "printf fixture"]),
+            Command::new("/bin/sh").args(["-c", "printf fix; /bin/sleep 0.05; printf ture"]),
             "owned fixture",
             7,
             Duration::from_secs(2),
@@ -4884,6 +5290,24 @@ mod tests {
             .unwrap_err()
             .to_string()
             .contains("size limit")
+        );
+    }
+
+    #[test]
+    #[cfg_attr(
+        not(any(target_os = "linux", target_os = "macos")),
+        ignore = "self-update runs only on Linux and macOS"
+    )]
+    fn bounded_stream_waits_for_delayed_exit_after_stdout_closes() {
+        let result = bounded_command(
+            Command::new("/bin/sh").args(["-c", "exec 1>&-; /bin/sleep 0.05; exit 7"]),
+            "closed stdout fixture",
+            1,
+            Duration::from_secs(2),
+            &CancellationToken::new(),
+        );
+        assert!(
+            matches!(result, Err(UpdateError::Exited { status, .. }) if status.code() == Some(7))
         );
     }
 
@@ -5455,7 +5879,23 @@ sys.exit(7)
     )]
     fn installed_entry_admits_supported_sources_and_uses_the_candidate_worker() {
         const CASE: &str = "CAGENTS_TEST_INSTALLED_ENTRY_OWNER";
+        const WINDOW_SLOT: &str = "CAGENTS_TEST_INSTALLED_ENTRY_WINDOW_SLOT";
+        const WINDOW_READY: &str = "CAGENTS_TEST_INSTALLED_ENTRY_WINDOW_READY";
+        const WINDOW_RELEASE: &str = "CAGENTS_TEST_INSTALLED_ENTRY_WINDOW_RELEASE";
         let selector = thread::current().name().unwrap().to_owned();
+        if std::env::var(CASE).as_deref() == Ok("window") {
+            let slot = std::env::var(WINDOW_SLOT).unwrap();
+            let ready = PathBuf::from(std::env::var_os(WINDOW_READY).unwrap());
+            let release = PathBuf::from(std::env::var_os(WINDOW_RELEASE).unwrap());
+            let _lease = crate::instance::WindowLease::acquire(false, Some(&slot)).unwrap();
+            fs::write(ready, b"ready").unwrap();
+            let deadline = Instant::now() + Duration::from_secs(15);
+            while !release.exists() {
+                assert!(Instant::now() < deadline);
+                thread::sleep(Duration::from_millis(5));
+            }
+            return;
+        }
         if std::env::var_os(CASE).is_none() {
             let directory = tempfile::Builder::new().prefix("u").tempdir().unwrap();
             let mut child = Command::new(std::env::current_exe().unwrap());
@@ -5526,6 +5966,70 @@ sys.exit(7)
         let window = locate(&prefix.join("versions/new/bin/cagents-ui")).unwrap();
         let old_window = locate(&prefix.join("versions/old/bin/cagents-ui")).unwrap();
         let served = window.version_root.clone();
+        let start_window = |layout: &InstallLayout, slot: &str| {
+            let executable = layout.version_root.join("bin/cagents-ui");
+            fs::copy(std::env::current_exe().unwrap(), &executable).unwrap();
+            let ready = root.join(format!("window-ready-{slot}"));
+            let release = root.join(format!("window-release-{slot}"));
+            let child = Command::new(executable)
+                .args(["--exact", &selector, "--nocapture", "--test-threads=1"])
+                .env(CASE, "window")
+                .env(WINDOW_SLOT, slot)
+                .env(WINDOW_READY, &ready)
+                .env(WINDOW_RELEASE, &release)
+                .stdout(Stdio::null())
+                .spawn()
+                .unwrap();
+            let mut fixture = Fixture { child, release };
+            let deadline = Instant::now() + Duration::from_secs(5);
+            while !ready.exists() {
+                assert!(fixture.child.try_wait().unwrap().is_none());
+                assert!(Instant::now() < deadline);
+                thread::sleep(Duration::from_millis(5));
+            }
+            fixture
+        };
+        // The candidate is already selected while the stopped daemon's old
+        // window still holds its lease. The CLI can admit the candidate's
+        // worker. Mixed ownership and a window already on target stay fenced.
+        let mut old = start_window(&old_window, "primary");
+        let (version, window_owner_bin) = installed_entry_worker(&window, &served, true).unwrap();
+        assert_eq!(version, "new");
+        assert_eq!(window_owner_bin, Some(old_window.version_root.join("bin")));
+        let request = serde_json::to_vec(&UpdateRequest::InstalledFromTerminal {
+            root: served.clone(),
+            window_owner_bin,
+        })
+        .unwrap();
+        let UpdateRequest::InstalledFromTerminal {
+            root: target,
+            window_owner_bin: Some(expected),
+        } = serde_json::from_slice(&request).unwrap()
+        else {
+            panic!("the worker request should retain the verified old window owner");
+        };
+        assert_eq!(target, served);
+        let verify_before_preparation = || {
+            let guard = crate::instance::UiUpdateGuard::acquire()?;
+            verify_installed_window_owner(&window, &expected, &guard.verified_windows()?)
+        };
+        verify_before_preparation().unwrap();
+        assert!(installed_entry_worker(&window, &served, false).is_err());
+        let mut new = start_window(&window, "second");
+        assert!(verify_before_preparation().is_err());
+        assert!(old.child.try_wait().unwrap().is_none());
+        assert!(new.child.try_wait().unwrap().is_none());
+        let mixed = installed_entry_worker(&window, &served, true).unwrap_err();
+        assert!(
+            mixed
+                .to_string()
+                .contains("live windows belong to different")
+        );
+        old.finish();
+        assert!(verify_before_preparation().is_err());
+        assert!(installed_entry_worker(&window, &served, true).is_err());
+        new.finish();
+        assert!(installed_entry_worker(&window, &served, true).is_err());
         let proof = crate::model::HostSessionProof {
             host_session_id: crate::model::HostSessionId::new("private-installed-entry"),
             boot_id: crate::daemon::read_boot_id().unwrap(),
@@ -5647,7 +6151,7 @@ finally:
         // Unknown source protocols are refused without decoding their DTOs
         // or asking any older worker to perform the update.
         let mut fixture = start(&executable, false, true, 1, None);
-        let error = installed_entry_worker(&window, &served)
+        let error = installed_entry_worker(&window, &served, true)
             .unwrap_err()
             .to_string();
         assert!(
@@ -5661,10 +6165,13 @@ finally:
         // is from the staged CLI (#2431); entry sends no impact or
         // preparation request and never probes an older worker.
         let mut fixture = start(&executable, true, true, 2, None);
-        assert_eq!(installed_entry_worker(&old_window, &served).unwrap(), "new");
+        assert_eq!(
+            installed_entry_worker(&old_window, &served, true).unwrap(),
+            ("new".into(), None)
+        );
         fixture.finish();
         let mut fixture = start(&executable, true, false, 2, None);
-        assert!(installed_entry_worker(&window, &served).is_err());
+        assert!(installed_entry_worker(&window, &served, true).is_err());
         fixture.finish();
         // Unknown service at the served candidate must not fall back to the
         // old window's CLI merely to replace that window's UI.
@@ -5676,7 +6183,7 @@ finally:
             1,
             None,
         );
-        assert!(installed_entry_worker(&old_window, &served).is_err());
+        assert!(installed_entry_worker(&old_window, &served, true).is_err());
         fixture.finish();
         let foreign = root.join("foreign");
         fs::DirBuilder::new().mode(0o700).create(&foreign).unwrap();
@@ -5693,7 +6200,7 @@ finally:
             2,
             None,
         );
-        assert!(installed_entry_worker(&window, &served).is_err());
+        assert!(installed_entry_worker(&window, &served, true).is_err());
         fixture.finish();
         fs::remove_file(foreign.join(".cagents-install-root")).unwrap();
         let mut fixture = start(
@@ -5703,7 +6210,7 @@ finally:
             2,
             None,
         );
-        assert!(installed_entry_worker(&window, &served).is_err());
+        assert!(installed_entry_worker(&window, &served, true).is_err());
         fixture.finish();
         // An older installed executable at the CURRENT protocol still owns
         // real sessions. Exercise the production installed-preview path, not
@@ -5914,6 +6421,7 @@ finally:
             url: format!("https://github.com/{REPOSITORY}/releases/tag/v{version}"),
             notes: String::new(),
             metadata: [1; 32],
+            required_protocol: None,
             archive: asset(format!("cagents-{version}-x86_64-unknown-linux-gnu.tar.gz")),
             checksums: asset("SHA256SUMS".into()),
             installer: asset("install.sh".into()),
@@ -6009,8 +6517,7 @@ finally:
         );
     }
 
-    /// Builds `<root>/{.cagents-install-root,versions/<v>/bin/{cagents,cagents-ui,cagentsd}}`
-    /// and points `current` at `served`.
+    /// Builds complete installations and points `current` at `served`.
     fn install_tree(root: &Path, versions: &[&str], served: &str) {
         fs::write(root.join(".cagents-install-root"), b"cagents install root").unwrap();
         for version in versions {
@@ -6019,6 +6526,7 @@ finally:
             for name in ["cagents", "cagents-ui", "cagentsd"] {
                 fs::write(bin.join(name), b"binary").unwrap();
             }
+            installed::write_dictation_fixture(&bin);
         }
         std::os::unix::fs::symlink(
             root.join("versions").join(served),
@@ -6403,6 +6911,8 @@ finally:
                 "reopened-window-starts-daemon",
                 "absent-source-with-prepared-checkpoint",
                 "successor-mismatch",
+                #[cfg(target_os = "linux")]
+                "selected-candidate-probe-timeout",
             ] {
                 // A retained Prepared checkpoint belongs to this one case;
                 // later cases must not consume or remove another case's state.
@@ -6424,9 +6934,29 @@ finally:
                     .env("XDG_STATE_HOME", isolated.path().join("state"))
                     .env("XDG_CACHE_HOME", isolated.path().join("cache"))
                     .env("HOME", isolated.path())
+                    .env(
+                        crate::install_guard::INSTALL_CANDIDATE_DAEMON_ENV,
+                        "/stale/cagentsd",
+                    )
                     .output()
                     .unwrap();
                 assert!(output.status.success(), "{failure}: {output:?}");
+                if failure == "selected-candidate-probe-timeout" {
+                    let stderr = String::from_utf8_lossy(&output.stderr);
+                    assert!(stderr.contains("the capability check failed"), "{stderr}");
+                    assert!(stderr.contains("timed out"), "{stderr}");
+                }
+            }
+            return;
+        }
+        if std::env::var(MODE).unwrap() == "target-verifier" {
+            let census = PathBuf::from(std::env::var_os("CAGENTS_TEST_VERIFIER_CENSUS").unwrap());
+            let outcome = PathBuf::from(std::env::var_os("CAGENTS_TEST_VERIFIER_OUTCOME").unwrap());
+            let root = PathBuf::from(std::env::var_os("CAGENTS_TEST_HEADLESS_ROOT").unwrap());
+            if recovery::verify_file(&census, &outcome, false, false, false, false).is_ok() {
+                fs::write(root.join("candidate-verifier-answered"), b"ready").unwrap();
+            } else {
+                std::process::exit(1);
             }
             return;
         }
@@ -6514,6 +7044,13 @@ finally:
                             complete: true,
                         },
                         ClientRequest::ChatList => ServerResponse::ChatListed { sessions: vec![] },
+                        ClientRequest::ReadWorkspaceMetadata {
+                            query: crate::workspace_model::metadata::Query::Identity,
+                        } => ServerResponse::WorkspaceMetadata(
+                            crate::workspace_model::metadata::Reply::Identity(
+                                uuid::Uuid::from_u128(1),
+                            ),
+                        ),
                         _ => panic!("unexpected verification request"),
                     };
                     if write_frame(
@@ -6554,14 +7091,36 @@ finally:
             prefix: root.path().into(),
             version: "old".into(),
         };
-        let bin = root.path().join("versions/old/bin");
+        let selected = if failure == "selected-candidate-probe-timeout" {
+            "versions/new"
+        } else {
+            "versions/old"
+        };
+        let bin = root.path().join(selected).join("bin");
         fs::create_dir_all(&bin).unwrap();
         // Model the installer's restored pointer after a pre-start failure.
         // There are no UI windows to start a daemon on the worker's behalf.
-        std::os::unix::fs::symlink("versions/old", root.path().join("current")).unwrap();
+        std::os::unix::fs::symlink(selected, root.path().join("current")).unwrap();
         let script = r#"#!/usr/bin/python3
 import json, os, pathlib, subprocess, sys, time
 root = pathlib.Path(__file__).resolve().parents[3]
+if sys.argv[1:4] == ['--no-start', 'daemon', 'verify-update-census']:
+    _, _, _, _, census_flag, census, outcome_flag, outcome = sys.argv
+    assert (census_flag, outcome_flag) == ('--census', '--outcome')
+    os.environ['CAGENTS_TEST_HEADLESS_RECOVERY']='target-verifier'
+    os.environ['CAGENTS_TEST_HEADLESS_ROOT']=str(root)
+    os.environ['CAGENTS_TEST_VERIFIER_CENSUS']=census
+    os.environ['CAGENTS_TEST_VERIFIER_OUTCOME']=outcome
+    executable=os.environ['CAGENTS_TEST_HEADLESS_EXEC']
+    os.execv(executable, [executable, '--exact',
+        'update::tests::transferred_lease_skips_source_prepare_and_survives_installer_start_failure',
+        '--nocapture', '--test-threads=1'])
+if os.environ['CAGENTS_TEST_RECOVERY_FAILURE']=='selected-candidate-probe-timeout':
+    assert 'CAGENTS_INSTALL_CANDIDATE_DAEMON' not in os.environ
+    if sys.argv[1:] == ['daemon', 'start', '--help']:
+        with (root/'probe-attempts').open('a') as f: f.write('probe\n')
+        time.sleep(60)
+        sys.exit(1)
 assert sys.argv[1:] == ['daemon','start']  # No second source prepare.
 with (root/'start-attempts').open('a') as f: f.write('attempt\n')
 if os.environ['CAGENTS_TEST_RECOVERY_FAILURE']=='start-exit-zero-without-service': sys.exit(0)
@@ -6742,6 +7301,17 @@ if os.environ['CAGENTS_TEST_RECOVERY_FAILURE']=='start-nonzero-with-service': sy
         if failure == "recovery-recording-failure" {
             fs::create_dir(root.path().join("status.json")).unwrap();
             fs::create_dir(recovery::outcome_path(root.path(), &job.id)).unwrap();
+            #[cfg(target_os = "linux")]
+            {
+                // The worker can only verify the candidate through its
+                // matched CLI, as when the target speaks a newer wire. Make
+                // the canonical outcome path unwritable without breaking
+                // the daemon's authenticated, generation-bracketed census.
+                let target = root.path().join("versions/new/bin/cagents");
+                fs::create_dir_all(target.parent().unwrap()).unwrap();
+                fs::write(&target, script).unwrap();
+                fs::set_permissions(target, fs::Permissions::from_mode(0o700)).unwrap();
+            }
         }
         let mut installer_result = if matches!(
             failure.as_str(),
@@ -6797,17 +7367,15 @@ if os.environ['CAGENTS_TEST_RECOVERY_FAILURE']=='start-nonzero-with-service': sy
                 assert!(reopen.status().unwrap().success());
                 assert!(HostLease::is_held(&paths).unwrap());
             }
-            let final_result = settled
-                .and_then(|_| verify_reopened_service(&context, root.path(), &mut job, None))
-                .and_then(|handoff| {
-                    finish_reopening_windows(
-                        root.path(),
-                        &mut job,
-                        installer_result,
-                        handoff,
-                        Ok(None),
-                    )
-                });
+            let handoff = settled
+                .and_then(|_| verify_reopened_service(&context, root.path(), &job, None, true));
+            let final_result = finish_reopening_windows(
+                root.path(),
+                &mut job,
+                installer_result,
+                handoff,
+                Ok(None),
+            );
             finish_worker(root.path(), &mut job, final_result, &mut survivors).unwrap();
             let persisted: UpdateJob =
                 serde_json::from_slice(&fs::read(root.path().join("status.json")).unwrap())
@@ -7011,7 +7579,7 @@ if os.environ['CAGENTS_TEST_RECOVERY_FAILURE']=='start-nonzero-with-service': sy
                 root.path(),
                 &mut job,
                 installer_result,
-                Handoff::Served,
+                Ok(Handoff::Served),
                 Ok(None),
             );
             finish_worker(root.path(), &mut job, final_result, &mut survivors).unwrap_err();
@@ -7029,6 +7597,12 @@ if os.environ['CAGENTS_TEST_RECOVERY_FAILURE']=='start-nonzero-with-service': sy
             fs::read_to_string(root.path().join("start-attempts")).unwrap(),
             "attempt\n"
         );
+        if failure == "selected-candidate-probe-timeout" {
+            assert_eq!(
+                fs::read_to_string(root.path().join("probe-attempts")).unwrap(),
+                "probe\n"
+            );
+        }
         if expected_failure {
             // The cause leads; recovery text follows it rather than replacing it.
             assert!(
@@ -7039,7 +7613,29 @@ if os.environ['CAGENTS_TEST_RECOVERY_FAILURE']=='start-nonzero-with-service': sy
             if failure == "recovery-recording-failure" {
                 assert!(root.path().join("daemon-ready").exists());
                 assert!(HostLease::is_held(&paths).unwrap());
-                assert!(job.message.contains("could not record recovery"));
+                #[cfg(target_os = "linux")]
+                assert!(root.path().join("candidate-verifier-answered").exists());
+                let recording = recording_error_before_reopen(settled).unwrap();
+                let Some(error @ UpdateError::RecoveryUnrecorded { .. }) = recording else {
+                    panic!(
+                        "Ready verification must survive the failed receipt write: {recording:?}"
+                    );
+                };
+                let message = error.to_string();
+                assert!(message.contains("inventory was verified"));
+                assert!(message.contains("could not record recovery"));
+                assert!(!message.contains("unverified"));
+                assert!(message.contains("--no-start daemon status"));
+                assert!(matches!(
+                    finish_reopening_windows(
+                        root.path(),
+                        &mut job,
+                        Ok(()),
+                        Err(error),
+                        Ok(Some("fixture window reported ready".to_owned())),
+                    ),
+                    Err(UpdateError::RecoveryUnrecorded { .. })
+                ));
             } else if failure == "start-nonzero-with-service" {
                 assert!(root.path().join("daemon-ready").exists());
                 assert!(job.message.contains("inventory was verified"));
@@ -7304,7 +7900,8 @@ sys.stdin.buffer.read(1)
             decided: Vec::new(),
             output: Vec::new(),
         };
-        let error = drive_terminal_review_with(job, false, false, &mut terminal).unwrap_err();
+        let error = drive_terminal_review_with(job, false, impact::Policy::WhenIdle, &mut terminal)
+            .unwrap_err();
         assert!(matches!(terminal.decided[..], [UpdateChoice::Cancel]));
         assert!(
             matches!(&error, UpdateError::Refused(refusal) if !refusal.sessions.is_empty()),
@@ -7402,7 +7999,7 @@ sys.stdin.buffer.read(1)
             worker_checks: 0,
             output: Vec::new(),
         };
-        let error = drive_terminal_review_with(job, false, false, &mut terminal)
+        let error = drive_terminal_review_with(job, false, impact::Policy::WhenIdle, &mut terminal)
             .unwrap_err()
             .to_string();
         assert_eq!(terminal.pauses, 1);
@@ -7872,6 +8469,7 @@ mod reconciliation_tests {
         for executable in ["cagents", "cagents-ui", "cagentsd"] {
             fs::write(bin.join(executable), b"fixture").unwrap();
         }
+        installed::write_dictation_fixture(&bin);
         std::os::unix::fs::symlink("versions/0.2.4", prefix.join("current")).unwrap();
         let layout = locate(&bin.join("cagentsd")).unwrap();
         let state = prefix.join(".update");

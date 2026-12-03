@@ -5,13 +5,20 @@ mod automation_ui;
 mod branch_ui;
 #[cfg(feature = "integrated-browser")]
 mod browser_import_ui;
+#[cfg(feature = "integrated-browser")]
+mod browser_menu;
 #[cfg(test)]
 mod channel_open_workload;
 mod channel_ui;
 mod chat_close;
 mod chat_ui;
+#[cfg(feature = "integrated-browser")]
+mod chrome_popup;
+#[cfg(feature = "integrated-browser")]
+mod chrome_tip;
 mod chrome_ui;
-mod command_text;
+use cagents_ui_kit::terminal::TerminalWidget;
+use cagents_ui_transcript::command_text;
 mod context_sections;
 mod daemon_health_ui;
 mod daemon_recovery;
@@ -27,11 +34,15 @@ mod ingress;
 mod inspector_activity;
 mod inspector_rail;
 mod phone_ui;
+use crate::editor_assistance::{self, DocumentUpdate, OpenDocument, RoutedEvent};
 use crate::file_manager;
 #[cfg(test)]
 use crate::file_manager::open_system_url_with_opener;
+mod browser_agents;
 #[cfg(feature = "integrated-browser")]
 mod browser_backend;
+#[cfg(feature = "integrated-browser")]
+mod browser_document;
 mod browser_host;
 mod file_ui;
 #[cfg(any(debug_assertions, feature = "development"))]
@@ -67,6 +78,10 @@ mod safety_tests;
 mod saved_terminal;
 mod session_recovery;
 mod settings_ui;
+pub use cagents_ui_settings::{SettingsCategory, SettingsField};
+use cagents_ui_settings::{
+    SettingsDecision, SettingsDraft, SettingsFeedback, refusal, settings_update,
+};
 mod shared_views;
 mod sidebar_selection_ui;
 mod sidebar_ui;
@@ -152,7 +167,7 @@ use crate::{
     account::{self, Account},
     design::{self, InspectorLayout, space},
     github::{
-        CreatePullRequestRequest, GitHubAvailability, GitHubRepoKey, GitHubService,
+        CreatePullRequestRequest, GitHubAvailability, GitHubError, GitHubRepoKey, GitHubService,
         PullRequestCreationOutcome,
     },
     inspector::{self, InspectorAction},
@@ -181,7 +196,7 @@ use crate::{
     },
     settings::{
         self, AppSettings, AppTheme, KeyboardShortcuts, LinkOpenDestination, LinkOpenGesture,
-        PullRequestOpenTarget, TerminalCursorStyle,
+        PullRequestOpenTarget,
     },
     sidebar::{
         self, ActiveWorktreeKey, FileTree, MutationKind, PanelSection, SidebarAction,
@@ -189,9 +204,7 @@ use crate::{
         SidebarPullRequest, SidebarState, SidebarWorktree, SourceControlModel,
     },
     splitter::{Edge as SplitterEdge, Splitter},
-    terminal::{
-        HostedTerminalHandle, TerminalConfig, TerminalEvent, TerminalSurface, TerminalWidget,
-    },
+    terminal::{HostedTerminalHandle, TerminalConfig, TerminalEvent, TerminalSurface},
     ui_controls::Icon,
     workspace::{
         CardWidth, ViewportUpdate, VisibilityClass, VisibilityTransition, Workspace, WorkspaceCard,
@@ -284,7 +297,6 @@ const EXIT_FLUSH_GRACE: Duration = Duration::from_millis(16);
 /// within a frame; the bound only keeps a lost report from leaving an
 /// invisible process holding the session lease, so no new window could open.
 const EXIT_WINDOW_CLOSE_TIMEOUT: Duration = Duration::from_secs(2);
-const CONTENT_MAX_WIDTH: f32 = 560.0;
 const STATUS_SURFACE_MAX_WIDTH: f32 = 360.0;
 
 /// Variants are ordered by escalation, so `max` picks the severity a combined
@@ -343,7 +355,7 @@ enum NoticeKey {
     SurfaceVisibility,
     /// Committing this exact project/worktree/path identity.
     GitCommit(ActiveWorktreeKey),
-    /// Saving this chat's return to a terminal.
+    /// Returning this chat to a terminal, or saving that it did.
     ChatReturn(CardId),
     /// Closing this chat, which the daemon refused.
     ChatClose(CardId),
@@ -360,6 +372,10 @@ enum NoticeKey {
     CloseWaiting(CardId),
     /// Putting the conversations that lost their connection back on it.
     ChatReattach,
+    /// A window whose first startup could not verify its recovered workspace.
+    StartupRecovery,
+    /// A job whose update could not be verified.
+    UpdateVerification(String),
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -371,6 +387,10 @@ struct TransientNotice {
     /// bug report or a search; drawn beneath the message.
     details: Option<String>,
     key: Option<NoticeKey>,
+    /// Whether this is the only answer to something the reader asked for. The
+    /// daemon's health banner stands in for reports nobody asked for, but it
+    /// can't say that this request failed, and goes once the daemon answers.
+    answers_request: bool,
 }
 
 /// Notices retained for review. Bounded because nothing else bounds them: the
@@ -665,8 +685,8 @@ fn terminal_handoff_pending_notice(error: String) -> TransientNotice {
 /// A card the window's saved state could not restore. The notice stands until
 /// the card opens here anyway, as a pane another window or the daemon still
 /// holds does, and then the copy that arrived replaces the unreadable one.
-fn card_restore_notice(warning: &cagents::persistence::RestoreWarning) -> TransientNotice {
-    use cagents::persistence::RestoreProblem;
+fn card_restore_notice(warning: &cagents_window_store::RestoreWarning) -> TransientNotice {
+    use cagents_window_store::RestoreProblem;
     let title = &warning.title;
     match &warning.problem {
         RestoreProblem::Missing => TransientNotice::warning(format!(
@@ -695,7 +715,23 @@ impl TransientNotice {
             message: message.into(),
             details: None,
             key: None,
+            answers_request: false,
         }
+    }
+
+    /// Keeps the notice when the daemon's health banner is showing.
+    fn answering_request(mut self) -> Self {
+        self.answers_request = true;
+        self
+    }
+
+    /// Whether the daemon's health banner, showing `health`, says all this
+    /// notice would.
+    fn replaced_by(&self, health: &crate::daemon_health::State) -> bool {
+        !self.answers_request
+            && std::iter::once(&self.message)
+                .chain(&self.details)
+                .any(|text| crate::daemon_health::replaces_notice(health, text))
     }
 
     /// Ties the notice to the operation that raised it; see [`NoticeKey`].
@@ -1382,6 +1418,7 @@ impl OwedProjection {
 /// What `update` notes before dispatching its message, for the projection
 /// and the postlude that follow it.
 struct UpdateEntry {
+    channel_cleanup_paused: bool,
     notice_control: Option<NoticeSeverity>,
     /// The update's workspace pipeline timing is on, so its chrome
     /// projection times its phases too.
@@ -1441,7 +1478,7 @@ struct UiActivationSource(async_channel::Receiver<instance::UiActivation>);
 
 /// Hosted terminals observed on the daemon, from the inventory observer thread.
 #[derive(Clone)]
-struct HostedTerminalSource(async_channel::Receiver<Vec<crate::terminal::ipc::TerminalDescriptor>>);
+struct HostedTerminalSource(async_channel::Receiver<terminal_adoption::InventoryObservation>);
 
 impl PartialEq for HostedTerminalSource {
     fn eq(&self, _other: &Self) -> bool {
@@ -1649,7 +1686,7 @@ fn hosted_terminal_stream(
     source: &HostedTerminalSource,
 ) -> Pin<
     Box<
-        dyn cosmic::iced::futures::Stream<Item = Vec<crate::terminal::ipc::TerminalDescriptor>>
+        dyn cosmic::iced::futures::Stream<Item = terminal_adoption::InventoryObservation>
             + Send
             + 'static,
     >,
@@ -2173,7 +2210,10 @@ static STARTING_DIRECTORY: LazyLock<PathBuf> = LazyLock::new(|| {
 
 /// A terminal that has never run, under a new identity, waiting to launch `launch`.
 pub(super) fn fresh_terminal_session(launch: LaunchRecipe) -> TerminalSession {
-    let id = TerminalId::new();
+    terminal_session_with_id(launch, TerminalId::new())
+}
+
+fn terminal_session_with_id(launch: LaunchRecipe, id: TerminalId) -> TerminalSession {
     TerminalSession {
         owned_codex_listener: None,
         recovery_origin: None,
@@ -2509,13 +2549,15 @@ pub struct LoadedRepository {
     repository: Option<RepositoryInfo>,
     worktrees: Vec<(WorktreeRecord, Option<StatusSnapshot>)>,
     github: GitHubAvailability,
-    review_repository: Option<GitHubRepoKey>,
+    review_binding: Option<review_request_ui::RepositoryBinding>,
     head_repositories: HashMap<crate::model::WorktreeId, GitHubRepoKey>,
 }
 
+/// A branch's pull request, and when and as whom it was read.
+type BranchPullRequest = (crate::github::PullRequest, Option<crate::work::Read>);
 type WorktreePrCacheKey = (GitHubRepoKey, GitHubRepoKey, String, String);
 static WORKTREE_PR_CACHE: LazyLock<
-    Mutex<HashMap<WorktreePrCacheKey, (Instant, Option<crate::github::PullRequest>)>>,
+    Mutex<HashMap<WorktreePrCacheKey, (Instant, Option<BranchPullRequest>)>>,
 > = LazyLock::new(|| Mutex::new(HashMap::new()));
 static WORKTREE_PR_LOOKUP_LOCK: Mutex<()> = Mutex::new(());
 const WORKTREE_PR_CACHE_TTL: Duration = Duration::from_secs(30 * 60);
@@ -2528,10 +2570,16 @@ pub struct ArchivedWorktreePr {
     pull_request: crate::github::PullRequest,
     worktree: crate::model::WorktreeId,
     validated_head: String,
+    /// When and as whom the pull request was read.
+    read: Option<crate::work::Read>,
 }
 
 impl ArchivedWorktreePr {
-    /// Orders associations by PR so cleanup can take each PR once.
+    fn seen(&self) -> (&crate::github::PullRequest, Option<crate::work::Read>) {
+        (&self.pull_request, self.read)
+    }
+
+    /// Keeps association selection deterministic across resolver workers.
     fn sort_key(&self) -> (u64, crate::model::WorktreeId, &str) {
         (
             self.pull_request.number,
@@ -2551,11 +2599,28 @@ impl ArchivedWorktreePr {
                 == Some(self.pull_request.head_ref_name.as_str())
             && self.pull_request.belongs_to_head(head_repository)
     }
+}
 
-    fn is_valid_for(&self, record: &WorktreeRecord, head_repository: &GitHubRepoKey) -> bool {
-        self.matches(record, head_repository)
-            && record.head_oid.as_deref() == Some(self.validated_head.as_str())
+#[derive(Debug, Clone, Default)]
+pub struct ArchivedPrRefresh {
+    associations: Vec<ArchivedWorktreePr>,
+    unanswered: HashMap<crate::model::WorktreeId, ArchivedPrLookup>,
+}
+
+impl ArchivedPrRefresh {
+    fn seen(
+        &self,
+    ) -> impl Iterator<Item = (&crate::github::PullRequest, Option<crate::work::Read>)> {
+        self.associations.iter().map(ArchivedWorktreePr::seen)
     }
+}
+
+/// The exact checkout query that returned no usable answer.
+#[derive(Debug, Clone)]
+struct ArchivedPrLookup {
+    source: GitHubRepoKey,
+    branch: String,
+    head: String,
 }
 
 /// Resolve branches missing from the recent PR page within their source
@@ -2568,14 +2633,14 @@ fn attached_worktree_pull_requests(
     recent: &[crate::github::PullRequest],
     head_repositories: &HashMap<crate::model::WorktreeId, GitHubRepoKey>,
     cancellation: &CancellationToken,
-) -> Vec<ArchivedWorktreePr> {
+) -> ArchivedPrRefresh {
     // One repository lookup wave at a time keeps a global refresh from
     // multiplying the eight gh subprocesses by the number of projects.
     let _lookup_guard = WORKTREE_PR_LOOKUP_LOCK
         .lock()
         .unwrap_or_else(|p| p.into_inner());
     if cancellation.is_cancelled() {
-        return Vec::new();
+        return ArchivedPrRefresh::default();
     }
     // Checkouts sharing a branch and HEAD share one lookup; each still
     // receives its own proof.
@@ -2622,7 +2687,7 @@ fn attached_worktree_pull_requests(
         missing[index].4.push(record.id);
     }
     if missing.is_empty() {
-        return Vec::new();
+        return ArchivedPrRefresh::default();
     }
     WORKTREE_PR_CACHE
         .lock()
@@ -2635,11 +2700,11 @@ fn attached_worktree_pull_requests(
                     Duration::from_secs(5 * 60)
                 }
         });
-    let found = Mutex::new(Vec::new());
+    let refresh = Mutex::new(ArchivedPrRefresh::default());
     std::thread::scope(|scope| {
         for shard in 0..8 {
             let missing = &missing;
-            let found = &found;
+            let refresh = &refresh;
             scope.spawn(move || {
                 for (branch, oid, path, head_repository, ids) in
                     missing.iter().skip(shard).step_by(8)
@@ -2666,6 +2731,7 @@ fn attached_worktree_pull_requests(
                                 }
                         })
                         .map(|(_, pr)| pr.clone());
+                    let reading = crate::github::Reading::start();
                     let resolved = match cached {
                         Some(result) => result,
                         None => match github.resolve_branch_head(
@@ -2680,45 +2746,67 @@ fn attached_worktree_pull_requests(
                                     pr.head_ref_oid == *oid
                                         || pr_head_is_ancestor(path, &pr.head_ref_oid, oid)
                                 });
+                                let result = result.map(|pr| (pr, reading.finish()));
                                 WORKTREE_PR_CACHE
                                     .lock()
                                     .unwrap_or_else(|p| p.into_inner())
                                     .insert(cache_key, (Instant::now(), result.clone()));
                                 result
                             }
-                            Err(_) => continue,
+                            Err(GitHubError::AmbiguousBranchHead) => None,
+                            Err(_) => {
+                                refresh
+                                    .lock()
+                                    .unwrap_or_else(|p| p.into_inner())
+                                    .unanswered
+                                    .extend(ids.iter().map(|&id| {
+                                        (
+                                            id,
+                                            ArchivedPrLookup {
+                                                source: head_repository.clone(),
+                                                branch: branch.clone(),
+                                                head: oid.clone(),
+                                            },
+                                        )
+                                    }));
+                                continue;
+                            }
                         },
                     };
-                    if let Some(pr) = resolved {
-                        found
+                    if let Some((pr, read)) = resolved {
+                        refresh
                             .lock()
                             .unwrap_or_else(|p| p.into_inner())
+                            .associations
                             .extend(ids.iter().map(|&worktree| ArchivedWorktreePr {
                                 pull_request: pr.clone(),
                                 worktree,
                                 validated_head: oid.clone(),
+                                read,
                             }));
                     }
                 }
             });
         }
     });
-    let mut result = found.into_inner().unwrap_or_else(|p| p.into_inner());
-    result.sort_by(|a, b| a.sort_key().cmp(&b.sort_key()));
+    let mut result = refresh.into_inner().unwrap_or_else(|p| p.into_inner());
+    result
+        .associations
+        .sort_by(|a, b| a.sort_key().cmp(&b.sort_key()));
     result
 }
 
 fn matching_attached_pr<'a>(
     record: &WorktreeRecord,
     head_repository: &GitHubRepoKey,
-    pull_requests: &'a [crate::github::PullRequest],
+    pull_requests: impl IntoIterator<Item = &'a crate::github::PullRequest>,
 ) -> Option<&'a crate::github::PullRequest> {
     if record.detached || record.bare {
         return None;
     }
     let branch = record.branch.as_deref()?.strip_prefix("refs/heads/")?;
     let oid = record.head_oid.as_deref()?;
-    let mut exact = pull_requests.iter().filter(|pr| {
+    let mut exact = pull_requests.into_iter().filter(|pr| {
         pr.head_ref_name == branch && pr.head_ref_oid == oid && pr.belongs_to_head(head_repository)
     });
     let first = exact.next()?;
@@ -2744,73 +2832,82 @@ fn pr_head_is_ancestor(worktree: &Path, pr_head: &str, local_head: &str) -> bool
 fn apply_attached_worktree_prs(
     project: &mut SidebarProject,
     worktrees: &[(WorktreeRecord, Option<StatusSnapshot>)],
-    recent: &[crate::github::PullRequest],
     archived: &[ArchivedWorktreePr],
 ) {
     let records = worktrees
         .iter()
         .map(|(record, _)| (record.id, record))
         .collect::<HashMap<_, _>>();
+    let recent = if project.github_ready {
+        project.pull_requests.as_slice()
+    } else {
+        &[]
+    };
     for row in &mut project.worktrees {
         let Some(record) = records.get(&row.id).copied() else {
+            continue;
+        };
+        let Some(head_repository) = row.head_repository.as_ref() else {
+            row.clear_pull_request();
             continue;
         };
         if record.detached || record.bare {
             row.clear_pull_request();
             continue;
         }
-        let Some(head_repository) = row.head_repository.as_ref() else {
-            row.clear_pull_request();
-            continue;
-        };
-        let valid_archived = || {
+
+        let candidates = || {
             archived
                 .iter()
-                .filter(|association| association.is_valid_for(record, head_repository))
-                .map(|association| &association.pull_request)
+                .filter(|association| association.matches(record, head_repository))
         };
-        let mut exact = recent.iter().chain(valid_archived()).filter(|pr| {
-            record
-                .branch
-                .as_deref()
-                .and_then(|branch| branch.strip_prefix("refs/heads/"))
-                == Some(pr.head_ref_name.as_str())
-                && record.head_oid.as_deref() == Some(pr.head_ref_oid.as_str())
-                && pr.belongs_to_head(head_repository)
+        let valid_archived = || {
+            candidates().filter(|association| {
+                record.head_oid.as_deref() == Some(association.validated_head.as_str())
+            })
+        };
+        let mut exact_archived = valid_archived().filter(|association| {
+            record.head_oid.as_deref() == Some(association.pull_request.head_ref_oid.as_str())
         });
-        let first = exact.next();
-        let ambiguous = first.is_some_and(|first| exact.any(|pr| pr.number != first.number));
+        let mut exact_recent = recent.iter().filter(|pr| {
+            pr.head_oid.is_some() && pr.head_oid == record.head_oid && pr.matches_worktree(row)
+        });
+        let first_recent = exact_recent.next();
+        let first_archived = exact_archived.next();
+        let mut exact_numbers = first_recent
+            .into_iter()
+            .chain(exact_recent)
+            .map(|pr| pr.number)
+            .chain(
+                first_archived
+                    .into_iter()
+                    .chain(exact_archived)
+                    .map(|association| association.pull_request.number),
+            );
+        let ambiguous = exact_numbers
+            .next()
+            .is_some_and(|first| exact_numbers.any(|number| number != first));
+
         if ambiguous {
             row.clear_pull_request();
-        } else if let Some(pr) = first {
-            row.set_pull_request(SidebarPullRequest::from_github(
-                project.id,
-                pr,
-                &pr.check_summaries(),
-            ));
-        } else if let Some(branch) = record
-            .branch
-            .as_deref()
-            .and_then(|branch| branch.strip_prefix("refs/heads/"))
-            && let Some(pr) = valid_archived().find(|pr| pr.head_ref_name == branch)
+        } else if let Some(pr) = first_recent {
+            row.set_pull_request(pr.clone());
+        } else if let Some(association) = first_archived.or_else(|| valid_archived().next()) {
+            let pr = &association.pull_request;
+            row.set_archived_pull_request(
+                SidebarPullRequest::from_github(project.id, pr, &[]).read_by(association.read),
+            );
+        } else if row.archived_pull_request().is_some_and(|shown| {
+            candidates().any(|association| association.pull_request.url == shown.url)
+        }) {
+            // A remote result proved this PR against an older HEAD. Keep its
+            // badge until the queued local ancestry check settles the proof.
+        } else if let Some(pr) =
+            sidebar::matching_pull_request(row, recent).filter(|pr| !pr.is_terminal())
         {
-            // The proof still names this checkout's current HEAD, even when
-            // later local commits put it ahead of the historical PR head.
-            row.set_pull_request(SidebarPullRequest::from_github(
-                project.id,
-                pr,
-                &pr.check_summaries(),
-            ));
-        } else if matches!(
-            row.pull_request_state,
-            Some(
-                sidebar::WorktreePullRequestState::Closed
-                    | sidebar::WorktreePullRequestState::Merged
-            )
-        ) {
-            // A branch-only historical match from the recent page may belong
-            // to another incarnation of this branch. Open associations keep
-            // working while a local branch is ahead of its remote head.
+            // A recent open PR can still match a branch with unpushed commits.
+            row.set_pull_request(pr.clone());
+        } else if project.github_ready || row.archived_pull_request().is_some() {
             row.clear_pull_request();
         }
     }
@@ -2831,7 +2928,7 @@ pub(crate) struct Bootstrap {
     status: Option<String>,
     save_health: Option<SaveHealthState>,
     /// Cards that storage held but could not restore. Advisory, never fatal.
-    restore_warnings: Vec<cagents::persistence::RestoreWarning>,
+    restore_warnings: Vec<cagents_window_store::RestoreWarning>,
     /// Settings the file holds that this build could not use. Advisory.
     settings_warnings: Vec<String>,
 }
@@ -2839,6 +2936,7 @@ pub(crate) struct Bootstrap {
 /// Loaded before iced starts: session restoration and file locks never wait on
 /// the native event loop. Only successfully restored launches can report ready.
 pub struct Startup {
+    first_frame_probe: bool,
     bootstrap: Bootstrap,
     window_view: Option<WindowView>,
 }
@@ -3011,53 +3109,6 @@ async fn flush_workspace(
     })
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
-pub enum SettingsCategory {
-    Notifications,
-    General,
-    Appearance,
-    Terminal,
-    Editor,
-    NativeChat,
-    Inspector,
-    Links,
-    Keyboard,
-    Accounts,
-    About,
-}
-
-impl SettingsCategory {
-    const ALL: [Self; 11] = [
-        Self::General,
-        Self::Notifications,
-        Self::Appearance,
-        Self::Editor,
-        Self::NativeChat,
-        Self::Inspector,
-        Self::Terminal,
-        Self::Links,
-        Self::Keyboard,
-        Self::Accounts,
-        Self::About,
-    ];
-
-    const fn label(self) -> &'static str {
-        match self {
-            Self::Notifications => "Notifications",
-            Self::General => "General",
-            Self::Appearance => "Appearance",
-            Self::Terminal => "Terminal",
-            Self::Editor => "Editor",
-            Self::NativeChat => "Native chat",
-            Self::Inspector => "Inspector",
-            Self::Links => "Browser & links",
-            Self::Keyboard => "Keyboard",
-            Self::Accounts => "Accounts",
-            Self::About => "About",
-        }
-    }
-}
-
 #[derive(Debug, Clone, Copy)]
 struct InspectorTransition {
     started_at: Instant,
@@ -3111,42 +3162,49 @@ fn is_save_press(event: &keyboard::Event) -> bool {
     )
 }
 
+/// The chords [`browser_shortcut`] answers, as its toolbar's tooltips show
+/// them: each tooltip reads the chord the browser dispatches from, so the two
+/// cannot drift apart.
+#[cfg(feature = "integrated-browser")]
+const BROWSER_BACK_CHORD: &str = "Alt+Left";
+#[cfg(feature = "integrated-browser")]
+const BROWSER_FORWARD_CHORD: &str = "Alt+Right";
+#[cfg(feature = "integrated-browser")]
+fn browser_reload_chord() -> String {
+    format!("{}+R", settings::ModifierNames::CURRENT.primary)
+}
+
+/// Every chord a focused browser pane answers, with the message it sends.
+#[cfg(feature = "integrated-browser")]
+fn browser_chords() -> [(String, fn(CardId) -> Message); 5] {
+    [
+        (
+            format!("{}+L", settings::ModifierNames::CURRENT.primary),
+            Message::FocusBrowserAddress,
+        ),
+        (browser_reload_chord(), Message::BrowserReload),
+        ("F5".to_owned(), Message::BrowserReload),
+        (BROWSER_BACK_CHORD.to_owned(), Message::BrowserBack),
+        (BROWSER_FORWARD_CHORD.to_owned(), Message::BrowserForward),
+    ]
+}
+
 #[cfg(feature = "integrated-browser")]
 fn browser_shortcut(card: CardId, event: &keyboard::Event) -> Option<Message> {
-    use keyboard::{Key, key::Named};
-    let keyboard::Event::KeyPressed {
-        key,
-        physical_key,
-        modifiers,
-        repeat: false,
-        ..
-    } = event
-    else {
-        return None;
+    let chords: Vec<_> = browser_chords()
+        .into_iter()
+        .filter_map(|(chord, message)| Some((settings::parse_shortcut(&chord).ok()?, message)))
+        .collect();
+    // A chord pressed as written wins over one only its shifted symbol
+    // matches, as the workspace's own dispatch prefers.
+    let matched = |matches: fn(settings::ShortcutBinding, &keyboard::Event) -> bool| {
+        chords
+            .iter()
+            .find(|(binding, _)| matches(*binding, event))
+            .map(|(_, message)| message(card))
     };
-    if modifiers.shift() {
-        return None;
-    }
-    if settings::primary_alone(modifiers.control(), modifiers.alt(), modifiers.logo()) {
-        return match crate::interaction::latin_key(key, *physical_key) {
-            Some('l') => Some(Message::FocusBrowserAddress(card)),
-            Some('r') => Some(Message::BrowserReload(card)),
-            _ => None,
-        };
-    }
-    if modifiers.logo() {
-        return None;
-    }
-    match key.as_ref() {
-        Key::Named(Named::ArrowLeft) if modifiers.alt() && !modifiers.control() => {
-            Some(Message::BrowserBack(card))
-        }
-        Key::Named(Named::ArrowRight) if modifiers.alt() && !modifiers.control() => {
-            Some(Message::BrowserForward(card))
-        }
-        Key::Named(Named::F5) if modifiers.is_empty() => Some(Message::BrowserReload(card)),
-        _ => None,
-    }
+    matched(crate::workspace_widget::shortcut_event_matches_unmodified)
+        .or_else(|| matched(crate::workspace_widget::shortcut_event_matches))
 }
 
 /// The first native size is reported as Opened, before any resize. Both
@@ -3366,9 +3424,16 @@ fn user_workspace_message_blocked_while_modal(message: &Message) -> bool {
         | Message::ResetSettings
         | Message::DismissStatus => true,
         Message::Repository(action) => !repository_action_allowed_while_modal(action),
-        Message::TerminalFind(action) => !matches!(action, terminal_ui::Action::ConfirmPaste(..) | terminal_ui::Action::Focus(..) | terminal_ui::Action::DismissContext(..) | terminal_ui::Action::Refresh(..)),
+        Message::TerminalFind(action) => !matches!(action, terminal_ui::Action::ConfirmPaste(..) | terminal_ui::Action::Focus(..) | terminal_ui::Action::CloseContext(..) | terminal_ui::Action::DismissContext(..) | terminal_ui::Action::Refresh(..)),
         Message::ChatUi(action) => !action.allowed_while_modal(),
-        Message::ChromeUi(action) => !matches!(action, chrome_ui::Action::Close),
+        // The pointer's coming and going is reported whatever is open, so a
+        // hover or a hold it ended does not outlast the dialog.
+        Message::ChromeUi(action) => !matches!(
+            action,
+            chrome_ui::Action::Close
+                | chrome_ui::Action::UnhoverTab(_)
+                | chrome_ui::Action::TabsHover(_)
+        ),
         Message::ChannelUi(action) => !action.answers_own_dialog(),
         Message::SidebarSelection(_) => false,
         Message::AccountUi(action) => action.blocked_while_modal(),
@@ -3381,7 +3446,9 @@ fn user_workspace_message_blocked_while_modal(message: &Message) -> bool {
         Message::UpdateUi(update_ui::Action::Apply) => true,
         Message::PullRequestUi(action) => !action.allowed_while_modal(),
         Message::PullRequestReview { action, .. } => !action.allowed_while_modal(),
-        Message::Sidebar(action) => !answers_discard_confirmation(action),
+        Message::Sidebar(action) => {
+            !answers_discard_confirmation(action) && !matches!(action, SidebarAction::ListHover(_))
+        }
         #[cfg(feature = "integrated-browser")]
         Message::BrowserBack(_)
         | Message::BrowserForward(_)
@@ -3432,12 +3499,15 @@ fn background_poll(message: &Message) -> bool {
             // The phone's status is read only by its own control and popover.
             | Message::Phone(
                 phone_ui::Action::Tick
+                    | phone_ui::Action::ConnectionsObserved { .. }
                     | phone_ui::Action::Probed(_)
                     | phone_ui::Action::Progressed(_)
             )
             // Starts a background read of the Changes panel and nothing
             // else; the read's answer is projected when it lands.
             | Message::RefreshUi(refresh_ui::Action::SourceReload(_))
+            // Relabels chats' links, which every update ends by doing.
+            | Message::RefreshUi(refresh_ui::Action::LabelsLapsed)
     )
 }
 
@@ -3648,1429 +3718,6 @@ fn repository_task(task: iced::Task<RepositoryAction>) -> Task<Message> {
     task.map(Message::Repository).map(cosmic::Action::App)
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
-pub enum SettingsField {
-    Notifications(crate::notifications::Field),
-    AppTheme,
-    UiScale,
-    TerminalLineHeight,
-    TerminalPadding,
-    TerminalScrollSize,
-    TerminalScrollSpeed,
-    TerminalCursorStyle,
-    TerminalTheme,
-    MaxHotCards,
-    HibernationDelayMs,
-    WorkStaleAfterDays,
-    TerminalFontSize,
-    TerminalFontFamily,
-    ConfirmMultilinePaste,
-    BrowserSearchUrl,
-    EditorFontFamily,
-    EditorFontSize,
-    TerminalScrollbackMib,
-    ManagedWorktreeDirectory,
-    AutoDeleteMergedWorktrees,
-    WorktreeSort,
-    SidebarWorktrees,
-    DefaultWorktreePane,
-    DefaultChannelPane,
-    DefaultColumnFraction,
-    LinkOpenDestination,
-    EditorAutoSave,
-    EditorWrapLines,
-    EditorWrapProse,
-    DiffHideUnchanged,
-    ChatEnterSends,
-    ChatExpandToolGroups,
-    ChatContentFraction,
-    DictationModel,
-    DictationSends,
-    DefaultNativePaneFraction,
-    ShowStatusBar,
-    AccountUsageDisplay,
-    ContextUsageDisplay,
-    ShowWorktreeChangesIcons,
-    ShowMentionedPullRequests,
-    InspectorOpenByDefault,
-    InspectorShowActivity,
-    InspectorShowWork,
-    InspectorWidth,
-    RelaunchAgentsOnUpgrade,
-    ResumeSessionsAfterReboot,
-    CheckForUpdates,
-    EditorSyntaxTheme,
-    Confirm(settings::Confirmation),
-    /// Whether a provider is in use, as `AppSettings::uses_provider` reads it.
-    UseProvider(crate::agent::Provider),
-    FocusFollowsMouse,
-    LinkOpenGesture,
-    PullRequestOpenTarget,
-    ShortcutNewTerminal,
-    ShortcutNewChannel,
-    ShortcutClonePane,
-    ShortcutCloseFocusedColumn,
-    ShortcutSearchProjects,
-    ShortcutFindInPane,
-    ShortcutPreviousColumn,
-    ShortcutNextColumn,
-    ShortcutCyclePaneWidth,
-    ShortcutPreviousWorkspace,
-    ShortcutNextWorkspace,
-    ShortcutReviewToggleViewed,
-    ShortcutReviewNextFile,
-    ShortcutReviewPreviousFile,
-    ShortcutReviewNextUnviewed,
-    ShortcutReviewNextChange,
-    ShortcutReviewPreviousChange,
-    ShortcutCommandPalette,
-    ShortcutNewThread,
-    ShortcutChatPermissions,
-    ShortcutChatModel,
-    ShortcutChatAccount,
-    ShortcutToggleInspector,
-    ShortcutOpenSettings,
-    ShortcutMovePaneLeft,
-    ShortcutMovePaneRight,
-    ShortcutReopenPane,
-    ShortcutFocusPane1,
-    ShortcutFocusPane2,
-    ShortcutFocusPane3,
-    ShortcutFocusPane4,
-    ShortcutFocusPane5,
-    ShortcutFocusPane6,
-    ShortcutFocusPane7,
-    ShortcutFocusPane8,
-    ShortcutFocusPane9,
-    ShortcutToggleProjects,
-    ShortcutRenamePane,
-    ShortcutOpenWorktrees,
-    ShortcutDictate,
-}
-
-impl SettingsField {
-    /// The shortcut table in `KeyboardShortcuts::actions` order.
-    const SHORTCUTS: [Self; 40] = [
-        Self::ShortcutNewTerminal,
-        Self::ShortcutNewChannel,
-        Self::ShortcutClonePane,
-        Self::ShortcutCloseFocusedColumn,
-        Self::ShortcutSearchProjects,
-        Self::ShortcutFindInPane,
-        Self::ShortcutPreviousColumn,
-        Self::ShortcutNextColumn,
-        Self::ShortcutCyclePaneWidth,
-        Self::ShortcutPreviousWorkspace,
-        Self::ShortcutNextWorkspace,
-        Self::ShortcutReviewToggleViewed,
-        Self::ShortcutReviewNextFile,
-        Self::ShortcutReviewPreviousFile,
-        Self::ShortcutReviewNextUnviewed,
-        Self::ShortcutReviewNextChange,
-        Self::ShortcutReviewPreviousChange,
-        Self::ShortcutCommandPalette,
-        Self::ShortcutNewThread,
-        Self::ShortcutChatPermissions,
-        Self::ShortcutChatModel,
-        Self::ShortcutChatAccount,
-        Self::ShortcutToggleInspector,
-        Self::ShortcutOpenSettings,
-        Self::ShortcutMovePaneLeft,
-        Self::ShortcutMovePaneRight,
-        Self::ShortcutReopenPane,
-        Self::ShortcutFocusPane1,
-        Self::ShortcutFocusPane2,
-        Self::ShortcutFocusPane3,
-        Self::ShortcutFocusPane4,
-        Self::ShortcutFocusPane5,
-        Self::ShortcutFocusPane6,
-        Self::ShortcutFocusPane7,
-        Self::ShortcutFocusPane8,
-        Self::ShortcutFocusPane9,
-        Self::ShortcutToggleProjects,
-        Self::ShortcutRenamePane,
-        Self::ShortcutOpenWorktrees,
-        Self::ShortcutDictate,
-    ];
-
-    /// The label the settings pane shows for this setting, which is also
-    /// the name its messages use for it.
-    fn label(self) -> &'static str {
-        use crate::notifications::Field;
-        match self {
-            Self::Notifications(Field::Enabled) => "System notifications",
-            Self::Notifications(Field::Success) => "Successful completion",
-            Self::Notifications(Field::Failure) => "Failure or cancellation",
-            Self::Notifications(Field::Waiting) => "Waiting for you",
-            Self::Notifications(Field::ReviewRequests) => "Review requests",
-            Self::Notifications(Field::WhileFocused) => "Notify while focused",
-            Self::Notifications(Field::MessagePreviews) => "Show message previews",
-            Self::AppTheme => "App theme",
-            Self::UiScale => "Interface scale",
-            Self::TerminalLineHeight => "Line height",
-            Self::TerminalPadding => "Inner padding",
-            Self::TerminalScrollSize => "Scroll size",
-            Self::TerminalScrollSpeed => "Scroll speed",
-            Self::TerminalCursorStyle => "Cursor shape",
-            Self::TerminalTheme => "Color theme",
-            Self::MaxHotCards => "Maximum hot panes",
-            Self::HibernationDelayMs => "Hibernation delay (ms)",
-            Self::WorkStaleAfterDays => "Stale after (days)",
-            Self::TerminalFontSize => "Font size",
-            Self::TerminalFontFamily => "Font family",
-            Self::TerminalScrollbackMib => "Scrollback (MiB)",
-            Self::ManagedWorktreeDirectory => "Managed worktree directory",
-            Self::WorktreeSort => "Worktree order",
-            Self::SidebarWorktrees => "Checkouts in sidebar",
-            Self::DefaultWorktreePane => "Default worktree pane",
-            Self::DefaultChannelPane => "Default channel pane",
-            Self::DefaultColumnFraction => "New pane width",
-            Self::LinkOpenDestination => "Open links in",
-            Self::EditorAutoSave => "Auto-save",
-            Self::EditorWrapLines => "Word wrap",
-            Self::EditorWrapProse => "Wrap Markdown and text",
-            Self::DiffHideUnchanged => "Hide unchanged diff lines",
-            Self::EditorFontFamily => "Editor font family",
-            Self::EditorFontSize => "Editor font size",
-            Self::BrowserSearchUrl => "Browser search URL",
-            Self::ConfirmMultilinePaste => "Confirm multiline paste",
-            Self::ShortcutToggleProjects => "Toggle Projects sidebar",
-            Self::ShortcutRenamePane => "Rename focused pane",
-            Self::ShortcutCommandPalette => "Command palette",
-            Self::ShortcutNewThread => "New thread",
-            Self::ShortcutChatPermissions => "Choose chat permission mode",
-            Self::ShortcutChatModel => "Choose chat model",
-            Self::ShortcutChatAccount => "Choose chat account",
-            Self::ShortcutDictate => "Dictate",
-            Self::ShortcutToggleInspector => "Toggle inspector",
-            Self::ShortcutOpenSettings => "Open settings",
-            Self::ShortcutOpenWorktrees => "Open worktrees",
-            Self::ShortcutMovePaneLeft => "Move pane left",
-            Self::ShortcutMovePaneRight => "Move pane right",
-            Self::ShortcutReopenPane => "Reopen closed pane",
-            Self::ShortcutFocusPane1 => "Focus pane 1",
-            Self::ShortcutFocusPane2 => "Focus pane 2",
-            Self::ShortcutFocusPane3 => "Focus pane 3",
-            Self::ShortcutFocusPane4 => "Focus pane 4",
-            Self::ShortcutFocusPane5 => "Focus pane 5",
-            Self::ShortcutFocusPane6 => "Focus pane 6",
-            Self::ShortcutFocusPane7 => "Focus pane 7",
-            Self::ShortcutFocusPane8 => "Focus pane 8",
-            Self::ShortcutFocusPane9 => "Focus pane 9",
-            Self::ChatExpandToolGroups => "Expand tool groups by default",
-            Self::ChatContentFraction => "Chat content width",
-            Self::DefaultNativePaneFraction => "Native pane minimum width",
-            Self::ChatEnterSends => "Chat send key",
-            Self::DictationModel => "Speech model",
-            Self::DictationSends => "Send when dictation stops",
-            Self::ShowStatusBar => "Status bar",
-            Self::AccountUsageDisplay => "Account usage",
-            Self::ContextUsageDisplay => "Context usage",
-            Self::ShowWorktreeChangesIcons => "Worktree changes icons",
-            Self::ShowMentionedPullRequests => "Mentioned pull requests",
-            Self::InspectorOpenByDefault => "Open with each pane",
-            Self::InspectorShowActivity => "Activity",
-            Self::InspectorShowWork => "Work",
-            Self::InspectorWidth => "Inspector width",
-            Self::AutoDeleteMergedWorktrees => "Notify about merged worktrees",
-            Self::RelaunchAgentsOnUpgrade => "Unresumable agents",
-            Self::ResumeSessionsAfterReboot => "Resume sessions when this computer starts",
-            Self::CheckForUpdates => "Automatic checks",
-            Self::EditorSyntaxTheme => "Syntax theme",
-            Self::Confirm(settings::Confirmation::StopWorkingChat) => "Working chats",
-            Self::Confirm(settings::Confirmation::CloseActiveTerminal) => "Active processes",
-            Self::UseProvider(provider) => provider.label(),
-            Self::FocusFollowsMouse => "Pane focus",
-            Self::LinkOpenGesture => "System browser gesture",
-            Self::PullRequestOpenTarget => "Open pull requests in",
-            Self::ShortcutNewTerminal => "New terminal",
-            Self::ShortcutNewChannel => "New channel",
-            Self::ShortcutClonePane => "Clone focused pane",
-            Self::ShortcutCloseFocusedColumn => "Close focused pane",
-            Self::ShortcutSearchProjects => "Search projects",
-            Self::ShortcutFindInPane => "Find in pane",
-            Self::ShortcutPreviousColumn => "Previous pane",
-            Self::ShortcutNextColumn => "Next pane",
-            Self::ShortcutCyclePaneWidth => "Cycle pane width",
-            Self::ShortcutPreviousWorkspace => "Previous workspace",
-            Self::ShortcutNextWorkspace => "Next workspace",
-            Self::ShortcutReviewToggleViewed => "Mark reviewed file viewed",
-            Self::ShortcutReviewNextFile => "Next reviewed file",
-            Self::ShortcutReviewPreviousFile => "Previous reviewed file",
-            Self::ShortcutReviewNextUnviewed => "Next unviewed file",
-            Self::ShortcutReviewNextChange => "Next changed hunk",
-            Self::ShortcutReviewPreviousChange => "Previous changed hunk",
-        }
-    }
-
-    /// The category whose page holds this setting.
-    const fn category(self) -> SettingsCategory {
-        match self {
-            Self::Notifications(_) => SettingsCategory::Notifications,
-            Self::AccountUsageDisplay | Self::ContextUsageDisplay | Self::UseProvider(_) => {
-                SettingsCategory::Accounts
-            }
-            Self::AppTheme
-            | Self::UiScale
-            | Self::ShowStatusBar
-            | Self::ShowWorktreeChangesIcons
-            | Self::AutoDeleteMergedWorktrees
-            | Self::DefaultColumnFraction => SettingsCategory::Appearance,
-            Self::TerminalLineHeight
-            | Self::TerminalPadding
-            | Self::TerminalScrollSize
-            | Self::TerminalScrollSpeed
-            | Self::TerminalCursorStyle
-            | Self::TerminalTheme
-            | Self::TerminalFontSize
-            | Self::TerminalFontFamily
-            | Self::TerminalScrollbackMib
-            | Self::ConfirmMultilinePaste
-            | Self::RelaunchAgentsOnUpgrade
-            | Self::ResumeSessionsAfterReboot => SettingsCategory::Terminal,
-            Self::MaxHotCards
-            | Self::HibernationDelayMs
-            | Self::WorkStaleAfterDays
-            | Self::ManagedWorktreeDirectory
-            | Self::WorktreeSort
-            | Self::SidebarWorktrees
-            | Self::DefaultWorktreePane
-            | Self::DefaultChannelPane
-            | Self::Confirm(_)
-            | Self::FocusFollowsMouse => SettingsCategory::General,
-            Self::ChatEnterSends
-            | Self::ChatExpandToolGroups
-            | Self::ChatContentFraction
-            | Self::DictationModel
-            | Self::DictationSends => SettingsCategory::NativeChat,
-            Self::DefaultNativePaneFraction => SettingsCategory::Appearance,
-            Self::InspectorOpenByDefault
-            | Self::InspectorShowActivity
-            | Self::InspectorShowWork
-            | Self::InspectorWidth
-            | Self::ShowMentionedPullRequests => SettingsCategory::Inspector,
-            Self::EditorAutoSave
-            | Self::EditorWrapLines
-            | Self::EditorWrapProse
-            | Self::EditorSyntaxTheme
-            | Self::EditorFontFamily
-            | Self::EditorFontSize
-            | Self::DiffHideUnchanged => SettingsCategory::Editor,
-            Self::CheckForUpdates => SettingsCategory::About,
-            Self::LinkOpenDestination
-            | Self::LinkOpenGesture
-            | Self::PullRequestOpenTarget
-            | Self::BrowserSearchUrl => SettingsCategory::Links,
-            Self::ShortcutNewTerminal
-            | Self::ShortcutToggleProjects
-            | Self::ShortcutRenamePane
-            | Self::ShortcutCommandPalette
-            | Self::ShortcutNewThread
-            | Self::ShortcutChatPermissions
-            | Self::ShortcutChatModel
-            | Self::ShortcutChatAccount
-            | Self::ShortcutDictate
-            | Self::ShortcutToggleInspector
-            | Self::ShortcutOpenSettings
-            | Self::ShortcutOpenWorktrees
-            | Self::ShortcutMovePaneLeft
-            | Self::ShortcutMovePaneRight
-            | Self::ShortcutReopenPane
-            | Self::ShortcutFocusPane1
-            | Self::ShortcutFocusPane2
-            | Self::ShortcutFocusPane3
-            | Self::ShortcutFocusPane4
-            | Self::ShortcutFocusPane5
-            | Self::ShortcutFocusPane6
-            | Self::ShortcutFocusPane7
-            | Self::ShortcutFocusPane8
-            | Self::ShortcutFocusPane9
-            | Self::ShortcutNewChannel
-            | Self::ShortcutClonePane
-            | Self::ShortcutCloseFocusedColumn
-            | Self::ShortcutSearchProjects
-            | Self::ShortcutFindInPane
-            | Self::ShortcutPreviousColumn
-            | Self::ShortcutNextColumn
-            | Self::ShortcutCyclePaneWidth
-            | Self::ShortcutPreviousWorkspace
-            | Self::ShortcutNextWorkspace
-            | Self::ShortcutReviewToggleViewed
-            | Self::ShortcutReviewNextFile
-            | Self::ShortcutReviewPreviousFile
-            | Self::ShortcutReviewNextUnviewed
-            | Self::ShortcutReviewNextChange
-            | Self::ShortcutReviewPreviousChange => SettingsCategory::Keyboard,
-        }
-    }
-}
-
-#[derive(Debug, Clone, PartialEq, Eq)]
-enum SettingsFeedback {
-    Saved,
-    Pending,
-    /// At least one entered value was refused; each is reported under its
-    /// own field, from `settings_invalid`.
-    Invalid,
-    Error(String),
-}
-
-/// The shortcut rows exactly as typed.
-///
-/// A chord list edits as one comma-separated line, and reformatting it from the
-/// parsed list on every keystroke would delete a separator the moment the user
-/// typed it. The parsed form lives in `AppSettings`; this is only the text.
-#[derive(Debug, Clone, PartialEq, Eq)]
-struct ShortcutDraft {
-    toggle_projects: String,
-    rename_pane: String,
-    command_palette: String,
-    new_native_thread: String,
-    chat_permissions: String,
-    chat_model: String,
-    chat_account: String,
-    dictate: String,
-    toggle_inspector: String,
-    open_settings: String,
-    open_worktrees: String,
-    move_pane_left: String,
-    move_pane_right: String,
-    reopen_pane: String,
-    focus_pane_1: String,
-    focus_pane_2: String,
-    focus_pane_3: String,
-    focus_pane_4: String,
-    focus_pane_5: String,
-    focus_pane_6: String,
-    focus_pane_7: String,
-    focus_pane_8: String,
-    focus_pane_9: String,
-    new_terminal: String,
-    new_channel: String,
-    clone_pane: String,
-    close_focused_column: String,
-    search_projects: String,
-    find_in_pane: String,
-    previous_column: String,
-    next_column: String,
-    cycle_pane_width: String,
-    previous_workspace: String,
-    next_workspace: String,
-    review_toggle_viewed: String,
-    review_next_file: String,
-    review_previous_file: String,
-    review_next_unviewed: String,
-    review_next_change: String,
-    review_previous_change: String,
-}
-
-impl ShortcutDraft {
-    fn from_shortcuts(shortcuts: &KeyboardShortcuts) -> Self {
-        Self {
-            toggle_projects: settings::format_chords(&shortcuts.toggle_projects),
-            rename_pane: settings::format_chords(&shortcuts.rename_pane),
-            command_palette: settings::format_chords(&shortcuts.command_palette),
-            new_native_thread: settings::format_chords(&shortcuts.new_native_thread),
-            chat_permissions: settings::format_chords(&shortcuts.chat_permissions),
-            chat_model: settings::format_chords(&shortcuts.chat_model),
-            chat_account: settings::format_chords(&shortcuts.chat_account),
-            dictate: settings::format_chords(&shortcuts.dictate),
-            toggle_inspector: settings::format_chords(&shortcuts.toggle_inspector),
-            open_settings: settings::format_chords(&shortcuts.open_settings),
-            open_worktrees: settings::format_chords(&shortcuts.open_worktrees),
-            move_pane_left: settings::format_chords(&shortcuts.move_pane_left),
-            move_pane_right: settings::format_chords(&shortcuts.move_pane_right),
-            reopen_pane: settings::format_chords(&shortcuts.reopen_pane),
-            focus_pane_1: settings::format_chords(&shortcuts.focus_pane_1),
-            focus_pane_2: settings::format_chords(&shortcuts.focus_pane_2),
-            focus_pane_3: settings::format_chords(&shortcuts.focus_pane_3),
-            focus_pane_4: settings::format_chords(&shortcuts.focus_pane_4),
-            focus_pane_5: settings::format_chords(&shortcuts.focus_pane_5),
-            focus_pane_6: settings::format_chords(&shortcuts.focus_pane_6),
-            focus_pane_7: settings::format_chords(&shortcuts.focus_pane_7),
-            focus_pane_8: settings::format_chords(&shortcuts.focus_pane_8),
-            focus_pane_9: settings::format_chords(&shortcuts.focus_pane_9),
-            new_terminal: settings::format_chords(&shortcuts.new_terminal),
-            new_channel: settings::format_chords(&shortcuts.new_channel),
-            clone_pane: settings::format_chords(&shortcuts.clone_pane),
-            close_focused_column: settings::format_chords(&shortcuts.close_focused_column),
-            search_projects: settings::format_chords(&shortcuts.search_projects),
-            find_in_pane: settings::format_chords(&shortcuts.find_in_pane),
-            previous_column: settings::format_chords(&shortcuts.previous_column),
-            next_column: settings::format_chords(&shortcuts.next_column),
-            cycle_pane_width: settings::format_chords(&shortcuts.cycle_pane_width),
-            previous_workspace: settings::format_chords(&shortcuts.previous_workspace),
-            next_workspace: settings::format_chords(&shortcuts.next_workspace),
-            review_toggle_viewed: settings::format_chords(&shortcuts.review_toggle_viewed),
-            review_next_file: settings::format_chords(&shortcuts.review_next_file),
-            review_previous_file: settings::format_chords(&shortcuts.review_previous_file),
-            review_next_unviewed: settings::format_chords(&shortcuts.review_next_unviewed),
-            review_next_change: settings::format_chords(&shortcuts.review_next_change),
-            review_previous_change: settings::format_chords(&shortcuts.review_previous_change),
-        }
-    }
-}
-
-#[derive(Debug, Clone, PartialEq, Eq)]
-struct SettingsDraft {
-    notifications: crate::notifications::Preferences,
-    app_theme: String,
-    ui_scale: String,
-    terminal_line_height: String,
-    terminal_padding: String,
-    terminal_scroll_size: String,
-    terminal_scroll_speed: String,
-    terminal_cursor_style: String,
-    terminal_theme: String,
-    has_custom_terminal_theme: bool,
-    max_hot_cards: String,
-    hibernation_delay_ms: String,
-    work_stale_after_days: String,
-    terminal_font_size: String,
-    terminal_font_family: String,
-    editor_font_family: String,
-    editor_font_size: String,
-    confirm_multiline_paste: bool,
-    browser_search_url: String,
-    terminal_scrollback_mib: String,
-    managed_worktree_directory: String,
-    auto_delete_merged_worktrees: bool,
-    worktree_sort: String,
-    sidebar_worktrees: settings::SidebarWorktrees,
-    default_worktree_pane: settings::DefaultPane,
-    default_channel_pane: settings::DefaultPane,
-    default_column_fraction: String,
-    editor_auto_save: bool,
-    editor_wrap_lines: bool,
-    editor_wrap_prose: bool,
-    diff_hide_unchanged: bool,
-    editor_syntax_theme: settings::EditorSyntaxTheme,
-    /// Whether each routine question is asked, as `AppSettings::asks` reads it.
-    confirmations: BTreeMap<settings::Confirmation, bool>,
-    /// Whether each provider is in use, as `AppSettings::uses_provider` reads it.
-    providers: BTreeMap<crate::agent::Provider, bool>,
-    chat_enter_sends: bool,
-    chat_expand_tool_groups: bool,
-    chat_content_fraction: String,
-    dictation_model: String,
-    dictation_sends: bool,
-    default_native_pane_fraction: String,
-    show_status_bar: bool,
-    account_usage_display: settings::AccountUsageDisplay,
-    context_usage_display: settings::AccountUsageDisplay,
-    show_worktree_changes_icons: bool,
-    show_mentioned_pull_requests: bool,
-    inspector_open_by_default: bool,
-    inspector_show_activity: bool,
-    inspector_show_work: bool,
-    inspector_width: String,
-    relaunch_agents_on_upgrade: bool,
-    resume_sessions_after_reboot: bool,
-    check_for_updates: bool,
-    focus_follows_mouse: bool,
-    link_open_destination: LinkOpenDestination,
-    link_open_gesture: LinkOpenGesture,
-    pull_request_open_target: PullRequestOpenTarget,
-    keyboard_shortcuts: ShortcutDraft,
-}
-
-impl SettingsDraft {
-    fn from_settings(settings: &AppSettings) -> Self {
-        Self {
-            notifications: settings.notifications,
-            app_theme: settings.app_theme.key().into(),
-            ui_scale: settings.ui_scale.to_string(),
-            terminal_line_height: settings.terminal_line_height.to_string(),
-            terminal_padding: settings.terminal_padding.to_string(),
-            terminal_scroll_size: settings.terminal_scroll_size.to_string(),
-            terminal_scroll_speed: settings.terminal_scroll_speed.to_string(),
-            terminal_cursor_style: match settings.terminal_cursor_style {
-                TerminalCursorStyle::Application => "application",
-                TerminalCursorStyle::Block => "block",
-                TerminalCursorStyle::Beam => "beam",
-                TerminalCursorStyle::Underline => "underline",
-            }
-            .into(),
-            terminal_theme: settings.terminal_theme.id().into(),
-            has_custom_terminal_theme: settings.custom_terminal_theme.is_some(),
-            max_hot_cards: settings.max_hot_cards.to_string(),
-            hibernation_delay_ms: settings.hibernation_delay_ms.to_string(),
-            work_stale_after_days: settings.work_stale_after_days.to_string(),
-            terminal_font_size: settings.terminal_font_size.to_string(),
-            terminal_font_family: settings.terminal_font_family.clone(),
-            editor_font_family: settings.editor_font_family.clone().unwrap_or_default(),
-            editor_font_size: settings
-                .editor_font_size
-                .map(|size| size.to_string())
-                .unwrap_or_default(),
-            terminal_scrollback_mib: settings.terminal_scrollback_mib.to_string(),
-            managed_worktree_directory: settings.managed_worktree_directory.clone(),
-            auto_delete_merged_worktrees: settings.auto_delete_merged_worktrees,
-            worktree_sort: match settings.worktree_sort {
-                settings::WorktreeSort::Newest => "newest",
-                settings::WorktreeSort::Oldest => "oldest",
-                settings::WorktreeSort::Alphabetical => "alphabetical",
-            }
-            .into(),
-            sidebar_worktrees: settings.sidebar_worktrees,
-            default_column_fraction: settings.default_column_fraction.to_string(),
-            default_worktree_pane: settings.default_worktree_pane,
-            default_channel_pane: settings.default_channel_pane,
-            editor_auto_save: settings.editor_auto_save,
-            editor_wrap_lines: settings.editor_wrap_lines,
-            editor_wrap_prose: settings.editor_wrap_prose,
-            diff_hide_unchanged: settings.diff_hide_unchanged,
-            confirmations: settings::Confirmation::ALL
-                .into_iter()
-                .map(|kind| (kind, settings.asks(kind)))
-                .collect(),
-            providers: crate::agent::Provider::ALL
-                .into_iter()
-                .map(|provider| (provider, settings.uses_provider(provider)))
-                .collect(),
-            confirm_multiline_paste: settings.confirm_multiline_paste,
-            browser_search_url: settings.browser_search_url.clone(),
-            chat_enter_sends: settings.chat_enter_sends,
-            chat_expand_tool_groups: settings.chat_expand_tool_groups,
-            chat_content_fraction: settings.chat_content_fraction.to_string(),
-            dictation_model: settings.dictation_model.clone().unwrap_or_default(),
-            dictation_sends: settings.dictation_sends,
-            default_native_pane_fraction: settings.default_native_pane_fraction.to_string(),
-            show_status_bar: settings.show_status_bar,
-            account_usage_display: settings.account_usage_display,
-            context_usage_display: settings.context_usage_display,
-            show_worktree_changes_icons: settings.show_worktree_changes_icons,
-            show_mentioned_pull_requests: settings.show_mentioned_pull_requests,
-            inspector_open_by_default: settings.inspector_open_by_default,
-            inspector_show_activity: settings.inspector_show_activity,
-            inspector_show_work: settings.inspector_show_work,
-            inspector_width: settings.inspector_width.to_string(),
-            relaunch_agents_on_upgrade: settings.relaunch_agents_on_upgrade,
-            resume_sessions_after_reboot: settings.resume_sessions_after_reboot,
-            check_for_updates: settings.check_for_updates,
-            editor_syntax_theme: settings.editor_syntax_theme,
-            focus_follows_mouse: settings.focus_follows_mouse,
-            link_open_destination: settings.link_open_destination,
-            link_open_gesture: settings.link_open_gesture,
-            pull_request_open_target: settings.pull_request_open_target,
-            keyboard_shortcuts: ShortcutDraft::from_shortcuts(&settings.keyboard_shortcuts),
-        }
-    }
-
-    fn set(&mut self, field: SettingsField, value: String) {
-        match field {
-            SettingsField::Notifications(field) => self.notifications.set(field, value == "true"),
-            SettingsField::AppTheme => self.app_theme = value,
-            SettingsField::UiScale => self.ui_scale = value,
-            SettingsField::TerminalLineHeight => self.terminal_line_height = value,
-            SettingsField::TerminalPadding => self.terminal_padding = value,
-            SettingsField::TerminalScrollSize => self.terminal_scroll_size = value,
-            SettingsField::TerminalScrollSpeed => self.terminal_scroll_speed = value,
-            SettingsField::TerminalTheme => self.terminal_theme = value,
-            SettingsField::TerminalCursorStyle => self.terminal_cursor_style = value,
-            SettingsField::MaxHotCards => self.max_hot_cards = value,
-            SettingsField::HibernationDelayMs => self.hibernation_delay_ms = value,
-            SettingsField::WorkStaleAfterDays => self.work_stale_after_days = value,
-            SettingsField::TerminalFontSize => self.terminal_font_size = value,
-            SettingsField::TerminalFontFamily => self.terminal_font_family = value,
-            SettingsField::ConfirmMultilinePaste => self.confirm_multiline_paste = value == "true",
-            SettingsField::BrowserSearchUrl => self.browser_search_url = value,
-            SettingsField::EditorFontFamily => self.editor_font_family = value,
-            SettingsField::EditorFontSize => self.editor_font_size = value,
-            SettingsField::TerminalScrollbackMib => self.terminal_scrollback_mib = value,
-            SettingsField::ManagedWorktreeDirectory => self.managed_worktree_directory = value,
-            SettingsField::AutoDeleteMergedWorktrees => {
-                self.auto_delete_merged_worktrees = value == "true"
-            }
-            SettingsField::WorktreeSort => self.worktree_sort = value,
-            SettingsField::SidebarWorktrees => {
-                if let Some(mode) = settings::SidebarWorktrees::from_key(&value) {
-                    self.sidebar_worktrees = mode;
-                }
-            }
-            SettingsField::DefaultWorktreePane => {
-                if let Some(pane) = settings::DefaultPane::from_key(&value) {
-                    self.default_worktree_pane = pane;
-                }
-            }
-            SettingsField::DefaultChannelPane => {
-                if let Some(pane) = settings::DefaultPane::from_key(&value) {
-                    self.default_channel_pane = pane;
-                }
-            }
-            SettingsField::DefaultColumnFraction => self.default_column_fraction = value,
-            SettingsField::EditorAutoSave => self.editor_auto_save = value == "true",
-            SettingsField::EditorWrapLines => self.editor_wrap_lines = value == "true",
-            SettingsField::EditorWrapProse => self.editor_wrap_prose = value == "true",
-            SettingsField::DiffHideUnchanged => self.diff_hide_unchanged = value == "true",
-            SettingsField::Confirm(kind) => {
-                self.confirmations.insert(kind, value == "true");
-            }
-            SettingsField::UseProvider(provider) => {
-                self.providers.insert(provider, value == "true");
-            }
-            SettingsField::ChatEnterSends => self.chat_enter_sends = value == "true",
-            SettingsField::ChatExpandToolGroups => self.chat_expand_tool_groups = value == "true",
-            SettingsField::ChatContentFraction => self.chat_content_fraction = value,
-            SettingsField::DictationModel => self.dictation_model = value,
-            SettingsField::DictationSends => self.dictation_sends = value == "true",
-            SettingsField::DefaultNativePaneFraction => self.default_native_pane_fraction = value,
-            SettingsField::ShowStatusBar => self.show_status_bar = value == "true",
-            SettingsField::AccountUsageDisplay => {
-                if let Some(display) = settings::AccountUsageDisplay::from_key(&value) {
-                    self.account_usage_display = display;
-                }
-            }
-            SettingsField::ContextUsageDisplay => {
-                if let Some(display) = settings::AccountUsageDisplay::from_key(&value) {
-                    self.context_usage_display = display;
-                }
-            }
-            SettingsField::ShowWorktreeChangesIcons => {
-                self.show_worktree_changes_icons = value == "true"
-            }
-            SettingsField::ShowMentionedPullRequests => {
-                self.show_mentioned_pull_requests = value == "true"
-            }
-            SettingsField::InspectorOpenByDefault => {
-                self.inspector_open_by_default = value == "true"
-            }
-            SettingsField::InspectorShowActivity => self.inspector_show_activity = value == "true",
-            SettingsField::InspectorShowWork => self.inspector_show_work = value == "true",
-            SettingsField::InspectorWidth => self.inspector_width = value,
-            SettingsField::RelaunchAgentsOnUpgrade => {
-                self.relaunch_agents_on_upgrade = value == "true"
-            }
-            SettingsField::ResumeSessionsAfterReboot => {
-                self.resume_sessions_after_reboot = value == "true"
-            }
-            SettingsField::CheckForUpdates => self.check_for_updates = value == "true",
-            SettingsField::EditorSyntaxTheme => {
-                if let Some(theme) = settings::EditorSyntaxTheme::from_key(&value) {
-                    self.editor_syntax_theme = theme;
-                }
-            }
-            SettingsField::FocusFollowsMouse => self.focus_follows_mouse = value == "true",
-            SettingsField::LinkOpenDestination => {
-                self.link_open_destination = if value == LinkOpenDestination::SystemDefault.as_str()
-                {
-                    LinkOpenDestination::SystemDefault
-                } else {
-                    LinkOpenDestination::IntegratedBrowser
-                };
-            }
-            SettingsField::LinkOpenGesture => {
-                self.link_open_gesture = if value == LinkOpenGesture::ControlShiftClick.as_str() {
-                    LinkOpenGesture::ControlShiftClick
-                } else {
-                    LinkOpenGesture::ControlClick
-                };
-            }
-            SettingsField::ShortcutNewTerminal => self.keyboard_shortcuts.new_terminal = value,
-            SettingsField::ShortcutToggleProjects => {
-                self.keyboard_shortcuts.toggle_projects = value
-            }
-            SettingsField::ShortcutRenamePane => self.keyboard_shortcuts.rename_pane = value,
-            SettingsField::ShortcutCommandPalette => {
-                self.keyboard_shortcuts.command_palette = value
-            }
-            SettingsField::ShortcutNewThread => self.keyboard_shortcuts.new_native_thread = value,
-            SettingsField::ShortcutChatPermissions => {
-                self.keyboard_shortcuts.chat_permissions = value
-            }
-            SettingsField::ShortcutChatModel => self.keyboard_shortcuts.chat_model = value,
-            SettingsField::ShortcutChatAccount => self.keyboard_shortcuts.chat_account = value,
-            SettingsField::ShortcutDictate => self.keyboard_shortcuts.dictate = value,
-            SettingsField::ShortcutToggleInspector => {
-                self.keyboard_shortcuts.toggle_inspector = value
-            }
-            SettingsField::ShortcutOpenSettings => self.keyboard_shortcuts.open_settings = value,
-            SettingsField::ShortcutOpenWorktrees => self.keyboard_shortcuts.open_worktrees = value,
-            SettingsField::ShortcutMovePaneLeft => self.keyboard_shortcuts.move_pane_left = value,
-            SettingsField::ShortcutMovePaneRight => self.keyboard_shortcuts.move_pane_right = value,
-            SettingsField::ShortcutReopenPane => self.keyboard_shortcuts.reopen_pane = value,
-            SettingsField::ShortcutFocusPane1 => self.keyboard_shortcuts.focus_pane_1 = value,
-            SettingsField::ShortcutFocusPane2 => self.keyboard_shortcuts.focus_pane_2 = value,
-            SettingsField::ShortcutFocusPane3 => self.keyboard_shortcuts.focus_pane_3 = value,
-            SettingsField::ShortcutFocusPane4 => self.keyboard_shortcuts.focus_pane_4 = value,
-            SettingsField::ShortcutFocusPane5 => self.keyboard_shortcuts.focus_pane_5 = value,
-            SettingsField::ShortcutFocusPane6 => self.keyboard_shortcuts.focus_pane_6 = value,
-            SettingsField::ShortcutFocusPane7 => self.keyboard_shortcuts.focus_pane_7 = value,
-            SettingsField::ShortcutFocusPane8 => self.keyboard_shortcuts.focus_pane_8 = value,
-            SettingsField::ShortcutFocusPane9 => self.keyboard_shortcuts.focus_pane_9 = value,
-            SettingsField::ShortcutNewChannel => self.keyboard_shortcuts.new_channel = value,
-            SettingsField::ShortcutClonePane => self.keyboard_shortcuts.clone_pane = value,
-            SettingsField::ShortcutCloseFocusedColumn => {
-                self.keyboard_shortcuts.close_focused_column = value;
-            }
-            SettingsField::ShortcutFindInPane => {
-                self.keyboard_shortcuts.find_in_pane = value;
-            }
-            SettingsField::ShortcutSearchProjects => {
-                self.keyboard_shortcuts.search_projects = value;
-            }
-            SettingsField::ShortcutPreviousColumn => {
-                self.keyboard_shortcuts.previous_column = value;
-            }
-            SettingsField::ShortcutNextColumn => self.keyboard_shortcuts.next_column = value,
-            SettingsField::ShortcutCyclePaneWidth => {
-                self.keyboard_shortcuts.cycle_pane_width = value;
-            }
-            SettingsField::ShortcutPreviousWorkspace => {
-                self.keyboard_shortcuts.previous_workspace = value;
-            }
-            SettingsField::ShortcutNextWorkspace => {
-                self.keyboard_shortcuts.next_workspace = value;
-            }
-            SettingsField::PullRequestOpenTarget => {
-                self.pull_request_open_target = if value == PullRequestOpenTarget::Link.as_str() {
-                    PullRequestOpenTarget::Link
-                } else {
-                    PullRequestOpenTarget::Review
-                };
-            }
-            SettingsField::ShortcutReviewToggleViewed => {
-                self.keyboard_shortcuts.review_toggle_viewed = value;
-            }
-            SettingsField::ShortcutReviewNextFile => {
-                self.keyboard_shortcuts.review_next_file = value;
-            }
-            SettingsField::ShortcutReviewPreviousFile => {
-                self.keyboard_shortcuts.review_previous_file = value;
-            }
-            SettingsField::ShortcutReviewNextUnviewed => {
-                self.keyboard_shortcuts.review_next_unviewed = value;
-            }
-            SettingsField::ShortcutReviewNextChange => {
-                self.keyboard_shortcuts.review_next_change = value;
-            }
-            SettingsField::ShortcutReviewPreviousChange => {
-                self.keyboard_shortcuts.review_previous_change = value;
-            }
-        }
-    }
-}
-
-// A return value its caller consumes at once, so boxing would only add an allocation.
-#[allow(clippy::large_enum_variant)]
-#[derive(Debug, Clone, PartialEq)]
-enum SettingsDecision {
-    Invalid(String),
-    Unchanged,
-    Persist(AppSettings),
-}
-
-fn settings_update(
-    current: &AppSettings,
-    field: SettingsField,
-    raw_value: &str,
-) -> SettingsDecision {
-    let value = raw_value.trim();
-    let mut next = current.clone();
-    let parsed = match field {
-        SettingsField::ShortcutToggleProjects => {
-            next.keyboard_shortcuts.toggle_projects = settings::parse_chords(value);
-            Ok(())
-        }
-        SettingsField::ShortcutRenamePane => {
-            next.keyboard_shortcuts.rename_pane = settings::parse_chords(value);
-            Ok(())
-        }
-        SettingsField::ShortcutCommandPalette => {
-            next.keyboard_shortcuts.command_palette = settings::parse_chords(value);
-            Ok(())
-        }
-        SettingsField::ShortcutChatAccount => {
-            next.keyboard_shortcuts.chat_account = settings::parse_chords(value);
-            Ok(())
-        }
-        SettingsField::ShortcutDictate => {
-            next.keyboard_shortcuts.dictate = settings::parse_chords(value);
-            Ok(())
-        }
-        SettingsField::ShortcutChatModel => {
-            next.keyboard_shortcuts.chat_model = settings::parse_chords(value);
-            Ok(())
-        }
-        SettingsField::ShortcutChatPermissions => {
-            next.keyboard_shortcuts.chat_permissions = settings::parse_chords(value);
-            Ok(())
-        }
-        SettingsField::ShortcutNewThread => {
-            next.keyboard_shortcuts.new_native_thread = settings::parse_chords(value);
-            Ok(())
-        }
-        SettingsField::ShortcutToggleInspector => {
-            next.keyboard_shortcuts.toggle_inspector = settings::parse_chords(value);
-            Ok(())
-        }
-        SettingsField::ShortcutOpenSettings => {
-            next.keyboard_shortcuts.open_settings = settings::parse_chords(value);
-            Ok(())
-        }
-        SettingsField::ShortcutOpenWorktrees => {
-            next.keyboard_shortcuts.open_worktrees = settings::parse_chords(value);
-            Ok(())
-        }
-        SettingsField::ShortcutMovePaneLeft => {
-            next.keyboard_shortcuts.move_pane_left = settings::parse_chords(value);
-            Ok(())
-        }
-        SettingsField::ShortcutMovePaneRight => {
-            next.keyboard_shortcuts.move_pane_right = settings::parse_chords(value);
-            Ok(())
-        }
-        SettingsField::ShortcutReopenPane => {
-            next.keyboard_shortcuts.reopen_pane = settings::parse_chords(value);
-            Ok(())
-        }
-        SettingsField::ShortcutFocusPane1 => {
-            next.keyboard_shortcuts.focus_pane_1 = settings::parse_chords(value);
-            Ok(())
-        }
-        SettingsField::ShortcutFocusPane2 => {
-            next.keyboard_shortcuts.focus_pane_2 = settings::parse_chords(value);
-            Ok(())
-        }
-        SettingsField::ShortcutFocusPane3 => {
-            next.keyboard_shortcuts.focus_pane_3 = settings::parse_chords(value);
-            Ok(())
-        }
-        SettingsField::ShortcutFocusPane4 => {
-            next.keyboard_shortcuts.focus_pane_4 = settings::parse_chords(value);
-            Ok(())
-        }
-        SettingsField::ShortcutFocusPane5 => {
-            next.keyboard_shortcuts.focus_pane_5 = settings::parse_chords(value);
-            Ok(())
-        }
-        SettingsField::ShortcutFocusPane6 => {
-            next.keyboard_shortcuts.focus_pane_6 = settings::parse_chords(value);
-            Ok(())
-        }
-        SettingsField::ShortcutFocusPane7 => {
-            next.keyboard_shortcuts.focus_pane_7 = settings::parse_chords(value);
-            Ok(())
-        }
-        SettingsField::ShortcutFocusPane8 => {
-            next.keyboard_shortcuts.focus_pane_8 = settings::parse_chords(value);
-            Ok(())
-        }
-        SettingsField::ShortcutFocusPane9 => {
-            next.keyboard_shortcuts.focus_pane_9 = settings::parse_chords(value);
-            Ok(())
-        }
-        SettingsField::Notifications(field) => value
-            .parse::<bool>()
-            .map(|enabled| next.notifications.set(field, enabled))
-            .map_err(|_| "Choose whether this notification is enabled.".to_owned()),
-        SettingsField::FocusFollowsMouse => value
-            .parse::<bool>()
-            .map(|enabled| next.focus_follows_mouse = enabled)
-            .map_err(|_| "Choose whether hovering activates panes.".to_owned()),
-        SettingsField::Confirm(kind) => value
-            .parse::<bool>()
-            .map(|ask| next.set_asks(kind, ask))
-            .map_err(|_| "Choose whether to ask first.".to_owned()),
-        SettingsField::UseProvider(provider) => value
-            .parse::<bool>()
-            .map(|used| next.set_uses_provider(provider, used))
-            .map_err(|_| "Choose whether this provider is used.".to_owned()),
-        SettingsField::ConfirmMultilinePaste => value
-            .parse::<bool>()
-            .map(|value| next.confirm_multiline_paste = value)
-            .map_err(|_| "Choose whether multiline pastes require confirmation.".to_owned()),
-        SettingsField::BrowserSearchUrl => {
-            next.browser_search_url = value.to_owned();
-            Ok(())
-        }
-        SettingsField::ChatExpandToolGroups => value
-            .parse::<bool>()
-            .map(|enabled| next.chat_expand_tool_groups = enabled)
-            .map_err(|_| "Choose whether tool groups start expanded.".to_owned()),
-        SettingsField::ChatContentFraction => value
-            .parse::<f32>()
-            .map(|fraction| next.chat_content_fraction = fraction)
-            .map_err(|_| "Chat width must be a number.".to_owned()),
-        SettingsField::DefaultNativePaneFraction => value
-            .parse::<f32>()
-            .map(|fraction| next.default_native_pane_fraction = fraction)
-            .map_err(|_| "Native pane width must be a number.".to_owned()),
-        SettingsField::ChatEnterSends => value
-            .parse::<bool>()
-            .map(|enabled| next.chat_enter_sends = enabled)
-            .map_err(|_| "Choose which key sends a chat message.".to_owned()),
-        SettingsField::DictationModel => cagents_dictate::catalog::find(value)
-            .map(|model| {
-                next.dictation_model =
-                    (model.id != cagents_dictate::catalog::DEFAULT).then(|| model.id.to_owned());
-            })
-            .ok_or_else(|| "Choose one of the speech models.".to_owned()),
-        SettingsField::DictationSends => value
-            .parse::<bool>()
-            .map(|enabled| next.dictation_sends = enabled)
-            .map_err(|_| "Choose whether dictation sends the message.".to_owned()),
-        SettingsField::ShowStatusBar => value
-            .parse::<bool>()
-            .map(|enabled| next.show_status_bar = enabled)
-            .map_err(|_| "Choose whether the status bar is shown.".to_owned()),
-        SettingsField::AccountUsageDisplay => settings::AccountUsageDisplay::from_key(value)
-            .map(|display| next.account_usage_display = display)
-            .ok_or_else(|| "Choose Left or Used.".to_owned()),
-        SettingsField::ContextUsageDisplay => settings::AccountUsageDisplay::from_key(value)
-            .map(|display| next.context_usage_display = display)
-            .ok_or_else(|| "Choose Left or Used.".to_owned()),
-        SettingsField::ShowWorktreeChangesIcons => value
-            .parse::<bool>()
-            .map(|enabled| next.show_worktree_changes_icons = enabled)
-            .map_err(|_| "Choose whether worktree changes icons are shown.".to_owned()),
-        SettingsField::ShowMentionedPullRequests => value
-            .parse::<bool>()
-            .map(|enabled| next.show_mentioned_pull_requests = enabled)
-            .map_err(|_| "Choose whether mentioned pull requests are listed.".to_owned()),
-        SettingsField::InspectorOpenByDefault => value
-            .parse::<bool>()
-            .map(|enabled| next.inspector_open_by_default = enabled)
-            .map_err(|_| "Choose whether inspectors open with each pane.".to_owned()),
-        SettingsField::InspectorShowActivity => value
-            .parse::<bool>()
-            .map(|enabled| next.inspector_show_activity = enabled)
-            .map_err(|_| "Choose whether the inspector shows activity.".to_owned()),
-        SettingsField::InspectorShowWork => value
-            .parse::<bool>()
-            .map(|enabled| next.inspector_show_work = enabled)
-            .map_err(|_| "Choose whether the inspector lists work.".to_owned()),
-        SettingsField::InspectorWidth => value
-            .parse::<f32>()
-            .map(|width| {
-                next.inspector_width =
-                    width.clamp(design::INSPECTOR_MIN_WIDTH, design::INSPECTOR_MAX_WIDTH)
-            })
-            .map_err(|_| "Inspector width must be a number.".to_owned()),
-        SettingsField::AutoDeleteMergedWorktrees => value
-            .parse::<bool>()
-            .map(|enabled| next.auto_delete_merged_worktrees = enabled)
-            .map_err(|_| "Choose whether merged worktrees are deleted automatically.".to_owned()),
-        SettingsField::RelaunchAgentsOnUpgrade => value
-            .parse::<bool>()
-            .map(|enabled| next.relaunch_agents_on_upgrade = enabled)
-            .map_err(|_| "Choose whether upgrades relaunch unresumable agents.".to_owned()),
-        SettingsField::ResumeSessionsAfterReboot => value
-            .parse::<bool>()
-            .map(|enabled| next.resume_sessions_after_reboot = enabled)
-            .map_err(|_| "Choose whether sessions resume when this computer starts.".to_owned()),
-        SettingsField::CheckForUpdates => value
-            .parse::<bool>()
-            .map(|enabled| next.check_for_updates = enabled)
-            .map_err(|_| "Choose whether to check for updates automatically.".to_owned()),
-        SettingsField::SidebarWorktrees => settings::SidebarWorktrees::from_key(value)
-            .map(|mode| next.set_sidebar_worktrees(mode))
-            .ok_or_else(|| "Choose Grouped, Expanded, or Hidden.".to_owned()),
-        SettingsField::WorktreeSort => match value {
-            "newest" => {
-                next.worktree_sort = settings::WorktreeSort::Newest;
-                Ok(())
-            }
-            "oldest" => {
-                next.worktree_sort = settings::WorktreeSort::Oldest;
-                Ok(())
-            }
-            "alphabetical" => {
-                next.worktree_sort = settings::WorktreeSort::Alphabetical;
-                Ok(())
-            }
-            _ => Err("Choose Newest, Oldest, or Alphabetical.".into()),
-        },
-        SettingsField::DefaultWorktreePane => settings::DefaultPane::from_key(value)
-            .map(|pane| next.default_worktree_pane = pane)
-            .ok_or_else(|| "Choose Native chat or Terminal.".to_owned()),
-        SettingsField::DefaultChannelPane => settings::DefaultPane::from_key(value)
-            .map(|pane| next.default_channel_pane = pane)
-            .ok_or_else(|| "Choose Native chat or Terminal.".to_owned()),
-        SettingsField::EditorAutoSave => value
-            .parse::<bool>()
-            .map(|enabled| next.editor_auto_save = enabled)
-            .map_err(|_| "Choose whether editor auto-save is enabled.".to_owned()),
-        SettingsField::EditorSyntaxTheme => settings::EditorSyntaxTheme::from_key(value)
-            .map(|theme| next.editor_syntax_theme = theme)
-            .ok_or_else(|| "Choose one of the listed syntax themes.".to_owned()),
-        SettingsField::EditorWrapLines => value
-            .parse::<bool>()
-            .map(|enabled| next.editor_wrap_lines = enabled)
-            .map_err(|_| "Choose whether long editor lines wrap.".to_owned()),
-        SettingsField::EditorWrapProse => value
-            .parse::<bool>()
-            .map(|enabled| next.editor_wrap_prose = enabled)
-            .map_err(|_| "Choose whether Markdown and text files wrap.".to_owned()),
-        SettingsField::EditorFontFamily => {
-            next.editor_font_family = (!value.trim().is_empty()).then(|| value.trim().to_owned());
-            Ok(())
-        }
-        SettingsField::EditorFontSize => {
-            if value.trim().is_empty() {
-                next.editor_font_size = None;
-                Ok(())
-            } else {
-                value.parse::<f32>().map(|size| next.editor_font_size = Some(size)).map_err(|_| "Enter an editor font size from 8 to 40, or leave it blank to follow the terminal.".to_owned())
-            }
-        }
-        SettingsField::DiffHideUnchanged => value
-            .parse::<bool>()
-            .map(|enabled| next.diff_hide_unchanged = enabled)
-            .map_err(|_| "Choose whether unchanged diff lines are folded.".to_owned()),
-        SettingsField::AppTheme => AppTheme::from_key(value)
-            .map(|theme| next.app_theme = theme)
-            .ok_or_else(|| "Choose one of the listed app themes.".to_owned()),
-        SettingsField::TerminalCursorStyle => match value {
-            "application" => {
-                next.terminal_cursor_style = TerminalCursorStyle::Application;
-                Ok(())
-            }
-            "block" => {
-                next.terminal_cursor_style = TerminalCursorStyle::Block;
-                Ok(())
-            }
-            "beam" => {
-                next.terminal_cursor_style = TerminalCursorStyle::Beam;
-                Ok(())
-            }
-            "underline" => {
-                next.terminal_cursor_style = TerminalCursorStyle::Underline;
-                Ok(())
-            }
-            _ => Err("Choose an application, block, beam, or underline cursor.".into()),
-        },
-        SettingsField::TerminalTheme => {
-            let theme = if value == "custom" {
-                next.custom_terminal_theme
-                    .map(crate::terminal::TerminalTheme::Custom)
-            } else {
-                crate::terminal::TerminalTheme::PRESETS
-                    .iter()
-                    .find(|(_, _, id)| *id == value)
-                    .map(|(theme, _, _)| *theme)
-            };
-            match theme {
-                Some(theme) => {
-                    next.terminal_theme = theme;
-                    Ok(())
-                }
-                None => Err(
-                    "Choose a preset or configure custom_terminal_theme in settings.toml.".into(),
-                ),
-            }
-        }
-        SettingsField::UiScale => value
-            .parse::<f32>()
-            .map(|value| next.ui_scale = value)
-            .map_err(|_| "Interface scale must be a number.".to_owned()),
-        SettingsField::TerminalLineHeight => value
-            .parse::<f32>()
-            .map(|value| next.terminal_line_height = value)
-            .map_err(|_| "Line height must be a number.".to_owned()),
-        SettingsField::TerminalPadding => value
-            .parse::<f32>()
-            .map(|value| next.terminal_padding = value)
-            .map_err(|_| "Inner padding must be a number.".to_owned()),
-        SettingsField::TerminalScrollSize => value
-            .parse::<usize>()
-            .map(|value| next.terminal_scroll_size = value)
-            .map_err(|_| "Terminal scroll size must be a whole number.".to_owned()),
-        SettingsField::TerminalScrollSpeed => value
-            .parse::<f32>()
-            .map(|value| next.terminal_scroll_speed = value)
-            .map_err(|_| "Scroll speed must be a number.".to_owned()),
-        SettingsField::MaxHotCards => value
-            .parse::<usize>()
-            .map(|value| next.max_hot_cards = value)
-            .map_err(|_| "Maximum hot panes must be a whole number.".to_owned()),
-        SettingsField::HibernationDelayMs => value
-            .parse::<u64>()
-            .map(|value| next.hibernation_delay_ms = value)
-            .map_err(|_| "Hibernation delay must be milliseconds as a whole number.".to_owned()),
-        SettingsField::WorkStaleAfterDays => value
-            .parse::<u16>()
-            .map(|value| next.work_stale_after_days = value)
-            .map_err(|_| "Stale after must be a whole number of days.".to_owned()),
-        SettingsField::TerminalFontSize => value
-            .parse::<f32>()
-            .map(|value| next.terminal_font_size = value)
-            .map_err(|_| "Font size must be a number.".to_owned()),
-        SettingsField::TerminalFontFamily => {
-            next.terminal_font_family = value.to_owned();
-            Ok(())
-        }
-        SettingsField::TerminalScrollbackMib => value
-            .parse::<usize>()
-            .map(|value| next.terminal_scrollback_mib = value)
-            .map_err(|_| "Terminal scrollback must be a whole number.".to_owned()),
-        SettingsField::ManagedWorktreeDirectory => {
-            next.managed_worktree_directory = value.to_owned();
-            Ok(())
-        }
-        SettingsField::DefaultColumnFraction => value
-            .parse::<f32>()
-            .map(|value| next.default_column_fraction = value)
-            .map_err(|_| "Default pane width must be a number.".to_owned()),
-        SettingsField::LinkOpenDestination => match value {
-            "integrated_browser" => {
-                next.link_open_destination = LinkOpenDestination::IntegratedBrowser;
-                Ok(())
-            }
-            "system_default" => {
-                next.link_open_destination = LinkOpenDestination::SystemDefault;
-                Ok(())
-            }
-            _ => Err("Choose where links should open.".to_owned()),
-        },
-        SettingsField::LinkOpenGesture => match value {
-            "control_click" => {
-                next.link_open_gesture = LinkOpenGesture::ControlClick;
-                Ok(())
-            }
-            "control_shift_click" => {
-                next.link_open_gesture = LinkOpenGesture::ControlShiftClick;
-                Ok(())
-            }
-            _ => Err("Choose a link-opening gesture.".to_owned()),
-        },
-        SettingsField::ShortcutNewTerminal => {
-            next.keyboard_shortcuts.command_palette =
-                next.keyboard_shortcuts.command_palette.clone();
-            next.keyboard_shortcuts.toggle_inspector =
-                next.keyboard_shortcuts.toggle_inspector.clone();
-            next.keyboard_shortcuts.move_pane_right =
-                next.keyboard_shortcuts.move_pane_right.clone();
-            next.keyboard_shortcuts.new_terminal = settings::parse_chords(value);
-            Ok(())
-        }
-        SettingsField::ShortcutNewChannel => {
-            next.keyboard_shortcuts.new_channel = settings::parse_chords(value);
-            Ok(())
-        }
-        SettingsField::ShortcutClonePane => {
-            next.keyboard_shortcuts.clone_pane = settings::parse_chords(value);
-            Ok(())
-        }
-        SettingsField::ShortcutCloseFocusedColumn => {
-            next.keyboard_shortcuts.close_focused_column = settings::parse_chords(value);
-            Ok(())
-        }
-        SettingsField::ShortcutFindInPane => {
-            next.keyboard_shortcuts.find_in_pane = settings::parse_chords(value);
-            Ok(())
-        }
-        SettingsField::ShortcutSearchProjects => {
-            next.keyboard_shortcuts.search_projects = settings::parse_chords(value);
-            Ok(())
-        }
-        SettingsField::ShortcutPreviousColumn => {
-            next.keyboard_shortcuts.previous_column = settings::parse_chords(value);
-            Ok(())
-        }
-        SettingsField::ShortcutNextColumn => {
-            next.keyboard_shortcuts.next_column = settings::parse_chords(value);
-            Ok(())
-        }
-        SettingsField::ShortcutCyclePaneWidth => {
-            next.keyboard_shortcuts.cycle_pane_width = settings::parse_chords(value);
-            Ok(())
-        }
-        SettingsField::ShortcutPreviousWorkspace => {
-            next.keyboard_shortcuts.previous_workspace = settings::parse_chords(value);
-            Ok(())
-        }
-        SettingsField::ShortcutNextWorkspace => {
-            next.keyboard_shortcuts.next_workspace = settings::parse_chords(value);
-            Ok(())
-        }
-        SettingsField::PullRequestOpenTarget => match value {
-            "review" => {
-                next.pull_request_open_target = PullRequestOpenTarget::Review;
-                Ok(())
-            }
-            "link" => {
-                next.pull_request_open_target = PullRequestOpenTarget::Link;
-                Ok(())
-            }
-            _ => Err("Choose how pull requests should open.".to_owned()),
-        },
-        SettingsField::ShortcutReviewToggleViewed => {
-            next.keyboard_shortcuts.review_toggle_viewed = settings::parse_chords(value);
-            Ok(())
-        }
-        SettingsField::ShortcutReviewNextFile => {
-            next.keyboard_shortcuts.review_next_file = settings::parse_chords(value);
-            Ok(())
-        }
-        SettingsField::ShortcutReviewPreviousFile => {
-            next.keyboard_shortcuts.review_previous_file = settings::parse_chords(value);
-            Ok(())
-        }
-        SettingsField::ShortcutReviewNextUnviewed => {
-            next.keyboard_shortcuts.review_next_unviewed = settings::parse_chords(value);
-            Ok(())
-        }
-        SettingsField::ShortcutReviewNextChange => {
-            next.keyboard_shortcuts.review_next_change = settings::parse_chords(value);
-            Ok(())
-        }
-        SettingsField::ShortcutReviewPreviousChange => {
-            next.keyboard_shortcuts.review_previous_change = settings::parse_chords(value);
-            Ok(())
-        }
-    };
-    if let Err(message) = parsed {
-        return SettingsDecision::Invalid(refusal(field, &next).unwrap_or(message));
-    }
-    let attempted = next.clone();
-    let next = match next.validate() {
-        Ok(next) => next,
-        Err(error) => {
-            return SettingsDecision::Invalid(
-                refusal(field, &attempted).unwrap_or_else(|| error.to_string()),
-            );
-        }
-    };
-    if next == *current {
-        SettingsDecision::Unchanged
-    } else {
-        SettingsDecision::Persist(next)
-    }
-}
-
-/// Plain-language copy for a value the settings pane refused.
-///
-/// It names the setting as the pane labels it and says what it accepts,
-/// rather than quoting the settings file's key, and a shortcut clash names
-/// the action that already holds the chord. `None` leaves the parser's own
-/// message, which for a field without copy here is already worded for the
-/// pane.
-fn refusal(field: SettingsField, attempted: &AppSettings) -> Option<String> {
-    let label = field.label();
-    Some(match field {
-        SettingsField::TerminalScrollSize => format!(
-            "{label} must be 1–{} lines.",
-            settings::MAX_TERMINAL_SCROLL_SIZE
-        ),
-        SettingsField::TerminalScrollbackMib => format!(
-            "Scrollback must be 0–{} MiB.",
-            grouped_digits(settings::MAX_TERMINAL_SCROLLBACK_MIB)
-        ),
-        SettingsField::MaxHotCards => format!("{label} must be a whole number, at least 1."),
-        SettingsField::HibernationDelayMs => {
-            "Hibernation delay must be a whole number of milliseconds.".to_owned()
-        }
-        SettingsField::WorkStaleAfterDays => format!(
-            "{label} must be 1–{} days.",
-            crate::work::MAX_STALE_AFTER_DAYS
-        ),
-        SettingsField::TerminalFontFamily
-            if attempted.terminal_font_family.len() > settings::MAX_TERMINAL_FONT_FAMILY_BYTES =>
-        {
-            format!(
-                "{label} must be at most {} bytes.",
-                settings::MAX_TERMINAL_FONT_FAMILY_BYTES
-            )
-        }
-        SettingsField::TerminalFontFamily => {
-            format!("{label} must be a font family name, or empty for the system monospace font.")
-        }
-        SettingsField::ManagedWorktreeDirectory
-            if attempted.managed_worktree_directory.trim().is_empty() =>
-        {
-            "Enter a directory for managed worktrees.".to_owned()
-        }
-        SettingsField::ManagedWorktreeDirectory => {
-            format!("{label} must be a path without control characters.")
-        }
-        field => {
-            let action = SettingsField::SHORTCUTS
-                .iter()
-                .position(|shortcut| *shortcut == field)?;
-            shortcut_refusal(action, &attempted.keyboard_shortcuts)?
-        }
-    })
-}
-
-/// Why the shortcut table cannot take the edit to `action`.
-fn shortcut_refusal(action: usize, shortcuts: &KeyboardShortcuts) -> Option<String> {
-    let fault = shortcuts.fault()?;
-    let Some(owner) = fault.conflicts_with else {
-        if fault.action != action {
-            return None;
-        }
-        let settings::SettingsError::InvalidShortcut(reason) = fault.error else {
-            return None;
-        };
-        return Some(sentence(reason));
-    };
-    // The table reports the later of two clashing actions, which is not
-    // necessarily the one just edited.
-    let other = match (fault.action == action, owner == action) {
-        (true, _) => owner,
-        (false, true) => fault.action,
-        (false, false) => return None,
-    };
-    let actions = shortcuts.actions();
-    let bindings = |index: usize| {
-        actions[index]
-            .iter()
-            .filter_map(|chord| Some((chord, settings::parse_shortcut(chord).ok()?)))
-            .collect::<Vec<_>>()
-    };
-    let mine = bindings(action);
-    let chord = if other == action {
-        // The chord that repeats one before it in the same row.
-        mine.iter()
-            .enumerate()
-            .find(|(index, (_, binding))| {
-                mine[..*index].iter().any(|(_, earlier)| earlier == binding)
-            })
-            .map(|(_, (chord, _))| chord.as_str())
-    } else {
-        let theirs = bindings(other);
-        mine.iter()
-            .find(|(_, binding)| theirs.iter().any(|(_, held)| held == binding))
-            .map(|(chord, _)| chord.as_str())
-    };
-    let chord = chord.map_or_else(|| "This shortcut".to_owned(), str::to_owned);
-    Some(if other == action {
-        format!("{chord} is listed twice.")
-    } else {
-        format!(
-            "{chord} is already the shortcut for “{}”.",
-            SettingsField::SHORTCUTS[other].label()
-        )
-    })
-}
-
-/// `message` with a capital first letter and a closing full stop.
-fn sentence(message: &str) -> String {
-    let mut characters = message.chars();
-    let mut sentence: String = characters
-        .next()
-        .map(|first| first.to_uppercase().chain(characters).collect())
-        .unwrap_or_default();
-    if !sentence.ends_with('.') {
-        sentence.push('.');
-    }
-    sentence
-}
-
-/// `value` with its thousands separated by commas.
-fn grouped_digits(value: usize) -> String {
-    let digits = value.to_string();
-    let mut grouped = String::with_capacity(digits.len() + digits.len() / 3);
-    for (index, digit) in digits.chars().enumerate() {
-        if index > 0 && (digits.len() - index).is_multiple_of(3) {
-            grouped.push(',');
-        }
-        grouped.push(digit);
-    }
-    grouped
-}
-
 #[derive(Debug, Clone)]
 pub enum Message {
     Device(device_ui::Action),
@@ -5138,6 +3785,7 @@ pub enum Message {
     NewTerminal,
     TerminalFailure(terminal_failure::Action),
     TerminalSave(terminal_save::Action),
+    TerminalIdsReserved(Vec<TerminalId>),
     SavedTerminal(saved_terminal::Action),
     TerminalStarted {
         card: CardId,
@@ -5161,9 +3809,14 @@ pub enum Message {
     TerminalHandoffsCommitted {
         result: Result<Vec<(TerminalSession, Result<(), String>)>, String>,
     },
-    /// Hosted terminals the daemon reports, either as its full inventory on
-    /// connect or as one terminal another client just created.
+    /// A terminal another client just created.
     HostedTerminalsObserved(Vec<crate::terminal::ipc::TerminalDescriptor>),
+    /// The daemon's full inventory after the observer connects.
+    HostedTerminalSnapshot(Vec<crate::terminal::ipc::TerminalDescriptor>),
+    HostedTerminalLineageObserved {
+        query: uuid::Uuid,
+        result: Result<Vec<crate::terminal::ipc::TerminalDescriptor>, String>,
+    },
     TerminalWake {
         card: CardId,
         generation: u64,
@@ -5182,13 +3835,18 @@ pub enum Message {
     DeviceProjectLoaded {
         project_id: ProjectId,
         generation: u64,
-        result: Result<crate::device_service::Navigation, String>,
+        result: Result<crate::device_service::Navigation, crate::device_service::ReadFailure>,
     },
     RepositoryLoaded {
         open_cards: bool,
         project_id: ProjectId,
         generation: u64,
         result: Result<Box<LoadedRepository>, String>,
+    },
+    PassiveWorktreeOwners(Box<worktree_ui::PassiveWorktreeOwners>),
+    InitialWorktreeProtection {
+        request: u64,
+        read: Arc<std::sync::Mutex<Option<crate::worktree_cleanup::InitialWindowProtection>>>,
     },
     AttachedWorktreePrsResolved {
         project_id: ProjectId,
@@ -5252,6 +3910,7 @@ pub enum Message {
     CloseCard(CardId),
     CloseCardUnasked(CardId),
     WindowCloseRequested(window::Id),
+    TerminationRequested,
     CancelTransientWorkClose,
     ReturnToDeviceBeforeClose,
     ReturnToAutomationBeforeClose,
@@ -5280,6 +3939,12 @@ pub enum Message {
     StartupStateInspected(startup_gate::Inspection),
     StartupPanesSaved(Result<SettingsSaved, String>, Result<(), String>),
     UiUpdate(instance::UiUpdateRequest),
+    #[cfg(target_os = "linux")]
+    UiUpdateRechecked(
+        instance::UiUpdateRequest,
+        Result<SettingsSaved, String>,
+        Result<(), String>,
+    ),
     UiUpdateWatchdog(u64),
     UiUpdateFlushed {
         generation: u64,
@@ -5339,6 +4004,17 @@ pub enum Message {
     WorkspaceSwitcherSelected {
         since: Instant,
         index: usize,
+    },
+    /// The pointer left row `index` of the switcher held open since `since`.
+    WorkspaceSwitcherLeft {
+        since: Instant,
+        index: usize,
+    },
+    /// The pointer is at `at` over the switcher held open since `since`,
+    /// before it has been seen to move.
+    WorkspaceSwitcherPointed {
+        since: Instant,
+        at: iced::Point,
     },
     WorkspaceSwitcherActivate {
         since: Instant,
@@ -5405,7 +4081,7 @@ pub enum Message {
     OpenLink(CardId, Url, LinkOpenGesture),
     OpenDocumentLink(CardId, String),
     PreviewLocalFile(CardId),
-    OpenTerminalOutput(CardId),
+    OpenTerminalOutput(Box<terminal_end_ui::OutputIntent>),
     ExternalLinkOpened(Result<(), String>),
     FileRevealed(Result<file_manager::RevealOutcome, String>),
     NewBrowser,
@@ -5429,6 +4105,13 @@ pub enum Message {
     FocusBrowserAddress(CardId),
     #[cfg(feature = "integrated-browser")]
     BrowserImport(browser_import_ui::Action),
+    #[cfg(feature = "integrated-browser")]
+    BrowserMenu(browser_menu::Action),
+    #[cfg(feature = "integrated-browser")]
+    ChromePopup(chrome_popup::Action),
+    #[cfg(feature = "integrated-browser")]
+    ChromeTip(chrome_tip::Action),
+    BrowserAgent(browser_agents::Action),
     RetryCard(CardId),
     /// Enter pressed on an ended terminal's final screen.
     RelaunchFromEndedScreen(CardId),
@@ -5440,6 +4123,10 @@ pub enum Message {
     #[cfg(feature = "integrated-browser")]
     BrowserNavigate(CardId),
     #[cfg(feature = "integrated-browser")]
+    BrowserDocument(CardId, browser_document::Action),
+    #[cfg(feature = "integrated-browser")]
+    BrowserDocumentOpened(Result<(), String>),
+    #[cfg(feature = "integrated-browser")]
     BrowserAddressFocus {
         card: CardId,
         focused: bool,
@@ -5449,6 +4136,8 @@ pub enum Message {
     #[cfg(feature = "integrated-browser")]
     BrowserEvent {
         card: CardId,
+        /// The profile of the runtime that reported it.
+        profile: Option<crate::browser::Profile>,
         event: BrowserEvent,
     },
     #[cfg(feature = "integrated-browser")]
@@ -5590,6 +4279,11 @@ pub enum Message {
     DaemonHealthUi(daemon_health_ui::Action),
     AccountUi(account_ui::Action),
     AutomationUi(crate::automation_ui::Action),
+    AutomationReceived {
+        sequence: u64,
+        result: Arc<Result<crate::automations::Response, String>>,
+        host: Option<HostSessionProof>,
+    },
     WorkUi(crate::work_ui::Action),
     /// A new reading of this window's device's load.
     DeviceLoad(device_load_ui::DeviceLoad),
@@ -5794,8 +4488,19 @@ struct BrowserRuntime {
     address: BrowserAddress,
     address_focused: bool,
     address_error: bool,
+    /// The pointer's shape over the page, from engines that report it.
+    cursor: Option<cosmic::iced::mouse::Interaction>,
     progress_phase: f32,
     load_state: Option<String>,
+    /// A page the browser loaded and couldn't show, such as a PDF, which the
+    /// pane shows in its place.
+    document: Option<Box<browser_document::BrowserDocument>>,
+    /// The agent profile the page runs in, or `None` for the person's.
+    profile: Option<crate::browser::Profile>,
+    /// Its agent controls it, as the engine was last told.
+    driven: bool,
+    /// An agent's DevTools connection is on the page now.
+    agent_connected: bool,
 }
 
 enum CardRuntime {
@@ -6018,7 +4723,7 @@ struct PendingLspJump {
 /// ADE policy and presentation around one buffer's attachment.
 #[derive(Debug, Default)]
 struct LspInspectorState {
-    attachment: crate::editor_assistance::AttachmentState,
+    context: inspector::LspInspectorContext,
     /// Independent editor buffers cannot share one language-server URI.
     /// Keep the refused buffer editable and let Restart retry after its owner
     /// closes, without registering its text over the other pane's snapshot.
@@ -6039,7 +4744,7 @@ impl LspInspectorState {
     /// Recomputes the single notice the surface renders from the two
     /// independent things that can want it.
     fn refresh_notice(&mut self) {
-        self.attachment.context.notice = self
+        self.context.notice = self
             .failure
             .clone()
             .map(inspector::LspNotice::Failure)
@@ -6096,7 +4801,7 @@ pub struct Cagents {
     terminal_review_card: Option<CardId>,
     terminal_review_revision: u64,
     terminal_review_identity: Option<crate::model::TerminalId>,
-    terminal_review_input: crate::terminal::ReviewInputBarrier,
+    terminal_review_input: cagents_ui_kit::terminal::ReviewInputBarrier,
     terminal_context: Option<terminal_ui::Context>,
     terminal_paste: Option<(CardId, String)>,
     card_chrome: HashMap<CardId, CardChrome>,
@@ -6184,7 +4889,8 @@ pub struct Cagents {
     input_trace: crate::input_trace::InputTrace,
     terminal_wake_tx: async_channel::Sender<TerminalWakeup>,
     terminal_wake_rx: async_channel::Receiver<TerminalWakeup>,
-    hosted_terminals_rx: async_channel::Receiver<Vec<crate::terminal::ipc::TerminalDescriptor>>,
+    hosted_terminals_rx: async_channel::Receiver<terminal_adoption::InventoryObservation>,
+    pending_terminal_lineage: HashMap<TerminalId, uuid::Uuid>,
     /// Terminal starts this window has dispatched and not yet accounted for.
     ///
     /// Adoption must not claim a terminal a start is about to claim, and a
@@ -6195,6 +4901,8 @@ pub struct Cagents {
     terminal_starts: std::sync::Mutex<HashMap<CardId, usize>>,
     terminal_failure: terminal_failure::State,
     terminal_save: terminal_save::State,
+    reserved_terminal_ids: VecDeque<TerminalId>,
+    terminal_id_refill_inflight: bool,
     saved_terminals: saved_terminal::State,
     /// Observations held back while a start was outstanding.
     pending_adoptions: Vec<TerminalSession>,
@@ -6205,7 +4913,9 @@ pub struct Cagents {
     terminal_crash_notices: HashMap<CardId, crate::model::HostSessionProof>,
     /// The shared sidebar model as this window last saw it.
     shared_views: shared_views::State,
-    workspace_model: crate::workspace_model::WorkspaceModel,
+    workspace_model: workspace_model_sync::WindowModel,
+    /// The browser panes agent sessions opened, as this window knows them.
+    browser_agents: browser_agents::State,
     /// Repositories this window has already been asked to open on the shared
     /// model's behalf. Asking twice would mint a second project on one checkout.
     workspace_model_opens: HashSet<PathBuf>,
@@ -6242,6 +4952,15 @@ pub struct Cagents {
     browser_teardowns: Vec<JoinHandle<()>>,
     #[cfg(feature = "integrated-browser")]
     browser_import: browser_import_ui::State,
+    /// The context menu open over a browser page, if any.
+    #[cfg(feature = "integrated-browser")]
+    browser_menu: browser_menu::State,
+    /// The chrome popup shown as a surface of its own, if one is.
+    #[cfg(feature = "integrated-browser")]
+    chrome_popup: chrome_popup::State,
+    /// The chrome's tooltip shown as a surface of its own, if one is.
+    #[cfg(feature = "integrated-browser")]
+    chrome_tip: chrome_tip::State,
     terminal_teardowns: Vec<JoinHandle<()>>,
     #[cfg(feature = "integrated-browser")]
     browser_factory: Option<Arc<RawWaylandSubsurfaceFactory>>,
@@ -6311,7 +5030,7 @@ pub struct Cagents {
     worktree_focus: HashMap<PathBuf, CardId>,
     worktree_offsets: HashMap<PathBuf, f32>,
     channel_offsets: HashMap<crate::model::ChannelId, f32>,
-    worktree_owners: HashMap<CardId, PathBuf>,
+    worktree_owners: crate::revision::Revisioned<HashMap<CardId, PathBuf>>,
     /// The worktrees the last protection sync asked to protect, which the
     /// projection check compares.
     #[cfg(any(test, feature = "development"))]
@@ -6321,11 +5040,15 @@ pub struct Cagents {
     /// What the projects list of pull requests, by repository and number,
     /// which every chat labels its pull request links from.
     pull_request_board: chat_ui::PullRequestBoard,
+    /// The newest the window has seen of each pull request, which every
+    /// surface shows.
+    pull_request_observations: Arc<crate::pull_request_observations::Observations>,
     workspace_view_generation: u64,
     workspace_scroll_id: widget::Id,
     github_availability: HashMap<ProjectId, GitHubAvailability>,
     /// Locally derived read identity; never grants GitHub mutation authority.
     review_repositories: HashMap<ProjectId, GitHubRepoKey>,
+    review_watches: HashMap<ProjectId, review_request_ui::Watch>,
     /// The generation of the latest load of each project. Every generation is
     /// drawn from `repository_load_sequence`, so generations of different
     /// projects are ordered too: a load that reaches another project's
@@ -6457,6 +5180,20 @@ impl Cagents {
             {
                 self.set_terminal_review_owner(None);
             }
+        }
+    }
+
+    /// Closes the terminal's context menu once another pane has taken the
+    /// workspace's focus since it opened, by keyboard or otherwise: it
+    /// belongs to what the reader was doing when they opened it. Every focus
+    /// move reaches [`Self::apply_viewport`], which calls this.
+    fn reconcile_terminal_context(&mut self) {
+        if self
+            .terminal_context
+            .as_ref()
+            .is_some_and(|context| context.focus != self.workspace.focused())
+        {
+            self.terminal_context = None;
         }
     }
 
@@ -6614,15 +5351,16 @@ impl Cagents {
         })
     }
 
-    pub fn load_startup() -> Result<Startup, String> {
+    pub fn load_startup(first_frame_probe: bool) -> Result<Startup, String> {
         #[cfg(feature = "latency-harness")]
         if crate::latency_fixture::Fixture::from_env().is_some() {
             return Ok(Startup {
+                first_frame_probe,
                 bootstrap: Self::fixture_bootstrap(),
                 window_view: None,
             });
         }
-        let strict = instance::ui_launch_handshake_requested();
+        let strict = first_frame_probe || instance::ui_launch_handshake_requested();
         let mut bootstrap = Self::bootstrap(strict)?;
         let view = bootstrap
             .session
@@ -6648,6 +5386,7 @@ impl Cagents {
             }
         };
         Ok(Startup {
+            first_frame_probe,
             bootstrap,
             window_view,
         })
@@ -6767,11 +5506,7 @@ impl Cagents {
         kind: Option<ProjectKind>,
     ) -> Task<Message> {
         if crate::device::is_remote() {
-            let project_id = project_id.unwrap_or_default();
-            self.repository_load_sequence = self.repository_load_sequence.wrapping_add(1);
-            let generation = self.repository_load_sequence;
-            self.repository_generations.insert(project_id, generation);
-            return self.device_project_read_task(path, project_id, generation, kind);
+            return self.device_project_load_task(path, project_id.unwrap_or_default(), kind);
         }
         let project_id = project_id.unwrap_or_default();
         if open_cards && let Ok(repository) = crate::workspace_model::canonical_repository(&path) {
@@ -6933,9 +5668,8 @@ impl Cagents {
                         self.await_shared_chat_admission(card.id, session);
                         continue;
                     }
-                    // A conversation the last window was still stopping
-                    // when it closed, or failed to, attaches once the launch
-                    // has asked again (see `resume_stopping_chats`).
+                    // A conversation with an outstanding close attaches
+                    // once its receipt has been read (see `resume_stopping_chats`).
                     if self.awaits_stop(card.id, &session) {
                         continue;
                     }
@@ -6969,7 +5703,11 @@ impl Cagents {
                     );
                 }
                 CardKind::Repository(view) => {
-                    repository_tasks.push(self.attach_repository_pane(card.id, view));
+                    // A parked file pane needs its reopened owner before
+                    // it can bind to the correct project and editor kind.
+                    if !self.project_ui.parked_channels.contains_key(&view.project) {
+                        repository_tasks.push(self.attach_repository_pane(card.id, view));
+                    }
                 }
                 CardKind::PullRequests(view) => {
                     repository_tasks.push(self.attach_pull_request_pane(card.id, view));
@@ -7028,10 +5766,15 @@ impl Cagents {
         tracing::debug!(target: "cagents::pane_open", stage = "start_dispatched", ?card);
         let config = self.terminal_config(visible);
         let sender = self.terminal_wake_tx.clone();
-        let terminal = session.id;
         let shared = self.attaches_as_shared(card);
         let reservation = self.terminal_save_reservation(card);
         let reserved = reservation.is_some();
+        let shared_retry = self.pane_is_shared(card) && explicit_retry && !reserved;
+        let terminal = if shared_retry && session.continuity.live_proof().is_none() {
+            session.predecessor.unwrap_or(session.id)
+        } else {
+            session.id
+        };
         if reservation.as_ref().is_some_and(
             |reservation| !matches!(&reservation.pane.kind, CardKind::Terminal(current) if current.id == session.id),
         ) {
@@ -7041,6 +5784,18 @@ impl Cagents {
                 result: Err(SHARED_TERMINAL_DISCONNECTED.into()),
             });
         }
+        let retry_source = if shared_retry {
+            let Some(capture) = self.capture_shared_terminal_retry(card, terminal) else {
+                return cosmic::task::message(Message::TerminalStarted {
+                    card,
+                    terminal,
+                    result: Err(SHARED_TERMINAL_DISCONNECTED.into()),
+                });
+            };
+            Some(capture)
+        } else {
+            None
+        };
         cosmic::task::future(async move {
             let result = tokio::task::spawn_blocking(move || {
                 if existing_only {
@@ -7075,10 +5830,11 @@ impl Cagents {
                 } else {
                     recover_terminal(session, explicit_retry)?
                 };
-                tracing::debug!(target: "cagents::pane_open", stage = "recovered", ?card, shared);
-                let mut started = open_terminal(card, recovered, mode, config, sender, created)?;
+                tracing::debug!(target: "cagents::pane_open", stage = "recovered", ?card, shared, terminal = %recovered.session.id);
+                let mut started =
+                    open_terminal(card, recovered, mode, config, sender, created, retry_source)?;
                 started.save_failure = save_failure;
-                tracing::debug!(target: "cagents::pane_open", stage = "attached", ?card);
+                tracing::debug!(target: "cagents::pane_open", stage = "attached", ?card, terminal = %started.session.id);
                 Ok(started)
             })
             .await
@@ -7121,7 +5877,7 @@ impl Cagents {
                 let Some((recovered, mode)) = restored_attachment(shared, session, connect)? else {
                     return Ok(None);
                 };
-                open_terminal(card, recovered, mode, config, sender, false).map(Some)
+                open_terminal(card, recovered, mode, config, sender, false, None).map(Some)
             })
             .await
             .map_err(|error| format!("terminal worker join failed: {error}"))
@@ -7231,7 +5987,10 @@ impl Cagents {
         terminal: TerminalId,
         result: Result<StartedTerminal, String>,
     ) -> Task<Message> {
-        self.terminal_started_for_operation(card, terminal, result, true)
+        let started = self.terminal_started_for_operation(card, terminal, result, true);
+        // A refill writes the same WAL. Wait until attachment has settled so
+        // the open that crosses the low watermark cannot queue behind it.
+        Task::batch([started, self.refill_terminal_ids()])
     }
 
     fn terminal_started_for_operation(
@@ -7308,7 +6067,21 @@ impl Cagents {
                             last_exit: None,
                         };
                     }
-                    writer.replace_terminal_identity(card, terminal, replacement);
+                    let transcript = self.card_state(card).and_then(|state| {
+                        let CardKind::Terminal(source) = &state.kind else {
+                            return None;
+                        };
+                        if source.id != terminal {
+                            return None;
+                        }
+                        source.transcript_path.clone()
+                    });
+                    writer.replace_terminal_identity_with_prior_output(
+                        card,
+                        terminal,
+                        replacement,
+                        transcript,
+                    );
                 }
                 if let Some(state) = self.card_state_mut(card) {
                     state.kind = CardKind::Terminal(started.session);
@@ -7548,7 +6321,12 @@ impl Cagents {
         // A shell can start either provider's CLI. Give it the same default
         // homes as native conversations, and persist those choices in its
         // launch recipe so a restored terminal never silently changes login.
-        for provider in Account::PROVIDERS {
+        // Antigravity names its home in the command it runs, which a shell
+        // does not run, so it has none to bind here.
+        for provider in Account::PROVIDERS
+            .into_iter()
+            .filter(|provider| account::home_variable(*provider).is_some())
+        {
             let account = self.default_account_for_directory(provider, &working_directory);
             if crate::device::is_remote() {
                 launch
@@ -7570,6 +6348,33 @@ impl Cagents {
         self.add_terminal_recipe(launch)
     }
 
+    fn refill_terminal_ids(&mut self) -> Task<Message> {
+        // Start a refill while a couple of opens can still use the last batch.
+        if self.terminal_id_refill_inflight || self.reserved_terminal_ids.len() > 2 {
+            return Task::none();
+        }
+        self.terminal_id_refill_inflight = true;
+        cosmic::task::future(async {
+            let ids = tokio::task::spawn_blocking(|| {
+                let result = crate::terminal::connect_ready_daemon()
+                    .map_err(|error| error.to_string())
+                    .and_then(|mut daemon| {
+                        daemon
+                            .client
+                            .reserve_terminal_ids()
+                            .map_err(|error| error.to_string())
+                    });
+                result.unwrap_or_else(|error| {
+                    tracing::debug!(%error, "Could not preallocate terminal IDs");
+                    Vec::new()
+                })
+            })
+            .await
+            .unwrap_or_default();
+            Message::TerminalIdsReserved(ids)
+        })
+    }
+
     fn add_terminal_recipe(&mut self, launch: LaunchRecipe) -> Task<Message> {
         if self.refuse_in_deleting_worktree(&launch.working_directory) {
             return Task::none();
@@ -7581,9 +6386,10 @@ impl Cagents {
         } else {
             Task::none()
         };
+        let id = self.reserved_terminal_ids.pop_front().unwrap_or_default();
         Task::batch([
             scope,
-            self.insert_terminal_card(fresh_terminal_session(launch), None),
+            self.insert_terminal_card(terminal_session_with_id(launch, id), None),
         ])
     }
 
@@ -7768,7 +6574,11 @@ impl Cagents {
                 card.title = session.launch.provider.chat_title().into();
             }
             CardKind::Browser(session) => {
-                session.id = crate::model::BrowserId::new();
+                let source = std::mem::replace(&mut session.id, crate::model::BrowserId::new());
+                #[cfg(feature = "integrated-browser")]
+                self.copy_browser_session(card.id, source_id, source, session);
+                #[cfg(not(feature = "integrated-browser"))]
+                let _ = source;
             }
             CardKind::Repository(_) | CardKind::PullRequests(_) => {
                 residency = Residency::Hot;
@@ -7871,7 +6681,7 @@ impl Cagents {
         });
         runtime.set_standalone(true);
         runtime.set_editor_font(
-            crate::terminal::monospace_font(self.settings.editor_font_family()),
+            cagents_ui_kit::terminal::monospace_font(self.settings.editor_font_family()),
             self.settings.editor_font_size(),
         );
         runtime.set_wrap(self.settings.editor_wrap());
@@ -8454,7 +7264,10 @@ impl Cagents {
             side.push(design::horizontal_rule());
             side.push(review.summary(modal_open));
             side.push(review.notice(modal_open));
-            side.push(review.file_list(modal_open));
+            side.push(review.file_list(
+                modal_open,
+                &crate::shortcut_hints::EditorChords::workspace(&self.settings.keyboard_shortcuts),
+            ));
         } else {
             let heading = pane
                 .project(&self.sidebar_model)
@@ -8522,6 +7335,7 @@ impl Cagents {
             id,
             &pane.runtime,
             Some(crate::ui_controls::toolbar_actions(review_controls)),
+            &crate::shortcut_hints::EditorChords::workspace(&self.settings.keyboard_shortcuts),
             Message::Repository,
         ) {
             main.push(toolbar);
@@ -8621,7 +7435,7 @@ impl Cagents {
         };
         runtime.set_auto_save(self.settings.editor_auto_save);
         runtime.set_editor_font(
-            crate::terminal::monospace_font(self.settings.editor_font_family()),
+            cagents_ui_kit::terminal::monospace_font(self.settings.editor_font_family()),
             self.settings.editor_font_size(),
         );
         runtime.set_wrap(self.settings.editor_wrap());
@@ -8794,8 +7608,9 @@ impl Cagents {
             ]);
         }
         let card_id = CardId::new();
+        let browser_id = BrowserId::new();
         let session = BrowserSession {
-            id: BrowserId::new(),
+            id: browser_id,
             current_url: url.clone(),
             history: vec![url.clone()],
             history_index: 0,
@@ -8809,9 +7624,12 @@ impl Cagents {
         if let Some(factory) = self.browser_factory.clone() {
             match spawn_browser(
                 &session,
+                None,
+                false,
                 true,
                 effective_surface_scale(self.window_scale_factor, self.settings.ui_scale),
                 Some(factory),
+                None,
             ) {
                 Ok(runtime) => {
                     self.cards
@@ -8844,6 +7662,8 @@ impl Cagents {
             },
         );
         durable.focused = Some(card_id);
+        // The person opened it here, so it is the person's for good.
+        self.remember_persons_browser(browser_id);
         self.register_channel_card(card_id);
         self.register_presence(
             card_id,
@@ -9859,7 +8679,8 @@ impl Cagents {
     /// the state as it now stands. This is the `Full` projection, which every
     /// narrower one must agree with.
     fn project_workspace(&mut self, reconcile_row_selection: bool) -> Task<Message> {
-        projection_stage!("worktree_protections", self.sync_worktree_protections());
+        let protections =
+            projection_stage!("worktree_protections", self.sync_worktree_protections());
         projection_stage!("sidebar_selection", self.synchronize_sidebar_selection());
         projection_stage!("sidebar_channels", self.refresh_sidebar_channels());
         projection_stage!(
@@ -9871,7 +8692,6 @@ impl Cagents {
             projection_stage!("row_selection", self.prune_sidebar_row_selection());
         }
         projection_stage!("worktree_panes", self.refresh_sidebar_worktree_panes());
-        let git = projection_stage!("git_interest", self.refresh_git_interest());
         projection_stage!("worktrees_pane", self.refresh_worktrees_pane());
         // Ahead of the rebind, which pins what the inspector drawing source
         // control chose: a pane that has just arrived, closed or taken focus
@@ -9879,6 +8699,8 @@ impl Cagents {
         projection_stage!("pane_inspectors", self.sync_pane_inspectors());
         projection_stage!("pull_request_inspector", self.sync_pull_request_inspector());
         let binding = projection_stage!("source_control", self.rebind_source_control());
+        // Interest follows the new binding and its reset section disclosures.
+        let git = projection_stage!("git_interest", self.refresh_git_interest());
         if let Some(source) = self.sidebar_model.source_control.as_ref() {
             let selected = self
                 .workspace
@@ -9907,7 +8729,7 @@ impl Cagents {
         // Another project shown, or a review or the workspace switcher closed.
         let approval =
             projection_stage!("automation_requests", self.read_owed_automation_requests());
-        Task::batch([binding, chrome, terminal_probes, approval, git])
+        Task::batch([protections, binding, chrome, terminal_probes, approval, git])
     }
 
     /// Builds chrome for cards that appeared or were renamed, drops entries for
@@ -9917,6 +8739,7 @@ impl Cagents {
     fn sync_chrome(&mut self) -> Task<Message> {
         #[cfg(test)]
         terminal_output_tests::record_chrome();
+        self.follow_hovered_tab();
         self.terminal_working_directories
             .retain(|card, _| self.cards.contains_key(card));
         self.terminal_find
@@ -10015,6 +8838,8 @@ impl Cagents {
                 .terminal_ordinals
                 .retain(|id, _| self.card_indices.contains_key(id));
         }
+        // After the titles above, which set the width a renewed hold takes.
+        self.refresh_tabs_hold();
         self.sync_window_title()
     }
 
@@ -10241,6 +9066,10 @@ impl Cagents {
         {
             return CaptionSource::Directory(Cow::Borrowed(directory));
         }
+        #[cfg(feature = "integrated-browser")]
+        if let Some(session) = self.browser_stand_in(card.id) {
+            return CaptionSource::Location(Cow::Borrowed(&session.current_url));
+        }
         match &card.kind {
             CardKind::Terminal(session) if self.relaunched_terminals.contains(&session.id) => {
                 CaptionSource::Relaunched(Cow::Borrowed(&session.launch.working_directory))
@@ -10356,8 +9185,12 @@ impl Cagents {
         if card.kind == CardKind::Work && self.work_ui.shows_worktrees() {
             return "Worktrees";
         }
-        if matches!(card.kind, CardKind::Browser(_)) {
-            return browser_host::TITLE;
+        if let CardKind::Browser(session) = &card.kind {
+            // An agent's page is named for its agent, as a delegated
+            // agent's pane is.
+            return self
+                .browser_agent_title(session.id)
+                .unwrap_or(browser_host::TITLE);
         }
         if matches!(card.kind, CardKind::Chat(_))
             && let Some(title) = chat_title()
@@ -10649,6 +9482,7 @@ impl Cagents {
             || self.pane_close_owned(card)
             || self.chat_start_pending(card)
             || self.chat_retry_blocked(card)
+            || self.antigravity_recovery_home(card).is_some()
             // Its pane says Retry can't start anything, and disables it.
             || self.terminal_retry_unavailable(card)
             // One relaunch at a time: a second would replace the identity the
@@ -10668,7 +9502,7 @@ impl Cagents {
         }
         // A Close of the failed pane that didn't go through no longer removes
         // what this retry starts.
-        self.shared_views.fenced_closes.remove(&card);
+        self.shared_views.detached_closes.remove(&card);
         // Nor in a new terminal its view refused: it asks the view again.
         if self.shared_views.refused_creations.contains_key(&card) {
             return self.retry_refused_terminal_creation(card);
@@ -10717,12 +9551,22 @@ impl Cagents {
             return self.inspect_saved_terminal(card);
         }
         self.saved_terminals.entries.remove(&card);
+        if matches!(state.kind, CardKind::Terminal(_))
+            && self.pane_is_shared(card)
+            && self.workspace_model.identity == crate::workspace_model::NO_REGISTRY
+        {
+            self.status = Some(TransientNotice::warning(
+                "Cagents needs to reach this pane's shared workspace before it can retry the terminal. Reconnect, then try again.",
+            ));
+            return Task::none();
+        }
         let retry_details = self.terminal_details(card);
         let terminal_replacement = if self.pending_terminal_reservation(card).is_none()
             && let CardKind::Terminal(session) = &mut state.kind
             && session.continuity.live_proof().is_none()
         {
             let expected_terminal_id = session.id;
+            let transcript = session.transcript_path.clone();
             let replacement = match fresh_terminal_relaunch(session) {
                 Ok(replacement) => replacement,
                 Err(error) => {
@@ -10731,32 +9575,42 @@ impl Cagents {
                 }
             };
             *session = replacement.clone();
-            Some((expected_terminal_id, replacement))
+            Some((expected_terminal_id, replacement, transcript))
         } else {
             None
         };
+        // The old shared pane is the authority for the relaunch. Publish the
+        // new identity only after the daemon accepts and attaches its worker.
+        let shared_retry = terminal_replacement.is_some() && self.pane_is_shared(card);
+        let terminal_replacement = terminal_replacement.filter(|_| !shared_retry);
         let epoch = unix_millis().max(1) as u64;
         let exposure = self.exposure(card);
         self.register_presence(card, exposure, Residency::Hydrating { epoch });
-        if self
-            .card_state(card)
-            .is_some_and(|durable_state| durable_state.kind != state.kind)
+        if !shared_retry
+            && self
+                .card_state(card)
+                .is_some_and(|durable_state| durable_state.kind != state.kind)
             && let Some(durable_state) = self.card_state_mut(card)
         {
             durable_state.kind = state.kind.clone();
         }
         self.status = None;
-        if let Some((expected_terminal_id, _)) = &terminal_replacement {
+        if let Some((expected_terminal_id, ..)) = &terminal_replacement {
             // A fresh actor must not inherit its predecessor's sidebar news.
             // Retiring that attribution does not acknowledge the old journal.
             self.sidebar_state.forget_card_attention(card);
             // The ended identity's final-screen outcome is spent.
             self.retained_outputs.remove(expected_terminal_id);
         }
-        if let Some((expected_terminal_id, replacement)) = terminal_replacement
+        if let Some((expected_terminal_id, replacement, transcript)) = terminal_replacement
             && let Some(session) = &self.session
         {
-            session.replace_terminal_identity(card, expected_terminal_id, replacement);
+            session.replace_terminal_identity_with_prior_output(
+                card,
+                expected_terminal_id,
+                replacement,
+                transcript,
+            );
         }
         self.persist();
 
@@ -10778,13 +9632,26 @@ impl Cagents {
                 let Some(factory) = self.browser_factory.clone() else {
                     return cosmic::task::message(Message::InitializeBrowserFactory);
                 };
+                let profile = match self.browser_launch(card) {
+                    browser_agents::Launch::Open(profile) => profile,
+                    browser_agents::Launch::Wait => return self.browser_wait_deadline(),
+                    browser_agents::Launch::Unsupported => {
+                        self.fail_runtime(card, crate::browser::AGENT_ENGINE_NEEDED.into());
+                        return Task::none();
+                    }
+                };
+                let (session, draft) = self.browser_start(card, &session, profile.as_ref());
                 match spawn_browser(
                     &session,
+                    profile,
+                    self.browser_driven(card),
                     exposure == Exposure::Visible,
                     effective_surface_scale(self.window_scale_factor, self.settings.ui_scale),
                     Some(factory),
+                    draft.as_ref(),
                 ) {
                     Ok(runtime) => {
+                        self.browser_started(card);
                         self.cards
                             .insert(card, CardRuntime::Browser(Box::new(runtime)));
                     }
@@ -11124,6 +9991,17 @@ impl Cagents {
     /// palette's own field answers, a step with nowhere to go. Typing
     /// reaches those at input rate.
     fn key_event(&mut self, event: keyboard::Event, captured: bool) -> (Task<Message>, Projection) {
+        // An open page menu has every key until it closes.
+        #[cfg(feature = "integrated-browser")]
+        if let Some(task) = self.browser_menu_key(&event) {
+            return (task, Projection::Unchanged);
+        }
+        // Text typed into the palette or a rename before its surface has the
+        // keyboard goes into its field.
+        #[cfg(feature = "integrated-browser")]
+        if let Some(task) = self.window_overlay_type_ahead(&event) {
+            return (task, Projection::Full);
+        }
         // A held chord copies once, so its repeats must not cancel the
         // copy its first press started.
         if let keyboard::Event::KeyPressed {
@@ -11177,6 +10055,13 @@ impl Cagents {
         event: keyboard::Event,
         captured: bool,
     ) -> (Task<Message>, Projection) {
+        // An account popover's surface answered this Escape before the
+        // window saw it: running the chain too would answer it twice, such
+        // as by closing the menu whose question it withdrew, or cancelling
+        // a rename beneath it.
+        if std::mem::take(&mut self.account_ui.escape_answered) && is_escape_press(&event) {
+            return (Task::none(), Projection::Unchanged);
+        }
         // Letting go of a dictation shortcut held down ends push-to-talk,
         // whatever has the keyboard now.
         if let keyboard::Event::KeyReleased { physical_key, .. } = &event
@@ -11311,20 +10196,21 @@ impl Cagents {
         {
             return (task, Projection::Full);
         }
-        if is_escape_press(&event) && self.phone_ui.open && !self.modal_is_open() {
+        // The pickers answer Escape on their own surfaces, back where they
+        // opened from; this answers it while a surface is not drawn. The
+        // composer's menus return to the composer.
+        if is_escape_press(&event)
+            && let Some(card) = self.workspace.focused()
+            && !self.pane_content_inputs_blocked(card)
+            && let Some(CardRuntime::Chat(runtime)) = self.cards.get(&card)
+            && let Some(opener) = runtime.open_picker_opener()
+        {
+            let target = runtime.target;
             return (
-                self.update_phone(phone_ui::Action::Menu(false)),
+                self.handle_chat_ui(chat_ui::Action::DismissPicker(target, opener)),
                 Projection::Full,
             );
         }
-        if is_escape_press(&event) && self.device_ui.menu_open && !self.modal_is_open() {
-            return (
-                self.update_device(device_ui::Action::Menu(false)),
-                Projection::Full,
-            );
-        }
-        // The model search field captures Escape to blur itself. Close
-        // its picker in the same press, while dialogs retain priority.
         if is_escape_press(&event)
             && self
                 .workspace
@@ -11662,6 +10548,10 @@ impl Cagents {
             // Arriving at settings means looking for one, so the keyboard
             // lands in its search field.
             Some(CardRuntime::Settings) => crate::settings_widgets::search_id(),
+            Some(CardRuntime::Accounts) => self
+                .account_ui
+                .link_home_input()
+                .unwrap_or_else(|| self.card_header_widget_id(card)),
             // An ended card without its final screen answers the keyboard
             // with its primary action, which Enter then presses.
             Some(CardRuntime::Completed) if self.ended_terminal(card).is_some() => {
@@ -11782,6 +10672,7 @@ impl Cagents {
         // Every focus move converges here, including tab cycling and closing a
         // pane. Also revoke ownership when the terminal runtime is replaced.
         self.reconcile_terminal_review_owner();
+        self.reconcile_terminal_context();
         self.cancel_stale_pr_creations();
         // Focus is the only part of the viewport the workspace keeps; the
         // camera and what it exposes belong to this run.
@@ -12069,6 +10960,13 @@ impl Cagents {
                 }
             }
         }
+        // A page its agent drives keeps running wherever the pane is, as the
+        // band beside the screen does.
+        #[cfg(feature = "integrated-browser")]
+        prefetch.extend(
+            self.driven_browser_cards()
+                .filter(|card| !visible.contains(card)),
+        );
         // The pane the workspace switcher previews is on screen there,
         // whichever workspace holds it.
         if let Some(card) = self.chrome_ui.workspace_switcher_preview {
@@ -12176,16 +11074,34 @@ impl Cagents {
                             tasks.push(cosmic::task::message(Message::InitializeBrowserFactory));
                             continue;
                         };
+                        let profile = match self.browser_launch(card) {
+                            browser_agents::Launch::Open(profile) => profile,
+                            // Resumed once the window knows whose it is.
+                            browser_agents::Launch::Wait => {
+                                tasks.push(self.browser_wait_deadline());
+                                continue;
+                            }
+                            browser_agents::Launch::Unsupported => {
+                                self.fail_runtime(card, crate::browser::AGENT_ENGINE_NEEDED.into());
+                                tasks.push(cosmic::task::message(Message::LifecycleSweep));
+                                continue;
+                            }
+                        };
+                        let (session, draft) = self.browser_start(card, &session, profile.as_ref());
                         match spawn_browser(
                             &session,
+                            profile,
+                            self.browser_driven(card),
                             visible.contains(&card),
                             effective_surface_scale(
                                 self.window_scale_factor,
                                 self.settings.ui_scale,
                             ),
                             Some(factory),
+                            draft.as_ref(),
                         ) {
                             Ok(runtime) => {
+                                self.browser_started(card);
                                 self.cards
                                     .insert(card, CardRuntime::Browser(Box::new(runtime)));
                                 deferred_browser_started = true;
@@ -12586,8 +11502,11 @@ impl Cagents {
 
     #[cfg(feature = "integrated-browser")]
     fn handle_browser_event(&mut self, id: CardId, event: BrowserEvent) -> Task<Message> {
+        // Logins go to the person's profile, so only the person's page
+        // offers them; an agent's page appearing doesn't interrupt with it.
         if !self.browser_import.offered
             && !self.modal_is_open()
+            && self.card_browser_agent(id).is_none()
             && matches!(
                 event,
                 BrowserEvent::LifecycleChanged(crate::browser::BrowserLifecycle::Visible)
@@ -12599,31 +11518,37 @@ impl Cagents {
         let mut durable_changed = false;
         match event {
             BrowserEvent::UrlChanged(url) => {
+                self.browser_document_left(id, &url);
                 if let Some(CardRuntime::Browser(browser)) = self.cards.get_mut(&id) {
                     browser.address.report_location(&url);
                 }
-                if let Some(card) = self.card_state_mut(id)
-                    && let CardKind::Browser(session) = &mut card.kind
-                {
+                if let Some(session) = self.browser_session_mut(id) {
                     session.current_url = url;
                     durable_changed = true;
                 }
             }
             BrowserEvent::HistoryChanged { entries, current } => {
-                if let Some(card) = self.card_state_mut(id)
-                    && let CardKind::Browser(session) = &mut card.kind
-                {
+                #[cfg(feature = "integrated-browser")]
+                self.browser_history_moved(id, &entries, current);
+                if let Some(session) = self.browser_session_mut(id) {
                     session.history = entries;
                     session.history_index = current;
                     durable_changed = true;
                 }
             }
-            BrowserEvent::TitleChanged(Some(title)) => {
+            // A pane standing in shows the person's page under a saved
+            // card that may be an agent's, so its title isn't saved.
+            BrowserEvent::TitleChanged(Some(title)) if self.browser_stand_in(id).is_none() => {
                 durable_changed |= self.apply_reported_title(id, title);
             }
             BrowserEvent::InputMethod(ime) => {
                 if let Some(CardRuntime::Browser(browser)) = self.cards.get_mut(&id) {
                     browser.ime = ime;
+                }
+            }
+            BrowserEvent::CursorChanged(cursor) => {
+                if let Some(CardRuntime::Browser(browser)) = self.cards.get_mut(&id) {
+                    browser.cursor = Some(cursor);
                 }
             }
             BrowserEvent::Delegate(delegate) => match delegate {
@@ -12646,12 +11571,16 @@ impl Cagents {
                     chat_ui::invalidate_copy_intent();
                     tasks.push(iced::clipboard::write(String::new()).map(cosmic::Action::App));
                 }
-                DelegateRequest::NewWindow { url: Some(url) } => {
-                    tasks.push(cosmic::task::message(Message::OpenBrowser(url)));
-                }
-                DelegateRequest::NewWindow { url: None } => {
-                    let url = Url::parse("about:blank").expect("about:blank is a valid URL");
-                    tasks.push(cosmic::task::message(Message::OpenBrowser(url)));
+                DelegateRequest::NewWindow { url } => {
+                    let url = url.unwrap_or_else(|| {
+                        Url::parse("about:blank").expect("about:blank is a valid URL")
+                    });
+                    // An agent's popup opens as another of its pages, in its
+                    // profile, unless the daemon refuses it.
+                    tasks.push(
+                        self.browser_agent_popup(id, url.clone())
+                            .unwrap_or_else(|| cosmic::task::message(Message::OpenBrowser(url))),
+                    );
                 }
                 DelegateRequest::FilePicker {
                     id: request,
@@ -12719,7 +11648,8 @@ impl Cagents {
                     browser.lifecycle = lifecycle;
                 }
             }
-            BrowserEvent::Error(_) => {
+            BrowserEvent::Error(error) => {
+                tracing::warn!(card = ?id, %error, "browser operation failed");
                 self.status = Some(TransientNotice::error(
                     "A browser operation failed".to_owned(),
                 ));
@@ -12735,6 +11665,17 @@ impl Cagents {
             BrowserEvent::ClosedByContent => {
                 tasks.push(cosmic::task::message(Message::CloseCard(id)));
             }
+            BrowserEvent::Unrenderable(document) => {
+                tasks.push(self.browser_document_found(id, document));
+            }
+            BrowserEvent::Refused { scheme, popup } => {
+                tasks.push(self.browser_navigation_refused(id, &scheme, popup));
+            }
+            BrowserEvent::AgentConnected(connected) => {
+                if let Some(CardRuntime::Browser(browser)) = self.cards.get_mut(&id) {
+                    browser.agent_connected = connected;
+                }
+            }
             BrowserEvent::Ready { .. } => {
                 if self.finish_initial_hydration(id, Ok(())) {
                     let delay = Duration::from_millis(self.settings.hibernation_delay_ms);
@@ -12747,7 +11688,12 @@ impl Cagents {
                     browser.load_state = (!state.eq_ignore_ascii_case("complete")).then_some(state);
                 }
             }
-            BrowserEvent::FocusChanged(_) | BrowserEvent::TitleChanged(None) => {}
+            BrowserEvent::DocumentStarted(arrival) => {
+                tasks.push(self.browser_menu_document_started(id));
+                self.browser_document_started(id, arrival);
+            }
+            BrowserEvent::ContextMenu(menu) => tasks.push(self.open_browser_menu(id, menu)),
+            BrowserEvent::FocusChanged(_) | BrowserEvent::TitleChanged(_) => {}
         }
         if durable_changed {
             self.persist();
@@ -12807,6 +11753,9 @@ impl Cagents {
             _ => None,
         };
         let browser_session = card.and_then(|card| match &card.kind {
+            #[cfg(feature = "integrated-browser")]
+            CardKind::Browser(session) => Some(self.browser_stand_in(id).unwrap_or(session)),
+            #[cfg(not(feature = "integrated-browser"))]
             CardKind::Browser(session) => Some(session),
             _ => None,
         });
@@ -12818,7 +11767,8 @@ impl Cagents {
         // no toggle either.
         let inspector = card.is_some() && self.pane_has_inspector(id);
         let inspector_closed = inspector && self.pane_shows_inspector_toggle(id);
-        let toolbar_toggle = || inspector_closed.then(|| self.pane_inspector_toggle(id, false));
+        let toolbar_toggle =
+            || inspector_closed.then(|| self.pane_inspector_toggle(id, false, false));
         let toolbar_hosts_toggle = browser_session.is_some()
             || matches!(
                 self.cards.get(&id),
@@ -12857,6 +11807,8 @@ impl Cagents {
                     .on_input(move |value| Message::BrowserAddressChanged { card: id, value })
                     .on_submit(move |_| Message::BrowserNavigate(id));
             }
+            let agent_indicator = self.browser_agent_indicator(id, session.id);
+            let agent_page = agent_indicator.is_some();
             let toolbar = widget::container(
                 widget::row::with_children(
                     vec![
@@ -12870,7 +11822,7 @@ impl Cagents {
                                 .width(ICON_CONTROL_SIZE)
                                 .height(ICON_CONTROL_SIZE)
                                 .on_press_maybe(can_go_back.then_some(Message::BrowserBack(id))),
-                            "Back",
+                            crate::interaction::RichTip::new("Back").shortcut(BROWSER_BACK_CHORD),
                         ),
                         crate::interaction::tooltip_above(
                             widget::button::icon(Icon::ChevronRight)
@@ -12884,7 +11836,8 @@ impl Cagents {
                                 .on_press_maybe(
                                     can_go_forward.then_some(Message::BrowserForward(id)),
                                 ),
-                            "Forward",
+                            crate::interaction::RichTip::new("Forward")
+                                .shortcut(BROWSER_FORWARD_CHORD),
                         ),
                         crate::interaction::tooltip_above(
                             widget::button::icon(if browser_loading {
@@ -12904,13 +11857,37 @@ impl Cagents {
                             } else {
                                 Message::BrowserReload(id)
                             })),
-                            if browser_loading { "Stop" } else { "Reload" },
+                            if browser_loading {
+                                crate::interaction::TipBody::from("Stop")
+                            } else {
+                                crate::interaction::RichTip::new("Reload")
+                                    .shortcut(browser_reload_chord())
+                                    .into()
+                            },
                         ),
                         address_input.into(),
-                        crate::ui_controls::button::secondary("Open in system browser")
-                            .id(card_control_id(id, "browser.system"))
-                            .on_press(Message::OpenBrowserInSystem(id))
-                            .into(),
+                    ]
+                    .into_iter()
+                    .chain(agent_indicator)
+                    .chain([{
+                        let system =
+                            crate::ui_controls::button::secondary("Open in system browser")
+                                .id(card_control_id(id, "browser.system"))
+                                .on_press(Message::OpenBrowserInSystem(id));
+                        // The agent's page leaves its own profile for the
+                        // person's browser, where the person's sign-ins are.
+                        if agent_page {
+                            crate::interaction::tooltip_above(
+                                system,
+                                "Opens this page in your own browser, with your sign-ins",
+                            )
+                        } else {
+                            system.into()
+                        }
+                    }])
+                    // Logins go to the person's profile, which an agent's
+                    // page doesn't use.
+                    .chain((!agent_page).then(|| {
                         crate::interaction::tooltip_above(
                             widget::button::icon(Icon::Import)
                                 .id(card_control_id(id, "browser.import-logins"))
@@ -12919,9 +11896,8 @@ impl Cagents {
                                 .height(ICON_CONTROL_SIZE)
                                 .on_press(Message::BrowserImport(browser_import_ui::Action::Open)),
                             "Import browser logins",
-                        ),
-                    ]
-                    .into_iter()
+                        )
+                    }))
                     .chain(toolbar_toggle())
                     .collect::<Vec<_>>(),
                 )
@@ -12939,8 +11915,12 @@ impl Cagents {
                 Some(CardRuntime::Loading) | None => true,
                 _ => false,
             };
+            // Its tips open over the page, which draws over what the window
+            // draws.
+            let toolbar = self.chrome_tips(chrome_tip::TipSource::Toolbar(id), toolbar.into());
             let mut rows: Vec<Element<'a, Message>> =
-                vec![toolbar.into(), crate::design::horizontal_rule()];
+                vec![toolbar, crate::design::horizontal_rule()];
+            rows.extend(self.browser_agent_notices(id, session.id));
             if browser_runtime.is_some_and(|browser| browser.address_error) {
                 rows.push(
                     crate::design::caption("Invalid URL — edit the address and try again.").into(),
@@ -12987,7 +11967,8 @@ impl Cagents {
         let card_focused =
             focused && self.refresh_ui.focused && !self.pane_content_inputs_blocked(id);
         #[cfg(not(feature = "integrated-browser"))]
-        let browser_toolbar: Option<Element<'a, Message>> = browser_session.map(|_| {
+        let browser_toolbar: Option<Element<'a, Message>> = browser_session.map(|session| {
+            let agent_indicator = self.browser_agent_indicator(id, session.id);
             let address = chrome
                 .map(|chrome| chrome.caption.as_str())
                 .unwrap_or(SanitizedLocation::INVALID);
@@ -13000,16 +11981,17 @@ impl Cagents {
                 .width(Length::Fill);
             let toolbar = widget::container(
                 widget::row::with_children(
-                    vec![
-                        address.into(),
-                        crate::ui_controls::button::primary("Open in system browser")
-                            .id(card_control_id(id, "browser.system"))
-                            .on_press(Message::OpenBrowserInSystem(id))
-                            .into(),
-                    ]
-                    .into_iter()
-                    .chain(toolbar_toggle())
-                    .collect::<Vec<_>>(),
+                    vec![address.into()]
+                        .into_iter()
+                        .chain(agent_indicator)
+                        .chain([
+                            crate::ui_controls::button::primary("Open in system browser")
+                                .id(card_control_id(id, "browser.system"))
+                                .on_press(Message::OpenBrowserInSystem(id))
+                                .into(),
+                        ])
+                        .chain(toolbar_toggle())
+                        .collect::<Vec<_>>(),
                 )
                 .align_y(Alignment::Center)
                 .spacing(space::XS)
@@ -13163,7 +12145,15 @@ impl Cagents {
                             .filter(|context| context.card == id)
                             .map_or(iced::Point::ORIGIN, |context| context.point),
                     ),
-                    Message::TerminalFind(terminal_ui::Action::DismissContext(id)),
+                    // A right click opens it on the terminal, which keeps the
+                    // keyboard after Escape.
+                    crate::ui_controls::Close::new(
+                        Message::TerminalFind(terminal_ui::Action::CloseContext(id)),
+                        self.card_keyboard_focus(id),
+                        move |opener| {
+                            Message::TerminalFind(terminal_ui::Action::DismissContext(id, opener))
+                        },
+                    ),
                 );
                 let mut content = Vec::new();
                 if let Some(notice) = self.terminal_save_notice(id, false) {
@@ -13172,17 +12162,38 @@ impl Cagents {
                 if let Some(strip) = self.terminal_find_view(id) {
                     content.push(strip);
                 }
-                content.push(terminal);
+                // Laid over the terminal rather than above it, so waiting
+                // does not resize the agent that is still running in it. The
+                // stack is there either way, so the terminal's widget keeps
+                // its state as the progress comes and goes.
+                content.push(
+                    iced::widget::stack![terminal]
+                        .extend(self.terminal_switch_progress(id))
+                        .width(Length::Fill)
+                        .height(Length::Fill)
+                        .into(),
+                );
                 widget::column::with_children(content).height(Length::Fill).into()
             }
             #[cfg(feature = "integrated-browser")]
             // The page's native surface draws over the application, so an
             // inspector covering a narrow pane's content hides it.
-            Some(CardRuntime::Browser(browser)) => BrowserWidget::new(&browser.handle)
-                .obscured(self.pane_content_inputs_blocked(id))
+            Some(CardRuntime::Browser(browser)) => {
+                let page: Element<'_, Message> = BrowserWidget::new(&browser.handle)
+                // A document shown in the page's place covers it, so the
+                // page's native surface must not draw over the document.
+                .obscured(self.pane_page_covered(id) || browser.document.is_some())
+                // A popup drawn above the page as a surface of its own
+                // leaves it in view, but its keys and presses aren't the
+                // page's meanwhile.
+                .inert(self.pane_content_inputs_blocked(id))
                 .on_shortcut(move |event| browser_shortcut(id, &event))
-                .model_focused(card_focused)
+                // Typing in the address bar is not typing in the page, but
+                // the pane's shortcuts, such as reload, still answer there.
+                .model_focused(card_focused && !browser.address_focused)
+                .shortcuts_focused(card_focused)
                 .on_focus(Message::PaneWidgetFocused(id))
+                .on_direct_input(self.browser_take_over_on_input(id))
                 .scale_factor(effective_surface_scale(
                     self.window_scale_factor,
                     self.settings.ui_scale,
@@ -13190,34 +12201,31 @@ impl Cagents {
                 .ui_scale(self.settings.ui_scale)
                 .virtual_offset(self.workspace.camera().offset())
                 .input_method(browser.ime.clone())
+                .cursor(browser.cursor)
                 .on_error(move |error| Message::BrowserError {
                     card: id,
                     message: error.to_string(),
                 })
-                .into(),
+                .into();
+                // The page's context menu is a popup of its own; a press in
+                // the window closes it, and only closes it on the page.
+                let page = crate::ui_controls::menu_anchor(page, self.browser_menu_close(id));
+                match &browser.document {
+                    Some(document) => iced::widget::stack![
+                        page,
+                        self.browser_document_view(id, document)
+                    ]
+                    .width(Length::Fill)
+                    .height(Length::Fill)
+                    .into(),
+                    None => page,
+                }
+            }
             Some(CardRuntime::Repository(runtime)) => {
                 repository_widget::view(id, runtime).map(Message::Repository)
             }
             Some(CardRuntime::PullRequests(pane)) => self.pull_request_card_view(id, pane),
-            Some(CardRuntime::Settings) => settings_ui::settings_pane(
-                self.settings_category,
-                &self.settings_draft,
-                &self.settings_search,
-                settings_ui::SettingsContext {
-                    feedback: self.settings_feedback.as_ref(),
-                    invalid: &self.settings_invalid,
-                    pressed_key: self.palette.pressed_key_filter(),
-                    device: crate::device::selected().map(|device| device.name.as_str()),
-                    accounts: self.default_account_choices(),
-                    providers: crate::account::Account::REPORTED
-                        .into_iter()
-                        .map(|provider| (provider, self.account_ui.provider_settings_status(provider)))
-                        .collect(),
-                    updates: self.update_summary(),
-                    testing_notification: self.notification_ui.testing,
-                    dictation: self.dictation_settings(),
-                },
-            ),
+            Some(CardRuntime::Settings) => self.settings_pane(),
             Some(CardRuntime::Accounts) => self.accounts_pane(),
             Some(CardRuntime::Automations) => self.automation_ui.view().map(Message::AutomationUi),
             Some(CardRuntime::Work) if self.work_ui.shows_worktrees() => self
@@ -13228,11 +12236,25 @@ impl Cagents {
                     self.sidebar_model.device.as_deref(),
                     self.worktrees_current(),
                     self.modal_is_open(),
+                    &self.settings.keyboard_shortcuts,
                 )
                 .map(Message::WorktreesUi),
-            Some(CardRuntime::Work) => self.work_ui.view().map(Message::WorkUi),
+            Some(CardRuntime::Work) => self
+                .work_ui
+                .view(&self.settings.keyboard_shortcuts)
+                .map(Message::WorkUi),
             Some(CardRuntime::Completed) => {
                 self.ended_terminal_placeholder(id, self.ended_terminal(id))
+            }
+            #[cfg(feature = "integrated-browser")]
+            Some(CardRuntime::Loading | CardRuntime::Failed(_)) | None
+                if self.browser_agent_unsupported(id) =>
+            {
+                self.browser_agent_placeholder()
+            }
+            #[cfg(feature = "integrated-browser")]
+            Some(CardRuntime::Loading) if self.browser_waits_for_daemon(id) => {
+                self.browser_daemon_wait_placeholder(id)
             }
             // A fenced pane never attaches, so it must not look like it is
             // still starting, nor offer a retry that would use its stale
@@ -13282,12 +12304,22 @@ impl Cagents {
                 widget::container(
                     widget::column::with_children(vec![
                         widget::row::with_children(vec![
-                            Icon::Warning
-                                .handle()
-                                .icon()
-                                .size(design::STATUS_ICON_SIZE)
-                                .into(),
-                            design::title(if self.reopen_failed(id) {
+                            if self.update_restore_wait(id).is_some() {
+                                // Under way, not failed: it reopens by itself.
+                                crate::ui_controls::activity_spinner(
+                                    f32::from(design::STATUS_ICON_SIZE),
+                                    design::muted_icon_color,
+                                )
+                            } else {
+                                Icon::Warning
+                                    .handle()
+                                    .icon()
+                                    .size(design::STATUS_ICON_SIZE)
+                                    .into()
+                            },
+                            design::title(if let Some((title, _)) = self.update_restore_wait(id) {
+                                std::borrow::Cow::Borrowed(title)
+                            } else if self.reopen_failed(id) {
                                 std::borrow::Cow::Borrowed("Couldn't reopen this conversation")
                             } else if self.terminal_creation_failed(id) {
                                 terminal_failure::creation_title(None)
@@ -13311,6 +12343,8 @@ impl Cagents {
                             } else {
                                 std::borrow::Cow::Borrowed("This build does not include the integrated browser. Open the saved page in your system browser.")
                             }
+                        } else if let Some((_, sentence)) = self.update_restore_wait(id) {
+                            std::borrow::Cow::Borrowed(sentence)
                         } else if let Some(blocked) = self.blocked_failure(id) {
                             std::borrow::Cow::Borrowed(blocked.reopen.headline())
                         } else if self.chat_capacity_guidance(id).is_some() {
@@ -13337,6 +12371,7 @@ impl Cagents {
                         self.account_recovery_controls(id)
                             .unwrap_or_else(|| iced::widget::Space::new().into()),
                         self.blocked_failure_guidance(id)
+                            .filter(|guidance| !guidance.is_empty())
                             .or_else(|| self.chat_capacity_guidance(id).map(str::to_owned))
                             .or_else(|| message.creation_guidance().map(str::to_owned))
                             .map(|guidance| design::caption(guidance)
@@ -13344,7 +12379,9 @@ impl Cagents {
                                 .into())
                             .unwrap_or_else(|| iced::widget::Space::new().into()),
                         widget::row::with_children({
-                            let mut controls = if self.chat_retry_blocked(id) {
+                            let mut controls = if self.chat_retry_blocked(id)
+                                || self.antigravity_recovery_home(id).is_some()
+                            {
                                 // A permanent refusal keeps no Retry; the
                                 // recovery guidance above names the next step.
                                 Vec::new()
@@ -13557,6 +12594,7 @@ impl Cagents {
                 id,
                 runtime,
                 trailing,
+                &crate::shortcut_hints::EditorChords::workspace(&self.settings.keyboard_shortcuts),
                 Message::Repository,
             ) {
                 rows.push(toolbar);
@@ -13850,6 +12888,10 @@ impl Cagents {
             .pin_panel_worktree(self.inspector_panel_pin());
         // The Attention list draws the focused pane's row as current.
         self.sidebar_state.follow_card(self.workspace.focused());
+        // Work that started under a resting pointer keeps the slot it
+        // joined In progress at.
+        let compact = self.projects_sidebar_mode() == SidebarMode::Compact;
+        self.sidebar_state.follow_list(&self.sidebar_model, compact);
         let focus = self.sidebar_focus();
         let changed = self
             .sidebar_state
@@ -14126,7 +13168,7 @@ impl Cagents {
         let pending = self
             .lsp_contexts
             .get_mut(&card)
-            .and_then(|state| state.attachment.reconcile_completion_intent(intent));
+            .and_then(|state| state.context.attachment.reconcile_completion_intent(intent));
         if let Some(request) = pending {
             self.lsp.cancel(request);
         }
@@ -14143,10 +13185,7 @@ impl Cagents {
         self.reconcile_completion_intent(card);
         let (intents, edits, auto_save) = match self.cards.get_mut(&card) {
             Some(CardRuntime::Repository(runtime)) => {
-                let intents = runtime.take_lsp_intents();
-                // Strictly after `take_lsp_intents`, which is what materialises
-                // the `Change` these edits describe.
-                let edits = runtime.take_lsp_edits();
+                let (intents, edits) = editor_assistance::take_updates(runtime);
                 (
                     intents,
                     edits,
@@ -14177,44 +13216,23 @@ impl Cagents {
                     &text,
                 )),
                 LspIntent::Change { version, text } => {
-                    let Some(doc) = self.lsp_document(card) else {
+                    let Some(state) = self
+                        .lsp_contexts
+                        .get_mut(&card)
+                        .filter(|state| state.context.attachment.document.is_some())
+                    else {
                         continue;
                     };
-                    // An empty slice means the widget could not describe the
-                    // change as ranges, and the manager then sends the whole
-                    // document from `text`. Either way every answer computed
-                    // against the old text is dropped in the same breath: a
-                    // completion range or a hover span that predates a
-                    // keystroke describes characters the buffer no longer has.
-                    let previous_version = self.lsp.document_version(doc);
-                    match text {
-                        repository_widget::LspChangeText::Text(text) => {
-                            self.lsp.change(doc, version, &edits, &text)
-                        }
-                        repository_widget::LspChangeText::Snapshot(source) => {
-                            self.lsp.change_snapshot(doc, version, &edits, source)
-                        }
-                    }
-                    let synchronized_version = self.lsp.document_version(doc);
-                    if let Some(state) = self.lsp_contexts.get_mut(&card) {
-                        state.attachment.document_changed(
-                            previous_version,
-                            synchronized_version,
-                            &edits,
-                        );
-                    }
+                    let attachment = &mut state.context.attachment;
+                    let _ = attachment.synchronize_change(&mut self.lsp, version, &edits, text);
                     if let Some(CardRuntime::Repository(runtime)) = self.cards.get_mut(&card) {
-                        if let Some(state) = self.lsp_contexts.get(&card) {
-                            runtime.set_editor_diagnostics(
-                                state.attachment.context.diagnostics.clone(),
-                            );
-                        }
+                        runtime.set_editor_diagnostics(attachment.results.diagnostics.clone());
                         runtime.dismiss_editor_results();
                     }
                 }
                 LspIntent::Save { text } => {
-                    if let Some(doc) = self.lsp_document(card) {
-                        self.lsp.save(doc, &text);
+                    if let Some(state) = self.lsp_contexts.get(&card) {
+                        state.context.attachment.save_document(&mut self.lsp, &text);
                     }
                 }
                 LspIntent::Close => self.close_lsp_document(card),
@@ -14237,7 +13255,7 @@ impl Cagents {
     }
 
     fn lsp_document(&self, card: CardId) -> Option<LspDocumentId> {
-        self.lsp_contexts.get(&card)?.attachment.document
+        self.lsp_contexts.get(&card)?.context.attachment.document
     }
 
     /// Opens `path` at the LSP boundary and answers any jump parked on it.
@@ -14262,39 +13280,40 @@ impl Cagents {
             // configuration, not a failure, so the surface says the file has
             // no server rather than reporting one that is broken.
             let state = self.lsp_contexts.entry(card).or_default();
-            state.attachment.context.set_status(LspStatus::Disabled);
+            state.context.set_status(LspStatus::Disabled);
             return self.flush_pending_lsp_jump_with_source(card, path, Some(text));
         };
         if self.lsp_contexts.iter().any(|(other, state)| {
             *other != card
-                && state.attachment.document.is_some()
+                && state.context.attachment.document.is_some()
                 && state.path.as_deref() == Some(path)
         }) {
             let state = self.lsp_contexts.entry(card).or_default();
             state.blocked_by_other_buffer = true;
-            state.attachment.context.set_status(LspStatus::Unavailable {
+            state.context.set_status(LspStatus::Unavailable {
                 reason: "This file is already open for language tools in another pane. Close it there, then choose Retry here.".into(),
             });
             return self.flush_pending_lsp_jump_with_source(card, path, Some(text));
         }
         let doc = LspDocumentId(self.next_lsp_document);
         self.next_lsp_document += 1;
-        let status = match text {
-            repository_widget::LspChangeText::Text(text) => {
-                self.lsp.open(doc, path, worktree, language, version, text)
-            }
-            repository_widget::LspChangeText::Snapshot(source) => {
-                self.lsp
-                    .open_snapshot(doc, path, worktree, language, version, source.clone())
-            }
-        };
+        let state = self.lsp_contexts.entry(card).or_default();
+        let status = state.context.attachment.open_document(
+            &mut self.lsp,
+            OpenDocument {
+                id: doc,
+                path,
+                worktree,
+                language,
+                version,
+                text,
+            },
+        );
+        state.context.set_status(status);
         if let Some(CardRuntime::Repository(runtime)) = self.cards.get_mut(&card) {
             runtime.set_lsp_document(Some(doc));
         }
         self.lsp_documents.insert(doc, card);
-        let state = self.lsp_contexts.entry(card).or_default();
-        state.attachment.document = Some(doc);
-        state.attachment.context.set_status(status);
         self.flush_pending_lsp_jump(card, path)
     }
 
@@ -14306,7 +13325,7 @@ impl Cagents {
                 continue;
             };
             if let Some(state) = self.lsp_contexts.get_mut(&card)
-                && state.attachment.document == Some(doc)
+                && state.context.attachment.document == Some(doc)
             {
                 *state = LspInspectorState::default();
                 self.lsp_pending_jumps.remove(&card);
@@ -14320,22 +13339,16 @@ impl Cagents {
     }
 
     fn close_lsp_document(&mut self, card: CardId) {
-        if let Some(state) = self.lsp_contexts.get_mut(&card)
-            && let Some(doc) = state.attachment.document.take()
-        {
-            self.lsp.close(doc);
-            self.lsp_documents.remove(&doc);
+        if let Some(state) = self.lsp_contexts.get_mut(&card) {
+            if let Some(doc) = state.context.attachment.close_document(&mut self.lsp) {
+                self.lsp_documents.remove(&doc);
+            }
+            state.context.clear_server_status();
+            state.path = None;
+            state.blocked_by_other_buffer = false;
         }
         if let Some(CardRuntime::Repository(runtime)) = self.cards.get_mut(&card) {
             runtime.set_lsp_document(None);
-        }
-        if let Some(state) = self.lsp_contexts.get_mut(&card) {
-            state.attachment.clear_results();
-            // Details unfolded for one file's server don't stay open over
-            // the next file's.
-            state.attachment.context.details_open = false;
-            state.path = None;
-            state.blocked_by_other_buffer = false;
         }
     }
 
@@ -14471,23 +13484,25 @@ impl Cagents {
     }
 
     /// Routes one language-server event onto the card whose document it names.
-    fn apply_lsp_event(&mut self, event: LspEvent) {
-        if !self.lsp.event_is_current(&event) {
-            return;
-        }
-        if let LspEvent::RootDiscovered { doc, ticket, root } = event {
-            if let Some(status) = self.lsp.finish_discovery(doc, ticket, root)
-                && let Some(card) = self.lsp_documents.get(&doc)
-                && let Some(state) = self.lsp_contexts.get_mut(card)
-            {
-                state.attachment.context.set_status(status);
+    fn apply_lsp_event(
+        &mut self,
+        event: LspEvent,
+    ) -> Option<(CardId, Vec<crate::lsp::LspLocation>)> {
+        let event = match editor_assistance::route_event(&mut self.lsp, event)? {
+            RoutedEvent::Document(event) => event,
+            RoutedEvent::Discovery { document, status } => {
+                if let Some(card) = self.lsp_documents.get(&document)
+                    && let Some(state) = self.lsp_contexts.get_mut(card)
+                {
+                    state.context.set_status(status);
+                }
+                return None;
             }
-            return;
-        }
+        };
         if matches!(event, LspEvent::Resources { .. } | LspEvent::Status { .. }) {
             for state in self.lsp_contexts.values_mut() {
                 if matches!(event, LspEvent::Resources { .. })
-                    && let Some(doc) = state.attachment.document
+                    && let Some(doc) = state.context.attachment.document
                 {
                     // A shared session can retire after its last routing document
                     // closed. Refresh every attachment before resolving that identity.
@@ -14497,78 +13512,75 @@ impl Cagents {
                     // replace that actionable refusal with "not configured".
                     let retained_refusal = matches!(status, LspStatus::Disabled)
                         && matches!(
-                            state.attachment.context.status.as_ref(),
+                            state.context.status.as_ref(),
                             Some(LspStatus::Unavailable { .. })
                         )
                         && self.lsp.document_version(doc).is_some();
                     if !retained_refusal {
-                        state.attachment.context.set_status(status);
+                        state.context.set_status(status);
                     }
                 }
             }
         }
-        let doc = match &event {
-            LspEvent::Resources { doc }
-            | LspEvent::RootDiscovered { doc, .. }
-            | LspEvent::Diagnostics { doc, .. }
-            | LspEvent::Completion { doc, .. }
-            | LspEvent::Hover { doc, .. }
-            | LspEvent::Locations { doc, .. }
-            | LspEvent::Status { doc, .. }
-            | LspEvent::Progress { doc, .. }
-            | LspEvent::RequestFailed { doc, .. }
-            | LspEvent::DocumentDesynced { doc, .. } => *doc,
-        };
+        let doc = event.document();
         // An event for a document that has since been closed has no surface to
         // land on, and diagnostics arrive on every recheck, so this is a map
         // rather than a scan of the open cards.
-        let Some(&card) = self.lsp_documents.get(&doc) else {
-            return;
-        };
+        let &card = self.lsp_documents.get(&doc)?;
         self.reconcile_completion_intent(card);
-        let Some(state) = self.lsp_contexts.get_mut(&card) else {
-            return;
+        let state = self.lsp_contexts.get_mut(&card)?;
+        let update = state.context.attachment.apply_event(&self.lsp, event, || {
+            match self.cards.get(&card) {
+                Some(CardRuntime::Repository(runtime)) => runtime.cursor_position(),
+                _ => None,
+            }
+        });
+        let event = match update? {
+            DocumentUpdate::Diagnostics => {
+                if let Some(CardRuntime::Repository(runtime)) = self.cards.get_mut(&card) {
+                    runtime.set_editor_diagnostics(
+                        state.context.attachment.results.diagnostics.clone(),
+                    );
+                }
+                return None;
+            }
+            DocumentUpdate::Completions(items) => {
+                if let Some(CardRuntime::Repository(runtime)) = self.cards.get_mut(&card) {
+                    runtime.set_editor_completions(items);
+                    state.context.attachment.results.completions =
+                        runtime.editor_completion_targets(card);
+                }
+                return None;
+            }
+            DocumentUpdate::Other(event) => event,
         };
         match event {
-            LspEvent::RootDiscovered { .. } => unreachable!("handled above"),
+            LspEvent::RootDiscovered { .. }
+            | LspEvent::Diagnostics { .. }
+            | LspEvent::Completion { .. } => unreachable!("handled by editor assistance"),
             LspEvent::Resources { .. } => {}
-            LspEvent::Diagnostics { version, items, .. } => {
-                // A delayed publication must not erase the shifted standing
-                // set for a newer buffer revision.
-                if !state.attachment.accept_diagnostics(
-                    items,
-                    version,
-                    self.lsp.document_version(doc),
-                ) {
-                    return;
-                }
-                if let Some(CardRuntime::Repository(runtime)) = self.cards.get_mut(&card) {
-                    runtime.set_editor_diagnostics(state.attachment.context.diagnostics.clone());
-                }
-            }
-            LspEvent::Completion { request, items, .. } => {
-                if let Some(CardRuntime::Repository(runtime)) = self.cards.get_mut(&card)
-                    && state
-                        .attachment
-                        .accept_completion(request, runtime.cursor_position())
-                {
-                    runtime.set_editor_completions(items);
-                    state.attachment.context.completions = runtime.editor_completion_targets(card);
-                }
-            }
             LspEvent::Hover {
                 request, markdown, ..
             } => {
-                if let Some(at) = state.attachment.hover_position(request)
+                if let Some(at) = state.context.attachment.hover_position(request)
                     && let Some(CardRuntime::Repository(runtime)) = self.cards.get_mut(&card)
                 {
                     runtime.set_editor_hover(markdown.as_deref(), Some(at));
                 }
             }
-            LspEvent::Locations { kind, items, .. } => {
-                state.attachment.context.locations = Some((kind, items));
+            LspEvent::Locations {
+                kind,
+                items,
+                request,
+                ..
+            } => {
+                let navigation = (kind == crate::lsp::LocationKind::Definition
+                    && state.context.attachment.accept_navigation(request))
+                .then(|| (card, items.clone()));
+                state.context.attachment.results.locations = Some((kind, items));
+                return navigation;
             }
-            LspEvent::Status { status, .. } => state.attachment.context.set_status(status),
+            LspEvent::Status { status, .. } => state.context.set_status(status),
             LspEvent::Progress { progress, .. } => {
                 // Progress is transient by definition, so it is shown in the
                 // notice slot the surface already has and cleared on `done`
@@ -14598,7 +13610,7 @@ impl Cagents {
                 // The buffer is intact and the manager has already resent it;
                 // what is gone is every answer computed against the text the
                 // two sides disagreed about.
-                state.attachment.invalidate_answers();
+                state.context.attachment.invalidate_answers();
                 if let Some(CardRuntime::Repository(runtime)) = self.cards.get_mut(&card) {
                     runtime.dismiss_editor_results();
                 }
@@ -14608,13 +13620,12 @@ impl Cagents {
                 state.refresh_notice();
             }
         }
+        None
     }
 
     /// The LSP results to render beside `card`, if it is showing any.
     fn lsp_context(&self, card: CardId) -> Option<&inspector::LspInspectorContext> {
-        self.lsp_contexts
-            .get(&card)
-            .map(|state| &state.attachment.context)
+        self.lsp_contexts.get(&card).map(|state| &state.context)
     }
 
     /// Handles the inspector's language-server actions.
@@ -14629,10 +13640,11 @@ impl Cagents {
                 // past. Jumping into it would land the caret on a line the
                 // diagnostic never named.
                 let current = state
+                    .context
                     .attachment
                     .document
                     .and_then(|doc| self.lsp.document_version(doc));
-                if !state.attachment.diagnostics_are_current(current) {
+                if !state.context.attachment.diagnostics_are_current(current) {
                     self.status = Some(TransientNotice::warning(
                         "these diagnostics describe an earlier version of the file",
                     ));
@@ -14664,14 +13676,14 @@ impl Cagents {
                     // The replacement process republishes from scratch. Keeping
                     // the dead session's diagnostics on screen would show the
                     // user results from a server that no longer exists.
-                    state.attachment.invalidate_answers();
-                    state.attachment.clear_diagnostics();
+                    state.context.attachment.invalidate_answers();
+                    state.context.attachment.clear_diagnostics();
                     state.failure = None;
                     state.progress = None;
                     state.refresh_notice();
-                    state.attachment.context.details_open = false;
-                    state.attachment.context.restarting = true;
-                    state.attachment.context.set_status(self.lsp.status(doc));
+                    state.context.details_open = false;
+                    state.context.restarting = true;
+                    state.context.set_status(self.lsp.status(doc));
                 }
                 if let Some(CardRuntime::Repository(runtime)) = self.cards.get_mut(&card) {
                     runtime.dismiss_editor_results();
@@ -14681,14 +13693,14 @@ impl Cagents {
             }
             InspectorAction::ToggleLanguageServerDetails(card) => {
                 if let Some(state) = self.lsp_contexts.get_mut(&card) {
-                    state.attachment.context.details_open = !state.attachment.context.details_open;
+                    state.context.details_open = !state.context.details_open;
                 }
                 Task::none()
             }
             InspectorAction::DismissLspResults(card) => {
                 if let Some(state) = self.lsp_contexts.get_mut(&card) {
-                    state.attachment.invalidate_answers();
-                    state.attachment.context.details_open = false;
+                    state.context.attachment.invalidate_answers();
+                    state.context.details_open = false;
                     state.failure = None;
                     state.refresh_notice();
                 }
@@ -14789,7 +13801,7 @@ impl Cagents {
         let Some(state) = self.lsp_contexts.get(&card) else {
             return Task::none();
         };
-        let Some(current) = state.attachment.context.completions.get(index) else {
+        let Some(current) = state.context.attachment.results.completions.get(index) else {
             return Task::none();
         };
         // A queued action names the exact publication, document revision and
@@ -14821,7 +13833,7 @@ impl Cagents {
         // exists, and the edit itself produces a `Change` intent that must
         // reach the server before the next request is answered against it.
         if let Some(state) = self.lsp_contexts.get_mut(&card) {
-            state.attachment.context.completions.clear();
+            state.context.attachment.results.completions.clear();
         }
         self.drain_lsp_intents(card)
     }
@@ -14844,6 +13856,7 @@ impl Cagents {
                 self.lsp_contexts
                     .entry(card)
                     .or_default()
+                    .context
                     .attachment
                     .completion_requested(request, at);
                 request
@@ -14870,7 +13883,7 @@ impl Cagents {
             }
             Action::Hover(at) => {
                 if let Some(state) = self.lsp_contexts.get_mut(&card)
-                    && let Some(request) = state.attachment.take_hover_request()
+                    && let Some(request) = state.context.attachment.take_hover_request()
                 {
                     self.lsp.cancel(request);
                 }
@@ -14884,6 +13897,7 @@ impl Cagents {
                     self.lsp_contexts
                         .entry(card)
                         .or_default()
+                        .context
                         .attachment
                         .hover_requested(request, at);
                 }
@@ -14902,6 +13916,7 @@ impl Cagents {
                     self.lsp_contexts
                         .entry(card)
                         .or_default()
+                        .context
                         .attachment
                         .navigation_requested(request);
                 }
@@ -14920,7 +13935,7 @@ impl Cagents {
                 if matches!(action, Action::Dismiss)
                     && let Some(state) = self.lsp_contexts.get_mut(&card)
                 {
-                    state.attachment.invalidate_answers();
+                    state.context.attachment.invalidate_answers();
                 }
                 match self.cards.get_mut(&card) {
                     Some(CardRuntime::Repository(runtime)) => {
@@ -15071,7 +14086,7 @@ impl Cagents {
         let key_for_read = key.clone();
         cosmic::task::future(async move {
             let result = tokio::task::spawn_blocking(move || {
-                let read = crate::device_service::answer_repository(
+                let read = cagents_source_control::answer_repository(
                     RepositoryRequest::Snapshot {
                         worktree: worktree.clone(),
                         options,
@@ -15141,7 +14156,7 @@ impl Cagents {
         };
         cosmic::task::future(async move {
             let result = tokio::task::spawn_blocking(move || {
-                crate::device_service::answer_repository(
+                cagents_source_control::answer_repository(
                     RepositoryRequest::History(request),
                     &CancellationToken::default(),
                 )?
@@ -15221,7 +14236,7 @@ impl Cagents {
             };
             let joined = tokio::task::spawn_blocking(move || {
                 let selection = request.selection.clone();
-                let outcome = crate::device_service::answer_repository(
+                let outcome = cagents_source_control::answer_repository(
                     RepositoryRequest::Stage(request),
                     &CancellationToken::default(),
                 )
@@ -15267,7 +14282,7 @@ impl Cagents {
     ) -> Task<Message> {
         cosmic::task::future(async move {
             let joined = tokio::task::spawn_blocking(move || {
-                report(crate::device_service::answer_repository(
+                report(cagents_source_control::answer_repository(
                     request,
                     &CancellationToken::default(),
                 ))
@@ -15643,6 +14658,23 @@ impl Cagents {
         }
     }
 
+    /// Whether `message` is the open chrome popup's own, such as an
+    /// account popover's switch of account or its Refresh, rather than one
+    /// aimed past it.
+    fn chrome_popup_answers(&self, message: &Message) -> bool {
+        match message {
+            Message::ChromeUi(_) => true,
+            Message::AccountUi(action) => {
+                action.sent_by_popover()
+                    && matches!(
+                        self.chrome_ui.open_popup(),
+                        Some(chrome_ui::Popup::Account(_))
+                    )
+            }
+            _ => false,
+        }
+    }
+
     fn workspace_inputs_blocked(&self) -> bool {
         self.modal_is_open() || self.chrome_ui.is_open() || self.palette.is_open()
     }
@@ -15651,6 +14683,25 @@ impl Cagents {
     /// place above it instead.
     fn pull_request_restore_covered(&self) -> bool {
         self.modal_is_open() || self.palette.is_open()
+    }
+
+    /// Whether what the window draws covers pane `card`'s content: an
+    /// inspector over the pane, or a dialog, the workspace switcher, the
+    /// palette, a rename or a chrome popup drawn in the window rather than
+    /// as a surface above it.
+    /// A browser page's native surface would draw over any of them, so it
+    /// is hidden while one is open.
+    #[cfg(feature = "integrated-browser")]
+    fn pane_page_covered(&self, card: CardId) -> bool {
+        let popup_in_window = self.chrome_ui.open_popup().is_some() && !chrome_popup::surfaces();
+        let overlay_in_window = (self.palette.is_open() || self.chrome_ui.is_renaming())
+            && !self.window_overlay_is_surface();
+        let modal_in_window = self.window_layer_open()
+            && (!self.modal_is_surface() || self.switcher_awaits_surface());
+        modal_in_window
+            || overlay_in_window
+            || popup_in_window
+            || self.pane_inspector_layout(card) == Some(InspectorLayout::Overlay)
     }
 
     /// A pane's overlay takes input from its covered content, while the other
@@ -15668,7 +14719,10 @@ impl Cagents {
             }
             InspectorAction::ResizeFinished => {
                 // Settings, if open, steps from the dragged width.
-                self.settings_draft.inspector_width = self.settings.inspector_width.to_string();
+                self.settings_draft.set(
+                    SettingsField::InspectorWidth,
+                    self.settings.inspector_width.to_string(),
+                );
                 self.save_settings_task(false)
             }
             InspectorAction::CopyLspDiagnostic(diagnostic) => {
@@ -15716,6 +14770,16 @@ impl Cagents {
         Task::batch(ready)
     }
 
+    fn exit_after_language_servers(&mut self) -> Task<Message> {
+        if self.operation_recovery_pending() {
+            self.status = Some(TransientNotice::error(
+                "Finish or resolve retained file operations before closing this window.",
+            ));
+            return Task::none();
+        }
+        self.commit_application_exit()
+    }
+
     /// Leaves the application: the window first, the process once the window
     /// is gone and the language servers have actually been reaped.
     ///
@@ -15732,14 +14796,7 @@ impl Cagents {
     /// `rust-analyzer` - and the proc-macro server it owns - from outliving the
     /// application that spawned it. The wait is bounded by the module's own
     /// reap timeout, so a server that refuses to die cannot hold the exit.
-    fn exit_after_language_servers(&mut self) -> Task<Message> {
-        if self.operation_recovery_pending() {
-            self.status = Some(TransientNotice::error(
-                "Finish or resolve retained file operations before closing this window.",
-            ));
-            return Task::none();
-        }
-
+    fn commit_application_exit(&mut self) -> Task<Message> {
         if self.exit.is_some() {
             return Task::none();
         }
@@ -15762,11 +14819,9 @@ impl Cagents {
             Message::LanguageServersReaped
         });
         let close = self.close_main_window();
-        // A chat closed just before leaves while its conversation stops. The
-        // process stays to hear the daemon's answer only as long as it would
-        // wait for its window anyway: the close is saved, so an answer it
-        // does not hear is asked for again, and reported, at the next launch.
-        let chats_closed = !self.chat_ui.closing_in_background();
+        // Keep the UI process only for outstanding handoff acknowledgements.
+        // The daemon owns provider teardown and the next window reads its receipt.
+        let chats_closed = !self.chat_ui.close_handoffs_pending();
         #[cfg(target_os = "macos")]
         macos_window::exit_began();
         self.exit = Some(ApplicationExit {
@@ -16004,12 +15059,15 @@ impl Cagents {
     }
 
     fn report_notice(&mut self, notice: TransientNotice) {
-        if crate::daemon_health::replaces_notice(&notice.message)
-            || notice
-                .details
-                .as_deref()
-                .is_some_and(crate::daemon_health::replaces_notice)
-        {
+        self.report_notice_under(notice, &crate::daemon_health::current());
+    }
+
+    fn report_notice_under(
+        &mut self,
+        notice: TransientNotice,
+        health: &crate::daemon_health::State,
+    ) {
+        if notice.replaced_by(health) {
             // The banner speaks for this outcome now, so an earlier report
             // under the same key would only be giving an outdated reason.
             if let Some(key) = notice.key {
@@ -16027,6 +15085,12 @@ impl Cagents {
                 NoticeSeverity::Success => {}
             }
             self.notices.record(notice);
+        }
+    }
+
+    fn report_status_notice(&mut self) {
+        if let Some(notice) = self.status.take() {
+            self.report_notice(notice);
         }
     }
 
@@ -16206,6 +15270,12 @@ impl Cagents {
             .is_some_and(|card| matches!(self.cards.get(&card), Some(CardRuntime::Settings)))
     }
 
+    fn work_card_focused(&self) -> bool {
+        self.workspace
+            .focused()
+            .is_some_and(|card| matches!(self.cards.get(&card), Some(CardRuntime::Work)))
+    }
+
     /// Shows the window's one pane of a utility `kind` where the user is.
     ///
     /// A utility pane shows application state, not a place, so like a browser
@@ -16360,7 +15430,7 @@ impl Cagents {
         };
         self.prune_pane_title_overrides();
         let mut view = WindowView {
-            user_titles: self.chrome_ui.user_titles.clone(),
+            user_titles: (*self.chrome_ui.user_titles).clone(),
             projects_sidebar_collapsed: self.chrome_ui.projects_collapsed,
             sidebar_width: self.settings.sidebar_width,
             inspector_width: self.settings.inspector_width,
@@ -16545,10 +15615,16 @@ impl Cagents {
     /// outgoing theme would be no better than not rendering one at all.
     fn retone_documents(&mut self, theme: &cosmic::Theme) -> Task<Message> {
         Task::batch(self.cards.iter_mut().filter_map(|(&card, runtime)| {
-            if let CardRuntime::Repository(runtime) = runtime {
-                Some(repository_task(runtime.retone_document(card, theme)))
-            } else {
-                None
+            match runtime {
+                CardRuntime::Repository(runtime) => {
+                    Some(repository_task(runtime.retone_document(card, theme)))
+                }
+                #[cfg(feature = "integrated-browser")]
+                CardRuntime::Browser(browser) => browser
+                    .document
+                    .as_mut()
+                    .map(|document| document.retone(card, theme)),
+                _ => None,
             }
         }))
     }
@@ -16679,12 +15755,8 @@ impl Cagents {
                 let action = field.shortcut_action().expect("shortcut field");
                 let value = self
                     .settings_draft
-                    .keyboard_shortcuts
-                    .shortcut_values()
-                    .into_iter()
-                    .find(|(candidate, _)| *candidate == action)
+                    .shortcut_value(action)
                     .expect("registered shortcut")
-                    .1
                     .to_owned();
                 match settings_update(&self.settings, field, &value) {
                     SettingsDecision::Persist(settings) => {
@@ -16771,7 +15843,7 @@ impl Cagents {
         if previous.editor_font_family() != self.settings.editor_font_family()
             || previous.editor_font_size() != self.settings.editor_font_size()
         {
-            let font = crate::terminal::monospace_font(self.settings.editor_font_family());
+            let font = cagents_ui_kit::terminal::monospace_font(self.settings.editor_font_family());
             let size = self.settings.editor_font_size();
             for (&card, runtime) in self.cards.iter_mut() {
                 let runtime = match runtime {
@@ -16871,8 +15943,8 @@ impl Cagents {
         }
         if previous.show_status_bar != self.settings.show_status_bar {
             self.account_ui.set_turned_off(&self.settings);
-            self.device_ui.menu_open = false;
-            self.phone_ui.open = false;
+            self.chrome_ui.close_popup(chrome_ui::Popup::Device);
+            self.chrome_ui.close_popup(chrome_ui::Popup::Phone);
             tasks.push(self.accounts_surface_changed());
         } else if self.account_ui.set_turned_off(&self.settings) {
             // A provider turned back on is read again at once, rather than
@@ -16995,709 +16067,10 @@ impl Cagents {
     }
 }
 
-impl Application for Cagents {
-    type Executor = cosmic::executor::Default;
-    type Flags = (
-        Option<async_channel::Receiver<instance::UiActivation>>,
-        Startup,
-    );
-    type Message = Message;
-
-    const APP_ID: &'static str = instance::APPLICATION_ID;
-
-    fn on_app_exit(&mut self) -> Option<Message> {
-        self.core
-            .main_window_id()
-            .map(Message::WindowCloseRequested)
-    }
-
-    fn on_close_requested(&self, id: window::Id) -> Option<Message> {
-        Some(Message::WindowCloseRequested(id))
-    }
-
-    /// The shell's own theme changed under us.
-    ///
-    /// An open document page has the tone it was rendered with baked into its
-    /// pixels, so a shell that went from light to dark leaves the reader with
-    /// exactly the glaring page this feature exists to prevent. Only the
-    /// staleness is recorded here, and never the render itself: libcosmic
-    /// discards whatever this returns when the notice arrives as a theme
-    /// change rather than a mode change (`app/cosmic.rs` returns its own
-    /// window commands and drops this task), so dispatching from here would
-    /// leave a page waiting on a render that was never started.
-    ///
-    /// The theme applied to the window is only the shell's while the
-    /// preference follows the system. An explicit Dark or Light choice keeps
-    /// the theme this application already set, and that path re-tones through
-    /// `synchronize_appearance`, whose task is honoured.
-    fn system_theme_update(
-        &mut self,
-        _keys: &[&'static str],
-        _theme: &cosmic::cosmic_theme::Theme,
-    ) -> Task<Message> {
-        self.document_tone_stale = self.settings.app_theme == AppTheme::System;
-        if self.document_tone_stale {
-            // This hook is outside `update()`, so it cannot rely on the
-            // normal reconciliation pass to discover the stale document.
-            self.refresh_ui.arm_reconciliation();
-        }
-        Task::none()
-    }
-
-    fn init(mut core: Core, (activation_rx, startup): Self::Flags) -> (Self, Task<Message>) {
-        if let Err(error) = crate::performance::chat_stage::initialize_from_environment() {
-            tracing::warn!(target: "cagents::chat_stage", error_code = ?error.raw_os_error(),
-                "Could not enable opt-in chat stage measurements");
-        }
-        std::thread::spawn(chat_ui::prune_pasted_images);
-        // Before any system theme is applied, so none shows the stock warning.
-        cosmic::theme::adjust_system_themes(crate::settings::attention_in_yellow);
-        // Before anything is shaped: no text may select a face swash cannot shape.
-        let unusable_faces = crate::terminal::drop_faces_without_advances();
-        if unusable_faces > 0 {
-            tracing::info!(
-                unusable_faces,
-                "Left out installed fonts that declare no advances"
-            );
-        }
-        core.window.show_headerbar = false;
-        core.window.border_padding = Some(0);
-        // AppKit draws these as the traffic lights.
-        #[cfg(target_os = "macos")]
-        {
-            core.window.show_close = false;
-            core.window.show_maximize = false;
-            core.window.show_minimize = false;
-        }
-        #[cfg(feature = "latency-harness")]
-        let latency_fixture = crate::latency_fixture::Fixture::from_env();
-        let Bootstrap {
-            workspace: durable,
-            session,
-            mut projects,
-            mut worktrees,
-            mut settings,
-            settings_path,
-            settings_write_blocked,
-            status,
-            save_health,
-            restore_warnings,
-            settings_warnings,
-        } = startup.bootstrap;
-        reconcile_restored_projects(&mut projects, &mut worktrees, &durable.project_order);
-        let retired = worktree_ui::retire_missing_worktrees(&mut worktrees);
-        let scope_project = durable.active_worktree.as_ref().and_then(|scope| {
-            worktrees
-                .iter()
-                .find(|worktree| worktree.path == *scope)
-                .map(|worktree| worktree.project_id)
-        });
-        if let Some(session) = &session {
-            session.save_worktrees(retired);
-        }
-        let window_view = startup.window_view;
-        let inspector_open_by_default = settings.inspector_open_by_default;
-        if let Some(view) = &window_view {
-            settings.sidebar_width = sidebar::clamp_expanded_width(view.sidebar_width);
-            // Whole pixels, as a drag leaves it, so Settings steps from it.
-            settings.inspector_width = if view.inspector_width.is_finite() {
-                view.inspector_width
-                    .round()
-                    .clamp(design::INSPECTOR_MIN_WIDTH, design::INSPECTOR_MAX_WIDTH)
-            } else {
-                AppSettings::default().inspector_width
-            };
-        }
-        let sidebar_projects = projects
-            .iter()
-            .filter(|project| project.existence.is_open())
-            .map(|project| {
-                SidebarProject::new(
-                    project.id,
-                    RepositoryId(project.id.as_uuid()),
-                    project.name.clone(),
-                    project.repository.clone(),
-                    worktrees
-                        .iter()
-                        .filter(|worktree| {
-                            worktree.project_id == project.id && worktree.existence.is_open()
-                        })
-                        .map(|worktree| {
-                            SidebarWorktree::from_durable(
-                                worktree.id,
-                                worktree.path.clone(),
-                                worktree.branch.clone(),
-                            )
-                        })
-                        .collect(),
-                    Vec::new(),
-                )
-                .with_kind(project.kind)
-            })
-            .collect();
-        let workspace = Self::rebuild_workspace(&durable);
-        let chat_ui = chat_ui::State::for_workspace(&durable);
-        let (terminal_wake_tx, terminal_wake_rx) = async_channel::unbounded();
-        // The daemon owns the terminal inventory; this window observes it for
-        // the whole of its life, so the observer starts with the window rather
-        // than with the first card that happens to need a daemon.
-        let (hosted_terminals_tx, hosted_terminals_rx) = async_channel::unbounded();
-        terminal_adoption::observe_hosted_inventory(hosted_terminals_tx);
-        // The daemon owns the shared sidebar model for the same reason it owns
-        // the terminal inventory: it outlives every window. Both threads start
-        // with the window, so a channel created elsewhere appears without the
-        // window having to do anything first.
-        let (workspace_model_updates, workspace_model_rx) = async_channel::unbounded();
-        let (workspace_model_tx, workspace_model_requests) = async_channel::unbounded();
-        workspace_model_sync::observe_workspace_model(workspace_model_updates.clone());
-        workspace_model_sync::publish_workspace_model(
-            workspace_model_updates,
-            workspace_model_requests,
-        );
-        let activation_rx = activation_rx.unwrap_or_else(|| async_channel::unbounded().1);
-        let window_scale_factor = core.scale_factor().max(0.01);
-        let settings_draft = SettingsDraft::from_settings(&settings);
-        let shared_views = shared_views::State::for_workspace(&durable);
-        let workspace_history = crate::tab_history::TabHistory::from_recent(
-            durable
-                .workspace_history
-                .iter()
-                .copied()
-                .take(WORKSPACE_HISTORY_LIMIT),
-        );
-        // A window that keeps no state records nothing for the others.
-        let update_resume = if session.is_some() {
-            update_resume::State::shared()
-        } else {
-            update_resume::State::default()
-        };
-        let mut app = Self {
-            startup_gate: startup_gate::State::default(),
-            core,
-            workspace,
-            durable: Arc::new(durable),
-            cards: HashMap::new(),
-            terminal_working_directories: HashMap::new(),
-            terminal_find: HashMap::new(),
-            terminal_review_card: None,
-            terminal_review_revision: 0,
-            terminal_review_identity: None,
-            terminal_review_input: crate::terminal::ReviewInputBarrier::default(),
-            terminal_context: None,
-            terminal_paste: None,
-            card_chrome: HashMap::new(),
-            card_indices: HashMap::new(),
-            closed_cards_by_terminal: HashMap::new(),
-            card_indices_source: std::sync::Weak::new(),
-            terminal_ordinals_source: std::sync::Weak::new(),
-            navigation_cache: sidebar::NavigationCache::default(),
-            place_index: inspector_activity::PlaceIndex::default(),
-            palette: palette_ui::State::default(),
-            recently_closed: Vec::new(),
-            presence: HashMap::new(),
-            lifecycle: LifecycleManager::new(LifecycleBudget {
-                max_hot_cards: settings.max_hot_cards,
-                offscreen_grace: Duration::from_millis(settings.hibernation_delay_ms),
-            }),
-            lsp: LspManager::new(settings.language_servers.clone())
-                .with_lifecycle(settings.lsp_idle_timeout_seconds, settings.lsp_max_sessions),
-            lsp_documents: HashMap::new(),
-            lsp_contexts: HashMap::new(),
-            lsp_pending_jumps: HashMap::new(),
-            next_lsp_document: 0,
-            terminal_wake_tx,
-            terminal_wake_rx,
-            hosted_terminals_rx,
-            terminal_starts: std::sync::Mutex::new(HashMap::new()),
-            terminal_failure: terminal_failure::State::default(),
-            terminal_save: terminal_save::State::default(),
-            saved_terminals: saved_terminal::State::default(),
-            pending_adoptions: Vec::new(),
-            restored_agent_attaches: VecDeque::new(),
-            relaunched_terminals: HashSet::new(),
-            terminal_crash_notices: HashMap::new(),
-            shared_views,
-            workspace_model: crate::workspace_model::WorkspaceModel::default(),
-            workspace_model_opens: HashSet::new(),
-            workspace_model_rx,
-            workspace_model_tx,
-            activation_rx,
-            notification_ui: notification_ui::State::default(),
-            attention_focus_epoch: 0,
-            daemon_health_ui: daemon_health_ui::State::default(),
-            session,
-            save_health,
-            session_recovery: session_recovery::State::default(),
-            settings_base: settings.clone(),
-            settings_save_generation: 0,
-            settings_ack_generation: 0,
-            settings_reset_generation: None,
-            settings_save_lane: Arc::new(std::sync::Mutex::new(None)),
-            update_prepared: false,
-            update_flush_pending: false,
-            update_generation: 0,
-            update_committed: false,
-            exit: None,
-            document_tone_stale: false,
-            settings,
-            #[cfg(feature = "integrated-browser")]
-            browser_teardowns: Vec::new(),
-            #[cfg(feature = "integrated-browser")]
-            browser_import: browser_import_ui::State::default(),
-            terminal_teardowns: Vec::new(),
-            #[cfg(feature = "integrated-browser")]
-            browser_factory: None,
-            #[cfg(feature = "integrated-browser")]
-            browser_backend: browser_backend::State::default(),
-            #[cfg(feature = "integrated-browser")]
-            browser_parent_lifetime: None,
-            system_url_opener: file_manager::SystemUrlOpener::default(),
-            window_scale_factor,
-            window_width: 1_600.0,
-            window_height: 900.0,
-            context_sections_height: None,
-            window_filled: false,
-            window_state_observed: false,
-            right_edge_tiled: false,
-            window_controls_points: None,
-            settings_path,
-            settings_write_blocked,
-            notices: NoticeLog::default(),
-            sidebar_model: SidebarModel {
-                device: crate::device::selected().map(|device| device.name.clone()),
-                ..SidebarModel::ready(SidebarMode::Expanded, sidebar_projects)
-            },
-            sidebar_state: SidebarState::default(),
-            project_ui: project_ui::State::default(),
-            worktree_protections: Default::default(),
-            channel_ui: channel_ui::State::default(),
-            sidebar_selection_ui: sidebar_selection_ui::State::default(),
-            chat_ui,
-            resume_ui: resume_ui::State::default(),
-            update_ui: update_ui::State::new(),
-            update_resume,
-            pane_follow: None,
-            branch_ui: branch_ui::State::default(),
-            history_ui: history_ui::State::default(),
-            refresh_ui: refresh_ui::State::default(),
-            source_control_mutations: HashMap::new(),
-            operation_recovery: Default::default(),
-            device_ui: device_ui::State::default(),
-            device_update_ui: device_update_ui::State::default(),
-            phone_ui: phone_ui::State::default(),
-            account_ui: account_ui::State::installation().into(),
-            sign_ins: account_ui::SignIns::default(),
-            automation_ui: crate::automation_ui::State::default(),
-            work_ui: crate::work_ui::State::default(),
-            worktrees_ui: crate::worktrees_ui::State::default(),
-            automation_approval: automation_approval::State::default(),
-            chrome_ui: chrome_ui::State::default()
-                .with_user_titles(
-                    window_view
-                        .as_ref()
-                        .map(|view| view.user_titles.clone())
-                        .unwrap_or_default(),
-                )
-                .with_projects_collapsed(
-                    window_view
-                        .as_ref()
-                        .is_some_and(|view| view.projects_sidebar_collapsed),
-                ),
-            pull_request_inspector: pull_request_ui::State::default(),
-            active_workspace: None,
-            worktree_focus: HashMap::new(),
-            worktree_offsets: HashMap::new(),
-            channel_offsets: HashMap::new(),
-            worktree_owners: HashMap::new(),
-            #[cfg(any(test, feature = "development"))]
-            projected_protections: Default::default(),
-            known_worktree_roots: worktrees
-                .iter()
-                .map(|worktree| worktree.path.clone())
-                .collect(),
-            worktree_paths: worktree_ui::WorktreePathIndex::default(),
-            pull_request_board: chat_ui::PullRequestBoard::default(),
-            workspace_view_generation: 0,
-            workspace_scroll_id: widget::Id::new("workspace-strip-0"),
-            github_availability: HashMap::new(),
-            review_repositories: HashMap::new(),
-            repository_generations: HashMap::new(),
-            repository_pr_cancellations: HashMap::new(),
-            repository_load_sequence: 0,
-            worktree_dialog: None,
-            settings_reset_confirm: false,
-            dont_ask_again: BTreeSet::new(),
-            settings_reset_keyboard_nav: None,
-            pull_request_dialog: None,
-            pull_request_dialog_generation: 0,
-            dirty_repository_close: None,
-            chat_close_confirm: None,
-            transient_work_close: None,
-            automation_close_generation: 0,
-            terminal_close: None,
-            queued_card_closes: VecDeque::new(),
-            close_queue_advancing: false,
-            close_commit_delivered: None,
-            terminal_close_attempts: HashSet::new(),
-            completed_release: None,
-            hidden_closes: HashSet::new(),
-            held_close_answer: None,
-            kept_panes: Vec::new(),
-            terminal_close_generation: 0,
-            closed_terminal_cards: HashSet::new(),
-            proven_gone_cards: HashSet::new(),
-            uncertain_terminal_proofs: HashMap::new(),
-            terminal_recovery_attempts: HashSet::new(),
-            retained_outputs: HashMap::new(),
-            pending_terminal_handoffs: HashMap::new(),
-            unsaved_chat_returns: HashMap::new(),
-            terminal_handoff_commit_inflight: false,
-            worktree_operations: HashMap::new(),
-            pending_panel_open: None,
-            deferred_navigation: VecDeque::new(),
-            owed_projection: None,
-            attention_scope_changed: false,
-            dispatching: 0,
-            frame_clock: FrameClock::default(),
-            latency: crate::performance::InteractionLatency::default(),
-            latency_focus: None,
-            #[cfg(feature = "latency-harness")]
-            latency_fixture,
-            #[cfg(feature = "latency-harness")]
-            latency_fixture_started: false,
-            // A window saved before each pane had its own inspector opens the
-            // focused pane's as the window's was. Every pane nobody opened or
-            // closed one in, as in a window never saved, follows the default.
-            pane_inspectors: window_view
-                .as_ref()
-                .map_or_else(pane_inspector::PaneInspectors::default, |view| match &view
-                    .inspector_choices
-                {
-                    Some(choices) => {
-                        pane_inspector::PaneInspectors::restore_choices(choices.clone())
-                    }
-                    None => pane_inspector::PaneInspectors::restore(
-                        view.open_inspectors.clone(),
-                        view.context_inspector_open,
-                    ),
-                })
-                .with_default(inspector_open_by_default),
-            context_sections: window_view
-                .as_ref()
-                .map_or_else(context_sections::Sections::default, |view| {
-                    view.context_sections
-                }),
-            settings_category: SettingsCategory::Appearance,
-            settings_search: String::new(),
-            tab_history: crate::tab_history::TabHistory::default(),
-            workspace_history,
-            workspace_cycle_modifiers: keyboard::Modifiers::empty(),
-            keyboard_modifiers: keyboard::Modifiers::empty(),
-            settings_draft,
-            settings_feedback: None,
-            settings_pane_focused: false,
-            reopen_utility: None,
-            settings_pending: HashMap::new(),
-            settings_generation: 0,
-            settings_invalid: HashMap::new(),
-            settings_save_error: None,
-            status: status.map(TransientNotice::error),
-            lifecycle_sweep_deadline: None,
-            lifecycle_sweep_generation: 0,
-            navigation_save: None,
-            replica_capture: ReplicaCapture::default(),
-            navigation_save_generation: 0,
-            pending_repository_reconciliation: Vec::new(),
-            observed_run: None,
-            released_repository_navigation: HashMap::new(),
-            keyboard_owed: None,
-            hover_focus: None,
-            reported_title_save: ReportedTitleSave::default(),
-            lifecycle_sweep_destination: None,
-            input_trace: crate::input_trace::InputTrace::default(),
-        };
-        // One notice per lost card, not a single joined line, so distinct
-        // failures stay distinct. The alternative this replaces was losing
-        // cards with no diagnostic anywhere in the UI.
-        for warning in restore_warnings {
-            app.notices.record(card_restore_notice(&warning));
-        }
-        for warning in settings_warnings {
-            app.notices.record(TransientNotice::warning(warning));
-        }
-        app.sidebar_state
-            .restore_unread_updates(app.durable.agent_updates.clone());
-        app.sidebar_model
-            .apply_project_order(&app.durable.project_order);
-        app.sidebar_state
-            .set_worktree_sort(app.settings.worktree_sort);
-        app.sync_worktree_protections();
-        app.sidebar_state
-            .set_sidebar_worktrees(app.settings.sidebar_worktrees);
-        app.sidebar_state
-            .set_worktree_overrides(app.settings.sidebar_worktree_overrides.clone());
-        app.sidebar_state
-            .set_show_worktree_changes_icons(app.settings.show_worktree_changes_icons);
-        app.account_ui.set_turned_off(&app.settings);
-        // `view` lays the strip out against the width `Workspace` holds, which
-        // starts at zero, and `PanSurface` only publishes its real bounds once
-        // it has been mounted and redrawn. A strip projected against zero
-        // mounts nothing but its overscan band, so without a seed the frame in
-        // which the strip first appears - at startup, and again when the first
-        // card arrives - flashes empty and rebuilds every card's widget state.
-        // The navigation and the strip split the window, so subtracting it from
-        // the starting width is the closest estimate available before the
-        // surface reports its own. The strip then replaces the estimate itself,
-        // from its own measured bounds, through `WorkspaceViewportEvent`; the
-        // window's own resize only re-derives the densities. Card widths are
-        // fractions re-derived per frame, so an estimate costs nothing but is
-        // enough to mount them.
-        let sidebar_width =
-            sidebar::effective_width(app.projects_sidebar_mode(), app.settings.sidebar_width);
-        let _ = app
-            .workspace
-            .resize_viewport((app.content_width() - sidebar_width).max(0.0));
-        #[cfg(feature = "latency-harness")]
-        if app.latency_fixture.is_some() {
-            app.cards = app
-                .durable
-                .cards
-                .iter()
-                .map(|card| {
-                    (
-                        card.id,
-                        CardRuntime::Failed(
-                            "Synthetic latency workload; no terminal process".into(),
-                        ),
-                    )
-                })
-                .collect();
-            app.lifecycle = LifecycleManager::new(LifecycleBudget::default());
-            app.pane_inspectors = pane_inspector::PaneInspectors::default();
-            app.sync_refresh_reconciliation_deadline();
-            let chrome = app.sync_chrome();
-            return (app, chrome);
-        }
-        let scope = app.restore_window_view(window_view, scope_project);
-        // Closed/exited replacements can still owe a lost durable acknowledgement.
-        for card in &app.durable.cards {
-            let terminal = match &card.kind {
-                CardKind::Terminal(terminal) => Some(terminal),
-                CardKind::Chat(chat) => chat.terminal.as_deref(),
-                _ => None,
-            };
-            if let Some(terminal) = terminal {
-                app.pending_terminal_handoffs
-                    .insert(terminal.id, terminal.clone());
-            }
-        }
-        app.refresh_sidebar_channels();
-        app.refresh_sidebar_worktree_panes();
-        app.start_notifications();
-        let mut tasks = vec![
-            scope,
-            app.commit_terminal_handoffs(),
-            Self::editor_discovery_task(),
-            app.rehydrate_worktree_operations(),
-            app.initialize_runtimes(),
-            app.synchronize_appearance(1.0),
-            app.update_update_ui(update_ui::Action::Check),
-            app.update_update_ui(update_ui::Action::Poll),
-            app.update_update_ui(update_ui::Action::InspectInstallation),
-            app.load_accounts(),
-        ];
-        // Unused default chats are never saved. Recreate the active scope's
-        // placeholder only after restored runtimes have been initialized.
-        tasks.push(app.ensure_default_pane());
-        tasks.extend(
-            projects
-                .into_iter()
-                .filter(|project| project.existence.is_open())
-                .map(|project| {
-                    app.repository_load_task(project.repository, Some(project.id), false)
-                }),
-        );
-        let task = Task::batch(tasks);
-        app.sync_refresh_reconciliation_deadline();
-        let chrome = app.sync_chrome();
-        (app, Task::batch([task, chrome]))
-    }
-
-    fn core(&self) -> &Core {
-        &self.core
-    }
-    fn core_mut(&mut self) -> &mut Core {
-        &mut self.core
-    }
-
-    fn subscription(&self) -> Subscription<Message> {
-        let _trace =
-            crate::performance::ui_trace::scope(crate::performance::ui_trace::Phase::Subscription);
-        // Times each part beneath the phase's total, to find the costly ones.
-        macro_rules! part {
-            ($label:literal, $subscription:expr) => {{
-                let _part = crate::performance::ui_trace::part(
-                    crate::performance::ui_trace::Phase::Subscription,
-                    $label,
-                );
-                $subscription
-            }};
-        }
-        let operation_subscriptions =
-            part!("worktree progress", self.worktree_progress_subscriptions());
-        let mut subscriptions = vec![
-            part!("chat", self.chat_subscription()),
-            part!("notification", self.notification_subscription()),
-            part!("notice expiry", self.notice_expiry_subscription()),
-            part!("moved pane notice", self.pane_follow_subscription()),
-            Subscription::run(crate::daemon_health::stream).map(Message::DaemonHealth),
-            Subscription::run(crate::desktop_cursor_blink::stream).map(Message::CursorBlink),
-            part!("refresh", self.refresh_subscription()),
-            part!("review request", self.review_request_subscription()),
-            part!("git", self.git_subscription()),
-            part!("account", self.account_subscription()),
-            part!("automation", self.automation_subscription()),
-            part!("work", self.work_subscription()),
-            part!("device load", self.device_load_subscription()),
-            part!(
-                "conversation pull request",
-                self.conversation_pull_request_subscription()
-            ),
-            part!(
-                "automation approval",
-                self.automation_approval_subscription()
-            ),
-            part!("document tone", self.document_tone_subscription()),
-            part!("update", self.update_subscription()),
-            Subscription::run_with(
-                TerminalWakeSource(self.terminal_wake_rx.clone()),
-                terminal_wake_stream,
-            )
-            .map(|wake| Message::TerminalWake {
-                card: wake.card,
-                generation: wake.generation,
-            }),
-            Subscription::run_with(
-                HostedTerminalSource(self.hosted_terminals_rx.clone()),
-                hosted_terminal_stream,
-            )
-            .map(Message::HostedTerminalsObserved),
-            Subscription::run_with(
-                WorkspaceModelSource(self.workspace_model_rx.clone()),
-                workspace_model_stream,
-            )
-            .map(Message::WorkspaceModelArrived),
-            Subscription::run_with(
-                UiActivationSource(self.activation_rx.clone()),
-                ui_activation_stream,
-            )
-            .map(|activation| match activation.update {
-                Some(request) => Message::UiUpdate(request),
-                None => match activation.session {
-                    Some(session) => Message::ActivateSession {
-                        session,
-                        token: activation.token,
-                    },
-                    None => Message::ActivateUi {
-                        token: activation.token,
-                    },
-                },
-            }),
-            event::listen_with(|event, status, event_window| match event {
-                iced::Event::Keyboard(event) => Some(Message::KeyEvent {
-                    event,
-                    captured: matches!(status, event::Status::Captured),
-                }),
-                iced::Event::Window(window::Event::Rescaled(scale_factor)) => Some(
-                    Message::WindowScaleFactorChanged(event_window, scale_factor),
-                ),
-                iced::Event::Window(window::Event::CloseRequested) => {
-                    Some(Message::WindowCloseRequested(event_window))
-                }
-                iced::Event::Window(window::Event::Closed) => {
-                    Some(Message::WindowClosed(event_window))
-                }
-                iced::Event::Window(window::Event::Focused) => Some(Message::RefreshUi(
-                    refresh_ui::Action::Focused(event_window, true),
-                )),
-                iced::Event::Window(window::Event::Unfocused) => Some(Message::RefreshUi(
-                    refresh_ui::Action::Focused(event_window, false),
-                )),
-                iced::Event::Window(event) => window_geometry_message(&event, event_window),
-                event @ iced::Event::PlatformSpecific(_) => {
-                    window_edge_message(&event, event_window)
-                }
-                _ => None,
-            }),
-        ];
-        if let Some(session) = &self.session {
-            subscriptions.push(
-                Subscription::run_with(
-                    SessionHealthSource(session.health_receiver()),
-                    session_health_stream,
-                )
-                .map(Message::SessionSaveHealthChanged),
-            );
-        }
-        subscriptions.push(
-            Subscription::run_with(
-                LspEventSource(self.lsp.events(), self.lsp.generation()),
-                lsp_event_stream,
-            )
-            .map(Message::Lsp),
-        );
-        subscriptions.extend(
-            self.cards
-                .iter()
-                .filter_map(|(&card, runtime)| match runtime {
-                    CardRuntime::Repository(runtime) => {
-                        Some(runtime.document_subscription(card).map(Message::Repository))
-                    }
-                    _ => None,
-                }),
-        );
-        subscriptions.push(Subscription::run_with(
-            (self.settings_path.clone(), self.settings_ack_generation),
-            |(path, generation)| {
-                use cosmic::iced::futures::StreamExt;
-                let generation = *generation;
-                settings_ui::shared_preferences_stream(path.clone()).map(move |settings| {
-                    Message::SharedPreferencesObserved {
-                        generation,
-                        settings,
-                    }
-                })
-            },
-        ));
-        subscriptions.extend(operation_subscriptions);
-        subscriptions.push(self.phone_subscription());
-        if let Some(window) = self.core.main_window_id()
-            && (self.workspace.is_animating() || self.pane_inspectors.is_animating())
-        {
-            subscriptions.push(workspace_widget::animation_frames(window, Message::Frame));
-        }
-        #[cfg(feature = "integrated-browser")]
-        for (&card, runtime) in &self.cards {
-            if let CardRuntime::Browser(browser) = runtime {
-                subscriptions.push(
-                    browser
-                        .handle
-                        .subscription()
-                        .with(card)
-                        .map(|(card, event)| Message::BrowserEvent { card, event }),
-                );
-            }
-        }
-        #[cfg(feature = "integrated-browser")]
-        if self.cards.iter().any(|(card, runtime)| matches!(runtime, CardRuntime::Browser(browser) if browser.load_state.is_some() || browser.lifecycle == BrowserLifecycle::Restoring)
-            && self.workspace.visibility(*card) == Some(VisibilityClass::Visible))
-        {
-            subscriptions.push(iced::time::every(Duration::from_millis(50)).map(|_| Message::BrowserProgressTick));
-        }
-        Subscription::batch(subscriptions)
-    }
-
-    fn dialog(&self) -> Option<Element<'_, Message>> {
+impl Cagents {
+    /// The dialog open over the window, if one is: its scrim and card, as
+    /// wide and as tall as the window.
+    fn modal_view(&self) -> Option<Element<'_, Message>> {
         if let Some(dialog) = self.automation_approval_dialog() {
             return Some(dialog);
         }
@@ -18077,6 +16450,757 @@ impl Application for Cagents {
             1.0,
         ))
     }
+}
+
+impl Application for Cagents {
+    type Executor = cosmic::executor::Default;
+    type Flags = (
+        Option<async_channel::Receiver<instance::UiActivation>>,
+        Startup,
+    );
+    type Message = Message;
+
+    const APP_ID: &'static str = instance::APPLICATION_ID;
+
+    fn on_app_exit(&mut self) -> Option<Message> {
+        self.core
+            .main_window_id()
+            .map(Message::WindowCloseRequested)
+    }
+
+    fn on_close_requested(&self, id: window::Id) -> Option<Message> {
+        Some(Message::WindowCloseRequested(id))
+    }
+
+    /// The shell's own theme changed under us.
+    ///
+    /// An open document page has the tone it was rendered with baked into its
+    /// pixels, so a shell that went from light to dark leaves the reader with
+    /// exactly the glaring page this feature exists to prevent. Only the
+    /// staleness is recorded here, and never the render itself: libcosmic
+    /// discards whatever this returns when the notice arrives as a theme
+    /// change rather than a mode change (`app/cosmic.rs` returns its own
+    /// window commands and drops this task), so dispatching from here would
+    /// leave a page waiting on a render that was never started.
+    ///
+    /// The theme applied to the window is only the shell's while the
+    /// preference follows the system. An explicit Dark or Light choice keeps
+    /// the theme this application already set, and that path re-tones through
+    /// `synchronize_appearance`, whose task is honoured.
+    fn system_theme_update(
+        &mut self,
+        _keys: &[&'static str],
+        _theme: &cosmic::cosmic_theme::Theme,
+    ) -> Task<Message> {
+        self.document_tone_stale = self.settings.app_theme == AppTheme::System;
+        if self.document_tone_stale {
+            // This hook is outside `update()`, so it cannot rely on the
+            // normal reconciliation pass to discover the stale document.
+            self.refresh_ui.arm_reconciliation();
+        }
+        Task::none()
+    }
+
+    fn init(mut core: Core, (activation_rx, startup): Self::Flags) -> (Self, Task<Message>) {
+        if let Err(error) = crate::performance::chat_stage::initialize_from_environment() {
+            tracing::warn!(target: "cagents::chat_stage", error_code = ?error.raw_os_error(),
+                "Could not enable opt-in chat stage measurements");
+        }
+        std::thread::spawn(chat_ui::prune_pasted_images);
+        // Before any system theme is applied, so none shows the stock warning.
+        cosmic::theme::adjust_system_themes(crate::settings::attention_in_yellow);
+        // Before anything is shaped: no text may select a face swash cannot shape.
+        let unusable_faces = cagents_ui_kit::terminal::drop_faces_without_advances();
+        if unusable_faces > 0 {
+            tracing::info!(
+                unusable_faces,
+                "Left out installed fonts that declare no advances"
+            );
+        }
+        core.window.show_headerbar = false;
+        core.window.border_padding = Some(0);
+        // AppKit draws these as the traffic lights.
+        #[cfg(target_os = "macos")]
+        {
+            core.window.show_close = false;
+            core.window.show_maximize = false;
+            core.window.show_minimize = false;
+        }
+        #[cfg(feature = "latency-harness")]
+        let latency_fixture = crate::latency_fixture::Fixture::from_env();
+        let Bootstrap {
+            workspace: durable,
+            session,
+            mut projects,
+            mut worktrees,
+            mut settings,
+            settings_path,
+            settings_write_blocked,
+            status,
+            save_health,
+            restore_warnings,
+            settings_warnings,
+        } = startup.bootstrap;
+        reconcile_restored_projects(&mut projects, &mut worktrees, &durable.project_order);
+        let browser_agents =
+            browser_agents::State::beside(session.as_ref().map(|session| session.database_path()));
+        let retired = worktree_ui::retire_missing_worktrees(&mut worktrees);
+        let scope_project = durable.active_worktree.as_ref().and_then(|scope| {
+            worktrees
+                .iter()
+                .find(|worktree| worktree.path == *scope)
+                .map(|worktree| worktree.project_id)
+        });
+        if let Some(session) = &session {
+            session.save_worktrees(retired);
+        }
+        let window_view = startup.window_view;
+        let inspector_open_by_default = settings.inspector_open_by_default;
+        if let Some(view) = &window_view {
+            settings.sidebar_width = sidebar::clamp_expanded_width(view.sidebar_width);
+            // Whole pixels, as a drag leaves it, so Settings steps from it.
+            settings.inspector_width = if view.inspector_width.is_finite() {
+                view.inspector_width
+                    .round()
+                    .clamp(design::INSPECTOR_MIN_WIDTH, design::INSPECTOR_MAX_WIDTH)
+            } else {
+                AppSettings::default().inspector_width
+            };
+        }
+        let sidebar_projects = projects
+            .iter()
+            .filter(|project| project.existence.is_open())
+            .map(|project| {
+                SidebarProject::new(
+                    project.id,
+                    RepositoryId(project.id.as_uuid()),
+                    project.name.clone(),
+                    project.repository.clone(),
+                    worktrees
+                        .iter()
+                        .filter(|worktree| {
+                            worktree.project_id == project.id && worktree.existence.is_open()
+                        })
+                        .map(|worktree| {
+                            SidebarWorktree::from_durable(
+                                worktree.id,
+                                worktree.path.clone(),
+                                worktree.branch.clone(),
+                            )
+                        })
+                        .collect(),
+                    Vec::new(),
+                )
+                .with_kind(project.kind)
+            })
+            .collect();
+        let workspace = Self::rebuild_workspace(&durable);
+        let chat_ui = chat_ui::State::for_workspace(&durable);
+        let (terminal_wake_tx, terminal_wake_rx) = async_channel::unbounded();
+        // The daemon owns the terminal inventory; this window observes it for
+        // the whole of its life, so the observer starts with the window rather
+        // than with the first card that happens to need a daemon.
+        let (hosted_terminals_tx, hosted_terminals_rx) = async_channel::unbounded();
+        // The daemon owns the shared sidebar model for the same reason it owns
+        // the terminal inventory: it outlives every window. Both threads start
+        // with the window, so a channel created elsewhere appears without the
+        // window having to do anything first.
+        let (workspace_model_updates, workspace_model_rx) = async_channel::unbounded();
+        let (workspace_model_tx, workspace_model_requests) = async_channel::unbounded();
+        if !startup.first_frame_probe {
+            terminal_adoption::observe_hosted_inventory(hosted_terminals_tx);
+            workspace_model_sync::observe_workspace_model(workspace_model_updates.clone());
+            workspace_model_sync::publish_workspace_model(
+                workspace_model_updates,
+                workspace_model_requests,
+            );
+        }
+        let activation_rx = activation_rx.unwrap_or_else(|| async_channel::unbounded().1);
+        let window_scale_factor = core.scale_factor().max(0.01);
+        let settings_draft = SettingsDraft::from_settings(&settings);
+        let shared_views = shared_views::State::for_workspace(&durable);
+        let project_ui = project_ui::State::for_workspace(&durable, &projects);
+        let workspace_history = crate::tab_history::TabHistory::from_recent(
+            durable
+                .workspace_history
+                .iter()
+                .copied()
+                .take(WORKSPACE_HISTORY_LIMIT),
+        );
+        // A window that keeps no state records nothing for the others.
+        let update_resume = if session.is_some() {
+            update_resume::State::shared()
+        } else {
+            update_resume::State::default()
+        };
+        let mut app = Self {
+            startup_gate: startup_gate::State::default(),
+            core,
+            workspace,
+            durable: Arc::new(durable),
+            cards: HashMap::new(),
+            terminal_working_directories: HashMap::new(),
+            terminal_find: HashMap::new(),
+            terminal_review_card: None,
+            terminal_review_revision: 0,
+            terminal_review_identity: None,
+            terminal_review_input: cagents_ui_kit::terminal::ReviewInputBarrier::default(),
+            terminal_context: None,
+            terminal_paste: None,
+            card_chrome: HashMap::new(),
+            card_indices: HashMap::new(),
+            closed_cards_by_terminal: HashMap::new(),
+            card_indices_source: std::sync::Weak::new(),
+            terminal_ordinals_source: std::sync::Weak::new(),
+            navigation_cache: sidebar::NavigationCache::default(),
+            place_index: inspector_activity::PlaceIndex::default(),
+            palette: palette_ui::State::default(),
+            recently_closed: Vec::new(),
+            presence: HashMap::new(),
+            lifecycle: LifecycleManager::new(LifecycleBudget {
+                max_hot_cards: settings.max_hot_cards,
+                offscreen_grace: Duration::from_millis(settings.hibernation_delay_ms),
+            }),
+            lsp: LspManager::new(settings.language_servers.clone())
+                .with_lifecycle(settings.lsp_idle_timeout_seconds, settings.lsp_max_sessions),
+            lsp_documents: HashMap::new(),
+            lsp_contexts: HashMap::new(),
+            lsp_pending_jumps: HashMap::new(),
+            next_lsp_document: 0,
+            terminal_wake_tx,
+            terminal_wake_rx,
+            hosted_terminals_rx,
+            pending_terminal_lineage: HashMap::new(),
+            terminal_starts: std::sync::Mutex::new(HashMap::new()),
+            terminal_failure: terminal_failure::State::default(),
+            terminal_save: terminal_save::State::default(),
+            reserved_terminal_ids: VecDeque::new(),
+            terminal_id_refill_inflight: false,
+            saved_terminals: saved_terminal::State::default(),
+            pending_adoptions: Vec::new(),
+            restored_agent_attaches: VecDeque::new(),
+            relaunched_terminals: HashSet::new(),
+            terminal_crash_notices: HashMap::new(),
+            shared_views,
+            workspace_model: Default::default(),
+            browser_agents,
+            workspace_model_opens: HashSet::new(),
+            workspace_model_rx,
+            workspace_model_tx,
+            activation_rx,
+            notification_ui: notification_ui::State::default(),
+            attention_focus_epoch: 0,
+            daemon_health_ui: daemon_health_ui::State::default(),
+            session,
+            save_health,
+            session_recovery: session_recovery::State::default(),
+            settings_base: settings.clone(),
+            settings_save_generation: 0,
+            settings_ack_generation: 0,
+            settings_reset_generation: None,
+            settings_save_lane: Arc::new(std::sync::Mutex::new(None)),
+            update_prepared: false,
+            update_flush_pending: false,
+            update_generation: 0,
+            update_committed: false,
+            exit: None,
+            document_tone_stale: false,
+            settings,
+            #[cfg(feature = "integrated-browser")]
+            browser_teardowns: Vec::new(),
+            #[cfg(feature = "integrated-browser")]
+            browser_import: browser_import_ui::State::default(),
+            #[cfg(feature = "integrated-browser")]
+            browser_menu: browser_menu::State::default(),
+            #[cfg(feature = "integrated-browser")]
+            chrome_popup: chrome_popup::State::default(),
+            #[cfg(feature = "integrated-browser")]
+            chrome_tip: chrome_tip::State::default(),
+            terminal_teardowns: Vec::new(),
+            #[cfg(feature = "integrated-browser")]
+            browser_factory: None,
+            #[cfg(feature = "integrated-browser")]
+            browser_backend: browser_backend::State::default(),
+            #[cfg(feature = "integrated-browser")]
+            browser_parent_lifetime: None,
+            system_url_opener: file_manager::SystemUrlOpener::default(),
+            window_scale_factor,
+            window_width: 1_600.0,
+            window_height: 900.0,
+            context_sections_height: None,
+            window_filled: false,
+            window_state_observed: false,
+            right_edge_tiled: false,
+            window_controls_points: None,
+            settings_path,
+            settings_write_blocked,
+            notices: NoticeLog::default(),
+            sidebar_model: SidebarModel {
+                device: crate::device::selected().map(|device| device.name.clone()),
+                ..SidebarModel::ready(SidebarMode::Expanded, sidebar_projects)
+            },
+            sidebar_state: SidebarState::default(),
+            project_ui,
+            worktree_protections: Default::default(),
+            channel_ui: channel_ui::State::with_saved_worktrees(&worktrees),
+            sidebar_selection_ui: sidebar_selection_ui::State::default(),
+            chat_ui,
+            resume_ui: resume_ui::State::default(),
+            update_ui: update_ui::State::new(),
+            update_resume,
+            pane_follow: None,
+            branch_ui: branch_ui::State::default(),
+            history_ui: history_ui::State::default(),
+            refresh_ui: refresh_ui::State::default(),
+            source_control_mutations: HashMap::new(),
+            operation_recovery: Default::default(),
+            device_ui: device_ui::State::default(),
+            device_update_ui: device_update_ui::State::default(),
+            phone_ui: phone_ui::State::default(),
+            account_ui: account_ui::State::installation().into(),
+            sign_ins: account_ui::SignIns::default(),
+            automation_ui: crate::automation_ui::State::default(),
+            work_ui: crate::work_ui::State::default(),
+            worktrees_ui: crate::worktrees_ui::State::default(),
+            automation_approval: automation_approval::State::default(),
+            chrome_ui: chrome_ui::State::default()
+                .with_user_titles(
+                    window_view
+                        .as_ref()
+                        .map(|view| view.user_titles.clone())
+                        .unwrap_or_default(),
+                )
+                .with_projects_collapsed(
+                    window_view
+                        .as_ref()
+                        .is_some_and(|view| view.projects_sidebar_collapsed),
+                ),
+            pull_request_inspector: pull_request_ui::State::default(),
+            active_workspace: None,
+            worktree_focus: HashMap::new(),
+            worktree_offsets: HashMap::new(),
+            channel_offsets: HashMap::new(),
+            worktree_owners: Default::default(),
+            #[cfg(any(test, feature = "development"))]
+            projected_protections: Default::default(),
+            known_worktree_roots: worktrees
+                .iter()
+                .map(|worktree| worktree.path.clone())
+                .collect(),
+            worktree_paths: worktree_ui::WorktreePathIndex::default(),
+            pull_request_board: chat_ui::PullRequestBoard::default(),
+            pull_request_observations: Default::default(),
+            workspace_view_generation: 0,
+            workspace_scroll_id: widget::Id::new("workspace-strip-0"),
+            github_availability: HashMap::new(),
+            review_repositories: HashMap::new(),
+            review_watches: HashMap::new(),
+            repository_generations: HashMap::new(),
+            repository_pr_cancellations: HashMap::new(),
+            repository_load_sequence: 0,
+            worktree_dialog: None,
+            settings_reset_confirm: false,
+            dont_ask_again: BTreeSet::new(),
+            settings_reset_keyboard_nav: None,
+            pull_request_dialog: None,
+            pull_request_dialog_generation: 0,
+            dirty_repository_close: None,
+            chat_close_confirm: None,
+            transient_work_close: None,
+            automation_close_generation: 0,
+            terminal_close: None,
+            queued_card_closes: VecDeque::new(),
+            close_queue_advancing: false,
+            close_commit_delivered: None,
+            terminal_close_attempts: HashSet::new(),
+            completed_release: None,
+            hidden_closes: HashSet::new(),
+            held_close_answer: None,
+            kept_panes: Vec::new(),
+            terminal_close_generation: 0,
+            closed_terminal_cards: HashSet::new(),
+            proven_gone_cards: HashSet::new(),
+            uncertain_terminal_proofs: HashMap::new(),
+            terminal_recovery_attempts: HashSet::new(),
+            retained_outputs: HashMap::new(),
+            pending_terminal_handoffs: HashMap::new(),
+            unsaved_chat_returns: HashMap::new(),
+            terminal_handoff_commit_inflight: false,
+            worktree_operations: HashMap::new(),
+            pending_panel_open: None,
+            deferred_navigation: VecDeque::new(),
+            owed_projection: None,
+            attention_scope_changed: false,
+            dispatching: 0,
+            frame_clock: FrameClock::default(),
+            latency: crate::performance::InteractionLatency::default(),
+            latency_focus: None,
+            #[cfg(feature = "latency-harness")]
+            latency_fixture,
+            #[cfg(feature = "latency-harness")]
+            latency_fixture_started: false,
+            // A window saved before each pane had its own inspector opens the
+            // focused pane's as the window's was. Every pane nobody opened or
+            // closed one in, as in a window never saved, follows the default.
+            pane_inspectors: window_view
+                .as_ref()
+                .map_or_else(pane_inspector::PaneInspectors::default, |view| match &view
+                    .inspector_choices
+                {
+                    Some(choices) => {
+                        pane_inspector::PaneInspectors::restore_choices(choices.clone())
+                    }
+                    None => pane_inspector::PaneInspectors::restore(
+                        view.open_inspectors.clone(),
+                        view.context_inspector_open,
+                    ),
+                })
+                .with_default(inspector_open_by_default),
+            context_sections: window_view
+                .as_ref()
+                .map_or_else(context_sections::Sections::default, |view| {
+                    view.context_sections
+                }),
+            settings_category: SettingsCategory::Appearance,
+            settings_search: String::new(),
+            tab_history: crate::tab_history::TabHistory::default(),
+            workspace_history,
+            workspace_cycle_modifiers: keyboard::Modifiers::empty(),
+            keyboard_modifiers: keyboard::Modifiers::empty(),
+            settings_draft,
+            settings_feedback: None,
+            settings_pane_focused: false,
+            reopen_utility: None,
+            settings_pending: HashMap::new(),
+            settings_generation: 0,
+            settings_invalid: HashMap::new(),
+            settings_save_error: None,
+            status: status.map(TransientNotice::error),
+            lifecycle_sweep_deadline: None,
+            lifecycle_sweep_generation: 0,
+            navigation_save: None,
+            replica_capture: ReplicaCapture::default(),
+            navigation_save_generation: 0,
+            pending_repository_reconciliation: Vec::new(),
+            observed_run: None,
+            released_repository_navigation: HashMap::new(),
+            keyboard_owed: None,
+            hover_focus: None,
+            reported_title_save: ReportedTitleSave::default(),
+            lifecycle_sweep_destination: None,
+            input_trace: crate::input_trace::InputTrace::default(),
+        };
+        // One notice per lost card, not a single joined line, so distinct
+        // failures stay distinct. The alternative this replaces was losing
+        // cards with no diagnostic anywhere in the UI.
+        for warning in restore_warnings {
+            app.notices.record(card_restore_notice(&warning));
+        }
+        for warning in settings_warnings {
+            app.notices.record(TransientNotice::warning(warning));
+        }
+        app.sidebar_state
+            .restore_unread_updates(app.durable.agent_updates.clone());
+        app.sidebar_model
+            .apply_project_order(&app.durable.project_order);
+        app.sidebar_state
+            .set_worktree_sort(app.settings.worktree_sort);
+        app.sidebar_state
+            .set_sidebar_worktrees(app.settings.sidebar_worktrees);
+        app.sidebar_state
+            .set_worktree_overrides(app.settings.sidebar_worktree_overrides.clone());
+        app.sidebar_state
+            .set_show_worktree_changes_icons(app.settings.show_worktree_changes_icons);
+        app.account_ui.set_turned_off(&app.settings);
+        // `view` lays the strip out against the width `Workspace` holds, which
+        // starts at zero, and `PanSurface` only publishes its real bounds once
+        // it has been mounted and redrawn. A strip projected against zero
+        // mounts nothing but its overscan band, so without a seed the frame in
+        // which the strip first appears - at startup, and again when the first
+        // card arrives - flashes empty and rebuilds every card's widget state.
+        // The navigation and the strip split the window, so subtracting it from
+        // the starting width is the closest estimate available before the
+        // surface reports its own. The strip then replaces the estimate itself,
+        // from its own measured bounds, through `WorkspaceViewportEvent`; the
+        // window's own resize only re-derives the densities. Card widths are
+        // fractions re-derived per frame, so an estimate costs nothing but is
+        // enough to mount them.
+        let sidebar_width =
+            sidebar::effective_width(app.projects_sidebar_mode(), app.settings.sidebar_width);
+        let _ = app
+            .workspace
+            .resize_viewport((app.content_width() - sidebar_width).max(0.0));
+        // The disposable window exercises normal construction and rendering.
+        // Login-shell discovery, providers and workspace attachments start
+        // only in the real workspace.
+        if startup.first_frame_probe {
+            return (app, Task::none());
+        }
+        #[cfg(feature = "latency-harness")]
+        if app.latency_fixture.is_some() {
+            app.cards = app
+                .durable
+                .cards
+                .iter()
+                .map(|card| {
+                    (
+                        card.id,
+                        CardRuntime::Failed(
+                            "Synthetic latency workload; no terminal process".into(),
+                        ),
+                    )
+                })
+                .collect();
+            app.lifecycle = LifecycleManager::new(LifecycleBudget::default());
+            app.pane_inspectors = pane_inspector::PaneInspectors::default();
+            app.sync_refresh_reconciliation_deadline();
+            let chrome = app.sync_chrome();
+            let protections = app.sync_worktree_protections();
+            return (app, Task::batch([chrome, protections]));
+        }
+        let scope = app.restore_window_view(window_view, scope_project);
+        // Closed/exited replacements can still owe a lost durable acknowledgement.
+        for card in &app.durable.cards {
+            let terminal = match &card.kind {
+                CardKind::Terminal(terminal) => Some(terminal),
+                CardKind::Chat(chat) => chat.terminal.as_deref(),
+                _ => None,
+            };
+            if let Some(terminal) = terminal {
+                app.pending_terminal_handoffs
+                    .insert(terminal.id, terminal.clone());
+            }
+        }
+        app.refresh_sidebar_channels();
+        app.refresh_sidebar_worktree_panes();
+        app.start_notifications();
+        let mut tasks = vec![
+            scope,
+            app.sync_worktree_protections(),
+            app.commit_terminal_handoffs(),
+            Self::editor_discovery_task(),
+            app.rehydrate_worktree_operations(),
+            app.initialize_runtimes(),
+            app.refill_terminal_ids(),
+            app.synchronize_appearance(1.0),
+            app.update_update_ui(update_ui::Action::Check),
+            app.update_update_ui(update_ui::Action::Poll),
+            app.update_update_ui(update_ui::Action::InspectInstallation),
+            app.load_accounts(),
+        ];
+        if let Some(cache) = crate::browser_cache::directory() {
+            tasks.push(iced::Task::future(crate::browser_cache::maintain(cache)).discard());
+        }
+        // Unused default chats are never saved. Recreate the active scope's
+        // placeholder only after restored runtimes have been initialized.
+        tasks.push(app.ensure_default_pane());
+        tasks.extend(
+            projects
+                .into_iter()
+                .filter(|project| project.existence.is_open())
+                .map(|project| {
+                    app.repository_load_task(project.repository, Some(project.id), false)
+                }),
+        );
+        let task = Task::batch(tasks);
+        app.sync_refresh_reconciliation_deadline();
+        let chrome = app.sync_chrome();
+        (app, Task::batch([task, chrome]))
+    }
+
+    fn core(&self) -> &Core {
+        &self.core
+    }
+    fn core_mut(&mut self) -> &mut Core {
+        &mut self.core
+    }
+
+    fn subscription(&self) -> Subscription<Message> {
+        let _trace =
+            crate::performance::ui_trace::scope(crate::performance::ui_trace::Phase::Subscription);
+        // Times each part beneath the phase's total, to find the costly ones.
+        macro_rules! part {
+            ($label:literal, $subscription:expr) => {{
+                let _part = crate::performance::ui_trace::part(
+                    crate::performance::ui_trace::Phase::Subscription,
+                    $label,
+                );
+                $subscription
+            }};
+        }
+        let operation_subscriptions =
+            part!("worktree progress", self.worktree_progress_subscriptions());
+        let mut subscriptions = vec![
+            part!("chat", self.chat_subscription()),
+            part!("notification", self.notification_subscription()),
+            part!("notice expiry", self.notice_expiry_subscription()),
+            part!("moved pane notice", self.pane_follow_subscription()),
+            Subscription::run(crate::daemon_health::stream).map(Message::DaemonHealth),
+            Subscription::run(crate::desktop_cursor_blink::stream).map(Message::CursorBlink),
+            part!("refresh", self.refresh_subscription()),
+            part!("review request", self.review_request_subscription()),
+            part!("git", self.git_subscription()),
+            part!("account", self.account_subscription()),
+            part!("automation", self.automation_subscription()),
+            part!("work", self.work_subscription()),
+            part!("device load", self.device_load_subscription()),
+            part!(
+                "conversation pull request",
+                self.conversation_pull_request_subscription()
+            ),
+            part!(
+                "automation approval",
+                self.automation_approval_subscription()
+            ),
+            part!("document tone", self.document_tone_subscription()),
+            part!("update", self.update_subscription()),
+            #[cfg(feature = "integrated-browser")]
+            part!("chrome popup", self.chrome_popup_subscription()),
+            Subscription::run_with(
+                TerminalWakeSource(self.terminal_wake_rx.clone()),
+                terminal_wake_stream,
+            )
+            .map(|wake| Message::TerminalWake {
+                card: wake.card,
+                generation: wake.generation,
+            }),
+            Subscription::run_with(
+                HostedTerminalSource(self.hosted_terminals_rx.clone()),
+                hosted_terminal_stream,
+            )
+            .map(|observation| match observation {
+                terminal_adoption::InventoryObservation::Snapshot(terminals) => {
+                    Message::HostedTerminalSnapshot(terminals)
+                }
+                terminal_adoption::InventoryObservation::Created(terminals) => {
+                    Message::HostedTerminalsObserved(terminals)
+                }
+            }),
+            Subscription::run_with(
+                WorkspaceModelSource(self.workspace_model_rx.clone()),
+                workspace_model_stream,
+            )
+            .map(Message::WorkspaceModelArrived),
+            Subscription::run_with(
+                UiActivationSource(self.activation_rx.clone()),
+                ui_activation_stream,
+            )
+            .map(|activation| match activation.update {
+                Some(request) => Message::UiUpdate(request),
+                None => match activation.session {
+                    Some(session) => Message::ActivateSession {
+                        session,
+                        token: activation.token,
+                    },
+                    None => Message::ActivateUi {
+                        token: activation.token,
+                    },
+                },
+            }),
+            event::listen_with(|event, status, event_window| match event {
+                iced::Event::Keyboard(event) => Some(Message::KeyEvent {
+                    event,
+                    captured: matches!(status, event::Status::Captured),
+                }),
+                iced::Event::Window(window::Event::Rescaled(scale_factor)) => Some(
+                    Message::WindowScaleFactorChanged(event_window, scale_factor),
+                ),
+                iced::Event::Window(window::Event::CloseRequested) => {
+                    Some(Message::WindowCloseRequested(event_window))
+                }
+                iced::Event::Window(window::Event::Closed) => {
+                    Some(Message::WindowClosed(event_window))
+                }
+                iced::Event::Window(window::Event::Focused) => Some(Message::RefreshUi(
+                    refresh_ui::Action::Focused(event_window, true),
+                )),
+                iced::Event::Window(window::Event::Unfocused) => Some(Message::RefreshUi(
+                    refresh_ui::Action::Focused(event_window, false),
+                )),
+                iced::Event::Window(event) => window_geometry_message(&event, event_window),
+                event @ iced::Event::PlatformSpecific(_) => {
+                    window_edge_message(&event, event_window)
+                }
+                _ => None,
+            }),
+        ];
+        if let Some(session) = &self.session {
+            subscriptions.push(
+                Subscription::run_with(
+                    SessionHealthSource(session.health_receiver()),
+                    session_health_stream,
+                )
+                .map(Message::SessionSaveHealthChanged),
+            );
+        }
+        subscriptions.push(
+            Subscription::run_with(
+                LspEventSource(self.lsp.events(), self.lsp.generation()),
+                lsp_event_stream,
+            )
+            .map(Message::Lsp),
+        );
+        subscriptions.extend(
+            self.cards
+                .iter()
+                .filter_map(|(&card, runtime)| match runtime {
+                    CardRuntime::Repository(runtime) => {
+                        Some(runtime.document_subscription(card).map(Message::Repository))
+                    }
+                    _ => None,
+                }),
+        );
+        subscriptions.push(Subscription::run_with(
+            (self.settings_path.clone(), self.settings_ack_generation),
+            |(path, generation)| {
+                use cosmic::iced::futures::StreamExt;
+                let generation = *generation;
+                settings_ui::shared_preferences_stream(path.clone()).map(move |settings| {
+                    Message::SharedPreferencesObserved {
+                        generation,
+                        settings,
+                    }
+                })
+            },
+        ));
+        subscriptions.extend(operation_subscriptions);
+        subscriptions.push(self.phone_subscription());
+        if let Some(window) = self.core.main_window_id()
+            && (self.workspace.is_animating() || self.pane_inspectors.is_animating())
+        {
+            subscriptions.push(workspace_widget::animation_frames(window, Message::Frame));
+        }
+        #[cfg(feature = "integrated-browser")]
+        for (&card, runtime) in &self.cards {
+            if let CardRuntime::Browser(browser) = runtime {
+                subscriptions.push(
+                    browser
+                        .handle
+                        .subscription()
+                        .with((card, browser.profile.clone()))
+                        .map(|((card, profile), event)| Message::BrowserEvent {
+                            card,
+                            profile,
+                            event,
+                        }),
+                );
+            }
+        }
+        #[cfg(feature = "integrated-browser")]
+        if self.cards.iter().any(|(card, runtime)| matches!(runtime, CardRuntime::Browser(browser) if browser.load_state.is_some() || browser.lifecycle == BrowserLifecycle::Restoring)
+            && self.workspace.visibility(*card) == Some(VisibilityClass::Visible))
+        {
+            subscriptions.push(iced::time::every(Duration::from_millis(50)).map(|_| Message::BrowserProgressTick));
+        }
+        Subscription::batch(subscriptions)
+    }
+
+    fn dialog(&self) -> Option<Element<'_, Message>> {
+        #[cfg(feature = "integrated-browser")]
+        return self.window_dialog();
+        #[cfg(not(feature = "integrated-browser"))]
+        self.modal_view()
+    }
 
     /// The application opens no window but its main one, which stops being
     /// the main window only when the exit closes it. libcosmic's default
@@ -18141,7 +17265,7 @@ impl Application for Cagents {
                         .map(|name| name.to_string_lossy().into_owned())
                 })
                 .unwrap_or_else(|| "Workspace".into());
-            let quick = |glyph, label, id, message| {
+            let quick = |glyph, label: crate::interaction::TipBody<'static>, id, message| {
                 Element::from(
                     crate::ui_controls::icon_button(glyph, label)
                         .on_press(message)
@@ -18165,7 +17289,8 @@ impl Application for Cagents {
                     workspace_widget::shortcut_tooltip(
                         workspace_widget::GlobalShortcut::NewTerminal,
                         &self.settings.keyboard_shortcuts,
-                    ),
+                    )
+                    .into(),
                     "empty.new-terminal",
                     Message::NewTerminal,
                 ),
@@ -18176,13 +17301,13 @@ impl Application for Cagents {
                     } else {
                         "Open in system browser"
                     }
-                    .to_owned(),
+                    .into(),
                     "empty.new-browser",
                     Message::NewBrowser,
                 ),
                 quick(
                     Icon::Avatar,
-                    "Agent accounts".to_owned(),
+                    "Agent accounts".into(),
                     "empty.accounts",
                     Message::AccountUi(account_ui::Action::OpenPane),
                 ),
@@ -18194,7 +17319,7 @@ impl Application for Cagents {
                     1,
                     quick(
                         Icon::History,
-                        "Resume conversation".to_owned(),
+                        "Resume conversation".into(),
                         "empty.resume-conversation",
                         Message::ResumeConversation(resume_ui::Action::Open),
                     ),
@@ -18352,9 +17477,15 @@ impl Application for Cagents {
         .width(Length::Fill)
         .height(Length::Fill)
         .into();
+        // Where they are surfaces of their own, the window only lays out the
+        // palette's or rename's place.
+        #[cfg(feature = "integrated-browser")]
+        let overlay_place = self.window_overlay_anchor();
+        #[cfg(not(feature = "integrated-browser"))]
+        let overlay_place = None;
         // The workspace switcher places itself, over a scrim of its own.
-        let switcher = self
-            .palette_surface()
+        let switcher = overlay_place
+            .or_else(|| self.palette_surface())
             .or_else(|| self.pane_rename_surface())
             .map(|surface| {
                 widget::container(surface)
@@ -18363,7 +17494,12 @@ impl Application for Cagents {
                     .width(Length::Fill)
                     .into()
             })
-            .or_else(|| self.workspace_switcher())
+            .or_else(|| {
+                #[cfg(feature = "integrated-browser")]
+                return self.window_switcher();
+                #[cfg(not(feature = "integrated-browser"))]
+                self.workspace_switcher()
+            })
             .unwrap_or_else(|| iced::widget::Space::new().into());
         let surface = crate::interaction::layer(surface, switcher);
         drop(bars_part);
@@ -18421,6 +17557,8 @@ impl Application for Cagents {
         });
         #[cfg(any(test, feature = "development"))]
         let (_running, settled_projection) = self.settle_projection(&message);
+        // The oracle checks the combined result once, after every dispatched
+        // handler has contributed to the projection this update owes.
         #[cfg(any(test, feature = "development"))]
         let oracle_message =
             projection_oracle::enabled().then(|| crate::performance::ui_trace::label(&message));
@@ -18435,13 +17573,25 @@ impl Application for Cagents {
         // An update can run inside another's admission, before that one's
         // handler: its postlude answers only for its own messages.
         let enclosing_scope_changed = std::mem::take(&mut self.attention_scope_changed);
+        let channel_cleanup_paused =
+            self.update_prepared || self.workspace.pending_close().is_some();
         self.dispatching += 1;
-        let task = self.dispatch(message);
+        let task = self.dispatch_message(message);
         self.dispatching -= 1;
+        // Before the chrome popup's surface follows what is open.
+        self.reconcile_account_popover();
+        #[cfg(feature = "integrated-browser")]
+        let task = self.reconcile_browser_menu(task);
+        #[cfg(feature = "integrated-browser")]
+        let task = self.reconcile_chrome_popup(task);
+        #[cfg(feature = "integrated-browser")]
+        let task = self.reconcile_chrome_tip(task);
+        self.reconcile_phone_popover();
         let task = self.resume_deferred_update_review(task);
         let task = self.finish_update(
             task,
             UpdateEntry {
+                channel_cleanup_paused,
                 notice_control,
                 timed: _workspace_timing.is_some(),
                 settled_projection,
@@ -18512,16 +17662,7 @@ impl Cagents {
                     project_ui::Action::EditorsLoaded(_) | project_ui::Action::AvatarLoaded { .. },
                 ) => return ControlFlow::Break(Task::none()),
                 Message::ProjectUi(action) if project_ui::runs_in_device_window(action) => {}
-                Message::ChatUi(
-                    chat_ui::Action::Attach(_)
-                    | chat_ui::Action::Attached(..)
-                    | chat_ui::Action::Dropped(..),
-                )
-                | Message::TerminalDropped { .. } => {
-                    // The refusal answers the `+` menu's choice as a chooser would.
-                    if let Message::ChatUi(chat_ui::Action::Attach(target)) = &message {
-                        self.close_composer_actions(*target);
-                    }
+                Message::ChatUi(chat_ui::Action::Dropped(..)) | Message::TerminalDropped { .. } => {
                     self.status = Some(TransientNotice::warning(
                         "File attachments require transfer to the selected device; use files already on that device",
                     ));
@@ -18567,7 +17708,19 @@ impl Cagents {
             Message::CloseCard(card) => Some(card),
             _ => None,
         };
-        if self.update_prepared && user_message_blocked_during_update(&message) {
+        let sending = match &message {
+            Message::ChatUi(
+                chat_ui::Action::Submit(target, _)
+                | chat_ui::Action::SubmitControl(target, _)
+                | chat_ui::Action::SubmitDraftWithPermission(target, ..),
+            ) => Some(*target),
+            _ => None,
+        };
+        // A popup's surface closing is a completion too: held, the popup
+        // would be thought open until the app restarts.
+        let surface_closed = matches!(message, Message::WindowCloseRequested(window)
+            if self.core.main_window_id() != Some(window));
+        if self.update_prepared && !surface_closed && user_message_blocked_during_update(&message) {
             // Nothing else would ever deliver this removal.
             if let Message::CommitClose(card) = message {
                 self.abandon_removal(card);
@@ -18576,8 +17729,13 @@ impl Cagents {
                 ));
                 return ControlFlow::Break(self.return_kept_panes());
             }
-            // A Close turned away says why, rather than doing nothing.
-            if let Some(card) = closing {
+            // A Close or a Send turned away says why, rather than doing nothing.
+            if let Some(target) = sending {
+                let _ = self.decline_send(
+                    target,
+                    "An update is being prepared. Your message is kept; send it again afterwards.",
+                );
+            } else if let Some(card) = closing {
                 let me = self.pane_name(card);
                 self.status = Some(TransientNotice::warning(format!(
                     "{me} can't close while an update is being prepared. Close it again if the update is cancelled."
@@ -18588,7 +17746,7 @@ impl Cagents {
         if self.modal_is_open() {
             self.chrome_ui.close();
         } else if self.chrome_ui.is_open()
-            && !matches!(&message, Message::ChromeUi(_))
+            && !self.chrome_popup_answers(&message)
             && user_workspace_message_blocked_while_modal(&message)
         {
             // A menu only dismisses itself under a click elsewhere, but a pane's
@@ -18607,11 +17765,19 @@ impl Cagents {
                     )));
                     return ControlFlow::Break(Task::none());
                 }
+                // Send is aimed at the composer, so a menu goes and Send goes
+                // on. It takes nothing from a rename, which stays open.
+                None if sending.is_some() => self.chrome_ui.close(),
                 None => return ControlFlow::Break(Task::none()),
             }
         }
         if self.modal_is_open() && user_workspace_message_blocked_while_modal(&message) {
-            if let Some(card) = closing {
+            if let Some(target) = sending {
+                let _ = self.decline_send(
+                    target,
+                    "Close or answer the open dialog first, then send again.",
+                );
+            } else if let Some(card) = closing {
                 let me = self.pane_name(card);
                 self.status = Some(TransientNotice::warning(format!(
                     "Close or answer the open dialog first, then close {me}."
@@ -18640,13 +17806,9 @@ impl Cagents {
         ControlFlow::Continue(message)
     }
 
-    /// Runs `message`'s handler once [`Self::admit`] lets it through, and
-    /// adds the projection the handler declares to `owed_projection` rather
-    /// than projecting. `update` dispatches its own message this way and then
-    /// projects what is owed, once. A handler that acts by way of another
-    /// message dispatches that message the same way, not through an `update`
-    /// of its own, so one input projects once however many messages it comes
-    /// to: a shortcut and the focus move it stands for share one projection.
+    /// Runs another handler within the current update. The update projects
+    /// what both handlers owe once. Each handler can raise a notice before
+    /// or after another handler writes to the same status slot.
     ///
     /// Outside a handler, where no update would project what it owes, as
     /// when a test drives a helper directly, it runs a whole update instead.
@@ -18654,6 +17816,15 @@ impl Cagents {
         if self.dispatching == 0 {
             return self.update(message);
         }
+        let _trace = crate::performance::ui_trace::dispatch(&message);
+        self.report_status_notice();
+        let task = self.dispatch_message(message);
+        self.report_status_notice();
+        task
+    }
+
+    /// Admits the message and adds the handler's projection to the update's.
+    fn dispatch_message(&mut self, message: Message) -> Task<Message> {
         // Noted before admission, as a message held back still arrived.
         self.attention_scope_changed |= changes_attention_scope(&message);
         let (message, settled) = match self.admit(message) {
@@ -18722,6 +17893,12 @@ impl Cagents {
                 self.update_terminal_failure(action)
             }
             Message::TerminalSave(action) => self.update_terminal_save(action),
+            Message::TerminalIdsReserved(ids) => {
+                self.terminal_id_refill_inflight = false;
+                self.reserved_terminal_ids.extend(ids);
+                projection = Projection::Unchanged;
+                Task::none()
+            }
             Message::SavedTerminal(action) => self.update_saved_terminal(action),
             Message::Device(action) => self.update_device(action),
             Message::DeviceUpdate(action) => self.update_device_update(action),
@@ -18788,6 +17965,12 @@ impl Cagents {
             }
             Message::HostedTerminalsObserved(terminals) => {
                 self.observe_hosted_descriptors(terminals)
+            }
+            Message::HostedTerminalSnapshot(terminals) => {
+                self.observe_hosted_snapshot(terminals)
+            }
+            Message::HostedTerminalLineageObserved { query, result } => {
+                self.observe_hosted_lineage_result(query, result)
             }
             Message::WorkspaceModelObserved(update) => {
                 let (task, model_projection) = self.apply_workspace_model_updates(vec![update]);
@@ -18880,7 +18063,8 @@ impl Cagents {
                 cosmic::task::message(Message::FocusCard(card))
             }
             #[cfg(feature = "integrated-browser")]
-            Message::BrowserError { .. } => {
+            Message::BrowserError { card, message } => {
+                tracing::warn!(?card, %message, "browser widget operation failed");
                 self.status = Some(TransientNotice::error("A browser operation failed".to_owned()));
                 Task::none()
             }
@@ -18963,6 +18147,10 @@ impl Cagents {
                 self.adopt_strip_cards();
                 handled!(task)
             }
+            Message::PassiveWorktreeOwners(owners) => self.apply_passive_owners(*owners),
+            Message::InitialWorktreeProtection { request, read } => {
+                self.finish_initial_protection(request, &read)
+            }
             Message::AttachedWorktreePrsResolved {
                 project_id,
                 generation,
@@ -18971,6 +18159,9 @@ impl Cagents {
                 archived,
                 expected,
             } => {
+                self.observe_pull_requests(|seen| {
+                    seen.take_listed(archived.iter().map(ArchivedWorktreePr::seen))
+                });
                 let current = self
                     .refresh_ui
                     .git
@@ -18996,10 +18187,17 @@ impl Cagents {
                         .projects
                         .iter_mut()
                         .find(|project| project.id == project_id)
+                    && let Some(initial) = self.refresh_ui.git.remember_initial_archived(
+                        project_id, generation, &archived,
+                    )
                 {
-                    let worktrees = worktrees
+                    let archived = initial.associations;
+                    let mut worktrees = worktrees
                         .into_iter()
                         .filter(|(record, _)| {
+                            if initial.unanswered_only && !archived.iter().any(|pr| pr.worktree == record.id) {
+                                return false;
+                            }
                             let Some(original) = expected.get(&record.id) else {
                                 return false;
                             };
@@ -19014,27 +18212,34 @@ impl Cagents {
                                                 branch.strip_prefix("refs/heads/")
                                             })
                                         && row.detached == record.detached
-                                        && row.pull_request() == original.as_ref()
+                                        && row.pull_request().map(|pr| &pr.url)
+                                            == original.as_ref().map(|pr| &pr.url)
                                 })
                         })
                         .collect::<Vec<_>>();
-                    apply_attached_worktree_prs(project, &worktrees, &recent, &archived);
-                    self.refresh_ui
-                        .git
-                        .remember_archived(project_id, generation, &archived);
-                    // Separate local HEADs can prove the same PR. Cleanup
-                    // continues to receive each historical PR only once.
-                    let mut archived_prs = archived
-                        .into_iter()
-                        .map(|association| association.pull_request)
-                        .collect::<Vec<_>>();
-                    archived_prs.dedup_by_key(|pr| pr.number);
-                    let merged = recent
-                        .into_iter()
-                        .chain(archived_prs)
-                        .collect::<Vec<_>>();
+                    apply_attached_worktree_prs(project, &worktrees, &archived);
+                    project.show_newest_pull_requests(&self.pull_request_observations);
+                    let recent = if initial.unanswered_only {
+                        // The current listing may already make the match
+                        // ambiguous. Only use a proof the row could display.
+                        worktrees.retain(|(record, _)| {
+                            project
+                                .worktrees
+                                .iter()
+                                .find(|row| row.id == record.id)
+                                .and_then(SidebarWorktree::pull_request)
+                                .is_some_and(|shown| archived.iter().any(|proof| {
+                                    proof.worktree == record.id && proof.pull_request.url == shown.url
+                                }))
+                        });
+                        &[]
+                    } else {
+                        recent.as_slice()
+                    };
                     return Task::batch([
-                        self.cleanup_merged_worktree_task(project_id, &worktrees, &merged),
+                        self.cleanup_merged_worktree_task(
+                            project_id, Some(&worktrees), recent, &archived,
+                        ),
                         self.start_git_reads(),
                     ]);
                 }
@@ -19424,8 +18629,8 @@ impl Cagents {
                 // nothing left to explain.
                 instance::dismiss_startup_wait_notice();
                 instance::mark_ui_window_opened();
-                // Chats the last window closed without hearing whether they
-                // stopped are asked about again, and its refusals reported.
+                // Read the daemon's receipts for closes left by the previous
+                // window and restore any notices it had already received.
                 let report = Task::batch([self.begin_startup_gate(), self.resume_stopping_chats()]);
                 // window::run silently drops callbacks for windows that have not
                 // opened yet. Initialize only after iced acknowledges this one.
@@ -19529,17 +18734,7 @@ impl Cagents {
                     drop(lane);
                     adopt(&mut self.settings);
                     adopt(&mut self.settings_base);
-                    self.settings_draft.sidebar_worktrees = settings.sidebar_worktrees;
-                    self.settings_draft.account_usage_display = settings.account_usage_display;
-                    self.settings_draft.context_usage_display = settings.context_usage_display;
-                    for kind in settings::Confirmation::ALL {
-                        self.settings_draft.confirmations.insert(kind, settings.asks(kind));
-                    }
-                    for provider in crate::agent::Provider::ALL {
-                        self.settings_draft
-                            .providers
-                            .insert(provider, settings.uses_provider(provider));
-                    }
+                    self.settings_draft.adopt_shared_preferences(&settings);
                     self.sidebar_state.set_sidebar_worktrees(settings.sidebar_worktrees);
                     self.sidebar_state.set_worktree_overrides(settings.sidebar_worktree_overrides);
                     if self.account_ui.set_turned_off(&self.settings) {
@@ -19567,7 +18762,14 @@ impl Cagents {
                 self.refresh_settings_feedback();
                 Task::none()
             }
+            #[cfg(target_os = "linux")]
+            Message::UiUpdateRechecked(request, settings, saved) => {
+                self.finish_startup_recheck(request, settings, saved);
+                Task::none()
+            }
             Message::UiUpdate(request) => match request.action {
+                #[cfg(target_os = "linux")]
+                instance::UiUpdateAction::Recheck(_) => self.recheck_startup(request),
                 instance::UiUpdateAction::Prepare => {
                     if self.update_prepared {
                         let _ = request
@@ -19713,6 +18915,12 @@ impl Cagents {
                 // libcosmic also reports auxiliary surface teardown here.
                 // Closing a popup must not begin main-window shutdown.
                 if self.core.main_window_id() != Some(window) {
+                    #[cfg(feature = "integrated-browser")]
+                    if !self.chrome_tip_surface_closed(window)
+                        && !self.browser_menu_surface_closed(window)
+                    {
+                        return self.chrome_popup_surface_closed(window);
+                    }
                     return Task::none();
                 }
                 // libcosmic reports the closed window through this same
@@ -19742,6 +18950,9 @@ impl Cagents {
                     .collect::<VecDeque<_>>();
                 self.begin_dirty_close(DirtyCloseIntent::Application(window), dirty)
             }
+            // A session manager can end the process regardless of any close
+            // question. Persist through the usual exit while it can finish.
+            Message::TerminationRequested => self.commit_application_exit(),
             Message::CancelTransientWorkClose => {
                 self.transient_work_close = None;
                 let target = if self.automation_ui.draft_dialog_open() {
@@ -19872,26 +19083,19 @@ impl Cagents {
             }
             Message::CancelRepositoryClose => self.cancel_dirty_close(),
             Message::CommitClose(id) => {
-                // A fenced pane's close already asked nothing of its session;
-                // routing it back through a close would request it again.
-                if self.shared_views.quarantined.contains(&id) {
+                // This Close asked for the placement only. A newly admitted
+                // source must not turn the focus callback into a stop request.
+                if self.shared_views.quarantined.contains(&id)
+                    || self.shared_views.detached_closes.contains_key(&id)
+                    || self.is_retained_chat_copy(id)
+                {
                     if !self
                         .card_state(id)
                         .is_some_and(|card| card.existence.is_open())
                     {
                         return Task::none();
                     }
-                    // Recorded first: committing the close publishes it.
-                    self.shared_views.fenced_closes.insert(id);
-                    let closed = self.commit_card_removal(id, None);
-                    if self
-                        .card_state(id)
-                        .is_none_or(|card| card.existence.is_open())
-                    {
-                        self.shared_views.fenced_closes.remove(&id);
-                    }
-                    // Projected after this update, as any closed pane is.
-                    closed.unwrap_or_else(Task::none)
+                    self.commit_card_removal(id, None).unwrap_or_else(Task::none)
                 } else {
                     if self
                         .workspace
@@ -19935,8 +19139,12 @@ impl Cagents {
                 if matches!(event, WorkspaceViewportEvent::PointerEntered(_))
                     && (!self.settings.focus_follows_mouse
                         || self.chat_menu_open()
-                        || self.device_ui.menu_open
-                        || self.phone_ui.open)
+                        // The pointer leaving the menu over the next pane
+                        // must not take the focus, and the menu, from it.
+                        || self.terminal_context.is_some()
+                        // A popup that opened by itself, which leaves the
+                        // panes their keys, all the same.
+                        || self.chrome_ui.popup_opened_itself())
                 {
                     return Task::none();
                 }
@@ -20009,7 +19217,20 @@ impl Cagents {
             }
             Message::WorkspaceSwitcherSelected { since, index } => {
                 if self.chrome_ui.workspace_preview_since == Some(since) {
-                    self.select_workspace_preview(index)
+                    self.workspace_switcher_row_entered(index)
+                } else {
+                    Task::none()
+                }
+            }
+            Message::WorkspaceSwitcherLeft { since, index } => {
+                if self.chrome_ui.workspace_preview_since == Some(since) {
+                    self.workspace_switcher_row_left(index);
+                }
+                Task::none()
+            }
+            Message::WorkspaceSwitcherPointed { since, at } => {
+                if self.chrome_ui.workspace_preview_since == Some(since) {
+                    self.workspace_switcher_pointed(at)
                 } else {
                     Task::none()
                 }
@@ -20086,13 +19307,18 @@ impl Cagents {
                 {
                     self.window_scale_factor = scale_factor;
                     #[cfg(feature = "integrated-browser")]
-                    for runtime in self.cards.values() {
-                        if let CardRuntime::Browser(browser) = runtime {
-                            let _ = browser.handle.set_scale_factor(effective_surface_scale(
-                                scale_factor,
-                                self.settings.ui_scale,
-                            ));
+                    {
+                        let surface = effective_surface_scale(scale_factor, self.settings.ui_scale);
+                        let mut renders = Vec::new();
+                        for (&card, runtime) in &mut self.cards {
+                            if let CardRuntime::Browser(browser) = runtime {
+                                let _ = browser.handle.set_scale_factor(surface);
+                                if let Some(document) = &mut browser.document {
+                                    renders.push(document.rescale(card, surface));
+                                }
+                            }
                         }
+                        return Task::batch(renders);
                     }
                 }
                 Task::none()
@@ -20122,6 +19348,11 @@ impl Cagents {
                 // would lay out everything sized from the window, such as
                 // the workspace switcher, in the popup's few hundred pixels.
                 if self.core.main_window_id() != Some(window) {
+                    #[cfg(feature = "integrated-browser")]
+                    return self
+                        .chrome_tip_surface_opened(window)
+                        .unwrap_or_else(|| self.chrome_popup_surface_opened(window));
+                    #[cfg(not(feature = "integrated-browser"))]
                     return Task::none();
                 }
                 if size.height.is_finite() && size.height > 0.0 {
@@ -20188,19 +19419,7 @@ impl Cagents {
             }
             Message::OpenDocumentLink(card, uri) => self.open_document_link(Some(card), &uri),
             Message::PreviewLocalFile(card) => self.preview_local_file(card),
-            Message::OpenTerminalOutput(card) => {
-                let url = self.ended_terminal(card)
-                    .and_then(|session| session.transcript_path.as_ref())
-                    .and_then(|path| Url::from_file_path(path).ok());
-                // The transcript opens in an editor beside its terminal.
-                let source = Some(card)
-                    .filter(|card| self.workspace.card(*card).is_some())
-                    .or_else(|| self.placement_anchor());
-                match url {
-                    Some(url) => self.open_document_link(source, url.as_str()),
-                    None => Task::none(),
-                }
-            }
+            Message::OpenTerminalOutput(intent) => intent.open(self),
             Message::ExternalLinkOpened(result) => {
                 if let Err(error) = result {
                     self.status = Some(TransientNotice::error(format!(
@@ -20214,28 +19433,38 @@ impl Cagents {
             ),
             #[cfg(feature = "integrated-browser")]
             Message::BrowserBack(card) => {
-                browser_command(&self.cards, card, |handle| handle.back(), &mut self.status)
+                let task =
+                    browser_command(&self.cards, card, |handle| handle.back(), &mut self.status);
+                self.browser_toolbar_action(card, task)
             }
             #[cfg(feature = "integrated-browser")]
-            Message::BrowserForward(card) => browser_command(
-                &self.cards,
-                card,
-                |handle| handle.forward(),
-                &mut self.status,
-            ),
+            Message::BrowserForward(card) => {
+                let task = browser_command(
+                    &self.cards,
+                    card,
+                    |handle| handle.forward(),
+                    &mut self.status,
+                );
+                self.browser_toolbar_action(card, task)
+            }
             #[cfg(feature = "integrated-browser")]
-            Message::BrowserReload(card) => browser_command(
-                &self.cards,
-                card,
-                |handle| handle.reload(),
-                &mut self.status,
-            ),
+            Message::BrowserReload(card) => {
+                let task = self.person_load(
+                    card,
+                    crate::browser::DocumentArrival::Reload,
+                    |handle| handle.reload(),
+                    |handle| handle.reload_fresh(),
+                );
+                self.browser_toolbar_action(card, task)
+            }
             #[cfg(feature = "integrated-browser")]
             Message::BrowserStop(card) => {
                 if let Some(CardRuntime::Browser(browser)) = self.cards.get_mut(&card) {
                     browser.load_state = None;
                 }
-                browser_command(&self.cards, card, |handle| handle.stop(), &mut self.status)
+                let task =
+                    browser_command(&self.cards, card, |handle| handle.stop(), &mut self.status);
+                self.browser_toolbar_action(card, task)
             }
             #[cfg(feature = "integrated-browser")]
             Message::FocusBrowserAddress(card) => {
@@ -20273,6 +19502,15 @@ impl Cagents {
                 Task::none()
             }
             #[cfg(feature = "integrated-browser")]
+            Message::BrowserDocument(card, action) => self.update_browser_document(card, action),
+            #[cfg(feature = "integrated-browser")]
+            Message::BrowserDocumentOpened(result) => {
+                if let Err(error) = result {
+                    self.status = Some(TransientNotice::error(error));
+                }
+                Task::none()
+            }
+            #[cfg(feature = "integrated-browser")]
             Message::BrowserNavigate(card) => {
                 let url = match self.cards.get_mut(&card) {
                     Some(CardRuntime::Browser(browser)) => {
@@ -20285,12 +19523,28 @@ impl Cagents {
                     _ => return Task::none(),
                 };
                 match url {
-                    Ok(url) => browser_command(
-                        &self.cards,
-                        card,
-                        |handle| handle.navigate(url),
-                        &mut self.status,
-                    ),
+                    Ok(url) => {
+                        let fresh = url.clone();
+                        let navigate = self.person_load(
+                            card,
+                            crate::browser::DocumentArrival::Typed,
+                            |handle| handle.navigate(url),
+                            |handle| handle.navigate_fresh(fresh),
+                        );
+                        let navigate = self.browser_toolbar_action(card, navigate);
+                        // The page takes the keyboard once its address is
+                        // opened, as in other browsers, so Space or Page
+                        // Down scrolls it rather than editing the address.
+                        if let Some(CardRuntime::Browser(browser)) = self.cards.get_mut(&card) {
+                            browser.address_focused = false;
+                        }
+                        Task::batch([
+                            navigate,
+                            iced::runtime::task::effect(iced::runtime::Action::widget(
+                                iced::advanced::widget::operation::focusable::unfocus(),
+                            )),
+                        ])
+                    }
                     Err(_) => {
                         self.status = Some(TransientNotice::error("invalid browser location"));
                         Task::none()
@@ -20298,9 +19552,32 @@ impl Cagents {
                 }
             }
             #[cfg(feature = "integrated-browser")]
-            Message::BrowserEvent { card, event } => self.handle_browser_event(card, event),
+            Message::BrowserEvent {
+                card,
+                profile,
+                event,
+            } => {
+                if self.browser_event_is_stale(card, profile.as_ref(), &event) {
+                    return Task::none();
+                }
+                self.handle_browser_event(card, event)
+            }
             #[cfg(feature = "integrated-browser")]
             Message::BrowserImport(action) => self.update_browser_import(action),
+            #[cfg(feature = "integrated-browser")]
+            Message::BrowserMenu(action) => self.update_browser_menu(action),
+            #[cfg(feature = "integrated-browser")]
+            Message::ChromePopup(action) => self.update_chrome_popup(action),
+            #[cfg(feature = "integrated-browser")]
+            Message::ChromeTip(action) => {
+                // Only the tip's surface and the chrome hosting it read it:
+                // resting on a control rebuilds no projection.
+                if !self.update_tail_may_close_or_commit() {
+                    projection = Projection::Unchanged;
+                }
+                self.update_chrome_tip(action)
+            }
+            Message::BrowserAgent(action) => self.update_browser_agent(action),
             #[cfg(feature = "integrated-browser")]
             Message::ClipboardRead {
                 card,
@@ -20394,7 +19671,9 @@ impl Cagents {
                         match &outcome {
                             WorktreeCreationOutcome::Created { worktree, .. } =>
                                 worktree.path.display().to_string(),
-                            _ => repository.display().to_string(),
+                            _ => crate::workspace_model::primary_checkout(&repository)
+                                .display()
+                                .to_string(),
                         }
                     )));
                     return Task::none();
@@ -20823,6 +20102,9 @@ impl Cagents {
                 self.update_resume(action)
             }
             Message::AutomationUi(action) => self.update_automation_ui(action),
+            Message::AutomationReceived { sequence, result, host } => {
+                self.apply_automation_ui(crate::automation_ui::Action::Received { sequence, result }, host)
+            }
             Message::WorkUi(action) => self.update_work_ui(action),
             Message::WorktreesUi(action) => self.update_worktrees_ui(action),
             Message::GitUi(git_ui::Action::Changed) => {
@@ -20882,26 +20164,7 @@ impl Cagents {
                 close.chain(self.reset_settings())
             }
             Message::Lsp(event) => {
-                let navigation = if let LspEvent::Locations {
-                    doc,
-                    kind: crate::lsp::LocationKind::Definition,
-                    items,
-                    request,
-                    ..
-                } = &event
-                {
-                    self.lsp_documents.get(doc).copied().and_then(|card| {
-                        let state = self.lsp_contexts.get_mut(&card)?;
-                        if !state.attachment.accept_navigation(*request) {
-                            return None;
-                        }
-                        Some((card, items.clone()))
-                    })
-                } else {
-                    None
-                };
-                self.apply_lsp_event(event);
-                if let Some((card, locations)) = navigation {
+                if let Some((card, locations)) = self.apply_lsp_event(event) {
                     if locations.len() == 1
                         && let crate::lsp::LspTarget::Workspace { path } = &locations[0].target
                     {
@@ -20928,7 +20191,7 @@ impl Cagents {
             Message::ExitChatClosesTimedOut => {
                 if self.exit.is_some_and(|exit| !exit.chats_closed) {
                     tracing::warn!(
-                        "exiting before the daemon confirmed every closed chat stopped; the next launch asks again"
+                        "exiting before the daemon acknowledged every chat close handoff"
                     );
                 }
                 self.advance_exit(|exit| exit.chats_closed = true)
@@ -20939,13 +20202,19 @@ impl Cagents {
                 }
             }),
             Message::SessionSaveHealthChanged(event) => {
+                let chat_close_acks_waiting_for_save = !self.chat_close_acknowledgement_save_ready();
                 if let Some(health) = &mut self.save_health {
                     health.apply(event);
                 }
+                let chat_close_acks = if chat_close_acks_waiting_for_save {
+                    self.acknowledge_saved_chat_closes()
+                } else {
+                    Task::none()
+                };
                 // A recovered writer can persist a terminal handoff right
                 // away.  Waiting for RefreshUi is only the fallback for
                 // state changes that do not publish a health event.
-                self.commit_terminal_handoffs()
+                Task::batch([self.commit_terminal_handoffs(), chat_close_acks])
             }
             Message::RetrySharedViewSeeds => {
                 self.retry_view_seeds();
@@ -20962,6 +20231,11 @@ impl Cagents {
             Message::DaemonHealthUi(action) => self.update_daemon_health_ui(action),
             Message::AutomationApproval(action) => self.update_automation_approval(action),
             Message::DeviceLoad(load) => {
+                // Only the status bar reads load. A new sample does not
+                // invalidate any derived workspace state.
+                if !self.update_tail_may_close_or_commit() {
+                    projection = Projection::Unchanged;
+                }
                 self.device_ui.load = load;
                 Task::none()
             }
@@ -20980,7 +20254,14 @@ impl Cagents {
                 } else {
                     self.update_update_ui(update_ui::Action::InspectInstallation)
                 };
+                let answered_again =
+                    self.daemon_health_ui.health.unavailable() && !health.unavailable();
                 self.daemon_health_ui.health = health;
+                // A device that answers again has its lost projects read now,
+                // rather than at the probe's next turn.
+                if answered_again {
+                    self.device_ui.probe.answered(Instant::now());
+                }
                 // A daemon that answers again is asked for the conversations
                 // that could not reach it while it was away.
                 let reattach = self.chat_daemon_health_changed(Instant::now());
@@ -21119,6 +20400,7 @@ impl Cagents {
     /// behind: notices, the close queue, attention and keyboard focus.
     fn finish_update(&mut self, task: Task<Message>, entry: UpdateEntry) -> Task<Message> {
         let UpdateEntry {
+            channel_cleanup_paused,
             notice_control,
             timed,
             settled_projection,
@@ -21127,16 +20409,9 @@ impl Cagents {
         } = entry;
         #[rustfmt::skip]
         let task = (|| {
-        let Some(OwedProjection { mut projection, camera_only, reconcile_row_selection, model_update, save_view }) = self.owed_projection.take() else {
+        let Some(OwedProjection { mut projection, mut camera_only, reconcile_row_selection, model_update, save_view }) = self.owed_projection.take() else {
             return task;
         };
-        // Scoped proof was established during dispatch. Settings commit and
-        // close processing can invalidate it before chrome is projected.
-        if matches!(projection, Projection::ScopedChrome(_))
-            && self.update_tail_may_close_or_commit()
-        {
-            projection = Projection::Full;
-        }
         let scoped_source = matches!(projection, Projection::ScopedChrome(_))
             .then(|| Arc::downgrade(&self.durable));
         // `status` is the shell's write channel: ninety-odd call sites raise a
@@ -21146,13 +20421,25 @@ impl Cagents {
         // Before the notices drain, so one raised by a committed draft is
         // recorded with this update rather than the next.
         self.reconcile_terminal_review_owner();
-        let task = Task::batch([
-            task,
-            self.flush_settings_on_blur(),
-            self.settle_close_queue(),
-        ]);
-        if scoped_source.is_some_and(|source| source.as_ptr() != Arc::as_ptr(&self.durable)) {
+        let settings_due = self.settings_blur_pending();
+        let settings = self.flush_settings_on_blur();
+        let (close, advanced) = self.settle_close_queue();
+        let channels = if channel_cleanup_paused {
+            self.resume_project_channel_deletions()
+        } else {
+            None
+        };
+        let resumed = channels.is_some();
+        let task = Task::batch([task, settings, close].into_iter().chain(channels));
+        // The shared tail can change the workspace of a repaint or camera
+        // update too. A close that is still waiting owes no extra work.
+        if settings_due
+            || advanced
+            || resumed
+            || scoped_source.is_some_and(|source| source.as_ptr() != Arc::as_ptr(&self.durable))
+        {
             projection = Projection::Full;
+            camera_only = false;
         }
         let _projection_trace = crate::performance::ui_trace::projection(
             if camera_only && projection == Projection::Full {
@@ -21165,11 +20452,7 @@ impl Cagents {
             projection_stage!("replica_snapshot", self.materialize_replica_snapshot());
         }
         self.sync_popup_keyboard_nav();
-        // The transport wording the health banner replaces may sit in either
-        // part of a notice: a reworded one keeps the raw reason as detail.
-        if let Some(notice) = self.status.take() {
-            self.report_notice(notice);
-        }
+        self.report_status_notice();
         self.resolve_card_notices();
         self.retire_pane_follow_notice();
         // A canonical save can arrive before the retry reply. Restore input
@@ -21220,8 +20503,7 @@ impl Cagents {
             // worktree or repository binding. A frame can end an animation
             // that releases a pane, so its worktree protection is kept.
             Projection::Full if camera_only => {
-                projection_stage!("worktree_protections", self.sync_worktree_protections());
-                Task::none()
+                projection_stage!("worktree_protections", self.sync_worktree_protections())
             }
             Projection::Full => {
                 #[cfg(test)]
@@ -21353,9 +20635,12 @@ fn pull_request_dialog_focus_id() -> widget::Id {
 #[cfg(feature = "integrated-browser")]
 fn spawn_browser(
     session: &BrowserSession,
+    profile: Option<crate::browser::Profile>,
+    driven: bool,
     visible: bool,
     scale_factor: f32,
     fallback: Option<Arc<dyn WaylandSubsurfaceFactory>>,
+    draft: Option<&Url>,
 ) -> Result<BrowserRuntime, String> {
     let restore = BrowserRestoreState {
         url: session.current_url.clone(),
@@ -21366,11 +20651,21 @@ fn spawn_browser(
         scale_factor: scale_factor.max(0.01),
         viewport: PhysicalViewport::new(1280, 800),
     };
-    BrowserHandle::spawn(restore, visible, fallback)
+    let driven = driven && profile.is_some();
+    let agent = profile.clone().map(|profile| crate::browser::AgentPane {
+        profile,
+        browser: session.id,
+        driven,
+    });
+    BrowserHandle::spawn(restore, agent, visible, fallback)
         .map(|handle| BrowserRuntime {
+            profile,
+            driven,
+            agent_connected: false,
             progress_phase: 0.0,
             address_focused: false,
             address_error: false,
+            cursor: None,
             handle,
             ime: None,
             lifecycle: if visible {
@@ -21378,8 +20673,12 @@ fn spawn_browser(
             } else {
                 BrowserLifecycle::Hibernated
             },
-            address: BrowserAddress::location(&session.current_url),
+            address: draft.map_or_else(
+                || BrowserAddress::location(&session.current_url),
+                |draft| BrowserAddress::user_input(draft.to_string()),
+            ),
             load_state: None,
+            document: None,
         })
         .map_err(|error| error.to_string())
 }
@@ -21392,8 +20691,9 @@ fn browser_command(
     status: &mut Option<TransientNotice>,
 ) -> Task<Message> {
     if let Some(CardRuntime::Browser(browser)) = cards.get(&card)
-        && command(&browser.handle).is_err()
+        && let Err(error) = command(&browser.handle)
     {
+        tracing::warn!(?card, %error, "browser command failed");
         *status = Some(TransientNotice::error(
             "A browser operation failed".to_owned(),
         ));
@@ -21405,7 +20705,7 @@ fn load_project(
     path: &Path,
     project_id: Option<ProjectId>,
     cancellation: CancellationToken,
-    kind: Option<ProjectKind>,
+    kind_at: impl FnOnce(&Path) -> Option<ProjectKind>,
 ) -> Result<LoadedRepository, String> {
     if crate::device::is_remote() {
         return Err("Use Device files for remote browsing and Git operations".into());
@@ -21413,7 +20713,7 @@ fn load_project(
     let directory = path
         .canonicalize()
         .map_err(|error| format!("could not resolve project {}: {error}", path.display()))?;
-    let folder = match kind {
+    let folder = match kind_at(&directory) {
         Some(ProjectKind::Folder) => true,
         Some(ProjectKind::Git) => false,
         None => {
@@ -21438,7 +20738,7 @@ fn load_project(
         repository: None,
         worktrees: Vec::new(),
         github: GitHubAvailability::NotAssociated,
-        review_repository: None,
+        review_binding: None,
         head_repositories: HashMap::new(),
     })
 }
@@ -21476,14 +20776,12 @@ fn load_repository(
             Some((record.id, key))
         })
         .collect();
-    let review_repository = service
-        .remotes(&repository.selected_path, &cancellation)
-        .ok()
-        .and_then(|remotes| {
-            pull_request_review::ReviewSource::from_remotes(&repository.selected_path, &remotes)
-        })
-        .map(|source| source.repository);
-    let github_availability = load_repository_github(&repository, false, &cancellation);
+    let (github_availability, review_binding) = load_repository_github(
+        &repository,
+        &GitHubService::system("gh"),
+        false,
+        &cancellation,
+    );
     // The shared model's own derivation, not a second copy of it: a project
     // this window opened and one the CLI opened are one row in the registry,
     // and two rules for its name would make the sidebar show whichever of them
@@ -21501,7 +20799,7 @@ fn load_repository(
         repository: Some(repository),
         worktrees,
         github: github_availability,
-        review_repository,
+        review_binding,
         head_repositories,
     })
 }
@@ -21512,17 +20810,25 @@ fn load_repository(
 /// reads both.
 fn load_repository_github(
     repository: &RepositoryInfo,
+    github: &GitHubService<impl crate::repository::ProcessExecutor>,
     revalidate: bool,
     cancellation: &CancellationToken,
-) -> GitHubAvailability {
+) -> (
+    GitHubAvailability,
+    Option<review_request_ui::RepositoryBinding>,
+) {
     let service = RepositoryService::system("git");
-    let github = GitHubService::system("gh");
-    (|| {
+    let mut binding = None;
+    let availability = (|| {
         let remotes = service
             .remotes(&repository.selected_path, cancellation)
             .map_err(|error| GitHubAvailability::Failed {
                 detail: error.to_string(),
             })?;
+        let binding = binding.insert(review_request_ui::RepositoryBinding::from_remotes(
+            &repository.selected_path,
+            &remotes,
+        ));
         if !github
             .has_associated_remote(&remotes, cancellation)
             .map_err(GitHubAvailability::from_error)?
@@ -21537,10 +20843,17 @@ fn load_repository_github(
                 cancellation,
             )
             .map_err(GitHubAvailability::from_error)?;
+        let resolved = binding
+            .resolved
+            .insert(review_request_ui::ResolvedRepository {
+                key: key.clone(),
+                authenticated: false,
+            });
         let validator = match github.sidebar_probe(&key, revalidate, cancellation) {
             // The probe was answered as this account, so it is signed in.
-            crate::github::SidebarProbe::Unchanged(pull_requests) => {
-                return Ok(github_ready(key, pull_requests));
+            crate::github::SidebarProbe::Unchanged(listed) => {
+                resolved.authenticated = true;
+                return Ok(github_ready(key, listed));
             }
             crate::github::SidebarProbe::Read(validator) => validator,
         };
@@ -21550,7 +20863,8 @@ fn load_repository_github(
         if auth.state != crate::github::GhAuthState::Authenticated {
             return Err(GitHubAvailability::Unauthenticated);
         }
-        let pull_requests = github
+        resolved.authenticated = true;
+        let listed = github
             .sidebar_listing(
                 &key,
                 validator,
@@ -21558,25 +20872,27 @@ fn load_repository_github(
                 cancellation,
             )
             .map_err(GitHubAvailability::from_error)?;
-        Ok(github_ready(key, pull_requests))
+        Ok(github_ready(key, listed))
     })()
-    .unwrap_or_else(|unavailable| unavailable)
+    .unwrap_or_else(|unavailable| unavailable);
+    (availability, binding)
 }
 
 fn github_ready(
     repository_key: GitHubRepoKey,
-    pull_requests: Vec<crate::github::PullRequest>,
+    listed: crate::github::SidebarListing,
 ) -> GitHubAvailability {
     GitHubAvailability::Ready {
         repository_key,
-        pull_requests: pull_requests
+        pull_requests: listed
+            .pull_requests
             .into_iter()
             .map(|pull_request| {
                 let checks = pull_request.check_summaries();
                 (pull_request, checks)
             })
             .collect(),
-        refreshed_at: unix_millis(),
+        read: listed.read,
     }
 }
 
@@ -21621,7 +20937,7 @@ fn initial_terminal_from_daemon(
         source,
         &proof,
         client,
-        daemon_recovery::list_terminals,
+        |client| daemon_recovery::list_terminals_for_source(client, source),
         daemon_recovery::ensure_admitted,
     )
 }
@@ -21766,6 +21082,7 @@ fn open_terminal(
     config: TerminalConfig,
     sender: async_channel::Sender<TerminalWakeup>,
     created: bool,
+    retry_source: Option<crate::workspace_model::views::CapturedTerminalSource>,
 ) -> Result<StartedTerminal, String> {
     let recovery_lease = recovered.recovery_lease;
     let session = recovered.session;
@@ -21790,6 +21107,7 @@ fn open_terminal(
         Some(socket) => socket,
         None => crate::terminal::ensure_daemon_ready().map_err(|error| error.to_string())?,
     };
+    tracing::debug!(target: "cagents::pane_open", stage = "daemon_ready", ?card, terminal = %session.id);
     let handle = match mode {
         TerminalStartMode::Attach(proof) => {
             HostedTerminalHandle::connect_at(socket, session.id, Some(proof), wake)
@@ -21797,13 +21115,24 @@ fn open_terminal(
         TerminalStartMode::Spawn(recipe) => {
             let mut session = session.clone();
             session.launch = recipe;
-            HostedTerminalHandle::attach_or_spawn_at(
-                socket,
-                session,
-                config,
-                recovered.expected_host,
-                wake,
-            )
+            if let Some(capture) = retry_source {
+                HostedTerminalHandle::retry_shared_at(
+                    socket,
+                    session,
+                    config,
+                    recovered.expected_host,
+                    capture,
+                    wake,
+                )
+            } else {
+                HostedTerminalHandle::attach_or_spawn_at(
+                    socket,
+                    session,
+                    config,
+                    recovered.expected_host,
+                    wake,
+                )
+            }
         }
     }
     .map_err(|error| error.to_string())?;
@@ -21864,6 +21193,11 @@ fn unix_millis() -> i64 {
         .as_millis()
         .try_into()
         .unwrap_or(i64::MAX)
+}
+
+/// [`unix_millis`] as the daemon and GitHub reads date themselves.
+fn unix_ms() -> u64 {
+    u64::try_from(unix_millis()).unwrap_or(0)
 }
 
 /// Whether two absolute paths name the same file. A repository descriptor

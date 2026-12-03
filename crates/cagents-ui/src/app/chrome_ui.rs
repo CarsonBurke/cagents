@@ -25,8 +25,11 @@ pub(super) fn measure_tab_title(title: &str) -> f32 {
 #[derive(Debug, Default)]
 pub(super) struct State {
     pub(super) hovered_tab: Option<CardId>,
+    /// Where `hovered_tab` sits in the strip, so the tab that takes its
+    /// place under the pointer when it closes can be hovered in its stead.
+    hovered_slot: Option<usize>,
     pub(super) closing_group: Vec<CardId>,
-    pub(super) user_titles: HashMap<CardId, String>,
+    pub(super) user_titles: crate::revision::Revisioned<HashMap<CardId, String>>,
     /// Accepted spawn labels, read without loading a provider conversation.
     pub(super) agent_labels: HashMap<crate::model::AgentId, String>,
     /// Only the exact managed process keeps its spawn label over provider titles.
@@ -52,11 +55,23 @@ pub(super) struct State {
     pub(super) workspace_switcher_rested: Option<WorkspaceDestination>,
     /// When the selection last moved, while a timer waits to see it rest.
     pub(super) workspace_switcher_moved: Option<Instant>,
+    /// Where the pointer was first found over the switcher, until it is
+    /// seen to move: see [`workspace_switcher::Pointer`].
+    pub(super) workspace_switcher_pointer: workspace_switcher::Pointer,
+    /// The switcher's row the pointer is over.
+    pub(super) workspace_switcher_hovered: Option<usize>,
     /// The pane brought up to be shown live in the switcher, whose
     /// visibility is put back once the switcher no longer shows it.
     pub(super) workspace_switcher_preview: Option<CardId>,
     pub(super) projects_collapsed: bool,
     popup: Option<Popup>,
+    /// The open popup opened by itself, such as the phone's for a pairing
+    /// that arrived, and so never took the keyboard from wherever the
+    /// reader is: their keys, Escape and Tab included, still go there.
+    popup_opened_itself: bool,
+    /// The pane the notices popup was opened for, rather than from its
+    /// control, where dismissing it returns the keyboard.
+    notices_for: Option<CardId>,
     attention_page: usize,
     focus_index: usize,
     /// The shell's own Tab traversal, set aside while a popup owns Tab: the
@@ -70,6 +85,13 @@ pub(super) struct State {
     /// the tab to the viewport edge - including a reveal triggered by merely
     /// hovering an already-visible tab under focus-follows-mouse.
     tabs_offset: f32,
+    /// The width the tabs shared when the pointer came over the strip, and
+    /// which tabs shared it. A close or a retitle under the pointer keeps it,
+    /// so the next tab's close control comes to rest where the pointer is,
+    /// until the pointer leaves the strip.
+    tabs_hold: crate::interaction::hover_hold::Hold<
+        crate::interaction::hover_hold::HeldWidth<crate::model::CardId>,
+    >,
     /// The notices control kept on screen, at this severity, for the frame
     /// after the last notice went: long enough to learn whether it held the
     /// keyboard, which would otherwise go nowhere with it.
@@ -245,6 +267,142 @@ mod tests {
         app.workspace.resize_viewport(width);
         drop(app.sync_chrome());
         app
+    }
+
+    /// Removes the last shown tab, as closing it does.
+    fn close_last_tab(app: &mut Cagents) {
+        let durable = Arc::make_mut(&mut app.durable);
+        durable.cards.remove(durable.cards.len() - 1);
+        let width = app.workspace.viewport_width();
+        app.workspace = Cagents::rebuild_workspace(&app.durable);
+        app.workspace.resize_viewport(width);
+        drop(app.sync_chrome());
+    }
+
+    #[test]
+    fn tabs_keep_their_width_under_the_pointer_until_it_leaves() {
+        // Long titles overflow five tabs at this width, so they are
+        // compact; one close later the row fits and they would widen.
+        let mut app = tab_fixture(5, 1100.0);
+        for card in app.durable.cards.iter() {
+            app.chrome_ui
+                .user_titles
+                .insert(card.id, "A long conversation title".into());
+        }
+        drop(app.sync_chrome());
+        let (_, compact) = app.tab_strip_geometry();
+        assert!(compact < design::TAB_MIN_WIDTH);
+        drop(app.update_chrome(Action::TabsHover(true)));
+        let mut live = compact;
+        while live == compact && app.workspace.shown().count() > 1 {
+            close_last_tab(&mut app);
+            live = app.live_tab_strip_geometry().1;
+            assert_eq!(
+                app.tab_strip_geometry().1,
+                compact,
+                "a close keeps the width"
+            );
+        }
+        assert!(live > compact, "the row would have widened");
+        // A retitle under the pointer is held too.
+        let first = app.durable.cards[0].id;
+        app.chrome_ui.user_titles.insert(first, "W".into());
+        drop(app.sync_chrome());
+        assert_eq!(app.tab_strip_geometry().1, compact);
+        drop(app.update_chrome(Action::TabsHover(false)));
+        assert_eq!(app.tab_strip_geometry(), app.live_tab_strip_geometry());
+    }
+
+    #[test]
+    fn a_new_tab_under_the_pointer_takes_a_fresh_hold() {
+        let mut app = tab_fixture(2, 1600.0);
+        drop(app.update_chrome(Action::TabsHover(true)));
+        Arc::make_mut(&mut app.durable)
+            .cards
+            .push(super::super::tests::terminal_card_state());
+        app.workspace = Cagents::rebuild_workspace(&app.durable);
+        app.workspace.resize_viewport(1600.0);
+        drop(app.sync_chrome());
+        // The strip makes room for the new tab, and the pointer, still on
+        // it, holds it afresh at that width.
+        assert_eq!(app.tab_strip_geometry(), app.live_tab_strip_geometry());
+        assert!(app.tabs_held());
+        let (available, width) = app.tab_strip_geometry();
+        assert_eq!(
+            app.chrome_ui.tabs_hold.get(),
+            Some(&crate::interaction::hover_hold::HeldWidth::new(
+                width,
+                available,
+                app.workspace.shown()
+            ))
+        );
+    }
+
+    #[test]
+    fn the_tab_that_slides_under_the_pointer_is_hovered_in_the_closed_ones_place() {
+        for held in [true, false] {
+            let mut app = tab_fixture(5, 1100.0);
+            let order: Vec<_> = app.workspace.shown().collect();
+            if held {
+                drop(app.update_chrome(Action::TabsHover(true)));
+            }
+            drop(app.update_chrome(Action::HoverTab(Some(order[1]))));
+            let durable = Arc::make_mut(&mut app.durable);
+            durable.cards.retain(|card| card.id != order[1]);
+            app.workspace = Cagents::rebuild_workspace(&app.durable);
+            app.workspace.resize_viewport(1100.0);
+            drop(app.sync_chrome());
+            // Held, the next tab's close button comes to rest under the
+            // pointer and shows; otherwise the tabs resized and nothing in
+            // particular is under it.
+            assert_eq!(app.chrome_ui.hovered_tab, held.then_some(order[2]));
+            // The pointer leaving the strip hovers nothing, whichever tab
+            // its last report named.
+            drop(app.update_chrome(Action::TabsHover(false)));
+            assert_eq!(app.chrome_ui.hovered_tab, None);
+        }
+    }
+
+    #[test]
+    fn a_narrowed_strip_renews_its_hold_at_the_narrower_width() {
+        let mut app = tab_fixture(5, 1600.0);
+        drop(app.update_chrome(Action::TabsHover(true)));
+        app.workspace.resize_viewport(900.0);
+        drop(app.sync_chrome());
+        let narrowed = app.live_tab_strip_geometry();
+        assert_eq!(app.tab_strip_geometry(), narrowed);
+        // The hold is renewed at the narrowed width: closing tabs keeps it,
+        // and never brings back the width the wider strip had.
+        while app.workspace.shown().count() > 1 {
+            close_last_tab(&mut app);
+            assert_eq!(app.tab_strip_geometry(), narrowed);
+        }
+        drop(app.update_chrome(Action::TabsHover(false)));
+        assert_eq!(app.tab_strip_geometry(), app.live_tab_strip_geometry());
+    }
+
+    #[test]
+    fn other_tabs_under_the_pointer_are_not_held_at_the_last_ones_width() {
+        // Five compact tabs give way, under a pointer that stays, to two
+        // others, as when another set of tabs is shown in their place.
+        let mut app = tab_fixture(5, 1100.0);
+        for card in app.durable.cards.iter() {
+            app.chrome_ui
+                .user_titles
+                .insert(card.id, "A long conversation title".into());
+        }
+        drop(app.sync_chrome());
+        drop(app.update_chrome(Action::TabsHover(true)));
+        let durable = Arc::make_mut(&mut app.durable);
+        let others: Vec<_> = (0..2)
+            .map(|_| super::super::tests::terminal_card_state())
+            .collect();
+        durable.focused = others.first().map(|card| card.id);
+        durable.cards = others.into();
+        app.workspace = Cagents::rebuild_workspace(&app.durable);
+        app.workspace.resize_viewport(1100.0);
+        drop(app.sync_chrome());
+        assert_eq!(app.tab_strip_geometry(), app.live_tab_strip_geometry());
     }
 
     #[test]
@@ -1228,7 +1386,7 @@ mod tests {
                     ),
                     "rename" => (
                         app.update_chrome(Action::Rename(app.workspace.focused().unwrap())),
-                        widget::Id::new("chrome.rename.input"),
+                        widget::Id::new(RENAME_INPUT),
                     ),
                     "dialog" => {
                         // Mount the real confirmation without requesting any
@@ -1299,6 +1457,45 @@ mod tests {
         let (_, focused) = apply_to_header(&app, &mut tree, &renderer, cleanup);
         assert_eq!(focused, [NOTICES_CONTROL_ID.to_owned()]);
         assert_eq!(app.notices.len(), 1);
+    }
+
+    /// The pointer still rests on the Switch control, whose tooltip is open,
+    /// when the notices popup opens from the header's other end.
+    #[test]
+    fn a_header_tooltip_does_not_hide_the_notices_popup() {
+        use cosmic::iced::runtime::{UserInterface, user_interface::Cache};
+        use iced::advanced::widget::{Id, Operation};
+        #[derive(Default)]
+        struct Shown(Vec<Id>);
+        impl Operation for Shown {
+            fn traverse(&mut self, visit: &mut dyn FnMut(&mut dyn Operation)) {
+                visit(self);
+            }
+            fn container(&mut self, id: Option<&Id>, _: iced::Rectangle) {
+                self.0.extend(id.cloned());
+            }
+        }
+        let section = |id: &'static str| -> Element<'static, Message> {
+            widget::popover(widget::text("anchor"))
+                .popup(widget::container(widget::text(id)).id(Id::new(id)))
+                .into()
+        };
+        let header: Element<'static, Message> = widget::header_bar()
+            .start(section("tooltip"))
+            .end(section("notices"))
+            .into();
+        let mut renderer = crate::app::tests::headless_renderer();
+        let mut ui = UserInterface::build(
+            header,
+            iced::Size::new(800.0, 600.0),
+            Cache::new(),
+            &mut renderer,
+        );
+        let mut shown = Shown::default();
+        ui.operate(&renderer, &mut shown);
+        for id in ["tooltip", "notices"] {
+            assert!(shown.0.contains(&Id::new(id)), "{id} is drawn");
+        }
     }
 
     #[test]
@@ -2027,23 +2224,103 @@ mod tests {
             );
         }
     }
+
+    /// Escape, a popup's Close control, or its own control again return
+    /// the keyboard to the control that opened it; a press outside leaves
+    /// the keyboard where the press put it.
+    #[test]
+    fn dismissing_a_header_popup_returns_to_its_control() {
+        use crate::app::tests::task_focuses;
+        let mut app = super::super::tests::context_inspector_test_app(false);
+        for (open, popup, control) in [
+            (Action::ToggleNewTab, Popup::NewTab, TOOLBAR_FOCUS_ID),
+            (Action::ToggleNotices, Popup::Notices, NOTICES_CONTROL_ID),
+            (
+                Action::ToggleAttention,
+                Popup::Attention,
+                ATTENTION_CONTROL_ID,
+            ),
+        ] {
+            let control = widget::Id::new(control);
+            drop(app.update_chrome(open.clone()));
+            assert_eq!(app.chrome_ui.popup, Some(popup));
+            let Message::ChromeUi(dismiss) = popup.close().dismiss() else {
+                unreachable!()
+            };
+            assert!(matches!(&dismiss, Action::Dismiss(to) if *to == control));
+            let task = app.update_chrome(dismiss);
+            assert_eq!(app.chrome_ui.popup, None);
+            assert_eq!(task_focuses(task, &control), (true, false), "{popup:?}");
+
+            drop(app.update_chrome(open.clone()));
+            let task = app.update_chrome(open.clone());
+            assert_eq!(app.chrome_ui.popup, None);
+            assert_eq!(
+                task_focuses(task, &control),
+                (true, false),
+                "{popup:?} toggled"
+            );
+
+            drop(app.update_chrome(open));
+            let task = app.update_chrome(Action::Close);
+            assert_eq!(app.chrome_ui.popup, None);
+            assert_eq!(
+                task_focuses(task, &control),
+                (false, true),
+                "{popup:?} outside"
+            );
+        }
+    }
 }
 
 impl State {
     pub(super) fn with_user_titles(mut self, titles: HashMap<CardId, String>) -> Self {
-        self.user_titles = titles;
+        self.user_titles = titles.into();
         self
     }
     pub(super) fn with_projects_collapsed(mut self, collapsed: bool) -> Self {
         self.projects_collapsed = collapsed;
         self
     }
+    /// Whether a popup or a rename holds the keyboard. A popup that opened
+    /// by itself doesn't.
     pub(super) fn is_open(&self) -> bool {
-        self.popup.is_some() || self.rename.is_some()
+        (self.popup.is_some() && !self.popup_opened_itself) || self.rename.is_some()
+    }
+
+    /// Whether the open popup opened by itself and never took the keyboard.
+    pub(super) fn popup_opened_itself(&self) -> bool {
+        self.popup.is_some() && self.popup_opened_itself
+    }
+
+    /// The rename open now and its draft, if one is.
+    #[cfg(feature = "integrated-browser")]
+    pub(super) fn rename_draft(&self) -> Option<&str> {
+        self.rename.as_ref().map(|(_, draft)| draft.as_str())
+    }
+
+    /// The chrome popup open now, if one is.
+    pub(super) fn open_popup(&self) -> Option<Popup> {
+        self.popup
+    }
+
+    /// Whether a pane or channel is being renamed.
+    #[cfg(feature = "integrated-browser")]
+    pub(super) fn is_renaming(&self) -> bool {
+        self.rename.is_some()
     }
 
     pub(super) fn close(&mut self) {
         self.popup = None;
+        self.popup_opened_itself = false;
+        self.notices_for = None;
+    }
+
+    /// Closes `popup` if it is the one open.
+    pub(super) fn close_popup(&mut self, popup: Popup) {
+        if self.popup == Some(popup) {
+            self.close();
+        }
     }
 
     /// Whether something other than pane `card` is being renamed: another
@@ -2061,12 +2338,71 @@ impl State {
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-enum Popup {
+pub enum Popup {
     NewTab,
     Notices,
     Attention,
     /// The waiting update's list of who it waits for.
     Update,
+    /// The status bar's device chooser.
+    Device,
+    /// The status bar's phone pairing and connections.
+    Phone,
+    /// The status bar's usage and accounts for a provider, from its chip.
+    Account(crate::agent::Provider),
+}
+
+impl Popup {
+    /// The control that opens the popup, where Escape returns.
+    pub(super) fn opener(self) -> widget::Id {
+        widget::Id::new(match self {
+            Self::NewTab => TOOLBAR_FOCUS_ID,
+            Self::Notices => NOTICES_CONTROL_ID,
+            Self::Attention => ATTENTION_CONTROL_ID,
+            Self::Update => super::update_ui::WAITING_CONTROL_ID,
+            Self::Device => super::device_ui::MENU_CONTROL_ID,
+            Self::Phone => super::phone_ui::CONTROL_ID,
+            Self::Account(provider) => return super::account_ui::chip_id(provider),
+        })
+    }
+
+    /// The container the popup's controls are in, for a popup whose Tab
+    /// walks whatever it draws rather than a ring of named controls.
+    pub(super) fn focus_scope(self) -> Option<widget::Id> {
+        match self {
+            Self::NewTab | Self::Notices | Self::Attention | Self::Update => None,
+            Self::Device => Some(widget::Id::new("device.menu.popover")),
+            Self::Phone => Some(widget::Id::new("phone.popover")),
+            Self::Account(provider) => Some(widget::Id::new(format!(
+                "account.popover.{}",
+                provider.executable()
+            ))),
+        }
+    }
+
+    /// Which side of its opener the popup opens on: above the status bar's
+    /// controls, below the title bar's.
+    pub(super) fn opens_above(self) -> bool {
+        matches!(self, Self::Device | Self::Phone | Self::Account(_))
+    }
+
+    /// Whether the popup's body scrolls as a whole, in a
+    /// [`crate::ui_controls::scrolling_popover`]'s frame.
+    pub(super) fn scrolls(self) -> bool {
+        matches!(self, Self::Phone | Self::Account(_))
+    }
+
+    /// How the popup closes: see [`crate::ui_controls::Close`]. An account
+    /// popover's Escape first withdraws a question it asks.
+    pub(super) fn close(self) -> crate::ui_controls::Close<Message> {
+        let dismiss: fn(widget::Id) -> Message = match self {
+            Self::Account(_) => {
+                |opener| Message::AccountUi(super::account_ui::Action::Escape(opener))
+            }
+            _ => |opener| Message::ChromeUi(Action::Dismiss(opener)),
+        };
+        crate::ui_controls::Close::new(Message::ChromeUi(Action::Close), self.opener(), dismiss)
+    }
 }
 
 #[derive(Debug, Clone, Copy)]
@@ -2140,8 +2476,15 @@ pub enum Action {
     ToggleUpdate,
     AttentionPage(usize),
     ShowNoticesFor(CardId),
+    /// Closes the open popup, leaving the keyboard where it is: a press
+    /// outside it, or something else taking its place.
     Close,
+    /// Escape or a Close control closed the open popup: focus goes back to
+    /// the control that opened it.
+    Dismiss(widget::Id),
     TabsScrolled(f32),
+    /// The pointer came over the tab strip, or left it.
+    TabsHover(bool),
     Launch(NewTab),
 }
 
@@ -2313,6 +2656,10 @@ mod tab_style_tests {
 }
 
 const NOTICES_CONTROL_ID: &str = "chrome.notices";
+/// The rename's field, and how wide the rename is drawn.
+pub(super) const RENAME_INPUT: &str = "chrome.rename.input";
+pub(super) const RENAME_WIDTH: f32 = 400.0;
+const ATTENTION_CONTROL_ID: &str = "attention.control";
 const RETIRING_NOTICES_ID: &str = "chrome.notices.retiring";
 const NOTICES_CLOSE_ID: &str = "chrome.notices.close";
 const NOTICES_DISMISS_ALL_ID: &str = "chrome.notices.dismiss";
@@ -2388,7 +2735,7 @@ fn notice_copy_id(id: u64) -> String {
 
 fn command<'a>(
     icon: impl Into<widget::icon::Handle>,
-    label: impl Into<Cow<'a, str>>,
+    label: impl Into<crate::interaction::TipBody<'a>>,
     id: widget::Id,
     action: Option<Message>,
 ) -> Element<'a, Message> {
@@ -2427,8 +2774,16 @@ impl Cagents {
             self.chrome_ui.close();
             return None;
         }
+        // Its keys are still the reader's, wherever they were.
+        if self.chrome_ui.popup_opened_itself {
+            return None;
+        }
         if is_escape_press(event) {
-            return Some((self.update_chrome(Action::Close), Projection::Full));
+            let task = match popup {
+                Popup::Account(_) => self.escape_account_popup(popup.opener()),
+                _ => self.update_chrome(Action::Dismiss(popup.opener())),
+            };
+            return Some((task, Projection::Full));
         }
         let backwards = is_tab_press(event).or_else(|| match event {
             keyboard::Event::KeyPressed {
@@ -2443,6 +2798,17 @@ impl Cagents {
             _ => None,
         });
         if let Some(backwards) = backwards {
+            if let Some(scope) = popup.focus_scope() {
+                let step = if backwards {
+                    crate::ui_controls::FocusStep::Previous
+                } else {
+                    crate::ui_controls::FocusStep::Next
+                };
+                return Some((
+                    crate::ui_controls::focus_within(scope, step),
+                    Projection::Unchanged,
+                ));
+            }
             let ring = self.popup_focus_ring(popup);
             let count = ring.len();
             self.chrome_ui.focus_index = if backwards {
@@ -2524,6 +2890,8 @@ impl Cagents {
                 ring
             }
             Popup::Update => self.waiting_focus_ring(),
+            // Their Tab walks what they draw: see `Popup::focus_scope`.
+            Popup::Device | Popup::Phone | Popup::Account(_) => Vec::new(),
         }
     }
 
@@ -2549,6 +2917,27 @@ impl Cagents {
         Task::none()
     }
 
+    /// Focuses the control popup `popup`'s keyboard is on again, as once
+    /// its surface has opened.
+    #[cfg(feature = "integrated-browser")]
+    pub(super) fn refocus_chrome_popup(&mut self, popup: Popup) -> Task<Message> {
+        self.focus_chrome_popup(popup)
+    }
+
+    /// Puts the keyboard on the control popup `popup` is on, or opens on:
+    /// the first one, for a popup whose Tab walks what it draws. A popup
+    /// that opened by itself leaves the keyboard where it is.
+    fn focus_chrome_popup(&mut self, popup: Popup) -> Task<Message> {
+        if self.chrome_ui.popup_opened_itself {
+            return Task::none();
+        }
+        if let Some(scope) = popup.focus_scope() {
+            return crate::ui_controls::focus_within(scope, crate::ui_controls::FocusStep::First);
+        }
+        let ring = self.popup_focus_ring(popup);
+        self.focus_popup_control(ring)
+    }
+
     /// Focuses the ring's control at `focus_index`, or its last one when the
     /// ring has shrunk under it.
     fn focus_popup_control(&mut self, ring: Vec<Cow<'static, str>>) -> Task<Message> {
@@ -2565,7 +2954,7 @@ impl Cagents {
     pub(super) fn sync_popup_keyboard_nav(&mut self) {
         // Recording a shortcut owns every key, Tab included: the recorder
         // moves focus itself, or the key is the chord being recorded.
-        let owned = (self.chrome_ui.popup.is_some()
+        let owned = (self.chrome_ui.is_open()
             || self.chat_picker_owns_keyboard()
             || self.palette_records_keys())
             && !self.modal_is_open();
@@ -2690,10 +3079,22 @@ impl Cagents {
         (self.update_chrome(action), projection)
     }
 
+    /// Gives the keyboard to the rename field, if a rename is open.
+    pub(super) fn focus_open_rename(&self) -> Option<Task<Message>> {
+        self.chrome_ui.rename.as_ref().map(|_| {
+            iced::widget::operation::focus(widget::Id::new(RENAME_INPUT)).map(cosmic::Action::App)
+        })
+    }
+
     pub(super) fn update_chrome(&mut self, action: Action) -> Task<Message> {
         // Ending a hover is never refused: a dialog that opens while a tab is
         // hovered would otherwise leave it drawn hovered once it closes.
-        if self.modal_is_open() && !matches!(action, Action::Close | Action::UnhoverTab(_)) {
+        if self.modal_is_open()
+            && !matches!(
+                action,
+                Action::Close | Action::Dismiss(_) | Action::UnhoverTab(_) | Action::TabsHover(_)
+            )
+        {
             return Task::none();
         }
         if let Action::ShowNoticesFor(card) = &action
@@ -2713,6 +3114,8 @@ impl Cagents {
         match action {
             Action::HoverTab(card) => {
                 self.chrome_ui.hovered_tab = card;
+                self.chrome_ui.hovered_slot =
+                    card.and_then(|card| self.workspace.shown().position(|id| id == card));
                 Task::none()
             }
             Action::UnhoverTab(card) => {
@@ -2731,9 +3134,9 @@ impl Cagents {
                     return Task::none();
                 };
                 self.chrome_ui.rename = Some((RenameTarget::Channel(id), channel.title.clone()));
-                iced::widget::operation::focus(widget::Id::new("chrome.rename.input"))
+                iced::widget::operation::focus(widget::Id::new(RENAME_INPUT))
                     .chain(iced::widget::operation::select_all(widget::Id::new(
-                        "chrome.rename.input",
+                        RENAME_INPUT,
                     )))
                     .map(cosmic::Action::App)
             }
@@ -2745,9 +3148,9 @@ impl Cagents {
                     RenameTarget::Pane(id),
                     self.card_display_title(card).to_owned(),
                 ));
-                iced::widget::operation::focus(widget::Id::new("chrome.rename.input"))
+                iced::widget::operation::focus(widget::Id::new(RENAME_INPUT))
                     .chain(iced::widget::operation::select_all(widget::Id::new(
-                        "chrome.rename.input",
+                        RENAME_INPUT,
                     )))
                     .map(cosmic::Action::App)
             }
@@ -2872,6 +3275,9 @@ impl Cagents {
             // view, saved with its settings, not to the workspace.
             Action::ToggleProjects => {
                 self.chrome_ui.projects_collapsed = !self.chrome_ui.projects_collapsed;
+                // The list is drawn afresh in its other form, which holds
+                // rows of its own once the pointer is over it.
+                self.sidebar_state.release_list_hold();
                 self.save_settings_task(false)
             }
             Action::AttentionPage(page) => {
@@ -2904,47 +3310,51 @@ impl Cagents {
                     if matches!(action, Action::ShowNoticesFor(_)) {
                         return Task::none();
                     }
-                    return self.update_chrome(Action::Close);
+                    // Its own control closes it, as Escape does.
+                    return self.update_chrome(Action::Dismiss(popup.opener()));
                 }
-                if popup == Popup::Attention {
-                    self.chrome_ui.attention_page = 0;
-                }
-                self.chrome_ui.popup = Some(popup);
-                // The notices popup opens on its close control, which is not
-                // the first stop when "Dismiss all" precedes it.
-                let ring = self.popup_focus_ring(popup);
-                self.chrome_ui.focus_index = match popup {
-                    Popup::NewTab | Popup::Attention => 0,
-                    Popup::Notices => ring
-                        .iter()
-                        .position(|id| id == NOTICES_CLOSE_ID)
-                        .unwrap_or_default(),
-                    // Opens on its way forward; Enter would only review it.
-                    Popup::Update => ring
-                        .iter()
-                        .position(|id| id == super::update_ui::WAITING_NOW_ID)
-                        .unwrap_or_default(),
+                // Notices shown for a pane return to the pane, where the
+                // keyboard was.
+                let notices_for = match action {
+                    Action::ShowNoticesFor(card) => Some(card),
+                    _ => None,
                 };
-                self.focus_popup_control(ring)
+                let task = self.open_chrome_popup(popup);
+                if self.chrome_ui.popup == Some(popup) {
+                    self.chrome_ui.notices_for = notices_for;
+                }
+                task
             }
             Action::Close => {
-                let popup = self.chrome_ui.popup.take();
-                if popup == Some(Popup::Attention)
-                    && (self.modal_is_open() || self.focused_repository_is_saving())
-                {
-                    // A queued outside-close cannot unfocus a dialog/editor
-                    // that acquired the keyboard after this overlay was drawn.
+                self.chrome_ui.close();
+                Task::none()
+            }
+            Action::Dismiss(opener) => {
+                let opened_itself = self.chrome_ui.popup_opened_itself();
+                let popup = self.chrome_ui.popup;
+                let notices_for = self.chrome_ui.notices_for;
+                self.chrome_ui.close();
+                // It never took the keyboard, so has none to give back.
+                if opened_itself {
                     return Task::none();
                 }
-                popup.map_or_else(Task::none, |popup| {
-                    iced::widget::operation::focus(widget::Id::new(match popup {
-                        Popup::NewTab => TOOLBAR_FOCUS_ID,
-                        Popup::Notices => NOTICES_CONTROL_ID,
-                        Popup::Attention => "attention.control",
-                        Popup::Update => super::update_ui::WAITING_CONTROL_ID,
-                    }))
-                    .map(cosmic::Action::App)
-                })
+                if popup.is_none()
+                    || (popup == Some(Popup::Attention)
+                        && (self.modal_is_open() || self.focused_repository_is_saving()))
+                {
+                    // A queued dismissal cannot unfocus a dialog/editor that
+                    // acquired the keyboard after this overlay was drawn.
+                    return Task::none();
+                }
+                match notices_for {
+                    Some(card)
+                        if popup == Some(Popup::Notices)
+                            && self.workspace.shown().any(|shown| shown == card) =>
+                    {
+                        self.focus_pane_keyboard(card)
+                    }
+                    _ => crate::ui_controls::return_focus(opener).map(cosmic::Action::App),
+                }
             }
             Action::Launch(kind) => {
                 self.chrome_ui.close();
@@ -2959,6 +3369,27 @@ impl Cagents {
                 self.chrome_ui.tabs_offset = offset;
                 Task::none()
             }
+            Action::TabsHover(over) => {
+                if !over {
+                    self.chrome_ui.tabs_hold.release();
+                    // Off the strip, no tab is under the pointer, whichever
+                    // tab its last report named.
+                    self.chrome_ui.hovered_tab = None;
+                    self.chrome_ui.hovered_slot = None;
+                } else if !self.tabs_held() {
+                    // Taken on arrival, and afresh once the strip shows a
+                    // tab the hold did not, at the width it made room at.
+                    let (available, width) = self.live_tab_strip_geometry();
+                    self.chrome_ui
+                        .tabs_hold
+                        .take(crate::interaction::hover_hold::HeldWidth::new(
+                            width,
+                            available,
+                            self.workspace.shown(),
+                        ));
+                }
+                Task::none()
+            }
         }
     }
 
@@ -2966,69 +3397,230 @@ impl Cagents {
         let enabled = !self.modal_is_open();
         let control = command(
             Icon::Plus,
-            format!(
-                "New tab · Thread {} · Terminal {}",
-                workspace_widget::shortcut_chords(
-                    workspace_widget::GlobalShortcut::NewThread,
-                    &self.settings.keyboard_shortcuts
-                ),
-                workspace_widget::shortcut_chords(
-                    workspace_widget::GlobalShortcut::NewTerminal,
-                    &self.settings.keyboard_shortcuts
-                )
+            crate::interaction::RichTip::new("New tab").rows(
+                [
+                    ("Thread", workspace_widget::GlobalShortcut::NewThread),
+                    ("Terminal", workspace_widget::GlobalShortcut::NewTerminal),
+                ]
+                .into_iter()
+                .filter_map(|(label, action)| {
+                    workspace_widget::primary_shortcut(action, &self.settings.keyboard_shortcuts)
+                        .map(|chord| crate::interaction::TipRow::shortcut(label, chord))
+                }),
             ),
             widget::Id::new(TOOLBAR_FOCUS_ID),
             enabled.then_some(Message::ChromeUi(Action::ToggleNewTab)),
         );
-        let content = (self.chrome_ui.popup == Some(Popup::NewTab) && enabled).then(|| {
-            let items = new_tab_choices().map(|(label, description, kind, id)| {
-                let icon = match kind {
-                    NewTab::Terminal => Icon::Terminal.handle(),
-                    NewTab::Thread | NewTab::Resume => Icon::Chat.handle(),
-                    NewTab::Browser => Icon::Browser.handle(),
-                };
-                let tooltip = match kind {
-                    NewTab::Thread => workspace_widget::shortcut_tooltip(
-                        workspace_widget::GlobalShortcut::NewThread,
-                        &self.settings.keyboard_shortcuts,
-                    ),
-                    NewTab::Terminal => workspace_widget::shortcut_tooltip(
-                        workspace_widget::GlobalShortcut::NewTerminal,
-                        &self.settings.keyboard_shortcuts,
-                    ),
-                    NewTab::Browser | NewTab::Resume => description.to_owned(),
-                };
-                crate::interaction::tooltip(
-                    crate::ui_controls::popover_item(
-                        icon,
-                        label,
-                        description,
-                        Message::ChromeUi(Action::Launch(kind)),
-                    )
-                    .id(widget::Id::new(id))
-                    .name(format!("New {label} tab")),
-                    tooltip,
-                )
-            });
-            widget::column::with_children(vec![
-                widget::container(design::heading("New tab"))
-                    .padding([6.0, space::S])
-                    .into(),
-                crate::design::horizontal_rule(),
-                widget::column::with_children(items)
-                    .spacing(space::XXS)
-                    .into(),
-            ])
-            .spacing(6)
-            .width(design::COMMAND_POPOVER_WIDTH)
-            .into()
-        });
-        crate::ui_controls::popover(
+        self.chrome_popover(
+            Popup::NewTab,
             control,
-            content,
-            widget::popover::Position::Bottom,
-            Message::ChromeUi(Action::Close),
+            self.chrome_ui.popup == Some(Popup::NewTab) && enabled,
         )
+    }
+
+    /// `anchor` with chrome popup `popup` beside it while `open`: drawn as
+    /// a surface of its own where the window system has them, so a browser
+    /// page beside it stays in view, and in the window otherwise.
+    pub(super) fn chrome_popover<'a>(
+        &'a self,
+        popup: Popup,
+        anchor: impl Into<Element<'a, Message>>,
+        open: bool,
+    ) -> Element<'a, Message> {
+        #[cfg(feature = "integrated-browser")]
+        if super::chrome_popup::surfaces() {
+            return crate::ui_controls::surface_popover(
+                anchor,
+                // A dialog's surface takes the popup's place while it is
+                // open; the popup is placed again once it closes.
+                (open && !self.window_layer_open()).then(|| {
+                    Box::new(move |at| {
+                        Message::ChromePopup(super::chrome_popup::Action::Placed(
+                            super::chrome_popup::Shows::Popup(popup),
+                            at,
+                        ))
+                    }) as Box<dyn Fn(iced::Rectangle) -> Message>
+                }),
+                popup.close(),
+            );
+        }
+        let position = if popup.opens_above() {
+            widget::popover::Position::Top
+        } else {
+            widget::popover::Position::Bottom
+        };
+        let content = open.then(|| self.chrome_popup_content(popup));
+        if popup.scrolls() {
+            crate::ui_controls::scrolling_popover(
+                anchor,
+                content,
+                position,
+                self.popup_close(popup),
+            )
+        } else {
+            crate::ui_controls::popover(anchor, content, position, self.popup_close(popup))
+        }
+    }
+
+    /// How popup `popup` closes: see [`Popup::close`]. One that opened by
+    /// itself answers Escape only from inside, as it never took the
+    /// keyboard: the key is still for wherever the reader is, such as a
+    /// terminal.
+    pub(super) fn popup_close(&self, popup: Popup) -> crate::ui_controls::Close<Message> {
+        let close = popup.close();
+        if self.chrome_ui.popup == Some(popup) && self.chrome_ui.popup_opened_itself {
+            close.only_from_inside()
+        } else {
+            close
+        }
+    }
+
+    /// Opens chrome popup `popup` in place of any other, with the keyboard
+    /// on the control it opens on.
+    pub(super) fn open_chrome_popup(&mut self, popup: Popup) -> Task<Message> {
+        // The palette or a rename in a surface of its own holds the one
+        // popup surface and the keyboard, which stays in it.
+        #[cfg(feature = "integrated-browser")]
+        if self.window_overlay_holds_surface() {
+            return self.refocus_window_overlay();
+        }
+        // One that opened by itself becomes the reader's, keyboard and all.
+        let adopted = self.chrome_ui.popup == Some(popup) && self.chrome_ui.popup_opened_itself;
+        self.chrome_ui.close();
+        if popup == Popup::Attention {
+            self.chrome_ui.attention_page = 0;
+        }
+        self.chrome_ui.popup = Some(popup);
+        #[cfg(feature = "integrated-browser")]
+        let adopted = if adopted {
+            self.adopt_chrome_popup_surface(popup)
+        } else {
+            Task::none()
+        };
+        #[cfg(not(feature = "integrated-browser"))]
+        let _ = adopted;
+        // The notices popup opens on its close control, which is not the
+        // first stop when "Dismiss all" precedes it.
+        let ring = self.popup_focus_ring(popup);
+        self.chrome_ui.focus_index = match popup {
+            Popup::NewTab | Popup::Attention | Popup::Device | Popup::Phone | Popup::Account(_) => {
+                0
+            }
+            Popup::Notices => ring
+                .iter()
+                .position(|id| id == NOTICES_CLOSE_ID)
+                .unwrap_or_default(),
+            // Opens on its way forward; Enter would only review it.
+            Popup::Update => ring
+                .iter()
+                .position(|id| id == super::update_ui::WAITING_NOW_ID)
+                .unwrap_or_default(),
+        };
+        let focus = self.focus_chrome_popup(popup);
+        #[cfg(feature = "integrated-browser")]
+        let focus = adopted.chain(focus);
+        focus
+    }
+
+    /// Opens chrome popup `popup` by itself, for something that arrived
+    /// rather than for the reader's asking, leaving the keyboard where it
+    /// is: only while no other popup, overlay or dialog is open, which the
+    /// reader is in.
+    pub(super) fn open_chrome_popup_by_itself(&mut self, popup: Popup) -> bool {
+        if self.chrome_ui.popup.is_some()
+            || self.chrome_ui.is_open()
+            || self.modal_is_open()
+            || self.chat_picker_is_open()
+        {
+            return false;
+        }
+        #[cfg(feature = "integrated-browser")]
+        if self.window_overlay_holds_surface() {
+            return false;
+        }
+        if self.palette.is_open() {
+            return false;
+        }
+        self.chrome_ui.popup = Some(popup);
+        self.chrome_ui.popup_opened_itself = true;
+        self.chrome_ui.focus_index = 0;
+        true
+    }
+
+    /// What chrome popup `popup` shows.
+    pub(super) fn chrome_popup_content(&self, popup: Popup) -> Element<'_, Message> {
+        match popup {
+            Popup::NewTab => self.new_tab_menu(),
+            Popup::Attention => self.attention_journal(),
+            Popup::Notices => self.notices_list(),
+            Popup::Update => self.idle_wait().map_or_else(
+                || iced::widget::Space::new().into(),
+                |wait| self.waiting_popover(&wait),
+            ),
+            Popup::Device => widget::container(self.device_popover())
+                .id(Popup::Device
+                    .focus_scope()
+                    .expect("the device chooser has a scope"))
+                .into(),
+            Popup::Phone => widget::container(self.phone_popover_body())
+                .id(Popup::Phone
+                    .focus_scope()
+                    .expect("the phone popover has a scope"))
+                .into(),
+            Popup::Account(provider) => widget::container(
+                self.account_popover_content(provider)
+                    .unwrap_or_else(|| iced::widget::Space::new().into()),
+            )
+            .id(popup.focus_scope().expect("an account popover has a scope"))
+            .into(),
+        }
+    }
+
+    /// The new-tab menu's content: a heading and a row for each kind of tab.
+    pub(super) fn new_tab_menu(&self) -> Element<'_, Message> {
+        let items = new_tab_choices().map(|(label, description, kind, id)| {
+            let icon = match kind {
+                NewTab::Terminal => Icon::Terminal.handle(),
+                NewTab::Thread | NewTab::Resume => Icon::Chat.handle(),
+                NewTab::Browser => Icon::Browser.handle(),
+            };
+            let tooltip: crate::interaction::TipBody<'_> = match kind {
+                NewTab::Thread => workspace_widget::shortcut_tooltip(
+                    workspace_widget::GlobalShortcut::NewThread,
+                    &self.settings.keyboard_shortcuts,
+                )
+                .into(),
+                NewTab::Terminal => workspace_widget::shortcut_tooltip(
+                    workspace_widget::GlobalShortcut::NewTerminal,
+                    &self.settings.keyboard_shortcuts,
+                )
+                .into(),
+                NewTab::Browser | NewTab::Resume => description.into(),
+            };
+            crate::interaction::tooltip(
+                crate::ui_controls::popover_item(
+                    icon,
+                    label,
+                    description,
+                    Message::ChromeUi(Action::Launch(kind)),
+                )
+                .id(widget::Id::new(id))
+                .name(format!("New {label} tab")),
+                tooltip,
+            )
+        });
+        widget::column::with_children(vec![
+            widget::container(design::heading("New tab"))
+                .padding([6.0, space::S])
+                .into(),
+            crate::design::horizontal_rule(),
+            widget::column::with_children(items)
+                .spacing(space::XXS)
+                .into(),
+        ])
+        .spacing(6)
+        .width(design::COMMAND_POPOVER_WIDTH)
+        .into()
     }
 
     fn has_chrome_notices(&self) -> bool {
@@ -3222,15 +3814,11 @@ impl Cagents {
                 .focused()
                 .and_then(|id| self.card_state(id))
                 .is_some_and(|card| card.kind == CardKind::Work);
-        let shortcut = workspace_widget::shortcut_chords(
+        let label = workspace_widget::shortcut_tooltip_named(
             workspace_widget::GlobalShortcut::OpenWorktrees,
             &self.settings.keyboard_shortcuts,
+            "Worktrees",
         );
-        let label = if shortcut.is_empty() {
-            Cow::Borrowed("Worktrees")
-        } else {
-            Cow::Owned(format!("Worktrees ({shortcut})"))
-        };
         crate::ui_controls::icon_button(Icon::Worktree, label)
             .id(widget::Id::new("worktrees.control"))
             .selected(shown)
@@ -3242,18 +3830,15 @@ impl Cagents {
 
     fn attention_control(&self) -> Element<'_, Message> {
         let control = crate::ui_controls::icon_button(Icon::Inbox, "Attention")
-            .id(widget::Id::new("attention.control"))
+            .id(widget::Id::new(ATTENTION_CONTROL_ID))
             .selected(self.attention_is_open())
             .on_press_maybe(
                 (!self.modal_is_open()).then_some(Message::ChromeUi(Action::ToggleAttention)),
             );
-        let content =
-            (self.attention_is_open() && !self.modal_is_open()).then(|| self.attention_journal());
-        crate::ui_controls::popover(
+        self.chrome_popover(
+            Popup::Attention,
             control,
-            content,
-            widget::popover::Position::Bottom,
-            Message::ChromeUi(Action::Close),
+            self.attention_is_open() && !self.modal_is_open(),
         )
     }
 
@@ -3343,7 +3928,7 @@ impl Cagents {
                 Icon::Close,
                 "Close Attention",
                 widget::Id::new("attention.close"),
-                Some(Message::ChromeUi(Action::Close)),
+                Some(Popup::Attention.close().dismiss()),
             ),
         ])
         .align_y(Alignment::Center)
@@ -3397,147 +3982,9 @@ impl Cagents {
             NoticeSeverity::Warning => design::warning_color,
             NoticeSeverity::Error => design::destructive_color,
         }));
-        let content =
-            (self.chrome_ui.popup == Some(Popup::Notices) && !self.modal_is_open()).then(|| {
-                let mut notices = Vec::with_capacity(self.notices.len() + 1);
-                notices.extend(self.terminal_save_notice_views());
-                notices.extend(self.close_failure_notice_views());
-                for entry in self.notices.recent() {
-                    if matches!(entry.notice.key, Some(NoticeKey::TerminalSave(_, _))) {
-                        continue;
-                    }
-                    let severity = entry.notice.severity;
-                    let trailing = super::command_text::trailing_command(&entry.notice.message);
-                    let mut lines = Vec::new();
-                    // A closing command takes the notice's whole width, under
-                    // its Dismiss, with the details after it.
-                    match &trailing {
-                        Some(trailing) => {
-                            if let Some(prose) = &trailing.prose {
-                                lines.push(super::notice_body(prose.clone()));
-                            }
-                        }
-                        None => lines.push(super::notice_body(&entry.notice.message)),
-                    }
-                    let mut extra = Vec::new();
-                    if let Some(trailing) = &trailing {
-                        extra.push(super::notice_command(
-                            severity,
-                            trailing.command,
-                            widget::Id::new(notice_copy_id(entry.id)),
-                        ));
-                    }
-                    if let Some(details) = &entry.notice.details {
-                        extra.push(super::notice_surface_details(severity, details));
-                    }
-                    if entry.repeats > 1 {
-                        extra.push(super::notice_surface_detail(
-                            severity,
-                            format!("Repeated {} times", entry.repeats),
-                        ));
-                    }
-                    let footer = if trailing.is_some() {
-                        Some(
-                            widget::column::with_children(std::mem::take(&mut extra))
-                                .spacing(space::XS)
-                                .into(),
-                        )
-                    } else {
-                        lines.append(&mut extra);
-                        None
-                    };
-                    let body: Element<'_, Message> = if lines.len() == 1 {
-                        lines.pop().expect("one line")
-                    } else {
-                        widget::column::with_children(lines)
-                            .spacing(space::XS)
-                            .width(Length::Fill)
-                            .into()
-                    };
-                    notices.push(super::notice_surface_with_footer(
-                        entry.notice.severity,
-                        body,
-                        Some(super::notice_surface_action(
-                            entry.notice.severity,
-                            "Dismiss",
-                            "Dismiss application notice",
-                            widget::Id::new(notice_dismiss_id(entry.id)),
-                            Message::DismissNotice(entry.id),
-                        )),
-                        footer,
-                        false,
-                    ));
-                }
-                if let Some(health) = &self.save_health {
-                    notices.extend(save_health_views(
-                        health,
-                        |card| {
-                            self.card_state(card)
-                                .map(|card| self.card_display_title(card))
-                        },
-                        self.session_recovery_action(),
-                    ));
-                }
-                notices.extend(self.refused_view_seeds_notice());
-                let mut heading_children = vec![
-                    design::heading("Application notices")
-                        .width(Length::Fill)
-                        .into(),
-                ];
-                // Persistent save health resolves through saving, like the
-                // session writer's notice; Dismiss all applies to the log.
-                if self
-                    .notices
-                    .recent()
-                    .any(|entry| !matches!(entry.notice.key, Some(NoticeKey::TerminalSave(_, _))))
-                {
-                    heading_children.push(
-                        crate::ui_controls::button::quiet("Dismiss all")
-                            .id(widget::Id::new(NOTICES_DISMISS_ALL_ID))
-                            .name("Dismiss every application notice")
-                            .on_press(Message::DismissAllNotices)
-                            .into(),
-                    );
-                }
-                heading_children.push(command(
-                    Icon::Close,
-                    "Close application notices",
-                    widget::Id::new(NOTICES_CLOSE_ID),
-                    Some(Message::ChromeUi(Action::Close)),
-                ));
-                let heading = widget::row::with_children(heading_children)
-                    .align_y(Alignment::Center)
-                    .spacing(space::S);
-                widget::container(
-                    widget::column::with_children(vec![
-                        widget::container(heading)
-                            .padding(iced::Padding::new(6.0).bottom(0.0))
-                            .into(),
-                        crate::interaction::overflow_fade_y(
-                            widget::scrollable(
-                                widget::column::with_children(notices)
-                                    .spacing(space::M)
-                                    // Each notice ends in a Dismiss control on
-                                    // its right edge, which the floating thumb
-                                    // would otherwise cover.
-                                    .padding(design::with_vertical_rail(
-                                        iced::Padding::new(6.0).top(0.0),
-                                    )),
-                            )
-                            .direction(iced::widget::scrollable::Direction::Vertical(
-                                design::scrollbar(),
-                            ))
-                            .height(Length::Shrink),
-                            design::component_base,
-                        ),
-                    ])
-                    .spacing(space::S),
-                )
-                .width(design::NOTICE_POPOVER_WIDTH)
-                .max_height(408)
-                .into()
-            });
-        Some(crate::ui_controls::popover(
+        let open = self.chrome_ui.popup == Some(Popup::Notices) && !self.modal_is_open();
+        Some(self.chrome_popover(
+            Popup::Notices,
             // Keep the wrapper and button shape stable through retirement so
             // their focus state survives. Only a still-retiring control with
             // no newer keyboard layer advertises the handoff marker.
@@ -3554,10 +4001,148 @@ impl Cagents {
                     "chrome.notices.anchor"
                 },
             )),
-            content,
-            widget::popover::Position::Bottom,
-            Message::ChromeUi(Action::Close),
+            open,
         ))
+    }
+
+    /// The application notices popup's content: the heading with its
+    /// controls, over the notices, newest first.
+    pub(super) fn notices_list(&self) -> Element<'_, Message> {
+        let mut notices = Vec::with_capacity(self.notices.len() + 1);
+        notices.extend(self.terminal_save_notice_views());
+        notices.extend(self.close_failure_notice_views());
+        for entry in self.notices.recent() {
+            if matches!(entry.notice.key, Some(NoticeKey::TerminalSave(_, _))) {
+                continue;
+            }
+            let severity = entry.notice.severity;
+            let trailing = super::command_text::trailing_command(&entry.notice.message);
+            let mut lines = Vec::new();
+            // A closing command takes the notice's whole width, under
+            // its Dismiss, with the details after it.
+            match &trailing {
+                Some(trailing) => {
+                    if let Some(prose) = &trailing.prose {
+                        lines.push(super::notice_body(prose.clone()));
+                    }
+                }
+                None => lines.push(super::notice_body(&entry.notice.message)),
+            }
+            let mut extra = Vec::new();
+            if let Some(trailing) = &trailing {
+                extra.push(super::notice_command(
+                    severity,
+                    trailing.command,
+                    widget::Id::new(notice_copy_id(entry.id)),
+                ));
+            }
+            if let Some(details) = &entry.notice.details {
+                extra.push(super::notice_surface_details(severity, details));
+            }
+            if entry.repeats > 1 {
+                extra.push(super::notice_surface_detail(
+                    severity,
+                    format!("Repeated {} times", entry.repeats),
+                ));
+            }
+            let footer = if trailing.is_some() {
+                Some(
+                    widget::column::with_children(std::mem::take(&mut extra))
+                        .spacing(space::XS)
+                        .into(),
+                )
+            } else {
+                lines.append(&mut extra);
+                None
+            };
+            let body: Element<'_, Message> = if lines.len() == 1 {
+                lines.pop().expect("one line")
+            } else {
+                widget::column::with_children(lines)
+                    .spacing(space::XS)
+                    .width(Length::Fill)
+                    .into()
+            };
+            notices.push(super::notice_surface_with_footer(
+                entry.notice.severity,
+                body,
+                Some(super::notice_surface_action(
+                    entry.notice.severity,
+                    "Dismiss",
+                    "Dismiss application notice",
+                    widget::Id::new(notice_dismiss_id(entry.id)),
+                    Message::DismissNotice(entry.id),
+                )),
+                footer,
+                false,
+            ));
+        }
+        if let Some(health) = &self.save_health {
+            notices.extend(save_health_views(
+                health,
+                |card| {
+                    self.card_state(card)
+                        .map(|card| self.card_display_title(card))
+                },
+                self.session_recovery_action(),
+            ));
+        }
+        notices.extend(self.refused_view_seeds_notice());
+        let mut heading_children = vec![
+            design::heading("Application notices")
+                .width(Length::Fill)
+                .into(),
+        ];
+        // Persistent save health resolves through saving, like the
+        // session writer's notice; Dismiss all applies to the log.
+        if self
+            .notices
+            .recent()
+            .any(|entry| !matches!(entry.notice.key, Some(NoticeKey::TerminalSave(_, _))))
+        {
+            heading_children.push(
+                crate::ui_controls::button::quiet("Dismiss all")
+                    .id(widget::Id::new(NOTICES_DISMISS_ALL_ID))
+                    .name("Dismiss every application notice")
+                    .on_press(Message::DismissAllNotices)
+                    .into(),
+            );
+        }
+        heading_children.push(command(
+            Icon::Close,
+            "Close application notices",
+            widget::Id::new(NOTICES_CLOSE_ID),
+            Some(Popup::Notices.close().dismiss()),
+        ));
+        let heading = widget::row::with_children(heading_children)
+            .align_y(Alignment::Center)
+            .spacing(space::S);
+        widget::container(
+            widget::column::with_children(vec![
+                widget::container(heading)
+                    .padding(iced::Padding::new(6.0).bottom(0.0))
+                    .into(),
+                crate::interaction::overflow_fade_y(
+                    widget::scrollable(
+                        widget::column::with_children(notices)
+                            .spacing(space::M)
+                            // Each notice ends in a Dismiss control on
+                            // its right edge, which the floating thumb
+                            // would otherwise cover.
+                            .padding(design::with_vertical_rail(iced::Padding::new(6.0).top(0.0))),
+                    )
+                    .direction(iced::widget::scrollable::Direction::Vertical(
+                        design::scrollbar(),
+                    ))
+                    .height(Length::Shrink),
+                    design::component_base,
+                ),
+            ])
+            .spacing(space::S),
+        )
+        .width(design::NOTICE_POPOVER_WIDTH)
+        .max_height(408)
+        .into()
     }
 
     fn native_header<'a>(
@@ -3649,7 +4234,75 @@ impl Cagents {
         }
     }
 
+    /// Keeps the hovered tab the one under the pointer as tabs close.
+    ///
+    /// A tab hears the pointer come over it only when the pointer moves, so
+    /// the tab that slides into a closed one's place, where the held width
+    /// puts it under the resting pointer, would otherwise show no close
+    /// button until the pointer moved: closing tabs one after another
+    /// stalled after the first.
+    pub(super) fn follow_hovered_tab(&mut self) {
+        let Some(hovered) = self.chrome_ui.hovered_tab else {
+            self.chrome_ui.hovered_slot = None;
+            return;
+        };
+        let shown: Vec<_> = self.workspace.shown().collect();
+        if let Some(slot) = shown.iter().position(|id| *id == hovered) {
+            self.chrome_ui.hovered_slot = Some(slot);
+            return;
+        }
+        // Without a hold the tabs have resized, so nothing in particular
+        // came to rest under the pointer.
+        self.chrome_ui.hovered_tab = self
+            .tabs_held()
+            .then(|| self.chrome_ui.hovered_slot.and_then(|slot| shown.get(slot)))
+            .flatten()
+            .copied();
+        if self.chrome_ui.hovered_tab.is_none() {
+            self.chrome_ui.hovered_slot = None;
+        }
+    }
+
+    /// Renews a hold the strip has outgrown while the pointer stays on it,
+    /// as after a tab was added, another set of tabs shown or the window
+    /// narrowed, at the width the strip makes room at now. A hold that
+    /// gave way is never revived.
+    pub(super) fn refresh_tabs_hold(&mut self) {
+        if self.chrome_ui.tabs_hold.is_held() && !self.tabs_held() {
+            let (available, width) = self.live_tab_strip_geometry();
+            self.chrome_ui
+                .tabs_hold
+                .take(crate::interaction::hover_hold::HeldWidth::new(
+                    width,
+                    available,
+                    self.workspace.shown(),
+                ));
+        }
+    }
+
+    /// Whether the pointer holds the tab strip as it is now: every tab it
+    /// shows was there when the hold was taken.
+    fn tabs_held(&self) -> bool {
+        let Some(hold) = self.chrome_ui.tabs_hold.get() else {
+            return false;
+        };
+        let (available, _) = self.live_tab_strip_geometry();
+        let shown: Vec<_> = self.workspace.shown().collect();
+        hold.holds(available, &shown)
+    }
+
+    /// The strip's room and the width its tabs share: what they would take
+    /// now, unless the pointer holds the width they had (see `tabs_hold`).
     fn tab_strip_geometry(&self) -> (f32, f32) {
+        let (available, live) = self.live_tab_strip_geometry();
+        let shown: Vec<_> = self.workspace.shown().collect();
+        let width =
+            crate::tab_strip::tab_width(self.chrome_ui.tabs_hold.get(), live, &shown, available);
+        (available, width)
+    }
+
+    /// The strip's room and the width its tabs would share now.
+    fn live_tab_strip_geometry(&self) -> (f32, f32) {
         let available = (self.workspace.viewport_width()
             - self.workspace_header_width()
             - self.window_controls_reach(crate::sidebar::WindowControlsEdge::Leading)
@@ -3710,8 +4363,10 @@ impl Cagents {
             + 2.0 * crate::tab_strip::EDGE_INSET;
         let max_offset = (content - available).max(0.0);
         if max_offset <= 0.0 {
-            // Everything fits; any offset at all would be wrong.
-            return if self.chrome_ui.tabs_offset > 0.0 {
+            // Everything fits; any offset at all would be wrong, except that
+            // a strip under the pointer keeps its room until the pointer
+            // leaves, and then settles by itself.
+            return if self.chrome_ui.tabs_offset > 0.0 && !self.tabs_held() {
                 workspace_widget::scroll_to(widget::Id::new("workspace.tabs"), 0.0)
                     .map(cosmic::Action::App)
             } else {
@@ -3766,11 +4421,21 @@ impl Cagents {
                     event: WorkspaceViewportEvent::Reordered { card, before },
                 }),
             },
+            Some(crate::tab_strip::Hover {
+                // Answered while the pointer stays, whether or not the hold
+                // still fits the strip: `refresh_tabs_hold` renews it.
+                held: self.chrome_ui.tabs_hold.is_held(),
+                on_hover: Box::new(|over| Message::ChromeUi(Action::TabsHover(over))),
+            }),
         );
         let actions = widget::row::with_children(self.workflow_header())
             .spacing(space::XXS)
             .align_y(Alignment::Center);
         let header = self.native_header(tabs, Some(actions.into()), true);
+        // Its tips open over the panes, and a browser page draws over what
+        // the window draws.
+        #[cfg(feature = "integrated-browser")]
+        let header = self.chrome_tips(super::chrome_tip::TipSource::TitleBar, header);
         widget::column::with_children(vec![header, crate::design::horizontal_rule(), content])
             .width(Length::Fill)
             .height(Length::Fill)
@@ -3877,7 +4542,7 @@ impl Cagents {
                     })
                     .into(),
                     crate::ui_controls::field::text(placeholder, draft)
-                        .id(widget::Id::new("chrome.rename.input"))
+                        .id(widget::Id::new(RENAME_INPUT))
                         .on_input(|value| Message::ChromeUi(Action::RenameChanged(value)))
                         .on_submit(|_| Message::ChromeUi(Action::RenameSubmit))
                         .into(),
@@ -3896,7 +4561,7 @@ impl Cagents {
                 .spacing(space::S),
             )
             .padding(space::M)
-            .width(400)
+            .width(RENAME_WIDTH)
             .class(cosmic::theme::Container::Card)
             .into(),
         )
@@ -4016,6 +4681,8 @@ impl Cagents {
             _ if self.pane_transfer_pending(id) => Some(("Moving to channel", true)),
             _ if self.reopen_preparing(id) => Some(("Reopening conversation", true)),
             _ if self.first_send_held(id) => Some(("Waiting to send", true)),
+            _ if self.terminal_switch_pending(id) => Some(("Switching to native chat", true)),
+            _ if self.chat_account_move_pending(id) => Some(("Moving account", true)),
             _ if self.chat_start_pending(id) => Some(("Updating conversation", true)),
             _ if self.saved_terminal_current(id).is_some() => self.saved_terminal_status(id),
             Some(CardRuntime::Loading) if self.startup_terminal_tab_status(id).is_some() => {
@@ -4087,13 +4754,14 @@ impl Cagents {
                         |chrome| Cow::Borrowed(chrome.close_name.as_str()),
                     );
                     if focused {
-                        Cow::Owned(workspace_widget::shortcut_tooltip_named(
+                        workspace_widget::shortcut_tooltip_named(
                             workspace_widget::GlobalShortcut::CloseFocusedCard,
                             &self.settings.keyboard_shortcuts,
-                            &label,
-                        ))
+                            label.into_owned(),
+                        )
+                        .into()
                     } else {
-                        label
+                        crate::interaction::TipBody::from(label)
                     }
                 },
                 chrome.map_or_else(

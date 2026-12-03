@@ -12,6 +12,7 @@
 //! whichever host an answer names and spend the network on it. They, and
 //! local images that cannot be shown, keep a compact link to their source.
 
+use super::preview::Kind;
 use super::*;
 use iced::advanced::image::Id;
 use std::time::{Instant, SystemTime};
@@ -158,7 +159,7 @@ impl Store {
         self.entries.insert(
             id,
             Entry {
-                kind: kind(&key.url),
+                kind: Kind::of(&key.url),
                 key,
                 state: State::Unseen { size: None },
                 attempt: 0,
@@ -473,38 +474,6 @@ pub(in crate::app) struct Shared {
     child: bool,
 }
 
-/// How an image's destination is reached.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-enum Kind {
-    /// A path, absolute or relative to the conversation's working directory,
-    /// or a `file:` URL.
-    Local,
-    Web,
-    /// Inline data or another scheme, which is not previewed.
-    Other,
-}
-
-fn kind(url: &str) -> Kind {
-    if Path::new(url).is_absolute() {
-        return Kind::Local;
-    }
-    match Url::parse(url) {
-        Ok(parsed) => match parsed.scheme() {
-            "http" | "https" => Kind::Web,
-            "file" if parsed.to_file_path().is_ok() => Kind::Local,
-            _ => Kind::Other,
-        },
-        Err(_) if url.is_empty() => Kind::Other,
-        Err(_) => Kind::Local,
-    }
-}
-
-/// Whether image `url` names a file, which is drawn as a preview where it can
-/// be read, rather than a one-line link.
-pub(in crate::app::chat_ui) fn previewed(url: &str) -> bool {
-    kind(url) == Kind::Local
-}
-
 /// The file image `url` names, found as a link in the same answer is, so the
 /// preview, Copy image path and Open image source agree: relative to the
 /// working directory, which a child conversation does not have, and
@@ -524,7 +493,7 @@ fn located(url: &str, root: &Path, child: bool) -> Option<PathBuf> {
 }
 
 /// Reads and decodes one image on an image worker.
-fn read(url: &str, origin: Origin, known: Option<Stamp>) -> Outcome {
+fn read(url: &str, origin: Origin, known: Option<Stamp>, budget: &Budget) -> Outcome {
     let Some(shown) = located(url, &origin.root, origin.child) else {
         return Outcome::Failed {
             reason: Reason::Unavailable,
@@ -586,7 +555,7 @@ fn read(url: &str, origin: Origin, known: Option<Stamp>) -> Outcome {
             };
         }
     };
-    match bounded_handle(bytes, budget()) {
+    match bounded_handle(bytes, budget) {
         Loaded::Ready(handle) => Outcome::Ready {
             handle,
             path: shown,
@@ -629,7 +598,7 @@ pub(in crate::app::chat_ui) fn load(runtime: &mut Runtime, id: u64) -> Task<Mess
         known,
     } = request;
     cosmic::task::future(async move {
-        let outcome = run_worker(move || read(&url, origin, known))
+        let outcome = run_worker(move || read(&url, origin, known, budget()))
             .await
             .unwrap_or_else(|detail| Outcome::Failed {
                 reason: Reason::Unavailable,
@@ -959,9 +928,12 @@ impl Cagents {
         match command {
             Command::Open => match ready {
                 Some((handle, path)) => {
-                    let device = crate::device::selected().map(|device| device.name.clone());
-                    let mut gallery = Gallery::file(path, device.as_deref(), handle);
-                    gallery.transcript = runtime.selected_subagent.clone();
+                    let gallery = Gallery::figure(
+                        runtime.selected_subagent.clone(),
+                        path,
+                        Origin::of(runtime),
+                        handle,
+                    );
                     runtime.show_image(gallery);
                     self.focus_image_viewer(target)
                 }
@@ -972,7 +944,7 @@ impl Cagents {
             }
             Command::CopyPath => {
                 let path = ready.map(|(_, path)| path).or_else(|| {
-                    (kind(&url) == Kind::Local)
+                    (Kind::of(&url) == Kind::Local)
                         .then(|| located(&url, &root, child))
                         .flatten()
                 });

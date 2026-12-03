@@ -912,6 +912,11 @@ pub enum RepositoryAction {
     CloseToolbarOverflow {
         card: CardId,
     },
+    /// Escape closed the toolbar's overflow: focus goes back to `opener`.
+    DismissToolbarOverflow {
+        card: CardId,
+        opener: widget::Id,
+    },
     ZoomFont {
         card: CardId,
         delta: i8,
@@ -1006,6 +1011,7 @@ impl RepositoryAction {
             | Self::ReplaceMatch { card, .. }
             | Self::ToggleToolbarOverflow { card }
             | Self::CloseToolbarOverflow { card }
+            | Self::DismissToolbarOverflow { card, .. }
             | Self::ZoomFont { card, .. }
             | Self::PdfPage { card, .. }
             | Self::PdfTone { card, .. }
@@ -6008,12 +6014,18 @@ impl RepositoryRuntime {
     /// known, on either surface: the comparison then keeps step with unsaved
     /// edits, and the editor can tint the lines the author added while they
     /// are still typing them. Without a loaded comparison there is no baseline
-    /// to diff against, and loading one is the comparison surface's own job.
+    /// to diff against; [`Self::ensure_current_diff`] asks Git for one on
+    /// either surface.
     fn editable_working_diff(&self) -> bool {
+        self.editable_working_tree() && self.diff_model().is_some()
+    }
+
+    /// Whether the open buffer is editable text compared with the index: the
+    /// comparison Edit marks its uncommitted lines from.
+    fn editable_working_tree(&self) -> bool {
         self.diff_basis == DiffBasis::IndexToWorktree
             && self.basis_resolution.is_none()
             && matches!(self.document, DocumentState::Editable(_))
-            && self.diff_model().is_some()
     }
 
     fn wanted_working_diff(&self) -> Option<(u64, u64, Arc<str>)> {
@@ -6066,11 +6078,9 @@ impl RepositoryRuntime {
     /// The live-buffer comparison's failure, while that comparison is the one
     /// the surface would show.
     fn working_diff_failure(&self) -> Option<&str> {
-        (self.diff_basis == DiffBasis::IndexToWorktree
-            && self.basis_resolution.is_none()
-            && matches!(self.document, DocumentState::Editable(_)))
-        .then_some(self.working_diff.error.as_deref())
-        .flatten()
+        self.editable_working_tree()
+            .then_some(self.working_diff.error.as_deref())
+            .flatten()
     }
 
     /// Call after repository actions and LSP edits, alongside autosave. At most
@@ -7414,12 +7424,7 @@ impl RepositoryRuntime {
                     // Restoring the caret is not a foreground navigation.
                     self.pending_editor_focus = None;
                     self.refresh_find_matches();
-                    let diff = if self.source_surface == SourceSurface::Diff {
-                        self.ensure_current_diff(card)
-                    } else {
-                        Task::none()
-                    };
-                    Task::batch([task, self.diagram_task(card), diff])
+                    Task::batch([task, self.diagram_task(card)])
                 } else {
                     task
                 }
@@ -7541,7 +7546,7 @@ impl RepositoryRuntime {
                         handle: iced::widget::image::Handle::from_rgba(
                             page.width,
                             page.height,
-                            iced::advanced::graphics::core::Bytes::from_owner(page.rgba),
+                            page.rgba,
                         ),
                         width: page.width,
                         height: page.height,
@@ -7619,15 +7624,12 @@ impl RepositoryRuntime {
                 // The row may already have asked Git about itself, which for a
                 // symbolic link is the link. The buffer is the target, so that
                 // comparison is discarded and read again from the target.
-                let followed = self.followed_source().is_some();
-                if followed {
+                if self.followed_source().is_some() {
                     self.drop_mutable_diffs();
                 }
-                let reload = if followed {
-                    self.ensure_current_diff(identity.card)
-                } else {
-                    Task::none()
-                };
+                // The comparison the shown buffer reads: Diff's rows, or the
+                // index baseline Edit marks the uncommitted lines against.
+                let reload = self.ensure_current_diff(identity.card);
                 let fragment = self
                     .pending_fragment
                     .take()
@@ -7776,7 +7778,7 @@ impl RepositoryRuntime {
                         *handle = iced::widget::image::Handle::from_rgba(
                             raster.width,
                             raster.height,
-                            iced::advanced::graphics::core::Bytes::from_owner(raster.rgba),
+                            raster.rgba,
                         );
                         PdfView {
                             // The index the child rendered, not the one it was
@@ -7848,8 +7850,12 @@ impl RepositoryRuntime {
                     if current {
                         self.diff_change =
                             self.diff_change.min(self.change_count().saturating_sub(1));
-                        self.restore_native_viewport();
-                        return self.restore_visible_scroll();
+                        // Edit reads the comparison only for its markers, so
+                        // its buffer and scroll stay where the reader has them.
+                        if self.source_surface == SourceSurface::Diff {
+                            self.restore_native_viewport();
+                            return self.restore_visible_scroll();
+                        }
                     }
                 }
                 Task::none()
@@ -8083,8 +8089,9 @@ impl RepositoryRuntime {
                         self.diff_basis = DiffBasis::IndexToWorktree;
                     }
                     // A save changes the worktree, not its index baseline.
-                    // Keep a visible native diff and recompute from the buffer;
-                    // hidden disk comparisons are still refreshed on demand.
+                    // Keep a live comparison and recompute from the buffer;
+                    // a disk comparison is read again for whichever surface
+                    // shows it, Edit's markers included.
                     if !self.editable_working_diff() {
                         self.diffs
                             .retain(|(basis, _)| *basis != DiffBasis::IndexToWorktree);
@@ -8280,8 +8287,6 @@ impl RepositoryRuntime {
                     self.align_editor_to_diff();
                 }
                 self.source_surface = SourceSurface::Editor;
-                self.diffs
-                    .retain(|(_, state)| !matches!(state, DiffState::Loading { .. }));
                 self.markdown_mode = if preview {
                     MarkdownMode::Preview
                 } else {
@@ -8295,7 +8300,11 @@ impl RepositoryRuntime {
                     document.sync_markdown();
                 }
                 self.restore_native_viewport();
-                Task::batch([self.restore_visible_scroll(), self.diagram_task(card)])
+                Task::batch([
+                    self.ensure_current_diff(card),
+                    self.restore_visible_scroll(),
+                    self.diagram_task(card),
+                ])
             }
             RepositoryAction::DiagramsRendered {
                 identity,
@@ -8831,6 +8840,12 @@ impl RepositoryRuntime {
                 self.toolbar_overflow_open = false;
                 Task::none()
             }
+            RepositoryAction::DismissToolbarOverflow { opener, .. } => {
+                if !std::mem::take(&mut self.toolbar_overflow_open) {
+                    return Task::none();
+                }
+                crate::ui_controls::return_focus(opener)
+            }
             RepositoryAction::ZoomFont { .. } => Task::none(),
         }
     }
@@ -9013,17 +9028,28 @@ impl RepositoryRuntime {
         })
     }
 
-    /// Only the visible comparison earns a worker. Completed comparisons remain
-    /// cached, but navigating away cancels unfinished work rather than merely
-    /// discarding its expensive result later.
+    /// Whether the selected comparison is wanted now. Diff renders whichever
+    /// comparison is selected. Edit marks an editable buffer's uncommitted
+    /// lines against the working-tree comparison, however the pane appeared:
+    /// from source control, the file tree, a link or a restored workspace.
+    /// Markdown's Preview counts as Edit, so the comparison keeps loading and
+    /// is there when the reader switches back.
+    fn wants_current_diff(&self) -> bool {
+        match self.source_surface {
+            SourceSurface::Diff => self.basis_resolution.is_none(),
+            SourceSurface::Editor => self.editable_working_tree(),
+        }
+    }
+
+    /// Only a comparison read on screen earns a worker. Completed comparisons
+    /// remain cached, but navigating away cancels unfinished work rather than
+    /// merely discarding its expensive result later.
     fn ensure_current_diff(&mut self, card: CardId) -> Task<RepositoryAction> {
-        let showing_diff =
-            self.source_surface == SourceSurface::Diff && self.basis_resolution.is_none();
+        let wanted = self.wants_current_diff();
         self.diffs.retain(|(basis, state)| {
-            !matches!(state, DiffState::Loading { .. })
-                || (showing_diff && *basis == self.diff_basis)
+            !matches!(state, DiffState::Loading { .. }) || (wanted && *basis == self.diff_basis)
         });
-        if !showing_diff || self.diff_state(&self.diff_basis).is_some() {
+        if !wanted || self.diff_state(&self.diff_basis).is_some() {
             return Task::none();
         }
         // A comparison retained for a presentation change is rebuilt from
@@ -9920,7 +9946,7 @@ fn files_task(
 /// The theme is a parameter rather than read from the global here, because a
 /// shell theme change has to re-render the open page with the theme it is
 /// changing to, which the application knows before the global is updated.
-fn pdf_tone(theme: &cosmic::Theme) -> crate::editor::PdfTone {
+pub(crate) fn pdf_tone(theme: &cosmic::Theme) -> crate::editor::PdfTone {
     if theme.theme_type.is_dark() {
         pdf_tone_inverted(theme)
     } else {
@@ -9932,7 +9958,7 @@ fn pdf_tone(theme: &cosmic::Theme) -> crate::editor::PdfTone {
 ///
 /// Separate because the toolbar's toggle asks for it directly: the reader who
 /// presses it has decided they want the page adapted whatever the shell is.
-fn pdf_tone_inverted(theme: &cosmic::Theme) -> crate::editor::PdfTone {
+pub(crate) fn pdf_tone_inverted(theme: &cosmic::Theme) -> crate::editor::PdfTone {
     let paper = theme.current_container().component.base;
     crate::editor::PdfTone::Inverted {
         paper: [
@@ -10601,6 +10627,11 @@ fn replace_focus_id(card: CardId) -> widget::Id {
 pub fn focus_restore_id(card: CardId) -> widget::Id {
     widget::Id::new(format!("repository.{card}.view"))
 }
+
+/// The toolbar control that opens the commands it has no room for.
+pub fn toolbar_overflow_id(card: CardId) -> widget::Id {
+    widget::Id::new(format!("repository.{card}.more"))
+}
 fn branch_comparison_icon() -> widget::icon::Handle {
     static ICON: LazyLock<widget::icon::Handle> = LazyLock::new(|| {
         widget::icon::from_svg_bytes(&br#"<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24"><g fill="none" stroke="black" stroke-width="1.7" stroke-linecap="round"><circle cx="6" cy="5" r="2"/><circle cx="6" cy="19" r="2"/><circle cx="18" cy="5" r="2"/><path d="M6 7v10M18 7c0 7-12 3-12 10"/></g></svg>"#[..]).symbolic(true)
@@ -10721,7 +10752,12 @@ pub fn selected_file_toolbar(
     card: CardId,
     runtime: &RepositoryRuntime,
 ) -> Option<Element<'_, RepositoryAction>> {
-    selected_file_toolbar_with(card, runtime, None)
+    selected_file_toolbar_with(
+        card,
+        runtime,
+        None,
+        &crate::shortcut_hints::EditorChords::default(),
+    )
 }
 
 /// [`selected_file_toolbar`] with a shell's own control group at its trailing
@@ -10730,16 +10766,19 @@ pub fn selected_file_toolbar_with<'a>(
     card: CardId,
     runtime: &'a RepositoryRuntime,
     trailing: Option<Element<'a, RepositoryAction>>,
+    chords: &crate::shortcut_hints::EditorChords,
 ) -> Option<Element<'a, RepositoryAction>> {
-    selected_file_toolbar_mapped_with(card, runtime, trailing, std::convert::identity)
+    selected_file_toolbar_mapped_with(card, runtime, trailing, chords, std::convert::identity)
 }
 
 /// Compose shell actions into the file header while retaining the find strip
-/// as a separate row. The shell owns its message type and its extra controls.
+/// as a separate row. The shell owns its message type and its extra controls,
+/// and says which chords it binds to the header's commands.
 pub fn selected_file_toolbar_mapped_with<'a, M: 'a>(
     card: CardId,
     runtime: &'a RepositoryRuntime,
     trailing: Option<Element<'a, M>>,
+    chords: &crate::shortcut_hints::EditorChords,
     map: impl Fn(RepositoryAction) -> M + Clone + 'a,
 ) -> Option<Element<'a, M>> {
     let selected = runtime.selected.as_ref()?;
@@ -10876,7 +10915,12 @@ pub fn selected_file_toolbar_mapped_with<'a, M: 'a>(
         document_actions.push(
             icon_button(
                 Icon::RevertFile,
-                "Discard unsaved edits (Ctrl+Z restores them)",
+                crate::interaction::RichTip::new("Discard unsaved edits").row(
+                    crate::interaction::TipRow::shortcut(
+                        "Undo restores them",
+                        format!("{}+Z", cagents::settings::ModifierNames::CURRENT.primary),
+                    ),
+                ),
             )
             .on_press_maybe(
                 runtime
@@ -10896,6 +10940,7 @@ pub fn selected_file_toolbar_mapped_with<'a, M: 'a>(
                     "Save file"
                 },
             )
+            .chord(chords.save.clone())
             .selected(runtime.is_dirty())
             .on_press_maybe(runtime.can_save().then(|| RepositoryAction::Save {
                 card,
@@ -10938,7 +10983,7 @@ pub fn selected_file_toolbar_mapped_with<'a, M: 'a>(
         controls.push(diff_basis_controls(card, runtime));
     }
     if runtime.source_surface == SourceSurface::Diff {
-        controls.push(diff_review_controls(card, runtime));
+        controls.push(diff_review_controls(card, runtime, chords));
     }
     if editing && runtime.lsp_document.is_some() {
         let errors = runtime
@@ -10953,17 +10998,20 @@ pub fn selected_file_toolbar_mapped_with<'a, M: 'a>(
             .iter()
             .filter(|diagnostic| diagnostic.severity == crate::lsp::LspSeverity::Warning)
             .count();
-        controls.push(
+        controls.push(crate::interaction::tooltip(
             widget::button::custom(crate::design::caption(format!(
                 "{errors} errors · {warnings} warnings"
             )))
+            .name(format!(
+                "Show problems: {errors} errors, {warnings} warnings"
+            ))
             .class(crate::ui_controls::control_style(false, None))
             .on_press(RepositoryAction::Language {
                 card,
                 action: EditorLspAction::Diagnostics,
-            })
-            .into(),
-        );
+            }),
+            "Show problems",
+        ));
     }
     let mut secondary = Vec::new();
     if !runtime.standalone
@@ -11013,6 +11061,7 @@ pub fn selected_file_toolbar_mapped_with<'a, M: 'a>(
     overflow.extend(secondary);
     overflow.extend(language_choice(card, runtime));
     let more = icon_button(Icon::More, "More file actions")
+        .id(toolbar_overflow_id(card))
         .selected(runtime.toolbar_overflow_open)
         .on_press(RepositoryAction::ToggleToolbarOverflow { card });
     controls.push(crate::ui_controls::popover(
@@ -11026,7 +11075,11 @@ pub fn selected_file_toolbar_mapped_with<'a, M: 'a>(
             .into()
         }),
         widget::popover::Position::Bottom,
-        RepositoryAction::CloseToolbarOverflow { card },
+        crate::ui_controls::Close::new(
+            RepositoryAction::CloseToolbarOverflow { card },
+            toolbar_overflow_id(card),
+            move |opener| RepositoryAction::DismissToolbarOverflow { card, opener },
+        ),
     ));
     let actions = widget::row::with_children(controls)
         .spacing(crate::design::TOOLBAR_GROUP_SPACING)
@@ -11189,12 +11242,12 @@ fn find_strip<'a>(
     for (icon, label, action) in [
         (
             Icon::ChevronUp,
-            "Previous match — Shift+Enter in search",
+            crate::interaction::find_tips::previous(),
             RepositoryAction::FindPrevious { card },
         ),
         (
             Icon::ChevronDown,
-            "Next match — Enter in search",
+            crate::interaction::find_tips::next(),
             RepositoryAction::FindNext { card },
         ),
     ] {
@@ -11205,7 +11258,7 @@ fn find_strip<'a>(
         );
     }
     row.push(
-        icon_button(Icon::Close, "Close find — Escape")
+        icon_button(Icon::Close, crate::interaction::find_tips::close())
             .on_press(RepositoryAction::CloseFind { card })
             .into(),
     );
@@ -12279,10 +12332,11 @@ fn diff_basis_controls(card: CardId, runtime: &RepositoryRuntime) -> Element<'_,
     ])
 }
 
-fn diff_review_controls(
+fn diff_review_controls<'a>(
     card: CardId,
-    runtime: &RepositoryRuntime,
-) -> Element<'_, RepositoryAction> {
+    runtime: &'a RepositoryRuntime,
+    chords: &crate::shortcut_hints::EditorChords,
+) -> Element<'a, RepositoryAction> {
     let model = match runtime.displayed_diff_state() {
         Some(DiffState::Ready(RenderedDiff::Text { model, .. }, _)) => Some(model),
         _ => None,
@@ -12331,6 +12385,7 @@ fn diff_review_controls(
         // Navigation commands are a plain cluster, distinct from mode choices.
         toolbar_group(vec![
             icon_button(Icon::ChevronUp, "Previous change")
+                .chord(chords.previous_change.clone())
                 .on_press_maybe(
                     (runtime.can_navigate_diff() && runtime.change_target(false).is_some())
                         .then(|| RepositoryAction::PreviousChange { card }),
@@ -12354,6 +12409,7 @@ fn diff_review_controls(
                 basis_label(&runtime.diff_basis),
             ),
             icon_button(Icon::ChevronDown, "Next change")
+                .chord(chords.next_change.clone())
                 .on_press_maybe(
                     (runtime.can_navigate_diff() && runtime.change_target(true).is_some())
                         .then(|| RepositoryAction::NextChange { card }),

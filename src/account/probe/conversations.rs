@@ -65,7 +65,7 @@ pub async fn list(
     let provider = account.provider;
     let label = super::cli_name(provider);
     let arguments: &[&str] = match provider {
-        // Telemetry stays off, as in every Antigravity process cagents runs.
+        // Telemetry stays off for cagents' ACP sessions.
         Provider::Antigravity => &["acp", "--disable-telemetry"],
         // So does contributor mode, as in Muse's native chat.
         Provider::Muse => &["acp", "--contributor-mode", "off"],
@@ -83,9 +83,18 @@ pub async fn list(
         )),
         None => program,
     };
-    let mut command = command_with_path(account, &program, search_path);
-    command.args(arguments);
     let listed = tokio::time::timeout(TIMEOUT, async {
+        let mut command = if provider == Provider::Antigravity {
+            if !account.is_system() {
+                super::require_antigravity_account_home(&program, search_path)
+                    .await
+                    .map_err(Asked::Failed)?;
+            }
+            super::antigravity_command(account, &program, search_path).map_err(Asked::Failed)?
+        } else {
+            command_with_path(account, &program, search_path)
+        };
+        command.args(arguments);
         let mut session = Session::spawn(command).await.map_err(Asked::Failed)?;
         let listed = ask(&mut session).await;
         // The answer is in; the agent's exit is not waited on for it.
@@ -436,13 +445,23 @@ mod tests {
     fn installed(name: &str, state: &Path, environment: &[(&str, &str)]) -> tempfile::TempDir {
         use std::os::unix::fs::PermissionsExt;
         let bin = tempfile::tempdir().unwrap();
+        std::fs::write(state.join(".cagents-fixture-root"), "").unwrap();
+        std::fs::create_dir(bin.path().join("scripts")).unwrap();
+        std::fs::write(
+            bin.path().join("scripts/fixture_home.py"),
+            include_str!("../../../scripts/fixture_home.py"),
+        )
+        .unwrap();
         let agent = bin.path().join("fake-acp-agent.py");
         std::fs::write(
             &agent,
             include_str!("../../../tests/fixtures/fake-acp-agent.py"),
         )
         .unwrap();
-        let mut script = format!("#!/bin/sh\nexport FAKE_ACP_STATE='{}'\n", state.display());
+        let mut script = format!(
+            "#!/bin/sh\nexport HOME='{0}' FAKE_ACP_STATE='{0}'\n",
+            state.display()
+        );
         for (name, value) in environment {
             script.push_str(&format!("export {name}='{value}'\n"));
         }

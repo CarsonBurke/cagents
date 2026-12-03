@@ -12,6 +12,7 @@ use crate::{
     },
     chat::Model,
     design::space,
+    ui_controls::Calendar,
 };
 use cosmic::{
     Element,
@@ -149,7 +150,40 @@ impl Action {
 pub enum Effect {
     Request { sequence: u64, request: Request },
     OpenRun(RunDetail),
-    ReadRun(crate::model::RunId),
+    ReadRun(RunRead),
+}
+
+/// The execution state shown by an explicit receipt open.
+#[derive(Clone, Copy)]
+pub struct RunRead {
+    pub id: crate::model::RunId,
+    pub revision: u64,
+    pub state: crate::agent_execution::State,
+}
+
+impl RunRead {
+    fn from_detail(detail: &RunDetail) -> Option<Self> {
+        use crate::{agent_execution::State as RunState, automations::FiringState};
+
+        let run = detail.run.as_ref()?;
+        // History's status can lag execution. This receipt has only shown
+        // an outcome edge once the firing displays that state.
+        let displayed = matches!(
+            (run.state, detail.firing.state),
+            (RunState::Accepted, FiringState::Accepted)
+                | (RunState::Running, FiringState::Running)
+                | (RunState::Waiting, FiringState::Waiting)
+                | (RunState::Succeeded, FiringState::Succeeded)
+                | (RunState::Failed, FiringState::Failed)
+                | (RunState::Cancelled, FiringState::Cancelled)
+                | (RunState::Interrupted, FiringState::Interrupted)
+        );
+        (displayed && detail.firing.run == Some(run.id)).then_some(Self {
+            id: run.id,
+            revision: run.revision,
+            state: run.state,
+        })
+    }
 }
 
 /// A request in flight. `Reload` rereads the open automation for Refresh,
@@ -176,12 +210,14 @@ enum Pending {
     RefreshHistory {
         scope: Option<Uuid>,
     },
-    RefreshRun,
+    RefreshRun {
+        background: bool,
+    },
     RefreshOlderHistory {
         refresh: HistoryRefresh,
         before: Option<HistoryKey>,
     },
-    Run,
+    ViewRun,
     OpenRun,
 }
 
@@ -197,7 +233,7 @@ impl Pending {
                 | Self::RefreshLoadedList(_)
                 | Self::RefreshAutomation
                 | Self::RefreshHistory { .. }
-                | Self::RefreshRun
+                | Self::RefreshRun { background: true }
                 | Self::RefreshOlderHistory { .. }
         )
     }
@@ -387,7 +423,7 @@ impl Draft {
                 value.targets.push(TargetChoice {
                     label: format!(
                         "{} (saved target)",
-                        definition.agent.target.directory.display()
+                        crate::ui_controls::display_path(&definition.agent.target.directory)
                     ),
                     target: definition.agent.target.clone(),
                     defaults: BTreeMap::new(),
@@ -752,6 +788,10 @@ struct LifecycleNotice {
 
 #[derive(Default)]
 pub struct State {
+    /// The clock and zone a test reads the pane against, in place of the
+    /// computer's.
+    #[cfg(test)]
+    calendar: Option<Calendar>,
     lifecycle_notice: Option<LifecycleNotice>,
     manual_requests: std::collections::BTreeMap<Uuid, (u64, Uuid)>,
     sequence: u64,
@@ -875,6 +915,7 @@ impl State {
                 Some((_, Pending::Save | Pending::Mutate | Pending::OpenRun))
             )
     }
+
     /// Notification reads may supersede background polling, never a draft,
     /// confirmation or foreground request owned by the user.
     pub fn can_open_lifecycle(&self) -> bool {
@@ -1381,7 +1422,7 @@ impl State {
                     }
                     // No poll retries a run the person asked for and could not
                     // open, so a poll's success must not erase why it did not.
-                    let opening_run = matches!(pending, Pending::Run) && self.run.is_none();
+                    let opening_run = matches!(pending, Pending::ViewRun) && self.run.is_none();
                     self.set_error(error, pending.command() || opening_run);
                 }
                 Ok(Response::Listed(rows)) => {
@@ -1528,9 +1569,13 @@ impl State {
                         self.run = Some(detail.clone());
                         return Some(Effect::OpenRun(detail));
                     }
-                    let run = detail.run.as_ref().map(|run| run.id);
+                    let read = if matches!(pending, Pending::ViewRun) {
+                        RunRead::from_detail(&detail).map(Effect::ReadRun)
+                    } else {
+                        None
+                    };
                     self.run = Some(detail);
-                    return run.map(Effect::ReadRun);
+                    return read;
                 }
                 Ok(Response::Firing(firing)) => {
                     self.refresh_last_outcome(&firing, true);
@@ -1599,7 +1644,7 @@ impl State {
             self.history.clear();
             self.history_newer = false;
             self.history_next = None;
-            return self.request(Pending::Run, Request::ShowRun { run });
+            return self.request(Pending::ViewRun, Request::ShowRun { run });
         }
         if let Some((_, pending)) = self.pending {
             if !pending.background_read() || matches!(action, Action::Tick) {
@@ -1615,7 +1660,7 @@ impl State {
             }
             if let Some(run) = &self.run {
                 return self.request(
-                    Pending::RefreshRun,
+                    Pending::RefreshRun { background: true },
                     Request::ShowFiring { id: run.firing.id },
                 );
             }
@@ -1709,7 +1754,10 @@ impl State {
             }
             Action::Refresh => {
                 if let Some(run) = &self.run {
-                    return self.request(Pending::Run, Request::ShowFiring { id: run.firing.id });
+                    return self.request(
+                        Pending::RefreshRun { background: false },
+                        Request::ShowFiring { id: run.firing.id },
+                    );
                 }
                 if self.all_history {
                     return self.request(
@@ -2033,7 +2081,7 @@ impl State {
                 if self.run.as_ref().map(|detail| detail.firing.id) != Some(id) {
                     self.notice = None;
                 }
-                return self.request(Pending::Run, Request::ShowFiring { id });
+                return self.request(Pending::ViewRun, Request::ShowFiring { id });
             }
             Action::CloseRun => {
                 if self.run.is_some() {
@@ -2308,6 +2356,16 @@ impl State {
     }
 
     fn view_layout(&self, size: cosmic::iced::Size) -> Element<'_, Action> {
+        // One reading of the clock and zones per frame, shared by every row.
+        #[cfg(test)]
+        let calendar = &self.calendar.clone().unwrap_or_else(Calendar::now);
+        #[cfg(not(test))]
+        let calendar = &Calendar::now();
+        let selected_zone = self.selected.as_ref().and_then(|selected| {
+            jiff::tz::db()
+                .get(&selected.definition.schedule.timezone)
+                .ok()
+        });
         if let Some(receipt) = &self.lifecycle_notice {
             let mut content = widget::column::with_children(vec![
                 button("Back to automations", Action::Browse, true),
@@ -2324,7 +2382,7 @@ impl State {
                 content = content
                     .push(crate::design::heading(event.cause.label()))
                     .push(crate::design::body(format!("{} · {} · Revision {}",
-                        timestamp(event.occurred_ms), event.actor.label(), event.revision)))
+                        moment(calendar, event.occurred_ms), event.actor.label(), event.revision)))
                     .push(crate::design::body("This records a past system event. It does not describe the automation's current status."));
             } else {
                 content = content
@@ -2422,7 +2480,7 @@ impl State {
                         crate::design::body(format!(
                             "{} · {}",
                             confirmation.automation.definition.name,
-                            confirmation.automation.definition.agent.target.directory.display()
+                            crate::ui_controls::display_path(&confirmation.automation.definition.agent.target.directory)
                         ))
                         .into()
                     } else {
@@ -2473,17 +2531,17 @@ impl State {
                     let query = self.search.to_lowercase();
                     for row in self.rows.iter().filter(|row| {
                         row.name.to_lowercase().contains(&query)
-                            || row
-                                .directory
-                                .to_string_lossy()
-                                .to_lowercase()
-                                .contains(&query)
+                            || [
+                                row.directory.to_string_lossy(),
+                                crate::ui_controls::display_path(&row.directory),
+                            ]
+                            .iter()
+                            .any(|path| path.to_lowercase().contains(&query))
                     }) {
                         let next = row
                             .next
                             .as_ref()
-                            .map(|next| next.local.as_str())
-                            .unwrap_or("—");
+                            .map_or_else(|| "—".to_owned(), |next| moment(calendar, next.due_ms));
                         let selected = self
                             .selected
                             .as_ref()
@@ -2498,8 +2556,10 @@ impl State {
                                         "Paused"
                                     })
                                     .into(),
-                                    crate::design::caption(row.directory.display().to_string())
-                                        .into(),
+                                    crate::design::caption(crate::ui_controls::display_path(
+                                        &row.directory,
+                                    ))
+                                    .into(),
                                     crate::design::caption(format!("Next: {next}")).into(),
                                     crate::design::caption(format!(
                                         "Last: {}",
@@ -2592,18 +2652,16 @@ impl State {
                         content = content
                             .push(crate::design::title(selected.definition.name.as_str()))
                             .push(crate::design::body(format!(
-                                "{} · Next: {} ({})",
+                                "{} · Next: {}",
                                 if selected.enabled {
                                     "Enabled"
                                 } else {
                                     "Paused"
                                 },
-                                selected
-                                    .next
-                                    .as_ref()
-                                    .map(|next| next.local.as_str())
-                                    .unwrap_or("—"),
-                                selected.definition.schedule.timezone
+                                selected.next.as_ref().map_or_else(
+                                    || "—".to_owned(),
+                                    |next| next_moment(calendar, next, selected_zone.as_ref())
+                                ),
                             )));
                         if let Some(blocked) = &selected.blocked {
                             content = content.push(crate::design::body(blocked));
@@ -2657,8 +2715,14 @@ impl State {
                         content = content
                             .push(crate::design::caption(format!(
                                 "{} · {}",
-                                schedule_phrase(&selected.definition.schedule.pattern),
-                                selected.definition.agent.target.directory.display()
+                                schedule_description(
+                                    &selected.definition.schedule,
+                                    selected_zone.as_ref(),
+                                    calendar
+                                ),
+                                crate::ui_controls::display_path(
+                                    &selected.definition.agent.target.directory
+                                )
                             )))
                             .push(
                                 crate::ui_controls::button::quiet(
@@ -2755,14 +2819,12 @@ impl State {
                                 "Scheduled".to_owned()
                             }
                             crate::automations::Trigger::Manual { .. } => {
-                                format!("{} · Manual", timestamp(firing.created_ms))
+                                format!("{} · Manual", moment(calendar, firing.created_ms))
                             }
+                            // The run is known by the time it was due, which a
+                            // late start would otherwise shift.
                             crate::automations::Trigger::Scheduled { occurrence } => {
-                                format!(
-                                    "{} · Scheduled {}",
-                                    timestamp(firing.created_ms),
-                                    occurrence.local
-                                )
+                                format!("{} · Scheduled", moment(calendar, occurrence.due_ms))
                             }
                         };
                         content = content.push(crate::ui_controls::owned(
@@ -2778,7 +2840,7 @@ impl State {
                                         String::new()
                                     },
                                     origin,
-                                    firing_state_label(firing),
+                                    firing_state_label(firing, calendar),
                                     if firing.release_pending {
                                         " · Session release pending"
                                     } else {
@@ -2809,7 +2871,7 @@ impl State {
                             let actor = event.actor.label();
                             content = content.push(crate::design::body(format!(
                                 "{} · {} · {} · Revision {}",
-                                timestamp(event.occurred_ms),
+                                moment(calendar, event.occurred_ms),
                                 event.cause.label(),
                                 actor,
                                 event.revision,
@@ -2849,26 +2911,30 @@ impl State {
                     .push(crate::design::title(format!(
                         "{} · {}",
                         run.definition.name,
-                        firing_state_label(&run.firing)
+                        firing_state_label(&run.firing, calendar)
                     )))
                     .push(crate::design::body(
                         if run.firing.skipped_occurrences.is_some() {
                             format!(
                                 "Target: {}",
-                                run.definition.agent.target.directory.display()
+                                crate::ui_controls::display_path(
+                                    &run.definition.agent.target.directory
+                                )
                             )
                         } else {
                             format!(
                                 "Started: {}\nTarget: {}",
-                                timestamp(run.firing.created_ms),
-                                run.definition.agent.target.directory.display()
+                                moment(calendar, run.firing.created_ms),
+                                crate::ui_controls::display_path(
+                                    &run.definition.agent.target.directory
+                                )
                             )
                         },
                     ));
                 if let Some(finished) = run.firing.finished_ms {
                     content = content.push(crate::design::body(format!(
                         "Finished: {}",
-                        timestamp(finished)
+                        moment(calendar, finished)
                     )));
                 }
                 if run.firing.release_pending {
@@ -3258,17 +3324,16 @@ impl Draft {
 
     /// When the schedule as entered runs next, or why it cannot run.
     fn next_run(&self) -> Element<'_, Action> {
+        let calendar = Calendar::now();
         let now = std::time::SystemTime::now()
             .duration_since(std::time::UNIX_EPOCH)
             .map_or(0, |elapsed| elapsed.as_millis() as u64);
         let text = self
             .schedule()
             .and_then(|schedule| {
-                crate::automations::schedule::describe_next(
-                    &schedule,
-                    now,
-                    &jiff::tz::TimeZone::system(),
-                )
+                let compiled = crate::automations::schedule::Compiled::new(&schedule)?;
+                let next = compiled.next_after(now)?;
+                Ok(next_moment(&calendar, &next, Some(compiled.timezone())))
             })
             .map_or_else(|error| error, |next| format!("Next run: {next}"));
         crate::design::caption(text).into()
@@ -3407,8 +3472,10 @@ fn launch_description<'a>(
                 AUTOMATION_PROVIDERS[index].label()
             }),
         account,
-        definition.agent.target.repository.display(),
-        definition.agent.target.directory.display(),
+        crate::ui_controls::display_path(crate::workspace_model::primary_checkout(
+            &definition.agent.target.repository,
+        )),
+        crate::ui_controls::display_path(&definition.agent.target.directory),
         definition
             .agent
             .model
@@ -3460,7 +3527,7 @@ fn progress_label(pending: Pending) -> &'static str {
         Pending::Mutate => "Updating automation…",
         Pending::History { .. } => "Loading run history…",
         Pending::Lifecycle { .. } => "Loading lifecycle…",
-        Pending::Run => "Loading run…",
+        Pending::ViewRun | Pending::RefreshRun { background: false } => "Loading run…",
         Pending::OpenRun => "Opening agent…",
         // Background reads draw no progress, but name themselves should one
         // ever be shown.
@@ -3469,7 +3536,7 @@ fn progress_label(pending: Pending) -> &'static str {
         Pending::RefreshHistory { .. } | Pending::RefreshOlderHistory { .. } => {
             "Refreshing run history…"
         }
-        Pending::RefreshRun => "Refreshing run…",
+        Pending::RefreshRun { background: true } => "Refreshing run…",
     }
 }
 
@@ -3634,33 +3701,70 @@ fn input<'a>(label: &'static str, value: &'a str, field: Field) -> Element<'a, A
         .spacing(space::XS)
         .into()
 }
-fn timestamp(milliseconds: u64) -> String {
-    crate::chat::local_time((milliseconds / 1000).min(i64::MAX as u64) as i64)
-        .map(|time| {
-            format!(
-                "{:04}-{:02}-{:02} {:02}:{:02}",
-                time.year + 1900,
-                time.month + 1,
-                time.day,
-                time.hour,
-                time.minute
-            )
-        })
-        .unwrap_or_else(|| "Unavailable time".into())
+/// When `milliseconds` falls on the reader's calendar, as `Today at 08:30`.
+fn moment(calendar: &Calendar, milliseconds: u64) -> String {
+    crate::ui_controls::timestamp_ms(milliseconds)
+        .map_or_else(|| "Unavailable time".into(), |at| calendar.moment(at))
 }
 
-fn firing_state_label(firing: &Firing) -> String {
+/// When a schedule next runs, in the reader's time and, when the schedule's
+/// zone keeps another clock then, in its own. A zone this computer doesn't
+/// know leaves only the reader's time, which the daemon computed.
+fn next_moment(
+    calendar: &Calendar,
+    next: &crate::automations::Occurrence,
+    zone: Option<&jiff::tz::TimeZone>,
+) -> String {
+    match (crate::ui_controls::timestamp_ms(next.due_ms), zone) {
+        (Some(at), Some(zone)) => calendar.moment_beside(at, zone),
+        (Some(at), None) => calendar.moment(at),
+        (None, _) => "Unavailable time".into(),
+    }
+}
+
+/// The moments from `first` to `last` on the reader's calendar.
+fn span(calendar: &Calendar, first: u64, last: u64) -> String {
+    match (
+        crate::ui_controls::timestamp_ms(first),
+        crate::ui_controls::timestamp_ms(last),
+    ) {
+        (Some(first), Some(last)) => calendar.span(first, last),
+        _ => "Unavailable time".into(),
+    }
+}
+
+/// A schedule in words, as `Weekdays at 08:30`, naming its zone when that
+/// zone's clock differs from the reader's, or when the zone is unknown here:
+/// `Weekdays at 08:30 America/New_York`. `zone` is the schedule's, already
+/// looked up.
+pub fn schedule_description(
+    schedule: &crate::automations::Schedule,
+    zone: Option<&jiff::tz::TimeZone>,
+    calendar: &Calendar,
+) -> String {
+    let phrase = schedule_phrase(&schedule.pattern);
+    if zone.is_some_and(|zone| !calendar.differs_now(zone)) {
+        phrase
+    } else {
+        format!("{phrase} {}", schedule.timezone)
+    }
+}
+
+fn firing_state_label(firing: &Firing, calendar: &Calendar) -> String {
     let state = state_label(firing.state);
     match &firing.skipped_occurrences {
         Some(skipped) if skipped.count == 1 => format!(
             "{state} · 1 occurrence · {}",
-            timestamp(skipped.last_occurrence_ms),
+            moment(calendar, skipped.last_occurrence_ms),
         ),
         Some(skipped) => format!(
-            "{state} · {} occurrences · {} – {}",
+            "{state} · {} occurrences · {}",
             skipped.count,
-            timestamp(skipped.first_occurrence_ms),
-            timestamp(skipped.last_occurrence_ms),
+            span(
+                calendar,
+                skipped.first_occurrence_ms,
+                skipped.last_occurrence_ms
+            ),
         ),
         None => state.to_owned(),
     }
@@ -3925,7 +4029,7 @@ mod tests {
             sequence: old,
             result: std::sync::Arc::new(Ok(Response::Listed(Vec::new()))),
         });
-        assert!(matches!(state.pending, Some((current, Pending::Run)) if current == sequence));
+        assert!(matches!(state.pending, Some((current, Pending::ViewRun)) if current == sequence));
     }
 
     #[test]
@@ -4049,12 +4153,15 @@ mod tests {
             let mut firing = history_firing(60_000, FiringState::Skipped);
             firing.automation = owner.id;
             firing.name = owner.definition.name.clone();
+            // Created a minute after it was due, so the row's time is the
+            // due time rather than the creation time.
             firing.trigger = crate::automations::Trigger::Scheduled {
                 occurrence: Occurrence {
-                    due_ms: 60_000,
+                    due_ms: 120_000,
                     local: "fixture-first".into(),
                 },
             };
+            firing.created_ms = 180_000;
             firing.skip = Some(SkipReason::Capacity);
             firing.diagnostic = Some("At capacity; try later".into());
             firing.skipped_occurrences = count.map(|count| SkippedOccurrences {
@@ -4066,7 +4173,13 @@ mod tests {
                 created_ms: firing.created_ms,
                 id: firing.id,
             };
-            let mut state = State::default();
+            let mut state = State {
+                calendar: Some(Calendar::new(
+                    "1970-01-02T00:00:00Z".parse().unwrap(),
+                    jiff::tz::TimeZone::UTC,
+                )),
+                ..State::default()
+            };
             let Some(Effect::Request {
                 sequence,
                 request: Request::History { id: None, .. },
@@ -4085,20 +4198,13 @@ mod tests {
             assert_eq!(state.history[0].id, firing.id);
             assert_eq!(state.history_next, Some(cursor.clone()));
             let expected_state = match count {
-                Some(1) => format!("Skipped · 1 occurrence · {}", timestamp(last)),
-                Some(count) => format!(
-                    "Skipped · {count} occurrences · {} – {}",
-                    timestamp(60_000),
-                    timestamp(last),
-                ),
-                None => "Skipped".to_owned(),
+                Some(1) => "Skipped · 1 occurrence · Yesterday at 00:01",
+                Some(_) => "Skipped · 3 occurrences · Yesterday, 00:01 – 00:03",
+                None => "Skipped",
             };
             let row = match count {
                 Some(_) => format!("Daily review · Scheduled · {expected_state}"),
-                None => format!(
-                    "Daily review · {} · Scheduled fixture-first · {expected_state}",
-                    timestamp(60_000),
-                ),
+                None => format!("Daily review · Yesterday at 00:02 · Scheduled · {expected_state}"),
             };
             for width in [300.0, 900.0] {
                 let history = Outline::of(&state, width, 700.0);
@@ -4618,6 +4724,11 @@ mod tests {
         firing.automation = owner.id;
         firing.name = owner.definition.name.clone();
         let mut state = State {
+            // Read in the schedule's own zone, which the line then leaves out.
+            calendar: Some(Calendar::new(
+                jiff::Timestamp::now(),
+                jiff::tz::TimeZone::UTC,
+            )),
             rows: vec![owner.summary(None)],
             selected: Some(owner.clone()),
             history: vec![firing],
@@ -5179,7 +5290,7 @@ mod tests {
         assert!(says(&loaded, "No automations yet"));
         // An alert opening its run before any list has been read.
         let mut state = State {
-            pending: Some((1, Pending::Run)),
+            pending: Some((1, Pending::ViewRun)),
             ..Default::default()
         };
         assert!(
@@ -5189,7 +5300,7 @@ mod tests {
 
         // The run's failure is its own: the list was never read, not empty
         // and not failed.
-        fail(&mut state, Pending::Run, "Run unavailable");
+        fail(&mut state, Pending::ViewRun, "Run unavailable");
         assert!(says(&state, "Run unavailable"), "{:?}", texts(&state));
         assert!(!says(&state, "No automations yet"));
         assert!(!says(&state, "Couldn't load automations"));
@@ -5224,7 +5335,7 @@ mod tests {
 
         // A later failure elsewhere is not the list's.
         let mut state = loaded;
-        fail(&mut state, Pending::Run, "Run unavailable");
+        fail(&mut state, Pending::ViewRun, "Run unavailable");
         assert!(says(&state, "Run unavailable"));
         assert!(!says(&state, "Couldn't load automations"));
     }
@@ -5898,6 +6009,57 @@ mod tests {
             retry, original,
             "transport ambiguity cannot mint a second run"
         );
+    }
+
+    #[test]
+    fn the_list_and_detail_show_paths_from_home_and_times_by_day() {
+        let home = directories::UserDirs::new().unwrap().home_dir().to_owned();
+        let mut selected = automation();
+        let project = home.join("projects/acme-api");
+        selected.definition.agent.target.repository = project.clone();
+        selected.definition.agent.target.directory = project;
+        selected.definition.schedule = Schedule {
+            pattern: SchedulePattern::Weekdays {
+                hour: 8,
+                minute: 30,
+            },
+            timezone: "America/New_York".into(),
+        };
+        let raw = "2026-12-01T08:30";
+        let due: jiff::Timestamp = "2026-12-01T13:30:00Z".parse().unwrap();
+        selected.next = Some(crate::automations::Occurrence {
+            due_ms: due.as_millisecond() as u64,
+            local: raw.into(),
+        });
+        selected.enabled = true;
+        // Late on Monday evening in Vancouver, already Tuesday in New York.
+        let now = "2026-12-01T07:40:00Z".parse().unwrap();
+        let read_in = |zone: &str| State {
+            calendar: Some(Calendar::new(now, jiff::tz::db().get(zone).unwrap())),
+            rows: vec![selected.summary(None)],
+            selected: Some(selected.clone()),
+            ..Default::default()
+        };
+        let vancouver = read_in("America/Vancouver");
+        let outline = Outline::of(&vancouver, 900.0, 700.0);
+        outline.text("~/projects/acme-api");
+        outline.text("Next: Tomorrow at 05:30");
+        outline.text("Enabled · Next: Tomorrow at 05:30 (08:30 America/New_York)");
+        outline.text("Weekdays at 08:30 America/New_York · ~/projects/acme-api");
+        let home = home.to_string_lossy();
+        assert!(
+            !outline
+                .texts
+                .iter()
+                .any(|(text, _)| text.contains(raw) || text.contains(home.as_ref())),
+            "{:?}",
+            outline.texts
+        );
+        // In the schedule's own zone, neither line names it.
+        let new_york = Outline::of(&read_in("America/New_York"), 900.0, 700.0);
+        new_york.text("Next: Today at 08:30");
+        new_york.text("Enabled · Next: Today at 08:30");
+        new_york.text("Weekdays at 08:30 · ~/projects/acme-api");
     }
 
     #[test]
@@ -8686,8 +8848,8 @@ mod tests {
             format!(
                 "{} · {} · Manual · {}",
                 firing.name,
-                timestamp(firing.created_ms),
-                firing_state_label(firing),
+                moment(&Calendar::now(), firing.created_ms),
+                firing_state_label(firing, &Calendar::now()),
             )
         }
         fn bounds(ui: &Ui<'_>, label: &str) -> Rectangle {

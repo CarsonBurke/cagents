@@ -7,7 +7,8 @@ use crate::{
     account::scope::LaunchAccountScope,
     daemon::holder_registry::{OriginalRole, Record},
     host::model::{ArchivedHistory, NativeActorOwnership, NativeActorRetirement},
-    model::HostSessionProof,
+    model::{HostSessionProof, TerminalId},
+    terminal_ipc::{ProtocolError, ProtocolErrorCode},
 };
 
 struct Evidence<'a> {
@@ -189,6 +190,7 @@ fn selected_account_home_for_start(source: &Session) -> Result<LaunchAccountScop
     LaunchAccountScope::resolve_for_start(
         Provider::Claude,
         &launch.recipe.working_directory,
+        &launch.recipe.arguments,
         |name| {
             launch
                 .recipe
@@ -264,10 +266,6 @@ pub(super) fn ensure_prior_boot_account_for_start(
 
 const SURVIVOR: &str = "A process from this conversation's earlier Claude session is still running, so nothing was started in its place. Retry once it has exited";
 
-/// Also the answer for a pane whose conversation had an open CLI view, since
-/// that view's terminal could still hold the conversation.
-const UNMATCHED: &str = crate::chat::UNPROVEN_OWNER_REFUSAL;
-
 /// An actor that ended without retirement grants disk resume only when no
 /// writer of it can survive: its exact helper and provider are gone in this
 /// boot with nothing left in their process group or session, it was never
@@ -294,7 +292,12 @@ fn abandoned_for_start(
         || issued.terminal.is_some()
         || source.terminal.is_some()
     {
-        return Err(UNMATCHED.into());
+        // A paired CLI view can still hold the conversation.
+        return Err(SetupError::Refused(ProtocolError::new(
+            ProtocolErrorCode::UnprovenChatOwner,
+            crate::chat::UNPROVEN_OWNER_REFUSAL,
+            false,
+        )));
     }
     if !Handle::inspect_abandoned_actor(ownership.owner(), proof)
         .map_err(SetupError::Unavailable)?
@@ -353,6 +356,25 @@ pub(super) fn inspect_resume_retirement_for_start(
     host: &SharedHost,
     source: &Session,
 ) -> Result<ResumeRetirement, SetupError> {
+    inspect_retirement(host, source, None)
+}
+
+/// Read only an attested final queue for this allocation. Keep the same
+/// retirement and ambiguity checks as ordinary Resume.
+pub(super) fn confirmed_retired_queue(
+    host: &SharedHost,
+    source: &Session,
+) -> Result<Option<crate::chat::ExitedQueue>, SetupError> {
+    Ok(inspect_retirement(host, source, Some(source.id))?
+        .verified()
+        .and_then(|retirement| retirement.confirmed_queue_for(source)))
+}
+
+fn inspect_retirement(
+    host: &SharedHost,
+    source: &Session,
+    pane: Option<TerminalId>,
+) -> Result<ResumeRetirement, SetupError> {
     if !matches!(
         source.native_continuity,
         crate::chat::NativeContinuity::RetainedClaudeActor { protocol: 2 }
@@ -383,7 +405,7 @@ pub(super) fn inspect_resume_retirement_for_start(
         let page = registry
             .lock()
             .unwrap_or_else(|p| p.into_inner())
-            .native_actor_ownerships_for_start(after, 128)?;
+            .native_actor_ownership_page(after, 128, pane)?;
         if page.is_empty() {
             // The census is keyed by actor, not pane. A historical retired
             // actor cannot hide a current owner of the same pane allocation.

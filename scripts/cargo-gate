@@ -33,7 +33,7 @@ fi
 # checkout whose gate is older than the installed one runs the installed one,
 # so a worktree that has fallen behind main does not keep main's fixes from its
 # builds.
-gate_version=47
+gate_version=62
 installed=${CAGENTS_BUILD_INSTALLED_GATE-/var/tmp/cagents-cargo-gate}
 # The helpers this gate runs are the ones beside the file it is, so an
 # installed gate keeps its own while a newer installation takes its name.
@@ -97,7 +97,7 @@ with the reason.
 `exec` runs any command, such as a script of several Cargo builds, with a
 `cargo` first on PATH that leads back to this gate, so every Cargo command in
 it builds on that host, each admitted there on its own. With --hold, for a
-script that only builds, one slot there is leased first and held until
+script that only builds or tests, one slot there is leased first and held until
 COMMAND exits: its Cargo commands build in that slot one at a time.
 
 With CAGENTS_BUILD_REMOTE=local, or on the build host itself, commands build
@@ -153,6 +153,7 @@ Environment:
                          Time for one transfer attempt (default 180)
   CAGENTS_BUILD_REMOTE_COMMAND_TIMEOUT_SECONDS
                          Time for a remote command connection (default 7200)
+  CAGENTS_BUILD_TRACE=1  Say when each phase of an offloaded command ends
   CAGENTS_BUILD_INSTALLED_GATE
                          The installed gate a checkout's older gate defers
                          to (default /var/tmp/cagents-cargo-gate); empty
@@ -280,7 +281,7 @@ build_shares() {
         case ,$names, in
             # A feature may be named with its package, as in cagents/ui.
             *[,\ /]ui[,\ ]*|*integrated-browser*|*cagents-ui*) lane=ui ;;
-            *[,\ /]host[,\ ]*|*cagentsd*|*cagents-host*) [ "$lane" = ui ] || lane=host ;;
+            *[,\ /]host[,\ ]*|*cagentsd*|*cagents-host*|*cagents-chat-host*|*cagents-terminal-host*) [ "$lane" = ui ] || lane=host ;;
         esac
     done
     case $1:$lane in
@@ -625,17 +626,19 @@ if [ -x "$guard" ] || [ -x "$seed" ]; then
     supervised '' /bin/sh -c '
         guard=$1
         seed=$2
-        metadata=$("${CAGENTS_BUILD_CARGO:-cargo}" metadata --format-version 1 --no-deps 2>/dev/null) || metadata=
-        build_dir=$(printf "%s\n" "$metadata" |
-            sed -n '\''s/.*"build_directory":"\([^"]*\)".*/\1/p'\'')
-        # A Cargo that reports no build directory builds in the target.
-        [ -n "$build_dir" ] || build_dir=$(printf "%s\n" "$metadata" |
-            sed -n '\''s/.*"target_directory":"\([^"]*\)".*/\1/p'\'')
-        if [ -n "$build_dir" ]; then
-            [ ! -x "$guard" ] || "$guard" "$build_dir" || exit "$?"
-            [ ! -x "$seed" ] || "$seed" --to "$build_dir" || :
+        metadata=$("${CAGENTS_BUILD_CARGO:-cargo}" metadata --format-version 1 --no-deps 2>/dev/null) || exit 0
+        status=0
+        build_dir=$(printf "%s\n" "$metadata" | /usr/bin/python3 -I -B "$3" metadata build) || status=$?
+        # The adapter uses 65 for metadata without usable directories.
+        # A broken helper must not silently bypass the disk guard.
+        [ "$status" -ne 65 ] || exit 0
+        if [ "$status" -ne 0 ] || [ -z "$build_dir" ]; then
+            printf "%s\n" "cargo-gate: cannot read the Cargo build directory through $3" >&2
+            exit 2
         fi
-    ' cargo-gate-preflight "$guard" "$seed" || exit "$?"
+        [ ! -x "$guard" ] || "$guard" "$build_dir" || exit "$?"
+        [ ! -x "$seed" ] || "$seed" --to "$build_dir" || :
+    ' cargo-gate-preflight "$guard" "$seed" "$here/cargo_build_layout.py" || exit "$?"
 fi
 
 shares=$(build_shares "$@") || exit "$?"

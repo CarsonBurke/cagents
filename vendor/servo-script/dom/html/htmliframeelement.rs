@@ -416,7 +416,8 @@ impl HTMLIFrameElement {
             Some(document.insecure_requests_policy()),
             document.has_trustworthy_ancestor_or_current_origin(),
             self.sandboxing_flag_set(),
-        );
+        )
+        .with_site_for_cookies(document.site_for_cookies());
         load_data.destination = Destination::IFrame;
         load_data.policy_container = Some(window.as_global_scope().policy_container());
         load_data.srcdoc = String::from(
@@ -554,7 +555,8 @@ impl HTMLIFrameElement {
             Some(document.insecure_requests_policy()),
             document.has_trustworthy_ancestor_or_current_origin(),
             self.sandboxing_flag_set(),
-        );
+        )
+        .with_site_for_cookies(document.site_for_cookies());
         load_data.destination = Destination::IFrame;
         load_data.policy_container = Some(window.as_global_scope().policy_container());
         if propagate_encoding_to_child_document {
@@ -606,7 +608,8 @@ impl HTMLIFrameElement {
             Some(document.insecure_requests_policy()),
             document.has_trustworthy_ancestor_or_current_origin(),
             self.sandboxing_flag_set(),
-        );
+        )
+        .with_site_for_cookies(document.site_for_cookies());
         load_data.destination = Destination::IFrame;
         load_data.policy_container = Some(window.as_global_scope().policy_container());
 

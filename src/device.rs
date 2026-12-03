@@ -1,8 +1,10 @@
 //! Window-wide backend selection. Remote connections use the user's SSH trust
 //! configuration, never a network listener or a copied credential store.
+use output_hangup::OutputHangup;
 use serde::{Deserialize, Serialize};
 use std::{
     fs, io,
+    os::fd::{AsFd, AsRawFd, BorrowedFd},
     os::unix::{
         fs::PermissionsExt,
         net::{UnixListener, UnixStream},
@@ -14,10 +16,13 @@ use std::{
     time::{Duration, Instant},
 };
 
+mod multiplex;
 #[cfg(test)]
 mod no_start_tests;
+mod output_hangup;
 pub mod placement;
 pub mod provision;
+pub mod window_retirement;
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -30,8 +35,10 @@ pub struct Device {
     #[serde(default = "default_executable")]
     pub executable: String,
 }
+const DEFAULT_EXECUTABLE: &str = "cagents";
+
 fn default_executable() -> String {
-    "cagents".into()
+    DEFAULT_EXECUTABLE.into()
 }
 #[derive(Default, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -106,8 +113,13 @@ const MULTIPLEX_RETRY: Duration = Duration::from_secs(300);
 /// answer would hold process exit for `ConnectTimeout` and then log in afresh.
 const MASTER_EXIT_TIMEOUT: Duration = Duration::from_secs(2);
 
-pub(crate) const BRIDGE_ABSENT_EXIT: u8 = 69;
+pub const BRIDGE_ABSENT_EXIT: u8 = 69;
 const BRIDGE_ABSENT_MARKER: &str = "cagents daemon bridge: daemon_not_running";
+pub const BRIDGE_TRANSITION_EXIT: u8 = 75;
+const BRIDGE_TRANSITION_MARKER: &str = "cagents daemon bridge: daemon_transitioning";
+const BRIDGE_RESERVATION_MARKER: &str = "cagents daemon bridge: reservation_only";
+/// The multiplexed SSH command ran, before it looked up or started cagents.
+const BRIDGE_LOGIN_MARKER: &str = "cagents daemon bridge: logged_in";
 /// What a device bridge writes to stderr as it starts, before it looks for
 /// its daemon: SSH logged in and ran cagents there, so a device that then
 /// says nothing is slow rather than unreachable. An older bridge never says
@@ -121,15 +133,32 @@ impl std::fmt::Display for DaemonNotRunning {
     }
 }
 impl std::error::Error for DaemonNotRunning {}
-pub(crate) fn daemon_absent(error: &io::Error) -> bool {
+pub fn daemon_absent(error: &io::Error) -> bool {
     error
         .get_ref()
         .is_some_and(|error| error.is::<DaemonNotRunning>())
 }
+#[derive(Debug)]
+struct DaemonTransitioning {
+    reservation_only: bool,
+}
+
+impl std::fmt::Display for DaemonTransitioning {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("The inventory lease is held but the daemon is not accepting connections")
+    }
+}
+
+impl std::error::Error for DaemonTransitioning {}
+
+pub fn daemon_transitioning(error: &io::Error) -> bool {
+    error
+        .get_ref()
+        .is_some_and(|error| error.is::<DaemonTransitioning>())
+}
 /// The selected device's daemon speaks another protocol than this computer's
 /// executables, so no window or command here can use it. Which side is older
-/// decides the fix: an older device is brought to this build with
-/// `cagents device update`; a newer one is never downgraded.
+/// decides which installation needs updating.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Incompatible {
     pub device: String,
@@ -137,11 +166,24 @@ pub struct Incompatible {
     pub actual: u16,
 }
 impl Incompatible {
-    /// Whether the device runs the older build, which this computer can update.
+    /// Whether the device runs an older build.
     pub fn device_is_older(&self) -> bool {
         self.actual < crate::terminal_ipc::PROTOCOL_VERSION
     }
 }
+/// Whether this version requires the older daemon to be stopped before updating.
+pub fn requires_offline_update(protocol: u16) -> bool {
+    protocol < crate::terminal_ipc::PROTOCOL_VERSION
+        && !crate::update::source::is_qualified_source(protocol)
+}
+
+/// The next step for a device whose running daemon cannot transfer its sessions.
+pub fn offline_update_instructions(device: &str) -> String {
+    format!(
+        "Save your work and quit every Cagents window on {device}. Then stop its cagents daemon and update cagents there before reconnecting."
+    )
+}
+
 impl std::fmt::Display for Incompatible {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         let Self { device, actual } = self;
@@ -149,8 +191,16 @@ impl std::fmt::Display for Incompatible {
         if self.device_is_older() {
             write!(
                 f,
-                "{device} runs an older cagents (protocol {actual}) than this computer (protocol {ours}). Run `cagents device update {device}` to install this computer's version there; its terminals keep running."
-            )
+                "{device} runs an older cagents (protocol {actual}) than this computer (protocol {ours}). "
+            )?;
+            if requires_offline_update(*actual) {
+                f.write_str(&offline_update_instructions(device))
+            } else {
+                write!(
+                    f,
+                    "Run `cagents device update {device}` to review and install this computer's version there."
+                )
+            }
         } else {
             write!(
                 f,
@@ -294,13 +344,53 @@ pub(crate) fn existing_daemon_missing() -> bool {
         .and_then(|transport| transport.newest_stream())
         .is_some_and(|stream| stream.failure().daemon_missing)
 }
+/// What SSH, or this computer starting it, said when the selected device's
+/// newest stream failed: for the details of a connection the caller lost,
+/// which is most likely that stream.
+pub fn newest_stream_diagnostic() -> Option<String> {
+    let failure = selected_transport(bridge_no_start())?
+        .newest_stream()?
+        .failure();
+    failure.unreachable.or(failure.diagnostic)
+}
+/// What a failed read-only bridge established about the device.
+pub enum RemoteStatusRefusal {
+    LeaseHeld { daemon_present: bool },
+    OldCli,
+}
+
+pub fn remote_status_refusal() -> Option<RemoteStatusRefusal> {
+    let failure = selected_transport(true)?.newest_stream()?.failure();
+    if let Some(daemon_present) = failure.held_lease_daemon_present {
+        Some(RemoteStatusRefusal::LeaseHeld { daemon_present })
+    } else if failure.old_cli {
+        Some(RemoteStatusRefusal::OldCli)
+    } else {
+        None
+    }
+}
+
 // Best effort: `eprintln!` would panic, ending the bridge before it serves
 // anything, if SSH has already closed stderr.
-pub(crate) fn report_absent_bridge() {
+pub fn report_absent_bridge() {
     use io::Write as _;
     let _ = writeln!(io::stderr().lock(), "{BRIDGE_ABSENT_MARKER}");
 }
-pub(crate) fn report_bridge_started() {
+pub fn report_transitioning_bridge(error: &io::Error) {
+    use io::Write as _;
+    let mut stderr = io::stderr().lock();
+    let _ = writeln!(stderr, "{BRIDGE_TRANSITION_MARKER}");
+    // Older clients and other bridge consumers still see the held lease.
+    if error
+        .get_ref()
+        .and_then(|cause| cause.downcast_ref::<DaemonTransitioning>())
+        .is_some_and(|transition| transition.reservation_only)
+    {
+        let _ = writeln!(stderr, "{BRIDGE_RESERVATION_MARKER}");
+    }
+}
+
+pub fn report_bridge_started() {
     use io::Write as _;
     let _ = writeln!(io::stderr().lock(), "{BRIDGE_STARTED_MARKER}");
 }
@@ -313,7 +403,7 @@ fn answer_wait() -> String {
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
 #[repr(u8)]
 pub enum Reached {
-    /// SSH logged in: this stream has a listening control connection.
+    /// SSH ran the remote command or published its control socket.
     LoggedIn = 1,
     /// cagents started there and said so.
     BridgeStarted = 2,
@@ -325,12 +415,15 @@ pub enum Reached {
 struct StreamStatus {
     /// The device has sent something back on this stream.
     answered: std::sync::atomic::AtomicBool,
-    /// SSH is still running and nothing has come back on this stream yet.
+    /// SSH is waiting for its first reply, or was when the caller left.
+    /// Retained on caller departure so a timed-out handshake can classify it.
     awaiting: std::sync::atomic::AtomicBool,
     /// A [`Reached`] as `u8`, or 0 for nothing known.
     reached: std::sync::atomic::AtomicU8,
     /// The private master socket used by this stream, when multiplexing.
     control: Option<String>,
+    /// The session this stream is carried on, whose progress is its own.
+    session: Mutex<Option<Arc<StreamStatus>>>,
     failure: Mutex<StreamFailure>,
 }
 #[derive(Clone, Default)]
@@ -339,6 +432,10 @@ struct StreamFailure {
     unreachable: Option<String>,
     /// The remote bridge explicitly reported that its daemon was absent.
     daemon_missing: bool,
+    /// Daemon presence reported by a bridge that found a held lease.
+    /// Older bridges reported only the lease, which counts as presence.
+    held_lease_daemon_present: Option<bool>,
+    old_cli: bool,
     /// SSH's diagnostic for any other failure of this stream.
     diagnostic: Option<String>,
 }
@@ -375,7 +472,16 @@ impl StreamStatus {
             .fetch_max(reached as u8, std::sync::atomic::Ordering::AcqRel);
     }
     fn reached(&self) -> Option<Reached> {
-        match self.reached.load(std::sync::atomic::Ordering::Acquire) {
+        let own = self.reached.load(std::sync::atomic::Ordering::Acquire);
+        let session = self
+            .session
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .as_ref()
+            .map_or(0, |session| {
+                session.reached.load(std::sync::atomic::Ordering::Acquire)
+            });
+        match own.max(session) {
             1 => Some(Reached::LoggedIn),
             2 => Some(Reached::BridgeStarted),
             _ => None,
@@ -532,7 +638,19 @@ pub fn select(name: Option<&str>) -> io::Result<()> {
         })?;
     SELECTED
         .set(ConnectionContext::new(device))
-        .map_err(|_| io::Error::other("device is already selected"))
+        .map_err(|_| io::Error::other("device is already selected"))?;
+    // Every daemon connection is now an SSH stream costing about ten
+    // descriptors. At the customary soft limit, a window holding its cards
+    // and chats ran out at about ninety, and the bridge then dropped each new
+    // connection with its request unread, which its client read as a reset.
+    // SSH, which polls, keeps the raised limit: restoring it takes a
+    // pre-exec hook, which would make each stream's spawn of this large
+    // process a full fork rather than a `posix_spawn`. cagents' own
+    // executables, which start rarely, get back the limit this process was
+    // given (`descriptor_limit::companion`), so a daemon one of them starts
+    // still gives its terminals that limit.
+    crate::descriptor_limit::raise();
+    Ok(())
 }
 /// A namespace independent of both the local primary window and other devices.
 pub fn window_slot(slot: Option<&str>) -> io::Result<Option<String>> {
@@ -564,6 +682,25 @@ pub fn scoped_window_slot(device: &str, slot: &str) -> String {
     }
     format!("device-{suffix}")
 }
+// Keep the same width as a named device slot so older launchers can reopen
+// the exact name within the same Unix-socket path budget. Named hashes are hex.
+const FRESH_WINDOW_PREFIX: &str = "device-w";
+
+pub fn fresh_window_slot() -> String {
+    use base64::{Engine, engine::general_purpose::URL_SAFE_NO_PAD};
+    let id = uuid::Uuid::new_v4();
+    format!(
+        "{FRESH_WINDOW_PREFIX}{}",
+        URL_SAFE_NO_PAD.encode(&id.as_bytes()[..11])
+    )
+}
+
+fn is_fresh_window_slot(slot: &str) -> bool {
+    use base64::{Engine, engine::general_purpose::URL_SAFE_NO_PAD};
+    slot.strip_prefix(FRESH_WINDOW_PREFIX)
+        .is_some_and(|suffix| suffix.len() == 15 && URL_SAFE_NO_PAD.decode(suffix).is_ok())
+}
+
 pub struct Cleanup;
 impl Drop for Cleanup {
     fn drop(&mut self) {
@@ -590,19 +727,6 @@ impl Cancellation {
     }
     fn is_cancelled(&self) -> bool {
         self.flag.load(std::sync::atomic::Ordering::Acquire)
-    }
-    /// Waits up to `timeout` for cancellation, and says whether it came.
-    fn wait(&self, timeout: Duration) -> bool {
-        use std::os::fd::AsRawFd;
-        let mut descriptor = libc::pollfd {
-            fd: self.reader.as_raw_fd(),
-            events: libc::POLLIN,
-            revents: 0,
-        };
-        let milliseconds = libc::c_int::try_from(timeout.as_millis()).unwrap_or(libc::c_int::MAX);
-        // SAFETY: one valid pollfd, which outlives the call.
-        unsafe { libc::poll(&mut descriptor, 1, milliseconds) };
-        self.is_cancelled()
     }
     fn cancel(&self) {
         self.flag.store(true, std::sync::atomic::Ordering::Release);
@@ -681,7 +805,7 @@ impl Drop for Bridge {
         }
     }
 }
-fn join_bounded(worker: thread::JoinHandle<()>, timeout: Duration) {
+fn join_bounded<T>(worker: thread::JoinHandle<T>, timeout: Duration) {
     let deadline = Instant::now() + timeout;
     while !worker.is_finished() && Instant::now() < deadline {
         thread::sleep(Duration::from_millis(5));
@@ -706,6 +830,32 @@ fn remote_executable(executable: &str) -> String {
         None => quote(executable),
     }
 }
+// Shared by the bridge and the install probe so they agree on whether the
+// selected executable can be reached over SSH.
+const FIND_REMOTE_CLI: &str = "find_cagents() { \
+    if executable=$(command -v \"$1\" 2>/dev/null); then \
+        printf '%s\\n' \"$executable\"; \
+    elif [ \"$1\" = cagents ] && [ -n \"$HOME\" ] && \
+        [ -f \"$HOME/.local/bin/cagents\" ] && [ -x \"$HOME/.local/bin/cagents\" ]; then \
+        printf '%s\\n' \"$HOME/.local/bin/cagents\"; \
+    else \
+        return 1; \
+    fi; \
+}";
+
+fn remote_cli_command(executable: &str, arguments: &str) -> String {
+    if executable == DEFAULT_EXECUTABLE {
+        // The remote user's shell may be fish or csh. Run the lookup in a
+        // non-interactive POSIX shell and keep the remote PATH precedence.
+        let script = format!(
+            "{FIND_REMOTE_CLI}; executable=$(find_cagents cagents) || executable=cagents; exec \"$executable\" \"$@\""
+        );
+        format!("/bin/sh -c {} cagents {arguments}", quote(&script))
+    } else {
+        format!("{} {arguments}", remote_executable(executable))
+    }
+}
+
 /// `ssh HOST EXECUTABLE ARGUMENTS` as a person would type it on this
 /// computer. The device's shell, not this one, must read `~/`, and this
 /// shell must not split or expand anything else, so those are quoted.
@@ -764,15 +914,12 @@ fn ssh(control: Option<&str>) -> Command {
 fn bridge_command(transport: &Transport, control: Option<&str>) -> Command {
     let mut command = ssh(control);
     command.args(["--", &transport.device.host]);
-    let policy = if transport.no_start {
-        " --no-start"
+    let arguments = if transport.no_start {
+        "--no-start daemon bridge"
     } else {
-        ""
+        "daemon bridge"
     };
-    command.arg(format!(
-        "{}{policy} daemon bridge",
-        remote_executable(&transport.device.executable)
-    ));
+    command.arg(remote_cli_command(&transport.device.executable, arguments));
     command
 }
 /// The control socket of one master, or `None` where SSH could not use it:
@@ -945,64 +1092,9 @@ fn run_bridge(listener: UnixListener, transport: Arc<Transport>) {
 fn run_bridge_with(
     listener: UnixListener,
     transport: Arc<Transport>,
-    mut accept: impl FnMut(&UnixListener) -> io::Result<(UnixStream, std::os::unix::net::SocketAddr)>,
+    accept: impl FnMut(&UnixListener) -> io::Result<(UnixStream, std::os::unix::net::SocketAddr)>,
 ) {
-    let mut workers = Vec::new();
-    let mut backoff = Duration::ZERO;
-    while !transport.cancelled.is_cancelled() {
-        // Reap completed connections during normal operation, not just on close.
-        let mut index = 0;
-        while index < workers.len() {
-            if thread::JoinHandle::is_finished(&workers[index]) {
-                let _ = workers.swap_remove(index).join();
-            } else {
-                index += 1;
-            }
-        }
-        match accept(&listener) {
-            Ok((stream, _)) => {
-                backoff = Duration::ZERO;
-                let owned = transport.clone();
-                if let Ok(worker) = thread::Builder::new().name("cagents-device-connection".into())
-                    .spawn(move || {
-                        if let Err(error) = forward(&owned, stream)
-                            && !owned.cancelled.is_cancelled()
-                        {
-                            tracing::warn!(device = owned.device.name, %error, "remote daemon connection ended; verify SSH access");
-                        }
-                    }) { workers.push(worker); }
-            }
-            Err(error) if error.kind() == io::ErrorKind::WouldBlock => {
-                if wait_transport_io(&listener, libc::POLLIN, &transport.cancelled, None).is_err() {
-                    break;
-                }
-            }
-            Err(error) if error.kind() == io::ErrorKind::Interrupted => {}
-            // Streams already connected keep working; new connections wait
-            // until there is room for them again.
-            Err(error) if transient_accept_error(&error) => {
-                if backoff.is_zero() {
-                    tracing::warn!(device = transport.device.name, %error, "the device bridge could not accept a connection; retrying");
-                }
-                record_bridge_error(&transport, &error);
-                backoff = (backoff * 2).clamp(Duration::from_millis(10), ACCEPT_BACKOFF_LIMIT);
-                if transport.cancelled.wait(backoff) {
-                    break;
-                }
-            }
-            Err(error) => {
-                tracing::warn!(device = transport.device.name, %error, "the device bridge stopped accepting connections; the next connection starts another");
-                record_bridge_error(&transport, &error);
-                break;
-            }
-        }
-    }
-    transport.cancelled.cancel();
-    drop(listener);
-    let deadline = Instant::now() + MASTER_EXIT_TIMEOUT;
-    for worker in workers {
-        join_bounded(worker, deadline.saturating_duration_since(Instant::now()));
-    }
+    multiplex::run(listener, transport, Arc::new(multiplex::ssh_link), accept);
 }
 /// Spawn one stream. When its master is not listening this stream becomes it
 /// (`ControlMaster=auto`, which also reconnects alone past a stale, unresponsive
@@ -1124,6 +1216,7 @@ struct Forwarding {
     stop_diagnostics: Arc<Cancellation>,
     status: Arc<StreamStatus>,
     settled: bool,
+    caller_abandoned: bool,
     transport: Option<Arc<Transport>>,
 }
 impl Forwarding {
@@ -1150,6 +1243,7 @@ impl Forwarding {
             stop_diagnostics: stop,
             status,
             settled: false,
+            caller_abandoned: false,
             transport,
         };
         let mut input = forwarding
@@ -1217,6 +1311,13 @@ impl Forwarding {
             .expect("forwarding output started")
             .join()
             .unwrap_or_else(|_| Err(io::Error::other("SSH output worker panicked")));
+        if result.as_ref().is_err_and(output_peer_closed) {
+            self.caller_abandoned = true;
+            // Dropping the forwarding guard ends this SSH session even if the
+            // remote command is waiting for a daemon reply. A mux master can
+            // keep serving the other sessions.
+            return Ok(());
+        }
         // EOF and copy failure must wake the input worker before waiting for
         // the child, whose remote command may itself be waiting for stdin EOF.
         // Wake the input copier (and remote stdin) while retaining our output
@@ -1279,6 +1380,17 @@ impl Forwarding {
                 unreachable,
                 daemon_missing: status.code() == Some(i32::from(BRIDGE_ABSENT_EXIT))
                     && detail.daemon_absent,
+                held_lease_daemon_present: (status.code()
+                    == Some(i32::from(BRIDGE_TRANSITION_EXIT))
+                    && detail.daemon_transitioning)
+                    .then_some(!detail.reservation_only),
+                old_cli: transport.no_start
+                    && status.code() == Some(2)
+                    && self.status.reached() != Some(Reached::BridgeStarted)
+                    && detail.text.lines().chain(detail.tail.lines()).any(|line| {
+                        line.trim_start()
+                            .starts_with("error: unexpected argument '--no-start'")
+                    }),
                 diagnostic: Some(diagnostic),
             };
         }
@@ -1291,9 +1403,11 @@ impl Forwarding {
 }
 impl Drop for Forwarding {
     fn drop(&mut self) {
-        self.status
-            .awaiting
-            .store(false, std::sync::atomic::Ordering::Release);
+        if !self.caller_abandoned {
+            self.status
+                .awaiting
+                .store(false, std::sync::atomic::Ordering::Release);
+        }
         self.stop_diagnostics.cancel();
         let _ = self.stream.shutdown(std::net::Shutdown::Both);
         if !self.settled {
@@ -1325,59 +1439,73 @@ fn nonblocking(fd: &impl std::os::fd::AsRawFd) -> io::Result<()> {
     }
 }
 fn wait_transport_io(
-    fd: &impl std::os::fd::AsRawFd,
+    fd: BorrowedFd<'_>,
     events: libc::c_short,
-    stop: &Cancellation,
+    stop: Option<&Cancellation>,
     transport: Option<&Transport>,
+    output: Option<&OutputHangup>,
 ) -> io::Result<()> {
-    use std::os::fd::AsRawFd;
-    let mut descriptors = vec![
-        libc::pollfd {
-            fd: fd.as_raw_fd(),
-            events,
-            revents: 0,
-        },
-        libc::pollfd {
-            fd: stop.reader.as_raw_fd(),
-            events: libc::POLLIN,
-            revents: 0,
-        },
+    let descriptor = |fd, events| libc::pollfd {
+        fd,
+        events,
+        revents: 0,
+    };
+    let cancellation_fd = |stop: Option<&Cancellation>| {
+        descriptor(
+            stop.map_or(-1, |stop| stop.reader.as_raw_fd()),
+            libc::POLLIN,
+        )
+    };
+    let mut descriptors = [
+        descriptor(fd.as_raw_fd(), events),
+        cancellation_fd(stop),
+        cancellation_fd(transport.map(|transport| &transport.cancelled)),
+        output.map_or_else(|| descriptor(-1, 0), OutputHangup::descriptor),
     ];
-    if let Some(transport) = transport {
-        descriptors.push(libc::pollfd {
-            fd: transport.cancelled.reader.as_raw_fd(),
-            events: libc::POLLIN,
-            revents: 0,
-        });
-    }
     loop {
-        if stop.is_cancelled()
+        if stop.is_some_and(Cancellation::is_cancelled)
             || transport.is_some_and(|transport| transport.cancelled.is_cancelled())
         {
             return Ok(());
         }
-        // SAFETY: every descriptor stays owned for this poll; the cancellation
-        // writer shuts down to wake all waiters, without consuming a token.
+        // SAFETY: every descriptor stays owned for this poll. A negative
+        // descriptor disables its slot.
         if unsafe {
             libc::poll(
                 descriptors.as_mut_ptr(),
                 descriptors.len() as libc::nfds_t,
                 -1,
             )
-        } >= 0
+        } < 0
         {
+            let error = io::Error::last_os_error();
+            if error.kind() != io::ErrorKind::Interrupted {
+                return Err(error);
+            }
+            continue;
+        }
+        if let Some(output) = output
+            && output.closed(descriptors[3].revents)?
+        {
+            return Err(io::ErrorKind::BrokenPipe.into());
+        }
+        if descriptors[..3].iter().any(|fd| fd.revents != 0) {
             return Ok(());
         }
-        let error = io::Error::last_os_error();
-        if error.kind() != io::ErrorKind::Interrupted {
-            return Err(error);
-        }
+        // A Darwin output watch can also report ordinary write readiness.
     }
 }
 
+fn output_peer_closed(error: &io::Error) -> bool {
+    matches!(
+        error.kind(),
+        io::ErrorKind::BrokenPipe | io::ErrorKind::ConnectionReset
+    )
+}
+
 fn copy_transport(
-    reader: &mut (impl io::Read + std::os::fd::AsRawFd),
-    writer: &mut (impl io::Write + std::os::fd::AsRawFd),
+    reader: &mut (impl io::Read + AsFd),
+    writer: &mut (impl io::Write + AsFd),
     stop: &Cancellation,
     transport: Option<&Transport>,
     answered: Option<&StreamStatus>,
@@ -1386,6 +1514,11 @@ fn copy_transport(
     let cancelled = || {
         stop.is_cancelled() || transport.is_some_and(|transport| transport.cancelled.is_cancelled())
     };
+    // Only the reply copier watches its output peer. The input copier
+    // forwards the caller's write-half close by closing SSH stdin.
+    let output = answered
+        .map(|_| OutputHangup::new(writer.as_fd()))
+        .transpose()?;
     let mut buffer = [0u8; 64 * 1024];
     let mut total = 0;
     while !cancelled() {
@@ -1394,7 +1527,13 @@ fn copy_transport(
             Ok(count) => count,
             Err(error) if error.kind() == io::ErrorKind::Interrupted => continue,
             Err(error) if error.kind() == io::ErrorKind::WouldBlock => {
-                wait_transport_io(reader, libc::POLLIN, stop, transport)?;
+                wait_transport_io(
+                    reader.as_fd(),
+                    libc::POLLIN,
+                    Some(stop),
+                    transport,
+                    output.as_ref(),
+                )?;
                 continue;
             }
             Err(error) => return Err(error),
@@ -1412,7 +1551,7 @@ fn copy_transport(
                 Ok(written) => offset += written,
                 Err(error) if error.kind() == io::ErrorKind::Interrupted => {}
                 Err(error) if error.kind() == io::ErrorKind::WouldBlock => {
-                    wait_transport_io(writer, libc::POLLOUT, stop, transport)?;
+                    wait_transport_io(writer.as_fd(), libc::POLLOUT, Some(stop), transport, None)?;
                 }
                 Err(error) => return Err(error),
             }
@@ -1433,25 +1572,63 @@ struct ForwardingDiagnostics {
     /// login banner printed before it.
     tail: String,
     daemon_absent: bool,
+    daemon_transitioning: bool,
+    reservation_only: bool,
 }
+
+/// Matches a complete receipt line independently of captured stderr length.
+struct Receipt {
+    marker: &'static [u8],
+    progress: Option<usize>,
+    seen: bool,
+}
+
+impl Receipt {
+    fn new(marker: &'static str) -> Self {
+        Self {
+            marker: marker.as_bytes(),
+            progress: Some(0),
+            seen: false,
+        }
+    }
+
+    fn push(&mut self, byte: u8) {
+        if byte == b'\n' {
+            self.seen = self.complete();
+            self.progress = Some(0);
+        } else {
+            self.progress = self.progress.and_then(|position| {
+                (self.marker.get(position) == Some(&byte)).then_some(position + 1)
+            });
+        }
+    }
+
+    fn complete(&self) -> bool {
+        self.seen || self.progress == Some(self.marker.len())
+    }
+}
+
 /// How much of the end of SSH's stderr is kept for its own error.
 const DIAGNOSTIC_TAIL: usize = 512;
 fn capture_diagnostics(
-    mut stderr: std::process::ChildStderr,
+    mut stderr: impl io::Read + AsFd,
     stop: &Cancellation,
     status: &StreamStatus,
 ) -> ForwardingDiagnostics {
-    use std::io::Read;
     let mut captured = Vec::new();
     let mut tail = std::collections::VecDeque::with_capacity(DIAGNOSTIC_TAIL);
     let mut chunk = [0u8; 1024];
-    let marker = BRIDGE_ABSENT_MARKER.as_bytes();
-    let mut marker_progress = Some(0usize);
-    let started = BRIDGE_STARTED_MARKER.as_bytes();
-    let mut started_progress = Some(0usize);
-    let mut daemon_absent = false;
+    let mut absent = Receipt::new(BRIDGE_ABSENT_MARKER);
+    let mut transitioning = Receipt::new(BRIDGE_TRANSITION_MARKER);
+    let mut reservation = Receipt::new(BRIDGE_RESERVATION_MARKER);
+    let mut login = Receipt::new(BRIDGE_LOGIN_MARKER);
+    let mut started = Receipt::new(BRIDGE_STARTED_MARKER);
     let mut cancelled_bytes = 0usize;
     loop {
+        // A WouldBlock can precede the child's final write and exit. Sample
+        // cancellation before reading so that a concurrent shutdown cannot
+        // make us treat that earlier WouldBlock as a completed drain.
+        let cancelled_before_read = stop.is_cancelled();
         match stderr.read(&mut chunk) {
             Ok(0) => break,
             Ok(count) => {
@@ -1463,22 +1640,19 @@ fn capture_diagnostics(
                 tail.extend(&chunk[start..count]);
                 // Parse the receipt independently of the bounded diagnostic
                 // prefix, including markers split across pipe reads.
-                for byte in &chunk[..count] {
-                    if *byte == b'\n' {
-                        daemon_absent |= marker_progress == Some(marker.len());
-                        marker_progress = Some(0);
-                        if started_progress == Some(started.len()) {
-                            status.reach(Reached::BridgeStarted);
-                        }
-                        started_progress = Some(0);
-                    } else {
-                        marker_progress = marker_progress.and_then(|index| {
-                            (index < marker.len() && marker[index] == *byte).then_some(index + 1)
-                        });
-                        started_progress = started_progress.and_then(|index| {
-                            (index < started.len() && started[index] == *byte).then_some(index + 1)
-                        });
-                    }
+                let (had_login, had_start) = (login.seen, started.seen);
+                for &byte in &chunk[..count] {
+                    absent.push(byte);
+                    transitioning.push(byte);
+                    reservation.push(byte);
+                    login.push(byte);
+                    started.push(byte);
+                }
+                if !had_login && login.seen {
+                    status.reach(Reached::LoggedIn);
+                }
+                if !had_start && started.seen {
+                    status.reach(Reached::BridgeStarted);
                 }
                 // Drain available bytes after settlement, but a persistent SSH
                 // master retaining a busy descriptor cannot prevent teardown.
@@ -1491,10 +1665,10 @@ fn capture_diagnostics(
             }
             Err(error) if error.kind() == io::ErrorKind::Interrupted => continue,
             Err(error) if error.kind() == io::ErrorKind::WouldBlock => {
-                if stop.is_cancelled() {
+                if cancelled_before_read {
                     break;
                 }
-                if wait_transport_io(&stderr, libc::POLLIN, stop, None).is_err()
+                if wait_transport_io(stderr.as_fd(), libc::POLLIN, Some(stop), None, None).is_err()
                     && !stop.is_cancelled()
                 {
                     break;
@@ -1505,14 +1679,23 @@ fn capture_diagnostics(
             Err(_) => break,
         }
     }
-    daemon_absent |= marker_progress == Some(marker.len());
-    if started_progress == Some(started.len()) {
+    if started.complete() {
         status.reach(Reached::BridgeStarted);
+    } else if login.complete() {
+        status.reach(Reached::LoggedIn);
     }
-    // The start receipt is for this computer, not part of what went wrong.
+    // These receipts are for this computer, not part of what went wrong.
     let without_receipt = |text: std::borrow::Cow<'_, str>| {
         text.lines()
-            .filter(|line| line.trim() != BRIDGE_STARTED_MARKER)
+            .filter(|line| {
+                !matches!(
+                    line.trim(),
+                    BRIDGE_LOGIN_MARKER
+                        | BRIDGE_STARTED_MARKER
+                        | BRIDGE_TRANSITION_MARKER
+                        | BRIDGE_RESERVATION_MARKER
+                )
+            })
             .collect::<Vec<_>>()
             .join("\n")
             .trim()
@@ -1521,7 +1704,9 @@ fn capture_diagnostics(
     ForwardingDiagnostics {
         text: without_receipt(String::from_utf8_lossy(&captured)),
         tail: without_receipt(String::from_utf8_lossy(tail.make_contiguous())),
-        daemon_absent,
+        daemon_absent: absent.complete(),
+        daemon_transitioning: transitioning.complete(),
+        reservation_only: reservation.complete(),
     }
 }
 
@@ -1556,6 +1741,12 @@ fn forward(transport: &Arc<Transport>, stream: UnixStream) -> io::Result<()> {
 /// it lacks, and find the daemon, starting it unless `--no-start` says not
 /// to. Returns the daemon's socket.
 pub(crate) fn bridge_socket() -> io::Result<PathBuf> {
+    bridge_preflight()?;
+    bridge_daemon_socket()
+}
+
+/// What a bridge checks once, before it serves any connection.
+fn bridge_preflight() -> io::Result<()> {
     if std::env::var_os(crate::agent_execution::AUTHORITY_ENV).is_some() {
         return Err(io::Error::new(
             io::ErrorKind::PermissionDenied,
@@ -1578,11 +1769,23 @@ pub(crate) fn bridge_socket() -> io::Result<PathBuf> {
         let directory = bridge_runtime_directory(std::path::Path::new("/run/user"), unsafe {
             libc::geteuid()
         })?;
-        return Err(Command::new(std::env::current_exe()?)
+        let mut command = Command::new(std::env::current_exe()?);
+        // Started by the same name, so a multiplexed bridge still sees an
+        // upgrade that repoints the link it was invoked through.
+        if let Some(name) = std::env::args_os().next() {
+            command.arg0(name);
+        }
+        return Err(command
             .args(std::env::args_os().skip(1))
             .env("XDG_RUNTIME_DIR", directory)
             .exec());
     }
+    Ok(())
+}
+
+/// The device's daemon socket for one bridged connection, starting the
+/// daemon unless `--no-start` says not to.
+fn bridge_daemon_socket() -> io::Result<PathBuf> {
     if crate::control::daemon_autostart_disabled() {
         crate::terminal::ipc::daemon_socket_path()
     } else {
@@ -1593,8 +1796,25 @@ pub(crate) fn bridge_socket() -> io::Result<PathBuf> {
 /// Runs on the selected host through SSH. stdout contains only framed protocol
 /// bytes; diagnostics stay on stderr. EOF detaches the UI, leaving jobs alive.
 pub fn serve_stdio() -> io::Result<()> {
-    let path = bridge_socket()?;
-    let stream = match crate::descriptor::connect_settled(&path) {
+    bridge_preflight()?;
+    let stream = connect_bridged_daemon()?;
+    // A single reader owns stdin. Use an unbuffered handle so a readiness
+    // check cannot block while stdio still has bytes buffered in userspace.
+    let stdin = fs::File::from(io::stdin().as_fd().try_clone_to_owned()?);
+    relay_stdio(stream, stdin, &mut io::stdout().lock())
+}
+
+/// Every daemon connection the computer that started this makes, over this
+/// one SSH session: `cagents daemon bridge --multiplex`.
+pub fn serve_multiplexed() -> io::Result<()> {
+    multiplex::serve_stdio()
+}
+
+/// Connects one bridged connection to the device's daemon. A daemon that is
+/// absent or between owners is a typed error the bridge reports as such.
+fn connect_bridged_daemon() -> io::Result<UnixStream> {
+    let path = bridge_daemon_socket()?;
+    let stream = match crate::control::connect_control_socket(&path, Duration::from_secs(5)) {
         Ok(stream) => stream,
         Err(error)
             if crate::control::daemon_autostart_disabled()
@@ -1604,9 +1824,14 @@ pub fn serve_stdio() -> io::Result<()> {
                 ) =>
         {
             if crate::daemon::HostLease::is_held_at(&path).map_err(io::Error::other)? {
+                // Only a definitive answer can refine the legacy receipt.
+                // A daemon starting up may not have published its PID yet.
+                let reservation_only = crate::daemon::RuntimePaths::discover()
+                    .and_then(|paths| crate::daemon::daemon_process_alive_at(&paths))
+                    .is_ok_and(|present| !present);
                 return Err(io::Error::new(
                     io::ErrorKind::WouldBlock,
-                    "The daemon still owns its inventory lease but is not accepting connections",
+                    DaemonTransitioning { reservation_only },
                 ));
             }
             return Err(io::Error::new(
@@ -1616,21 +1841,52 @@ pub fn serve_stdio() -> io::Result<()> {
         }
         Err(error) => return Err(error),
     };
-    let mut upstream = stream.try_clone()?;
-    let input = thread::spawn(move || {
-        let result = copy_flushed(&mut io::stdin().lock(), &mut upstream);
-        let _ = upstream.shutdown(std::net::Shutdown::Write);
-        result
-    });
-    let mut downstream = stream;
-    let result = copy_flushed(&mut downstream, &mut io::stdout().lock());
-    // stdin may stay blocked after a server disconnect. Process exit releases
-    // it; do not join that thread until its copy has already finished.
-    if input.is_finished() {
-        let _ = input.join();
-    }
-    result.map(|_| ())
+    Ok(stream)
 }
+
+fn relay_stdio(
+    mut stream: UnixStream,
+    mut stdin: impl io::Read + AsFd + Send + 'static,
+    stdout: &mut (impl io::Write + AsFd),
+) -> io::Result<()> {
+    use std::net::Shutdown;
+
+    // OpenSSH closes the stdout reader when the session is torn down. An
+    // intentional stdin EOF only half-closes the daemon connection.
+    let output = OutputHangup::new(stdout.as_fd())?;
+    let stop = Arc::new(Cancellation::new()?);
+    let input_stop = stop.clone();
+    let mut upstream = stream.try_clone()?;
+    let input = thread::Builder::new()
+        .name("cagents-bridge-stdin".into())
+        .spawn(move || {
+            let result = copy_flushed(&mut stdin, &mut upstream, |stdin| {
+                wait_transport_io(stdin.as_fd(), libc::POLLIN, Some(&input_stop), None, None)?;
+                if input_stop.is_cancelled() {
+                    return Err(io::ErrorKind::Interrupted.into());
+                }
+                Ok(())
+            });
+            let _ = upstream.shutdown(if result.is_ok() {
+                Shutdown::Write
+            } else {
+                Shutdown::Both
+            });
+        })?;
+    let result = copy_flushed(&mut stream, stdout, |stream| {
+        wait_transport_io(stream.as_fd(), libc::POLLIN, None, None, Some(&output))
+    });
+    // End the daemon connection before waiting on the input copier. Wake it
+    // whether it is waiting on SSH input or on daemon socket backpressure.
+    let _ = stream.shutdown(Shutdown::Both);
+    stop.cancel();
+    let _ = input.join();
+    match result {
+        Err(error) if error.kind() == io::ErrorKind::BrokenPipe => Ok(()),
+        result => result.map(|_| ()),
+    }
+}
+
 #[cfg(any(target_os = "linux", test))]
 fn bridge_runtime_directory(base: &std::path::Path, uid: u32) -> io::Result<PathBuf> {
     use std::os::unix::fs::MetadataExt;
@@ -1656,10 +1912,15 @@ fn bridge_runtime_directory(base: &std::path::Path, uid: u32) -> io::Result<Path
     Ok(directory)
 }
 
-fn copy_flushed(reader: &mut impl io::Read, writer: &mut impl io::Write) -> io::Result<u64> {
+fn copy_flushed<R: io::Read>(
+    reader: &mut R,
+    writer: &mut impl io::Write,
+    before_read: impl Fn(&R) -> io::Result<()>,
+) -> io::Result<u64> {
     let mut buffer = [0u8; 64 * 1024];
     let mut total = 0;
     loop {
+        before_read(reader)?;
         let count = match reader.read(&mut buffer) {
             Err(error) if error.kind() == io::ErrorKind::Interrupted => continue,
             result => result?,
@@ -1802,7 +2063,8 @@ pub fn environment(
 ) -> std::collections::BTreeMap<String, String> {
     if persistable {
         // An older device service may still report the session its daemon
-        // was started inside; that is never this conversation's.
+        // was started inside, or its login's display and desktop; neither is
+        // this conversation's to keep.
         SELECTED
             .get()
             .and_then(|context| context.environment.get())
@@ -1810,7 +2072,11 @@ pub fn environment(
             .map(|environment| {
                 environment
                     .iter()
-                    .filter(|(name, _)| !crate::agent::is_session_variable(name))
+                    .filter(|(name, _)| {
+                        !crate::agent::is_session_variable(name)
+                            && !crate::instance::GRAPHICAL_SESSION_VARIABLES
+                                .contains(&name.as_str())
+                    })
                     .map(|(name, value)| (name.clone(), value.clone()))
                     .collect()
             })
@@ -1983,6 +2249,105 @@ mod tests {
         assert!(context.socket_path().is_err());
     }
 
+    /// A device window holds one SSH stream per card and chat, each costing
+    /// the window about ten descriptors. At the customary soft limit the
+    /// bridge ran out at about ninety and dropped each new connection with
+    /// its request unread, which the client read as `ECONNRESET`: a project
+    /// row then said "Connection reset by peer (os error 104)".
+    #[test]
+    fn a_device_window_holds_more_streams_than_the_customary_descriptor_limit_allows() {
+        use std::io::{Read, Write};
+        const CHILD: &str = "CAGENTS_TEST_DEVICE_DESCRIPTOR_LIMIT";
+        const TEST: &str = "device::tests::a_device_window_holds_more_streams_than_the_customary_descriptor_limit_allows";
+        // A tenth of the customary limit, so a tenth of the streams exceed it.
+        const SOFT_LIMIT: libc::rlim_t = 102;
+        const STREAMS: usize = 24;
+        if std::env::var_os(CHILD).is_none() {
+            let root = tempfile::tempdir().unwrap();
+            let bin = root.path().join("bin");
+            let runtime = root.path().join("runtime");
+            fs::create_dir(&bin).unwrap();
+            fs::create_dir(&runtime).unwrap();
+            fs::set_permissions(&runtime, fs::Permissions::from_mode(0o700)).unwrap();
+            // The device echoes; what is measured is this computer's side.
+            // It predates multiplexing, so each connection is its own stream,
+            // as with a device running an older cagents.
+            let ssh = bin.join("ssh");
+            fs::write(
+                &ssh,
+                b"#!/bin/sh\ncase \"$*\" in *--multiplex*)\n  echo \"error: unexpected argument '--multiplex' found\" >&2\n  exit 2;;\nesac\nexec cat\n",
+            )
+            .unwrap();
+            fs::set_permissions(&ssh, fs::Permissions::from_mode(0o700)).unwrap();
+            let output = Command::new(std::env::current_exe().unwrap())
+                .args(["--exact", TEST, "--nocapture"])
+                .env(CHILD, "1")
+                .env("PATH", format!("{}:/usr/bin:/bin", bin.display()))
+                .env("XDG_CONFIG_HOME", root.path().join("config"))
+                .env("XDG_DATA_HOME", root.path().join("data"))
+                .env("XDG_RUNTIME_DIR", &runtime)
+                .output()
+                .unwrap();
+            assert!(
+                output.status.success(),
+                "isolated descriptor-limit test failed: {}{}",
+                String::from_utf8_lossy(&output.stdout),
+                String::from_utf8_lossy(&output.stderr)
+            );
+            assert!(String::from_utf8_lossy(&output.stdout).contains("1 passed"));
+            return;
+        }
+        let mut limit = libc::rlimit {
+            rlim_cur: 0,
+            rlim_max: 0,
+        };
+        // SAFETY: both calls only read or write this live rlimit, in a
+        // process of this test's own.
+        unsafe {
+            assert_eq!(libc::getrlimit(libc::RLIMIT_NOFILE, &mut limit), 0);
+            assert!(limit.rlim_max > SOFT_LIMIT * 4, "the fixture needs room");
+            limit.rlim_cur = SOFT_LIMIT;
+            assert_eq!(libc::setrlimit(libc::RLIMIT_NOFILE, &limit), 0);
+        }
+        save(Device {
+            name: "fixture".into(),
+            host: "fixture".into(),
+            executable: "cagents".into(),
+        })
+        .unwrap();
+        select(Some("fixture")).unwrap();
+        let socket = socket_path().unwrap().unwrap();
+        let mut streams = Vec::new();
+        for index in 0..STREAMS {
+            let mut stream =
+                crate::control::connect_control_socket(&socket, Duration::from_secs(5)).unwrap();
+            stream
+                .set_read_timeout(Some(Duration::from_secs(10)))
+                .unwrap();
+            let request = format!("request {index:02}\n");
+            stream.write_all(request.as_bytes()).unwrap();
+            let mut reply = vec![0; request.len()];
+            stream
+                .read_exact(&mut reply)
+                .unwrap_or_else(|error| panic!("stream {index} lost its request: {error}"));
+            assert_eq!(reply, request.as_bytes());
+            // Held, as a card's connection is.
+            streams.push(stream);
+        }
+        let mut raised = libc::rlimit {
+            rlim_cur: 0,
+            rlim_max: 0,
+        };
+        // SAFETY: reads into this live rlimit.
+        assert_eq!(
+            unsafe { libc::getrlimit(libc::RLIMIT_NOFILE, &mut raised) },
+            0
+        );
+        assert!(raised.rlim_cur > SOFT_LIMIT, "{}", raised.rlim_cur);
+        drop(streams);
+        drop(Cleanup);
+    }
+
     fn emfile() -> io::Error {
         io::Error::from_raw_os_error(libc::EMFILE)
     }
@@ -2048,6 +2413,8 @@ mod tests {
                     Err(io::Error::from_raw_os_error(libc::EBADF))
                 })
             });
+            // Accepting is tried once a connection waits.
+            let _waiting = UnixStream::connect(&stopped).unwrap();
             let deadline = Instant::now() + Duration::from_secs(5);
             while !worker.is_finished() && Instant::now() < deadline {
                 thread::sleep(Duration::from_millis(5));
@@ -2108,7 +2475,7 @@ mod tests {
             Device {
                 name: "fixture".into(),
                 host: "fixture-host".into(),
-                executable: "cagents".into(),
+                executable: "/fixture/cagents".into(),
             },
             directory.path().to_path_buf(),
         );
@@ -2132,7 +2499,7 @@ mod tests {
         ready.unwrap();
         assert_eq!(
             command.last().unwrap(),
-            "'cagents' --no-start daemon bridge"
+            "'/fixture/cagents' --no-start daemon bridge"
         );
     }
 
@@ -2142,7 +2509,7 @@ mod tests {
         let context = ConnectionContext::new(Device {
             name: "fixture".into(),
             host: "must-not-connect".into(),
-            executable: "cagents".into(),
+            executable: "/fixture/cagents".into(),
         });
         let mut retained = Vec::new();
         for no_start in [false, true] {
@@ -2169,8 +2536,11 @@ mod tests {
                 .to_string_lossy()
                 .into_owned()
         };
-        assert_eq!(command(&retained[0]), "'cagents' daemon bridge");
-        assert_eq!(command(&retained[1]), "'cagents' --no-start daemon bridge");
+        assert_eq!(command(&retained[0]), "'/fixture/cagents' daemon bridge");
+        assert_eq!(
+            command(&retained[1]),
+            "'/fixture/cagents' --no-start daemon bridge"
+        );
         context.close();
         assert!(
             retained
@@ -2193,7 +2563,7 @@ mod tests {
             let context = ConnectionContext::new(Device {
                 name: "fixture".into(),
                 host: "must-not-connect".into(),
-                executable: "cagents".into(),
+                executable: "/fixture/cagents".into(),
             });
             let mut captured = Vec::new();
             for no_start in [false, true] {
@@ -2220,12 +2590,12 @@ mod tests {
             let command = bridge_command(&captured[1], None);
             assert_eq!(
                 command.get_args().last().unwrap(),
-                "'cagents' --no-start daemon bridge"
+                "'/fixture/cagents' --no-start daemon bridge"
             );
             let command = bridge_command(&captured[0], None);
             assert_eq!(
                 command.get_args().last().unwrap(),
-                "'cagents' daemon bridge"
+                "'/fixture/cagents' daemon bridge"
             );
             context.close();
             return;
@@ -2332,6 +2702,56 @@ mod tests {
                 "{diagnostic}"
             );
         }
+    }
+
+    #[test]
+    fn stderr_written_between_an_empty_read_and_cancellation_is_kept() {
+        use std::io::{Read, Write};
+
+        struct LateStderr<'a> {
+            reader: UnixStream,
+            writer: UnixStream,
+            stop: &'a Cancellation,
+        }
+
+        impl Read for LateStderr<'_> {
+            fn read(&mut self, buffer: &mut [u8]) -> io::Result<usize> {
+                let result = self.reader.read(buffer);
+                if result
+                    .as_ref()
+                    .is_err_and(|error| error.kind() == io::ErrorKind::WouldBlock)
+                    && !self.stop.is_cancelled()
+                {
+                    // The child writes its last diagnostic and exits before
+                    // the consumer can act on the empty read.
+                    self.writer
+                        .write_all(b"me@fixture: Permission denied (publickey).\n")?;
+                    self.stop.cancel();
+                }
+                result
+            }
+        }
+
+        impl AsFd for LateStderr<'_> {
+            fn as_fd(&self) -> BorrowedFd<'_> {
+                self.reader.as_fd()
+            }
+        }
+
+        let (reader, writer) = UnixStream::pair().unwrap();
+        reader.set_nonblocking(true).unwrap();
+        let stop = Cancellation::new().unwrap();
+        let stderr = LateStderr {
+            reader,
+            writer,
+            stop: &stop,
+        };
+        let status = StreamStatus::new(None, false);
+        let detail = capture_diagnostics(stderr, &stop, &status);
+        assert_eq!(
+            ssh_reason(&detail.tail).as_deref(),
+            Some("me@fixture: Permission denied (publickey)")
+        );
     }
 
     #[test]
@@ -2491,15 +2911,20 @@ mod tests {
             )
         };
         // SSH still connecting, as to a host that drops its packets.
-        let (_client, silent) = start("exec sleep 30");
+        let (client, silent) = start("exec sleep 30");
         assert_eq!(
             newest_silence(&transport),
             Some(Silence::Unreachable(
                 "it did not answer within 30 seconds".into()
             ))
         );
-        drop(silent);
-        assert_eq!(newest_silence(&transport), None);
+        // A handshake reads the diagnostic after dropping its connection.
+        drop(client);
+        silent.finish(&transport.device).unwrap();
+        assert!(matches!(
+            newest_silence(&transport),
+            Some(Silence::Unreachable(_))
+        ));
         // A device that has answered is reached, however slow what follows.
         let (mut client, answered) = start("printf answer; exec sleep 30");
         let mut first = [0u8; 6];
@@ -2520,6 +2945,7 @@ mod tests {
             Some(Silence::Unreachable(_))
         ));
         drop(newest);
+        assert_eq!(newest_silence(&transport), None);
     }
 
     /// A device whose bridge said it started, then nothing more, was reached:
@@ -2551,7 +2977,7 @@ mod tests {
                 start_fixture(child, server, Some(transport.clone())).unwrap(),
             )
         };
-        let (_client, started) = start(&format!(
+        let (client, started) = start(&format!(
             "printf 'Welcome\\n{BRIDGE_STARTED_MARKER}\\n' >&2; exec sleep 30"
         ));
         let deadline = Instant::now() + Duration::from_secs(5);
@@ -2563,7 +2989,12 @@ mod tests {
             );
             thread::sleep(Duration::from_millis(10));
         }
-        drop(started);
+        drop(client);
+        started.finish(&transport.device).unwrap();
+        assert_eq!(
+            newest_silence(&transport),
+            Some(Silence::Slow(Reached::BridgeStarted))
+        );
 
         // SSH failing after the bridge started is the connection dropping,
         // not the device being out of reach.
@@ -3036,7 +3467,10 @@ mod tests {
             visible,
             pending: Vec::new(),
         };
-        assert_eq!(copy_flushed(&mut reader, &mut writer).unwrap(), 15);
+        assert_eq!(
+            copy_flushed(&mut reader, &mut writer, |_| Ok(())).unwrap(),
+            15
+        );
     }
     #[test]
     fn device_windows_are_separate_and_bounded() {
@@ -3058,6 +3492,29 @@ mod tests {
         ))
         .unwrap();
     }
+    #[test]
+    fn fresh_device_slots_fit_legacy_exact_reopen_without_aliasing_named_slots() {
+        let fresh = fresh_window_slot();
+        let named = scoped_window_slot("build-host", "primary");
+        assert!(is_fresh_window_slot(&fresh));
+        assert!(!is_fresh_window_slot(&named));
+        assert!(!is_fresh_window_slot("device-w00000000000000*"));
+        assert_eq!(fresh.len(), named.len());
+        crate::instance::validate_window_slot(&fresh).unwrap();
+        let args = [
+            "--device",
+            "build-host",
+            "--device-window-scoped",
+            "--window",
+            &fresh,
+        ]
+        .map(str::to_owned);
+        let exact = crate::instance::ui_options::parse(&args).unwrap().unwrap();
+        assert_eq!(exact.slot, Some(fresh.as_str()));
+        assert!(exact.device_window_scoped);
+        assert!(!exact.new_window);
+    }
+
     #[test]
     fn ssh_bridge_forwards_before_an_unpublished_master_and_propagates_eof() {
         use std::io::{BufRead, Write};
@@ -3125,6 +3582,138 @@ mod tests {
             assert_eq!(reader.read_line(&mut String::new()).unwrap(), 0);
             handler.join().unwrap();
         }
+    }
+
+    #[test]
+    fn ssh_forwarding_ends_an_idle_session_when_the_caller_drops_after_write_eof() {
+        use std::io::{BufRead, Write};
+        use std::net::Shutdown;
+
+        let child = Command::new("/bin/sh")
+            .args([
+                "-c",
+                "IFS= read -r request || exit 1; IFS= read -r extra && exit 2; \
+                 printf 'queued:%s\\n' \"$request\"; exec /bin/sleep 30",
+            ])
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .spawn()
+            .unwrap();
+        let (mut client, server) = UnixStream::pair().unwrap();
+        client
+            .set_read_timeout(Some(Duration::from_secs(2)))
+            .unwrap();
+        let directory = tempfile::tempdir().unwrap();
+        let transport = fixture_transport(
+            Device {
+                name: "fixture".into(),
+                host: "fixture".into(),
+                executable: "cagents".into(),
+            },
+            directory.path().to_owned(),
+        );
+        let forwarding = start_fixture(child, server, Some(transport.clone())).unwrap();
+        let status = forwarding.status.clone();
+        let (done, settled) = std::sync::mpsc::channel();
+        let device = transport.device.clone();
+        let worker = thread::spawn(move || {
+            let _ = done.send(forwarding.finish(&device));
+        });
+
+        client.write_all(b"operation\n").unwrap();
+        client.shutdown(Shutdown::Write).unwrap();
+        let mut request = String::new();
+        std::io::BufReader::new(&client)
+            .read_line(&mut request)
+            .unwrap();
+        assert_eq!(request, "queued:operation\n");
+
+        drop(client);
+        let result = settled.recv_timeout(Duration::from_secs(2));
+        transport.cancelled.cancel();
+        worker.join().unwrap();
+        result
+            .expect("abandonment did not end the idle SSH session")
+            .unwrap();
+        assert!(status.failure().diagnostic.is_none());
+    }
+
+    #[test]
+    fn ssh_stdio_distinguishes_write_eof_from_an_abandoned_reply_path() {
+        use std::io::{Read, Write};
+
+        for half_close in [false, true] {
+            let (stdin, ssh_input) = crate::descriptor::pipe(false).unwrap();
+            let (ssh_output, stdout) = crate::descriptor::pipe(false).unwrap();
+            let mut ssh_input = Some(fs::File::from(ssh_input));
+            let mut ssh_output = fs::File::from(ssh_output);
+            let (bridge, mut daemon) = UnixStream::pair().unwrap();
+            daemon
+                .set_read_timeout(Some(Duration::from_secs(2)))
+                .unwrap();
+            let (done, settled) = std::sync::mpsc::channel();
+            let worker = thread::spawn(move || {
+                done.send(relay_stdio(
+                    bridge,
+                    fs::File::from(stdin),
+                    &mut fs::File::from(stdout),
+                ))
+                .unwrap();
+            });
+            ssh_input.as_mut().unwrap().write_all(b"operation").unwrap();
+            let mut request = [0; 9];
+            daemon.read_exact(&mut request).unwrap();
+            assert_eq!(&request, b"operation");
+
+            if half_close {
+                // SSH stdin EOF must reach the daemon without closing its
+                // ability to reply or ending the bridge.
+                drop(ssh_input.take());
+                assert_eq!(daemon.read(&mut [0]).unwrap(), 0);
+                daemon.write_all(b"waiting").unwrap();
+                assert!(
+                    crate::descriptor::wait_for_activity(
+                        ssh_output.as_fd(),
+                        libc::POLLIN,
+                        Some(Instant::now() + Duration::from_secs(2)),
+                    )
+                    .unwrap()
+                );
+                let mut reply = [0; 7];
+                ssh_output.read_exact(&mut reply).unwrap();
+                assert_eq!(&reply, b"waiting");
+            }
+
+            // A lost SSH output reader must withdraw the connection even
+            // while an operation is queued and the daemon writes nothing.
+            drop(ssh_output);
+            settled
+                .recv_timeout(Duration::from_secs(2))
+                .expect("SSH output closure left the queued operation connected")
+                .unwrap();
+            worker.join().unwrap();
+            if !half_close {
+                assert_eq!(daemon.read(&mut [0]).unwrap(), 0);
+            }
+            assert!(daemon.write_all(b"late response").is_err());
+        }
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn ssh_stdio_preserves_a_daemon_connection_reset() {
+        use std::io::Write;
+
+        let (mut bridge, daemon) = UnixStream::pair().unwrap();
+        bridge.write_all(b"unread request").unwrap();
+        drop(daemon);
+        let (stdin, _ssh_input) = crate::descriptor::pipe(false).unwrap();
+        let (_ssh_output, stdout) = crate::descriptor::pipe(false).unwrap();
+
+        let error =
+            relay_stdio(bridge, fs::File::from(stdin), &mut fs::File::from(stdout)).unwrap_err();
+        assert_eq!(error.kind(), io::ErrorKind::ConnectionReset);
     }
 
     #[test]
@@ -3259,6 +3848,50 @@ mod tests {
         slots.pop();
         assert_eq!(Slot::acquire(&pool).0.index, 0);
     }
+    #[test]
+    fn default_remote_bridge_finds_the_installed_link_after_path() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let root = tempfile::tempdir().unwrap();
+        let home = root.path().join("remote home");
+        let path = root.path().join("path");
+        let installed = home.join(".local/bin");
+        fs::create_dir(&path).unwrap();
+        fs::create_dir_all(&installed).unwrap();
+        let executable = |directory: &Path, body: &str| {
+            let target = directory.join("cagents");
+            fs::write(&target, body).unwrap();
+            fs::set_permissions(target, fs::Permissions::from_mode(0o700)).unwrap();
+        };
+        executable(&installed, "#!/bin/sh\nprintf 'installed %s\\n' \"$*\"\n");
+        let bridge = |configured: &str| {
+            Command::new("/bin/sh")
+                .args([
+                    "-c",
+                    &remote_cli_command(configured, "--no-start daemon bridge"),
+                ])
+                .env_clear()
+                .env("HOME", &home)
+                .env("PATH", &path)
+                .output()
+                .unwrap()
+        };
+        let found = bridge(DEFAULT_EXECUTABLE);
+        assert!(found.status.success(), "{found:?}");
+        assert_eq!(found.stdout, b"installed --no-start daemon bridge\n");
+        let missing = bridge("custom-cagents");
+        assert_eq!(missing.status.code(), Some(127));
+        assert!(missing.stdout.is_empty());
+
+        executable(
+            &path,
+            "#!/bin/sh\nprintf 'from PATH %s\\n' \"$*\"\nexit 127\n",
+        );
+        let selected = bridge(DEFAULT_EXECUTABLE);
+        assert_eq!(selected.status.code(), Some(127));
+        assert_eq!(selected.stdout, b"from PATH --no-start daemon bridge\n");
+    }
+
     #[test]
     fn remote_command_quotes_executable_and_rejects_options() {
         assert_eq!(quote("/home/a'b/cagents"), "'/home/a'\\''b/cagents'");

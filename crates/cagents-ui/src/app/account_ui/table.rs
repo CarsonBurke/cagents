@@ -97,12 +97,29 @@ impl Table {
     }
 }
 
+/// Add account, which opens the menu of ways to add one.
+pub(in crate::app) fn add_id() -> widget::Id {
+    widget::Id::new("accounts.add")
+}
+
+/// An account row's actions control.
+pub(in crate::app) fn menu_id(account: &AccountId) -> widget::Id {
+    use std::hash::{Hash, Hasher};
+    let mut hasher = std::collections::hash_map::DefaultHasher::new();
+    account.hash(&mut hasher);
+    widget::Id::new(format!("accounts.menu.{:016x}", hasher.finish()))
+}
+
 pub(in crate::app) fn rename_id() -> widget::Id {
     widget::Id::new("accounts.rename")
 }
 
 pub(in crate::app) fn link_id() -> widget::Id {
     widget::Id::new("accounts.link-home")
+}
+
+pub(super) fn scroll_id() -> widget::Id {
+    widget::Id::new("accounts.scroll")
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -157,10 +174,13 @@ impl Column {
     /// line of dashes.
     fn shows(self, account: &AccountState) -> bool {
         let window = |kind| figures(account).and_then(|snapshot| window_of(snapshot, kind));
+        // Model pools take the room of the session and weekly columns, the
+        // periods their own allowances run over.
+        let pooled = !model_pools_of(account).is_empty();
         match self {
             Self::Plan => account.plan().is_some(),
-            Self::Session => window(account::WindowKind::Session).is_some(),
-            Self::Weekly => window(account::WindowKind::Weekly).is_some(),
+            Self::Session => pooled || window(account::WindowKind::Session).is_some(),
+            Self::Weekly => pooled || window(account::WindowKind::Weekly).is_some(),
             Self::Model => window(account::WindowKind::Scoped).is_some(),
             Self::Credits => figures(account).is_some_and(|snapshot| snapshot.credits.is_some()),
             Self::Status | Self::Updated => true,
@@ -257,34 +277,46 @@ fn layout_of(width: f32, shown: &[Column]) -> Layout {
 #[derive(Debug, Clone, Copy, PartialEq)]
 enum Slot {
     Column(Column),
-    /// The usage columns of a provider that reports no usage, as one cell
-    /// that says so.
-    Unreported {
+    /// The usage columns as one cell, for a provider that reports no usage
+    /// or reports it by model pool while it has no figures: the cell says
+    /// what the dashes it replaces could not.
+    Usage {
+        width: f32,
+    },
+    /// The usage columns' room shared between model pools: the figures of
+    /// the group's `index`th pool.
+    Pool {
+        index: usize,
         width: f32,
     },
 }
 
 impl Slot {
-    fn title(self) -> &'static str {
+    /// The title over this cell, for a group whose model pools are `pools`.
+    fn title<'a>(self, pools: &[&'a str]) -> &'a str {
         match self {
             Self::Column(column) => column.title(),
-            Self::Unreported { .. } => "Usage",
+            Self::Usage { .. } => "Usage",
+            Self::Pool { index, .. } => pools.get(index).copied().unwrap_or("Usage"),
         }
     }
 
     fn width(self, layout: &Layout) -> f32 {
         match self {
             Self::Column(column) => column.width(layout.usage),
-            Self::Unreported { width } => width,
+            Self::Usage { width } | Self::Pool { width, .. } => width,
         }
     }
 }
 
-/// The cells `provider`'s lines are laid out in: the layout's columns, with
-/// the usage columns of a provider that reports no usage joined into one,
-/// so its plan and status still line up with every other provider's.
-fn slots(layout: &Layout, provider: Provider) -> Vec<Slot> {
-    if account::reports_usage_limits(provider) {
+/// The cells `provider`'s lines are laid out in, for a group whose model
+/// pools are `pools`: the layout's columns, with the usage columns of a
+/// provider that reports no usage joined into one, and those of one that
+/// reports it by model pool shared among its pools, so its plan and status
+/// still line up with every other provider's.
+fn slots(layout: &Layout, provider: Provider, pools: usize) -> Vec<Slot> {
+    let pooled = account::limits_expected(provider);
+    if account::reports_usage_limits(provider) && !pooled {
         return layout.columns.iter().copied().map(Slot::Column).collect();
     }
     let mut slots = Vec::with_capacity(layout.columns.len());
@@ -295,17 +327,40 @@ fn slots(layout: &Layout, provider: Provider) -> Vec<Slot> {
         }
         let width = column.width(layout.usage);
         match slots.last_mut() {
-            Some(Slot::Unreported { width: joined }) => *joined += COLUMN_SPACING + width,
-            _ => slots.push(Slot::Unreported { width }),
+            Some(Slot::Usage { width: joined }) => *joined += COLUMN_SPACING + width,
+            _ => slots.push(Slot::Usage { width }),
         }
     }
+    if !pooled || pools == 0 {
+        return slots;
+    }
+    // As many pools as fit at the narrowest a usage cell is drawn, sharing
+    // the room evenly; the rest are in the popover, with every window.
     slots
+        .into_iter()
+        .flat_map(|slot| match slot {
+            Slot::Usage { width } => {
+                let fit = ((width + COLUMN_SPACING) / (NARROW_USAGE_WIDTH + COLUMN_SPACING))
+                    .floor()
+                    .max(1.0) as usize;
+                let count = pools.min(fit);
+                let share = (width - COLUMN_SPACING * (count - 1) as f32) / count as f32;
+                (0..count)
+                    .map(|index| Slot::Pool {
+                        index,
+                        width: share,
+                    })
+                    .collect()
+            }
+            slot => vec![slot],
+        })
+        .collect()
 }
 
 /// An account's figures, while they are figures rather than a state such
 /// as signed out.
 fn figures(account: &AccountState) -> Option<&UsageSnapshot> {
-    account.snapshot.as_ref().filter(|snapshot| {
+    account.usage().snapshot.as_ref().filter(|snapshot| {
         matches!(
             snapshot.status,
             UsageStatus::Ok | UsageStatus::Warning | UsageStatus::Limited
@@ -313,9 +368,73 @@ fn figures(account: &AccountState) -> Option<&UsageSnapshot> {
     })
 }
 
-/// The tightest of an account's windows of `kind`.
+/// The tightest of an account's windows of `kind`. A model pool's windows
+/// have cells of their own, under the pool's name.
 fn window_of(snapshot: &UsageSnapshot, kind: account::WindowKind) -> Option<&UsageWindow> {
-    account::tightest(snapshot.windows.iter().filter(|window| window.kind == kind))
+    account::tightest(
+        snapshot
+            .windows
+            .iter()
+            .filter(|window| window.kind == kind && account::model_pool(window).is_none()),
+    )
+}
+
+/// The model pools an account's figures name, in the provider's order.
+fn model_pools_of(account: &AccountState) -> Vec<&str> {
+    let mut pools: Vec<&str> = Vec::new();
+    for pool in figures(account)
+        .into_iter()
+        .flat_map(|snapshot| &snapshot.windows)
+        .filter_map(account::model_pool)
+    {
+        if !pools.contains(&pool) {
+            pools.push(pool);
+        }
+    }
+    pools
+}
+
+/// The model pools any of a group's accounts names, each once: the group's
+/// columns, where its provider reports allowances by pool.
+fn model_pools(state: &State, provider: Provider) -> Vec<&str> {
+    let mut pools: Vec<&str> = Vec::new();
+    for account in state.of(provider).filter(|account| listed(state, account)) {
+        for pool in model_pools_of(account) {
+            if !pools.contains(&pool) {
+                pools.push(pool);
+            }
+        }
+    }
+    pools
+}
+
+/// Which of a group's model `pools` get a column when only `fit` do: those
+/// the group is nearest the end of, in the provider's order, so a pool
+/// running out is never the one left to the popover.
+fn tightest_pools<'s>(
+    state: &State,
+    provider: Provider,
+    mut pools: Vec<&'s str>,
+    fit: usize,
+) -> Vec<&'s str> {
+    if pools.len() <= fit {
+        return pools;
+    }
+    let used = |pool: &str| {
+        state
+            .of(provider)
+            .filter(|account| listed(state, account))
+            .filter_map(figures)
+            .flat_map(|snapshot| &snapshot.windows)
+            .filter(|window| account::model_pool(window) == Some(pool))
+            .map(|window| window.used)
+            .fold(f32::NEG_INFINITY, f32::max)
+    };
+    let mut ranked = pools.clone();
+    ranked.sort_by(|left, right| used(right).total_cmp(&used(left)));
+    ranked.truncate(fit);
+    pools.retain(|pool| ranked.contains(pool));
+    pools
 }
 
 /// How one account compares with another under `sort`, ties broken by
@@ -379,9 +498,9 @@ fn shown_columns(state: &State, providers: &[Provider]) -> Vec<Column> {
 /// a system account whose check failed stays listed for its retry control,
 /// unless its CLI is missing, which the group explains with its remedy.
 pub(super) fn listed(state: &State, account: &AccountState) -> bool {
-    account.present
+    account.usage().present
         || !account.account.is_system()
-        || (account.failure.is_some()
+        || (account.usage().failure.is_some()
             && state.installed.get(&account.account.provider) != Some(&false))
 }
 
@@ -441,7 +560,7 @@ fn table(app: &Cagents, width: f32) -> Element<'_, Message> {
     if let Some((_, name, _)) = project {
         sections.push(
             design::caption(format!(
-                "Project: {name} · Choose ‘Use for this project’ from an account’s menu to use it for new shells and conversations in every worktree."
+                "Project: {name} · Choose ‘Use for this project’ from an account’s menu to use it for new conversations in every worktree."
             ))
             .into(),
         );
@@ -464,6 +583,7 @@ fn table(app: &Cagents, width: f32) -> Element<'_, Message> {
         .padding(Padding::from([space::L, GUTTER]))
         .center_x(Length::Fill),
     )
+    .id(scroll_id())
     .direction(iced::widget::scrollable::Direction::Vertical(
         design::scrollbar(),
     ))
@@ -513,6 +633,7 @@ fn toolbar<'a>(state: &'a State, layout: &Layout, browser_busy: bool) -> Element
             .align_y(Alignment::Center),
     )
     .name("Add account")
+    .id(add_id())
     .selected(state.table.add_menu)
     .class(cosmic::theme::Button::Suggested)
     .padding([space::XS, space::M])
@@ -532,7 +653,11 @@ fn toolbar<'a>(state: &'a State, layout: &Layout, browser_busy: bool) -> Element
                 add_button,
                 state.table.add_menu.then(|| add_menu(state, browser_busy)),
                 widget::popover::Position::Bottom,
-                action(Action::AddMenu(false)),
+                crate::ui_controls::Close::new(
+                    action(Action::AddMenu(false)),
+                    add_id(),
+                    |opener| action(Action::Escape(opener)),
+                ),
             )
         });
     let (title, caption) = match crate::device::selected() {
@@ -650,6 +775,7 @@ fn add_menu<'a>(state: &'a State, browser_busy: bool) -> Element<'a, Message> {
     };
     let claude = state.uses(Provider::Claude);
     let codex = state.uses(Provider::Codex);
+    let antigravity = state.uses(Provider::Antigravity);
     let mut items: Vec<Element<'a, Message>> = Vec::new();
     if claude {
         items.push(
@@ -731,6 +857,32 @@ fn add_menu<'a>(state: &'a State, browser_busy: bool) -> Element<'a, Message> {
             );
         }
     }
+    if antigravity {
+        items.push(
+            crate::ui_controls::popover_item(
+                crate::ui_controls::provider_icon(Provider::Antigravity),
+                if missing(Provider::Antigravity) {
+                    "Install Antigravity"
+                } else {
+                    "Antigravity"
+                },
+                if missing(Provider::Antigravity) {
+                    state.provider_settings_status(Provider::Antigravity)
+                } else {
+                    "Sign in with a Google account".into()
+                },
+                action(if missing(Provider::Antigravity) {
+                    Action::Install(Provider::Antigravity)
+                } else {
+                    Action::Add {
+                        provider: Provider::Antigravity,
+                        device: false,
+                    }
+                }),
+            )
+            .into(),
+        );
+    }
     if claude {
         items.push(
             crate::ui_controls::popover_item(
@@ -752,28 +904,55 @@ fn add_menu<'a>(state: &'a State, browser_busy: bool) -> Element<'a, Message> {
             )
             .into(),
         );
-        items.push(design::horizontal_rule());
+    }
+    if antigravity {
+        items.push(
+            crate::ui_controls::popover_item(
+                crate::ui_controls::provider_icon(Provider::Antigravity),
+                "Existing Antigravity home",
+                existing_home(Provider::Antigravity),
+                action(Action::LinkStart(Provider::Antigravity)),
+            )
+            .into(),
+        );
+    }
+    items.push(design::horizontal_rule());
+    if codex {
         items.push(
             crate::ui_controls::field::checkbox(state.table.own_codex_config)
                 .label("Keep a separate Codex configuration")
                 .on_toggle(|own| Message::AccountUi(Action::OwnCodexConfig(own)))
                 .into(),
         );
-    } else {
-        items.push(design::horizontal_rule());
     }
     items.push(
-        design::caption(match (claude, codex) {
-            (true, true) => "Logins stay separate. Codex accounts can share preferences; new Claude accounts start with a copy of your preferences.",
-            (true, false) => "Logins stay separate. New Claude accounts start with a copy of your preferences.",
-            _ => "Logins stay separate. Codex accounts can share preferences.",
-        })
-        .wrapping(cosmic::iced::widget::text::Wrapping::Word)
-        .into(),
+        design::caption(add_menu_note(claude, codex, antigravity))
+            .wrapping(cosmic::iced::widget::text::Wrapping::Word)
+            .into(),
     );
     widget::container(widget::column::with_children(items).spacing(space::XXS))
         .width(300)
         .into()
+}
+
+/// What the add menu says about how new accounts relate to each other and to
+/// the system login, for the providers it offers.
+fn add_menu_note(claude: bool, codex: bool, antigravity: bool) -> String {
+    let mut note = String::from("Logins stay separate.");
+    match (claude, codex) {
+        (true, true) => note.push_str(
+            " Codex accounts can share preferences; new Claude accounts start with a copy of your preferences.",
+        ),
+        (true, false) => {
+            note.push_str(" New Claude accounts start with a copy of your preferences.")
+        }
+        (false, true) => note.push_str(" Codex accounts can share preferences."),
+        (false, false) => {}
+    }
+    if antigravity {
+        note.push_str(" Each Antigravity account keeps its own conversations.");
+    }
+    note
 }
 
 fn link_form<'a>(state: &'a State, provider: Provider, path: &'a str) -> Element<'a, Message> {
@@ -789,6 +968,7 @@ fn link_form<'a>(state: &'a State, provider: Provider, path: &'a str) -> Element
                 .wrapping(cosmic::iced::widget::text::Wrapping::Word)
                 .into(),
             crate::ui_controls::field::text("Absolute path to the provider home", path)
+                .secure(state.address_display.path(path) != path)
                 .id(link_id())
                 .on_input(|value| Message::AccountUi(Action::LinkInput(value)))
                 .on_submit(|_| Message::AccountUi(Action::LinkCommit))
@@ -843,7 +1023,11 @@ fn group<'a>(
         header.push(
             crate::ui_controls::icon_button(
                 Icon::Plus,
-                format!("Add a {} account", provider.label()),
+                format!(
+                    "Add {} {} account",
+                    article(provider, false),
+                    provider.label()
+                ),
             )
             .compact()
             .on_press(Message::AccountUi(Action::Add {
@@ -863,13 +1047,19 @@ fn group<'a>(
         .spacing(space::S)
         .align_y(Alignment::Center);
 
+    let pools = model_pools(state, provider);
+    let fit = slots(layout, provider, pools.len())
+        .iter()
+        .filter(|slot| matches!(slot, Slot::Pool { .. }))
+        .count();
+    let pools = tightest_pools(state, provider, pools, fit);
     let mut lines: Vec<Element<'a, Message>> = Vec::new();
     if (count > 0 || !logins.is_empty()) && !layout.stacked {
-        lines.push(column_titles(layout, provider));
+        lines.push(column_titles(layout, provider, &pools));
     }
     for account in &rows {
         lines.push(design::horizontal_rule());
-        lines.push(row(app, account, layout, project));
+        lines.push(row(app, account, layout, &pools, project));
     }
     for login in logins {
         lines.push(design::horizontal_rule());
@@ -972,12 +1162,12 @@ fn line<'a>(
     .into()
 }
 
-fn column_titles<'a>(layout: &Layout, provider: Provider) -> Element<'a, Message> {
+fn column_titles<'a>(layout: &Layout, provider: Provider, pools: &[&str]) -> Element<'a, Message> {
     line(
         design::caption("Account").into(),
-        slots(layout, provider)
+        slots(layout, provider, pools.len())
             .into_iter()
-            .map(|slot| (slot.width(layout), design::caption(slot.title()).into()))
+            .map(|slot| (slot.width(layout), slot_title(slot, pools)))
             .collect(),
         iced::widget::Space::new().into(),
         design::ROW_HEIGHT,
@@ -1007,23 +1197,80 @@ fn dash<'a>() -> Element<'a, Message> {
     design::caption("—").into()
 }
 
+/// A cell's title: a pool's name, which the provider chooses, fades where
+/// it does not fit rather than running into the next title.
+fn slot_title<'a>(slot: Slot, pools: &[&str]) -> Element<'a, Message> {
+    match slot {
+        Slot::Pool { .. } => {
+            crate::ui_controls::FadeText::caption(slot.title(pools).to_owned()).into()
+        }
+        _ => design::caption(slot.title(pools).to_owned()).into(),
+    }
+}
+
+/// A model pool's cell: the window of it with least left, and every one of
+/// its windows behind it.
+fn pool_cell<'a>(
+    pool: &str,
+    snapshot: Option<&UsageSnapshot>,
+    now: Millis,
+    account: &AccountState,
+    mode: AccountUsageDisplay,
+) -> Element<'a, Message> {
+    let windows: Vec<&UsageWindow> = snapshot
+        .into_iter()
+        .flat_map(|snapshot| &snapshot.windows)
+        .filter(|window| account::model_pool(window) == Some(pool))
+        .collect();
+    let Some(lead) = account::tightest(windows.iter().copied()) else {
+        return dash();
+    };
+    let now_seconds = unix_seconds(now);
+    let tip = windows
+        .iter()
+        .fold(RichTip::new(pool.to_owned()), |tip, window| {
+            let named = UsageWindow {
+                label: account::window_name(window).to_owned(),
+                ..(*window).clone()
+            };
+            tip.row(super::window_row(&named, mode, now_seconds))
+        });
+    crate::interaction::tooltip(usage_cell(Some(lead), now, account, mode), tip)
+}
+
 fn row<'a>(
     app: &'a Cagents,
     account: &'a AccountState,
     layout: &Layout,
+    pools: &[&str],
     project: Option<(crate::model::ProjectId, &'a str, &'a Path)>,
 ) -> Element<'a, Message> {
     let state = &app.account_ui;
     let now = state.now_ms;
     let snapshot = figures(account);
-    let stale =
-        account.failure.is_some() || snapshot.is_some_and(|snapshot| is_stale(snapshot, now));
-    let cells = slots(layout, account.account.provider)
+    let stale = account.usage().failure.is_some()
+        || snapshot.is_some_and(|snapshot| is_stale(snapshot, now));
+    let unread = snapshot.and_then(|snapshot| unread_limits(account.account.provider, snapshot));
+    let cells = slots(layout, account.account.provider, pools.len())
         .into_iter()
         .map(|slot| {
             let column = match slot {
                 Slot::Column(column) => column,
-                Slot::Unreported { .. } => {
+                Slot::Pool { index, .. } => {
+                    let cell = pools.get(index).map_or_else(dash, |pool| {
+                        pool_cell(pool, snapshot, now, account, app.settings.account_usage_display)
+                    });
+                    return (slot, (slot.width(layout), cell));
+                }
+                // Why there are no figures is said in full beneath the row.
+                Slot::Usage { .. } if unread.is_some() => {
+                    let cell = crate::ui_controls::FadeText::caption("Unavailable").into();
+                    return (slot, (slot.width(layout), cell));
+                }
+                Slot::Usage { .. } if account::reports_usage_limits(account.account.provider) => {
+                    return (slot, (slot.width(layout), dash()));
+                }
+                Slot::Usage { .. } => {
                     // Under the "Usage" title, this says what the five
                     // dashes it replaces could not.
                     let cell = crate::interaction::tooltip(
@@ -1045,7 +1292,7 @@ fn row<'a>(
                         Column::Plan.width(layout.usage),
                     );
                     crate::interaction::tooltip(
-                        crate::ui_controls::labelled(badge, label.clone()),
+                        crate::ui_controls::labelled(badge, label.plain()),
                         label,
                     )
                 }),
@@ -1084,7 +1331,7 @@ fn row<'a>(
                         }
                     }),
                 Column::Status => status_badge(account),
-                Column::Updated => account.snapshot.as_ref().map_or_else(dash, |snapshot| {
+                Column::Updated => account.usage().snapshot.as_ref().map_or_else(dash, |snapshot| {
                     let text = design::caption(account::format_ago(
                         unix_seconds(now) - unix_seconds(snapshot.observed_at),
                     ))
@@ -1104,6 +1351,7 @@ fn row<'a>(
         stacked_row(
             account_cell(app, account, project),
             cells,
+            pools,
             actions(app, account, now, project),
         )
     } else {
@@ -1122,6 +1370,13 @@ fn row<'a>(
     let mut details: Vec<Element<'a, Message>> = Vec::new();
     if let Some(resets) = app.usage_reset_controls(account) {
         details.push(resets.on_surface("accounts").view());
+    }
+    if let Some(reason) = unread {
+        details.push(
+            design::caption(reason)
+                .wrapping(cosmic::iced::widget::text::Wrapping::Word)
+                .into(),
+        );
     }
     // The group explains a missing CLI once, with the way to install it.
     if let Some(reason) = failure_caption(account, now)
@@ -1158,10 +1413,11 @@ fn row<'a>(
 fn stacked_row<'a>(
     account: Element<'a, Message>,
     cells: Vec<(Slot, (f32, Element<'a, Message>))>,
+    pools: &[&str],
     actions: Element<'a, Message>,
 ) -> Element<'a, Message> {
     let figures = cells.into_iter().map(|(slot, (_, cell))| {
-        widget::column::with_children(vec![design::caption(slot.title()).into(), cell])
+        widget::column::with_children(vec![slot_title(slot, pools), cell])
             .spacing(space::XS)
             .width(Length::Fill)
             .into()
@@ -1200,6 +1456,7 @@ fn account_cell<'a>(
     let name: Element<'a, Message> = match renaming {
         Some((_, draft)) => {
             crate::ui_controls::field::text(state.display_name(account), draft.as_str())
+                .secure(state.address_display.text(draft) != draft.as_str())
                 .id(rename_id())
                 .on_input(|text| Message::AccountUi(Action::RenameInput(text)))
                 .on_submit(|_| Message::AccountUi(Action::RenameCommit))
@@ -1257,14 +1514,17 @@ fn account_cell<'a>(
             probe::cli_name(account.account.provider)
         ));
     } else if let Some(email) = email {
+        let email = state.display_address(email);
         let disputed = account
+            .usage()
             .identity
             .as_ref()
-            .and_then(|identity| identity.disputed_by.as_deref());
+            .and_then(|identity| identity.disputed_by.as_deref())
+            .map(|other| state.display_address(other));
         match (email == row_name, disputed) {
             (true, None) => {}
             (true, Some(other)) => subtitle.push(format!("Also recorded as {other}")),
-            (false, None) => subtitle.push(email.to_owned()),
+            (false, None) => subtitle.push(email.into_owned()),
             (false, Some(other)) => subtitle.push(format!("{email}, also recorded as {other}")),
         }
     }
@@ -1276,7 +1536,11 @@ fn account_cell<'a>(
     } else if account.account.is_linked()
         && let Some(home) = account.account.resolved_home()
     {
-        subtitle.push(format!("Existing home · {}", home.display()));
+        let home = home.to_string_lossy();
+        subtitle.push(format!(
+            "Existing home · {}",
+            state.address_display.path(&home)
+        ));
     }
     if renaming.is_some() {
         subtitle =
@@ -1353,10 +1617,10 @@ fn usage_cell<'a>(
 
 /// How an account stands, in a word and a tone.
 fn status(account: &AccountState) -> (&'static str, fn(&cosmic::Theme) -> iced::Color) {
-    if account.failure.is_some() {
+    if account.usage().failure.is_some() {
         return ("Check failed", design::warning_color);
     }
-    let Some(snapshot) = &account.snapshot else {
+    let Some(snapshot) = &account.usage().snapshot else {
         return ("Checking", design::muted_color);
     };
     match snapshot.status {
@@ -1374,7 +1638,7 @@ fn status(account: &AccountState) -> (&'static str, fn(&cosmic::Theme) -> iced::
 /// A failed read does not invalidate the last figures, but they no longer
 /// describe the outcome of the most recent check.
 fn failure_caption(account: &AccountState, now: Millis) -> Option<String> {
-    let failure = account.failure.as_ref()?;
+    let failure = account.usage().failure.as_ref()?;
     // Remote transport diagnostics can be longer than the probe's own fixed
     // summaries. Bound the always-visible text without copying the full
     // diagnostic; the existing tooltip still carries it in full.
@@ -1392,7 +1656,7 @@ fn failure_caption(account: &AccountState, now: Millis) -> Option<String> {
     if !matches!(detail.chars().last(), Some('.' | '!' | '?' | '…')) {
         detail.push('.');
     }
-    let figures = if account.snapshot.as_ref().is_some_and(|snapshot| {
+    let figures = if account.usage().snapshot.as_ref().is_some_and(|snapshot| {
         matches!(
             snapshot.status,
             UsageStatus::Ok | UsageStatus::Warning | UsageStatus::Limited
@@ -1403,9 +1667,9 @@ fn failure_caption(account: &AccountState, now: Millis) -> Option<String> {
         ""
     };
     // Name the row's own control, in the state it is in right now.
-    let next = if account.schedule.in_flight(now) || account.queued.is_some() {
+    let next = if account.schedule().in_flight(now) || account.queued.is_some() {
         "Checking again…"
-    } else if account.schedule.manual_ready(now) {
+    } else if account.schedule().manual_ready(now) {
         "Use Check now to try again."
     } else {
         "You can check again shortly."
@@ -1416,7 +1680,7 @@ fn failure_caption(account: &AccountState, now: Millis) -> Option<String> {
 fn status_badge<'a>(account: &AccountState) -> Element<'a, Message> {
     let (label, tone) = status(account);
     let badge = crate::ui_controls::badge(label, design::Tone::Themed(tone));
-    match (&account.failure, &account.snapshot) {
+    match (&account.usage().failure, &account.usage().snapshot) {
         (Some(failure), _) => {
             crate::interaction::tooltip(badge, format!("Last check failed: {failure}"))
         }
@@ -1441,6 +1705,7 @@ fn actions<'a>(
     let removing = state.removing.contains(&account.id);
     let menu_button = crate::ui_controls::icon_button(Icon::More, "Account actions")
         .compact()
+        .id(menu_id(&account.id))
         .on_press_maybe(
             (!removing).then(|| Message::AccountUi(Action::Menu(Some(account.id.clone())))),
         );
@@ -1456,7 +1721,11 @@ fn actions<'a>(
             menu_button,
             open.then(|| menu(app, account, project)),
             widget::popover::Position::Bottom,
-            Message::AccountUi(Action::Menu(None)),
+            crate::ui_controls::Close::new(
+                Message::AccountUi(Action::Menu(None)),
+                menu_id(&account.id),
+                |opener| Message::AccountUi(Action::Escape(opener)),
+            ),
         )
     };
     let first: Element<'a, Message> = if removing {
@@ -1515,33 +1784,36 @@ fn menu<'a>(
     let id = &account.id;
     let content: Element<'a, Message> = if state.table.confirm_remove.as_ref() == Some(id) {
         let question = widget::column::with_children(vec![
-            design::body(if account.account.is_linked() {
+            design::body(if account.account.can_forget() {
                 format!("Forget {}?", state.display_name(account))
             } else {
                 "Managed account removal is unavailable".into()
             })
             .into(),
-            design::caption(if account.account.is_linked() {
-                "This only removes the home from cagents. Its login, sessions and files stay where they are.".to_owned()
+            design::caption(if account.account.can_forget() {
+                format!(
+                    "This only removes the {} from cagents. Its login, sessions and files stay where they are.",
+                    forget_noun(&account.account)
+                )
             } else {
                 "Managed accounts can't be removed yet. This one stays, with its login, conversations and files unchanged.".to_owned()
             })
             .wrapping(cosmic::iced::widget::text::Wrapping::Word)
             .into(),
-            in_use_warning(state.table.confirm_in_use, account.account.is_linked()),
+            in_use_warning(state.table.confirm_in_use, account.account.can_forget()),
             widget::row::with_children(vec![
                 iced::widget::Space::new().width(Length::Fill).into(),
                 crate::ui_controls::button::secondary("Cancel")
                     .id(forget_cancel_id(id))
                     .on_press(action(Action::RemoveCancel))
                     .into(),
-                crate::ui_controls::button::destructive(if account.account.is_linked() {
-                    "Forget home"
+                crate::ui_controls::button::destructive(if account.account.can_forget() {
+                    forget_label(&account.account)
                 } else {
                     "Removal unavailable"
                 })
                     .id(forget_confirm_id(id))
-                    .on_press_maybe(account.account.is_linked().then(|| action(Action::RemoveConfirm(id.clone()))))
+                    .on_press_maybe(account.account.can_forget().then(|| action(Action::RemoveConfirm(id.clone()))))
                     .into(),
             ])
             .spacing(space::S)
@@ -1554,13 +1826,18 @@ fn menu<'a>(
             question,
         )
     } else {
+        let binds_shells = account::home_variable(account.account.provider).is_some();
         let mut items: Vec<Element<'a, Message>> = Vec::new();
         if state.login_conflict(account).is_none() && !state.registry.is_default(&account.account) {
             items.push(
                 crate::ui_controls::popover_item(
                     Icon::Check,
                     "Set as default",
-                    "New conversations and shell terminals use this account",
+                    if binds_shells {
+                        "New conversations and shell terminals use this account"
+                    } else {
+                        "New conversations use this account"
+                    },
                     action(Action::SetDefault(id.clone())),
                 )
                 .into(),
@@ -1588,7 +1865,11 @@ fn menu<'a>(
                     crate::ui_controls::popover_item(
                         Icon::Folder,
                         "Use for this project",
-                        "New shells and conversations in every worktree of this project use this account",
+                        if binds_shells {
+                            "New shells and conversations in every worktree of this project use this account"
+                        } else {
+                            "New conversations in every worktree of this project use this account"
+                        },
                         action(Action::SetProjectDefault(project, id.clone())),
                     )
                     .into(),
@@ -1596,13 +1877,8 @@ fn menu<'a>(
             }
         }
         if let Some(accept) = state.reported_login_action(account) {
-            let reported = account
-                .identity
-                .as_ref()
-                .and_then(|identity| identity.email.as_deref())
-                .unwrap_or("reported login");
             items.push(
-                crate::ui_controls::button::secondary(format!("Use {reported} for this account"))
+                crate::ui_controls::button::secondary(state.reported_login_label(account))
                     .on_press(action(accept))
                     .into(),
             );
@@ -1637,7 +1913,11 @@ fn menu<'a>(
             .into(),
         );
         if account.account.registry_key().is_some() {
-            if let Some(retained) = state.duplicate_to_keep(account) {
+            // Antigravity's homes are kept where they are, so a duplicate is
+            // forgotten rather than archived.
+            if account.account.provider != Provider::Antigravity
+                && let Some(retained) = state.duplicate_to_keep(account)
+            {
                 items.push(
                     crate::ui_controls::popover_item(
                         Icon::Folder,
@@ -1651,16 +1931,16 @@ fn menu<'a>(
             items.push(
                 crate::ui_controls::popover_item(
                     Icon::Minus,
-                    if account.account.is_linked() { "Forget home" } else { "Removal unavailable" },
-                    if account.account.is_linked() {
-                        "Forget this home without changing its files"
+                    if account.account.can_forget() { forget_label(&account.account) } else { "Removal unavailable" },
+                    if account.account.can_forget() {
+                        format!("Forget this {} without changing its files", forget_noun(&account.account))
                     } else {
-                        "Managed accounts can't be removed yet; its login, conversations and files are kept"
+                        "Managed accounts can't be removed yet; its login, conversations and files are kept".to_owned()
                     },
                     action(Action::Remove(id.clone())),
                 )
                 .id(forget_item_id(id))
-                .on_press_maybe(account.account.is_linked().then(|| action(Action::Remove(id.clone()))))
+                .on_press_maybe(account.account.can_forget().then(|| action(Action::Remove(id.clone()))))
                 .into(),
             );
         }
@@ -1669,6 +1949,24 @@ fn menu<'a>(
             .into()
     };
     widget::container(content).width(300).into()
+}
+
+/// What forgetting `account` removes from cagents: a linked home, or, for an
+/// account cagents made, the account.
+fn forget_noun(account: &Account) -> &'static str {
+    if account.is_linked() {
+        "home"
+    } else {
+        "account"
+    }
+}
+
+fn forget_label(account: &Account) -> &'static str {
+    if account.is_linked() {
+        "Forget home"
+    } else {
+        "Forget account"
+    }
 }
 
 /// What a pending sign-in's row says it is waiting for.
@@ -1794,7 +2092,7 @@ pub(in crate::app) mod tests {
     #[test]
     fn a_provider_that_reports_no_usage_has_one_usage_cell_in_line_with_the_rest() {
         let layout = layout(1_400.0);
-        let claude = slots(&layout, Provider::Claude);
+        let claude = slots(&layout, Provider::Claude, 0);
         assert_eq!(
             claude,
             layout
@@ -1804,18 +2102,23 @@ pub(in crate::app) mod tests {
                 .map(Slot::Column)
                 .collect::<Vec<_>>()
         );
+        let usage = Column::USAGE
+            .iter()
+            .map(|column| column.width(layout.usage))
+            .sum::<f32>()
+            + COLUMN_SPACING * (Column::USAGE.len() - 1) as f32;
+        let total = |slots: &[Slot]| {
+            slots.iter().map(|slot| slot.width(&layout)).sum::<f32>()
+                + COLUMN_SPACING * slots.len() as f32
+        };
+        // Muse reports none; Antigravity, until its pools have figures.
         for provider in [Provider::Antigravity, Provider::Muse] {
-            let joined = slots(&layout, provider);
-            let usage = Column::USAGE
-                .iter()
-                .map(|column| column.width(layout.usage))
-                .sum::<f32>()
-                + COLUMN_SPACING * (Column::USAGE.len() - 1) as f32;
+            let joined = slots(&layout, provider, 0);
             assert_eq!(
                 joined,
                 [
                     Slot::Column(Column::Plan),
-                    Slot::Unreported { width: usage },
+                    Slot::Usage { width: usage },
                     Slot::Column(Column::Status),
                     Slot::Column(Column::Updated),
                 ],
@@ -1823,24 +2126,122 @@ pub(in crate::app) mod tests {
             );
             // The same total width as Claude's cells, so Status and Updated
             // sit under the same titles in every group.
-            let total = |slots: &[Slot]| {
-                slots.iter().map(|slot| slot.width(&layout)).sum::<f32>()
-                    + COLUMN_SPACING * slots.len() as f32
-            };
             assert_eq!(total(&joined), total(&claude), "{provider:?}");
         }
+        // Antigravity's pools share that room, a cell each.
+        let pooled = slots(&layout, Provider::Antigravity, 2);
+        let share = (usage - COLUMN_SPACING) / 2.0;
+        assert_eq!(
+            pooled,
+            [
+                Slot::Column(Column::Plan),
+                Slot::Pool {
+                    index: 0,
+                    width: share
+                },
+                Slot::Pool {
+                    index: 1,
+                    width: share
+                },
+                Slot::Column(Column::Status),
+                Slot::Column(Column::Updated),
+            ]
+        );
+        assert!((total(&pooled) - total(&claude)).abs() < 0.01);
+        assert_eq!(
+            pooled[1].title(&["Gemini Models", "Claude and GPT models"]),
+            "Gemini Models"
+        );
+        // Muse's cell stays one cell whatever it is given.
+        assert_eq!(slots(&layout, Provider::Muse, 2).len(), 4);
+        // A pool too many for the room is left to the popover.
+        let narrow = layout_of(520.0, &Column::ORDER);
+        let fitted = slots(&narrow, Provider::Antigravity, 3);
+        assert_eq!(
+            fitted
+                .iter()
+                .filter(|slot| matches!(slot, Slot::Pool { .. }))
+                .count(),
+            2
+        );
+        assert!(
+            fitted
+                .iter()
+                .all(|slot| slot.width(&narrow) >= NARROW_USAGE_WIDTH)
+        );
         // With no usage column left there is no usage cell either.
         let bare = layout_of(1_400.0, &[Column::Plan, Column::Status]);
         assert_eq!(
-            slots(&bare, Provider::Muse),
+            slots(&bare, Provider::Muse, 0),
+            [Slot::Column(Column::Plan), Slot::Column(Column::Status)]
+        );
+        assert_eq!(
+            slots(&bare, Provider::Antigravity, 2),
             [Slot::Column(Column::Plan), Slot::Column(Column::Status)]
         );
     }
 
     #[test]
+    fn model_pools_take_the_session_and_weekly_columns_and_head_their_own() {
+        let mut agy = account_with(Provider::Antigravity, 1, Some((0.86, 500)));
+        let snapshot = agy.usage_for_test().snapshot.as_mut().unwrap();
+        let pooled = |pool: &str, period: &str, used: f32| UsageWindow {
+            key: format!("agy:{pool}:{period}"),
+            kind: account::WindowKind::Scoped,
+            label: format!("{pool} · {period}"),
+            used,
+            resets_at: None,
+            span_secs: None,
+            binding: false,
+        };
+        snapshot.windows = vec![
+            pooled("Gemini Models", "5-hour", 0.35),
+            pooled("Gemini Models", "Weekly", 0.19),
+            pooled("Claude and GPT models", "5-hour", 0.86),
+        ];
+        snapshot.status = UsageStatus::Warning;
+        let state = State {
+            accounts: vec![agy],
+            ..State::default()
+        };
+        assert_eq!(
+            model_pools(&state, Provider::Antigravity),
+            ["Gemini Models", "Claude and GPT models"]
+        );
+        // No "Model weekly" column of a pool's figures: they are the
+        // pools' own, under their names.
+        assert_eq!(
+            shown_columns(&state, &[Provider::Antigravity]),
+            [
+                Column::Session,
+                Column::Weekly,
+                Column::Status,
+                Column::Updated
+            ]
+        );
+        // Where only one pool fits, it is the one running out.
+        assert_eq!(
+            tightest_pools(
+                &state,
+                Provider::Antigravity,
+                model_pools(&state, Provider::Antigravity),
+                1
+            ),
+            ["Claude and GPT models"]
+        );
+        let account = &state.accounts[0];
+        // A warning from the other pool is not Gemini's.
+        let gemini = &account.usage().snapshot.as_ref().unwrap().windows[0];
+        assert_eq!(account.usage_tone(gemini, 1_000), ChipTone::Current);
+        let tight = &account.usage().snapshot.as_ref().unwrap().windows[2];
+        assert_eq!(account.usage_tone(tight, 1_000), ChipTone::Low);
+    }
+
+    #[test]
     fn columns_no_listed_account_reports_are_left_out() {
         let mut weekly = account_with(Provider::Claude, 1, Some((0.4, 500)));
-        weekly.snapshot.as_mut().unwrap().windows[0].kind = account::WindowKind::Weekly;
+        weekly.usage_for_test().snapshot.as_mut().unwrap().windows[0].kind =
+            account::WindowKind::Weekly;
         let mut state = State {
             accounts: vec![weekly, account_with(Provider::Codex, 2, None)],
             ..State::default()
@@ -1866,8 +2267,7 @@ pub(in crate::app) mod tests {
             ]
         );
         // An account the pane does not list does not keep a column.
-        state.accounts[2].account = Account::system(Provider::Codex);
-        state.accounts[2].present = false;
+        state.accounts[2] = AccountState::new(Account::system(Provider::Codex));
         assert!(!shown_columns(&state, &providers).contains(&Column::Session));
     }
 
@@ -1900,8 +2300,8 @@ pub(in crate::app) mod tests {
             )
         };
         let mut state = AccountState::new(account);
-        state.present = true;
-        state.snapshot = left.map(|(used, resets_at)| {
+        state.usage_for_test().present = true;
+        state.usage_for_test().snapshot = left.map(|(used, resets_at)| {
             let mut snapshot = UsageSnapshot::state(UsageStatus::Ok, "", 1_000);
             snapshot.detail = None;
             snapshot.windows = vec![UsageWindow {
@@ -1947,9 +2347,9 @@ pub(in crate::app) mod tests {
     fn an_absent_system_account_is_not_listed_but_a_managed_one_always_is() {
         let mut state = State::default();
         let mut system = account_with(Provider::Codex, 0, None);
-        system.present = false;
+        system.usage_for_test().present = false;
         let mut managed = account_with(Provider::Codex, 7, None);
-        managed.present = false;
+        managed.usage_for_test().present = false;
         state.accounts = vec![system, managed];
         let listed = rows(&state, Provider::Codex, Sort::Name);
         assert_eq!(listed.len(), 1);
@@ -1960,15 +2360,15 @@ pub(in crate::app) mod tests {
     fn failure_caption_names_what_check_now_can_do_right_now() {
         let now = 10 * schedule::MANUAL_DEBOUNCE;
         let mut account = AccountState::new(Account::system(Provider::Codex));
-        account.failure = Some("Codex could not read usage just now".into());
+        account.usage_for_test().failure = Some("Codex could not read usage just now".into());
         let caption = |account: &AccountState, at| failure_caption(account, at).unwrap();
         assert_eq!(
             caption(&account, now),
             "Last check failed: Codex could not read usage just now. Use Check now to try again."
         );
-        account.schedule.start(Trigger::Manual, now);
+        account.schedule_for_test().start(Trigger::Manual, now);
         assert!(caption(&account, now).ends_with(" Checking again…"));
-        account.schedule.fail(now + 1);
+        account.schedule_for_test().fail(now + 1);
         // The control stays disabled through the manual debounce.
         assert!(caption(&account, now + 1).ends_with(" You can check again shortly."));
         assert!(
@@ -1998,18 +2398,19 @@ pub(in crate::app) mod tests {
                 let completed = app.account_ui.account_mut(&managed).unwrap();
                 // Synthetic completed-check timing keeps only the System row's
                 // Refresh enabled; no provider future runs in this widget test.
-                completed.schedule.start(Trigger::Manual, now);
-                completed.schedule.succeed(now);
-                assert!(!completed.schedule.in_flight(now));
-                assert!(!completed.schedule.manual_ready(now));
+                completed.schedule_for_test().start(Trigger::Manual, now);
+                completed.schedule_for_test().succeed(now);
+                assert!(!completed.schedule().in_flight(now));
+                assert!(!completed.schedule().manual_ready(now));
                 let id = Account::system(provider).id();
                 let account = app.account_ui.account_mut(&id).unwrap();
                 // A first failed check has no quota or reported identity. This
                 // fixture exercises only the actual table's labels and input.
-                account.present = false;
-                account.snapshot = None;
-                account.identity = None;
-                account.failure = Some("The provider returned no usable quota".into());
+                account.usage_for_test().present = false;
+                account.usage_for_test().snapshot = None;
+                account.usage_for_test().identity = None;
+                account.usage_for_test().failure =
+                    Some("The provider returned no usable quota".into());
 
                 let (_, columns) = table_layout(&app.account_ui, width);
                 let status_visible = columns.columns.contains(&Column::Status);
@@ -2132,6 +2533,60 @@ pub(in crate::app) mod tests {
     }
 
     #[test]
+    fn evidence_account_label_and_rename_field_hide_complete_mailboxes() {
+        use iced::{
+            Size,
+            advanced::{mouse, renderer::Style},
+            runtime::{UserInterface, user_interface::Cache},
+        };
+
+        let mut renderer = crate::app::tests::headless_renderer();
+        let mut app = crate::app::tests::context_inspector_test_app(false);
+        app.account_ui.alias_addresses_for_test();
+        let id = Account::system(Provider::Codex).id();
+        for (mailbox, redact) in [
+            (r#""Sample @ work"@example.com"#, true),
+            ("$sample@example.com", true),
+            (r#""Sample @ work"@example.test"#, false),
+        ] {
+            let label = format!("Work <{mailbox}>");
+            app.account_ui.set_fixture_label(&id, Some(&label));
+            let alias = app.account_ui.display_address(mailbox);
+            let expected_label = format!("Work <{alias}>");
+            for renaming in [false, true] {
+                app.account_ui.table.rename = renaming.then(|| (id.clone(), label.clone()));
+                let account = app.account_ui.account(&id).unwrap();
+                let mut ui = UserInterface::build(
+                    account_cell(&app, account, None),
+                    Size::new(500.0, 200.0),
+                    Cache::new(),
+                    &mut renderer,
+                );
+                ui.draw(
+                    &mut renderer,
+                    &cosmic::theme::active(),
+                    &Style::default(),
+                    mouse::Cursor::Unavailable,
+                );
+                let accessible = ui.a11y_nodes(mouse::Cursor::Unavailable);
+                let entry = accessible
+                    .root()
+                    .iter()
+                    .chain(accessible.children())
+                    .map(|node| node.node())
+                    .find(|node| node.label() == Some(expected_label.as_str()))
+                    .expect("the account label uses the identity alias");
+                let expected_value = if redact {
+                    "•".repeat(label.chars().count())
+                } else {
+                    label.clone()
+                };
+                assert_eq!(entry.value(), renaming.then_some(expected_value.as_str()));
+            }
+        }
+    }
+
+    #[test]
     fn a_failed_check_keeps_usage_and_explains_it_in_wide_and_narrow_rows() {
         use iced::advanced::{
             Layout as WidgetLayout, layout,
@@ -2154,6 +2609,7 @@ pub(in crate::app) mod tests {
                 app,
                 app.account_ui.account(id).unwrap(),
                 &layout(width),
+                &[],
                 None,
             );
             let mut tree = Tree::new(element.as_widget());
@@ -2188,13 +2644,10 @@ pub(in crate::app) mod tests {
         // Exercise accepted probe completions; no returned background Task is polled.
         let probe = |app: &mut crate::app::Cagents, id: &AccountId, outcome| {
             let now = app.account_ui.now_ms;
-            let (owner, ticket) = app.account_ui.begin_probe_for_test(id, Trigger::Focus, now);
-            drop(app.update(Message::AccountUi(Action::Probed {
-                owner,
-                id: id.clone(),
-                ticket,
-                outcome,
-            })));
+            let ticket = app.account_ui.begin_probe_for_test(id, Trigger::Focus, now);
+            drop(app.update(Message::AccountUi(Action::ProbeFinished(
+                ticket.answered(outcome, false),
+            ))));
         };
         probe(
             &mut app,
@@ -2230,7 +2683,12 @@ pub(in crate::app) mod tests {
         let failure = "Codex did not answer within 30 seconds";
         probe(&mut app, &id, Outcome::Failed(failure.into()));
         assert_eq!(
-            app.account_ui.account(&id).unwrap().snapshot.as_ref(),
+            app.account_ui
+                .account(&id)
+                .unwrap()
+                .usage()
+                .snapshot
+                .as_ref(),
             Some(&snapshot)
         );
         let caption = "Last check failed: Codex did not answer within 30 seconds. Showing last known usage. Use Check now to try again.";
@@ -2284,7 +2742,12 @@ pub(in crate::app) mod tests {
             },
         );
         assert_eq!(
-            app.account_ui.account(&id).unwrap().snapshot.as_ref(),
+            app.account_ui
+                .account(&id)
+                .unwrap()
+                .usage()
+                .snapshot
+                .as_ref(),
             Some(&snapshot)
         );
         for (index, width) in widths.into_iter().enumerate() {
@@ -2306,9 +2769,9 @@ pub(in crate::app) mod tests {
         let long_failure = "界🙂é ".repeat(4_000);
         probe(&mut app, &id, Outcome::Failed(long_failure.clone()));
         let state = app.account_ui.account(&id).unwrap();
-        assert_eq!(state.failure.as_ref(), Some(&long_failure));
-        assert_eq!(state.snapshot.as_ref(), Some(&snapshot));
-        // status_badge's existing tooltip still formats this whole state.failure.
+        assert_eq!(state.usage().failure.as_ref(), Some(&long_failure));
+        assert_eq!(state.usage().snapshot.as_ref(), Some(&snapshot));
+        // status_badge's existing tooltip still formats this whole state.usage().failure.
         let expected = format!(
             "Last check failed: {}… Showing last known usage. Use Check now to try again.",
             "界🙂é ".repeat(60),
@@ -2347,6 +2810,170 @@ pub(in crate::app) mod tests {
         );
     }
 
+    fn rendered_texts(mut element: Element<'_, Message>, width: f32) -> Vec<String> {
+        use iced::advanced::{
+            Layout as WidgetLayout, layout,
+            widget::{Operation, Tree},
+        };
+
+        #[derive(Default)]
+        struct Texts(Vec<String>);
+        impl Operation for Texts {
+            fn traverse(&mut self, visit: &mut dyn FnMut(&mut dyn Operation)) {
+                visit(self);
+            }
+            fn text(&mut self, _: Option<&widget::Id>, _: iced::Rectangle, text: &str) {
+                self.0.push(text.to_owned());
+            }
+        }
+        let renderer = crate::app::tests::headless_renderer();
+        let mut tree = Tree::new(element.as_widget());
+        let node = element.as_widget_mut().layout(
+            &mut tree,
+            &renderer,
+            &layout::Limits::new(iced::Size::ZERO, iced::Size::new(width, 900.0)),
+        );
+        let mut texts = Texts::default();
+        element
+            .as_widget_mut()
+            .operate(&mut tree, WidgetLayout::new(&node), &renderer, &mut texts);
+        texts.0
+    }
+
+    /// What a row reads, laid out at `width`: each text it draws.
+    fn row_texts(app: &Cagents, id: &AccountId, width: f32) -> Vec<String> {
+        let state = &app.account_ui;
+        let account = state.account(id).unwrap();
+        let pools = model_pools(state, account.account.provider);
+        let layout = layout_of(width, &shown_columns(state, &[account.account.provider]));
+        let element = widget::column::with_children(vec![
+            column_titles(&layout, account.account.provider, &pools),
+            row(app, account, &layout, &pools, None),
+        ])
+        .into();
+        rendered_texts(element, width.min(MAX_WIDTH) - 2.0 * GUTTER)
+    }
+
+    #[test]
+    fn default_account_menus_describe_shell_binding_only_when_supported() {
+        let project = (
+            crate::model::ProjectId::new(),
+            "Fixture",
+            Path::new("/fixture"),
+        );
+        for (provider, expected) in [
+            (
+                Provider::Claude,
+                [
+                    "New conversations and shell terminals use this account",
+                    "New shells and conversations in every worktree of this project use this account",
+                ],
+            ),
+            (
+                Provider::Antigravity,
+                [
+                    "New conversations use this account",
+                    "New conversations in every worktree of this project use this account",
+                ],
+            ),
+        ] {
+            let mut app = crate::app::tests::context_inspector_test_app(false);
+            let id = app.account_ui.add_managed_fixture(provider, 201);
+            let account = app.account_ui.account(&id).unwrap();
+            let texts = rendered_texts(menu(&app, account, Some(project)), 320.0);
+            assert!(
+                expected
+                    .iter()
+                    .all(|label| texts.iter().any(|text| text == *label)),
+                "{texts:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn an_antigravity_row_shows_each_model_pool_or_why_it_has_none() {
+        let mut app = crate::app::tests::context_inspector_test_app(false);
+        let id = app
+            .account_ui
+            .add_managed_fixture(Provider::Antigravity, 3906);
+        let now = app.account_ui.now_ms;
+        let now_seconds = unix_seconds(now);
+        let pooled = |pool: &str, period: &str, used: f32, reset_in: i64| UsageWindow {
+            key: format!("agy:{pool}:{period}"),
+            kind: account::WindowKind::Scoped,
+            label: format!("{pool} · {period}"),
+            used,
+            resets_at: Some(now_seconds + reset_in),
+            span_secs: None,
+            binding: false,
+        };
+        let answer = |app: &mut crate::app::Cagents, snapshot: UsageSnapshot| {
+            let now = app.account_ui.now_ms;
+            let ticket = app
+                .account_ui
+                .begin_probe_for_test(&id, Trigger::Focus, now);
+            drop(
+                app.update(Message::AccountUi(Action::ProbeFinished(ticket.answered(
+                    Outcome::Answered {
+                        identity: None,
+                        catalog: None,
+                        snapshot: Box::new(snapshot),
+                    },
+                    false,
+                )))),
+            );
+        };
+        let mut snapshot = UsageSnapshot::state(UsageStatus::Warning, "", now);
+        snapshot.detail = None;
+        snapshot.windows = vec![
+            pooled("Gemini Models", "5-hour", 0.35, 2 * 3600),
+            pooled("Gemini Models", "Weekly", 0.19, 4 * 86_400),
+            pooled("Claude and GPT models", "5-hour", 0.86, 3 * 3600),
+            pooled("Claude and GPT models", "Weekly", 0.58, 5 * 86_400),
+        ];
+        answer(&mut app, snapshot);
+        for width in [1_400.0, 520.0, 360.0] {
+            let texts = row_texts(&app, &id, width);
+            // Each pool under its own name, at the window it has least of.
+            for text in [
+                "Gemini Models",
+                "Claude and GPT models",
+                "65% left",
+                "14% left",
+            ] {
+                assert!(
+                    texts.iter().any(|shown| shown == text),
+                    "{width}: {texts:?}"
+                );
+            }
+            assert!(
+                !texts
+                    .iter()
+                    .any(|shown| shown == "Not reported" || shown == "Model weekly"),
+                "{width}: {texts:?}"
+            );
+        }
+
+        let reason = "Antigravity took too long to report its usage limits.";
+        answer(
+            &mut app,
+            UsageSnapshot::state(UsageStatus::Ok, reason, now + 1),
+        );
+        for width in [1_400.0, 520.0, 360.0] {
+            let texts = row_texts(&app, &id, width);
+            assert!(
+                texts.iter().any(|shown| shown == reason),
+                "{width}: {texts:?}"
+            );
+        }
+        // Signed in all the same, so it can still be used.
+        let wide = row_texts(&app, &id, 1_400.0);
+        assert!(wide.iter().any(|shown| shown == "Available"), "{wide:?}");
+        // With no figures anywhere there are no usage columns: the line
+        // beneath says why.
+        assert!(!wide.iter().any(|shown| shown == "Usage"), "{wide:?}");
+    }
+
     #[test]
     fn a_missing_cli_is_explained_once_for_the_group_with_its_remedy() {
         use iced::advanced::{
@@ -2370,7 +2997,11 @@ pub(in crate::app) mod tests {
         let second = app.account_ui.add_managed_fixture(Provider::Codex, 1169);
         app.account_ui.installed.insert(Provider::Codex, false);
         for id in [&first, &second] {
-            app.account_ui.account_mut(id).unwrap().failure = Some("Codex is not installed".into());
+            app.account_ui
+                .account_mut(id)
+                .unwrap()
+                .usage_for_test()
+                .failure = Some("Codex is not installed".into());
         }
         let width = 1_100.0;
         let mut element = group(&app, Provider::Codex, &layout(width), None);
@@ -2436,6 +3067,78 @@ pub(in crate::app) mod tests {
     pub(in crate::app) fn open_menu(app: &Cagents) -> Option<Element<'_, Message>> {
         let id = app.account_ui.table.menu.as_ref()?;
         Some(menu(app, app.account_ui.account(id)?, None))
+    }
+
+    /// Escape in an open account menu, as the window delivers it: first to
+    /// the menu's surface, whose messages are handled before the window's
+    /// key subscription hears the same key, captured. `focus` focuses the
+    /// rendered control with that id first.
+    fn escape_through_the_menu(app: &mut Cagents, account: &AccountId, focus: Option<widget::Id>) {
+        use iced::advanced::{clipboard, widget::operation};
+        use iced::runtime::{UserInterface, user_interface::Cache};
+        use iced::{Event, Point, Size, mouse};
+
+        let mut renderer = crate::app::tests::headless_renderer();
+        let messages = {
+            let state = app.account_ui.account(account).unwrap();
+            let element = actions(app, state, app.account_ui.now_ms, None);
+            let mut ui = UserInterface::build(
+                element,
+                Size::new(700.0, 600.0),
+                Cache::new(),
+                &mut renderer,
+            );
+            if let Some(focus) = focus {
+                ui.operate(&renderer, &mut operation::focusable::focus(focus));
+            }
+            let mut messages = Vec::new();
+            let _ = ui.update(
+                &[Event::Keyboard(crate::app::dialog_ui::tests::key_press(
+                    keyboard::key::Named::Escape,
+                ))],
+                mouse::Cursor::Available(Point::new(690.0, 590.0)),
+                &mut renderer,
+                &mut clipboard::Null,
+                &mut messages,
+            );
+            messages
+        };
+        assert!(!messages.is_empty(), "the menu's surface answers Escape");
+        for message in messages {
+            drop(app.update(message));
+        }
+        drop(app.update(Message::KeyEvent {
+            event: crate::app::dialog_ui::tests::key_press(keyboard::key::Named::Escape),
+            captured: true,
+        }));
+    }
+
+    /// One Escape answers one thing. In a menu asking whether to forget a
+    /// home, it withdraws the question and leaves the menu open; in a menu
+    /// open over a rename, it closes the menu and leaves the rename.
+    #[test]
+    fn one_escape_in_an_account_menu_answers_only_the_innermost_thing() {
+        let mut app = crate::app::tests::context_inspector_test_app(false);
+        let (account, _home) = linked_home(&mut app);
+        drop(app.update(Message::AccountUi(Action::Menu(Some(account.clone())))));
+        drop(app.update(Message::AccountUi(Action::Remove(account.clone()))));
+        assert!(app.account_forget_asked());
+        escape_through_the_menu(&mut app, &account, Some(forget_cancel_id(&account)));
+        assert!(!app.account_forget_asked(), "the question is withdrawn");
+        assert_eq!(
+            app.account_ui.table.menu.as_ref(),
+            Some(&account),
+            "its menu stays open"
+        );
+
+        app.account_ui.table.rename = Some((account.clone(), "Work".into()));
+        escape_through_the_menu(&mut app, &account, None);
+        assert_eq!(app.account_ui.table.menu, None, "the menu closes");
+        assert!(
+            app.account_ui.table.rename.is_some(),
+            "and the rename beneath it carries on"
+        );
+        assert!(!app.account_ui.escape_answered, "the key is spent once");
     }
 
     #[test]
@@ -2558,7 +3261,7 @@ pub(in crate::app) mod tests {
             app.account_ui.now_ms = now;
             let id = Account::system(Provider::Claude).id();
             let account = app.account_ui.account_mut(&id).unwrap();
-            account.present = true;
+            account.usage_for_test().present = true;
             let mut snapshot = UsageSnapshot::state(UsageStatus::Warning, "", now);
             snapshot.plan = Some("max".into());
             snapshot.plan_display_name = Some(reported.into());
@@ -2572,7 +3275,7 @@ pub(in crate::app) mod tests {
                 span_secs: None,
                 binding: false,
             }];
-            account.snapshot = Some(snapshot);
+            account.usage_for_test().snapshot = Some(snapshot);
             assert_eq!(
                 account.plan().as_deref(),
                 Some(reported),

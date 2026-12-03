@@ -1,10 +1,23 @@
 use crate::{Alignment, Padding, Point, Rectangle, Size, Vector};
+use std::sync::Arc;
 
 /// The bounds of an element and its children.
 #[derive(Debug, Clone, Default)]
 pub struct Node {
     bounds: Rectangle,
-    children: Vec<Node>,
+    children: Children,
+}
+
+#[derive(Debug, Clone)]
+enum Children {
+    Owned(Vec<Node>),
+    Shared(Arc<Vec<Node>>),
+}
+
+impl Default for Children {
+    fn default() -> Self {
+        Self::Owned(Vec::new())
+    }
 }
 
 impl Node {
@@ -22,8 +35,23 @@ impl Node {
                 width: size.width,
                 height: size.height,
             },
-            children,
+            children: Children::Owned(children),
         }
+    }
+
+    /// Shares the immutable descendants of this node with future clones.
+    ///
+    /// Use this on cached layouts that will be cloned and placed repeatedly.
+    /// Each clone still has its own bounds.
+    pub fn share_children(mut self) -> Self {
+        if let Children::Owned(children) = self.children {
+            self.children = if children.is_empty() {
+                Children::Owned(children)
+            } else {
+                Children::Shared(Arc::new(children))
+            };
+        }
+        self
     }
 
     /// Creates a new [`Node`] that wraps a single child with some [`Padding`].
@@ -46,7 +74,10 @@ impl Node {
 
     /// Returns the children of the [`Node`].
     pub fn children(&self) -> &[Node] {
-        &self.children
+        match &self.children {
+            Children::Owned(children) => children,
+            Children::Shared(children) => children,
+        }
     }
 
     /// Aligns the [`Node`] in the given space.

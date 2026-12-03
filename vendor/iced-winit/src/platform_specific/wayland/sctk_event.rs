@@ -248,7 +248,8 @@ pub enum WindowEventVariant {
 
 #[derive(Debug, Clone)]
 pub enum PopupEventVariant {
-    /// Popup Created; the flag records whether it took an `xdg_popup` grab.
+    /// Popup Created; the flag records whether it takes its toplevel's keys:
+    /// it took an `xdg_popup` grab, or asked for them without one.
     Created(
         QueueHandle<SctkState>,
         CommonSurface,
@@ -263,6 +264,9 @@ pub enum PopupEventVariant {
     Configure(PopupConfigure, WlSurface, bool),
     /// <https://wayland.app/protocols/xdg-shell#xdg_popup:event:repositioned>
     RepositionionedPopup { token: u32 },
+    /// The popup takes its toplevel's keys from now on: see
+    /// `popup::Action::TakeKeyboard`.
+    TakesKeyboard,
     /// size
     Size(u32, u32),
     /// Scale Factor
@@ -965,32 +969,20 @@ impl SctkEvent {
                         surface_id,
                         common,
                         display,
-                        grab,
+                        takes_keys,
                     ) => {
                         let wl_surface = surface.wl_surface();
                         let wrapper = SurfaceIdWrapper::Popup(surface_id);
                         _ = surface_ids
                             .insert(wl_surface.id(), wrapper.clone());
-                        if grab {
-                            // A layer surface or session lock surface is an
-                            // SCTK surface; a window belongs to winit, whose
-                            // window id is its `wl_surface` pointer.
-                            let toplevel = surface_ids
-                                .get(&toplevel_id.id())
-                                .map(SurfaceIdWrapper::inner)
-                                .or_else(|| {
-                                    window_manager
-                                        .get_mut_alias(
-                                            winit::window::WindowId::from_raw(
-                                                toplevel_id.id().as_ptr()
-                                                    as usize,
-                                            ),
-                                        )
-                                        .map(|(id, _)| id)
-                                });
-                            if let Some(toplevel) = toplevel {
-                                keyboard_grabs.insert(toplevel, surface_id);
-                            }
+                        if takes_keys {
+                            take_keyboard(
+                                keyboard_grabs,
+                                surface_ids,
+                                window_manager,
+                                &toplevel_id,
+                                surface_id,
+                            );
                         }
                         let sctk_winit = SctkWinitWindow::new(
                             sctk_tx.clone(),
@@ -1166,6 +1158,19 @@ impl SctkEvent {
                         }
                     } // TODO
                     PopupEventVariant::RepositionionedPopup { token: _ } => {}
+                    PopupEventVariant::TakesKeyboard => {
+                        if let Some(popup) =
+                            surface_ids.get(&surface.id()).map(SurfaceIdWrapper::inner)
+                        {
+                            take_keyboard(
+                                keyboard_grabs,
+                                surface_ids,
+                                window_manager,
+                                &toplevel_id,
+                                popup,
+                            );
+                        }
+                    }
                     PopupEventVariant::Size(_, _) => {}
                     PopupEventVariant::ScaleFactorChanged(..) => {}
                 }
@@ -1797,6 +1802,36 @@ fn forget_accessibility(
     #[cfg(not(feature = "a11y"))]
     {
         _ = (control_sender, id);
+    }
+}
+
+/// Has `popup` take the keys `toplevel_id`'s surface receives: see
+/// [`KeyboardGrabs`].
+fn take_keyboard<P, C>(
+    keyboard_grabs: &mut KeyboardGrabs,
+    surface_ids: &HashMap<ObjectId, SurfaceIdWrapper>,
+    window_manager: &mut crate::WindowManager<P, C>,
+    toplevel_id: &WlSurface,
+    popup: window::Id,
+) where
+    P: Program,
+    C: Compositor<Renderer = P::Renderer>,
+    P::Theme: theme::Base,
+{
+    // A layer surface or session lock surface is an SCTK surface; a window
+    // belongs to winit, whose window id is its `wl_surface` pointer.
+    let toplevel = surface_ids
+        .get(&toplevel_id.id())
+        .map(SurfaceIdWrapper::inner)
+        .or_else(|| {
+            window_manager
+                .get_mut_alias(winit::window::WindowId::from_raw(
+                    toplevel_id.id().as_ptr() as usize,
+                ))
+                .map(|(id, _)| id)
+        });
+    if let Some(toplevel) = toplevel {
+        keyboard_grabs.insert(toplevel, popup);
     }
 }
 

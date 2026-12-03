@@ -10,13 +10,23 @@ blocks, lists and attached screenshots.
 Code writes around a tool call, and a one-line answer, so a saved page of 100
 records holds only a few rows, as in an agent's long working session.
 """
+
+import sys
+from pathlib import Path
+
+sys.dont_write_bytecode = True
+for _fixture_parent in Path(__file__).resolve().parents:
+    if (_fixture_parent / "scripts/fixture_home.py").is_file():
+        sys.path.insert(0, str(_fixture_parent / "scripts"))
+        break
+from fixture_home import require_fixture_home
+
 import argparse
 import base64
 import json
 import struct
 import zlib
 import os
-from pathlib import Path
 import re
 import time
 import uuid
@@ -36,7 +46,11 @@ parser.add_argument("--varied", action="store_true",
                     help="mix tool calls, code blocks, lists and images into the exchanges")
 parser.add_argument("--working", type=int, default=0, metavar="N",
                     help="run N commands per exchange, each with its hook records")
+parser.add_argument("--final-bytes", type=int, default=0, metavar="N",
+                    help="make the last answer N bytes of numbered lines")
 args = parser.parse_args()
+home = require_fixture_home("HOME")
+config = require_fixture_home("CLAUDE_CONFIG_DIR", home / ".claude")
 if args.turns < 129:
     parser.error("use at least 129 turns to exercise history eviction")
 if args.scale < 1:
@@ -45,6 +59,8 @@ if args.tool_bytes < 0:
     parser.error("tool bytes must not be negative")
 if args.working < 0:
     parser.error("working commands must not be negative")
+if args.final_bytes < 0:
+    parser.error("final bytes must not be negative")
 
 
 
@@ -134,12 +150,13 @@ def working(turn, count):
 
 project = os.path.realpath(args.project)
 session = str(uuid.uuid5(uuid.NAMESPACE_URL, f"claude-long-history:{project}"))
-directory = Path.home() / ".claude" / "projects" / re.sub(r"[^A-Za-z0-9]", "-", project)
-directory.mkdir(parents=True, exist_ok=True)
+directory = config / "projects" / re.sub(r"[^A-Za-z0-9]", "-", project)
+path = require_fixture_home("CLAUDE_CONFIG_DIR", directory / f"{session}.jsonl")
+path.parent.mkdir(parents=True, exist_ok=True)
 parent = None
 clock = time.time() - (args.turns * (3 if args.varied else 1) * (1 + 2 * args.working)
                        + (args.turns // 32 if args.tool_bytes else 0)) * 90
-with (directory / f"{session}.jsonl").open("w") as transcript:
+with path.open("w") as transcript:
     for turn in range(1, args.turns + 1):
         # Newer pages are taller: paging backward must discard their extent,
         # rather than leaving a blank tail with the old content height.
@@ -176,10 +193,21 @@ with (directory / f"{session}.jsonl").open("w") as transcript:
                                f"checkpoint {turn:03d} log line {line:06d}: verification passed\n"
                                for line in range(args.tool_bytes // 52 + 1))[:args.tool_bytes]}]),
             ])
+        answer = (f"Checkpoint {turn:03d} is complete.\n\n{details}\n\n"
+                  + "".join(f"{part}\n\n" for part in prose))
+        if args.final_bytes and turn == args.turns:
+            # One answer longer than the transcript keeps loaded at once,
+            # numbered so a reader can tell where in it they are.
+            line = 0
+            lines = []
+            size = 0
+            while size < args.final_bytes:
+                lines.append(f"Final report line {line:06d}: every check passed.\n\n")
+                size += len(lines[-1])
+                line += 1
+            answer += "".join(lines)
         messages.append(("assistant", [{"type": "text", "text":
-                         f"Checkpoint {turn:03d} is complete.\n\n{details}\n\n"
-                         + "".join(f"{part}\n\n" for part in prose) +
-                         f"Verification marker: checkpoint-{turn:03d}."}]))
+                         answer + f"Verification marker: checkpoint-{turn:03d}."}]))
         for index, (role, content) in enumerate(messages):
             uid = str(uuid.uuid5(uuid.NAMESPACE_URL, f"{session}:{turn}:{index}:{role}"))
             record = {
