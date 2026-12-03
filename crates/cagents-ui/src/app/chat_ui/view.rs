@@ -2855,7 +2855,7 @@ impl Runtime {
                 .commands
                 .outgoing()
                 .any(|outgoing| outgoing.in_transcript())
-            || self.attachment_chooser_pending.is_some()
+            || self.choosing_attachments()
             || self.disconnected
             || self.provider_stopped()
         {
@@ -4512,7 +4512,7 @@ impl Runtime {
         } else if self.view_refused.is_some() {
             let enabled = !transitioning
                 && self.commands.is_idle()
-                && self.attachment_chooser_pending.is_none()
+                && !self.choosing_attachments()
                 && (!self.composer.text().trim().is_empty() || !self.attachments.is_empty());
             content.push(
                 crate::ui_controls::button::primary("Retry")
@@ -4522,7 +4522,7 @@ impl Runtime {
         } else if self.capacity_refused() {
             let enabled = !transitioning
                 && self.commands.is_idle()
-                && self.attachment_chooser_pending.is_none()
+                && !self.choosing_attachments()
                 && (!self.is_draft()
                     || !self.composer.text().trim().is_empty()
                     || !self.attachments.is_empty());
@@ -5903,7 +5903,11 @@ impl Runtime {
                         match row {
                             ComposerRow::Attach => (
                                 Icon::Attachment,
-                                "Attach files or images…".into(),
+                                if crate::device::is_remote() {
+                                    "Attach images…".into()
+                                } else {
+                                    "Attach files or images…".into()
+                                },
                                 "Add to this draft".into(),
                                 None,
                             ),

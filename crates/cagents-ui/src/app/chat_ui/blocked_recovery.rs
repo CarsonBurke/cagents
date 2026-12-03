@@ -607,7 +607,7 @@ impl Cagents {
         if let Some(CardRuntime::Chat(runtime)) = self.cards.get_mut(&card) {
             if !runtime.start_blocked.is_some_and(Reopen::reopens)
                 || !runtime.commands.is_idle()
-                || runtime.attachment_chooser_pending.is_some()
+                || runtime.choosing_attachments()
                 || runtime.attachment_inserts.count() > 0
             {
                 return Task::none();
@@ -634,7 +634,7 @@ impl Cagents {
         // until a pending send, paste or attachment settles.
         if let Some(CardRuntime::Chat(runtime)) = self.cards.get(&card)
             && (!runtime.commands.is_idle()
-                || runtime.attachment_chooser_pending.is_some()
+                || runtime.choosing_attachments()
                 || runtime.attachment_inserts.count() > 0)
         {
             return Task::none();

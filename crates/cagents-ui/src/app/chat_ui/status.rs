@@ -208,7 +208,7 @@ impl Runtime {
         let snapshot = &self.snapshot;
         let (wait, children, first_failed) = memo.snapshot_facts(snapshot);
         let working = snapshot.busy || children.working + children.waiting > 0;
-        let choosing_attachments = self.attachment_chooser_pending.is_some();
+        let choosing_attachments = self.choosing_attachments();
         let state = State {
             provider: self.session.launch.provider,
             closed: self

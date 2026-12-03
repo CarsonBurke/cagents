@@ -4774,16 +4774,16 @@ fn automatic_draft_routing_waits_for_untouched_send_and_same_account_choice_pins
         app.automatic_chat_account(target, PromptMode::Steer)
             .is_none()
     );
-    app.chat_runtime_mut(target)
+    let chooser = app
+        .chat_runtime_mut(target)
         .unwrap()
-        .attachment_chooser_pending = Some(uuid::Uuid::new_v4());
+        .begin_attachment_choice()
+        .unwrap();
     assert!(
         app.automatic_chat_account(target, PromptMode::Send)
             .is_none()
     );
-    app.chat_runtime_mut(target)
-        .unwrap()
-        .attachment_chooser_pending = None;
+    drop(app.handle_chat_ui(Action::Attached(chooser, Ok(None))));
     drop(app.choose_chat_account(target, Account::system(Provider::Codex).id()));
     assert!(
         app.automatic_chat_account(target, PromptMode::Send)
@@ -7059,9 +7059,11 @@ fn chat_selection_commands_open_exclusive_pickers_without_changing_the_draft() {
         assert!(!runtime.picker_keyboard);
     }
     let target = chat_runtime(&app, card).target;
-    app.chat_runtime_mut(target)
+    let _chooser = app
+        .chat_runtime_mut(target)
         .unwrap()
-        .attachment_chooser_pending = Some(uuid::Uuid::new_v4());
+        .begin_attachment_choice()
+        .unwrap();
     drop(app.open_chat_control(GlobalShortcut::ChatAccount));
     assert!(!chat_runtime(&app, card).account_picker);
 }
@@ -8198,7 +8200,7 @@ fn image_draft_close_keeps_pending_and_unpersistable_work_protected() {
                 .unwrap()
                 .contains("image attachment")
         );
-        assert!(runtime.finish_attachment_insert(ticket.id, "", vec![]));
+        assert!(runtime.finish_attachment_insert(&ticket, "", vec![]));
         assert!(runtime.restart_blocker().is_none());
         // A file is saved with the draft, so it no longer holds the
         // window open.
@@ -9085,7 +9087,7 @@ fn late_image_insert_preserves_a_later_native_word_selection() {
         });
         runtime.composer.perform(text_editor::Action::SelectWord);
         assert_eq!(runtime.composer.selection().as_deref(), Some("middle"));
-        assert!(runtime.finish_attachment_insert(ticket.id, "", vec![image.clone()]));
+        assert!(runtime.finish_attachment_insert(&ticket, "", vec![image.clone()]));
         assert_eq!(
             runtime.composer.selection().as_deref(),
             Some("middle"),
@@ -9176,11 +9178,11 @@ fn same_caret_image_pastes_follow_initiation_order_in_both_completion_orders() {
             let a = runtime.begin_attachment_insert();
             let b = runtime.begin_attachment_insert();
             if second_finishes_first {
-                assert!(runtime.finish_attachment_insert(b.id, "", vec![second.clone()]));
-                assert!(runtime.finish_attachment_insert(a.id, "", vec![first.clone()]));
+                assert!(runtime.finish_attachment_insert(&b, "", vec![second.clone()]));
+                assert!(runtime.finish_attachment_insert(&a, "", vec![first.clone()]));
             } else {
-                assert!(runtime.finish_attachment_insert(a.id, "", vec![first.clone()]));
-                assert!(runtime.finish_attachment_insert(b.id, "", vec![second.clone()]));
+                assert!(runtime.finish_attachment_insert(&a, "", vec![first.clone()]));
+                assert!(runtime.finish_attachment_insert(&b, "", vec![second.clone()]));
             }
             assert_eq!(
                 runtime.composer.text(),
@@ -9192,7 +9194,6 @@ fn same_caret_image_pastes_follow_initiation_order_in_both_completion_orders() {
                 "completion order must not reverse paste initiation order"
             );
             assert_eq!(runtime.attachment_inserts.count(), 0);
-            assert!(runtime.attachment_inserts.order().is_empty());
         }
     });
 }
@@ -9208,12 +9209,7 @@ fn a_device_transfer_reports_its_progress_until_its_attachment_settles() {
         runtime.attachment_loading_caption().as_deref(),
         Some("Pasting…")
     );
-    let _ = app.handle_chat_ui(Action::AttachmentProgress(
-        target,
-        ticket.id,
-        1 << 20,
-        4 << 20,
-    ));
+    let _ = app.handle_chat_ui(Action::AttachmentProgress(ticket.id(), 1 << 20, 4 << 20));
     let runtime = app.chat_runtime_mut(target).unwrap();
     assert_eq!(
         runtime.attachment_loading_caption().as_deref(),
@@ -9222,33 +9218,39 @@ fn a_device_transfer_reports_its_progress_until_its_attachment_settles() {
     // A second image starting adds bytes to send; the share holds rather
     // than fall back, then rises as the first finishing catches it up.
     let second = runtime.begin_attachment_insert();
-    let _ = app.handle_chat_ui(Action::AttachmentProgress(target, second.id, 0, 4 << 20));
+    let _ = app.handle_chat_ui(Action::AttachmentProgress(second.id(), 0, 4 << 20));
     let runtime = app.chat_runtime_mut(target).unwrap();
     assert_eq!(
         runtime.attachment_loading_caption().as_deref(),
         Some("Sending to the device… 25%")
     );
-    assert!(runtime.finish_attachment_insert(second.id, "", Vec::new()));
+    assert!(runtime.finish_attachment_insert(&second, "", Vec::new()));
     assert_eq!(
         runtime.attachment_loading_caption().as_deref(),
         Some("Sending to the device… 62%")
     );
     // Send pressed while it loads says the message waits for the image.
-    runtime.submit_after_paste = Some(PromptMode::Send);
+    assert!(
+        runtime
+            .attachment_inserts
+            .admission
+            .defer_send(PromptMode::Send, 0)
+    );
     assert_eq!(
         runtime.attachment_loading_caption().as_deref(),
         Some("Sending to the device… 62%. Your message sends when it's done.")
     );
-    runtime.submit_after_paste = None;
+    runtime.attachment_inserts.admission.cancel_send();
     // A third image that starts after the others arrived starts its own share.
-    let third = uuid::Uuid::new_v4();
+    let third = runtime.begin_attachment_insert();
+    let third = third.id();
     runtime
         .attachment_inserts
-        .transfers()
-        .report(ticket.id, 4 << 20, 4 << 20);
+        .transfers
+        .report(ticket.id(), 4 << 20, 4 << 20);
     runtime
         .attachment_inserts
-        .transfers()
+        .transfers
         .report(third, 0, 4 << 20);
     assert_eq!(
         runtime.attachment_loading_caption().as_deref(),
@@ -9257,30 +9259,26 @@ fn a_device_transfer_reports_its_progress_until_its_attachment_settles() {
     // Cancelling it leaves only the share of what is still being sent.
     runtime
         .attachment_inserts
-        .transfers()
-        .report(ticket.id, 1 << 20, 4 << 20);
+        .transfers
+        .report(ticket.id(), 1 << 20, 4 << 20);
     runtime
         .attachment_inserts
-        .transfers()
+        .transfers
         .report(third, 3 << 20, 4 << 20);
-    assert_eq!(runtime.attachment_inserts.transfers().percent(), Some(50));
-    runtime.attachment_inserts.transfers().forget(third, 1);
-    assert_eq!(runtime.attachment_inserts.transfers().percent(), Some(25));
-    runtime.cancel_attachment_insert(ticket.id, None);
+    assert_eq!(runtime.attachment_inserts.transfers.percent(), Some(50));
+    runtime.attachment_inserts.transfers.forget(third, 1);
+    runtime.cancel_attachment_insert(third, None);
+    assert_eq!(runtime.attachment_inserts.transfers.percent(), Some(25));
+    runtime.cancel_attachment_insert(ticket.id(), None);
     assert_eq!(runtime.attachment_loading_caption(), None);
-    assert!(runtime.attachment_inserts.transfers().is_empty());
+    assert!(runtime.attachment_inserts.transfers.is_empty());
     // A report that arrives after its attachment settled is not kept.
-    let _ = app.handle_chat_ui(Action::AttachmentProgress(
-        target,
-        ticket.id,
-        4 << 20,
-        4 << 20,
-    ));
+    let _ = app.handle_chat_ui(Action::AttachmentProgress(ticket.id(), 4 << 20, 4 << 20));
     assert!(
         app.chat_runtime_mut(target)
             .unwrap()
             .attachment_inserts
-            .transfers()
+            .transfers
             .is_empty()
     );
 }
@@ -9303,7 +9301,7 @@ fn completing_an_image_selection_cancels_an_overlapping_jobs_lease_before_its_io
         let a = runtime.begin_attachment_insert();
         let b = runtime.begin_attachment_insert();
         assert!(b.active());
-        assert!(runtime.finish_attachment_insert(a.id, "", vec![first.clone()]));
+        assert!(runtime.finish_attachment_insert(&a, "", vec![first.clone()]));
         assert!(
             !b.active(),
             "overlap must cancel the actual worker lease, not only its eventual callback"
@@ -9314,16 +9312,15 @@ fn completing_an_image_selection_cancels_an_overlapping_jobs_lease_before_its_io
                 u64::MAX,
                 crate::agent::Provider::Codex,
                 &mut |_, _| {},
-                &b
+                &b.worker
             )
             .unwrap_err()
             .to_string()
             .contains("cancelled")
         );
-        assert!(!runtime.finish_attachment_insert(b.id, "", vec![second]));
+        assert!(!runtime.finish_attachment_insert(&b, "", vec![second]));
         assert_eq!(runtime.attachments, [first]);
         assert_eq!(runtime.attachment_inserts.count(), 0);
-        assert!(runtime.attachment_inserts.order().is_empty());
     });
 }
 
@@ -9345,8 +9342,8 @@ fn managed_images_keep_caret_identity_through_out_of_order_pastes_remove_and_dra
         runtime.composer_action(text_editor::Action::Edit(text_editor::Edit::Insert('λ')));
         runtime.composer_action(text_editor::Action::Move(text_editor::Motion::DocumentEnd));
         let second_id = runtime.begin_attachment_insert();
-        assert!(runtime.finish_attachment_insert(second_id.id, "", vec![second.clone()]));
-        assert!(runtime.finish_attachment_insert(first_id.id, "", vec![first.clone()]));
+        assert!(runtime.finish_attachment_insert(&second_id, "", vec![second.clone()]));
+        assert!(runtime.finish_attachment_insert(&first_id, "", vec![first.clone()]));
         let expected = format!("alpha {} λomega {} ", first_ref.token(), second_ref.token());
         assert_eq!(runtime.composer.text(), expected);
         assert_eq!(runtime.attachment_inserts.count(), 0);
@@ -9589,10 +9586,8 @@ fn retargeted_runtime_retires_old_insert_leases_before_ignoring_old_callbacks() 
     let (mut app, card, old_target) = draft_app();
     write(&mut app, card, "retained prose");
     let runtime = app.chat_runtime_mut(old_target).unwrap();
-    let first = runtime.begin_attachment_insert();
-    let second = runtime.begin_attachment_insert();
-    runtime.attachment_chooser_pending = Some(first.id);
-    runtime.submit_after_paste = Some(PromptMode::Send);
+    let first = runtime.begin_attachment_choice().unwrap();
+    let second = runtime.begin_clipboard_input().unwrap();
     let target = Target {
         generation: old_target.generation.wrapping_add(1),
         ..old_target
@@ -9602,22 +9597,22 @@ fn retargeted_runtime_retires_old_insert_leases_before_ignoring_old_callbacks() 
     assert!(!second.active());
     assert_eq!(runtime.attachment_inserts.count(), 0);
     assert!(!runtime.attachment_inserts.has_jobs());
-    assert!(runtime.attachment_inserts.bookmarks().is_empty());
-    assert!(runtime.attachment_chooser_pending.is_none());
-    assert!(runtime.submit_after_paste.is_none());
+
+    assert!(!runtime.choosing_attachments());
+    assert!(!runtime.attachment_inserts.admission.has_pending_send());
     assert!(
-        runtime.try_attachment_insert().is_none(),
+        runtime.begin_clipboard_input().is_none(),
         "old callbacks still own their global slots until completion"
     );
-    drop(app.handle_chat_ui(Action::PastedImage(old_target, first, None)));
+    drop(app.handle_chat_ui(Action::Attached(first, Ok(None))));
     let next = app
         .chat_runtime_mut(target)
         .unwrap()
-        .try_attachment_insert()
+        .begin_clipboard_input()
         .unwrap();
-    drop(app.handle_chat_ui(Action::PastedImage(old_target, second, None)));
+    drop(app.handle_chat_ui(Action::PastedImage(second, None)));
     let runtime = app.chat_runtime_mut(target).unwrap();
-    let another = runtime.try_attachment_insert().unwrap();
+    let another = runtime.begin_clipboard_input().unwrap();
     assert!(next.active());
     assert!(another.active());
     assert_eq!(runtime.attachment_inserts.count(), 2);
@@ -9630,23 +9625,23 @@ fn replacing_drafts_cannot_admit_more_owned_clipboard_callbacks() {
     let _admission = attachment_draft::test_admission();
     let (mut app, _, target) = draft_app();
     let runtime = app.chat_runtime_mut(target).unwrap();
-    let first = runtime.begin_attachment_insert();
-    let second = runtime.begin_attachment_insert();
+    let first = runtime.begin_clipboard_input().unwrap();
+    let second = runtime.begin_clipboard_input().unwrap();
     for _ in 0..20 {
         runtime.replace_draft(text_editor::Content::with_text("replacement"));
         assert_eq!(runtime.attachment_inserts.count(), 0);
         assert!(
-            runtime.try_attachment_insert().is_none(),
+            runtime.begin_clipboard_input().is_none(),
             "cancelled pending callbacks retain their global admission"
         );
     }
     assert!(!first.active());
     assert!(!second.active());
     drop(first);
-    let next = runtime.try_attachment_insert().unwrap();
-    assert!(runtime.try_attachment_insert().is_none());
+    let next = runtime.begin_clipboard_input().unwrap();
+    assert!(runtime.begin_clipboard_input().is_none());
     drop(second);
-    let another = runtime.try_attachment_insert().unwrap();
+    let another = runtime.begin_clipboard_input().unwrap();
     assert!(next.active());
     assert!(another.active());
 }
@@ -9656,9 +9651,9 @@ fn cancelled_empty_image_callback_does_not_read_a_later_clipboard() {
     let _admission = attachment_draft::test_admission();
     let (mut app, card, target) = draft_app();
     let runtime = app.chat_runtime_mut(target).unwrap();
-    let ticket = runtime.begin_attachment_insert();
+    let ticket = runtime.begin_clipboard_input().unwrap();
     runtime.replace_draft(text_editor::Content::with_text("replacement draft"));
-    let task = app.handle_chat_ui(Action::PastedImage(target, ticket, None));
+    let task = app.handle_chat_ui(Action::PastedImage(ticket, None));
     assert_eq!(
         task.units(),
         0,
@@ -9691,7 +9686,7 @@ fn valid_empty_paste_preserves_later_native_selection_and_caret() {
                 position: text_editor::Position { line: 0, column: 0 },
                 selection: None,
             });
-            let ticket = runtime.begin_attachment_insert();
+            let ticket = runtime.begin_text_paste();
             drop(app.handle_chat_ui(Action::ComposerCursor(
                 target,
                 text_editor::Cursor {
@@ -9724,9 +9719,14 @@ fn valid_empty_paste_preserves_later_native_selection_and_caret() {
             let before_attachments = runtime.attachments.clone();
             let before_revision = runtime.revision;
             let before_thumbnail = thumbnail_key(runtime);
-            assert!(runtime.attachment_inserts.bookmarks()[&ticket.id].valid);
+            assert!(
+                runtime
+                    .attachment_inserts
+                    .admission
+                    .staging_contains(ticket.id())
+            );
 
-            drop(app.handle_chat_ui(Action::PastedText(target, ticket, empty.clone())));
+            drop(app.handle_chat_ui(Action::PastedText(ticket, empty.clone())));
             let runtime = chat_runtime(&app, card);
             assert_eq!(runtime.composer.text(), before_text);
             assert_eq!(runtime.composer.cursor(), before_cursor);
@@ -9737,9 +9737,8 @@ fn valid_empty_paste_preserves_later_native_selection_and_caret() {
             assert_eq!(runtime.completion.dismissed, Some((0, 0)));
             assert_eq!(runtime.attachment_inserts.count(), 0);
             assert!(!runtime.attachment_inserts.has_jobs());
-            assert!(runtime.attachment_inserts.bookmarks().is_empty());
-            assert!(runtime.attachment_inserts.order().is_empty());
-            assert!(runtime.submit_after_paste.is_none());
+
+            assert!(!runtime.attachment_inserts.admission.has_pending_send());
             assert!(runtime.commands.is_idle());
             assert!(runtime.composer_note.is_none());
             assert!(runtime.error.is_none());
@@ -9778,10 +9777,10 @@ fn valid_empty_paste_keeps_recalled_history_and_down_restores_the_image_draft() 
             assert_eq!(runtime.attachments, [sent.clone()]);
             let recalled_cursor = runtime.composer.cursor();
             let recalled_selection = runtime.composer.selection();
-            let ticket = runtime.begin_attachment_insert();
+            let ticket = runtime.begin_text_paste();
             let before_revision = runtime.revision;
 
-            drop(app.handle_chat_ui(Action::PastedText(target, ticket, empty)));
+            drop(app.handle_chat_ui(Action::PastedText(ticket, empty)));
             let runtime = chat_runtime(&app, card);
             assert_eq!(runtime.history.index(), Some(0));
             assert_eq!(runtime.history.texts(), [sent_text.as_str()]);
@@ -9797,8 +9796,6 @@ fn valid_empty_paste_keeps_recalled_history_and_down_restores_the_image_draft() 
             assert_eq!(runtime.revision, before_revision);
             assert_eq!(runtime.attachment_inserts.count(), 0);
             assert!(!runtime.attachment_inserts.has_jobs());
-            assert!(runtime.attachment_inserts.bookmarks().is_empty());
-            assert!(runtime.attachment_inserts.order().is_empty());
 
             // HistoryNewer is the composer's normal Down action while recalling.
             drop(app.handle_chat_ui(Action::HistoryNewer(target)));
@@ -9820,28 +9817,27 @@ fn empty_paste_callbacks_resume_explicit_submit_once_after_the_last_job() {
         let (mut app, card, target) = live_app(Some("empty-paste-submit"));
         write(&mut app, card, text);
         let runtime = app.chat_runtime_mut(target).unwrap();
-        let first = runtime.begin_attachment_insert();
-        let second = runtime.begin_attachment_insert();
+        let first = runtime.begin_text_paste();
+        let second = runtime.begin_text_paste();
         let replay = second.clone();
         submit(&mut app, card);
         let runtime = chat_runtime(&app, card);
         assert!(runtime.commands.is_idle());
-        assert_eq!(runtime.submit_after_paste, Some(PromptMode::Send));
+        assert!(runtime.attachment_inserts.admission.has_pending_send());
 
-        drop(app.handle_chat_ui(Action::PastedText(target, first, None)));
+        drop(app.handle_chat_ui(Action::PastedText(first, None)));
         let runtime = chat_runtime(&app, card);
         assert_eq!(runtime.attachment_inserts.count(), 1);
-        assert_eq!(runtime.submit_after_paste, Some(PromptMode::Send));
+        assert!(runtime.attachment_inserts.admission.has_pending_send());
         assert!(runtime.commands.is_idle());
         assert_eq!(runtime.composer.text(), text);
 
-        drop(app.handle_chat_ui(Action::PastedText(target, second, Some(String::new()))));
+        drop(app.handle_chat_ui(Action::PastedText(second, Some(String::new()))));
         let runtime = chat_runtime(&app, card);
         assert_eq!(runtime.attachment_inserts.count(), 0);
         assert!(!runtime.attachment_inserts.has_jobs());
-        assert!(runtime.attachment_inserts.bookmarks().is_empty());
-        assert!(runtime.attachment_inserts.order().is_empty());
-        assert!(runtime.submit_after_paste.is_none());
+
+        assert!(!runtime.attachment_inserts.admission.has_pending_send());
         if text.is_empty() {
             assert!(
                 runtime.commands.is_idle(),
@@ -9860,7 +9856,7 @@ fn empty_paste_callbacks_resume_explicit_submit_once_after_the_last_job() {
             );
         }
         let pending_id = runtime.commands.in_flight().map(|pending| pending.id);
-        drop(app.handle_chat_ui(Action::PastedText(target, replay, None)));
+        drop(app.handle_chat_ui(Action::PastedText(replay, None)));
         let runtime = chat_runtime(&app, card);
         assert_eq!(
             runtime.commands.in_flight().map(|pending| pending.id),
@@ -9889,11 +9885,9 @@ fn attach_files_refuses_a_non_image_for_an_images_only_provider() {
             .capabilities
             .attachments = true;
         assert!(runtime.accepts_draft_attachments());
-        let ticket = runtime.try_attachment_insert().unwrap();
-        runtime.attachment_chooser_pending = Some(ticket.id);
+        let ticket = runtime.begin_attachment_choice().unwrap();
 
         let task = app.handle_chat_ui(Action::Attached(
-            target,
             ticket.clone(),
             Ok(Some(vec![notes, shot])),
         ));
@@ -9905,12 +9899,13 @@ fn attach_files_refuses_a_non_image_for_an_images_only_provider() {
         assert!(
             !runtime
                 .attachment_inserts
-                .bookmarks()
-                .contains_key(&ticket.id)
+                .admission
+                .insertion_caret(ticket.id())
+                .is_some()
         );
         assert!(!runtime.attachment_inserts.has_jobs());
-        assert!(runtime.attachment_inserts.order().is_empty());
-        assert!(runtime.attachment_chooser_pending.is_none());
+
+        assert!(!runtime.choosing_attachments());
         assert!(runtime.error.is_none());
         assert_eq!(runtime.reported_errors().count(), 0);
         assert_eq!(runtime.conversation_status_base(false).1, "Ready");
@@ -9933,8 +9928,7 @@ fn a_chooser_refusal_survives_a_deferred_account_change() {
     let runtime = app.chat_runtime_mut(target).unwrap();
     assert!(runtime.accepts_draft_attachments());
     let original = runtime.session.clone();
-    let ticket = runtime.try_attachment_insert().unwrap();
-    runtime.attachment_chooser_pending = Some(ticket.id);
+    let ticket = runtime.begin_attachment_choice().unwrap();
 
     let mut chosen = original.clone();
     chosen.launch.recipe.environment.insert(
@@ -9952,15 +9946,12 @@ fn a_chooser_refusal_survives_a_deferred_account_change() {
     assert!(
         runtime
             .attachment_inserts
-            .bookmarks()
-            .contains_key(&ticket.id)
+            .admission
+            .insertion_caret(ticket.id())
+            .is_some()
     );
 
-    let task = app.handle_chat_ui(Action::Attached(
-        target,
-        ticket.clone(),
-        Ok(Some(vec![notes])),
-    ));
+    let task = app.handle_chat_ui(Action::Attached(ticket.clone(), Ok(Some(vec![notes]))));
 
     let runtime = chat_runtime(&app, card);
     assert_eq!(runtime.session, chosen);
@@ -9981,12 +9972,13 @@ fn a_chooser_refusal_survives_a_deferred_account_change() {
     assert!(
         !runtime
             .attachment_inserts
-            .bookmarks()
-            .contains_key(&ticket.id)
+            .admission
+            .insertion_caret(ticket.id())
+            .is_some()
     );
     assert!(!runtime.attachment_inserts.has_jobs());
-    assert!(runtime.attachment_inserts.order().is_empty());
-    assert!(runtime.attachment_chooser_pending.is_none());
+
+    assert!(!runtime.choosing_attachments());
 }
 
 /// Another window switching the draft to Codex while the chooser is open
@@ -10000,17 +9992,12 @@ fn a_chooser_choice_is_judged_by_the_provider_the_draft_adopts() {
     let (mut app, card, target) = draft_app_for(Provider::Claude);
     let runtime = app.chat_runtime_mut(target).unwrap();
     assert!(runtime.accepts_draft_attachments());
-    let ticket = runtime.try_attachment_insert().unwrap();
-    runtime.attachment_chooser_pending = Some(ticket.id);
+    let ticket = runtime.begin_attachment_choice().unwrap();
     let mut chosen = runtime.session.clone();
     chosen.launch.provider = Provider::Codex;
     app.card_state_mut(card).unwrap().kind = CardKind::Chat(chosen);
 
-    let task = app.handle_chat_ui(Action::Attached(
-        target,
-        ticket.clone(),
-        Ok(Some(vec![notes])),
-    ));
+    let task = app.handle_chat_ui(Action::Attached(ticket.clone(), Ok(Some(vec![notes]))));
 
     let runtime = chat_runtime(&app, card);
     assert_eq!(runtime.session.launch.provider, Provider::Codex);
@@ -10045,9 +10032,8 @@ fn a_paste_refusal_leaves_draft_and_ready_chat_states_unchanged() {
         write(&mut app, card, "keep this draft");
         let runtime = app.chat_runtime_mut(target).unwrap();
         let transcript_count = runtime.snapshot.items.len();
-        let ticket = runtime.begin_attachment_insert();
+        let ticket = runtime.begin_text_paste();
         drop(app.handle_chat_ui(Action::PasteRefused(
-            target,
             ticket,
             "The current model cannot accept images.",
         )));
@@ -10133,11 +10119,13 @@ fn the_next_successfully_staged_attachment_clears_an_attachment_refusal() {
             let (mut app, card, target) = draft_app();
             refuse_image_paste(&mut app, target);
             let runtime = app.chat_runtime_mut(target).unwrap();
-            let ticket = runtime.begin_attachment_insert();
             let action = if image_saved {
-                Action::ImageSaved(target, ticket, Ok(image.clone()))
+                Action::ImageSaved(runtime.begin_image_paste(), Ok(image.clone()))
             } else {
-                Action::AttachmentsPrepared(target, ticket, Ok(vec![image.clone()]))
+                Action::AttachmentsPrepared(
+                    runtime.begin_attachment_insert(),
+                    Ok(vec![image.clone()]),
+                )
             };
             drop(app.handle_chat_ui(action));
             let runtime = chat_runtime(&app, card);
@@ -10208,10 +10196,6 @@ fn attachment_staging_refusals_are_not_reported_as_io_failures() {
     for image_saved in [true, false] {
         for failed in [true, false] {
             let (mut app, card, target) = draft_app();
-            let ticket = app
-                .chat_runtime_mut(target)
-                .unwrap()
-                .begin_attachment_insert();
             let message = if failed {
                 "fixture: file read failed"
             } else {
@@ -10222,10 +10206,11 @@ fn attachment_staging_refusals_are_not_reported_as_io_failures() {
             } else {
                 clipboard_image::StagingError::Refused(message.into())
             };
+            let runtime = app.chat_runtime_mut(target).unwrap();
             let action = if image_saved {
-                Action::ImageSaved(target, ticket, Err(error))
+                Action::ImageSaved(runtime.begin_image_paste(), Err(error))
             } else {
-                Action::AttachmentsPrepared(target, ticket, Err(error))
+                Action::AttachmentsPrepared(runtime.begin_attachment_insert(), Err(error))
             };
             // An earlier refusal gives way to whatever this attempt says.
             app.chat_runtime_mut(target).unwrap().composer_note =
@@ -10255,15 +10240,14 @@ fn attachment_completion_refuses_a_model_change_without_marking_the_chat_failed(
     for image_saved in [true, false] {
         let (mut app, card, target) = live_app(Some(KNOWN_THREAD));
         let runtime = app.chat_runtime_mut(target).unwrap();
-        let ticket = runtime.begin_attachment_insert();
         Arc::make_mut(&mut runtime.snapshot)
             .capabilities
             .attachments = false;
         let image = Attachment::file("/fixture/image.png");
         let action = if image_saved {
-            Action::ImageSaved(target, ticket, Ok(image))
+            Action::ImageSaved(runtime.begin_image_paste(), Ok(image))
         } else {
-            Action::AttachmentsPrepared(target, ticket, Ok(vec![image]))
+            Action::AttachmentsPrepared(runtime.begin_attachment_insert(), Ok(vec![image]))
         };
         drop(app.handle_chat_ui(action));
         let runtime = chat_runtime(&app, card);
@@ -10312,14 +10296,9 @@ fn attach_files_stages_what_the_provider_accepts() {
                 .capabilities
                 .attachments = true;
             assert!(runtime.accepts_draft_attachments(), "{case}");
-            let ticket = runtime.try_attachment_insert().unwrap();
-            runtime.attachment_chooser_pending = Some(ticket.id);
+            let ticket = runtime.begin_attachment_choice().unwrap();
 
-            let task = app.handle_chat_ui(Action::Attached(
-                target,
-                ticket.clone(),
-                Ok(Some(vec![path])),
-            ));
+            let task = app.handle_chat_ui(Action::Attached(ticket.clone(), Ok(Some(vec![path]))));
 
             assert!(task.units() > 0, "{case}");
             let runtime = chat_runtime(&app, card);
@@ -10329,11 +10308,12 @@ fn attach_files_stages_what_the_provider_accepts() {
             assert!(
                 runtime
                     .attachment_inserts
-                    .bookmarks()
-                    .contains_key(&ticket.id),
+                    .admission
+                    .insertion_caret(ticket.id())
+                    .is_some(),
                 "{case}"
             );
-            assert!(runtime.attachment_chooser_pending.is_none(), "{case}");
+            assert!(!runtime.choosing_attachments(), "{case}");
         }
     });
 }
@@ -10347,11 +10327,9 @@ fn cancelled_chooser_and_repeated_drops_cannot_queue_unbounded_image_staging() {
         Arc::make_mut(&mut runtime.snapshot)
             .capabilities
             .attachments = true;
-        let old_id = runtime.begin_attachment_insert();
-        runtime.attachment_chooser_pending = Some(old_id.id);
+        let old_id = runtime.begin_attachment_choice().unwrap();
         runtime.replace_draft(text_editor::Content::with_text("replacement"));
         let task = app.handle_chat_ui(Action::Attached(
-            target,
             old_id,
             Ok(Some(vec![PathBuf::from("/must-not-read-after-cancel.png")])),
         ));
@@ -10362,9 +10340,7 @@ fn cancelled_chooser_and_repeated_drops_cannot_queue_unbounded_image_staging() {
         );
         assert_eq!(chat_runtime(&app, card).attachment_inserts.count(), 0);
         assert!(
-            chat_runtime(&app, card)
-                .attachment_chooser_pending
-                .is_none(),
+            !chat_runtime(&app, card).choosing_attachments(),
             "cancelled chooser completion settles its exact pending ID"
         );
         let runtime = app.chat_runtime_mut(target).unwrap();
@@ -10386,7 +10362,7 @@ fn cancelled_chooser_and_repeated_drops_cannot_queue_unbounded_image_staging() {
             );
             let runtime = chat_runtime(&app, card);
             assert_eq!(runtime.attachment_inserts.count(), 2);
-            assert_eq!(runtime.attachment_inserts.bookmarks().len(), 2);
+
             assert!(runtime.attachments.is_empty());
         }
         assert_eq!(
@@ -10438,27 +10414,27 @@ fn a_mixed_drop_replaces_selection_once_and_keeps_its_images_after_its_own_prose
                 .contains("https://example.invalid/comparison")
         );
         assert_eq!(runtime.attachment_inserts.count(), 1);
-        let (&id, bookmark) = runtime
-            .attachment_inserts
-            .bookmarks()
-            .iter()
-            .next()
-            .unwrap();
-        assert!(
-            bookmark.valid,
-            "a drop's intentional text replacement is not an independent user conflict"
+        let ticket = attachment_inserts::Work::from_pending(
+            runtime
+                .attachment_inserts
+                .admission
+                .pending_files()
+                .unwrap(),
         );
-        assert!(bookmark.cursor.selection.is_none());
-        let ticket = runtime.attachment_ticket(id).unwrap();
+        assert!(
+            runtime
+                .attachment_inserts
+                .admission
+                .insertion_caret(ticket.id())
+                .unwrap()
+                .selection
+                .is_none()
+        );
         assert!(
             ticket.active(),
             "same-drop prose must preserve actual staging admission"
         );
-        drop(app.handle_chat_ui(Action::AttachmentsPrepared(
-            target,
-            ticket,
-            Ok(vec![image.clone()]),
-        )));
+        drop(app.handle_chat_ui(Action::AttachmentsPrepared(ticket, Ok(vec![image.clone()]))));
         let runtime = chat_runtime(&app, card);
         assert_eq!(runtime.composer_note, None);
         assert_eq!(runtime.error, None);
@@ -10516,7 +10492,7 @@ fn conflicting_pending_image_selection_refuses_without_erasing_new_prose() {
         runtime.composer_action(text_editor::Action::Edit(text_editor::Edit::Insert('!')));
         assert_eq!(runtime.composer.text(), "alpha be!ta gamma");
         let before_callback = runtime.composer.text();
-        assert!(!runtime.finish_attachment_insert(id.id, "", vec![image]));
+        assert!(!runtime.finish_attachment_insert(&id, "", vec![image]));
         assert_eq!(runtime.composer.text(), "alpha be!ta gamma");
         assert_eq!(runtime.composer.text(), before_callback);
         assert!(runtime.attachments.is_empty());
@@ -10531,26 +10507,393 @@ fn conflicting_pending_image_selection_refuses_without_erasing_new_prose() {
 }
 
 #[test]
+fn a_cancelled_clipboard_selection_cannot_block_a_new_send() {
+    let _admission = attachment_draft::test_admission();
+    let (mut app, card, target) = live_app(Some("thread"));
+    write(&mut app, card, "alpha beta gamma");
+    let selected = text_editor::Cursor {
+        position: text_editor::Position {
+            line: 0,
+            column: 10,
+        },
+        selection: Some(text_editor::Position { line: 0, column: 6 }),
+    };
+    let runtime = app.chat_runtime_mut(target).unwrap();
+    attachment_draft::move_to(&mut runtime.composer, selected);
+    drop(app.update(Message::ChatUi(Action::Paste(target))));
+    let stale = attachment_inserts::Work::from_pending(
+        chat_runtime(&app, card)
+            .attachment_inserts
+            .admission
+            .pending_clipboard()
+            .unwrap(),
+    );
+    drop(app.update(Message::ChatUi(Action::Submit(target, PromptMode::Send))));
+    assert!(
+        chat_runtime(&app, card)
+            .attachment_inserts
+            .admission
+            .has_pending_send()
+    );
+
+    let caret = text_editor::Cursor {
+        position: text_editor::Position { line: 0, column: 8 },
+        selection: None,
+    };
+    drop(app.update(Message::ChatUi(Action::Composer(
+        target,
+        text_editor::Action::ClearSelection,
+    ))));
+    drop(app.update(Message::ChatUi(Action::ComposerCursor(target, caret))));
+    drop(app.update(Message::ChatUi(Action::Composer(
+        target,
+        text_editor::Action::Edit(text_editor::Edit::Insert('!')),
+    ))));
+    assert_eq!(chat_runtime(&app, card).attachment_inserts.count(), 0);
+    assert!(!stale.active());
+
+    drop(app.update(Message::ChatUi(Action::Submit(target, PromptMode::Send))));
+    let pending = chat_runtime(&app, card).commands.in_flight().unwrap();
+    assert_eq!(
+        pending.sent.as_deref().map(str::trim_end),
+        Some("alpha be!ta gamma")
+    );
+    let sent_id = pending.id;
+    drop(app.update(Message::ChatUi(Action::PastedImage(stale, None))));
+    assert_eq!(
+        chat_runtime(&app, card).commands.in_flight().unwrap().id,
+        sent_id
+    );
+}
+
+#[test]
+fn a_surviving_image_keeps_the_retry_notice_for_an_edited_deferred_send() {
+    let _admission = attachment_draft::test_admission();
+    chat::attachment_assets::with_test_image(|image| {
+        let (mut app, card, target) = live_app(Some("thread"));
+        write(&mut app, card, "Keep this draft");
+        let runtime = app.chat_runtime_mut(target).unwrap();
+        Arc::make_mut(&mut runtime.snapshot)
+            .capabilities
+            .attachments = true;
+        runtime.composer.perform(text_editor::Action::Move(
+            text_editor::Motion::DocumentStart,
+        ));
+        let paste = runtime.begin_image_paste();
+        drop(app.update(Message::ChatUi(Action::Submit(target, PromptMode::Send))));
+        assert!(
+            chat_runtime(&app, card)
+                .attachment_inserts
+                .admission
+                .has_pending_send()
+        );
+
+        drop(app.update(Message::ChatUi(Action::Composer(
+            target,
+            text_editor::Action::Move(text_editor::Motion::DocumentEnd),
+        ))));
+        for character in ['!', '?'] {
+            drop(app.update(Message::ChatUi(Action::Composer(
+                target,
+                text_editor::Action::Edit(text_editor::Edit::Insert(character)),
+            ))));
+        }
+        let runtime = chat_runtime(&app, card);
+        assert_eq!(runtime.attachment_inserts.count(), 1);
+        assert!(!runtime.attachment_inserts.admission.has_pending_send());
+        let retry = runtime.composer_note.clone().unwrap();
+        assert!(retry.contains("Send it again"));
+
+        drop(app.update(Message::ChatUi(Action::ImageSaved(
+            paste,
+            Ok(image.clone()),
+        ))));
+        let runtime = chat_runtime(&app, card);
+        assert_eq!(runtime.attachment_inserts.count(), 0);
+        assert_eq!(runtime.attachments, [image.clone()]);
+        assert!(runtime.composer.text().contains("Keep this draft!?"));
+        assert!(runtime.commands.is_idle());
+        assert_eq!(runtime.composer_note, Some(retry));
+
+        drop(app.update(Message::ChatUi(Action::Submit(target, PromptMode::Send))));
+        let runtime = chat_runtime(&app, card);
+        let sent = runtime.commands.in_flight().unwrap();
+        assert_eq!(sent.outgoing.as_ref().unwrap().prompt.attachments, [image]);
+        assert!(runtime.composer_note.is_none());
+    });
+}
+
+#[test]
+fn deferred_send_settles_attachments_under_updated_shell_gates() {
+    let _admission = attachment_draft::test_admission();
+    for modal in [true, false] {
+        let (mut app, card, target) = live_app(Some("thread"));
+        write(&mut app, card, "describe the image");
+        let runtime = app.chat_runtime_mut(target).unwrap();
+        Arc::make_mut(&mut runtime.snapshot)
+            .capabilities
+            .attachments = true;
+        let image = runtime.begin_image_paste();
+        drop(app.update(Message::ChatUi(Action::Submit(target, PromptMode::Send))));
+
+        app.settings_reset_confirm = modal;
+        app.update_prepared = !modal;
+        let result = Attachment::file("/fixture/image.png");
+        drop(app.update(Message::ChatUi(Action::ImageSaved(
+            image,
+            Ok(result.clone()),
+        ))));
+        let runtime = chat_runtime(&app, card);
+        assert_eq!(runtime.attachment_inserts.count(), 0);
+        assert!(!runtime.attachment_inserts.admission.has_pending_send());
+        assert!(runtime.commands.is_idle());
+        assert_eq!(runtime.attachments, [result.clone()]);
+        assert_eq!(runtime.composer.text().trim_end(), "describe the image");
+        assert!(runtime.composer_note.as_deref().unwrap().contains("again"));
+
+        app.settings_reset_confirm = false;
+        app.update_prepared = false;
+        drop(app.update(Message::ChatUi(Action::Submit(target, PromptMode::Send))));
+        let pending = chat_runtime(&app, card).commands.in_flight().unwrap();
+        assert_eq!(
+            pending.outgoing.as_ref().unwrap().prompt.attachments,
+            [result]
+        );
+    }
+}
+
+#[test]
+fn queue_replaces_steer_during_the_same_pending_paste() {
+    let _admission = attachment_draft::test_admission();
+    let (mut app, card, target) = live_app(Some("thread"));
+    write(&mut app, card, "queued message");
+    let runtime = app.chat_runtime_mut(target).unwrap();
+    let snapshot = Arc::make_mut(&mut runtime.snapshot);
+    snapshot.busy = true;
+    snapshot.capabilities.steer = true;
+    snapshot.capabilities.queue = false;
+    let text = runtime.begin_text_paste();
+    for mode in [PromptMode::Steer, PromptMode::Queue] {
+        drop(app.update(Message::ChatUi(Action::Submit(target, mode))));
+    }
+    drop(app.update(Message::ChatUi(Action::PastedText(text.clone(), None))));
+    let runtime = chat_runtime(&app, card);
+    assert!(runtime.commands.is_idle());
+    assert_eq!(runtime.followups.len(), 1);
+    assert_eq!(runtime.combined_followups().0, "queued message");
+    drop(app.update(Message::ChatUi(Action::PastedText(text, None))));
+    assert_eq!(chat_runtime(&app, card).followups.len(), 1);
+}
+
+#[test]
+fn deferred_idle_send_keeps_the_draft_when_a_new_turn_accepts_work_first() {
+    let _admission = attachment_draft::test_admission();
+    let (mut app, card, target) = live_app(Some("thread"));
+    write(&mut app, card, "wait until the paste arrives");
+    let handle = chat_runtime(&app, card).handle().unwrap().clone();
+    let paste = app.chat_runtime_mut(target).unwrap().begin_text_paste();
+    drop(app.update(Message::ChatUi(Action::Submit(target, PromptMode::Send))));
+    assert!(
+        chat_runtime(&app, card)
+            .attachment_inserts
+            .admission
+            .has_pending_send()
+    );
+
+    republish(&handle, |snapshot| {
+        snapshot.busy = true;
+        snapshot.turn_generation += 1;
+    });
+    drop(app.update(Message::ChatUi(Action::Wake(target, Wake::Changed))));
+    drop(app.update(Message::ChatUi(Action::PastedText(
+        paste,
+        Some(" until it does".into()),
+    ))));
+    let runtime = chat_runtime(&app, card);
+    assert!(runtime.turn_under_way());
+    assert!(runtime.commands.is_idle());
+    assert!(!runtime.attachment_inserts.admission.has_pending_send());
+    assert_eq!(
+        runtime.composer.text(),
+        "wait until the paste arrives until it does"
+    );
+    assert!(
+        runtime
+            .composer_note
+            .as_deref()
+            .unwrap()
+            .contains("turn changed")
+    );
+
+    republish(&handle, |snapshot| snapshot.busy = false);
+    drop(app.update(Message::ChatUi(Action::Wake(target, Wake::Changed))));
+    drop(app.update(Message::ChatUi(Action::Submit(target, PromptMode::Send))));
+    assert!(chat_runtime(&app, card).commands.in_flight().is_some());
+}
+
+#[test]
+fn deferred_send_keeps_the_draft_when_the_source_stops_or_becomes_read_only() {
+    let _admission = attachment_draft::test_admission();
+    for exited in [false, true] {
+        let (mut app, card, target) = live_app(Some("thread"));
+        write(&mut app, card, "Keep this");
+        let handle = chat_runtime(&app, card).handle().unwrap().clone();
+        let paste = app.chat_runtime_mut(target).unwrap().begin_text_paste();
+        drop(app.update(Message::ChatUi(Action::Submit(target, PromptMode::Send))));
+        assert!(
+            chat_runtime(&app, card)
+                .attachment_inserts
+                .admission
+                .has_pending_send()
+        );
+
+        republish(&handle, |snapshot| {
+            snapshot.exited = exited;
+            snapshot.read_only_reason = (!exited).then(|| "Saved conversation".into());
+        });
+        drop(app.update(Message::ChatUi(Action::Wake(target, Wake::Changed))));
+        let runtime = chat_runtime(&app, card);
+        assert_eq!(runtime.snapshot.exited, exited);
+        assert_eq!(runtime.snapshot.read_only_reason.is_some(), !exited);
+        assert!(runtime.attachment_inserts.admission.has_pending_send());
+
+        drop(app.update(Message::ChatUi(Action::PastedText(
+            paste.clone(),
+            Some(" draft".into()),
+        ))));
+        let runtime = chat_runtime(&app, card);
+        assert_eq!(runtime.composer.text(), "Keep this draft");
+        assert_eq!(runtime.attachment_inserts.count(), 0);
+        assert!(!runtime.attachment_inserts.admission.has_pending_send());
+        assert!(runtime.commands.is_idle());
+        assert!(runtime.followups.is_empty());
+        assert!(
+            runtime
+                .composer_note
+                .as_deref()
+                .unwrap()
+                .contains("Send it again")
+        );
+
+        drop(app.update(Message::ChatUi(Action::PastedText(paste, None))));
+        let runtime = chat_runtime(&app, card);
+        assert_eq!(runtime.composer.text(), "Keep this draft");
+        assert!(runtime.commands.is_idle());
+    }
+}
+
+#[test]
+fn deferred_steer_cannot_enter_a_new_turn() {
+    let _admission = attachment_draft::test_admission();
+    let (mut app, card, target) = live_app(Some("thread"));
+    write(&mut app, card, "intended for the previous turn");
+    let runtime = app.chat_runtime_mut(target).unwrap();
+    let snapshot = Arc::make_mut(&mut runtime.snapshot);
+    snapshot.busy = true;
+    snapshot.capabilities.steer = true;
+    let text = runtime.begin_text_paste();
+    drop(app.update(Message::ChatUi(Action::Submit(target, PromptMode::Steer))));
+    Arc::make_mut(&mut app.chat_runtime_mut(target).unwrap().snapshot).turn_generation += 1;
+    drop(app.update(Message::ChatUi(Action::PastedText(text, None))));
+    let runtime = chat_runtime(&app, card);
+    assert!(runtime.commands.is_idle());
+    assert_eq!(runtime.composer.text(), "intended for the previous turn");
+    assert!(
+        runtime
+            .composer_note
+            .as_deref()
+            .unwrap()
+            .contains("turn changed")
+    );
+}
+
+#[test]
+fn a_device_window_opens_its_image_chooser_and_settles_its_reply() {
+    const CHILD: &str = "CAGENTS_TEST_DEVICE_ATTACHMENT_CHOOSER";
+    if std::env::var_os(CHILD).is_none() {
+        let directory = tempfile::tempdir().unwrap();
+        let output = std::process::Command::new(std::env::current_exe().unwrap())
+            .args(["--exact", "app::chat_ui::tests::a_device_window_opens_its_image_chooser_and_settles_its_reply", "--nocapture"])
+            .env(CHILD, "1")
+            .env("XDG_CONFIG_HOME", directory.path().join("config"))
+            .env("XDG_DATA_HOME", directory.path().join("data"))
+            .env("XDG_STATE_HOME", directory.path().join("state"))
+            .env("XDG_CACHE_HOME", directory.path().join("cache"))
+            .output().unwrap();
+        assert!(
+            output.status.success(),
+            "{}",
+            String::from_utf8_lossy(&output.stdout)
+        );
+        return;
+    }
+    let configuration = crate::device::configuration_path().unwrap();
+    std::fs::create_dir_all(configuration.parent().unwrap()).unwrap();
+    std::fs::write(
+        configuration,
+        br#"{"devices":[{"name":"fixture","host":"fixture.invalid"}]}"#,
+    )
+    .unwrap();
+    crate::device::select(Some("fixture")).unwrap();
+
+    let _admission = attachment_draft::test_admission();
+    let (mut app, card, target) = live_app_for(Provider::Claude, Some(KNOWN_THREAD));
+    Arc::make_mut(&mut app.chat_runtime_mut(target).unwrap().snapshot)
+        .capabilities
+        .attachments = true;
+    drop(app.update(Message::ChatUi(Action::Attach(target))));
+    let choice = attachment_inserts::Work::from_pending(
+        chat_runtime(&app, card)
+            .attachment_inserts
+            .admission
+            .pending_chooser()
+            .expect("device image chooser admitted"),
+    );
+    let file = PathBuf::from("/fixture/notes.txt");
+    drop(app.update(Message::ChatUi(Action::Attached(
+        choice,
+        Ok(Some(vec![file.clone()])),
+    ))));
+    let runtime = chat_runtime(&app, card);
+    assert!(!runtime.choosing_attachments());
+    assert_eq!(runtime.attachment_inserts.count(), 0);
+    assert_eq!(
+        runtime.composer_note.as_deref(),
+        Some(clipboard_image::remote_file_refusal(&file).as_str())
+    );
+
+    drop(app.update(Message::ChatUi(Action::Attach(target))));
+    let choice = attachment_inserts::Work::from_pending(
+        chat_runtime(&app, card)
+            .attachment_inserts
+            .admission
+            .pending_chooser()
+            .unwrap(),
+    );
+    app.settings_reset_confirm = true;
+    drop(app.update(Message::ChatUi(Action::Attached(choice, Ok(None)))));
+    assert!(!chat_runtime(&app, card).choosing_attachments());
+}
+
+#[test]
 fn a_pending_image_paste_stays_with_the_message_it_precedes() {
     let _admission = attachment_draft::test_admission();
     let (mut app, card, target) = live_app(Some("thread"));
     write(&mut app, card, "describe this image");
-    let id = app
-        .chat_runtime_mut(target)
-        .unwrap()
-        .begin_attachment_insert();
+    let id = app.chat_runtime_mut(target).unwrap().begin_image_paste();
     {
         let runtime = app.chat_runtime_mut(target).unwrap();
         Arc::make_mut(&mut runtime.snapshot)
             .capabilities
             .attachments = true;
-        runtime.attachment_inserts.start_image_save();
     }
     submit(&mut app, card);
     assert!(chat_runtime(&app, card).commands.is_idle());
-    assert_eq!(
-        chat_runtime(&app, card).submit_after_paste,
-        Some(PromptMode::Send)
+    assert!(
+        chat_runtime(&app, card)
+            .attachment_inserts
+            .admission
+            .has_pending_send()
     );
     assert_eq!(
         chat_runtime(&app, card).composer.text().trim(),
@@ -10559,14 +10902,13 @@ fn a_pending_image_paste_stays_with_the_message_it_precedes() {
 
     let path = PathBuf::from("/fixture/pasted.png");
     let _ = app.update(Message::ChatUi(Action::ImageSaved(
-        target,
         id,
         Ok(Attachment::file(path.clone())),
     )));
     let runtime = chat_runtime(&app, card);
     assert_eq!(runtime.attachment_inserts.count(), 0);
     assert_eq!(runtime.attachment_inserts.image_saves(), 0);
-    assert_eq!(runtime.submit_after_paste, None);
+    assert!(!runtime.attachment_inserts.admission.has_pending_send());
     let sending = runtime
         .commands
         .in_flight()
@@ -10591,19 +10933,24 @@ fn an_image_the_chat_cannot_take_falls_back_to_clipboard_text() {
     let id = app
         .chat_runtime_mut(target)
         .unwrap()
-        .begin_attachment_insert();
+        .begin_clipboard_input()
+        .unwrap();
     {
         let runtime = app.chat_runtime_mut(target).unwrap();
         Arc::make_mut(&mut runtime.snapshot)
             .capabilities
             .attachments = false;
-        runtime.submit_after_paste = Some(PromptMode::Send);
+        assert!(
+            runtime
+                .attachment_inserts
+                .admission
+                .defer_send(PromptMode::Send, 0)
+        );
     }
     let image =
         clipboard_image::Image::try_from((b"\x89PNG\r\n\x1a\n".to_vec(), "image/png".to_owned()))
             .unwrap();
     let _ = app.update(Message::ChatUi(Action::PastedImage(
-        target,
         id.clone(),
         Some(image),
     )));
@@ -10614,11 +10961,13 @@ fn an_image_the_chat_cannot_take_falls_back_to_clipboard_text() {
     );
     assert_eq!(runtime.error, None);
     assert_eq!(runtime.attachment_inserts.count(), 1);
-    assert_eq!(runtime.submit_after_paste, Some(PromptMode::Send));
+    assert!(runtime.attachment_inserts.admission.has_pending_send());
 
+    let text_job = attachment_inserts::Work::from_pending(
+        runtime.attachment_inserts.admission.pending_text().unwrap(),
+    );
     let _ = app.update(Message::ChatUi(Action::PastedText(
-        target,
-        id,
+        text_job,
         Some("pasted cell".into()),
     )));
     let runtime = chat_runtime(&app, card);
@@ -10632,9 +10981,8 @@ fn an_image_the_chat_cannot_take_falls_back_to_clipboard_text() {
     );
 
     let runtime = app.chat_runtime_mut(target).unwrap();
-    let id = runtime.begin_attachment_insert();
+    let id = runtime.begin_text_paste();
     let _ = app.update(Message::ChatUi(Action::PasteRefused(
-        target,
         id,
         "The current model cannot accept images.",
     )));
@@ -10726,12 +11074,8 @@ fn fail_start(
 
 /// Refuses an image paste into the composer at `target`, which notes why.
 fn refuse_image_paste(app: &mut Cagents, target: Target) {
-    let ticket = app
-        .chat_runtime_mut(target)
-        .unwrap()
-        .begin_attachment_insert();
+    let ticket = app.chat_runtime_mut(target).unwrap().begin_text_paste();
     drop(app.handle_chat_ui(Action::PasteRefused(
-        target,
         ticket,
         "The current model cannot accept images.",
     )));
@@ -12939,20 +13283,15 @@ fn saved_history_admits_attachment_chooser_and_completion_without_starting_or_se
         // and the real asset-store receipt, without pre-seeding the draft.
         drop(app.handle_chat_ui(Action::Attach(target)));
         let runtime = chat_runtime(&app, card);
-        let id = runtime
-            .attachment_chooser_pending
-            .expect("chooser was admitted");
-        let ticket = runtime.attachment_ticket(id).unwrap();
-        drop(app.handle_chat_ui(Action::Attached(
-            target,
-            ticket.clone(),
-            Ok(Some(vec![image.path.clone()])),
-        )));
-        assert!(
-            chat_runtime(&app, card)
-                .attachment_chooser_pending
-                .is_none()
+        let choice = attachment_inserts::Work::from_pending(
+            runtime
+                .attachment_inserts
+                .admission
+                .pending_chooser()
+                .unwrap(),
         );
+        drop(app.handle_chat_ui(Action::Attached(choice, Ok(Some(vec![image.path.clone()])))));
+        assert!(!chat_runtime(&app, card).choosing_attachments());
         assert_eq!(chat_runtime(&app, card).attachment_inserts.count(), 1);
         drop(app.handle_chat_ui(Action::ResumeSaved(target)));
         drop(app.handle_chat_ui(Action::Reconnect(target)));
@@ -12960,12 +13299,16 @@ fn saved_history_admits_attachment_chooser_and_completion_without_starting_or_se
             app.chat_ui.attempt(card).is_none(),
             "resume/reconnect cannot cancel an admitted attachment worker"
         );
+        let runtime = chat_runtime(&app, card);
+        let ticket = attachment_inserts::Work::from_pending(
+            runtime
+                .attachment_inserts
+                .admission
+                .pending_files()
+                .unwrap(),
+        );
         assert!(ticket.active());
-        drop(app.handle_chat_ui(Action::AttachmentsPrepared(
-            target,
-            ticket,
-            Ok(vec![image.clone()]),
-        )));
+        drop(app.handle_chat_ui(Action::AttachmentsPrepared(ticket, Ok(vec![image.clone()]))));
         let runtime = chat_runtime(&app, card);
         assert_eq!(runtime.attachments, [image]);
         assert!(runtime.composer.text().contains("Keep this draft unsent"));

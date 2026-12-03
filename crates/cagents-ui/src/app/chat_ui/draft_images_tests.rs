@@ -16,7 +16,7 @@ fn draft_with_images(app: &mut Cagents, prefix: &str, images: &[Attachment]) -> 
     let runtime = app.chat_runtime_mut(target).unwrap();
     for image in images {
         let ticket = runtime.begin_attachment_insert();
-        assert!(runtime.finish_attachment_insert(ticket.id, "", vec![image.clone()]));
+        assert!(runtime.finish_attachment_insert(&ticket, "", vec![image.clone()]));
     }
     target
 }
@@ -222,7 +222,7 @@ fn undoing_a_removal_at_the_attachment_limit_brings_back_the_image_it_removed() 
         let runtime = app.chat_runtime_mut(target).unwrap();
         let insert = |runtime: &mut Runtime, image: &Attachment| {
             let ticket = runtime.begin_attachment_insert();
-            assert!(runtime.finish_attachment_insert(ticket.id, "", vec![image.clone()]));
+            assert!(runtime.finish_attachment_insert(&ticket, "", vec![image.clone()]));
         };
         insert(runtime, &waiting);
         for image in &images[..limit - 1] {
@@ -338,10 +338,13 @@ fn undo_moves_an_image_paste_still_saving_along_with_the_text() {
         assert!(runtime.undo_composer(false));
         assert_eq!(runtime.composer.text(), "one");
         assert!(
-            runtime.attachment_ticket(ticket.id).is_some(),
+            runtime
+                .attachment_inserts
+                .admission
+                .staging_contains(ticket.id()),
             "still wanted"
         );
-        assert!(runtime.finish_attachment_insert(ticket.id, "", vec![image.clone()]));
+        assert!(runtime.finish_attachment_insert(&ticket, "", vec![image.clone()]));
         assert_eq!(runtime.composer.text(), format!("one {} ", token(&image)));
         assert_eq!(runtime.attachments, [image.clone()]);
 
@@ -355,8 +358,13 @@ fn undo_moves_an_image_paste_still_saving_along_with_the_text() {
         caret_after(runtime, " tw");
         let ticket = runtime.begin_attachment_insert();
         assert!(runtime.undo_composer(false));
-        assert!(runtime.attachment_ticket(ticket.id).is_none());
-        assert!(!runtime.finish_attachment_insert(ticket.id, "", vec![image.clone()]));
+        assert!(
+            !runtime
+                .attachment_inserts
+                .admission
+                .staging_contains(ticket.id())
+        );
+        assert!(!runtime.finish_attachment_insert(&ticket, "", vec![image.clone()]));
     });
 }
 
@@ -426,7 +434,7 @@ fn a_read_only_drafts_tiles_neither_remove_nor_step_its_history() {
         write(&mut app, card, "Look ");
         let runtime = app.chat_runtime_mut(target).unwrap();
         let ticket = runtime.begin_attachment_insert();
-        assert!(runtime.finish_attachment_insert(ticket.id, "", vec![image.clone()]));
+        assert!(runtime.finish_attachment_insert(&ticket, "", vec![image.clone()]));
         assert!(runtime.composer_undo.can_undo());
         let key = |key: keyboard::Key, physical, modifiers| keyboard::Event::KeyPressed {
             modified_key: key.clone(),
@@ -968,11 +976,8 @@ fn copying_a_reference_into_another_draft_brings_its_image() {
         let card = draft_chat(&mut app);
         let other = chat_runtime(&app, card).target;
         let paste = |app: &mut Cagents, text: &str| {
-            let ticket = app
-                .chat_runtime_mut(other)
-                .unwrap()
-                .begin_attachment_insert();
-            drop(app.handle_chat_ui(Action::PastedText(other, ticket, Some(text.to_owned()))));
+            let ticket = app.chat_runtime_mut(other).unwrap().begin_text_paste();
+            drop(app.handle_chat_ui(Action::PastedText(ticket, Some(text.to_owned()))));
         };
         // Text from anywhere else that merely says the same names nothing.
         paste(&mut app, &format!("{reference} too"));
@@ -1016,11 +1021,8 @@ fn an_image_a_full_draft_refused_from_a_paste_comes_back_with_its_reference_once
             .map(|n| PathBuf::from(format!("/project/notes-{n}.txt")))
             .collect();
         app.chat_runtime_mut(other).unwrap().attach(files);
-        let ticket = app
-            .chat_runtime_mut(other)
-            .unwrap()
-            .begin_attachment_insert();
-        drop(app.handle_chat_ui(Action::PastedText(other, ticket, Some(reference.clone()))));
+        let ticket = app.chat_runtime_mut(other).unwrap().begin_text_paste();
+        drop(app.handle_chat_ui(Action::PastedText(ticket, Some(reference.clone()))));
         let runtime = app.chat_runtime_mut(other).unwrap();
         assert_eq!(runtime.composer.text(), reference);
         assert_eq!(runtime.attachments.len(), limit);
