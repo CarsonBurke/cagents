@@ -2243,22 +2243,8 @@ fn delivery_agent_name(title: &str) -> Option<&str> {
     (!name.trim().is_empty()).then_some(name)
 }
 
-fn delivery_command_outcome(heading: &str) -> Option<(&str, &str)> {
-    let (title, outcome) = heading
-        .strip_prefix("Background command ")
-        .map(|outcome| ("Background command", outcome))
-        .or_else(|| heading.rsplit_once(" · "))?;
-    let known = matches!(outcome, "finished" | "stopped" | "failed")
-        || outcome
-            .strip_prefix("failed (exit ")
-            .and_then(|code| code.strip_suffix(')'))
-            .and_then(|code| code.parse::<i32>().ok())
-            .is_some();
-    known.then_some((title, outcome))
-}
-
 fn delivery_command_failed(heading: &str) -> bool {
-    delivery_command_outcome(heading).is_some_and(|(_, outcome)| outcome.starts_with("failed"))
+    turn::command_outcome(heading).is_some_and(|(_, outcome)| outcome.starts_with("failed"))
 }
 
 /// `text` as it reads after other words: a badge continues its row's title.
@@ -8583,7 +8569,7 @@ impl Runtime {
         heading: &str,
     ) -> DeliveryOutcome<'a> {
         let notice = kind == chat::DeliveryKind::Notice && !monitor;
-        let command = notice.then(|| delivery_command_outcome(first)).flatten();
+        let command = notice.then(|| turn::command_outcome(first)).flatten();
         // An agent that ended with nothing to report, or whose result is
         // shown elsewhere, arrives as a notice under a report's heading, and
         // reads as one. A monitor's event is not a report, whatever it says.
@@ -8611,7 +8597,7 @@ impl Runtime {
             Icon::Error
         } else if stopped {
             Icon::Ended
-        } else if notice && delivery_command_outcome(heading).is_some() {
+        } else if notice && turn::command_outcome(heading).is_some() {
             Icon::Terminal
         } else if kind == chat::DeliveryKind::Notice && report.is_none() {
             // An agent's notice reads as its report, under a report's glyph.

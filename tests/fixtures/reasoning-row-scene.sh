@@ -28,8 +28,8 @@ require_fixture_home HOME "${CAGENTS_EVIDENCE_TASK:+$CAGENTS_EVIDENCE_TASK/fixtu
 require_fixture_home CLAUDE_CONFIG_DIR "$CAGENTS_EVIDENCE_TASK/fixture/home/.claude"
 require_fixture_home CODEX_HOME "$CAGENTS_EVIDENCE_TASK/fixture/home/.codex"
 
-scene=${1:?usage: reasoning-row-scene.sh wide|narrow|web|coordination|diagnostics|refresh-core|refresh-notices|activity|agents|plan|contentless|hidden-subagent|lone-thinking|tool-cards|narration}
-case "$scene" in wide|narrow|web|coordination|diagnostics|refresh-core|refresh-notices|activity|agents|plan|contentless|hidden-subagent|lone-thinking|tool-cards|narration) ;; *) exit 2 ;; esac
+scene=${1:?usage: reasoning-row-scene.sh wide|narrow|web|coordination|diagnostics|refresh-core|refresh-notices|activity|agents|plan|contentless|hidden-subagent|lone-thinking|settled-notices|tool-cards|narration}
+case "$scene" in wide|narrow|web|coordination|diagnostics|refresh-core|refresh-notices|activity|agents|plan|contentless|hidden-subagent|lone-thinking|settled-notices|tool-cards|narration) ;; *) exit 2 ;; esac
 transcript_right=810
 if [ "$scene" = narrow ]; then transcript_right=535; fi
 here=$(cd -- "$(dirname -- "$0")" && pwd)
@@ -419,6 +419,32 @@ if [ "$scene" = lone-thinking ]; then
     sleep 1
     shot lone-answered
     printf '%s\n' 'Captured a lone step before, during and after the thinking that follows it.'
+    exit 0
+fi
+
+# Two commands, one left running in the background; it ends while four more
+# run, and Claude Code tells of it twice: as it ends and as the news reaches
+# the model. Captures the finished turn collapsed, then its work opened.
+if [ "$scene" = settled-notices ]; then
+    cp "$here/reasoning-row-scene/settled-notices.jsonl" "$config/fixture-frames.jsonl.next"
+    mv "$config/fixture-frames.jsonl.next" "$config/fixture-frames.jsonl"
+    evidence cli project open "$fixture/project" >/dev/null
+    spawn_scene claude haiku 'Fixture: test the device crate.' \
+        "$fixture/state/reasoning-settled-notices-spawn.json" 'Settled notices'
+    evidence drive wait 'crate is clean' --timeout 90 >/dev/null || {
+        evidence shot settled-notices-failed >/dev/null 2>&1 || true
+        printf '%s\n' 'reasoning-row-scene: the answer did not land' >&2
+        exit 1
+    }
+    sleep 2
+    scroll_top
+    shot settled-notices-collapsed
+    # The first group's header: the only one once the notices join the work.
+    click_row '\bRan [0-9]+ commands\b'
+    find_row 'cargo fmt|device --test|Build the device' >/dev/null || true
+    shot settled-notices-expanded
+    click_row '\bRan [0-9]+ commands\b'
+    printf '%s\n' 'Captured a finished turn whose background command ended mid-work.'
     exit 0
 fi
 
