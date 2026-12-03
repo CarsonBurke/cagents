@@ -195,8 +195,8 @@ mod tests {
         }
         for (index, scope) in scopes.iter().enumerate() {
             views::store::register(&tx, scope).unwrap();
-            // Leave the last channel empty despite its history, while a few
-            // worktrees hold panes as well as the first 75 channels.
+            // Leave an empty channel with operation history but no pane
+            // retirement, so its removal can round-trip through schema 26.
             let populated = index < 75 || (76..98).contains(&index);
             views::store::store(
                 &tx,
@@ -204,7 +204,11 @@ mod tests {
                     scope: scope.clone(),
                     revision: index as u64 + 11,
                     panes: if populated { vec![pane()] } else { vec![] },
-                    retired: vec![CardId::new()],
+                    retired: if index == 75 {
+                        vec![]
+                    } else {
+                        vec![CardId::new()]
+                    },
                     chat_pane_successions: Vec::new(),
                 },
             )
@@ -310,8 +314,8 @@ mod tests {
     /// each channel's checkout, which a channel made before it lacks: it
     /// works in the main checkout. Schema 32 adds automation attention
     /// resolution, schema 33 lineage predecessors, schema 34 project order,
-    /// schema 35 chat-pane successions and schema 39 agent browser panes all
-    /// start empty for this fixture.
+    /// schema 35 chat-pane successions, schema 39 agent browser panes and
+    /// schema 42 retirement outside a surviving scope start empty here.
     fn rows_without_checkouts(db: &Connection) -> BTreeMap<String, Vec<Vec<Value>>> {
         let mut rows = rows(db);
         for channel in rows.get_mut("channels").unwrap() {
@@ -328,6 +332,7 @@ mod tests {
             "agent_run_update_suspensions",
             "agent_run_update_resumptions",
             "agent_run_update_forgone",
+            "scope_retired_panes",
         ] {
             assert_eq!(rows.remove(table), Some(Vec::new()), "{table}");
         }
@@ -355,6 +360,8 @@ mod tests {
             before,
             "only channel work is removed"
         );
+        let (_, closed_panes) = registry.subscriber_snapshot().unwrap();
+        assert_eq!(closed_panes.len(), 1_855);
         assert_eq!(
             registry
                 .db
@@ -398,6 +405,7 @@ mod tests {
             registry.apply(&empty).unwrap().changed,
             "old history must not retain an empty channel"
         );
+        assert_eq!(registry.subscriber_snapshot().unwrap().1, closed_panes);
         registry.db.execute("UPDATE native_actor_retirements SET receipt='receipt written after upgrade' WHERE actor='actor'",[]).unwrap();
         let current = rows_without_checkouts(&registry.db);
         let views = sorted(views::all(&registry.db).unwrap());
