@@ -87,10 +87,11 @@ impl MemberState {
     fn label(self) -> &'static str {
         match self {
             Self::Working => "working",
-            Self::Approval => "waiting for permission",
+            // As its mark's tooltip says them, inside a sentence.
+            Self::Approval => "waiting for your permission",
             Self::Plan => "waiting for you to review a plan",
-            Self::Question => "waiting for an answer",
-            Self::Waiting => "waiting for input",
+            Self::Question => "waiting for your answer",
+            Self::Waiting => "waiting for your input",
             Self::Limited => "stopped by a usage limit",
             Self::Idle => "idle",
             Self::Running => "running",
@@ -607,6 +608,50 @@ mod tests {
     use super::*;
     use crate::agent::Provider::{Claude, Codex, Omp};
 
+    /// A row, a project's description and a mark's tooltip name a state in
+    /// the same words, so a person never reads two names for one state.
+    #[test]
+    fn every_surface_names_a_state_as_its_mark_does() {
+        use crate::agent::ActivityState;
+        use crate::sidebar::AttentionState;
+        for (member, activity, attention) in [
+            (
+                MemberState::Approval,
+                Some(ActivityState::Approval),
+                AttentionState::Approval,
+            ),
+            (
+                MemberState::Plan,
+                Some(ActivityState::Plan),
+                AttentionState::Plan,
+            ),
+            (
+                MemberState::Question,
+                Some(ActivityState::Question),
+                AttentionState::Question,
+            ),
+            (
+                MemberState::Waiting,
+                Some(ActivityState::Waiting),
+                AttentionState::Waiting,
+            ),
+            (
+                MemberState::Working,
+                Some(ActivityState::Working),
+                AttentionState::Working,
+            ),
+            (MemberState::Limited, None, AttentionState::Limited),
+        ] {
+            assert_eq!(member.label(), attention.in_sentence(), "{member:?}");
+            if let Some(activity) = activity.filter(|state| state.waits_on_user()) {
+                assert_eq!(
+                    crate::sidebar::agent_wait_name(activity),
+                    attention.in_sentence()
+                );
+            }
+        }
+    }
+
     fn members(agents: &[(Provider, MemberState)], terminals: usize) -> Members {
         let mut members = Members::default();
         for (provider, state) in agents {
@@ -834,7 +879,7 @@ mod tests {
         );
         assert_eq!(
             members(&[(Claude, MemberState::Approval)], 0).description(),
-            "Claude Code, waiting for permission"
+            "Claude Code, waiting for your permission"
         );
     }
 

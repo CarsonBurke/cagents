@@ -1601,7 +1601,10 @@ fn conversation_footer_requires_completion_evidence_and_tracks_delegated_waiting
         Some(Icon::AgentWorking)
     );
     Arc::make_mut(&mut runtime.snapshot).waiting = true;
-    assert_eq!(runtime.conversation_status(false).1, "Waiting for you");
+    assert_eq!(
+        runtime.conversation_status(false).1,
+        "Waiting for your input"
+    );
     let snapshot = Arc::make_mut(&mut runtime.snapshot);
     snapshot.waiting = false;
     snapshot.busy = false;
