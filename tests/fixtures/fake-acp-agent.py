@@ -125,6 +125,8 @@ Files under FAKE_ACP_STATE switch states that last across processes:
   quota-hangs        Antigravity's `/usage` stalls until the probe times out
   quota-gemini-exhausted      Antigravity's Gemini pool has reached its limit
   quota-third-party-exhausted Antigravity's Claude and GPT pool has reached its limit
+  child-command-seconds  hold an approved subagent command for 0 to 30 seconds
+                         (default 2), to capture its live state
 
 Run with `--app-data-dir DIR`, as cagents' Antigravity probe runs `agy acp`,
 it saves each new session's files under ~/.gemini/DIR the way agy does
@@ -312,6 +314,19 @@ def keyring_only():
 
 def marked(name):
     return os.path.exists(os.path.join(MARKS, name))
+
+
+def child_command_seconds():
+    path = Path(MARKS) / "child-command-seconds"
+    if not path.is_file():
+        return 2
+    try:
+        path = require_fixture_home("subagent command duration", path)
+        with path.open() as duration:
+            seconds = int(duration.read(16))
+    except (OSError, ValueError):
+        return 2
+    return max(0, min(30, seconds))
 
 
 def setting_reply(setting):
@@ -1333,7 +1348,7 @@ class Agent:
             return "denied"
         session.update({"sessionUpdate": "tool_call_update", **command, "status": "in_progress"},
                        record=False)
-        if self.pause(2, session):
+        if self.pause(child_command_seconds(), session):
             session.update({"sessionUpdate": "tool_call_update", **command, "status": "failed"},
                            record=False)
             return "cancelled"
