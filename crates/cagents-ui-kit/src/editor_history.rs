@@ -26,6 +26,8 @@ use std::time::{Duration, Instant};
 
 use cosmic::iced::widget::text_editor::{Cursor, Position};
 
+pub mod native;
+
 /// A pause longer than this ends the typing or deleting run in progress.
 const GROUP_IDLE: Duration = Duration::from_secs(1);
 /// Most steps one document keeps.

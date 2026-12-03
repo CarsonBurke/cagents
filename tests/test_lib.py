@@ -125,7 +125,7 @@ if phase == "cargo-run":
     key = "target.'cfg(all())'.runner="
     runners = [json.loads(value[len(key):]) for value in settings if value.startswith(key)]
     package = options[options.index("--package") + 1]
-    manifest = root / "crates" / package if package in ("cagents-cli", "cagents-chat-host", "cagents-terminal-host", "cagents-host", "cagents-ui", "cagents-ui-kit", "cagents-ui-settings", "cagents-ui-transcript") else root
+    manifest = root / "crates" / package if package in ("cagents-cli", "cagents-chat-host", "cagents-terminal-host", "cagents-host", "cagents-ui", "cagents-ui-composer", "cagents-ui-kit", "cagents-ui-settings", "cagents-ui-transcript") else root
     variant = config.get("artifact", "valid")
     environment = dict(os.environ, CARGO_PKG_NAME=package, CARGO_MANIFEST_DIR=str(manifest))
     environment.update(config.get("cargo_environment", {}))
@@ -202,6 +202,7 @@ class TestLib(unittest.TestCase):
         for name in ("private-home", "private-codex", "caller", "tmp"):
             (self.root / name).mkdir(mode=0o700)
         (self.root / "crates/cagents-ui").mkdir(parents=True)
+        (self.root / "crates/cagents-ui-composer").mkdir(parents=True)
         (self.root / "crates/cagents-ui-kit").mkdir(parents=True)
         (self.root / "crates/cagents-ui-settings").mkdir(parents=True)
         (self.root / "crates/cagents-ui-transcript").mkdir(parents=True)
@@ -337,7 +338,7 @@ class TestLib(unittest.TestCase):
 
     def test_isolated_lane_arguments_cwd_profile_and_admission_release(self):
         for lane, profile in (("cli", None), ("shared-cli", None), ("host", "dev-runtime"), ("chat-host", None), ("terminal-host", None), ("shared-host", None),
-                              ("shared-ui", "test"), ("ui", None), ("ui-kit", None), ("ui-settings", None), ("ui-transcript", None),
+                              ("shared-ui", "test"), ("ui", None), ("ui-composer", None), ("ui-kit", None), ("ui-settings", None), ("ui-transcript", None),
                               ("browser", None)):
             with self.subTest(lane=lane):
                 self.clear()
@@ -345,7 +346,7 @@ class TestLib(unittest.TestCase):
                 result = self.invoke(lane, "module::one", "--test-threads", "2", *extra)
                 self.assertEqual(result.returncode, 0, result.stderr)
                 events = self.events()
-                package = {"cli": "cagents-cli", "host": "cagents-host", "chat-host": "cagents-chat-host", "terminal-host": "cagents-terminal-host", "ui": "cagents-ui", "ui-kit": "cagents-ui-kit",
+                package = {"cli": "cagents-cli", "host": "cagents-host", "chat-host": "cagents-chat-host", "terminal-host": "cagents-terminal-host", "ui": "cagents-ui", "ui-composer": "cagents-ui-composer", "ui-kit": "cagents-ui-kit",
                            "ui-settings": "cagents-ui-settings", "ui-transcript": "cagents-ui-transcript", "browser": "cagents-ui"}.get(lane, "cagents")
                 options = ["--locked", "--no-default-features", "--manifest-path",
                            str(self.root / "Cargo.toml"), "--package", package, "--lib"]
@@ -370,6 +371,7 @@ class TestLib(unittest.TestCase):
                             "chat-host": self.root / "crates/cagents-chat-host",
                             "terminal-host": self.root / "crates/cagents-terminal-host",
                             "ui": self.root / "crates/cagents-ui",
+                            "ui-composer": self.root / "crates/cagents-ui-composer",
                             "ui-kit": self.root / "crates/cagents-ui-kit",
                             "ui-settings": self.root / "crates/cagents-ui-settings",
                             "ui-transcript": self.root / "crates/cagents-ui-transcript",
@@ -613,15 +615,16 @@ class TestLib(unittest.TestCase):
                           "--package", "cagents-chat-host", "--package", "cagents-terminal-host", "--package", "cagents-git-watch", "--package", "cagents-host", "--package", "ghostty-vt",
                           "--features", "cagents/host"],
                  "shared-ui": ["--locked", "--no-default-features", "--package", "cagents",
-                               "--package", "cagents-ui", "--package", "cagents-ui-kit",
+                               "--package", "cagents-ui", "--package", "cagents-ui-composer", "--package", "cagents-ui-kit",
                                "--package", "cagents-ui-settings", "--package", "cagents-ui-transcript", "--package", "cagents-git-watch", "--features", "cagents/ui"]}
         lanes["shared-cli"] = lanes["cli"]
         lanes["shared-host"] = lanes["chat-host"] = lanes["terminal-host"] = lanes["host"]
         lanes["ui"] = lanes["ui-kit"] = lanes["shared-ui"]
+        lanes["ui-composer"] = ["--locked", "--no-default-features", "--package", "cagents-ui-composer"]
         lanes["ui-settings"] = ["--locked", "--no-default-features", "--package", "cagents-ui-settings"]
         lanes["ui-transcript"] = ["--locked", "--no-default-features", "--package", "cagents-ui-transcript"]
         lanes["browser"] = ["--locked", "--no-default-features", "--package", "cagents-ui",
-                            "--package", "cagents-ui-kit", "--package", "cagents-ui-settings", "--package", "cagents-ui-transcript", "--package", "cagents-git-watch", "--features",
+                            "--package", "cagents-ui-composer", "--package", "cagents-ui-kit", "--package", "cagents-ui-settings", "--package", "cagents-ui-transcript", "--package", "cagents-git-watch", "--features",
                             "cagents-ui/browser-protocol-fixture"]
         for lane, selection in lanes.items():
             with self.subTest(lane=lane):

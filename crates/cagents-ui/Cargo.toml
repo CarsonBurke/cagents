@@ -66,6 +66,7 @@ required-features = ["hot-reload"]
 cagents = { path = "../..", default-features = false, features = ["ui"] }
 cagents-dictate = { path = "../cagents-dictate" }
 cagents-git-watch = { path = "../cagents-git-watch" }
+cagents-ui-composer = { path = "../cagents-ui-composer" }
 # The widgets and views the application composes; see crates/cagents-ui-kit.
 cagents-ui-kit = { path = "../cagents-ui-kit" }
 cagents-ui-settings = { path = "../cagents-ui-settings" }
@@ -158,6 +159,7 @@ objc2-foundation = { version = "0.3.2", default-features = false, features = ["s
 [dev-dependencies]
 # The shared library's test fixtures, which the UI's tests also use.
 cagents = { path = "../..", default-features = false, features = ["ui", "test-support"] }
+cagents-ui-composer = { path = "../cagents-ui-composer", features = ["test-support"] }
 cagents-ui-kit = { path = "../cagents-ui-kit", features = ["test-support"] }
 cagents-ui-transcript = { path = "../cagents-ui-transcript", features = ["test-support"] }
 tokio = { version = "1.47", features = ["test-util"] }

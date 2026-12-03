@@ -132,7 +132,7 @@ sys.exit({status})
                 self.assertEqual(
                     [json.loads(line) for line in log.read_text().splitlines()],
                     [
-                        [str(self.root), "cargo", "fmt", "--check", "-p", "cagents", "-p", "cagents-cli", "-p", "cagents-chat-host", "-p", "cagents-terminal-host", "-p", "cagents-git-watch", "-p", "cagents-host", "-p", "cagents-ui", "-p", "cagents-ui-kit", "-p", "cagents-ui-settings", "-p", "cagents-ui-transcript", "-p", "cagents-dictate", "-p", "cagents-browser", "-p", "cagents-browser-import"],
+                        [str(self.root), "cargo", "fmt", "--check", "-p", "cagents", "-p", "cagents-cli", "-p", "cagents-chat-host", "-p", "cagents-terminal-host", "-p", "cagents-git-watch", "-p", "cagents-host", "-p", "cagents-ui", "-p", "cagents-ui-composer", "-p", "cagents-ui-kit", "-p", "cagents-ui-settings", "-p", "cagents-ui-transcript", "-p", "cagents-dictate", "-p", "cagents-browser", "-p", "cagents-browser-import"],
                         [str(self.root), "rustfmt", "--edition", "2024", "--check", *INCLUDED],
                     ],
                 )
@@ -153,7 +153,7 @@ sys.exit({status})
                 self.assertEqual(
                     [json.loads(line) for line in log.read_text().splitlines()],
                     [
-                        [str(self.root), "cargo", "fmt", "-p", "cagents", "-p", "cagents-cli", "-p", "cagents-chat-host", "-p", "cagents-terminal-host", "-p", "cagents-git-watch", "-p", "cagents-host", "-p", "cagents-ui", "-p", "cagents-ui-kit", "-p", "cagents-ui-settings", "-p", "cagents-ui-transcript", "-p", "cagents-dictate", "-p", "cagents-browser", "-p", "cagents-browser-import"],
+                        [str(self.root), "cargo", "fmt", "-p", "cagents", "-p", "cagents-cli", "-p", "cagents-chat-host", "-p", "cagents-terminal-host", "-p", "cagents-git-watch", "-p", "cagents-host", "-p", "cagents-ui", "-p", "cagents-ui-composer", "-p", "cagents-ui-kit", "-p", "cagents-ui-settings", "-p", "cagents-ui-transcript", "-p", "cagents-dictate", "-p", "cagents-browser", "-p", "cagents-browser-import"],
                         [str(self.root), "rustfmt", "--edition", "2024", *INCLUDED],
                     ],
                 )
@@ -647,7 +647,7 @@ sys.exit({status})
 
     def exercise_included_sources(self, env):
         self.write("Cargo.toml", """[workspace]
-members = [".", "crates/cagents-cli", "crates/cagents-chat-host", "crates/cagents-terminal-host", "crates/cagents-git-watch", "crates/cagents-host", "crates/cagents-ui", "crates/cagents-ui-kit", "crates/cagents-ui-settings", "crates/cagents-ui-transcript", "crates/cagents-dictate", "crates/cagents-browser", "crates/browser-import"]
+members = [".", "crates/cagents-cli", "crates/cagents-chat-host", "crates/cagents-terminal-host", "crates/cagents-git-watch", "crates/cagents-host", "crates/cagents-ui", "crates/cagents-ui-composer", "crates/cagents-ui-kit", "crates/cagents-ui-settings", "crates/cagents-ui-transcript", "crates/cagents-dictate", "crates/cagents-browser", "crates/browser-import"]
 [package]
 name = "cagents"
 version = "0.0.0"
@@ -664,6 +664,12 @@ name = "cagents-ui"
 version = "0.0.0"
 edition = "2024"
 """)
+        self.write("crates/cagents-ui-composer/Cargo.toml", """[package]
+name = "cagents-ui-composer"
+version = "0.0.0"
+edition = "2024"
+""")
+        self.write("crates/cagents-ui-composer/src/lib.rs", "pub fn composer() {}\n")
         self.write("crates/cagents-ui-kit/Cargo.toml", """[package]
 name = "cagents-ui-kit"
 version = "0.0.0"
@@ -744,7 +750,7 @@ include!("../tests/support/iced_tree.rs");
                 path.write_text(original + "fn   malformed( ) { }\n")
                 before = {path: path.read_bytes() for path in self.root.rglob("*.rs")}
                 cargo = subprocess.run(
-                    ["cargo", "fmt", "--check", "-p", "cagents", "-p", "cagents-cli", "-p", "cagents-chat-host", "-p", "cagents-terminal-host", "-p", "cagents-git-watch", "-p", "cagents-host", "-p", "cagents-ui", "-p", "cagents-ui-kit", "-p", "cagents-ui-settings", "-p", "cagents-ui-transcript", "-p", "cagents-dictate", "-p", "cagents-browser", "-p", "cagents-browser-import"],
+                    ["cargo", "fmt", "--check", "-p", "cagents", "-p", "cagents-cli", "-p", "cagents-chat-host", "-p", "cagents-terminal-host", "-p", "cagents-git-watch", "-p", "cagents-host", "-p", "cagents-ui", "-p", "cagents-ui-composer", "-p", "cagents-ui-kit", "-p", "cagents-ui-settings", "-p", "cagents-ui-transcript", "-p", "cagents-dictate", "-p", "cagents-browser", "-p", "cagents-browser-import"],
                     cwd=self.root, env=env,
                     capture_output=True, text=True, timeout=HANG_GUARD,
                 )

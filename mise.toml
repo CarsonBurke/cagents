@@ -19,10 +19,11 @@ zig = "0.17.1"
 [vars]
 cli = "--locked --no-default-features --package cagents --package cagents-cli"
 host = "--locked --no-default-features --package cagents --package cagents-chat-host --package cagents-terminal-host --package cagents-git-watch --package cagents-host --package ghostty-vt --features cagents/host"
-ui = "--locked --no-default-features --package cagents --package cagents-ui --package cagents-ui-kit --package cagents-ui-settings --package cagents-ui-transcript --package cagents-git-watch --features cagents/ui"
+ui = "--locked --no-default-features --package cagents --package cagents-ui --package cagents-ui-composer --package cagents-ui-kit --package cagents-ui-settings --package cagents-ui-transcript --package cagents-git-watch --features cagents/ui"
 # The integrated browser with its Wayland registry test server, which the
 # browser tests use, as main's build check selects it.
-browser = "--locked --no-default-features --package cagents-ui --package cagents-ui-kit --package cagents-ui-settings --package cagents-ui-transcript --package cagents-git-watch --features cagents-ui/browser-protocol-fixture"
+browser = "--locked --no-default-features --package cagents-ui --package cagents-ui-composer --package cagents-ui-kit --package cagents-ui-settings --package cagents-ui-transcript --package cagents-git-watch --features cagents-ui/browser-protocol-fixture"
+composer = "--locked --no-default-features --package cagents-ui-composer"
 editor = "--locked --package ceditor"
 settings = "--locked --no-default-features --package cagents-ui-settings"
 # The chat pane's rendering leaves alone, without the application above them,
@@ -108,6 +109,11 @@ run = 'eval "set -- $usage_cargo_args"; case " $* " in *" --all-targets "*) set 
 description = "Type-check and lint the Settings pane without building the application"
 usage = 'arg "[cargo_args]..." var=#true double_dash="required" default="--all-targets" help="Cargo arguments, after --; they replace the default --all-targets"'
 run = 'eval "set -- $usage_cargo_args"; exec scripts/cargo-lane clippy {{vars.settings}} "$@"'
+
+[tasks."check:composer"]
+description = "Type-check and lint the chat composer without building the application"
+usage = 'arg "[cargo_args]..." var=#true double_dash="required" default="--all-targets" help="Cargo arguments, after --; they replace the default --all-targets"'
+run = 'eval "set -- $usage_cargo_args"; exec scripts/cargo-lane clippy {{vars.composer}} "$@"'
 
 [tasks."check:browser"]
 description = "Type-check and lint the integrated-browser UI lane"
