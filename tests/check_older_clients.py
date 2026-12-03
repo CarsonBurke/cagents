@@ -30,7 +30,9 @@ class OlderClientProof(unittest.TestCase):
         )
         # A test fixture's symbolic value is not a claim about the release.
         clients += "fn knowing() -> OlderClient { OlderClient { proven_at: PROTOCOL_VERSION, } }\n"
-        (root / "src/terminal/ipc/older_clients.rs").write_text(clients)
+        older_clients = root / checker.OLDER_CLIENTS
+        older_clients.parent.mkdir(parents=True)
+        older_clients.write_text(clients)
         (root / "tests/fixtures/wire-formats").mkdir(parents=True)
         for recording in recordings:
             (root / f"tests/fixtures/wire-formats/{recording}.json").write_text("{}\n")
@@ -65,9 +67,24 @@ class OlderClientProof(unittest.TestCase):
 
     def test_a_moved_older_client_list_fails(self):
         root = self.tree(151, [151], [151])
-        (root / "src/terminal/ipc/older_clients.rs").unlink()
+        (root / checker.OLDER_CLIENTS).unlink()
         (problem,) = checker.problems(root)
         self.assertIn("older_clients.rs not found", problem)
+
+    def test_a_tree_from_before_the_move_is_still_checked(self):
+        root = self.tree(151, [129], [128, 129, 151])
+        (root / checker.OLDER_CLIENTS).rename(root / checker.LEGACY_OLDER_CLIENTS)
+        self.commit(root)
+        (problem,) = checker.problems_in_tree(root, "HEAD^{tree}")
+        self.assertIn("proven at protocol 129, not 151", problem)
+
+    def test_two_older_client_lists_fail(self):
+        root = self.tree(151, [151], [151])
+        (root / checker.LEGACY_OLDER_CLIENTS).write_text(
+            (root / checker.OLDER_CLIENTS).read_text()
+        )
+        (problem,) = checker.problems(root)
+        self.assertIn("older-client lists exist at both", problem)
 
     def test_a_git_tree_is_checked_like_a_directory(self):
         for proven in [151, 129]:

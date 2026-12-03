@@ -75,7 +75,7 @@ pub(super) enum Fields {
 
 /// The traced shapes of a protocol's client and server envelopes.
 #[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
-pub(super) struct Shapes {
+pub struct Shapes {
     pub(super) client: Shape,
     pub(super) server: Shape,
     pub(super) containers: BTreeMap<String, Container>,
@@ -942,7 +942,7 @@ impl<'de> de::Deserializer<'de> for Trace<'_> {
     }
 }
 
-#[cfg(all(test, not(any(feature = "host", feature = "ui"))))]
+#[cfg(test)]
 mod tests {
     use super::*;
 

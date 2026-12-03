@@ -1,42 +1,15 @@
-//! The recorded postcard wire format of each protocol, and the proof that an
-//! older client this daemon serves reads and writes it as this one does.
-//!
-//! `tests/fixtures/wire-formats/<protocol>.json` holds the shape of every type
-//! reachable from the client and server envelopes, as [`Shapes::trace`] finds
-//! it. After a protocol bump, record the new protocol by running
-//! `this_protocols_wire_format_is_recorded` with `CAGENTS_RECORD_WIRE_FORMAT=1`,
-//! and keep the older files. Protocol 128 was recorded by running this
-//! tracer in a 0.1.3+local.c68275e94 checkout.
-
-use std::{collections::BTreeSet, path::PathBuf};
-
-use super::{
-    wire_shape::{Container, Fields, Shape, Shapes},
-    *,
+use super::*;
+use crate::terminal_ipc::{
+    ClientRequest, PROTOCOL_VERSION, ServerMessage, ServerResponse, decoding_from, encoding_for,
 };
-use crate::terminal_ipc::{ClientEnvelope, ServerEnvelope};
 
 const RECORD: &str = "CAGENTS_RECORD_WIRE_FORMAT";
 
-/// By full name, because other enums are also called `Response`.
-const WORK_RESPONSE: &str = "cagents::work::Response";
-const AGENT_REPLY: &str = "cagents::agent_execution::Reply";
-const DEVICE_REPLY: &str = "cagents::device_service::Reply";
-const AUTOMATION_RESPONSE: &str = "cagents::automations::Response";
-const SERVER_MESSAGE: &str = "cagents::terminal::ipc::ServerMessage";
-
-/// Channel work, which protocol 185 retired. Its variants keep their
-/// positions without their payloads: the daemon refuses the request, refuses
-/// the edit, and never sends the response, so no older client relies on what
-/// they carried.
-const RETIRED_CHANNEL_WORK: [(&str, &[&str]); 3] = [
-    ("cagents::terminal::ipc::ClientRequest", &["ChannelWork"]),
-    ("cagents::terminal::ipc::ServerResponse", &["channel_work"]),
-    (
-        "cagents::workspace_model::ModelEdit",
-        &["ChannelWorkChanged"],
-    ),
-];
+/// Read the leading discriminant of a postcard enum.
+fn variant_index(value: &impl serde::Serialize) -> u32 {
+    let encoded = postcard::to_stdvec(value).unwrap();
+    postcard::take_from_bytes::<u32>(&encoded).unwrap().0
+}
 
 #[test]
 fn workspace_delta_requests_and_receipts_round_trip_as_framed_messages() {
@@ -183,325 +156,6 @@ fn workspace_delta_requests_and_receipts_round_trip_as_framed_messages() {
     assert_eq!(decoded, receipt);
 }
 
-fn fixture(protocol: u16) -> PathBuf {
-    PathBuf::from(env!("CARGO_MANIFEST_DIR"))
-        .join("tests/fixtures/wire-formats")
-        .join(format!("{protocol}.json"))
-}
-
-fn recorded(protocol: u16) -> Shapes {
-    let path = fixture(protocol);
-    let text = std::fs::read_to_string(&path)
-        .unwrap_or_else(|error| panic!("{}: {error}", path.display()));
-    serde_json::from_str(&text).unwrap_or_else(|error| panic!("{}: {error}", path.display()))
-}
-
-fn traced() -> Shapes {
-    Shapes::trace::<ClientEnvelope, ServerEnvelope>().unwrap_or_else(|error| panic!("{error}"))
-}
-
-/// Which side encodes a position.
-#[derive(Clone, Copy, Debug, Eq, Ord, PartialEq, PartialOrd)]
-enum Direction {
-    /// The older side encodes; this side may have appended enum variants.
-    Request,
-    /// This side encodes; both sides must agree exactly.
-    Reply,
-}
-
-/// Compares positions by shape, field and variant names. Container names are
-/// not compared: postcard never encodes them, and types move between modules.
-struct Comparison<'a> {
-    older: &'a Shapes,
-    current: &'a Shapes,
-    /// Enums whose later variants the connection withholds, by short name
-    /// (`ServerMessage`) or full path (`cagents::work::Response`), with the
-    /// older client's variant count.
-    gated: Vec<(&'static str, usize)>,
-    /// Variants of the named enum that the connection refuses, so their
-    /// contents need not match. Their positions still must.
-    refused: Vec<(&'static str, &'static [&'static str])>,
-    /// Appended variants of the named enum that the older client is sent as
-    /// one it knows, and added fields of the named struct it is sent without.
-    restated: Vec<(&'static str, &'static str)>,
-    /// Fields of the named struct in `older` that the other side decodes a
-    /// message without, because it decodes in that side's protocol.
-    decoded_without: Vec<(&'static str, &'static str)>,
-    /// Fields of the named enum's variant that this side decodes the older
-    /// client's request without, as (enum, variant, field).
-    requests_decoded_without: Vec<(&'static str, &'static str, &'static str)>,
-    /// Fields of the named struct that no request between the two sides
-    /// carries, because the newer side reads an older client's requests, and
-    /// writes its own to an older daemon, in that side's protocol (see
-    /// `decoding_from` and `encoding_for`).
-    request_without: Vec<(&'static str, &'static str)>,
-    /// When present, only these outer variants belong to the proven contract.
-    /// Nested enums remain unrestricted and must agree in full.
-    selected: Vec<(&'static str, Vec<&'static str>)>,
-    visited: BTreeSet<(Direction, String, String)>,
-    differences: Vec<String>,
-}
-
-fn short(name: &str) -> &str {
-    name.rsplit("::").next().unwrap_or(name)
-}
-
-impl Comparison<'_> {
-    fn differ(&mut self, path: &str, what: String) {
-        self.differences.push(format!("{path}: {what}"));
-    }
-
-    fn container(&mut self, direction: Direction, older: &str, current: &str, path: &str) {
-        if !self
-            .visited
-            .insert((direction, older.to_owned(), current.to_owned()))
-        {
-            return;
-        }
-        let (Some(old), Some(new)) = (
-            self.older.containers.get(older),
-            self.current.containers.get(current),
-        ) else {
-            return self.differ(path, format!("{older} or {current} was not recorded"));
-        };
-        match (old, new) {
-            (Container::UnitStruct, Container::UnitStruct) => {}
-            (Container::Newtype(old), Container::Newtype(new)) => {
-                self.shape(direction, old, new, path);
-            }
-            (Container::TupleStruct(old), Container::TupleStruct(new)) => {
-                self.shapes(direction, old, new, path);
-            }
-            (Container::Struct(old), Container::Struct(new)) => {
-                // A field the daemon omits for this client is one it never
-                // receives. A request has to carry every field its reader
-                // reads it with, in the older side's protocol.
-                let new: Vec<_> = new
-                    .iter()
-                    .filter(|(name, _)| match direction {
-                        Direction::Request => {
-                            !self.request_without.contains(&(current, name.as_str()))
-                        }
-                        Direction::Reply => !self.restated.contains(&(current, name.as_str())),
-                    })
-                    .cloned()
-                    .collect();
-                // A field an update source never sent is one this side
-                // decodes its message without (see `decoding_from`).
-                let old: Vec<_> = old
-                    .iter()
-                    .filter(|(name, _)| match direction {
-                        Direction::Request => {
-                            !self.request_without.contains(&(older, name.as_str()))
-                        }
-                        Direction::Reply => !self.decoded_without.contains(&(older, name.as_str())),
-                    })
-                    .cloned()
-                    .collect();
-                self.named(direction, &old, &new, path);
-            }
-            (Container::Enum(old), Container::Enum(new)) => {
-                let gate = self
-                    .gated
-                    .iter()
-                    .find(|(name, _)| *name == short(current) || *name == current)
-                    .map(|(_, count)| *count);
-                if let Some(count) = gate
-                    && old.len() != count
-                {
-                    self.differ(path, format!("the older client has {} variants", old.len()));
-                }
-                let selected = self
-                    .selected
-                    .iter()
-                    .find(|(name, _)| *name == short(current) || *name == current)
-                    .map(|(_, variants)| variants.clone());
-                if let Some(selected) = &selected {
-                    for name in selected {
-                        if !old.iter().any(|(variant, _)| variant == name)
-                            || !new.iter().any(|(variant, _)| variant == name)
-                        {
-                            self.differ(path, format!("required variant {name} was not recorded"));
-                        }
-                    }
-                }
-                for (index, (name, fields)) in old.iter().enumerate() {
-                    if selected
-                        .as_ref()
-                        .is_some_and(|variants| !variants.contains(&name.as_str()))
-                    {
-                        continue;
-                    }
-                    let path = format!("{path}::{name}");
-                    let Some((next, next_fields)) = new.get(index) else {
-                        // Compared the other way round, an appended variant
-                        // the daemon restates is one that side never sends.
-                        if !self.restated.contains(&(current, name.as_str())) {
-                            self.differ(&path, "variant removed".into());
-                        }
-                        continue;
-                    };
-                    if name != next {
-                        self.differ(&path, format!("variant {index} is now {next}"));
-                    }
-                    if self.refused.iter().any(|(enum_name, variants)| {
-                        *enum_name == current && variants.contains(&name.as_str())
-                    }) {
-                        continue;
-                    }
-                    match (fields, next_fields) {
-                        (Some(old), Some(Fields::Struct(new)))
-                            if direction == Direction::Request =>
-                        {
-                            // A field this side decodes the older client's
-                            // request without is one that client never sends.
-                            let new = Fields::Struct(
-                                new.iter()
-                                    .filter(|(field, _)| {
-                                        !self.requests_decoded_without.contains(&(
-                                            current,
-                                            name.as_str(),
-                                            field.as_str(),
-                                        ))
-                                    })
-                                    .cloned()
-                                    .collect(),
-                            );
-                            self.fields(direction, old, &new, &path);
-                        }
-                        (Some(old), Some(new)) => self.fields(direction, old, new, &path),
-                        _ => self.differ(&path, "variant was not traced".into()),
-                    }
-                }
-                let appended = new
-                    .iter()
-                    .skip(old.len())
-                    .any(|(name, _)| !self.restated.contains(&(current, name.as_str())));
-                if appended && direction == Direction::Reply && gate.is_none() && selected.is_none()
-                {
-                    self.differ(
-                        path,
-                        "appended variants the older client cannot decode".into(),
-                    );
-                }
-            }
-            _ => self.differ(path, "container kind changed".into()),
-        }
-    }
-
-    fn fields(&mut self, direction: Direction, old: &Fields, new: &Fields, path: &str) {
-        match (old, new) {
-            (Fields::Unit, Fields::Unit) => {}
-            (Fields::Newtype(old), Fields::Newtype(new)) => self.shape(direction, old, new, path),
-            (Fields::Tuple(old), Fields::Tuple(new)) => self.shapes(direction, old, new, path),
-            (Fields::Struct(old), Fields::Struct(new)) => self.named(direction, old, new, path),
-            _ => self.differ(path, "variant kind changed".into()),
-        }
-    }
-
-    fn named(
-        &mut self,
-        direction: Direction,
-        old: &[(String, Shape)],
-        new: &[(String, Shape)],
-        path: &str,
-    ) {
-        if old.len() != new.len() {
-            return self.differ(path, format!("{} fields, now {}", old.len(), new.len()));
-        }
-        for ((name, old), (next, new)) in old.iter().zip(new) {
-            let path = format!("{path}.{name}");
-            if name != next {
-                self.differ(&path, format!("field is now {next}"));
-            }
-            self.shape(direction, old, new, &path);
-        }
-    }
-
-    fn shapes(&mut self, direction: Direction, old: &[Shape], new: &[Shape], path: &str) {
-        if old.len() != new.len() {
-            return self.differ(path, format!("{} elements, now {}", old.len(), new.len()));
-        }
-        for (index, (old, new)) in old.iter().zip(new).enumerate() {
-            self.shape(direction, old, new, &format!("{path}.{index}"));
-        }
-    }
-
-    fn shape(&mut self, direction: Direction, old: &Shape, new: &Shape, path: &str) {
-        match (old, new) {
-            (Shape::Container(old), Shape::Container(new)) => {
-                self.container(direction, old, new, path);
-            }
-            (Shape::Option(old), Shape::Option(new)) | (Shape::Seq(old), Shape::Seq(new)) => {
-                self.shape(direction, old, new, path);
-            }
-            (Shape::Map(old_key, old_value), Shape::Map(new_key, new_value)) => {
-                self.shape(direction, old_key, new_key, &format!("{path}[key]"));
-                self.shape(direction, old_value, new_value, &format!("{path}[value]"));
-            }
-            (Shape::Tuple(old), Shape::Tuple(new)) => self.shapes(direction, old, new, path),
-            (Shape::Unknown, _) | (_, Shape::Unknown) => {
-                self.differ(path, "not traced".into());
-            }
-            (old, new) if old == new => {}
-            (old, new) => self.differ(path, format!("{old:?} is now {new:?}")),
-        }
-    }
-}
-
-fn differences(
-    older: &Shapes,
-    current: &Shapes,
-    gated: Vec<(&'static str, usize)>,
-    refused: Vec<(&'static str, &'static [&'static str])>,
-    restated: Vec<(&'static str, &'static str)>,
-    requests_decoded_without: Vec<(&'static str, &'static str, &'static str)>,
-    request_without: Vec<(&'static str, &'static str)>,
-) -> Vec<String> {
-    let mut comparison = Comparison {
-        older,
-        current,
-        gated,
-        refused,
-        restated,
-        decoded_without: Vec::new(),
-        requests_decoded_without,
-        request_without,
-        selected: Vec::new(),
-        visited: BTreeSet::new(),
-        differences: Vec::new(),
-    };
-    comparison.shape(
-        Direction::Request,
-        &older.client,
-        &current.client,
-        "ClientEnvelope",
-    );
-    comparison.shape(
-        Direction::Reply,
-        &older.server,
-        &current.server,
-        "ServerEnvelope",
-    );
-    comparison.differences
-}
-
-fn variant_count(shapes: &Shapes, name: &str) -> u32 {
-    let mut enums = shapes
-        .containers
-        .iter()
-        .filter(|(key, _)| short(key) == name || key.as_str() == name)
-        .filter_map(|(_, container)| match container {
-            Container::Enum(variants) => Some(variants.len() as u32),
-            _ => None,
-        });
-    let count = enums
-        .next()
-        .unwrap_or_else(|| panic!("{name} was not recorded"));
-    assert!(enums.next().is_none(), "more than one {name} was recorded");
-    count
-}
-
 #[test]
 fn this_protocols_wire_format_is_recorded() {
     let current = traced();
@@ -544,111 +198,6 @@ fn this_protocols_wire_format_is_recorded() {
     );
 }
 
-#[test]
-fn every_older_client_is_proven_against_its_recorded_format() {
-    let current = traced();
-    for client in OLDER_CLIENTS {
-        assert_eq!(
-            client.proven_at, PROTOCOL_VERSION,
-            "protocol {} clients were proven compatible with protocol {}, not {PROTOCOL_VERSION}. \
-             After a bump, check that its requests still mean what they did, then update \
-             `proven_at`, or remove it from OLDER_CLIENTS.",
-            client.protocol, client.proven_at
-        );
-        let older = recorded(client.protocol);
-        assert_eq!(
-            (
-                client.client_requests,
-                client.server_messages,
-                client.server_responses,
-                client.work_responses,
-                client.agent_replies,
-                client.device_replies
-            ),
-            (
-                variant_count(&older, "ClientRequest"),
-                variant_count(&older, "ServerMessage"),
-                variant_count(&older, "ServerResponse"),
-                variant_count(&older, WORK_RESPONSE),
-                variant_count(&older, AGENT_REPLY),
-                variant_count(&older, DEVICE_REPLY),
-            ),
-            "protocol {}'s variant counts",
-            client.protocol
-        );
-        let differences = differences(
-            &older,
-            &current,
-            vec![
-                ("ServerMessage", client.server_messages as usize),
-                ("ServerResponse", client.server_responses as usize),
-                (WORK_RESPONSE, client.work_responses as usize),
-                (AGENT_REPLY, client.agent_replies as usize),
-                (DEVICE_REPLY, client.device_replies as usize),
-            ],
-            RETIRED_CHANNEL_WORK
-                .into_iter()
-                .map(Some)
-                .chain([
-                    (client.protocol < FIRING_WITH_SKIPPED_OCCURRENCES)
-                        .then_some((AUTOMATION_RESPONSE, FIRING_REPLIES)),
-                    (client.protocol < MODEL_EDGES_WITH_EFFECTS)
-                        .then_some((SERVER_MESSAGE, MODEL_EDGES)),
-                    (client.protocol < WORK_CHECK_COUNTS)
-                        .then_some((WORK_RESPONSE, WORK_CHECK_REPLIES)),
-                    (client.protocol < WORK_CHECK_COUNTS)
-                        .then_some((SERVER_MESSAGE, WORK_BOARD_MESSAGES)),
-                ])
-                .flatten()
-                .collect(),
-            restated_for(client.protocol),
-            requests_decoded_for(client.protocol),
-            decoded_for(client.protocol),
-        );
-        assert!(
-            differences.is_empty(),
-            "protocol {} clients would misread this daemon. Adapt or refuse what changed for \
-             them, or remove them from OLDER_CLIENTS:\n{}",
-            client.protocol,
-            differences.join("\n")
-        );
-    }
-}
-
-/// Appended variants a client of `protocol` is sent as ones it knows or never
-/// sent, and added fields it is sent without, as (container, variant or
-/// field).
-fn restated_for(protocol: u16) -> Vec<(&'static str, &'static str)> {
-    RESTATED_VARIANTS
-        .iter()
-        .chain(WITHHELD_VARIANTS)
-        .filter(|(.., since)| protocol < *since)
-        .map(|(container, variant, _)| (*container, *variant))
-        .chain(
-            OMITTED_FIELDS
-                .iter()
-                .filter(|(.., since)| protocol < *since)
-                .flat_map(|(container, fields, _)| {
-                    fields.iter().map(move |field| (*container, *field))
-                }),
-        )
-        .collect()
-}
-
-/// Fields of request variants this daemon decodes a client of `protocol`
-/// without, as (enum, variant, field).
-fn requests_decoded_for(protocol: u16) -> Vec<(&'static str, &'static str, &'static str)> {
-    REQUEST_FIELDS_DECODED_WITHOUT
-        .iter()
-        .filter(|(.., since)| protocol < *since)
-        .flat_map(|(container, variant, fields, _)| {
-            fields
-                .iter()
-                .map(move |field| (*container, *variant, *field))
-        })
-        .collect()
-}
-
 /// The lifecycle contract with a source of `protocol`: the frozen variants,
 /// those its protocol added, and the unsolicited chat events it already sends.
 fn selected_for(protocol: u16) -> Vec<(&'static str, Vec<&'static str>)> {
@@ -683,15 +232,6 @@ fn lifecycle_differences(
     selected: &[(&'static str, Vec<&'static str>)],
 ) -> Vec<String> {
     decoding_lifecycle_differences(older, current, restated, &[], selected)
-}
-
-/// The fields this side decodes a source of `protocol`'s messages without.
-fn decoded_for(protocol: u16) -> Vec<(&'static str, &'static str)> {
-    DECODED_WITHOUT
-        .iter()
-        .filter(|(.., since)| protocol < *since)
-        .flat_map(|(container, fields, _)| fields.iter().map(move |field| (*container, *field)))
-        .collect()
 }
 
 /// As [`lifecycle_differences`], where this side decodes the older side's
@@ -955,7 +495,11 @@ fn lifecycle_proof_detects_variant_positions_and_reachable_payload_changes() {
 
     // The newer daemon can evolve unrelated agent operations independently.
     let mut changed = baseline.clone();
-    let Container::Enum(variants) = changed.containers.get_mut(AGENT_REPLY).unwrap() else {
+    let Container::Enum(variants) = changed
+        .containers
+        .get_mut("cagents::agent_execution::Reply")
+        .unwrap()
+    else {
         panic!()
     };
     variants.push(("unrelated_variant".into(), Some(Fields::Unit)));
@@ -982,11 +526,11 @@ fn lifecycle_proof_covers_the_unsolicited_chat_events_a_source_already_sends() {
 }
 
 /// How a provider addresses a chat's subagents travels beside its snapshot,
-/// whose layout every admitted update source shares, so neither an older
-/// listed client nor a source daemon from before it could be sent or send it.
+/// whose layout every admitted update source shares. A source daemon from
+/// before its introduction cannot send it.
 /// Sources since then send it, and the lifecycle proof compares it.
 #[test]
-fn agent_addresses_are_beyond_every_older_recording() {
+fn agent_addresses_are_beyond_every_older_source_recording() {
     let addresses = ServerMessage::ChatAgentAddresses {
         chat_id: crate::model::TerminalId::new(),
         addresses: Vec::new(),
@@ -997,17 +541,14 @@ fn agent_addresses_are_beyond_every_older_recording() {
         "chat_agent_addresses",
         AGENT_ADDRESSES_SINCE
     )));
-    let index = super::variant_index(&addresses).unwrap();
+    let index = variant_index(&addresses);
     // It was appended when introduced; later protocols may append more.
     assert_eq!(
         index + 1,
         variant_count(&recorded(AGENT_ADDRESSES_SINCE), "ServerMessage")
     );
-    let older = OLDER_CLIENTS
-        .iter()
-        .map(|client| client.protocol)
-        .chain(crate::update::source::protocols())
-        .filter(|&protocol| protocol < AGENT_ADDRESSES_SINCE);
+    let older =
+        crate::update::source::protocols().filter(|&protocol| protocol < AGENT_ADDRESSES_SINCE);
     for protocol in older {
         assert!(
             variant_count(&recorded(protocol), "ServerMessage") <= index,
@@ -1024,16 +565,13 @@ fn automation_request_changes_are_beyond_recordings_before_their_introduction() 
     let changed = ServerMessage::AutomationProposalsChanged {
         repository: "/fixture".into(),
     };
-    let index = super::variant_index(&changed).unwrap();
+    let index = variant_index(&changed);
     const AUTOMATION_REQUEST_CHANGES_SINCE: u16 = 178;
     assert_eq!(
         index + 1,
         variant_count(&recorded(AUTOMATION_REQUEST_CHANGES_SINCE), "ServerMessage")
     );
-    let older = OLDER_CLIENTS
-        .iter()
-        .map(|client| client.protocol)
-        .chain(crate::update::source::protocols())
+    let older = crate::update::source::protocols()
         .filter(|&protocol| protocol < AUTOMATION_REQUEST_CHANGES_SINCE);
     for protocol in older {
         assert!(
@@ -1044,7 +582,7 @@ fn automation_request_changes_are_beyond_recordings_before_their_introduction() 
 }
 
 #[test]
-fn active_models_are_beyond_every_older_recording() {
+fn active_models_are_beyond_every_older_source_recording() {
     let model = ServerMessage::ChatActiveModel {
         chat_id: crate::model::TerminalId::new(),
         revision: 1,
@@ -1058,13 +596,10 @@ fn active_models_are_beyond_every_older_recording() {
         "chat_active_model",
         ACTIVE_MODELS_SINCE
     )));
-    let index = super::variant_index(&model).unwrap();
+    let index = variant_index(&model);
     assert_eq!(index + 1, SERVER_MESSAGES_AT_INTRODUCTION);
-    let older = OLDER_CLIENTS
-        .iter()
-        .map(|client| client.protocol)
-        .chain(crate::update::source::protocols())
-        .filter(|&protocol| protocol < ACTIVE_MODELS_SINCE);
+    let older =
+        crate::update::source::protocols().filter(|&protocol| protocol < ACTIVE_MODELS_SINCE);
     for protocol in older {
         assert!(
             variant_count(&recorded(protocol), "ServerMessage") <= index,
@@ -1074,12 +609,12 @@ fn active_models_are_beyond_every_older_recording() {
 }
 
 #[test]
-fn attachment_worker_metadata_is_beyond_older_clients_and_sources() {
+fn attachment_worker_metadata_is_beyond_older_sources() {
     let marker = ServerMessage::TerminalWorker {
         terminal_id: crate::model::TerminalId::new(),
         instance: uuid::Uuid::new_v4(),
     };
-    let index = super::variant_index(&marker).unwrap();
+    let index = variant_index(&marker);
     // The protocol 183 recording had 23 ServerMessage variants.
     const SERVER_MESSAGES_AT_INTRODUCTION: u32 = 23;
     assert_eq!(index + 1, SERVER_MESSAGES_AT_INTRODUCTION);
@@ -1088,9 +623,6 @@ fn attachment_worker_metadata_is_beyond_older_clients_and_sources() {
         "terminal_worker",
         183
     )));
-    for client in OLDER_CLIENTS {
-        assert!(!client.admits_message(&marker));
-    }
     for protocol in crate::update::source::protocols().filter(|protocol| *protocol < 183) {
         assert!(variant_count(&recorded(protocol), "ServerMessage") <= index);
     }
@@ -1114,10 +646,7 @@ fn actual_main_178_receives_the_frozen_internal_error_for_store_contention() {
         .iter()
         .position(|(name, _)| name == "internal")
         .unwrap();
-    assert_eq!(
-        super::variant_index(&ProtocolErrorCode::Internal),
-        Some(internal as u32)
-    );
+    assert_eq!(variant_index(&ProtocolErrorCode::Internal), internal as u32);
     let proof = crate::model::HostSessionProof {
         host_session_id: "fixture-host".into(),
         boot_id: "fixture-boot".into(),
@@ -1162,8 +691,8 @@ fn actual_main_187_receives_invalid_request_for_a_refusal_before_any_effect() {
         .position(|(name, _)| name == "invalid_request")
         .unwrap();
     assert_eq!(
-        super::variant_index(&ProtocolErrorCode::InvalidRequest),
-        Some(invalid as u32)
+        variant_index(&ProtocolErrorCode::InvalidRequest),
+        invalid as u32
     );
     let proof = crate::model::HostSessionProof {
         host_session_id: "fixture-host".into(),
@@ -1262,4 +791,28 @@ fn acp_reasoning_observations_follow_the_peers_protocol() {
         assert_eq!(read, expected);
         assert_eq!(after, 7);
     }
+}
+
+#[test]
+fn active_model_sidechannel_round_trips_without_changing_snapshot_encoding() {
+    let model = crate::chat::ActiveModel {
+        id: "claude-opus-5-5".into(),
+        label: "Opus 5.5".into(),
+        reasoning: Some("high".into()),
+        default_reasoning: None,
+        aliases: vec!["opusplan".into()],
+    };
+    let mut snapshot = crate::chat::Snapshot::default();
+    let before = postcard::to_allocvec(&snapshot).unwrap();
+    snapshot.active_model = Some(model.clone());
+    snapshot.active_model_revision = 3;
+    assert_eq!(postcard::to_allocvec(&snapshot).unwrap(), before);
+    let message = ServerMessage::ChatActiveModel {
+        chat_id: crate::model::TerminalId::new(),
+        revision: 3,
+        model: Some(model),
+    };
+    let encoded = postcard::to_allocvec(&message).unwrap();
+    let decoded: ServerMessage = postcard::from_bytes(&encoded).unwrap();
+    assert_eq!(decoded, message);
 }

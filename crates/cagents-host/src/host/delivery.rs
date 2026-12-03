@@ -7,12 +7,12 @@ use std::{
 use crate::{
     model::{HostSessionProof, TerminalId},
     terminal_ipc::{
-        EncodedFrame, FrameCodec, FrameError, OlderClient, PROTOCOL_VERSION, ProtocolError,
-        ProtocolErrorCode, ServerEnvelope, ServerEnvelopeRef, ServerMessage, ServerResponse,
+        EncodedFrame, FrameCodec, FrameError, PROTOCOL_VERSION, ProtocolError, ProtocolErrorCode,
+        ServerEnvelope, ServerEnvelopeRef, ServerMessage, ServerResponse,
     },
 };
 
-use super::state::ClientId;
+use super::{client::older_clients::OlderClient, state::ClientId};
 
 pub(crate) const DEFAULT_CLIENT_QUEUE_CAPACITY: usize = 512;
 /// Native transcript and Work board pages can be several MiB. They share
@@ -1034,7 +1034,7 @@ mod tests {
     fn an_older_client_receives_its_version_and_nothing_it_cannot_decode() {
         // Knows the first seven messages (through Error) and the first two
         // replies (Connected, Listed).
-        let older = crate::terminal_ipc::OlderClient::knowing(7, 7, 2);
+        let older = OlderClient::knowing(7, 7, 2);
         let queue = DeliveryQueue::new(1, 16);
         queue.speak_older(older);
         let reply = |request_id, response| {
@@ -1089,10 +1089,12 @@ mod tests {
     #[test]
     fn an_older_client_reads_a_waiting_step_as_running() {
         use crate::chat::*;
-        let older = crate::terminal_ipc::older_client(crate::terminal_ipc::CANDIDATE_LINE_PROTOCOL)
-            .unwrap();
+        let older = crate::host::client::older_clients::older_client(
+            crate::terminal_ipc::CANDIDATE_LINE_PROTOCOL,
+        )
+        .unwrap();
         let chat_id = TerminalId::new();
-        let delivered = |status, client: Option<crate::terminal_ipc::OlderClient>| {
+        let delivered = |status, client: Option<OlderClient>| {
             let mut envelope = redraw(TerminalId::new(), 0);
             envelope.request_id = Some(3);
             envelope.message = ServerMessage::Response {
