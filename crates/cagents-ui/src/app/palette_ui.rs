@@ -2113,9 +2113,9 @@ mod tests {
         let mut app = super::super::tests::context_inspector_test_app(true);
         let before = app
             .settings_draft
-            .keyboard_shortcuts
-            .command_palette
-            .clone();
+            .shortcut_value(Command::CommandPalette)
+            .unwrap()
+            .to_owned();
         let _ = app.update_palette(Action::Record(SettingsField::ShortcutCommandPalette));
         assert!(app.palette.is_open());
         let _ = app.update_palette(Action::Close);
@@ -3406,9 +3406,9 @@ mod settings_recorder_tests {
             let settings = app.settings.clone();
             let draft = app
                 .settings_draft
-                .keyboard_shortcuts
-                .toggle_projects
-                .clone();
+                .shortcut_value(Command::ToggleProjects)
+                .unwrap()
+                .to_owned();
             app.device_ui.open = true;
             let event = keyboard::Event::KeyPressed {
                 key: keyboard::Key::Named(keyboard::key::Named::F8),
@@ -3559,9 +3559,9 @@ mod settings_recorder_tests {
         let field = SettingsField::ShortcutToggleProjects;
         let original = app
             .settings_draft
-            .keyboard_shortcuts
-            .toggle_projects
-            .clone();
+            .shortcut_value(Command::ToggleProjects)
+            .unwrap()
+            .to_owned();
         let primary = settings::ModifierNames::CURRENT.primary;
         for (chord, reason) in [
             ("Ctrl+C".to_owned(), "interrupts"),

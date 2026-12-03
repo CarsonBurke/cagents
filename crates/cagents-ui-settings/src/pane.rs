@@ -1676,7 +1676,7 @@ fn dictation_group<'a>(
                         dictation
                             .downloading
                             .is_none()
-                            .then(|| Action::InstallDictationModel(model.id)),
+                            .then_some(Action::InstallDictationModel(model.id)),
                     )
                     .into()
             };
@@ -1922,7 +1922,7 @@ fn shortcut_input<'a>(
                     .into(),
                 ui_controls::icon_button(Icon::Undo, format!("Reset {label} shortcut"))
                     .compact()
-                    .on_press_maybe((value != default).then(|| Action::SettingsDraftChanged {
+                    .on_press_maybe((value != default).then_some(Action::SettingsDraftChanged {
                         field,
                         value: default,
                     }))
