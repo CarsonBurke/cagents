@@ -16763,9 +16763,11 @@ fn a_device_windows_antigravity_draft_does_not_read_this_computers_settings() {
     .unwrap();
     crate::device::select(Some("fixture")).unwrap();
     assert!(crate::device::is_remote());
+    // The device's own settings decide, and they are not read from here: a
+    // draft claims no mode rather than one the device may not start in.
     assert!(matches!(
         recipe_permission_mode(&recipe, Provider::Antigravity),
-        PermissionPreview::Known(Some(mode)) if mode == "default"
+        PermissionPreview::Known(None)
     ));
     // What the window's person chose still shows.
     let switched = antigravity_recipe(&home, &["--dangerously-skip-permissions"]);

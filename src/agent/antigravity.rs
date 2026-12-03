@@ -265,8 +265,11 @@ pub const BYPASS_SWITCH: &str = "--dangerously-skip-permissions";
 /// in one place.
 #[cfg(any(feature = "ui", feature = "host", test))]
 pub fn settings_path(home: &std::path::Path) -> std::path::PathBuf {
-    home.join(".gemini/antigravity-cli/settings.json")
+    home.join(CLI_DIRECTORY).join("settings.json")
 }
+
+/// Where `agy` keeps its own files, relative to the home it runs in.
+const CLI_DIRECTORY: &str = ".gemini/antigravity-cli";
 
 /// What Antigravity's `toolPermission` setting says the agent may do without
 /// asking, as the CLI reference documents each value (Antigravity 1.5.22,
@@ -369,7 +372,7 @@ pub(super) const ADAPTER: ProviderAdapter = ProviderAdapter {
     },
     // Conversations are databases, `conversations/<id>.db`, not transcripts.
     session_file_id: |_| None,
-    session_root: |_, home| Some(home.join(".gemini/antigravity-cli")),
+    session_root: |_, home| Some(home.join(CLI_DIRECTORY)),
     #[cfg(feature = "host")]
     session_directory: "conversations",
     // Its terminal title has no lifecycle grammar.

@@ -9204,10 +9204,13 @@ fn recipe_permission_mode(recipe: &LaunchRecipe, provider: Provider) -> Permissi
         Provider::Antigravity => {
             if chat::antigravity_bypasses(recipe) {
                 PermissionPreview::Known(Some(chat::ANTIGRAVITY_BYPASS.into()))
-            } else if chat::antigravity_names_permissions(recipe) || crate::device::is_remote() {
-                // A device's settings are not read here: its daemon follows
-                // them, and its conversation reports what that came to.
+            } else if chat::antigravity_names_permissions(recipe) {
                 PermissionPreview::Known(chat::acp_permission_mode(recipe, provider))
+            } else if crate::device::is_remote() {
+                // A device's settings are not read here: its daemon follows
+                // them, and its conversation reports what that came to. Say
+                // nothing rather than a mode it may not start in.
+                PermissionPreview::Known(None)
             } else {
                 PermissionPreview::ReadConfig
             }
