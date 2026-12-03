@@ -118,6 +118,8 @@ const BRIDGE_ABSENT_MARKER: &str = "cagents daemon bridge: daemon_not_running";
 pub const BRIDGE_TRANSITION_EXIT: u8 = 75;
 const BRIDGE_TRANSITION_MARKER: &str = "cagents daemon bridge: daemon_transitioning";
 const BRIDGE_RESERVATION_MARKER: &str = "cagents daemon bridge: reservation_only";
+/// The multiplexed SSH command ran, before it looked up or started cagents.
+const BRIDGE_LOGIN_MARKER: &str = "cagents daemon bridge: logged_in";
 /// What a device bridge writes to stderr as it starts, before it looks for
 /// its daemon: SSH logged in and ran cagents there, so a device that then
 /// says nothing is slow rather than unreachable. An older bridge never says
@@ -381,7 +383,7 @@ fn answer_wait() -> String {
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
 #[repr(u8)]
 pub enum Reached {
-    /// SSH logged in: this stream has a listening control connection.
+    /// SSH ran the remote command or published its control socket.
     LoggedIn = 1,
     /// cagents started there and said so.
     BridgeStarted = 2,
@@ -1599,8 +1601,8 @@ fn capture_diagnostics(
     let mut absent = Receipt::new(BRIDGE_ABSENT_MARKER);
     let mut transitioning = Receipt::new(BRIDGE_TRANSITION_MARKER);
     let mut reservation = Receipt::new(BRIDGE_RESERVATION_MARKER);
+    let mut login = Receipt::new(BRIDGE_LOGIN_MARKER);
     let mut started = Receipt::new(BRIDGE_STARTED_MARKER);
-    let mut observed_start = false;
     let mut cancelled_bytes = 0usize;
     loop {
         // A WouldBlock can precede the child's final write and exit. Sample
@@ -1618,15 +1620,19 @@ fn capture_diagnostics(
                 tail.extend(&chunk[start..count]);
                 // Parse the receipt independently of the bounded diagnostic
                 // prefix, including markers split across pipe reads.
+                let (had_login, had_start) = (login.seen, started.seen);
                 for &byte in &chunk[..count] {
                     absent.push(byte);
                     transitioning.push(byte);
                     reservation.push(byte);
+                    login.push(byte);
                     started.push(byte);
-                    if !observed_start && started.seen {
-                        status.reach(Reached::BridgeStarted);
-                        observed_start = true;
-                    }
+                }
+                if !had_login && login.seen {
+                    status.reach(Reached::LoggedIn);
+                }
+                if !had_start && started.seen {
+                    status.reach(Reached::BridgeStarted);
                 }
                 // Drain available bytes after settlement, but a persistent SSH
                 // master retaining a busy descriptor cannot prevent teardown.
@@ -1655,6 +1661,8 @@ fn capture_diagnostics(
     }
     if started.complete() {
         status.reach(Reached::BridgeStarted);
+    } else if login.complete() {
+        status.reach(Reached::LoggedIn);
     }
     // These receipts are for this computer, not part of what went wrong.
     let without_receipt = |text: std::borrow::Cow<'_, str>| {
@@ -1662,7 +1670,10 @@ fn capture_diagnostics(
             .filter(|line| {
                 !matches!(
                     line.trim(),
-                    BRIDGE_STARTED_MARKER | BRIDGE_TRANSITION_MARKER | BRIDGE_RESERVATION_MARKER
+                    BRIDGE_LOGIN_MARKER
+                        | BRIDGE_STARTED_MARKER
+                        | BRIDGE_TRANSITION_MARKER
+                        | BRIDGE_RESERVATION_MARKER
                 )
             })
             .collect::<Vec<_>>()

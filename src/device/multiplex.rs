@@ -752,14 +752,31 @@ pub(super) type Connect = dyn Fn(&Transport) -> io::Result<Link> + Send + Sync;
 
 /// The SSH session for `transport`, running the device's multiplexing bridge.
 pub(super) fn ssh_link(transport: &Transport) -> io::Result<Link> {
+    let mut command = ssh(None);
+    command
+        .args(["--", &transport.device.host])
+        .arg(remote_command(transport));
+    spawn_link(command)
+}
+
+fn remote_command(transport: &Transport) -> String {
     let arguments = if transport.no_start {
         "--no-start daemon bridge --multiplex"
     } else {
         "daemon bridge --multiplex"
     };
-    let mut child = ssh(None)
-        .args(["--", &transport.device.host])
-        .arg(remote_cli_command(&transport.device.executable, arguments))
+    // This session has no private control socket to report a successful login.
+    // Send a receipt before executable lookup, leaving stdout for frames.
+    let command = remote_cli_command(&transport.device.executable, arguments);
+    let script = format!(
+        "printf '\\n%s\\n' {} >&2; exec {command}",
+        quote(BRIDGE_LOGIN_MARKER)
+    );
+    format!("/bin/sh -c {}", quote(&script))
+}
+
+fn spawn_link(mut command: Command) -> io::Result<Link> {
+    let mut child = command
         .stdin(Stdio::piped())
         .stdout(Stdio::piped())
         .stderr(Stdio::piped())
