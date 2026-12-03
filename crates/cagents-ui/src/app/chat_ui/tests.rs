@@ -21368,7 +21368,7 @@ fn an_antigravity_draft_keeps_restore_controls_when_its_cached_account_is_listed
     assert!(labels.iter().any(|line| line == reason));
     assert!(labels.iter().any(|line| line == "Try again"));
     assert!(!labels.iter().any(|line| line == "Relink original home"));
-    submit(&mut app, card);
+    assert!(!app.antigravity_account_recovery_required(card));
     assert!(!app.chat_start_pending(card));
     assert_eq!(chat_runtime(&app, card).composer.text(), "Keep this draft");
 }
@@ -21727,6 +21727,64 @@ fn an_older_restore_reply_cannot_finish_a_different_draft_account() {
         app.chat_ui.restorable_accounts[&card].failure.as_deref(),
         Some(reason)
     );
+}
+
+#[test]
+fn a_peer_draft_launch_change_drops_the_previous_account_restore() {
+    let provider = Provider::Antigravity;
+    let (mut app, card, target) = draft_app_for(provider);
+    let directory = tempfile::tempdir().unwrap();
+    let homes = crate::account::home::Homes::at(directory.path().join("accounts"));
+    let (key, home) = homes.create(provider, None).unwrap();
+    let account = Account::managed(provider, key, home);
+    drop(
+        app.select_chat_draft_account(target, &account, false)
+            .unwrap(),
+    );
+    write(&mut app, card, "Keep this draft");
+    submit(&mut app, card);
+    let attempt = chat_runtime_attempt(&app, card);
+    fail_start(
+        &mut app,
+        attempt,
+        "The daemon lost this account.",
+        chat::Recovery::Account(Some(RemovedAccount {
+            provider,
+            key,
+            restorable_home: true,
+        })),
+    );
+    let request = app.chat_ui.restorable_accounts[&card].request.unwrap();
+    let retirement = retired(&mut app, card);
+    drop(app.update(Message::ChatUi(Action::Retired(retirement, Ok(())))));
+    assert!(app.antigravity_account_recovery_required(card));
+    assert!(app.chat_ui.removed_accounts.contains(&card));
+
+    let current = &chat_runtime(&app, card).session;
+    let peer = chat::fresh_session(
+        Provider::Codex,
+        current.id,
+        current.launch.recipe.working_directory.clone(),
+        &Account::system(Provider::Codex),
+    )
+    .unwrap();
+    app.card_state_mut(card).unwrap().kind = CardKind::Chat(peer.clone());
+    drop(app.adopt_shared_draft_session(card, &peer));
+    assert_eq!(chat_runtime(&app, card).session, peer);
+    assert!(!app.chat_ui.restorable_accounts.contains_key(&card));
+    assert!(!app.chat_ui.removed_accounts.contains(&card));
+    assert!(!app.antigravity_account_recovery_required(card));
+
+    drop(app.update(Message::ChatUi(Action::AccountRestored(
+        card,
+        request,
+        Err("An older sign-in check failed.".into()),
+    ))));
+    assert!(chat_runtime(&app, card).error.is_none());
+    assert_eq!(chat_runtime(&app, card).composer.text(), "Keep this draft");
+    submit(&mut app, card);
+    let attempt = app.chat_ui.attempt(card).unwrap();
+    assert_eq!(attempt.session.launch.provider, Provider::Codex);
 }
 
 #[test]

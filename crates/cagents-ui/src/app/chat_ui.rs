@@ -9929,7 +9929,7 @@ impl Cagents {
         }
         self.remember_chat_model(provider, model, reasoning);
         if moved.is_some() {
-            self.chat_ui.restorable_accounts.remove(&target.card);
+            self.clear_chat_account_recovery(target.card);
         }
         self.replace_chat_conversation(target.card, session);
         let skills = if moved.is_some() {
@@ -10019,9 +10019,8 @@ impl Cagents {
         if self.chat_start_pending(target.card) {
             return None;
         }
-        let recovering = account.provider == Provider::Antigravity
-            && self.chat_ui.removed_accounts.contains(&target.card);
-        let has_restore = self.chat_ui.restorable_accounts.contains_key(&target.card);
+        let recovering = self.chat_ui.removed_accounts.contains(&target.card)
+            || self.chat_ui.restorable_accounts.contains_key(&target.card);
         let runtime = self.chat_runtime_mut(target)?;
         runtime.close_account_picker();
         if !runtime.choosing()
@@ -10077,17 +10076,17 @@ impl Cagents {
         runtime.composer_note = None;
         Arc::make_mut(&mut runtime.snapshot).skills.clear();
         runtime.completion.restart(true);
-        if recovering || (changed_home && has_restore) {
+        if changed_home && recovering {
             runtime.error = None;
-        }
-        if recovering {
-            self.chat_ui.removed_accounts.remove(&target.card);
-        }
-        if changed_home {
-            self.chat_ui.restorable_accounts.remove(&target.card);
+            self.clear_chat_account_recovery(target.card);
         }
         self.replace_chat_conversation(target.card, session);
         Some(self.load_draft_details(target))
+    }
+
+    fn clear_chat_account_recovery(&mut self, card: CardId) {
+        self.chat_ui.removed_accounts.remove(&card);
+        self.chat_ui.restorable_accounts.remove(&card);
     }
 
     /// Match the daemon's restore offer to the home the refused launch used.
@@ -10647,7 +10646,9 @@ impl Cagents {
                 .chat_ui
                 .restorable_accounts
                 .get(&card)
-                .is_some_and(|offer| offer.provider == Provider::Antigravity)
+                .is_some_and(|offer| {
+                    offer.provider == Provider::Antigravity && offer.request.is_some()
+                })
     }
 
     pub(super) fn account_recovery_controls(&self, card: CardId) -> Option<Element<'_, Message>> {
@@ -10971,6 +10972,7 @@ impl Cagents {
             return Task::none();
         };
         let previous = std::mem::replace(&mut runtime.session, session.clone());
+        let account_changed = moved || chat_account_home(&previous) != chat_account_home(session);
         if (provider == Provider::Antigravity || previous.launch.provider == Provider::Antigravity)
             && previous.launch.recipe != session.launch.recipe
         {
@@ -11014,6 +11016,9 @@ impl Cagents {
             runtime.completion.restart(true);
         }
         let target = runtime.target;
+        if account_changed {
+            self.clear_chat_account_recovery(card);
+        }
         if rehomed {
             self.load_draft_details(target)
         } else {
@@ -11065,6 +11070,7 @@ impl Cagents {
             ));
         }
         self.carry_unsent_chat(card, true);
+        self.clear_chat_account_recovery(card);
         self.cards.remove(&card);
         self.lifecycle.remove(card);
         self.shared_views.attached.insert(card);
@@ -11370,6 +11376,7 @@ impl Cagents {
         runtime.release_start_block();
         runtime.completion.restart(true);
         let target = runtime.target;
+        self.clear_chat_account_recovery(card);
         self.replace_chat_conversation(card, session);
         Task::batch([self.load_draft_details(target), self.save_snapshot_soon()])
     }
@@ -12879,8 +12886,7 @@ impl Cagents {
         self.chat_ui.fresh_offers.remove(&card);
         self.chat_ui.blocked_starts.remove(&card);
         self.chat_ui.blocked_details.remove(&card);
-        self.chat_ui.removed_accounts.remove(&card);
-        self.chat_ui.restorable_accounts.remove(&card);
+        self.clear_chat_account_recovery(card);
     }
     pub(super) fn chat_capacity_guidance(&self, card: CardId) -> Option<&'static str> {
         (self.chat_ui.capacity_offers.contains(&card)
