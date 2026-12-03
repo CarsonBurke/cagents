@@ -561,7 +561,22 @@ fn stopped_named_acp_load_resumes_with_the_exact_identity_and_account() {
 
 #[test]
 fn cli_resume_retries_the_unnamed_acp_agents_initial_prompt_once() {
-    if isolated("host::agent_execution::tests::acp_mode::cli_resume_retries_the_unnamed_acp_agents_initial_prompt_once").is_some() {
+    resume_unnamed_acp_agent(
+        "host::agent_execution::tests::acp_mode::cli_resume_retries_the_unnamed_acp_agents_initial_prompt_once",
+        false,
+    );
+}
+
+#[test]
+fn native_resume_retries_the_unnamed_acp_agents_initial_prompt_once() {
+    resume_unnamed_acp_agent(
+        "host::agent_execution::tests::acp_mode::native_resume_retries_the_unnamed_acp_agents_initial_prompt_once",
+        true,
+    );
+}
+
+fn resume_unnamed_acp_agent(test: &str, native: bool) {
+    if isolated(test).is_some() {
         return;
     }
     let (host, mut request, path) = fixture();
@@ -589,40 +604,75 @@ fn cli_resume_retries_the_unnamed_acp_agents_initial_prompt_once() {
     let old = host.lock().unwrap().chats[&stopped.id].handle.clone();
     eventually(|| old.is_completed(), "the failed provider never completed");
     assert!(old.confirmed_session_id().is_none());
-    let id = agent.id.to_string();
-    assert!(super::resume::resume(&host, &person, &id).is_err());
-    std::fs::remove_file(marker).unwrap();
-    let source = host.lock().unwrap().chats[&stopped.id].current_session();
-    let reply = crate::host::chat::process(
+
+    let followup = submit(
         &host,
-        17,
-        ClientRequest::ChatResumeDirect {
-            source,
-            execution_environment: Default::default(),
+        &person,
+        Submit {
+            name: None,
+            destination: Destination::Existing(agent.id),
+            prompt: "This follow-up cannot reopen the signed-out provider".into(),
+            idempotency_key: "still-signed-out".into(),
         },
     )
     .unwrap();
-    let ServerResponse::ChatAttached { session, snapshot } = reply else {
-        panic!("the pane did not reopen");
+    assert_eq!(settled(&host, followup.run.id).state, State::Failed);
+
+    let id = agent.id.to_string();
+    let source = host.lock().unwrap().chats[&stopped.id].current_session();
+    let resume_pane = || {
+        crate::host::chat::process(
+            &host,
+            17,
+            ClientRequest::ChatResumeDirect {
+                source: source.clone(),
+                execution_environment: Default::default(),
+            },
+        )
     };
-    assert!(snapshot.ready && session.launch.session_id.is_some());
-    assert_eq!(
-        registry.lock().unwrap().agent(agent.id).unwrap().session,
-        Some(HostedSession::Chat(session)),
-        "the learned provider identity was not saved with the existing agent"
+    let resume_cli = || super::resume::resume(&host, &person, &id);
+    if native {
+        assert!(resume_pane().is_err());
+    } else {
+        assert!(resume_cli().is_err());
+    }
+    assert!(
+        host.lock().unwrap().chats[&stopped.id]
+            .handle
+            .same_actor(&old)
     );
-    let resumed = super::resume::resume(&host, &person, &id).unwrap();
-    assert!(resumed.already_running);
-    assert_eq!(resumed.session, stopped.id);
-    assert_eq!(resumed.agent, Some(agent.id));
+    assert!(
+        frames(&provider)
+            .iter()
+            .all(|frame| frame["method"] != "session/prompt")
+    );
+    std::fs::remove_file(marker).unwrap();
+    if native {
+        let ServerResponse::ChatAttached { session, snapshot } = resume_pane().unwrap() else {
+            panic!("the pane did not reopen");
+        };
+        assert_eq!(session.id, stopped.id);
+        assert!(snapshot.ready && session.launch.session_id.is_some());
+        assert_eq!(
+            registry.lock().unwrap().agent(agent.id).unwrap().session,
+            Some(HostedSession::Chat(session)),
+            "the learned provider identity was not saved with the existing agent"
+        );
+        assert!(matches!(
+            resume_pane().unwrap(),
+            ServerResponse::ChatAttached { .. }
+        ));
+    } else {
+        let resumed = resume_cli().unwrap();
+        assert!(!resumed.already_running);
+        assert_eq!(resumed.session, stopped.id);
+        assert_eq!(resumed.agent, Some(agent.id));
+        assert!(resume_cli().unwrap().already_running);
+    }
     let replay = registry.lock().unwrap().latest_agent_run(agent.id).unwrap();
     assert_ne!(replay.id, accepted.run.id);
+    assert_ne!(replay.id, followup.run.id);
     assert_eq!(settled(&host, replay.id).state, State::Succeeded);
-    assert!(
-        super::resume::resume(&host, &person, &id)
-            .unwrap()
-            .already_running
-    );
 
     let prompts: Vec<_> = frames(&provider)
         .into_iter()

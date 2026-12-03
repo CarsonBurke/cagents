@@ -57,6 +57,23 @@ pub(super) fn origin(host: &SharedHost, authority: &Authority) -> Result<Origin,
     caller(host, authority).map(|(origin, _)| origin)
 }
 
+/// The authenticated native request already reopened the exact conversation.
+/// Retry only a prompt the person previously authorized for their own agent.
+pub(super) fn retry_user_stopped_login_prompt(host: &SharedHost, chat: TerminalId) {
+    let retry = registry(host).and_then(|registry| {
+        resume::retry_refused_initial_prompt(
+            host,
+            &registry,
+            &Authority::default(),
+            &Origin::User,
+            chat,
+        )
+    });
+    if let Err(error) = retry {
+        tracing::warn!(%error, %chat, "The reopened agent's initial prompt could not be submitted");
+    }
+}
+
 /// The caller's origin, keyed by its lineage, and the exact live session its
 /// authority was issued to, if any.
 pub(super) fn caller(
@@ -283,7 +300,7 @@ fn accept(
     request: Submit,
     interrupt: bool,
 ) -> Result<(Accepted, Result<StartDecision, String>), crate::agent_execution::AcceptanceError> {
-    accept_with_acknowledgment(host, authority, request, interrupt, None)
+    accept_with_acknowledgment(host, authority, request, interrupt, None, None)
 }
 
 /// Accepts `request` and starts it. A follow-up that could not start is
@@ -294,6 +311,7 @@ fn accept_with_acknowledgment(
     request: Submit,
     interrupt: bool,
     acknowledge_interrupted: Option<RunId>,
+    login_retry: Option<&resume::InitialLoginRetry>,
 ) -> Result<(Accepted, Result<StartDecision, String>), crate::agent_execution::AcceptanceError> {
     request.validate_client()?;
     let origin = origin(host, authority)?;
@@ -408,17 +426,22 @@ fn accept_with_acknowledgment(
             let _guard = gate
                 .as_ref()
                 .map(|gate| gate.lock().unwrap_or_else(|p| p.into_inner()));
-            registry
-                .lock()
-                .unwrap_or_else(|p| p.into_inner())
-                .submit_agent_with_spec(
-                    &origin,
-                    &request,
-                    selected.as_ref(),
-                    recorded,
-                    acknowledge_interrupted,
-                    now(),
-                )
+            let mut store = registry.lock().unwrap_or_else(|p| p.into_inner());
+            if let Some(retry) = login_retry
+                && store
+                    .previous_agent_acceptance(&origin, &request)?
+                    .is_none()
+            {
+                retry.require_current(host, &store, &origin)?;
+            }
+            store.submit_agent_with_spec(
+                &origin,
+                &request,
+                selected.as_ref(),
+                recorded,
+                acknowledge_interrupted,
+                now(),
+            )
         };
         match accepted {
             Err(crate::agent_execution::AcceptanceError::Invalid(error))
@@ -2634,8 +2657,14 @@ pub(super) fn process_request(
             if !matches!(request.destination, Destination::Existing(_)) {
                 return Err("Only an existing agent can continue an interrupted run".into());
             }
-            let (accepted, decision) =
-                accept_with_acknowledgment(host, &authority, request, false, Some(interrupted))?;
+            let (accepted, decision) = accept_with_acknowledgment(
+                host,
+                &authority,
+                request,
+                false,
+                Some(interrupted),
+                None,
+            )?;
             let (start, _) = decision.map_err(|error| unstarted(host, &accepted, error))?;
             Ok(crate::agent_execution::Reply::Prompted { accepted, start })
         }

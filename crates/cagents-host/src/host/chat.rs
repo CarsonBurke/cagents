@@ -5218,7 +5218,10 @@ pub(in crate::host) fn can_resume_stopped_login(host: &SharedHost, source: &Sess
     stopped_login::candidate(&host.lock().unwrap_or_else(|p| p.into_inner()), source).is_some()
 }
 
-pub(in crate::host) fn reopened_unnamed_login(host: &SharedHost, id: TerminalId) -> bool {
+pub(in crate::host) fn reopened_unnamed_login(
+    host: &SharedHost,
+    id: TerminalId,
+) -> Option<Session> {
     stopped_login::reopened_unnamed(&host.lock().unwrap_or_else(|p| p.into_inner()), id)
 }
 
@@ -6137,7 +6140,17 @@ fn process_inner(
         ClientRequest::ChatResumeDirect {
             source,
             execution_environment,
-        } => resume_direct(host, client, source, execution_environment),
+        } => {
+            let unnamed = source.launch.session_id.is_none();
+            let response = resume_direct(host, client, source, execution_environment)?;
+            if unnamed
+                && client != super::agent_execution::EXECUTION_CLIENT
+                && let ServerResponse::ChatAttached { session, .. } = &response
+            {
+                super::agent_execution::retry_user_stopped_login_prompt(host, session.id);
+            }
+            Ok(response)
+        }
         ClientRequest::ChatPreview { session, source } => preview(host, session, source),
         ClientRequest::ChatCandidates { session, source } => candidates(host, session, source),
         ClientRequest::ChatStartSelected {

@@ -2327,6 +2327,34 @@ impl Registry {
         decode(&record)
     }
 
+    /// The first failed run can still supply its original prompt when every
+    /// later run ended before even being admitted to a provider dispatcher.
+    pub(in crate::host) fn initial_run_before_dispatch_of_later_work(
+        &self,
+        agent: AgentId,
+        origin: &Origin,
+    ) -> Result<Option<(Run, Submit)>, String> {
+        self.db
+            .query_row(
+                "SELECT first.record, first.request FROM agent_runs first
+                 WHERE first.agent = ?1 AND first.origin = ?2 AND first.state = 'failed'
+                   AND first.rowid = (SELECT MIN(rowid) FROM agent_runs WHERE agent = ?1)
+                   AND NOT EXISTS (
+                       SELECT 1 FROM agent_runs later WHERE later.agent = ?1 AND later.rowid > first.rowid
+                         AND (later.state NOT IN ('failed', 'cancelled')
+                              OR json_extract(later.record, '$.started_ms') IS NOT NULL
+                              OR json_extract(later.record, '$.provider_key') IS NOT NULL
+                              OR EXISTS (SELECT 1 FROM agent_dispatches d WHERE d.run = later.id))
+                   )",
+                params![agent.to_string(), encode(origin)?],
+                |row| Ok((row.get::<_, String>(0)?, row.get::<_, String>(1)?)),
+            )
+            .optional()
+            .map_err(|error| error.to_string())?
+            .map(|(run, request)| Ok((decode(&run)?, decode(&request)?)))
+            .transpose()
+    }
+
     /// The unacknowledged interruption, if it is blocking work, or the
     /// latest run.
     pub(crate) fn standing_agent_run(&self, agent: AgentId) -> Result<Run, String> {

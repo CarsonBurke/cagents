@@ -19,7 +19,7 @@ use crate::{
         resume::{Resumed, Scope, Stopped, StoppedSessions},
     },
     chat::{self, Session},
-    model::{AgentId, BootId, ChannelId, TerminalId},
+    model::{AgentId, BootId, ChannelId, RunId, TerminalId},
     terminal_ipc::{ClientRequest, ProtocolError, ServerResponse},
     upgrade::floor,
 };
@@ -453,6 +453,16 @@ pub(super) fn resume(
         false,
     )?;
     let registry = registry(host)?;
+    let retry_initial = |mut resumed: Resumed| {
+        if retry_refused_initial_prompt(host, &registry, authority, &origin, resumed.session)
+            .is_err()
+        {
+            resumed.note = Some(
+                "The conversation reopened, but its original prompt could not be submitted.".into(),
+            );
+        }
+        resumed
+    };
     let agents = registry
         .lock()
         .unwrap_or_else(|p| p.into_inner())
@@ -472,7 +482,7 @@ pub(super) fn resume(
         Resolved::Running(member) => {
             let repaired = retry_codex_pair(host, &registry, &origin, &agents, member)?;
             let id = member.session.id;
-            let mut resumed = Resumed {
+            let resumed = Resumed {
                 stopped: repaired.as_ref().map_or(id, |(stopped, _)| *stopped),
                 session: id,
                 provider: member
@@ -496,8 +506,7 @@ pub(super) fn resume(
                         .or_else(|| Some("Reopened its paired terminal.".into()))
                 }),
             };
-            retry_refused_initial_prompt(host, &registry, authority, &origin, &mut resumed)?;
-            return Ok(resumed);
+            return Ok(retry_initial(resumed));
         }
         Resolved::Stopped(id, title) => (id, title),
     };
@@ -525,7 +534,7 @@ pub(super) fn resume(
         return match session {
             Some(provider) => {
                 drop(starting_gate);
-                let mut resumed = Resumed {
+                Ok(retry_initial(Resumed {
                     stopped: id,
                     session: id,
                     provider,
@@ -534,9 +543,7 @@ pub(super) fn resume(
                     already_running: true,
                     starting: false,
                     note: None,
-                };
-                retry_refused_initial_prompt(host, &registry, authority, &origin, &mut resumed)?;
-                Ok(resumed)
+                }))
             }
             None => Err(format!(
                 "Session {id} has no saved conversation to resume; it may have been closed"
@@ -567,51 +574,90 @@ pub(super) fn resume(
         &mut resumed,
         agent.as_ref().map(|agent| agent.id),
     )?;
-    retry_refused_initial_prompt(host, &registry, authority, &origin, &mut resumed)?;
-    Ok(resumed)
+    Ok(retry_initial(resumed))
 }
 
-fn retry_refused_initial_prompt(
+pub(super) fn retry_refused_initial_prompt(
     host: &SharedHost,
     registry: &super::SharedRegistry,
     authority: &Authority,
     origin: &Origin,
-    resumed: &mut Resumed,
+    chat_id: TerminalId,
 ) -> Result<(), String> {
-    let Some(id) = resumed.agent else {
+    let Some(session) = super::super::chat::reopened_unnamed_login(host, chat_id) else {
         return Ok(());
     };
-    if !super::super::chat::reopened_unnamed_login(host, resumed.session) {
-        return Ok(());
-    }
-    let prompt = {
+    let retry = {
         let store = registry.lock().unwrap_or_else(|p| p.into_inner());
-        let agent = store.agent(id)?;
-        // The original caller owns this idempotency key. A user may reopen
-        // another caller's agent without submitting work on its behalf.
-        if agent.closed || &agent.origin != origin {
+        let Some(agent) = bound_agent(&store, &session, origin)? else {
             return Ok(());
-        }
+        };
         refused_initial_prompt(&store, &agent)?
     };
-    if let Some(prompt) = prompt
-        && super::prompt(host, authority, prompt, false).is_err()
-    {
-        resumed.note = Some(
-            "The conversation reopened, but its original prompt could not be submitted.".into(),
-        );
+    if let Some((original, prompt)) = retry {
+        let retry = InitialLoginRetry { original, session };
+        let (accepted, decision) =
+            super::accept_with_acknowledgment(host, authority, prompt, false, None, Some(&retry))
+                .map_err(|failure| failure.to_string())?;
+        let _ = decision.map_err(|failure| super::unstarted(host, &accepted, failure))?;
     }
     Ok(())
 }
 
+pub(super) struct InitialLoginRetry {
+    original: RunId,
+    session: Session,
+}
+
+impl InitialLoginRetry {
+    /// Recheck the exact actor, authorization, and run ordering under the
+    /// same registry lock that accepts the recovered input.
+    pub(super) fn require_current(
+        &self,
+        host: &SharedHost,
+        store: &crate::host::model::Registry,
+        origin: &Origin,
+    ) -> Result<(), String> {
+        if super::super::chat::reopened_unnamed_login(host, self.session.id).as_ref()
+            == Some(&self.session)
+            && let Some(agent) = bound_agent(store, &self.session, origin)?
+            && store
+                .initial_run_before_dispatch_of_later_work(agent.id, origin)?
+                .is_some_and(|(initial, _)| initial.id == self.original)
+        {
+            return Ok(());
+        }
+        Err("The reopened conversation or its runs changed before the original prompt could be submitted"
+            .into())
+    }
+}
+
+fn bound_agent(
+    store: &crate::host::model::Registry,
+    session: &Session,
+    origin: &Origin,
+) -> Result<Option<Agent>, String> {
+    // A user may reopen another caller's agent without submitting work on
+    // its behalf. The original caller owns the retry's idempotency key.
+    Ok(store.agent_for_session(session.id)?.filter(|agent| {
+        !agent.closed
+            && &agent.origin == origin
+            && matches!(&agent.session, Some(HostedSession::Chat(bound)) if bound == session)
+    }))
+}
+
 /// An unnamed ACP actor that refused sign-in never became ready to receive
-/// an initial prompt. Retry only its latest failed first run, and use that
-/// run's identity to make repeat requests idempotent.
+/// its initial prompt. Use the failed first run's identity to make repeat
+/// requests idempotent.
 fn refused_initial_prompt(
     store: &crate::host::model::Registry,
     agent: &Agent,
-) -> Result<Option<Submit>, String> {
-    let run = store.latest_agent_run(agent.id)?;
+) -> Result<Option<(RunId, Submit)>, String> {
+    let Some((run, original)) =
+        store.initial_run_before_dispatch_of_later_work(agent.id, &agent.origin)?
+    else {
+        return Ok(None);
+    };
     if run.state != State::Failed
         || run.started_ms.is_some()
         || run.provider_key.is_some()
@@ -623,17 +669,19 @@ fn refused_initial_prompt(
     {
         return Ok(None);
     }
-    let original = store.agent_request(run.id)?;
     if !matches!(&original.destination, Destination::New(spec) if spec.provider == agent.spec.provider)
     {
         return Ok(None);
     }
-    Ok(Some(Submit {
-        name: None,
-        destination: Destination::Existing(agent.id),
-        prompt: original.prompt,
-        idempotency_key: format!("resume-sign-in:{}", run.id),
-    }))
+    Ok(Some((
+        run.id,
+        Submit {
+            name: None,
+            destination: Destination::Existing(agent.id),
+            prompt: original.prompt,
+            idempotency_key: format!("resume-sign-in:{}", run.id),
+        },
+    )))
 }
 
 /// The boot pass already selected one saved session per lineage. Recheck

@@ -39,15 +39,22 @@ pub(super) fn candidate(state: &HostState, source: &Session) -> Option<DirectRes
     })
 }
 
-pub(super) fn reopened_unnamed(state: &HostState, id: TerminalId) -> bool {
-    state.chats.get(&id).is_some_and(|record| {
-        record.provider_running()
-            && state.direct_chat_resumes.get(&id).is_some_and(|resume| {
-                resume.login_refusal
-                    && resume.source.launch.session_id.is_none()
-                    && resume.execution == ResumeExecution::Reopened(record.execution_instance)
-            })
-    })
+pub(super) fn reopened_unnamed(state: &HostState, id: TerminalId) -> Option<Session> {
+    let record = state.chats.get(&id)?;
+    let resume = state.direct_chat_resumes.get(&id)?;
+    if !resume.login_refusal
+        || resume.source.launch.session_id.is_some()
+        || resume.execution != ResumeExecution::Reopened(record.execution_instance)
+        || !record.provider_running()
+        || !record.handle.is_ready()
+        || record.handle.failure().is_some()
+    {
+        return None;
+    }
+    let session = record.current_session();
+    (session.launch.session_id.is_some()
+        && session.launch.session_id == record.handle.confirmed_session_id())
+    .then_some(session)
 }
 
 /// Save the identity learned by the exact restart before making it attachable.
