@@ -25,6 +25,8 @@ use thiserror::Error;
 
 use super::{FrameCodec, FrameError};
 
+pub mod negotiation;
+
 pub const MAX_CHUNK_BYTES: usize = 64 * 1024;
 const MAX_FRAME_BYTES: usize = MAX_CHUNK_BYTES + 32;
 const MAX_STREAMS: usize = 256;
