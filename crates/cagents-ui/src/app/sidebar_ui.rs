@@ -1,9 +1,232 @@
 //! Dispatch for the sidebar's actions: navigation, project, channel and
 //! worktree rows, and the confirmations they open.
 use super::*;
+use crate::model::ChannelId;
+use sidebar::{
+    SelectionIntent, SelectionRow,
+    navigation::{Activation, Current},
+};
 use std::ops::ControlFlow;
 
+enum OpenRow {
+    Checkout {
+        row: SelectionRow,
+        project: ProjectId,
+        directory: PathBuf,
+        birth: Option<i64>,
+    },
+    Channel {
+        id: ChannelId,
+        linked: Option<LinkedCheckout>,
+    },
+    Card(CardId),
+}
+
+struct LinkedCheckout {
+    project: ProjectId,
+    repository: PathBuf,
+    checkout: PathBuf,
+    was_listed: bool,
+    birth: Option<i64>,
+}
+
+impl OpenRow {
+    fn current(current: Current<'_>) -> Self {
+        match current {
+            Current::Project(_) | Current::Worktree(..) => Self::Checkout {
+                row: current.row(),
+                project: current.project().id,
+                directory: Cagents::sidebar_checkout_directory(current).expect("a checkout row"),
+                birth: match current {
+                    Current::Worktree(_, worktree) => worktree.checkout_birth_time(),
+                    _ => None,
+                },
+            },
+            Current::Channel(project, channel) => Self::Channel {
+                id: channel.id,
+                linked: channel.navigation_binding().and_then(|binding| {
+                    Some(LinkedCheckout {
+                        project: project.id,
+                        repository: project.repository.clone(),
+                        checkout: binding.checkout.clone()?,
+                        was_listed: binding.checkout_listed,
+                        birth: binding.checkout_birth,
+                    })
+                }),
+            },
+            Current::Card(_, card) => Self::Card(card.id),
+        }
+    }
+}
+
 impl Cagents {
+    fn first_sidebar_result(&self) -> Option<SelectionRow> {
+        let rows = self.visible_sidebar_rows();
+        rows.iter()
+            .find(|row| !matches!(row, SelectionRow::Project(_)))
+            .or_else(|| rows.first())
+            .copied()
+    }
+
+    fn activate_focused_sidebar_row(&mut self, row: SelectionRow) -> Task<Message> {
+        let activation = match Current::find(&self.sidebar_model, row) {
+            Some(Current::Project(project)) => Activation::project_heading(project),
+            Some(current) => Some(Activation::open(current)),
+            None => None,
+        };
+        activation.map_or_else(Task::none, |activation| {
+            self.dispatch(Message::Sidebar(SidebarAction::ActivateRow(activation)))
+        })
+    }
+
+    /// A projection can lag behind a registry update while the input is
+    /// queued. Check the resulting live channel before opening its panes.
+    pub(super) fn current_sidebar_activation(
+        &self,
+        activation: &Activation,
+    ) -> Option<Current<'_>> {
+        let current = activation.resolve(&self.sidebar_model)?;
+        if let Current::Channel(project, channel) = &current
+            && let Some(binding) = channel.navigation_binding()
+            && (binding.incarnation.registry != self.workspace_model.identity
+                || !self.durable.channels.iter().any(|live| {
+                    live.id == binding.incarnation.channel
+                        && live.ordinal == binding.incarnation.creation_ordinal
+                        && live.project_id == project.id
+                        && live.checkout == binding.checkout
+                }))
+        {
+            return None;
+        }
+        Some(current)
+    }
+
+    pub(super) fn sidebar_checkout_directory(current: Current<'_>) -> Option<PathBuf> {
+        match current {
+            Current::Project(project) => Some(worktree_ui::project_main_checkout(project)),
+            Current::Worktree(_, worktree) => Some(worktree.path.clone()),
+            _ => None,
+        }
+    }
+
+    fn activate_sidebar_row(&mut self, activation: Activation) -> Option<(bool, Task<Message>)> {
+        let current = self.current_sidebar_activation(&activation)?;
+        if activation.opens_workspace() {
+            return Some(self.open_sidebar_row(OpenRow::current(current)));
+        }
+        let action = activation
+            .heading_action(&current)
+            .expect("a project heading action");
+        let task = self.dispatch(Message::Sidebar(action));
+        self.select_sidebar_rows(activation.row(), SelectionIntent::Navigate);
+        Some((true, task))
+    }
+
+    fn open_sidebar_row(&mut self, target: OpenRow) -> (bool, Task<Message>) {
+        let (row, accepted, task) = match target {
+            OpenRow::Checkout {
+                row,
+                project,
+                directory,
+                birth,
+            } => {
+                if self.refuse_in_deleting_worktree(&directory) {
+                    return (false, Task::none());
+                }
+                let (accepted, task) = self.open_sidebar_checkout(project, directory, birth);
+                if accepted {
+                    if let SelectionRow::Worktree(project, worktree) = row
+                        && let Some(project) = self.sidebar_model.project(project)
+                    {
+                        self.sidebar_state.reveal_worktree(project, worktree, true);
+                    }
+                    self.sidebar_state.select_checkout_row(row);
+                }
+                (row, accepted, task)
+            }
+            OpenRow::Channel { id, linked } => {
+                if self.channel_ui.is_deleting(id)
+                    || linked
+                        .is_some_and(|linked| !self.sidebar_channel_checkout_matches(id, &linked))
+                {
+                    return (false, Task::none());
+                }
+                let task = self.handle_channel_ui(channel_ui::Action::Open(id));
+                (
+                    SelectionRow::Channel(id),
+                    self.durable.active_channel == Some(id),
+                    task,
+                )
+            }
+            OpenRow::Card(card) => {
+                let aliases = self
+                    .sidebar_state
+                    .attention_cards_shown_on(card)
+                    .into_iter()
+                    .filter(|alias| *alias != card)
+                    .collect::<Vec<_>>();
+                let focus = self.focus_attention_card(card);
+                let accepted = self.workspace.focused() == Some(card);
+                let read = if accepted && !aliases.is_empty() {
+                    self.mark_cards_read(aliases)
+                } else {
+                    Task::none()
+                };
+                (
+                    SelectionRow::Card(card),
+                    accepted,
+                    Task::batch([focus, read]),
+                )
+            }
+        };
+        if accepted {
+            self.select_sidebar_rows(row, SelectionIntent::Navigate);
+        }
+        (accepted, task)
+    }
+
+    fn sidebar_channel_checkout_matches(
+        &mut self,
+        id: ChannelId,
+        expected: &LinkedCheckout,
+    ) -> bool {
+        use crate::workspace_model::{canonical_checkout, canonical_repository};
+
+        let listed = |app: &Cagents| {
+            app.sidebar_model
+                .project(expected.project)
+                .is_some_and(|project| {
+                    worktree_ui::listed_worktree(
+                        project,
+                        &app.known_worktree_roots,
+                        &expected.checkout,
+                    )
+                    .is_some()
+                })
+        };
+        if !listed(self) {
+            self.resolve_channel_checkout_aliases(expected.project);
+            if !listed(self) {
+                return !expected.was_listed;
+            }
+        }
+        if crate::device::is_remote() {
+            return true;
+        }
+        let Some(directory) = self.channel_directory(id) else {
+            return false;
+        };
+        if expected
+            .birth
+            .is_some_and(|birth| !Self::matches_checkout_birth(&directory, birth))
+        {
+            return false;
+        }
+        canonical_repository(&expected.repository)
+            .and_then(|repository| canonical_checkout(&repository, &directory))
+            .is_ok_and(|checkout| checkout.as_ref() == Some(&expected.checkout))
+    }
+
     pub(super) fn update_sidebar(&mut self, action: SidebarAction) -> Handled {
         // A control in the pane can still be activated while a dialog
         // is up: the modal captures the pointer, and the focus
@@ -93,24 +316,45 @@ impl Cagents {
         } else {
             action
         };
-        // Entering a worktree that is being deleted is refused, and
-        // for the same reason before the selection would claim it.
-        if self
-            .sidebar_entered_directory(&action)
-            .is_some_and(|directory| self.refuse_in_deleting_worktree(&directory))
-        {
-            return ControlFlow::Break(Task::none());
-        }
-        if let SidebarAction::OpenWorktree {
-            project_id,
-            worktree_id,
-            ..
-        } = &action
-            && let Some(project) = self.sidebar_model.project(*project_id)
-        {
-            self.sidebar_state
-                .reveal_worktree(project, *worktree_id, true);
-        }
+        // Even a refused checkout can have refreshed path ownership. Once
+        // the route is checked, let the ordinary update project its effects.
+        let action = match action {
+            SidebarAction::ActivateRow(activation) => {
+                return match self.activate_sidebar_row(activation) {
+                    Some((_, task)) => ControlFlow::Continue(task),
+                    None => ControlFlow::Break(Task::none()),
+                };
+            }
+            SidebarAction::ActivatePaletteWorkspace(activation) => {
+                let row = activation.row();
+                let (accepted, task) = self
+                    .activate_sidebar_row(activation)
+                    .unwrap_or_else(|| (false, Task::none()));
+                return ControlFlow::Continue(
+                    self.finish_palette_workspace_activation(row, accepted, task),
+                );
+            }
+            action
+            @ (SidebarAction::OpenRepository { .. } | SidebarAction::OpenWorktree { .. }) => {
+                let Some(current) = Current::for_action(&self.sidebar_model, &action) else {
+                    return ControlFlow::Break(Task::none());
+                };
+                return ControlFlow::Continue(self.open_sidebar_row(OpenRow::current(current)).1);
+            }
+            SidebarAction::OpenChannel { channel_id } => {
+                return ControlFlow::Continue(
+                    self.open_sidebar_row(OpenRow::Channel {
+                        id: channel_id,
+                        linked: None,
+                    })
+                    .1,
+                );
+            }
+            SidebarAction::OpenCard { card } => {
+                return ControlFlow::Continue(self.open_sidebar_row(OpenRow::Card(card)).1);
+            }
+            action => action,
+        };
         // Only the confirmation the mounted dialog describes may run; a
         // stale or forged one does nothing.
         if matches!(
@@ -127,27 +371,6 @@ impl Cagents {
             return ControlFlow::Break(Task::none());
         }
         self.sidebar_state.apply(&action);
-        // Opening a row, by pointer or keyboard, is navigation: it
-        // ends any explicit selection and anchors a later range, but
-        // selects nothing.
-        let opened = match &action {
-            SidebarAction::OpenRepository { project_id, .. } => {
-                Some(sidebar::SelectionRow::Project(*project_id))
-            }
-            SidebarAction::OpenWorktree {
-                project_id,
-                worktree_id,
-                ..
-            } => Some(sidebar::SelectionRow::Worktree(*project_id, *worktree_id)),
-            SidebarAction::OpenChannel { channel_id } => {
-                Some(sidebar::SelectionRow::Channel(*channel_id))
-            }
-            SidebarAction::OpenCard { card } => Some(sidebar::SelectionRow::Card(*card)),
-            _ => None,
-        };
-        if let Some(row) = opened {
-            self.select_sidebar_rows(row, sidebar::SelectionIntent::Navigate);
-        }
         let task = match action {
             SidebarAction::ToggleProjects => self.update_chrome(chrome_ui::Action::ToggleProjects),
             SidebarAction::RenameChannel(id) => self.update_chrome(chrome_ui::Action::RenameChannel(id)),
@@ -160,25 +383,25 @@ impl Cagents {
                 widget::Id::new("sidebar.projects.scroll"),
                 iced::widget::operation::AbsoluteOffset { x: 0.0, y },
             ).map(cosmic::Action::App),
-            SidebarAction::OpenFirstSearchResult => {
-                let rows = self.visible_sidebar_rows();
-                let row = rows.iter().find(|row| !matches!(row, sidebar::SelectionRow::Project(_)))
-                    .or_else(|| rows.first()).copied();
-                row.map_or_else(Task::none, |row| self.open_sidebar_navigation_row(row))
-            }
-            SidebarAction::FocusFirstSearchResult => {
-                let rows = self.visible_sidebar_rows();
-                let row = rows.iter().find(|row| !matches!(row, sidebar::SelectionRow::Project(_)))
-                    .or_else(|| rows.first()).copied();
-                row.map_or_else(Task::none, |row| sidebar::focus_and_reveal(sidebar::selection_row_focus_id(row)).map(cosmic::Action::App))
-            }
+            SidebarAction::OpenFirstSearchResult => self
+                .first_sidebar_result()
+                .map_or_else(Task::none, |row| self.activate_focused_sidebar_row(row)),
+            SidebarAction::FocusFirstSearchResult => self.first_sidebar_result().map_or_else(
+                Task::none,
+                |row| sidebar::focus_and_reveal(sidebar::selection_row_focus_id(row)).map(cosmic::Action::App),
+            ),
             SidebarAction::NavigateRow { row, key } => {
                 use keyboard::key::Named;
+                if matches!(key, Named::Enter | Named::ArrowLeft | Named::ArrowRight)
+                    && !self.visible_sidebar_rows().contains(&row)
+                {
+                    return ControlFlow::Break(Task::none());
+                }
                 if key == Named::Enter {
-                    return ControlFlow::Break(self.open_sidebar_navigation_row(row));
+                    return ControlFlow::Break(self.activate_focused_sidebar_row(row));
                 }
                 if matches!(key, Named::ArrowLeft | Named::ArrowRight) {
-                    if let sidebar::SelectionRow::Project(project) = row {
+                    if let SelectionRow::Project(project) = row {
                         let expanded = self.sidebar_state.project_expanded(project);
                         if expanded == (key == Named::ArrowLeft) {
                             return ControlFlow::Break(self.dispatch(Message::Sidebar(SidebarAction::ToggleProject(project))));
@@ -237,16 +460,12 @@ impl Cagents {
             SidebarAction::ProjectCommand { project_id, worktree_id, command } => {
                 self.handle_project_action(project_ui::Action::Command { project_id, worktree_id, command })
             }
-            SidebarAction::OpenRepository {
-                project_id,
-                repository,
-            } => {
-                let directory = self.project_entry_directory(project_id, &repository);
-                self.open_checkout(directory, true, DurableChange::Navigation).1
-            }
-            SidebarAction::OpenWorktree { path, .. } => {
-                self.open_checkout(path, true, DurableChange::Navigation).1
-            }
+            SidebarAction::ActivateRow(_)
+            | SidebarAction::ActivatePaletteWorkspace(_)
+            | SidebarAction::OpenRepository { .. }
+            | SidebarAction::OpenWorktree { .. }
+            | SidebarAction::OpenChannel { .. }
+            | SidebarAction::OpenCard { .. } => unreachable!("row activations are handled above"),
             SidebarAction::BrowsePullRequests { project_id } => self.browse_pull_requests(project_id),
             SidebarAction::OpenPullRequest {
                 project_id,
@@ -355,25 +574,6 @@ impl Cagents {
             }
             SidebarAction::NewChannel { project_id } => {
                 self.handle_channel_ui(channel_ui::Action::Create(project_id))
-            }
-            SidebarAction::OpenChannel { channel_id } => {
-                self.handle_channel_ui(channel_ui::Action::Open(channel_id))
-            }
-            SidebarAction::OpenCard { card } => {
-                // Every card of the conversation counts on the one row.
-                let aliases = self
-                    .sidebar_state
-                    .attention_cards_shown_on(card)
-                    .into_iter()
-                    .filter(|alias| *alias != card)
-                    .collect::<Vec<_>>();
-                let focus = self.focus_attention_card(card);
-                let read = if self.workspace.focused() == Some(card) && !aliases.is_empty() {
-                    self.mark_cards_read(aliases)
-                } else {
-                    Task::none()
-                };
-                Task::batch([focus, read])
             }
             SidebarAction::DeleteChannel { channel_id } => {
                 self.handle_channel_ui(channel_ui::Action::Delete(channel_id))

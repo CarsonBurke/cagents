@@ -33,6 +33,28 @@ const SCOPE: &str = "CAGENTS_EXIT_DRAIN_INHERITED_SCOPE";
 static READY: OnceLock<mpsc::Sender<Result<SharedHost, String>>> = OnceLock::new();
 static STARTUP: OnceLock<std::sync::Mutex<StartupObservation>> = OnceLock::new();
 static PENDING_CLIENTS: Mutex<BTreeSet<[u8; 16]>> = Mutex::new(BTreeSet::new());
+static RETAINED_CONFIRMATION: Mutex<Option<RetainedConfirmation>> = Mutex::new(None);
+
+struct RetainedConfirmation {
+    session: TerminalId,
+    arrived: mpsc::Sender<()>,
+    resume: mpsc::Receiver<()>,
+}
+
+pub(super) fn pause_retained_confirmation(id: TerminalId) {
+    let pause = {
+        let mut pending = RETAINED_CONFIRMATION.lock().unwrap();
+        if pending.as_ref().is_none_or(|pause| pause.session != id) {
+            return;
+        }
+        pending.take().unwrap()
+    };
+    pause.arrived.send(()).unwrap();
+    pause
+        .resume
+        .recv_timeout(EVENTUALLY)
+        .expect("ordinary exit fixture did not release the retained confirmation");
+}
 
 /// Match an opted-in client once, using the source address of its real socket.
 /// The fixture handler separately verifies the kernel peer PID and UID.

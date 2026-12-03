@@ -2130,6 +2130,7 @@ fn adopt_successor(
         .unwrap_or_else(|p| p.into_inner())
         .agent(agent.id)?;
     let predecessor_ended = ended_with_its_daemon(host, &registry, &agent, predecessor, successor)?;
+    let can_reattach = chat::is_upgrade_recovery(predecessor, successor);
     let changed = {
         // Closes outside the dispatch gate reserve the chat before taking
         // this registry lock for retirement preflight.
@@ -2157,10 +2158,26 @@ fn adopt_successor(
         let changed = store.adopt_successor(predecessor, successor)?;
         if changed {
             // The successor may have taken work before the durable binding.
-            host.lock()
-                .unwrap_or_else(|p| p.into_inner())
-                .idle_adoptions
-                .insert(successor.id, work);
+            let mut state = host.lock().unwrap_or_else(|p| p.into_inner());
+            state.idle_adoptions.insert(successor.id, work);
+            if can_reattach
+                && restart.is_current(&state)
+                && successor.launch.session_id.is_some()
+                && state.chats[&successor.id].handle.confirmed_session_id()
+                    == successor.launch.session_id
+            {
+                // A window still on the previous proof may attach to the
+                // exact successor now that the agent has followed it.
+                let sources = state.upgrade_chats.entry(successor.id).or_default();
+                if sources.len() < crate::upgrade::handoff::MAX_CHATS
+                    && !sources.iter().any(|issued| issued.source == *predecessor)
+                {
+                    sources.push(crate::upgrade::handoff::ChatSource {
+                        source: predecessor.clone(),
+                        launch: predecessor.launch.clone(),
+                    });
+                }
+            }
         }
         changed
     };
@@ -3027,12 +3044,6 @@ fn control(
         }
         Err(error) => return Err(error),
     };
-    if run.state.is_terminal() && !forgone && !matches!(&command, Control::Answer { .. }) {
-        return Err(format!(
-            "The agent has no active run; its latest is {:?}",
-            run.state
-        ));
-    }
     let answered = match command {
         Control::Interrupt {
             including_subagents,
@@ -3063,12 +3074,20 @@ fn control(
                 Prompt,
                 Message,
             }
-            let mut active = None;
+            let active = unfinished
+                .iter()
+                .zip(&queued)
+                .find_map(|(run, queued)| (*queued == Queued::No).then_some(run.id));
+            // An earlier Stop may have withdrawn a newer prompt while the
+            // provider still owns the preceding run.
+            if run.state.is_terminal() && !forgone && active.is_none() {
+                return Err(format!(
+                    "The agent has no active run; its latest is {:?}",
+                    run.state
+                ));
+            }
             let mut withdrawn = 0;
             for (run, queued) in unfinished.iter().zip(queued) {
-                if queued == Queued::Message {
-                    continue;
-                }
                 if queued == Queued::Prompt {
                     withdrawn += usize::from(finish_failure_registry(
                         &registry,
@@ -3076,8 +3095,6 @@ fn control(
                         State::Cancelled,
                         WITHDRAWN.into(),
                     ));
-                } else {
-                    active.get_or_insert(run.id);
                 }
             }
             if withdrawn > 0 {

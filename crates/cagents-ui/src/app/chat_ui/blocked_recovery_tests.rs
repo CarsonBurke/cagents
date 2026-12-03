@@ -589,7 +589,7 @@ fn blocked_first_message_disables_unchanged_send_and_close_requires_discard() {
 
 #[test]
 fn typed_remediable_first_message_keeps_send_enabled() {
-    for recovery in [chat::Recovery::Account, chat::Recovery::Retry] {
+    for recovery in [chat::Recovery::Account(None), chat::Recovery::Retry] {
         let mut app = crate::app::tests::context_inspector_test_app(false);
         app.workspace.resize_viewport(1200.0);
         let card = tests::draft_chat(&mut app);
@@ -770,8 +770,7 @@ fn blocked_saved_source_cannot_retry_through_auth_text_or_stale_account_recovery
             RestorableAccount {
                 provider: Provider::Codex,
                 key,
-                home: home.to_string_lossy().into_owned(),
-                restoring: false,
+                request: None,
                 failure: None,
                 resend: None,
             },
@@ -779,16 +778,18 @@ fn blocked_saved_source_cannot_retry_through_auth_text_or_stale_account_recovery
         assert!(app.account_recovery_controls(card).is_none());
         drop(app.handle_chat_ui(Action::RecoverAccount(card, other)));
         drop(app.handle_chat_ui(Action::RestoreAccount(card)));
-        assert!(!app.chat_ui.restorable_accounts[&card].restoring);
+        assert!(app.chat_ui.restorable_accounts[&card].request.is_none());
         assert!(app.chat_ui.attempt(card).is_none());
+        let request = uuid::Uuid::new_v4();
         app.chat_ui
             .restorable_accounts
             .get_mut(&card)
             .unwrap()
-            .restoring = true;
+            .request = Some(request);
         let reason = chat_runtime(&app, card).error.clone();
         drop(app.handle_chat_ui(Action::AccountRestored(
             card,
+            request,
             Err("stale account failure".into()),
         )));
         assert_eq!(chat_runtime(&app, card).error, reason);
@@ -810,8 +811,15 @@ fn blocked_saved_source_cannot_retry_through_auth_text_or_stale_account_recovery
                 )
                 .is_none()
         );
+        let request = uuid::Uuid::new_v4();
+        app.chat_ui
+            .restorable_accounts
+            .get_mut(&card)
+            .unwrap()
+            .request = Some(request);
         drop(app.handle_chat_ui(Action::AccountRestored(
             card,
+            request,
             Ok(crate::account::remote::RestoredHome {
                 registry,
                 restored: crate::account::registry::Restored::Listed,
@@ -819,8 +827,8 @@ fn blocked_saved_source_cannot_retry_through_auth_text_or_stale_account_recovery
         )));
         let restored = Account::managed(Provider::Codex, key, home).id();
         assert!(
-            app.known_account(&restored).is_some(),
-            "global registry completion is preserved"
+            app.known_account(&restored).is_none(),
+            "a blocked card does not install a reply's registry snapshot"
         );
         assert!(app.chat_retry_blocked(card));
         assert!(app.chat_ui.attempt(card).is_none());
@@ -913,7 +921,7 @@ fn each_blocked_refusal_kind_renders_its_own_headline_and_caption() {
     }
     // Every other recovery has an action of its own and is no refusal kind.
     for recovery in [
-        chat::Recovery::Account,
+        chat::Recovery::Account(None),
         chat::Recovery::Retry,
         chat::Recovery::Busy,
         chat::Recovery::Unresponsive,

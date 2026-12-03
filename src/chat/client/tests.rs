@@ -155,7 +155,7 @@ fn admission_capacity_is_typed_and_keeps_daemon_detail() {
         ),
         (
             ipc::ProtocolErrorCode::AccountRemoved,
-            super::super::Recovery::Account,
+            super::super::Recovery::Account(None),
         ),
         (
             ipc::ProtocolErrorCode::TerminalUnavailable,
@@ -183,13 +183,66 @@ fn admission_capacity_is_typed_and_keeps_daemon_detail() {
 }
 
 #[test]
+fn chat_start_preserves_managed_account_eligibility_for_current_clients() {
+    use super::super::Recovery;
+    use ipc::{ProtocolError, ProtocolErrorCode, RemovedAccount};
+
+    let proof = host_proof("account-refusal");
+    for restorable_home in [false, true] {
+        let removed = RemovedAccount {
+            provider: crate::agent::Provider::Codex,
+            key: uuid::Uuid::new_v4(),
+            restorable_home,
+        };
+        let refusal = ProtocolError::new(
+            ProtocolErrorCode::ManagedAccountRemoved(removed),
+            "The daemon's diagnostic",
+            false,
+        );
+        let (mut client, mut daemon) = UnixStream::pair().unwrap();
+        for version in [
+            PROTOCOL_VERSION,
+            PROTOCOL_VERSION - 1,
+            ipc::CANDIDATE_LINE_PROTOCOL,
+        ] {
+            ipc::write_frame(
+                &mut daemon,
+                &ServerEnvelope {
+                    version,
+                    request_id: Some(1),
+                    proof: proof.clone(),
+                    message: ServerMessage::Error(refusal.clone()),
+                },
+            )
+            .unwrap();
+            if version == PROTOCOL_VERSION {
+                let mut codec = FrameCodec::new(ipc::MAX_FRAME_BYTES);
+                let failure = receive_start(&mut client, &mut codec, 1, Some(&proof)).unwrap_err();
+                assert_eq!(failure.recovery, Recovery::Account(Some(removed)));
+                assert_eq!(failure.message, refusal.message);
+            } else {
+                let envelope: ServerEnvelope = ipc::read_frame(&mut client).unwrap().unwrap();
+                assert_eq!(
+                    envelope.message,
+                    ServerMessage::Error(ProtocolError::new(
+                        ProtocolErrorCode::AccountRemoved,
+                        &refusal.message,
+                        false,
+                    ))
+                );
+            }
+        }
+    }
+}
+
+#[test]
 fn start_recovery_uses_retryability_without_losing_typed_recovery() {
     use super::super::Recovery;
     use ipc::ProtocolErrorCode;
 
     for retryable in [false, true] {
         for (code, recovery) in [
-            (ProtocolErrorCode::AccountRemoved, Recovery::Account),
+            (ProtocolErrorCode::AccountRemoved, Recovery::Account(None)),
             (ProtocolErrorCode::ChatCapacity, Recovery::Capacity),
             (
                 ProtocolErrorCode::InvalidRequest,
@@ -2830,6 +2883,24 @@ fn negotiate_with_restore_policy(
     ClientRequest,
     Option<(Session, Session)>,
 ) {
+    let intent = if existing_only {
+        Intent::RestoreExisting
+    } else {
+        Intent::Restore
+    };
+    negotiate_with_restore_intent(live, session, answer, intent)
+}
+
+fn negotiate_with_restore_intent(
+    live: &HostSessionProof,
+    session: Session,
+    answer: ServerMessage,
+    intent: Intent,
+) -> (
+    Result<ClientRequest, StartFailure>,
+    ClientRequest,
+    Option<(Session, Session)>,
+) {
     let (mut client, mut server) = UnixStream::pair().unwrap();
     client
         .set_read_timeout(Some(Duration::from_secs(5)))
@@ -2837,6 +2908,23 @@ fn negotiate_with_restore_policy(
     let proof = live.clone();
     let worker = thread::spawn(move || {
         let mut codec = FrameCodec::new(ipc::MAX_FRAME_BYTES);
+        if intent == Intent::RetryStart {
+            let inventory: ClientEnvelope = codec.read(&mut server).unwrap().unwrap();
+            assert!(matches!(inventory.request, ClientRequest::ChatList));
+            codec
+                .write(
+                    &mut server,
+                    &ServerEnvelope {
+                        version: PROTOCOL_VERSION,
+                        request_id: Some(inventory.request_id),
+                        proof: proof.clone(),
+                        message: ServerMessage::Response {
+                            response: ServerResponse::ChatListed { sessions: vec![] },
+                        },
+                    },
+                )
+                .unwrap();
+        }
         let envelope: ClientEnvelope = codec.read(&mut server).unwrap().unwrap();
         codec
             .write(
@@ -2862,14 +2950,51 @@ fn negotiate_with_restore_policy(
         session,
         &mut recovery,
         &mut None,
-        if existing_only {
-            Intent::RestoreExisting
-        } else {
-            Intent::Restore
-        },
+        intent,
         &|_| {},
     );
     (outcome, worker.join().unwrap(), recovery)
+}
+
+#[test]
+fn a_missing_daemon_owned_chat_reopens_only_on_an_explicit_retry() {
+    use ipc::ProtocolErrorCode::TerminalNotFound;
+    let live = host_proof("successor");
+    let saved = omp_card(Some(CONVERSATION), Some(host_proof("missing")));
+    let missing = ipc::ProtocolError::new(TerminalNotFound, "Saved chat owner is gone", true);
+    // The same established error outside Resolve still has the generic
+    // retry behavior that older clients use.
+    assert_eq!(
+        start_failure(missing.clone()).recovery,
+        super::super::Recovery::Retry
+    );
+    for intent in [Intent::RestoreExisting, Intent::Restore, Intent::RetryStart] {
+        let (outcome, request, _) = negotiate_with_restore_intent(
+            &live,
+            saved.clone(),
+            ServerMessage::Error(missing.clone()),
+            intent,
+        );
+        assert!(matches!(
+            request,
+            ClientRequest::ResolveUpgradeChat { source } if source == saved
+        ));
+        if intent == Intent::RetryStart {
+            let mut expected = saved.clone();
+            expected.proof = Some(live.clone());
+            assert!(matches!(
+                outcome,
+                Ok(ClientRequest::ChatStart {
+                    session, source: None, terminate_source: false, ..
+                }) if session == expected
+            ));
+        } else {
+            assert_eq!(
+                outcome.unwrap_err().recovery,
+                super::super::Recovery::DaemonLost
+            );
+        }
+    }
 }
 
 #[test]
@@ -3128,7 +3253,7 @@ fn recovery_restore_preserves_typed_refusals_without_provider_requests() {
         (
             ipc::ProtocolErrorCode::AccountRemoved,
             false,
-            super::super::Recovery::Account,
+            super::super::Recovery::Account(None),
         ),
         (
             ipc::ProtocolErrorCode::ChatCapacity,

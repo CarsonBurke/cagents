@@ -3594,6 +3594,13 @@ fn workspace_navigation_blocked_during_save(message: &Message) -> bool {
     if let Message::ChannelUi(action) = message {
         return !action.answers_own_dialog();
     }
+    if let Message::Sidebar(
+        SidebarAction::ActivateRow(activation)
+        | SidebarAction::ActivatePaletteWorkspace(activation),
+    ) = message
+    {
+        return activation.opens_workspace();
+    }
     matches!(
         message,
         Message::NewTerminal
@@ -4756,6 +4763,17 @@ impl LspInspectorState {
 /// The workspace a sidebar action opens, if it opens one.
 fn workspace_destination(action: &SidebarAction) -> Option<WorkspaceDestination> {
     match action {
+        SidebarAction::ActivateRow(activation)
+        | SidebarAction::ActivatePaletteWorkspace(activation)
+            if activation.opens_workspace() =>
+        {
+            match activation.row() {
+                sidebar::SelectionRow::Project(id) => Some(WorkspaceDestination::Folder(id)),
+                sidebar::SelectionRow::Worktree(_, id) => Some(WorkspaceDestination::Worktree(id)),
+                sidebar::SelectionRow::Channel(id) => Some(WorkspaceDestination::Channel(id)),
+                sidebar::SelectionRow::Card(_) => None,
+            }
+        }
         SidebarAction::OpenRepository { project_id, .. } => {
             Some(WorkspaceDestination::Folder(*project_id))
         }
@@ -14619,38 +14637,6 @@ impl Cagents {
             || self.sidebar_state.pending_git_confirmation().is_some()
     }
 
-    fn open_sidebar_navigation_row(&mut self, row: sidebar::SelectionRow) -> Task<Message> {
-        let action = self.sidebar_navigation_action(row);
-        action.map_or_else(Task::none, |action| self.dispatch(Message::Sidebar(action)))
-    }
-
-    fn sidebar_navigation_action(&self, row: sidebar::SelectionRow) -> Option<SidebarAction> {
-        match row {
-            sidebar::SelectionRow::Project(id) => self
-                .sidebar_model
-                .project(id)
-                .and_then(sidebar::project_primary_action),
-            sidebar::SelectionRow::Channel(channel_id) => {
-                Some(SidebarAction::OpenChannel { channel_id })
-            }
-            sidebar::SelectionRow::Card(card) => Some(SidebarAction::OpenCard { card }),
-            sidebar::SelectionRow::Worktree(project_id, worktree_id) => self
-                .sidebar_model
-                .project(project_id)
-                .and_then(|project| {
-                    project
-                        .worktrees
-                        .iter()
-                        .find(|worktree| worktree.id == worktree_id)
-                })
-                .map(|worktree| SidebarAction::OpenWorktree {
-                    project_id,
-                    worktree_id,
-                    path: worktree.path.clone(),
-                }),
-        }
-    }
-
     fn projects_sidebar_mode(&self) -> SidebarMode {
         if self.chrome_ui.projects_collapsed {
             SidebarMode::Compact
@@ -16598,19 +16584,16 @@ impl Application for Cagents {
         let workspace = Self::rebuild_workspace(&durable);
         let chat_ui = chat_ui::State::for_workspace(&durable);
         let (terminal_wake_tx, terminal_wake_rx) = async_channel::unbounded();
-        // The daemon owns the terminal inventory; this window observes it for
-        // the whole of its life, so the observer starts with the window rather
-        // than with the first card that happens to need a daemon.
+        // The daemon owns both inventories, so one connection observes them
+        // for the window's lifetime, independently of any attached panes.
         let (hosted_terminals_tx, hosted_terminals_rx) = async_channel::unbounded();
-        // The daemon owns the shared sidebar model for the same reason it owns
-        // the terminal inventory: it outlives every window. Both threads start
-        // with the window, so a channel created elsewhere appears without the
-        // window having to do anything first.
         let (workspace_model_updates, workspace_model_rx) = async_channel::unbounded();
         let (workspace_model_tx, workspace_model_requests) = async_channel::unbounded();
         if !startup.first_frame_probe {
-            terminal_adoption::observe_hosted_inventory(hosted_terminals_tx);
-            workspace_model_sync::observe_workspace_model(workspace_model_updates.clone());
+            workspace_model_sync::observe_workspace_model(
+                workspace_model_updates.clone(),
+                Some(hosted_terminals_tx),
+            );
             workspace_model_sync::publish_workspace_model(
                 workspace_model_updates,
                 workspace_model_requests,

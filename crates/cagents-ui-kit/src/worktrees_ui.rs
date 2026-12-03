@@ -27,6 +27,7 @@ use crate::{
         AttentionState, ProjectCommand, RowDeletion, SidebarAction, SidebarEditor, SidebarProject,
         SidebarWorktree, WorktreeOperationPhase, WorktreeOperationRow, WorktreePullRequestState,
         is_primary_worktree,
+        navigation::{Activation, Current},
     },
     ui_controls::{
         Close, Icon, badge, icon_button, placeholder, popover, popover_item,
@@ -1065,10 +1066,9 @@ impl<'a> View<'a> {
             .class(crate::work_ui::card_style(selected))
             .padding([space::XS + space::XXS, space::S])
             .width(Length::Fill)
-            .on_press_maybe(self.sidebar(SidebarAction::OpenRepository {
-                project_id: project.id,
-                repository: project.repository.clone(),
-            }));
+            .on_press_maybe(self.sidebar(SidebarAction::ActivateRow(Activation::open(
+                Current::Project(project),
+            ))));
         let row = widget::mouse_area(crate::interaction::hover(button));
         if self.modal_open {
             row.into()
@@ -1220,10 +1220,8 @@ impl<'a> View<'a> {
         let selected = current || self.state.menu == Some(menu);
         // A worktree on its way out is not somewhere to go: opening it would
         // start sessions in a directory Git is about to remove.
-        let open = (!deleting).then(|| SidebarAction::OpenWorktree {
-            project_id: project.id,
-            worktree_id: worktree.id,
-            path: worktree.path.clone(),
+        let open = (!deleting).then(|| {
+            SidebarAction::ActivateRow(Activation::open(Current::Worktree(project, worktree)))
         });
         let button = widget::button::custom(lines)
             .name(row_name(
@@ -1397,11 +1395,9 @@ impl<'a> View<'a> {
                     Icon::Open.handle(),
                     "Open",
                     "Show its panes",
-                    Action::Sidebar(SidebarAction::OpenWorktree {
-                        project_id: project.id,
-                        worktree_id: worktree.id,
-                        path: worktree.path.clone(),
-                    }),
+                    Action::Sidebar(SidebarAction::ActivateRow(Activation::open(
+                        Current::Worktree(project, worktree),
+                    ))),
                 )
                 .into(),
                 popover_item(

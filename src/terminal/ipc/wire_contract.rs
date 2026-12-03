@@ -9,7 +9,10 @@ use super::{
     PLAN_REQUESTS, PLAN_WAITS, PROJECT_ORDER, PULL_REQUEST_READS, QUEUE_HOLDS, RESUMED_PANE_MOVES,
     SEND_QUEUED_NOW, SIDE_QUESTIONS, ServerEnvelope, TERMINAL_LINEAGE_PROTOCOL,
     USAGE_COMPACT_LIMIT, WAIT_KINDS, WAITING_TOOL_STATUS,
-    failure::{ACCOUNT_SWITCH_SOURCE_CLOSED, TERMINAL_HANDOFF_SOURCE_CLOSED, TYPED_REFUSALS},
+    failure::{
+        ACCOUNT_SWITCH_SOURCE_CLOSED, MANAGED_ACCOUNT_REMOVED, TERMINAL_HANDOFF_SOURCE_CLOSED,
+        TYPED_REFUSALS,
+    },
     peer_encoding::{NOT_ADMITTED_ERROR, STORE_BUSY_ERROR},
 };
 
@@ -263,6 +266,11 @@ const RESTATED_VARIANTS: &[(&str, &str, u16)] = &[
         "cagents::terminal::ipc::ProtocolErrorCode",
         "terminal_handoff_source_closed",
         TERMINAL_HANDOFF_SOURCE_CLOSED,
+    ),
+    (
+        "cagents::terminal::ipc::ProtocolErrorCode",
+        "managed_account_removed",
+        MANAGED_ACCOUNT_REMOVED,
     ),
 ];
 

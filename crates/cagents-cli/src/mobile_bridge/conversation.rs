@@ -1110,7 +1110,8 @@ pub fn refused(error: &ProtocolError) -> api::Error {
     let code = match error.code {
         ProtocolErrorCode::PermissionDenied
         | ProtocolErrorCode::NotAdmitted
-        | ProtocolErrorCode::AccountRemoved => api::ErrorCode::NotAllowed,
+        | ProtocolErrorCode::AccountRemoved
+        | ProtocolErrorCode::ManagedAccountRemoved(_) => api::ErrorCode::NotAllowed,
         ProtocolErrorCode::TerminalNotFound | ProtocolErrorCode::TerminalCloseSourceAbsent => {
             api::ErrorCode::NotFound
         }

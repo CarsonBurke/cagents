@@ -310,14 +310,15 @@ mod tests {
     /// each channel's checkout, which a channel made before it lacks: it
     /// works in the main checkout. Schema 32 adds automation attention
     /// resolution, schema 33 lineage predecessors, schema 34 project order,
-    /// schema 35 chat-pane successions and schema 39 agent browser panes all
-    /// start empty for this fixture.
+    /// schema 35 chat-pane successions, schema 39 agent browser panes and
+    /// schema 42 local draft provenance all start empty for this fixture.
     fn rows_without_checkouts(db: &Connection) -> BTreeMap<String, Vec<Vec<Value>>> {
         let mut rows = rows(db);
         for channel in rows.get_mut("channels").unwrap() {
             assert_eq!(channel.pop(), Some(Value::Null));
         }
         for table in [
+            "local_pane_chat_drafts",
             "automation_attention_resolution",
             "session_lineage_predecessors",
             "project_order",

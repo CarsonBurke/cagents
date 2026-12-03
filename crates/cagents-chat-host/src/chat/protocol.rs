@@ -853,7 +853,7 @@ fn create_chat(launch: &Launch) -> Result<(ProcessSpec, Box<dyn Adapter>), Strin
         Provider::Claude => claude::create(launch),
         Provider::Codex => codex::create(launch),
         Provider::Antigravity => acp::create(&acp::antigravity::PROFILE, launch),
-        Provider::Muse => acp::create(&acp::muse::PROFILE, launch),
+        Provider::Muse => acp::muse::create(launch, true),
     }
 }
 
@@ -863,9 +863,14 @@ fn create_chat(launch: &Launch) -> Result<(ProcessSpec, Box<dyn Adapter>), Strin
 pub fn create_for_terminal_handoff(
     launch: &Launch,
 ) -> Result<(ProcessSpec, Box<dyn Adapter>), SetupError> {
-    let pinned = pin_unreported_antigravity_terminal_mode(launch);
-    let (spec, adapter) = create_for_start(pinned.as_ref().unwrap_or(launch))?;
-    if launch.provider == crate::agent::Provider::Muse && spec.program != launch.recipe.program {
+    if launch.provider != crate::agent::Provider::Muse {
+        let pinned_launch = pin_unreported_antigravity_terminal_mode(launch);
+        return create_for_start(pinned_launch.as_ref().unwrap_or(launch));
+    }
+    let (spec, adapter) = acp::muse::create(launch, false)
+        .map_err(SetupError::Invalid)
+        .map(|created| pinned(launch, created))?;
+    if spec.program != launch.recipe.program {
         return Err("Switching to chat would bypass the Muse launcher. Its approval and sandbox options cannot be verified. Resume this conversation directly with muse-upstream and the options you want, then switch to chat.".into());
     }
     Ok((spec, adapter))
