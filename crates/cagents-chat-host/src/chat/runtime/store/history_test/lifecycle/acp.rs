@@ -2,7 +2,6 @@ use super::*;
 use crate::chat::{ItemContent, Phase, Role, ToolStatus};
 use serde_json::json;
 
-const FIRST_PROMPT: &str = "Check the result";
 const QUEUED_PROMPT: &str = "Explain the follow-up";
 
 fn reply(request: &Value, result: Value) -> Value {
@@ -47,7 +46,7 @@ fn muse_tracked_turn_and_queued_followup_match_saved_acp_history() {
 
 fn tracked_and_resumed(provider: Provider, version: &str, thought_phase: Phase) {
     let directory = tempfile::tempdir().unwrap();
-    let mut live = Replay::new(provider, directory.path(), false);
+    let mut live = Replay::new(provider, directory.path(), None);
     let new = open(&mut live, version, "session/new");
     assert!(
         live.receive(reply(&new, json!({"sessionId": SESSION})))
@@ -62,6 +61,7 @@ fn tracked_and_resumed(provider: Provider, version: &str, thought_phase: Phase) 
     let first_key = format!("acp-prompt:{SESSION}:{first_id}");
     assert!(live.stored.busy);
 
+    let (answer_start, answer_end) = FIRST_ANSWER.split_at(3);
     let first_updates = [
         text("user_message_chunk", None, FIRST_PROMPT),
         text("agent_thought_chunk", Some("thought"), "I will check."),
@@ -71,8 +71,8 @@ fn tracked_and_resumed(provider: Provider, version: &str, thought_phase: Phase) 
         json!({"sessionUpdate": "tool_call_update", "toolCallId": "check", "status": "completed",
             "rawOutput": {"exitCode": 0}, "content": [{"type": "content",
                 "content": {"type": "text", "text": "hello"}}]}),
-        text("agent_message_chunk", Some("answer"), "Hel"),
-        text("agent_message_chunk", Some("answer"), "lo"),
+        text("agent_message_chunk", Some("answer"), answer_start),
+        text("agent_message_chunk", Some("answer"), answer_end),
     ];
     let foreign = text(
         "agent_message_chunk",
@@ -164,7 +164,7 @@ fn tracked_and_resumed(provider: Provider, version: &str, thought_phase: Phase) 
         .collect();
     assert_eq!(turn_outcomes, [Kind::Succeeded, Kind::Succeeded]);
 
-    let mut saved = Replay::new(provider, directory.path(), true);
+    let mut saved = Replay::new(provider, directory.path(), Some(SESSION));
     let load = open(&mut saved, version, "session/load");
     assert_eq!(load["params"]["sessionId"], SESSION);
     for body in first_updates.into_iter().chain(next_updates) {

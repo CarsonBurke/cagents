@@ -32,26 +32,27 @@ fn page(request: &Value, messages: &[Value], next: Option<&str>) -> Value {
 #[test]
 fn legacy_omp_tracked_turn_and_paged_history_match_after_exact_idle_proof() {
     let directory = tempfile::tempdir().unwrap();
-    let mut live = Replay::new(Provider::Omp, directory.path(), false);
+    let mut live = Replay::new(Provider::Omp, directory.path(), None);
     let first_page = open(&mut live);
     assert!(live.receive(page(&first_page, &[], None)).is_empty());
     assert!(live.stored.ready);
 
     let run = RunId::new();
-    let writes = live.start_run(run, "Check the result");
+    let writes = live.start_run(run, FIRST_PROMPT);
     let prompt = request(&writes, "type", "prompt");
     let key = format!("omp-request:{}", prompt["id"].as_str().unwrap());
     assert!(live.receive(reply(prompt, json!({}))).is_empty());
     assert!(live.receive(json!({"type": "agent_start"})).is_empty());
 
-    let user = json!({"role": "user", "timestamp": 1, "content": "Check the result"});
+    let user = json!({"role": "user", "timestamp": 1, "content": FIRST_PROMPT});
     let earlier = live.receive(json!({"type": "message_start", "message": user}));
     let earlier_state = request(&earlier, "type", "get_state");
     assert!(
         live.receive(json!({"type": "message_end", "message": user}))
             .is_empty()
     );
-    for delta in ["Hel", "lo"] {
+    let (answer_start, answer_end) = FIRST_ANSWER.split_at(3);
+    for delta in [answer_start, answer_end] {
         assert!(
             live.receive(json!({"type": "message_update", "message": {
             "role": "assistant", "timestamp": 2
@@ -70,7 +71,7 @@ fn legacy_omp_tracked_turn_and_paged_history_match_after_exact_idle_proof() {
     );
 
     let answer = json!({"role": "assistant", "timestamp": 2, "stopReason": "stop",
-        "content": [{"type": "text", "text": "Hello"}], "usage": {"input": 3, "output": 5}});
+        "content": [{"type": "text", "text": FIRST_ANSWER}], "usage": {"input": 3, "output": 5}});
     assert!(
         live.receive(json!({"type": "message_end", "message": answer}))
             .is_empty()
@@ -102,7 +103,7 @@ fn legacy_omp_tracked_turn_and_paged_history_match_after_exact_idle_proof() {
     assert!(live.receive(idle(replacement)).is_empty());
     assert!(live.receive(idle(replacement)).is_empty());
 
-    let mut saved = Replay::new(Provider::Omp, directory.path(), true);
+    let mut saved = Replay::new(Provider::Omp, directory.path(), Some(SESSION));
     let first_page = open(&mut saved);
     let next = saved.receive(page(&first_page, &[user], Some("tail")));
     assert!(!saved.stored.ready);
@@ -124,5 +125,5 @@ fn legacy_omp_tracked_turn_and_paged_history_match_after_exact_idle_proof() {
     let items = live.stored.items();
     assert_eq!(items.len(), 2);
     assert_eq!(items[0].role, Role::User);
-    assert!(matches!(&items[1].content, ItemContent::Text { text, .. } if text == "Hello"));
+    assert!(matches!(&items[1].content, ItemContent::Text { text, .. } if text == FIRST_ANSWER));
 }
