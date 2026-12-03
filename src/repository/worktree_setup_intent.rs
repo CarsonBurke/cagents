@@ -140,6 +140,54 @@ impl<E: ProcessExecutor> RepositoryService<E> {
     }
 }
 
+/// Encodes a settled worktree creation for the window store's setup tests.
+#[cfg(feature = "test-support")]
+pub fn settled_setup_creation_fixture(request: &CreateWorktreeRequest) -> PendingOperation {
+    let common_dir = request.repository.join(".git");
+    let journal = WorktreeJournal {
+        version: 1,
+        generation: 7,
+        state: WorktreeOperationState::Created,
+        lease_path: common_dir.join(format!("cagents-operation-{}.lease", request.operation_id)),
+        lease_identity: None,
+        effects_started: true,
+        checkout_completed: true,
+        base_oid: Some("a".repeat(40)),
+        existing_branch_oid: None,
+        pr_checkout: None,
+        admin_dir: Some(common_dir.join("worktrees/topic")),
+        outcome: Some(WorktreeCreationOutcome::Created {
+            worktree: WorktreeRecord {
+                id: WorktreeId::new(),
+                path: request.destination.clone(),
+                created_at_unix_ms: None,
+                head_oid: Some("a".repeat(40)),
+                branch: Some(request.branch.full_ref()),
+                detached: false,
+                bare: false,
+                lock: WorktreeLock::default(),
+                prunable_reason: None,
+            },
+            warnings: Vec::new(),
+        }),
+        warnings: Vec::new(),
+        detail: "Created".into(),
+        request: request.clone(),
+        common_dir,
+    };
+    PendingOperation {
+        id: request.operation_id,
+        entity_kind: "worktree_creation".into(),
+        entity_id: journal_identity(&journal.common_dir, request),
+        action: "create".into(),
+        base_generation: journal.generation,
+        payload: serde_json::to_value(journal).unwrap(),
+        status: PendingOperationStatus::Pending,
+        created_at_unix_ms: 42,
+        updated_at_unix_ms: 42,
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -160,76 +208,6 @@ mod tests {
         }
     }
 
-    fn journal(request: CreateWorktreeRequest) -> WorktreeJournal {
-        let common_dir = request.repository.join(".git");
-        WorktreeJournal {
-            version: 1,
-            generation: 7,
-            state: WorktreeOperationState::Created,
-            lease_path: common_dir
-                .join(format!("cagents-operation-{}.lease", request.operation_id)),
-            lease_identity: None,
-            effects_started: true,
-            checkout_completed: true,
-            base_oid: Some("a".repeat(40)),
-            existing_branch_oid: None,
-            pr_checkout: None,
-            admin_dir: Some(common_dir.join("worktrees/topic")),
-            outcome: Some(WorktreeCreationOutcome::Created {
-                worktree: WorktreeRecord {
-                    id: WorktreeId::new(),
-                    path: request.destination.clone(),
-                    created_at_unix_ms: None,
-                    head_oid: Some("a".repeat(40)),
-                    branch: Some(request.branch.full_ref()),
-                    detached: false,
-                    bare: false,
-                    lock: WorktreeLock::default(),
-                    prunable_reason: None,
-                },
-                warnings: Vec::new(),
-            }),
-            warnings: Vec::new(),
-            detail: "Created".into(),
-            request,
-            common_dir,
-        }
-    }
-
-    fn seed(store: &StateStore, journal: &WorktreeJournal, status: PendingOperationStatus) {
-        store
-            .begin_operation(&PendingOperation {
-                id: journal.request.operation_id,
-                entity_kind: "worktree_creation".into(),
-                entity_id: journal_identity(&journal.common_dir, &journal.request),
-                action: "create".into(),
-                base_generation: journal.generation,
-                payload: serde_json::to_value(journal).unwrap(),
-                status: PendingOperationStatus::Pending,
-                created_at_unix_ms: 42,
-                updated_at_unix_ms: 42,
-            })
-            .unwrap();
-        if status != PendingOperationStatus::Pending {
-            store
-                .resolve_operation(journal.request.operation_id, status)
-                .unwrap();
-        }
-    }
-
-    fn intent(request: &CreateWorktreeRequest) -> WorktreeSetupIntent {
-        WorktreeSetupIntent {
-            primary: Some(request.repository.clone()),
-            plan: Some(WorktreeSetupPlan {
-                copy: vec![".env".into()],
-                commands: vec!["printf setup".into()],
-                fingerprint: "b".repeat(64),
-            }),
-            run_id: Some(OperationId::new()),
-            ..Default::default()
-        }
-    }
-
     #[test]
     fn old_requests_and_intents_deserialize_without_setup_fields() {
         let mut value = serde_json::to_value(request(Path::new("/fixture"))).unwrap();
@@ -243,185 +221,6 @@ mod tests {
         assert_eq!(
             serde_json::from_str::<WorktreeSetupIntent>("{}").unwrap(),
             WorktreeSetupIntent::default()
-        );
-    }
-
-    #[test]
-    fn setup_progress_survives_reopen_without_executing_or_recreating_the_worktree() {
-        let root = crate::test_fixture::tempdir().unwrap();
-        let path = root.path().join("state.sqlite");
-        let request = request(root.path());
-        let first = intent(&request);
-        let mut journal = journal(request.clone());
-        // Reconciliation can settle a checkout after the creating process
-        // died before recording its successful command return.
-        journal.checkout_completed = false;
-        journal.request.setup_intent = Some(first.clone());
-        let store = StateStore::open(&path, crate::model::BootId::new("setup-intent")).unwrap();
-        seed(&store, &journal, PendingOperationStatus::Applied);
-        let mut copied = first.clone();
-        copied.copy_done = true;
-        let report = RepositoryService::system("must-not-execute-git")
-            .update_worktree_setup_intent(
-                &store,
-                request.operation_id,
-                Some(&first),
-                copied.clone(),
-            )
-            .unwrap();
-        assert_eq!(report.request.unwrap().setup_intent, Some(copied.clone()));
-        assert_eq!(report.state, WorktreeOperationState::Created);
-        assert_eq!(report.created_at_unix_ms, 42);
-        assert_eq!(report.detail, "Created");
-        drop(store);
-        let reopened =
-            StateStore::open(path, crate::model::BootId::new("setup-intent-restart")).unwrap();
-        let row = reopened
-            .journaled_worktree_operation(request.operation_id)
-            .unwrap()
-            .unwrap();
-        let saved: WorktreeJournal = serde_json::from_value(row.payload).unwrap();
-        assert_eq!(saved.request.setup_intent, Some(copied.clone()));
-        assert_eq!(row.status, PendingOperationStatus::Applied);
-        let service = RepositoryService::system("must-not-execute-git");
-        let before = reopened
-            .journaled_worktree_operation(request.operation_id)
-            .unwrap()
-            .unwrap()
-            .payload;
-        let read = service
-            .worktree_setup_creation(&reopened, request.operation_id)
-            .unwrap()
-            .unwrap();
-        assert_eq!(read.request.unwrap().setup_intent, Some(copied));
-        assert_eq!(read.state, WorktreeOperationState::Created);
-        assert_eq!(read.created_at_unix_ms, 42);
-        assert_eq!(
-            reopened
-                .journaled_worktree_operation(request.operation_id)
-                .unwrap()
-                .unwrap()
-                .payload,
-            before
-        );
-        assert!(!request.destination.exists());
-    }
-
-    #[test]
-    fn stale_callbacks_cannot_overwrite_resumed_run_or_add_intent_to_unsettled_rows() {
-        let root = crate::test_fixture::tempdir().unwrap();
-        let store = StateStore::open(
-            root.path().join("state.sqlite"),
-            crate::model::BootId::new("setup-intent"),
-        )
-        .unwrap();
-        let service = RepositoryService::system("must-not-execute-git");
-        let request = request(root.path());
-        let original = intent(&request);
-        let journal = journal(request.clone());
-        seed(&store, &journal, PendingOperationStatus::Applied);
-        service
-            .update_worktree_setup_intent(&store, request.operation_id, None, original.clone())
-            .unwrap();
-        let mut resumed = original.clone();
-        resumed.run_id = Some(OperationId::new());
-        service
-            .update_worktree_setup_intent(
-                &store,
-                request.operation_id,
-                Some(&original),
-                resumed.clone(),
-            )
-            .unwrap();
-        let mut stale = original.clone();
-        stale.copy_done = true;
-        assert!(
-            service
-                .update_worktree_setup_intent(&store, request.operation_id, Some(&original), stale)
-                .unwrap_err()
-                .to_string()
-                .contains("stale setup intent")
-        );
-        let row = store
-            .journaled_worktree_operation(request.operation_id)
-            .unwrap()
-            .unwrap();
-        assert_eq!(
-            serde_json::from_value::<WorktreeJournal>(row.payload)
-                .unwrap()
-                .request
-                .setup_intent,
-            Some(resumed)
-        );
-        let mut pending = journal.clone();
-        pending.request.operation_id = OperationId::new();
-        pending.lease_path = pending.common_dir.join(format!(
-            "cagents-operation-{}.lease",
-            pending.request.operation_id
-        ));
-        pending.request.destination = pending.request.managed_root.join("other");
-        pending.state = WorktreeOperationState::OutcomeUnknown;
-        pending.outcome = None;
-        seed(&store, &pending, PendingOperationStatus::Pending);
-        assert!(
-            service
-                .update_worktree_setup_intent(&store, pending.request.operation_id, None, original)
-                .is_err()
-        );
-    }
-
-    #[test]
-    fn malformed_settled_journals_are_not_rewritten() {
-        let root = crate::test_fixture::tempdir().unwrap();
-        let store = StateStore::open(
-            root.path().join("state.sqlite"),
-            crate::model::BootId::new("setup-intent"),
-        )
-        .unwrap();
-        let request = request(root.path());
-        let journal = journal(request.clone());
-        seed(&store, &journal, PendingOperationStatus::Applied);
-        let prior = serde_json::to_value(&journal).unwrap();
-        let mut malformed = prior.clone();
-        malformed["lease_path"] = serde_json::json!("/unrelated/lease");
-        store
-            .update_operation(
-                request.operation_id,
-                &prior,
-                &malformed,
-                PendingOperationStatus::Applied,
-            )
-            .unwrap();
-        assert!(
-            RepositoryService::system("must-not-execute-git")
-                .update_worktree_setup_intent(&store, request.operation_id, None, intent(&request))
-                .is_err()
-        );
-        assert_eq!(
-            store
-                .journaled_worktree_operation(request.operation_id)
-                .unwrap()
-                .unwrap()
-                .payload,
-            malformed
-        );
-        assert!(
-            store
-                .journaled_worktree_operation(OperationId::new())
-                .unwrap()
-                .is_none()
-        );
-        let service = RepositoryService::system("must-not-execute-git");
-        assert!(
-            service
-                .worktree_setup_creation(&store, request.operation_id)
-                .is_err()
-        );
-        assert!(
-            service
-                .worktree_setup_creation(&store, OperationId::new())
-                .unwrap()
-                .is_none()
         );
     }
 }
