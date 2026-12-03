@@ -4233,6 +4233,10 @@ pub(super) struct Runtime {
     /// changes or goes, the model or launch it answered changes, or a real
     /// failure of the same attachment replaces it on the error card.
     composer_note: Option<String>,
+    /// A Send was turned away because another window started the
+    /// conversation, which says so again once this composer gives way to it.
+    /// Unlike the note, it outlives what changes the draft, such as a paste.
+    declined_started: bool,
     /// The `/btw` card docked on the composer, while it is open.
     side_question: Option<side_question::Thread>,
     /// What dictation shows in this composer, and the download's progress
@@ -6033,6 +6037,7 @@ impl Runtime {
             warm: None,
             error: None,
             composer_note: None,
+            declined_started: false,
             side_question: None,
             dictation: None,
             dictation_progress: None,
@@ -10734,7 +10739,7 @@ impl Cagents {
         let mut declined = false;
         if let Some(CardRuntime::Chat(runtime)) = self.cards.get_mut(&card) {
             runtime.unqueue();
-            declined = runtime.composer_note.as_deref() == Some(ALREADY_STARTED);
+            declined = runtime.declined_started;
         }
         // Attaching replaces the composer a turned away Send's reason is
         // beside, and lets its message be sent after all.
@@ -14239,6 +14244,9 @@ impl Cagents {
         let card = target.card;
         if !stored.is_unstarted() {
             let declined = self.decline_send(target, ALREADY_STARTED);
+            if let Some(runtime) = self.chat_card_runtime_mut(target) {
+                runtime.declined_started = true;
+            }
             // Nothing is attached until the shared view holds the started
             // conversation too, so the notice mustn't promise another Send.
             let attached = self.attach_draft_started_elsewhere(card, &stored);
@@ -18278,7 +18286,10 @@ impl Cagents {
                     ),
                     _ => (false, false),
                 };
-                // A rename Send went past keeps the keyboard.
+                // Pressing Send took the keyboard from a rename it went past.
+                if let Some(focus) = self.focus_open_rename() {
+                    return Task::batch([submitted, focus]);
+                }
                 if self.resume_ui.open || !composer || self.chrome_ui.is_open() {
                     return submitted;
                 }
