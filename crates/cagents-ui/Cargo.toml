@@ -24,6 +24,7 @@ browser-protocol-fixture = ["integrated-browser", "dep:wayland-server", "wayland
 integrated-browser = [
     "cagents/integrated-browser",
     "cagents-ui-kit/integrated-browser",
+    "cagents-ui-settings/integrated-browser",
     "dep:cagents-browser",
     "dep:cagents-browser-import",
     "dep:cookie",
@@ -66,6 +67,7 @@ cagents = { path = "../..", default-features = false, features = ["ui"] }
 cagents-dictate = { path = "../cagents-dictate" }
 # The widgets and views the application composes; see crates/cagents-ui-kit.
 cagents-ui-kit = { path = "../cagents-ui-kit" }
+cagents-ui-settings = { path = "../cagents-ui-settings" }
 # The chat pane's rendering leaves; see crates/cagents-ui-transcript.
 cagents-ui-transcript = { path = "../cagents-ui-transcript" }
 # The CEF browser host's wire protocol, without the engine: the host is a

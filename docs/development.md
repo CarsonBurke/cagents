@@ -51,7 +51,7 @@ dependencies and compiles. Run tasks from anywhere in the checkout.
 | `doctor` | Report each missing prerequisite with its fix, and whether the build host answers |
 | `dev` | Run the browserless [development UI](#development-runner) |
 | `dev:browser` | Run the development UI with the embedded browser |
-| `check:cli`, `check:host`, `check:ui`, `check:browser` | Type-check and lint one [lane](#feature-boundaries), all targets by default |
+| `check:cli`, `check:host`, `check:ui`, `check:settings`, `check:browser` | Type-check and lint one [lane](#feature-boundaries), all targets by default |
 | `check:editor` | Type-check and lint ceditor |
 | `check:macos:cli`, `check:macos:host`, `check:macos:ui` | Type-check and lint one lane for Apple Silicon macOS on the build host, without a Mac; see [macOS](#macos) |
 | `check:dictate`, `test:dictate` | Type-check and lint, or test, the [dictation helper](#feature-boundaries) |
@@ -218,7 +218,7 @@ provider adapter recompiles that package and the daemon, not the shared
 library. The terminal worker (`terminal::worker`, its reactor and service
 setup) is likewise the `cagents-terminal-host` package in `crates/cagents-terminal-host`,
 and the only package that resolves libghostty-vt. The UI's widgets and views (sessions, sidebar, editor,
-settings, diff and document rendering, and the rest outside `app`) are the
+settings controls, diff and document rendering, and the rest outside `app`) are the
 `cagents-ui-kit` package in `crates/cagents-ui-kit`, which depends on the shared
 library's `ui` feature. The chat pane's rendering leaves, the modules of
 `app::chat_ui` that name neither the application's state (`Cagents`) nor its
@@ -226,16 +226,20 @@ library's `ui` feature. The chat pane's rendering leaves, the modules of
 attachments, and the transcript's virtualized column, retained rows and reading
 column, which are generic over the message type), are the
 `cagents-ui-transcript` package in `crates/cagents-ui-transcript`, beside the
-kit and on top of it. The application (`crates/cagents-ui/src/app`, the integrated browser) and the
+kit and on top of it. The Settings pane, form draft, and validation live in
+`crates/cagents-ui-settings`. Run `mise run check:settings` or
+`mise run test:lib -- ui-settings --prefix pane:: --prefix form::` for Settings-only edits. The application
+routes actions to window, account, and other feature state and saves accepted
+settings. The application (`crates/cagents-ui/src/app`, the integrated browser) and the
 `cagents-ui` binary are the `cagents-ui` package in `crates/cagents-ui`, on top
-of both; its `crate::settings_widgets` and the like are re-exports of the
-kit's modules, and its `chat_ui::markdown` and the like of the transcript
+of those packages. Its `crate::settings_widgets` and the like are re-exports
+of the kit's modules, and its `chat_ui::markdown` and the like of the transcript
 crate's. ceditor depends on the kit alone. Editing the application recompiles
 only that package; editing the transcript crate recompiles it and the
 application, and its tests (`scripts/test-lib ui-transcript`) build without
-the application's; editing the kit recompiles the kit, the transcript crate,
-the application and ceditor; editing the shared library recompiles all of
-them. A module moves into the transcript crate once nothing it names is the
+the application's. Editing the kit recompiles the kit, the transcript and
+Settings crates, the application and ceditor. Editing the shared library
+recompiles all of them. A module moves into the transcript crate once nothing it names is the
 application's: its widgets take the message type as a parameter rather than
 naming `Message`, and an `impl Cagents` block that glues it to the application
 stays behind in `chat_ui`. Start with the boundary that owns your change:
@@ -310,8 +314,8 @@ features. `mise.toml` defines the lanes once. The CLI lane selects
 `--package cagents --package cagents-cli`. The `host` lane selects the
 shared library, the daemon's native chat and terminal worker, the daemon and the libghostty-vt wrapper,
 `--package cagents --package cagents-chat-host --package cagents-terminal-host --package cagents-host --package ghostty-vt --features cagents/host`. The `ui` lane selects both packages,
-`--package cagents --package cagents-ui --package cagents-ui-kit --package cagents-ui-transcript --features cagents/ui`,
-and `browser` selects `--package cagents-ui --package cagents-ui-kit --package cagents-ui-transcript --features cagents-ui/browser-protocol-fixture`: the
+`--package cagents --package cagents-ui --package cagents-ui-kit --package cagents-ui-settings --package cagents-ui-transcript --features cagents/ui`,
+and `browser` selects `--package cagents-ui --package cagents-ui-kit --package cagents-ui-settings --package cagents-ui-transcript --features cagents-ui/browser-protocol-fixture`: the
 integrated browser with the Wayland registry test server its tests use, as main's
 build check selects it. Clippy type-checks exactly as `cargo check` does and
 adds its lints; `[workspace.lints]` in the root `Cargo.toml` configures them for
@@ -984,7 +988,7 @@ gets separate
 CLI, `-p cagents -p cagents-chat-host -p cagents-terminal-host -p cagents-host --features cagents/host` (on a commit from
 before the daemon's package, the shared library alone with that feature, and
 before the native chat's or the terminal worker's, without them),
-`--features ui`, `-p cagents-ui -p cagents-ui-kit -p cagents-ui-transcript`,
+`--features ui`, `-p cagents-ui -p cagents-ui-kit -p cagents-ui-settings -p cagents-ui-transcript`,
 the same three packages with `--features cagents-ui/browser-protocol-fixture`, the integrated-browser
 graph with its Wayland registry test server, the dictation helper with its
 engine, the CEF browser host with its engine, and `-p ceditor`, which also lints the kit as it ships: the

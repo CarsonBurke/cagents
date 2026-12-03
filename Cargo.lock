@@ -1508,6 +1508,7 @@ dependencies = [
  "cagents-browser-import",
  "cagents-dictate",
  "cagents-ui-kit",
+ "cagents-ui-settings",
  "cagents-ui-transcript",
  "cookie 0.18.2",
  "crossbeam-channel",
@@ -1606,6 +1607,17 @@ dependencies = [
  "url",
  "uuid",
  "yaml-rust",
+]
+
+[[package]]
+name = "cagents-ui-settings"
+version = "0.0.0"
+dependencies = [
+ "cagents",
+ "cagents-dictate",
+ "cagents-ui-kit",
+ "libcosmic",
+ "serde",
 ]
 
 [[package]]

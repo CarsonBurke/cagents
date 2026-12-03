@@ -355,3 +355,16 @@ pub fn display_path(path: &Path) -> Cow<'_, str> {
         None => path.to_string_lossy(),
     }
 }
+
+/// `message` with a capital first letter and a closing full stop.
+pub fn sentence(message: &str) -> String {
+    let mut characters = message.chars();
+    let mut sentence: String = characters
+        .next()
+        .map(|first| first.to_uppercase().chain(characters).collect())
+        .unwrap_or_default();
+    if !sentence.ends_with('.') {
+        sentence.push('.');
+    }
+    sentence
+}

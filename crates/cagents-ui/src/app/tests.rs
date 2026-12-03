@@ -13,7 +13,7 @@ fn terminal_scrollback_settings_draft_reaches_runtime_as_bytes() {
             panic!("valid MiB setting must persist")
         };
         let draft = SettingsDraft::from_settings(&next);
-        assert_eq!(draft.terminal_scrollback_mib, mib.to_string());
+        assert_eq!(draft.terminal_scrollback_mib(), mib.to_string());
         app.settings = next;
         let config = app.terminal_config(false);
         assert!(!config.initially_visible);
@@ -2553,7 +2553,12 @@ fn invalid_autosaved_draft_survives_dismissal_and_other_valid_edits() {
     let _ = app.update(Message::CommitClose(pane));
     let _ = app.update(Message::Sidebar(SidebarAction::OpenSettings));
     assert_ne!(app.utility_card(&CardKind::Settings), Some(pane));
-    assert_eq!(app.settings_draft.keyboard_shortcuts.new_terminal, "Ctrl+");
+    assert_eq!(
+        app.settings_draft
+            .shortcut_value(workspace_widget::GlobalShortcut::NewTerminal)
+            .unwrap(),
+        "Ctrl+"
+    );
     assert_eq!(
         settings::load(&path).unwrap().keyboard_shortcuts,
         KeyboardShortcuts::default()
@@ -11922,7 +11927,8 @@ fn the_checkouts_toggle_hides_every_checkout_and_returns_to_the_mode_they_had() 
         drop(app.update(Message::Sidebar(SidebarAction::ToggleCheckouts)));
         assert_eq!(app.settings.sidebar_worktrees, expected);
         assert_eq!(
-            app.settings_draft.sidebar_worktrees, expected,
+            app.settings_draft.sidebar_worktrees(),
+            expected,
             "the settings page shows the same default"
         );
         assert_eq!(
@@ -12011,7 +12017,7 @@ fn another_windows_skipped_question_is_adopted_and_its_reenable_survives_a_save(
     for question in [StopWorkingChat, CloseActiveTerminal] {
         assert!(!app.asks(question), "{question:?} is adopted");
         assert_eq!(
-            app.settings_draft.confirmations.get(&question),
+            app.settings_draft.confirmation(question).as_ref(),
             Some(&false),
             "Settings shows {question:?} off"
         );
@@ -14803,53 +14809,6 @@ fn ctrl_w_closes_the_focused_card_and_is_a_no_op_without_cards() {
 }
 
 #[test]
-fn valid_settings_edits_request_persistence_and_unchanged_values_do_not() {
-    let settings = AppSettings::default();
-    assert_eq!(
-        settings_update(
-            &settings,
-            SettingsField::TerminalFontSize,
-            &settings.terminal_font_size.to_string(),
-        ),
-        SettingsDecision::Unchanged
-    );
-    let SettingsDecision::Persist(updated) =
-        settings_update(&settings, SettingsField::TerminalFontSize, "16")
-    else {
-        panic!("a valid changed setting must request persistence");
-    };
-    assert_eq!(updated.terminal_font_size, 16.0);
-    assert_eq!(updated.sidebar_width, settings.sidebar_width);
-}
-
-#[test]
-fn account_usage_display_edits_apply_to_settings_and_draft() {
-    let settings = AppSettings::default();
-    let field = SettingsField::AccountUsageDisplay;
-    assert_eq!(field.category(), SettingsCategory::Accounts);
-    assert_eq!(
-        settings_update(&settings, field, "left"),
-        SettingsDecision::Unchanged
-    );
-    let SettingsDecision::Persist(updated) = settings_update(&settings, field, "used") else {
-        panic!("changing account usage display must request persistence");
-    };
-    assert_eq!(
-        updated.account_usage_display,
-        settings::AccountUsageDisplay::Used
-    );
-    let mut draft = SettingsDraft::from_settings(&settings);
-    draft.set(field, "used".into());
-    assert_eq!(draft, SettingsDraft::from_settings(&updated));
-    assert!(matches!(
-        settings_update(&updated, field, "unknown"),
-        SettingsDecision::Invalid(_)
-    ));
-    draft.set(field, "unknown".into());
-    assert_eq!(draft, SettingsDraft::from_settings(&updated));
-}
-
-#[test]
 fn shared_preferences_read_before_a_local_save_cannot_revert_it_after_acknowledgment() {
     use settings::AccountUsageDisplay::{Left, Used};
     use settings::SidebarWorktrees::{Expanded, Grouped, Hidden};
@@ -14885,8 +14844,8 @@ fn shared_preferences_read_before_a_local_save_cannot_revert_it_after_acknowledg
     // visible settings nor any baseline used by a later save may regress.
     drop(app.update(stale));
     assert_eq!(app.settings.account_usage_display, Used);
-    assert_eq!(app.settings_draft.account_usage_display, Used);
-    assert_eq!(app.settings_draft.sidebar_worktrees, Hidden);
+    assert_eq!(app.settings_draft.account_usage_display(), Used);
+    assert_eq!(app.settings_draft.sidebar_worktrees(), Hidden);
     for settings in [&app.settings, &app.settings_base] {
         assert_eq!(settings.account_usage_display, Used);
         assert_eq!(settings.sidebar_worktrees, Hidden);
@@ -14930,7 +14889,7 @@ fn shared_preferences_read_before_a_local_save_cannot_revert_it_after_acknowledg
         settings: external,
     }));
     assert_eq!(app.settings.account_usage_display, Used);
-    assert_eq!(app.settings_draft.sidebar_worktrees, Grouped);
+    assert_eq!(app.settings_draft.sidebar_worktrees(), Grouped);
 }
 
 #[test]
@@ -14956,7 +14915,7 @@ fn account_usage_display_syncs_between_windows_and_keeps_local_edits_until_saved
         settings: observed,
     }));
     assert_eq!(second.settings.account_usage_display, Used);
-    assert_eq!(second.settings_draft.account_usage_display, Used);
+    assert_eq!(second.settings_draft.account_usage_display(), Used);
     assert_eq!(second.settings_base.account_usage_display, Used);
 
     // A later unrelated save must retain the observed preference, including
@@ -14976,65 +14935,19 @@ fn account_usage_display_syncs_between_windows_and_keeps_local_edits_until_saved
         settings: settings::load(&path).unwrap(),
     }));
     assert_eq!(second.settings.account_usage_display, Left);
-    assert_eq!(second.settings_draft.account_usage_display, Left);
+    assert_eq!(second.settings_draft.account_usage_display(), Left);
     settle_settings_task(&mut second, task);
     drop(first.update(Message::SharedPreferencesObserved {
         generation: first.settings_ack_generation,
         settings: settings::load(&path).unwrap(),
     }));
     assert_eq!(first.settings.account_usage_display, Left);
-    assert_eq!(first.settings_draft.account_usage_display, Left);
+    assert_eq!(first.settings_draft.account_usage_display(), Left);
     assert_eq!(first.settings_base.account_usage_display, Left);
     first.save_settings_now().unwrap();
     let saved = settings::load(&path).unwrap();
     assert_eq!(saved.account_usage_display, Left);
     assert_eq!(saved.terminal_font_size, 18.0);
-}
-
-#[test]
-fn default_pane_preferences_update_independently_and_reject_invalid_choices() {
-    let settings = AppSettings::default();
-    for field in [
-        SettingsField::DefaultWorktreePane,
-        SettingsField::DefaultChannelPane,
-    ] {
-        assert_eq!(
-            settings_update(&settings, field, "native_chat"),
-            SettingsDecision::Unchanged
-        );
-        let SettingsDecision::Persist(updated) = settings_update(&settings, field, "terminal")
-        else {
-            panic!("changing the default pane must request persistence");
-        };
-        let mut draft = SettingsDraft::from_settings(&settings);
-        draft.set(field, "terminal".into());
-        assert_eq!(draft, SettingsDraft::from_settings(&updated));
-        if field == SettingsField::DefaultWorktreePane {
-            assert_eq!(
-                updated.default_worktree_pane,
-                settings::DefaultPane::Terminal
-            );
-            assert_eq!(
-                updated.default_channel_pane,
-                settings::DefaultPane::NativeChat
-            );
-        } else {
-            assert_eq!(
-                updated.default_worktree_pane,
-                settings::DefaultPane::NativeChat
-            );
-            assert_eq!(
-                updated.default_channel_pane,
-                settings::DefaultPane::Terminal
-            );
-        }
-        assert!(matches!(
-            settings_update(&updated, field, "unknown"),
-            SettingsDecision::Invalid(_)
-        ));
-        draft.set(field, "unknown".into());
-        assert_eq!(draft, SettingsDraft::from_settings(&updated));
-    }
 }
 
 #[test]
@@ -15051,113 +14964,6 @@ fn rapid_interface_scale_changes_use_the_last_preference_before_cosmic_catches_u
     assert_eq!(app.settings.ui_scale, 1.5);
     let _ = app.apply_setting_input(SettingsField::UiScale, "1.0".into());
     assert!((app.window_width - original_width).abs() < 0.01);
-}
-
-#[test]
-fn refused_values_are_explained_with_the_label_and_range_the_pane_shows() {
-    let settings = AppSettings::default();
-    let refusal = |field, value: &str| match settings_update(&settings, field, value) {
-        SettingsDecision::Invalid(message) => message,
-        decision => panic!("{value:?} was not refused: {decision:?}"),
-    };
-    let long_family = "F".repeat(129);
-    for (field, value, explanation) in [
-        // Out of range and unparsable read the same: both say what fits.
-        (
-            SettingsField::TerminalScrollSize,
-            "11",
-            "Scroll size must be 1–10 lines.",
-        ),
-        (
-            SettingsField::TerminalScrollSize,
-            "lots",
-            "Scroll size must be 1–10 lines.",
-        ),
-        (
-            SettingsField::TerminalScrollbackMib,
-            "1025",
-            "Scrollback must be 0–1,024 MiB.",
-        ),
-        (
-            SettingsField::TerminalFontFamily,
-            long_family.as_str(),
-            "Font family must be at most 128 bytes.",
-        ),
-        (
-            SettingsField::ManagedWorktreeDirectory,
-            " ",
-            "Enter a directory for managed worktrees.",
-        ),
-        (
-            SettingsField::MaxHotCards,
-            "0",
-            "Maximum hot panes must be a whole number, at least 1.",
-        ),
-    ] {
-        assert_eq!(refusal(field, value), explanation, "{value:?}");
-    }
-    assert!(refusal(SettingsField::DefaultColumnFraction, "not a number").contains("number"));
-    for message in [
-        refusal(SettingsField::MaxHotCards, "0"),
-        refusal(SettingsField::HibernationDelayMs, "-1"),
-        refusal(SettingsField::ShortcutNewTerminal, "Ctrl+"),
-    ] {
-        assert!(!message.contains('_'), "{message} quotes a settings key");
-        assert!(message.ends_with('.'), "{message} is not a sentence");
-    }
-}
-
-#[test]
-fn a_shortcut_clash_names_the_chord_and_the_action_that_holds_it() {
-    let settings = AppSettings::default();
-    let taken = settings.keyboard_shortcuts.new_channel[0].clone();
-    // The edited action sorts before its rival here, so the table reports
-    // the rival as the fault and the message must look past that.
-    assert_eq!(
-        settings_update(
-            &settings,
-            SettingsField::ShortcutNewTerminal,
-            &format!("Ctrl+Alt+J, {taken}")
-        ),
-        SettingsDecision::Invalid(format!(
-            "{taken} is already the shortcut for “New channel”."
-        ))
-    );
-    let earlier = settings.keyboard_shortcuts.new_terminal[0].clone();
-    assert_eq!(
-        settings_update(&settings, SettingsField::ShortcutNewChannel, &earlier),
-        SettingsDecision::Invalid(format!(
-            "{earlier} is already the shortcut for “New terminal”."
-        ))
-    );
-    assert_eq!(
-        settings_update(
-            &settings,
-            SettingsField::ShortcutNewChannel,
-            "Ctrl+Alt+K, Ctrl+Alt+J, ctrl+alt+j"
-        ),
-        SettingsDecision::Invalid("ctrl+alt+j is listed twice.".into())
-    );
-}
-
-#[test]
-fn shortcut_fields_follow_the_order_of_the_shortcut_table() {
-    let settings = AppSettings::default();
-    for (index, field) in SettingsField::SHORTCUTS.into_iter().enumerate() {
-        let SettingsDecision::Persist(edited) =
-            settings_update(&settings, field, "Ctrl+Alt+Shift+9")
-        else {
-            panic!("{field:?} did not take a free chord");
-        };
-        assert_eq!(
-            edited.keyboard_shortcuts.actions()[index],
-            &vec!["Ctrl+Alt+Shift+9".to_owned()],
-            "{field:?}"
-        );
-        assert_eq!(field.category(), SettingsCategory::Keyboard);
-    }
-    assert_eq!(grouped_digits(1_000_000), "1,000,000");
-    assert_eq!(grouped_digits(999), "999");
 }
 
 #[test]

@@ -24,12 +24,10 @@ CONFIG = ROOT / "mise.toml"
 SCRIPT = re.compile(r"\bscripts/[A-Za-z0-9_.-]+")
 LANES = {"cli": set(), "host": {"host"}, "ui": {"ui"}, "browser": {"browser-protocol-fixture"}, "editor": set(),
          "dictate": {"engine"}}
-# The application, its widget kit and the chat pane's rendering leaves are
-# packages of their own; the UI lanes select all three, and `ui` the shared
-# library with them. The CLI and host also
-# select the shared library tests in their own lanes.
-PACKAGES = {"cli": {"cagents", "cagents-cli"}, "host": {"cagents", "cagents-chat-host", "cagents-terminal-host", "cagents-host", "ghostty-vt"}, "ui": {"cagents", "cagents-ui", "cagents-ui-kit", "cagents-ui-transcript"},
-            "browser": {"cagents-ui", "cagents-ui-kit", "cagents-ui-transcript"},
+# The UI lanes select the application and its view packages. The CLI, host
+# and browserless UI lanes also select their shared library tests.
+PACKAGES = {"cli": {"cagents", "cagents-cli"}, "host": {"cagents", "cagents-chat-host", "cagents-terminal-host", "cagents-host", "ghostty-vt"}, "ui": {"cagents", "cagents-ui", "cagents-ui-kit", "cagents-ui-settings", "cagents-ui-transcript"},
+            "browser": {"cagents-ui", "cagents-ui-kit", "cagents-ui-settings", "cagents-ui-transcript"},
             "editor": {"ceditor"}, "dictate": {"cagents-dictate"}}
 
 
@@ -130,7 +128,7 @@ class Structure(unittest.TestCase):
                 self.assertLessEqual(features(arguments), features(selection))
 
     def test_lane_and_aggregate_tasks_repeat_one_usage_spec(self):
-        for name in ("check:cli", "check:host", "check:ui", "check:browser", "test:cli", "test:host", "test:ui"):
+        for name in ("check:cli", "check:host", "check:ui", "check:settings", "check:browser", "test:cli", "test:host", "test:ui"):
             with self.subTest(task=name):
                 self.assertEqual(self.tasks[name].get("usage"), ALL_TARGETS)
         for name in ("check", "test", "ci"):
@@ -294,6 +292,14 @@ class Behavior(unittest.TestCase):
              "--all-targets"],
         ])
 
+    def test_settings_checks_only_its_own_targets(self):
+        result = self.mise_run("check:settings")
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertEqual(self.calls(), [
+            ["cargo-lane", "clippy", "--locked", "--no-default-features", "--package",
+             "cagents-ui-settings", "--all-targets"],
+        ])
+
     def test_the_host_check_also_lints_the_opt_in_codex_qualification(self):
         # Only the default selection adds its feature, so a narrowed check
         # stays narrow.
@@ -316,7 +322,7 @@ class Behavior(unittest.TestCase):
         result = self.mise_run("test:ui", "--", "--lib", "app::chat ui", "--", "--exact")
         self.assertEqual(result.returncode, 0, result.stderr)
         lane = ["--locked", "--no-default-features", "--package", "cagents", "--package", "cagents-ui",
-                "--package", "cagents-ui-kit", "--package", "cagents-ui-transcript", "--features", "cagents/ui"]
+                "--package", "cagents-ui-kit", "--package", "cagents-ui-settings", "--package", "cagents-ui-transcript", "--features", "cagents/ui"]
         self.assertEqual(self.calls(), [
             ["cargo-lane", "test", *lane, "--lib", "app::chat ui", "--", "--exact"],
             # Narrowed, it then lints what its tests' build may have hidden.
@@ -357,7 +363,7 @@ class Behavior(unittest.TestCase):
         self.assertEqual(self.mise_run("check:editor").returncode, 0)
         self.assertEqual(self.calls(), [
             ["cargo-lane", "clippy", "--locked", "--no-default-features", "--package", "cagents-ui",
-             "--package", "cagents-ui-kit", "--package", "cagents-ui-transcript",
+             "--package", "cagents-ui-kit", "--package", "cagents-ui-settings", "--package", "cagents-ui-transcript",
              "--features", "cagents-ui/browser-protocol-fixture",
              "--all-targets"],
             ["cargo-lane", "clippy", "--locked", "--package", "ceditor", "--bin=ceditor"],

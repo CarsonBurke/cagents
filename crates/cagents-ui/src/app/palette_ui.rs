@@ -387,7 +387,7 @@ impl Cagents {
                 }
                 let binding = settings::parse_shortcut(&chord).expect("recorded chord");
                 let mut next = self.settings.clone();
-                let drafts = self.settings_draft.keyboard_shortcuts.shortcut_values();
+                let drafts = self.settings_draft.shortcut_values();
                 let owner_action = SettingsField::SHORTCUTS[owner]
                     .shortcut_action()
                     .expect("shortcut action");
@@ -773,7 +773,6 @@ impl Cagents {
         let action = field.shortcut_action().expect("shortcut field");
         let value = self
             .settings_draft
-            .keyboard_shortcuts
             .shortcut_values()
             .into_iter()
             .find(|(candidate, _)| *candidate == action)
@@ -1726,141 +1725,6 @@ impl Cagents {
     }
 }
 
-impl SettingsField {
-    pub(super) fn shortcut_action(self) -> Option<Command> {
-        match self {
-            Self::ShortcutToggleProjects => Some(Command::ToggleProjects),
-            Self::ShortcutRenamePane => Some(Command::RenamePane),
-            Self::ShortcutNewTerminal => Some(Command::NewTerminal),
-            Self::ShortcutNewChannel => Some(Command::NewChannel),
-            Self::ShortcutClonePane => Some(Command::ClonePane),
-            Self::ShortcutCloseFocusedColumn => Some(Command::CloseFocusedCard),
-            Self::ShortcutSearchProjects => Some(Command::FocusProjectSearch),
-            Self::ShortcutFindInPane => Some(Command::FindInPane),
-            Self::ShortcutPreviousColumn => Some(Command::FocusAdjacent(
-                crate::workspace::FocusDirection::Left,
-            )),
-            Self::ShortcutNextColumn => Some(Command::FocusAdjacent(
-                crate::workspace::FocusDirection::Right,
-            )),
-            Self::ShortcutCyclePaneWidth => Some(Command::CyclePaneWidth),
-            Self::ShortcutPreviousWorkspace => Some(Command::CycleWorkspace(
-                crate::workspace::FocusDirection::Left,
-            )),
-            Self::ShortcutNextWorkspace => Some(Command::CycleWorkspace(
-                crate::workspace::FocusDirection::Right,
-            )),
-            Self::ShortcutReviewToggleViewed => Some(Command::ReviewToggleViewed),
-            Self::ShortcutReviewNextFile => Some(Command::ReviewNextFile),
-            Self::ShortcutReviewPreviousFile => Some(Command::ReviewPreviousFile),
-            Self::ShortcutReviewNextUnviewed => Some(Command::ReviewNextUnviewed),
-            Self::ShortcutReviewNextChange => Some(Command::ReviewNextChange),
-            Self::ShortcutReviewPreviousChange => Some(Command::ReviewPreviousChange),
-            Self::ShortcutCommandPalette => Some(Command::CommandPalette),
-            Self::ShortcutNewThread => Some(Command::NewThread),
-            Self::ShortcutChatPermissions => Some(Command::ChatPermissions),
-            Self::ShortcutChatModel => Some(Command::ChatModel),
-            Self::ShortcutChatAccount => Some(Command::ChatAccount),
-            Self::ShortcutDictate => Some(Command::Dictate),
-            Self::ShortcutFilterAttention => Some(Command::FilterAttention),
-            Self::ShortcutOpenProject => Some(Command::OpenProject),
-            Self::ShortcutToggleCheckouts => Some(Command::ToggleCheckouts),
-            Self::ShortcutToggleInspector => Some(Command::ToggleInspector),
-            Self::ShortcutOpenSettings => Some(Command::OpenSettings),
-            Self::ShortcutOpenWorktrees => Some(Command::OpenWorktrees),
-            Self::ShortcutMovePaneLeft => Some(Command::MovePaneLeft),
-            Self::ShortcutMovePaneRight => Some(Command::MovePaneRight),
-            Self::ShortcutReopenPane => Some(Command::ReopenPane),
-            Self::ShortcutFocusPane1 => Some(Command::FocusPane1),
-            Self::ShortcutFocusPane2 => Some(Command::FocusPane2),
-            Self::ShortcutFocusPane3 => Some(Command::FocusPane3),
-            Self::ShortcutFocusPane4 => Some(Command::FocusPane4),
-            Self::ShortcutFocusPane5 => Some(Command::FocusPane5),
-            Self::ShortcutFocusPane6 => Some(Command::FocusPane6),
-            Self::ShortcutFocusPane7 => Some(Command::FocusPane7),
-            Self::ShortcutFocusPane8 => Some(Command::FocusPane8),
-            Self::ShortcutFocusPane9 => Some(Command::FocusPane9),
-            _ => None,
-        }
-    }
-}
-impl ShortcutDraft {
-    pub(super) fn shortcut_values(&self) -> Vec<(Command, &str)> {
-        vec![
-            (Command::ToggleProjects, self.toggle_projects.as_str()),
-            (Command::RenamePane, self.rename_pane.as_str()),
-            (Command::NewTerminal, self.new_terminal.as_str()),
-            (Command::NewChannel, self.new_channel.as_str()),
-            (Command::ClonePane, self.clone_pane.as_str()),
-            (
-                Command::CloseFocusedCard,
-                self.close_focused_column.as_str(),
-            ),
-            (Command::FocusProjectSearch, self.search_projects.as_str()),
-            (Command::FindInPane, self.find_in_pane.as_str()),
-            (
-                Command::FocusAdjacent(crate::workspace::FocusDirection::Left),
-                self.previous_column.as_str(),
-            ),
-            (
-                Command::FocusAdjacent(crate::workspace::FocusDirection::Right),
-                self.next_column.as_str(),
-            ),
-            (Command::CyclePaneWidth, self.cycle_pane_width.as_str()),
-            (
-                Command::CycleWorkspace(crate::workspace::FocusDirection::Left),
-                self.previous_workspace.as_str(),
-            ),
-            (
-                Command::CycleWorkspace(crate::workspace::FocusDirection::Right),
-                self.next_workspace.as_str(),
-            ),
-            (
-                Command::ReviewToggleViewed,
-                self.review_toggle_viewed.as_str(),
-            ),
-            (Command::ReviewNextFile, self.review_next_file.as_str()),
-            (
-                Command::ReviewPreviousFile,
-                self.review_previous_file.as_str(),
-            ),
-            (
-                Command::ReviewNextUnviewed,
-                self.review_next_unviewed.as_str(),
-            ),
-            (Command::ReviewNextChange, self.review_next_change.as_str()),
-            (
-                Command::ReviewPreviousChange,
-                self.review_previous_change.as_str(),
-            ),
-            (Command::CommandPalette, self.command_palette.as_str()),
-            (Command::NewThread, self.new_native_thread.as_str()),
-            (Command::ChatPermissions, self.chat_permissions.as_str()),
-            (Command::ChatModel, self.chat_model.as_str()),
-            (Command::ChatAccount, self.chat_account.as_str()),
-            (Command::Dictate, self.dictate.as_str()),
-            (Command::FilterAttention, self.filter_attention.as_str()),
-            (Command::OpenProject, self.open_project.as_str()),
-            (Command::ToggleCheckouts, self.toggle_checkouts.as_str()),
-            (Command::ToggleInspector, self.toggle_inspector.as_str()),
-            (Command::OpenSettings, self.open_settings.as_str()),
-            (Command::OpenWorktrees, self.open_worktrees.as_str()),
-            (Command::MovePaneLeft, self.move_pane_left.as_str()),
-            (Command::MovePaneRight, self.move_pane_right.as_str()),
-            (Command::ReopenPane, self.reopen_pane.as_str()),
-            (Command::FocusPane1, self.focus_pane_1.as_str()),
-            (Command::FocusPane2, self.focus_pane_2.as_str()),
-            (Command::FocusPane3, self.focus_pane_3.as_str()),
-            (Command::FocusPane4, self.focus_pane_4.as_str()),
-            (Command::FocusPane5, self.focus_pane_5.as_str()),
-            (Command::FocusPane6, self.focus_pane_6.as_str()),
-            (Command::FocusPane7, self.focus_pane_7.as_str()),
-            (Command::FocusPane8, self.focus_pane_8.as_str()),
-            (Command::FocusPane9, self.focus_pane_9.as_str()),
-        ]
-    }
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -2257,7 +2121,9 @@ mod tests {
         let _ = app.update_palette(Action::Close);
         assert!(!app.palette.is_open());
         assert_eq!(
-            app.settings_draft.keyboard_shortcuts.command_palette,
+            app.settings_draft
+                .shortcut_value(Command::CommandPalette)
+                .unwrap(),
             before
         );
     }
@@ -3562,7 +3428,12 @@ mod settings_recorder_tests {
             assert_eq!(app.palette.recording, (!filtering).then_some(field));
             assert!(app.palette.recording_error.is_none());
             assert_eq!(app.settings, settings);
-            assert_eq!(app.settings_draft.keyboard_shortcuts.toggle_projects, draft);
+            assert_eq!(
+                app.settings_draft
+                    .shortcut_value(Command::ToggleProjects)
+                    .unwrap(),
+                draft
+            );
             assert!(app.settings_search.is_empty());
             drop(app.update(Message::KeyEvent {
                 event: keyboard::Event::KeyPressed {
@@ -3708,7 +3579,9 @@ mod settings_recorder_tests {
             );
             assert_eq!(app.palette.recording, Some(field));
             assert_eq!(
-                app.settings_draft.keyboard_shortcuts.toggle_projects,
+                app.settings_draft
+                    .shortcut_value(Command::ToggleProjects)
+                    .unwrap(),
                 original
             );
         }

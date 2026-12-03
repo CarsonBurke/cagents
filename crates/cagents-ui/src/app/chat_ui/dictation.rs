@@ -21,7 +21,7 @@ use cagents_dictate::{
 use cosmic::iced::advanced::{self, Widget, layout, renderer, widget::tree};
 
 use super::*;
-use crate::dictation::{Client, Level, Update};
+use crate::dictation::{Client, Level, Update, chosen_model, megabytes};
 
 /// How long the helper keeps its model loaded after dictation, so that the
 /// next dictation starts at once. A loaded model holds about 900 MB.
@@ -164,14 +164,7 @@ fn problem(kind: ErrorKind, message: &str) -> String {
     }
 }
 
-/// The model chosen in Settings, or the default one.
-pub(in crate::app) fn chosen_model(id: &str) -> &'static Model {
-    catalog::find(id)
-        .or_else(|| catalog::find(catalog::DEFAULT))
-        .expect("the default model is in the catalog")
-}
-
-/// The models downloaded. Looks at a handful of files for each.
+// The models downloaded. Looks at a handful of files for each.
 fn installed_models() -> Vec<&'static str> {
     let Some(root) = store::root() else {
         return Vec::new();
@@ -181,11 +174,6 @@ fn installed_models() -> Vec<&'static str> {
         .filter(|model| store::status(&root, model) == store::Status::Installed)
         .map(|model| model.id)
         .collect()
-}
-
-/// `bytes` in megabytes, for sizes people read.
-pub(in crate::app) fn megabytes(bytes: u64) -> u64 {
-    bytes.div_ceil(1 << 20)
 }
 
 impl Runtime {
@@ -1087,11 +1075,9 @@ impl Cagents {
     }
 
     /// How the speech models stand, for Settings.
-    pub(in crate::app) fn dictation_settings(
-        &self,
-    ) -> crate::app::settings_ui::DictationSettings<'_> {
+    pub(in crate::app) fn dictation_settings(&self) -> cagents_ui_settings::DictationSettings<'_> {
         let shared = &self.chat_ui.dictation;
-        crate::app::settings_ui::DictationSettings {
+        cagents_ui_settings::DictationSettings {
             available: crate::dictation::available(),
             installed: &shared.installed,
             downloading: shared.progress,
