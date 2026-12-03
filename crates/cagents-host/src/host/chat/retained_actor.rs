@@ -1838,13 +1838,64 @@ fn enroll_pending_for_start(
         .map_err(SetupError::Unavailable)
 }
 
+/// A live installed helper already has a complete durable registration. Read
+/// that exact registration while writers reopen. An unpublished or retired
+/// helper still needs the regular custody path before acquiring input.
+#[cfg(target_os = "linux")]
+fn verify_workspace_reopening_adoption(
+    identity: &chat::runtime::ActorIdentity,
+    issued: &Session,
+    aliases: &[Session],
+    scope: Result<&crate::account::scope::LaunchAccountScope, &str>,
+) -> Result<(), chat::protocol::SetupError> {
+    use chat::protocol::SetupError;
+    super::super::model::Registry::read_reopening_workspace(|registry| {
+        let registered = registry
+            .native_actor_ownership(identity.instance)?
+            .filter(|registered| {
+                !registered.is_pending()
+                    && registered.owner() == &identity.record
+                    && (registered.source() == issued || aliases.contains(registered.source()))
+                    && registered.scope() == scope
+            })
+            .ok_or("The live helper lacks its exact installed workspace ownership")?;
+        if registry
+            .native_actor_retirement(registered.actor())?
+            .is_some()
+        {
+            return Err("A retired helper cannot accept input during workspace recovery".into());
+        }
+        if let Ok(scope) = scope {
+            scope.revalidate()?;
+        }
+        Ok(())
+    })
+    .map_err(SetupError::Unavailable)
+}
+
 #[derive(Clone, Copy)]
 pub(super) enum Publication<'a> {
     Install,
     UpgradeRestart,
     TerminalHandoff,
     Console(&'a crate::host::model::console_relaunch::ConsoleRelaunch),
+    #[cfg(target_os = "linux")]
+    WorkspaceReopening,
     Close,
+}
+
+impl Publication<'_> {
+    fn workspace_reopening(self) -> bool {
+        #[cfg(target_os = "linux")]
+        {
+            matches!(self, Self::WorkspaceReopening)
+        }
+        #[cfg(not(target_os = "linux"))]
+        {
+            let _ = self;
+            false
+        }
+    }
 }
 
 #[cfg(test)]
@@ -1918,17 +1969,30 @@ pub(super) fn publish_authenticated_source_for_start(
         if inspection.identity != identity {
             return Err("Pending publication changed its exact authenticated actor".into());
         }
-        enroll_pending_for_start(
-            host,
-            &inspection.identity,
-            &inspection.source,
-            &inspection.previous_sources,
-            inspection
-                .launch_account_scope
-                .as_ref()
-                .map_err(String::as_str),
-            inspection.state.installed,
-        )?;
+        if publication.workspace_reopening() {
+            if !inspection.state.installed
+                || !inspection.state.owns_work
+                || inspection.state.completed
+                || inspection.state.close.closing
+                || inspection.state.close.exited
+            {
+                return Err(
+                    "The exact live helper changed before workspace recovery adoption".into(),
+                );
+            }
+        } else {
+            enroll_pending_for_start(
+                host,
+                &inspection.identity,
+                &inspection.source,
+                &inspection.previous_sources,
+                inspection
+                    .launch_account_scope
+                    .as_ref()
+                    .map_err(String::as_str),
+                inspection.state.installed,
+            )?;
+        }
         handle
             .commit_native_installation()
             .map_err(SetupError::Unavailable)?;
@@ -1949,7 +2013,7 @@ pub(super) fn publish_authenticated_source_for_start(
     if matches!(publication, Publication::Console(_)) {
         super::console_relaunch::checkpoint("pair").map_err(SetupError::Unavailable)?;
     }
-    if install {
+    if install && !publication.workspace_reopening() {
         let registry =
             super::super::agent_execution::registry(host).map_err(SetupError::Unavailable)?;
         let successor = crate::agent_execution::HostedSession::Chat(source.clone());
@@ -2408,19 +2472,34 @@ fn restore_actor_for_start(
                         .and_then(crate::agent_execution::console_agent)
                         .is_some()
             });
-        let pending = super::super::agent_execution::registry(host)
-            .and_then(|registry| {
-                registry
-                    .lock()
-                    .unwrap_or_else(|p| p.into_inner())
-                    .has_console_relaunch(requested.id)
-            })
-            .unwrap_or(true);
+        let pending = pending_console_relaunch(host, client, requested.id);
         if publish_snapshot && (console || pending) {
             host.lock().unwrap_or_else(|p| p.into_inner()).retain_startup_recovery(format!("The retained agent's console could not reconnect; its provider and accepted work remain owned: {error}"));
         }
     }
     result
+}
+
+fn pending_console_relaunch(host: &SharedHost, client: ClientId, id: TerminalId) -> bool {
+    #[cfg(target_os = "linux")]
+    if super::native_recovery::workspace_defers_adoption(host, client) {
+        // Expected writer absence is not evidence that a console transfer
+        // owns this actor. Positive evidence still retains its custody.
+        return super::super::model::Registry::read_reopening_workspace(|registry| {
+            registry.has_console_relaunch(id)
+        })
+        .unwrap_or(false);
+    }
+    #[cfg(not(target_os = "linux"))]
+    let _ = client;
+    super::super::agent_execution::registry(host)
+        .and_then(|registry| {
+            registry
+                .lock()
+                .unwrap_or_else(|p| p.into_inner())
+                .has_console_relaunch(id)
+        })
+        .unwrap_or(true)
 }
 
 fn restore_actor_inner(
@@ -2458,6 +2537,9 @@ fn restore_actor_inner(
     if requested != &inspection.source && !inspection.previous_sources.contains(requested) {
         return Err("Retained actor source/account identity does not match this chat".into());
     }
+    let workspace_reopening = publish_snapshot
+        && replacing.is_none()
+        && super::native_recovery::workspace_defers_adoption(host, client);
     if let Some(target) = replacing {
         target.require_current(host).map_err(|error| {
             let state = host.lock().unwrap_or_else(|p| p.into_inner());
@@ -2491,6 +2573,30 @@ fn restore_actor_inner(
                 .map_err(String::as_str),
         )
         .map_err(SetupError::Unavailable)?;
+    } else if workspace_reopening {
+        #[cfg(target_os = "linux")]
+        {
+            if !inspection.state.installed
+                || !inspection.state.owns_work
+                || inspection.state.completed
+                || inspection.state.close.closing
+                || inspection.state.close.exited
+            {
+                return Err(
+                    "Only an installed live helper can attach while the workspace writers reopen"
+                        .into(),
+                );
+            }
+            verify_workspace_reopening_adoption(
+                &inspection.identity,
+                &inspection.source,
+                &inspection.previous_sources,
+                inspection
+                    .launch_account_scope
+                    .as_ref()
+                    .map_err(String::as_str),
+            )?;
+        }
     } else {
         enroll_pending_for_start(
             host,
@@ -2531,6 +2637,7 @@ fn restore_actor_inner(
     // exact paired worker. Only authenticated helper metadata names that pair.
     session.terminal = inspection.source.terminal.clone();
     let replacement = if publish_snapshot
+        && !workspace_reopening
         && !inspection.state.completed
         && inspection.state.owns_work
         && !inspection.state.close.closing
@@ -2645,10 +2752,13 @@ fn restore_actor_inner(
             .or_else(|| inspection.paired_holder.clone()),
         if let Some(replacement) = &replacement {
             Publication::Console(&replacement.intent)
-        } else if publish_snapshot {
-            Publication::Install
         } else {
-            Publication::Close
+            match publish_snapshot {
+                #[cfg(target_os = "linux")]
+                true if workspace_reopening => Publication::WorkspaceReopening,
+                true => Publication::Install,
+                false => Publication::Close,
+            }
         },
     )?;
     let after_generation = handle.observe_next_update();
@@ -2755,6 +2865,12 @@ fn restore_actor_inner(
     let retired = state.chats.insert(id, record);
     state.chat_added(id);
     state.upgrade_chats.insert(id, previous_sources);
+    #[cfg(target_os = "linux")]
+    if workspace_reopening {
+        state
+            .workspace_deferred_native
+            .insert(id, identity.instance);
+    }
     state.native_adoption_failures.clear(id);
     state.inventory_changed();
     drop(state);
@@ -4053,6 +4169,50 @@ pub(in crate::host) fn finish_close(
     finish_close_inner(host, handle, requested, false)
 }
 
+/// Ordinary shutdown may stop an already authenticated provider before the
+/// workspace writer is available to finalize its helper. Leave its journal
+/// and its existing durable ownership for the next writer.
+#[cfg(target_os = "linux")]
+pub(in crate::host) fn defer_proved_shutdown(
+    host: &SharedHost,
+    handle: &Handle,
+    requested: &Session,
+) -> Result<bool, String> {
+    let Some(identity) = handle.actor_identity() else {
+        return Ok(false);
+    };
+    let proof = {
+        let state = host.lock().unwrap_or_else(|p| p.into_inner());
+        if !state.workspace_reopening
+            || state.execution_registry.is_some()
+            || state.workspace_deferred_native.get(&requested.id) != Some(&identity.instance)
+        {
+            return Ok(false);
+        }
+        if !state.shutting_down
+            || !state.chats.get(&requested.id).is_some_and(|record| {
+                record.execution_instance == identity.instance
+                    && record.session == *requested
+                    && record.handle.same_attachment(handle)
+            })
+        {
+            return Err("The retained shutdown attachment changed; its journal was kept".into());
+        }
+        state.proof().clone()
+    };
+    match Handle::inspect_retained_retirement(&identity.record, &proof)? {
+        RetirementInspection::Verified(verified) => {
+            require_retirement_matches(handle, requested, &verified)?;
+        }
+        RetirementInspection::Running if handle.retained_close_proved(requested, &proof)? => {}
+        RetirementInspection::Running | RetirementInspection::ExitedUnproved => {
+            return Err("The exact provider close is unproved; its journal was kept".into());
+        }
+    }
+    tracing::info!(id = %requested.id, "retained provider stopped; retirement awaits the workspace writer");
+    Ok(true)
+}
+
 /// A failed upgrade restart never acquired the saved agent's binding. Settle
 /// the replacement's own final journal under its authenticated source.
 pub(super) fn finish_failed_upgrade_restart(
@@ -4330,20 +4490,8 @@ fn publish_verified_retirement(
     source: &Session,
     verified: VerifiedRetirement,
 ) -> Result<(), String> {
-    let identity = handle
-        .actor_identity()
-        .ok_or("Final retirement lost its exact retained actor identity")?;
+    let identity = require_retirement_matches(handle, source, &verified)?;
     let receipt = verified.receipt();
-    if receipt.identity != identity
-        || (&receipt.source != source && !receipt.previous_sources.contains(source))
-        || receipt
-            .launch_account_scope
-            .as_ref()
-            .map_err(String::as_str)
-            != handle.launch_account_scope()
-    {
-        return Err("Final retirement changed its exact actor, source or captured account".into());
-    }
     verify_close_ownership(
         host,
         &identity,
@@ -4370,6 +4518,28 @@ fn publish_verified_retirement(
         )
 }
 
+fn require_retirement_matches(
+    handle: &Handle,
+    source: &Session,
+    verified: &VerifiedRetirement,
+) -> Result<chat::runtime::ActorIdentity, String> {
+    let identity = handle
+        .actor_identity()
+        .ok_or("Final retirement lost its exact retained actor identity")?;
+    let receipt = verified.receipt();
+    if receipt.identity != identity
+        || (&receipt.source != source && !receipt.previous_sources.contains(source))
+        || receipt
+            .launch_account_scope
+            .as_ref()
+            .map_err(String::as_str)
+            != handle.launch_account_scope()
+    {
+        return Err("Final retirement changed its exact actor, source or captured account".into());
+    }
+    Ok(identity)
+}
+
 /// No global state lock is held across the durable census publication. A
 /// failed publication leaves the exact helper owned, without exposing input.
 pub(super) fn register_ownership(
@@ -4390,4 +4560,60 @@ pub(super) fn register_ownership(
             source,
             handle.launch_account_scope(),
         )
+}
+
+/// Rebind the durable records of a helper already adopted during workspace
+/// recovery. Authenticate the old row under the current attachment epoch
+/// before updating it. This does not submit input or renew the attachment.
+#[cfg(target_os = "linux")]
+pub(super) fn publish_reopened_authority(
+    handle: &Handle,
+    source: &Session,
+    registry: &super::super::agent_execution::SharedRegistry,
+) -> Result<bool, String> {
+    use crate::agent_execution::HostedSession;
+
+    let identity = handle
+        .actor_identity()
+        .ok_or("Retained adoption lost its authenticated helper")?;
+    let scope = handle.launch_account_scope();
+    let (registered, mut retained) = {
+        let registry = registry.lock().unwrap_or_else(|p| p.into_inner());
+        let registered = registry
+            .native_actor_ownership(identity.instance)?
+            .filter(|registered| {
+                !registered.is_pending()
+                    && registered.owner() == &identity.record
+                    && registered.scope() == scope
+            })
+            .ok_or("The installed workspace ownership changed during reopen")?;
+        if registry
+            .native_actor_retirement(identity.instance)?
+            .is_some()
+        {
+            return Err("The helper retired before the workspace reopened".into());
+        }
+        (registered, registry.retained_agent_sources(source.id)?)
+    };
+    retained.push(HostedSession::Chat(registered.source().clone()));
+    let issued = retained
+        .iter()
+        .map(|retained| match retained {
+            HostedSession::Chat(chat) => Ok(chat.clone()),
+            _ => Err("The retained agent changed its execution surface"),
+        })
+        .collect::<Result<Vec<_>, _>>()?;
+    let until = Instant::now() + Duration::from_secs(2);
+    handle.recognize_retained_sources_until(&issued, until)?;
+    if handle.is_completed() || !handle.owns_work() {
+        return Err("The helper stopped before the workspace reopened".into());
+    }
+    let mut registry = registry.lock().unwrap_or_else(|p| p.into_inner());
+    if registry.native_actor_ownership(identity.instance)?.as_ref() != Some(&registered) {
+        return Err("The installed workspace ownership changed before publication".into());
+    }
+    // Update the census under its original physical account before moving the
+    // agent binding. Any disagreement preserves the old issuing authority.
+    registry.register_native_actor_ownership(identity.instance, &identity.record, source, scope)?;
+    registry.adopt_authenticated_agent_session(&retained, &HostedSession::Chat(source.clone()))
 }

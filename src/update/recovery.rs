@@ -369,10 +369,28 @@ impl Census {
 
     /// Reads the serving inventory, asking a busy daemon again within `busy`.
     pub fn verify(&self, busy: BusyPatience) -> Result<Receipt, UpdateError> {
+        self.verify_mode(busy, false)
+    }
+
+    pub(super) fn verify_completion(&self, busy: BusyPatience) -> Result<Receipt, UpdateError> {
+        self.verify_mode(busy, true)
+    }
+
+    fn verify_mode(
+        &self,
+        busy: BusyPatience,
+        completing_update: bool,
+    ) -> Result<Receipt, UpdateError> {
+        #[cfg(not(target_os = "linux"))]
+        let _ = completing_update;
         match observe_with(busy, |client, proof, terminals, chats, target| {
             // Evidence failure must not discard the independently observed
             // serving owner or skip the closing readiness/inventory fences.
             let evidence = (|| -> Result<_, UpdateError> {
+                #[cfg(target_os = "linux")]
+                if completing_update && self.source.as_ref() != Some(proof) {
+                    client.require_workspace_reopened()?;
+                }
                 client.read_terminal_lineage(terminals, self.terminal_sources())?;
                 let lineage = crate::upgrade::handoff::Store::existing()
                     .and_then(|store| {
@@ -472,13 +490,13 @@ impl Census {
             }
             Err(e) if e.kind() == io::ErrorKind::NotFound => {
                 let busy = BusyPatience::shared_for(VERIFIER_BUSY_PATIENCE);
-                let mut receipt = self.verify(busy)?;
+                let mut receipt = self.verify_completion(busy)?;
                 if retire && !receipt.usable() && self.retirement_archive_available() {
-                    receipt = self.verify(busy)?;
+                    receipt = self.verify_completion(busy)?;
                 }
                 if retire && receipt.usable() {
                     retire_current_service(busy)?;
-                    return self.verify(busy);
+                    return self.verify_completion(busy);
                 }
                 return Ok(receipt);
             }
@@ -1848,7 +1866,7 @@ fn verify_file_within(
             Err(e) => census.unverified(e.to_string())?,
         }
     } else {
-        census.verify(busy)?
+        census.verify_completion(busy)?
     };
     if require_original {
         // A busy receipt naming the original daemon says it is still serving.
@@ -1917,7 +1935,7 @@ pub fn verify_file_retiring(
         original.unobserved(&error)?.save(outcome)?;
         return Err(error);
     }
-    let refreshed = original.verify(busy)?;
+    let refreshed = original.verify_completion(busy)?;
     refreshed.save(outcome)?;
     if refreshed.usable() {
         Ok(refreshed)

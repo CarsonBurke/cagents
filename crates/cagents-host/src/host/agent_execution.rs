@@ -32,6 +32,8 @@ pub(super) mod terminals;
 mod transcript;
 pub(super) use transcript::Rollouts;
 pub(super) mod working_directory;
+#[cfg(target_os = "linux")]
+pub(in crate::host) use ownership::claims_deferred_interaction;
 pub(super) use ownership::{
     Reconciliation, cancel_agent_run_under_control, interactive, reconcile_agent_run_under_control,
 };
@@ -1151,6 +1153,33 @@ fn wake_if_idle_after_requeue(host: &SharedHost, handle: &chat::runtime::Handle)
 /// conversation, in place of its prompt.
 pub(crate) use crate::chat::CONTINUE_AFTER_UPDATE;
 
+/// The caller holds the agent gate. A deferred user takeover can precede its
+/// policy write when the adopted source has already been rebound in SQLite.
+fn automatic_dispatch_is_authorized(
+    host: &SharedHost,
+    registry: &SharedRegistry,
+    accepted: &Accepted,
+) -> Result<bool, String> {
+    if !matches!(accepted.agent.origin, Origin::Automation { .. }) {
+        return Ok(true);
+    }
+    #[cfg(target_os = "linux")]
+    if let Some(HostedSession::Chat(source)) = &accepted.agent.session {
+        let state = host.lock().unwrap_or_else(|p| p.into_inner());
+        if ownership::deferred_interactive_record(&state, source.id).is_some_and(|record| {
+            crate::agent_execution::same_chat_process(&record.session, source)
+        }) {
+            return Ok(false);
+        }
+    }
+    #[cfg(not(target_os = "linux"))]
+    let _ = host;
+    registry
+        .lock()
+        .unwrap_or_else(|p| p.into_inner())
+        .agent_dispatch_is_authorized(accepted.agent.id, accepted.run.id)
+}
+
 fn dispatch(
     host: &SharedHost,
     accepted: &Accepted,
@@ -1233,13 +1262,7 @@ fn dispatch(
         }
     };
     let context = Arc::new(chat::protocol::ExecutionContext::new(directory));
-    if matches!(accepted.agent.origin, Origin::Automation { .. })
-        && !registry
-            .lock()
-            .unwrap_or_else(|p| p.into_inner())
-            .agent_dispatch_is_authorized(accepted.agent.id, accepted.run.id)
-            .map_err(before)?
-    {
+    if !automatic_dispatch_is_authorized(host, &registry, accepted).map_err(before)? {
         return Err(before(
             "Interactive work took ownership of this agent; automatic dispatch was cancelled"
                 .into(),
@@ -1444,14 +1467,13 @@ fn dispatch(
     if claim.is_none_or(|claim| claim.withdrawn) {
         return Err((State::Cancelled, UNDELIVERED_CANCELLATION.into()));
     }
+    let automatic_dispatch_permitted =
+        automatic_dispatch_is_authorized(host, &registry, accepted).map_err(before)?;
     {
         let registry = registry.lock().unwrap_or_else(|p| p.into_inner());
         if registry.agent(accepted.agent.id).map_err(before)?.closed
             || registry.agent_run(accepted.run.id).map_err(before)? != accepted.run
-            || (matches!(accepted.agent.origin, Origin::Automation { .. })
-                && !registry
-                    .agent_dispatch_is_authorized(accepted.agent.id, accepted.run.id)
-                    .map_err(before)?)
+            || !automatic_dispatch_permitted
         {
             return Err(before(
                 "Execution ownership changed while the provider initialized".into(),

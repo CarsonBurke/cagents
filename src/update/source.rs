@@ -441,6 +441,28 @@ impl Client {
         self.client.proof()
     }
 
+    #[cfg(target_os = "linux")]
+    pub(super) fn require_workspace_reopened(&mut self) -> Result<(), UpdateError> {
+        if self.protocol() != crate::terminal_ipc::PROTOCOL_VERSION {
+            // An older daemon cannot be this verifier's managed successor.
+            return Ok(());
+        }
+        self.asked_while_busy(
+            |client| match client.workspace_registry_identity() {
+                // An ordinary daemon may serve with no registry. A managed
+                // replacement awaiting its required writers reports StoreBusy.
+                Ok(_)
+                | Err(ControlError::Remote {
+                    code: crate::terminal_ipc::ProtocolErrorCode::Internal,
+                    ..
+                }) => Ok(()),
+                Err(error) => Err(error),
+            },
+            "The replacement did not answer its workspace readiness check",
+        )?;
+        self.verified().map(drop)
+    }
+
     /// The pidfd-pinned, lease-authenticated peer's executable. Installation
     /// pointers cannot establish which binary is actually serving this roster.
     pub(crate) fn serving_executable(&self) -> Result<PathBuf, UpdateError> {

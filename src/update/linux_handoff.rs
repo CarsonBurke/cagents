@@ -716,8 +716,17 @@ fn finish_windows(
         .map_err(|error| windows::reopen_failure(state, job, error))?;
 
     let verify_reopened_service = || {
+        let busy = source::BusyPatience::for_one_run();
+        let verify_completion = || {
+            let receipt = census.verify_completion(busy)?;
+            if !receipt.verifies_replacement(&handoff.source, serving) {
+                return Err(receipt.failure());
+            }
+            Ok(receipt)
+        };
+        verify_completion()?;
         recovery::retire_current_service(source::BusyPatience::for_one_run())?;
-        let receipt = verify_inventory()?;
+        let receipt = verify_completion()?;
         verify_target()?;
         receipt.save(&recovery::outcome_path(state, &handoff.job))
     };

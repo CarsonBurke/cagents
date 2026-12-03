@@ -1,13 +1,24 @@
 #![cfg(target_os = "linux")]
 //! Store maintenance forwards the updater's lease to the matched daemon.
 
-use crate::{cli, user_fixture};
+use crate::{cli, host_fixture::retained_fixture, user_fixture};
 use cagents::{
-    control::ControlClient,
-    daemon::{self, HostLease, RuntimePaths, lease_handoff::LeaseHandoff},
+    agent::Provider,
+    agent_execution::Authority,
+    chat::{self, Intent, ItemContent, NativeContinuity, PromptMode, client::ClientHandle},
+    control::{ControlClient, ControlError},
+    daemon::{self, HostLease, RuntimePaths, holder_registry, lease_handoff::LeaseHandoff},
     instance::{self, UiUpdateGuard},
-    model::HostSessionProof,
-    terminal_ipc::StartupState,
+    model::{
+        BrowserId, BrowserRestoreFidelity, BrowserSession, CardId, CardKind, HostSessionProof,
+        LaunchRecipe, ProjectKind, TerminalContinuity, TerminalId, TerminalSession,
+    },
+    terminal_ipc::{ProtocolErrorCode, ShutdownOutcome, StartupState},
+    upgrade::handoff::{Phase, Store},
+    workspace_model::{
+        CheckoutFixture, ModelEdit,
+        views::{Pane, Scope},
+    },
 };
 use std::{
     fs::{self, File, OpenOptions},
@@ -15,13 +26,18 @@ use std::{
     os::{
         fd::AsRawFd,
         unix::{
-            fs::{DirBuilderExt, OpenOptionsExt},
+            fs::{DirBuilderExt, OpenOptionsExt, PermissionsExt},
+            net::UnixStream,
             process::CommandExt,
         },
     },
+    path::Path,
     process::{Command, Output},
-    time::Duration,
+    thread,
+    time::{Duration, Instant},
 };
+
+const WAIT: Duration = Duration::from_secs(20);
 
 fn maintenance(lock: &File, slot: i32, arguments: &[&str]) -> Output {
     let mut command = Command::new(cli::cagents());
@@ -100,6 +116,10 @@ fn inherited_store_maintenance_forwards_reservation_to_matched_daemon() {
 
 struct WorkspaceDaemon;
 
+fn daemon_log() -> String {
+    fs::read_to_string("fixture-daemon.log").unwrap_or_default()
+}
+
 impl WorkspaceDaemon {
     fn start(
         guard: Option<&UiUpdateGuard>,
@@ -107,8 +127,13 @@ impl WorkspaceDaemon {
         lease: Option<&LeaseHandoff>,
     ) -> (Self, ControlClient) {
         let executable = cli::cagentsd().canonicalize().unwrap();
+        let log = std::env::current_dir().unwrap().join("fixture-daemon.log");
         let mut command = Command::new(cli::cagents());
-        command.args(["daemon", "start"]);
+        command
+            .args(["daemon", "start"])
+            .env(cagents::account::probe::login_path::ADOPTED_ENV, "1")
+            .env("CAGENTS_LOCAL_DEBUG", "1")
+            .env(instance::DEVELOPMENT_DAEMON_LOG_ENV, &log);
         if let Some(guard) = guard {
             guard.inherit_for_install(&mut command).unwrap();
         }
@@ -120,9 +145,11 @@ impl WorkspaceDaemon {
         }
         let daemon = Self;
         let output = command.output().unwrap();
-        assert!(output.status.success(), "{output:?}");
+        assert!(output.status.success(), "{output:?}\n{}", daemon_log());
         let socket = RuntimePaths::discover().unwrap().socket;
-        (daemon, ControlClient::connect(&socket).unwrap())
+        let mut client = ControlClient::connect(&socket).unwrap();
+        client.authenticate(Authority::default()).unwrap();
+        (daemon, client)
     }
 }
 
@@ -138,39 +165,87 @@ impl Drop for WorkspaceDaemon {
     }
 }
 
+fn daemon_command(arguments: &[&str]) -> Output {
+    Command::new(cli::cagents())
+        .args(arguments)
+        .output()
+        .unwrap()
+}
+
+fn open_workspace() -> rusqlite::Connection {
+    let workspace = instance::project_dirs()
+        .unwrap()
+        .data_dir()
+        .join("workspace-model.sqlite3");
+    rusqlite::Connection::open(workspace).unwrap()
+}
+
+fn wait_for_workspace(client: &mut ControlClient, identity: uuid::Uuid) {
+    let deadline = Instant::now() + WAIT;
+    loop {
+        match client.workspace_registry_identity() {
+            Ok(opened) => {
+                assert_eq!(opened, identity);
+                return;
+            }
+            Err(error) => assert!(
+                Instant::now() < deadline,
+                "workspace writer did not reopen: {error}"
+            ),
+        }
+        thread::sleep(Duration::from_millis(50));
+    }
+}
+
+fn assert_workspace_unavailable(client: &mut ControlClient, expected: ProtocolErrorCode) {
+    let reply = client.workspace_registry_identity();
+    assert!(
+        matches!(&reply, Err(ControlError::Remote { code, .. }) if *code == expected),
+        "expected {expected:?} from workspace identity, got {reply:?}"
+    );
+}
+
+fn capture_census(path: &Path) {
+    let output = daemon_command(&[
+        "daemon",
+        "capture-update-census",
+        "--output",
+        path.to_str().unwrap(),
+    ]);
+    assert!(output.status.success(), "{output:?}");
+}
+
+fn verify_census(census: &Path, outcome: &Path) -> (Output, serde_json::Value) {
+    let output = daemon_command(&[
+        "--no-start",
+        "daemon",
+        "verify-update-census",
+        "--census",
+        census.to_str().unwrap(),
+        "--outcome",
+        outcome.to_str().unwrap(),
+    ]);
+    let receipt = serde_json::from_reader(File::open(outcome).unwrap()).unwrap();
+    (output, receipt)
+}
+
 #[test]
 fn a_managed_replacement_with_a_locked_workspace_is_unresolved() {
     if !user_fixture::enter() {
         return;
     }
-    let run = |arguments: &[&str]| {
-        Command::new(cli::cagents())
-            .args(arguments)
-            .output()
-            .unwrap()
-    };
     let (old, mut client) = WorkspaceDaemon::start(None, false, None);
     let paths = RuntimePaths::discover().unwrap();
     let identity = client.workspace_registry_identity().unwrap();
     let fixture = std::env::current_dir().unwrap();
     let census_path = fixture.join("census.json");
     let outcome_path = fixture.join("outcome.json");
-    let output = run(&[
-        "daemon",
-        "capture-update-census",
-        "--output",
-        census_path.to_str().unwrap(),
-    ]);
-    assert!(output.status.success(), "{output:?}");
+    capture_census(&census_path);
     drop(client);
     drop(old);
-    let output = run(&["daemon", "downgrade-store", "34"]);
+    let output = daemon_command(&["daemon", "downgrade-store", "34"]);
     assert!(output.status.success(), "{output:?}");
-    let workspace = instance::project_dirs()
-        .unwrap()
-        .data_dir()
-        .join("workspace-model.sqlite3");
-    let lock = rusqlite::Connection::open(workspace).unwrap();
+    let lock = open_workspace();
     lock.execute_batch("BEGIN IMMEDIATE").unwrap();
     assert_eq!(
         lock.pragma_query_value(None, "user_version", |row| row.get::<_, u32>(0))
@@ -181,31 +256,22 @@ fn a_managed_replacement_with_a_locked_workspace_is_unresolved() {
     let guard = UiUpdateGuard::acquire().unwrap();
     let (candidate, mut client) = WorkspaceDaemon::start(Some(&guard), true, None);
     let state = client.startup_state().unwrap();
-    let outcome = run(&[
-        "--no-start",
-        "daemon",
-        "verify-update-census",
-        "--census",
-        census_path.to_str().unwrap(),
-        "--outcome",
-        outcome_path.to_str().unwrap(),
-    ]);
+    let (outcome, receipt) = verify_census(&census_path, &outcome_path);
     assert!(
         !outcome.status.success(),
         "unexpected usable recovery: {state:?} {outcome:?}"
     );
-    let receipt: serde_json::Value =
-        serde_json::from_reader(File::open(&outcome_path).unwrap()).unwrap();
     assert_eq!(receipt["outcome"]["state"], "unverified");
     assert_eq!(
         receipt["outcome"]["serving"],
         serde_json::to_value(client.proof()).unwrap()
     );
-    assert!(matches!(&state, StartupState::Retained { detail } if detail.contains("workspace")));
-    assert!(client.workspace_registry_identity().is_err());
+    assert_eq!(state, StartupState::Ready);
+    assert_workspace_unavailable(&mut client, ProtocolErrorCode::StoreBusy);
     lock.execute_batch("ROLLBACK").unwrap();
-    assert_eq!(client.startup_state().unwrap(), state);
-    assert!(client.workspace_registry_identity().is_err());
+    let candidate_proof = client.proof().clone();
+    wait_for_workspace(&mut client, identity);
+    assert_eq!(client.proof(), &candidate_proof);
     lock.execute_batch("BEGIN IMMEDIATE").unwrap();
     let candidate_pid = daemon::lease_owner(&paths.lock, client.proof()).unwrap();
     drop(client);
@@ -214,17 +280,21 @@ fn a_managed_replacement_with_a_locked_workspace_is_unresolved() {
     // The released worker already passes both descriptors without the marker.
     let lease = LeaseHandoff::wait(&paths, candidate_pid).unwrap();
     let (inherited, mut client) = WorkspaceDaemon::start(Some(&guard), false, Some(&lease));
-    assert!(matches!(
-        client.startup_state().unwrap(),
-        StartupState::Retained { .. }
-    ));
+    assert_eq!(client.startup_state().unwrap(), StartupState::Ready);
+    assert_workspace_unavailable(&mut client, ProtocolErrorCode::StoreBusy);
+    let (outcome, receipt) = verify_census(&census_path, &outcome_path);
+    assert!(!outcome.status.success(), "{outcome:?}");
+    assert_eq!(receipt["outcome"]["state"], "unverified");
     drop(lease);
     drop(client);
     drop(inherited);
 
     let (previous, mut client) = WorkspaceDaemon::start(Some(&guard), false, None);
     assert_eq!(client.startup_state().unwrap(), StartupState::Ready);
-    assert!(client.workspace_registry_identity().is_err());
+    assert_workspace_unavailable(&mut client, ProtocolErrorCode::Internal);
+    let (outcome, receipt) = verify_census(&census_path, &outcome_path);
+    assert!(outcome.status.success(), "{outcome:?}: {receipt}");
+    assert_eq!(receipt["outcome"]["state"], "usable");
     drop(client);
     drop(previous);
     lock.execute_batch("ROLLBACK").unwrap();
@@ -232,4 +302,497 @@ fn a_managed_replacement_with_a_locked_workspace_is_unresolved() {
     let (_candidate, mut client) = WorkspaceDaemon::start(Some(&guard), true, None);
     assert_eq!(client.startup_state().unwrap(), StartupState::Ready);
     assert_eq!(client.workspace_registry_identity().unwrap(), identity);
+    drop(guard);
+    // These processes really start under the explicitly marked daemon. Their
+    // fixture scripts refuse the marker before starting their real I/O.
+    let terminal = start_terminal(&mut client, &fixture);
+    terminal_exchange(&mut client, terminal, "from the candidate");
+    client.close_terminal(terminal).unwrap();
+    let chat = retained_chat(&fixture, &paths.socket);
+    begin_chat(&chat);
+    chat.close().unwrap();
+}
+
+#[test]
+fn delivery_ledger_fallback_does_not_block_managed_workspace_readiness() {
+    if !user_fixture::enter() {
+        return;
+    }
+    let (old, mut client) = WorkspaceDaemon::start(None, false, None);
+    let identity = client.workspace_registry_identity().unwrap();
+    let fixture = std::env::current_dir().unwrap();
+    let census_path = fixture.join("census.json");
+    capture_census(&census_path);
+    drop(client);
+    drop(old);
+
+    let ledger = instance::project_dirs()
+        .unwrap()
+        .data_dir()
+        .join("chat-deliveries.sqlite3");
+    // Force the delivery ledger to use its independent in-memory fallback.
+    // The workspace registry and its writers can still open normally.
+    fs::rename(&ledger, ledger.with_extension("original")).unwrap();
+    fs::create_dir(&ledger).unwrap();
+    let guard = UiUpdateGuard::acquire().unwrap();
+    let (_candidate, mut client) = WorkspaceDaemon::start(Some(&guard), true, None);
+    assert_eq!(client.workspace_registry_identity().unwrap(), identity);
+    assert_eq!(client.startup_state().unwrap(), StartupState::Ready);
+    let (outcome, receipt) = verify_census(&census_path, &fixture.join("outcome.json"));
+    assert!(outcome.status.success(), "{outcome:?}: {receipt}");
+    assert_eq!(receipt["outcome"]["state"], "usable");
+    assert!(ledger.is_dir(), "the separate ledger stayed unavailable");
+}
+
+#[test]
+fn a_failed_strip_repair_keeps_the_managed_workspace_usable() {
+    if !user_fixture::enter() {
+        return;
+    }
+    let (old, mut client) = WorkspaceDaemon::start(None, false, None);
+    let identity = client.workspace_registry_identity().unwrap();
+    let fixture = std::env::current_dir().unwrap();
+    let checkout = CheckoutFixture::new();
+    let scope = Scope::Worktree {
+        repository: checkout.repository.clone(),
+        path: checkout.linked.clone(),
+    };
+    client
+        .edit_workspace_model(ModelEdit::OpenProject {
+            repository: checkout.repository.clone(),
+            name: "Strip fixture".into(),
+            kind: ProjectKind::Git,
+        })
+        .unwrap();
+    let pane = Pane {
+        id: CardId::new(),
+        title: "Legacy worktree pane".into(),
+        user_title: None,
+        pending_terminal_start: false,
+        width_fraction: 1.,
+        scope: Some(checkout.linked.clone()),
+        kind: CardKind::Browser(BrowserSession {
+            id: BrowserId::new(),
+            current_url: "https://example.invalid".parse().unwrap(),
+            history: Vec::new(),
+            history_index: 0,
+            scroll_x: 0.,
+            scroll_y: 0.,
+            fidelity: BrowserRestoreFidelity::UrlOnly,
+        }),
+    };
+    client
+        .edit_workspace_model(ModelEdit::SeedView {
+            scope: scope.clone(),
+            panes: vec![pane],
+            closed: Vec::new(),
+        })
+        .unwrap();
+    let original = client
+        .read_workspace_view(scope.clone())
+        .unwrap()
+        .0
+        .unwrap();
+    assert_eq!(original.panes.len(), 1);
+    let census = fixture.join("strip-census.json");
+    capture_census(&census);
+    drop(client);
+    drop(old);
+
+    // The strip's repair must allocate a destination channel. Exhaust that
+    // counter without altering the schema or the pane's readable data.
+    open_workspace()
+        .execute(
+            "UPDATE metadata SET next_channel_ordinal = ?1 WHERE key = 0",
+            [i64::MAX],
+        )
+        .unwrap();
+    let guard = UiUpdateGuard::acquire().unwrap();
+    let (_candidate, mut client) = WorkspaceDaemon::start(Some(&guard), true, None);
+    assert_eq!(client.workspace_registry_identity().unwrap(), identity);
+    assert_eq!(
+        client.read_workspace_view(scope).unwrap().0.unwrap(),
+        original
+    );
+    let log = daemon_log();
+    assert!(
+        log.contains("a worktree strip was left in place")
+            && log.contains("metadata.next_channel_ordinal"),
+        "the fixture did not induce a failed strip repair\n{log}"
+    );
+    assert_eq!(client.startup_state().unwrap(), StartupState::Ready);
+    let (outcome, receipt) = verify_census(&census, &fixture.join("strip-outcome.json"));
+    assert!(outcome.status.success(), "{outcome:?}: {receipt}");
+    assert_eq!(receipt["outcome"]["state"], "usable");
+}
+
+fn retained_chat(root: &Path, socket: &Path) -> ClientHandle {
+    let bin = root.join("bin");
+    let provider = bin.join("claude");
+    let config = root.join("home/.claude");
+    fs::create_dir_all(bin.join("lib")).unwrap();
+    fs::create_dir_all(&config).unwrap();
+    fs::write(root.join(".cagents-fixture-root"), "").unwrap();
+    fs::write(
+        bin.join("lib/fixture-home.sh"),
+        include_str!("../../../../tests/fixtures/lib/fixture-home.sh"),
+    )
+    .unwrap();
+    let (shebang, script) = include_str!("../../../../tests/fixtures/execution-console-claude.sh")
+        .split_once('\n')
+        .unwrap();
+    fs::write(
+        &provider,
+        format!(
+            "{shebang}\n[ \"${{CAGENTS_INSTALL_CANDIDATE_DAEMON+x}}\" != x ] || exit 20\n{script}"
+        ),
+    )
+    .unwrap();
+    fs::set_permissions(&provider, fs::Permissions::from_mode(0o700)).unwrap();
+    let session = chat::Session {
+        id: TerminalId::new(),
+        launch: chat::Launch {
+            provider: Provider::Claude,
+            recipe: LaunchRecipe {
+                program: provider.to_str().unwrap().into(),
+                arguments: Vec::new(),
+                working_directory: root.into(),
+                environment: [("CLAUDE_CONFIG_DIR".into(), config.to_str().unwrap().into())].into(),
+                unset_environment: Default::default(),
+            },
+            session_id: None,
+            draft_model: None,
+        },
+        proof: None,
+        terminal: None,
+        owned_codex_listener: None,
+        native_continuity: NativeContinuity::ReconnectOnly,
+    };
+    let chat =
+        ClientHandle::fixture_start_on(UnixStream::connect(socket).unwrap(), session, |_| {})
+            .unwrap();
+    chat.set_visible(true).unwrap();
+    chat
+}
+
+fn prompt(text: &str) -> chat::Command {
+    chat::Command::Prompt {
+        text: text.into(),
+        attachments: Vec::new(),
+        mode: PromptMode::Send,
+    }
+}
+
+fn wait_for_chat(chat: &ClientHandle, what: &str, ready: impl Fn(&chat::Snapshot) -> bool) {
+    let deadline = Instant::now() + WAIT;
+    loop {
+        let snapshot = chat.snapshot();
+        if ready(&snapshot) {
+            return;
+        }
+        assert!(
+            !snapshot.exited && Instant::now() < deadline,
+            "chat did not produce {what}: {snapshot:?}"
+        );
+        thread::sleep(Duration::from_millis(20));
+    }
+}
+
+fn wait_for_reply(chat: &ClientHandle, marker: &str) {
+    wait_for_chat(chat, marker, |snapshot| {
+        !snapshot.busy
+            && snapshot.items.iter().any(
+                |item| matches!(&item.content, ItemContent::Text { text, .. } if text == marker),
+            )
+    });
+}
+
+fn begin_chat(chat: &ClientHandle) {
+    chat.send(prompt("Begin the original conversation"))
+        .unwrap();
+    wait_for_chat(chat, "fixture approval", |snapshot| {
+        snapshot
+            .requests
+            .iter()
+            .any(|request| request.id == "console-approval")
+    });
+    chat.send(chat::Command::Answer {
+        request_id: "console-approval".into(),
+        action: "allow".into(),
+        answers: Vec::new(),
+    })
+    .unwrap();
+    wait_for_reply(chat, "CONSOLE_RESULT_1");
+}
+
+fn terminal_exchange(client: &mut ControlClient, id: TerminalId, phase: &str) {
+    client.write(id, format!("{phase}\n").into_bytes()).unwrap();
+    client
+        .wait_for_text(id, &format!("PTY received {phase}"), WAIT)
+        .unwrap();
+}
+
+fn start_terminal(client: &mut ControlClient, root: &Path) -> TerminalId {
+    let recipe = LaunchRecipe {
+        program: "/bin/sh".into(),
+        arguments: vec![
+            "-c".into(),
+            r#"[ "${CAGENTS_INSTALL_CANDIDATE_DAEMON+x}" != x ] || exit 20
+printf '%s\n' "$$" >> terminal-pids
+stty -echo
+printf 'PTY listening\n'
+while IFS= read -r phase; do
+    printf 'PTY received %s\n' "$phase"
+done"#
+                .into(),
+        ],
+        working_directory: root.into(),
+        environment: Default::default(),
+        unset_environment: Default::default(),
+    };
+    let terminal = TerminalId::new();
+    client
+        .spawn(
+            TerminalSession {
+                id: terminal,
+                launch: recipe.clone(),
+                owned_codex_listener: None,
+                recovery_origin: None,
+                predecessor: None,
+                transcript_path: None,
+                resume_hint: None,
+                continuity: TerminalContinuity::RelaunchAvailable {
+                    recipe,
+                    last_exit: None,
+                },
+            },
+            Default::default(),
+        )
+        .unwrap();
+    client
+        .wait_for_text(terminal, "PTY listening", WAIT)
+        .unwrap();
+    terminal
+}
+
+fn terminal_owner(id: TerminalId) -> Result<Option<holder_registry::Record>, String> {
+    let kind = holder_registry::Kind::Terminal;
+    let socket = holder_registry::socket(&holder_registry::directory(kind)?, id);
+    holder_registry::recovery_candidate(&socket, kind)
+}
+
+fn assert_adopted_terminal(client: &mut ControlClient, id: TerminalId) {
+    let roster = client.list().unwrap();
+    let Some(restored) = roster.iter().find(|entry| entry.session.id == id) else {
+        let listed: Vec<_> = roster.iter().map(|entry| entry.session.id).collect();
+        let owner = terminal_owner(id);
+        let checkpoint = Store::discover()
+            .and_then(|store| store.load())
+            .map(|saved| {
+                saved.map(|saved| {
+                    let carried: Vec<_> =
+                        saved.carried.iter().map(|entry| entry.source.id).collect();
+                    (saved.phase, carried)
+                })
+            });
+        panic!(
+            "original terminal {id} absent from {listed:?}; holder={owner:?}; checkpoint={checkpoint:?}\n{}",
+            daemon_log()
+        );
+    };
+    assert!(restored.session.continuity.can_resume_live(client.proof()));
+}
+
+fn prepare_replacement(
+    mut client: ControlClient,
+    paths: &RuntimePaths,
+    terminal: TerminalId,
+    chats: u64,
+) -> u32 {
+    let (pid, source) = daemon::lease_owner_process(&paths.lock, client.proof()).unwrap();
+    let capability = client.shutdown_preflight().unwrap().capability;
+    assert_eq!(
+        client.prepare_upgrade(capability, false).unwrap(),
+        (1, chats)
+    );
+    drop(client);
+    assert!(source.wait_for_exit(WAIT).unwrap(), "source exit timed out");
+    let checkpoint = Store::discover().unwrap().load().unwrap().unwrap();
+    assert_eq!(checkpoint.phase, Phase::Ready);
+    assert!(checkpoint.terminals.is_empty());
+    let [carried] = checkpoint.carried.as_slice() else {
+        panic!("original terminal not carried into the accepted upgrade checkpoint");
+    };
+    assert_eq!(carried.source.id, terminal);
+    pid
+}
+
+fn start_successor(
+    guard: UiUpdateGuard,
+    paths: &RuntimePaths,
+    source_pid: u32,
+) -> (WorkspaceDaemon, ControlClient) {
+    let lease = LeaseHandoff::wait(paths, source_pid).unwrap();
+    WorkspaceDaemon::start(Some(&guard), false, Some(&lease))
+}
+
+#[test]
+fn a_locked_managed_workspace_admits_prepare_and_confirmed_shutdown() {
+    if !user_fixture::enter()
+        || retained_fixture::run_isolated_with_timeout(Duration::from_secs(80))
+    {
+        return;
+    }
+    let paths = RuntimePaths::discover().unwrap();
+    let root = std::env::current_dir().unwrap();
+    let (old, mut client) = WorkspaceDaemon::start(None, false, None);
+    let terminal = start_terminal(&mut client, &root);
+    let guard = UiUpdateGuard::acquire().unwrap();
+    let source_pid = prepare_replacement(client, &paths, terminal, 0);
+    drop(old);
+
+    let lock = open_workspace();
+    lock.execute_batch("BEGIN IMMEDIATE").unwrap();
+    let (candidate, mut client) = start_successor(guard, &paths, source_pid);
+    assert_adopted_terminal(&mut client, terminal);
+    terminal_exchange(&mut client, terminal, "before re-preparing");
+    assert_workspace_unavailable(&mut client, ProtocolErrorCode::StoreBusy);
+    let guard = UiUpdateGuard::acquire().unwrap();
+    let source_pid = prepare_replacement(client, &paths, terminal, 0);
+    drop(candidate);
+
+    let (_candidate, mut client) = start_successor(guard, &paths, source_pid);
+    assert_adopted_terminal(&mut client, terminal);
+    terminal_exchange(&mut client, terminal, "before confirmed shutdown");
+    assert_workspace_unavailable(&mut client, ProtocolErrorCode::StoreBusy);
+    let (_, serving) = daemon::lease_owner_process(&paths.lock, client.proof()).unwrap();
+    let capability = client.shutdown_preflight().unwrap().capability;
+    assert!(matches!(
+        client.confirm_shutdown(capability).unwrap(),
+        ShutdownOutcome::Accepted {
+            live_terminals_before: 1,
+            termination_requested: true
+        }
+    ));
+    drop(client);
+    assert!(
+        serving.wait_for_exit(WAIT).unwrap(),
+        "confirmed shutdown did not release the locked successor"
+    );
+    lock.execute_batch("ROLLBACK").unwrap();
+}
+
+#[test]
+fn adopted_terminal_and_chat_stay_usable_while_a_managed_workspace_reopens() {
+    if !user_fixture::enter()
+        || retained_fixture::run_isolated_with_timeout(Duration::from_secs(80))
+    {
+        return;
+    }
+    let root = std::env::current_dir().unwrap();
+    let census_path = root.join("live-census.json");
+    let outcome_path = root.join("live-outcome.json");
+    let paths = RuntimePaths::discover().unwrap();
+    let (old, mut client) = WorkspaceDaemon::start(None, false, None);
+    let identity = client.workspace_registry_identity().unwrap();
+    let terminal = start_terminal(&mut client, &root);
+    terminal_exchange(&mut client, terminal, "before");
+    let terminal_pids = fs::read_to_string(root.join("terminal-pids")).unwrap();
+    let original_terminal_owner = terminal_owner(terminal).unwrap().unwrap();
+    assert_eq!(
+        original_terminal_owner.root.pid,
+        terminal_pids.trim().parse::<i32>().unwrap()
+    );
+
+    let chat = retained_chat(&root, &paths.socket);
+    begin_chat(&chat);
+    let [original] = client.list_chats().unwrap().try_into().unwrap();
+    assert!(original.launch.session_id.is_some());
+    assert!(matches!(
+        &original.native_continuity,
+        NativeContinuity::RetainedClaudeActor { .. }
+    ));
+    drop(chat);
+
+    capture_census(&census_path);
+    let source_proof = client.proof().clone();
+    let guard = UiUpdateGuard::acquire().unwrap();
+    let source_pid = prepare_replacement(client, &paths, terminal, 1);
+    drop(old);
+
+    let lock = open_workspace();
+    lock.execute_batch("BEGIN IMMEDIATE").unwrap();
+    let (_candidate, mut client) = start_successor(guard, &paths, source_pid);
+    let candidate_proof = client.proof().clone();
+    assert_ne!(candidate_proof, source_proof);
+    assert_workspace_unavailable(&mut client, ProtocolErrorCode::StoreBusy);
+    let workspace_edit = ModelEdit::OpenProject {
+        repository: root.clone(),
+        name: "Fixture folder".into(),
+        kind: ProjectKind::Folder,
+    };
+    assert!(client.edit_workspace_model(workspace_edit.clone()).is_err());
+    assert_adopted_terminal(&mut client, terminal);
+    // Test user I/O before the readiness assertion, so a custody hold fails
+    // at the operation that a working adopted pane actually needs.
+    terminal_exchange(&mut client, terminal, "while locked");
+    let [restored] = client.list_chats().unwrap().try_into().unwrap();
+    assert_eq!(restored.id, original.id);
+    assert_eq!(restored.launch.session_id, original.launch.session_id);
+    assert_eq!(restored.proof.as_ref(), Some(&candidate_proof));
+    let chat = ClientHandle::fixture_connect(
+        UnixStream::connect(&paths.socket).unwrap(),
+        restored,
+        Intent::RestoreExisting,
+        None,
+    )
+    .unwrap();
+    chat.set_visible(true).unwrap();
+    let locked_prompt = prompt("Continue while the workspace is locked");
+    let delivery = uuid::Uuid::new_v4();
+    chat.send_once(locked_prompt.clone(), delivery).unwrap();
+    wait_for_reply(&chat, "CONSOLE_RESULT_2");
+    assert_eq!(client.startup_state().unwrap(), StartupState::Ready);
+    assert!(matches!(
+        client.shutdown_with_policy(true, None).unwrap(),
+        ShutdownOutcome::EmptyRequired { current_count } if current_count > 0
+    ));
+    let (outcome, receipt) = verify_census(&census_path, &outcome_path);
+    assert!(!outcome.status.success(), "{outcome:?}");
+    assert_eq!(receipt["outcome"]["state"], "unverified");
+
+    lock.execute_batch("ROLLBACK").unwrap();
+    wait_for_workspace(&mut client, identity);
+    assert_eq!(client.proof(), &candidate_proof);
+    let model = client.edit_workspace_model(workspace_edit).unwrap();
+    assert!(
+        model
+            .projects
+            .iter()
+            .any(|project| project.repository == root)
+    );
+    terminal_exchange(&mut client, terminal, "after unlock");
+    // A prompt can be retried after reconnection. Its original acceptance
+    // must survive the transition from the locked workspace to its writer.
+    chat.send_once(locked_prompt, delivery).unwrap();
+    chat.send(prompt("Continue after the workspace reopens"))
+        .unwrap();
+    wait_for_reply(&chat, "CONSOLE_RESULT_3");
+    assert_eq!(
+        fs::read_to_string(root.join("terminal-pids")).unwrap(),
+        terminal_pids
+    );
+    let owner = terminal_owner(terminal).unwrap().unwrap();
+    assert_eq!(owner.root, original_terminal_owner.root);
+    assert_eq!(owner.holder, original_terminal_owner.holder);
+    assert_eq!(fs::read_to_string(root.join("spawns")).unwrap(), "spawn\n");
+    assert_eq!(
+        fs::read_to_string(root.join("prompts")).unwrap(),
+        "prompt\nprompt\nprompt\n"
+    );
+    let (outcome, receipt) = verify_census(&census_path, &outcome_path);
+    assert!(outcome.status.success(), "{outcome:?}: {receipt}");
+    assert_eq!(receipt["outcome"]["state"], "usable");
+    chat.close().unwrap();
+    client.close_terminal(terminal).unwrap();
 }

@@ -646,11 +646,11 @@ impl Drop for RecoveredArchiveCollection {
 fn start_runtime_collection(
     host: std::sync::Weak<state::HostLock>,
     root: std::path::PathBuf,
-    model: Option<model::Registry>,
     recovered_archives: Option<Arc<Mutex<bool>>>,
 ) -> io::Result<()> {
     let mut next_daily_collection = std::time::Instant::now();
     let mut closed_session_attention = notifications::orphaned::Scan::default();
+    let mut model = None;
     runtime_collector(host, RUNTIME_COLLECT_INTERVAL, move |host, first| {
         let now = std::time::Instant::now();
         if now >= next_daily_collection {
@@ -689,6 +689,17 @@ fn start_runtime_collection(
                 crate::account::handoff::sweep_codex().map_err(|error| error.to_string())
             }) {
                 tracing::warn!(%error, "abandoned Codex account history copies were not fully swept");
+            }
+        }
+        if model.is_none() {
+            let writer = host.lock().unwrap_or_else(|p| p.into_inner()).workspace_registry.clone();
+            if let Some(writer) = writer {
+                model = writer
+                    .lock()
+                    .unwrap_or_else(|p| p.into_inner())
+                    .execution_connection()
+                    .inspect_err(|error| tracing::warn!(%error, "cannot open workspace maintenance connection"))
+                    .ok();
             }
         }
         collect_runtime_directory(host, &root, model.as_ref(), &mut closed_session_attention, first)
@@ -1016,6 +1027,134 @@ fn open_chat_deliveries(
     Ok((Some(deliveries), false))
 }
 
+#[cfg(target_os = "linux")]
+mod workspace_reopen;
+
+fn workspace_reopening(_host: &SharedHost) -> bool {
+    #[cfg(target_os = "linux")]
+    {
+        _host
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .workspace_reopening
+    }
+    #[cfg(not(target_os = "linux"))]
+    false
+}
+
+/// Prepare the registry and its independent writers before publishing any of
+/// them. Linux updates need usable writers. Darwin also validates the effects
+/// of the strict workspace initialization used by its cutover.
+fn open_workspace(
+    require_durable_workspace: bool,
+    managed_candidate: bool,
+) -> io::Result<(state::WorkspaceConnections, bool)> {
+    let mut registry = model::Registry::open().map_err(|error| {
+        io::Error::other(format!("Cannot reopen the shared workspace model: {error}"))
+    })?;
+    match crate::agent_execution::concurrency::Setting::configured() {
+        Ok(setting) => registry.use_concurrency(setting),
+        Err(error) => tracing::warn!(
+            %error,
+            "the agent concurrency limits cannot be configured; the defaults apply"
+        ),
+    }
+    // A failed best-effort repair leaves the old strips readable. Only the
+    // strict Darwin cutover requires this repair as part of its publication.
+    let repaired = match registry.adopt_worktree_views() {
+        Ok(adopted) => {
+            if adopted.strips > 0 {
+                tracing::info!(
+                    strips = adopted.strips,
+                    panes = adopted.panes,
+                    channels = adopted.created_channels,
+                    kept = adopted.kept,
+                    failed = adopted.failed,
+                    "moved worktree strips into their checkouts' channels"
+                );
+            }
+            adopted.failed == 0
+        }
+        Err(error) if require_durable_workspace => {
+            return Err(io::Error::other(format!(
+                "Cannot reopen saved workspace views: {error}"
+            )));
+        }
+        Err(error) => {
+            tracing::error!(%error, "worktree strips were not moved into their checkouts; they still open as strips");
+            false
+        }
+    };
+    let workspace = state::WorkspaceConnections::open(registry);
+    let durable = repaired && workspace.durable();
+    if (require_durable_workspace && !durable)
+        || (managed_candidate && !workspace.writers_available())
+    {
+        return Err(io::Error::other(
+            "Cannot reopen every required workspace writer",
+        ));
+    }
+    Ok((workspace, durable))
+}
+
+#[cfg(target_os = "linux")]
+fn adopt_workspace_after_reopen(
+    host: &SharedHost,
+    mut workspace: state::WorkspaceConnections,
+    cancelled: &std::sync::atomic::AtomicBool,
+) -> bool {
+    let stopping = || cancelled.load(Ordering::Acquire) || daemon::termination_requested();
+    if stopping() {
+        return true;
+    }
+    let control_gate = Arc::clone(&host.lock().unwrap_or_else(|p| p.into_inner()).control_gate);
+    let Some(admission) = control_gate.try_shared() else {
+        return false;
+    };
+    let recover_model_effects = {
+        let state = host.lock().unwrap_or_else(|p| p.into_inner());
+        if state.is_shutting_down() {
+            return true;
+        }
+        state.startup_recovery().is_none()
+    };
+    // Do the startup model work that needed a writer before admitting new
+    // durable work. Existing terminal and chat I/O uses its own custody.
+    if recover_model_effects
+        && let Some(writer) = workspace.execution_writer()
+        && let Err(error) = update_recovery::settle_reopened_model(host, writer)
+    {
+        tracing::warn!(%error, "cannot reconcile previous workspace runs");
+    }
+    {
+        let mut state = host.lock().unwrap_or_else(|p| p.into_inner());
+        if stopping() || state.is_shutting_down() {
+            return true;
+        }
+        state.install_workspace(workspace);
+        state.workspace_reopening = false;
+    }
+    drop(admission);
+    workspace::titles::install(host);
+    tracing::info!("the shared workspace and its writers are available again");
+    daemon::wake();
+    if recover_model_effects && !stopping() {
+        if let Err(error) = model::floor::restore_presentations(None) {
+            tracing::warn!(%error, "cannot restore deferred update presentations");
+        }
+        if let Err(error) = chat::retained_actor::reconcile_startup_losses(host) {
+            tracing::warn!(%error, "cannot reconcile deferred retained actor outcomes");
+        }
+        if let Err(error) = model::floor::restore_rollback_history(host) {
+            tracing::warn!(%error, "cannot restore protected chat history after reopening the workspace");
+        }
+        save_abandoned_identities(host);
+        workspace::adopt_foreign_panes(host);
+        save_agent_pane_identities(host);
+    }
+    true
+}
+
 /// Initialize the serving daemon under its runtime and saved-data leases.
 /// The returned services stay owned by the daemon until its main loop exits.
 fn initialize_serving_host(
@@ -1023,6 +1162,7 @@ fn initialize_serving_host(
     paths: &RuntimePaths,
     first_this_boot: bool,
     require_durable_workspace: bool,
+    managed_candidate: bool,
     notification_application: crate::notifications::Application,
 ) -> Result<(Option<notifications::Broker>, activity::Monitor, bool), HostError> {
     // Before anything is launched, so the epoch precedes every launch.
@@ -1069,61 +1209,19 @@ fn initialize_serving_host(
     // and donating its state over and over.
     #[cfg(all(test, target_os = "linux"))]
     observe_fixture_startup("opening workspace model", None);
-    let durable_model = match model::Registry::open() {
-        Ok(mut registry) => {
-            match crate::agent_execution::concurrency::Setting::configured() {
-                Ok(setting) => registry.use_concurrency(setting),
-                Err(error) => tracing::warn!(
-                    %error,
-                    "the agent concurrency limits cannot be configured; the defaults apply"
-                ),
+    let durable_model = match open_workspace(require_durable_workspace, managed_candidate) {
+        Ok((workspace, durable)) => {
+            let mut state = host.lock().unwrap_or_else(|p| p.into_inner());
+            state.install_workspace(workspace);
+            #[cfg(target_os = "linux")]
+            {
+                state.workspace_reopening = false;
             }
-            // Before any client reads the model: a window must never see a
-            // worktree's panes outside its checkout's channel.
-            let adopted = match registry.adopt_worktree_views() {
-                Ok(adopted) => {
-                    if adopted.strips > 0 {
-                        tracing::info!(
-                            strips = adopted.strips,
-                            panes = adopted.panes,
-                            channels = adopted.created_channels,
-                            kept = adopted.kept,
-                            failed = adopted.failed,
-                            "moved worktree strips into their checkouts' channels"
-                        );
-                    }
-                    adopted.failed == 0
-                }
-                Err(error) if require_durable_workspace => {
-                    return Err(io::Error::other(format!(
-                        "Cannot reopen saved workspace views: {error}"
-                    ))
-                    .into());
-                }
-                Err(error) => {
-                    tracing::error!(%error, "worktree strips were not moved into their checkouts; they still open as strips");
-                    false
-                }
-            };
-            let writers_available = host
-                .lock()
-                .unwrap_or_else(|p| p.into_inner())
-                .install_model(registry);
-            if require_durable_workspace && !(adopted && writers_available) {
-                return Err(
-                    io::Error::other("Cannot reopen every required workspace writer").into(),
-                );
-            }
-            adopted && writers_available
+            durable
         }
-        Err(error) if require_durable_workspace => {
-            return Err(io::Error::other(format!(
-                "Cannot reopen the shared workspace model: {error}"
-            ))
-            .into());
-        }
+        Err(error) if require_durable_workspace => return Err(error.into()),
         Err(error) => {
-            tracing::error!(%error, "the shared workspace model is unavailable; channels will not be shared between windows");
+            tracing::error!(%error, "the shared workspace is unavailable; the daemon can still host sessions");
             false
         }
     };
@@ -1254,6 +1352,8 @@ pub fn run(mut admission: DaemonAdmission) -> Result<(), HostError> {
         Ok(claim) => Some(claim),
         Err(error) => match crate::instance::state_claim::state_in_use(&error) {
             Some(refusal) => return Err(HostError::StateInUse(refusal.clone())),
+            #[cfg(target_os = "linux")]
+            None if managed_candidate => return Err(error.into()),
             #[cfg(target_os = "macos")]
             None if ready_admission.is_some()
                 || !crate::instance::IS_DEVELOPMENT
@@ -1296,6 +1396,12 @@ pub fn run(mut admission: DaemonAdmission) -> Result<(), HostError> {
             |dirs| dirs.data_dir().to_path_buf(),
         );
     let mut state = HostState::new(proof);
+    #[cfg(not(target_os = "linux"))]
+    let managed_candidate = false;
+    #[cfg(target_os = "linux")]
+    {
+        state.workspace_reopening = managed_candidate;
+    }
     let (close_journal, _close_write_retry) = chat::background_close::Journal::start(
         receipt_root.join("chat-close-receipts"),
         Arc::clone(&state.control_gate),
@@ -1381,8 +1487,19 @@ pub fn run(mut admission: DaemonAdmission) -> Result<(), HostError> {
         &paths,
         first_this_boot,
         require_durable_workspace,
+        managed_candidate,
         notification_application,
     )?;
+    #[cfg(target_os = "linux")]
+    let mut workspace_retry = if workspace_reopening(&host) {
+        // Allocate the worker before adopting owners. It does not open or
+        // publish a model until synchronous restoration is complete.
+        Some(workspace_reopen::Retry::new(&host)?)
+    } else {
+        None
+    };
+    #[cfg(target_os = "linux")]
+    let mut start_reopened_services = workspace_retry.is_some();
     #[cfg(target_os = "macos")]
     if _durable_workspace && let Some(ready) = &ready_admission {
         ready.finish_workspace_initialization()?;
@@ -1502,18 +1619,6 @@ pub fn run(mut admission: DaemonAdmission) -> Result<(), HostError> {
             }
         }
     })?;
-    // A managed Linux candidate may already have migrated storage or adopted
-    // original owners. Keep that daemon and its inspection route, but withhold
-    // Ready so neither the coordinator nor its finisher can certify the update.
-    #[cfg(target_os = "linux")]
-    if managed_candidate && !_durable_workspace {
-        let detail =
-            "The replacement terminal service could not reopen the durable shared workspace";
-        host.lock()
-            .unwrap_or_else(|p| p.into_inner())
-            .retain_startup_recovery(detail.into());
-        tracing::error!("{detail}");
-    }
     let next_client_id = AtomicU64::new(1);
     let client_capacity = ClientCapacity::new(MAX_ACTIVE_CLIENTS);
     let mut clients = Vec::new();
@@ -1624,21 +1729,9 @@ pub fn run(mut admission: DaemonAdmission) -> Result<(), HostError> {
     if !recovery_only {
         let collect_host = Arc::downgrade(&host);
         let runtime_root = paths.directory.clone();
-        let collect_model = host
-            .lock()
-            .unwrap_or_else(|p| p.into_inner())
-            .independent_model()
-            .and_then(|connection| match connection {
-                Ok(connection) => Some(connection),
-                Err(error) => {
-                    tracing::warn!(%error, "workspace view maintenance will not run periodically");
-                    None
-                }
-            });
         if let Err(error) = start_runtime_collection(
             collect_host,
             runtime_root,
-            collect_model,
             recovered_archives.as_ref().map(|scope| scope.0.clone()),
         ) {
             tracing::warn!(%error, "runtime directory caches will be reclaimed only at startup");
@@ -1657,7 +1750,7 @@ pub fn run(mut admission: DaemonAdmission) -> Result<(), HostError> {
             }
         }
     };
-    let mut automation_broker = if recovery_only {
+    let mut automation_broker = if recovery_only || workspace_reopening(&host) {
         None
     } else {
         match automations::start(&host) {
@@ -1686,7 +1779,7 @@ pub fn run(mut admission: DaemonAdmission) -> Result<(), HostError> {
     };
     #[cfg(all(test, target_os = "linux"))]
     observe_fixture_startup("starting mailbox courier", None);
-    let mut courier = if recovery_only {
+    let mut courier = if recovery_only || workspace_reopening(&host) {
         None
     } else {
         match agent_execution::mailbox::Courier::start_with_update_fence(&host) {
@@ -1724,6 +1817,11 @@ pub fn run(mut admission: DaemonAdmission) -> Result<(), HostError> {
             None
         }
     };
+
+    #[cfg(target_os = "linux")]
+    if let Some(retry) = &mut workspace_retry {
+        retry.begin();
+    }
 
     let mut runtime_error = None;
     let mut ordinary_exit_drain: Option<crate::daemon::child_reaper::ExitDrain> = None;
@@ -1811,6 +1909,28 @@ pub fn run(mut admission: DaemonAdmission) -> Result<(), HostError> {
             .lock()
             .unwrap_or_else(|p| p.into_inner())
             .is_shutting_down();
+        #[cfg(target_os = "linux")]
+        if start_reopened_services && !workspace_reopening(&host) && !exit_requested {
+            start_reopened_services = false;
+            if !recovery_only
+                && host
+                    .lock()
+                    .unwrap_or_else(|p| p.into_inner())
+                    .startup_recovery()
+                    .is_none()
+            {
+                automation_broker = automations::start(&host)
+                    .inspect_err(
+                        |error| tracing::warn!(%error, "scheduled automations are unavailable"),
+                    )
+                    .ok();
+                courier = agent_execution::mailbox::Courier::start_with_update_fence(&host)
+                    .inspect_err(
+                        |error| tracing::warn!(%error, "messages between sessions are unavailable"),
+                    )
+                    .ok();
+            }
+        }
         if let Some(drain) = &ordinary_exit_drain {
             if !ordinary_cleanup_started {
                 ordinary_cleanup_started = finish_shutdown_owners(&host, &mut runtime_error, false);
@@ -1838,6 +1958,8 @@ pub fn run(mut admission: DaemonAdmission) -> Result<(), HostError> {
 
                     // Stop autonomous producers once, then use the original
                     // cleanup paths, outside control admission.
+                    #[cfg(target_os = "linux")]
+                    drop(workspace_retry.take());
                     drop(stall_watch.take());
                     drop(automation_broker.take());
                     drop(courier.take());
@@ -1924,6 +2046,8 @@ pub fn run(mut admission: DaemonAdmission) -> Result<(), HostError> {
         }
     }
 
+    #[cfg(target_os = "linux")]
+    drop(workspace_retry.take());
     tracing::info!("cagents daemon is shutting down");
     if ordinary_exit_drain.is_some() {
         // Already fenced atomically with the final startup/core absence check.
@@ -2077,6 +2201,10 @@ fn finish_chat_shutdown(host: &SharedHost) -> Result<(), String> {
     };
     let mut result = state::finish_upgrade(host);
     for (session, chat) in chats {
+        #[cfg(target_os = "linux")]
+        let mut workspace_commit_deferred = false;
+        #[cfg(not(target_os = "linux"))]
+        let workspace_commit_deferred = false;
         // A committed upgrade transfers ownership, including when the final
         // checkpoint write fails. Explicit Stop/Close still tears down the
         // provider; exiting the upgrading daemon must not undo preservation.
@@ -2091,8 +2219,17 @@ fn finish_chat_shutdown(host: &SharedHost) -> Result<(), String> {
                     // Preserve that ownership on failure, before retiring the
                     // delegated session record below. A paired CLI view closes
                     // first, with the proof its resume requires.
-                    chat::retained_actor::close_paired_view(host, session.id)
-                        .and_then(|()| chat::retained_actor::finish_close(host, &chat, &session))
+                    chat::retained_actor::close_paired_view(host, session.id)?;
+                    #[cfg(target_os = "linux")]
+                    {
+                        workspace_commit_deferred =
+                            chat::retained_actor::defer_proved_shutdown(host, &chat, &session)?;
+                    }
+                    if workspace_commit_deferred {
+                        Ok(())
+                    } else {
+                        chat::retained_actor::finish_close(host, &chat, &session)
+                    }
                 } else {
                     Ok(())
                 }
@@ -2117,7 +2254,9 @@ fn finish_chat_shutdown(host: &SharedHost) -> Result<(), String> {
                 // delegated authority and runs before a new daemon can resume
                 // the UI descriptor with another proof; absence alone cannot do
                 // this. The agent, pane and channel stay so it resumes in place.
-                if let Err(error) = agent_execution::stopped(host, &session) {
+                if !workspace_commit_deferred
+                    && let Err(error) = agent_execution::stopped(host, &session)
+                {
                     tracing::warn!(%error, "delegated provider stop was not saved");
                     if result.is_ok() {
                         result = Err(error);
