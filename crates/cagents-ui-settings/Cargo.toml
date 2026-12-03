@@ -21,6 +21,10 @@ cagents-dictate = { path = "../cagents-dictate" }
 cagents-ui-kit = { path = "../cagents-ui-kit" }
 libcosmic = { git = "https://github.com/pop-os/libcosmic.git", rev = "caec74c2559924443f12fc6faf97a5bcefe6271d", default-features = false, features = ["a11y", "markdown", "multi-window", "surface-message", "tokio", "wgpu", "winit", "xdg-portal"] }
 serde = { version = "1.0", features = ["derive"] }
+# Match the application's runtime features so focused checks reuse its
+# Tokio-dependent build artifacts.
+tokio = { version = "1.47", features = ["signal"] }
 
 [dev-dependencies]
 cagents-ui-kit = { path = "../cagents-ui-kit", features = ["test-support"] }
+tokio = { version = "1.47", features = ["test-util"] }

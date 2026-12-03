@@ -1618,6 +1618,7 @@ dependencies = [
  "cagents-ui-kit",
  "libcosmic",
  "serde",
+ "tokio",
 ]
 
 [[package]]
