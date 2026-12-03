@@ -3727,6 +3727,77 @@ fn child_hydration_buffers_live_output_and_routes_unique_rpc_ids() {
     assert!(foreign.events.is_empty());
 }
 
+fn child_delta(text: &str) -> Value {
+    json!({"method":"item/agentMessage/delta","params":{
+        "threadId":"child-exact","turnId":"turn","itemId":"answer","delta":text
+    }})
+}
+
+#[test]
+fn child_hydration_overflow_replays_live_frames_in_order() {
+    for (limit, snippets, byte_limit) in [
+        (
+            "frame count",
+            (0..128).map(|index| format!("delta {index}\n")).collect(),
+            None,
+        ),
+        (
+            "encoded bytes",
+            vec!["first: \"café\"\n".into(), "second".into()],
+            Some(512 * 1024),
+        ),
+    ] {
+        let mut parent = adapter();
+        let mut discovered = Step::default();
+        parent
+            .discover_child("child-exact", &json!({"status":"running"}), &mut discovered)
+            .unwrap();
+
+        let mut frames: Vec<_> = snippets.iter().map(|text| child_delta(text)).collect();
+        if let Some(byte_limit) = byte_limit {
+            // Include escaped and multibyte characters in the counted JSON.
+            frames[1]["params"]["padding"] = json!("");
+            let encoded: usize = frames.iter().map(|frame| frame.to_string().len()).sum();
+            frames[1]["params"]["padding"] = json!("x".repeat(byte_limit - encoded));
+        }
+        for frame in frames {
+            assert!(parent.receive(frame).unwrap().events.is_empty(), "{limit}");
+        }
+
+        let overflow = parent.receive(child_delta("overflow")).unwrap();
+        let deltas: Vec<_> = overflow
+            .events
+            .iter()
+            .filter_map(|event| match event {
+                Event::SubagentTextDelta { id, delta, .. } if id == "child-exact" => {
+                    Some(delta.as_str())
+                }
+                _ => None,
+            })
+            .collect();
+        let mut expected: Vec<_> = snippets.iter().map(String::as_str).collect();
+        expected.push("overflow");
+        assert_eq!(deltas, expected, "{limit}");
+        assert!(!parent.child_buffer.contains_key("child-exact"));
+
+        let late = parent
+            .receive(json!({"id":discovered.writes[0]["id"],"result":{
+                "thread":{"id":"child-exact","status":{"type":"idle"}},
+                "initialTurnsPage":{"data":[{"id":"old","status":"completed",
+                    "items":[{"id":"stale","type":"agentMessage","text":"stale history"}]
+                }],"nextCursor":null}
+            }}))
+            .unwrap();
+        assert!(
+            !late.events.iter().any(|event| matches!(
+                event,
+                Event::SubagentItem { .. } | Event::SubagentTextDelta { .. }
+            )),
+            "{limit}"
+        );
+    }
+}
+
 #[test]
 fn a_queue_removal_is_answered_as_removed_or_refused() {
     for (answer, removed) in [
