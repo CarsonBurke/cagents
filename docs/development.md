@@ -2436,17 +2436,14 @@ built only with the host's `qualification` feature ([qualifying a Codex
 version](daemon.md#native-provider-continuity)); `check:host` enables it so
 the target keeps compiling.
 
-The 40,000-path mutation regression lives in `repository_scale_contract`, so a
-library-suite run does not also create and mutate that filesystem fixture.
-`--all-targets` still runs it in both HOST and UI lanes. When changing repository
-mutations or pathspec handling, include its explicit target:
+The browserless UI lane runs `repository_scale_contract` on Linux. It stages,
+unstages and discards 40,000 paths through the local Git implementation shared
+with the host lane. When changing repository mutations or pathspec handling,
+run the contract directly.
 
 ```sh
-scripts/cargo-gate test --locked --no-default-features -p cagents --features host --test shared_contracts repository_scale_contract::
+scripts/cargo-gate test --locked --no-default-features -p cagents --features ui --test shared_contracts repository_scale_contract::
 ```
-
-The fixture retains its disk-backed private namespace, subprocess deadline and
-process-family cleanup checks. Its test count and workload are unchanged.
 
 Run `mise run fmt:check` (`scripts/check-format`) after Rust edits, or
 `mise run fmt` to rewrite the same files. The check runs `cargo fmt --check` for
