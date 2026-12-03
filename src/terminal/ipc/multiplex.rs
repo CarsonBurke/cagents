@@ -208,7 +208,7 @@ enum SendState {
 
 struct Stream {
     traffic: Traffic,
-    receive_grant: Arc<ReceiveGrant>,
+    receive_grant: Option<Arc<ReceiveGrant>>,
     send: SendState,
     remote_finished: bool,
     send_credit: u32,
@@ -222,7 +222,7 @@ impl Stream {
     fn new(traffic: Traffic, receive_grant: Arc<ReceiveGrant>) -> Self {
         Self {
             traffic,
-            receive_grant,
+            receive_grant: Some(receive_grant),
             send: SendState::Open,
             remote_finished: false,
             send_credit: traffic.window(),
@@ -344,6 +344,7 @@ impl Flow {
             return Ok(());
         }
         stream.send = SendState::Cancelled;
+        stream.receive_grant = None;
         let traffic = stream.traffic;
         if stream.pending_credit == 0 {
             self.credit_or_cancel.push_back(id);
@@ -372,13 +373,17 @@ impl Flow {
                 if stream.remote_finished {
                     return Err(FlowError::StreamClosed);
                 }
+                let grant = stream
+                    .receive_grant
+                    .as_ref()
+                    .ok_or(FlowError::StreamClosed)?;
                 let amount = chunk_amount(&bytes)?;
                 stream.receive_credit = stream
                     .receive_credit
                     .checked_sub(amount)
                     .ok_or(FlowError::InvalidCredit)?;
                 Ok(Received::Data(Chunk {
-                    grant: Arc::clone(&stream.receive_grant),
+                    grant: Arc::clone(grant),
                     stream: id,
                     amount,
                     bytes,
@@ -414,10 +419,10 @@ impl Flow {
         let Some(stream) = self.streams.get_mut(&chunk.stream) else {
             return;
         };
-        if !Arc::ptr_eq(&chunk.grant, &stream.receive_grant)
-            || stream.send == SendState::Cancelled
-            || stream.remote_finished
-        {
+        let Some(grant) = &stream.receive_grant else {
+            return;
+        };
+        if !Arc::ptr_eq(&chunk.grant, grant) || stream.remote_finished {
             return;
         }
         if stream.pending_credit == 0 {
