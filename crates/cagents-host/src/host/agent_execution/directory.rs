@@ -1,6 +1,11 @@
 //! Answers directory reads from the live hosted sessions and the durable
 //! delegation records. Reading confers no authority over any listed session.
 
+mod hosted;
+
+use hosted::hosted_sessions;
+pub(in crate::host) use hosted::{Live, live_sessions};
+
 use super::{SharedHost, caller, registry};
 use crate::workspace_model::views::Scope as ViewScope;
 use crate::{
@@ -21,21 +26,6 @@ use std::{
     collections::{BTreeMap, HashMap, HashSet},
     path::{Path, PathBuf},
 };
-
-/// What the host lock yields; everything slower happens after releasing it.
-pub(in crate::host) struct Live {
-    pub(in crate::host) id: TerminalId,
-    pub(super) surface: Surface,
-    pub(in crate::host) provider: Option<Provider>,
-    pub(in crate::host) title: Option<String>,
-    pub(in crate::host) state: ActivityState,
-    pub(in crate::host) directory: PathBuf,
-    /// A chat whose provider exited; only channel listings include one.
-    pub(in crate::host) exited: bool,
-    pub(in crate::host) failure: Option<String>,
-    /// A chat's runtime, for what a listing reads after releasing the host.
-    pub(in crate::host) chat: Option<crate::chat::runtime::Handle>,
-}
 
 /// A failure is context in a listing, not a diagnostic dump.
 const FAILURE_BYTES: usize = 300;
@@ -580,64 +570,6 @@ pub(in crate::host) fn named(projects: &[ModelProject], name: &Path) -> Result<P
                 .join(", ")
         )),
     }
-}
-
-/// Live provider conversations and terminals; the caller decides which
-/// plain shells matter.
-pub(in crate::host) fn live_sessions(host: &SharedHost) -> Vec<Live> {
-    hosted_sessions(host, false)
-}
-
-/// Read running and stopped chats together so an exit during a directory
-/// read cannot list the same conversation twice.
-fn hosted_sessions(host: &SharedHost, include_stopped: bool) -> Vec<Live> {
-    let state = host.lock().unwrap_or_else(|p| p.into_inner());
-    let mut live = Vec::new();
-    for (id, record) in &state.chats {
-        let exited = !record.provider_running();
-        if exited && !include_stopped {
-            continue;
-        }
-        live.push(Live {
-            id: *id,
-            surface: Surface::Chat,
-            provider: Some(record.session.launch.provider),
-            // Resident metadata only; a directory read never loads a transcript.
-            title: record.handle.title(),
-            state: if exited {
-                ActivityState::Idle
-            } else {
-                record.handle.activity()
-            },
-            directory: record.session.launch.recipe.working_directory.clone(),
-            exited,
-            failure: record.handle.failure(),
-            chat: Some(record.handle.clone()),
-        });
-    }
-    for (id, record) in &state.terminals {
-        // A chat's own terminal view and an agent's console present a
-        // conversation already listed as a chat.
-        if record.handle.is_completed()
-            || state.chats.contains_key(id)
-            || crate::agent_execution::console_agent(&record.session.launch).is_some()
-        {
-            continue;
-        }
-        let activity = record.handle.agent_activity();
-        live.push(Live {
-            id: *id,
-            surface: Surface::Terminal,
-            provider: activity.map(|activity| activity.provider),
-            title: record.conversation_title().map(str::to_owned),
-            state: activity.map_or(ActivityState::Unknown, |activity| activity.state),
-            directory: record.current_directory().to_path_buf(),
-            exited: false,
-            failure: None,
-            chat: None,
-        });
-    }
-    live
 }
 
 /// Chats a pane still shows that this daemon is not hosting, such as one
