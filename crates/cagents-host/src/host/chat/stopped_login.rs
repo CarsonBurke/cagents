@@ -1,0 +1,39 @@
+//! Exact recovery admission for a stopped direct ACP writer whose login failed.
+
+use super::{DirectResume, HostState, ResumeExecution, Session, chat};
+
+pub(super) fn candidate(state: &HostState, source: &Session) -> Option<DirectResume> {
+    let record = state.chats.get(&source.id)?;
+    let handle = &record.handle;
+    if !source.launch.provider.speaks_acp()
+        || source.proof.as_ref() != Some(state.proof())
+        || record.current_session() != *source
+        || source.terminal.is_some()
+        || record.paired_terminal.is_some()
+        || record.returning_terminal
+        || !handle.is_completed()
+        || handle.is_read_only_history()
+        || handle.is_close_only()
+        || handle.actor_identity().is_some()
+        || !handle
+            .failure()
+            .is_some_and(|failure| chat::requires_sign_in(source.launch.provider, &failure))
+        || handle.launch_account_scope().is_err()
+    {
+        return None;
+    }
+    // A saved name can come from the failed session/load request even when
+    // login failed before the provider confirmed it. A different confirmed
+    // name is never authority to restart the requested session.
+    if let Some(confirmed) = handle.confirmed_session_id()
+        && source.launch.session_id.as_deref() != Some(&confirmed)
+    {
+        return None;
+    }
+    Some(DirectResume {
+        source: source.clone(),
+        execution: ResumeExecution::Stopped(record.execution_instance),
+        permission_mode: handle.permission_mode(),
+        login_refusal: true,
+    })
+}

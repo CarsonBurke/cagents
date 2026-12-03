@@ -444,3 +444,171 @@ fn a_late_follow_up_interrupt_leaves_the_next_interactive_turn_running() {
     assert_eq!(settled(&host, last.run.id).state, State::Succeeded);
     assert!(close(&host, &person, agent).unwrap().closed);
 }
+
+#[test]
+fn stopped_named_acp_load_resumes_with_the_exact_identity_and_account() {
+    if isolated("host::agent_execution::tests::acp_mode::stopped_named_acp_load_resumes_with_the_exact_identity_and_account").is_some() {
+        return;
+    }
+    let (host, _, path) = fixture();
+    let root = path.parent().unwrap();
+    install_fixture_scripts(root);
+    let provider = install_fixture_provider(root, "agy", "agy");
+    let home = root.join("home/.gemini");
+    std::fs::create_dir_all(&home).unwrap();
+    let saved_id = uuid::Uuid::new_v4().to_string();
+    std::fs::create_dir_all(provider.join("sessions")).unwrap();
+    std::fs::write(
+        provider.join("sessions").join(format!("{saved_id}.jsonl")),
+        "{\"sessionUpdate\":\"user_message_chunk\",\"content\":{\"type\":\"text\",\"text\":\"Earlier prompt\"}}\n",
+    ).unwrap();
+    let marker = provider.join("signed-out");
+    std::fs::write(&marker, "").unwrap();
+    let mut session = chat::fresh_session(
+        Provider::Antigravity,
+        TerminalId::new(),
+        root.join("project"),
+        &crate::account::Account::system(Provider::Antigravity),
+    )
+    .unwrap();
+    session.launch.session_id = Some(saved_id.clone());
+    session.launch.recipe.arguments = vec!["--mode".into(), "plan".into()];
+    let request = |request| crate::host::chat::process(&host, 17, request);
+    let start = |session| ClientRequest::ChatStart {
+        session,
+        source: None,
+        terminate_source: false,
+        execution_environment: Default::default(),
+    };
+    request(start(session.clone())).unwrap();
+    let failed = host.lock().unwrap().chats[&session.id].handle.clone();
+    eventually(
+        || failed.is_completed(),
+        "the sign-in refusal left a provider",
+    );
+    let source = host.lock().unwrap().chats[&session.id].current_session();
+    assert_eq!(source.launch.session_id.as_deref(), Some(saved_id.as_str()));
+    assert!(failed.confirmed_session_id().is_none());
+    let current_is_failed = || {
+        host.lock().unwrap().chats[&source.id]
+            .handle
+            .same_actor(&failed)
+    };
+    let resume = || ClientRequest::ChatResumeDirect {
+        source: source.clone(),
+        execution_environment: Default::default(),
+    };
+    assert!(
+        request(start(source.clone())).is_err(),
+        "ordinary start ignored the completed failure"
+    );
+    assert!(
+        request(resume()).is_err(),
+        "an unsigned account replaced the stopped pane"
+    );
+    assert!(current_is_failed());
+    let mut changed = source.clone();
+    changed.launch.recipe.working_directory = root.to_owned();
+    assert!(
+        request(ClientRequest::ChatResumeDirect {
+            source: changed,
+            execution_environment: Default::default(),
+        })
+        .is_err()
+    );
+
+    std::fs::remove_file(marker).unwrap();
+    let aside = home.with_extension("before");
+    std::fs::rename(&home, &aside).unwrap();
+    std::fs::create_dir(&home).unwrap();
+    assert!(
+        request(resume()).is_err(),
+        "a swapped home was allowed to take the pane"
+    );
+    assert!(current_is_failed());
+    std::fs::remove_dir(&home).unwrap();
+    std::fs::rename(aside, home).unwrap();
+
+    let ServerResponse::ChatAttached {
+        session: resumed,
+        snapshot,
+    } = request(resume()).unwrap()
+    else {
+        panic!("resume did not attach");
+    };
+    assert_eq!(resumed, source);
+    assert_eq!(snapshot.permission_mode.as_deref(), Some("plan"));
+    assert!(snapshot.ready && !snapshot.exited);
+    let count_loads = || {
+        frames(&provider)
+            .iter()
+            .filter(|frame| frame["method"] == "session/load")
+            .count()
+    };
+    let before_retry = count_loads();
+    request(resume()).unwrap();
+    assert_eq!(
+        count_loads(),
+        before_retry,
+        "a lost reply created another writer"
+    );
+    assert!(!current_is_failed());
+    request(ClientRequest::ChatClose {
+        chat_id: session.id,
+    })
+    .unwrap();
+}
+
+#[test]
+fn cli_resume_retries_the_unnamed_acp_agents_initial_prompt_once() {
+    if isolated("host::agent_execution::tests::acp_mode::cli_resume_retries_the_unnamed_acp_agents_initial_prompt_once").is_some() {
+        return;
+    }
+    let (host, mut request, path) = fixture();
+    let root = path.parent().unwrap();
+    install_fixture_scripts(root);
+    let provider = install_fixture_provider(root, "agy", "agy");
+    std::fs::create_dir_all(root.join("home/.gemini")).unwrap();
+    let marker = provider.join("signed-out");
+    std::fs::write(&marker, "").unwrap();
+    let Destination::New(spec) = &mut request.destination else {
+        unreachable!()
+    };
+    spec.provider = Provider::Antigravity;
+    spec.permission_mode = Some("plan".into());
+    let person = Authority::default();
+    let accepted = submit(&host, &person, request.clone()).unwrap();
+    let failed = settled(&host, accepted.run.id);
+    assert_eq!(failed.state, State::Failed, "{failed:?}");
+    assert!(failed.provider_key.is_none());
+    let registry = registry(&host).unwrap();
+    let agent = registry.lock().unwrap().agent(accepted.agent.id).unwrap();
+    let Some(HostedSession::Chat(stopped)) = agent.session else {
+        panic!("agent owns no stopped chat")
+    };
+    let old = host.lock().unwrap().chats[&stopped.id].handle.clone();
+    eventually(|| old.is_completed(), "the failed provider never completed");
+    assert!(old.confirmed_session_id().is_none());
+    let id = agent.id.to_string();
+    assert!(super::resume::resume(&host, &person, &id).is_err());
+    std::fs::remove_file(marker).unwrap();
+    let resumed = super::resume::resume(&host, &person, &id).unwrap();
+    assert_eq!(resumed.session, stopped.id);
+    assert_eq!(resumed.agent, Some(agent.id));
+    let replay = registry.lock().unwrap().latest_agent_run(agent.id).unwrap();
+    assert_ne!(replay.id, accepted.run.id);
+    assert_eq!(settled(&host, replay.id).state, State::Succeeded);
+    assert!(
+        super::resume::resume(&host, &person, &id)
+            .unwrap()
+            .already_running
+    );
+
+    let prompts: Vec<_> = frames(&provider)
+        .into_iter()
+        .filter(|frame| frame["method"] == "session/prompt")
+        .collect();
+    assert_eq!(prompts.len(), 1);
+    assert_eq!(prompts[0]["params"]["prompt"][0]["text"], request.prompt);
+    assert!(close(&host, &person, agent.id).unwrap().closed);
+}

@@ -2060,11 +2060,14 @@ fn resume_direct(
 fn matches_direct_resume(source: &Session, attached: &Session, snapshot: &Snapshot) -> bool {
     source.id == attached.id
         && source.proof == attached.proof
-        && source.launch == attached.launch
+        && (source.launch == attached.launch
+            || (source.launch.provider.speaks_acp()
+                && source.launch.session_id.is_none()
+                && super::is_confirmed_identity_update(source, attached)))
         && source.terminal == attached.terminal
         && source.owned_codex_listener == attached.owned_codex_listener
         && attached.has_valid_native_continuity()
-        && snapshot.session_id == source.launch.session_id
+        && snapshot.session_id == attached.launch.session_id
 }
 
 /// A retained Claude card whose helper no daemon hosts any more, typically
