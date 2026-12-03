@@ -657,7 +657,7 @@ fn antigravity_link_checks_the_device_version_before_saving() {
     fs::write(&version, "1.5.21\n").unwrap();
     let refused = fixture.output(&link);
     assert!(!refused.status.success(), "{refused:?}");
-    let response: Value = serde_json::from_slice(&refused.stdout).unwrap();
+    let response: Value = serde_json::from_slice(&refused.stderr).unwrap();
     assert!(
         response["error"]["message"].as_str().is_some_and(
             |message| message.contains(cagents::agent::antigravity::ACCOUNT_HOME_UNSUPPORTED)
