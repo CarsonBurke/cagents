@@ -100,9 +100,10 @@ pub use worker::run_worker;
 use worker::{
     finish_handoff, finish_reopening_windows, finish_worker, inherited_lock,
     preflight_candidate_preparation, preflight_recovery_shell, record_handoff_failure,
-    record_primary_failure, recording_error_before_reopen, restores_previous_build,
-    verify_installed_window_owner, verify_reopened_service,
+    record_primary_failure, restores_previous_build, verify_installed_window_owner,
 };
+#[cfg(all(test, feature = "host"))]
+use worker::{recording_error_before_reopen, verify_reopened_service};
 #[cfg(feature = "ui")]
 pub mod startup;
 #[cfg(feature = "ui")]

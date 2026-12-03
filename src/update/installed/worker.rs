@@ -789,3 +789,236 @@ pub(super) fn wait_for_daemon_start(
         report_overdue_startup(state, job)
     })
 }
+
+#[cfg(all(test, not(any(feature = "host", feature = "ui"))))]
+mod tests {
+    use super::*;
+
+    #[test]
+    #[cfg_attr(
+        not(target_os = "linux"),
+        ignore = "self-update is Linux-only: it relies on memfd seals and /proc"
+    )]
+    fn stopped_installed_candidate_rolls_back_only_without_a_live_writer() {
+        use std::os::unix::fs::{PermissionsExt, symlink};
+        const ROOT: &str = "CAGENTS_INSTALLED_ROLLBACK_FIXTURE_ROOT";
+        let Some(root) = std::env::var_os(ROOT) else {
+            let root = tempfile::tempdir().unwrap();
+            for member in ["runtime", "home"] {
+                fs::create_dir(root.path().join(member)).unwrap();
+                fs::set_permissions(root.path().join(member), fs::Permissions::from_mode(0o700))
+                    .unwrap();
+            }
+            let selector = thread::current().name().unwrap().to_owned();
+            let output = Command::new(std::env::current_exe().unwrap())
+                .args(["--exact", &selector, "--nocapture", "--test-threads=1"])
+                .env(ROOT, root.path())
+                .env("XDG_RUNTIME_DIR", root.path().join("runtime"))
+                .env("XDG_DATA_HOME", root.path().join("data"))
+                .env("HOME", root.path().join("home"))
+                .output()
+                .unwrap();
+            assert!(output.status.success(), "{output:?}");
+            return;
+        };
+        let root = PathBuf::from(root);
+        let old = root.join("versions/old");
+        let candidate = root.join("versions/candidate");
+        let layout = InstallLayout {
+            prefix: root.clone(),
+            version_root: candidate.clone(),
+            version: "candidate".into(),
+        };
+        let published = Selection {
+            current: candidate.clone(),
+            previous_link: None,
+        };
+        for version in [&old, &candidate] {
+            fs::create_dir_all(version.join("bin")).unwrap();
+        }
+        symlink("versions/candidate", root.join("current")).unwrap();
+        fs::write(candidate.join("bin/ceditor"), "bundled editor").unwrap();
+        let launcher = root.join(".ceditor-launcher");
+        fs::write(
+            &launcher,
+            "#!/bin/sh\n# cagents managed ceditor launcher v1\n# cagents ceditor launcher revision 2\n",
+        )
+        .unwrap();
+        let public = root.join("home/.local/bin/ceditor");
+        fs::create_dir_all(public.parent().unwrap()).unwrap();
+        symlink(&launcher, &public).unwrap();
+        let desktop = root.join("data/applications/io.github.cagents.ceditor.desktop");
+        fs::create_dir_all(desktop.parent().unwrap()).unwrap();
+        symlink(
+            root.join("current/share/applications/io.github.cagents.ceditor.desktop"),
+            &desktop,
+        )
+        .unwrap();
+        let icon = root.join("data/icons/hicolor/scalable/apps/io.github.cagents.ceditor.svg");
+        fs::create_dir_all(icon.parent().unwrap()).unwrap();
+        fs::write(&icon, "independent editor icon").unwrap();
+        let cli = candidate.join("bin/cagents");
+        fs::write(
+            &cli,
+            r#"#!/usr/bin/python3
+import fcntl, os, pathlib, sys
+assert os.environ['CAGENTS_DAEMON_LEASE_FD'] == '199'
+assert 'FLOCK' in pathlib.Path('/proc/self/fdinfo/199').read_text()
+fcntl.flock(199, fcntl.LOCK_EX | fcntl.LOCK_NB)
+root=pathlib.Path(__file__).resolve().parents[3]
+if sys.argv[1:] == ['daemon', 'store-schema']:
+ print(23)
+elif sys.argv[1:] == ['daemon', 'downgrade-store', '23']:
+ if (root/'fail-conversion').exists(): sys.exit(1)
+ (root/'converted').write_text('23')
+else: raise AssertionError(sys.argv)
+"#,
+        )
+        .unwrap();
+        fs::set_permissions(&cli, fs::Permissions::from_mode(0o700)).unwrap();
+        let paths = crate::daemon::RuntimePaths::discover().unwrap();
+        fs::create_dir_all(&paths.directory).unwrap();
+        fs::set_permissions(&paths.directory, fs::Permissions::from_mode(0o700)).unwrap();
+        let mut stopped = Command::new("true").spawn().unwrap();
+        let stopped_pid = stopped.id();
+        stopped.wait().unwrap();
+        let proof = crate::model::HostSessionProof {
+            host_session_id: crate::model::HostSessionId::new("installed-rollback"),
+            boot_id: crate::daemon::read_boot_id().unwrap(),
+            host_incarnation: crate::model::HostIncarnation::new("installed-rollback"),
+        };
+        let metadata =
+            |pid| serde_json::to_vec(&serde_json::json!({"pid":pid,"proof":proof})).unwrap();
+        let mut lock = OpenOptions::new()
+            .write(true)
+            .read(true)
+            .create_new(true)
+            .mode(0o600)
+            .open(&paths.lock)
+            .unwrap();
+        lock.write_all(&metadata(stopped_pid)).unwrap();
+        let mut lease = crate::daemon::lease_handoff::LeaseHandoff::try_acquire(&paths).unwrap();
+        let guard = crate::instance::UiUpdateGuard::acquire().unwrap();
+        let schema = stopped_store_schema(&candidate, &guard, lease.as_ref().unwrap()).unwrap();
+        assert_eq!(schema, 23);
+        // Conversion failure must leave the only readable installation selected.
+        fs::write(root.join("fail-conversion"), "fail").unwrap();
+        assert!(
+            rollback_stopped_candidate(
+                &layout,
+                &published,
+                &old,
+                Some(schema),
+                true,
+                &guard,
+                &mut lease
+            )
+            .is_err()
+        );
+        assert_eq!(root.join("current").canonicalize().unwrap(), candidate);
+        assert_eq!(public.read_link().unwrap(), launcher);
+        assert!(desktop.is_symlink());
+        // A command that never spawned cannot have converted the store; old
+        // recovery must not depend on invoking that unavailable candidate.
+        assert!(
+            rollback_stopped_candidate(&layout, &published, &old, None, false, &guard, &mut lease,)
+                .unwrap()
+        );
+        assert_eq!(root.join("current").canonicalize().unwrap(), old);
+        assert!(!public.is_symlink());
+        assert!(!desktop.is_symlink());
+        assert!(!launcher.exists());
+        assert_eq!(fs::read_to_string(icon).unwrap(), "independent editor icon");
+        assert!(!root.join("converted").exists());
+        fs::remove_file(root.join("current")).unwrap();
+        symlink("versions/candidate", root.join("current")).unwrap();
+        fs::remove_file(root.join("fail-conversion")).unwrap();
+        // A live metadata owner keeps its matched installation and store.
+        lock.seek(SeekFrom::Start(0)).unwrap();
+        lock.set_len(0).unwrap();
+        lock.write_all(&metadata(std::process::id())).unwrap();
+        assert!(
+            !rollback_stopped_candidate(
+                &layout,
+                &published,
+                &old,
+                Some(schema),
+                true,
+                &guard,
+                &mut lease
+            )
+            .unwrap()
+        );
+        assert!(!root.join("converted").exists());
+        // Once the new daemon is dead, retain the reservation through conversion
+        // and atomically restore the authenticated old source's matched set.
+        lock.seek(SeekFrom::Start(0)).unwrap();
+        lock.set_len(0).unwrap();
+        lock.write_all(&metadata(stopped_pid)).unwrap();
+        assert!(
+            rollback_stopped_candidate(
+                &layout,
+                &published,
+                &old,
+                Some(schema),
+                true,
+                &guard,
+                &mut lease
+            )
+            .unwrap()
+        );
+        assert_eq!(root.join("current").canonicalize().unwrap(), old);
+        assert_eq!(fs::read_to_string(root.join("converted")).unwrap(), "23");
+        fs::remove_file(root.join("converted")).unwrap();
+        // An independently changed current is rejected before store conversion.
+        assert!(
+            rollback_stopped_candidate(
+                &layout,
+                &published,
+                &old,
+                Some(schema),
+                true,
+                &guard,
+                &mut lease
+            )
+            .is_err()
+        );
+        assert!(!root.join("converted").exists());
+        let private = Selection {
+            current: old.clone(),
+            previous_link: Some(PathBuf::from("versions/old")),
+        };
+        assert!(
+            rollback_stopped_candidate(
+                &layout,
+                &private,
+                &old,
+                Some(schema),
+                true,
+                &guard,
+                &mut lease
+            )
+            .unwrap()
+        );
+        assert_eq!(root.join("current").canonicalize().unwrap(), old);
+        assert_eq!(fs::read_to_string(root.join("converted")).unwrap(), "23");
+
+        // Standby can publish the staged candidate before failing to bind
+        // its serving socket. Restore only that exact selected candidate.
+        fs::remove_file(root.join("current")).unwrap();
+        symlink("versions/candidate", root.join("current")).unwrap();
+        assert!(
+            rollback_stopped_candidate(
+                &layout,
+                &private,
+                &old,
+                Some(schema),
+                true,
+                &guard,
+                &mut lease,
+            )
+            .unwrap()
+        );
+        assert_eq!(root.join("current").canonicalize().unwrap(), old);
+    }
+}
