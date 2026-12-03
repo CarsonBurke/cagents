@@ -406,10 +406,6 @@ mod tests {
 
     #[test]
     fn deferred_outcome_retains_the_old_result_and_usage_after_a_new_prompt() {
-        let error = |message: &str| Event::Error {
-            message: message.into(),
-            fatal: false,
-        };
         let mut tracker = Tracker::default();
         let first = RunId::new();
         tracker
@@ -428,28 +424,13 @@ mod tests {
         let next = RunId::new();
         tracker.start(next, "next-provider-request".into()).unwrap();
         tracker.observe(next, &text("message", "Next answer"));
-        tracker.observe(next, &error("Next answer's own reason"));
-        tracker.observe(first, &text("message", "A late text update"));
-        tracker.observe(
-            first,
-            &error(&format!(
-                "{}A reason beyond the diagnostic limit",
-                " ".repeat(MAX_DIAGNOSTIC_BYTES)
-            )),
-        );
-        tracker.observe(first, &error("First answer's exact outcome"));
-        tracker.observe(first, &error("A second reason cannot replace the first"));
-        let Update::Finished { state, result } = tracker.finish(first, Kind::Failed).unwrap()
+        let Update::Finished { state, result } = tracker.finish(first, Kind::Cancelled).unwrap()
         else {
             panic!("expected result")
         };
-        assert_eq!(state, State::Failed);
+        assert_eq!(state, State::Cancelled);
         assert_eq!(result.text, "First answer");
         assert_eq!(result.usage.output_tokens, 12);
-        assert_eq!(
-            result.diagnostic.as_deref(),
-            Some("First answer's exact outcome")
-        );
         tracker
             .settle(
                 next,
@@ -459,19 +440,46 @@ mod tests {
                 },
             )
             .unwrap();
-        tracker.observe(
-            next,
-            &error("Does not replace a reason from before settlement"),
-        );
-        let Update::Finished { result, .. } = tracker.finish(next, Kind::Failed).unwrap() else {
+        let Update::Finished { result, .. } = tracker.finish(next, Kind::Succeeded).unwrap() else {
             panic!("expected result")
         };
         assert_eq!(result.text, "Next answer");
         assert_eq!(result.usage.output_tokens, 7);
-        assert_eq!(
-            result.diagnostic.as_deref(),
-            Some("Next answer's own reason")
-        );
+    }
+
+    #[test]
+    fn a_frozen_result_keeps_its_first_nonblank_diagnostic() {
+        let error = |message: &str| Event::Error {
+            message: message.into(),
+            fatal: false,
+        };
+        let first_reason = "The receipt's exact reason";
+        for earlier_reason in [None, Some("The turn's existing reason")] {
+            let mut tracker = Tracker::default();
+            let run = RunId::new();
+            tracker.start(run, "provider-request".into()).unwrap();
+            if let Some(reason) = earlier_reason {
+                tracker.observe(run, &error(reason));
+            }
+            tracker.settle(run, Usage::default()).unwrap();
+
+            let blank_prefix = format!(
+                "{}A reason beyond the diagnostic limit",
+                " ".repeat(MAX_DIAGNOSTIC_BYTES)
+            );
+            tracker.observe(run, &error(&blank_prefix));
+            tracker.observe(run, &error(first_reason));
+            tracker.observe(run, &error("A later reason"));
+            let Update::Finished { state, result } = tracker.finish(run, Kind::Failed).unwrap()
+            else {
+                panic!("expected result")
+            };
+            assert_eq!(state, State::Failed);
+            assert_eq!(
+                result.diagnostic.as_deref(),
+                earlier_reason.or(Some(first_reason))
+            );
+        }
     }
 
     #[test]
