@@ -1073,6 +1073,71 @@ pub(crate) fn pull_request(destination: &str) -> Option<PullRequestKey> {
     PullRequestKey::from_url(destination).ok()
 }
 
+/// Whether `key` and `other` are one pull request.
+pub(crate) fn same(key: &PullRequestKey, other: &PullRequestKey) -> bool {
+    Id::of(key) == Id::of(other)
+}
+
+/// Where `following`, the text straight after a pull request's label, names
+/// it again in brackets, as in `#20 (https://…/pull/20)`: where that name
+/// starts and where the closing bracket ends. `space` is what may part the two.
+/// `named` is given where a name
+/// would start and answers its length, when one does.
+///
+/// The author wrote both so that either would work as a link; as two labels
+/// they read as the same title twice. Only brackets on the same line say so:
+/// after a colon or a space, the address can be what the sentence is about.
+pub(crate) fn echo(
+    following: &str,
+    space: &[char],
+    named: impl Fn(usize) -> Option<usize>,
+) -> Option<(usize, usize)> {
+    let at = following.len() - following.strip_prefix(space).unwrap_or(following).len();
+    following[at..].strip_prefix('(')?;
+    let target = at + 1;
+    let end = target + named(target)?;
+    following[end..]
+        .starts_with(')')
+        .then_some((target, end + 1))
+}
+
+/// [`echo`] over markdown source, as Find reads it: where `key` named again
+/// straight after `at` ends.
+fn source_echo(
+    text: &str,
+    at: usize,
+    key: &PullRequestKey,
+    labels: &Labels,
+    scope: &Scope,
+) -> Option<usize> {
+    let following = &text[at..];
+    // A line wrapped in the source is shown as a space.
+    let (_, length) = echo(following, &[' ', '\n'], |target| {
+        let rest = &following[target..];
+        let bare = rest.strip_prefix('<').unwrap_or(rest);
+        if bare.starts_with("https://") {
+            let end = bare
+                .find(|ch: char| {
+                    ch.is_whitespace()
+                        || matches!(ch, '"' | '\'' | '<' | '>' | '`' | ')' | ']' | '|')
+                })
+                .unwrap_or(bare.len());
+            let address = bare[..end].trim_end_matches(['.', ',', ';', ':', '!', '?', '*']);
+            let other = pull_request(address)?;
+            let angled = bare.len() != rest.len();
+            if angled && !bare[address.len()..].starts_with('>') {
+                return None;
+            }
+            return same(key, &other).then_some(address.len() + if angled { 2 } else { 0 });
+        }
+        let hash = at + target + rest.find('#')?;
+        let (range, reference) = reference_at(text, hash)?;
+        let (other, _) = labels.resolve(&reference, scope)?;
+        (range.start == at + target && same(key, &other)).then_some(range.len())
+    })?;
+    Some(at + length)
+}
+
 /// `text` as Find should read it: each address of a pull request, and each
 /// reference to one the window knows, as the label it shows, so a search for
 /// a title or `#20` reaches a message whose source only holds the address or
@@ -1103,9 +1168,10 @@ pub fn rendition(text: &str, labels: &Labels) -> Option<String> {
                     Some(read_already) => read.truncate(read.len() - read_already),
                     None => read.push_str(&text[at..range.start]),
                 }
-                read.push_str(&labels.reference_label(&key, &text[range.end..]).text);
+                let end = source_echo(text, range.end, &key, labels, &scope).unwrap_or(range.end);
+                read.push_str(&labels.reference_label(&key, &text[end..]).text);
                 relabelled = true;
-                at = range.end;
+                at = end;
             } else {
                 read.push_str(&text[at..=found]);
                 at = found + 1;
@@ -1146,7 +1212,13 @@ pub fn rendition(text: &str, labels: &Labels) -> Option<String> {
             Some(key) => {
                 read.push_str(&labels.label(&key).text);
                 relabelled = true;
-                at = found + address.len();
+                let mut after = found + address.len();
+                // An autolink's `>` closes it.
+                if before.ends_with('<') && text[after..].starts_with('>') {
+                    after += 1;
+                }
+                at =
+                    source_echo(text, after, &key, labels, &scope).unwrap_or(found + address.len());
             }
             None => {
                 read.push_str(&rest[..end]);
@@ -2821,6 +2893,66 @@ mod tests {
             text.plain().contains("#20\u{a0}Retry stalled"),
             "{:?}",
             text.plain()
+        );
+    }
+
+    #[test]
+    fn a_pull_request_named_twice_in_a_row_reads_once() {
+        let label = fixture().label(&key(OPEN)).text;
+        for (before, twice, after) in [
+            ("I opened PR ", format!("#20 ({OPEN})"), " for review."),
+            ("See ", format!("{OPEN} (#20)"), "."),
+            ("See ", format!("acme/widgets#20 ({OPEN})"), "."),
+        ] {
+            let source = format!("{before}{twice}{after}");
+            let text = paragraph(&source);
+            assert_eq!(
+                &*text.plain(),
+                format!("{before}{GLYPH_SPACE}{label}{after}"),
+                "{source}"
+            );
+            assert_eq!(copied(&text, 0..text.plain().len()), source);
+            assert_eq!(
+                rendition(&source, &fixture()),
+                Some(format!("{before}{label}{after}")),
+                "{source}"
+            );
+        }
+        // Another pull request, or words between, are the sentence's own.
+        for source in [
+            format!("#21 ({OPEN})"),
+            format!("#20 (see {OPEN})"),
+            format!("#20 ({OPEN} and more)"),
+            format!("#20, and {OPEN}"),
+            // So are other punctuation, lines and styles.
+            format!("#20: {OPEN}"),
+            format!("#20 {OPEN}"),
+            format!("#20  \n({OPEN})"),
+            format!("~~#20~~ ({OPEN})"),
+            format!("**#20** ({OPEN})"),
+        ] {
+            let text = paragraph(&source);
+            assert_eq!(text.inlines().unwrap().glyphs.len(), 2, "{source}");
+            // Copying leaves out markup that is not shown.
+            let written = source
+                .replace("  \n", "\n")
+                .replace("~~", "")
+                .replace("**", "");
+            assert_eq!(copied(&text, 0..text.plain().len()), written);
+        }
+    }
+
+    #[test]
+    fn a_pull_request_named_again_past_a_wrapped_line_reads_once() {
+        let source = format!("See #20\n({OPEN}).");
+        let label = fixture().label(&key(OPEN)).text;
+        assert_eq!(
+            &*paragraph(&source).plain(),
+            format!("See {GLYPH_SPACE}{label}.")
+        );
+        assert_eq!(
+            rendition(&source, &fixture()),
+            Some(format!("See {label}."))
         );
     }
 
