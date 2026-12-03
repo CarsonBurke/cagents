@@ -320,8 +320,6 @@ impl Registry {
         validate_follow_up(&self.db, origin, agent, acknowledge_interrupted).map(|_| ())
     }
 
-    /// The agent's unfinished runs, earliest first.
-
     pub(crate) fn previous_agent_acceptance(
         &self,
         origin: &Origin,
