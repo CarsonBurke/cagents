@@ -1293,10 +1293,17 @@ class Rehearsal:
         while time.monotonic()<deadline:
             starts = queued.starts(queued.turn_log(self.root),prompt)
             observation = self.observe_focused_window(window)
-            text = ' '.join(run.get('text','') for run in observation['runs']) if observation else ''
-            if len(starts)==1 and visible_phrase(text,reply):
+            if observation is None:
+                continue
+            text = ' '.join(run.get('text','') for run in observation['runs'])
+            # The opening word can straddle two OCR tiles in the split pane.
+            # The rest identifies this fixture reply apart from shell output.
+            if len(starts)==1 and visible_phrase(text,f'{label} Claude response'):
                 self.save_observed_shot(f'{label}-chat',observation)
                 return starts[0]
+        observation = self.observe_window(window)
+        if observation is not None:
+            self.save_observed_shot(f'{label}-chat-reply-unavailable',observation)
         raise RuntimeError(f'no matching native Claude reply appeared {label}')
 
     def verify_locked_handoff(self, fault, version, code, census, chat, terminal, shell_pid, holder):
