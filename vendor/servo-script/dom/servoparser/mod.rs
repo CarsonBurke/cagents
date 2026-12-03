@@ -1055,7 +1055,7 @@ impl ParserContext {
                 "<html><body><p>Unknown content type ({}).</p></body></html>",
                 &mime_type,
             );
-            self.load_inline_unknown_content(parser, page, &mime_type, cx);
+            self.load_inline_unknown_content(parser, page, Some(&mime_type), cx);
             return;
         };
         match media_type {
@@ -1077,7 +1077,7 @@ impl ParserContext {
                     "<html><body><p>Unable to load font with content type ({}).</p></body></html>",
                     &mime_type,
                 );
-                self.load_inline_unknown_content(parser, page, &mime_type, cx);
+                self.load_inline_unknown_content(parser, page, Some(&mime_type), cx);
                 return;
             },
         };
@@ -1211,11 +1211,13 @@ impl ParserContext {
         &mut self,
         parser: &ServoParser,
         page: String,
-        content_type: &Mime,
+        content_type: Option<&Mime>,
         cx: &mut js::context::JSContext,
     ) {
         self.is_synthesized_document = true;
-        parser.document.report_unrenderable_navigation(content_type.to_string());
+        if let Some(content_type) = content_type {
+            parser.document.report_unrenderable_navigation(content_type.to_string());
+        }
         parser.document.mark_as_internal();
         parser.push_string_input_chunk(page);
         // Step 7. Act as if the user agent had stopped parsing document.
@@ -1465,7 +1467,7 @@ impl FetchResponseListener for ParserContext {
                     return;
                 },
             };
-            self.load_inline_unknown_content(&parser, page, cx);
+            self.load_inline_unknown_content(&parser, page, None, cx);
         }
     }
 
