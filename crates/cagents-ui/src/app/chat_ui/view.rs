@@ -1644,6 +1644,15 @@ pub(super) enum Unseen {
     After(f32),
 }
 
+/// How many items stand for the history after the loaded window. A window
+/// can end inside a message too long for one window, the conversation's
+/// newest included, and the rest of that message is still to load: it
+/// stands for one item, so the space for later history, which reaching
+/// loads it, is there whenever any is.
+pub(super) fn later_history(snapshot: &chat::Snapshot) -> u64 {
+    snapshot.history.after.max(u64::from(snapshot.has_later))
+}
+
 impl Scroll {
     pub(super) fn new(from_top: f32, content: f32, window: f32) -> Self {
         Self {
@@ -1746,9 +1755,13 @@ impl Scroll {
     }
 
     /// Whether the next newer page should be fetched now, the mirror of
-    /// [`Self::prefetch_earlier`].
+    /// [`Self::prefetch_earlier`]. A reader whose viewport has passed the
+    /// loaded window's end into the space for what follows it asks too:
+    /// they are reading on, as at the end of a window that ends inside a
+    /// message too long for one, where that space stands for the rest of it.
     pub(super) fn prefetch_later(self) -> bool {
         (self.unloaded.after <= 0.0 && self.at_bottom())
+            || (self.unloaded.after > 0.0 && self.short_of_loaded_end() <= 0.0)
             || self.kept.is_some_and(|kept| {
                 self.short_of_loaded_end() <= self.prefetch_reach()
                     && self.from_top >= kept.newer_start
@@ -2597,7 +2610,7 @@ impl Runtime {
     /// from when it is opened.
     pub(super) fn unloaded_history(&self) -> Unloaded {
         let history = self.snapshot.history;
-        let (before, after) = (history.earlier(), self.later_history());
+        let (before, after) = (history.earlier(), later_history(&self.snapshot));
         if before == 0 && after == 0 {
             return Unloaded::default();
         }
@@ -2610,18 +2623,6 @@ impl Runtime {
             before: super::unloaded::height(before, estimate.per_item()),
             after: super::unloaded::height(after, estimate.per_item()),
         }
-    }
-
-    /// How many items stand for the history after the loaded window. A
-    /// window can end inside a message too long for one window, the
-    /// conversation's newest included, and the rest of that message is
-    /// still to load: it stands for one item, so the space for later
-    /// history, which reaching loads it, is there whenever any is.
-    fn later_history(&self) -> u64 {
-        self.snapshot
-            .history
-            .after
-            .max(u64::from(self.snapshot.has_later))
     }
 
     /// Where `scroll` has the reader in history outside the loaded window.
@@ -2637,7 +2638,7 @@ impl Runtime {
         if scroll.unloaded.before > 0.0 && history.earlier() > 0 && scroll.at_top() {
             return Some(Sought::Start);
         }
-        let after = self.later_history();
+        let after = later_history(&self.snapshot);
         if scroll.unloaded.after > 0.0 && after > 0 && scroll.at_bottom() {
             return Some(Sought::Latest);
         }

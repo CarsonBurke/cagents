@@ -3523,6 +3523,42 @@ fn the_rest_of_a_long_newest_message_is_space_the_reader_reaches() {
     );
 }
 
+/// A reader reading down a message too long for one window reaches the end
+/// of the window, inside the message, and the space below it standing for
+/// the rest. Wheeling on into that space reads on into the rest of the
+/// message rather than skipping to its end.
+#[test]
+fn wheeling_past_a_window_inside_a_long_message_reads_on_into_it() {
+    let (mut app, card, target, handle) = history_app();
+    publish(&mut app, target, &handle, |snapshot| {
+        snapshot.has_earlier = false;
+        snapshot.has_later = true;
+        snapshot.history = chat::HistoryExtent {
+            before: 0,
+            after: 0,
+            unfetched: Some(0),
+        };
+        snapshot.items = vec![presentation_text("long", "Final report line 000001")];
+    });
+    let runtime = chat_runtime(&app, card);
+    let unloaded = runtime.unloaded_history();
+    assert_eq!(unloaded.before, 0.0);
+    assert!(unloaded.after > 0.0, "{unloaded:?}");
+    let content = 600.0 + unloaded.after;
+    // The viewport's foot is just past the window's last row, its middle
+    // still among the rows.
+    let reading = view::Scroll::new(340.0, content, 300.0).with_unloaded(unloaded);
+    assert!(!reading.at_bottom());
+    assert_eq!(runtime.history_index(reading), None);
+    assert!(reading.prefetch_later());
+    scrolled(&mut app, target, reading, Some(view::Page::Newer));
+    let runtime = chat_runtime(&app, card);
+    assert_eq!(
+        runtime.commands.in_flight().unwrap().page,
+        Some(view::Page::Newer)
+    );
+}
+
 /// A fling past the loaded rows into the space standing for unloaded
 /// history still moves the window to the reader rather than only holding
 /// it.

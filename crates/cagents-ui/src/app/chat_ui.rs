@@ -7640,7 +7640,7 @@ impl Runtime {
         // items after it rather than at its end.
         let held_activity = self.window_held
             && snapshot.has_later
-            && snapshot.history.after > self.snapshot.history.after;
+            && view::later_history(&snapshot) > view::later_history(&self.snapshot);
         if !self.parent_scroll().at_bottom()
             && (held_activity
                 || !snapshot.has_later
@@ -15504,10 +15504,11 @@ impl Cagents {
             // gesture saying so, when a page or a narrower layout brings it
             // to them. That end is the conversation's, as they were last
             // shown it, even where what arrived since was left out of a full
-            // window. They follow it again, before anything else arriving
-            // leaves the newest history unloaded below them. A reader whose
-            // view is mostly the space for earlier history, beside a window
-            // of a few short rows, is going there instead.
+            // window. The next change they are told of has them follow it
+            // again, so what arrived is loaded below them rather than left
+            // as space to scroll into. A reader whose view is mostly the
+            // space for earlier history, beside a window of a few short rows,
+            // is going there instead.
             None if runtime.window_held
                 && runtime.sought.is_none()
                 && runtime.parent_scroll().at_bottom()
