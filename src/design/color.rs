@@ -340,6 +340,13 @@ pub fn secondary_text(theme: &Theme) -> text::Style {
     ink(muted_icon_color(theme))
 }
 
+/// An agent's notes between its steps: inked like a qualifier, so its answer,
+/// drawn at full strength, stands out from them, yet strong enough to read
+/// comfortably as paragraphs.
+pub fn narration_color(theme: &Theme) -> Color {
+    muted_icon_color(theme)
+}
+
 /// Text that reports a failure the reader is expected to act on.
 pub fn warning_text(theme: &Theme) -> text::Style {
     ink(warning_color(theme))
@@ -438,6 +445,33 @@ pub fn budget_tone(used: f32) -> fn(&Theme) -> Color {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// Narration recedes behind the answer on the surface both are drawn
+    /// on, and stays body text, at the 4.5:1 of ordinary text.
+    #[test]
+    fn narration_recedes_but_stays_readable() {
+        let luminance = |color: Color| {
+            let channel = |c: f32| {
+                if c <= 0.039_28 {
+                    c / 12.92
+                } else {
+                    ((c + 0.055) / 1.055).powf(2.4)
+                }
+            };
+            0.2126 * channel(color.r) + 0.7152 * channel(color.g) + 0.0722 * channel(color.b)
+        };
+        let contrast = |a: Color, b: Color| {
+            let (a, b) = (luminance(a), luminance(b));
+            (a.max(b) + 0.05) / (a.min(b) + 0.05)
+        };
+        for theme in [Theme::dark(), Theme::light()] {
+            let surface = base(&theme);
+            let answer = contrast(theme.current_container().on.into(), surface);
+            let narration = contrast(narration_color(&theme), surface);
+            assert!(narration >= 4.5, "{narration}");
+            assert!(narration < answer * 0.8, "{narration} against {answer}");
+        }
+    }
 
     /// A selected link is drawn in the accent over the selection, so the two
     /// must stay apart in both themes.

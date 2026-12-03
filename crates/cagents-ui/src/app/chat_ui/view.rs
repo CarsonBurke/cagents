@@ -8905,6 +8905,8 @@ impl Runtime {
         TEXT_VIEWS.with(|built| built.set(built.get() + 1));
         let target = self.target;
         if slot == turn::Slot::Commentary {
+            // Notes written between steps recede, so the answer the turn
+            // ends with is what stands out.
             return widget::container(message_actions(
                 prose::view(cached, settings, self.target, self.find.as_deref()),
                 self.message_copy(item),
@@ -8913,6 +8915,12 @@ impl Runtime {
             ))
             .max_width(design::READABLE_MEASURE)
             .width(Length::Fill)
+            .class(cosmic::theme::Container::custom(|theme| {
+                widget::container::Style {
+                    text_color: Some(design::narration_color(theme)),
+                    ..Default::default()
+                }
+            }))
             .into();
         }
         if slot == turn::Slot::Thinking {
