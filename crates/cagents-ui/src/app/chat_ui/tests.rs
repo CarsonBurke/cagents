@@ -27545,8 +27545,150 @@ fn assert_draft_kept_without_copy(f: &mut LiveSharedRecovery, canonical: &chat::
     );
 }
 
+fn retry_selection_in_isolated_child(name: &str) -> bool {
+    use std::os::unix::fs::PermissionsExt;
+
+    const CHILD: &str = "CAGENTS_DRAFT_RECOVERY_RETRY_TEST";
+    if std::env::var(CHILD).as_deref() == Ok(name) {
+        return false;
+    }
+    // Retry's real Task discovers the daemon using process-wide paths.
+    let root = tempfile::Builder::new()
+        .prefix("cagents-draft-")
+        .tempdir_in("/var/tmp")
+        .unwrap();
+    let mut command = std::process::Command::new(std::env::current_exe().unwrap());
+    command
+        .args([
+            "--exact",
+            &format!("app::chat_ui::tests::{name}"),
+            "--nocapture",
+        ])
+        .env_clear()
+        .env(CHILD, name)
+        .env("PATH", "/usr/bin:/bin");
+    for (variable, leaf) in [
+        ("HOME", "home"),
+        ("XDG_DATA_HOME", "data"),
+        ("XDG_CONFIG_HOME", "config"),
+        ("XDG_STATE_HOME", "state"),
+        ("XDG_CACHE_HOME", "cache"),
+        ("XDG_RUNTIME_DIR", "run"),
+        ("TMPDIR", "tmp"),
+    ] {
+        let directory = root.path().join(leaf);
+        std::fs::create_dir(&directory).unwrap();
+        std::fs::set_permissions(&directory, std::fs::Permissions::from_mode(0o700)).unwrap();
+        command.env(variable, directory);
+    }
+    let output = command.output().unwrap();
+    assert!(
+        output.status.success() && String::from_utf8_lossy(&output.stdout).contains("1 passed"),
+        "isolated draft recovery failed: {}{}",
+        String::from_utf8_lossy(&output.stdout),
+        String::from_utf8_lossy(&output.stderr)
+    );
+    true
+}
+
+fn exact_retry_peer(
+    session: chat::Session,
+    snapshot: Snapshot,
+) -> (
+    PathBuf,
+    std::thread::JoinHandle<std::os::unix::net::UnixStream>,
+) {
+    use crate::terminal_ipc::{
+        ClientEnvelope, ClientRequest, PROTOCOL_VERSION, ServerEnvelope, ServerMessage,
+        ServerResponse, daemon_socket_path, read_frame, write_frame,
+    };
+    use std::os::unix::net::UnixListener;
+
+    let socket = daemon_socket_path().unwrap();
+    std::fs::create_dir_all(socket.parent().unwrap()).unwrap();
+    let listener = UnixListener::bind(&socket).unwrap();
+    let worker = std::thread::spawn(move || {
+        let proof = session.proof.clone().unwrap();
+        let (mut stream, _) = listener.accept().unwrap();
+        stream
+            .set_read_timeout(Some(Duration::from_secs(5)))
+            .unwrap();
+        stream
+            .set_write_timeout(Some(Duration::from_secs(5)))
+            .unwrap();
+        let reply = |stream: &mut _, request_id, response| {
+            write_frame(
+                stream,
+                &ServerEnvelope {
+                    version: PROTOCOL_VERSION,
+                    request_id: Some(request_id),
+                    proof: proof.clone(),
+                    message: ServerMessage::Response { response },
+                },
+            )
+            .unwrap();
+        };
+        let hello = read_frame::<ClientEnvelope>(&mut stream).unwrap().unwrap();
+        assert!(matches!(hello.request, ClientRequest::Connect { .. }));
+        reply(
+            &mut stream,
+            hello.request_id,
+            ServerResponse::Connected {
+                proof: proof.clone(),
+                resumed: Vec::new(),
+            },
+        );
+        let attach = read_frame::<ClientEnvelope>(&mut stream).unwrap().unwrap();
+        assert_eq!(attach.proof.as_ref(), Some(&proof));
+        assert_eq!(
+            attach.request,
+            ClientRequest::ChatAttach {
+                session: session.clone()
+            }
+        );
+        reply(
+            &mut stream,
+            attach.request_id,
+            ServerResponse::ChatAttached { session, snapshot },
+        );
+        // Keep the accepted socket alive while Ready and the writer settle.
+        stream
+    });
+    (socket, worker)
+}
+
+fn retry_ready_reply(task: Task<Message>) -> Message {
+    use cosmic::iced::futures::StreamExt;
+
+    tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()
+        .unwrap()
+        .block_on(async {
+            tokio::time::timeout(Duration::from_secs(10), async {
+                let mut stream = cosmic::iced::runtime::task::into_stream(task).unwrap();
+                while let Some(action) = stream.next().await {
+                    if let cosmic::iced::runtime::Action::Output(cosmic::Action::App(
+                        message @ Message::ChatUi(Action::Ready(..)),
+                    )) = action
+                    {
+                        return message;
+                    }
+                }
+                panic!("Retry produced no Ready message");
+            })
+            .await
+            .expect("Retry must attach to the private peer promptly")
+        })
+}
+
 #[test]
 fn retained_live_model_upgrade_retry_restores_composer_selection() {
+    if retry_selection_in_isolated_child(
+        "retained_live_model_upgrade_retry_restores_composer_selection",
+    ) {
+        return;
+    }
     for returned in [
         "none",
         "before stash",
@@ -27561,6 +27703,11 @@ fn retained_live_model_upgrade_retry_restores_composer_selection() {
 
 #[test]
 fn retained_live_model_upgrade_retry_preserves_selection_at_adjacent_line_endings() {
+    if retry_selection_in_isolated_child(
+        "retained_live_model_upgrade_retry_preserves_selection_at_adjacent_line_endings",
+    ) {
+        return;
+    }
     for returned in ["without a runtime", "at Ready"] {
         let mut f = live_shared_recovery_fixture();
         f.draft = "\rGreek λ".into();
@@ -27595,6 +27742,11 @@ fn exercise_retry_selection(f: &mut LiveSharedRecovery, returned: &str) {
         Message::ChatUi(Action::UpgradeCommitted(_, _, Err(error)))
             if error.contains("fixture refused recovery")
     ));
+    let store = f.app.session.as_ref().unwrap().operation_store();
+    assert_eq!(
+        store.load_card(f.card, None).unwrap().unwrap().kind,
+        CardKind::Chat(f.source.clone())
+    );
     fault
         .execute_batch("DROP TRIGGER refuse_recovery;")
         .unwrap();
@@ -27626,15 +27778,7 @@ fn exercise_retry_selection(f: &mut LiveSharedRecovery, returned: &str) {
         f.app.restore_saved_exit_queue(f.card, canonical.id, &queue);
     }
 
-    drop(f.app.update(Message::RetryCard(f.card)));
-    let attempt = f
-        .app
-        .chat_ui
-        .attempt(f.card)
-        .expect("Retry attaches the chat");
-    assert_eq!(attempt.intent, chat::Intent::Restore);
-    let retry = attempt.target;
-    let reattached = Arc::new(ClientHandle::fixture(
+    let (socket, peer) = exact_retry_peer(
         canonical.clone(),
         Snapshot {
             session_id: canonical.launch.session_id.clone(),
@@ -27647,8 +27791,41 @@ fn exercise_retry_selection(f: &mut LiveSharedRecovery, returned: &str) {
             },
             ..Snapshot::default()
         },
-    ));
-    answer_start(&mut f.app, retry, Ok(reattached));
+    );
+    let retry_task = f.app.update(Message::RetryCard(f.card));
+    let attempt = f
+        .app
+        .chat_ui
+        .attempt(f.card)
+        .expect("Retry attaches the chat");
+    assert_eq!(attempt.intent, chat::Intent::Restore);
+    // Failure stashes the draft under the projected canonical pane. Retry
+    // now attaches that exact descriptor using the recovered daemon's proof.
+    assert_eq!(attempt.session, canonical);
+    assert!(attempt.upgrade_admission.is_none());
+    let retry = attempt.target;
+    let message = retry_ready_reply(retry_task);
+    let Message::ChatUi(Action::Ready(target, ready)) = &message else {
+        unreachable!();
+    };
+    assert_eq!(*target, retry);
+    {
+        let result = ready.0.lock().unwrap();
+        let handle = result
+            .as_ref()
+            .unwrap()
+            .as_ref()
+            .expect("exact Retry attach");
+        assert_eq!(handle.proof(), canonical.proof);
+    }
+    let _peer = peer.join().unwrap();
+    std::fs::remove_file(socket).unwrap();
+    drop(f.app.update(message));
+    flush_session(&f.app);
+    assert_eq!(
+        store.load_card(f.card, None).unwrap().unwrap().kind,
+        CardKind::Chat(canonical.clone())
+    );
     let runtime = chat_runtime(&f.app, f.card);
     assert!(runtime.connected());
     assert_eq!(runtime.session, canonical);
