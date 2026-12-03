@@ -63,6 +63,7 @@ pub mod startup_window;
 mod sticky_tree;
 pub mod tab_history;
 pub mod tab_strip;
+pub mod terminal;
 #[cfg(test)]
 mod tooltip_audit;
 pub mod ui_controls;

@@ -2,7 +2,7 @@
 //! The fake peer records decoded production requests; fences are ordered input
 //! sent directly by the test, never widget events or real PTY input.
 use super::*;
-use crate::{
+use cagents::{
     model::{BootId, HostIncarnation, HostSessionId, HostSessionProof, LaunchRecipe, TerminalId},
     terminal::{
         HostedTerminalHandle,
@@ -41,7 +41,7 @@ impl Peer {
     pub(super) fn new() -> Self {
         let directory = tempfile::tempdir().unwrap();
         let socket = directory.path().join("review.sock");
-        let listener = crate::descriptor::bind(&socket).unwrap();
+        let listener = cagents::descriptor::bind(&socket).unwrap();
         listener.set_nonblocking(true).unwrap();
         let id = TerminalId::new();
         let proof = HostSessionProof {
@@ -68,7 +68,7 @@ impl Peer {
         let worker = thread::spawn(move || {
             let deadline = Instant::now() + Duration::from_secs(3);
             let mut stream = loop {
-                match crate::descriptor::accept(&listener) {
+                match cagents::descriptor::accept(&listener) {
                     Ok((stream, _)) => break stream,
                     Err(error) if error.kind() == std::io::ErrorKind::WouldBlock => {
                         assert!(Instant::now() < deadline, "hosted client did not connect");
@@ -198,7 +198,7 @@ fn widget(
         lines: vec![Arc::new(RowSnapshot {
             cells: ["漢", "", "e\u{301}", "x"]
                 .map(|text| CellSnapshot {
-                    text: super::super::CellText::new(text),
+                    text: cagents::terminal::CellText::new(text),
                     ..Default::default()
                 })
                 .to_vec(),

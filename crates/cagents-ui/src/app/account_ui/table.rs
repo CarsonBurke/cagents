@@ -360,7 +360,7 @@ fn slots(layout: &Layout, provider: Provider, pools: usize) -> Vec<Slot> {
 /// An account's figures, while they are figures rather than a state such
 /// as signed out.
 fn figures(account: &AccountState) -> Option<&UsageSnapshot> {
-    account.snapshot.as_ref().filter(|snapshot| {
+    account.usage().snapshot.as_ref().filter(|snapshot| {
         matches!(
             snapshot.status,
             UsageStatus::Ok | UsageStatus::Warning | UsageStatus::Limited
@@ -498,9 +498,9 @@ fn shown_columns(state: &State, providers: &[Provider]) -> Vec<Column> {
 /// a system account whose check failed stays listed for its retry control,
 /// unless its CLI is missing, which the group explains with its remedy.
 pub(super) fn listed(state: &State, account: &AccountState) -> bool {
-    account.present
+    account.usage().present
         || !account.account.is_system()
-        || (account.failure.is_some()
+        || (account.usage().failure.is_some()
             && state.installed.get(&account.account.provider) != Some(&false))
 }
 
@@ -1248,8 +1248,8 @@ fn row<'a>(
     let state = &app.account_ui;
     let now = state.now_ms;
     let snapshot = figures(account);
-    let stale =
-        account.failure.is_some() || snapshot.is_some_and(|snapshot| is_stale(snapshot, now));
+    let stale = account.usage().failure.is_some()
+        || snapshot.is_some_and(|snapshot| is_stale(snapshot, now));
     let unread = snapshot.and_then(|snapshot| unread_limits(account.account.provider, snapshot));
     let cells = slots(layout, account.account.provider, pools.len())
         .into_iter()
@@ -1331,7 +1331,7 @@ fn row<'a>(
                         }
                     }),
                 Column::Status => status_badge(account),
-                Column::Updated => account.snapshot.as_ref().map_or_else(dash, |snapshot| {
+                Column::Updated => account.usage().snapshot.as_ref().map_or_else(dash, |snapshot| {
                     let text = design::caption(account::format_ago(
                         unix_seconds(now) - unix_seconds(snapshot.observed_at),
                     ))
@@ -1516,6 +1516,7 @@ fn account_cell<'a>(
     } else if let Some(email) = email {
         let email = state.display_address(email);
         let disputed = account
+            .usage()
             .identity
             .as_ref()
             .and_then(|identity| identity.disputed_by.as_deref())
@@ -1616,10 +1617,10 @@ fn usage_cell<'a>(
 
 /// How an account stands, in a word and a tone.
 fn status(account: &AccountState) -> (&'static str, fn(&cosmic::Theme) -> iced::Color) {
-    if account.failure.is_some() {
+    if account.usage().failure.is_some() {
         return ("Check failed", design::warning_color);
     }
-    let Some(snapshot) = &account.snapshot else {
+    let Some(snapshot) = &account.usage().snapshot else {
         return ("Checking", design::muted_color);
     };
     match snapshot.status {
@@ -1637,7 +1638,7 @@ fn status(account: &AccountState) -> (&'static str, fn(&cosmic::Theme) -> iced::
 /// A failed read does not invalidate the last figures, but they no longer
 /// describe the outcome of the most recent check.
 fn failure_caption(account: &AccountState, now: Millis) -> Option<String> {
-    let failure = account.failure.as_ref()?;
+    let failure = account.usage().failure.as_ref()?;
     // Remote transport diagnostics can be longer than the probe's own fixed
     // summaries. Bound the always-visible text without copying the full
     // diagnostic; the existing tooltip still carries it in full.
@@ -1655,7 +1656,7 @@ fn failure_caption(account: &AccountState, now: Millis) -> Option<String> {
     if !matches!(detail.chars().last(), Some('.' | '!' | '?' | '…')) {
         detail.push('.');
     }
-    let figures = if account.snapshot.as_ref().is_some_and(|snapshot| {
+    let figures = if account.usage().snapshot.as_ref().is_some_and(|snapshot| {
         matches!(
             snapshot.status,
             UsageStatus::Ok | UsageStatus::Warning | UsageStatus::Limited
@@ -1666,9 +1667,9 @@ fn failure_caption(account: &AccountState, now: Millis) -> Option<String> {
         ""
     };
     // Name the row's own control, in the state it is in right now.
-    let next = if account.schedule.in_flight(now) || account.queued.is_some() {
+    let next = if account.schedule().in_flight(now) || account.queued.is_some() {
         "Checking again…"
-    } else if account.schedule.manual_ready(now) {
+    } else if account.schedule().manual_ready(now) {
         "Use Check now to try again."
     } else {
         "You can check again shortly."
@@ -1679,7 +1680,7 @@ fn failure_caption(account: &AccountState, now: Millis) -> Option<String> {
 fn status_badge<'a>(account: &AccountState) -> Element<'a, Message> {
     let (label, tone) = status(account);
     let badge = crate::ui_controls::badge(label, design::Tone::Themed(tone));
-    match (&account.failure, &account.snapshot) {
+    match (&account.usage().failure, &account.usage().snapshot) {
         (Some(failure), _) => {
             crate::interaction::tooltip(badge, format!("Last check failed: {failure}"))
         }
@@ -2183,7 +2184,7 @@ pub(in crate::app) mod tests {
     #[test]
     fn model_pools_take_the_session_and_weekly_columns_and_head_their_own() {
         let mut agy = account_with(Provider::Antigravity, 1, Some((0.86, 500)));
-        let snapshot = agy.snapshot.as_mut().unwrap();
+        let snapshot = agy.usage_for_test().snapshot.as_mut().unwrap();
         let pooled = |pool: &str, period: &str, used: f32| UsageWindow {
             key: format!("agy:{pool}:{period}"),
             kind: account::WindowKind::Scoped,
@@ -2230,16 +2231,17 @@ pub(in crate::app) mod tests {
         );
         let account = &state.accounts[0];
         // A warning from the other pool is not Gemini's.
-        let gemini = &account.snapshot.as_ref().unwrap().windows[0];
+        let gemini = &account.usage().snapshot.as_ref().unwrap().windows[0];
         assert_eq!(account.usage_tone(gemini, 1_000), ChipTone::Current);
-        let tight = &account.snapshot.as_ref().unwrap().windows[2];
+        let tight = &account.usage().snapshot.as_ref().unwrap().windows[2];
         assert_eq!(account.usage_tone(tight, 1_000), ChipTone::Low);
     }
 
     #[test]
     fn columns_no_listed_account_reports_are_left_out() {
         let mut weekly = account_with(Provider::Claude, 1, Some((0.4, 500)));
-        weekly.snapshot.as_mut().unwrap().windows[0].kind = account::WindowKind::Weekly;
+        weekly.usage_for_test().snapshot.as_mut().unwrap().windows[0].kind =
+            account::WindowKind::Weekly;
         let mut state = State {
             accounts: vec![weekly, account_with(Provider::Codex, 2, None)],
             ..State::default()
@@ -2265,8 +2267,7 @@ pub(in crate::app) mod tests {
             ]
         );
         // An account the pane does not list does not keep a column.
-        state.accounts[2].account = Account::system(Provider::Codex);
-        state.accounts[2].present = false;
+        state.accounts[2] = AccountState::new(Account::system(Provider::Codex));
         assert!(!shown_columns(&state, &providers).contains(&Column::Session));
     }
 
@@ -2299,8 +2300,8 @@ pub(in crate::app) mod tests {
             )
         };
         let mut state = AccountState::new(account);
-        state.present = true;
-        state.snapshot = left.map(|(used, resets_at)| {
+        state.usage_for_test().present = true;
+        state.usage_for_test().snapshot = left.map(|(used, resets_at)| {
             let mut snapshot = UsageSnapshot::state(UsageStatus::Ok, "", 1_000);
             snapshot.detail = None;
             snapshot.windows = vec![UsageWindow {
@@ -2346,9 +2347,9 @@ pub(in crate::app) mod tests {
     fn an_absent_system_account_is_not_listed_but_a_managed_one_always_is() {
         let mut state = State::default();
         let mut system = account_with(Provider::Codex, 0, None);
-        system.present = false;
+        system.usage_for_test().present = false;
         let mut managed = account_with(Provider::Codex, 7, None);
-        managed.present = false;
+        managed.usage_for_test().present = false;
         state.accounts = vec![system, managed];
         let listed = rows(&state, Provider::Codex, Sort::Name);
         assert_eq!(listed.len(), 1);
@@ -2359,15 +2360,15 @@ pub(in crate::app) mod tests {
     fn failure_caption_names_what_check_now_can_do_right_now() {
         let now = 10 * schedule::MANUAL_DEBOUNCE;
         let mut account = AccountState::new(Account::system(Provider::Codex));
-        account.failure = Some("Codex could not read usage just now".into());
+        account.usage_for_test().failure = Some("Codex could not read usage just now".into());
         let caption = |account: &AccountState, at| failure_caption(account, at).unwrap();
         assert_eq!(
             caption(&account, now),
             "Last check failed: Codex could not read usage just now. Use Check now to try again."
         );
-        account.schedule.start(Trigger::Manual, now);
+        account.schedule_for_test().start(Trigger::Manual, now);
         assert!(caption(&account, now).ends_with(" Checking again…"));
-        account.schedule.fail(now + 1);
+        account.schedule_for_test().fail(now + 1);
         // The control stays disabled through the manual debounce.
         assert!(caption(&account, now + 1).ends_with(" You can check again shortly."));
         assert!(
@@ -2397,18 +2398,19 @@ pub(in crate::app) mod tests {
                 let completed = app.account_ui.account_mut(&managed).unwrap();
                 // Synthetic completed-check timing keeps only the System row's
                 // Refresh enabled; no provider future runs in this widget test.
-                completed.schedule.start(Trigger::Manual, now);
-                completed.schedule.succeed(now);
-                assert!(!completed.schedule.in_flight(now));
-                assert!(!completed.schedule.manual_ready(now));
+                completed.schedule_for_test().start(Trigger::Manual, now);
+                completed.schedule_for_test().succeed(now);
+                assert!(!completed.schedule().in_flight(now));
+                assert!(!completed.schedule().manual_ready(now));
                 let id = Account::system(provider).id();
                 let account = app.account_ui.account_mut(&id).unwrap();
                 // A first failed check has no quota or reported identity. This
                 // fixture exercises only the actual table's labels and input.
-                account.present = false;
-                account.snapshot = None;
-                account.identity = None;
-                account.failure = Some("The provider returned no usable quota".into());
+                account.usage_for_test().present = false;
+                account.usage_for_test().snapshot = None;
+                account.usage_for_test().identity = None;
+                account.usage_for_test().failure =
+                    Some("The provider returned no usable quota".into());
 
                 let (_, columns) = table_layout(&app.account_ui, width);
                 let status_visible = columns.columns.contains(&Column::Status);
@@ -2642,13 +2644,10 @@ pub(in crate::app) mod tests {
         // Exercise accepted probe completions; no returned background Task is polled.
         let probe = |app: &mut crate::app::Cagents, id: &AccountId, outcome| {
             let now = app.account_ui.now_ms;
-            let (owner, ticket) = app.account_ui.begin_probe_for_test(id, Trigger::Focus, now);
-            drop(app.update(Message::AccountUi(Action::Probed {
-                owner,
-                id: id.clone(),
-                ticket,
-                outcome,
-            })));
+            let ticket = app.account_ui.begin_probe_for_test(id, Trigger::Focus, now);
+            drop(app.update(Message::AccountUi(Action::ProbeFinished(
+                ticket.answered(outcome, false),
+            ))));
         };
         probe(
             &mut app,
@@ -2684,7 +2683,12 @@ pub(in crate::app) mod tests {
         let failure = "Codex did not answer within 30 seconds";
         probe(&mut app, &id, Outcome::Failed(failure.into()));
         assert_eq!(
-            app.account_ui.account(&id).unwrap().snapshot.as_ref(),
+            app.account_ui
+                .account(&id)
+                .unwrap()
+                .usage()
+                .snapshot
+                .as_ref(),
             Some(&snapshot)
         );
         let caption = "Last check failed: Codex did not answer within 30 seconds. Showing last known usage. Use Check now to try again.";
@@ -2738,7 +2742,12 @@ pub(in crate::app) mod tests {
             },
         );
         assert_eq!(
-            app.account_ui.account(&id).unwrap().snapshot.as_ref(),
+            app.account_ui
+                .account(&id)
+                .unwrap()
+                .usage()
+                .snapshot
+                .as_ref(),
             Some(&snapshot)
         );
         for (index, width) in widths.into_iter().enumerate() {
@@ -2760,9 +2769,9 @@ pub(in crate::app) mod tests {
         let long_failure = "界🙂é ".repeat(4_000);
         probe(&mut app, &id, Outcome::Failed(long_failure.clone()));
         let state = app.account_ui.account(&id).unwrap();
-        assert_eq!(state.failure.as_ref(), Some(&long_failure));
-        assert_eq!(state.snapshot.as_ref(), Some(&snapshot));
-        // status_badge's existing tooltip still formats this whole state.failure.
+        assert_eq!(state.usage().failure.as_ref(), Some(&long_failure));
+        assert_eq!(state.usage().snapshot.as_ref(), Some(&snapshot));
+        // status_badge's existing tooltip still formats this whole state.usage().failure.
         let expected = format!(
             "Last check failed: {}… Showing last known usage. Use Check now to try again.",
             "界🙂é ".repeat(60),
@@ -2900,19 +2909,19 @@ pub(in crate::app) mod tests {
         };
         let answer = |app: &mut crate::app::Cagents, snapshot: UsageSnapshot| {
             let now = app.account_ui.now_ms;
-            let (owner, ticket) = app
+            let ticket = app
                 .account_ui
                 .begin_probe_for_test(&id, Trigger::Focus, now);
-            drop(app.update(Message::AccountUi(Action::Probed {
-                owner,
-                id: id.clone(),
-                ticket,
-                outcome: Outcome::Answered {
-                    identity: None,
-                    catalog: None,
-                    snapshot: Box::new(snapshot),
-                },
-            })));
+            drop(
+                app.update(Message::AccountUi(Action::ProbeFinished(ticket.answered(
+                    Outcome::Answered {
+                        identity: None,
+                        catalog: None,
+                        snapshot: Box::new(snapshot),
+                    },
+                    false,
+                )))),
+            );
         };
         let mut snapshot = UsageSnapshot::state(UsageStatus::Warning, "", now);
         snapshot.detail = None;
@@ -2988,7 +2997,11 @@ pub(in crate::app) mod tests {
         let second = app.account_ui.add_managed_fixture(Provider::Codex, 1169);
         app.account_ui.installed.insert(Provider::Codex, false);
         for id in [&first, &second] {
-            app.account_ui.account_mut(id).unwrap().failure = Some("Codex is not installed".into());
+            app.account_ui
+                .account_mut(id)
+                .unwrap()
+                .usage_for_test()
+                .failure = Some("Codex is not installed".into());
         }
         let width = 1_100.0;
         let mut element = group(&app, Provider::Codex, &layout(width), None);
@@ -3248,7 +3261,7 @@ pub(in crate::app) mod tests {
             app.account_ui.now_ms = now;
             let id = Account::system(Provider::Claude).id();
             let account = app.account_ui.account_mut(&id).unwrap();
-            account.present = true;
+            account.usage_for_test().present = true;
             let mut snapshot = UsageSnapshot::state(UsageStatus::Warning, "", now);
             snapshot.plan = Some("max".into());
             snapshot.plan_display_name = Some(reported.into());
@@ -3262,7 +3275,7 @@ pub(in crate::app) mod tests {
                 span_secs: None,
                 binding: false,
             }];
-            account.snapshot = Some(snapshot);
+            account.usage_for_test().snapshot = Some(snapshot);
             assert_eq!(
                 account.plan().as_deref(),
                 Some(reported),

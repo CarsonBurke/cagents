@@ -726,6 +726,12 @@ pub trait Adapter: Send {
     fn busy_only_for_courier(&self) -> bool {
         false
     }
+    /// The initialized Antigravity process can reread its file sign-in.
+    /// Runtime uses this version when checking its exact launch account.
+    fn antigravity_login_version(&self) -> Option<&str> {
+        None
+    }
+
     /// An earlier provider operation can still start work before this
     /// compaction. Recheck at dispatch, since the resident can look idle.
     fn compaction_admission_pending(&self) -> bool {

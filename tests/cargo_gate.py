@@ -168,7 +168,10 @@ class IncrementalLinkRecovery(unittest.TestCase):
         )
 
     def test_undefined_symbol_retries_only_the_failed_incremental_unit(self):
-        result = self.compile()
+        journal = self.slot / f"lease-phases-{'b' * 32}.jsonl"
+        journal.touch(mode=0o600)
+        result = self.compile(environment={"CAGENTS_BUILD_LEASE_PHASES": str(journal),
+                                           "CARGO_PKG_NAME": "fixture", "CARGO_PKG_VERSION": "1.0.0"})
         self.assertEqual(result.returncode, 0, result.stderr)
         self.assertEqual(result.stdout.splitlines(), ["wrapper: cargo-incremental-retry.py",
                                                        "compiled with cached state", "compiled with fresh state"])
@@ -178,6 +181,9 @@ class IncrementalLinkRecovery(unittest.TestCase):
         self.assertTrue(self.same_name.exists())
         (evicted,) = (self.slot / "evicted").iterdir()
         self.assertTrue(evicted.name.endswith(self.cache.name))
+        units = [row for line in journal.read_text().splitlines()
+                 if (row := json.loads(line))[0] == "compiler"]
+        self.assertEqual([unit[1:4] for unit in units], [["fixture", "1.0.0", "lib"]] * 2)
 
     def test_a_second_undefined_symbol_failure_is_returned_without_another_retry(self):
         warning = json.dumps({"level": "warning", "message": "fixture warning"})
@@ -514,7 +520,7 @@ class InstalledGateSync(unittest.TestCase):
     """A gate change merged into main is installed by the next gate run."""
 
     files = ("cargo-gate", "build-host", "cargo-gate-command.py", "cargo-gate-sync.py",
-             "cargo-host-test-helper.py", "cargo_artifacts.py", "cargo_build_layout.py",
+             "cargo-host-test-helper.py", "cargo_artifacts.py", "cargo_build_layout.py", "cargo_lease_timing.py",
              "cargo-gate-rustc-guard", "cargo-incremental-retry.py", "cargo-offload", "git_ancestry.py", "memory-capped",
              "offload_client.py", "native_slots.py",
              "seed-build-dir", "build-disk-guard", "prune-build-dirs", "install-cargo-gate")
@@ -1982,7 +1988,8 @@ class PreflightCancellation(unittest.TestCase):
 
     def install_offload(self):
         # The real router, with the helper it reads beside itself.
-        for name in ("cargo-offload", "git_ancestry.py", "offload_client.py", "native_slots.py", "cargo_build_layout.py"):
+        for name in ("cargo-offload", "git_ancestry.py", "offload_client.py", "native_slots.py", "cargo_build_layout.py",
+                     "cargo_lease_timing.py"):
             shutil.copy2(ROOT / "scripts" / name, self.root / name)
 
     def test_read_only_cargo_queries_skip_build_preflight_and_admission(self):

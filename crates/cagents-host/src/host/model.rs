@@ -256,7 +256,11 @@ impl Registry {
     pub(crate) fn at(path: &Path) -> Result<Self, String> {
         let db = schema::open(path)?;
         execution_deltas::install(&db)?;
-        Ok(Self {
+        Ok(Self::with_connection(path, db))
+    }
+
+    fn with_connection(path: &Path, db: Connection) -> Self {
+        Self {
             db,
             path: path.to_owned(),
             reserved_terminal_ids: Default::default(),
@@ -264,7 +268,31 @@ impl Registry {
             concurrency: std::sync::Arc::new(crate::agent_execution::concurrency::Setting::fixed(
                 Default::default(),
             )),
-        })
+        }
+    }
+
+    /// Read the predecessor's committed rows while the selected daemon is
+    /// reopening its writers. This connection never migrates or publishes.
+    #[cfg(target_os = "linux")]
+    pub(in crate::host) fn read_reopening_workspace<T>(
+        read: impl FnOnce(&Self) -> Result<T, String>,
+    ) -> Result<T, String> {
+        let dirs = crate::instance::project_dirs()
+            .ok_or_else(|| "the data directory is unavailable".to_owned())?;
+        let path = dirs.data_dir().join("workspace-model.sqlite3");
+        let registry = Self::with_connection(&path, schema::open_readonly(&path)?);
+        registry
+            .db
+            .busy_timeout(Duration::from_millis(250))
+            .map_err(|error| error.to_string())?;
+        let snapshot = registry
+            .db
+            .unchecked_transaction()
+            .map_err(|e| e.to_string())?;
+        schema::require_published_snapshot(&snapshot)?;
+        let value = read(&registry)?;
+        snapshot.commit().map_err(|e| e.to_string())?;
+        Ok(value)
     }
 
     pub(super) fn path(&self) -> &Path {

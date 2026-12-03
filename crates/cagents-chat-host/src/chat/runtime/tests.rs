@@ -1,3 +1,5 @@
+mod login_recovery;
+
 #[test]
 fn notification_frame_fixture_preserves_busy_capture_and_acknowledges_teardown() {
     struct Waiting;

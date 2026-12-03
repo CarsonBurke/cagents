@@ -68,6 +68,11 @@ offload = load_offload()
 os.environ["CAGENTS_BUILD_SCOPE"] = "0"
 
 
+def local_agent_command(*arguments):
+    # Use the same encoded argument as SSH, including its per-argument bound.
+    return [sys.executable, "-I", "-B", "-c", offload.BOOTSTRAP_CODE, offload.remote_command(arguments)[-1]]
+
+
 def setUpModule():
     """Fails the suite if it leaves anything in the runtime directories'
     `cof`, where the build host's agent puts each slot's temporary files by
@@ -984,7 +989,7 @@ class StandInHost(unittest.TestCase):
         (python_tools / "python3").symlink_to(Path(sys.executable).resolve())
         for name in ("build-host", "cargo-gate", "cargo-gate-command.py", "cargo-gate-rustc-guard",
                      "cargo-incremental-retry.py", "cargo-offload", "offload_client.py", "native_slots.py",
-                     "git_ancestry.py", "memory-capped", "cargo_build_layout.py"):
+                     "git_ancestry.py", "memory-capped", "cargo_build_layout.py", "cargo_lease_timing.py"):
             shutil.copy2(ROOT / "scripts" / name, tools / name)
         (tools / "ssh").write_text(STAND_IN_SSH)
         (tools / "ssh").chmod(0o755)
@@ -2451,7 +2456,7 @@ def incremental_session(slot, crate, *, age, size=64 * 1024, profile="debug"):
 
 # What a gate sends the build host to run each command with.
 TOOLS = {name: (ROOT / "scripts" / name).read_text()
-         for name in ("build-host", "memory-capped", "cargo-gate-rustc-guard", "cargo-incremental-retry.py")}
+         for name in offload.TOOLS}
 
 
 def wait_until(condition, timeout=HANG_GUARD):
@@ -2882,6 +2887,38 @@ class RemoteRun(unittest.TestCase):
         self.addCleanup(lock.close)
         fcntl.flock(lock, fcntl.LOCK_EX)
         return lock
+
+    def test_test_lease_records_the_build_and_run_phases_on_release(self):
+        for kind, subcommand, expected in (("test:2:run", "test", True),
+                                           ("clippy:2", "clippy", False)):
+            with self.subTest(kind=kind), self.slots() as base:
+                lease, lines = self.lease(base, slots=1, kind=kind)
+                slot = json.loads(lines.next(HANG_GUARD).removeprefix("slot "))
+                command = self.agent(self.scope, "run-client", slot["path"], ".", "/bin/true",
+                                     subcommand, stdin=subprocess.PIPE, stdout=subprocess.PIPE, text=True)
+                self.assertEqual(offload.Lines(command.stdout).next(HANG_GUARD), "cargo-offload-ready")
+                phase_path = agent_scope()["timing"].path_for(slot["path"], slot["generation"])
+                self.assertEqual(phase_path.exists(), expected)
+                request = {"environment": {}, "tools": {name: body for name, body in TOOLS.items()
+                                                          if name != "memory-capped"},
+                           "generation": slot["generation"], "shares": 2, "phase_sync_ms": 123}
+                command.stdin.write(json.dumps(request) + "\n")
+                command.stdin.flush()
+                self.assertEqual(command.wait(timeout=HANG_GUARD), 0)
+                command.stdin.close()
+                self.assertFalse(Path(base, "holds.log").exists())
+                lease.stdin.close()
+                self.assertEqual(lease.wait(timeout=HANG_GUARD), 0)
+                row = json.loads(Path(base, "holds.log").read_text())
+                self.assertEqual(row["kind"], kind)
+                self.assertFalse(phase_path.exists())
+                if expected:
+                    phases = row["phases"]
+                    self.assertEqual((phases["version"], phases["sync_ms"], phases["status"]), (1, 123, 0))
+                    for name in ("prepare_ms", "share_wait_ms", "build_ms", "run_ms"):
+                        self.assertGreaterEqual(phases[name], 0)
+                else:
+                    self.assertNotIn("phases", row)
 
     def test_a_lease_trims_its_slot_before_the_build_and_keeps_what_a_rustc_holds(self):
         with self.slots() as base:
@@ -4139,7 +4176,7 @@ class Prune(unittest.TestCase):
                 Path(source, name).write_text("")
             Path(source, "link").symlink_to("keep.rs")
             listing = b"keep.rs\0a/keep.rs\0"
-            scope.run([sys.executable, "-c", offload.REMOTE_AGENT, "prune", base, str(len(listing))],
+            scope.run(local_agent_command("prune", base, len(listing)),
                       input=listing, check=True, timeout=HANG_GUARD)
             left = sorted(str(path.relative_to(source)) for path in source.rglob("*"))
             self.assertEqual(left, ["a", "a/keep.rs", "keep.rs", "target", "target/debug",
@@ -4150,7 +4187,7 @@ class Prune(unittest.TestCase):
             source = Path(scope.name, "src")
             source.mkdir()
             (source / "keep.rs").touch()
-            result = scope.run([sys.executable, "-c", offload.REMOTE_AGENT, "prune", scope.name, "8"],
+            result = scope.run(local_agent_command("prune", scope.name, 8),
                                input=b"keep", timeout=HANG_GUARD)
             self.assertEqual(result.returncode, 255)
             self.assertTrue((source / "keep.rs").is_file())
@@ -4171,8 +4208,8 @@ class Sources(unittest.TestCase):
 
     def sources(self, base, digests, *generation):
         data = offer(digests)
-        return subprocess.run([sys.executable, "-c", offload.REMOTE_AGENT, "sources", str(base),
-                               str(len(data)), *generation], input=data, capture_output=True,
+        return subprocess.run(local_agent_command("sources", base, len(data), *generation),
+                              input=data, capture_output=True,
                               timeout=HANG_GUARD)
 
     @staticmethod
@@ -4337,8 +4374,7 @@ class Sources(unittest.TestCase):
                 result = self.sources(slot, digests, "held", "1")
                 self.assertEqual((result.returncode, result.stdout), (0, b"sealed\n"), result.stderr)
                 listing = b"lib.rs\0"
-                late = subprocess.run([sys.executable, "-c", offload.REMOTE_AGENT, "prune", str(slot),
-                                       str(len(listing)), "held", "1"], input=listing,
+                late = subprocess.run(local_agent_command("prune", slot, len(listing), "held", "1"), input=listing,
                                       capture_output=True, timeout=HANG_GUARD)
                 self.assertEqual(late.returncode, 255)
                 self.assertTrue((slot / "src/recorded.snap").exists())
@@ -4377,8 +4413,7 @@ class Sources(unittest.TestCase):
             slot = Path(scope.name, "slot")
             self.write(slot / "src/stale.rs", "kept")
             for data in (b"not compressed", offer({b"lib.rs": "x"})[:-2]):
-                result = subprocess.run([sys.executable, "-c", offload.REMOTE_AGENT, "sources",
-                                         str(slot), str(len(data))], input=data,
+                result = subprocess.run(local_agent_command("sources", slot, len(data)), input=data,
                                         capture_output=True, timeout=HANG_GUARD)
                 self.assertEqual(result.returncode, 255)
                 self.assertTrue((slot / "src/stale.rs").exists())

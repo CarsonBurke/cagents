@@ -1,0 +1,161 @@
+#!/usr/bin/python3
+"""Lease phase contracts using a private journal and synthetic proc tree."""
+
+import fcntl
+import json
+import os
+from pathlib import Path
+import stat
+import sys
+import tempfile
+import unittest
+from unittest.mock import patch
+
+sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "scripts"))
+import cargo_lease_timing as timing
+
+
+class LeaseTiming(unittest.TestCase):
+    def setUp(self):
+        temporary = tempfile.TemporaryDirectory(prefix="cagents-lease-timing-")
+        self.addCleanup(temporary.cleanup)
+        self.slot = Path(temporary.name)
+        self.generation = "1" * 32
+        self.journal = timing.open_lease(self.slot, self.generation)
+        self.assertIsNotNone(self.journal)
+
+    def test_rollover_creates_a_private_generation_and_removes_only_old_journals(self):
+        unrelated = self.slot / "lease-phases-not-a-generation.jsonl"
+        unrelated.write_text("another file")
+        self.assertIsNone(timing.open_lease(self.slot, "../outside"))
+        self.assertEqual(stat.S_IMODE(self.journal.stat().st_mode), 0o600)
+        current = timing.open_lease(self.slot, "2" * 32)
+        self.assertEqual(current, timing.path_for(self.slot, "2" * 32))
+        self.assertFalse(self.journal.exists())
+        self.assertTrue(unrelated.is_file())
+
+    def test_completed_and_partial_phases_keep_exact_and_sampled_times_separate(self):
+        timing.record(None, "status", 0)
+        timing.record(str(self.journal), "sync_ms", 19)
+        timing.record(self.journal, "prepare_ms", 24)
+        timing.record(self.journal, "probe_ms", 50)
+        timing.record(self.journal, "probe_ms", 5)
+        timing.record(self.journal, "share_wait_ms", 132)
+        timing.record(self.journal, "share_wait_ms", 11)
+        timing.record(self.journal, "build_ms", 1234)
+        timing.record(self.journal, "combined_ms", 867)
+        timing.record(self.journal, "run_started_ns", 500_000_000)
+        timing.record(self.journal, "compiler", "cagents", "0.2.7", "test", 1000, None)
+        timing.record(self.journal, "compiler", "cagents", "0.2.7", "test", 200, 20)
+        timing.record(self.journal, "compiler", "cagents", "0.2.7", "lib", 20, None)
+        timing.record(self.journal, "compiler", "/private/checkouts/source", "0.2.7", "lib", 3, None)
+        self.assertNotIn("run_ms", timing.summarize(self.journal))
+        timing.record(self.journal, "run_finished_ns", 523_000_000)
+        timing.record(self.journal, "status", -15)
+        timing.record(self.journal, "build_ms", float("inf"))
+        summary = timing.summarize(self.journal)
+        self.assertEqual(summary, {
+            "version": 1, "sync_ms": 19, "prepare_ms": 24, "probe_ms": 55, "share_wait_ms": 143,
+            "build_ms": 1234, "combined_ms": 867, "run_ms": 23, "status": -15,
+            "compiler": {"groups": [
+                {"crate": "cagents", "version": "0.2.7", "mode": "test", "units": 2, "rustc_ms": 1200,
+                 "link_sample_lower_bound_ms": 20, "link_sampled_units": 1},
+                {"crate": "cagents", "version": "0.2.7", "mode": "lib", "units": 1, "rustc_ms": 20},
+            ], "units": 3, "rustc_ms": 1220, "omitted_groups": 0, "omitted_units": 0},
+        })
+        self.assertNotIn("private", self.journal.read_text())
+
+    def test_writer_contention_and_untrusted_files_do_not_block_or_write(self):
+        with self.journal.open("rb") as owner:
+            fcntl.flock(owner, fcntl.LOCK_EX | fcntl.LOCK_NB)
+            timing.record(self.journal, "build_ms", 12)
+        self.assertIsNone(timing.summarize(self.journal))
+        self.journal.chmod(0o644)
+        timing.record(self.journal, "build_ms", 12)
+        self.assertEqual(self.journal.read_bytes(), b"")
+        target = self.slot / "target"
+        target.write_text("do not touch")
+        self.journal.unlink()
+        self.journal.symlink_to(target)
+        timing.record(self.journal, "status", 0)
+        self.assertIsNone(timing.summarize(self.journal))
+        self.assertEqual(target.read_text(), "do not touch")
+
+    def test_summary_prefers_expensive_groups_and_accounts_for_omission(self):
+        for i in range(200):
+            timing.record(self.journal, "compiler", f"crate-{i}", "0.2.7", "lib", i, None)
+        summary = timing.summarize(self.journal)
+        self.assertLessEqual(len(json.dumps(summary)), timing.SUMMARY_BYTES)
+        compiler = summary["compiler"]
+        self.assertEqual(compiler["groups"][0]["crate"], "crate-199")
+        self.assertEqual(compiler["rustc_ms"], sum(range(200)))
+        kept = len(compiler["groups"])
+        self.assertLess(kept, 200)
+        self.assertEqual(compiler["omitted_groups"], 200 - kept)
+        self.assertEqual(compiler["omitted_units"], 200 - kept)
+
+    def test_compiler_budget_keeps_room_for_completion_markers(self):
+        with self.journal.open("wb") as file:
+            file.seek(timing.COMPILER_BYTES - 1)
+            file.write(b"\n")
+        timing.record(self.journal, "compiler", "cagents", "0.2.7", "test", 10, None)
+        timing.record(self.journal, "status", 0)
+        self.assertEqual(timing.summarize(self.journal), {"version": 1, "status": 0, "journal_full": True})
+
+    def test_compiler_context_captures_completed_unit_without_changing_process(self):
+        compiler = unittest.mock.Mock(pid=123, returncode=9)
+        with patch.dict(os.environ, {"CARGO_PKG_NAME": "owned-crate", "CARGO_PKG_VERSION": "1.2.3"}), \
+                patch.object(timing.time, "monotonic_ns", return_value=31_000_000):
+            with timing.compiler_unit(self.journal, compiler, ["rustc", "--crate-name=owned_crate",
+                                      "--crate-type=lib", "--emit=metadata,dep-info"], 1_000_000):
+                pass
+        group = timing.summarize(self.journal)["compiler"]["groups"][0]
+        self.assertEqual(group, {"crate": "owned-crate", "version": "1.2.3", "mode": "lib",
+                                 "units": 1, "rustc_ms": 30})
+        self.assertEqual(compiler.mock_calls, [])
+
+    def test_proc_sampler_follows_driver_children_and_ignores_wrong_parent_or_zombie(self):
+        proc = self.slot / "proc"
+
+        def process(pid, name, parent, start, children="", state="S", thread=None):
+            path = proc / str(pid)
+            tasks = path / "task" / str(thread or pid)
+            tasks.mkdir(parents=True)
+            fields = " ".join(["0"] * 17 + [str(start), "0", "0"])
+            (path / "stat").write_text(f"{pid} ({name}) {state} {parent} {fields}\n")
+            (tasks / "children").write_text(children)
+
+        process(100, "rustc", 1, 1000, "200 300 400 ", thread=110)
+        process(200, "cc", 100, 2000, "201 ")
+        process(201, "ld.lld", 200, 2010)
+        process(300, "rust-lld", 10, 3000)
+        process(400, "mold", 100, 4000, state="Z")
+        with patch.object(timing, "PROC", proc):
+            self.assertEqual(timing.linker_sample(100, 1000), {(201, 2010)})
+            self.assertIsNone(timing.linker_sample(100, 1001))
+
+    def test_linker_lower_bound_excludes_both_scan_durations(self):
+        now = 0
+
+        def scan(pid, start_tick):
+            nonlocal now
+            now += 20_000_000
+            return {(201, 2010)}
+
+        def wait(period):
+            nonlocal now
+            now += 100_000_000
+
+        stop = unittest.mock.Mock()
+        stop.is_set.side_effect = [False, False, True]
+        stop.wait.side_effect = wait
+        elapsed = [0]
+        with patch.object(timing, "process_state", return_value=("rustc", 1, 1000)), \
+                patch.object(timing, "linker_sample", side_effect=scan), \
+                patch.object(timing.time, "monotonic_ns", side_effect=lambda: now):
+            timing.observe_linkers(100, stop, elapsed)
+        self.assertEqual(elapsed, [100_000_000])
+
+
+if __name__ == "__main__":
+    unittest.main()

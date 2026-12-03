@@ -615,7 +615,7 @@ fn same(left: &Attachment, right: &Attachment) -> bool {
 /// and its attachments, for the tiles a step took off.
 pub struct Draft<'a> {
     pub text: Buffer<'a>,
-    pub bookmarks: &'a mut HashMap<uuid::Uuid, Bookmark>,
+    pub observe_edit: Option<&'a mut dyn FnMut(&TextChange)>,
     /// Other places that follow the text, such as where dictation writes
     /// next.
     pub followers: Vec<&'a mut Bookmark>,
@@ -645,7 +645,7 @@ impl EditBuffer<Removed> for Draft<'_> {
     }
 
     fn replayed(&mut self, change: &TextChange, undone: bool) {
-        if self.bookmarks.is_empty() && self.followers.is_empty() {
+        if self.observe_edit.is_none() && self.followers.is_empty() {
             return;
         }
         let inverse;
@@ -655,8 +655,10 @@ impl EditBuffer<Removed> for Draft<'_> {
         } else {
             change
         };
-        let followers = self.followers.iter_mut().map(|bookmark| &mut **bookmark);
-        for bookmark in self.bookmarks.values_mut().chain(followers) {
+        if let Some(observe) = &mut self.observe_edit {
+            observe(change);
+        }
+        for bookmark in &mut self.followers {
             bookmark.changed(change);
         }
     }

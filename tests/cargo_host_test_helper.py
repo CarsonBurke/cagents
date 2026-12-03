@@ -469,8 +469,8 @@ elif arguments[0] in ("test", "t"):
         temporary = self.root / "temporary"
         temporary.mkdir(mode=0o700)
         environment = self.env | {"CAGENTS_OFFLOAD_TEMPORARY_ROOT": str(temporary)}
-        child = subprocess.Popen([sys.executable, "-I", "-c", offload.REMOTE_AGENT,
-                                  "run", str(slot), ".", str(self.cargo), "test", "--features=host"],
+        command = offload.remote_command(("run", slot, ".", self.cargo, "test", "--features=host"))
+        child = subprocess.Popen([sys.executable, "-I", "-B", "-c", offload.BOOTSTRAP_CODE, command[-1]],
                                  cwd=self.root, env=environment, stdin=subprocess.PIPE,
                                  stdout=subprocess.PIPE, stderr=subprocess.PIPE)
         try:

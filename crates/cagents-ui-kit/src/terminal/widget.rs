@@ -1,7 +1,9 @@
 mod accessibility;
-#[cfg(test)]
+// Run the renderer fixtures in the browserless UI kit harness. The browser
+// uses the same renderer and retains its own browser-specific UI tests.
+#[cfg(all(test, not(feature = "integrated-browser")))]
 mod accessibility_tests;
-#[cfg(test)]
+#[cfg(all(test, not(feature = "integrated-browser")))]
 mod key_repeat_tests;
 mod links;
 mod preview;
@@ -36,15 +38,15 @@ use cosmic::{
     },
 };
 
-use super::{
+use cagents::terminal::{
     CellSnapshot, CursorShape, KeyAction, KeyInput, KeyModifiers, MouseAction, MouseButton,
-    MouseInput, PasteOrigin, RenderSnapshot, Rgb, RowSnapshot, ScrollSnapshot, TerminalKey,
-    TerminalSendError, TerminalSize, TerminalSurface, Underline,
+    MouseInput, PasteOrigin, RenderSnapshot, Rgb, RowSnapshot, ScrollSnapshot, SearchMatch,
+    TerminalKey, TerminalSendError, TerminalSize, TerminalSurface, Underline,
 };
 
-use crate::{
+use cagents::{
     design::{SCROLLBAR_GUTTER, SCROLLBAR_MARGIN, SCROLLBAR_THUMB_WIDTH},
-    settings::TerminalCursorStyle,
+    settings::{LinkOpenGesture, TerminalCursorStyle},
 };
 
 const DEFAULT_PADDING: f32 = 8.0;
@@ -643,7 +645,7 @@ impl TerminalScrollbar {
     ///
     /// Whether it is painted at all is a separate question: see
     /// [`Self::visible`].
-    fn new(bounds: Rectangle, scroll: super::ScrollSnapshot) -> Option<Self> {
+    fn new(bounds: Rectangle, scroll: ScrollSnapshot) -> Option<Self> {
         if !scroll.scrollable() || bounds.height <= 0.0 || bounds.width <= 0.0 {
             return None;
         }
@@ -685,7 +687,7 @@ impl TerminalScrollbar {
     /// The focused terminal always shows it; an unfocused one only while its
     /// viewport sits above the live bottom, so that a card left in scrollback
     /// says so instead of looking like it is following the child.
-    fn visible(scroll: super::ScrollSnapshot, focused: bool) -> bool {
+    fn visible(scroll: ScrollSnapshot, focused: bool) -> bool {
         focused || scroll.offset < scroll.max_offset()
     }
 }
@@ -1086,7 +1088,7 @@ struct WidgetState {
     link_hover_cell: Option<(u16, u16)>,
     link_hover_spans: Vec<(usize, u16, u16)>,
     observed_review_revision: Option<u64>,
-    observed_review_identity: Option<crate::model::TerminalId>,
+    observed_review_identity: Option<cagents::model::TerminalId>,
     history_total: u64,
     completed_read_only: bool,
     shortcut_keys: Vec<keyboard::key::Physical>,
@@ -1502,9 +1504,9 @@ impl ShapeCache {
 }
 
 type ErrorMapper<Message> = dyn Fn(TerminalSendError) -> Message + Send + Sync + 'static;
-type LinkMapper<Message> = dyn Fn(url::Url, crate::settings::LinkOpenGesture) -> Message + 'static;
+type LinkMapper<Message> = dyn Fn(url::Url, LinkOpenGesture) -> Message + 'static;
 
-#[cfg(test)]
+#[cfg(all(test, not(feature = "integrated-browser")))]
 fn printed_link_at(row: &RowSnapshot, column: u16) -> Option<url::Url> {
     terminal_link_at(
         &RenderSnapshot {
@@ -1517,7 +1519,7 @@ fn printed_link_at(row: &RowSnapshot, column: u16) -> Option<url::Url> {
     )
 }
 
-#[cfg(test)]
+#[cfg(all(test, not(feature = "integrated-browser")))]
 fn terminal_link_at(
     snapshot: &RenderSnapshot,
     row: usize,
@@ -1540,7 +1542,7 @@ pub struct TerminalWidget<Message> {
     review_active: bool,
     review_revision: u64,
     on_review: Option<Box<dyn Fn(bool) -> Message>>,
-    terminal_identity: crate::model::TerminalId,
+    terminal_identity: cagents::model::TerminalId,
     read_only: bool,
     handle: TerminalSurface,
     snapshot: Arc<RenderSnapshot>,
@@ -1556,13 +1558,13 @@ pub struct TerminalWidget<Message> {
     on_focus: Option<Message>,
     on_read_only_submit: Option<Message>,
     on_shortcut: Option<Box<dyn Fn(keyboard::Event) -> Option<Message>>>,
-    on_context: Option<Box<dyn Fn(Point, Option<super::SearchMatch>, Option<url::Url>) -> Message>>,
-    on_copy: Option<Box<dyn Fn(super::SearchMatch) -> Message>>,
+    on_context: Option<Box<dyn Fn(Point, Option<SearchMatch>, Option<url::Url>) -> Message>>,
+    on_copy: Option<Box<dyn Fn(SearchMatch) -> Message>>,
     on_paste: Option<Box<dyn Fn(String) -> Message>>,
     on_command_error: Option<Arc<ErrorMapper<Message>>>,
     on_open_link: Option<Box<LinkMapper<Message>>>,
     working_directory: std::path::PathBuf,
-    find_matches: Option<(Arc<[super::SearchMatch]>, usize)>,
+    find_matches: Option<(Arc<[SearchMatch]>, usize)>,
     select_all_request: u64,
     selection_reset: u64,
     width_settled: bool,
@@ -1627,7 +1629,7 @@ impl<Message> TerminalWidget<Message> {
     }
 
     /// Names the input surface for focus handoffs from tabs and other panes.
-    pub fn find_matches(mut self, matches: Option<(Arc<[super::SearchMatch]>, usize)>) -> Self {
+    pub fn find_matches(mut self, matches: Option<(Arc<[SearchMatch]>, usize)>) -> Self {
         self.find_matches = matches;
         self
     }
@@ -1647,7 +1649,7 @@ impl<Message> TerminalWidget<Message> {
     }
     pub fn on_context(
         mut self,
-        callback: impl Fn(Point, Option<super::SearchMatch>, Option<url::Url>) -> Message + 'static,
+        callback: impl Fn(Point, Option<SearchMatch>, Option<url::Url>) -> Message + 'static,
     ) -> Self {
         self.on_context = Some(Box::new(callback));
         self
@@ -1656,7 +1658,7 @@ impl<Message> TerminalWidget<Message> {
         self.on_paste = Some(Box::new(callback));
         self
     }
-    pub fn on_copy(mut self, callback: impl Fn(super::SearchMatch) -> Message + 'static) -> Self {
+    pub fn on_copy(mut self, callback: impl Fn(SearchMatch) -> Message + 'static) -> Self {
         self.on_copy = Some(Box::new(callback));
         self
     }
@@ -1843,7 +1845,7 @@ impl<Message> TerminalWidget<Message> {
     /// Ctrl-click opens a printed web address, including in mouse-reporting TUIs.
     pub fn on_open_link(
         mut self,
-        mapper: impl Fn(url::Url, crate::settings::LinkOpenGesture) -> Message + 'static,
+        mapper: impl Fn(url::Url, LinkOpenGesture) -> Message + 'static,
     ) -> Self {
         self.on_open_link = Some(Box::new(mapper));
         self
@@ -2038,9 +2040,9 @@ impl<Message> TerminalWidget<Message> {
         let text = selection_text(grid, selection.span(grid));
         (!text.trim().is_empty()).then_some(text)
     }
-    fn selected_range(&self, state: &WidgetState) -> Option<super::SearchMatch> {
+    fn selected_range(&self, state: &WidgetState) -> Option<SearchMatch> {
         let (start, end) = state.selection?.span(self.selection_grid());
-        Some(super::SearchMatch {
+        Some(SearchMatch {
             start_row: start.row,
             start_column: start.column,
             end_row: end.row,
@@ -2737,9 +2739,9 @@ impl<Message: Clone> Widget<Message, Theme, Renderer> for TerminalWidget<Message
                         shell.publish(open(
                             link.url,
                             if state.modifiers.shift {
-                                crate::settings::LinkOpenGesture::ControlShiftClick
+                                LinkOpenGesture::ControlShiftClick
                             } else {
-                                crate::settings::LinkOpenGesture::ControlClick
+                                LinkOpenGesture::ControlClick
                             },
                         ));
                         shell.capture_event();
@@ -4090,9 +4092,9 @@ fn is_escape(key: &keyboard::Key) -> bool {
     )
 }
 
-#[cfg(test)]
+#[cfg(all(test, not(feature = "integrated-browser")))]
 mod tests {
-    use crate::terminal::CellText;
+    use cagents::terminal::{CellText, HyperlinkSpan};
 
     use super::*;
 
@@ -4104,7 +4106,7 @@ mod tests {
             width: 400.0,
             height: 300.0,
         };
-        let scroll = super::super::ScrollSnapshot {
+        let scroll = ScrollSnapshot {
             total: 100,
             offset: 40,
             len: 20,
@@ -4115,7 +4117,7 @@ mod tests {
         assert!(
             TerminalScrollbar::new(
                 bounds,
-                super::super::ScrollSnapshot {
+                ScrollSnapshot {
                     alternate_screen: true,
                     ..scroll
                 },
@@ -4125,7 +4127,7 @@ mod tests {
         assert!(
             TerminalScrollbar::new(
                 bounds,
-                super::super::ScrollSnapshot {
+                ScrollSnapshot {
                     total: 20,
                     ..scroll
                 },
@@ -4134,7 +4136,7 @@ mod tests {
         );
         // An unfocused terminal paints its rail only while scrolled back, so a
         // card left in history says so and a live one stays clean.
-        let live = super::super::ScrollSnapshot {
+        let live = ScrollSnapshot {
             offset: scroll.max_offset(),
             ..scroll
         };
@@ -4624,7 +4626,7 @@ mod tests {
                     LINE_HEIGHT_RATIO,
                     padding,
                 );
-                let scroll = super::super::ScrollSnapshot {
+                let scroll = ScrollSnapshot {
                     total: 100,
                     offset: 80,
                     len: 20,
@@ -4668,7 +4670,7 @@ mod tests {
 
     #[test]
     fn scrollbar_tiny_viewport_keeps_thumb_and_drag_inside_track() {
-        let scroll = super::super::ScrollSnapshot {
+        let scroll = ScrollSnapshot {
             total: 100,
             offset: 80,
             len: 20,
@@ -5673,13 +5675,11 @@ mod tests {
             "file:///repo/src/lib.rs#L42:5"
         );
         let mut linked = (*row("friendly label")).clone();
-        linked
-            .hyperlinks
-            .push(crate::terminal::snapshot::HyperlinkSpan {
-                start: 0,
-                end: 14,
-                uri: "https://example.org/path".into(),
-            });
+        linked.hyperlinks.push(HyperlinkSpan {
+            start: 0,
+            end: 14,
+            uri: "https://example.org/path".into(),
+        });
         assert_eq!(
             printed_link_at(&linked, 9).unwrap().as_str(),
             "https://example.org/path"
@@ -5810,12 +5810,11 @@ mod tests {
     #[test]
     fn terminal_links_validate_explicit_hyperlinks_and_bound_hover_work() {
         let mut line = (*row("label")).clone();
-        line.hyperlinks
-            .push(crate::terminal::snapshot::HyperlinkSpan {
-                start: 0,
-                end: 5,
-                uri: "file://remote/etc/passwd".into(),
-            });
+        line.hyperlinks.push(HyperlinkSpan {
+            start: 0,
+            end: 5,
+            uri: "file://remote/etc/passwd".into(),
+        });
         let snapshot = RenderSnapshot {
             lines: vec![Arc::new(line)].into(),
             ..RenderSnapshot::empty()
@@ -5845,12 +5844,11 @@ mod tests {
     fn terminal_file_hyperlinks_open_only_paths_on_the_terminals_machine() {
         let hyperlink = |uri: &str| {
             let mut line = (*row("label")).clone();
-            line.hyperlinks
-                .push(crate::terminal::snapshot::HyperlinkSpan {
-                    start: 0,
-                    end: 5,
-                    uri: uri.into(),
-                });
+            line.hyperlinks.push(HyperlinkSpan {
+                start: 0,
+                end: 5,
+                uri: uri.into(),
+            });
             let snapshot = RenderSnapshot {
                 lines: vec![Arc::new(line)].into(),
                 ..RenderSnapshot::empty()
@@ -5865,8 +5863,8 @@ mod tests {
             let url = hyperlink(uri).unwrap_or_else(|| panic!("{uri} opens"));
             assert_eq!(url.as_str(), "file:///tmp/a%20b/%E7%95%8C.md");
             assert_eq!(
-                crate::document_link::resolve(std::path::Path::new("/"), url.as_str()),
-                Ok(crate::document_link::DocumentLink::Local {
+                cagents::document_link::resolve(std::path::Path::new("/"), url.as_str()),
+                Ok(cagents::document_link::DocumentLink::Local {
                     path: "/tmp/a b/界.md".into(),
                     fragment: None,
                 })
@@ -5875,7 +5873,8 @@ mod tests {
         // The terminal host respells links naming its own machine before
         // they get here. This window may run elsewhere, so a host name that
         // happens to be its own still names another machine's file.
-        for host in std::iter::once("elsewhere".to_owned()).chain(crate::file_url::test_host_name())
+        for host in
+            std::iter::once("elsewhere".to_owned()).chain(cagents::file_url::test_host_name())
         {
             assert_eq!(hyperlink(&format!("file://{host}/tmp/a")), None, "{host}");
         }
@@ -5966,9 +5965,9 @@ mod tests {
             assert_eq!(link.url.as_str(), "file:///repo/docs/report%20one.md#L12:3");
             assert_eq!(link.spans, vec![(0, 1, 19), (0, 20, 25)]);
             assert_eq!(
-                crate::document_link::resolve(std::path::Path::new("/"), link.url.as_str())
+                cagents::document_link::resolve(std::path::Path::new("/"), link.url.as_str())
                     .unwrap(),
-                crate::document_link::DocumentLink::Local {
+                cagents::document_link::DocumentLink::Local {
                     path: std::path::PathBuf::from("/repo/docs/report one.md"),
                     fragment: Some("L12:3".into()),
                 },

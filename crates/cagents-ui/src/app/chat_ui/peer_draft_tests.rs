@@ -475,11 +475,8 @@ fn a_file_choice_holds_the_draft_until_it_ends_and_then_attaches() {
         let Some(CardRuntime::Chat(runtime)) = peer.app.cards.get_mut(&peer.card) else {
             panic!("expected a chat runtime");
         };
-        let ticket = runtime.begin_attachment_insert();
-        runtime.attachment_chooser_pending = Some(ticket.id);
-        ticket
+        runtime.begin_attachment_choice().unwrap()
     };
-    let target = draft_runtime(&peer.app, peer.card).target;
     let accepted = started(&peer.draft);
     drop(project(
         &mut peer.app,
@@ -489,10 +486,7 @@ fn a_file_choice_holds_the_draft_until_it_ends_and_then_attaches() {
     ));
     assert!(peer.app.chat_is_draft(peer.card));
 
-    drop(
-        peer.app
-            .handle_chat_ui(Action::Attached(target, ticket, Ok(None))),
-    );
+    drop(peer.app.handle_chat_ui(Action::Attached(ticket, Ok(None))));
 
     assert!(peer.app.chat_start_matches(peer.card, &accepted));
     assert!(peer.app.chat_ui.retiring.is_empty());
@@ -507,11 +501,8 @@ fn a_refused_file_choice_is_told_after_the_draft_attaches_elsewhere() {
         let Some(CardRuntime::Chat(runtime)) = peer.app.cards.get_mut(&peer.card) else {
             panic!("expected a chat runtime");
         };
-        let ticket = runtime.begin_attachment_insert();
-        runtime.attachment_chooser_pending = Some(ticket.id);
-        ticket
+        runtime.begin_attachment_choice().unwrap()
     };
-    let target = draft_runtime(&peer.app, peer.card).target;
     let mut accepted = started(&peer.draft);
     accepted.launch.provider = Provider::Codex;
     drop(project(
@@ -526,7 +517,7 @@ fn a_refused_file_choice_is_told_after_the_draft_attaches_elsewhere() {
 
     drop(
         peer.app
-            .handle_chat_ui(Action::Attached(target, ticket, Ok(Some(vec![notes])))),
+            .handle_chat_ui(Action::Attached(ticket, Ok(Some(vec![notes])))),
     );
 
     assert!(peer.app.chat_start_matches(peer.card, &accepted));
@@ -545,9 +536,8 @@ fn a_paste_holds_the_draft_until_it_ends_and_then_attaches() {
         let Some(CardRuntime::Chat(runtime)) = peer.app.cards.get_mut(&peer.card) else {
             panic!("expected a chat runtime");
         };
-        runtime.begin_attachment_insert()
+        runtime.begin_text_paste()
     };
-    let target = draft_runtime(&peer.app, peer.card).target;
     let accepted = started(&peer.draft);
     drop(project(
         &mut peer.app,
@@ -557,11 +547,10 @@ fn a_paste_holds_the_draft_until_it_ends_and_then_attaches() {
     ));
     assert!(peer.app.chat_is_draft(peer.card));
 
-    drop(peer.app.handle_chat_ui(Action::PastedText(
-        target,
-        ticket,
-        Some("pasted".to_string()),
-    )));
+    drop(
+        peer.app
+            .handle_chat_ui(Action::PastedText(ticket, Some("pasted".to_string()))),
+    );
 
     assert!(peer.app.chat_start_matches(peer.card, &accepted));
     assert!(
@@ -1399,11 +1388,8 @@ fn a_file_chosen_while_another_window_sends_comes_along() {
         let Some(CardRuntime::Chat(runtime)) = peer.app.cards.get_mut(&peer.card) else {
             panic!("expected a chat runtime");
         };
-        let ticket = runtime.begin_attachment_insert();
-        runtime.attachment_chooser_pending = Some(ticket.id);
-        ticket
+        runtime.begin_attachment_choice().unwrap()
     };
-    let target = draft_runtime(&peer.app, peer.card).target;
     let mut candidate = peer.draft.clone();
     candidate.id = TerminalId::new();
     let accepted = started(&candidate);
@@ -1419,16 +1405,21 @@ fn a_file_chosen_while_another_window_sends_comes_along() {
     );
 
     drop(peer.app.handle_chat_ui(Action::Attached(
-        target,
-        ticket.clone(),
+        ticket,
         Ok(Some(vec![std::path::PathBuf::from(FILE)])),
     )));
     assert!(
         peer.app.chat_is_draft(peer.card),
         "the file is still loading"
     );
+    let ticket = attachment_inserts::Work::from_pending(
+        draft_runtime(&peer.app, peer.card)
+            .attachment_inserts
+            .admission
+            .pending_files()
+            .unwrap(),
+    );
     drop(peer.app.handle_chat_ui(Action::AttachmentsPrepared(
-        target,
         ticket,
         Ok(vec![Attachment::file(FILE)]),
     )));
@@ -1902,7 +1893,7 @@ fn sending_a_draft_under_its_file_chooser_says_so() {
     let Some(CardRuntime::Chat(runtime)) = peer.app.cards.get_mut(&peer.card) else {
         unreachable!()
     };
-    runtime.attachment_chooser_pending = Some(uuid::Uuid::new_v4());
+    let _chooser = runtime.begin_attachment_choice().unwrap();
 
     drop(send(&mut peer));
 

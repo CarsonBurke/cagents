@@ -127,6 +127,16 @@ pub(super) fn metadata(
     host: &SharedHost,
     query: crate::workspace_model::metadata::Query,
 ) -> Result<crate::workspace_model::metadata::Reply, ProtocolError> {
+    #[cfg(target_os = "linux")]
+    if matches!(query, crate::workspace_model::metadata::Query::Identity)
+        && super::workspace_reopening(host)
+    {
+        return Err(ProtocolError::new(
+            ProtocolErrorCode::StoreBusy,
+            "The replacement is reopening the shared workspace and its writers",
+            true,
+        ));
+    }
     let writer = writer(host)?;
     let registry = writer.lock().unwrap_or_else(|p| p.into_inner());
     registry.metadata(query).map_err(unavailable)

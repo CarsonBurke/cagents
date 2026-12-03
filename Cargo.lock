@@ -1303,7 +1303,6 @@ dependencies = [
  "tracing-log",
  "tracing-subscriber",
  "tungstenite",
- "unicode-segmentation",
  "unicode-width",
  "url",
  "uuid",
@@ -1549,6 +1548,7 @@ dependencies = [
  "cagents-fixture-workspace",
  "cagents-git-watch",
  "cagents-source-control",
+ "cagents-ui-accounts",
  "cagents-ui-composer",
  "cagents-ui-kit",
  "cagents-ui-settings",
@@ -1606,6 +1606,13 @@ dependencies = [
 ]
 
 [[package]]
+name = "cagents-ui-accounts"
+version = "0.0.0"
+dependencies = [
+ "cagents",
+]
+
+[[package]]
 name = "cagents-ui-composer"
 version = "0.0.0"
 dependencies = [
@@ -1625,6 +1632,7 @@ dependencies = [
  "cagents",
  "cagents-dictate",
  "cagents-source-control",
+ "crossbeam-channel",
  "directories",
  "foldhash 0.2.0",
  "glob",
@@ -1657,6 +1665,7 @@ dependencies = [
  "unicode-casefold",
  "unicode-linebreak",
  "unicode-segmentation",
+ "unicode-width",
  "url",
  "uuid",
  "yaml-rust",

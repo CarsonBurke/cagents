@@ -208,6 +208,23 @@ class Admission(BuildHostFixture):
         self.assertNotIn("waiting", stderr)
         self.assertFalse(any(self.is_locked(self.share(index)) for index in range(self.slots)))
 
+    def test_blocking_share_admission_is_recorded_separately_from_cargo(self):
+        shutil.copy2(ROOT / "scripts/cargo_lease_timing.py", self.build_host.parent)
+        journal = self.root / f"lease-phases-{'a' * 32}.jsonl"
+        journal.touch(mode=0o600)
+        held = [self.hold(self.share(index)) for index in range(self.slots)]
+        build = self.start("cargo", "--", str(self.cargo), "test",
+                           env=self.env | {"CAGENTS_BUILD_LEASE_PHASES": str(journal), "CAGENTS_BUILD_PROBE": "0"})
+        self.assert_waiting_for_share(build)
+        self.assertEqual(journal.read_bytes(), b"")
+        self.assertEqual(self.calls(), [])
+        held[0].close()
+        status, _, stderr = self.finish(build)
+        self.assertEqual(status, 0, stderr)
+        records = dict(json.loads(line) for line in journal.read_text().splitlines())
+        self.assertEqual(set(records), {"share_wait_ms", "build_ms", "run_started_ns"})
+        self.assertGreaterEqual(records["share_wait_ms"], 0)
+
     def test_a_build_needing_two_waits_while_one_is_free_and_starts_when_freed(self):
         first, second = self.hold(self.share(0)), self.hold(self.share(1))
         build = self.held_build("build", 2)

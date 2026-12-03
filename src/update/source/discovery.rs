@@ -513,35 +513,52 @@ mod tests {
     }
 
     #[test]
-    fn source_deadline_covers_trickled_prefix_and_payload_without_resetting() {
-        for prefix_trickle in [true, false] {
+    fn source_deadline_times_out_on_an_incomplete_prefix_or_payload() {
+        let frame = [4u32.to_be_bytes().as_slice(), b"body"].concat();
+        for (part, bytes) in [("prefix", &frame[..1]), ("payload", &frame[..5])] {
             let (mut client, mut server) = UnixStream::pair().unwrap();
+            // Keep the peer open with an incomplete frame until the read returns.
+            server.write_all(bytes).unwrap();
             let deadline = Instant::now() + Duration::from_millis(55);
-            let worker = std::thread::spawn(move || {
-                let frame = if prefix_trickle {
-                    [4u32.to_be_bytes().as_slice(), b"body"].concat()
-                } else {
-                    // The reader may already have timed out and closed its
-                    // end before this thread first runs.
-                    if server.write_all(&4u32.to_be_bytes()).is_err() {
-                        return;
-                    }
-                    b"body".to_vec()
-                };
-                for byte in frame {
-                    if server.write_all(&[byte]).is_err() {
-                        break;
-                    }
-                    std::thread::sleep(Duration::from_millis(35));
-                }
-            });
-            let result = read(&mut client, deadline);
+            let error = read(&mut client, deadline).unwrap_err();
             assert!(
-                result.is_err(),
-                "partial frame progress must not reset the absolute deadline"
+                matches!(
+                    &error,
+                    UpdateError::Io(error)
+                        if matches!(error.kind(), io::ErrorKind::TimedOut | io::ErrorKind::WouldBlock)
+                ),
+                "expected a timeout while reading the {part}, got {error}"
             );
-            drop(client);
-            worker.join().unwrap();
+            drop(server);
         }
+    }
+
+    #[test]
+    fn source_deadline_is_not_extended_by_trickled_bytes() {
+        let (mut client, mut server) = UnixStream::pair().unwrap();
+        // Delivering the whole frame would take over 40 seconds, so a delayed
+        // reader cannot find it complete. Every gap is shorter than the
+        // deadline, so a timeout renewed by each byte would never expire.
+        let worker = std::thread::spawn(move || {
+            let payload = [0; 4096];
+            let _ = server.write_all(&(payload.len() as u32).to_be_bytes());
+            for byte in payload {
+                if server.write_all(&[byte]).is_err() {
+                    break;
+                }
+                std::thread::sleep(Duration::from_millis(10));
+            }
+        });
+        let error = read(&mut client, Instant::now() + Duration::from_millis(55)).unwrap_err();
+        drop(client);
+        worker.join().unwrap();
+        assert!(
+            matches!(
+                &error,
+                UpdateError::Io(error)
+                    if matches!(error.kind(), io::ErrorKind::TimedOut | io::ErrorKind::WouldBlock)
+            ),
+            "expected the deadline to expire mid-payload, got {error}"
+        );
     }
 }
