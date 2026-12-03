@@ -532,4 +532,33 @@ mod tests {
             drop(server);
         }
     }
+
+    #[test]
+    fn source_deadline_is_not_extended_by_trickled_bytes() {
+        let (mut client, mut server) = UnixStream::pair().unwrap();
+        // Delivering the whole frame would take over 40 seconds, so a delayed
+        // reader cannot find it complete. Every gap is shorter than the
+        // deadline, so a timeout renewed by each byte would never expire.
+        let worker = std::thread::spawn(move || {
+            let payload = [0; 4096];
+            let _ = server.write_all(&(payload.len() as u32).to_be_bytes());
+            for byte in payload {
+                if server.write_all(&[byte]).is_err() {
+                    break;
+                }
+                std::thread::sleep(Duration::from_millis(10));
+            }
+        });
+        let error = read(&mut client, Instant::now() + Duration::from_millis(55)).unwrap_err();
+        drop(client);
+        worker.join().unwrap();
+        assert!(
+            matches!(
+                &error,
+                UpdateError::Io(error)
+                    if matches!(error.kind(), io::ErrorKind::TimedOut | io::ErrorKind::WouldBlock)
+            ),
+            "expected the deadline to expire mid-payload, got {error}"
+        );
+    }
 }
