@@ -12305,12 +12305,22 @@ impl Cagents {
                 widget::container(
                     widget::column::with_children(vec![
                         widget::row::with_children(vec![
-                            Icon::Warning
-                                .handle()
-                                .icon()
-                                .size(design::STATUS_ICON_SIZE)
-                                .into(),
-                            design::title(if self.reopen_failed(id) {
+                            if self.update_restore_wait(id).is_some() {
+                                // Under way, not failed: it reopens by itself.
+                                crate::ui_controls::activity_spinner(
+                                    f32::from(design::STATUS_ICON_SIZE),
+                                    design::muted_icon_color,
+                                )
+                            } else {
+                                Icon::Warning
+                                    .handle()
+                                    .icon()
+                                    .size(design::STATUS_ICON_SIZE)
+                                    .into()
+                            },
+                            design::title(if let Some((title, _)) = self.update_restore_wait(id) {
+                                std::borrow::Cow::Borrowed(title)
+                            } else if self.reopen_failed(id) {
                                 std::borrow::Cow::Borrowed("Couldn't reopen this conversation")
                             } else if self.terminal_creation_failed(id) {
                                 terminal_failure::creation_title(None)
@@ -12334,6 +12344,8 @@ impl Cagents {
                             } else {
                                 std::borrow::Cow::Borrowed("This build does not include the integrated browser. Open the saved page in your system browser.")
                             }
+                        } else if let Some((_, sentence)) = self.update_restore_wait(id) {
+                            std::borrow::Cow::Borrowed(sentence)
                         } else if let Some(blocked) = self.blocked_failure(id) {
                             std::borrow::Cow::Borrowed(blocked.reopen.headline())
                         } else if self.chat_capacity_guidance(id).is_some() {
@@ -12360,6 +12372,7 @@ impl Cagents {
                         self.account_recovery_controls(id)
                             .unwrap_or_else(|| iced::widget::Space::new().into()),
                         self.blocked_failure_guidance(id)
+                            .filter(|guidance| !guidance.is_empty())
                             .or_else(|| self.chat_capacity_guidance(id).map(str::to_owned))
                             .or_else(|| message.creation_guidance().map(str::to_owned))
                             .map(|guidance| design::caption(guidance)
