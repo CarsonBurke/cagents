@@ -443,19 +443,22 @@ fn order(state: &State, sort: Sort, left: &AccountState, right: &AccountState) -
         (None, Some(_)) => Ordering::Greater,
         (None, None) => Ordering::Equal,
     };
+    // What its summaries lead with is left; an account whose windows have
+    // all refilled since its check reads as unused, as they show it.
+    let headroom = |account: &AccountState| {
+        account
+            .headline(state.now_ms)
+            .map(|window| f64::from(window.left()))
+            .or_else(|| account.refilled(state.now_ms).then_some(1.0))
+    };
     match sort {
-        Sort::Headroom => last(
-            left.headline().map(|window| f64::from(window.left())),
-            right.headline().map(|window| f64::from(window.left())),
-            true,
-        )
-        .then_with(by_name),
+        Sort::Headroom => last(headroom(left), headroom(right), true).then_with(by_name),
         Sort::Reset => last(
-            left.headline()
+            left.headline(state.now_ms)
                 .and_then(|window| window.resets_at)
                 .map(|reset| reset as f64),
             right
-                .headline()
+                .headline(state.now_ms)
                 .and_then(|window| window.resets_at)
                 .map(|reset| reset as f64),
             false,
@@ -2340,6 +2343,8 @@ pub(in crate::app) mod tests {
                 account_with(Provider::Claude, 2, Some((0.2, 900))),
                 account_with(Provider::Claude, 3, Some((0.5, 100))),
             ],
+            // Before any window resets.
+            now_ms: 1_000,
             ..State::default()
         };
         let keys = |sort| {

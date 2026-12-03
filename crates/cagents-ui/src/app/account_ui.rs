@@ -1237,21 +1237,28 @@ impl AccountState {
             })
     }
 
-    /// The window a summary of this account leads with, while its figures
-    /// are figures rather than a state.
-    fn headline(&self) -> Option<&UsageWindow> {
+    /// The window every summary of this account leads with as of `now`,
+    /// while its figures are figures rather than a state: see
+    /// [`lead_window`].
+    fn headline(&self, now: Millis) -> Option<&UsageWindow> {
         let snapshot = self.usage().snapshot.as_ref()?;
         matches!(
             snapshot.status,
             UsageStatus::Ok | UsageStatus::Warning | UsageStatus::Limited
         )
-        .then(|| headline_window(snapshot))
+        .then(|| lead_window(snapshot, now))
         .flatten()
     }
 
-    fn selection_window(&self) -> Option<&UsageWindow> {
-        self.headline()?;
-        selection_window(self.usage().snapshot.as_ref()?)
+    /// Whether, as of `now`, every window of this account's figures has
+    /// reset since they were read, which leaves no window to lead with.
+    fn refilled(&self, now: Millis) -> bool {
+        self.usage().snapshot.as_ref().is_some_and(|snapshot| {
+            matches!(
+                snapshot.status,
+                UsageStatus::Ok | UsageStatus::Warning | UsageStatus::Limited
+            ) && all_refilled(snapshot, now)
+        })
     }
 
     /// Urgency follows consumed allowance, independent of the display mode.
@@ -1793,23 +1800,38 @@ struct Chip {
     tooltip: RichTip<'static>,
 }
 
-/// The window a chip leads with: the one binding the account, unless that is
-/// one model's allowance - running out of it leaves every other model
-/// working - in which case the tightest account-wide window.
-fn headline_window(snapshot: &UsageSnapshot) -> Option<&UsageWindow> {
-    let binding = snapshot.binding_window()?;
-    if binding.kind != account::WindowKind::Scoped {
-        return Some(binding);
-    }
-    Some(
-        account::tightest(
-            snapshot
-                .windows
-                .iter()
-                .filter(|window| window.kind != account::WindowKind::Scoped),
-        )
-        .unwrap_or(binding),
-    )
+/// The window every summary of an account leads with as of `now` - the chat
+/// footer's ring, the status bar's chip, each row of the account pickers -
+/// so that one account never shows two figures at once: the account-wide
+/// window with the least left.
+///
+/// That is whichever window the provider marks as binding: the mark has been
+/// missing even at 99% of a week used, and a summary that shows a roomy
+/// session while the week is all but gone tells the reader the opposite of
+/// the truth. One model's own allowance leads only where the account has
+/// nothing else, as Antigravity's pools are, since running out of it leaves
+/// every other model working. A window whose reset time has passed since its
+/// figure was read has been refilled, so its old figure does not lead; with
+/// every window refilled, none does.
+fn lead_window(snapshot: &UsageSnapshot, now: Millis) -> Option<&UsageWindow> {
+    let current = || {
+        snapshot
+            .windows
+            .iter()
+            .filter(|window| !window_reset_since(window, snapshot.observed_at, now))
+    };
+    account::tightest(current().filter(|window| window.kind != account::WindowKind::Scoped))
+        .or_else(|| account::tightest(current()))
+}
+
+/// Whether every window `snapshot` reports has reset since it was read, as
+/// of `now`: refilled, though only the next check can give the figures.
+fn all_refilled(snapshot: &UsageSnapshot, now: Millis) -> bool {
+    !snapshot.windows.is_empty()
+        && snapshot
+            .windows
+            .iter()
+            .all(|window| window_reset_since(window, snapshot.observed_at, now))
 }
 
 /// Why a working account of a provider that always reports limits has none
@@ -1856,12 +1878,13 @@ fn preview_window_key(provider: Provider, window: &UsageWindow) -> String {
 fn preview_row_included(
     provider: Provider,
     snapshot: &UsageSnapshot,
+    now: Millis,
     selected: Option<&Vec<String>>,
     key: &str,
 ) -> bool {
     selected.map_or_else(
         || {
-            headline_window(snapshot)
+            lead_window(snapshot, now)
                 .is_some_and(|window| preview_window_key(provider, window) == key)
         },
         |rows| rows.iter().any(|row| row == key),
@@ -1982,8 +2005,14 @@ fn preview_chips(
     // A selection the account no longer reports - a limit the provider
     // dropped or renamed - leaves its headline in the bar rather than none.
     if chips.is_empty() {
-        let mut summary = chip_with_window(account, name, now, headline_window, mode);
-        if let Some(window) = headline_window(snapshot) {
+        let mut summary = chip_with_window(
+            account,
+            name,
+            now,
+            |snapshot| lead_window(snapshot, now),
+            mode,
+        );
+        if let Some(window) = lead_window(snapshot, now) {
             summary.text = format!("{}: {}", window.label, summary.text);
         }
         chips.push(summary);
@@ -1997,13 +2026,19 @@ fn preview_chips(
 }
 
 fn chip(account: &AccountState, name: &str, now: Millis, mode: AccountUsageDisplay) -> Chip {
-    let mut summary = chip_with_window(account, name, now, headline_window, mode);
+    let mut summary = chip_with_window(
+        account,
+        name,
+        now,
+        |snapshot| lead_window(snapshot, now),
+        mode,
+    );
     // An account-wide figure needs no name. One model's allowance leads only
     // where the account has nothing else, as Antigravity's pools are, and
     // then which models it is for is half of what it says.
     if summary.usage_fraction.is_some()
         && let Some(window) = account
-            .headline()
+            .headline(now)
             .filter(|window| window.kind == account::WindowKind::Scoped)
     {
         summary.text = format!("{}: {}", window.label, summary.text);
@@ -2011,16 +2046,23 @@ fn chip(account: &AccountState, name: &str, now: Millis, mode: AccountUsageDispl
     summary
 }
 
-/// Account choices compare the same weekly allowance, regardless of which
-/// shorter window currently binds an individual account.
-fn selection_window(snapshot: &UsageSnapshot) -> Option<&UsageWindow> {
-    account::tightest(
-        snapshot
-            .windows
-            .iter()
-            .filter(|window| window.kind == account::WindowKind::Weekly),
-    )
-    .or_else(|| headline_window(snapshot))
+/// An account as a row of an account picker sums it up: as its chip does,
+/// though naming the window it leads with, since the rows of different
+/// accounts may lead with different windows.
+fn choice_chip(account: &AccountState, now: Millis, mode: AccountUsageDisplay) -> Chip {
+    let mut summary = chip_with_window(
+        account,
+        account.name(),
+        now,
+        |snapshot| lead_window(snapshot, now),
+        mode,
+    );
+    if summary.usage_fraction.is_some()
+        && let Some(window) = account.headline(now)
+    {
+        summary.text = format!("{}: {}", window.label, summary.text);
+    }
+    summary
 }
 
 fn chip_with_window(
@@ -2077,11 +2119,29 @@ fn chip_with_window(
                     .unwrap_or_else(|| format!("{name} reports no usage")),
             ),
         },
-        // A limit with no window to show, as for a login with no allowance at
-        // all, is still a limit.
+        // Every window refilled since the check: as good as unused, as the
+        // footer's ring reads them, though only the next check can say so.
         UsageStatus::Ok | UsageStatus::Warning | UsageStatus::Limited
-            if snapshot.ordinary_usage_allowed == Some(false)
-                || (snapshot.status == UsageStatus::Limited && window_of(snapshot).is_none()) =>
+            if window_of(snapshot).is_none() && all_refilled(snapshot, now) =>
+        {
+            Chip {
+                text: "Refilled".into(),
+                usage_fraction: Some(usage_figure(0.0, mode).fraction),
+                tone: ChipTone::Stale,
+                essential: false,
+                tooltip: RichTip::new(name.to_owned()).note("Usage refilled since the last check"),
+            }
+        }
+        // A limit with no window to show, as for a login with no allowance at
+        // all, is still a limit. A window refilled since may have lifted it.
+        UsageStatus::Ok | UsageStatus::Warning | UsageStatus::Limited
+            if !snapshot
+                .windows
+                .iter()
+                .any(|window| window_reset_since(window, snapshot.observed_at, now))
+                && (snapshot.ordinary_usage_allowed == Some(false)
+                    || (snapshot.status == UsageStatus::Limited
+                        && window_of(snapshot).is_none())) =>
         {
             Chip {
                 // A provider that reports no limits is limited only by a
@@ -2280,14 +2340,9 @@ impl AccountGauge {
 /// figure to draw: before its first check, while it is signed out, or when
 /// its provider reports no windows.
 ///
-/// The ring takes the account-wide window with the least left, whichever
-/// window the provider marks as binding: that mark has been missing even at
-/// 99% of a week used, and a ring that shows a roomy session while the week
-/// is all but gone tells the reader the opposite of the truth. One model's
-/// own allowance is listed but does not lead, since running out of it leaves
-/// every other model working. A window whose reset time has passed since its
-/// figure was read has been refilled, so its old figure neither leads nor
-/// reads as current.
+/// The ring takes the window every summary of the account leads with (see
+/// [`lead_window`]); the rest are listed beneath it. A window whose reset
+/// time has passed since its figure was read is listed as refilled.
 fn account_gauge(
     account: &AccountState,
     now: Millis,
@@ -2302,10 +2357,7 @@ fn account_gauge(
     }
     let now_seconds = unix_seconds(now);
     let refilled = |window: &UsageWindow| window_reset_since(window, snapshot.observed_at, now);
-    let current = || snapshot.windows.iter().filter(|window| !refilled(window));
-    let lead =
-        account::tightest(current().filter(|window| window.kind != account::WindowKind::Scoped))
-            .or_else(|| account::tightest(current()));
+    let lead = lead_window(snapshot, now);
     let any_refilled = snapshot.windows.iter().any(refilled);
     // As the status bar's chip reads it: a provider that says ordinary use is
     // not allowed, or a limit with no window to show, is limited whatever
@@ -2869,13 +2921,23 @@ impl ProviderChoices {
             if let Some(plan) = account.plan() {
                 detail.push(plan);
             }
-            let window = account.selection_window();
-            let usage = window.map(|window| usage_figure(window.used, display));
+            let window = account.headline(state.now_ms);
+            // Windows that have all refilled read as unused, as the chip and
+            // the ring read them, until the next check gives their figures.
+            let refilled = window.is_none() && account.refilled(state.now_ms);
+            let usage = window
+                .map(|window| usage_figure(window.used, display))
+                .or_else(|| refilled.then(|| usage_figure(0.0, display)));
             let tone = window.map_or(ChipTone::Stale, |window| {
                 account.usage_tone(window, state.now_ms)
             });
-            match (&account.usage().snapshot, &usage) {
-                (_, Some(figure)) => detail.push(figure.text.clone()),
+            match (&account.usage().snapshot, window.zip(usage.as_ref())) {
+                // Rows of different accounts may lead with different
+                // windows, so each names its own.
+                (_, Some((window, figure))) => {
+                    detail.push(format!("{}: {}", window.label, figure.text))
+                }
+                _ if refilled => detail.push("Refilled".into()),
                 (Some(snapshot), None) if snapshot.status == UsageStatus::NeedsLogin => {
                     detail.push("Signed out".into())
                 }
@@ -3097,13 +3159,22 @@ impl Cagents {
                 })
     }
 
-    /// Whether a chat footer may show an account's usage gauge.
-    fn footer_shows_account_usage(&self) -> bool {
-        self.account_ui
-            .choices(self.settings.account_usage_display)
-            .0
-            .values()
-            .any(|choices| choices.accounts.iter().any(|choice| choice.gauge.is_some()))
+    /// Whether a chat on screen shows a gauge of the account it runs on.
+    pub(super) fn footer_shows_account_usage(&self) -> bool {
+        self.workspace
+            .mounted_visibility()
+            .any(|(card, visibility)| {
+                visibility == VisibilityClass::Visible
+                    && match self.cards.get(&card) {
+                        Some(CardRuntime::Chat(runtime)) => self
+                            .running_account(
+                                runtime.session.launch.provider,
+                                &runtime.session.launch.recipe,
+                            )
+                            .is_some_and(|account| account.gauge.is_some()),
+                        _ => false,
+                    }
+            })
     }
 
     /// Ticks while anything shows account usage. Unfocused, a tick only
@@ -4435,7 +4506,7 @@ impl Cagents {
                 if !known {
                     return Task::none();
                 }
-                let automatic = headline_window(snapshot)
+                let automatic = lead_window(snapshot, self.account_ui.now_ms)
                     .map(|window| preview_window_key(provider, window))
                     .into_iter()
                     .collect();
@@ -6996,8 +7067,7 @@ impl Cagents {
                 let selected = &account.id == shown;
                 let conflict = state.login_conflict(account);
                 let mut items: Vec<Element<'a, Message>> = Vec::new();
-                let summary =
-                    chip_with_window(account, account.name(), now, selection_window, mode);
+                let summary = choice_chip(account, now, mode);
                 match conflict
                     .is_none()
                     .then_some(summary.usage_fraction)
@@ -7184,6 +7254,7 @@ impl Cagents {
                         let included = preview_row_included(
                             provider,
                             snapshot,
+                            now,
                             self.settings
                                 .usage_preview_rows
                                 .get(account.account.provider.executable()),
@@ -7235,6 +7306,7 @@ impl Cagents {
                                     preview_row_included(
                                         account.account.provider,
                                         snapshot,
+                                        now,
                                         self.settings
                                             .usage_preview_rows
                                             .get(account.account.provider.executable()),
@@ -7702,6 +7774,29 @@ impl State {
             .account
             .clone();
         self.registry.set_label(&account, label.map(str::to_owned));
+    }
+
+    /// Gives account `id` a current reading of one session window with
+    /// `used` of it used, or no reading at all.
+    pub(super) fn set_session_usage_fixture(&mut self, id: &AccountId, used: Option<f32>) {
+        let now = self.now_ms;
+        let account = self.account_mut(id).expect("a fixture account");
+        account.usage_for_test().present = true;
+        account.usage_for_test().snapshot = used.map(|used| {
+            let mut snapshot = UsageSnapshot::state(UsageStatus::Ok, "", now);
+            snapshot.detail = None;
+            snapshot.windows = vec![UsageWindow {
+                key: "session".into(),
+                kind: account::WindowKind::Session,
+                label: "Session".into(),
+                used,
+                resets_at: Some(unix_seconds(now) + 3_600),
+                span_secs: Some(5 * 3_600),
+                binding: false,
+            }];
+            snapshot.refresh_status(false, false);
+            snapshot
+        });
     }
 
     pub(super) fn snapshot_for_test(&self, id: &AccountId) -> Option<&UsageSnapshot> {
@@ -8493,12 +8588,14 @@ mod tests {
         assert!(preview_row_included(
             claude,
             usage,
+            NOW,
             None,
             "window:seven_day"
         ));
         assert!(!preview_row_included(
             claude,
             usage,
+            NOW,
             None,
             "window:seven_day_fable"
         ));
@@ -8536,6 +8633,7 @@ mod tests {
         assert!(!preview_row_included(
             claude,
             usage,
+            NOW,
             Some(&empty),
             "window:seven_day"
         ));
@@ -8743,8 +8841,8 @@ mod tests {
             let mut weekly = window(used, None);
             weekly.kind = WindowKind::Weekly;
             weekly.key = "weekly".into();
-            // Choices compare weekly allowances even when a session binds.
-            let mut reading = snapshot(vec![window(1.0, None), weekly], NOW);
+            // The window with the least left leads, here the weekly one.
+            let mut reading = snapshot(vec![window(0.0, None), weekly], NOW);
             reading.status = status;
             app.account_ui
                 .account_mut(&id)
@@ -9049,34 +9147,108 @@ mod tests {
         );
     }
 
+    /// The footer's ring, the status bar's chip, the composer's picker rows
+    /// and the status bar's switcher rows all lead with the window that has
+    /// the least left, whichever kind it is and whichever the provider marks
+    /// as binding, so one account never shows two figures at once.
     #[test]
-    fn account_choices_consistently_show_weekly_usage_and_reset() {
-        for (session_used, weekly_used, days) in [(0.03, 0.01, 2), (0.04, 0.09, 5)] {
-            let mut weekly = window(weekly_used, Some(unix_seconds(NOW) + days * 86400));
+    fn every_summary_of_an_account_leads_with_its_least_left_window() {
+        let mut app = context_inspector_test_app(false);
+        app.account_ui.now_ms = NOW;
+        let id = app.account_ui.add_managed_fixture(Provider::Codex, 3710);
+        let recipe = LaunchRecipe {
+            unset_environment: Default::default(),
+            program: "codex".into(),
+            arguments: Vec::new(),
+            working_directory: PathBuf::from("/w"),
+            environment: BTreeMap::new(),
+        };
+        let now = unix_seconds(NOW);
+        for (session_used, weekly_used, lead, left, reset) in [
+            (0.95, 0.2, "Session", 5, "2h 14m"),
+            (0.03, 0.9, "Weekly", 10, "5d"),
+        ] {
+            let session = window(session_used, Some(now + 2 * 3_600 + 14 * 60));
+            let mut weekly = window(weekly_used, Some(now + 5 * 86_400));
+            weekly.key = "weekly".into();
             weekly.kind = WindowKind::Weekly;
             weekly.label = "Weekly".into();
-            let account = state_with(Some(snapshot(
-                vec![window(session_used, Some(unix_seconds(NOW) + 3600)), weekly],
-                NOW,
-            )));
-            let summary = chip_with_window(
-                &account,
-                "Claude",
-                NOW,
-                selection_window,
-                AccountUsageDisplay::Left,
-            );
-            assert_eq!(
-                summary.usage_fraction,
-                Some(usage_figure(weekly_used, AccountUsageDisplay::Left).fraction)
-            );
+            // The provider's mark names the other window: it does not lead.
+            weekly.binding = lead == "Session";
+            app.account_ui
+                .account_mut(&id)
+                .unwrap()
+                .usage_for_test()
+                .snapshot = Some(snapshot(vec![session, weekly], NOW));
+            let account = app.account_ui.account(&id).unwrap();
+            let fraction = Some(left as f32 / 100.0);
+
+            let ring = account_gauge(account, NOW, AccountUsageDisplay::Left).unwrap();
+            assert_eq!(ring.label, format!("{lead} usage: {left}% left"));
+            assert_eq!(ring.fraction, left as f32 / 100.0);
+
+            let bar = chip(account, "Codex", NOW, AccountUsageDisplay::Left);
+            assert_eq!(bar.text, format!("{left}% left · {reset}"));
+            assert_eq!(bar.usage_fraction, fraction);
+
+            let row = choice_chip(account, NOW, AccountUsageDisplay::Left);
+            assert_eq!(row.text, format!("{lead}: {left}% left · {reset}"));
+            assert_eq!(row.usage_fraction, fraction);
+
+            let accounts = app.chat_accounts(Provider::Codex, &recipe).unwrap();
+            let choice = accounts
+                .choices
+                .iter()
+                .find(|choice| *choice.id == id)
+                .unwrap();
             assert!(
-                summary.text.ends_with(&format!("{days}d")),
+                choice.detail.contains(&format!("{lead}: {left}% left")),
                 "{}",
-                summary.text
+                choice.detail
             );
-            assert!(summary.tooltip.plain().contains("Weekly:"));
-            assert_eq!(account.selection_window().unwrap().kind, WindowKind::Weekly);
+            assert_eq!(choice.usage_fraction, fraction);
+        }
+    }
+
+    /// A window whose reset time has passed since its figure was read no
+    /// longer leads; with every window refilled, each summary says so
+    /// rather than showing the old figure.
+    #[test]
+    fn every_summary_passes_over_refilled_windows() {
+        let now = unix_seconds(NOW);
+        // Read two minutes ago; the session reset a minute ago.
+        let read = NOW - 120_000;
+        let mut weekly = window(0.3, Some(now + 86_400));
+        weekly.key = "weekly".into();
+        weekly.kind = WindowKind::Weekly;
+        weekly.label = "Weekly".into();
+        let refilled_session = window(0.99, Some(now - 60));
+        let some = state_with(Some(snapshot(vec![refilled_session.clone(), weekly], read)));
+        assert_eq!(some.headline(NOW).unwrap().label, "Weekly");
+        assert_eq!(
+            account_gauge(&some, NOW, AccountUsageDisplay::Left)
+                .unwrap()
+                .label,
+            "Weekly usage: 70% left"
+        );
+        assert_eq!(
+            chip(&some, "Claude", NOW, AccountUsageDisplay::Left).usage_fraction,
+            Some(0.7)
+        );
+        assert!(!some.refilled(NOW));
+
+        let all = state_with(Some(snapshot(vec![refilled_session], read)));
+        assert_eq!(all.headline(NOW), None);
+        assert!(all.refilled(NOW));
+        let gauge = account_gauge(&all, NOW, AccountUsageDisplay::Left).unwrap();
+        assert_eq!(gauge.fraction, 1.0);
+        for summary in [
+            chip(&all, "Claude", NOW, AccountUsageDisplay::Left),
+            choice_chip(&all, NOW, AccountUsageDisplay::Left),
+        ] {
+            assert_eq!(summary.text, "Refilled");
+            assert_eq!(summary.usage_fraction, Some(1.0));
+            assert_eq!(summary.tone, ChipTone::Stale);
         }
     }
 
