@@ -2834,6 +2834,7 @@ impl ClientHandle {
             session.native_continuity,
             super::NativeContinuity::RetainedClaudeActor { .. }
         ) && session.launch.provider == crate::agent::Provider::Claude;
+        let direct_acp_resume = session.launch.provider.speaks_acp() && session.terminal.is_none();
         if intent == Intent::Resume
             && (source.is_some()
                 || terminate_source
@@ -2845,8 +2846,9 @@ impl ClientHandle {
                         session.launch.provider,
                         crate::agent::Provider::Claude
                             | crate::agent::Provider::Codex
+                            | crate::agent::Provider::Antigravity
                             | crate::agent::Provider::Muse
-                    ) || session.launch.session_id.is_none()
+                    ) || (!direct_acp_resume && session.launch.session_id.is_none())
                         || session.proof.is_none()
                         || (session.terminal.is_some()
                             && session.launch.provider != crate::agent::Provider::Muse))))

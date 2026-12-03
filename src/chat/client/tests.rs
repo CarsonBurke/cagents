@@ -1833,6 +1833,82 @@ fn direct_same_id_start_waits_for_the_exact_queue_and_keeps_it_on_start_refusal(
 }
 
 #[test]
+fn acp_sign_in_resume_keeps_its_pane_and_learns_an_unnamed_conversation() {
+    for saved_id in [Some(CONVERSATION), None] {
+        let proof = handoff_proof();
+        let mut source = omp_card(saved_id, Some(proof.clone()));
+        source.launch.provider = crate::agent::Provider::Antigravity;
+        source.launch.recipe.program = "agy".into();
+        source.launch.recipe.arguments.clear();
+        let expected = source.clone();
+        let (client, mut server) = UnixStream::pair().unwrap();
+        let worker = thread::spawn(move || {
+            let mut codec = FrameCodec::new(ipc::MAX_FRAME_BYTES);
+            handoff_handshake(&mut server, &mut codec);
+            let read: ClientEnvelope = codec.read(&mut server).unwrap().unwrap();
+            assert_eq!(
+                read.request,
+                ClientRequest::ChatReadExitedQueue {
+                    source: expected.clone(),
+                    execution: None,
+                }
+            );
+            handoff_reply(
+                &mut server,
+                &mut codec,
+                Some(read.request_id),
+                &proof,
+                ServerMessage::Response {
+                    response: ServerResponse::ChatExitedQueue {
+                        source: expected.id,
+                        queued: None,
+                    },
+                },
+            );
+            let resume: ClientEnvelope = codec.read(&mut server).unwrap().unwrap();
+            assert!(matches!(
+                resume.request,
+                ClientRequest::ChatResumeDirect { source, .. } if source == expected
+            ));
+            let mut session = expected;
+            session.launch.session_id = Some(CONVERSATION.into());
+            handoff_reply(
+                &mut server,
+                &mut codec,
+                Some(resume.request_id),
+                &proof,
+                ServerMessage::Response {
+                    response: ServerResponse::ChatAttached {
+                        session,
+                        snapshot: Snapshot {
+                            session_id: Some(CONVERSATION.into()),
+                            ready: true,
+                            ..Snapshot::default()
+                        },
+                    },
+                },
+            );
+        });
+        let id = source.id;
+        let handle = ClientHandle::connect_on(
+            client,
+            source,
+            Intent::Resume,
+            None,
+            false,
+            None,
+            None,
+            None,
+            |_| {},
+        )
+        .unwrap();
+        assert_eq!(handle.session().id, id);
+        assert_eq!(handle.attached_session_id(), Some(CONVERSATION));
+        worker.join().unwrap();
+    }
+}
+
+#[test]
 fn a_hidden_native_reader_finishes_the_prior_queue_before_reading_a_new_exit() {
     let source = omp_card(Some(CONVERSATION), None);
     let id = source.id;
