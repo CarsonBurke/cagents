@@ -436,16 +436,11 @@ impl Runtime {
     /// that step later folds only the step.
     pub(super) fn follow_lone_step(&mut self, id: &str, open: bool) {
         let items = &self.snapshot.items;
-        // A step listed in its group's open strip is opened and closed there,
-        // and leaves the strip as it is.
         let Some(key) = self
             .turns
             .iter()
             .find(|turn| match turn.steps.as_slice() {
-                [only] => {
-                    turn.pauses.is_empty()
-                        && items.get(only.index).is_some_and(|item| item.id == id)
-                }
+                [only] => items.get(only.index).is_some_and(|item| item.id == id),
                 _ => false,
             })
             .map(|turn| turn.key.clone())
@@ -465,19 +460,10 @@ impl Runtime {
     /// group is its closed strip instead, of the row's height and at its
     /// place, whose time counts on as the agent works; opening it opens the
     /// row, as the strip stands for that step.
-    ///
-    /// Thinking long enough to be listed among the steps makes the group an
-    /// ordinary strip, once it is over: the strip's time is the group's, and
-    /// it opens onto the step and how long the agent thought. Drawn as the
-    /// step's row, the group would show only the step's own time, and the
-    /// thinking that took most of it would show nowhere.
     pub(super) fn lone_step<'t>(&self, turn: &'t turn::Turn) -> Option<&'t turn::Placed> {
         let [only] = turn.steps.as_slice() else {
             return None;
         };
-        if !turn.pauses.is_empty() {
-            return None;
-        }
         let open = || {
             self.step_items()
                 .get(only.index)
@@ -489,7 +475,7 @@ impl Runtime {
     /// Whether a group's strip stands for its only step, as it does while
     /// the agent thinks after that step with the step's row closed.
     pub(super) fn strip_stands_for_step(&self, turn: &turn::Turn) -> bool {
-        turn.steps.len() == 1 && turn.pauses.is_empty() && self.lone_step(turn).is_none()
+        turn.steps.len() == 1 && self.lone_step(turn).is_none()
     }
 
     /// Whether a group's steps are on screen: a lone step always is, as its

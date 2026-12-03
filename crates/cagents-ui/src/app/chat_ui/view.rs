@@ -7561,11 +7561,29 @@ impl Runtime {
                 if let Some(only) = self.lone_step(turn)
                     && let Some((item, cached)) = placed(only.index)
                 {
-                    return widget::container(scroll::item(
+                    let row = widget::container(scroll::item(
                         &item.id,
                         self.lone_step_view(turn, item, cached, settings),
                     ))
-                    .id(scroll::steps_id(&item.id))
+                    .id(scroll::steps_id(&item.id));
+                    // Thinking after it with nothing to read follows the
+                    // row as its own line, where the agent was said to be
+                    // thinking, as a thought with something to read would.
+                    // Thinking before it is left out, as a closed strip
+                    // leaves it.
+                    let after: Vec<_> = turn
+                        .pauses
+                        .iter()
+                        .filter(|pause| pause.after > 0)
+                        .map(|pause| pause_line(pause.millis))
+                        .collect();
+                    if after.is_empty() {
+                        return row.into();
+                    }
+                    return widget::column::with_children(
+                        std::iter::once(row.into()).chain(after).collect::<Vec<_>>(),
+                    )
+                    .width(Length::Fill)
                     .into();
                 }
                 let strip = self.step_strip(turn, || {
@@ -9055,27 +9073,31 @@ fn child_placeholder(agent: &chat::Subagent, closing: bool) -> Option<&'static s
 /// It keeps a step row's height and the air above it, so the strip's pitch
 /// is unchanged.
 fn pause_row<'a>(id: &str, millis: u64) -> virtualized::Row<'a, Message> {
-    let label = format!("Thought for {}", disclosure::duration(millis));
     virtualized::Row::once(
         selection::logical_identity(id, &[9]),
         millis,
         step::GAP_XS + TIMELINE_ROW,
         None,
-        move || {
-            let name = format!("Reasoning: {label}");
-            let line = disclosure::row(label, name, Icon::Reasoning, None, None, None, None);
-            widget::container(line)
-                .width(Length::Fill)
-                .padding(iced::Padding::ZERO.top(step::GAP_XS))
-                .class(cosmic::theme::Container::custom(|theme| {
-                    widget::container::Style {
-                        text_color: Some(design::muted_color(theme)),
-                        ..Default::default()
-                    }
-                }))
-                .into()
-        },
+        move || pause_line(millis),
     )
+}
+
+/// A finished thought with nothing to read: a muted line that only its time
+/// names, of a step row's height and the air above it.
+fn pause_line(millis: u64) -> Element<'static, Message> {
+    let label = format!("Thought for {}", disclosure::duration(millis));
+    let name = format!("Reasoning: {label}");
+    let line = disclosure::row(label, name, Icon::Reasoning, None, None, None, None);
+    widget::container(line)
+        .width(Length::Fill)
+        .padding(iced::Padding::ZERO.top(step::GAP_XS))
+        .class(cosmic::theme::Container::custom(|theme| {
+            widget::container::Style {
+                text_color: Some(design::muted_color(theme)),
+                ..Default::default()
+            }
+        }))
+        .into()
 }
 
 /// The name of `provider`'s permission mode `mode`, which cagents knows by
