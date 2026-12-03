@@ -7,7 +7,7 @@ use std::{
 };
 
 use crate::{
-    agent_execution::{MAX_RESULT_BYTES, ResultSummary, State, Update},
+    agent_execution::{MAX_DIAGNOSTIC_BYTES, MAX_RESULT_BYTES, ResultSummary, State, Update},
     chat::{Event, ItemContent, Phase, Role, Usage},
     model::RunId,
     notifications::Kind,
@@ -113,13 +113,23 @@ impl Tracker {
     }
 
     pub fn observe(&mut self, run: RunId, event: &Event) {
-        let Some(capture) = self
-            .runs
-            .get_mut(&run)
-            .filter(|capture| capture.result.is_none())
-        else {
+        let Some(capture) = self.runs.get_mut(&run) else {
             return;
         };
+        if let Some(result) = &mut capture.result {
+            // An exact deferred outcome can supply a missing reason after
+            // the run's text and usage have frozen.
+            if result.diagnostic.is_none()
+                && let Event::Error {
+                    message,
+                    fatal: false,
+                } = event
+            {
+                let message = bounded(message, MAX_DIAGNOSTIC_BYTES);
+                result.diagnostic = (!message.trim().is_empty()).then(|| message.to_owned());
+            }
+            return;
+        }
         match event {
             Event::Item(item) if item.role == Role::Assistant => match &item.content {
                 // The agent's progress notes between steps are not its
@@ -150,8 +160,7 @@ impl Tracker {
                 }
             }
             Event::Error { message, .. } => {
-                capture.diagnostic =
-                    Some(bounded(message, crate::agent_execution::MAX_DIAGNOSTIC_BYTES).to_owned());
+                capture.diagnostic = Some(bounded(message, MAX_DIAGNOSTIC_BYTES).to_owned());
             }
             _ => {}
         }
@@ -397,6 +406,10 @@ mod tests {
 
     #[test]
     fn deferred_outcome_retains_the_old_result_and_usage_after_a_new_prompt() {
+        let error = |message: &str| Event::Error {
+            message: message.into(),
+            fatal: false,
+        };
         let mut tracker = Tracker::default();
         let first = RunId::new();
         tracker
@@ -415,13 +428,28 @@ mod tests {
         let next = RunId::new();
         tracker.start(next, "next-provider-request".into()).unwrap();
         tracker.observe(next, &text("message", "Next answer"));
-        let Update::Finished { state, result } = tracker.finish(first, Kind::Cancelled).unwrap()
+        tracker.observe(next, &error("Next answer's own reason"));
+        tracker.observe(first, &text("message", "A late text update"));
+        tracker.observe(
+            first,
+            &error(&format!(
+                "{}A reason beyond the diagnostic limit",
+                " ".repeat(MAX_DIAGNOSTIC_BYTES)
+            )),
+        );
+        tracker.observe(first, &error("First answer's exact outcome"));
+        tracker.observe(first, &error("A second reason cannot replace the first"));
+        let Update::Finished { state, result } = tracker.finish(first, Kind::Failed).unwrap()
         else {
             panic!("expected result")
         };
-        assert_eq!(state, State::Cancelled);
+        assert_eq!(state, State::Failed);
         assert_eq!(result.text, "First answer");
         assert_eq!(result.usage.output_tokens, 12);
+        assert_eq!(
+            result.diagnostic.as_deref(),
+            Some("First answer's exact outcome")
+        );
         tracker
             .settle(
                 next,
@@ -431,11 +459,19 @@ mod tests {
                 },
             )
             .unwrap();
-        let Update::Finished { result, .. } = tracker.finish(next, Kind::Succeeded).unwrap() else {
+        tracker.observe(
+            next,
+            &error("Does not replace a reason from before settlement"),
+        );
+        let Update::Finished { result, .. } = tracker.finish(next, Kind::Failed).unwrap() else {
             panic!("expected result")
         };
         assert_eq!(result.text, "Next answer");
         assert_eq!(result.usage.output_tokens, 7);
+        assert_eq!(
+            result.diagnostic.as_deref(),
+            Some("Next answer's own reason")
+        );
     }
 
     #[test]

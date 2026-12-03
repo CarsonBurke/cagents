@@ -201,6 +201,7 @@ enum LegacyContinuation {
 struct TurnError {
     reply: Option<AssistantError>,
     reported: bool,
+    stale: bool,
 }
 impl TurnError {
     fn report(
@@ -208,9 +209,9 @@ impl TurnError {
         outcome: crate::notifications::Kind,
         fallback: Option<&str>,
         step: &mut Step,
-    ) {
+    ) -> bool {
         if self.reported {
-            return;
+            return false;
         }
         let message = (outcome == crate::notifications::Kind::Failed)
             .then_some(self.reply.as_ref())
@@ -223,7 +224,9 @@ impl TurnError {
                 message: message.into(),
                 fatal: false,
             });
+            return true;
         }
+        false
     }
 }
 struct Execution {
@@ -290,6 +293,17 @@ impl Call {
     }
 }
 impl Omp {
+    fn reset_current_turn_error(&mut self) {
+        self.turn_error = TurnError::default();
+        if let Some(error) = self
+            .execution
+            .as_mut()
+            .and_then(|execution| execution.turn_error.as_mut())
+        {
+            error.stale = true;
+        }
+    }
+
     fn finish_oversized_child_history(&mut self, request: &str) -> Result<Step, String> {
         let mut step = Step::default();
         let Some(id) = self.child_requests.remove(request) else {
@@ -1287,7 +1301,7 @@ impl Adapter for Omp {
                             self.history_error = None;
                             self.history_opening = None;
                             self.turn_outcome = None;
-                            self.turn_error = TurnError::default();
+                            self.reset_current_turn_error();
                             self.requests.clear();
                             self.calls.clear();
                             self.call_order.clear();
@@ -1720,7 +1734,7 @@ impl Adapter for Omp {
                     step.events.push(Event::TurnStartConfirmed);
                 }
                 self.turn_outcome = None;
-                self.turn_error = TurnError::default();
+                self.reset_current_turn_error();
                 self.history_error = None;
                 if let Some(execution) = &mut self.execution {
                     // An old idle reply cannot finish a run after a newer
@@ -1824,28 +1838,41 @@ impl Adapter for Omp {
             "extension_ui_request" => return self.extension(&frame),
             "available_commands_update" => step.events.extend(commands(&frame)),
             "prompt_result" => {
-                if self.execution.as_ref().is_some_and(|execution| {
-                    frame["id"].as_str() == Some(execution.request.as_str())
-                }) {
+                if let Some(execution) = self
+                    .execution
+                    .as_mut()
+                    .filter(|execution| frame["id"].as_str() == Some(execution.request.as_str()))
+                {
+                    use crate::{agent_execution::ProviderEvent, notifications::Kind};
                     let outcome = match frame["status"].as_str() {
-                        Some("completed") => crate::notifications::Kind::Succeeded,
-                        Some("aborted") => crate::notifications::Kind::Cancelled,
-                        Some("error") => crate::notifications::Kind::Failed,
-                        None if frame["agentInvoked"].as_bool() == Some(false) => {
-                            crate::notifications::Kind::Succeeded
-                        }
+                        Some("completed") => Kind::Succeeded,
+                        Some("aborted") => Kind::Cancelled,
+                        Some("error") => Kind::Failed,
+                        None if frame["agentInvoked"].as_bool() == Some(false) => Kind::Succeeded,
                         _ => {
                             return Err(
                                 "OMP completed an accepted prompt with an unknown outcome".into()
                             );
                         }
                     };
-                    let error = self
-                        .execution
-                        .as_mut()
-                        .and_then(|execution| execution.turn_error.as_mut())
-                        .unwrap_or(&mut self.turn_error);
-                    error.report(outcome, frame["error"]["message"].as_str(), &mut step);
+                    let reason = frame["error"]["message"].as_str();
+                    if let Some(error) = &mut execution.turn_error {
+                        step.suppress_current_notification = error.stale;
+                        let receipt_reason = error.reply.is_none() && reason.is_some();
+                        if error.report(outcome, reason, &mut step)
+                            && outcome == Kind::Failed
+                            && receipt_reason
+                        {
+                            // This frame's sole error is the reason from the
+                            // exact result receipt for an already settled run.
+                            step.events.push(Event::Execution {
+                                run: execution.run,
+                                event: ProviderEvent::Scope,
+                            });
+                        }
+                    } else {
+                        self.turn_error.report(outcome, reason, &mut step);
+                    }
                     self.finish_execution(text(&frame, "id"), outcome, &mut step);
                 }
                 if frame["agentInvoked"].as_bool() == Some(false) {
@@ -4010,6 +4037,147 @@ mod tests {
     }
 
     #[test]
+    fn late_prompt_failure_reaches_the_frozen_run_without_changing_the_newer_turn() {
+        use crate::{
+            agent_execution::{State, Update as RunUpdate},
+            chat::runtime::{Handle, Update, preflight},
+            model::{LaunchRecipe, RunId},
+        };
+
+        struct Replay(VecDeque<Step>);
+        impl Adapter for Replay {
+            fn initialize(&mut self) -> Result<Step, String> {
+                Ok(Step {
+                    events: vec![Event::Ready(true)],
+                    ..Default::default()
+                })
+            }
+
+            fn command(&mut self, command: Command) -> Result<Step, String> {
+                match command {
+                    Command::Refresh => self.0.pop_front().ok_or("fixture steps exhausted".into()),
+                    Command::Interrupt if self.0.is_empty() => Ok(Step {
+                        events: vec![Event::Status {
+                            busy: false,
+                            detail: "Fixture stopped".into(),
+                        }],
+                        ..Default::default()
+                    }),
+                    _ => Err("Unexpected fixture command".into()),
+                }
+            }
+
+            fn receive(&mut self, _: Value) -> Result<Step, String> {
+                Err("The decoded fixture has no provider writes".into())
+            }
+        }
+
+        let mut adapter = Omp {
+            ready: true,
+            started: true,
+            ..Omp::default()
+        };
+        let run = RunId::new();
+        let prompt = adapter
+            .command_for_run(
+                run,
+                Command::Prompt {
+                    text: "Check the old work".into(),
+                    attachments: vec![],
+                    mode: PromptMode::Send,
+                },
+            )
+            .unwrap();
+        let request = prompt.writes[0]["id"].clone();
+        let old_message = json!({"role":"assistant","timestamp":1,"stopReason":"stop",
+            "content":[{"type":"text","text":"Old answer."}],"usage":{"input":11,"output":3}});
+        let newer_message = json!({"role":"assistant","timestamp":2,"stopReason":"stop",
+            "content":[{"type":"text","text":"Newer answer."}],"usage":{"input":97,"output":61}});
+        let reason = format!(
+            "Cost cap reached at the next model request. {}",
+            "雪".repeat(6000)
+        );
+        let receipt = json!({"type":"prompt_result","id":request,"status":"error",
+            "agentInvoked":true,"error":{"code":"cost_cap","message":reason}});
+        let frames = [
+            json!({"type":"response","id":request,"command":"prompt","success":true}),
+            json!({"type":"agent_start"}),
+            json!({"type":"message_end","message":old_message}),
+            json!({"type":"agent_end","isTerminal":true,"messages":[old_message]}),
+            json!({"type":"agent_start"}),
+            json!({"type":"message_end","message":newer_message}),
+            json!({"type":"prompt_result","id":"different","status":"error",
+                "error":{"message":"Foreign failure"}}),
+            receipt.clone(),
+            receipt,
+        ];
+        let mut steps = VecDeque::from([prompt]);
+        steps.extend(
+            frames
+                .into_iter()
+                .map(|frame| adapter.receive(frame).unwrap()),
+        );
+        steps.iter_mut().for_each(|step| step.writes.clear());
+        let count = steps.len();
+
+        let directory = crate::test_fixture::tempdir().unwrap();
+        let spec = ProcessSpec::from(&LaunchRecipe {
+            program: "/bin/cat".into(),
+            arguments: Vec::new(),
+            working_directory: directory.path().into(),
+            environment: Default::default(),
+            unset_environment: Default::default(),
+        });
+        let mut replay = Replay(steps);
+        let mut initial = replay.initialize().unwrap();
+        let store = preflight(&spec, &mut initial).unwrap();
+        let (send, receive) = crossbeam_channel::unbounded();
+        let handle = Handle::start(
+            spec,
+            Box::new(replay),
+            initial,
+            store,
+            None,
+            move |update| {
+                if let Update::Execution {
+                    run,
+                    update: RunUpdate::Finished { state, result },
+                } = update
+                {
+                    let _ = send.send((run, state, result));
+                }
+            },
+        )
+        .unwrap();
+        handle.check_update_readiness().unwrap();
+        for _ in 0..count {
+            handle.command(Command::Refresh).unwrap();
+        }
+        let snapshot = handle.snapshot(None).unwrap();
+        handle.close().unwrap();
+
+        let updates: Vec<_> = receive.try_iter().collect();
+        let [(finished_run, state, result)] = updates.as_slice() else {
+            panic!("expected one finished run, got {updates:?}");
+        };
+        assert_eq!(*finished_run, run);
+        assert_eq!(*state, State::Failed);
+        assert_eq!(result.text, "Old answer.");
+        assert_eq!(result.usage.input_tokens, 11);
+        assert_eq!(result.usage.output_tokens, 3);
+        let diagnostic = result.diagnostic.as_deref().unwrap();
+        assert!(diagnostic.starts_with("Cost cap reached at the next model request."));
+        assert!(reason.starts_with(diagnostic));
+        assert!(diagnostic.len() <= crate::agent_execution::MAX_DIAGNOSTIC_BYTES);
+        assert!(crate::agent_execution::MAX_DIAGNOSTIC_BYTES - diagnostic.len() < '雪'.len_utf8());
+        assert!(snapshot.busy && snapshot.parent_turn_active);
+        assert_eq!(snapshot.error, None);
+        assert!(snapshot.items.iter().any(|item| matches!(&item.content,
+            ItemContent::Text { text, .. } if text == "Newer answer."
+        )));
+    }
+
+    #[test]
     fn correlated_error_record_stays_with_its_turn_after_a_newer_start() {
         let (mut adapter, _, _) = captured_legacy_run(true, "error");
         let request = adapter.execution.as_ref().unwrap().request.clone();
@@ -4037,12 +4205,15 @@ mod tests {
                 "error":{"message":"Different prompt result reason"}
             }))
             .unwrap();
-        assert!(
-            !old_result
-                .events
-                .iter()
-                .any(|event| matches!(event, Event::Error { .. }))
-        );
+        assert!(old_result.suppress_current_notification);
+        assert!(!old_result.events.iter().any(|event| matches!(
+            event,
+            Event::Error { .. }
+                | Event::Execution {
+                    event: crate::agent_execution::ProviderEvent::Scope,
+                    ..
+                }
+        )));
         events.extend(old_result.events);
         events.extend(
             adapter
