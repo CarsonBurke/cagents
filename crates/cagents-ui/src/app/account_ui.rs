@@ -20,6 +20,7 @@
 //! its pending registration abandoned while its login and files stay.
 //! Other identities join the registry ([`crate::account::registry`]).
 
+use cagents_ui_settings::DefaultChoice;
 use std::collections::{BTreeMap, BTreeSet};
 use std::sync::atomic::{AtomicU64, Ordering};
 
@@ -3231,14 +3232,6 @@ impl<'a> Iterator for AccountChoicesIter<'a> {
                 tone: choice.tone,
             })
     }
-}
-
-/// One account the settings pane offers as a provider's default.
-#[derive(Debug, Clone, PartialEq)]
-pub(super) struct DefaultChoice {
-    pub id: AccountId,
-    pub label: String,
-    pub selected: bool,
 }
 
 /// The account picker a conversation's composer shows.

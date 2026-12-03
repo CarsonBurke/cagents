@@ -106,7 +106,6 @@ mod coordination;
 #[cfg(test)]
 mod diagnostic_chronology_tests;
 mod dictation;
-pub(in crate::app) use dictation::{chosen_model, megabytes};
 mod disclosure;
 mod failure;
 mod find_navigation;
