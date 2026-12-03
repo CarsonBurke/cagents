@@ -1191,7 +1191,25 @@ impl Cagents {
     /// Keep complete view/agent snapshots ordered independently of observed
     /// metadata edges. A title/rank/project edge has no replacement pane data.
     pub(super) fn install_workspace_model_snapshot(&mut self, mut model: WorkspaceModel) -> bool {
+        fn open_panes(model: &WorkspaceModel) -> HashSet<CardId> {
+            model
+                .views
+                .iter()
+                .flat_map(|view| view.panes.iter().map(|pane| pane.id))
+                .collect()
+        }
+
+        fn closed_panes(model: &WorkspaceModel) -> impl Iterator<Item = CardId> + '_ {
+            let open = open_panes(model);
+            model
+                .views
+                .iter()
+                .flat_map(|view| view.retired.iter().copied())
+                .filter(move |id| !open.contains(id))
+        }
+
         let snapshot_sequence = model.sequence;
+        let mut snapshot_closed = None;
         if model.identity != self.workspace_model.identity {
             self.browser_agents.forget_registry();
             self.shared_views.snapshot_sequence = 0;
@@ -1222,6 +1240,10 @@ impl Cagents {
             // scoped read taken ahead of the last processed model edge. Keep
             // each newer row while still installing unrelated changes this
             // complete read recovered during the lost connection.
+            // Only the incoming snapshot can distinguish a transfer's source
+            // tombstone from a closed pane. The newer reads may have removed
+            // the source before the matching destination arrived.
+            snapshot_closed = Some(closed_panes(&model).collect::<Vec<_>>());
             let sequence = model.sequence;
             let (protected_channels, protected_projects) = self.newer_live_ancestors(sequence);
             let newer = |key: &MetadataKey| {
@@ -1362,18 +1384,16 @@ impl Cagents {
                 observations.shrink_to_fit();
             }
         }
-        let open: HashSet<_> = model
-            .views
-            .iter()
-            .flat_map(|view| view.panes.iter().map(|pane| pane.id))
-            .collect();
-        self.shared_views.closed.extend(
-            model
-                .views
-                .iter()
-                .flat_map(|view| view.retired.iter().copied())
-                .filter(|id| !open.contains(id)),
-        );
+        if let Some(closed) = snapshot_closed {
+            if !closed.is_empty() {
+                let open = open_panes(&model);
+                self.shared_views
+                    .closed
+                    .extend(closed.into_iter().filter(|id| !open.contains(id)));
+            }
+        } else {
+            self.shared_views.closed.extend(closed_panes(&model));
+        }
         // Fence what this snapshot fences before anything publishes against
         // it. Only projection lifts a fence, with the aliases it recomputes.
         let display_index = crate::workspace_model::views::ManagedDisplayIndex::new(&model);
