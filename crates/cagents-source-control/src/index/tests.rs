@@ -841,7 +841,7 @@ fn unstage_preserves_worktree_head_and_unselected_index_entries() {
     fs::write(&hook, b"#!/bin/sh\nprintf invoked > hook-ran\nexit 1\n").unwrap();
     fs::set_permissions(&hook, fs::Permissions::from_mode(0o755)).unwrap();
 
-    let outcome = service()
+    let outcome = Index::new(&service())
         .unstage(
             &UnstageRequest {
                 worktree: root.into(),
@@ -884,7 +884,7 @@ fn unborn_unstage_does_not_require_worktree_to_match_staged_content() {
     git(root, &["add", "-A"]);
     fs::write(root.join("selected.txt"), b"working\n").unwrap();
 
-    let outcome = service()
+    let outcome = Index::new(&service())
         .unstage(
             &UnstageRequest {
                 worktree: root.into(),
@@ -926,7 +926,7 @@ fn unstage_index_lock_refusal_preserves_staged_content() {
     let index = fs::read(root.join(".git/index")).unwrap();
     fs::write(root.join(".git/index.lock"), b"another writer").unwrap();
 
-    let outcome = service()
+    let outcome = Index::new(&service())
         .unstage(
             &UnstageRequest {
                 worktree: root.into(),

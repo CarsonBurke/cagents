@@ -1535,7 +1535,7 @@ pub struct UnstageRequest {
     pub selection: Vec<PathSelection>,
 }
 
-/// Hunks of one file's diff, for [`RepositoryService::apply_index_patch`].
+/// Hunks of one file's diff to apply to the index.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct IndexPatchRequest {
     pub worktree: PathBuf,
@@ -1741,9 +1741,8 @@ pub enum MutationFailure {
         reason: String,
     },
     /// Staging would mark these conflicted paths resolved while their files
-    /// still hold conflict markers. Nothing was staged;
-    /// [`RepositoryService::stage_with_conflict_markers`] stages them once
-    /// the user confirms.
+    /// still hold conflict markers. Nothing was staged. A confirmed staging
+    /// request can stage these paths.
     ConflictMarkers {
         paths: Vec<RepoPath>,
     },
@@ -3319,9 +3318,6 @@ fn classify_bytes(bytes: Vec<u8>) -> DiffSide {
     }
 }
 
-/// Checks that `body` is only `@@` sections whose lines match the counts in
-/// their headers, as [`RepositoryService::apply_index_patch`] needs: nothing
-/// after them may reach `git apply` as a further file's patch.
 /// Reads one comparison side from the worktree.
 ///
 /// Every step here is anchored to a descriptor rather than to a name, because a

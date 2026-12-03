@@ -837,6 +837,8 @@ impl<'repository, E: ProcessExecutor> Index<'repository, E> {
     }
 }
 
+/// Checks that `body` contains only `@@` sections with the declared line counts.
+/// This keeps a second file's patch from reaching `git apply`.
 fn validate_hunks(body: &str) -> Result<(), &'static str> {
     fn counts(header: &str) -> Option<(u64, u64)> {
         let (ranges, _) = header.strip_prefix("@@ -")?.split_once(" @@")?;
