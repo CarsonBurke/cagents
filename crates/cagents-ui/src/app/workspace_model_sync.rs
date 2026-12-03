@@ -25,6 +25,10 @@ impl WindowModel {
         crate::revision::Revisioned::revision(&self.0)
     }
 
+    fn observes_registry(&self, identity: uuid::Uuid) -> bool {
+        identity != NO_REGISTRY && self.identity == identity
+    }
+
     #[cfg(test)]
     pub(super) fn into_model(self) -> WorkspaceModel {
         self.0.into_inner()
@@ -156,7 +160,7 @@ pub enum ModelUpdate {
     /// The daemon answered but has no shared model to give, so this window's
     /// shared panes have no registry to wait for.
     Unavailable(String),
-    /// An explicit read of authoritative state outside the observer stream.
+    /// A refresh of the already observed registry from another connection.
     Read(WorkspaceModel),
     ReopenFailed {
         repository: PathBuf,
@@ -1914,16 +1918,16 @@ impl Cagents {
         (Task::batch([installed, projected, openings]), projection)
     }
 
-    /// Only stale complete snapshots skip projection. Even an equal model can
-    /// restore optimistic local state after refusal (for example channel titles).
-    /// Newer metadata edges may still lack an older snapshot's full inventory.
+    /// An explicit read can refresh only a registry the observer has joined.
+    /// Within that registry, even an equal snapshot can restore optimistic
+    /// local state after a refusal.
     fn apply_workspace_model_update_full_effect(
         &mut self,
         update: ModelUpdate,
     ) -> (Task<Message>, bool) {
         if let ModelUpdate::Read(model) = &update
-            && model.identity == self.workspace_model.identity
-            && model.sequence < self.shared_views.snapshot_sequence
+            && (!self.workspace_model.observes_registry(model.identity)
+                || model.sequence < self.shared_views.snapshot_sequence)
         {
             return (Task::none(), false);
         }
@@ -1975,8 +1979,7 @@ impl Cagents {
                 Task::batch([closed, reconciled])
             }
             ModelUpdate::PublisherConnected { identity, ready } => {
-                let matches = identity != NO_REGISTRY && identity == self.workspace_model.identity;
-                let _ = ready.send(matches);
+                let _ = ready.send(self.workspace_model.observes_registry(identity));
                 Task::none()
             }
             ModelUpdate::Committed {

@@ -149,6 +149,9 @@ if Path('broken-' + lane).exists():
         application = self.origin / "crates/cagents-ui/Cargo.toml"
         application.parent.mkdir(parents=True)
         application.write_text('[package]\nname = "cagents-ui"\n')
+        composer = self.origin / "crates/cagents-ui-composer/Cargo.toml"
+        composer.parent.mkdir(parents=True)
+        composer.write_text('[package]\nname = "cagents-ui-composer"\n')
         kit = self.origin / "crates/cagents-ui-kit/Cargo.toml"
         kit.parent.mkdir(parents=True)
         kit.write_text('[package]\nname = "cagents-ui-kit"\n')
@@ -1358,7 +1361,7 @@ class LaneSelectionTests(unittest.TestCase):
                           "--features", "cagents-ui/browser-protocol-fixture"])
         self.assertNotIn("cagents-ui-settings",
                          sentinel.present(lane, before_splits | {"cagents-git-watch"}))
-        self.assertEqual(sentinel.present(lane, before_splits | {"cagents-git-watch", "cagents-source-control", "cagents-ui-settings", "cagents-fixture-workspace"}),
+        self.assertEqual(sentinel.present(lane, before_splits | {"cagents-git-watch", "cagents-source-control", "cagents-ui-composer", "cagents-ui-settings", "cagents-fixture-workspace"}),
                          lane)
         # Members the manifests could not name: Cargo reports what is missing.
         self.assertEqual(sentinel.present(lane, None), lane)

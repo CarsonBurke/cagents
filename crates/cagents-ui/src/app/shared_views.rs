@@ -2839,8 +2839,10 @@ impl Cagents {
             let panes = panes.remove(&scope).unwrap_or_default();
             if !settled && !self.shared_views.initialized.contains(&scope) {
                 if self.shared_views.seeding.insert(scope.clone()) {
-                    // Only close IDs belonging to this host view. Other views'
-                    // tombstones and utility panes are unrelated client state.
+                    // Only close IDs belonging to this host view. The window
+                    // store also records omissions, which are not deliberate
+                    // closes. Other views' tombstones and utility panes are
+                    // unrelated client state.
                     // A detached Close has its own scoped, bounded publication.
                     let closed: Vec<CardId> = view_indices
                         .get(&scope)
@@ -2855,6 +2857,8 @@ impl Cagents {
                                                 &card.existence,
                                                 Existence::Closed { tombstone }
                                                     if tombstone.operation_id.is_none()
+                                            ) && !crate::persistence::is_snapshot_absence(
+                                                &card.existence,
                                             )
                                         })
                                         .then_some(pane.id)
