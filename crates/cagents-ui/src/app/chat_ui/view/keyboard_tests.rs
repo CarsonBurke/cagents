@@ -8,6 +8,32 @@ use super::*;
 /// like the model picker (#3444).
 #[test]
 fn shift_tab_from_the_composer_reaches_a_notice_dismiss() {
+    shift_tab_reaches_dismiss(
+        |runtime| {
+            runtime.restored_waiting = Some(RestoredWaiting {
+                count: 1,
+                whole: true,
+            });
+        },
+        |message, target| matches!(message, Message::ChatUi(Action::DismissRestoredWaiting(found)) if *found == target),
+    );
+    // The note a refused attempt leaves, such as attachments the provider
+    // can't take, which #3444 found unreachable.
+    shift_tab_reaches_dismiss(
+        |runtime| {
+            runtime.composer_note = Some("This provider can't take attachments.".into());
+        },
+        |message, target| matches!(message, Message::ChatUi(Action::DismissComposerNote(found)) if *found == target),
+    );
+}
+
+/// Shift+Tab from the message field of a draft chat that `notice` puts a
+/// notice above reaches the `+`, then the control whose Enter publishes
+/// what `dismisses` accepts, and Tab returns to the `+`.
+fn shift_tab_reaches_dismiss(
+    notice: impl FnOnce(&mut super::super::Runtime),
+    dismisses: impl Fn(&Message, Target) -> bool,
+) {
     use iced::advanced::{
         clipboard,
         widget::{Operation, operation},
@@ -57,10 +83,7 @@ fn shift_tab_from_the_composer_reaches_a_notice_dismiss() {
         let Some(CardRuntime::Chat(runtime)) = app.cards.get_mut(&card) else {
             panic!("draft chat");
         };
-        runtime.restored_waiting = Some(RestoredWaiting {
-            count: 1,
-            whole: true,
-        });
+        notice(runtime);
         runtime.target
     };
     let mut renderer = crate::app::tests::headless_renderer();
@@ -85,7 +108,7 @@ fn shift_tab_from_the_composer_reaches_a_notice_dismiss() {
     );
     assert!(
         presses_plus(&press(&mut ui, &mut renderer)),
-        "the first stop before the message field is its +"
+        "the first stop before the message field is its +; a control placed between them moves this stop"
     );
     run(
         &mut ui,
@@ -94,10 +117,7 @@ fn shift_tab_from_the_composer_reaches_a_notice_dismiss() {
     );
     let messages = press(&mut ui, &mut renderer);
     assert!(
-        matches!(
-            messages.as_slice(),
-            [Message::ChatUi(Action::DismissRestoredWaiting(found))] if *found == target
-        ),
+        matches!(messages.as_slice(), [message] if dismisses(message, target)),
         "the next is the notice's Dismiss, and Enter dismisses it: {:?}",
         messages
             .iter()
