@@ -2741,6 +2741,121 @@ fn delayed_reconnect_baseline_never_resurrects_a_deleted_scope() {
 }
 
 #[test]
+fn delayed_conflict_read_cannot_restore_a_scope_omitted_by_a_complete_snapshot() {
+    use crate::workspace_model::views::{Change, Scope, View};
+
+    let (mut app, _, repository) = app_with_project();
+    let scope = Scope::Worktree {
+        path: repository.join("checkout"),
+        repository,
+    };
+    let original = View {
+        revision: 8,
+        ..View::empty(scope.clone())
+    };
+    let mut snapshot = registry(vec![]);
+    snapshot.sequence = 10;
+    snapshot.views.push(original.clone());
+    let identity = snapshot.identity;
+    let mut mirror = Mirror::for_model(&snapshot);
+    assert!(app.install_workspace_model_snapshot(snapshot.clone()));
+    snapshot.sequence = 20;
+    snapshot.views.clear();
+    assert!(app.install_workspace_model_snapshot(snapshot));
+
+    let views = mirror.install_at(scope.clone(), Some(original), 12);
+    drop(
+        app.apply_workspace_model_update(ModelUpdate::ScopeConflicted {
+            identity: Some(identity),
+            scope: scope.clone(),
+            operation: uuid::Uuid::new_v4(),
+            change: Change::Remove { id: CardId::new() },
+            views,
+            error: "view changed".into(),
+        }),
+    );
+    assert!(app.workspace_model.views.is_empty());
+
+    // A late receipt can carry a separate view read taken after the snapshot.
+    let recreated = View {
+        revision: 21,
+        ..View::empty(scope.clone())
+    };
+    let mut views = mirror.install_at(scope, Some(recreated.clone()), 22);
+    views.sequence = 12;
+    drop(app.apply_changed_edge(
+        12,
+        &ModelEdit::AgentsChanged,
+        EdgeChanges {
+            identity: Some(identity),
+            views,
+            ..Default::default()
+        },
+    ));
+    assert_eq!(app.workspace_model.views, vec![recreated]);
+}
+
+#[test]
+fn complete_snapshots_release_scope_history_without_forgetting_newer_observations() {
+    use crate::workspace_model::views::{Scope, View};
+
+    let (mut app, _, repository) = app_with_project();
+    let mut snapshot = registry(vec![]);
+    snapshot.sequence = 10;
+    assert!(app.install_workspace_model_snapshot(snapshot.clone()));
+    let worktree = |name: String| Scope::Worktree {
+        path: repository.join(name),
+        repository: repository.clone(),
+    };
+    let retired: Vec<_> = (0..128)
+        .map(|index| worktree(format!("retired-{index}")))
+        .collect();
+    let newer = worktree("recent".into());
+    let removal = ViewChanges {
+        sequence: 20,
+        removed: retired.iter().cloned().map(|scope| (scope, 17)).collect(),
+        ..Default::default()
+    };
+    assert!(!app.install_edge_views(removal.clone(), true));
+    assert_eq!(app.shared_views.view_sequences.len(), retired.len());
+    assert_eq!(app.shared_views.scope_absences.len(), retired.len());
+    assert!(!app.install_edge_views(
+        ViewChanges {
+            absent: vec![(newer.clone(), 40)],
+            ..Default::default()
+        },
+        true,
+    ));
+
+    snapshot.sequence = 30;
+    snapshot.views.push(View {
+        revision: 25,
+        ..View::empty(newer.clone())
+    });
+    assert!(app.install_workspace_model_snapshot(snapshot));
+    assert!(app.workspace_model.views.is_empty());
+    assert_eq!(
+        app.shared_views.view_sequences,
+        HashMap::from([(newer.clone(), 40)])
+    );
+    assert_eq!(
+        app.shared_views.scope_absences,
+        HashMap::from([(newer, 40)])
+    );
+
+    assert!(!app.install_edge_views(removal, false));
+    assert!(!app.install_edge_views(
+        ViewChanges {
+            absent: retired.into_iter().map(|scope| (scope, 30)).collect(),
+            ..Default::default()
+        },
+        false,
+    ));
+    assert_eq!(app.shared_views.view_sequences.len(), 1);
+    assert_eq!(app.shared_views.scope_absences.len(), 1);
+}
+
+#[test]
 fn compacted_worktree_view_stays_initialized_through_recreation() {
     use crate::workspace_model::{
         delta::ViewRevision,
