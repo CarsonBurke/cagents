@@ -685,6 +685,7 @@ fn notification_final_provider_proof_survives_a_pending_transcript_flush_failure
             self.run = Some(run);
             Ok(Step {
                 suppress_current_notification: false,
+                unconfirmed_run_stop: None,
                 notification_preview: None,
                 compaction: None,
                 history_append: None,
@@ -705,6 +706,7 @@ fn notification_final_provider_proof_survives_a_pending_transcript_flush_failure
             let run = self.run.take().unwrap();
             Ok(Step {
                 suppress_current_notification: false,
+                unconfirmed_run_stop: None,
                 notification_preview: None,
                 compaction: None,
                 history_append: None,
@@ -3620,6 +3622,7 @@ impl Adapter for Echo {
     fn initialize(&mut self) -> Result<Step, String> {
         Ok(Step {
             suppress_current_notification: false,
+            unconfirmed_run_stop: None,
             notification_preview: None,
             compaction: None,
             history_append: None,
@@ -3633,6 +3636,7 @@ impl Adapter for Echo {
         }
         Ok(Step {
             suppress_current_notification: false,
+            unconfirmed_run_stop: None,
             notification_preview: None,
             compaction: None,
             history_append: None,
@@ -3643,6 +3647,7 @@ impl Adapter for Echo {
     fn receive(&mut self, frame: Value) -> Result<Step, String> {
         Ok(Step {
             suppress_current_notification: false,
+            unconfirmed_run_stop: None,
             notification_preview: None,
             compaction: None,
             history_append: None,
@@ -4407,6 +4412,7 @@ fn an_account_report_reaches_the_surfaces_without_touching_the_conversation() {
         fn initialize(&mut self) -> Result<Step, String> {
             Ok(Step {
                 suppress_current_notification: false,
+                unconfirmed_run_stop: None,
                 notification_preview: None,
                 compaction: None,
                 history_append: None,
@@ -4420,6 +4426,7 @@ fn an_account_report_reaches_the_surfaces_without_touching_the_conversation() {
         fn receive(&mut self, _: Value) -> Result<Step, String> {
             Ok(Step {
                 suppress_current_notification: false,
+                unconfirmed_run_stop: None,
                 notification_preview: None,
                 compaction: None,
                 history_append: None,
@@ -4578,6 +4585,7 @@ fn an_agent_address_reaches_the_surfaces_once_and_never_the_snapshot() {
         fn initialize(&mut self) -> Result<Step, String> {
             Ok(Step {
                 suppress_current_notification: false,
+                unconfirmed_run_stop: None,
                 notification_preview: None,
                 compaction: None,
                 history_append: None,
@@ -4592,6 +4600,7 @@ fn an_agent_address_reaches_the_surfaces_once_and_never_the_snapshot() {
         fn receive(&mut self, _: Value) -> Result<Step, String> {
             Ok(Step {
                 suppress_current_notification: false,
+                unconfirmed_run_stop: None,
                 notification_preview: None,
                 compaction: None,
                 history_append: None,
@@ -4661,6 +4670,7 @@ fn a_frame_confirms_its_conversation_before_announcing_its_outcome() {
         fn initialize(&mut self) -> Result<Step, String> {
             Ok(Step {
                 suppress_current_notification: false,
+                unconfirmed_run_stop: None,
                 notification_preview: None,
                 compaction: None,
                 history_append: None,
@@ -4675,6 +4685,7 @@ fn a_frame_confirms_its_conversation_before_announcing_its_outcome() {
             let execution = |event| Event::Execution { run: self.0, event };
             Ok(Step {
                 suppress_current_notification: false,
+                unconfirmed_run_stop: None,
                 notification_preview: None,
                 compaction: None,
                 history_append: None,
@@ -4842,6 +4853,7 @@ impl Adapter for WebSocketFixture {
         if command == Command::Interrupt {
             Ok(Step {
                 suppress_current_notification: false,
+                unconfirmed_run_stop: None,
                 notification_preview: None,
                 compaction: None,
                 history_append: None,
@@ -5128,6 +5140,7 @@ fn real_unix_websocket_preserves_hidden_history_pongs_and_interrupts_before_clos
             | Update::FailureChanged
             | Update::TurnStarted { .. }
             | Update::SideAnswer(_)
+            | Update::UnconfirmedRunStop { .. }
             | Update::Execution { .. } => None,
         })
         .collect();

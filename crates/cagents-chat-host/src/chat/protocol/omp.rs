@@ -1,4 +1,4 @@
-use super::{Adapter, EmbeddedFrame, ProcessSpec, Step};
+use super::{Adapter, EmbeddedFrame, ProcessSpec, Step, UnconfirmedRunStop};
 use crate::agent_execution::CompactionOutcome;
 use crate::chat::activity::{ActivityStamp, ParentActivity};
 use crate::chat::{
@@ -193,8 +193,17 @@ struct StateRequest {
 /// Parent boundaries and session changes retire any pending stop proof.
 enum LegacyContinuation {
     Paused,
-    Aborting(String),
-    AwaitingIdle,
+    Aborting {
+        request: String,
+        target: LegacyStopTarget,
+    },
+    AwaitingIdle(LegacyStopTarget),
+}
+
+#[derive(Clone, Copy)]
+enum LegacyStopTarget {
+    Interactive,
+    Managed(crate::model::RunId),
 }
 
 #[derive(Default)]
@@ -290,6 +299,38 @@ impl Call {
     }
 }
 impl Omp {
+    fn legacy_stop_target_is_current(&self, target: LegacyStopTarget) -> bool {
+        match target {
+            LegacyStopTarget::Interactive => self.execution.is_none(),
+            LegacyStopTarget::Managed(run) => self.execution.as_ref().is_some_and(|execution| {
+                execution.run == run
+                    && execution.acknowledged_start
+                    && execution.observing
+                    && !execution.settled
+                    && execution.session.is_some()
+                    && execution.session == self.session_id
+            }),
+        }
+    }
+
+    fn abort(&mut self, target: LegacyStopTarget) -> Step {
+        let request = self.request("abort");
+        if self.legacy_continuation.is_some() {
+            self.legacy_continuation = Some(if self.legacy_stop_target_is_current(target) {
+                LegacyContinuation::Aborting {
+                    request: text(&request, "id").into(),
+                    target,
+                }
+            } else {
+                LegacyContinuation::Paused
+            });
+        }
+        Step {
+            writes: vec![request],
+            ..Step::default()
+        }
+    }
+
     fn finish_oversized_child_history(&mut self, request: &str) -> Result<Step, String> {
         let mut step = Step::default();
         let Some(id) = self.child_requests.remove(request) else {
@@ -937,6 +978,13 @@ impl Adapter for Omp {
         self.compact_request.is_some()
     }
 
+    fn interrupt_managed_turn(&mut self, run: crate::model::RunId) -> Result<Step, String> {
+        if !self.ready {
+            return Err("OMP is still initializing its structured connection.".into());
+        }
+        Ok(self.abort(LegacyStopTarget::Managed(run)))
+    }
+
     fn command_for_run(
         &mut self,
         run: crate::model::RunId,
@@ -1060,14 +1108,7 @@ impl Adapter for Omp {
                 for attachment in &attachments { crate::chat::attachment_assets::retain(attachment)?; }
                 step.writes.push(request);
             }
-            Command::Interrupt => {
-                let request = self.request("abort");
-                // The conversation-level ACK has no managed prompt outcome.
-                if self.legacy_continuation.is_some() && self.execution.is_none() {
-                    self.legacy_continuation = Some(LegacyContinuation::Aborting(text(&request, "id").into()));
-                }
-                step.writes.push(request);
-            }
+            Command::Interrupt => return Ok(self.abort(LegacyStopTarget::Interactive)),
             // OMP cancels one background job only through the model's own
             // `hub` tool; its RPC offers no command that stops one subagent.
             Command::StopSubagent { .. } => return Err("This OMP protocol cannot stop a single subagent".into()),
@@ -1192,10 +1233,15 @@ impl Adapter for Omp {
                 }
                 let tracked_compaction =
                     command == "compact" && std::mem::take(&mut self.track_compaction);
-                let continuation_abort = command == "abort"
-                    && matches!(&self.legacy_continuation, Some(LegacyContinuation::Aborting(id))
-                        if frame["id"].as_str() == Some(id.as_str()));
-                if continuation_abort {
+                let continuation_abort = match &self.legacy_continuation {
+                    Some(LegacyContinuation::Aborting { request, target })
+                        if command == "abort" && frame["id"].as_str() == Some(request.as_str()) =>
+                    {
+                        Some(*target)
+                    }
+                    _ => None,
+                };
+                if continuation_abort.is_some() {
                     self.legacy_continuation = Some(LegacyContinuation::Paused);
                 }
                 let success = frame["success"].as_bool();
@@ -1248,9 +1294,12 @@ impl Adapter for Omp {
                 }
                 match command {
                     "negotiate_protocol" => step = self.refresh(),
-                    "abort" if continuation_abort => {
-                        self.legacy_continuation = Some(LegacyContinuation::AwaitingIdle);
-                        step.writes.push(self.request("get_state"));
+                    "abort" => {
+                        if let Some(target) = continuation_abort {
+                            self.legacy_continuation =
+                                Some(LegacyContinuation::AwaitingIdle(target));
+                            step.writes.push(self.request("get_state"));
+                        }
                     }
                     "follow_up" => {
                         step.writes.push(self.request("get_state"));
@@ -1331,19 +1380,37 @@ impl Adapter for Omp {
                         let streaming = data["isStreaming"].as_bool();
                         let compacting = data["isCompacting"].as_bool();
                         let idle = streaming == Some(false) && compacting == Some(false);
+                        // Servers that report isSettled can also name a prompt's final result.
+                        let has_prompt_result = data.get("isSettled").is_some();
                         if let Some(requested_at) = requested_at {
-                            let stopped = idle
-                                && self.activity.stamp() == requested_at
-                                && matches!(
-                                    self.legacy_continuation,
-                                    Some(LegacyContinuation::AwaitingIdle)
-                                );
+                            let stopped = match self.legacy_continuation {
+                                Some(LegacyContinuation::AwaitingIdle(target))
+                                    if idle
+                                        && self.activity.stamp() == requested_at
+                                        && self.legacy_stop_target_is_current(target)
+                                        && (matches!(target, LegacyStopTarget::Interactive)
+                                            || !has_prompt_result) =>
+                                {
+                                    Some(target)
+                                }
+                                _ => None,
+                            };
                             self.activity
                                 .observe_snapshot(requested_at, streaming, compacting);
-                            if stopped {
+                            if let Some(target) = stopped {
                                 self.legacy_continuation = None;
                                 if self.activity.end_turn() {
                                     step.events.push(Event::TurnSettled);
+                                }
+                                if let LegacyStopTarget::Managed(run) = target
+                                    && let Some(execution) =
+                                        self.execution.take_if(|execution| execution.run == run)
+                                {
+                                    step.unconfirmed_run_stop = Some(UnconfirmedRunStop {
+                                        run,
+                                        provider_key: format!("omp-request:{}", execution.request),
+                                        diagnostic: "Oh My Pi stopped without reporting the prompt’s outcome. Check the conversation before continuing.",
+                                    });
                                 }
                             }
                         }
@@ -4382,6 +4449,28 @@ mod tests {
                     && execution.observing
                     && !execution.settled)
         );
+
+        let scoped_stop = adapter.interrupt_managed_turn(run).unwrap();
+        let acknowledged = adapter
+            .receive(abort_reply(&scoped_stop.writes[0]))
+            .unwrap();
+        let mut modern = state_reply(&acknowledged.writes[0], &session);
+        modern["data"]["isSettled"] = true.into();
+        let idle = adapter.receive(modern).unwrap();
+        assert!(idle.unconfirmed_run_stop.is_none());
+        assert!(adapter.activity.is_busy());
+        let request = adapter.execution.as_ref().unwrap().request.clone();
+        adapter
+            .receive(json!({"type":"agent_end","isTerminal":true}))
+            .unwrap();
+        let completed = adapter.receive(json!({"type":"prompt_result","id":request,"status":"completed","agentInvoked":true})).unwrap();
+        assert!(completed.events.contains(&Event::Execution {
+            run,
+            event: crate::agent_execution::ProviderEvent::Finished {
+                outcome: crate::notifications::Kind::Succeeded
+            },
+        }));
+        assert!(completed.unconfirmed_run_stop.is_none());
     }
 
     #[test]

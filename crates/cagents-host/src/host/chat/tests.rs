@@ -92,7 +92,7 @@ pub(super) fn completion_wake_record(
     session
 }
 
-pub(super) fn direct_completion_actor(
+pub(in crate::host) fn direct_completion_actor(
     script: &str,
     cwd: &std::path::Path,
     notify: impl Fn(Update) + Send + Sync + 'static,
@@ -3325,6 +3325,7 @@ fn automatic_handoff(fail_publication: bool) {
         fn receive(&mut self, _: Value) -> Result<Step, String> {
             Ok(Step {
                 suppress_current_notification: false,
+                unconfirmed_run_stop: None,
                 notification_preview: None,
                 compaction: None,
                 history_append: None,
@@ -3417,6 +3418,7 @@ done
     let spec = ProcessSpec::from(&process_recipe);
     let mut initial = Step {
         suppress_current_notification: false,
+        unconfirmed_run_stop: None,
         notification_preview: None,
         compaction: None,
         history_append: None,
@@ -3761,6 +3763,7 @@ fn account_recovery_requires_provider_confirmation_not_the_resume_hint() {
         fn command(&mut self, _: Command) -> Result<Step, String> {
             Ok(Step {
                 suppress_current_notification: false,
+                unconfirmed_run_stop: None,
                 notification_preview: None,
                 compaction: None,
                 history_append: None,
@@ -3771,6 +3774,7 @@ fn account_recovery_requires_provider_confirmation_not_the_resume_hint() {
         fn receive(&mut self, value: Value) -> Result<Step, String> {
             Ok(Step {
                 suppress_current_notification: false,
+                unconfirmed_run_stop: None,
                 notification_preview: None,
                 compaction: None,
                 history_append: None,
@@ -3855,6 +3859,7 @@ impl Adapter for ActiveFixture {
     fn command(&mut self, command: Command) -> Result<Step, String> {
         Ok(Step {
             suppress_current_notification: false,
+            unconfirmed_run_stop: None,
             notification_preview: None,
             compaction: None,
             history_append: None,
@@ -3963,6 +3968,7 @@ fn managed_cli_keeps_the_active_actor_and_close_retires_both_views() {
     let spec = ProcessSpec::from(&recipe);
     let mut initial = Step {
         suppress_current_notification: false,
+        unconfirmed_run_stop: None,
         notification_preview: None,
         compaction: None,
         history_append: None,
@@ -4159,6 +4165,7 @@ impl Adapter for Echo {
     fn command(&mut self, _: Command) -> Result<Step, String> {
         Ok(Step {
             suppress_current_notification: false,
+            unconfirmed_run_stop: None,
             notification_preview: None,
             compaction: None,
             history_append: None,
@@ -4170,6 +4177,7 @@ impl Adapter for Echo {
         self.0 = !self.0;
         Ok(Step {
             suppress_current_notification: false,
+            unconfirmed_run_stop: None,
             notification_preview: None,
             compaction: None,
             history_append: None,
@@ -4247,6 +4255,7 @@ fn control_client_closes_chat_as(slow: bool, return_terminal: bool, provider: Pr
             assert_eq!(command, Command::Interrupt);
             Ok(Step {
                 suppress_current_notification: false,
+                unconfirmed_run_stop: None,
                 notification_preview: None,
                 compaction: None,
                 history_append: None,
@@ -4257,6 +4266,7 @@ fn control_client_closes_chat_as(slow: bool, return_terminal: bool, provider: Pr
         fn receive(&mut self, value: Value) -> Result<Step, String> {
             Ok(Step {
                 suppress_current_notification: false,
+                unconfirmed_run_stop: None,
                 notification_preview: None,
                 compaction: None,
                 history_append: None,
@@ -4469,6 +4479,7 @@ fn agent_addresses_reach_every_subscriber_and_each_new_one() {
         fn command(&mut self, _: Command) -> Result<Step, String> {
             Ok(Step {
                 suppress_current_notification: false,
+                unconfirmed_run_stop: None,
                 notification_preview: None,
                 compaction: None,
                 history_append: None,
@@ -4479,6 +4490,7 @@ fn agent_addresses_reach_every_subscriber_and_each_new_one() {
         fn receive(&mut self, _: Value) -> Result<Step, String> {
             Ok(Step {
                 suppress_current_notification: false,
+                unconfirmed_run_stop: None,
                 notification_preview: None,
                 compaction: None,
                 history_append: None,

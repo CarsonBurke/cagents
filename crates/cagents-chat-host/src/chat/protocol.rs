@@ -568,6 +568,15 @@ pub struct Step {
     pub history_append: Option<HistoryAppend>,
     /// Private settlement of the adapter's current tracked compaction.
     pub compaction: Option<crate::agent_execution::CompactionOutcome>,
+    /// A local provider stopped, but did not identify the outcome of this run.
+    pub unconfirmed_run_stop: Option<UnconfirmedRunStop>,
+}
+
+#[derive(Debug)]
+pub struct UnconfirmedRunStop {
+    pub run: crate::model::RunId,
+    pub provider_key: String,
+    pub diagnostic: &'static str,
 }
 
 #[derive(Debug)]
@@ -681,6 +690,11 @@ pub trait Adapter: Send {
     /// wire, since it may have advanced before the actor sees that event.
     fn interrupt_interactive_turn(&mut self) -> Result<Step, String> {
         Ok(Step::default())
+    }
+
+    /// The actor has verified that this is the current managed run.
+    fn interrupt_managed_turn(&mut self, _run: crate::model::RunId) -> Result<Step, String> {
+        self.command(Command::Interrupt)
     }
 
     fn tracked_compaction(&mut self) -> Result<Step, String> {

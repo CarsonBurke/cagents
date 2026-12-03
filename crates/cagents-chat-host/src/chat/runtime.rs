@@ -468,6 +468,13 @@ pub enum Update {
     /// The answer to a side question, for the surfaces showing the
     /// conversation. It changes nothing in the snapshot or the store.
     SideAnswer(super::SideAnswer),
+    /// A direct actor proved an explicit stop but did not get a run outcome.
+    #[serde(skip)]
+    UnconfirmedRunStop {
+        run: crate::model::RunId,
+        provider_key: String,
+        diagnostic: String,
+    },
 }
 
 pub struct ConversationNaming {
@@ -4371,6 +4378,10 @@ impl Actor {
                 _ => None,
             };
             let scoped_interrupt = matches!(command, ActorCommand::InterruptTurn { .. });
+            let managed_interrupt = match &command {
+                ActorCommand::Interrupt { run, .. } => *run,
+                _ => None,
+            };
             // A steer the agent refuses, such as one that reaches a turn
             // before the provider has named it, is the courier's to retry,
             // not the conversation's error.
@@ -4712,6 +4723,8 @@ impl Actor {
             let was_selecting_first_model = self.adapter.first_model_pending();
             let prepared = if scoped_interrupt {
                 self.adapter.interrupt_interactive_turn()
+            } else if let Some(run) = managed_interrupt {
+                self.adapter.interrupt_managed_turn(run)
             } else if tracked_compaction.is_some() {
                 self.adapter.tracked_compaction()
             } else if courier_steer {
@@ -5413,6 +5426,17 @@ impl Actor {
                 crate::agent_execution::ProviderEvent::Started { .. } => unreachable!(),
                 crate::agent_execution::ProviderEvent::Scope => {}
             }
+        }
+        if let Some(stop) = step.unconfirmed_run_stop
+            && self.execution.abandon_unconfirmed(stop.run)
+        {
+            // Legacy frames do not bind streamed output to a prompt request.
+            // Leave it in the conversation rather than attributing it to the run.
+            (self.notify)(Update::UnconfirmedRunStop {
+                run: stop.run,
+                provider_key: stop.provider_key,
+                diagnostic: stop.diagnostic.into(),
+            });
         }
         let courier_answer = self.courier_steer_answer();
         self.publish_activity();
