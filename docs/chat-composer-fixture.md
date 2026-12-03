@@ -305,6 +305,23 @@ before the turn makes way (default `0`), so the queue heading's "sending now"
 state can be seen. A message taken back before the press is not sent. `python3
 tests/chat_composer_provider.py` checks each answer without the app.
 
+To check a Send now that waits on a compaction, also create
+`fixture-compaction`. The turn that starts the queue after a Send now then
+first compacts the conversation by itself, as Claude Code does when the
+context is over its limit: it reports the `compacting` status and holds until
+`fixture-release.compacted` exists in the config directory (or for five
+minutes). A Send now pressed meanwhile is answered `delivering`, so the queue
+heading reads "goes in at Claude Code's next step" and the status line says
+Claude is compacting. Touching the release file writes the boundary and its
+summary and clears the status; everything queued then starts together. The
+release file stays, so delete it before a later Send now that should compact
+and hold again. The first line of `fixture-compaction` chooses the outcome:
+`success` (the default) or `failed`, which clears the status with Claude
+Code's `compact_result: failed`. A Stop while it holds ends the turn and its
+queued messages. With `fixture-send-now` set to `stopped`, the first press
+stops the busy turn, as in the reported case, so its "You stopped this turn"
+marker sits above the compaction.
+
 For a chosen set of tool calls, write `fixture-tools.jsonl`: one call per
 line, as `{"name":"Bash","input":{"command":"cargo test","description":"Run
 the tests"},"result":"error[E0308]: mismatched types","is_error":true}`.
