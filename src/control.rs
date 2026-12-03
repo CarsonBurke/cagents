@@ -199,6 +199,14 @@ pub enum ControlError {
     TerminalListTimeout,
     #[error("the daemon returned a terminal list page that does not follow the previous one")]
     StalledListPage,
+    #[cfg(feature = "ui")]
+    #[error("the window could not keep up with workspace changes during a daemon request")]
+    WorkspaceObservationOverflow,
+    #[cfg(feature = "ui")]
+    #[error("the window could not keep up with terminal creations during a daemon request")]
+    TerminalObservationOverflow,
+    #[error("the shared window observer exhausted its request budget")]
+    WindowObservationTimeout,
     #[error("the daemon returned mismatched terminal lineage")]
     InvalidTerminalLineage,
     #[error("the daemon returned an invalid page for the retired input queue")]
@@ -286,6 +294,7 @@ enum RequestDeadline {
     Request(Instant),
     TerminalList(Instant),
     TerminalWait(Instant),
+    WindowObservation(Instant),
 }
 
 /// Why a request a person is waiting on did not complete, separating the
@@ -384,6 +393,76 @@ pub struct ModelEdge {
     pub effects: crate::workspace_model::delta::EditEffects,
 }
 
+#[cfg(feature = "ui")]
+#[derive(Clone, Copy)]
+pub enum WindowWatch {
+    Inventory,
+    Workspace,
+}
+
+/// One of the permanent inventory and workspace watches of a window.
+#[cfg(feature = "ui")]
+pub enum WindowObservation {
+    TerminalCreated(Box<TerminalDescriptor>),
+    WorkspaceChanged(Box<ModelEdge>),
+}
+
+/// Queues observations received before a correlated answer. Once the bound is
+/// crossed, the request fails and a replacement takes the complete edges.
+#[cfg(feature = "ui")]
+#[derive(Default)]
+struct ObservationBacklog {
+    limit: Option<usize>,
+    batch_bytes: usize,
+    overflow: bool,
+}
+
+#[cfg(feature = "ui")]
+impl ObservationBacklog {
+    fn push<T>(&mut self, queue: &mut VecDeque<T>, item: T, frame_bytes: usize) {
+        if self.overflow {
+            return;
+        }
+        if let Some(limit) = self.limit {
+            // Charge the current batch until it drains. This upper bound
+            // does not need size bookkeeping alongside individual edges.
+            if queue.is_empty() {
+                self.batch_bytes = 0;
+            }
+            self.batch_bytes += frame_bytes;
+            self.overflow =
+                queue.len() >= limit || self.batch_bytes > 2 * crate::terminal_ipc::MAX_FRAME_BYTES;
+        }
+        // The edge that trips the bound may carry an irreplaceable removal.
+        // The shared request stops immediately on workspace overflow, with
+        // at most this one additional decoded edge to pass to its successor.
+        queue.push_back(item);
+    }
+
+    fn reset<T>(&mut self, queue: &mut VecDeque<T>, limit: usize) {
+        queue.clear();
+        self.limit = Some(limit);
+        self.batch_bytes = 0;
+        self.overflow = false;
+    }
+}
+
+#[cfg(all(test, feature = "ui"))]
+#[test]
+fn window_observations_keep_the_one_frame_that_crosses_the_byte_budget() {
+    let mut backlog = ObservationBacklog::default();
+    let mut queued = VecDeque::new();
+    backlog.reset(&mut queued, 128);
+    for item in [1, 2] {
+        backlog.push(&mut queued, item, crate::terminal_ipc::MAX_FRAME_BYTES);
+        assert!(!backlog.overflow);
+    }
+    backlog.push(&mut queued, 3, 1);
+    backlog.push(&mut queued, 4, 1);
+    assert!(backlog.overflow);
+    assert_eq!(queued, [1, 2, 3]);
+}
+
 pub struct WorkspaceObservation {
     pub model: WorkspaceModel,
     pub closed: Vec<crate::model::CardId>,
@@ -414,6 +493,10 @@ pub struct ControlClient {
     /// Shared-model edges that arrived while a correlated response was pending,
     /// buffered for the same reason `observed` buffers an inventory edge.
     observed_model: VecDeque<ModelEdge>,
+    #[cfg(feature = "ui")]
+    inventory_backlog: ObservationBacklog,
+    #[cfg(feature = "ui")]
+    workspace_backlog: ObservationBacklog,
     observed_notifications: VecDeque<crate::notifications::Update>,
     mobile_watch: Option<crate::terminal::ipc::MobileWatch>,
     mobile_changed: bool,
@@ -725,7 +808,14 @@ impl ControlClient {
     /// buffered rather than lost, while the reverse order would miss a spawn
     /// that happened in the gap.
     pub fn watch_terminals(&mut self) -> Result<(), ControlError> {
-        match self.request_strict(ClientRequest::WatchTerminals)? {
+        self.watch_terminals_before(None)
+    }
+
+    pub fn watch_terminals_before(
+        &mut self,
+        deadline: Option<Instant>,
+    ) -> Result<(), ControlError> {
+        match self.request_observation(ClientRequest::WatchTerminals, deadline)? {
             ServerResponse::Accepted => Ok(()),
             response => Err(unexpected_response("inventory observation", &response)),
         }
@@ -838,7 +928,14 @@ impl ControlClient {
     pub fn watch_workspace_state(
         &mut self,
     ) -> Result<(WorkspaceModel, Vec<crate::model::CardId>), ControlError> {
-        match self.request_strict(ClientRequest::WatchWorkspaceModel)? {
+        self.watch_workspace_state_before(None)
+    }
+
+    pub fn watch_workspace_state_before(
+        &mut self,
+        deadline: Option<Instant>,
+    ) -> Result<(WorkspaceModel, Vec<crate::model::CardId>), ControlError> {
+        match self.request_observation(ClientRequest::WatchWorkspaceModel, deadline)? {
             ServerResponse::WorkspaceSnapshot { model, closed } => Ok((model, closed)),
             response => Err(unexpected_response("a workspace snapshot", &response)),
         }
@@ -890,7 +987,14 @@ impl ControlClient {
     pub fn read_workspace_state(
         &mut self,
     ) -> Result<(WorkspaceModel, Vec<crate::model::CardId>), ControlError> {
-        match self.request_strict(ClientRequest::ReadWorkspaceSnapshot)? {
+        self.read_workspace_state_before(None)
+    }
+
+    pub fn read_workspace_state_before(
+        &mut self,
+        deadline: Option<Instant>,
+    ) -> Result<(WorkspaceModel, Vec<crate::model::CardId>), ControlError> {
+        match self.request_observation(ClientRequest::ReadWorkspaceSnapshot, deadline)? {
             ServerResponse::WorkspaceSnapshot { model, closed } => Ok((model, closed)),
             response => Err(unexpected_response("a workspace snapshot", &response)),
         }
@@ -940,9 +1044,19 @@ impl ControlClient {
     pub fn read_agent_labels(
         &mut self,
     ) -> Result<(uuid::Uuid, Vec<(crate::model::AgentId, String)>), ControlError> {
-        match self.request_strict(ClientRequest::ReadWorkspaceMetadata {
-            query: crate::workspace_model::metadata::Query::AgentLabels,
-        })? {
+        self.read_agent_labels_before(None)
+    }
+
+    pub fn read_agent_labels_before(
+        &mut self,
+        deadline: Option<Instant>,
+    ) -> Result<(uuid::Uuid, Vec<(crate::model::AgentId, String)>), ControlError> {
+        match self.request_observation(
+            ClientRequest::ReadWorkspaceMetadata {
+                query: crate::workspace_model::metadata::Query::AgentLabels,
+            },
+            deadline,
+        )? {
             ServerResponse::WorkspaceMetadata(
                 crate::workspace_model::metadata::Reply::AgentLabels { identity, labels },
             ) => Ok((identity, labels)),
@@ -1192,10 +1306,16 @@ impl ControlClient {
         &mut self,
         scope: crate::workspace_model::views::Scope,
     ) -> Result<(Option<crate::workspace_model::views::View>, u64), ControlError> {
-        self.stream
-            .set_read_timeout(Some(io_timeout()))
-            .map_err(ControlError::Configure)?;
-        match self.request_strict(ClientRequest::ReadWorkspaceView { scope })? {
+        self.read_workspace_view_before(scope, None)
+    }
+
+    pub fn read_workspace_view_before(
+        &mut self,
+        scope: crate::workspace_model::views::Scope,
+        deadline: Option<Instant>,
+    ) -> Result<(Option<crate::workspace_model::views::View>, u64), ControlError> {
+        self.restore_read_timeout()?;
+        match self.request_observation(ClientRequest::ReadWorkspaceView { scope }, deadline)? {
             ServerResponse::WorkspaceView { view, sequence } => Ok((view, sequence)),
             response => Err(unexpected_response("a workspace view", &response)),
         }
@@ -1294,6 +1414,99 @@ impl ControlClient {
                     });
                 }
                 _ => {}
+            }
+        }
+    }
+
+    /// Take complete workspace frames already received before abandoning the
+    /// stream. The observer can apply them on its replacement with the same
+    /// daemon proof, including lifecycle effects a fresh snapshot omits.
+    #[cfg(feature = "ui")]
+    pub fn take_window_workspace_edges(&mut self) -> VecDeque<ModelEdge> {
+        std::mem::take(&mut self.observed_model)
+    }
+
+    /// Drain complete terminal creation frames before abandoning this stream.
+    #[cfg(feature = "ui")]
+    pub fn take_window_terminal_creations(&mut self) -> VecDeque<TerminalDescriptor> {
+        std::mem::take(&mut self.observed)
+    }
+
+    /// Give a shared observation connection a shorter inventory budget. A
+    /// dedicated inventory connection uses the normal list budget.
+    #[cfg(feature = "ui")]
+    pub fn list_for_window_watch(
+        &mut self,
+        deadline: Instant,
+    ) -> Result<Vec<TerminalDescriptor>, ControlError> {
+        self.list_until(deadline)
+    }
+
+    /// Bound the topic's pending edges while a correlated reply is in flight.
+    /// A new baseline replaces edges that were decoded before its request.
+    #[cfg(feature = "ui")]
+    pub fn prepare_window_watch(&mut self, topic: WindowWatch, limit: usize) {
+        match topic {
+            WindowWatch::Inventory => self.inventory_backlog.reset(&mut self.observed, limit),
+            WindowWatch::Workspace => self
+                .workspace_backlog
+                .reset(&mut self.observed_model, limit),
+        }
+    }
+
+    /// Wait for either window observation, including edges that interrupted a
+    /// correlated reply. An idle timeout happens before reading any frame, so
+    /// the caller can retry a refused watch or check whether the window closed.
+    #[cfg(feature = "ui")]
+    pub fn next_window_observation(
+        &mut self,
+        until: Instant,
+    ) -> Result<Option<WindowObservation>, ControlError> {
+        loop {
+            if let Some(terminal) = self.observed.pop_front() {
+                return Ok(Some(WindowObservation::TerminalCreated(Box::new(terminal))));
+            }
+            if let Some(edge) = self.observed_model.pop_front() {
+                return Ok(Some(WindowObservation::WorkspaceChanged(Box::new(edge))));
+            }
+            if !crate::descriptor::wait_for_activity(self.stream.as_fd(), libc::POLLIN, Some(until))
+                .map_err(ControlError::Configure)?
+            {
+                return Ok(None);
+            }
+
+            // Once a frame starts, finish reading it under the normal I/O
+            // budget. Abandoning a partial frame means abandoning the socket.
+            let timeout = io_timeout();
+            let envelope =
+                self.read_requested_envelope(Some(Instant::now() + timeout), Some(timeout));
+            self.restore_read_timeout()?;
+            let (envelope, frame_bytes) = envelope?;
+            self.validate_pinned_envelope(&envelope)?;
+            if envelope.request_id.is_some() {
+                return Err(ControlError::UnexpectedMessage {
+                    expected: "a window observation",
+                    actual: message_name(&envelope.message),
+                });
+            }
+            match self.absorb_counted(envelope.message, frame_bytes) {
+                None => {}
+                Some(ServerMessage::HostShuttingDown) => {
+                    return Err(ControlError::ConnectionClosed);
+                }
+                Some(ServerMessage::Error(error)) => {
+                    return Err(ControlError::ConnectionRejected {
+                        code: error.code,
+                        message: error.message,
+                        retryable: error.retryable,
+                    });
+                }
+                Some(message) => {
+                    return Err(ControlError::UnexpectedMessage {
+                        expected: "a window observation",
+                        actual: message_name(&message),
+                    });
+                }
             }
         }
     }
@@ -2765,6 +2978,19 @@ impl ControlClient {
         self.request(request, None)
     }
 
+    fn request_observation(
+        &mut self,
+        request: ClientRequest,
+        deadline: Option<Instant>,
+    ) -> Result<ServerResponse, ControlError> {
+        match deadline {
+            Some(deadline) => {
+                self.request_until(request, None, RequestDeadline::WindowObservation(deadline))
+            }
+            None => self.request_strict(request),
+        }
+    }
+
     fn request_attached(
         &mut self,
         request: ClientRequest,
@@ -2840,29 +3066,37 @@ impl ControlClient {
             Some(RequestDeadline::TerminalList(deadline)) => Some(deadline),
             _ => None,
         };
-        let inventory_timed_out =
-            || inventory_deadline.is_some_and(|deadline| Instant::now() >= deadline);
-        if inventory_timed_out() {
-            return Err(ControlError::TerminalListTimeout);
+        let window_deadline = match deadline {
+            Some(RequestDeadline::WindowObservation(deadline)) => Some(deadline),
+            _ => None,
+        };
+        let timeout = || {
+            inventory_deadline
+                .filter(|deadline| Instant::now() >= *deadline)
+                .map(|_| ControlError::TerminalListTimeout)
+                .or_else(|| {
+                    window_deadline
+                        .filter(|deadline| Instant::now() >= *deadline)
+                        .map(|_| ControlError::WindowObservationTimeout)
+                })
+        };
+        if let Some(error) = timeout() {
+            return Err(error);
         }
         let proof_deadline = match deadline {
             Some(RequestDeadline::TerminalWait(deadline)) => Some(deadline),
-            _ => inventory_deadline,
+            _ => inventory_deadline.or(window_deadline),
         };
         let request = self
             .for_device_with(request, sign_here, proof_deadline)
-            .map_err(|error| {
-                if inventory_timed_out() {
-                    ControlError::TerminalListTimeout
-                } else {
-                    error
-                }
-            })?;
+            .map_err(|error| timeout().unwrap_or(error))?;
         let (deadline, list_limited) = match deadline {
             None => (None, false),
-            Some(RequestDeadline::Request(deadline) | RequestDeadline::TerminalWait(deadline)) => {
-                (Some(deadline), false)
-            }
+            Some(
+                RequestDeadline::Request(deadline)
+                | RequestDeadline::TerminalWait(deadline)
+                | RequestDeadline::WindowObservation(deadline),
+            ) => (Some(deadline), false),
             Some(RequestDeadline::TerminalList(deadline)) => {
                 let per_request = Instant::now() + io_timeout();
                 (Some(deadline.min(per_request)), deadline <= per_request)
@@ -2875,11 +3109,16 @@ impl ControlClient {
             .map_err(|error| {
                 // An exhausted inventory budget can give a responsive daemon
                 // only a few milliseconds for its last page.
-                if list_limited && is_timeout_error(&error) {
-                    ControlError::TerminalListTimeout
-                } else {
-                    error
+                if is_timeout_error(&error) {
+                    if list_limited {
+                        return ControlError::TerminalListTimeout;
+                    }
+                    if window_deadline.is_some() {
+                        // A fast fallback budget is not a daemon health failure.
+                        return ControlError::WindowObservationTimeout;
+                    }
                 }
+                error
             });
         #[cfg(feature = "ui")]
         crate::daemon_health::request(&self.stream, &result, health_request);
@@ -2936,7 +3175,8 @@ impl ControlClient {
         }
 
         loop {
-            let envelope = self.read_envelope_before(deadline, Some(reply_timeout))?;
+            let (envelope, frame_bytes) =
+                self.read_requested_envelope(deadline, Some(reply_timeout))?;
             self.validate_pinned_envelope(&envelope)?;
             match envelope.request_id {
                 Some(actual) if actual != request_id => {
@@ -2946,7 +3186,17 @@ impl ControlClient {
                     });
                 }
                 Some(_) => return response_from_message(envelope.message),
-                None => match self.absorb(envelope.message) {
+                None => match self.absorb_counted(envelope.message, frame_bytes) {
+                    #[cfg(feature = "ui")]
+                    None if self.workspace_backlog.overflow => {
+                        // Workspace edges carry actions a snapshot cannot
+                        // reconstruct. Take the hard connection-failure path.
+                        return Err(ControlError::WorkspaceObservationOverflow);
+                    }
+                    #[cfg(feature = "ui")]
+                    None if self.inventory_backlog.overflow => {
+                        return Err(ControlError::TerminalObservationOverflow);
+                    }
                     None => {}
                     Some(message)
                         if streaming_terminal.is_some_and(|id| message_targets(&message, id)) => {}
@@ -2977,22 +3227,43 @@ impl ControlClient {
     /// point between a request and its response, and it must survive the
     /// request they interrupt.
     fn absorb(&mut self, message: ServerMessage) -> Option<ServerMessage> {
+        self.absorb_counted(message, 0)
+    }
+
+    fn absorb_counted(
+        &mut self,
+        message: ServerMessage,
+        frame_bytes: usize,
+    ) -> Option<ServerMessage> {
+        #[cfg(not(feature = "ui"))]
+        let _ = frame_bytes;
         match message {
             ServerMessage::TerminalWorker { .. } => {}
             ServerMessage::MobileChanged { topic } if Some(topic) == self.mobile_watch => {
                 self.mobile_changed = true;
             }
-            ServerMessage::TerminalCreated { terminal } => self.observed.push_back(terminal),
+            ServerMessage::TerminalCreated { terminal } => {
+                #[cfg(feature = "ui")]
+                self.inventory_backlog
+                    .push(&mut self.observed, terminal, frame_bytes);
+                #[cfg(not(feature = "ui"))]
+                self.observed.push_back(terminal);
+            }
             ServerMessage::WorkspaceModelEdited {
                 sequence,
                 edit,
                 effects,
             } => {
-                self.observed_model.push_back(ModelEdge {
+                let edge = ModelEdge {
                     sequence,
                     edit,
                     effects,
-                });
+                };
+                #[cfg(feature = "ui")]
+                self.workspace_backlog
+                    .push(&mut self.observed_model, edge, frame_bytes);
+                #[cfg(not(feature = "ui"))]
+                self.observed_model.push_back(edge);
             }
             ServerMessage::NotificationsChanged => {
                 if !self
@@ -3088,6 +3359,35 @@ impl ControlClient {
         )
         .map_err(|error| reply_error(error, budget))?
         .ok_or(ControlError::ConnectionClosed)
+    }
+
+    fn read_requested_envelope(
+        &mut self,
+        deadline: Option<Instant>,
+        budget: Option<Duration>,
+    ) -> Result<(ServerEnvelope, usize), ControlError> {
+        #[cfg(feature = "ui")]
+        if self.inventory_backlog.limit.is_some() || self.workspace_backlog.limit.is_some() {
+            let protocol = self.protocol;
+            let read_frame = |reader: &mut dyn io::Read, timeout| {
+                // Count the bytes already read by the frame decoder, without
+                // re-encoding any payload or changing the wire format.
+                let mut reader = io::Read::take(reader, u64::MAX);
+                let envelope = read_server_frame_from(protocol, &mut reader)
+                    .map_err(|error| reply_error(error, timeout))?
+                    .ok_or(ControlError::ConnectionClosed)?;
+                Ok((envelope, (u64::MAX - reader.limit()) as usize))
+            };
+            return if let Some(deadline) = deadline {
+                read_frame(&mut DeadlineReader::new(&mut self.stream, deadline), budget)
+            } else {
+                let timeout = self.stream.read_timeout().ok().flatten();
+                read_frame(&mut self.stream, timeout)
+            };
+        }
+
+        self.read_envelope_before(deadline, budget)
+            .map(|envelope| (envelope, 0))
     }
 
     fn validate_pinned_envelope(&self, envelope: &ServerEnvelope) -> Result<(), ControlError> {

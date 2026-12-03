@@ -16583,19 +16583,16 @@ impl Application for Cagents {
         let workspace = Self::rebuild_workspace(&durable);
         let chat_ui = chat_ui::State::for_workspace(&durable);
         let (terminal_wake_tx, terminal_wake_rx) = async_channel::unbounded();
-        // The daemon owns the terminal inventory; this window observes it for
-        // the whole of its life, so the observer starts with the window rather
-        // than with the first card that happens to need a daemon.
+        // The daemon owns both inventories, so one connection observes them
+        // for the window's lifetime, independently of any attached panes.
         let (hosted_terminals_tx, hosted_terminals_rx) = async_channel::unbounded();
-        // The daemon owns the shared sidebar model for the same reason it owns
-        // the terminal inventory: it outlives every window. Both threads start
-        // with the window, so a channel created elsewhere appears without the
-        // window having to do anything first.
         let (workspace_model_updates, workspace_model_rx) = async_channel::unbounded();
         let (workspace_model_tx, workspace_model_requests) = async_channel::unbounded();
         if !startup.first_frame_probe {
-            terminal_adoption::observe_hosted_inventory(hosted_terminals_tx);
-            workspace_model_sync::observe_workspace_model(workspace_model_updates.clone());
+            workspace_model_sync::observe_workspace_model(
+                workspace_model_updates.clone(),
+                Some(hosted_terminals_tx),
+            );
             workspace_model_sync::publish_workspace_model(
                 workspace_model_updates,
                 workspace_model_requests,
