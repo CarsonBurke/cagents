@@ -194,3 +194,16 @@ fn source_control_requests_are_answered_by_the_devices_git() {
     let after = snapshot(&answer);
     assert_eq!(after.status.entries[0].area, ChangeArea::Staged);
 }
+
+#[test]
+fn an_expired_device_push_does_not_start_another_git_command() {
+    use cagents::process::{CancellationToken, CommandSpec, ProcessExecutor, ProcessFailureKind};
+    let executor = DevicePushExecutor {
+        deadline: std::time::Instant::now(),
+    };
+    let failure = executor
+        .execute(&CommandSpec::new("git"), &CancellationToken::new())
+        .unwrap_err();
+    assert_eq!(failure.kind, ProcessFailureKind::TimedOut);
+    assert!(!failure.started);
+}

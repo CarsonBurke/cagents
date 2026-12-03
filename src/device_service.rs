@@ -1158,19 +1158,6 @@ mod tests {
     use super::*;
     use std::path::Path;
 
-    #[test]
-    fn an_expired_device_push_does_not_start_another_git_command() {
-        use crate::process::{CancellationToken, CommandSpec, ProcessExecutor, ProcessFailureKind};
-        let executor = DevicePushExecutor {
-            deadline: std::time::Instant::now(),
-        };
-        let failure = executor
-            .execute(&CommandSpec::new("git"), &CancellationToken::new())
-            .unwrap_err();
-        assert_eq!(failure.kind, ProcessFailureKind::TimedOut);
-        assert!(!failure.started);
-    }
-
     /// Postcard numbers an enum's variants by position, so the CLI, a window
     /// and a daemon of one protocol version agree on a variant only while
     /// every build has every variant in the same place.

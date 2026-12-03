@@ -8676,7 +8676,7 @@ mod tests {
     }
 
     mod git_contracts {
-        use super::test_fixture::git::{git, git_output, service};
+        use super::test_fixture::git::{IsolatedExecutor, git, git_output, service};
         use super::*;
 
         #[test]
