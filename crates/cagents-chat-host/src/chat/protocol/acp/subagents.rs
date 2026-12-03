@@ -301,7 +301,7 @@ impl Subagents {
                     // The old row may outlive our correlation cache. End
                     // its observed activity when we forget its tool IDs.
                     events.extend(gone.settle_steps(ToolStatus::Ended));
-                    events.push(detached(gone.subagent.clone(), ToolStatus::Ended));
+                    events.push(detached(gone.subagent.clone(), ToolStatus::Ended, false));
                 }
                 self.incomplete |= self.provisional.iter().any(|child| child.id == oldest);
                 if self.evicted.len() == MAX_INVOCATIONS {
@@ -355,6 +355,7 @@ impl Subagents {
                 } else {
                     ToolStatus::Ended
                 },
+                false,
             ));
         }
         Some(events)
@@ -568,7 +569,7 @@ impl Subagents {
                 .values()
                 .any(|child| child.subagent == id && child.calls.has_confirmed_work())
         {
-            return detached(id, ToolStatus::Running);
+            return detached(id, ToolStatus::Running, false);
         }
         waiting(id, false, background)
     }
@@ -646,11 +647,15 @@ impl Subagents {
             let working = child.calls.has_confirmed_work();
             if attached && working && !stop_background && outcome != Kind::Cancelled {
                 self.live.retain(|id| id != &child.subagent);
-                events.push(detached(child.subagent.clone(), ToolStatus::Running));
+                events.push(detached(
+                    child.subagent.clone(),
+                    ToolStatus::Running,
+                    child.calls.has_requests(),
+                ));
             } else {
                 events.extend(child.settle_steps(ToolStatus::Stopped));
                 if stop_background && !attached && working {
-                    events.push(detached(child.subagent.clone(), ToolStatus::Stopped));
+                    events.push(detached(child.subagent.clone(), ToolStatus::Stopped, false));
                 }
             }
         }
@@ -754,7 +759,7 @@ pub(super) fn waiting(id: String, waiting: bool, background: bool) -> Event {
     }
 }
 
-fn detached(id: String, status: ToolStatus) -> Event {
+fn detached(id: String, status: ToolStatus, waiting: bool) -> Event {
     Event::Subagent {
         id,
         kind: String::new(),
@@ -762,7 +767,7 @@ fn detached(id: String, status: ToolStatus) -> Event {
         status: Some(status),
         background: Some(true),
         model: None,
-        waiting: Some(false),
+        waiting: Some(waiting),
         detail: None,
     }
 }

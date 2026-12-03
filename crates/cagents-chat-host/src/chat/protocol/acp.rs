@@ -1308,12 +1308,33 @@ impl Acp {
         for (id, content) in self.calls.stop_running() {
             step.events.push(Event::Item(tool_item(id, content)));
         }
+        let stop_background = turn.cancelling && self.profile.cancel_stops_background;
+        // An attached child can still own work when the parent replies. A
+        // request for another tool of that child can stay answerable after
+        // the turn, just like a request it makes after the turn.
+        if !stop_background && kind != Kind::Cancelled {
+            for permission in self.permissions.values_mut() {
+                if self
+                    .subagents
+                    .calls(&permission.call)
+                    .is_some_and(tools::Calls::has_confirmed_work)
+                {
+                    permission.background = true;
+                }
+            }
+        }
         self.cancel_requests("The turn ended before it was answered", false, step);
-        step.events.extend(self.subagents.settle(
-            kind,
-            self.session.as_deref(),
-            turn.cancelling && self.profile.cancel_stops_background,
-        ));
+        step.events.extend(
+            self.subagents
+                .settle(kind, self.session.as_deref(), stop_background),
+        );
+        // Settlement can resolve a provisional child's identity. Keep
+        // its surviving requests bound to the row where its tools now go.
+        for permission in self.permissions.values_mut() {
+            if let Some(owner) = self.subagents.owner(&permission.call) {
+                permission.subagent = Some(owner.to_owned());
+            }
+        }
         if let Some(message) = notice {
             step.events.push(Event::Error {
                 message,

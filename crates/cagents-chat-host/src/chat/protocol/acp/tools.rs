@@ -49,6 +49,8 @@ pub(super) struct Calls {
     order: VecDeque<String>,
     /// Calls the reader can still answer, which must retain their transcript.
     requests: HashSet<String>,
+    /// Calls with a live start observation and no later stop or approval.
+    confirmed_work: usize,
     evicted: bool,
 }
 
@@ -69,6 +71,7 @@ impl Calls {
             // This call needs a new start observation after the request.
             // An earlier run of it cannot prove execution after release.
             if let Some(call) = self.calls.get_mut(id) {
+                self.confirmed_work -= usize::from(call.working());
                 call.started = false;
             }
         } else {
@@ -106,7 +109,9 @@ impl Calls {
                 && let Some(index) = self.order.iter().position(|id| !self.requests.contains(id))
                 && let Some(oldest) = self.order.remove(index)
             {
-                self.calls.remove(&oldest);
+                if let Some(call) = self.calls.remove(&oldest) {
+                    self.confirmed_work -= usize::from(call.working());
+                }
                 self.evicted = true;
             }
             self.order.push_back(id.to_owned());
@@ -122,7 +127,9 @@ impl Calls {
             call.kind = kind.to_owned();
         }
         if let Some(reported) = update["status"].as_str() {
-            call.started |= observe_start && reported == "in_progress";
+            let before = usize::from(call.working());
+            call.started |=
+                observe_start && reported == "in_progress" && !self.requests.contains(id);
             // A finished call stays finished: a revision delivered out of
             // order, or a late copy of the original call, says less.
             if let Some(status) = status(reported)
@@ -130,6 +137,7 @@ impl Calls {
             {
                 call.status = Some(status);
             }
+            self.confirmed_work = self.confirmed_work - before + usize::from(call.working());
         }
         if let Some(content) = update["content"].as_array() {
             let (output, diffs) = contents(content);
@@ -223,6 +231,7 @@ impl Calls {
     /// Notes that the reader refused `id`.
     pub fn declined(&mut self, id: &str) {
         if let Some(call) = self.calls.get_mut(id) {
+            self.confirmed_work -= usize::from(call.working());
             call.declined = true;
         }
     }
@@ -230,12 +239,7 @@ impl Calls {
     /// A live start notification, neither a pending tool nor the card that
     /// asks permission to run it, establishes current work.
     pub fn has_confirmed_work(&self) -> bool {
-        self.calls.iter().any(|(id, call)| {
-            call.started
-                && call.status == Some(ToolStatus::Running)
-                && !call.declined
-                && !self.requests.contains(id)
-        })
+        self.confirmed_work > 0
     }
 
     /// Whether something is still running and all of it runs in the
@@ -257,6 +261,7 @@ impl Calls {
         if call.status != Some(ToolStatus::Stopped) || call.declined {
             return None;
         }
+        call.started = false;
         call.status = Some(ToolStatus::Running);
         Some((format!("tool:{id}"), call.content()))
     }
@@ -266,10 +271,11 @@ impl Calls {
         id: &str,
         status: ToolStatus,
     ) -> Option<(String, ItemContent)> {
-        self.calls
-            .get_mut(id)?
-            .settle(status)
-            .map(|content| (format!("tool:{id}"), content))
+        let call = self.calls.get_mut(id)?;
+        let before = usize::from(call.working());
+        let content = call.settle(status)?;
+        self.confirmed_work = self.confirmed_work - before + usize::from(call.working());
+        Some((format!("tool:{id}"), content))
     }
 
     /// Ends every call still running, as a turn's end does: whatever it was
@@ -285,7 +291,9 @@ impl Calls {
             let Some(call) = self.calls.get_mut(id) else {
                 continue;
             };
+            let before = usize::from(call.working());
             if let Some(content) = call.settle(status) {
+                self.confirmed_work = self.confirmed_work - before + usize::from(call.working());
                 stopped.push((format!("tool:{id}"), content));
             }
         }
@@ -337,6 +345,10 @@ impl Calls {
 }
 
 impl Call {
+    fn working(&self) -> bool {
+        self.started && self.status == Some(ToolStatus::Running) && !self.declined
+    }
+
     fn settle(&mut self, status: ToolStatus) -> Option<ItemContent> {
         if !self.status.is_none_or(ToolStatus::is_live) {
             return None;

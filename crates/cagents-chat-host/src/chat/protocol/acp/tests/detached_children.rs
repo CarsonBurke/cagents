@@ -13,6 +13,7 @@ fn a_child_remains_live_after_parent_replies_and_its_other_request_closes() {
     for frame in [
         invoke("builder", "Builder", "Check the build.", "completed"),
         child_command(CHILD, "check", "make check", "in_progress"),
+        child_command(CHILD, "tests", "make test", "in_progress"),
     ] {
         project(&mut snapshot, acp.receive(update(&session, frame)).unwrap());
     }
@@ -54,18 +55,26 @@ fn a_child_remains_live_after_parent_replies_and_its_other_request_closes() {
     project(&mut snapshot, declined);
     assert_eq!(snapshot.subagent_activity().working, 1);
 
-    let progress = |status| {
+    let progress = |call, status| {
         update(
             &session,
             json!({"sessionUpdate":"tool_call_update",
-                "toolCallId":format!("{CHILD}:check"), "status": status}),
+                "toolCallId":format!("{CHILD}:{call}"), "status": status}),
         )
     };
-    let finished = acp.receive(progress("completed")).unwrap();
+    let finished = acp.receive(progress("check", "completed")).unwrap();
     assert_eq!(child_steps(&finished)[0].2, ToolStatus::Succeeded);
     project(&mut snapshot, finished);
+    assert_eq!(snapshot.subagent_activity().working, 1);
+    project(
+        &mut snapshot,
+        acp.receive(progress("tests", "completed")).unwrap(),
+    );
     assert_eq!(snapshot.subagents[0].status, ToolStatus::Ended);
-    project(&mut snapshot, acp.receive(progress("in_progress")).unwrap());
+    project(
+        &mut snapshot,
+        acp.receive(progress("check", "in_progress")).unwrap(),
+    );
     assert_eq!(snapshot.subagent_activity().working, 0, "late duplicate");
 
     let report = acp
@@ -78,6 +87,81 @@ fn a_child_remains_live_after_parent_replies_and_its_other_request_closes() {
     assert!(report.writes.is_empty());
     assert!(matches!(&items(&report)[0].content,
         ItemContent::Text { text, .. } if text == "The build check passed."));
+}
+
+#[test]
+fn parent_settlement_keeps_an_active_childs_request_through_its_identity_merge() {
+    let mut acp = adapter(&[], None);
+    let session = ready(&mut acp);
+    let parent = prompt(&mut acp, "Start a builder and a reviewer.");
+    let mut snapshot = chat::Snapshot::default();
+    for frame in [
+        invoke(
+            "builder",
+            "Builder",
+            "Run make check and report.",
+            "completed",
+        ),
+        invoke(
+            "reviewer",
+            "Reviewer",
+            "Read the notes and review.",
+            "completed",
+        ),
+        // Neither invocation identifies this approval at first.
+        child_command(CHILD, "unmatched", "make lint", "pending"),
+    ] {
+        project(&mut snapshot, acp.receive(update(&session, frame)).unwrap());
+    }
+    let step = acp
+        .receive(asks(
+            &session,
+            "child-approval",
+            child_command(CHILD, "unmatched", "make lint", "pending"),
+        ))
+        .unwrap();
+    let question = request(&step);
+    project(&mut snapshot, step);
+    project(
+        &mut snapshot,
+        acp.receive(update(
+            &session,
+            child_command(CHILD, "check", "make check", "in_progress"),
+        ))
+        .unwrap(),
+    );
+    assert!(snapshot.subagents.iter().any(|child| child.id == CHILD));
+
+    let step = acp
+        .receive(reply(&parent, json!({"stopReason": "end_turn"})))
+        .unwrap();
+    assert!(step.events.iter().any(|event| matches!(
+        event, Event::SubagentMerged { from, into } if from == CHILD && into == "tool:builder"
+    )));
+    project(&mut snapshot, step);
+    assert_eq!(snapshot.requests.len(), 1);
+    let builder = snapshot
+        .subagents
+        .iter()
+        .find(|child| child.id == "tool:builder")
+        .unwrap();
+    assert!(builder.background && builder.waiting);
+
+    let answer = acp
+        .command(Command::Answer {
+            request_id: question.id,
+            action: "deny".into(),
+            answers: Vec::new(),
+        })
+        .unwrap();
+    assert_eq!(only_write(&answer)["id"], "child-approval");
+    assert_eq!(
+        listed(&answer),
+        [("tool:builder", "", Some(ToolStatus::Running), Some(false))]
+    );
+    project(&mut snapshot, answer);
+    assert!(snapshot.requests.is_empty());
+    assert_eq!(snapshot.subagent_activity().working, 1);
 }
 
 #[test]
