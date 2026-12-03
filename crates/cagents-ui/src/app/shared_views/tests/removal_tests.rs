@@ -924,7 +924,7 @@ fn a_detached_close_waiting_for_seed_distinguishes_transfer_from_retirement() {
             advance_views(&mut after, &scopes);
             let update = if restart {
                 app.shared_views = State::for_workspace(&app.durable);
-                app.workspace_model = WorkspaceModel::default();
+                app.workspace_model = WorkspaceModel::default().into();
                 app.publish_view_changes();
                 assert!(app.durable.pending_pane_closes.contains_key(&pane.id));
                 test_server::connected(after)
