@@ -87,8 +87,8 @@ impl Cagents {
         self.open_checkout_in(path, default_pane, change, None)
     }
 
-    /// A row already established who owns the checkout. If path resolution
-    /// finds a different project, leave the window where it is.
+    /// A row already established which checkout to open and who owns it.
+    /// Path resolution must still reach that checkout in the same project.
     pub(in crate::app) fn open_sidebar_checkout(
         &mut self,
         project: ProjectId,
@@ -104,11 +104,21 @@ impl Cagents {
         change: DurableChange,
         expected_project: Option<ProjectId>,
     ) -> (bool, Task<Message>) {
-        let root = self
-            .refresh_worktree_owners(Some(&path))
-            .expect("a selected directory resolves to a root");
+        let root = if expected_project.is_some() {
+            let Some(root) = self.resolve_sidebar_checkout(&path) else {
+                return (false, Task::none());
+            };
+            root
+        } else {
+            self.refresh_worktree_owners(Some(&path))
+                .expect("a selected directory resolves to a root")
+        };
         let Some((project_id, checkout)) = self.checkout_at(&root) else {
-            return self.show_worktree(path, default_pane, change);
+            return if expected_project.is_some() {
+                (false, Task::none())
+            } else {
+                self.show_worktree(path, default_pane, change)
+            };
         };
         if expected_project.is_some_and(|expected| project_id != expected) {
             return (false, Task::none());
@@ -480,6 +490,80 @@ mod tests {
                 Some(linked.as_path())
             );
             assert!(fixture.app.durable.cards.is_empty());
+        }
+    }
+
+    #[test]
+    fn a_queued_worktree_open_refuses_a_retargeted_symlink() {
+        use crate::sidebar::navigation::{Activation, Current};
+        use std::os::unix::fs::symlink;
+
+        for listed in [false, true] {
+            let mut fixture = fixture();
+            let aliases = tempfile::tempdir().unwrap();
+            let posted = aliases.path().join("checkout");
+            symlink(fixture.linked.path(), &posted).unwrap();
+            let other = tempfile::tempdir().unwrap();
+            let other_path = other.path().canonicalize().unwrap();
+            let other_id = WorktreeId::new();
+            let project = &mut fixture.app.sidebar_model.projects[0];
+            let row = project
+                .worktrees
+                .iter_mut()
+                .find(|row| row.id == fixture.linked_id)
+                .unwrap();
+            row.path = posted.clone();
+            if listed {
+                project.worktrees.push(SidebarWorktree::from_durable(
+                    other_id,
+                    other_path.clone(),
+                    Some("other".into()),
+                ));
+                fixture.channel(1, Some(&other_path));
+            }
+            assert_eq!(
+                fixture.app.refresh_worktree_owners(Some(&posted)),
+                Some(posted.clone())
+            );
+            let project = fixture.app.sidebar_model.project(fixture.project).unwrap();
+            let row = project
+                .worktrees
+                .iter()
+                .find(|row| row.id == fixture.linked_id)
+                .unwrap();
+            let queued =
+                SidebarAction::ActivateRow(Activation::open(Current::Worktree(project, row)));
+            let previous = fixture.app.active_workspace.clone();
+            let replacement = aliases.path().join("replacement");
+            symlink(&other_path, &replacement).unwrap();
+            std::fs::rename(replacement, &posted).unwrap();
+
+            drop(fixture.app.update(Message::Sidebar(queued)));
+            assert_eq!(fixture.app.active_workspace, previous, "listed={listed}");
+            assert!(fixture.app.durable.active_channel.is_none());
+
+            if listed {
+                let project = fixture.app.sidebar_model.project(fixture.project).unwrap();
+                let row = project
+                    .worktrees
+                    .iter()
+                    .find(|row| row.id == other_id)
+                    .unwrap();
+                let current =
+                    SidebarAction::ActivateRow(Activation::open(Current::Worktree(project, row)));
+                drop(fixture.app.update(Message::Sidebar(current)));
+            } else {
+                let (opened, task) =
+                    fixture
+                        .app
+                        .open_checkout(other_path.clone(), false, DurableChange::Navigation);
+                drop(task);
+                assert!(opened);
+            }
+            assert_eq!(
+                fixture.app.active_workspace.as_deref(),
+                Some(other_path.as_path())
+            );
         }
     }
 

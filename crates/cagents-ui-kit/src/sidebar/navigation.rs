@@ -272,9 +272,7 @@ impl Destination {
             }
             (Member::Worktree { path, created }, Current::Worktree(_, worktree)) => {
                 &worktree.path == path
-                    && created
-                        .zip(worktree.created_at_unix_ms)
-                        .is_none_or(|(seen, live)| seen == live)
+                    && created.is_none_or(|seen| worktree.created_at_unix_ms == Some(seen))
             }
             (
                 Member::Channel {
@@ -348,7 +346,7 @@ mod tests {
     }
 
     #[test]
-    fn a_queued_worktree_open_rejects_a_new_live_incarnation_at_the_same_path() {
+    fn a_queued_worktree_open_does_not_lose_a_known_creation_stamp() {
         let project_id = ProjectId::new();
         let worktree_id = WorktreeId::new();
         let mut project = project(project_id, "/project");
@@ -357,14 +355,18 @@ mod tests {
             "/project/checkout".into(),
             Some("branch".into()),
         );
+        let unobserved = Activation::open(Current::Worktree(&project, &worktree));
         worktree.created_at_unix_ms = Some(1);
-        let activation = Activation::open(Current::Worktree(&project, &worktree));
+        let known = Activation::open(Current::Worktree(&project, &worktree));
         project.worktrees.push(worktree);
         let mut model = SidebarModel::default();
         model.projects.push(project);
-        assert!(activation.resolve(&model).is_some());
-        model.projects[0].worktrees[0].created_at_unix_ms = Some(2);
-        assert!(activation.resolve(&model).is_none());
+        assert!(unobserved.resolve(&model).is_some());
+        assert!(known.resolve(&model).is_some());
+        for replacement in [None, Some(2)] {
+            model.projects[0].worktrees[0].created_at_unix_ms = replacement;
+            assert!(known.resolve(&model).is_none());
+        }
     }
 
     #[test]

@@ -962,10 +962,50 @@ impl Cagents {
     /// resolves only the directories of open panes and `selected`, not every
     /// worktree the window has known.
     pub(super) fn refresh_worktree_owners(&mut self, selected: Option<&Path>) -> Option<PathBuf> {
+        self.refresh_worktree_owners_matching(selected, false)
+    }
+
+    /// A row already named a checkout. Its freshly read form must still
+    /// describe that checkout, even if another alias wins root selection.
+    pub(super) fn resolve_sidebar_checkout(&mut self, selected: &Path) -> Option<PathBuf> {
+        self.refresh_worktree_owners_matching(Some(selected), true)
+    }
+
+    fn refresh_worktree_owners_matching(
+        &mut self,
+        selected: Option<&Path>,
+        exact: bool,
+    ) -> Option<PathBuf> {
         self.refresh_known_worktree_roots();
         self.known_worktree_roots.resolve_new(&self.worktree_paths);
         let remote = crate::device::is_remote();
-        self.apply_worktree_owners(selected, |path| resolve_local_alias(path, remote))
+        let alias = |path: &Path| resolve_local_alias(path, remote);
+        let Some(selected) = selected.filter(|_| exact) else {
+            return self.apply_worktree_owners(selected, alias);
+        };
+
+        let form = alias(selected);
+        if form.as_deref().is_some_and(|form| {
+            form != selected && !self.known_worktree_roots.is_alias(form, selected)
+        }) {
+            return None;
+        }
+        let root = self.apply_worktree_owners(Some(selected), |path| {
+            if path == selected {
+                form.clone()
+            } else {
+                alias(path)
+            }
+        })?;
+        if root == selected
+            || form.as_deref().is_some_and(|form| {
+                form == root.as_path() || self.known_worktree_roots.is_alias(form, &root)
+            })
+        {
+            Some(root)
+        } else {
+            None
+        }
     }
 
     fn refresh_known_worktree_roots(&mut self) {
