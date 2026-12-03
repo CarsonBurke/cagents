@@ -351,10 +351,10 @@ class TestLib(unittest.TestCase):
                            "ui-settings": "cagents-ui-settings", "ui-transcript": "cagents-ui-transcript", "browser": "cagents-ui"}.get(lane, "cagents")
                 options = ["--locked", "--no-default-features", "--manifest-path",
                            str(self.root / "Cargo.toml"), "--package", package, "--lib"]
-                options += {"shared-host": ["--features", "host"],
-                            "shared-ui": ["--features", "ui"],
-                            "ui-kit": ["--features", "default,test-support,tokio/signal"],
+                options += {"ui-kit": ["--features", "default,test-support,tokio/signal"],
                             "ui-transcript": ["--features", "default,test-support"],
+                            "shared-host": ["--features", "host"],
+                            "shared-ui": ["--features", "ui"],
                             "browser": ["--features", "browser-protocol-fixture"]}.get(lane, [])
                 options += ["--config", "target.'cfg(all())'.runner="
                             + json.dumps(self.runner(lane)), *extra]
