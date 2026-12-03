@@ -225,7 +225,7 @@ impl SourceInspection {
     }
 }
 
-#[cfg(any(feature = "host", test))]
+#[cfg(any(feature = "host", feature = "test-support", test))]
 #[doc(hidden)]
 pub fn is_untitled(title: &str, chat: bool) -> bool {
     title.is_empty()
@@ -239,7 +239,7 @@ pub fn is_untitled(title: &str, chat: bool) -> bool {
 
 /// Match the sidebar's persisted pane/channel/project names without parsing
 /// punctuation inside a user title. Old stores may lack a session start time.
-#[cfg(any(feature = "host", test))]
+#[cfg(any(feature = "host", feature = "test-support", test))]
 #[doc(hidden)]
 pub fn pane_label(
     title: &str,
