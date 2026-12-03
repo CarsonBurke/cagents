@@ -587,6 +587,12 @@ impl Handle {
             }
         }
     }
+    pub fn asking_restart_armed(&self) -> bool {
+        match &self.0 {
+            Owner::Local(local) => local.asking_restart_armed(),
+            Owner::Remote(_) => false,
+        }
+    }
     pub fn check_update_readiness(&self) -> Result<UpdateReadiness, String> {
         match &self.0 {
             Owner::Local(local) => local.check_update_readiness(),

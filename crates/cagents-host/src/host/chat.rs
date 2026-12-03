@@ -3017,7 +3017,7 @@ fn start_publishing(
                 "The stopped conversation's permission mode cannot be restored.",
             ));
         }
-        if launch.provider == Provider::Antigravity && mode == "default" {
+        if resume.asking_restart {
             asking_restart::retain_model(&mut launch.recipe, &original.handle);
         }
         // Use the stopped provider's environment on the device that ran it.
@@ -3958,10 +3958,16 @@ fn start_publishing(
 
         // Agent and pane must follow the new provider before it becomes
         // attachable. The registry lock precedes the host lock.
+        let asking_registry = if direct_resume.is_some_and(|(_, resume, _)| resume.asking_restart) {
+            super::agent_execution::registry(host).ok()
+        } else {
+            None
+        };
         let mut publication_store = reconnect
             .map(|reconnect| &reconnect.registry)
             .or_else(|| managed_handoff.as_ref().map(|(registry, _)| registry))
             .or(login_registry.as_ref())
+            .or(asking_registry.as_ref())
             .map(|registry| registry.lock().unwrap_or_else(|p| p.into_inner()));
         let mut state = host.lock().unwrap_or_else(|p| p.into_inner());
         if let Some(refusal) = publication_refusal(
@@ -4014,10 +4020,11 @@ fn start_publishing(
             }
         }
         let installed_handle = record.handle.clone();
+        let mut adopted_asking = false;
         let mut learned_login_identity = false;
         let mut accepted_login_prompt = None;
         if let Some((original, requested, retry_origin)) = direct_resume {
-            if requested.login_refusal {
+            if requested.login_refusal || requested.asking_restart {
                 let Some(ServerResponse::ChatAttached { snapshot, .. }) = &response else {
                     unreachable!("direct login recovery requires a confirmed snapshot");
                 };
@@ -4052,7 +4059,7 @@ fn start_publishing(
             let Some(resume) = state
                 .direct_chat_resumes
                 .get_mut(&id)
-                .filter(|resume| resume.execution == ResumeExecution::Stopped(original.instance))
+                .filter(|resume| **resume == *requested)
             else {
                 drop(state);
                 let _ = record.handle.close();
@@ -4090,6 +4097,24 @@ fn start_publishing(
                         learned_login_identity = learned;
                         accepted_login_prompt = accepted;
                     }
+                    Err(failure) => {
+                        drop(state);
+                        drop(publication_store);
+                        let _ = record.handle.close();
+                        return Err(retryable_unavailable(failure));
+                    }
+                }
+            }
+            if resume.asking_restart
+                && let Some(store) = publication_store.as_mut()
+            {
+                match store.adopt_asking_restart(
+                    &resume.source,
+                    &record.session,
+                    original.instance,
+                    execution_instance,
+                ) {
+                    Ok(adopted) => adopted_asking = adopted,
                     Err(failure) => {
                         drop(state);
                         drop(publication_store);
@@ -4151,6 +4176,9 @@ fn start_publishing(
             if let Err(error) = super::agent_execution::dispatch_accepted(host, accepted) {
                 tracing::warn!(%id, %error, "Could not start the recovered ACP prompt");
             }
+        }
+        if adopted_asking && let Some(registry) = &asking_registry {
+            super::agent_execution::announce(host, registry);
         }
         // The agent's provider now runs in the directory judged for it.
         if let Some((registry, opened)) = &agent_directory
@@ -4788,7 +4816,7 @@ struct AdmittedSwitch {
     history: crate::account::handoff::Staged,
 }
 
-#[derive(Clone)]
+#[derive(Clone, PartialEq, Eq)]
 pub(super) struct DirectResume {
     source: Session,
     execution: ResumeExecution,
@@ -5212,8 +5240,8 @@ pub(in crate::host) fn resume_direct(
             paired_close::Owners::capture(&state, record)?
                 .require_stopped_pair(record.paired_terminal.as_ref())?;
         }
-        if matches!(execution, ResumeExecution::Reopened(_)) {
-            if state.direct_chat_resumes[&source.id].asking_restart
+        if matches!(resume.execution, ResumeExecution::Reopened(_)) {
+            if resume.asking_restart
                 && record.handle.permission_mode().as_deref() != Some("default")
             {
                 return Err(changed());
@@ -5227,6 +5255,11 @@ pub(in crate::host) fn resume_direct(
         state.direct_chat_resumes.insert(source.id, resume.clone());
         (current, ended, resume)
     };
+    if resume.asking_restart {
+        // This is repeated for a stopped receipt when the first registry
+        // write or replacement failed, and never for a confirmed successor.
+        super::agent_execution::stopped(host, &source).map_err(retryable_unavailable)?;
+    }
     let session = normalize_start_session(
         host,
         Session {
@@ -6621,12 +6654,14 @@ fn process_inner(
                     ));
                 }
                 let record = attached(&state, client, chat_id)?;
+                if record.handle.asking_restart_armed() {
+                    return Err(asking_restart::terminal_handoff_blocked());
+                }
                 if state
                     .direct_chat_resumes
                     .get(&chat_id)
                     .is_some_and(|resume| {
-                        !resume.asking_restart
-                            && resume.permission_mode.is_some()
+                        resume.permission_mode.is_some()
                             && resume.execution
                                 == ResumeExecution::Stopped(record.execution_instance)
                     })
@@ -6732,6 +6767,19 @@ fn process_inner(
             // Never start a second writer before teardown has been proved.
             let detached = super::agent_execution::detached_work_on_close(host, chat_id);
             owners.close(host, &closing, Some(detached))?;
+            // An asking request whose acknowledgement was lost may have
+            // recorded its decision while the handoff was closing the actor.
+            if handle.asking_restart_armed() {
+                let mut state = host.lock().unwrap_or_else(|p| p.into_inner());
+                owners.require_locked(&state, &closing)?;
+                state
+                    .chats
+                    .get_mut(&chat_id)
+                    .expect("checked actor")
+                    .returning_terminal = false;
+                state.inventory_changed();
+                return Err(asking_restart::terminal_handoff_blocked());
+            }
             let snapshot = handle.snapshot(None).ok_or_else(|| {
                 unavailable(
                     "Exact native final snapshot is unavailable; retirement remains unconfirmed",

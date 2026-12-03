@@ -1809,6 +1809,10 @@ impl LocalHandle {
         self.close()
     }
 
+    pub(crate) fn asking_restart_armed(&self) -> bool {
+        self.0.asking_restart_armed.load(Ordering::Acquire)
+    }
+
     pub(crate) fn close_if_idle_for_asking_restart(
         &self,
         generation: u64,
@@ -1817,13 +1821,13 @@ impl LocalHandle {
         // The exact actor may have recorded the downgrade and begun
         // stopping before its acknowledgement reached the daemon. A newer
         // exit snapshot can finish that close on this same handle.
-        if self.0.asking_restart_armed.load(Ordering::Acquire) {
+        if self.asking_restart_armed() {
             return self.close();
         }
         match self.claim_idle_close(generation, IdleClose::AskingRestart(detached)) {
             Ok(true) => self.close(),
             Ok(false) => Err("Antigravity changed before the permission restart".into()),
-            Err(_) if self.0.asking_restart_armed.load(Ordering::Acquire) => self.close(),
+            Err(_) if self.asking_restart_armed() => self.close(),
             Err(error) => Err(error),
         }
     }
@@ -4592,6 +4596,12 @@ impl Actor {
                         let _ = refuse(
                             "The provider reports background tasks that closing would end".into(),
                         );
+                        continue;
+                    }
+                    if matches!(mode, IdleClose::AskingRestart(_))
+                        && self.execution.active().is_some()
+                    {
+                        let _ = refuse("The agent still owns an active run".into());
                         continue;
                     }
                     if matches!(mode, IdleClose::AskingRestart(_))

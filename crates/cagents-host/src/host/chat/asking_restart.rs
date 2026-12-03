@@ -3,9 +3,15 @@
 use super::{
     ClientId, CloseTarget, DirectResume, Handle, ProtocolError, Provider, ResumeExecution,
     ServerResponse, Session, SharedHost, attached, direct_resume_account, error, paired_close,
-    require_same_resume_account, resume_direct, retryable_unavailable, unavailable, validate_proof,
+    require_same_resume_account, resume_direct, retryable_unavailable, validate_proof,
 };
 use crate::{account::scope::LaunchAccountScope, chat::ANTIGRAVITY_BYPASS, model::LaunchRecipe};
+
+pub(super) fn terminal_handoff_blocked() -> ProtocolError {
+    retryable_unavailable(
+        "Antigravity is restarting to ask for permission. Finish that restart before returning to terminal.",
+    )
+}
 
 pub(super) fn restart(
     host: &SharedHost,
@@ -90,7 +96,6 @@ pub(super) fn restart(
                 },
             );
         }
-        crate::host::agent_execution::stopped(host, &original.source).map_err(unavailable)?;
     }
     // Resume under the stopped writer's exact recovery environment, not the
     // window's launcher or most recently selected account.

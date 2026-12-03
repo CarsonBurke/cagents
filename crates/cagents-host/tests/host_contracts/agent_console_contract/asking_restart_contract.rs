@@ -1,8 +1,8 @@
 use super::*;
 use cagents::{
     agent::Provider,
-    chat::{ANTIGRAVITY_BYPASS, Command, Launch, PromptMode, Snapshot},
-    model::{LaunchRecipe, TerminalId},
+    chat::{ANTIGRAVITY_BYPASS, Command, PromptMode, Snapshot},
+    model::TerminalId,
 };
 
 #[test]
@@ -22,35 +22,40 @@ fn antigravity_restarts_under_asking_with_an_exact_saved_identity() {
     let config = root.join("project/config.toml");
     fs::write(&config, "debug = false\n").unwrap();
 
+    let project = root.join("project");
+    let project = project.to_str().unwrap();
+    fixture.cli(&["project", "open", project]);
+    let accepted = fixture.cli(&[
+        "agent",
+        "spawn",
+        "--provider",
+        "agy",
+        "--repository",
+        project,
+        "--surface",
+        "chat",
+        "--permission-mode",
+        ANTIGRAVITY_BYPASS,
+        "--prompt",
+        "Initialize the conversation",
+    ]);
+    let agent = accepted["agent"]["id"].as_str().unwrap();
+    let run = accepted["run"]["id"].as_str().unwrap();
+    fixture.wait(&["agent", "wait", run, "--timeout", "10"], 0);
+
     let mut wire = ChatWire::connect(&fixture.socket_path());
-    let mut source = start(
-        &mut wire,
-        Session {
-            id: TerminalId::new(),
-            launch: Launch {
-                provider: Provider::Antigravity,
-                recipe: LaunchRecipe {
-                    program: root.join("bin/agy").to_str().unwrap().into(),
-                    arguments: vec!["--dangerously-skip-permissions".into()],
-                    working_directory: root.join("project"),
-                    environment: [("HOME".into(), home.to_str().unwrap().into())].into(),
-                    unset_environment: Default::default(),
-                },
-                session_id: None,
-                draft_model: None,
-            },
-            proof: None,
-            terminal: None,
-            owned_codex_listener: None,
-            native_continuity: Default::default(),
-        },
-    );
+    let ServerResponse::ChatListed { sessions } = wire.request(ClientRequest::ChatList) else {
+        panic!("expected the private daemon's conversation inventory");
+    };
+    let source = sessions
+        .into_iter()
+        .find(|session| session.launch.provider == Provider::Antigravity)
+        .expect("the managed Antigravity conversation");
     let chat_id = source.id;
-    let bypass = wait_for(&mut wire, chat_id, |snapshot| {
+    wire.attach_visible(source.clone());
+    wait_for(&mut wire, chat_id, |snapshot| {
         snapshot.ready && snapshot.permission_mode.as_deref() == Some(ANTIGRAVITY_BYPASS)
     });
-    source.launch.session_id = bypass.session_id;
-    source.native_continuity = bypass.native_continuity;
 
     prompt(&mut wire, chat_id, "permission");
     let first = wait_for(&mut wire, chat_id, |snapshot| {
@@ -77,6 +82,16 @@ fn antigravity_restarts_under_asking_with_an_exact_saved_identity() {
     );
 
     let request = restart(&source, idle.generation);
+    let signed_out = marks.join("signed-out");
+    fs::write(&signed_out, "").unwrap();
+    assert!(wire.try_request(request.clone()).is_err());
+    let handoff = wire.try_request(ClientRequest::ChatReturnTerminal { chat_id });
+    assert!(
+        handoff.unwrap_err().message.contains("Finish that restart"),
+        "a stopped source must never hand off its old bypass policy"
+    );
+    fs::remove_file(signed_out).unwrap();
+
     let ServerResponse::ChatAttached { session, snapshot } = wire.request(request.clone()) else {
         panic!("the exact asking replacement did not attach");
     };
@@ -111,10 +126,17 @@ fn antigravity_restarts_under_asking_with_an_exact_saved_identity() {
         !snapshot.busy && snapshot.requests.is_empty()
     });
     assert_eq!(fs::read_to_string(&config).unwrap(), "debug = false\n");
-    assert!(matches!(
-        wire.request(ClientRequest::ChatClose { chat_id }),
-        ServerResponse::ChatClosed { .. }
-    ));
+    let sent = fixture.cli(&[
+        "agent",
+        "send",
+        agent,
+        "Continue the same managed conversation",
+        "--wait",
+        "--timeout",
+        "10",
+    ]);
+    assert_eq!(sent["run"]["state"], "Succeeded", "{sent}");
+    fixture.cli(&["agent", "close", agent]);
 
     // Reopen by the original saved launch, including its obsolete bypass
     // flag. The remembered asking policy has priority over it.
