@@ -525,6 +525,25 @@ fn begin_chat(chat: &ClientHandle) {
     wait_for_reply(chat, "CONSOLE_RESULT_1");
 }
 
+fn confirmed_chat(client: &mut ControlClient) -> chat::Session {
+    let [chat] = client.list_chats().unwrap().try_into().unwrap();
+    assert!(chat.launch.session_id.is_some());
+    assert!(matches!(
+        &chat.native_continuity,
+        NativeContinuity::RetainedClaudeActor { .. }
+    ));
+    assert_eq!(chat.proof.as_ref(), Some(client.proof()));
+    chat
+}
+
+fn adopted_chat(client: &mut ControlClient, original: &chat::Session) -> chat::Session {
+    let restored = confirmed_chat(client);
+    assert_eq!(restored.id, original.id);
+    assert_eq!(restored.launch.session_id, original.launch.session_id);
+    assert_ne!(restored.proof, original.proof);
+    restored
+}
+
 fn terminal_exchange(client: &mut ControlClient, id: TerminalId, phase: &str) {
     client.write(id, format!("{phase}\n").into_bytes()).unwrap();
     client
@@ -575,8 +594,10 @@ done"#
     terminal
 }
 
-fn terminal_owner(id: TerminalId) -> Result<Option<holder_registry::Record>, String> {
-    let kind = holder_registry::Kind::Terminal;
+fn holder_owner(
+    id: TerminalId,
+    kind: holder_registry::Kind,
+) -> Result<Option<holder_registry::Record>, String> {
     let socket = holder_registry::socket(&holder_registry::directory(kind)?, id);
     holder_registry::recovery_candidate(&socket, kind)
 }
@@ -585,7 +606,7 @@ fn assert_adopted_terminal(client: &mut ControlClient, id: TerminalId) {
     let roster = client.list().unwrap();
     let Some(restored) = roster.iter().find(|entry| entry.session.id == id) else {
         let listed: Vec<_> = roster.iter().map(|entry| entry.session.id).collect();
-        let owner = terminal_owner(id);
+        let owner = holder_owner(id, holder_registry::Kind::Terminal);
         let checkpoint = Store::discover()
             .and_then(|store| store.load())
             .map(|saved| {
@@ -647,8 +668,14 @@ fn a_locked_managed_workspace_admits_prepare_and_confirmed_shutdown() {
     let root = std::env::current_dir().unwrap();
     let (old, mut client) = WorkspaceDaemon::start(None, false, None);
     let terminal = start_terminal(&mut client, &root);
+    let chat = retained_chat(&root, &paths.socket);
+    begin_chat(&chat);
+    let original_chat = confirmed_chat(&mut client);
+    let native = holder_registry::Kind::Native;
+    let provider = holder_owner(original_chat.id, native).unwrap().unwrap();
+    drop(chat);
     let guard = UiUpdateGuard::acquire().unwrap();
-    let source_pid = prepare_replacement(client, &paths, terminal, 0);
+    let source_pid = prepare_replacement(client, &paths, terminal, 1);
     drop(old);
 
     let lock = open_workspace();
@@ -657,20 +684,31 @@ fn a_locked_managed_workspace_admits_prepare_and_confirmed_shutdown() {
     assert_adopted_terminal(&mut client, terminal);
     terminal_exchange(&mut client, terminal, "before re-preparing");
     assert_workspace_unavailable(&mut client, ProtocolErrorCode::StoreBusy);
+    let first_chat = adopted_chat(&mut client, &original_chat);
+    assert_eq!(
+        holder_owner(first_chat.id, native).unwrap(),
+        Some(provider.clone())
+    );
     let guard = UiUpdateGuard::acquire().unwrap();
-    let source_pid = prepare_replacement(client, &paths, terminal, 0);
+    let source_pid = prepare_replacement(client, &paths, terminal, 1);
     drop(candidate);
 
     let (_candidate, mut client) = start_successor(guard, &paths, source_pid);
     assert_adopted_terminal(&mut client, terminal);
     terminal_exchange(&mut client, terminal, "before confirmed shutdown");
     assert_workspace_unavailable(&mut client, ProtocolErrorCode::StoreBusy);
+    let second_chat = adopted_chat(&mut client, &first_chat);
+    assert_eq!(
+        holder_owner(second_chat.id, native).unwrap(),
+        Some(provider.clone())
+    );
     let (_, serving) = daemon::lease_owner_process(&paths.lock, client.proof()).unwrap();
     let capability = client.shutdown_preflight().unwrap().capability;
+    assert_eq!(capability.live_terminals, 2);
     assert!(matches!(
         client.confirm_shutdown(capability).unwrap(),
         ShutdownOutcome::Accepted {
-            live_terminals_before: 1,
+            live_terminals_before: 2,
             termination_requested: true
         }
     ));
@@ -678,6 +716,11 @@ fn a_locked_managed_workspace_admits_prepare_and_confirmed_shutdown() {
     assert!(
         serving.wait_for_exit(WAIT).unwrap(),
         "confirmed shutdown did not release the locked successor"
+    );
+    assert!(
+        provider.root.exited(),
+        "confirmed shutdown left Claude running\n{}",
+        daemon_log()
     );
     lock.execute_batch("ROLLBACK").unwrap();
 }
@@ -698,7 +741,9 @@ fn adopted_terminal_and_chat_stay_usable_while_a_managed_workspace_reopens() {
     let terminal = start_terminal(&mut client, &root);
     terminal_exchange(&mut client, terminal, "before");
     let terminal_pids = fs::read_to_string(root.join("terminal-pids")).unwrap();
-    let original_terminal_owner = terminal_owner(terminal).unwrap().unwrap();
+    let original_terminal_owner = holder_owner(terminal, holder_registry::Kind::Terminal)
+        .unwrap()
+        .unwrap();
     assert_eq!(
         original_terminal_owner.root.pid,
         terminal_pids.trim().parse::<i32>().unwrap()
@@ -706,12 +751,7 @@ fn adopted_terminal_and_chat_stay_usable_while_a_managed_workspace_reopens() {
 
     let chat = retained_chat(&root, &paths.socket);
     begin_chat(&chat);
-    let [original] = client.list_chats().unwrap().try_into().unwrap();
-    assert!(original.launch.session_id.is_some());
-    assert!(matches!(
-        &original.native_continuity,
-        NativeContinuity::RetainedClaudeActor { .. }
-    ));
+    let original = confirmed_chat(&mut client);
     drop(chat);
 
     capture_census(&census_path);
@@ -736,10 +776,7 @@ fn adopted_terminal_and_chat_stay_usable_while_a_managed_workspace_reopens() {
     // Test user I/O before the readiness assertion, so a custody hold fails
     // at the operation that a working adopted pane actually needs.
     terminal_exchange(&mut client, terminal, "while locked");
-    let [restored] = client.list_chats().unwrap().try_into().unwrap();
-    assert_eq!(restored.id, original.id);
-    assert_eq!(restored.launch.session_id, original.launch.session_id);
-    assert_eq!(restored.proof.as_ref(), Some(&candidate_proof));
+    let restored = adopted_chat(&mut client, &original);
     let chat = ClientHandle::fixture_connect(
         UnixStream::connect(&paths.socket).unwrap(),
         restored,
@@ -782,7 +819,9 @@ fn adopted_terminal_and_chat_stay_usable_while_a_managed_workspace_reopens() {
         fs::read_to_string(root.join("terminal-pids")).unwrap(),
         terminal_pids
     );
-    let owner = terminal_owner(terminal).unwrap().unwrap();
+    let owner = holder_owner(terminal, holder_registry::Kind::Terminal)
+        .unwrap()
+        .unwrap();
     assert_eq!(owner.root, original_terminal_owner.root);
     assert_eq!(owner.holder, original_terminal_owner.holder);
     assert_eq!(fs::read_to_string(root.join("spawns")).unwrap(), "spawn\n");
