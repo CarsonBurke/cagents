@@ -407,8 +407,8 @@ fn settled_tasks(tasks: Vec<Task<Message>>) -> Task<Message> {
 const WIRE_BACKLOG: usize = 128;
 const IDLE_CHECK: Duration = Duration::from_secs(5);
 
-/// Switch to dedicated sockets if either subscription cannot supply its
-/// baseline within this budget. The dedicated sockets use their full deadlines.
+/// Switch to dedicated sockets if a baseline or live edge needs longer than
+/// this to resolve. The dedicated sockets use their ordinary deadlines.
 const SHARED_OBSERVATION_BUDGET: Duration = Duration::from_secs(1);
 
 /// Watches the daemon's model and terminal inventory on the same connection.
@@ -494,6 +494,38 @@ struct WorkspaceCarry {
     edges: VecDeque<ModelEdge>,
 }
 
+impl WorkspaceCarry {
+    fn from_watch(
+        client: &ControlClient,
+        watch: WorkspaceObservation,
+        first: Option<ModelEdge>,
+    ) -> Box<Self> {
+        Box::new(Self {
+            proof: client.proof().clone(),
+            watch,
+            edges: first.into_iter().collect(),
+        })
+    }
+
+    fn replay(
+        &mut self,
+        client: &mut ControlClient,
+        sender: &async_channel::Sender<ModelUpdate>,
+        deadline: Option<Instant>,
+    ) -> Result<(), ControlError> {
+        while let Some(edge) = self.edges.front() {
+            let Some(views) = self.watch.resolve(client, sender, edge, deadline)? else {
+                break;
+            };
+            let edge = self.edges.pop_front().expect("resolved the front edge");
+            if !self.watch.send_edge(sender, edge, views) {
+                break;
+            }
+        }
+        Ok(())
+    }
+}
+
 enum ObserverExit {
     Closed,
     Split(Option<Box<WorkspaceCarry>>),
@@ -505,6 +537,28 @@ enum ObserveFailure {
         error: ControlError,
         pending_workspace: Option<Box<WorkspaceCarry>>,
     },
+}
+
+/// Clean termination can use the same connection plan for the next daemon.
+fn daemon_connection_ended(error: &ControlError) -> bool {
+    use crate::terminal_ipc::FrameError;
+    use std::io::ErrorKind;
+
+    match error {
+        ControlError::ConnectionClosed
+        | ControlError::UnexpectedMessage {
+            expected: "a correlated response",
+            actual: "host_shutting_down",
+        } => true,
+        ControlError::Frame(FrameError::Io(error)) => matches!(
+            error.kind(),
+            ErrorKind::BrokenPipe
+                | ErrorKind::ConnectionReset
+                | ErrorKind::ConnectionAborted
+                | ErrorKind::NotConnected
+        ),
+        _ => false,
+    }
 }
 
 fn run_observer(
@@ -531,12 +585,16 @@ fn run_observer(
             Ok(()) => break,
             Err(ObserveFailure::Request {
                 error,
-                pending_workspace,
-            }) if shared_budget.is_some() => {
-                tracing::debug!(%error, "observing workspace and terminal inventory separately");
-                return ObserverExit::Split(pending_workspace);
+                pending_workspace: carried,
+            }) => {
+                if shared_budget.is_some() && !daemon_connection_ended(&error) {
+                    tracing::debug!(%error, "observing workspace and terminal inventory separately");
+                    return ObserverExit::Split(carried);
+                }
+                pending_workspace = carried;
+                tracing::debug!(%error, "daemon window observation ended");
             }
-            Err(ObserveFailure::Request { error, .. } | ObserveFailure::Connection(error)) => {
+            Err(ObserveFailure::Connection(error)) => {
                 tracing::debug!(%error, "daemon window observation ended");
             }
         }
@@ -551,21 +609,13 @@ fn observe_with_client(
     client: &mut ControlClient,
     retry_delay: Duration,
     shared_budget: Option<Duration>,
-    pending_workspace: Option<Box<WorkspaceCarry>>,
+    mut pending_workspace: Option<Box<WorkspaceCarry>>,
 ) -> Result<(), ObserveFailure> {
-    if let Some(sender) = model
-        && let Some(mut pending) = pending_workspace
-        && client.proof() == &pending.proof
+    if pending_workspace
+        .as_ref()
+        .is_some_and(|pending| client.proof() != &pending.proof)
     {
-        for edge in pending.edges {
-            if !pending
-                .watch
-                .apply(client, sender, edge)
-                .map_err(ObserveFailure::Connection)?
-            {
-                break;
-            }
-        }
+        pending_workspace = None;
     }
     let mut inventory_retry = inventory.map(|_| Instant::now());
     let mut model_retry = model.map(|_| Instant::now());
@@ -578,14 +628,16 @@ fn observe_with_client(
             && model_retry.is_some_and(|retry| now >= retry)
         {
             let deadline = shared_budget.map(|budget| Instant::now() + budget);
-            workspace = WorkspaceObservation::start(client, sender, deadline).map_err(|error| {
-                observation_request_failure(
-                    client,
-                    inventory.filter(|_| inventory_retry.is_none()),
-                    None,
-                    error,
-                )
-            })?;
+            workspace =
+                WorkspaceObservation::start(client, sender, deadline, &mut pending_workspace)
+                    .map_err(|error| {
+                        observation_request_failure(
+                            client,
+                            inventory.filter(|_| inventory_retry.is_none()),
+                            pending_workspace.take(),
+                            error,
+                        )
+                    })?;
             model_retry = workspace.is_none().then(|| Instant::now() + retry_delay);
         }
         if let Some(sender) = inventory.filter(|sender| !sender.is_closed())
@@ -594,7 +646,9 @@ fn observe_with_client(
             let inventory_ready = match watch_inventory(client, sender, shared_budget) {
                 Ok(ready) => ready,
                 Err(error) => {
-                    return Err(observation_request_failure(client, None, workspace, error));
+                    let pending =
+                        workspace.map(|watch| WorkspaceCarry::from_watch(client, watch, None));
+                    return Err(observation_request_failure(client, None, pending, error));
                 }
             };
             inventory_retry = (!inventory_ready).then(|| Instant::now() + retry_delay);
@@ -610,10 +664,24 @@ fn observe_with_client(
         .flatten()
         .fold(Instant::now() + IDLE_CHECK, Instant::min);
 
-        match client
-            .next_window_observation(until)
-            .map_err(ObserveFailure::Connection)?
-        {
+        let observation = match client.next_window_observation(until) {
+            Ok(observation) => observation,
+            Err(error) if daemon_connection_ended(&error) => {
+                return Err(ObserveFailure::Connection(error));
+            }
+            Err(error) => {
+                let pending = workspace
+                    .map(|watch| WorkspaceCarry::from_watch(client, watch, None))
+                    .or(pending_workspace.take());
+                return Err(observation_request_failure(
+                    client,
+                    inventory.filter(|_| inventory_retry.is_none()),
+                    pending,
+                    error,
+                ));
+            }
+        };
+        match observation {
             Some(WindowObservation::TerminalCreated(terminal)) if inventory_retry.is_none() => {
                 if let Some(sender) = inventory {
                     let _ = sender.try_send(InventoryObservation::Created(vec![*terminal]));
@@ -621,21 +689,28 @@ fn observe_with_client(
             }
             Some(WindowObservation::WorkspaceChanged(edge)) => {
                 if let (Some(sender), Some(watch)) = (model, workspace.as_mut()) {
-                    match watch.apply(client, sender, *edge) {
-                        Ok(true) => {}
-                        Ok(false) => {
-                            workspace = None;
-                            model_retry = Some(Instant::now() + retry_delay);
+                    let deadline = shared_budget.map(|budget| Instant::now() + budget);
+                    match watch.resolve(client, sender, &edge, deadline) {
+                        Ok(Some(views)) => {
+                            if watch.send_edge(sender, *edge, views) {
+                                continue;
+                            }
                         }
+                        Ok(None) => {}
                         Err(error) => {
+                            let pending = workspace.take().map(|watch| {
+                                WorkspaceCarry::from_watch(client, watch, Some(*edge))
+                            });
                             return Err(observation_request_failure(
                                 client,
                                 inventory.filter(|_| inventory_retry.is_none()),
-                                workspace,
+                                pending,
                                 error,
                             ));
                         }
                     }
+                    workspace = None;
+                    model_retry = Some(Instant::now() + retry_delay);
                 }
             }
             _ => {}
@@ -647,7 +722,7 @@ fn observe_with_client(
 fn observation_request_failure(
     client: &mut ControlClient,
     live_inventory: Option<&async_channel::Sender<InventoryObservation>>,
-    workspace: Option<WorkspaceObservation>,
+    mut pending_workspace: Option<Box<WorkspaceCarry>>,
     error: ControlError,
 ) -> ObserveFailure {
     if let Some(sender) = live_inventory {
@@ -657,13 +732,9 @@ fn observation_request_failure(
             let _ = sender.try_send(InventoryObservation::Created(vec![terminal]));
         }
     }
-    let pending_workspace = workspace.map(|watch| {
-        Box::new(WorkspaceCarry {
-            proof: client.proof().clone(),
-            watch,
-            edges: client.take_window_workspace_edges(),
-        })
-    });
+    if let Some(pending) = &mut pending_workspace {
+        pending.edges.extend(client.take_window_workspace_edges());
+    }
     ObserveFailure::Request {
         error,
         pending_workspace,
@@ -707,82 +778,113 @@ impl WorkspaceObservation {
         client: &mut ControlClient,
         sender: &async_channel::Sender<ModelUpdate>,
         deadline: Option<Instant>,
+        pending_workspace: &mut Option<Box<WorkspaceCarry>>,
     ) -> Result<Option<Self>, ControlError> {
         // The daemon subscribes and reads in one request, leaving no gap
         // between the snapshot and later edits.
         client.prepare_window_watch(WindowWatch::Workspace, WIRE_BACKLOG);
         let (model, closed) = match client.watch_workspace_state_before(deadline) {
             Ok(state) => state,
-            Err(ControlError::Remote { message, .. }) => {
-                if message == crate::workspace_model::REGISTRY_UNAVAILABLE {
-                    let _ = sender.try_send(ModelUpdate::Unavailable(message.clone()));
+            Err(error) => {
+                if let ControlError::Remote { message, .. } = &error {
+                    if message == crate::workspace_model::REGISTRY_UNAVAILABLE {
+                        let _ = sender.try_send(ModelUpdate::Unavailable(message.clone()));
+                    }
+                    tracing::debug!(%message, "daemon workspace watch refused");
+                    if pending_workspace.is_none() {
+                        return Ok(None);
+                    }
                 }
-                tracing::debug!(%message, "daemon workspace watch refused");
-                return Ok(None);
+                return Err(error);
             }
-            Err(error) => return Err(error),
         };
+        if pending_workspace
+            .as_ref()
+            .is_some_and(|pending| pending.watch.identity != model.identity)
+        {
+            *pending_workspace = None;
+        }
+
         let mut watch = Self {
             mirror: Mirror::for_model(&model),
             identity: model.identity,
             labelled: HashSet::new(),
         };
-        if !watch.read_new_agent_labels(client, sender, &model.agents, deadline)?
-            || sender
-                .try_send(ModelUpdate::ConnectedClosed { model, closed })
-                .is_err()
+        if !watch.read_new_agent_labels(client, sender, &model.agents, deadline)? {
+            *pending_workspace = None;
+            return Ok(None);
+        }
+
+        // Subscribe first so changes during replay are already queued. The
+        // window consumes the carried actions before the replacement snapshot.
+        if let Some(pending) = pending_workspace.as_mut() {
+            pending.replay(client, sender, deadline)?;
+        }
+        *pending_workspace = None;
+        if sender
+            .try_send(ModelUpdate::ConnectedClosed { model, closed })
+            .is_err()
         {
             return Ok(None);
         }
         Ok(Some(watch))
     }
 
-    fn apply(
+    fn resolve(
         &mut self,
         client: &mut ControlClient,
         sender: &async_channel::Sender<ModelUpdate>,
-        edge: ModelEdge,
-    ) -> Result<bool, ControlError> {
-        if sender.is_closed() {
-            return Ok(false);
+        edge: &ModelEdge,
+        deadline: Option<Instant>,
+    ) -> Result<Option<ViewChanges>, ControlError> {
+        if sender.is_closed()
+            || !self.read_new_agent_labels(client, sender, &edge.effects.agents, deadline)?
+        {
+            return Ok(None);
         }
-        let ModelEdge {
-            sequence,
-            edit,
-            effects,
-        } = edge;
-        if !self.read_new_agent_labels(client, sender, &effects.agents, None)? {
-            return Ok(false);
-        }
-        let applied = self.mirror.apply(&edit, &effects);
+        let applied = self.mirror.apply(&edge.edit, &edge.effects);
         let mut views = applied.changes;
-        views.sequence = sequence;
-        for scope in applied.unresolved {
-            let (view, read_sequence) = match client.read_workspace_view(scope.clone()) {
-                Ok(view) => view,
-                Err(error @ ControlError::Remote { .. }) => {
-                    tracing::debug!(%error, "daemon workspace scope read refused");
-                    return Ok(false);
-                }
-                Err(error) => return Err(error),
-            };
+        views.sequence = edge.sequence;
+
+        // An unresolved apply only removes retired scopes. Those removals
+        // replay unchanged. Stage every read before installing any, so a
+        // failed edge can still reproduce the reads and their watermarks.
+        let reads = applied
+            .unresolved
+            .into_iter()
+            .map(|scope| {
+                client
+                    .read_workspace_view_before(scope.clone(), deadline)
+                    .map(|(view, read_sequence)| (scope, view, read_sequence))
+            })
+            .collect::<Result<Vec<_>, _>>()?;
+        for (scope, view, read_sequence) in reads {
             let installed = self.mirror.install_at(scope, view, read_sequence);
             views.observed.extend(installed.observed);
             views.views.extend(installed.views);
             views.removed.extend(installed.removed);
             views.absent.extend(installed.absent);
         }
-        Ok(sender
+        Ok(Some(views))
+    }
+
+    fn send_edge(
+        &self,
+        sender: &async_channel::Sender<ModelUpdate>,
+        edge: ModelEdge,
+        views: ViewChanges,
+    ) -> bool {
+        sender
             .try_send(ModelUpdate::Changed {
-                sequence,
-                edit,
+                sequence: edge.sequence,
+                edit: edge.edit,
                 changes: EdgeChanges {
                     identity: Some(self.identity),
                     views,
-                    effects,
+                    effects: edge.effects,
                 },
             })
-            .is_ok())
+            .is_ok()
     }
 
     /// Labels are immutable acceptance metadata. Read them once per new
@@ -797,14 +899,7 @@ impl WorkspaceObservation {
         if agents.iter().all(|agent| self.labelled.contains(&agent.id)) {
             return Ok(true);
         }
-        let (identity, labels) = match client.read_agent_labels_before(deadline) {
-            Ok(labels) => labels,
-            Err(error @ ControlError::Remote { .. }) => {
-                tracing::debug!(%error, "daemon workspace agent labels read refused");
-                return Ok(false);
-            }
-            Err(error) => return Err(error),
-        };
+        let (identity, labels) = client.read_agent_labels_before(deadline)?;
         if identity != self.identity {
             tracing::debug!("the workspace registry changed while reading agent labels");
             return Ok(false);

@@ -516,3 +516,293 @@ async fn check_dedicated_fallback(cause: SplitCause, replace_daemon: bool) {
     }
     reader.join().unwrap();
 }
+
+#[tokio::test]
+async fn a_slow_live_workspace_read_releases_terminal_observation() {
+    check_live_projection_split(false).await;
+}
+
+#[tokio::test]
+async fn terminal_overflow_preserves_the_active_edge_and_following_deletion_through_retry() {
+    check_live_projection_split(true).await;
+}
+
+async fn check_live_projection_split(overflow: bool) {
+    use crate::workspace_model::{
+        delta::ViewRevision,
+        views::{Change, Scope, View},
+    };
+    use std::sync::atomic::{AtomicBool, Ordering};
+
+    let budget = if overflow {
+        Duration::from_secs(4)
+    } else {
+        Duration::from_millis(800)
+    };
+    let source = Scope::Channel(ChannelId::new());
+    let destination = Scope::Channel(ChannelId::new());
+    let operation = uuid::Uuid::new_v4();
+    let edit = ModelEdit::ChangeView {
+        scope: source.clone(),
+        expected_revision: 4,
+        operation,
+        change: Change::Transfer {
+            id: CardId::new(),
+            destination: destination.clone(),
+            before: None,
+        },
+    };
+    let (model, updates) = async_channel::unbounded();
+    let (inventory, inventory_updates) = async_channel::unbounded();
+    let (mut shared, original) = Host::pair();
+    let mut dedicated = Vec::new();
+    let mut clients = VecDeque::from([original]);
+    for _ in 0..if overflow { 3 } else { 2 } {
+        let (host, client) = Host::pair_for(shared.registry, shared.proof.clone());
+        dedicated.push(host);
+        clients.push_back(client);
+    }
+    let reader = thread::spawn(move || {
+        let clients = Mutex::new(clients);
+        let connect = || {
+            let socket = clients
+                .lock()
+                .unwrap()
+                .pop_front()
+                .ok_or(ControlError::ConnectionClosed)?;
+            ControlClient::from_stream(socket)
+        };
+        run_window_observers(&model, Some(&inventory), &connect, RETRY, budget);
+    });
+
+    shared.handshake();
+    let watch = shared.request(ClientRequest::WatchWorkspaceModel);
+    shared.workspace_snapshot(watch);
+    let list = shared.list_request();
+    shared.list(list, Vec::new());
+    assert!(matches!(
+        recv(&updates).await,
+        ModelUpdate::ConnectedClosed { .. }
+    ));
+    assert!(matches!(
+        recv(&inventory_updates).await,
+        InventoryObservation::Snapshot(listed) if listed.is_empty()
+    ));
+    shared.send(
+        None,
+        ServerMessage::WorkspaceModelEdited {
+            sequence: 2,
+            edit,
+            effects: EditEffects {
+                views: [source.clone(), destination.clone()]
+                    .into_iter()
+                    .map(|scope| ViewRevision {
+                        scope,
+                        before: Some(4),
+                        after: Some(5),
+                    })
+                    .collect(),
+                ..EditEffects::default()
+            },
+        },
+    );
+    let read = shared.request(ClientRequest::ReadWorkspaceView {
+        scope: source.clone(),
+    });
+    if !overflow {
+        // Spend part of the edge's budget on the first successful RPC.
+        thread::sleep(Duration::from_millis(450));
+    }
+    let mut view = View::empty(source.clone());
+    view.revision = 5;
+    shared.respond(
+        read,
+        ServerResponse::WorkspaceView {
+            view: Some(view),
+            sequence: 2,
+        },
+    );
+    let next_read = ClientRequest::ReadWorkspaceView {
+        scope: destination.clone(),
+    };
+    shared.request(next_read);
+    let removed = shared.workspace_edge(3);
+    let terminal_ids: Vec<_> = (0..if overflow { WIRE_BACKLOG + 1 } else { 1 })
+        .map(|_| {
+            let terminal = descriptor();
+            let id = terminal.session.id;
+            shared.terminal_created(terminal);
+            id
+        })
+        .collect();
+    let close_budget = if overflow {
+        Duration::from_secs(2)
+    } else {
+        Duration::from_millis(650)
+    };
+    shared.socket.set_read_timeout(Some(close_budget)).unwrap();
+    assert!(
+        read_frame::<ClientEnvelope>(&mut shared.socket)
+            .unwrap()
+            .is_none()
+    );
+
+    let failed_once = Arc::new(AtomicBool::new(false));
+    let mut peers = Vec::new();
+    let (stop_inventory, stop) = crossbeam_channel::bounded::<()>(0);
+    let (retry_remove, retried) = crossbeam_channel::bounded(1);
+    let baseline = if overflow { 4 } else { 3 };
+    let read_sequence = baseline + 1;
+    for mut host in dedicated {
+        let failed_once = failed_once.clone();
+        let source = source.clone();
+        let destination = destination.clone();
+        let stop = stop.clone();
+        let retry_remove = retry_remove.clone();
+        peers.push(thread::spawn(move || {
+            host.handshake();
+            let watch = host.read_request();
+            match watch.request {
+                ClientRequest::WatchWorkspaceModel => {
+                    // The replacement subscribes before replaying old actions.
+                    let interrupted = overflow && !failed_once.swap(true, Ordering::AcqRel);
+                    host.workspace_baseline(
+                        watch.request_id,
+                        if interrupted { 3 } else { baseline },
+                    );
+                    for scope in [source, destination] {
+                        let read = host.request(ClientRequest::ReadWorkspaceView {
+                            scope: scope.clone(),
+                        });
+                        if interrupted {
+                            // A later deletion can already be queued when this
+                            // attempt fails. The first two edges still lead.
+                            retry_remove.send(host.workspace_edge(4)).unwrap();
+                            return;
+                        }
+                        let mut view = View::empty(scope);
+                        view.revision = 6;
+                        host.respond(
+                            read,
+                            ServerResponse::WorkspaceView {
+                                view: Some(view),
+                                sequence: read_sequence,
+                            },
+                        );
+                    }
+                    host.shutdown();
+                }
+                ClientRequest::WatchTerminals => {
+                    host.respond(watch.request_id, ServerResponse::Accepted);
+                    let page = host.request(ClientRequest::ListPage { after: None });
+                    host.list(page, vec![descriptor()]);
+                    // Keep this watch alive while the workspace watch retries.
+                    stop.recv_timeout(WAIT).unwrap();
+                    host.shutdown();
+                }
+                request => panic!("unexpected dedicated observer request: {request:?}"),
+            }
+        }));
+    }
+
+    for id in terminal_ids {
+        assert!(matches!(
+            recv(&inventory_updates).await,
+            InventoryObservation::Created(created) if created[0].session.id == id
+        ));
+    }
+    assert!(matches!(
+        recv(&inventory_updates).await,
+        InventoryObservation::Snapshot(listed) if listed.len() == 1
+    ));
+    assert!(matches!(
+        recv(&updates).await,
+        ModelUpdate::Changed { sequence: 2, edit: ModelEdit::ChangeView { operation: applied, .. }, changes }
+            if applied == operation
+                && changes.views.observed.get(&source) == Some(&read_sequence)
+                && changes.views.observed.get(&destination) == Some(&read_sequence)
+    ));
+    assert!(matches!(
+        recv(&updates).await,
+        ModelUpdate::Changed { sequence: 3, edit: ModelEdit::DeleteChannel { id }, changes }
+            if id == removed && changes.effects.removed_channels == [removed]
+    ));
+    if overflow {
+        let removed = retried.recv_timeout(WAIT).unwrap();
+        assert!(matches!(
+            recv(&updates).await,
+            ModelUpdate::Changed { sequence: 4, edit: ModelEdit::DeleteChannel { id }, changes }
+                if id == removed && changes.effects.removed_channels == [removed]
+        ));
+    }
+    assert!(matches!(
+        recv(&updates).await,
+        ModelUpdate::ConnectedClosed { model, .. } if model.sequence == baseline
+    ));
+
+    stop_inventory.send_timeout((), WAIT).unwrap();
+    for peer in peers {
+        peer.join().unwrap();
+    }
+    drop(updates);
+    drop(inventory_updates);
+    reader.join().unwrap();
+}
+
+#[tokio::test]
+async fn clean_daemon_exit_during_a_request_reconnects_both_watches_together() {
+    for announce in [false, true] {
+        let (model, updates) = async_channel::unbounded();
+        let (inventory, inventory_updates) = async_channel::unbounded();
+        let (mut old, original) = Host::pair();
+        let (mut next, replacement) = Host::pair();
+        let reader = thread::spawn(move || {
+            let clients = Mutex::new(VecDeque::from([original, replacement]));
+            let connect = || {
+                let socket = clients
+                    .lock()
+                    .unwrap()
+                    .pop_front()
+                    .ok_or(ControlError::ConnectionClosed)?;
+                ControlClient::from_stream(socket)
+            };
+            run_window_observers(
+                &model,
+                Some(&inventory),
+                &connect,
+                RETRY,
+                SHARED_OBSERVATION_BUDGET,
+            );
+        });
+        old.handshake();
+        let watch = old.request(ClientRequest::WatchWorkspaceModel);
+        old.workspace_snapshot(watch);
+        old.request(ClientRequest::WatchTerminals);
+        if announce {
+            old.shutdown();
+        }
+        drop(old);
+        assert!(matches!(
+            recv(&updates).await,
+            ModelUpdate::ConnectedClosed { .. }
+        ));
+
+        next.handshake();
+        let watch = next.request(ClientRequest::WatchWorkspaceModel);
+        next.workspace_snapshot(watch);
+        let list = next.list_request();
+        next.list(list, Vec::new());
+        assert!(matches!(
+            recv(&updates).await,
+            ModelUpdate::ConnectedClosed { model, .. } if model.identity == next.registry
+        ));
+        assert!(matches!(
+            recv(&inventory_updates).await,
+            InventoryObservation::Snapshot(_)
+        ));
+        next.shutdown();
+        drop(updates);
+        drop(inventory_updates);
+        reader.join().unwrap();
+    }
+}

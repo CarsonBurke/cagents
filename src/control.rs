@@ -1222,10 +1222,16 @@ impl ControlClient {
         &mut self,
         scope: crate::workspace_model::views::Scope,
     ) -> Result<(Option<crate::workspace_model::views::View>, u64), ControlError> {
-        self.stream
-            .set_read_timeout(Some(io_timeout()))
-            .map_err(ControlError::Configure)?;
-        match self.request_strict(ClientRequest::ReadWorkspaceView { scope })? {
+        self.read_workspace_view_before(scope, None)
+    }
+
+    pub fn read_workspace_view_before(
+        &mut self,
+        scope: crate::workspace_model::views::Scope,
+        deadline: Option<Instant>,
+    ) -> Result<(Option<crate::workspace_model::views::View>, u64), ControlError> {
+        self.restore_read_timeout()?;
+        match self.request_observation(ClientRequest::ReadWorkspaceView { scope }, deadline)? {
             ServerResponse::WorkspaceView { view, sequence } => Ok((view, sequence)),
             response => Err(unexpected_response("a workspace view", &response)),
         }
