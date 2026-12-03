@@ -88,6 +88,12 @@ impl Cagents {
         action: Action,
         host: Option<HostSessionProof>,
     ) -> Task<Message> {
+        let starts_work = matches!(action, Action::RunNow | Action::CancelRun)
+            || matches!(action, Action::Confirm(token)
+                if self.automation_ui.question() == Some((token, crate::question::Question::RunAutomationNow)));
+        if starts_work && self.refuse_workspace_write() {
+            return Task::none();
+        }
         // Restored utility cards bypass open_automations, and the account
         // catalog can finish loading after the card opens. Keep labels and
         // availability current before displaying or confirming a definition.
@@ -225,6 +231,13 @@ impl Cagents {
                     ));
                     return Task::none();
                 };
+                if self
+                    .card_state(CardId::from_uuid(agent.id.as_uuid()))
+                    .is_none()
+                    && self.refuse_workspace_write()
+                {
+                    return Task::none();
+                }
                 let selected = match &placement {
                     crate::agent_execution::Placement::Channel(id) => {
                         let Some(channel) = self

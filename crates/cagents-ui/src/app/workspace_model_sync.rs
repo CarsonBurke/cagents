@@ -481,11 +481,6 @@ fn observe_with_client(
         Err(error) => return Err(error.to_string()),
     };
     if let Some(labels) = reopening_labels {
-        if !labels.is_empty() {
-            sender
-                .send_blocking(ModelUpdate::AgentLabels(labels))
-                .map_err(|error| error.to_string())?;
-        }
         sender
             .send_blocking(ModelUpdate::ConnectedReopening {
                 model,
@@ -493,6 +488,11 @@ fn observe_with_client(
                 proof: client.proof().clone(),
             })
             .map_err(|error| error.to_string())?;
+        if !labels.is_empty() {
+            sender
+                .send_blocking(ModelUpdate::AgentLabels(labels))
+                .map_err(|error| error.to_string())?;
+        }
         // The host ends this observation when it publishes the writer. Its
         // reconcile is visible in the next snapshot, not as edges here.
         return match client.next_workspace_model_edit() {
@@ -1119,6 +1119,9 @@ impl Cagents {
         before: Option<crate::sidebar::SelectionRow>,
     ) -> Task<Message> {
         use crate::workspace_model::{ModelEdit, NavigationItem};
+        if self.refuse_workspace_write() {
+            return Task::none();
+        }
         let Some(entity) = self.sidebar_model.project(project) else {
             return Task::none();
         };
@@ -2046,11 +2049,16 @@ impl Cagents {
                 let was_reopening = self.shared_views.reopening.is_some();
                 self.set_workspace_reopening(None);
                 let reconciled = self.apply_connected_model(model, closed, proof.as_ref());
-                self.sweep_empty_channels();
-                if was_reopening {
-                    self.retire_settled_empty_channels();
+                if !was_reopening {
+                    self.sweep_empty_channels();
+                    return reconciled;
                 }
-                reconciled
+                let channels = self.resume_workspace_channel_writes();
+                let projects = self.resume_workspace_project_writes();
+                let chats = self.resume_workspace_chat_transitions();
+                self.sweep_empty_channels();
+                self.retire_settled_empty_channels();
+                Task::batch([reconciled, channels, projects, chats])
             }
             ModelUpdate::ConnectedReopening {
                 model,
@@ -2080,7 +2088,7 @@ impl Cagents {
                 self.apply_connected_model(model, closed, Some(&proof))
             }
             ModelUpdate::PublisherConnected { identity, ready } => {
-                let matches = self.shared_views.reopening.is_none()
+                let matches = !self.workspace_write_held()
                     && self.workspace_model.observes_registry(identity);
                 let _ = ready.send(matches);
                 Task::none()
@@ -2338,10 +2346,17 @@ impl Cagents {
         self.validate_reopening_chat_attachments(&model, &closed, proof);
         self.shared_views.registry_unavailable = false;
         self.browser_agents.reconnected();
-        self.join_workspace_model(model.identity);
+        let old_seed_refusals = self.join_workspace_model(model.identity);
         self.install_workspace_model_snapshot(model);
         self.shared_views.closed.extend(closed);
         let closed = self.apply_closed_project_tombstones();
+        if let Some(old_seed_refusals) = old_seed_refusals {
+            // Joining offers a previously refused seed once to the new
+            // writer. Its basis must be the installed registry, and its
+            // visible refusal stays until that new attempt answers.
+            self.persist();
+            self.shared_views.seed_failures.extend(old_seed_refusals);
+        }
         Task::batch([closed, self.reconcile_workspace_model()])
     }
 
@@ -2919,9 +2934,12 @@ impl Cagents {
     ///
     /// Nor has this window told that registry which projects it has open: the
     /// next complete reconciliation does (see [`Self::introduce_open_projects`]).
-    fn join_workspace_model(&mut self, identity: uuid::Uuid) {
+    fn join_workspace_model(
+        &mut self,
+        identity: uuid::Uuid,
+    ) -> Option<HashMap<crate::workspace_model::views::Scope, String>> {
         if self.durable.workspace_model_identity == Some(identity) {
-            return;
+            return None;
         }
         self.materialize_replica_snapshot();
         let failed_seeds = std::mem::take(&mut self.shared_views.seed_failures);
@@ -2937,9 +2955,8 @@ impl Cagents {
         for channel in durable.channels.iter_mut() {
             channel.shared = false;
         }
-        self.persist();
-        self.shared_views.seed_failures = failed_seeds;
         self.shared_views.unintroduced_projects = true;
+        Some(failed_seeds)
     }
 
     /// Mirrors the cached shared model into this window's own store.
@@ -3130,7 +3147,7 @@ impl Cagents {
         // that is the only order two windows can agree on without a clock they
         // share.
         // Each project is opened at most once in a pass, before its channels.
-        if self.shared_views.reopening.is_none() {
+        if !self.workspace_write_held() {
             let mut opened = HashSet::new();
             if repositories.is_none()
                 && std::mem::take(&mut self.shared_views.unintroduced_projects)
@@ -3171,7 +3188,7 @@ impl Cagents {
                 let card = CardId::from_uuid(agent.id.as_uuid());
                 let unpublished = display.pane.is_none()
                     && !self.durable.cards.iter().any(|entry| entry.id == card);
-                if unpublished && self.shared_views.reopening.is_some() {
+                if unpublished && self.workspace_write_held() {
                     continue;
                 }
                 let scope = display.scope.clone();
@@ -3408,6 +3425,12 @@ impl Cagents {
         display: crate::workspace_model::views::ManagedDisplay,
         session: crate::agent_execution::HostedSession,
     ) -> Option<Task<Message>> {
+        if self.workspace_write_held() {
+            // Read-only selection still reveals an already mounted pane.
+            // Its late metadata and any separate placement are derived from
+            // the writable snapshot, which owns managed adoption.
+            return None;
+        }
         // A pane written before the provider named the thread shows the
         // agent's process without the ID the agent holds; the card takes it.
         let session = match (&session, &agent.session) {
@@ -3835,7 +3858,7 @@ impl Cagents {
     /// saved is one it arranged while it could not see theirs.
     fn seed_project_order(&mut self) {
         if self.shared_views.project_order_offered
-            || self.shared_views.reopening.is_some()
+            || self.workspace_write_held()
             || self.workspace_model.identity == NO_REGISTRY
             || !self.workspace_model.project_order.is_empty()
             || crate::device::is_remote()
@@ -3880,6 +3903,9 @@ impl Cagents {
         project: crate::model::ProjectId,
         before: Option<crate::model::ProjectId>,
     ) -> Task<Message> {
+        if self.refuse_workspace_write() {
+            return Task::none();
+        }
         let repository = |id| {
             self.sidebar_model
                 .project(id)
@@ -4294,6 +4320,9 @@ impl Cagents {
     }
 
     fn publish_model_request(&mut self, request: ModelRequest) -> bool {
+        if self.workspace_write_held() {
+            return false;
+        }
         let edit = &request.edit;
         #[cfg(test)]
         super::reconcile_oracle::published();

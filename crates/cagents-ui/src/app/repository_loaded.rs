@@ -3,7 +3,75 @@
 use super::*;
 use std::ops::ControlFlow;
 
+/// An explicit Open may create a channel. Keep its loaded result until the
+/// same registry is writable, then run the normal load-generation checks.
+#[derive(Debug)]
+pub(super) struct HeldOpen {
+    registry: uuid::Uuid,
+    generation: u64,
+    loaded: Box<LoadedRepository>,
+}
+
 impl Cagents {
+    pub(super) fn resume_workspace_project_writes(&mut self) -> Task<Message> {
+        if self.workspace_write_held() {
+            return Task::none();
+        }
+        let registry = self.workspace_model.identity;
+        let mut opens = std::mem::take(&mut self.project_ui.held_repository_opens)
+            .into_iter()
+            .collect::<Vec<_>>();
+        opens.sort_unstable_by_key(|(_, held)| held.generation);
+        let mut tasks = Vec::with_capacity(opens.len() + 2);
+        for (project_id, held) in opens {
+            let HeldOpen {
+                registry: expected,
+                generation,
+                loaded,
+            } = held;
+            let result = if expected == registry {
+                Ok(loaded)
+            } else {
+                Err("The workspace changed. Open the project again.".into())
+            };
+            tasks.push(self.dispatch(Message::RepositoryLoaded {
+                open_cards: true,
+                project_id,
+                generation,
+                result,
+            }));
+        }
+        for (project, (expected, repository)) in
+            std::mem::take(&mut self.project_ui.held_repository_publications)
+        {
+            if expected == registry
+                && self
+                    .sidebar_model
+                    .project(project)
+                    .is_some_and(|current| current.repository == repository)
+            {
+                self.publish_project_opened(project);
+            }
+        }
+        tasks.push(self.resume_device_workspace_open());
+        tasks.push(self.resume_workspace_worktree_deletions());
+        Task::batch(tasks)
+    }
+
+    fn publish_loaded_workspace_project(&mut self, project: ProjectId) {
+        if !self.workspace_write_held() {
+            self.project_ui
+                .held_repository_publications
+                .remove(&project);
+            self.publish_project_opened(project);
+        } else if let Some(row) = self.sidebar_model.project(project) {
+            self.project_ui.held_repository_publications.insert(
+                project,
+                (self.workspace_model.identity, row.repository.clone()),
+            );
+        }
+    }
+
     pub(super) fn repository_loaded(
         &mut self,
         open_cards: bool,
@@ -14,6 +82,20 @@ impl Cagents {
         if self.repository_generations.get(&project_id) != Some(&generation) {
             return ControlFlow::Break(Task::none());
         }
+        let result = match result {
+            Ok(loaded) if open_cards && self.workspace_write_held() => {
+                self.project_ui.held_repository_opens.insert(
+                    project_id,
+                    HeldOpen {
+                        registry: self.workspace_model.identity,
+                        generation,
+                        loaded,
+                    },
+                );
+                return ControlFlow::Break(Task::none());
+            }
+            result => result,
+        };
         self.refresh_ui.projects.remove(&project_id);
         self.refresh_ui.finished(
             project_id,
@@ -149,7 +231,7 @@ impl Cagents {
                         // the provisional id never gets a row of its own.
                         if let Some(repository) = self.project_ui.reopening.remove(&project_id) {
                             self.project_ui.reopening.insert(existing_id, repository);
-                            self.publish_project_opened(existing_id);
+                            self.publish_loaded_workspace_project(existing_id);
                         }
                     }
                     // What the project adds, such as its new worktree
@@ -316,7 +398,7 @@ impl Cagents {
                 // Every window shares which projects exist, and a
                 // channel the shared model named in this repository
                 // could not be adopted until the project existed here.
-                self.publish_project_opened(project_id);
+                self.publish_loaded_workspace_project(project_id);
                 task = Task::batch([
                     task,
                     pending,
@@ -349,5 +431,74 @@ impl Cagents {
             }
         }
         ControlFlow::Continue(task)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::workspace_model::ModelEdit;
+
+    #[test]
+    fn a_repository_load_publishes_once_after_workspace_reopening() {
+        for open_cards in [false, true] {
+            let mut app = super::super::tests::context_inspector_test_app(false);
+            let directory = tempfile::tempdir().unwrap();
+            let path = directory.path().canonicalize().unwrap();
+            let project = ProjectId::new();
+            let loaded = load_project(&path, Some(project), CancellationToken::default(), |_| {
+                Some(ProjectKind::Folder)
+            })
+            .unwrap();
+            let repository = loaded.project.repository.clone();
+            let registry = uuid::Uuid::new_v4();
+            app.workspace_model.identity = registry;
+            app.repository_generations.insert(project, 1);
+            let (send, queued) = workspace_model_sync::test_model_channel();
+            app.workspace_model_tx = send;
+            let prior = app.active_workspace.clone();
+            app.set_workspace_reopening(Some(shared_views::WorkspaceReopening::Unverified));
+
+            drop(app.update(Message::RepositoryLoaded {
+                open_cards,
+                project_id: project,
+                generation: 1,
+                result: Ok(Box::new(loaded)),
+            }));
+            assert!(queued.try_recv().is_err());
+            assert_eq!(app.sidebar_model.project(project).is_some(), !open_cards);
+            assert_eq!(app.active_workspace, prior);
+            assert!(
+                app.durable
+                    .channels
+                    .iter()
+                    .all(|channel| channel.project_id != project)
+            );
+
+            app.set_workspace_reopening(None);
+            drop(app.resume_workspace_project_writes());
+            assert!(app.sidebar_model.project(project).is_some());
+            if open_cards {
+                assert_eq!(app.active_workspace.as_ref(), Some(&path));
+                assert_eq!(
+                    app.durable
+                        .channels
+                        .iter()
+                        .filter(|row| row.project_id == project)
+                        .count(),
+                    1
+                );
+            }
+            let edits: Vec<_> = std::iter::from_fn(|| queued.try_recv().ok()).collect();
+            let opens = edits.iter().filter(|edit| {
+                matches!(edit, ModelEdit::OpenProject { repository: opening, .. } if *opening == repository)
+            }).count();
+            assert!(opens > 0);
+            if !open_cards {
+                assert_eq!(opens, 1);
+            }
+            drop(app.resume_workspace_project_writes());
+            assert!(queued.try_recv().is_err());
+        }
     }
 }

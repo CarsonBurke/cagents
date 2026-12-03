@@ -12101,6 +12101,9 @@ pub(super) fn context_inspector_test_app(with_focused_card: bool) -> Cagents {
         terminal_save: terminal_save::State::default(),
         reserved_terminal_ids: VecDeque::new(),
         terminal_id_refill_inflight: false,
+        terminal_id_refill_waiting: false,
+        workspace_resize: None,
+        held_workspace_resizes: HashMap::new(),
         saved_terminals: saved_terminal::State::default(),
         pending_adoptions: Vec::new(),
         restored_agent_attaches: VecDeque::new(),
@@ -13935,6 +13938,52 @@ fn terminal_resize_updates_rendered_and_durable_width_within_bounds() {
         app.card_state(card).unwrap().width_fraction,
         limits.maximum / 1_000.0
     );
+}
+
+#[test]
+fn a_shared_resize_finishes_once_when_the_workspace_is_writable() {
+    let mut app = context_inspector_test_app(true);
+    let card = app.workspace.focused().unwrap();
+    app.shared_views.attached.insert(card);
+    app.workspace.resize_viewport(1_000.0);
+    app.workspace
+        .add_card(
+            WorkspaceCard::new(CardId::new(), "Second", CardWidth::Fraction(0.5)).unwrap(),
+            1,
+            false,
+        )
+        .unwrap();
+    let old = app.card_state(card).unwrap().width_fraction;
+    drop(app.update(Message::ResizeCard { card, width: 640.0 }));
+    let pending = app.card_state(card).unwrap().width_fraction;
+    assert_ne!(old, pending);
+    app.set_workspace_reopening(Some(shared_views::WorkspaceReopening::Unverified));
+    drop(app.update(Message::ResizeCard { card, width: 530.0 }));
+    assert_eq!(app.card_state(card).unwrap().width_fraction, pending);
+    drop(app.update(Message::ResizeCardFinished(card)));
+    assert!(app.held_workspace_resizes.contains_key(&card));
+
+    app.card_state_mut(card).unwrap().width_fraction = old;
+    app.set_workspace_reopening(None);
+    drop(app.resume_workspace_pane_layouts());
+    assert_eq!(app.card_state(card).unwrap().width_fraction, pending);
+    assert!(app.held_workspace_resizes.is_empty());
+    assert_eq!(app.resume_workspace_pane_layouts().units(), 0);
+}
+
+#[test]
+fn a_terminal_id_refill_waits_for_the_writable_workspace() {
+    let mut app = context_inspector_test_app(true);
+    app.set_workspace_reopening(Some(shared_views::WorkspaceReopening::Unverified));
+    assert_eq!(app.refill_terminal_ids().units(), 0);
+    assert!(app.terminal_id_refill_waiting);
+    assert!(!app.terminal_id_refill_inflight);
+
+    app.set_workspace_reopening(None);
+    assert!(app.resume_workspace_chat_transitions().units() > 0);
+    assert!(!app.terminal_id_refill_waiting);
+    assert!(app.terminal_id_refill_inflight);
+    assert_eq!(app.resume_workspace_chat_transitions().units(), 0);
 }
 
 #[test]

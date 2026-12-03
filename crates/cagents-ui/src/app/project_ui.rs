@@ -106,9 +106,12 @@ pub struct State {
     /// Repositories a load has opened in this window: those whose open the
     /// window has published, or found the registry already holding.
     pub(super) opened: HashSet<PathBuf>,
+    pub(super) held_repository_opens: HashMap<ProjectId, super::repository_loaded::HeldOpen>,
+    pub(super) held_repository_publications: HashMap<ProjectId, (uuid::Uuid, PathBuf)>,
     /// Deletions the user has confirmed, by worktree, until each resolves. A
     /// failed one stays so its row can say why and offer to run it again.
     deletions: HashMap<WorktreeId, Deletion>,
+    held_worktree_deletions: HashMap<WorktreeId, HeldDeletion>,
     automatic_attempts: HashMap<WorktreeId, AutomaticAttempt>,
     next_automatic_attempt: u64,
     /// Numbers each device check a deletion dialog asks, for its answer.
@@ -124,6 +127,14 @@ struct Deletion {
     started_at: Instant,
     /// Why the last attempt failed; `None` while one is running.
     failure: Option<String>,
+}
+
+#[derive(Debug)]
+struct HeldDeletion {
+    registry: uuid::Uuid,
+    started_at: Instant,
+    target: Target,
+    capture: WorktreeRemovalCapture,
 }
 
 impl State {
@@ -674,6 +685,9 @@ impl Cagents {
     }
 
     pub(super) fn selected_project_removal_blocker(&self, project: ProjectId) -> Option<String> {
+        if let Some(reason) = self.workspace_write_hold_reason() {
+            return Some(reason.into());
+        }
         let Some(row) = self.sidebar_model.project(project) else {
             return Some("The project is no longer open.".into());
         };
@@ -1348,6 +1362,23 @@ impl Cagents {
     }
 
     pub(super) fn handle_project_action(&mut self, action: Action) -> Task<Message> {
+        if matches!(
+            action,
+            Action::ConfirmRemove
+                | Action::ConfirmDelete
+                | Action::RetryDelete(_)
+                | Action::Command {
+                    command: ProjectCommand::ResetSidebarOrder
+                        | ProjectCommand::MoveUp
+                        | ProjectCommand::MoveDown
+                        | ProjectCommand::NewTerminal
+                        | ProjectCommand::NewChannel,
+                    ..
+                }
+        ) && self.refuse_workspace_write()
+        {
+            return Task::none();
+        }
         match action {
             Action::AwaitClosedProject(project, generation) => {
                 if self.project_ui.close_generation.get(&project) != Some(&generation) {
@@ -1383,6 +1414,9 @@ impl Cagents {
                         deletion.failure.is_none() && deletion.target.path == target.path
                     });
                 if let Some(running) = running {
+                    if self.workspace_write_held() {
+                        return self.run_worktree_deletion(target, capture);
+                    }
                     if running.started_at.elapsed() > Duration::from_secs(45) {
                         let reason = "A terminal or chat did not finish starting; close or retry its card, then retry deletion.".to_owned();
                         self.status = Some(TransientNotice::error(format!(
@@ -2175,6 +2209,22 @@ impl Cagents {
         target: Target,
         capture: WorktreeRemovalCapture,
     ) -> Task<Message> {
+        if self.workspace_write_held() {
+            if let Some(id) = target.worktree
+                && let Some(deletion) = self.project_ui.deletions.get(&id)
+            {
+                self.project_ui.held_worktree_deletions.insert(
+                    id,
+                    HeldDeletion {
+                        registry: self.workspace_model.identity,
+                        started_at: deletion.started_at,
+                        target,
+                        capture,
+                    },
+                );
+            }
+            return Task::none();
+        }
         if self.durable.cards.iter().any(|card| {
             card.existence.is_open()
                 && card_belongs_to(card, &target.path)
@@ -2231,6 +2281,53 @@ impl Cagents {
                 result,
             })
         })
+    }
+
+    pub(super) fn resume_workspace_worktree_deletions(&mut self) -> Task<Message> {
+        let held = std::mem::take(&mut self.project_ui.held_worktree_deletions);
+        let mut tasks = Vec::with_capacity(held.len());
+        for (id, held) in held {
+            let Some(deletion) = self.project_ui.deletions.get(&id) else {
+                continue;
+            };
+            if deletion.started_at != held.started_at || deletion.failure.is_some() {
+                continue;
+            }
+            let refusal = if held.registry != self.workspace_model.identity
+                || self
+                    .sidebar_model
+                    .project(held.target.project)
+                    .is_none_or(|project| project.repository != held.target.repository)
+                || held.capture.device != removal_device_key()
+            {
+                Some(
+                    "The workspace changed. Review the worktree before retrying deletion."
+                        .to_owned(),
+                )
+            } else {
+                self.worktree_deletion_blocker(&held.target).or_else(|| {
+                    let original = self.original_removal_cards(&held.target, &held.capture);
+                    self.capture_worktree_removal(&held.target)
+                        .cards
+                        .iter()
+                        .any(|owner| !original.contains(&owner.state.id))
+                        .then(|| {
+                            "The worktree's panes changed. Review them before retrying deletion."
+                                .into()
+                        })
+                })
+            };
+            let deletion = self.project_ui.deletions.get_mut(&id).unwrap();
+            if let Some(reason) = refusal {
+                self.status = Some(TransientNotice::warning(reason.clone()));
+                deletion.failure = Some(reason);
+                self.sync_worktree_operation_rows();
+                continue;
+            }
+            deletion.started_at = Instant::now();
+            tasks.push(self.run_worktree_deletion(held.target, held.capture));
+        }
+        Task::batch(tasks)
     }
 
     /// Refuses, and says so, to start anything in `directory` while the
@@ -2510,6 +2607,7 @@ impl Cagents {
     }
 
     pub(super) fn project_dialog_view(&self) -> Option<Element<'_, Message>> {
+        let workspace_hold = self.workspace_write_hold_reason();
         if let Some(removal) = &self.project_ui.remove_dialog {
             let count = removal.channels.len() + removal.local_channels.len();
             let detail = if count == 0 {
@@ -2521,30 +2619,43 @@ impl Cagents {
                     if count == 1 { "" } else { "s" }
                 )
             };
+            let mut rows = vec![
+                design::title("Remove project from cagents?").into(),
+                super::notice_body(&removal.name),
+                super::notice_detail(
+                    crate::workspace_model::primary_checkout(&removal.repository)
+                        .display()
+                        .to_string(),
+                ),
+                super::notice_body(detail),
+                super::notice_detail(match removal.kind {
+                    ProjectKind::Folder => format!(
+                        "Terminals and chats in this folder, including detached sessions, will close. The folder and its files stay {}.",
+                        files_stay()
+                    ),
+                    ProjectKind::Git => format!(
+                        "Terminals and chats in its worktrees, including detached sessions, will close. The repository, worktrees, and branches stay {}.",
+                        files_stay()
+                    ),
+                }),
+            ];
+            if let Some(reason) = workspace_hold {
+                rows.push(super::notice_detail(reason));
+            }
             return Some(super::dialog_ui::confirmation_surface(
                 super::dialog_ui::Question::RemoveProject,
-                widget::column::with_children(vec![
-                    design::title("Remove project from cagents?").into(),
-                    super::notice_body(&removal.name),
-                    super::notice_detail(
-                        crate::workspace_model::primary_checkout(&removal.repository)
-                            .display()
-                            .to_string(),
-                    ),
-                    super::notice_body(detail),
-                    super::notice_detail(match removal.kind {
-                        ProjectKind::Folder => format!("Terminals and chats in this folder, including detached sessions, will close. The folder and its files stay {}.", files_stay()),
-                        ProjectKind::Git => format!("Terminals and chats in its worktrees, including detached sessions, will close. The repository, worktrees, and branches stay {}.", files_stay()),
-                    }),
-                ])
-                .spacing(space::M),
+                widget::column::with_children(rows).spacing(space::M),
                 super::dialog_ui::confirmation_actions(
                     crate::ui_controls::button::secondary("Cancel")
                         .id(widget::Id::new("dialog.project.remove.cancel"))
                         .on_press(Message::ProjectUi(Action::Dismiss)),
                     crate::ui_controls::button::destructive("Remove project")
                         .id(widget::Id::new("dialog.project.remove.confirm"))
-                        .on_press(Message::ProjectUi(Action::ConfirmRemove)),
+                        .on_press_maybe(
+                            workspace_hold
+                                .is_none()
+                                .then_some(Message::ProjectUi(Action::ConfirmRemove)),
+                        ),
                 ),
                 500.0,
             ));
@@ -2581,11 +2692,15 @@ impl Cagents {
         if let Some(unchecked) = &dialog.unchecked {
             rows.push(super::notice_detail(unchecked.clone()));
         }
+        if let Some(reason) = workspace_hold {
+            rows.push(super::notice_detail(reason));
+        }
         // Reopened from a row whose deletion failed, the dialog says why and
         // confirming runs it again; `ConfirmDelete` re-checks every
         // precondition first either way.
-        let confirm = (dialog.blocker.is_none() && dialog.checking.is_none())
-            .then_some(Message::ProjectUi(Action::ConfirmDelete));
+        let confirm =
+            (workspace_hold.is_none() && dialog.blocker.is_none() && dialog.checking.is_none())
+                .then_some(Message::ProjectUi(Action::ConfirmDelete));
         let actions = super::dialog_ui::confirmation_actions(
             crate::ui_controls::button::secondary("Cancel")
                 .id(widget::Id::new("dialog.project.close"))
@@ -4496,6 +4611,69 @@ pub(in crate::app) mod tests {
             Vec::new(),
         ));
         (app, directory, project)
+    }
+
+    #[test]
+    fn shared_project_removal_wait_leaves_the_confirmation_intact() {
+        let repository = PathBuf::from("/repo/.git");
+        let primary = SidebarWorktree::from_durable(WorktreeId::new(), "/repo".into(), None);
+        let linked = SidebarWorktree::from_durable(WorktreeId::new(), "/repo/linked".into(), None);
+        let (mut app, _directory, project) = deletable_app(&repository, &linked, &primary);
+        drop(app.ask_project_removal(project, BTreeSet::new()));
+        app.set_workspace_reopening(Some(shared_views::WorkspaceReopening::Unverified));
+
+        assert_eq!(app.handle_project_action(Action::ConfirmRemove).units(), 0);
+        assert!(app.project_ui.remove_dialog.is_some());
+        assert!(app.project_ui.removing.is_empty());
+        assert!(app.sidebar_model.project(project).is_some());
+    }
+
+    #[test]
+    fn a_worktree_delete_waiting_on_sessions_releases_only_its_original_attempt() {
+        for replaced in [false, true] {
+            let repository = PathBuf::from("/repo/.git");
+            let primary = SidebarWorktree::from_durable(WorktreeId::new(), "/repo".into(), None);
+            let linked =
+                SidebarWorktree::from_durable(WorktreeId::new(), "/repo/linked".into(), None);
+            let (mut app, _directory, project) = deletable_app(&repository, &linked, &primary);
+            let target = app.project_target(project, Some(linked.id)).unwrap();
+            let capture = app.capture_worktree_removal(&target);
+            let started_at = Instant::now();
+            app.project_ui.deletions.insert(
+                linked.id,
+                Deletion {
+                    started_at,
+                    target: target.clone(),
+                    failure: None,
+                },
+            );
+            app.set_workspace_reopening(Some(shared_views::WorkspaceReopening::Unverified));
+
+            assert_eq!(
+                app.handle_project_action(Action::AwaitSessions(target, capture))
+                    .units(),
+                0
+            );
+            assert!(
+                app.project_ui
+                    .held_worktree_deletions
+                    .contains_key(&linked.id)
+            );
+            if replaced {
+                app.project_ui
+                    .deletions
+                    .get_mut(&linked.id)
+                    .unwrap()
+                    .started_at = started_at + Duration::from_secs(1);
+            }
+
+            app.set_workspace_reopening(None);
+            assert_eq!(
+                app.resume_workspace_worktree_deletions().units() > 0,
+                !replaced
+            );
+            assert_eq!(app.resume_workspace_worktree_deletions().units(), 0);
+        }
     }
 
     pub(in crate::app) fn pending_merged_notice(app: &Cagents, id: WorktreeId) -> Option<Action> {

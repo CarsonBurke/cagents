@@ -330,16 +330,21 @@ impl Cagents {
         let terminal = session.id;
         let suffix = if popup { "popup" } else { "pane" };
         let severity = NoticeSeverity::Error;
+        let wait_reason = self
+            .workspace_write_hold_reason()
+            .filter(|_| entry.retry.is_none());
         // While it works, Retry stays, busy, so Copy beside it stays put.
-        let retry = notice_surface_busy_action(
-            severity,
-            "Retry save",
-            "Retrying save…",
-            entry.retry.is_some(),
-            "Retry saving this terminal",
-            card_control_id(card, &format!("terminal-save.retry.{suffix}")),
-            Message::TerminalSave(Action::Retry(card, terminal)),
-        );
+        let retry = wait_reason.is_none().then(|| {
+            notice_surface_busy_action(
+                severity,
+                "Retry save",
+                "Retrying save…",
+                entry.retry.is_some(),
+                "Retry saving this terminal",
+                card_control_id(card, &format!("terminal-save.retry.{suffix}")),
+                Message::TerminalSave(Action::Retry(card, terminal)),
+            )
+        });
         let copy = crate::interaction::tooltip(
             widget::button::icon(Icon::Copy)
                 .id(card_control_id(
@@ -353,25 +358,29 @@ impl Cagents {
                 .on_press(Message::TerminalSave(Action::CopyDetails(card, terminal))),
             "Copy details",
         );
+        let mut details = vec![
+            notice_body(if popup {
+                format!(
+                    "{}: {TITLE}",
+                    self.notice_pane_name(card)
+                        .unwrap_or_else(|| "Terminal".into())
+                )
+            } else {
+                TITLE.into()
+            }),
+            notice_surface_details(severity, &entry.failure.error.reason),
+        ];
+        if let Some(reason) = wait_reason {
+            details.push(notice_surface_details(severity, reason));
+        }
         Some(notice_surface(
             severity,
-            widget::column::with_children(vec![
-                notice_body(if popup {
-                    format!(
-                        "{}: {TITLE}",
-                        self.notice_pane_name(card)
-                            .unwrap_or_else(|| "Terminal".into())
-                    )
-                } else {
-                    TITLE.into()
-                }),
-                notice_surface_details(severity, &entry.failure.error.reason),
-            ])
-            .spacing(space::XS)
-            .width(Length::Fill)
-            .into(),
+            widget::column::with_children(details)
+                .spacing(space::XS)
+                .width(Length::Fill)
+                .into(),
             Some(
-                widget::row::with_children(vec![retry, copy])
+                widget::row::with_children(retry.into_iter().chain([copy]))
                     .spacing(space::XS)
                     .align_y(Alignment::Center)
                     .into(),
@@ -413,6 +422,9 @@ impl Cagents {
                     return Task::none();
                 }
                 let proof = entry.failure.proof.clone();
+                if self.refuse_workspace_write() {
+                    return Task::none();
+                }
                 let operation = uuid::Uuid::new_v4();
                 self.terminal_save.entries.get_mut(&card).unwrap().retry = Some(operation);
                 cosmic::task::future(async move {
@@ -685,6 +697,47 @@ mod tests {
             matches!(app.cards.get(&card), Some(CardRuntime::Terminal(handle)) if handle.terminal_id() == terminal)
         );
         assert!(app.pending_terminal_reservation(card).is_none());
+    }
+
+    #[test]
+    fn terminal_save_retry_waits_for_the_shared_workspace_without_claiming_a_request() {
+        let (mut app, card, terminal, _directory) = fixture();
+        app.set_workspace_reopening(Some(shared_views::WorkspaceReopening::Unverified));
+
+        drop(app.update_terminal_save(Action::Retry(card, terminal)));
+        assert!(app.terminal_save.entries[&card].retry.is_none());
+        assert!(app.pending_terminal_reservation(card).is_some());
+        assert!(app.status.is_some());
+        assert!(
+            matches!(app.cards.get(&card), Some(CardRuntime::Terminal(handle)) if handle.terminal_id() == terminal)
+        );
+
+        app.set_workspace_reopening(None);
+        let (operation, _) = retry(&mut app, card, terminal);
+        drop(app.update_terminal_save(Action::Retry(card, terminal)));
+        assert_eq!(app.terminal_save.entries[&card].retry, Some(operation));
+    }
+
+    #[test]
+    fn an_admitted_terminal_save_settles_while_the_workspace_reopens() {
+        let (mut app, card, terminal, _directory) = fixture();
+        let (operation, proof) = retry(&mut app, card, terminal);
+        let saved = saved_model(&app, card);
+        app.set_workspace_reopening(Some(shared_views::WorkspaceReopening::Unverified));
+
+        drop(app.update_terminal_save(Action::Finished {
+            card,
+            terminal,
+            proof,
+            operation,
+            result: Ok(Box::new(saved)),
+        }));
+
+        assert!(!app.has_terminal_save_notices());
+        assert!(app.pending_terminal_reservation(card).is_none());
+        assert!(
+            matches!(app.cards.get(&card), Some(CardRuntime::Terminal(handle)) if handle.terminal_id() == terminal)
+        );
     }
 
     #[test]

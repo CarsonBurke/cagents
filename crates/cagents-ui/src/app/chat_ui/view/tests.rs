@@ -189,6 +189,174 @@ fn refused_draft_offers_retry_when_the_workspace_writer_returns() {
 }
 
 #[test]
+fn draft_send_shares_the_workspace_hold_between_the_view_and_dispatch() {
+    let mut app = crate::app::tests::context_inspector_test_app(true);
+    let session = chat::Session {
+        id: crate::model::TerminalId::new(),
+        launch: chat::Launch {
+            provider: Provider::Claude,
+            recipe: crate::model::LaunchRecipe::shell(PathBuf::from("/project")).unwrap(),
+            session_id: None,
+            draft_model: None,
+        },
+        proof: None,
+        terminal: None,
+        owned_codex_listener: None,
+        native_continuity: chat::NativeContinuity::ReconnectOnly,
+    };
+    let source = session.clone();
+    let mut draft = Runtime::draft(
+        Target {
+            card: CardId::new(),
+            generation: 0,
+        },
+        session,
+        Snapshot::default(),
+        true,
+        crate::settings::EditorSyntaxTheme::default(),
+    );
+    let original = "Keep this first message";
+    draft.composer = text_editor::Content::with_text(original);
+    let target = mount_focused(&mut app, draft);
+    app.set_workspace_reopening(Some(
+        crate::app::shared_views::WorkspaceReopening::Unverified,
+    ));
+
+    let size = iced::Size::new(700.0, 800.0);
+    let mut view = app.chat_view(target.card);
+    assert!(
+        texts(&mut view, size)
+            .iter()
+            .any(|text| text == WAITING_FOR_WORKSPACE)
+    );
+    drop(view);
+    drop(app.handle_chat_ui(Action::SubmitControl(target, PromptMode::Send)));
+    drop(app.handle_chat_ui(Action::Submit(target, PromptMode::Send)));
+    drop(app.handle_chat_ui(Action::Complete(
+        target,
+        "missing choice".into(),
+        Some(Box::new(Action::Submit(target, PromptMode::Send))),
+    )));
+    let draft = chat_runtime(&app, target.card);
+    assert_eq!(draft.composer.text(), original);
+    assert_eq!(draft.session, source);
+    assert!(draft.workspace_holds_submission(true));
+    assert!(draft.queued.is_none());
+    assert!(!app.chat_ui.draft_checkpoints.contains_key(&target.card));
+
+    for command in ["/resume", "/btw why?"] {
+        let draft = app.chat_runtime_mut(target).unwrap();
+        draft.composer = text_editor::Content::with_text(command);
+        assert!(!draft.workspace_holds_submission(true));
+    }
+    app.chat_runtime_mut(target).unwrap().composer = text_editor::Content::with_text(original);
+    app.set_workspace_reopening(None);
+    assert!(!chat_runtime(&app, target.card).workspace_holds_submission(false));
+    assert!(
+        !texts(&mut app.chat_view(target.card), size)
+            .iter()
+            .any(|text| text == WAITING_FOR_WORKSPACE)
+    );
+}
+
+#[test]
+fn an_admitted_chat_start_receipt_waits_for_the_workspace_to_settle_once() {
+    let (mut app, target, _handle) = mounted_chat(&[]);
+    let session = chat_runtime(&app, target.card).session.clone();
+    drop(app.start_chat(target.card, session, chat::Intent::Restore, None, false));
+    let attempt = app.chat_ui.attempt(target.card).unwrap().target;
+    let receipt = Ready(Arc::new(Mutex::new(Some(Err(chat::StartFailure::retry(
+        "The test peer closed",
+    ))))));
+    app.set_workspace_reopening(Some(
+        crate::app::shared_views::WorkspaceReopening::Unverified,
+    ));
+    drop(app.handle_chat_ui(Action::Ready(attempt, receipt.clone())));
+    assert_eq!(
+        app.chat_ui
+            .attempt(target.card)
+            .map(|pending| pending.target),
+        Some(attempt)
+    );
+    assert!(receipt.0.lock().unwrap().is_some());
+    assert!(app.waiting_workspace_chat_transition(target.card));
+
+    app.set_workspace_reopening(None);
+    drop(app.resume_workspace_chat_transitions());
+    assert!(receipt.0.lock().unwrap().is_none());
+    assert!(!app.waiting_workspace_chat_transition(target.card));
+    assert_eq!(app.resume_workspace_chat_transitions().units(), 0);
+}
+
+#[test]
+fn a_held_restore_receipt_cannot_retire_an_actor_after_registry_replacement() {
+    let (mut app, target, handle) = mounted_chat(&[]);
+    let session = chat_runtime(&app, target.card).session.clone();
+    drop(app.start_chat(
+        target.card,
+        session.clone(),
+        chat::Intent::Restore,
+        None,
+        false,
+    ));
+    let attempt = app.chat_ui.attempt(target.card).unwrap().target;
+    let receipt = Ready(Arc::new(Mutex::new(Some(Ok(handle)))));
+    app.set_workspace_reopening(Some(
+        crate::app::shared_views::WorkspaceReopening::Unverified,
+    ));
+    drop(app.handle_chat_ui(Action::Ready(attempt, receipt.clone())));
+    app.workspace_model.identity = uuid::Uuid::new_v4();
+    app.set_workspace_reopening(None);
+
+    drop(app.resume_workspace_chat_transitions());
+    assert!(receipt.0.lock().unwrap().is_none());
+    assert!(app.chat_ui.retiring.is_empty());
+    assert!(!app.chat_ui.abandoned.contains_key(&attempt));
+    assert_eq!(
+        app.card_state(target.card).unwrap().kind,
+        CardKind::Chat(session)
+    );
+}
+
+#[test]
+fn a_provider_fork_receipt_places_its_pane_once_when_writable() {
+    for stale in [false, true] {
+        let (mut app, target, _handle) = mounted_chat(&[]);
+        let mut fork = chat_runtime(&app, target.card).session.clone();
+        fork.id = TerminalId::new();
+        fork.proof = None;
+        fork.launch.session_id = Some("fixture-fork".into());
+        let count = |app: &Cagents| {
+            app.durable
+                .cards
+                .iter()
+                .filter(
+                    |card| matches!(&card.kind, CardKind::Chat(session) if session.id == fork.id),
+                )
+                .count()
+        };
+        app.set_workspace_reopening(Some(
+            crate::app::shared_views::WorkspaceReopening::Unverified,
+        ));
+        drop(app.place_chat_fork(target, fork.clone()));
+        assert_eq!(count(&app), 0);
+        assert_eq!(app.chat_ui.held_workspace_forks.len(), 1);
+
+        if stale {
+            let CardKind::Chat(current) = &mut app.card_state_mut(target.card).unwrap().kind else {
+                panic!("expected the original chat");
+            };
+            current.launch.session_id = Some("other conversation".into());
+        }
+        app.set_workspace_reopening(None);
+        drop(app.resume_workspace_chat_transitions());
+        assert_eq!(count(&app), usize::from(!stale));
+        drop(app.resume_workspace_chat_transitions());
+        assert_eq!(count(&app), usize::from(!stale));
+    }
+}
+
+#[test]
 fn stopped_chat_waits_to_reopen_and_keeps_close_available() {
     let (mut app, target, _handle) = mounted_chat(&[]);
     app.chat_runtime_mut(target).unwrap().start_blocked =

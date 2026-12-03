@@ -733,3 +733,49 @@ fn a_new_terminal_starts_once_its_fence_lifts() {
     );
     assert!(window.app.shared_views.attached.contains(&card));
 }
+
+#[test]
+fn a_late_terminal_insert_receipt_keeps_its_one_start_for_the_writable_observer() {
+    let mut window = window();
+    let registry = window.app.workspace_model.identity;
+    Arc::make_mut(&mut window.app.durable).workspace_model_identity = Some(registry);
+    drain(&window.rx);
+    let card = new_terminal(&mut window);
+    drop(window.app.reconcile_shared_views());
+    window
+        .app
+        .set_workspace_reopening(Some(WorkspaceReopening::Unverified));
+    admit_insert(&mut window, card);
+    assert_open(&window, card);
+    assert!(
+        window
+            .app
+            .durable
+            .pending_terminal_creations
+            .contains(&card)
+    );
+    assert!(!window.app.terminal_start_in_flight(card));
+    assert_eq!(inserts(&window.rx, card), 0);
+
+    let writable = window.app.workspace_model.clone();
+    for _ in 0..2 {
+        drop(
+            window
+                .app
+                .apply_workspace_model_update(ModelUpdate::ConnectedClosed {
+                    model: writable.clone(),
+                    closed: Vec::new(),
+                    proof: None,
+                }),
+        );
+        assert!(
+            !window
+                .app
+                .durable
+                .pending_terminal_creations
+                .contains(&card)
+        );
+        assert!(window.app.terminal_start_in_flight(card));
+    }
+    assert_eq!(inserts(&window.rx, card), 0);
+}

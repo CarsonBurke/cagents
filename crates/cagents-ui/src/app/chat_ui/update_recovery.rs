@@ -113,6 +113,8 @@ pub(super) struct Watch {
     pub(super) wait: UpdateWait,
     asking: bool,
     scheduled: bool,
+    /// A verified Ready answer whose pane retries still need the workspace.
+    deferred_release: bool,
 }
 
 impl Cagents {
@@ -149,6 +151,7 @@ impl Cagents {
     /// try again before it is asked; until it answers, panes say that it is
     /// still reopening conversations.
     pub(super) fn update_refused(&mut self) -> Task<Message> {
+        self.chat_ui.update_recovery.deferred_release = false;
         if !crate::device::is_remote() && !self.chat_ui.update_recovery.wait.holds() {
             self.set_update_wait(UpdateWait::Restoring);
         }
@@ -192,6 +195,9 @@ impl Cagents {
         answer: Result<StartupState, String>,
     ) -> Task<Message> {
         self.chat_ui.update_recovery.asking = false;
+        if !matches!(&answer, Ok(StartupState::Ready)) {
+            self.chat_ui.update_recovery.deferred_release = false;
+        }
         let wait = match &answer {
             Ok(state) => UpdateWait::of(state),
             Err(error) => {
@@ -232,6 +238,14 @@ impl Cagents {
         self.watch_update_recovery()
     }
 
+    pub(in crate::app) fn replay_workspace_update_recovery(&mut self) -> Task<Message> {
+        if self.chat_ui.update_recovery.deferred_release {
+            self.release_update_recovery()
+        } else {
+            Task::none()
+        }
+    }
+
     /// The daemon finished its recovery: what it refused is admitted now. A
     /// first message is the reader's to send again, so it only gets its Send
     /// back; a saved conversation reopens, as it would have at startup.
@@ -241,6 +255,11 @@ impl Cagents {
         if self.update_prepared || self.chat_ui.update_recovery.wait.holds() {
             return Task::none();
         }
+        if self.workspace_write_held() {
+            self.chat_ui.update_recovery.deferred_release = true;
+            return Task::none();
+        }
+        self.chat_ui.update_recovery.deferred_release = false;
         let mut releases = Vec::new();
         let cards = self.cards.keys().copied().collect::<Vec<_>>();
         for card in cards {
@@ -274,5 +293,48 @@ impl Cagents {
             }
         }
         Task::batch(releases)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn verified_update_ready_keeps_its_reconnect_until_the_workspace_is_writable() {
+        let mut app = crate::app::tests::context_inspector_test_app(false);
+        let card =
+            super::super::tests::live_chat_for_provider(&mut app, Provider::Claude, Some("thread"));
+        let target = super::super::tests::chat_runtime(&app, card).target;
+        let runtime = app.chat_runtime_mut(target).unwrap();
+        runtime.start_blocked = Some(blocked_recovery::Reopen::UpdateRecovery);
+        runtime.disconnected = true;
+        app.set_workspace_reopening(Some(
+            crate::app::shared_views::WorkspaceReopening::Unverified,
+        ));
+
+        drop(app.handle_chat_ui(Action::UpdateRecoveryReady));
+        drop(app.replay_workspace_update_recovery());
+        assert_eq!(
+            super::super::tests::chat_runtime(&app, card).start_blocked,
+            Some(blocked_recovery::Reopen::UpdateRecovery),
+        );
+        assert!(!app.chat_start_pending(card));
+
+        app.set_workspace_reopening(None);
+        drop(app.replay_workspace_update_recovery());
+        let attempt = app
+            .chat_ui
+            .attempt(card)
+            .expect("the saved chat reconnects when writable")
+            .target;
+        assert!(
+            super::super::tests::chat_runtime(&app, card)
+                .start_blocked
+                .is_none()
+        );
+        assert!(!app.chat_ui.update_recovery.deferred_release);
+        drop(app.replay_workspace_update_recovery());
+        assert_eq!(app.chat_ui.attempt(card).unwrap().target, attempt);
     }
 }

@@ -3162,6 +3162,9 @@ impl Cagents {
             }
             Action::RenameCancel => self.dismiss_rename(),
             Action::RenameSubmit => {
+                if self.chrome_ui.rename.is_some() && self.refuse_workspace_write() {
+                    return Task::none();
+                }
                 let Some((target, draft)) = self.chrome_ui.rename.as_ref() else {
                     return Task::none();
                 };
@@ -4533,6 +4536,9 @@ impl Cagents {
             ),
             RenameTarget::Channel(id) => self.channel_rename_copy(*id, blank),
         };
+        let hold = self.workspace_write_hold_reason();
+        let caption = hold.unwrap_or(caption);
+        let submit = submit.filter(|_| hold.is_none());
         Some(
             widget::container(
                 widget::column::with_children(vec![

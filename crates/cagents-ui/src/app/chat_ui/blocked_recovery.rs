@@ -618,7 +618,7 @@ impl Cagents {
     /// make, which also lifts a startup restore's attach-only rule for this
     /// pane. The provider starts on the conversation with nothing sent.
     pub(super) fn reopen_stopped(&mut self, card: CardId) -> Task<Message> {
-        if self.shared_views.reopening.is_some() || self.chat_start_pending(card) {
+        if self.workspace_holds_chat_start(card) || self.chat_start_pending(card) {
             return Task::none();
         }
         if let Some(CardRuntime::Chat(runtime)) = self.cards.get_mut(&card) {
@@ -644,7 +644,7 @@ impl Cagents {
     }
 
     pub(super) fn begin_fresh_conversation(&mut self, card: CardId) -> Task<Message> {
-        if !self.chat_offers_fresh_conversation(card) {
+        if self.workspace_holds_chat_start(card) || !self.chat_offers_fresh_conversation(card) {
             return Task::none();
         }
         // The draft Fresh keeps must be complete: its button is disabled
@@ -707,10 +707,7 @@ impl Cagents {
                 Err(_) => self.end_chat(target.card, None, Some(source), close_fresh_conversation),
             };
         }
-        let Some(Phase::Closing {
-            restart: Some(replacement),
-            ..
-        }) = self.chat_ui.finish(target, |phase| {
+        let fresh = |phase: &Phase| {
             matches!(
                 phase,
                 Phase::Closing {
@@ -718,19 +715,55 @@ impl Cagents {
                     ..
                 }
             )
-        })
+        };
+        if !self
+            .chat_ui
+            .phases
+            .get(&target.card)
+            .is_some_and(|phase| phase.target() == target && fresh(phase))
+        {
+            return Task::none();
+        }
+        let current = self.card_state(target.card).is_some_and(|state| {
+            state.existence.is_open()
+                && matches!(&state.kind, CardKind::Chat(current) if current == &requested)
+        }) && self.chat_return_session(target.card).as_ref() == Some(&source);
+        if current
+            && result.is_ok()
+            && self.deleting_card_reason(target.card).is_none()
+            && self.workspace_holds_chat_start(target.card)
+            && self.defer_chat_transition_until_writable(
+                target,
+                Action::FreshCloseFinished(
+                    target,
+                    Box::new(source.clone()),
+                    Box::new(requested),
+                    Ok(()),
+                ),
+            )
+        {
+            return Task::none();
+        }
+        let Some(Phase::Closing {
+            restart: Some(replacement),
+            ..
+        }) = self.chat_ui.finish(target, fresh)
         else {
             return Task::none();
         };
-        if self.card_state(target.card).is_none_or(|state| {
-            !state.existence.is_open()
-                || !matches!(&state.kind, CardKind::Chat(current) if current == &requested)
-        }) || self.chat_return_session(target.card).as_ref() != Some(&source)
-        {
+        if !current {
             return Task::none();
         }
         if let Err(error) = result {
             return self.refuse_chat_close(target.card, source, error);
+        }
+        if self.workspace_holds_chat_start(target.card)
+            || self.chat_awaiting_admission(target.card)
+            || self.holds_reopen(target.card)
+            || self.shared_views.quarantined.contains(&target.card)
+        {
+            self.status = Some(TransientNotice::warning(WAITING_FOR_WORKSPACE));
+            return Task::none();
         }
         if self.refuse_for_deleting_card(target.card) {
             if let Some(CardRuntime::Chat(runtime)) = self.cards.get_mut(&target.card) {

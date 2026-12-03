@@ -371,6 +371,46 @@ fn a_hand_over_is_asked_for_once_and_never_for_an_ended_page() {
     assert!(app.browser_agents.requested.is_empty());
 }
 
+#[test]
+fn a_hand_over_waits_before_recording_a_request_but_an_admitted_reply_settles() {
+    let (mut app, card, browser) = app_with_agent_page(BrowserControl::Agent);
+    let take_over = || Action::SetControl {
+        browser,
+        control: BrowserControl::Person,
+        pressed: false,
+    };
+    app.set_workspace_reopening(Some(shared_views::WorkspaceReopening::Unverified));
+    drop(app.update_browser_agent(take_over()));
+    assert!(app.browser_agents.requested.is_empty());
+    assert!(app.status.is_some());
+    #[cfg(feature = "integrated-browser")]
+    {
+        assert!(app.browser_input_waits_for_workspace(card));
+        assert!(app.browser_take_over_on_input(card).is_none());
+    }
+    #[cfg(not(feature = "integrated-browser"))]
+    let _ = card;
+
+    app.set_workspace_reopening(None);
+    drop(app.update_browser_agent(take_over()));
+    assert_eq!(
+        app.browser_agents.requested.get(&browser),
+        Some(&BrowserControl::Person)
+    );
+
+    app.set_workspace_reopening(Some(shared_views::WorkspaceReopening::Unverified));
+    app.workspace_model.browser_agents[0].control = BrowserControl::Person;
+    drop(app.update_browser_agent(Action::ControlSet {
+        browser,
+        control: BrowserControl::Person,
+        pressed: false,
+        result: Ok(()),
+    }));
+    assert!(app.browser_agents.requested.is_empty());
+    #[cfg(feature = "integrated-browser")]
+    assert!(!app.browser_input_waits_for_workspace(card));
+}
+
 #[cfg(feature = "integrated-browser")]
 #[test]
 fn only_the_persons_press_in_a_page_the_agent_controls_takes_it_over() {
@@ -409,6 +449,20 @@ fn popups_from_agent_pages_ask_the_daemon_or_are_blocked() {
     let (mut app, card, _) = app_with_agent_page(BrowserControl::Agent);
     app.workspace_model.browser_agents.clear();
     assert!(app.browser_agent_popup(card, url.clone()).is_none());
+}
+
+#[cfg(feature = "integrated-browser")]
+#[test]
+fn an_agent_popup_while_reopening_cannot_fall_through_to_the_persons_profile() {
+    let url = Url::parse("https://example.test/popup").unwrap();
+    let (mut app, card, _) = app_with_agent_page(BrowserControl::Agent);
+    app.set_workspace_reopening(Some(shared_views::WorkspaceReopening::Unverified));
+
+    let held = app
+        .browser_agent_popup(card, url)
+        .expect("agent popup handled");
+    assert_eq!(held.units(), 0);
+    assert!(app.status.is_some());
 }
 
 #[cfg(feature = "integrated-browser")]

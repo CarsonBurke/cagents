@@ -901,7 +901,7 @@ impl Cagents {
             self.report_refused_close(&scope, operation, card, &error);
             return projected;
         }
-        if self.shared_views.reopening.is_some()
+        if self.workspace_write_held()
             && matches!(
                 change,
                 Change::Update { .. } | Change::UpdateTerminalSource { .. }
@@ -1244,6 +1244,9 @@ impl Cagents {
     /// Asks the registry again for a new terminal it refused. The pane waits
     /// for that answer as it waited for the first.
     pub(super) fn retry_refused_terminal_creation(&mut self, card: CardId) -> Task<Message> {
+        if self.refuse_workspace_write() {
+            return Task::none();
+        }
         self.shared_views.refused_creations.remove(&card);
         self.shared_views.sent_creations.remove(&card);
         self.cards.insert(card, CardRuntime::Loading);
@@ -2340,6 +2343,9 @@ impl Cagents {
     }
 
     fn pane_transfer_source(&self, card: CardId) -> Option<(&View, &Path)> {
+        if self.workspace_write_held() {
+            return None;
+        }
         if self.pane_move_lifecycle_pending(card)
             || self.focused_repository_is_saving()
             || matches!(self.cards.get(&card), Some(CardRuntime::Repository(runtime)) if runtime.is_saving())
@@ -2489,7 +2495,7 @@ impl Cagents {
         card: CardId,
         channel: crate::model::ChannelId,
     ) -> Task<Message> {
-        if self.workspace_inputs_blocked() {
+        if self.workspace_inputs_blocked() || self.refuse_workspace_write() {
             return Task::none();
         }
         if self.pane_move_lifecycle_pending(card) {
@@ -2519,16 +2525,13 @@ impl Cagents {
         self.shared_views
             .requested_transfers
             .insert(operation, card);
-        if let Err(error) = self.workspace_model_tx.try_send(
-            ModelEdit::ChangeView {
-                scope,
-                expected_revision,
-                operation,
-                change,
-            }
-            .into(),
-        ) {
-            self.reject_pane_transfer(operation, format!("Could not queue the move: {error}"));
+        if !self.publish_model_edit(ModelEdit::ChangeView {
+            scope,
+            expected_revision,
+            operation,
+            change,
+        }) {
+            self.reject_pane_transfer(operation, "The workspace connection is unavailable.".into());
         }
         // Runtime and local placement remain authoritative until the daemon
         // acknowledges the atomic transfer. Reconciliation retains the actor.
@@ -2543,7 +2546,7 @@ impl Cagents {
     }
 
     pub(super) fn publish_new_managed_pane(&mut self, scope: Scope, card: CardId) {
-        if self.shared_views.reopening.is_some()
+        if self.workspace_write_held()
             || !self.shared_views.initialized.contains(&scope)
             || self.shared_views.blocked.contains(&scope)
             || matches!(&scope, Scope::Channel(id) if self.channel_ui.was_deleted(*id) || self.channel_ui.is_deleting(*id))
@@ -2721,7 +2724,7 @@ impl Cagents {
 
     pub(super) fn publish_view_changes(&mut self) {
         if self.shared_views.applying
-            || self.shared_views.reopening.is_some()
+            || self.workspace_write_held()
             || self.workspace_model.identity == crate::workspace_model::NO_REGISTRY
         {
             return;
@@ -2765,7 +2768,7 @@ impl Cagents {
         projection: ViewProjection<'_>,
         projected_scopes: Vec<Scope>,
     ) -> bool {
-        if self.shared_views.reopening.is_some() {
+        if self.workspace_write_held() {
             return false;
         }
         let mut phase = WorkspaceProjectionTiming::new(matches!(projection, ViewProjection::All));
@@ -2792,7 +2795,7 @@ impl Cagents {
         projection: ViewProjection<'_>,
     ) -> bool {
         if self.shared_views.applying
-            || self.shared_views.reopening.is_some()
+            || self.workspace_write_held()
             || self.workspace_model.identity == crate::workspace_model::NO_REGISTRY
         {
             return false;
@@ -3185,7 +3188,7 @@ impl Cagents {
         if let Some(operation) = operation {
             self.settle_detached_close(&scope, operation);
             self.shared_views.requested_transfers.remove(&operation);
-            if self.shared_views.reopening.is_some()
+            if self.workspace_write_held()
                 && self.shared_views.pending.iter().any(|(id, _, change)| {
                     *id == operation
                         && matches!(change, Change::Update { pane, .. } | Change::UpdateTerminalSource { pane, .. }
@@ -3205,7 +3208,7 @@ impl Cagents {
             self.shared_views.seed_attempts.remove(&scope);
             self.shared_views.seed_failures.remove(&scope);
             self.shared_views.initialized.insert(scope.clone());
-            if self.shared_views.reopening.is_some() {
+            if self.workspace_write_held() {
                 self.shared_views.deferred_seed_publications.insert(scope);
             } else {
                 self.publish_seeded_view_changes(scope, &HashSet::new());
@@ -3323,7 +3326,7 @@ impl Cagents {
     /// Keep that edit over the new owner and give its retry a distinct receipt:
     /// the original old-scope operation can still acknowledge a harmless no-op.
     pub(super) fn retarget_transferred_pane_updates(&mut self, acknowledged: Option<CardId>) {
-        if self.shared_views.reopening.is_some() {
+        if self.workspace_write_held() {
             self.shared_views
                 .deferred_transfer_updates
                 .extend(acknowledged);
@@ -3781,7 +3784,7 @@ impl Cagents {
         &mut self,
         repository: Option<(&[&Path], &HashSet<Scope>)>,
     ) -> Task<Message> {
-        if self.shared_views.reopening.is_none() {
+        if !self.workspace_write_held() {
             self.resume_deferred_view_publications();
             self.publish_unpublished_local_chats();
         }
@@ -4936,10 +4939,18 @@ impl Cagents {
         }
         current.extend(retained_upgrades);
         for shared in &view.panes {
-            // The committed snapshot can name a retained actor without
-            // admitting the view's migration or other chat effects.
-            if self.shared_views.reopening.is_some() && matches!(shared.kind, CardKind::Chat(_)) {
-                continue;
+            if self.workspace_write_held() {
+                // A committed descriptor can attach its existing worker. A
+                // reservation still needs the writable pass to release its
+                // one start, so leave the local intent and receipt intact.
+                if matches!(shared.kind, CardKind::Chat(_))
+                    || matches!(&shared.kind, CardKind::Terminal(session)
+                        if (shared.pending_terminal_start && session.continuity.live_proof().is_none())
+                            || self.durable.pending_terminal_creations.contains(&shared.id)
+                            || self.shared_views.defaults.contains_key(&shared.id))
+                {
+                    continue;
+                }
             }
             if self.shared_views.quarantined.contains(&shared.id) {
                 // A new terminal its view accepted and fences waits for no

@@ -195,7 +195,8 @@ impl Cagents {
     /// a worktree's oldest channel, the main checkout's oldest one named
     /// after it, or else a new one named after the branch.
     pub(in crate::app) fn adopt_strip_cards(&mut self) {
-        if self.channel_ui.pending_worktree_owners.is_some()
+        if self.workspace_write_held()
+            || self.channel_ui.pending_worktree_owners.is_some()
             || !std::mem::take(&mut self.channel_ui.strip_adoption_pending)
             || self.workspace_model.identity == crate::workspace_model::NO_REGISTRY
         {

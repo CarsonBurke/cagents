@@ -501,6 +501,8 @@ pub struct State {
     /// clears is cleared here too (#3403).
     retitles: HashMap<ChannelId, Retitles>,
     reopening: HashMap<ChannelId, PendingReopen>,
+    deferred_writes: HashMap<ChannelId, DeferredChannelWrite>,
+    deferred_titles: HashMap<CardId, DeferredChannelTitle>,
     /// Emptied channels waiting for their view publication to settle, by the
     /// incarnation the close saw, with what made each a candidate. The
     /// registry checks that incarnation and the settled view revision before
@@ -546,6 +548,33 @@ struct PendingReopen {
     home: crate::workspace_model::ChannelIncarnation,
     sent: std::time::Instant,
     intents: Vec<Reopen>,
+    retirement_answered: bool,
+}
+
+#[derive(Debug)]
+enum DeferredChannelWrite {
+    CloseAccepted(uuid::Uuid),
+    WaitingToClose {
+        target: DeferredChannelDeletion,
+        deadline: Instant,
+    },
+    EditorsResolved(DeferredChannelDeletion),
+}
+
+#[derive(Debug)]
+struct DeferredChannelDeletion {
+    registry: uuid::Uuid,
+    ordinal: Option<u32>,
+    project: ProjectId,
+    consent: Consent,
+}
+
+#[derive(Debug)]
+struct DeferredChannelTitle {
+    home: crate::workspace_model::ChannelIncarnation,
+    source: CardKind,
+    title: String,
+    title_source: crate::model::ChannelTitleSource,
 }
 
 #[derive(Debug)]
@@ -885,7 +914,7 @@ impl Cagents {
                 .channel_ui
                 .reopening
                 .get(&id)
-                .is_some_and(|pending| pending.sent == sent)
+                .is_some_and(|pending| pending.sent == sent && !pending.retirement_answered)
             {
                 self.fail_channel_reopen(id, "Could not confirm whether the channel closed. Reconnect the service and try reopening again.");
             }
@@ -901,6 +930,12 @@ impl Cagents {
                 .get(&id)
                 .is_none_or(|attempt| attempt.operation != operation)
             {
+                return Task::none();
+            }
+            if result.is_ok() && self.workspace_write_held() && !self.channel_ui.was_deleted(id) {
+                self.channel_ui
+                    .deferred_writes
+                    .insert(id, DeferredChannelWrite::CloseAccepted(operation));
                 return Task::none();
             }
             let attempt = self.channel_ui.closing.remove(&id).unwrap();
@@ -1019,6 +1054,9 @@ impl Cagents {
             Action::Delete(id) => self.begin_channel_deletion(id, false),
             Action::RequestDelete(id) => self.begin_channel_deletion(id, true),
             Action::ConfirmDelete => {
+                if self.refuse_workspace_write() {
+                    return Task::none();
+                }
                 let Some(deletion) = self.channel_ui.dialog.take() else {
                     return Task::none();
                 };
@@ -1056,6 +1094,9 @@ impl Cagents {
         title_source: crate::model::ChannelTitleSource,
         checkout: Option<PathBuf>,
     ) -> Option<ChannelId> {
+        if self.refuse_workspace_write() {
+            return None;
+        }
         let project = self
             .sidebar_model
             .projects
@@ -1253,6 +1294,7 @@ impl Cagents {
                 home,
                 sent: std::time::Instant::now(),
                 intents: Vec::new(),
+                retirement_answered: false,
             });
         if let Some(index) = pending
             .intents
@@ -1273,6 +1315,12 @@ impl Cagents {
     }
 
     pub(super) fn finish_channel_reopen(&mut self, id: ChannelId) -> Task<Message> {
+        if self.workspace_write_held() {
+            if let Some(pending) = self.channel_ui.reopening.get_mut(&id) {
+                pending.retirement_answered = true;
+            }
+            return Task::none();
+        }
         let Some(pending) = self.channel_ui.reopening.remove(&id) else {
             return Task::none();
         };
@@ -1295,6 +1343,88 @@ impl Cagents {
                 }
                 Reopen::Pane(card) if same_home => tasks.push(self.reopen_closed_pane(card)),
                 Reopen::Pane(_) => {}
+            }
+        }
+        Task::batch(tasks)
+    }
+
+    /// The writable observer installed the same registry's current model.
+    /// Recheck each completion rather than authorizing it from the held view.
+    pub(super) fn resume_workspace_channel_writes(&mut self) -> Task<Message> {
+        if self.workspace_write_held() {
+            return Task::none();
+        }
+        let mut tasks = Vec::new();
+        for (id, write) in std::mem::take(&mut self.channel_ui.deferred_writes) {
+            let changed = "The channel changed while waiting for the shared workspace. Review it before deleting again.";
+            match write {
+                DeferredChannelWrite::CloseAccepted(operation) => tasks
+                    .push(self.handle_channel_ui(Action::SessionsClosed(id, operation, Ok(())))),
+                DeferredChannelWrite::WaitingToClose { target, deadline }
+                    if self.channel_ui.deleting.get(&id) == Some(&deadline) =>
+                {
+                    if self.deferred_channel_deletion_current(id, &target) {
+                        // Waiting for the workspace does not spend a session's
+                        // separate deadline to finish opening.
+                        let now = Instant::now();
+                        let deadline = now + CHANNEL_DELETE_START_TIMEOUT;
+                        self.channel_ui.deleting.insert(id, deadline);
+                        tasks.push(self.poll_channel_deletion(id, deadline, now));
+                    } else {
+                        self.channel_ui.deleting.remove(&id);
+                        self.channel_ui.failed.insert(id, changed.into());
+                        self.status = Some(TransientNotice::warning(changed));
+                        self.refresh_sidebar_channels();
+                    }
+                }
+                DeferredChannelWrite::WaitingToClose { .. } => {}
+                DeferredChannelWrite::EditorsResolved(target) => {
+                    if self.deferred_channel_deletion_current(id, &target) {
+                        tasks.push(self.resume_channel_deletion(id));
+                    } else {
+                        self.cancel_channel_deletion(id);
+                        self.status = Some(TransientNotice::warning(changed));
+                    }
+                }
+            }
+        }
+        let acknowledged: Vec<_> = self
+            .channel_ui
+            .reopening
+            .iter()
+            .filter(|(_, pending)| pending.retirement_answered)
+            .map(|(&id, pending)| (id, pending.home))
+            .collect();
+        for (id, home) in acknowledged {
+            if home.registry == self.workspace_model.identity
+                && self
+                    .workspace_model
+                    .channel(id)
+                    .is_none_or(|channel| channel.ordinal == home.creation_ordinal)
+            {
+                tasks.push(self.finish_channel_reopen(id));
+            } else {
+                self.fail_channel_reopen(
+                    id,
+                    "The workspace changed. Reopen this pane again if it is still available.",
+                );
+            }
+        }
+        for (card, deferred) in std::mem::take(&mut self.channel_ui.deferred_titles) {
+            if deferred.home.registry == self.workspace_model.identity
+                && self
+                    .workspace_model
+                    .channel(deferred.home.channel)
+                    .is_some_and(|channel| channel.ordinal == deferred.home.creation_ordinal)
+                && self
+                    .card_state(card)
+                    .is_some_and(|card| card.existence.is_open() && card.kind == deferred.source)
+                && self.durable.channels.iter().any(|channel| {
+                    channel.id == deferred.home.channel
+                        && self.channel_primary_chat(channel) == Some(card)
+                })
+            {
+                self.suggest_channel_title(card, deferred.title, deferred.title_source);
             }
         }
         Task::batch(tasks)
@@ -1495,7 +1625,7 @@ impl Cagents {
     /// needs no live conversation to vouch for it, which one that failed to
     /// reconnect could not.
     pub(super) fn restore_channel_names(&mut self) {
-        if self.shared_views.reopening.is_some() {
+        if self.workspace_write_held() {
             return;
         }
         let names = std::mem::take(&mut self.channel_ui.names);
@@ -1570,15 +1700,14 @@ impl Cagents {
     /// nothing. Startup, including the relaunch an update makes, is when
     /// channels emptied while no window watched them are found.
     pub(super) fn sweep_empty_channels(&mut self) {
-        let sweep = &mut self.channel_ui.sweep;
-        if *sweep != Sweep::Ready
+        if self.channel_ui.sweep != Sweep::Ready
             || self.shared_views.registry_unavailable
-            || self.shared_views.reopening.is_some()
+            || self.workspace_write_held()
             || self.workspace_model.identity == crate::workspace_model::NO_REGISTRY
         {
             return;
         }
-        *sweep = Sweep::Done;
+        self.channel_ui.sweep = Sweep::Done;
         let empty = self
             .durable
             .channels
@@ -1783,7 +1912,7 @@ impl Cagents {
     /// View publication supplies the settled revision. The registry checks
     /// that exact revision and the channel's incarnation before retiring it.
     pub(super) fn retire_settled_empty_channels(&mut self) {
-        if self.shared_views.reopening.is_some() {
+        if self.workspace_write_held() {
             return;
         }
         let candidates = self
@@ -1826,15 +1955,16 @@ impl Cagents {
                 self.channel_ui.retire_candidates.remove(&captured);
                 continue;
             }
+            let revision = view.revision;
             let edit = ModelEdit::RetireEmptyChannel {
                 home: captured,
-                expected_view_revision: view.revision,
+                expected_view_revision: revision,
             };
-            if self.workspace_model_tx.try_send(edit.into()).is_ok() {
+            if self.publish_model_edit(edit) {
                 self.channel_ui.retire_candidates.remove(&captured);
                 self.channel_ui
                     .retiring
-                    .insert(channel, (view.revision, std::time::Instant::now()));
+                    .insert(channel, (revision, std::time::Instant::now()));
             }
         }
     }
@@ -1915,7 +2045,7 @@ impl Cagents {
     /// Opens a channel's delete confirmation, or deletes an empty channel at
     /// once unless `always_confirm`.
     fn begin_channel_deletion(&mut self, id: ChannelId, always_confirm: bool) -> Task<Message> {
-        if self.channel_ui.is_deleting(id) {
+        if self.channel_ui.is_deleting(id) || self.refuse_workspace_write() {
             return Task::none();
         }
         let Some(channel) = self
@@ -2051,6 +2181,20 @@ impl Cagents {
 
     /// The unsaved editors of a confirmed deletion are saved or discarded.
     pub(super) fn resume_channel_deletion(&mut self, id: ChannelId) -> Task<Message> {
+        if self.workspace_write_held() {
+            if self
+                .channel_ui
+                .resolving
+                .as_ref()
+                .is_some_and(|(resolving, _)| *resolving == id)
+                && let Some(target) = self.deferred_channel_deletion(id)
+            {
+                self.channel_ui
+                    .deferred_writes
+                    .insert(id, DeferredChannelWrite::EditorsResolved(target));
+            }
+            return Task::none();
+        }
         match self.channel_ui.resolving.take() {
             Some((resolving, consent)) if resolving == id => {
                 self.delete_consented_channel(id, &consent)
@@ -2060,6 +2204,43 @@ impl Cagents {
                 Task::none()
             }
         }
+    }
+
+    fn deferred_channel_deletion(&self, id: ChannelId) -> Option<DeferredChannelDeletion> {
+        let channel = self
+            .durable
+            .channels
+            .iter()
+            .find(|channel| channel.id == id)?;
+        Some(DeferredChannelDeletion {
+            registry: self.workspace_model.identity,
+            ordinal: self
+                .workspace_model
+                .channel(id)
+                .map(|channel| channel.ordinal),
+            project: channel.project_id,
+            consent: self.channel_deletion_consent(channel),
+        })
+    }
+
+    fn deferred_channel_deletion_current(
+        &self,
+        id: ChannelId,
+        target: &DeferredChannelDeletion,
+    ) -> bool {
+        self.workspace_model.identity == target.registry
+            && self
+                .workspace_model
+                .channel(id)
+                .map(|channel| channel.ordinal)
+                == target.ordinal
+            && self.durable.channels.iter().any(|channel| {
+                channel.id == id
+                    && channel.project_id == target.project
+                    && target
+                        .consent
+                        .covers(&self.channel_deletion_consent(channel))
+            })
     }
 
     pub(super) fn cancel_channel_deletion(&mut self, id: ChannelId) {
@@ -2140,6 +2321,9 @@ impl Cagents {
     /// show - the same treatment worktree deletion gives the cards of the
     /// directory it removes.
     pub(super) fn delete_channel(&mut self, id: ChannelId) -> Task<Message> {
+        if !self.channel_ui.was_deleted(id) && self.refuse_workspace_write() {
+            return Task::none();
+        }
         self.delete_channels(vec![id])
     }
 
@@ -2250,6 +2434,16 @@ impl Cagents {
         if self.channel_ui.deleting.get(&id) != Some(&deadline)
             || self.channel_ui.closing.contains_key(&id)
         {
+            return Task::none();
+        }
+        if self.workspace_write_held()
+            && !self.channel_ui.was_deleted(id)
+            && let Some(target) = self.deferred_channel_deletion(id)
+        {
+            self.channel_ui.deferred_writes.insert(
+                id,
+                DeferredChannelWrite::WaitingToClose { target, deadline },
+            );
             return Task::none();
         }
         let Some(cards) = self
@@ -2576,9 +2770,9 @@ impl Cagents {
         let mut retained_scope = None;
         let channel = Arc::make_mut(&mut self.durable).channels.remove(index);
         self.channel_ui.deferred_project_deletions.remove(&id);
-        // An observing window can project a peer's confirmed deletion during
-        // reopening without sending the usual no-op echo to the writer.
-        if !passive || self.shared_views.reopening.is_none() {
+        // While reopening, authorized cleanup can project a channel the
+        // registry already removed without echoing its deletion to the writer.
+        if !self.workspace_write_held() {
             self.publish_model_edit(ModelEdit::DeleteChannel { id });
         }
         self.channel_ui.deleted.insert(id);
@@ -2801,6 +2995,9 @@ impl Cagents {
                 "The last attempt failed: {failure}"
             )));
         }
+        if let Some(reason) = self.workspace_write_hold_reason() {
+            rows.push(design::caption(reason).into());
+        }
         let actions = super::dialog_ui::confirmation_actions(
             crate::ui_controls::button::secondary("Cancel")
                 .id(widget::Id::new("dialog.channel.close"))
@@ -2808,7 +3005,10 @@ impl Cagents {
             crate::ui_controls::button::destructive("Delete channel")
                 .instead("Retry delete", dialog.failure.is_some())
                 .id(widget::Id::new("dialog.channel.confirm"))
-                .on_press(Message::ChannelUi(Action::ConfirmDelete)),
+                .on_press_maybe(
+                    (!self.workspace_write_held())
+                        .then_some(Message::ChannelUi(Action::ConfirmDelete)),
+                ),
         );
         // A long failure or list of unsaved editors scrolls; the answers stay
         // in reach.
@@ -2857,6 +3057,33 @@ impl Cagents {
         }) else {
             return false;
         };
+        if self.workspace_write_held() {
+            if let (Some(channel), Some(card_state)) =
+                (self.workspace_model.channel(id), self.card_state(card))
+                && self
+                    .channel_ui
+                    .deferred_titles
+                    .get(&card)
+                    .is_none_or(|deferred| {
+                        deferred
+                            .title_source
+                            .accepts_refresh(&deferred.title, source)
+                    })
+            {
+                let deferred = DeferredChannelTitle {
+                    home: crate::workspace_model::ChannelIncarnation {
+                        registry: self.workspace_model.identity,
+                        channel: id,
+                        creation_ordinal: channel.ordinal,
+                    },
+                    source: card_state.kind.clone(),
+                    title,
+                    title_source: source,
+                };
+                self.channel_ui.deferred_titles.insert(card, deferred);
+            }
+            return false;
+        }
         let expected_revision = view.revision;
         Arc::make_mut(&mut self.durable).channels[index].title = title.clone();
         Arc::make_mut(&mut self.durable).channels[index].title_source = source;

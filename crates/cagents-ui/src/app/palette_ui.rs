@@ -577,6 +577,10 @@ impl Cagents {
     }
 
     fn run_palette_command(&mut self, message: Message) -> Task<Message> {
+        if self.palette_workspace_hold_reason(&message).is_some() {
+            self.refuse_workspace_write();
+            return Task::none();
+        }
         if let Some(key) = entry_key(&message) {
             self.settings
                 .palette_recents
@@ -603,6 +607,19 @@ impl Cagents {
             .focused()
             .map_or_else(Task::none, |card| self.focus_pane_keyboard(card));
         restore.chain(command)
+    }
+
+    fn palette_workspace_hold_reason(&self, message: &Message) -> Option<&'static str> {
+        let reason = self.workspace_write_hold_reason()?;
+        match message {
+            Message::RunCommand(Command::NewTerminal | Command::NewChannel)
+            | Message::MovePaneToChannel { .. } => Some(reason),
+            Message::RunCommand(Command::ReopenPane) => self
+                .latest_reopen_candidate()
+                .filter(|&card| !self.closed_pane_reopen_admitted(card))
+                .map(|_| reason),
+            _ => None,
+        }
     }
 
     /// Whether the next key press is a shortcut being recorded or a key to
@@ -1342,13 +1359,15 @@ impl Cagents {
             .filter_map(|(index, entry)| {
                 let identity = entry.identity.clone()?;
                 let label = entry.label.as_str();
-                let detail: Element<'_, Message> = match &entry.detail {
-                    Detail::Shortcut { chords, .. } => crate::interaction::chords_caps(
+                let hold = self.palette_workspace_hold_reason(&entry.message);
+                let detail: Element<'_, Message> = match (hold, &entry.detail) {
+                    (Some(reason), _) => design::caption(reason).into(),
+                    (None, Detail::Shortcut { chords, .. }) => crate::interaction::chords_caps(
                         chords
                             .iter()
                             .map(|chord| crate::interaction::KeyChord::new(chord.as_str())),
                     ),
-                    detail => design::caption(self.palette_detail(detail))
+                    (None, detail) => design::caption(self.palette_detail(detail))
                         .wrapping(iced::widget::text::Wrapping::None)
                         .into(),
                 };
@@ -1369,9 +1388,9 @@ impl Cagents {
                 .padding([0, 12])
                 .width(Length::Fill)
                 .height(ROW_HEIGHT)
-                .on_press(Message::Palette(Action::Run(MessageBox(Box::new(
-                    entry.message.clone(),
-                )))))
+                .on_press_maybe(hold.is_none().then(|| {
+                    Message::Palette(Action::Run(MessageBox(Box::new(entry.message.clone()))))
+                }))
                 .into();
                 Some(row::owned(identity, button))
             })
@@ -1420,6 +1439,10 @@ impl Cagents {
     /// Reopens this exact closed pane, including after its channel's retirement
     /// settles. A later close must never change the intent being replayed.
     pub(super) fn reopen_closed_pane(&mut self, id: CardId) -> Task<Message> {
+        if !self.closed_pane_reopen_admitted(id) {
+            self.refuse_workspace_write();
+            return Task::none();
+        }
         let Some(index) = self
             .recently_closed
             .iter()
@@ -1431,6 +1454,10 @@ impl Cagents {
         };
         let scope = self.active_workspace_destination();
         let (card, saved_scope) = self.recently_closed[index].clone();
+        if self.workspace_write_held() && card.kind.is_utility() {
+            self.recently_closed.remove(index);
+            return self.open_utility_card(card.kind);
+        }
         if let Some(entry) = self.kept_chat_entry(id)
             && !crate::device::is_remote()
             && !entry.session.launch.recipe.working_directory.is_dir()
@@ -1496,6 +1523,49 @@ impl Cagents {
             self.abandon_empty_revival(retired, previous)
         });
         Task::batch([scope, reopened, abandoned])
+    }
+
+    fn closed_pane_reopen_admitted(&self, id: CardId) -> bool {
+        if !self.workspace_write_held() {
+            return true;
+        }
+        let Some((card, _)) = self.recently_closed.iter().find(|(card, _)| card.id == id) else {
+            return self
+                .kept_chat_entry(id)
+                .is_none_or(|entry| self.resume_existing_while_held(&entry.session).is_some());
+        };
+        card.kind.is_utility()
+            || matches!(&card.kind, CardKind::Chat(session)
+                if (session.launch.session_id.is_some() || self.has_background_close(session))
+                    && self.resume_existing_while_held(session).is_some())
+    }
+
+    fn latest_reopen_candidate(&self) -> Option<CardId> {
+        let scope = self.active_workspace_destination();
+        // The latest pane closed here, or in a channel that retired when it
+        // closed, which reopening brings back.
+        let recent = self.recently_closed.iter().rfind(|(_, saved_scope)| {
+            *saved_scope == scope
+                || matches!(saved_scope, Some(WorkspaceDestination::Channel(id))
+                    if self.closed_channel_reopens_from(*id, scope))
+        });
+        recent
+            .map(|(card, _)| match &card.kind {
+                CardKind::Terminal(terminal) => self
+                    .terminal_return_draft(terminal.id, None)
+                    .filter(|origin| self.kept_chat_entry(*origin).is_some())
+                    .unwrap_or(card.id),
+                _ => card.id,
+            })
+            .or_else(|| {
+                self.durable
+                    .kept_chat_drafts
+                    .keys()
+                    .filter_map(|id| self.kept_chat_entry(*id))
+                    .filter(|entry| self.can_reopen_kept_chat_here(entry, scope))
+                    .max_by_key(|entry| (entry.updated_at_unix_ms, entry.card))
+                    .map(|entry| entry.card)
+            })
     }
 
     fn can_reopen_kept_chat_here(
@@ -1626,34 +1696,9 @@ impl Cagents {
                 };
                 self.reorder_pane(id, before)
             }
-            Command::ReopenPane => {
-                let scope = self.active_workspace_destination();
-                // The latest pane closed here, or in a channel that retired
-                // when it closed, which reopening brings back.
-                let recent = self.recently_closed.iter().rfind(|(_, saved_scope)| {
-                    *saved_scope == scope
-                        || matches!(saved_scope, Some(WorkspaceDestination::Channel(id))
-                            if self.closed_channel_reopens_from(*id, scope))
-                });
-                let candidate = recent
-                    .map(|(card, _)| match &card.kind {
-                        CardKind::Terminal(terminal) => self
-                            .terminal_return_draft(terminal.id, None)
-                            .filter(|origin| self.kept_chat_entry(*origin).is_some())
-                            .unwrap_or(card.id),
-                        _ => card.id,
-                    })
-                    .or_else(|| {
-                        self.durable
-                            .kept_chat_drafts
-                            .keys()
-                            .filter_map(|id| self.kept_chat_entry(*id))
-                            .filter(|entry| self.can_reopen_kept_chat_here(entry, scope))
-                            .max_by_key(|entry| (entry.updated_at_unix_ms, entry.card))
-                            .map(|entry| entry.card)
-                    });
-                candidate.map_or_else(Task::none, |card| self.reopen_closed_pane(card))
-            }
+            Command::ReopenPane => self
+                .latest_reopen_candidate()
+                .map_or_else(Task::none, |card| self.reopen_closed_pane(card)),
             Command::FocusPane1
             | Command::FocusPane2
             | Command::FocusPane3
@@ -1728,6 +1773,39 @@ impl Cagents {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_held_reopen_leaves_the_palette_and_closed_pane_intact() {
+        let mut app = crate::app::tests::context_inspector_test_app(true);
+        let mut closed = app.durable.cards[0].clone();
+        closed.id = CardId::new();
+        let card = closed.id;
+        let scope = app.active_workspace_destination();
+        app.recently_closed.push((closed, scope));
+        drop(app.update_palette(Action::Open));
+        let recents = app.settings.palette_recents.clone();
+        let state = app.durable.clone();
+        let open = app.workspace.focused();
+        app.set_workspace_reopening(Some(
+            super::super::shared_views::WorkspaceReopening::Unverified,
+        ));
+        let message = Message::RunCommand(Command::ReopenPane);
+        assert_eq!(app.latest_reopen_candidate(), Some(card));
+        assert_eq!(
+            app.palette_workspace_hold_reason(&message),
+            app.workspace_write_hold_reason()
+        );
+        drop(app.run_palette_command(message));
+        drop(app.reopen_closed_pane(card)); // A keyboard or stale palette row can still dispatch.
+        assert!(app.palette.is_open());
+        assert_eq!(app.settings.palette_recents, recents);
+        assert_eq!(app.recently_closed[0].0.id, card);
+        assert_eq!(app.workspace.focused(), open);
+        assert!(Arc::ptr_eq(&state, &app.durable));
+
+        app.set_workspace_reopening(None);
+        assert!(app.closed_pane_reopen_admitted(card));
+    }
 
     /// Run a real scroll operation against the retained native widget tree.
     fn scroll_fixture_step(
