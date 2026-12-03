@@ -16,6 +16,7 @@ pub mod chat {
     pub use cagents::chat::*;
 
     pub(crate) mod claude_metadata;
+    mod json_size;
     pub mod native_holder;
     pub mod protocol;
     pub mod runtime;
