@@ -64,6 +64,7 @@ required-features = ["hot-reload"]
 [dependencies]
 cagents = { path = "../..", default-features = false, features = ["ui"] }
 cagents-dictate = { path = "../cagents-dictate" }
+cagents-git-watch = { path = "../cagents-git-watch" }
 # The widgets and views the application composes; see crates/cagents-ui-kit.
 cagents-ui-kit = { path = "../cagents-ui-kit" }
 # The chat pane's rendering leaves; see crates/cagents-ui-transcript.

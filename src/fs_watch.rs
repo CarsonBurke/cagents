@@ -22,6 +22,10 @@ use std::{
     thread,
 };
 
+#[cfg(any(feature = "host", feature = "ui"))]
+#[doc(hidden)]
+pub mod filesystem;
+
 #[cfg(target_os = "linux")]
 mod inotify;
 #[cfg(target_os = "linux")]

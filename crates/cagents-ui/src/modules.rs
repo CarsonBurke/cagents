@@ -5,6 +5,7 @@ const _: Option<&str> = option_env!("CAGENTS_CHECKOUT_ROOT");
 // The application modules name the shared library's modules from this crate's
 // root, as they did when both were one crate.
 use cagents::*;
+use cagents_git_watch as git_watch;
 
 pub mod app;
 #[cfg(feature = "integrated-browser")]

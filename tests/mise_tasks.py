@@ -28,8 +28,8 @@ LANES = {"cli": set(), "host": {"host"}, "ui": {"ui"}, "browser": {"browser-prot
 # packages of their own; the UI lanes select all three, and `ui` the shared
 # library with them. The CLI and host also
 # select the shared library tests in their own lanes.
-PACKAGES = {"cli": {"cagents", "cagents-cli"}, "host": {"cagents", "cagents-chat-host", "cagents-terminal-host", "cagents-host", "ghostty-vt"}, "ui": {"cagents", "cagents-ui", "cagents-ui-kit", "cagents-ui-transcript"},
-            "browser": {"cagents-ui", "cagents-ui-kit", "cagents-ui-transcript"},
+PACKAGES = {"cli": {"cagents", "cagents-cli"}, "host": {"cagents", "cagents-chat-host", "cagents-terminal-host", "cagents-git-watch", "cagents-host", "ghostty-vt"}, "ui": {"cagents", "cagents-ui", "cagents-ui-kit", "cagents-ui-transcript", "cagents-git-watch"},
+            "browser": {"cagents-ui", "cagents-ui-kit", "cagents-ui-transcript", "cagents-git-watch"},
             "editor": {"ceditor"}, "dictate": {"cagents-dictate"}}
 
 
@@ -316,7 +316,7 @@ class Behavior(unittest.TestCase):
         result = self.mise_run("test:ui", "--", "--lib", "app::chat ui", "--", "--exact")
         self.assertEqual(result.returncode, 0, result.stderr)
         lane = ["--locked", "--no-default-features", "--package", "cagents", "--package", "cagents-ui",
-                "--package", "cagents-ui-kit", "--package", "cagents-ui-transcript", "--features", "cagents/ui"]
+                "--package", "cagents-ui-kit", "--package", "cagents-ui-transcript", "--package", "cagents-git-watch", "--features", "cagents/ui"]
         self.assertEqual(self.calls(), [
             ["cargo-lane", "test", *lane, "--lib", "app::chat ui", "--", "--exact"],
             # Narrowed, it then lints what its tests' build may have hidden.
@@ -329,7 +329,7 @@ class Behavior(unittest.TestCase):
         self.assertEqual(self.mise_run("test:host").returncode, 0)
         self.assertEqual(self.calls(), [
             ["cargo-lane", "test", "--locked", "--no-default-features", "--package", "cagents", "--package", "cagents-chat-host", "--package", "cagents-terminal-host",
-             "--package", "cagents-host", "--package", "ghostty-vt", "--features", "cagents/host", "--all-targets"],
+             "--package", "cagents-git-watch", "--package", "cagents-host", "--package", "ghostty-vt", "--features", "cagents/host", "--all-targets"],
         ])
         self.log.unlink()
         # Failing tests are the news; the check waits for them.
@@ -357,7 +357,7 @@ class Behavior(unittest.TestCase):
         self.assertEqual(self.mise_run("check:editor").returncode, 0)
         self.assertEqual(self.calls(), [
             ["cargo-lane", "clippy", "--locked", "--no-default-features", "--package", "cagents-ui",
-             "--package", "cagents-ui-kit", "--package", "cagents-ui-transcript",
+             "--package", "cagents-ui-kit", "--package", "cagents-ui-transcript", "--package", "cagents-git-watch",
              "--features", "cagents-ui/browser-protocol-fixture",
              "--all-targets"],
             ["cargo-lane", "clippy", "--locked", "--package", "ceditor", "--bin=ceditor"],
