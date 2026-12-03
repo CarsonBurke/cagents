@@ -3000,6 +3000,18 @@ fn start_publishing(
             resume_environment.as_ref().or(source_execution.as_ref())
         },
     )?;
+    if !saved_history_only && source.is_none() {
+        take_current_session(
+            &mut process_launch.recipe,
+            &recorded_process_launch.recipe,
+            &execution_environment.0,
+            crate::session_environment::from_user_manager().unwrap_or_default(),
+            &crate::instance::GRAPHICAL_SESSION_VARIABLES
+                .iter()
+                .filter_map(|name| Some(((*name).to_owned(), std::env::var(name).ok()?)))
+                .collect(),
+        );
+    }
     #[cfg(target_os = "linux")]
     let ambient_path = if source.is_none()
         && session.terminal.is_none()
@@ -7152,6 +7164,49 @@ fn sourceless_environment(
     environment
 }
 
+/// Gives a conversation the graphical session current as it starts, which a
+/// resumed one's recorded environment predates. The client's own variables
+/// come first, then, for a daemon started at boot, the user manager's
+/// (`session`), as its terminals take them, then the daemon's own; one none of
+/// them has is not passed on from the recorded environment. A variable the
+/// recipe sets or unsets is the recipe's. A conversation started from a terminal keeps that
+/// terminal's instead, so this is not applied to one.
+///
+/// Only at the launch itself: the user manager may take a deadline to answer,
+/// and the other callers of [`prepare_native_process_launch`] hold the host
+/// lock or need only the account.
+fn take_current_session(
+    process: &mut crate::model::LaunchRecipe,
+    recipe: &crate::model::LaunchRecipe,
+    selected: &BTreeMap<String, String>,
+    session: Vec<(String, String)>,
+    daemon: &BTreeMap<String, String>,
+) {
+    let session = session.into_iter().collect::<BTreeMap<_, _>>();
+    for name in crate::instance::GRAPHICAL_SESSION_VARIABLES {
+        if recipe.environment.contains_key(*name)
+            || recipe.unset_environment.contains(*name)
+            || process.unset_environment.contains(*name)
+        {
+            continue;
+        }
+        match selected
+            .get(*name)
+            .or_else(|| session.get(*name))
+            .or_else(|| daemon.get(*name))
+        {
+            Some(value) => {
+                process
+                    .environment
+                    .insert((*name).to_owned(), value.clone());
+            }
+            None => {
+                process.environment.remove(*name);
+            }
+        }
+    }
+}
+
 /// Materialize the exact constructor/process environment once, off HostLock.
 /// Source execution replaces the recorded map; sourceless precedence remains
 /// daemon, selected configuration, then recipe. Explicit and legacy account
@@ -7339,7 +7394,7 @@ pub(super) fn validate_upgrade_environment(
         hosted_source,
         crate::model::agent_recovery::fresh_native_environment(launch.provider, false),
     )?;
-    if !crate::account::same_but_credential_storage(&handle.recovery_environment(), &restored) {
+    if !crate::account::same_execution_settings(&handle.recovery_environment(), &restored) {
         return Err(
             "Native execution environment cannot survive daemon upgrade without losing selected credentials or account settings. The updater can restore this conversation stopped after confirmation; no source was stopped."
                 .into(),

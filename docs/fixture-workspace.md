@@ -83,7 +83,9 @@ whose environment names any of them elsewhere or with `..`. The app layers a
 recipe over its own inherited environment, so a recipe also removes what that
 environment may carry to the person's accounts and desktop: the providers' API
 keys and tokens, `GH_TOKEN` and the other forge tokens, the SSH agent,
-askpass helpers, `DISPLAY`, `WAYLAND_DISPLAY` and the session bus. A provider
+askpass helpers, the session bus and the graphical session's display,
+desktop and compositor variables (`DISPLAY`, `WAYLAND_DISPLAY`,
+`XDG_SESSION_TYPE`, `NIRI_SOCKET` and the like). A provider
 launched from a seeded card therefore reads the fixture's history and is
 signed out.
 

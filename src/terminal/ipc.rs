@@ -455,7 +455,11 @@ use crate::{
 /// permission.
 /// Version 263 appends to a pull request when and as whom GitHub was read. An
 /// older client is sent it without.
-pub const PROTOCOL_VERSION: u16 = 263;
+/// Version 264 lets a client pass the graphical session's variables
+/// (`instance::GRAPHICAL_SESSION_VARIABLES`) to the native agents it starts,
+/// which an older daemon refuses as unrelated to the agent. The messages are
+/// unchanged, so an older client is served as before.
+pub const PROTOCOL_VERSION: u16 = 264;
 /// The first protocol whose daemon takes `Operation::SuspendForUpdate`. An
 /// update from an older source stops agent runs as an interrupt does.
 pub const UPDATE_SUSPENSION_PROTOCOL: u16 = 257;

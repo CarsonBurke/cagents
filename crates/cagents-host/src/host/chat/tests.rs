@@ -865,6 +865,66 @@ fn chat_read_reports_remote_endpoint_failure_without_retiring_owned_chat() {
 }
 
 #[test]
+fn a_conversation_takes_the_graphical_session_current_as_it_starts() {
+    let pairs = |entries: &[(&str, &str)]| {
+        entries
+            .iter()
+            .map(|(name, value)| ((*name).to_owned(), (*value).to_owned()))
+            .collect::<Vec<_>>()
+    };
+    let recipe = LaunchRecipe {
+        program: "/bin/agent".into(),
+        arguments: Vec::new(),
+        working_directory: "/".into(),
+        environment: [("DISPLAY".to_owned(), ":5".to_owned())].into(),
+        unset_environment: ["SSH_AUTH_SOCK".to_owned()].into(),
+    };
+    // A resumed conversation's recorded environment, from an earlier login.
+    let mut process = recipe.clone();
+    process.environment.extend(pairs(&[
+        ("WAYLAND_DISPLAY", "wayland-old"),
+        ("NIRI_SOCKET", "/run/old.sock"),
+        ("XDG_SESSION_TYPE", "x11"),
+        ("PATH", "/recorded/bin"),
+    ]));
+    let selected = pairs(&[
+        ("WAYLAND_DISPLAY", "wayland-client"),
+        ("PATH", "/client/bin"),
+    ])
+    .into_iter()
+    .collect();
+    take_current_session(
+        &mut process,
+        &recipe,
+        &selected,
+        pairs(&[
+            ("WAYLAND_DISPLAY", "wayland-manager"),
+            ("NIRI_SOCKET", "/run/now.sock"),
+            ("DISPLAY", ":0"),
+            ("SSH_AUTH_SOCK", "/run/agent"),
+        ]),
+        &pairs(&[
+            ("XDG_CURRENT_DESKTOP", "niri"),
+            ("NIRI_SOCKET", "/run/daemon.sock"),
+        ])
+        .into_iter()
+        .collect(),
+    );
+    let get = |name: &str| process.environment.get(name).map(String::as_str);
+    // The client's own first, then the user manager's.
+    assert_eq!(get("WAYLAND_DISPLAY"), Some("wayland-client"));
+    assert_eq!(get("NIRI_SOCKET"), Some("/run/now.sock"));
+    // What the recipe sets or unsets is the recipe's.
+    assert_eq!(get("DISPLAY"), Some(":5"));
+    assert_eq!(get("SSH_AUTH_SOCK"), None);
+    // Then the daemon's own; one none has is not handed on from the
+    // recorded login. Other variables stay as recorded.
+    assert_eq!(get("XDG_CURRENT_DESKTOP"), Some("niri"));
+    assert_eq!(get("XDG_SESSION_TYPE"), None);
+    assert_eq!(get("PATH"), Some("/recorded/bin"));
+}
+
+#[test]
 fn native_constructor_environment_is_private_once_and_preserves_precedence_and_removals() {
     let root = tempfile::tempdir().unwrap();
     for provider in [Provider::Claude, Provider::Codex, Provider::Omp] {
