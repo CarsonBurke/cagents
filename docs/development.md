@@ -2052,19 +2052,19 @@ An SSH login has a soft limit of 1024 open files, and whatever it starts, with
 `nohup` or `setsid` included, inherits that. A UI test run can exceed it and fail
 with `Too many open files`, so run `ulimit -n 65536` first.
 
-The gate prepares HOST fixtures automatically. Before running tests of the
-daemon's package it builds `cagentsd`, and the `cagents` CLI beside it, with the
-shared library's `test-support` as the test build has it, so the daemon is built
-once; before the shared library's tests with `host` it builds `cagentsd` alone,
-which their retained-helper cases run. It builds in the same admitted build slot, from the same source copy and Cargo environment, then
-sets `CAGENTS_TEST_RETAINED_ACTOR_HELPER` to Cargo's exact executable path. The
-daemon's integration tests drive that CLI, which Cargo would not otherwise
-build for them because it belongs to another package; built here, it is never
-older than the library under test, even in a run narrowed to one test. It keeps the test command's profile, target, feature and config
-options; with no profile option, the helper uses the test profile. A failed helper
-build stops the command before the tests run. CLI and UI lanes do not build it.
-This also works for narrow HOST library tests. An explicitly supplied helper
-variable is preserved, for qualifications that prepare their own matched binary.
+The gate prepares matched helpers for HOST tests. The daemon package gets
+`cagentsd` with the same test-support features as its tests, plus the `cagents`
+CLI that its integration tests drive from the same directory. The native chat
+package gets `cagentsd` alone. In checkouts from before native chat moved out of
+the shared library, the shared library's `host` tests get `cagentsd` too.
+Current `test:lib shared-host` runs build just the shared library's test harness.
+
+The helpers build in the same admitted slot from the same source copy and
+Cargo environment. The gate sets `CAGENTS_TEST_RETAINED_ACTOR_HELPER` to Cargo's
+exact executable path and preserves any explicit value. Helper builds keep the
+test command's target and configuration and use its profile or the test profile
+by default. This applies even to a run narrowed to one test. A failed helper
+build stops the command before the tests run.
 
 The build host gives each offload slot a short, private `TMPDIR` such as
 `/run/user/1000/cof/cagents-0`, which the slot's next command clears.
