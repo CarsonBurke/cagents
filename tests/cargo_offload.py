@@ -68,6 +68,11 @@ offload = load_offload()
 os.environ["CAGENTS_BUILD_SCOPE"] = "0"
 
 
+def local_agent_command(*arguments):
+    # Use the same encoded argument as SSH, including its per-argument bound.
+    return [sys.executable, "-I", "-B", "-c", offload.BOOTSTRAP_CODE, offload.remote_command(arguments)[-1]]
+
+
 def setUpModule():
     """Fails the suite if it leaves anything in the runtime directories'
     `cof`, where the build host's agent puts each slot's temporary files by
@@ -4171,7 +4176,7 @@ class Prune(unittest.TestCase):
                 Path(source, name).write_text("")
             Path(source, "link").symlink_to("keep.rs")
             listing = b"keep.rs\0a/keep.rs\0"
-            scope.run([sys.executable, "-c", offload.REMOTE_AGENT, "prune", base, str(len(listing))],
+            scope.run(local_agent_command("prune", base, len(listing)),
                       input=listing, check=True, timeout=HANG_GUARD)
             left = sorted(str(path.relative_to(source)) for path in source.rglob("*"))
             self.assertEqual(left, ["a", "a/keep.rs", "keep.rs", "target", "target/debug",
@@ -4182,7 +4187,7 @@ class Prune(unittest.TestCase):
             source = Path(scope.name, "src")
             source.mkdir()
             (source / "keep.rs").touch()
-            result = scope.run([sys.executable, "-c", offload.REMOTE_AGENT, "prune", scope.name, "8"],
+            result = scope.run(local_agent_command("prune", scope.name, 8),
                                input=b"keep", timeout=HANG_GUARD)
             self.assertEqual(result.returncode, 255)
             self.assertTrue((source / "keep.rs").is_file())
@@ -4203,8 +4208,8 @@ class Sources(unittest.TestCase):
 
     def sources(self, base, digests, *generation):
         data = offer(digests)
-        return subprocess.run([sys.executable, "-c", offload.REMOTE_AGENT, "sources", str(base),
-                               str(len(data)), *generation], input=data, capture_output=True,
+        return subprocess.run(local_agent_command("sources", base, len(data), *generation),
+                              input=data, capture_output=True,
                               timeout=HANG_GUARD)
 
     @staticmethod
@@ -4369,8 +4374,7 @@ class Sources(unittest.TestCase):
                 result = self.sources(slot, digests, "held", "1")
                 self.assertEqual((result.returncode, result.stdout), (0, b"sealed\n"), result.stderr)
                 listing = b"lib.rs\0"
-                late = subprocess.run([sys.executable, "-c", offload.REMOTE_AGENT, "prune", str(slot),
-                                       str(len(listing)), "held", "1"], input=listing,
+                late = subprocess.run(local_agent_command("prune", slot, len(listing), "held", "1"), input=listing,
                                       capture_output=True, timeout=HANG_GUARD)
                 self.assertEqual(late.returncode, 255)
                 self.assertTrue((slot / "src/recorded.snap").exists())
@@ -4409,8 +4413,7 @@ class Sources(unittest.TestCase):
             slot = Path(scope.name, "slot")
             self.write(slot / "src/stale.rs", "kept")
             for data in (b"not compressed", offer({b"lib.rs": "x"})[:-2]):
-                result = subprocess.run([sys.executable, "-c", offload.REMOTE_AGENT, "sources",
-                                         str(slot), str(len(data))], input=data,
+                result = subprocess.run(local_agent_command("sources", slot, len(data)), input=data,
                                         capture_output=True, timeout=HANG_GUARD)
                 self.assertEqual(result.returncode, 255)
                 self.assertTrue((slot / "src/stale.rs").exists())
