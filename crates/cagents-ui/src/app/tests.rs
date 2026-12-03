@@ -12887,11 +12887,10 @@ fn opening_a_pane_row_focuses_and_reads_the_pane() {
         .observe_agent_update(card, project, worktree);
     app.refresh_sidebar_channels();
     assert!(attention_lists(&app, card_row));
-    assert_eq!(
-        app.sidebar_navigation_action(card_row),
-        Some(SidebarAction::OpenCard { card })
-    );
-    drop(app.update(Message::Sidebar(SidebarAction::OpenCard { card })));
+    drop(app.update(Message::Sidebar(SidebarAction::NavigateRow {
+        row: card_row,
+        key: keyboard::key::Named::Enter,
+    })));
     assert_eq!(app.workspace.focused(), Some(card));
     assert!(!app.sidebar_state.has_card_update(card));
     assert!(attention_lists(&app, card_row), "the read row is kept");

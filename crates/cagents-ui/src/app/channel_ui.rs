@@ -2873,6 +2873,7 @@ impl Cagents {
         self.sidebar_state
             .set_channel_selected(self.durable.active_channel.is_some());
         self.refresh_attention_projection();
+        let registry = self.workspace_model.identity;
         let durable = &self.durable;
         let mut cards = HashMap::new();
         for card in durable
@@ -2915,6 +2916,10 @@ impl Cagents {
             // One primary-branch lookup and placeholder per project refresh,
             // regardless of how many unnamed channels it contains.
             let unnamed = default_channel_title(Some(project));
+            // Only a channel with an explicit checkout needs the index.
+            // Share it among the project's channels, so status refreshes
+            // never walk all worktrees once per channel.
+            let mut worktree_paths = None;
             let mut index = 0;
             // Built in the durable vector's own order, which is the registry's
             // ascending creation ranks. Display order is not decided here:
@@ -3013,6 +3018,33 @@ impl Cagents {
                 let notification_preview = notification_preview
                     .filter(|_| unread)
                     .map(|preview| &preview.text);
+                let linked = channel.checkout.as_deref().and_then(|checkout| {
+                    let paths = worktree_paths.get_or_insert_with(|| {
+                        project
+                            .worktrees
+                            .iter()
+                            .enumerate()
+                            .map(|(index, row)| (row.path.as_path(), (index, row)))
+                            .collect::<HashMap<_, _>>()
+                    });
+                    std::iter::once(checkout)
+                        .chain(
+                            self.known_worktree_roots
+                                .aliases(checkout)
+                                .iter()
+                                .map(PathBuf::as_path),
+                        )
+                        .filter_map(|candidate| paths.get(candidate))
+                        .min_by_key(|(index, _)| *index)
+                        .map(|(_, row)| *row)
+                });
+                let checkout_listed = linked.is_some();
+                let checkout_birth = linked.and_then(SidebarWorktree::checkout_birth_time);
+                let incarnation = crate::workspace_model::ChannelIncarnation {
+                    registry,
+                    channel: channel.id,
+                    creation_ordinal: channel.ordinal,
+                };
                 let unchanged = project.channels.get(index).is_some_and(|row| {
                     row.id == channel.id
                         && row.title == title
@@ -3023,7 +3055,12 @@ impl Cagents {
                         && row.chats == chats
                         && row.has_panes == has_panes
                         && row.members == members
-                        && row.ordinal == channel.ordinal
+                        && row.navigation_binding().is_some_and(|binding| {
+                            binding.incarnation == incarnation
+                                && binding.checkout == channel.checkout
+                                && binding.checkout_listed == checkout_listed
+                                && binding.checkout_birth == checkout_birth
+                        })
                         && row.deletion == deletion
                         && row.notification_preview.as_ref() == notification_preview
                 });
@@ -3039,7 +3076,15 @@ impl Cagents {
                         channel.ordinal,
                     )
                     .with_members(members)
-                    .with_attention(attention);
+                    .with_attention(attention)
+                    .with_navigation_binding(
+                        sidebar::navigation::ChannelBinding {
+                            incarnation,
+                            checkout: channel.checkout.clone(),
+                            checkout_listed,
+                            checkout_birth,
+                        },
+                    );
                     row.deletion = deletion;
                     row = row.with_notification_preview(notification_preview.cloned());
                     changed_rows.push((position, index, row));

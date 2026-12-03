@@ -53,6 +53,8 @@ pub use members::{
     Members as ChannelMembers, view as members_mark,
 };
 
+pub mod navigation;
+
 mod rail;
 
 pub use crate::revision::Revisioned;
@@ -614,6 +616,7 @@ pub struct SidebarChannel {
     /// only order two windows can agree on.
     pub ordinal: u32,
     pub deletion: Option<RowDeletion>,
+    navigation_binding: Option<navigation::ChannelBinding>,
     folded_title: Box<str>,
     open_id: Id,
     delete_id: Id,
@@ -623,6 +626,15 @@ pub struct SidebarChannel {
 }
 
 impl SidebarChannel {
+    pub fn with_navigation_binding(mut self, binding: navigation::ChannelBinding) -> Self {
+        self.navigation_binding = Some(binding);
+        self
+    }
+
+    pub fn navigation_binding(&self) -> Option<&navigation::ChannelBinding> {
+        self.navigation_binding.as_ref()
+    }
+
     #[cfg(any(test, feature = "test-support"))]
     pub fn tooltip_for_test(&self) -> &str {
         &self.tooltip
@@ -741,6 +753,7 @@ impl SidebarChannel {
             has_panes,
             ordinal,
             deletion: None,
+            navigation_binding: None,
             folded_title: fold(&title),
             open_id: entity_id("channel.open", id),
             delete_id: entity_id("channel.delete", id),
@@ -1144,6 +1157,8 @@ pub struct SidebarWorktree {
     pub ahead: Option<u64>,
     pub behind: Option<u64>,
     pub created_at_unix_ms: Option<i64>,
+    /// Actual filesystem evidence, independent of report timestamps used for ordering.
+    checkout_birth_time: Option<i64>,
     pub pull_request_state: Option<WorktreePullRequestState>,
     archived_pull_request: bool,
     /// Held by the application rather than read from the checkout, and
@@ -1205,12 +1220,17 @@ impl SidebarWorktree {
             ahead,
             behind,
             created_at_unix_ms: None,
+            checkout_birth_time: None,
             head_repository: None,
             pull_request_state: None,
             archived_pull_request: false,
             deletion: None,
             chrome,
         }
+    }
+
+    pub fn checkout_birth_time(&self) -> Option<i64> {
+        self.checkout_birth_time
     }
 
     /// The literal branch name, or the directory for a detached worktree.
@@ -1249,6 +1269,7 @@ impl SidebarWorktree {
         row.untracked_omitted = status.is_some_and(|status| status.untracked_omitted);
         row.refresh_status_chrome();
         row.created_at_unix_ms = record.created_at_unix_ms;
+        row.checkout_birth_time = record.created_at_unix_ms;
         row
     }
 
@@ -1274,6 +1295,7 @@ impl SidebarWorktree {
         }
         self.locked = record.lock.locked;
         self.created_at_unix_ms = record.created_at_unix_ms;
+        self.checkout_birth_time = record.created_at_unix_ms;
         if let Some(status) = status {
             let changes = inspected
                 .filter(|inspected| status.untracked_omitted && !inspected.untracked_omitted)
@@ -5347,6 +5369,17 @@ impl SidebarState {
         self.toggled_sections.contains(&section) != section.expanded_by_default()
     }
 
+    pub fn select_checkout_row(&mut self, row: SelectionRow) {
+        self.selection = match row {
+            SelectionRow::Project(id) => Some(SidebarSelection::Project(id)),
+            SelectionRow::Worktree(project_id, worktree_id) => Some(SidebarSelection::Worktree {
+                project_id,
+                worktree_id,
+            }),
+            _ => return,
+        };
+    }
+
     pub fn project_expanded(&self, project: ProjectId) -> bool {
         !self.collapsed_projects.contains(&project)
     }
@@ -5410,17 +5443,14 @@ impl SidebarState {
             }
             SidebarAction::OpenRepository { project_id, .. }
             | SidebarAction::BrowsePullRequests { project_id } => {
-                self.selection = Some(SidebarSelection::Project(*project_id));
+                self.select_checkout_row(SelectionRow::Project(*project_id));
             }
             SidebarAction::OpenWorktree {
                 project_id,
                 worktree_id,
                 ..
             } => {
-                self.selection = Some(SidebarSelection::Worktree {
-                    project_id: *project_id,
-                    worktree_id: *worktree_id,
-                });
+                self.select_checkout_row(SelectionRow::Worktree(*project_id, *worktree_id));
             }
             SidebarAction::OpenPullRequest {
                 project_id, number, ..
@@ -5614,6 +5644,8 @@ impl SidebarState {
             SidebarAction::CancelPublish | SidebarAction::Push { .. } => self.publish = None,
             SidebarAction::ToggleCheckouts
             | SidebarAction::OpenRepositoryPicker
+            | SidebarAction::ActivateRow(_)
+            | SidebarAction::ActivatePaletteWorkspace(_)
             | SidebarAction::CancelWorktreeOperation(_)
             | SidebarAction::DismissWorktreeOperation(_)
             | SidebarAction::EditWorktreeOperation(_)
@@ -5704,6 +5736,8 @@ pub enum SidebarAction {
         scope: ChangeTreeScope,
         page: usize,
     },
+    ActivateRow(navigation::Activation),
+    ActivatePaletteWorkspace(navigation::Activation),
     NavigateRow {
         row: SelectionRow,
         key: cosmic::iced::keyboard::key::Named,
@@ -7790,7 +7824,7 @@ fn project_identity_row(
         .id(chrome.open_id.clone())
         .name(name)
         .on_press_maybe(
-            project_primary_action(project).and_then(|action| gated(action, modal_open)),
+            project_heading_action(project).and_then(|action| gated(action, modal_open)),
         );
     let tip: Cow<'static, str> = if compact {
         Cow::Owned(chrome.compact_open_name.to_string())
@@ -7800,29 +7834,12 @@ fn project_identity_row(
     grid.mount(crate::interaction::tooltip(control, tip))
 }
 
-/// The primary action for a project row, shared by pointer and keyboard
-/// activation: it folds the project, a folder as a repository, whose root
-/// opens from its row in the Worktrees pane. A folder with nothing under its
-/// heading has nothing to fold, so pressing it opens the folder instead of
-/// doing nothing visible. An unreadable project offers retry rather than
-/// navigation.
-pub fn project_primary_action(project: &SidebarProject) -> Option<SidebarAction> {
-    if project.unreachable.is_some() {
-        return (!project.reloading).then(|| SidebarAction::RefreshProject {
-            project_id: project.id,
-            repository: project.repository.clone(),
-        });
-    }
-    let nothing_to_fold =
-        project.worktrees.is_empty() && project.channels.is_empty() && project.panes.is_empty();
-    Some(if project.kind == ProjectKind::Folder && nothing_to_fold {
-        SidebarAction::OpenRepository {
-            project_id: project.id,
-            repository: project.repository.clone(),
-        }
-    } else {
-        SidebarAction::ToggleProject(project.id)
-    })
+fn row_open(current: navigation::Current<'_>) -> SidebarAction {
+    SidebarAction::ActivateRow(navigation::Activation::open(current))
+}
+
+fn project_heading_action(project: &SidebarProject) -> Option<SidebarAction> {
+    navigation::Activation::project_heading(project).map(SidebarAction::ActivateRow)
 }
 
 /// The project's name, on one line, fading rather than wrapping so a long
@@ -8024,7 +8041,7 @@ fn unreachable_project<'a>(
 ) -> Element<'static, SidebarAction> {
     let chrome = &project.chrome;
     let grid = RowGrid::project(compact);
-    let reload = project_primary_action(project).and_then(|action| gated(action, modal_open));
+    let reload = project_heading_action(project).and_then(|action| gated(action, modal_open));
     // A colon rather than a full stop, because the reason comes from git or
     // the filesystem and those messages begin in lower case.
     let description = if project.reloading {
@@ -8474,6 +8491,7 @@ fn project_view<'a>(
                 SelectionRow::Channel(channel.id),
                 RowInteraction::selectable(
                     channel_view(
+                        entity,
                         channel,
                         project.state.channel_listing(channel),
                         project.state.shown_attention(channel.attention),
@@ -8500,7 +8518,7 @@ fn project_view<'a>(
                 SelectionRow::Worktree(project_id, worktree.id),
                 RowInteraction::selectable(
                     worktree_view(
-                        project_id,
+                        entity,
                         worktree,
                         is_primary_worktree(&entity.repository, &worktree.path),
                         selection,
@@ -8685,7 +8703,7 @@ fn compact_project_identity(
         .id(project.chrome.open_id.clone())
         .name(description)
         .on_press_maybe(
-            project_primary_action(project).and_then(|action| gated(action, modal_open)),
+            project_heading_action(project).and_then(|action| gated(action, modal_open)),
         );
     grid.mount(crate::interaction::tooltip(control, tip))
 }
@@ -8726,6 +8744,7 @@ fn compact_project<'a>(
             SelectionRow::Channel(channel.id),
             RowInteraction::selectable(
                 channel_view(
+                    entity,
                     channel,
                     project.state.channel_listing(channel),
                     project.state.shown_attention(channel.attention),
@@ -8752,7 +8771,7 @@ fn compact_project<'a>(
             SelectionRow::Worktree(entity.id, worktree.id),
             RowInteraction::selectable(
                 worktree_view(
-                    entity.id,
+                    entity,
                     worktree,
                     is_primary_worktree(&entity.repository, &worktree.path),
                     selection,
@@ -9356,6 +9375,7 @@ fn with_deletion_name(
 
 /// `attention` is the news the row draws; see [`SidebarState::shown_attention`].
 fn channel_view(
+    project: &SidebarProject,
     channel: &SidebarChannel,
     listing: Listing,
     attention: AttentionSummary,
@@ -9443,9 +9463,7 @@ fn channel_view(
             deletion,
         ))
         .on_press_maybe(gated(
-            SidebarAction::OpenChannel {
-                channel_id: channel.id,
-            },
+            row_open(navigation::Current::Channel(project, channel)),
             inert,
         ));
     let action = row_quick_delete(
@@ -9587,7 +9605,10 @@ fn card_view(
         .control(content, state.follows_card(card))
         .id(card.open_id.clone())
         .name(name)
-        .on_press_maybe(gated(SidebarAction::OpenCard { card: card.id }, modal_open));
+        .on_press_maybe(gated(
+            row_open(navigation::Current::Card(project, card)),
+            modal_open,
+        ));
     RowInteraction::selectable(
         grid.mount(crate::interaction::tooltip(control, tip)),
         SelectionRow::Card(card.id),
@@ -9733,9 +9754,7 @@ fn in_progress_row(
             channel.attention,
             channel.selected,
             channel.open_id.clone(),
-            SidebarAction::OpenChannel {
-                channel_id: channel.id,
-            },
+            row_open(navigation::Current::Channel(row.project, channel)),
         ),
         InProgressItem::Card(card) => (
             "pane",
@@ -9744,7 +9763,7 @@ fn in_progress_row(
             card.attention,
             state.follows_card(card),
             card.open_id.clone(),
-            SidebarAction::OpenCard { card: card.id },
+            row_open(navigation::Current::Card(row.project, card)),
         ),
     };
     let glyph = child_glyph(icon, GlyphTone::Ink(RowInk::Full), compact);
@@ -10037,7 +10056,7 @@ pub fn worktree_indicators(worktree: &SidebarWorktree) -> WorktreeIndicators<'_>
 }
 
 fn worktree_view(
-    project_id: ProjectId,
+    project: &SidebarProject,
     worktree: &SidebarWorktree,
     primary: bool,
     selection: Option<SidebarSelection>,
@@ -10050,6 +10069,7 @@ fn worktree_view(
     query: &str,
     show_changes_icons: bool,
 ) -> Element<'static, SidebarAction> {
+    let project_id = project.id;
     let WorktreeRowState {
         unread: agent_update,
         activity,
@@ -10195,7 +10215,10 @@ fn worktree_view(
             &chrome.label,
             deletion,
         ))
-        .on_press_maybe(gated(worktree_primary_action(project_id, worktree), inert));
+        .on_press_maybe(gated(
+            row_open(navigation::Current::Worktree(project, worktree)),
+            inert,
+        ));
     let action: Element<'static, SidebarAction> = if compact {
         action.into()
     } else {
@@ -10257,14 +10280,6 @@ fn worktree_view(
             dismiss_id: entity_id("worktree.dismiss-delete", worktree.id),
         },
     ))
-}
-
-fn worktree_primary_action(project_id: ProjectId, worktree: &SidebarWorktree) -> SidebarAction {
-    SidebarAction::OpenWorktree {
-        project_id,
-        worktree_id: worktree.id,
-        path: worktree.path.clone(),
-    }
 }
 
 fn project_icon<Message: 'static>(
@@ -15037,22 +15052,28 @@ fn in_progress_rows<'a>(
 /// silently shrink what a keyboard shortcut can reach. A row being deleted is
 /// passed over: it is on its way out and cannot be opened meanwhile.
 pub fn workspace_cycle(model: &SidebarModel, state: &SidebarState) -> Vec<SidebarAction> {
+    workspace_rows(model, state)
+        .iter()
+        .map(navigation::Current::open_action)
+        .collect()
+}
+
+pub fn workspace_rows<'a>(
+    model: &'a SidebarModel,
+    state: &SidebarState,
+) -> Vec<navigation::Current<'a>> {
+    use navigation::Current;
     let mut destinations = Vec::new();
     for project in &model.projects {
         if project.kind == ProjectKind::Folder {
-            destinations.push(SidebarAction::OpenRepository {
-                project_id: project.id,
-                repository: project.repository.clone(),
-            });
+            destinations.push(Current::Project(project));
         }
         let first = destinations.len();
         destinations.extend(
             channels_in_display_order(&project.channels)
                 .into_iter()
                 .filter(|channel| channel.deletion != Some(RowDeletion::Deleting))
-                .map(|channel| SidebarAction::OpenChannel {
-                    channel_id: channel.id,
-                }),
+                .map(|channel| Current::Channel(project, channel)),
         );
         destinations.extend(
             worktrees_in_display_order(
@@ -15062,21 +15083,17 @@ pub fn workspace_cycle(model: &SidebarModel, state: &SidebarState) -> Vec<Sideba
             )
             .into_iter()
             .filter(|worktree| worktree.deletion != Some(RowDeletion::Deleting))
-            .map(|worktree| SidebarAction::OpenWorktree {
-                project_id: project.id,
-                worktree_id: worktree.id,
-                path: worktree.path.clone(),
-            }),
+            .map(|worktree| Current::Worktree(project, worktree)),
         );
         apply_navigation_order(
             &mut destinations[first..],
             &project.navigation_order,
-            |action| match action {
-                SidebarAction::OpenChannel { channel_id } => {
-                    crate::workspace_model::NavigationItem::Channel(*channel_id)
+            |row| match row {
+                Current::Channel(_, channel) => {
+                    crate::workspace_model::NavigationItem::Channel(channel.id)
                 }
-                SidebarAction::OpenWorktree { path, .. } => {
-                    crate::workspace_model::NavigationItem::Worktree(path.clone())
+                Current::Worktree(_, worktree) => {
+                    crate::workspace_model::NavigationItem::Worktree(worktree.path.clone())
                 }
                 _ => unreachable!(),
             },
@@ -16010,21 +16027,17 @@ mod row_interaction {
                                 .selection_bounds(layout)
                                 .is_some_and(|bounds| cursor.is_over(bounds)) =>
                     {
-                        // A plain click is navigation: the row's own button
-                        // opens it, and the selection only learns the anchor.
-                        // A pane row never joins a selection, so a modified
-                        // click on one simply opens it.
-                        let intent = if !row.selectable() {
-                            super::SelectionIntent::Navigate
-                        } else if state.modifiers.shift() {
-                            super::SelectionIntent::Range { extend: additive }
-                        } else if additive {
-                            super::SelectionIntent::Toggle
+                        // The button owns a plain click until release. Only a
+                        // modified click starts a selection on press.
+                        let intent = if row.selectable() && state.modifiers.shift() {
+                            Some(super::SelectionIntent::Range { extend: additive })
+                        } else if row.selectable() && additive {
+                            Some(super::SelectionIntent::Toggle)
                         } else {
-                            super::SelectionIntent::Navigate
+                            None
                         };
-                        shell.publish(SidebarAction::SelectRows { row, intent });
-                        if intent != super::SelectionIntent::Navigate {
+                        if let Some(intent) = intent {
+                            shell.publish(SidebarAction::SelectRows { row, intent });
                             shell.capture_event();
                             return;
                         }
