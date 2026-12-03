@@ -2953,6 +2953,10 @@ fn start_publishing(
         let state = host.lock().unwrap_or_else(|p| p.into_inner());
         (state.proof().clone(), state.codex_listeners.clone())
     };
+    let lost_daemon_reopen = source.is_none()
+        && direct_resume.is_none()
+        && restart_launch.is_none()
+        && native_recovery::lost_daemon_chat(host, &requested_source, &allocator);
     let owned = source.is_none() && listeners.claim(&mut session, &allocator);
     let owned_socket = owned.then(|| {
         session
@@ -3795,12 +3799,12 @@ fn start_publishing(
             }
         }
         if !remote {
-            if let Some((original, resume, _)) = direct_resume {
-                let confirmation = direct_resume_account(&original.handle)
+            let confirmation = if let Some((original, resume, _)) = direct_resume {
+                direct_resume_account(&original.handle)
                     .and_then(|captured| {
                         require_same_resume_account(captured, direct_resume_account(&handle)?)
                     })
-                    .and_then(|()| confirm_direct_resume(host, &handle, &session))
+                    .and_then(|()| confirm_reopened_conversation(host, &handle, &session))
                     .and_then(|()| {
                         if resume.login_refusal
                             && let Some(mode) = &resume.permission_mode
@@ -3811,16 +3815,22 @@ fn start_publishing(
                             ));
                         }
                         Ok(())
-                    });
-                if let Err(failure) = confirmation {
-                    handle.close().map_err(|cleanup| {
-                        retryable_unavailable(format!(
-                            "{}. Provider cleanup failed: {cleanup}",
-                            failure.message
-                        ))
-                    })?;
-                    return Err(failure);
-                }
+                    })
+            } else if lost_daemon_reopen {
+                // Publish neither the replacement nor its prior descriptor
+                // until the provider has answered for the exact conversation.
+                confirm_reopened_conversation(host, &handle, &session)
+            } else {
+                Ok(())
+            };
+            if let Err(failure) = confirmation {
+                handle.close().map_err(|cleanup| {
+                    retryable_unavailable(format!(
+                        "{}. Provider cleanup failed: {cleanup}",
+                        failure.message
+                    ))
+                })?;
+                return Err(failure);
             }
             handle
                 .commit_native_installation()
@@ -5223,7 +5233,7 @@ pub(in crate::host) fn resume_direct(
     Ok(response)
 }
 
-fn confirm_direct_resume(
+fn confirm_reopened_conversation(
     host: &SharedHost,
     handle: &Handle,
     session: &Session,

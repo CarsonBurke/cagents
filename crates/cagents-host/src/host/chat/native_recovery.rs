@@ -395,9 +395,9 @@ fn restore_reserved(
                 chat::update_restart_stopped(&reason),
                 true,
             ))
-        } else if lost_daemon_chat(host, source, proof) {
-            // Older windows treat this as retryable. An updated window can
-            // offer an explicit reopen of this verified saved conversation.
+        } else if source.proof.as_ref() != Some(proof) && lost_daemon_chat(host, source, proof) {
+            // Older attach-only windows retry this refusal. Updated ones
+            // can offer an explicit reopen of this verified saved chat.
             SetupError::Refused(ProtocolError::new(
                 ProtocolErrorCode::TerminalNotFound,
                 "This conversation stopped when the background service disconnected. Nothing was resent.",
@@ -482,10 +482,14 @@ fn restore_reserved(
     result
 }
 
-/// The exact saved chat belongs to an earlier daemon and has no other owner
-/// that can be reattached. This describes the failed lookup only. Any later
-/// start must still pass ordinary launch and ownership checks.
-fn lost_daemon_chat(host: &SharedHost, source: &Session, proof: &HostSessionProof) -> bool {
+/// The exact bound chat belongs to an earlier daemon and has no other kind of
+/// owner that can be reattached. An explicit start may name the same chat with
+/// the current daemon's proof, as ordinary saved-conversation restore does.
+pub(super) fn lost_daemon_chat(
+    host: &SharedHost,
+    source: &Session,
+    proof: &HostSessionProof,
+) -> bool {
     if !matches!(
         source.launch.provider,
         Provider::Antigravity | Provider::Muse | Provider::Omp
@@ -497,10 +501,6 @@ fn lost_daemon_chat(host: &SharedHost, source: &Session, proof: &HostSessionProo
             .session_id
             .as_deref()
             .is_none_or(str::is_empty)
-        || !source
-            .proof
-            .as_ref()
-            .is_some_and(|saved| saved.is_complete() && saved != proof)
     {
         return false;
     }
@@ -511,11 +511,21 @@ fn lost_daemon_chat(host: &SharedHost, source: &Session, proof: &HostSessionProo
     let Ok(Some(agent)) = registry.agent_for_session(source.id) else {
         return false;
     };
+    let Some(crate::agent_execution::HostedSession::Chat(mut bound)) = agent.session else {
+        return false;
+    };
+    if !bound
+        .proof
+        .as_ref()
+        .is_some_and(|saved| saved.is_complete() && saved != proof)
+    {
+        return false;
+    }
+    if source.proof.as_ref() == Some(proof) {
+        bound.proof = source.proof.clone();
+    }
     agent.console.is_none()
-        && matches!(
-            agent.session,
-            Some(crate::agent_execution::HostedSession::Chat(bound)) if bound == *source
-        )
+        && bound == *source
         && registry
             .pending_agent_launch(agent.id)
             .is_ok_and(|pending| pending.is_none())

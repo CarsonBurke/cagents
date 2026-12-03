@@ -244,8 +244,36 @@ fn fixture_chat(
         environment: Default::default(),
     };
     let mut initial = Step::default();
+    if let Some(id) = &session_id {
+        initial.events.push(chat::Event::Session {
+            id: id.clone(),
+            title: None,
+        });
+        initial.events.push(chat::Event::Ready(true));
+    }
     let store = chat::runtime::preflight(&spec, &mut initial).unwrap();
-    Handle::start(spec, Box::new(adapter), initial, store, session_id, |_| {}).unwrap()
+    let (updates, received) = std::sync::mpsc::sync_channel(1);
+    let expected = session_id.clone();
+    let handle = Handle::start(
+        spec,
+        Box::new(adapter),
+        initial,
+        store,
+        session_id,
+        move |_| {
+            let _ = updates.try_send(());
+        },
+    )
+    .unwrap();
+    if let Some(expected) = expected {
+        let deadline = Instant::now() + Duration::from_secs(5);
+        while handle.confirmed_session_id().as_deref() != Some(expected.as_str()) {
+            received
+                .recv_timeout(deadline.saturating_duration_since(Instant::now()))
+                .expect("the fixture publishes its confirmed conversation");
+        }
+    }
+    handle
 }
 
 fn record(session: chat::Session, handle: Handle) -> super::chat::Record {

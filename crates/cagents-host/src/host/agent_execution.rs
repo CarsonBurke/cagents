@@ -2160,7 +2160,12 @@ fn adopt_successor(
             // The successor may have taken work before the durable binding.
             let mut state = host.lock().unwrap_or_else(|p| p.into_inner());
             state.idle_adoptions.insert(successor.id, work);
-            if can_reattach && restart.is_current(&state) {
+            if can_reattach
+                && restart.is_current(&state)
+                && successor.launch.session_id.is_some()
+                && state.chats[&successor.id].handle.confirmed_session_id()
+                    == successor.launch.session_id
+            {
                 // A window still on the previous proof may attach to the
                 // exact successor now that the agent has followed it.
                 let sources = state.upgrade_chats.entry(successor.id).or_default();
