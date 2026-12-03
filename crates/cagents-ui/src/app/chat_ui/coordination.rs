@@ -1955,9 +1955,10 @@ impl Runtime {
                 [agent] => {
                     let kind = agent.kind.trim();
                     // An agent named only by its type, numbered or not,
-                    // does not repeat it.
-                    let named_by_type = kind == label
-                        || listed.is_some_and(|agent| Self::native_child_name(agent) == kind);
+                    // does not repeat it. Names read as their words.
+                    let plain_kind = reasoning::one_line(kind);
+                    let named_by_type = plain_kind == label.as_str()
+                        || listed.is_some_and(|agent| Self::native_child_name(agent) == plain_kind);
                     agent_type = (!kind.is_empty() && !named_by_type)
                         .then(|| AgentType::of(self.session.launch.provider, kind));
                     String::new()

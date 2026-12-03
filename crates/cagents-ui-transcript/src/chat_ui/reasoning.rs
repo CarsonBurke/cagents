@@ -1,7 +1,7 @@
 //! Plain one-line summaries, prepared with the message rather than per frame.
 
 use crate::chat::ItemContent;
-use pulldown_cmark::{Event, Options, Parser};
+use pulldown_cmark::{Event, Options, Parser, TagEnd};
 use std::borrow::Cow;
 
 #[derive(Debug, Default, PartialEq, Eq)]
@@ -65,7 +65,8 @@ const PREVIEW_CHARS: usize = 1024;
 const ONE_LINE_CHARS: usize = 512;
 
 /// `line`, one line of a prompt or a name, as the words it says, for a place
-/// that shows it on one line rather than rendered: inline code, emphasis,
+/// that shows it on one line rather than rendered. Lines after the first, if
+/// any, follow it after a space: inline code, emphasis,
 /// links and heading, quote or list marks give up their markers, so a task
 /// that asks to run `make check` reads as the words. Words that only look like markup,
 /// such as `snake_case` or `2 * 3`, stay as written.
@@ -81,7 +82,7 @@ pub fn one_line(line: &str) -> Cow<'_, str> {
     if !line.starts_with(|first: char| first.is_ascii_digit())
         && line
             .bytes()
-            .all(|byte| !byte.is_ascii_punctuation() || INERT.contains(&byte))
+            .all(|byte| byte != b'\n' && (!byte.is_ascii_punctuation() || INERT.contains(&byte)))
     {
         return Cow::Borrowed(line);
     }
@@ -113,6 +114,19 @@ fn plain_line(line: &str) -> Option<String> {
                 }
             }
             Event::SoftBreak | Event::HardBreak => {
+                plain.push(' ');
+                remaining -= 1;
+            }
+            // Blocks that follow one another read as words apart.
+            Event::End(
+                TagEnd::Paragraph
+                | TagEnd::Heading(_)
+                | TagEnd::BlockQuote(_)
+                | TagEnd::CodeBlock
+                | TagEnd::HtmlBlock
+                | TagEnd::Item
+                | TagEnd::TableCell,
+            ) if !plain.is_empty() && !plain.ends_with(' ') => {
                 plain.push(' ');
                 remaining -= 1;
             }
@@ -175,9 +189,19 @@ mod tests {
                 "Review the change: does it hold?",
             ),
             ("---", "---"),
+            (
+                "Fix the probe\n\nthen *report*",
+                "Fix the probe then report",
+            ),
+            ("- Retry it\n- Say why", "Retry it Say why"),
+            ("Check 思考 and 🚀 launch", "Check 思考 and 🚀 launch"),
+            ("AT&amp;T \\*not emphasis\\*", "AT&T *not emphasis*"),
         ] {
             assert_eq!(one_line(line), words, "{line:?}");
         }
+        // Several lines read as one, never as they break.
+        assert!(matches!(one_line("Fix it\nthen say so"), Cow::Owned(_)));
+        assert_eq!(one_line("Fix it\nthen say so"), "Fix it then say so");
         // Plain words are borrowed as they are, however long.
         let plain = "Review the release checklist and verify its evidence. ".repeat(512);
         assert!(matches!(one_line(&plain), Cow::Borrowed(_)));
