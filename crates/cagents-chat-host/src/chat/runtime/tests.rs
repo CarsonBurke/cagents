@@ -6030,8 +6030,10 @@ fn an_acp_agent_works_answers_stops_and_resumes_through_the_real_pipe() {
     assert!(snapshot.usage.context_tokens > 0);
 
     prompt(&handle, "Ask permission");
-    let snapshot = until(&handle, |snapshot| !snapshot.requests.is_empty());
-    assert!(snapshot.waiting);
+    // The request and waiting state are published as separate events.
+    let snapshot = until(&handle, |snapshot| {
+        snapshot.waiting && !snapshot.requests.is_empty()
+    });
     let request = snapshot.requests[0].clone();
     assert_eq!(request.title, "Edit config.toml");
     handle
