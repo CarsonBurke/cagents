@@ -84,6 +84,15 @@ if arguments[0] == "metadata":
         packages.append({"name": "cagents-chat-host", "version": "0.0.0", "id": "cagents-chat-host-id",
             "manifest_path": str(root / "crates/cagents-chat-host/Cargo.toml"), "targets": [
             {"name": "cagents_chat_host", "kind": ["lib"]}], "features": {"test-support": ["cagents/test-support"]}})
+        for name in ("cagents-terminal-host", "cagents-git-watch", "cagents-ui"):
+            path = root / "crates" / name
+            features = {}
+            if name != "cagents-ui":
+                packages[1]["dependencies"].append({"name": name, "path": str(path)})
+                features["test-support"] = []
+            packages.append({"name": name, "version": "0.0.0", "id": f"{name}-id",
+                "manifest_path": str(path / "Cargo.toml"), "targets": [
+                {"name": name.replace("-", "_"), "kind": ["lib"]}], "features": features})
     default_members = ["cagents-id"]
     if layout == "cli-split":
         packages[0]["targets"].pop(0)
@@ -122,8 +131,9 @@ elif arguments[0] == "build":
         print(json.dumps({"reason": "compiler-artifact", "target": {"name": "cagents",
             "kind": ["bin"]}, "executable": str(cli)}))
 elif arguments[0] in ("test", "t"):
-    if os.environ.get("CAGENTS_TEST_RETAINED_ACTOR_HELPER") != os.environ["FIXTURE_PRODUCT"]:
-        print("test did not receive exact helper", file=sys.stderr)
+    expected_helper = None if os.environ.get("FIXTURE_NO_HELPER") else os.environ["FIXTURE_PRODUCT"]
+    if os.environ.get("CAGENTS_TEST_RETAINED_ACTOR_HELPER") != expected_helper:
+        print("test did not receive the expected helper environment", file=sys.stderr)
         sys.exit(78)
     sys.exit(int(os.environ.get("FIXTURE_TEST_STATUS", "0")))
 ''')
@@ -220,6 +230,23 @@ elif arguments[0] in ("test", "t"):
                 self.assertEqual(result.stdout, "")
                 self.assertTrue(all(event["args"][0] == "metadata" for event in events))
 
+    def test_ui_lanes_with_git_watch_do_not_build_the_daemon(self):
+        for lane, selection in (
+            ("ui", ["-p", "cagents", "--features", "cagents/ui"]),
+            ("browser", ["--features", "cagents-ui/browser-protocol-fixture"]),
+        ):
+            with self.subTest(lane=lane):
+                self.events.unlink(missing_ok=True)
+                options = ["--no-default-features", "-p", "cagents-ui", "-p", "cagents-git-watch",
+                           *selection, "--all-targets"]
+                result, events = self.invoke(["test", *options], gate=True, extra={
+                    "FIXTURE_LAYOUT": "chat-split", "FIXTURE_NO_HELPER": "1"})
+                self.assertEqual(result.returncode, 0, result.stderr)
+                self.assertEqual(compiled(events), [
+                    {"args": ["test", "--no-run", *options], "helper": None},
+                    {"args": ["test", *options], "helper": None},
+                ])
+
     def test_split_daemon_package_builds_the_daemon_and_the_cli_it_runs(self):
         # The host lane selects the shared library and the daemon's package.
         arguments = ["test", "--locked", "--no-default-features", "-p", "cagents", "--package",
@@ -242,7 +269,8 @@ elif arguments[0] in ("test", "t"):
         self.assertEqual(result.returncode, 0, result.stderr)
         self.assertEqual(compiled(events)[0]["args"], ["build", "--locked", "--no-default-features",
             "--features", "cagents/host", "--profile", "test", "--features", "cagents/test-support",
-            "--features", "cagents-chat-host/test-support",
+            "--features", "cagents-chat-host/test-support", "--features", "cagents-terminal-host/test-support",
+            "--features", "cagents-git-watch/test-support",
             "--package", "cagents-host-id", "--package", "cagents-id", "--bin", "cagentsd",
             "--bin", "cagents", "--message-format=json-render-diagnostics"])
 
@@ -322,6 +350,13 @@ elif arguments[0] in ("test", "t"):
         self.events.unlink(missing_ok=True)
         result, events = self.invoke(["test", "-p", "cagents"], extra={"FIXTURE_LAYOUT": "chat-split"})
         self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertEqual(compiled(events), [])
+
+    def test_terminal_library_tests_do_not_build_the_daemon(self):
+        result, events = self.invoke(["test", "-p", "cagents-terminal-host", "--lib"],
+                                     extra={"FIXTURE_LAYOUT": "chat-split"})
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertEqual(result.stdout, "")
         self.assertEqual(compiled(events), [])
 
     def test_split_layout_without_the_daemon_or_host_builds_no_helper(self):
