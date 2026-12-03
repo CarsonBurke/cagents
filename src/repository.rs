@@ -8537,7 +8537,8 @@ impl GitFileLock {
         Ok(())
     }
 
-    pub(crate) fn check(&self) -> Result<(), String> {
+    /// Verifies that the lock and its parent directory still name the retained files.
+    pub fn check(&self) -> Result<(), String> {
         use std::os::unix::fs::MetadataExt;
         let opened = self.parent.metadata().map_err(|error| error.to_string())?;
         let named = fs::metadata(self.parent.path()).map_err(|error| error.to_string())?;
