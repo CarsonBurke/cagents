@@ -318,23 +318,41 @@ elif arguments[0] in ("test", "t"):
                 build = compiled(events)[0]["args"]
                 self.assertEqual(build[build.index("--bin"):-1], ["--bin", "cagentsd", "--bin", "cagents"])
 
-    def test_split_library_host_tests_build_the_daemon_alone(self):
-        # The shared library's own `host` tests, as `test-lib shared-host`
-        # runs them, start cagentsd as a retained helper. The daemon's package
-        # names none of the library's features and always builds it with `host`.
+    def test_shared_host_tests_before_the_chat_split_build_the_daemon_alone(self):
+        # Older checkouts had native chat tests in the shared library even
+        # after cagentsd moved into its own package.
         for arguments in (["test", "--no-default-features", "--features", "host", "--lib"],
                           ["test", "-p", "cagents", "--features", "cagents/host"]):
             with self.subTest(arguments=arguments):
                 self.events.unlink(missing_ok=True)
-                result, events = self.invoke(arguments, extra={"FIXTURE_LAYOUT": "split"})
+                result, events = self.invoke(arguments, gate=True, extra={"FIXTURE_LAYOUT": "split"})
                 self.assertEqual(result.returncode, 0, result.stderr)
-                self.assertEqual(result.stdout, str(self.product) + "\n")
-                build = compiled(events)[0]["args"]
+                helper, compile_tests, run_tests = compiled(events)
+                build = helper["args"]
+                self.assertEqual(build[0], "build")
                 self.assertNotIn("--features", build)
                 self.assertNotIn("cagents-id", build)
                 self.assertEqual(build[build.index("--package"):-1],
                                  ["--package", "cagents-host-id", "--bin", "cagentsd"])
                 self.assertEqual("--no-default-features" in build, "--no-default-features" in arguments)
+                self.assertEqual(compile_tests, {"args": ["test", "--no-run", *arguments[1:]],
+                                                 "helper": str(self.product)})
+                self.assertEqual(run_tests, {"args": arguments, "helper": str(self.product)})
+
+    def test_shared_host_tests_after_the_chat_split_need_no_daemon(self):
+        for options in (["--manifest-path", str(self.root / "Cargo.toml"), "--package", "cagents",
+                         "--lib", "--features", "host"],
+                        ["-p", "cagents", "--all-targets", "--features", "cagents/host"]):
+            with self.subTest(options=options):
+                self.events.unlink(missing_ok=True)
+                options = ["--locked", "--no-default-features", *options]
+                result, events = self.invoke(["test", *options], gate=True, extra={
+                    "FIXTURE_LAYOUT": "chat-split", "FIXTURE_NO_HELPER": "1"})
+                self.assertEqual(result.returncode, 0, result.stderr)
+                self.assertEqual(compiled(events), [
+                    {"args": ["test", "--no-run", *options], "helper": None},
+                    {"args": ["test", *options], "helper": None},
+                ])
 
     def test_the_daemons_native_chat_tests_build_the_daemon_alone(self):
         # `test-lib chat-host` runs that package's tests, whose retained
@@ -346,7 +364,7 @@ elif arguments[0] in ("test", "t"):
         build = compiled(events)[0]["args"]
         self.assertNotIn("--features", build)
         self.assertEqual(build[build.index("--package"):-1], ["--package", "cagents-host-id", "--bin", "cagentsd"])
-        # A library the daemon does not depend on gets none.
+        # Shared library tests without the host feature need no helper.
         self.events.unlink(missing_ok=True)
         result, events = self.invoke(["test", "-p", "cagents"], extra={"FIXTURE_LAYOUT": "chat-split"})
         self.assertEqual(result.returncode, 0, result.stderr)
