@@ -2130,6 +2130,7 @@ fn adopt_successor(
         .unwrap_or_else(|p| p.into_inner())
         .agent(agent.id)?;
     let predecessor_ended = ended_with_its_daemon(host, &registry, &agent, predecessor, successor)?;
+    let can_reattach = chat::is_upgrade_recovery(predecessor, successor);
     let changed = {
         // Closes outside the dispatch gate reserve the chat before taking
         // this registry lock for retirement preflight.
@@ -2157,10 +2158,21 @@ fn adopt_successor(
         let changed = store.adopt_successor(predecessor, successor)?;
         if changed {
             // The successor may have taken work before the durable binding.
-            host.lock()
-                .unwrap_or_else(|p| p.into_inner())
-                .idle_adoptions
-                .insert(successor.id, work);
+            let mut state = host.lock().unwrap_or_else(|p| p.into_inner());
+            state.idle_adoptions.insert(successor.id, work);
+            if can_reattach && restart.is_current(&state) {
+                // A window still on the previous proof may attach to the
+                // exact successor now that the agent has followed it.
+                let sources = state.upgrade_chats.entry(successor.id).or_default();
+                if sources.len() < crate::upgrade::handoff::MAX_CHATS
+                    && !sources.iter().any(|issued| issued.source == *predecessor)
+                {
+                    sources.push(crate::upgrade::handoff::ChatSource {
+                        source: predecessor.clone(),
+                        launch: predecessor.launch.clone(),
+                    });
+                }
+            }
         }
         changed
     };

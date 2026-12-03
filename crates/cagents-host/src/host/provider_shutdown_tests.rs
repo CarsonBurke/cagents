@@ -202,10 +202,14 @@ impl Drop for ProcessPin {
 }
 
 fn quiet_chat(root: &Path) -> Handle {
-    quiet_chat_transport(root, TransportSpec::JsonLines)
+    quiet_chat_transport(root, TransportSpec::JsonLines, None)
 }
 
-fn quiet_chat_transport(root: &Path, transport: TransportSpec) -> Handle {
+fn quiet_chat_transport(
+    root: &Path,
+    transport: TransportSpec,
+    session_id: Option<String>,
+) -> Handle {
     struct Quiet;
     impl Adapter for Quiet {
         fn initialize(&mut self) -> Result<Step, String> {
@@ -218,10 +222,15 @@ fn quiet_chat_transport(root: &Path, transport: TransportSpec) -> Handle {
             Ok(Step::default())
         }
     }
-    fixture_chat(root, transport, Quiet)
+    fixture_chat(root, transport, Quiet, session_id)
 }
 
-fn fixture_chat(root: &Path, transport: TransportSpec, adapter: impl Adapter + 'static) -> Handle {
+fn fixture_chat(
+    root: &Path,
+    transport: TransportSpec,
+    adapter: impl Adapter + 'static,
+    session_id: Option<String>,
+) -> Handle {
     let spec = ProcessSpec {
         stdout_noise: None,
         followed: false,
@@ -236,7 +245,7 @@ fn fixture_chat(root: &Path, transport: TransportSpec, adapter: impl Adapter + '
     };
     let mut initial = Step::default();
     let store = chat::runtime::preflight(&spec, &mut initial).unwrap();
-    Handle::start(spec, Box::new(adapter), initial, store, None, |_| {}).unwrap()
+    Handle::start(spec, Box::new(adapter), initial, store, session_id, |_| {}).unwrap()
 }
 
 fn record(session: chat::Session, handle: Handle) -> super::chat::Record {
@@ -1624,6 +1633,91 @@ fn a_chat_reopened_in_place_after_its_daemon_was_lost_keeps_its_agent() {
     assert!(pane_opens(&registry, agent.id));
 }
 
+#[test]
+fn resolving_an_exact_chat_its_lost_daemon_ran_only_reports_the_missing_owner() {
+    use crate::{
+        agent::Provider,
+        agent_execution::HostedSession,
+        terminal_ipc::{ClientRequest, ProtocolErrorCode},
+    };
+    for provider in [Provider::Antigravity, Provider::Muse, Provider::Omp] {
+        let directory = tempfile::tempdir().unwrap();
+        let (registry, agent, session, _) = reopenable_agent(
+            directory.path(),
+            provider,
+            chat::NativeContinuity::ReconnectOnly,
+        );
+        let mut state = HostState::new(boot_proof("second"));
+        state.install_model(registry);
+        state.register_client(17);
+        let host = Arc::new(state::HostLock::new(state));
+        let resolve = |source| {
+            super::client::process_request(&host, 17, ClientRequest::ResolveUpgradeChat { source })
+                .unwrap_err()
+        };
+        let missing = resolve(session.clone());
+        assert_eq!(missing.code, ProtocolErrorCode::TerminalNotFound);
+        assert!(missing.retryable, "older windows see a retryable refusal");
+
+        let mut other_thread = session.clone();
+        other_thread.launch.session_id = Some(Uuid::new_v4().to_string());
+        assert_eq!(
+            resolve(other_thread).code,
+            ProtocolErrorCode::TerminalUnavailable
+        );
+        assert!(host.lock().unwrap().chats.is_empty());
+        let registry = agent_execution::registry(&host).unwrap();
+        let registry = registry.lock().unwrap();
+        assert_eq!(
+            registry.agent(agent.id).unwrap().session,
+            Some(HostedSession::Chat(session))
+        );
+        assert!(!registry.agent_process_ended(agent.id).unwrap());
+    }
+}
+
+#[test]
+fn an_exact_prior_chat_descriptor_can_attach_only_after_the_agent_follows() {
+    use crate::{
+        agent::Provider,
+        terminal_ipc::{ClientRequest, ServerResponse},
+    };
+    let directory = tempfile::tempdir().unwrap();
+    let (host, _, session, reopened, handle) = restarted_beside_its_agent(
+        directory.path(),
+        Provider::Antigravity,
+        chat::NativeContinuity::ReconnectOnly,
+        false,
+    );
+    let resolve = |client, source| {
+        super::client::process_request(&host, client, ClientRequest::ResolveUpgradeChat { source })
+    };
+    for client in [17, 18] {
+        host.lock().unwrap().register_client(client);
+        assert!(resolve(client, session.clone()).is_err());
+    }
+    assert!(agent_execution::follow_restart(&host, &reopened));
+    for client in [17, 18] {
+        let (response, _, _) = resolve(client, session.clone()).unwrap();
+        let ServerResponse::UpgradeChatResolved { session: resolved } = response else {
+            panic!("unexpected resolve response: {response:?}");
+        };
+        assert_eq!(resolved, reopened);
+        let (response, _, _) = super::client::process_request(
+            &host,
+            client,
+            ClientRequest::ChatAttach { session: resolved },
+        )
+        .unwrap();
+        assert!(matches!(response, ServerResponse::ChatAttached { .. }));
+    }
+    let mut other_thread = session;
+    other_thread.launch.session_id = Some(Uuid::new_v4().to_string());
+    assert!(resolve(17, other_thread).is_err());
+    assert_eq!(host.lock().unwrap().chats.len(), 1);
+    handle.close().unwrap();
+}
+
 /// A retained provider outlives the daemon that started it, so a chat
 /// reopened beside it in the same boot does not take its agent over, and
 /// nothing records that it stopped.
@@ -1689,7 +1783,11 @@ fn restarted_beside_its_agent(
     };
     let mut state = HostState::new(restarted);
     state.install_model(registry);
-    let handle = quiet_chat(&directory.canonicalize().unwrap());
+    let handle = quiet_chat_transport(
+        &directory.canonicalize().unwrap(),
+        TransportSpec::JsonLines,
+        reopened.launch.session_id.clone(),
+    );
     let mut running = record(reopened.clone(), handle.clone());
     if attached {
         running.subscribers.insert(17, false);
@@ -1833,7 +1931,7 @@ fn a_read_only_history_reader_does_not_take_over_the_agent() {
         proof: Some(restarted.clone()),
         ..source.clone()
     };
-    let handle = quiet_chat_transport(directory.path(), TransportSpec::History);
+    let handle = quiet_chat_transport(directory.path(), TransportSpec::History, None);
     assert!(handle.is_read_only_history());
     assert!(!handle.is_completed());
     let mut state = HostState::new(restarted);
@@ -1876,7 +1974,7 @@ fn a_stopped_chat_with_resident_history_can_adopt_a_running_successor() {
     );
     let mut state = HostState::new(proof);
     state.install_model(registry);
-    let reader = quiet_chat_transport(directory.path(), TransportSpec::History);
+    let reader = quiet_chat_transport(directory.path(), TransportSpec::History, None);
     let mut read_only = record(source.clone(), reader.clone());
     read_only.subscribers.insert(17, false);
     state.chats.insert(source.id, read_only);
@@ -1952,6 +2050,7 @@ fn assert_close_after_work_before_adoption(accepted: bool, keyed: bool) {
         directory.path(),
         TransportSpec::JsonLines,
         PromptFixture(accepted),
+        None,
     );
     let mut running = record(successor.clone(), handle);
     let client = 17;

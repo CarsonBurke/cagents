@@ -395,6 +395,14 @@ fn restore_reserved(
                 chat::update_restart_stopped(&reason),
                 true,
             ))
+        } else if lost_daemon_chat(host, source, proof) {
+            // Older windows treat this as retryable. An updated window can
+            // offer an explicit reopen of this verified saved conversation.
+            SetupError::Refused(ProtocolError::new(
+                ProtocolErrorCode::TerminalNotFound,
+                "This conversation stopped when the background service disconnected. Nothing was resent.",
+                true,
+            ))
         } else {
             SetupError::Unavailable(
                 "The durable native holder is unavailable; this conversation was not restarted or resent".into(),
@@ -472,6 +480,45 @@ fn restore_reserved(
         super::super::state::retire_unattached_upgrade_chat(host, source.id);
     }
     result
+}
+
+/// The exact saved chat belongs to an earlier daemon and has no other owner
+/// that can be reattached. This describes the failed lookup only. Any later
+/// start must still pass ordinary launch and ownership checks.
+fn lost_daemon_chat(host: &SharedHost, source: &Session, proof: &HostSessionProof) -> bool {
+    if !matches!(
+        source.launch.provider,
+        Provider::Antigravity | Provider::Muse | Provider::Omp
+    ) || source.native_continuity.retains_provider()
+        || source.terminal.is_some()
+        || source.owned_codex_listener.is_some()
+        || source
+            .launch
+            .session_id
+            .as_deref()
+            .is_none_or(str::is_empty)
+        || !source
+            .proof
+            .as_ref()
+            .is_some_and(|saved| saved.is_complete() && saved != proof)
+    {
+        return false;
+    }
+    let Ok(registry) = super::super::agent_execution::registry(host) else {
+        return false;
+    };
+    let registry = registry.lock().unwrap_or_else(|p| p.into_inner());
+    let Ok(Some(agent)) = registry.agent_for_session(source.id) else {
+        return false;
+    };
+    agent.console.is_none()
+        && matches!(
+            agent.session,
+            Some(crate::agent_execution::HostedSession::Chat(bound)) if bound == *source
+        )
+        && registry
+            .pending_agent_launch(agent.id)
+            .is_ok_and(|pending| pending.is_none())
 }
 
 fn restore_authenticated(
