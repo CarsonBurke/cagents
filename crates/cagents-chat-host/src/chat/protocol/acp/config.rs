@@ -290,6 +290,11 @@ impl Config {
             .is_some_and(|select| select.name_of(model).is_some())
     }
 
+    pub fn has_current_model(&self) -> bool {
+        self.models()
+            .is_some_and(|select| select.name_of(&select.current).is_some())
+    }
+
     /// Whether the current model offers `level`: the option may list
     /// levels another model has, as agy's lists Extra for every model.
     pub fn offers_reasoning(&self, level: &str) -> bool {

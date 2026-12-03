@@ -795,12 +795,13 @@ mod tests {
             // Schema 28 adds private pane chat ownership, schema 29 deletion
             // history, schema 32 automation attention resolution, schema 33
             // lineage predecessors, schema 34 project order, schema 35
-            // chat-pane successions, schema 37 agent run continuations and
-            // schema 39 agent browser panes. These start empty for this
-            // fixture.
+            // chat-pane successions, schema 37 agent run continuations,
+            // schema 39 agent browser panes and schema 42 local draft
+            // provenance. These start empty for this fixture.
             for table in [
                 "pane_chat_starts",
                 "pane_chat_allocations",
+                "local_pane_chat_drafts",
                 "deleted_channels",
                 "automation_attention_resolution",
                 "session_lineage_predecessors",

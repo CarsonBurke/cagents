@@ -1678,10 +1678,26 @@ fn sending_a_local_followup_preserves_the_later_composer_draft() {
 }
 fn parsed_codes(cached: &super::CachedItem) -> Vec<String> {
     let mut codes = Vec::new();
-    super::for_each_fence(cached.markdown.items(), &mut |_, code| {
+    syntax_fences::for_each_fence(cached.markdown.items(), &mut |_, code| {
         codes.push(code.to_owned())
     });
     codes
+}
+fn assert_matching_fences(actual: &CachedItem, expected: &CachedItem) {
+    assert_eq!(actual.fences.len(), expected.fences.len());
+    syntax_fences::for_each_fence(expected.markdown.items(), &mut |language, code| {
+        for dark in [false, true] {
+            assert_eq!(
+                actual
+                    .block(language, code)
+                    .map(|block| block.highlight(dark)),
+                expected
+                    .block(language, code)
+                    .map(|block| block.highlight(dark)),
+                "fence {language:?}, dark: {dark}",
+            );
+        }
+    });
 }
 use super::*;
 
@@ -2666,8 +2682,8 @@ fn streaming_children_keep_only_their_newest_fence_live_after_parent_completion(
     preparation::drain_fixture(app.chat_runtime_mut(target).unwrap());
     assert!(
         chat_runtime(&app, card).child_cache["finished"]
-            .open
-            .is_none()
+            .fences
+            .is_settled()
     );
     drop(app.handle_chat_ui(Action::SelectSubagent(target, Some("running-child".into()))));
     preparation::drain_fixture(app.chat_runtime_mut(target).unwrap());
@@ -2680,7 +2696,7 @@ fn streaming_children_keep_only_their_newest_fence_live_after_parent_completion(
         .preparation
         .growing_canonical_for_test(runtime.active_item("child-first").unwrap())
         .unwrap();
-    assert!(runtime.cache["parent"].open.is_none());
+    assert!(runtime.cache["parent"].fences.is_settled());
     assert!(!runtime.child_cache.contains_key("finished"));
     // An unchanged snapshot must also preserve the child's continuation.
     snapshot.generation += 1;
@@ -2701,11 +2717,7 @@ fn streaming_children_keep_only_their_newest_fence_live_after_parent_completion(
     let expected = CachedItem::new(&text(&longer), runtime.syntax_theme);
     let cached = &chat_runtime(&app, card).child_cache["child-first"];
     assert_eq!(parsed_codes(cached), parsed_codes(&expected));
-    for (key, block) in &expected.blocks {
-        for dark in [false, true] {
-            assert_eq!(cached.blocks[key].highlight(dark), block.highlight(dark));
-        }
-    }
+    assert_matching_fences(cached, &expected);
     // A new child item ends the previous item's continuation, even while
     // both the child and its parent are running.
     snapshot.busy = true;
@@ -2716,10 +2728,10 @@ fn streaming_children_keep_only_their_newest_fence_live_after_parent_completion(
     snapshot.generation += 1;
     publish(&mut app, &snapshot);
     let runtime = chat_runtime(&app, card);
-    assert!(runtime.child_cache["child-first"].open.is_none());
+    assert!(runtime.child_cache["child-first"].fences.is_settled());
     assert!(!runtime.preparation.contains("child-first"));
     assert!(live(runtime, "child-new"));
-    assert!(runtime.cache["parent"].open.is_none());
+    assert!(runtime.cache["parent"].fences.is_settled());
     drop(app.handle_chat_ui(Action::SelectSubagent(target, None)));
     preparation::drain_fixture(app.chat_runtime_mut(target).unwrap());
     assert!(live(chat_runtime(&app, card), "parent-new"));
@@ -2747,7 +2759,7 @@ fn streaming_children_keep_only_their_newest_fence_live_after_parent_completion(
         snapshot.generation += 1;
         publish(&mut app, &snapshot);
         let runtime = chat_runtime(&app, card);
-        assert!(runtime.child_cache[&id].open.is_none());
+        assert!(runtime.child_cache[&id].fences.is_settled());
         assert!(!runtime.preparation.contains(&id));
         assert!(
             !runtime.preparation.contains("parent-new"),
@@ -2762,11 +2774,7 @@ fn streaming_children_keep_only_their_newest_fence_live_after_parent_completion(
         let cached = &chat_runtime(&app, card).child_cache[&id];
         assert!(live(chat_runtime(&app, card), &id));
         assert_eq!(parsed_codes(cached), parsed_codes(&expected));
-        for (key, block) in &expected.blocks {
-            for dark in [false, true] {
-                assert_eq!(cached.blocks[key].highlight(dark), block.highlight(dark));
-            }
-        }
+        assert_matching_fences(cached, &expected);
     }
     // A tool can become newest while its preceding answer's fence is
     // still open. Being in a running child does not keep old text live.
@@ -2783,7 +2791,7 @@ fn streaming_children_keep_only_their_newest_fence_live_after_parent_completion(
     snapshot.generation += 1;
     publish(&mut app, &snapshot);
     let runtime = chat_runtime(&app, card);
-    assert!(runtime.child_cache["child-ending-2"].open.is_none());
+    assert!(runtime.child_cache["child-ending-2"].fences.is_settled());
     assert!(!runtime.preparation.contains("child-ending-2"));
 }
 
@@ -13588,13 +13596,17 @@ fn connected_read_only_history_releases_body_until_the_daemon_rehydrates_it() {
     session.launch.session_id = Some(KNOWN_THREAD.into());
     session.launch.recipe.working_directory = missing.path().join("removed");
     assert!(session.launch.needs_read_only_history());
+    const CODE: &str = "let archived = true;\n";
     let snapshot = || Snapshot {
         generation: 17,
         session_id: Some(KNOWN_THREAD.into()),
         ready: true,
         exited: true,
         read_only_reason: Some("Working directory no longer exists".into()),
-        items: vec![presentation_text("archived-answer", "Archived answer")],
+        items: vec![presentation_text(
+            "archived-answer",
+            &format!("Archived answer\n\n```rust\n{CODE}```"),
+        )],
         ..Snapshot::default()
     };
     let first = snapshot();
@@ -13610,6 +13622,13 @@ fn connected_read_only_history_releases_body_until_the_daemon_rehydrates_it() {
     runtime.refresh();
     preparation::drain_fixture(&mut runtime);
     assert!(!runtime.cache["archived-answer"].placeholder);
+    let old_highlight = runtime.cache["archived-answer"]
+        .fences
+        .palette(true)
+        .get(Some("rust"), CODE)
+        .unwrap()
+        .watch();
+    assert!(old_highlight());
     assert!(runtime.snapshot.exited);
     assert!(runtime.snapshot.read_only_reason.is_some());
     assert!(
@@ -13619,6 +13638,7 @@ fn connected_read_only_history_releases_body_until_the_daemon_rehydrates_it() {
     runtime.set_visible(false).unwrap();
     runtime.cool();
     preparation::retirement_barrier();
+    assert!(!old_highlight());
     assert_eq!(runtime.snapshot.transcript_bytes(), 0);
     assert_eq!(handle.snapshot().transcript_bytes(), 0);
     // The fixture's initial client publication retires on a different
@@ -13645,6 +13665,16 @@ fn connected_read_only_history_releases_body_until_the_daemon_rehydrates_it() {
     preparation::drain_fixture(&mut runtime);
     assert!(!runtime.cache["archived-answer"].placeholder);
     assert!(shown(&runtime.cache["archived-answer"]).contains("Archived answer"));
+    let fresh = runtime.cache["archived-answer"].fences.palette(true);
+    let drawn = fresh.get(Some("rust"), CODE).unwrap().all(CODE);
+    assert_eq!(
+        drawn
+            .iter()
+            .map(|span| span.text.as_ref())
+            .collect::<String>(),
+        CODE
+    );
+    assert!(drawn.iter().any(|span| span.color.is_some()));
     assert!(runtime.error.is_none());
 }
 
@@ -21152,7 +21182,7 @@ fn a_forgotten_antigravity_chat_waits_for_its_original_home_to_be_relinked() {
             &mut app,
             target,
             "This Antigravity account was removed.",
-            chat::Recovery::Account,
+            chat::Recovery::Account(None),
         );
         assert!(!app.chat_ui.restorable_accounts.contains_key(&card));
         assert_eq!(app.antigravity_recovery_home(card), home.to_str());
@@ -21225,7 +21255,7 @@ fn a_forgotten_antigravity_draft_can_relink_and_send_its_first_message() {
         &mut app,
         attempt,
         "This Antigravity account was removed.",
-        chat::Recovery::Account,
+        chat::Recovery::Account(None),
     );
 
     assert_eq!(app.antigravity_recovery_home(card), home.to_str());
@@ -21297,15 +21327,93 @@ fn a_chat_view_reads_its_account_choices_without_resolving_account_homes() {
 }
 
 #[test]
+fn an_antigravity_draft_keeps_restore_controls_when_its_cached_account_is_listed() {
+    let provider = Provider::Antigravity;
+    let (mut app, card, target) = draft_app_for(provider);
+    let directory = tempfile::tempdir().unwrap();
+    let homes = crate::account::home::Homes::at(directory.path().join("accounts"));
+    let (key, home) = homes.create(provider, None).unwrap();
+    app.account_ui.use_homes(homes.clone());
+    let mut registry = crate::account::registry::Registry::default();
+    assert!(
+        registry
+            .restore(
+                crate::account::registry::Registered {
+                    key,
+                    provider,
+                    linked_home: None,
+                    label: None,
+                    email: Some("fixture@example.invalid".into()),
+                    organization: None,
+                    added_at: 1,
+                },
+                &[],
+                &homes,
+            )
+            .is_none()
+    );
+    app.account_ui.set_registry(registry);
+    let account = Account::managed(provider, key, home.clone());
+    drop(app.update(Message::ChatUi(Action::ChooseAccount(target, account.id()))));
+    assert_eq!(
+        chat_account_home(&chat_runtime(&app, card).session),
+        home.to_str()
+    );
+    write(&mut app, card, "Keep this draft");
+    submit(&mut app, card);
+    let attempt = chat_runtime_attempt(&app, card);
+    fail_start(
+        &mut app,
+        attempt,
+        "The daemon lost this account.",
+        chat::Recovery::Account(Some(RemovedAccount {
+            provider,
+            key,
+            restorable_home: true,
+        })),
+    );
+    assert!(app.antigravity_recovery_home(card).is_none());
+    assert!(app.antigravity_account_recovery_required(card));
+    let controls = |app: &Cagents| {
+        texts(
+            app.account_recovery_controls(card)
+                .expect("typed restore controls"),
+            iced::Size::new(900.0, 980.0),
+        )
+    };
+    assert!(
+        controls(&app)
+            .iter()
+            .any(|line| line == "Checking the account's sign-in…")
+    );
+
+    let request = app.chat_ui.restorable_accounts[&card].request.unwrap();
+    let reason = "Antigravity could not check the sign-in.";
+    drop(app.update(Message::ChatUi(Action::AccountRestored(
+        card,
+        request,
+        Err(reason.into()),
+    ))));
+    let labels = controls(&app);
+    assert!(labels.iter().any(|line| line == reason));
+    assert!(labels.iter().any(|line| line == "Try again"));
+    assert!(!labels.iter().any(|line| line == "Relink original home"));
+    assert!(!app.antigravity_account_recovery_required(card));
+    assert!(!app.chat_start_pending(card));
+    assert_eq!(chat_runtime(&app, card).composer.text(), "Keep this draft");
+}
+
+#[test]
 fn a_conversation_whose_account_list_lost_its_kept_home_offers_to_restore_it() {
     let mut app = crate::app::tests::context_inspector_test_app(false);
     app.account_ui.alias_addresses_for_test();
     let card = live_chat(&mut app, Some(KNOWN_THREAD));
     let directory = tempfile::tempdir().unwrap();
     let homes = crate::account::home::Homes::at(directory.path().join("accounts"));
-    let (key, home) = homes.create(Provider::Codex, None).unwrap();
+    let key = uuid::Uuid::new_v4();
+    let home = homes.path(Provider::Codex, key);
     app.account_ui.use_homes(homes.clone());
-    let refuse = |app: &mut Cagents, source: &chat::Session| {
+    let refuse = |app: &mut Cagents, source: &chat::Session, removed| {
         app.install_chat_session(card, source.clone());
         app.chat_forget(card);
         app.cards.insert(card, CardRuntime::Loading);
@@ -21315,23 +21423,41 @@ fn a_conversation_whose_account_list_lost_its_kept_home_offers_to_restore_it() {
             app,
             target,
             "This Codex account isn't in the account list",
-            chat::Recovery::Account,
+            chat::Recovery::Account(removed),
         );
     };
 
-    // A home whose files are gone is plainly removed: no restore offer.
-    let mut gone = chat_runtime(&app, card).session.clone();
-    gone.launch.recipe.environment.insert(
-        "CODEX_HOME".into(),
-        homes
-            .path(Provider::Codex, uuid::Uuid::new_v4())
-            .to_str()
-            .unwrap()
-            .into(),
-    );
-    refuse(&mut app, &gone);
-    assert!(app.chat_ui.removed_accounts.contains(&card));
-    assert!(!app.chat_ui.restorable_accounts.contains_key(&card));
+    let mut source = chat_runtime(&app, card).session.clone();
+    source
+        .launch
+        .recipe
+        .environment
+        .insert("CODEX_HOME".into(), home.to_str().unwrap().into());
+    let removed = RemovedAccount {
+        provider: Provider::Codex,
+        key,
+        restorable_home: true,
+    };
+    for refusal in [
+        None,
+        Some(RemovedAccount {
+            restorable_home: false,
+            ..removed
+        }),
+        Some(RemovedAccount {
+            key: uuid::Uuid::new_v4(),
+            ..removed
+        }),
+        Some(RemovedAccount {
+            provider: Provider::Claude,
+            ..removed
+        }),
+    ] {
+        refuse(&mut app, &source, refusal);
+        assert!(app.chat_ui.removed_accounts.contains(&card));
+        assert!(!app.chat_ui.restorable_accounts.contains_key(&card));
+        assert!(app.account_recovery_controls(card).is_some());
+    }
 
     let restored = || {
         let mut registry = crate::account::registry::Registry::default();
@@ -21354,21 +21480,16 @@ fn a_conversation_whose_account_list_lost_its_kept_home_offers_to_restore_it() {
         );
         registry
     };
-    // This window's copy of the list still names the account: the list
-    // was reset under it. The daemon's refusal is the current answer.
+    // A remote window has no local copy of the account's files. Its cached
+    // list can still name the account even though the daemon lost the row.
+    assert!(!home.exists());
     app.account_ui.set_registry(restored());
-    let mut source = gone.clone();
-    source
-        .launch
-        .recipe
-        .environment
-        .insert("CODEX_HOME".into(), home.to_str().unwrap().into());
-    refuse(&mut app, &source);
+    refuse(&mut app, &source, Some(removed));
     assert_eq!(
         app.chat_ui.restorable_accounts.get(&card).map(|offer| (
             offer.provider,
             offer.key,
-            offer.restoring
+            offer.request.is_some()
         )),
         Some((Provider::Codex, key, true)),
         "the first refusal asks the device to restore the account at once"
@@ -21377,15 +21498,17 @@ fn a_conversation_whose_account_list_lost_its_kept_home_offers_to_restore_it() {
     let _ = app.update(Message::ChatUi(Action::RestoreAccount(card)));
     // The device refuses - its provider reports no sign-in, say. The
     // offer stays, with what refused it.
+    let request = app.chat_ui.restorable_accounts[&card].request.unwrap();
     let _ = app.update(Message::ChatUi(Action::AccountRestored(
         card,
+        request,
         Err("Codex reports no sign-in for this account, so it was not restored.".into()),
     )));
     assert_eq!(
         app.chat_ui.restorable_accounts.get(&card).map(|offer| (
             offer.provider,
             offer.key,
-            offer.restoring
+            offer.request.is_some()
         )),
         Some((Provider::Codex, key, false))
     );
@@ -21405,13 +21528,15 @@ fn a_conversation_whose_account_list_lost_its_kept_home_offers_to_restore_it() {
         app.chat_ui.restorable_accounts.get(&card).map(|offer| (
             offer.provider,
             offer.key,
-            offer.restoring
+            offer.request.is_some()
         )),
         Some((Provider::Codex, key, true)),
         "asking again shows the check under way"
     );
+    let request = app.chat_ui.restorable_accounts[&card].request.unwrap();
     let _ = app.update(Message::ChatUi(Action::AccountRestored(
         card,
+        request,
         Ok(crate::account::remote::RestoredHome {
             registry: restored(),
             restored: crate::account::registry::Restored::Listed,
@@ -21465,7 +21590,11 @@ fn a_draft_whose_account_list_lost_its_kept_home_restores_it_and_sends() {
             app,
             target,
             "This Codex account isn't in the account list",
-            chat::Recovery::Account,
+            chat::Recovery::Account(Some(RemovedAccount {
+                provider: Provider::Codex,
+                key,
+                restorable_home: true,
+            })),
         );
     };
     refuse(&mut app, target);
@@ -21476,7 +21605,7 @@ fn a_draft_whose_account_list_lost_its_kept_home_restores_it_and_sends() {
         app.chat_ui.restorable_accounts.get(&card).map(|offer| (
             offer.provider,
             offer.key,
-            offer.restoring
+            offer.request.is_some()
         )),
         Some((Provider::Codex, key, true)),
         "the refusal asks the device to restore the account at once"
@@ -21484,8 +21613,10 @@ fn a_draft_whose_account_list_lost_its_kept_home_restores_it_and_sends() {
     let retirement = retired(&mut app, card);
     let _ = app.update(Message::ChatUi(Action::Retired(retirement, Ok(()))));
     let reason = "Codex reports no sign-in for this account, so it was not restored.";
+    let request = app.chat_ui.restorable_accounts[&card].request.unwrap();
     let _ = app.update(Message::ChatUi(Action::AccountRestored(
         card,
+        request,
         Err(reason.into()),
     )));
     assert!(
@@ -21503,8 +21634,10 @@ fn a_draft_whose_account_list_lost_its_kept_home_restores_it_and_sends() {
         storage.path().join("restored-draft.sqlite3"),
         "restored-draft-test",
     );
+    let request = app.chat_ui.restorable_accounts[&card].request.unwrap();
     let task = app.update(Message::ChatUi(Action::AccountRestored(
         card,
+        request,
         Ok(crate::account::remote::RestoredHome {
             registry: crate::account::registry::Registry::default(),
             restored: crate::account::registry::Restored::AlreadyRegistered,
@@ -21531,11 +21664,165 @@ fn a_draft_whose_account_list_lost_its_kept_home_restores_it_and_sends() {
 }
 
 #[test]
+fn an_older_restore_reply_cannot_finish_a_different_draft_account() {
+    let provider = Provider::Codex;
+    let (mut app, card, target) = draft_app_for(provider);
+    let directory = tempfile::tempdir().unwrap();
+    let homes = crate::account::home::Homes::at(directory.path().join("accounts"));
+    let (first, first_home) = homes.create(provider, None).unwrap();
+    let (second, second_home) = homes.create(provider, None).unwrap();
+    app.account_ui.use_homes(homes.clone());
+    let first_account = Account::managed(provider, first, first_home);
+    let second_account = Account::managed(provider, second, second_home);
+    let refuse = |app: &mut Cagents, key| {
+        let attempt = chat_runtime_attempt(app, card);
+        fail_start(
+            app,
+            attempt,
+            "The daemon lost this account.",
+            chat::Recovery::Account(Some(RemovedAccount {
+                provider,
+                key,
+                restorable_home: true,
+            })),
+        );
+        let request = app.chat_ui.restorable_accounts[&card].request.unwrap();
+        let retirement = retired(app, card);
+        drop(app.update(Message::ChatUi(Action::Retired(retirement, Ok(())))));
+        request
+    };
+
+    drop(
+        app.select_chat_draft_account(target, &first_account, false)
+            .unwrap(),
+    );
+    write(&mut app, card, "Keep this draft");
+    submit(&mut app, card);
+    let first_request = refuse(&mut app, first);
+    let target = chat_runtime(&app, card).target;
+    drop(
+        app.select_chat_draft_account(target, &second_account, false)
+            .unwrap(),
+    );
+    assert!(!app.chat_ui.restorable_accounts.contains_key(&card));
+    submit(&mut app, card);
+    let second_request = refuse(&mut app, second);
+    assert_ne!(second_request, first_request);
+    let second_offer = app.chat_ui.restorable_accounts[&card].clone();
+    let second_error = chat_runtime(&app, card).error.clone();
+
+    let mut registry = crate::account::registry::Registry::default();
+    assert!(
+        registry
+            .restore(
+                crate::account::registry::Registered {
+                    key: first,
+                    provider,
+                    linked_home: None,
+                    label: None,
+                    email: Some("first@example.invalid".into()),
+                    organization: None,
+                    added_at: 1,
+                },
+                &[],
+                &homes,
+            )
+            .is_none()
+    );
+    for result in [
+        Err("The older account's sign-in check failed.".into()),
+        Ok(crate::account::remote::RestoredHome {
+            registry,
+            restored: crate::account::registry::Restored::Listed,
+        }),
+    ] {
+        drop(app.update(Message::ChatUi(Action::AccountRestored(
+            card,
+            first_request,
+            result,
+        ))));
+        assert_eq!(app.chat_ui.restorable_accounts[&card], second_offer);
+        assert_eq!(chat_runtime(&app, card).error, second_error);
+        assert_eq!(chat_runtime(&app, card).composer.text(), "Keep this draft");
+        assert!(!app.chat_start_pending(card));
+        assert!(app.known_account(&first_account.id()).is_none());
+    }
+    let reason = "The second account's sign-in check failed.";
+    drop(app.update(Message::ChatUi(Action::AccountRestored(
+        card,
+        second_request,
+        Err(reason.into()),
+    ))));
+    assert_eq!(
+        app.chat_ui.restorable_accounts[&card].failure.as_deref(),
+        Some(reason)
+    );
+}
+
+#[test]
+fn a_peer_draft_launch_change_drops_the_previous_account_restore() {
+    let provider = Provider::Antigravity;
+    let (mut app, card, target) = draft_app_for(provider);
+    let directory = tempfile::tempdir().unwrap();
+    let homes = crate::account::home::Homes::at(directory.path().join("accounts"));
+    let (key, home) = homes.create(provider, None).unwrap();
+    let account = Account::managed(provider, key, home);
+    drop(
+        app.select_chat_draft_account(target, &account, false)
+            .unwrap(),
+    );
+    write(&mut app, card, "Keep this draft");
+    submit(&mut app, card);
+    let attempt = chat_runtime_attempt(&app, card);
+    fail_start(
+        &mut app,
+        attempt,
+        "The daemon lost this account.",
+        chat::Recovery::Account(Some(RemovedAccount {
+            provider,
+            key,
+            restorable_home: true,
+        })),
+    );
+    let request = app.chat_ui.restorable_accounts[&card].request.unwrap();
+    let retirement = retired(&mut app, card);
+    drop(app.update(Message::ChatUi(Action::Retired(retirement, Ok(())))));
+    assert!(app.antigravity_account_recovery_required(card));
+    assert!(app.chat_ui.removed_accounts.contains(&card));
+
+    let current = &chat_runtime(&app, card).session;
+    let peer = chat::fresh_session(
+        Provider::Codex,
+        current.id,
+        current.launch.recipe.working_directory.clone(),
+        &Account::system(Provider::Codex),
+    )
+    .unwrap();
+    app.card_state_mut(card).unwrap().kind = CardKind::Chat(peer.clone());
+    drop(app.adopt_shared_draft_session(card, &peer));
+    assert_eq!(chat_runtime(&app, card).session, peer);
+    assert!(!app.chat_ui.restorable_accounts.contains_key(&card));
+    assert!(!app.chat_ui.removed_accounts.contains(&card));
+    assert!(!app.antigravity_account_recovery_required(card));
+
+    drop(app.update(Message::ChatUi(Action::AccountRestored(
+        card,
+        request,
+        Err("An older sign-in check failed.".into()),
+    ))));
+    assert!(chat_runtime(&app, card).error.is_none());
+    assert_eq!(chat_runtime(&app, card).composer.text(), "Keep this draft");
+    submit(&mut app, card);
+    let attempt = app.chat_ui.attempt(card).unwrap();
+    assert_eq!(attempt.session.launch.provider, Provider::Codex);
+}
+
+#[test]
 fn a_draft_restored_before_its_refused_start_retires_still_sends_once() {
     let mut app = crate::app::tests::context_inspector_test_app(false);
     let directory = tempfile::tempdir().unwrap();
     let homes = crate::account::home::Homes::at(directory.path().join("accounts"));
-    let (_, home) = homes.create(Provider::Codex, None).unwrap();
+    let (key, home) = homes.create(Provider::Codex, None).unwrap();
     app.account_ui.use_homes(homes);
     let (card, target) = starting_chat(&mut app);
     let Some(Phase::Starting(attempt)) = app.chat_ui.phases.get_mut(&card) else {
@@ -21552,7 +21839,11 @@ fn a_draft_restored_before_its_refused_start_retires_still_sends_once() {
         &mut app,
         target,
         "This Codex account isn't in the account list",
-        chat::Recovery::Account,
+        chat::Recovery::Account(Some(RemovedAccount {
+            provider: Provider::Codex,
+            key,
+            restorable_home: true,
+        })),
     );
     let retirement = retired(&mut app, card);
     let storage = tempfile::tempdir().unwrap();
@@ -21562,8 +21853,10 @@ fn a_draft_restored_before_its_refused_start_retires_still_sends_once() {
         "restored-draft-order-test",
     );
     // The device answers the restore before the refused start's cleanup.
+    let request = app.chat_ui.restorable_accounts[&card].request.unwrap();
     let task = app.update(Message::ChatUi(Action::AccountRestored(
         card,
+        request,
         Ok(crate::account::remote::RestoredHome {
             registry: crate::account::registry::Registry::default(),
             restored: crate::account::registry::Restored::Listed,
@@ -21600,7 +21893,7 @@ fn a_refused_draft_the_reader_changed_is_not_sent_when_its_account_is_restored()
         let mut app = crate::app::tests::context_inspector_test_app(false);
         let directory = tempfile::tempdir().unwrap();
         let homes = crate::account::home::Homes::at(directory.path().join("accounts"));
-        let (_, home) = homes.create(Provider::Codex, None).unwrap();
+        let (key, home) = homes.create(Provider::Codex, None).unwrap();
         let (_, other) = homes.create(Provider::Codex, None).unwrap();
         app.account_ui.use_homes(homes);
         let (card, target) = starting_chat(&mut app);
@@ -21617,15 +21910,21 @@ fn a_refused_draft_the_reader_changed_is_not_sent_when_its_account_is_restored()
             &mut app,
             target,
             "This Codex account isn't in the account list",
-            chat::Recovery::Account,
+            chat::Recovery::Account(Some(RemovedAccount {
+                provider: Provider::Codex,
+                key,
+                restorable_home: true,
+            })),
         );
         assert!(app.chat_ui.restorable_accounts[&card].resend.is_some());
         let retirement = retired(&mut app, card);
         let _ = app.update(Message::ChatUi(Action::Retired(retirement, Ok(()))));
         let runtime = chat_runtime_mut(&mut app, card);
         apply(runtime, &other);
+        let request = app.chat_ui.restorable_accounts[&card].request.unwrap();
         let _ = app.update(Message::ChatUi(Action::AccountRestored(
             card,
+            request,
             Ok(crate::account::remote::RestoredHome {
                 registry: crate::account::registry::Registry::default(),
                 restored: crate::account::registry::Restored::Listed,
@@ -21928,7 +22227,7 @@ fn account_recovery_keeps_the_saved_identity_until_exact_confirmation() {
             &mut app,
             target,
             "The saved account was removed",
-            chat::Recovery::Account,
+            chat::Recovery::Account(None),
         );
         assert!(app.chat_ui.removed_accounts.contains(&card));
         assert_eq!(
@@ -22153,7 +22452,7 @@ fn confirmed_account_replacement_retires_only_predecessor_attention_without_ackn
         &mut app,
         target,
         "The saved account was removed",
-        chat::Recovery::Account,
+        chat::Recovery::Account(None),
     );
     assert!(app.chat_ui.removed_accounts.contains(&card));
     assert!(app.sidebar_state.has_card_update(card));
@@ -23894,7 +24193,6 @@ fn retheme_preserves_completed_and_hidden_continuation_release() {
     let theme = crate::settings::EditorSyntaxTheme::Auto;
     let next = crate::settings::EditorSyntaxTheme::Ocean;
     let body = "```rust\nlet value = 1;\n```";
-    let code = "let value = 1;\n";
     let mut finished = CachedItem::new(&text(body), theme);
     let mut hidden = CachedItem::updated(&text(body), theme, None, false, true, None);
     hidden.suspend_continuations();
@@ -23920,26 +24218,21 @@ fn retheme_preserves_completed_and_hidden_continuation_release() {
         Some(coordination::Prepared::new(coordinated)),
     );
     for cached in [&mut finished, &mut hidden, &mut coordinated] {
-        assert!(!cached.blocks.is_empty());
-        assert!(cached.open.is_none());
+        assert!(!cached.fences.is_empty());
+        assert!(cached.fences.is_settled());
         cached.rehighlight(next);
-        assert!(cached.open.is_none());
-        for block in cached.blocks.values_mut() {
-            assert!(!block.extend(Some("rust"), code));
-        }
+        assert!(cached.fences.is_settled());
     }
     // A palette change does not finish a stream that is still visible.
-    let mut live = CachedItem::updated(&text(body), theme, None, false, true, None);
-    assert!(live.open.is_some());
+    let open = "```rust\n/* an open comment\n";
+    let mut live = CachedItem::updated(&text(open), theme, None, false, true, None);
+    assert!(!live.fences.is_settled());
     live.rehighlight(next);
-    assert!(live.open.is_some());
-    assert!(
-        live.blocks
-            .values_mut()
-            .next()
-            .unwrap()
-            .extend(Some("rust"), code)
-    );
+    assert!(!live.fences.is_settled());
+    let grown = format!("{open}continues */ let value = 2;\n");
+    live.extend(&grown, true, next);
+    let expected = CachedItem::updated(&text(&grown), next, None, false, true, None);
+    assert_matching_fences(&live, &expected);
 }
 
 #[test]
@@ -24066,24 +24359,16 @@ fn suspended_prose_resumes_to_the_same_full_rendering_and_fences() {
     let mut cached = CachedItem::updated(&text(start), theme, None, false, true, None);
     let displayed = shown(&cached);
     let revision = cached.revision;
-    let spans: Vec<_> = cached
-        .blocks
-        .iter()
-        .map(|(key, block)| {
-            (
-                *key,
-                block.highlight(false).clone(),
-                block.highlight(true).clone(),
-            )
-        })
-        .collect();
+    let code = "let value = 1;\n";
+    let block = cached.block(Some("rust"), code).unwrap();
+    let light = block.highlight(false).clone();
+    let dark = block.highlight(true).clone();
     cached.suspend_continuations();
     assert_eq!(cached.revision, revision);
     assert_eq!(shown(&cached), displayed);
-    for (key, light, dark) in spans {
-        assert!(light.ptr_eq(cached.blocks[&key].highlight(false)));
-        assert!(dark.ptr_eq(cached.blocks[&key].highlight(true)));
-    }
+    let block = cached.block(Some("rust"), code).unwrap();
+    assert!(light.ptr_eq(block.highlight(false)));
+    assert!(dark.ptr_eq(block.highlight(true)));
     cached.extend(&body, false, theme);
     let fresh = CachedItem::new(&text(&body), theme);
     assert_eq!(shown(&cached), shown(&fresh));
@@ -24196,11 +24481,7 @@ fn streamed_body_finds_the_same_code_blocks_as_a_whole_one() {
     streamed.settle(&text(BODY), THEME);
     assert_eq!(parsed_codes(&streamed), parsed_codes(&whole));
     assert_eq!(streamed.token, whole.token);
-    assert_eq!(
-        streamed.blocks.keys().collect::<HashSet<_>>(),
-        whole.blocks.keys().collect::<HashSet<_>>(),
-        "the streamed fences are highlighted under the same identities"
-    );
+    assert_matching_fences(&streamed, &whole);
 }
 
 /// The fence a stream is still writing is continued from its last whole
@@ -24217,7 +24498,7 @@ fn streamed_fences_draw_what_a_whole_message_does() {
              ```rust\nfn main() {}\n```\n\n```rust\nfn main() {}\n```\n\n~~~\nplain\n";
     let whole = CachedItem::new(&text(BODY), THEME);
     assert_eq!(parsed_codes(&whole).len(), 6);
-    assert_eq!(whole.blocks.len(), 5, "two of the fences are the same");
+    assert_eq!(whole.fences.len(), 5, "two of the fences are the same");
     let boundaries: Vec<usize> = (1..=BODY.len())
         .filter(|end| BODY.is_char_boundary(*end))
         .collect();
@@ -24238,17 +24519,7 @@ fn streamed_fences_draw_what_a_whole_message_does() {
         }
         streamed.settle(&text(BODY), THEME);
         assert_eq!(parsed_codes(&streamed), parsed_codes(&whole));
-        assert_eq!(streamed.blocks.len(), whole.blocks.len());
-        for (key, block) in &whole.blocks {
-            let streamed = streamed.blocks.get(key).expect("the same fence");
-            for dark in [false, true] {
-                assert_eq!(
-                    streamed.highlight(dark),
-                    block.highlight(dark),
-                    "in pieces of {step}"
-                );
-            }
-        }
+        assert_matching_fences(&streamed, &whole);
     }
 }
 
@@ -24521,10 +24792,7 @@ fn a_streamed_answer_parses_as_the_whole_one_does() {
                 outline(whole.markdown.items()),
                 "{body:?}"
             );
-            assert_eq!(
-                streamed.blocks.keys().collect::<HashSet<_>>(),
-                whole.blocks.keys().collect::<HashSet<_>>()
-            );
+            assert_matching_fences(&streamed, &whole);
         }
     }
 }
@@ -24542,7 +24810,7 @@ fn a_fence_is_highlighted_by_the_first_word_of_its_info_string() {
         (",", None),
         ("", None),
     ] {
-        assert_eq!(prose::fence_language(info), language, "{info:?}");
+        assert_eq!(syntax_fences::fence_language(info), language, "{info:?}");
     }
     let cached = CachedItem::new(&text("```rust,ignore\nfn main() {}\n```\n"), THEME);
     let block = cached

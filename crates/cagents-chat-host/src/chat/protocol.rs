@@ -761,6 +761,19 @@ pub trait Adapter: Send {
         Err("This provider transport does not support correlated agent runs".into())
     }
     fn receive(&mut self, frame: Value) -> Result<Step, String>;
+    /// The decoded frame settled its parent and reserved a queued successor.
+    /// The actor applies all of that frame's events before preparing the next
+    /// prompt. The adapter keeps the exact input recoverable until the actor
+    /// stages the writes and applies the successor's events.
+    fn queued_turn_pending(&self) -> bool {
+        false
+    }
+    fn prepare_queued_turn(&mut self) -> Result<Step, String> {
+        Err("Provider has no queued turn to prepare".into())
+    }
+    /// The actor has staged all successor writes and applied its events.
+    /// This acknowledges local custody, independent of provider consumption.
+    fn queued_turn_staged(&mut self) {}
     /// Optional provider work that may start when a conversation is shown.
     fn refresh_visible_context(&mut self, _observed: &dyn Fn() -> bool) -> Option<Step> {
         None
@@ -840,7 +853,7 @@ fn create_chat(launch: &Launch) -> Result<(ProcessSpec, Box<dyn Adapter>), Strin
         Provider::Claude => claude::create(launch),
         Provider::Codex => codex::create(launch),
         Provider::Antigravity => acp::create(&acp::antigravity::PROFILE, launch),
-        Provider::Muse => acp::create(&acp::muse::PROFILE, launch),
+        Provider::Muse => acp::muse::create(launch, true),
     }
 }
 
@@ -850,9 +863,14 @@ fn create_chat(launch: &Launch) -> Result<(ProcessSpec, Box<dyn Adapter>), Strin
 pub fn create_for_terminal_handoff(
     launch: &Launch,
 ) -> Result<(ProcessSpec, Box<dyn Adapter>), SetupError> {
-    let pinned = pin_unreported_antigravity_terminal_mode(launch);
-    let (spec, adapter) = create_for_start(pinned.as_ref().unwrap_or(launch))?;
-    if launch.provider == crate::agent::Provider::Muse && spec.program != launch.recipe.program {
+    if launch.provider != crate::agent::Provider::Muse {
+        let pinned_launch = pin_unreported_antigravity_terminal_mode(launch);
+        return create_for_start(pinned_launch.as_ref().unwrap_or(launch));
+    }
+    let (spec, adapter) = acp::muse::create(launch, false)
+        .map_err(SetupError::Invalid)
+        .map(|created| pinned(launch, created))?;
+    if spec.program != launch.recipe.program {
         return Err("Switching to chat would bypass the Muse launcher. Its approval and sandbox options cannot be verified. Resume this conversation directly with muse-upstream and the options you want, then switch to chat.".into());
     }
     Ok((spec, adapter))

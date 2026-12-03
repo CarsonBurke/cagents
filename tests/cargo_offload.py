@@ -3204,6 +3204,16 @@ class RemoteRun(unittest.TestCase):
             self.assertEqual(json.loads(others.next(HANG_GUARD).removeprefix("slot "))["index"], 1)
             fcntl.flock(lock, fcntl.LOCK_UN)
             self.assertEqual(json.loads(lines.next(HANG_GUARD).removeprefix("slot "))["index"], 0)
+            lease.stdin.close()
+            self.assertEqual(lease.wait(timeout=HANG_GUARD), 0)
+            grants = [json.loads(line) for line in Path(base, "leases.log").read_text().splitlines()]
+            granted = next(grant for grant in grants if grant["slot"] == 0)
+            held = json.loads(Path(base, "holds.log").read_text())
+            self.assertEqual(held["slot"], 0)
+            self.assertEqual(granted["waited"], 0)
+            self.assertIsInstance(granted["queue_ms"], int)
+            self.assertGreaterEqual(granted["queue_ms"], 1500)
+            self.assertEqual(held["queue_ms"], granted["queue_ms"])
 
     def test_a_build_that_waited_for_the_same_one_gets_back_in_line(self):
         with self.slots() as base:

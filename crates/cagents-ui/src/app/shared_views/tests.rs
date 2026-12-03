@@ -1759,6 +1759,29 @@ fn worktree_panes_can_choose_authoritative_unvisited_channels() {
     assert!(app.card_state(pane.id).unwrap().existence.is_open());
 }
 
+/// An application page such as Settings belongs to the window rather than
+/// to a channel, and follows whichever strip is shown, so neither its tab
+/// menu nor the palette offers to move it to another channel (#5551).
+#[test]
+fn an_application_page_has_no_channel_to_move_to() {
+    let (mut app, _, destination, pane) = channel_move_fixture();
+    assert!(app.can_move_pane_to_channel(pane.id, destination));
+    for kind in [
+        CardKind::Settings,
+        CardKind::Accounts,
+        CardKind::Automations,
+        CardKind::Work,
+    ] {
+        drop(app.open_utility_card(kind.clone()));
+        let page = app.utility_card(&kind).unwrap();
+        assert!(
+            app.pane_move_destinations(page).is_empty(),
+            "{kind:?} offers a channel"
+        );
+        assert!(!app.can_move_pane_to_channel(page, destination));
+    }
+}
+
 #[test]
 fn move_palette_filters_destinations_and_waits_for_host_acceptance() {
     let (mut app, source, destination, pane) = channel_move_fixture();

@@ -799,7 +799,17 @@ fn agent_and_rank_edges_carry_canonical_rows_without_full_reads() {
             );
         });
         let (tx, rx) = async_channel::unbounded();
-        assert!(observe_with_client(&tx, &mut client).is_err());
+        assert!(
+            observe_with_client(
+                Some(&tx),
+                None,
+                &mut client,
+                Duration::from_secs(1),
+                None,
+                None
+            )
+            .is_err()
+        );
         drop(client);
         server.join().unwrap();
         let updates: Vec<_> = std::iter::from_fn(|| rx.try_recv().ok()).collect();
@@ -1012,7 +1022,17 @@ fn a_view_edge_applies_to_the_held_view_and_reads_only_the_scope_it_cannot() {
     });
     let mut client = ControlClient::from_stream(stream).unwrap();
     let (tx, rx) = async_channel::unbounded();
-    assert!(observe_with_client(&tx, &mut client).is_err());
+    assert!(
+        observe_with_client(
+            Some(&tx),
+            None,
+            &mut client,
+            Duration::from_secs(1),
+            None,
+            None
+        )
+        .is_err()
+    );
     server.join().unwrap();
     let updates = std::iter::from_fn(|| rx.try_recv().ok()).collect::<Vec<_>>();
     assert!(matches!(&updates[0], ModelUpdate::ConnectedClosed { .. }));

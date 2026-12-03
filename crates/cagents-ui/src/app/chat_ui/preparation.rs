@@ -86,14 +86,15 @@ const _: fn() = || {
     send::<literal_content::Prepared>();
     send::<coordination::Prepared>();
     send::<prose_document::Data>();
-    send::<prose::CodeBlock>();
+    send::<syntax_fences::Fences>();
+    send::<syntax_fences::WorkerFences>();
     send::<tool_text::PreparedSources>();
 };
 
 #[derive(Default)]
 struct Canonical {
     parsed: Parsed,
-    blocks: HashMap<u64, prose::CodeBlock>,
+    fences: syntax_fences::WorkerFences,
 }
 
 /// Bytes charged to the application's budget. The budget is captured on the
@@ -818,7 +819,7 @@ impl State {
             .unwrap()
             .as_ref()
             .filter(|canonical| {
-                canonical.parsed.markdown.has_open_fence_for_test() && !canonical.blocks.is_empty()
+                canonical.parsed.markdown.has_open_fence_for_test() && !canonical.fences.is_empty()
             })
             .map(|canonical| canonical.parsed.markdown.parsed_work_bytes())
     }
@@ -859,7 +860,13 @@ impl State {
         theme: crate::settings::EditorSyntaxTheme,
         append: impl Fn(&Arc<chat::Item>, &Arc<chat::Item>) -> bool,
     ) -> bool {
-        self.stage_reusing((&item.id, item), growing, theme, append, HashMap::new)
+        self.stage_reusing(
+            (&item.id, item),
+            growing,
+            theme,
+            append,
+            syntax_fences::WorkerFences::default,
+        )
     }
 
     /// `append` is proof from the immutable source publication, not a tail
@@ -871,7 +878,7 @@ impl State {
         growing: bool,
         theme: crate::settings::EditorSyntaxTheme,
         append: impl Fn(&Arc<chat::Item>, &Arc<chat::Item>) -> bool,
-        reusable: impl FnOnce() -> HashMap<u64, prose::CodeBlock>,
+        reusable: impl FnOnce() -> syntax_fences::WorkerFences,
     ) -> bool {
         self.last_deferred = false;
         let Some(bytes) = source_bytes(&item.content) else {
@@ -973,7 +980,7 @@ impl State {
                     place: Place::default(),
                     canonical: Mutex::new(Some(Canonical {
                         parsed: Parsed::default(),
-                        blocks: reusable(),
+                        fences: reusable(),
                     })),
                     cancelled: AtomicBool::new(false),
                     lease,
@@ -1229,8 +1236,7 @@ pub(super) struct Prepared {
     prompt: Option<Box<prompt::Prepared>>,
     literal: Option<literal_content::Prepared>,
     coordination: Option<coordination::Prepared>,
-    blocks: HashMap<u64, prose::CodeBlock>,
-    palettes: prose::Palettes,
+    fences: syntax_fences::Fences,
     reader_verifications: HashMap<u64, (reader_source::Proof, reader_source::Proof)>,
     prepared_tools: Option<Arc<tool_text::PreparedSources>>,
     #[cfg(test)]
@@ -1268,8 +1274,7 @@ impl Prepared {
             _coordination: self.coordination,
             _prompt: self.prompt,
             _literal: self.literal,
-            _blocks: self.blocks,
-            _palettes: Some(self.palettes),
+            _fences: self.fences,
             _item: self.request.input.transcript().cloned(),
             _local: match self.request.input {
                 Input::Local(source) => Some(source),
@@ -1352,8 +1357,7 @@ impl Prepared {
                 source: std::mem::replace(&mut cached.source, self.parsed.source),
                 markdown: std::mem::replace(&mut cached.markdown, self.parsed.markdown),
             },
-            _blocks: std::mem::replace(&mut cached.blocks, self.blocks),
-            _palettes: cached.palette_views.replace(self.palettes),
+            _fences: std::mem::replace(&mut cached.fences, self.fences),
             _item: cached.item.replace(
                 self.request
                     .input
@@ -1377,7 +1381,6 @@ impl Prepared {
         cached.pull_request_links = self.links;
         cached.preparing = self.request.growing || managed;
         cached.placeholder = false;
-        cached.open = None;
         cached.revision = CachedItem::next_revision();
         retire(retired);
     }
@@ -1393,8 +1396,7 @@ struct Retired {
     _coordination: Option<coordination::Prepared>,
     _prompt: Option<Box<prompt::Prepared>>,
     _literal: Option<literal_content::Prepared>,
-    _blocks: HashMap<u64, prose::CodeBlock>,
-    _palettes: Option<prose::Palettes>,
+    _fences: syntax_fences::Fences,
     _item: Option<Arc<chat::Item>>,
     _local: Option<Arc<prompt::LocalSource>>,
     _prepared_tools: Option<Arc<tool_text::PreparedSources>>,
@@ -1405,8 +1407,7 @@ struct Retired {
 #[allow(dead_code)] // Fields deliberately retain owned allocations until background drop.
 pub(super) struct Presentation {
     pub(super) parsed: Parsed,
-    pub(super) blocks: HashMap<u64, prose::CodeBlock>,
-    pub(super) palettes: Option<prose::Palettes>,
+    pub(super) fences: syntax_fences::Fences,
     pub(super) item: Option<Arc<chat::Item>>,
     pub(super) prepared_tools: Option<Arc<tool_text::PreparedSources>>,
     pub(super) prompt: Option<Box<prompt::Prepared>>,
@@ -1423,7 +1424,7 @@ enum Retirement {
     FlowOutput(flow_layout::OutputRetirement),
     Document(prose_document::Data),
     Coordination(Box<coordination::Prepared>),
-    Styles(HashMap<u64, prose::CodeBlock>, Option<prose::Palettes>),
+    Styles(syntax_fences::Fences),
     Geometry(
         Box<flow_layout::Geometry>,
         Option<Arc<flow_layout::OutputAdmission>>,
@@ -1512,11 +1513,8 @@ pub(super) fn retire_flow_output(output: flow_layout::OutputRetirement) {
         enqueue_retirement(Retirement::FlowOutput(output));
     }
 }
-pub(super) fn retire_styles(
-    blocks: HashMap<u64, prose::CodeBlock>,
-    palettes: Option<prose::Palettes>,
-) {
-    enqueue_retirement(Retirement::Styles(blocks, palettes));
+pub(super) fn retire_styles(fences: syntax_fences::Fences) {
+    enqueue_retirement(Retirement::Styles(fences));
 }
 pub(super) fn retire_coordination(prepared: coordination::Prepared) {
     enqueue_retirement(Retirement::Coordination(Box::new(prepared)));
@@ -1574,7 +1572,7 @@ fn enqueue_retirement(retired: Retirement) {
                 Retirement::FlowOutput(output) => drop(output),
                 Retirement::Document(document) => drop(document),
                 Retirement::Coordination(prepared) => drop(prepared),
-                Retirement::Styles(blocks, palettes) => { drop(blocks); drop(palettes); }
+                Retirement::Styles(fences) => drop(fences),
                 Retirement::Geometry(geometry, admission) => { drop(geometry); drop(admission); }
                 Retirement::Presentation(presentation) => drop(presentation),
                 Retirement::Installed(retired) => drop(retired),
@@ -2126,8 +2124,7 @@ fn execute(shared: Arc<Shared>, permit: impl Into<Permit>) -> Result<Prepared, S
             literal: None,
             links: Box::default(),
             coordination: None,
-            blocks: HashMap::new(),
-            palettes: prose::palettes(&HashMap::new()),
+            fences: syntax_fences::Fences::default(),
             reader_verifications: HashMap::new(),
             prepared_tools: None,
             #[cfg(test)]
@@ -2192,71 +2189,39 @@ fn execute(shared: Arc<Shared>, permit: impl Into<Permit>) -> Result<Prepared, S
             );
         }
     }
-    let mut previous = std::mem::take(&mut canonical.blocks);
-    #[cfg(test)]
-    let mut syntax_work = (0, 0);
-    // Settled fences drop their individual parser immediately. Keep one lazy
-    // job owner across the whole pass so adjacent fences share grammar/regex
-    // storage, without retaining it in finished presentation or loading it for
-    // a message with no new highlighted fences.
-    let mut syntax_job = None;
-    for_each_fence(
+    let _syntax_work = canonical.fences.prepare(
         canonical.parsed.markdown.items().iter().chain(
             coordinated
                 .iter()
                 .flat_map(|prepared| prepared.contents())
                 .flat_map(markdown::Content::items),
         ),
-        &mut |language, code| {
-            if shared.cancelled.load(Ordering::Relaxed) || code.len() > CachedItem::HIGHLIGHT_LIMIT
-            {
-                return;
-            }
-            let key = fence_key(language.unwrap_or_default(), code);
-            canonical.blocks.entry(key).or_insert_with(|| {
-                previous.remove(&key).unwrap_or_else(|| {
-                    #[cfg(test)]
-                    {
-                        syntax_work.0 += 1;
-                        syntax_work.1 += code.len();
-                    }
-                    let language = language.and_then(prose::fence_language);
-                    if language.is_some() {
-                        syntax_job.get_or_insert_with(crate::diff_view::syntax_lease);
-                    }
-                    prose::CodeBlock::new(language, code, request.theme)
-                })
-            });
-        },
+        request.theme,
+        &shared.cancelled,
     );
-    drop(syntax_job);
     if shared.cancelled.load(Ordering::Relaxed) {
         return Err("Message loading was cancelled.".into());
     }
-    let (mut parsed, blocks) = if request.growing {
+    let (mut parsed, fences) = if request.growing {
         // Cloning happens deliberately on the worker. Unchanged syntax
         // palettes, fenced bodies and inline spans share immutable Arc
         // backing. Parser continuation/raw-normalizer copies remain an
         // explicit O(source) residual.
         let parsed = canonical.parsed.clone();
-        let blocks = canonical
-            .blocks
-            .iter()
-            .map(|(key, block)| (*key, block.settled_clone()))
-            .collect();
+        let fences = canonical.fences.snapshot();
         if shared.cancelled.load(Ordering::Relaxed) {
             return Err("Message loading was cancelled.".into());
         }
         *shared.canonical.lock().unwrap_or_else(|e| e.into_inner()) = Some(canonical);
-        (parsed, blocks)
+        (parsed, fences)
     } else {
-        (canonical.parsed, canonical.blocks)
+        (canonical.parsed, canonical.fences)
     };
     if !request.growing {
         parsed.source.suspend();
         parsed.markdown.discard_continuation();
     }
-    let palettes = prose::palettes(&blocks);
+    let fences = fences.publish();
     let prepared_tools = CachedItem::prose(&item.content)
         .is_none()
         .then(|| Arc::new(tool_text::PreparedSources::new(&item.content)));
@@ -2281,12 +2246,11 @@ fn execute(shared: Arc<Shared>, permit: impl Into<Permit>) -> Result<Prepared, S
         literal,
         links: links.into_boxed_slice(),
         coordination: coordinated,
-        blocks,
-        palettes,
+        fences,
         reader_verifications,
         prepared_tools,
         #[cfg(test)]
-        syntax_work,
+        syntax_work: _syntax_work.counts(),
         _owner: shared,
         _permit: permit,
     })

@@ -3044,12 +3044,6 @@ fn control(
         }
         Err(error) => return Err(error),
     };
-    if run.state.is_terminal() && !forgone && !matches!(&command, Control::Answer { .. }) {
-        return Err(format!(
-            "The agent has no active run; its latest is {:?}",
-            run.state
-        ));
-    }
     let answered = match command {
         Control::Interrupt {
             including_subagents,
@@ -3080,12 +3074,20 @@ fn control(
                 Prompt,
                 Message,
             }
-            let mut active = None;
+            let active = unfinished
+                .iter()
+                .zip(&queued)
+                .find_map(|(run, queued)| (*queued == Queued::No).then_some(run.id));
+            // An earlier Stop may have withdrawn a newer prompt while the
+            // provider still owns the preceding run.
+            if run.state.is_terminal() && !forgone && active.is_none() {
+                return Err(format!(
+                    "The agent has no active run; its latest is {:?}",
+                    run.state
+                ));
+            }
             let mut withdrawn = 0;
             for (run, queued) in unfinished.iter().zip(queued) {
-                if queued == Queued::Message {
-                    continue;
-                }
                 if queued == Queued::Prompt {
                     withdrawn += usize::from(finish_failure_registry(
                         &registry,
@@ -3093,8 +3095,6 @@ fn control(
                         State::Cancelled,
                         WITHDRAWN.into(),
                     ));
-                } else {
-                    active.get_or_insert(run.id);
                 }
             }
             if withdrawn > 0 {

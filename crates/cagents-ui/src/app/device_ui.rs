@@ -72,6 +72,8 @@ pub(super) fn sidebar_route(action: &SidebarAction) -> Option<SidebarRoute> {
         | SidebarAction::ResizeFinished
         | SidebarAction::ScrollProjects(_)
         | SidebarAction::NavigateRow { .. }
+        | SidebarAction::ActivateRow(_)
+        | SidebarAction::ActivatePaletteWorkspace(_)
         | SidebarAction::OpenChannel { .. }
         | SidebarAction::OpenCard { .. }
         | SidebarAction::SelectRows { .. }
