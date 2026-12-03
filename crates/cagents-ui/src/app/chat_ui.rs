@@ -1577,6 +1577,8 @@ fn unnamed_agent_conversation(session: &chat::Session) -> String {
     )
 }
 
+const ANTIGRAVITY_ORIGINAL_HOME_NOTE: &str =
+    "Your message wasn’t sent. Antigravity keeps this conversation in its original account home.";
 const ANTIGRAVITY_NEW_CHAT_NOTE: &str = "Your message wasn’t sent. Antigravity keeps this conversation in its original account home. You can copy your draft to a new chat on another account.";
 
 /// Why sending cannot move a conversation to another account yet: a
@@ -10338,6 +10340,9 @@ impl Cagents {
     }
 
     fn new_chat_on_available_account(&mut self, target: Target) -> Task<Message> {
+        if !self.chat_provider_available(Provider::Antigravity) {
+            return Task::none();
+        }
         let Some(CardRuntime::Chat(runtime)) = self.cards.get(&target.card) else {
             return Task::none();
         };

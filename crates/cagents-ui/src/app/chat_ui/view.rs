@@ -2056,6 +2056,7 @@ impl Cagents {
                     self.chat_offers_fresh_conversation(card),
                     self.draft_provider_note(card),
                     self.antigravity_recovery_home(card).is_some(),
+                    self.chat_provider_available(current),
                     self.card_state(card)
                         .map(|state| self.card_display_title(state)),
                 );
@@ -3756,6 +3757,7 @@ impl Runtime {
             fresh_available,
             None,
             false,
+            true,
             None,
         )
     }
@@ -3778,6 +3780,7 @@ impl Runtime {
         fresh_available: bool,
         provider_note: Option<String>,
         waiting_for_account_home: bool,
+        provider_available: bool,
         pane_title: Option<&str>,
     ) -> Element<'a, Message> {
         let transition = transition.into();
@@ -3791,6 +3794,7 @@ impl Runtime {
         let target = self.target;
         // Nothing is sent past a first message still waiting to go.
         let available = self.composer_available(transitioning);
+        let can_copy_draft = available && provider_available;
         let snapshot = &self.snapshot;
         // One theme lookup and one settings value per frame, rather than one
         // per rendered message.
@@ -5096,7 +5100,7 @@ impl Runtime {
                             .chain(self.restored_waiting_notice())
                             .chain(self.dictation_view())
                             .chain(self.side_question_view())
-                            .chain(self.composer_note_view(provider_note, available))
+                            .chain(self.composer_note_view(provider_note, can_copy_draft))
                             // Above the draft, so the row with Stop keeps
                             // its place for the second press.
                             .chain(self.stop_confirmation())
@@ -7745,19 +7749,24 @@ impl Runtime {
     fn composer_note_view(
         &self,
         provider_note: Option<String>,
-        available: bool,
+        can_copy_draft: bool,
     ) -> Option<Element<'_, Message>> {
-        let (note, dismiss): (Cow<'_, str>, _) = match self.composer_note.as_deref() {
+        let (mut note, dismiss): (Cow<'_, str>, _) = match self.composer_note.as_deref() {
             Some(note) => (note.into(), true),
             None => (provider_note?.into(), false),
         };
-        let copy_draft = (note == ANTIGRAVITY_NEW_CHAT_NOTE).then(|| {
-            crate::ui_controls::button::secondary("Copy draft to new chat")
-                .on_press_maybe(
-                    available.then(|| action(Action::NewChatOnAvailableAccount(self.target))),
-                )
-                .into()
-        });
+        let copy_draft = if note != ANTIGRAVITY_NEW_CHAT_NOTE {
+            None
+        } else if can_copy_draft {
+            Some(
+                crate::ui_controls::button::secondary("Copy draft to new chat")
+                    .on_press(action(Action::NewChatOnAvailableAccount(self.target)))
+                    .into(),
+            )
+        } else {
+            note = ANTIGRAVITY_ORIGINAL_HOME_NOTE.into();
+            None
+        };
         let notice = widget::row::with_children(
             [
                 crate::ui_controls::passive_icon(Icon::Warning, design::COMPACT_ICON_SIZE),

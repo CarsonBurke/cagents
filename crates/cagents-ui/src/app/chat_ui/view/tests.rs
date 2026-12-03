@@ -272,6 +272,14 @@ fn the_antigravity_composer_note_offers_to_copy_the_draft_to_a_new_chat() {
         matches!(messages.as_slice(), [Message::ChatUi(Action::NewChatOnAvailableAccount(target))]
         if *target == runtime.target)
     );
+
+    let mut element = runtime.composer_note_view(None, false).unwrap();
+    let (tree, node) = laid_out(&mut element, &renderer, viewport.size());
+    let accessible =
+        element
+            .as_widget()
+            .a11y_nodes(Layout::new(&node), &tree, mouse::Cursor::Unavailable);
+    assert!(button_bounds(&accessible, "Copy draft to new chat").is_none());
 }
 
 type TextState = iced::advanced::widget::text::State<

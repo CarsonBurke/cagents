@@ -4867,6 +4867,16 @@ fn antigravity_routes_a_fresh_draft_and_keeps_an_existing_chat_on_its_home() {
     );
     assert_eq!(runtime.composer.text().trim(), text);
 
+    let count = app.workspace.order().count();
+    for (enabled, installed) in [(false, true), (true, false)] {
+        app.settings.set_uses_provider(provider, enabled);
+        app.account_ui.set_turned_off(&app.settings);
+        app.account_ui.set_cli_for_test(provider, installed);
+        drop(app.handle_chat_ui(Action::NewChatOnAvailableAccount(target)));
+        assert_eq!(app.workspace.order().count(), count);
+        assert_eq!(chat_runtime(&app, card).composer.text().trim(), text);
+    }
+    app.account_ui.set_cli_for_test(provider, true);
     drop(app.handle_chat_ui(Action::NewChatOnAvailableAccount(target)));
     let new_card = app.workspace.focused().unwrap();
     assert_ne!(new_card, card);
