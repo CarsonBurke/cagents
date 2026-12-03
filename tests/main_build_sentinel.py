@@ -149,6 +149,9 @@ if Path('broken-' + lane).exists():
         application = self.origin / "crates/cagents-ui/Cargo.toml"
         application.parent.mkdir(parents=True)
         application.write_text('[package]\nname = "cagents-ui"\n')
+        accounts = self.origin / "crates/cagents-ui-accounts/Cargo.toml"
+        accounts.parent.mkdir(parents=True)
+        accounts.write_text('[package]\nname = "cagents-ui-accounts"\n')
         composer = self.origin / "crates/cagents-ui-composer/Cargo.toml"
         composer.parent.mkdir(parents=True)
         composer.write_text('[package]\nname = "cagents-ui-composer"\n')
@@ -1358,7 +1361,7 @@ class LaneSelectionTests(unittest.TestCase):
                           "--features", "cagents-ui/browser-protocol-fixture"])
         self.assertNotIn("cagents-ui-settings",
                          sentinel.present(lane, before_splits | {"cagents-git-watch"}))
-        self.assertEqual(sentinel.present(lane, before_splits | {"cagents-git-watch", "cagents-ui-composer", "cagents-ui-settings", "cagents-fixture-workspace"}),
+        self.assertEqual(sentinel.present(lane, before_splits | {"cagents-git-watch", "cagents-ui-accounts", "cagents-ui-composer", "cagents-ui-settings", "cagents-fixture-workspace"}),
                          lane)
         # Members the manifests could not name: Cargo reports what is missing.
         self.assertEqual(sentinel.present(lane, None), lane)
@@ -1369,6 +1372,23 @@ class LaneSelectionTests(unittest.TestCase):
         self.assertEqual(command[command.index("--no-fail-fast") + 1:],
                          ["--no-default-features", "-p", "cagents", "-p", "cagents-ui", "--features", "cagents/ui"])
         self.assertIn("cagents-ui-kit", sentinel.test_command("ui", {"cagents", "cagents-ui", "cagents-ui-kit"}))
+
+    def test_accounts_checks_in_both_ui_graphs_but_tests_once_after_the_browser_contract_moves(self):
+        accounts = "cagents-ui-accounts"
+        packages = {"cagents", "cagents-ui", accounts}
+        for lane in ("app", "browser"):
+            self.assertIn(accounts, sentinel.present(sentinel.LANES[lane], packages))
+        for lane in ("cli", "host"):
+            self.assertNotIn(accounts, sentinel.test_command(lane, packages))
+
+        with tempfile.TemporaryDirectory() as directory:
+            checkout = Path(directory)
+            self.assertIn(accounts, sentinel.test_command("browser", packages, checkout))
+            contract = checkout / sentinel.BROWSER_ENGINE_CONTRACT
+            contract.parent.mkdir(parents=True)
+            contract.touch()
+            self.assertNotIn(accounts, sentinel.test_command("browser", packages, checkout))
+            self.assertIn(accounts, sentinel.test_command("ui", packages, checkout))
 
     def test_browser_avoids_repeat_targets_once_the_thread_contract_moves(self):
         packages = (sentinel.BROWSER_REPEAT_PACKAGES |
