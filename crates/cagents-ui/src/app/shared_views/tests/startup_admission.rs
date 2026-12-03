@@ -1723,6 +1723,8 @@ fn exercise_canonical_upgrade(refuse_lineage: bool, retire_before_ready: bool) {
 #[derive(PartialEq, Eq)]
 enum ReopeningAttachment {
     Succeeds,
+    PredecessorAtUnlock,
+    RemovedDuringCommit,
     RegistryChanges,
     Retry,
 }
@@ -1838,8 +1840,12 @@ fn exercise_reopening_attachment(scenario: ReopeningAttachment) {
         assert_eq!(daemon.requests(), vec![canonical.clone(); 2]);
     }
 
-    let (ready, target) = match app.cards.get(&pane.id).unwrap() {
-        CardRuntime::Chat(runtime) => (runtime.startup_host_proof(), runtime.target),
+    let (ready, target, handle) = match app.cards.get(&pane.id).unwrap() {
+        CardRuntime::Chat(runtime) => (
+            runtime.startup_host_proof(),
+            runtime.target,
+            runtime.handle().cloned(),
+        ),
         _ => panic!("saved chat missing"),
     };
     if scenario == ReopeningAttachment::RegistryChanges {
@@ -1879,7 +1885,7 @@ fn exercise_reopening_attachment(scenario: ReopeningAttachment) {
     writer.flush(Duration::from_secs(5)).unwrap();
     writer.shutdown();
     drop(writer);
-    let (writer, restored) = crate::session::SessionRuntime::open(&database, boot).unwrap();
+    let (writer, restored) = crate::session::SessionRuntime::open(&database, boot.clone()).unwrap();
     let restored = restored.unwrap();
     assert_eq!(
         restored.pending_chat_admissions.get(&pane.id),
@@ -1893,15 +1899,28 @@ fn exercise_reopening_attachment(scenario: ReopeningAttachment) {
     );
 
     app.session = Some(writer);
+    let original_handle = handle.expect("the locked workspace had a live attachment");
+    let resolutions = daemon.resolutions();
+    let attachments = daemon.requests();
+    let assert_same_attachment = |app: &Cagents| {
+        let Some(CardRuntime::Chat(runtime)) = app.cards.get(&pane.id) else {
+            panic!("the retained pane must stay attached");
+        };
+        assert_eq!(runtime.target, target);
+        assert!(Arc::ptr_eq(runtime.handle().unwrap(), &original_handle));
+        assert!(!app.chat_start_pending(pane.id));
+    };
     let mut writable = shared;
     writable.sequence += 1;
-    writable
-        .views
-        .iter_mut()
-        .find(|view| view.scope == scope)
-        .and_then(|view| view.panes.iter_mut().find(|saved| saved.id == pane.id))
-        .expect("retained pane in its committed view")
-        .kind = CardKind::Chat(canonical.clone());
+    if scenario != ReopeningAttachment::PredecessorAtUnlock {
+        writable
+            .views
+            .iter_mut()
+            .find(|view| view.scope == scope)
+            .and_then(|view| view.panes.iter_mut().find(|saved| saved.id == pane.id))
+            .expect("retained pane in its committed view")
+            .kind = CardKind::Chat(canonical.clone());
+    }
     let connected = app.apply_workspace_model_update(ModelUpdate::ConnectedClosed {
         model: writable.clone(),
         closed: vec![],
@@ -1909,17 +1928,141 @@ fn exercise_reopening_attachment(scenario: ReopeningAttachment) {
     });
     settle(&mut app, connected);
     assert!(app.chat_has_reopening_attachment(pane.id));
+    assert_same_attachment(&app);
     let seed = queued_seed_requests(&requests)
         .remove(&scope)
         .expect("migration can begin once the writer returns");
     let admission = app.apply_workspace_model_update(seeded_view(seed, &writable, &writable));
+    assert_same_attachment(&app);
+    let snapshot = app.persistent_workspace();
+    assert_eq!(
+        snapshot.pending_chat_admissions.get(&pane.id),
+        Some(&source)
+    );
+    assert!(
+        snapshot
+            .cards
+            .iter()
+            .any(|card| { card.id == pane.id && card.kind == CardKind::Chat(source.clone()) })
+    );
+    let draft = "Still typing while the writer saves the session";
+    let edit = app.handle_chat_ui(chat_ui::Action::Composer(
+        target,
+        cosmic::iced::widget::text_editor::Action::Edit(
+            cosmic::iced::widget::text_editor::Edit::Paste(Arc::new(draft.into())),
+        ),
+    ));
+    settle(&mut app, edit);
+    app.persist();
+    if scenario == ReopeningAttachment::RemovedDuringCommit {
+        use crate::app::workspace_model_sync::EdgeChanges;
+        use crate::workspace_model::delta::ViewChanges;
+
+        let mut view = writable
+            .views
+            .iter()
+            .find(|view| view.scope == scope)
+            .unwrap()
+            .clone();
+        let expected_revision = view.revision;
+        let change = Change::Remove { id: pane.id };
+        assert!(view.apply(&change).unwrap());
+        view.revision += 1;
+        let sequence = writable.sequence + 1;
+        let changed = app.apply_workspace_model_update(ModelUpdate::Changed {
+            sequence,
+            edit: ModelEdit::ChangeView {
+                scope,
+                expected_revision,
+                operation: uuid::Uuid::new_v4(),
+                change,
+            },
+            changes: EdgeChanges {
+                identity: Some(identity),
+                views: ViewChanges {
+                    sequence,
+                    views: vec![view],
+                    ..Default::default()
+                },
+                ..Default::default()
+            },
+        });
+        settle(&mut app, changed);
+        assert!(!app.chat_has_reopening_attachment(pane.id));
+        settle(&mut app, admission);
+        assert!(!app.chat_has_reopening_attachment(pane.id));
+        assert_eq!(
+            app.persistent_workspace()
+                .chat_drafts
+                .get(&pane.id)
+                .map(String::as_str),
+            Some(draft)
+        );
+        assert_eq!(daemon.requests(), attachments);
+        app.persist();
+        let mut writer = app.session.take().unwrap();
+        writer.flush(Duration::from_secs(5)).unwrap();
+        writer.shutdown();
+        drop(writer);
+        let (_writer, saved) = crate::session::SessionRuntime::open(&database, boot).unwrap();
+        let saved = saved.unwrap();
+        let kept = saved.cards.iter().find(|card| card.id == pane.id).unwrap();
+        let CardKind::Chat(kept_source) = &kept.kind else {
+            panic!("the inert draft must keep its chat descriptor");
+        };
+        assert!(saved.local_only_cards.contains(&pane.id));
+        assert_eq!(
+            saved.chat_drafts.get(&pane.id).map(String::as_str),
+            Some(draft)
+        );
+        assert_eq!(
+            saved.pending_chat_admissions.get(&pane.id),
+            Some(kept_source)
+        );
+        return;
+    }
     settle(&mut app, admission);
+    assert_same_attachment(&app);
+    if scenario == ReopeningAttachment::PredecessorAtUnlock {
+        assert!(app.chat_has_reopening_attachment(pane.id));
+        let reconcile = app.reconcile_shared_views();
+        settle(&mut app, reconcile);
+        assert_same_attachment(&app);
+        assert_eq!(
+            app.card_state(pane.id).unwrap().kind,
+            CardKind::Chat(canonical.clone())
+        );
+        writable.sequence += 1;
+        let view = writable
+            .views
+            .iter_mut()
+            .find(|view| view.scope == scope)
+            .unwrap();
+        view.revision += 1;
+        view.panes
+            .iter_mut()
+            .find(|saved| saved.id == pane.id)
+            .unwrap()
+            .kind = CardKind::Chat(canonical.clone());
+        let observed = app.apply_workspace_model_update(ModelUpdate::Read(writable));
+        settle(&mut app, observed);
+        assert_same_attachment(&app);
+    }
+    assert_eq!(daemon.resolutions(), resolutions);
+    assert_eq!(daemon.requests(), attachments);
+    assert_eq!(
+        app.persistent_workspace()
+            .chat_drafts
+            .get(&pane.id)
+            .map(String::as_str),
+        Some(draft)
+    );
     assert!(app.shared_views.initialized.contains(&scope));
     assert!(!app.chat_has_reopening_attachment(pane.id));
     assert!(!app.durable.pending_chat_admissions.contains_key(&pane.id));
     assert_eq!(
         app.card_state(pane.id).unwrap().kind,
-        CardKind::Chat(canonical)
+        CardKind::Chat(canonical.clone())
     );
     assert_eq!(
         daemon.commands.lock().unwrap().len(),
@@ -1930,6 +2073,23 @@ fn exercise_reopening_attachment(scenario: ReopeningAttachment) {
         CardRuntime::Chat(runtime) => assert_eq!(runtime.startup_host_proof(), Some(proof)),
         _ => panic!("canonical chat missing"),
     }
+    let mut writer = app.session.take().unwrap();
+    writer.flush(Duration::from_secs(5)).unwrap();
+    writer.shutdown();
+    drop(writer);
+    let (_writer, durable) = crate::session::SessionRuntime::open(&database, boot).unwrap();
+    let durable = durable.unwrap();
+    assert!(!durable.pending_chat_admissions.contains_key(&pane.id));
+    assert!(
+        durable
+            .cards
+            .iter()
+            .any(|card| { card.id == pane.id && card.kind == CardKind::Chat(canonical.clone()) })
+    );
+    assert_eq!(
+        durable.chat_drafts.get(&pane.id).map(String::as_str),
+        Some(draft)
+    );
 }
 
 #[test]
@@ -1938,6 +2098,22 @@ fn reopening_workspace_attaches_exact_retained_chat_and_leaves_migration_pending
         return;
     }
     exercise_reopening_attachment(ReopeningAttachment::Succeeds);
+}
+
+#[test]
+fn reopening_workspace_keeps_the_attachment_with_a_writable_predecessor() {
+    if isolated("reopening_workspace_keeps_the_attachment_with_a_writable_predecessor") {
+        return;
+    }
+    exercise_reopening_attachment(ReopeningAttachment::PredecessorAtUnlock);
+}
+
+#[test]
+fn reopening_workspace_detaches_a_removed_pane_before_its_late_writer_receipt() {
+    if isolated("reopening_workspace_detaches_a_removed_pane_before_its_late_writer_receipt") {
+        return;
+    }
+    exercise_reopening_attachment(ReopeningAttachment::RemovedDuringCommit);
 }
 
 #[test]
