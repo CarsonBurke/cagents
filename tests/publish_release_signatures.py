@@ -226,7 +226,8 @@ class PublisherSignatures(unittest.TestCase):
         self.notes = "### New\n- Share chats (#1)\n"
         scripts = self.checkout / "scripts"
         scripts.mkdir(parents=True)
-        for name in ("publish-release", "release-github-tags.sh", "release-metadata", "package-android"):
+        for name in ("publish-release", "release-github-tags.sh", "release-metadata", "package-android",
+                     "check-update-sources"):
             shutil.copy2(ROOT / "scripts" / name, scripts / name)
         # Artifact smoke has its own suite; here it only must be reached.
         (scripts / "smoke-release-artifacts").write_text("#!/bin/sh\nexit 0\n")
@@ -249,7 +250,8 @@ class PublisherSignatures(unittest.TestCase):
         return subprocess.run(["git", "-C", str(self.checkout), *args], check=True, text=True,
                               capture_output=True, env=self.environment, timeout=HANG_GUARD).stdout
 
-    def release(self, version: str, trusted: list[str], generation: int = 2):
+    def release(self, version: str, trusted: list[str], generation: int = 2, *,
+                protocol: int = 9, qualified: tuple[int, ...] = (), retired: tuple[int, ...] = ()):
         """Commits and tags a source of VERSION that trusts the TRUSTED keys,
         of trust GENERATION, which sources before generations do not name."""
         feed = self.checkout / "src/update/feed.rs"
@@ -261,7 +263,17 @@ class PublisherSignatures(unittest.TestCase):
             path.write_text(f'[package]\nname = "{path.parent.name}"\nversion = "{version}"\n')
         ipc = self.checkout / "src/terminal/ipc.rs"
         ipc.parent.mkdir(parents=True, exist_ok=True)
-        ipc.write_text("pub const PROTOCOL_VERSION: u16 = 9;\n")
+        ipc.write_text(f"pub const PROTOCOL_VERSION: u16 = {protocol};\n")
+        released_sources = "".join(
+            f'    ReleasedSource {{ protocol: {value}, release: "fixture" }},\n' for value in qualified
+        )
+        retired_sources = "".join(f'    ({value}, "fixture"),\n' for value in retired)
+        (feed.parent / "source.rs").write_text(
+            "pub(crate) const RELEASED_SOURCES: &[ReleasedSource] = &[\n"
+            + released_sources + "];\n"
+            "pub(crate) const RETIRED_SOURCES: &[(u16, &str)] = &[\n"
+            + retired_sources + "];\n"
+        )
         keys = self.checkout / "src/update/release-keys.pub"
         keys.parent.mkdir(parents=True, exist_ok=True)
         keys.write_text("# trusted\n" + "".join(
@@ -315,10 +327,11 @@ class PublisherSignatures(unittest.TestCase):
     def write_metadata(self, dist: Path, version: str):
         """Writes DIST's metadata, with release notes as the release workflow makes them."""
         commit = self.git("rev-parse", f"v{version}^{{commit}}").strip()
+        protocol = self.git("show", f"{commit}:src/terminal/ipc.rs").rsplit(" ", 1)[1].strip().removesuffix(";")
         notes = dist.parent / f"{dist.name}-notes.md"
         notes.write_text(self.notes)
         subprocess.run([sys.executable, "-I", str(self.checkout / "scripts/release-metadata"), "write",
-                        "--dir", str(dist), "--version", version, "--source-commit", commit, "--protocol", "9",
+                        "--dir", str(dist), "--version", version, "--source-commit", commit, "--protocol", protocol,
                         "--notes", str(notes)],
                        check=True, capture_output=True, timeout=HANG_GUARD)
 
@@ -582,6 +595,23 @@ class PublisherSignatures(unittest.TestCase):
         draft = self.directory / "github/releases/v0.2.6/release.json"
         self.assertIn('"draft": true', draft.read_text())
         self.assertRefused(self.publish("0.2.6", candidate), "needs the Apple Silicon build")
+
+    def test_publication_keeps_the_protocol_of_every_shipped_release(self):
+        self.release("0.2.6", ["new"], generation=1, protocol=253)
+        self.published("0.2.6", self.bundle("0.2.6", ["new"]), {
+            "release-metadata.json": "release-metadata.json",
+            "release-metadata.json.sig": "release-metadata.json.sig",
+        })
+        self.release("0.2.7", ["new"], generation=1, protocol=265, retired=(253,))
+        self.release("0.2.8", ["new"], generation=1, protocol=266)
+        self.release("0.2.9", ["new"], generation=1, protocol=267, qualified=(253,), retired=(265, 266))
+
+        self.assertRefused(self.publish("0.2.7", self.bundle("0.2.7", ["new"])),
+                           "v0.2.6 published protocol 253, which is retired")
+        self.assertRefused(self.publish("0.2.8", self.bundle("0.2.8", ["new"])),
+                           "v0.2.6 published protocol 253, which this release does not qualify")
+        accepted = self.publish("0.2.9", self.bundle("0.2.9", ["new"]))
+        self.assertEqual(accepted.returncode, 0, accepted.stderr)
 
     def test_publication_carries_the_bridge_as_the_bridge_release_serves_it(self):
         self.published("0.2.3", self.bundle("0.2.3", ["old"]), {})

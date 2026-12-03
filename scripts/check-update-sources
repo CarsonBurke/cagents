@@ -11,6 +11,9 @@ that history if a wire-format fixture is deleted. A bump cannot merge without
 deciding about the protocol it replaces. CI checks the decisions, and Rust
 tests prove each pinned source. Keep recordings only for the current protocol,
 pinned sources, and protocols used by the older-client or regression proofs.
+
+The publisher also supplies the protocols of earlier public release tags.
+Those must still be qualified by the release being published.
 """
 
 import argparse
@@ -38,6 +41,32 @@ def block(text: str, name: str) -> str | None:
     return None if found is None else found.group(1)
 
 
+def source_decisions(text: str) -> tuple[list[int], set[int]] | None:
+    released_block = block(text, "RELEASED_SOURCES")
+    retired_block = block(text, "RETIRED_SOURCES")
+    if released_block is None or retired_block is None:
+        return None
+    released = [int(value) for value in re.findall(r"\bprotocol: (\d+),", released_block)]
+    retired = {int(value) for value in re.findall(r"\(\s*(\d+),", retired_block)}
+    return released, retired
+
+
+def published_problems(
+    text: str, protocol: int, published: list[tuple[str, int]]
+) -> list[str]:
+    decisions = source_decisions(text)
+    if decisions is None:
+        return [f"{SOURCES}: RELEASED_SOURCES or RETIRED_SOURCES not found in the release source"]
+    released, retired = decisions
+    found = []
+    for tag, value in published:
+        if value in retired:
+            found.append(f"{tag} published protocol {value}, which is retired in this release")
+        elif value != protocol and value not in released:
+            found.append(f"{tag} published protocol {value}, which this release does not qualify")
+    return found
+
+
 def problems(root: Path) -> list[str]:
     version = re.search(
         r"^pub const PROTOCOL_VERSION: u16 = (\d+);$", (root / IPC).read_text(), re.MULTILINE
@@ -50,12 +79,10 @@ def problems(root: Path) -> list[str]:
         # Moving the lists must move this check with them, not switch it off.
         return [f"{SOURCES} not found: point this check at the update source lists"]
     text = sources.read_text()
-    released_block = block(text, "RELEASED_SOURCES")
-    retired_block = block(text, "RETIRED_SOURCES")
-    if released_block is None or retired_block is None:
+    decisions = source_decisions(text)
+    if decisions is None:
         return [f"{SOURCES}: RELEASED_SOURCES or RETIRED_SOURCES not found"]
-    released = [int(value) for value in re.findall(r"\bprotocol: (\d+),", released_block)]
-    retired = [int(value) for value in re.findall(r"\(\s*(\d+),", retired_block)]
+    released, retired = decisions
     if not released:
         return [f"{SOURCES}: RELEASED_SOURCES pins no protocol"]
     recordings = {
@@ -92,11 +119,25 @@ def problems(root: Path) -> list[str]:
 def main() -> int:
     parser = argparse.ArgumentParser(description=__doc__.splitlines()[0])
     parser.add_argument("--root", type=Path, default=Path("."))
-    found = problems(parser.parse_args().root)
+    parser.add_argument("--target-protocol", type=int, help="check the release source list on stdin")
+    parser.add_argument("--published-source", action="append", nargs=2, metavar=("TAG", "PROTOCOL"))
+    args = parser.parse_args()
+    if args.target_protocol is None:
+        if args.published_source:
+            parser.error("--published-source requires --target-protocol")
+        found = problems(args.root)
+        success = "Every protocol main served is a live-update source or retired"
+    else:
+        try:
+            published = [(tag, int(value)) for tag, value in args.published_source or []]
+        except ValueError:
+            parser.error("--published-source requires a numeric protocol")
+        found = published_problems(sys.stdin.read(), args.target_protocol, published)
+        success = "Every published release can start a live update by protocol"
     for problem in found:
         print(problem, file=sys.stderr)
     if not found:
-        print("Every protocol main served is a live-update source or retired")
+        print(success)
     return 1 if found else 0
 
 
