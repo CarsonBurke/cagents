@@ -104,16 +104,46 @@ impl Host {
     }
 
     fn workspace_baseline(&mut self, request: u64, sequence: u64) {
+        self.workspace_state(
+            request,
+            WorkspaceModel {
+                sequence,
+                ..WorkspaceModel::default()
+            },
+        );
+    }
+
+    fn workspace_state(&mut self, request: u64, mut model: WorkspaceModel) {
+        model.identity = self.registry;
         self.respond(
             request,
             ServerResponse::WorkspaceSnapshot {
-                model: WorkspaceModel {
-                    identity: self.registry,
-                    sequence,
-                    ..WorkspaceModel::default()
-                },
+                model,
                 closed: Vec::new(),
             },
+        );
+    }
+
+    fn agent_labels(&mut self, request: u64, labels: Vec<(crate::model::AgentId, String)>) {
+        self.respond(
+            request,
+            ServerResponse::WorkspaceMetadata(
+                crate::workspace_model::metadata::Reply::AgentLabels {
+                    identity: self.registry,
+                    labels,
+                },
+            ),
+        );
+    }
+
+    fn refuse(&mut self, request: u64) {
+        self.send(
+            Some(request),
+            ServerMessage::Error(ProtocolError::new(
+                ProtocolErrorCode::Internal,
+                "fixture read refused",
+                true,
+            )),
         );
     }
 
@@ -465,7 +495,12 @@ async fn check_dedicated_fallback(cause: SplitCause, replace_daemon: bool) {
         .map(|mut host| {
             thread::spawn(move || {
                 host.handshake();
-                let watch = host.read_request();
+                let mut watch = host.read_request();
+                if matches!(watch.request, ClientRequest::ReadWorkspaceSnapshot) {
+                    assert!(baseline > 1 && !replace_daemon);
+                    host.workspace_baseline(watch.request_id, baseline);
+                    watch = host.read_request();
+                }
                 match watch.request {
                     ClientRequest::WatchWorkspaceModel => {
                         if matches!(cause, SplitCause::WorkspaceSlow) {
@@ -528,11 +563,12 @@ async fn terminal_overflow_preserves_the_active_edge_and_following_deletion_thro
 }
 
 async fn check_live_projection_split(overflow: bool) {
+    use crate::agent_execution::{Agent, Origin, Placement, Spec, Surface, Target};
     use crate::workspace_model::{
         delta::ViewRevision,
         views::{Change, Scope, View},
     };
-    use std::sync::atomic::{AtomicBool, Ordering};
+    use std::sync::atomic::{AtomicUsize, Ordering};
 
     let budget = if overflow {
         Duration::from_secs(4)
@@ -540,8 +576,51 @@ async fn check_live_projection_split(overflow: bool) {
         Duration::from_millis(800)
     };
     let source = Scope::Channel(ChannelId::new());
-    let destination = Scope::Channel(ChannelId::new());
+    let destination_id = ChannelId::new();
+    let destination = Scope::Channel(destination_id);
     let operation = uuid::Uuid::new_v4();
+    let agents = if overflow {
+        let placement = Placement::Channel(destination_id);
+        vec![Agent {
+            name: Some("fixture worker".into()),
+            id: crate::model::AgentId::new(),
+            origin: Origin::User,
+            spec: Spec {
+                provider: crate::agent::Provider::Codex,
+                account: None,
+                target: Target {
+                    repository: "/fixture/project".into(),
+                    directory: "/fixture/project".into(),
+                    placement: Some(placement.clone()),
+                },
+                surface: Surface::Chat,
+                model: None,
+                permission_mode: None,
+                reasoning_effort: None,
+            },
+            placement,
+            session: None,
+            console: None,
+            created_ms: 0,
+            closed: false,
+        }]
+    } else {
+        Vec::new()
+    };
+    let agent_id = agents.first().map(|agent| agent.id);
+    let label_request = ClientRequest::ReadWorkspaceMetadata {
+        query: crate::workspace_model::metadata::Query::AgentLabels,
+    };
+    let channels: Vec<_> = (1..=2)
+        .map(|ordinal| ModelChannel {
+            id: ChannelId::new(),
+            repository: "/fixture/project".into(),
+            title: format!("Deleted while reconnecting {ordinal}"),
+            title_source: Default::default(),
+            ordinal,
+            checkout: None,
+        })
+        .collect();
     let edit = ModelEdit::ChangeView {
         scope: source.clone(),
         expected_revision: 4,
@@ -557,7 +636,7 @@ async fn check_live_projection_split(overflow: bool) {
     let (mut shared, original) = Host::pair();
     let mut dedicated = Vec::new();
     let mut clients = VecDeque::from([original]);
-    for _ in 0..if overflow { 3 } else { 2 } {
+    for _ in 0..if overflow { 4 } else { 2 } {
         let (host, client) = Host::pair_for(shared.registry, shared.proof.clone());
         dedicated.push(host);
         clients.push_back(client);
@@ -577,7 +656,14 @@ async fn check_live_projection_split(overflow: bool) {
 
     shared.handshake();
     let watch = shared.request(ClientRequest::WatchWorkspaceModel);
-    shared.workspace_snapshot(watch);
+    shared.workspace_state(
+        watch,
+        WorkspaceModel {
+            sequence: 1,
+            channels: channels.clone(),
+            ..WorkspaceModel::default()
+        },
+    );
     let list = shared.list_request();
     shared.list(list, Vec::new());
     assert!(matches!(
@@ -602,10 +688,18 @@ async fn check_live_projection_split(overflow: bool) {
                         after: Some(5),
                     })
                     .collect(),
+                agents,
                 ..EditEffects::default()
             },
         },
     );
+    if overflow {
+        let labels = shared.request(label_request.clone());
+        shared.agent_labels(labels, Vec::new());
+        assert!(
+            matches!(recv(&updates).await, ModelUpdate::AgentLabels(labels) if labels.is_empty())
+        );
+    }
     let read = shared.request(ClientRequest::ReadWorkspaceView {
         scope: source.clone(),
     });
@@ -647,53 +741,86 @@ async fn check_live_projection_split(overflow: bool) {
             .is_none()
     );
 
-    let failed_once = Arc::new(AtomicBool::new(false));
+    let attempts = Arc::new(AtomicUsize::new(0));
     let mut peers = Vec::new();
     let (stop_inventory, stop) = crossbeam_channel::bounded::<()>(0);
-    let (retry_remove, retried) = crossbeam_channel::bounded(1);
-    let baseline = if overflow { 4 } else { 3 };
-    let read_sequence = baseline + 1;
+    let (observed_after, after) = crossbeam_channel::bounded(1);
+    // The registry commits two more deletions during the failed, unsubscribed
+    // recovery reads. Their resulting absence belongs to the newer snapshot.
+    let baseline = if overflow { 5 } else { 3 };
+    let read_sequence = baseline;
     for mut host in dedicated {
-        let failed_once = failed_once.clone();
+        let attempts = attempts.clone();
         let source = source.clone();
         let destination = destination.clone();
         let stop = stop.clone();
-        let retry_remove = retry_remove.clone();
+        let label_request = label_request.clone();
+        let channels = channels.clone();
+        let observed_after = observed_after.clone();
         peers.push(thread::spawn(move || {
             host.handshake();
-            let watch = host.read_request();
-            match watch.request {
-                ClientRequest::WatchWorkspaceModel => {
-                    // The replacement subscribes before replaying old actions.
-                    let interrupted = overflow && !failed_once.swap(true, Ordering::AcqRel);
-                    host.workspace_baseline(
-                        watch.request_id,
-                        if interrupted { 3 } else { baseline },
-                    );
-                    for scope in [source, destination] {
-                        let read = host.request(ClientRequest::ReadWorkspaceView {
-                            scope: scope.clone(),
-                        });
-                        if interrupted {
-                            // A later deletion can already be queued when this
-                            // attempt fails. The first two edges still lead.
-                            retry_remove.send(host.workspace_edge(4)).unwrap();
+            let request = host.read_request();
+            match request.request {
+                ClientRequest::ReadWorkspaceSnapshot => {
+                    let attempt = attempts.fetch_add(1, Ordering::AcqRel);
+                    if overflow && attempt == 0 {
+                        host.refuse(request.request_id);
+                        assert!(
+                            read_frame::<ClientEnvelope>(&mut host.socket)
+                                .unwrap()
+                                .is_none()
+                        );
+                        return;
+                    }
+                    let model = WorkspaceModel {
+                        sequence: if overflow && attempt == 1 {
+                            4
+                        } else {
+                            baseline
+                        },
+                        views: [source, destination]
+                            .into_iter()
+                            .map(|scope| {
+                                let mut view = View::empty(scope);
+                                view.revision = 6;
+                                view
+                            })
+                            .collect(),
+                        ..WorkspaceModel::default()
+                    };
+                    if overflow {
+                        for (index, channel) in channels.into_iter().take(attempt).enumerate() {
+                            model.fold(
+                                4 + index as u64,
+                                &ModelEdit::DeleteChannel { id: channel.id },
+                            );
+                        }
+                    }
+                    host.workspace_state(request.request_id, model.clone());
+                    if let Some(id) = agent_id {
+                        let labels = host.request(label_request);
+                        if attempt == 1 {
+                            host.refuse(labels);
+                            assert!(
+                                read_frame::<ClientEnvelope>(&mut host.socket)
+                                    .unwrap()
+                                    .is_none()
+                            );
                             return;
                         }
-                        let mut view = View::empty(scope);
-                        view.revision = 6;
-                        host.respond(
-                            read,
-                            ServerResponse::WorkspaceView {
-                                view: Some(view),
-                                sequence: read_sequence,
-                            },
-                        );
+                        host.agent_labels(labels, vec![(id, "fixture worker".into())]);
                     }
+                    // Replay takes its view sequences from the coherent read.
+                    // No per-scope RPC or subscription existed during retries.
+                    let watch = host.request(ClientRequest::WatchWorkspaceModel);
+                    host.workspace_state(watch, model);
+                    observed_after
+                        .send(host.workspace_edge(baseline + 1))
+                        .unwrap();
                     host.shutdown();
                 }
                 ClientRequest::WatchTerminals => {
-                    host.respond(watch.request_id, ServerResponse::Accepted);
+                    host.respond(request.request_id, ServerResponse::Accepted);
                     let page = host.request(ClientRequest::ListPage { after: None });
                     host.list(page, vec![descriptor()]);
                     // Keep this watch alive while the workspace watch retries.
@@ -715,6 +842,12 @@ async fn check_live_projection_split(overflow: bool) {
         recv(&inventory_updates).await,
         InventoryObservation::Snapshot(listed) if listed.len() == 1
     ));
+    if let Some(id) = agent_id {
+        assert!(matches!(
+            recv(&updates).await,
+            ModelUpdate::AgentLabels(labels) if labels == [(id, "fixture worker".to_owned())]
+        ));
+    }
     assert!(matches!(
         recv(&updates).await,
         ModelUpdate::Changed { sequence: 2, edit: ModelEdit::ChangeView { operation: applied, .. }, changes }
@@ -727,18 +860,21 @@ async fn check_live_projection_split(overflow: bool) {
         ModelUpdate::Changed { sequence: 3, edit: ModelEdit::DeleteChannel { id }, changes }
             if id == removed && changes.effects.removed_channels == [removed]
     ));
-    if overflow {
-        let removed = retried.recv_timeout(WAIT).unwrap();
-        assert!(matches!(
-            recv(&updates).await,
-            ModelUpdate::Changed { sequence: 4, edit: ModelEdit::DeleteChannel { id }, changes }
-                if id == removed && changes.effects.removed_channels == [removed]
-        ));
-    }
     assert!(matches!(
         recv(&updates).await,
-        ModelUpdate::ConnectedClosed { model, .. } if model.sequence == baseline
+        ModelUpdate::ConnectedClosed { model, .. }
+            if model.sequence == baseline && model.channels.len() == if overflow { 0 } else { 2 }
     ));
+    let removed = after.recv_timeout(WAIT).unwrap();
+    assert!(matches!(
+        recv(&updates).await,
+        ModelUpdate::Changed { sequence, edit: ModelEdit::DeleteChannel { id }, changes }
+            if sequence == baseline + 1 && id == removed && changes.effects.removed_channels == [removed]
+    ));
+    assert_eq!(
+        attempts.load(Ordering::Acquire),
+        if overflow { 3 } else { 1 }
+    );
 
     stop_inventory.send_timeout((), WAIT).unwrap();
     for peer in peers {

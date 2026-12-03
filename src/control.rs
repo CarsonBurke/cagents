@@ -413,16 +413,26 @@ pub enum WindowObservation {
 #[derive(Default)]
 struct ObservationBacklog {
     limit: Option<usize>,
+    batch_bytes: usize,
     overflow: bool,
 }
 
 #[cfg(feature = "ui")]
 impl ObservationBacklog {
-    fn push<T>(&mut self, queue: &mut VecDeque<T>, item: T) {
+    fn push<T>(&mut self, queue: &mut VecDeque<T>, item: T, frame_bytes: usize) {
         if self.overflow {
             return;
         }
-        self.overflow = self.limit.is_some_and(|limit| queue.len() >= limit);
+        if let Some(limit) = self.limit {
+            // Charge the current batch until it drains. This upper bound
+            // does not need size bookkeeping alongside individual edges.
+            if queue.is_empty() {
+                self.batch_bytes = 0;
+            }
+            self.batch_bytes += frame_bytes;
+            self.overflow =
+                queue.len() >= limit || self.batch_bytes > 2 * crate::terminal_ipc::MAX_FRAME_BYTES;
+        }
         // The edge that trips the bound may carry an irreplaceable removal.
         // The shared request stops immediately on workspace overflow, with
         // at most this one additional decoded edge to pass to its successor.
@@ -432,8 +442,25 @@ impl ObservationBacklog {
     fn reset<T>(&mut self, queue: &mut VecDeque<T>, limit: usize) {
         queue.clear();
         self.limit = Some(limit);
+        self.batch_bytes = 0;
         self.overflow = false;
     }
+}
+
+#[cfg(all(test, feature = "ui"))]
+#[test]
+fn window_observations_keep_the_one_frame_that_crosses_the_byte_budget() {
+    let mut backlog = ObservationBacklog::default();
+    let mut queued = VecDeque::new();
+    backlog.reset(&mut queued, 128);
+    for item in [1, 2] {
+        backlog.push(&mut queued, item, crate::terminal_ipc::MAX_FRAME_BYTES);
+        assert!(!backlog.overflow);
+    }
+    backlog.push(&mut queued, 3, 1);
+    backlog.push(&mut queued, 4, 1);
+    assert!(backlog.overflow);
+    assert_eq!(queued, [1, 2, 3]);
 }
 
 /// The old provider's independently verified queue and the successor result.
@@ -910,7 +937,14 @@ impl ControlClient {
     pub fn read_workspace_state(
         &mut self,
     ) -> Result<(WorkspaceModel, Vec<crate::model::CardId>), ControlError> {
-        match self.request_strict(ClientRequest::ReadWorkspaceSnapshot)? {
+        self.read_workspace_state_before(None)
+    }
+
+    pub fn read_workspace_state_before(
+        &mut self,
+        deadline: Option<Instant>,
+    ) -> Result<(WorkspaceModel, Vec<crate::model::CardId>), ControlError> {
+        match self.request_observation(ClientRequest::ReadWorkspaceSnapshot, deadline)? {
             ServerResponse::WorkspaceSnapshot { model, closed } => Ok((model, closed)),
             response => Err(unexpected_response("a workspace snapshot", &response)),
         }
@@ -1394,9 +1428,10 @@ impl ControlClient {
             // Once a frame starts, finish reading it under the normal I/O
             // budget. Abandoning a partial frame means abandoning the socket.
             let timeout = io_timeout();
-            let envelope = self.read_envelope_before(Some(Instant::now() + timeout), Some(timeout));
+            let envelope =
+                self.read_requested_envelope(Some(Instant::now() + timeout), Some(timeout));
             self.restore_read_timeout()?;
-            let envelope = envelope?;
+            let (envelope, frame_bytes) = envelope?;
             self.validate_pinned_envelope(&envelope)?;
             if envelope.request_id.is_some() {
                 return Err(ControlError::UnexpectedMessage {
@@ -1404,7 +1439,7 @@ impl ControlClient {
                     actual: message_name(&envelope.message),
                 });
             }
-            match self.absorb(envelope.message) {
+            match self.absorb_counted(envelope.message, frame_bytes) {
                 None => {}
                 Some(ServerMessage::HostShuttingDown) => {
                     return Err(ControlError::ConnectionClosed);
@@ -3090,7 +3125,8 @@ impl ControlClient {
         }
 
         loop {
-            let envelope = self.read_envelope_before(deadline, Some(reply_timeout))?;
+            let (envelope, frame_bytes) =
+                self.read_requested_envelope(deadline, Some(reply_timeout))?;
             self.validate_pinned_envelope(&envelope)?;
             match envelope.request_id {
                 Some(actual) if actual != request_id => {
@@ -3100,7 +3136,7 @@ impl ControlClient {
                     });
                 }
                 Some(_) => return response_from_message(envelope.message),
-                None => match self.absorb(envelope.message) {
+                None => match self.absorb_counted(envelope.message, frame_bytes) {
                     #[cfg(feature = "ui")]
                     None if self.workspace_backlog.overflow => {
                         // Workspace edges carry actions a snapshot cannot
@@ -3141,6 +3177,16 @@ impl ControlClient {
     /// point between a request and its response, and it must survive the
     /// request they interrupt.
     fn absorb(&mut self, message: ServerMessage) -> Option<ServerMessage> {
+        self.absorb_counted(message, 0)
+    }
+
+    fn absorb_counted(
+        &mut self,
+        message: ServerMessage,
+        frame_bytes: usize,
+    ) -> Option<ServerMessage> {
+        #[cfg(not(feature = "ui"))]
+        let _ = frame_bytes;
         match message {
             ServerMessage::TerminalWorker { .. } => {}
             ServerMessage::MobileChanged { topic } if Some(topic) == self.mobile_watch => {
@@ -3148,7 +3194,8 @@ impl ControlClient {
             }
             ServerMessage::TerminalCreated { terminal } => {
                 #[cfg(feature = "ui")]
-                self.inventory_backlog.push(&mut self.observed, terminal);
+                self.inventory_backlog
+                    .push(&mut self.observed, terminal, frame_bytes);
                 #[cfg(not(feature = "ui"))]
                 self.observed.push_back(terminal);
             }
@@ -3163,7 +3210,8 @@ impl ControlClient {
                     effects,
                 };
                 #[cfg(feature = "ui")]
-                self.workspace_backlog.push(&mut self.observed_model, edge);
+                self.workspace_backlog
+                    .push(&mut self.observed_model, edge, frame_bytes);
                 #[cfg(not(feature = "ui"))]
                 self.observed_model.push_back(edge);
             }
@@ -3261,6 +3309,35 @@ impl ControlClient {
         )
         .map_err(|error| reply_error(error, budget))?
         .ok_or(ControlError::ConnectionClosed)
+    }
+
+    fn read_requested_envelope(
+        &mut self,
+        deadline: Option<Instant>,
+        budget: Option<Duration>,
+    ) -> Result<(ServerEnvelope, usize), ControlError> {
+        #[cfg(feature = "ui")]
+        if self.inventory_backlog.limit.is_some() || self.workspace_backlog.limit.is_some() {
+            let protocol = self.protocol;
+            let read_frame = |reader: &mut dyn io::Read, timeout| {
+                // Count the bytes already read by the frame decoder, without
+                // re-encoding any payload or changing the wire format.
+                let mut reader = io::Read::take(reader, u64::MAX);
+                let envelope = read_server_frame_from(protocol, &mut reader)
+                    .map_err(|error| reply_error(error, timeout))?
+                    .ok_or(ControlError::ConnectionClosed)?;
+                Ok((envelope, (u64::MAX - reader.limit()) as usize))
+            };
+            return if let Some(deadline) = deadline {
+                read_frame(&mut DeadlineReader::new(&mut self.stream, deadline), budget)
+            } else {
+                let timeout = self.stream.read_timeout().ok().flatten();
+                read_frame(&mut self.stream, timeout)
+            };
+        }
+
+        self.read_envelope_before(deadline, budget)
+            .map(|envelope| (envelope, 0))
     }
 
     fn validate_pinned_envelope(&self, envelope: &ServerEnvelope) -> Result<(), ControlError> {
