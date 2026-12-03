@@ -1204,10 +1204,9 @@ impl State {
                             .estimate(CARD_ESTIMATE)
                             .keep_built(self.open_menu_key()),
                         )
-                        .padding(design::with_vertical_rail(Padding {
-                            top: space::XS,
-                            ..Padding::from([0.0, space::XS])
-                        })),
+                        // Room on every side for the ring keyboard focus
+                        // draws around a card, at either end of the lane.
+                        .padding(design::with_vertical_rail(Padding::new(space::XS))),
                     )
                     .direction(iced::widget::scrollable::Direction::Vertical(
                         design::scrollbar(),
@@ -2557,7 +2556,10 @@ mod tests {
         for theme in [cosmic::Theme::dark(), cosmic::Theme::light()] {
             for selected in [false, true] {
                 let cosmic::theme::Button::Custom {
-                    active, hovered, ..
+                    active,
+                    hovered,
+                    pressed,
+                    ..
                 } = card_style(selected)
                 else {
                     panic!("a custom style");
@@ -2576,6 +2578,11 @@ mod tests {
                 let both = hovered(true, &theme);
                 assert_eq!(both.background, hovered_card.background);
                 assert!(both.outline_width > 0.0);
+                let pressed_focused = pressed(true, &theme);
+                assert_eq!(pressed_focused.background, hovered_card.background);
+                assert!(pressed_focused.outline_width > 0.0);
+                // An open menu's accent border stays under the ring.
+                assert_eq!(focused.border_color, resting.border_color);
             }
         }
     }
