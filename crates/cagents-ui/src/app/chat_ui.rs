@@ -10206,18 +10206,15 @@ impl Cagents {
         result: Result<account::remote::RestoredHome, String>,
     ) -> Task<Message> {
         let can_resume = !self.chat_retry_blocked(card) && !self.chat_start_pending(card);
-        let restorable = self
+        let mut restorable = self
             .chat_ui
             .restorable_accounts
             .get_mut(&card)
             .filter(|offer| offer.request == Some(request));
-        let Some(restorable) = restorable
-            .map(|offer| {
-                offer.request = None;
-                offer
-            })
-            .filter(|_| can_resume)
-        else {
+        if let Some(offer) = &mut restorable {
+            offer.request = None;
+        }
+        let Some(restorable) = restorable.filter(|_| can_resume) else {
             // A late success can have changed the registry. Read its
             // current contents instead of adopting the earlier snapshot.
             return if result.is_ok() {
