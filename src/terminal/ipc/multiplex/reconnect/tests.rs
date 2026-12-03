@@ -366,18 +366,25 @@ async fn admission_waits_for_the_previous_binding_to_be_taken() {
 
 #[tokio::test]
 async fn a_static_admission_that_exceeds_the_budget_closes_as_a_unit() {
-    use super::super::{BULK_WINDOW, CONTROL_RESERVE, MAX_RECEIVE_BYTES};
+    use super::super::{BULK_WINDOW, CONTROL_RESERVE, CONTROL_WINDOW, Flow, MAX_RECEIVE_BYTES};
 
     timeout(DEADLINE, async {
         let pin = proof("initial");
         let (initial, old_peer) = Peer::admitted_pair(pin.clone());
         let (socket, mut peer) = UnixStream::pair().unwrap();
-        let bulk_windows =
-            u32::try_from((MAX_RECEIVE_BYTES - CONTROL_RESERVE) / BULK_WINDOW as usize).unwrap();
-        let streams = (2..=bulk_windows + 1)
-            .map(|id| (StreamId::new(id).unwrap(), Traffic::Bulk))
-            .chain([(CONTROL, Traffic::Control)])
+        let bulk_windows = u32::try_from(
+            (MAX_RECEIVE_BYTES - CONTROL_RESERVE - CONTROL_WINDOW as usize) / BULK_WINDOW as usize,
+        )
+        .unwrap();
+        let streams: Vec<_> = [(CONTROL, Traffic::Control)]
+            .into_iter()
+            .chain((2..=bulk_windows + 1).map(|id| (StreamId::new(id).unwrap(), Traffic::Bulk)))
             .collect();
+        let mut clean_budget = Flow::default();
+        for &(id, traffic) in &streams {
+            clean_budget.register(id, traffic).unwrap();
+        }
+        drop(clean_budget);
         let mut replacement = Some(Admitted {
             socket,
             proof: pin.clone(),
