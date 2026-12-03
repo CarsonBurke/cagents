@@ -885,9 +885,10 @@ thread_local! {
 }
 
 /// `content`, noting whether the reader's last press there was a key or the
-/// pointer, for [`pointer_pressed_last`]. A popover's surface notes the
-/// press that closes it, so that only a reader on the keyboard is handed
-/// back to its opener.
+/// pointer, for [`pointer_pressed_last`], wherever in it the press lands.
+/// The application notes every press in its window, and a popover's
+/// surface, which may be drawn apart from it, the press that closes it, so
+/// that only a reader on the keyboard is handed back to its opener.
 pub fn notes_input<'a, Message: 'a>(
     content: impl Into<Element<'a, Message>>,
 ) -> Element<'a, Message> {
@@ -4187,6 +4188,98 @@ fn set_color(value: &mut serde_json::Value, source: Srgba, progress: f32) {
 
 #[cfg(test)]
 mod tests {
+    /// Whichever press came last, a key's or the pointer's or a finger's,
+    /// and wherever it landed, is the one noted; releases, motion and
+    /// modifiers change nothing.
+    #[test]
+    fn notes_input_keeps_the_last_press_wherever_it_lands() {
+        use cosmic::iced::advanced::clipboard;
+        use cosmic::iced::runtime::{UserInterface, user_interface::Cache};
+        use cosmic::iced::{Event, Point, Size, keyboard, mouse, touch};
+
+        let mut renderer = crate::ui_controls::accessibility_probe::headless_renderer();
+        let mut ui = UserInterface::build(
+            super::notes_input(cosmic::iced::widget::Space::new().width(40).height(40)),
+            Size::new(200.0, 200.0),
+            Cache::new(),
+            &mut renderer,
+        );
+        let mut send = |event: Event, at: Point| {
+            let _ = ui.update(
+                &[event],
+                mouse::Cursor::Available(at),
+                &mut renderer,
+                &mut clipboard::Null,
+                &mut Vec::<()>::new(),
+            );
+            super::pointer_pressed_last()
+        };
+        let key = |key: keyboard::Key| {
+            Event::Keyboard(keyboard::Event::KeyPressed {
+                key: key.clone(),
+                modified_key: key,
+                physical_key: keyboard::key::Physical::Unidentified(
+                    keyboard::key::NativeCode::Unidentified,
+                ),
+                location: keyboard::Location::Standard,
+                modifiers: keyboard::Modifiers::empty(),
+                text: None,
+                repeat: false,
+            })
+        };
+        let inside = Point::new(10.0, 10.0);
+        let outside = Point::new(150.0, 150.0);
+        let press = Event::Mouse(mouse::Event::ButtonPressed(mouse::Button::Left));
+
+        assert!(!super::pointer_pressed_last(), "nothing pressed yet");
+        assert!(send(press.clone(), outside), "a click beyond the content");
+        assert!(
+            !send(
+                key(keyboard::Key::Named(keyboard::key::Named::Tab)),
+                outside
+            ),
+            "a key"
+        );
+        assert!(
+            !send(
+                Event::Mouse(mouse::Event::ButtonReleased(mouse::Button::Left)),
+                inside
+            ),
+            "a release is no press"
+        );
+        assert!(
+            !send(
+                Event::Mouse(mouse::Event::CursorMoved { position: inside }),
+                inside
+            ),
+            "nor is motion"
+        );
+        assert!(
+            send(
+                Event::Touch(touch::Event::FingerPressed {
+                    id: touch::Finger(0),
+                    position: inside,
+                }),
+                inside
+            ),
+            "a finger"
+        );
+        assert!(
+            send(
+                Event::Keyboard(keyboard::Event::ModifiersChanged(
+                    keyboard::Modifiers::SHIFT
+                )),
+                inside
+            ),
+            "a modifier alone changes nothing"
+        );
+        assert!(!send(
+            key(keyboard::Key::Named(keyboard::key::Named::Escape)),
+            inside
+        ));
+        assert!(send(press, inside), "a click inside");
+    }
+
     #[test]
     fn latin_key_reads_latin_layouts_by_character_and_others_by_position() {
         use cosmic::iced::keyboard::{

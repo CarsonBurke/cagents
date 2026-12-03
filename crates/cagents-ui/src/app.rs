@@ -17669,7 +17669,10 @@ impl Application for Cagents {
                 channel,
             },
         );
-        let surface = crate::performance::ui_trace::root(surface);
+        // Every press in the window, so that a popover dismissed by a press
+        // its own surface never saw, such as on its toggle, still knows
+        // whether the reader is on the keyboard: see `return_focus`.
+        let surface = crate::interaction::notes_input(crate::performance::ui_trace::root(surface));
         #[cfg(feature = "latency-harness")]
         return latency_ui::instrument(
             surface,

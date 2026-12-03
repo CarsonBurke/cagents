@@ -20342,7 +20342,7 @@ impl Cagents {
                         runtime.child_picker_opener()
                     };
                     runtime.child_picker = None;
-                    return iced::widget::operation::focus(opener).map(cosmic::Action::App);
+                    return crate::ui_controls::return_focus(opener).map(cosmic::Action::App);
                 }
             }
             Action::SubagentQuery(target, query) => {
