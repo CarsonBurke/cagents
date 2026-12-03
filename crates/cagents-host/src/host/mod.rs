@@ -2235,13 +2235,19 @@ fn finish_chat_shutdown(host: &SharedHost) -> Result<(), String> {
             state
                 .chats
                 .values()
-                .map(|record| (record.session.clone(), record.handle.clone()))
+                .map(|record| {
+                    (
+                        record.session.clone(),
+                        record.handle.clone(),
+                        record.execution_instance,
+                    )
+                })
                 .collect::<Vec<_>>(),
             state.has_committed_upgrade(),
         )
     };
     let mut result = state::finish_upgrade(host);
-    for (session, chat) in chats {
+    for (session, chat, instance) in chats {
         #[cfg(target_os = "linux")]
         let mut workspace_commit_deferred = false;
         #[cfg(not(target_os = "linux"))]
@@ -2295,8 +2301,12 @@ fn finish_chat_shutdown(host: &SharedHost) -> Result<(), String> {
                 // delegated authority and runs before a new daemon can resume
                 // the UI descriptor with another proof; absence alone cannot do
                 // this. The agent, pane and channel stay so it resumes in place.
+                // If a direct actor's final outcome could not be saved, leave
+                // the run for restart recovery to treat as interrupted.
                 if !workspace_commit_deferred
-                    && let Err(error) = agent_execution::stopped(host, &session)
+                    && let Err(error) =
+                        agent_execution::flush_before_retirement(host, session.id, instance)
+                            .and_then(|()| agent_execution::stopped(host, &session))
                 {
                     tracing::warn!(%error, "delegated provider stop was not saved");
                     if result.is_ok() {

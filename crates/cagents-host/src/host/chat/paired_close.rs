@@ -124,6 +124,12 @@ impl Owners {
             return Err(unavailable(refusal.unwrap_or(error)));
         }
         self.require_current(host, closing)?;
+        super::super::agent_execution::flush_before_retirement(
+            host,
+            self.target.source.id,
+            self.target.instance,
+        )
+        .map_err(retryable_unavailable)?;
         if let Some((source, worker)) = &self.paired {
             if worker.holder_identity().is_some() {
                 worker

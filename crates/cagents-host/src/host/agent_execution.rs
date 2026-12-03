@@ -24,6 +24,8 @@ pub(super) mod account_info;
 mod directory;
 pub(super) use directory::{live_sessions, named};
 pub(super) mod mailbox;
+mod observations;
+pub(super) use observations::{Observations, flush_before_retirement, observed};
 mod ownership;
 pub(super) mod prompt_cache;
 mod resume;
@@ -1607,59 +1609,6 @@ fn dispatch(
         chat::runtime::Rejection::Unacknowledged(error) => (State::Interrupted, error),
     })?;
     Ok(())
-}
-
-pub(super) fn observed(
-    host: &SharedHost,
-    session: TerminalId,
-    instance: uuid::Uuid,
-    run: RunId,
-    update: Update,
-) {
-    let (source, confirmed, continuity) = {
-        let state = host.lock().unwrap_or_else(|p| p.into_inner());
-        let Some(record) = state
-            .chats
-            .get(&session)
-            .filter(|record| record.execution_instance == instance)
-        else {
-            return;
-        };
-        (
-            record.session.clone(),
-            record.handle.confirmed_session_id(),
-            record.handle.native_continuity(),
-        )
-    };
-    let Ok(registry) = registry(host) else { return };
-    save_confirmed_identity(host, &registry, &source, confirmed, continuity);
-    // The store guard ends with this block: `announce` takes the registry lock
-    // and then the host lock, so it must never run while either is held.
-    let recorded = {
-        let mut store = registry.lock().unwrap_or_else(|p| p.into_inner());
-        (|| {
-            let current = store.agent_run(run)?;
-            let agent = store.agent(current.agent)?;
-            if agent.closed
-                || !matches!(&agent.session, Some(HostedSession::Chat(expected))
-                    if expected.id == source.id && expected.proof == source.proof
-                        && expected.launch.recipe == source.launch.recipe)
-                || current.state.is_terminal()
-            {
-                return Ok(false);
-            }
-            store.report_agent_run(run, current.revision, update, now())?;
-            Ok::<_, String>(true)
-        })()
-    };
-    match recorded {
-        Ok(true) => announce(host, &registry),
-        Ok(false) => super::automations::wake(host),
-        Err(error) => {
-            tracing::error!(%error, %run, "cannot record provider execution outcome");
-            super::automations::wake(host);
-        }
-    }
 }
 
 /// Saves a daemon-hosted Codex or ACP conversation's provider-confirmed ID

@@ -209,7 +209,7 @@ fn close_retained_inner(
                     .ok_or("The completed native actor does not match this exact descriptor")?;
                 archived_source = Some((store, observed));
             }
-            Some(record.handle.clone())
+            Some((record.handle.clone(), record.execution_instance))
         } else {
             None
         };
@@ -256,12 +256,17 @@ fn close_retained_inner(
                 || !state.chats.get(&source.id).is_some_and(|record| {
                     actor
                         .as_ref()
-                        .is_some_and(|actor| record.handle.same_attachment(actor))
+                        .is_some_and(|(actor, _)| record.handle.same_attachment(actor))
                         && record.current_session() == observed
                 })
             {
                 return Err("The exact hosted attachment changed before native cleanup".into());
             }
+        }
+        if let Some((actor, instance)) = &actor
+            && actor.is_completed()
+        {
+            super::super::agent_execution::flush_before_retirement(host, source.id, *instance)?;
         }
         local_startup = super::retained_actor::prove_local_startup_closed(host, source, &named)?;
         let socket = registry::socket(&registry::directory(Kind::Native)?, source.id);
@@ -514,7 +519,7 @@ fn close_retained_inner(
         }) {
             return Err("The exact hosted attachment changed during native cleanup; replacement was preserved".into());
         }
-        if let Some(actor) = actor {
+        if let Some((actor, _)) = actor {
             if state
                 .chats
                 .get(&source.id)
