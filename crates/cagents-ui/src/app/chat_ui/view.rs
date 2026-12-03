@@ -1045,13 +1045,33 @@ enum QueueTiming {
 }
 
 impl QueueTiming {
+    /// When a message the provider holds goes: as it was queued, unless it
+    /// is on its way back, held for the reader, or a Send now under way
+    /// says otherwise. That one says it as the queue's heading does: the
+    /// message goes at the turn's next step, or is on its way while the
+    /// provider has yet to answer or cut the turn short for it.
+    fn of_provider_message(
+        delivery: chat::QueueDelivery,
+        recalling: bool,
+        held: bool,
+        send_now: Option<chat::SendNow>,
+    ) -> Self {
+        match (delivery, send_now) {
+            _ if recalling => Self::Leaving,
+            (_, Some(chat::SendNow::Delivering)) => Self::NextStep,
+            (_, Some(chat::SendNow::Requested | chat::SendNow::Stopped)) => Self::Leaving,
+            _ if held => Self::Held,
+            (chat::QueueDelivery::NextStep, _) => Self::NextStep,
+            (chat::QueueDelivery::NextTurn, _) => Self::NextTurn,
+        }
+    }
     /// The glyph a waiting row leads with and what it says on hover, or
     /// none for one on its way, which spins. Each timing has its own glyph,
     /// so a message held for the reader is told apart from one waiting for
     /// the turn without hovering it.
     fn mark(self) -> Option<(Icon, &'static str)> {
         Some(match self {
-            Self::NextStep => (Icon::Send, "Delivered at the agent's next step"),
+            Self::NextStep => (Icon::Send, "Goes in at the agent's next step"),
             Self::NextTurn => (Icon::Last, "Sent when this turn ends"),
             Self::Held => (
                 Icon::AgentWaiting,
@@ -3263,23 +3283,38 @@ impl Runtime {
             && self.snapshot.read_only_reason.is_none()
     }
 
+    /// How a Send now asked for stands, while something is left for it to
+    /// send.
+    fn send_now_standing(&self) -> Option<chat::SendNow> {
+        self.snapshot.send_now.filter(|_| self.send_now_count() > 0)
+    }
+
     /// The queue's heading: how many wait, and how a Send now stands.
+    ///
+    /// Send now is disabled while one is under way, so the heading says when
+    /// the messages go. Once the provider has said that the turn takes them
+    /// in without being stopped, they go at its next step, which may be a
+    /// while: a turn compacting the conversation takes nothing until it has
+    /// finished. A stop under way comes first, since it decides what happens
+    /// to them.
     pub(super) fn queue_title(&self, count: usize) -> String {
         let send_now = self.send_now_count();
+        let provider = self.session.launch.provider.label();
         match self.snapshot.send_now {
-            Some(chat::SendNow::Requested | chat::SendNow::Delivering) if send_now > 0 => {
+            _ if self.snapshot.stopping() && send_now > 0 => {
+                format!("Queued · {count} · waiting for the turn to stop")
+            }
+            Some(chat::SendNow::Requested) if send_now > 0 => {
                 format!("Queued · {count} · sending now…")
+            }
+            Some(chat::SendNow::Delivering) if send_now > 0 => {
+                format!("Queued · {count} · goes in at {provider}'s next step")
             }
             Some(chat::SendNow::Stopped) if send_now > 0 => {
                 format!("Queued · {count} · reply cut short, sending now…")
             }
             Some(chat::SendNow::Declined) if send_now > 0 => {
                 format!("Queued · {count} · couldn't send early")
-            }
-            // Send now is disabled until the stop finishes, and a disabled
-            // control shows no tooltip, so the heading says why.
-            _ if self.snapshot.stopping() && send_now > 0 => {
-                format!("Queued · {count} · waiting for the turn to stop")
             }
             _ if self.update_holds && !self.followups.is_empty() => {
                 format!("Queued · {count} · held for the update")
@@ -3309,9 +3344,10 @@ impl Runtime {
             )
         };
         // Enabled, it says how it differs from Stop, the other way to reach
-        // a working turn; disabled, it says why: Claude found nothing it could
-        // take early, which holds until the queue changes, a request is on
-        // its way, or the turn is still stopping.
+        // a working turn; disabled, it says why, as the heading does: the
+        // turn is still stopping, a request is on its way, or the provider
+        // found nothing it could take early, which holds until the queue
+        // changes.
         let (it, they) = if count == 1 {
             ("it", "it waits")
         } else {
@@ -3319,15 +3355,30 @@ impl Runtime {
         };
         let provider = self.session.launch.provider.label();
         let tooltip: Cow<'_, str> = match self.snapshot.send_now {
+            _ if self.snapshot.stopping() => {
+                format!("{provider} is stopping this turn; send {it} once it has stopped.").into()
+            }
             Some(chat::SendNow::Declined) => format!(
                 "{provider} couldn't take {it} early, so {they} in the queue. You can try again \
                  once the queue changes."
             )
             .into(),
-            Some(_) => "Sending now…".into(),
-            None if self.snapshot.stopping() => {
-                format!("{provider} is stopping this turn; send {it} once it has stopped.").into()
-            }
+            Some(chat::SendNow::Requested) => format!("Asking {provider} to take {it} now…").into(),
+            Some(chat::SendNow::Delivering) => format!(
+                "{} in at {provider}'s next step, which can wait for work already under way, \
+                 such as compacting the conversation.",
+                if count == 1 { "It goes" } else { "They go" }
+            )
+            .into(),
+            Some(chat::SendNow::Stopped) => format!(
+                "{provider} cut its reply short; {} the next turn.",
+                if count == 1 {
+                    "it starts"
+                } else {
+                    "they start"
+                }
+            )
+            .into(),
             None if self.queue_held() => format!(
                 "Send {it} to {provider} now, starting the next turn. A message you send goes \
                  after {it}."
@@ -3348,18 +3399,19 @@ impl Runtime {
                 .into()
             }
         };
-        Some(crate::interaction::tooltip(
-            crate::ui_controls::button::secondary(label)
-                .icon(Icon::Send)
-                .id(card_control_id(self.target.card, "chat-send-now"))
-                .name(name)
-                .description(tooltip.clone())
-                .on_press_maybe(
-                    self.can_send_now()
-                        .then(|| action(Action::SendQueuedNow(self.target))),
-                ),
-            tooltip,
-        ))
+        let enabled = self.can_send_now();
+        let control = crate::ui_controls::button::secondary(label)
+            .icon(Icon::Send)
+            .id(card_control_id(self.target.card, "chat-send-now"))
+            .name(name)
+            .description(tooltip.clone())
+            .on_press_maybe(enabled.then(|| action(Action::SendQueuedNow(self.target))));
+        // Disabled, it still says why on hover, as the heading does.
+        Some(if enabled {
+            crate::interaction::tooltip(control, tooltip)
+        } else {
+            crate::interaction::disabled_tooltip(control, tooltip)
+        })
     }
 
     /// Whether the conversation's status reads "Sending": a message is on
@@ -8030,6 +8082,7 @@ impl Runtime {
         };
         let mut rows = Vec::new();
         let held = self.queue_held();
+        let send_now = self.send_now_standing();
         for queued in &self.snapshot.queued_messages {
             if self.queue_taken_back(&queued.id) {
                 continue;
@@ -8096,12 +8149,7 @@ impl Runtime {
                 ));
             }
             rows.push(queue_row(
-                match queued.delivery {
-                    _ if recalling => QueueTiming::Leaving,
-                    _ if held => QueueTiming::Held,
-                    chat::QueueDelivery::NextStep => QueueTiming::NextStep,
-                    chat::QueueDelivery::NextTurn => QueueTiming::NextTurn,
-                },
+                QueueTiming::of_provider_message(queued.delivery, recalling, held, send_now),
                 preview.as_ref().map_or_else(
                     || Cow::Borrowed("Message…"),
                     |preview| Cow::Owned(preview.preview.to_string()),
