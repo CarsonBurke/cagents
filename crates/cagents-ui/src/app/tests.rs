@@ -10298,10 +10298,10 @@ fn a_card_restore_report_stands_until_the_card_opens() {
     Arc::make_mut(&mut app.durable)
         .cards
         .retain(|held| held.id != card.id);
-    let notice = card_restore_notice(&cagents::persistence::RestoreWarning {
+    let notice = card_restore_notice(&cagents_window_store::RestoreWarning {
         card: card.id,
         title: "git log".into(),
-        problem: cagents::persistence::RestoreProblem::Unreadable(
+        problem: cagents_window_store::RestoreProblem::Unreadable(
             "corrupt stored terminal continuity".into(),
         ),
     });
@@ -10323,10 +10323,10 @@ fn a_card_restore_report_stands_until_the_card_opens() {
     assert!(!app.notices.has(key));
 
     // A missing record leaves nothing kept to claim.
-    let missing = card_restore_notice(&cagents::persistence::RestoreWarning {
+    let missing = card_restore_notice(&cagents_window_store::RestoreWarning {
         card: CardId::new(),
         title: "git log".into(),
-        problem: cagents::persistence::RestoreProblem::Missing,
+        problem: cagents_window_store::RestoreProblem::Missing,
     });
     assert_eq!(
         missing.message,

@@ -6,9 +6,9 @@ use cagents::{
         BootId, BrowserId, BrowserRestoreFidelity, BrowserSession, CardId, CardKind, CardState,
         Existence, WorkspaceState,
     },
-    persistence::{SnapshotBase, StateStore},
 };
 use cagents_ui::capability::{BrowserCapability, BrowserRestoreAction, browser_restore_action};
+use cagents_window_store::persistence::{SnapshotBase, StateStore};
 use url::Url;
 
 fn persisted_browser() -> BrowserSession {

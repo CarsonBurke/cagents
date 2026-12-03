@@ -37,11 +37,12 @@ CLI = {"cagents-cli": "CLI execution"}
 GIT_WATCH = {"cagents-git-watch": "the repository watcher"}
 TERMINAL_CLIENT = {"cagents-terminal-client": "the terminal attachment client"}
 TERMINAL_UI = {"cagents-ui-terminal": "the desktop terminal renderer"}
+WINDOW_STORE = {"cagents-window-store": "the window database"}
 # Chromium's runtime links only into the CEF browser host; the application
 # talks to that host over a socket through the same crate without it.
 CEF = {"cef-dll-sys": "CEF"}
 FORBIDDEN = {
-    "cli": {**ACCOUNTS, **UI, **TERMINAL_UI, **GHOSTTY, **SQLITE, **SERVO, **CEF, **DAEMON, **GIT_WATCH},
+    "cli": {**ACCOUNTS, **UI, **TERMINAL_UI, **GHOSTTY, **SQLITE, **SERVO, **CEF, **DAEMON, **GIT_WATCH, **WINDOW_STORE},
     "host": {**ACCOUNTS, **UI, **TERMINAL_UI, **SERVO, **CEF, **CLI},
     "ui": {**GHOSTTY, **SERVO, **CEF, **DAEMON, **CLI},
     "browser": {**GHOSTTY, **CEF, **DAEMON, **CLI},
@@ -51,11 +52,11 @@ FORBIDDEN = {
                  **DAEMON, **CLI, **GIT_WATCH, "cagents-ui-kit": "the UI kit",
                  "cagents-ui-composer": "the UI composer", "cagents-ui-settings": "UI settings"},
     "composer": {**GHOSTTY, **SERVO, **CEF, **APPLICATION, **TRANSCRIPT, **DAEMON, **CLI, **GIT_WATCH, **TERMINAL_CLIENT, **TERMINAL_UI},
-    "settings": {**GHOSTTY, **SERVO, **CEF, **APPLICATION, **DAEMON, **CLI, **GIT_WATCH, **TERMINAL_CLIENT, **TERMINAL_UI},
+    "settings": {**GHOSTTY, **SERVO, **CEF, **APPLICATION, **DAEMON, **CLI, **GIT_WATCH, **TERMINAL_CLIENT, **TERMINAL_UI, **WINDOW_STORE},
     # The transcript's leaves build and test beneath the application.
-    "transcript": {**GHOSTTY, **SERVO, **CEF, **APPLICATION, **DAEMON, **CLI, **GIT_WATCH, **TERMINAL_CLIENT, **TERMINAL_UI},
-    "dictate": {**UI, **GHOSTTY, **SERVO, **CEF, **DAEMON, **CLI, **GIT_WATCH, **TERMINAL_CLIENT, **TERMINAL_UI},
-    "cef": {**UI, **GHOSTTY, **SERVO, **APPLICATION, **DAEMON, **CLI, **GIT_WATCH, **TERMINAL_CLIENT, **TERMINAL_UI},
+    "transcript": {**GHOSTTY, **SERVO, **CEF, **APPLICATION, **DAEMON, **CLI, **GIT_WATCH, **TERMINAL_CLIENT, **TERMINAL_UI, **WINDOW_STORE},
+    "dictate": {**UI, **GHOSTTY, **SERVO, **CEF, **DAEMON, **CLI, **GIT_WATCH, **TERMINAL_CLIENT, **TERMINAL_UI, **WINDOW_STORE},
+    "cef": {**UI, **GHOSTTY, **SERVO, **APPLICATION, **DAEMON, **CLI, **GIT_WATCH, **TERMINAL_CLIENT, **TERMINAL_UI, **WINDOW_STORE},
 }
 
 

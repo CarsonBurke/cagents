@@ -686,8 +686,8 @@ fn terminal_handoff_pending_notice(error: String) -> TransientNotice {
 /// A card the window's saved state could not restore. The notice stands until
 /// the card opens here anyway, as a pane another window or the daemon still
 /// holds does, and then the copy that arrived replaces the unreadable one.
-fn card_restore_notice(warning: &cagents::persistence::RestoreWarning) -> TransientNotice {
-    use cagents::persistence::RestoreProblem;
+fn card_restore_notice(warning: &cagents_window_store::RestoreWarning) -> TransientNotice {
+    use cagents_window_store::RestoreProblem;
     let title = &warning.title;
     match &warning.problem {
         RestoreProblem::Missing => TransientNotice::warning(format!(
@@ -2929,7 +2929,7 @@ pub(crate) struct Bootstrap {
     status: Option<String>,
     save_health: Option<SaveHealthState>,
     /// Cards that storage held but could not restore. Advisory, never fatal.
-    restore_warnings: Vec<cagents::persistence::RestoreWarning>,
+    restore_warnings: Vec<cagents_window_store::RestoreWarning>,
     /// Settings the file holds that this build could not use. Advisory.
     settings_warnings: Vec<String>,
 }

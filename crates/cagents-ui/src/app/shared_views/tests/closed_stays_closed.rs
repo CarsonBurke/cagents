@@ -10,7 +10,7 @@ const WAIT: Duration = Duration::from_secs(5);
 #[test]
 fn a_legacy_seed_closes_the_explicit_tombstone_and_keeps_the_snapshot_omission() {
     use crate::model::Tombstone;
-    use crate::persistence::{SnapshotBase, StateStore};
+    use cagents_window_store::{SnapshotBase, StateStore};
 
     let (mut app, channel, _, omitted) = fixture();
     let mut closed = omitted.clone();
