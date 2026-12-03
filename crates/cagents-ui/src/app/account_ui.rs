@@ -11461,7 +11461,7 @@ mod app_tests {
             .usage_for_test()
             .present = false;
         let unavailable = app.account_ui.account(&id).unwrap();
-        assert!(!unavailable.present);
+        assert!(!unavailable.usage().present);
         assert!(app.account_ui.shown_in_switcher(unavailable));
         let reply = signed_in_as(&mut app, &id, "actual@example.com");
         let _ = app.update(reply);
