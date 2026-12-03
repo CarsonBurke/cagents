@@ -1422,6 +1422,7 @@ fn a_file_chosen_while_another_window_sends_comes_along() {
     drop(peer.app.handle_chat_ui(Action::AttachmentsPrepared(
         ticket,
         Ok(vec![Attachment::file(FILE)]),
+        Default::default(),
     )));
     assert!(peer.app.chat_start_matches(peer.card, &accepted));
     assert!(peer.app.chat_ui.retiring.is_empty());

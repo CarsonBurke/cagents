@@ -5,10 +5,10 @@ use std::{collections::BTreeSet, path::PathBuf};
 use super::{
     ACP_REASONING_OBSERVATIONS, ANTIGRAVITY_AND_MUSE, BROWSER_AGENTS, CHANNEL_CHECKOUT,
     CHOICES_ONLY, CONVERSATION_TAKING, ClientEnvelope, DRAFT_MODEL_IN_LAUNCH, ENDED_TOOL_STATUS,
-    HISTORY_EXTENTS, NOT_RESUMED_NOTICES, PATCH_LINE_ORIGIN, PLAN_AND_RESET_READINGS,
-    PLAN_REQUESTS, PLAN_WAITS, PROJECT_ORDER, PULL_REQUEST_READS, QUEUE_HOLDS, RESUMED_PANE_MOVES,
-    SEND_QUEUED_NOW, SIDE_QUESTIONS, ServerEnvelope, TERMINAL_LINEAGE_PROTOCOL,
-    USAGE_COMPACT_LIMIT, WAIT_KINDS, WAITING_TOOL_STATUS,
+    HISTORY_EXTENTS, IMAGE_ATTACHMENT_REFUSAL, NOT_RESUMED_NOTICES, PATCH_LINE_ORIGIN,
+    PLAN_AND_RESET_READINGS, PLAN_REQUESTS, PLAN_WAITS, PROJECT_ORDER, PULL_REQUEST_READS,
+    QUEUE_HOLDS, RESUMED_PANE_MOVES, SEND_QUEUED_NOW, SIDE_QUESTIONS, ServerEnvelope,
+    TERMINAL_LINEAGE_PROTOCOL, USAGE_COMPACT_LIMIT, WAIT_KINDS, WAITING_TOOL_STATUS,
     failure::{
         ACCOUNT_SWITCH_SOURCE_CLOSED, MANAGED_ACCOUNT_REMOVED, TERMINAL_HANDOFF_SOURCE_CLOSED,
         TYPED_REFUSALS,
@@ -75,6 +75,11 @@ const OMITTED_FIELDS: &[(&str, &[&str], u16)] = &[
         "cagents::chat::Capabilities",
         &["side_questions"],
         SIDE_QUESTIONS,
+    ),
+    (
+        "cagents::chat::Capabilities",
+        &["refuses_image_attachments"],
+        IMAGE_ATTACHMENT_REFUSAL,
     ),
     ("cagents::work::PullRequest", &["read"], PULL_REQUEST_READS),
     ("cagents::chat::Field", &["choices_only"], CHOICES_ONLY),
@@ -177,6 +182,11 @@ const DECODED_WITHOUT: &[(&str, &[&str], u16)] = &[
         "cagents::chat::Capabilities",
         &["side_questions"],
         SIDE_QUESTIONS,
+    ),
+    (
+        "cagents::chat::Capabilities",
+        &["refuses_image_attachments"],
+        IMAGE_ATTACHMENT_REFUSAL,
     ),
     ("cagents::chat::Field", &["choices_only"], CHOICES_ONLY),
 ];

@@ -118,6 +118,7 @@ Files under FAKE_ACP_STATE switch states that last across processes:
   permission-follows-settings  let Antigravity's edit fixture proceed without
                   asking when the launch switch or its settings allow it
   unavailable-mode omits the named mode from the advertised choices
+  no-images       advertise no inline image support
   reject-mode     rejects a request to set the mode
   ignore-mode     returns its current config without changing mode
   legacy-models   Muse advertises models through the dedicated model setter
@@ -626,7 +627,8 @@ class Agent:
         load = not os.environ.get("FAKE_ACP_NO_LOAD")
         capabilities = {
             "loadSession": load,
-            "promptCapabilities": {"image": True, "audio": False, "embeddedContext": True},
+            "promptCapabilities": {"image": not marked("no-images"), "audio": False,
+                                   "embeddedContext": True},
             "sessionCapabilities": {"list": {}, "resume": {}, "close": {}},
         }
         if SHAPE == "agy":

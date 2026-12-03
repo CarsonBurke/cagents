@@ -1778,7 +1778,11 @@ app's sign-in, `agy acp --login`, removes it:
 evidence env touch '{fixture}/acp/agy/signed-out'
 evidence env touch '{fixture}/acp/agy/quota-unavailable'
 evidence env touch '{fixture}/acp/muse/no-allowance'
+evidence env touch '{fixture}/acp/muse/no-images'
 ```
+
+Create the `no-images` marker before opening a chat to have its ACP agent
+report that it refuses inline images. File references remain available.
 
 Cagents keeps Antigravity's sign-in in a file, so `acp/agy/keyring-locked`
 changes nothing on its own. It shows a locked keyring only to an older

@@ -368,6 +368,7 @@ const ATTACHMENT_LIMIT_REACHED: &str = "this chat has reached its attachment lim
 /// Why an image a draft's text names could not join a chat whose current
 /// model takes none.
 const IMAGES_NOT_ACCEPTED: &str = "the current model cannot accept images.";
+const PROVIDER_REFUSES_IMAGES: &str = "This provider does not accept images.";
 
 /// The composer note for images whose references stay as text because
 /// they could not be attached, or `None` when every one was.
@@ -529,9 +530,12 @@ pub enum Action {
         Option<clipboard_image::Image>,
     ),
     PastedText(attachment_inserts::Work<draft_input::Text>, Option<String>),
-    /// A clipboard image the chat cannot take, offered without any text to
-    /// paste in its place.
-    PasteRefused(attachment_inserts::Work<draft_input::Text>, &'static str),
+    /// A clipboard image the chat cannot take, with any text to paste in its place.
+    PasteRefused(
+        attachment_inserts::Work<draft_input::Text>,
+        &'static str,
+        Option<String>,
+    ),
     ImageSaved(
         attachment_inserts::Work<draft_input::Image>,
         Result<Attachment, clipboard_image::StagingError>,
@@ -539,6 +543,7 @@ pub enum Action {
     AttachmentsPrepared(
         attachment_inserts::Work<draft_input::Files>,
         Result<Vec<Attachment>, clipboard_image::StagingError>,
+        attachment_inserts::ImageOmissions,
     ),
     /// How much of an attachment being sent to a device window's device has
     /// arrived there: bytes received, of how many.
@@ -4686,6 +4691,14 @@ impl Runtime {
         if new.is_empty() {
             return;
         }
+        if self.provider_refuses_images() {
+            self.composer_note = not_attached(
+                new.iter().map(Attachment::label).collect(),
+                "this provider does not accept images.",
+            );
+            self.attachment_inserts.admission.cancel_send();
+            return;
+        }
         let rules = chat::AttachmentRules::for_provider(self.session.launch.provider);
         // A size this device can't read is left for the provider to check
         // when the message is sent, as with any image of another device.
@@ -6077,6 +6090,16 @@ impl Runtime {
     /// resume. Do not turn this into a provider capability or send permission.
     fn accepts_draft_attachments(&self) -> bool {
         self.snapshot.capabilities.attachments || self.has_connected_saved_history(&self.snapshot)
+    }
+
+    /// The ACP handshake is fixed for the connection. Its refusal may
+    /// arrive on the handle before the pane has presented that snapshot.
+    fn provider_refuses_images(&self) -> bool {
+        self.snapshot.capabilities.refuses_image_attachments
+            || self
+                .latest_snapshot()
+                .capabilities
+                .refuses_image_attachments
     }
 
     /// A failed handoff can prove the provider stopped before its last
