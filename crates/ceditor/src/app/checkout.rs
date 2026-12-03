@@ -102,7 +102,7 @@ impl Editor {
                     .map_err(|error| format!("failed to read Linux boot identifier: {error}"))?;
                 let store = Arc::new(StateStore::open(path, boot).map_err(|e| e.to_string())?);
                 let reports = RepositoryService::system("git")
-                    .rehydrate_worktree_operations(&store)
+                    .rehydrate_worktree_operations(store.as_ref())
                     .map_err(|e| e.to_string())?;
                 Ok((Journal(store), reports))
             })

@@ -34,6 +34,7 @@ use crate::{
 
 #[cfg(any(feature = "ui", test))]
 mod chat_terminal_handoff;
+mod project_owners;
 mod refusal;
 #[cfg(feature = "ui")]
 mod review_cache;
@@ -42,7 +43,10 @@ mod update_resume;
 
 #[cfg(test)]
 mod history_scale;
-pub(crate) use refusal::invalid_state;
+pub use crate::project_sessions::SavedSessionOwner;
+pub use crate::repository::{PendingOperation, PendingOperationStatus};
+pub use project_owners::{add_saved_owners, read_project_session_owners};
+use refusal::invalid_state;
 pub use refusal::{CARD_RESURRECTION, RefusedCheck, Violation};
 #[cfg(feature = "ui")]
 pub use update_resume::{Taken, UpdateResumeStore};
@@ -319,49 +323,26 @@ pub struct WorkspaceSummary {
     pub updated_at_unix_ms: i64,
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum PendingOperationStatus {
-    Pending,
-    NeedsReconciliation,
-    Applied,
-    RolledBack,
-}
-
-impl PendingOperationStatus {
-    fn as_str(self) -> &'static str {
-        match self {
-            Self::Pending => "pending",
-            Self::NeedsReconciliation => "needs_reconciliation",
-            Self::Applied => "applied",
-            Self::RolledBack => "rolled_back",
-        }
-    }
-
-    fn parse(value: &str) -> Result<Self> {
-        match value {
-            "pending" => Ok(Self::Pending),
-            "needs_reconciliation" => Ok(Self::NeedsReconciliation),
-            "applied" => Ok(Self::Applied),
-            "rolled_back" => Ok(Self::RolledBack),
-            other => Err(StoreError::corrupt_row(
-                "pending-operation status",
-                format!("unknown status `{other}`"),
-            )),
-        }
+fn pending_status_name(status: PendingOperationStatus) -> &'static str {
+    match status {
+        PendingOperationStatus::Pending => "pending",
+        PendingOperationStatus::NeedsReconciliation => "needs_reconciliation",
+        PendingOperationStatus::Applied => "applied",
+        PendingOperationStatus::RolledBack => "rolled_back",
     }
 }
 
-#[derive(Debug, Clone, PartialEq)]
-pub struct PendingOperation {
-    pub id: OperationId,
-    pub entity_kind: String,
-    pub entity_id: String,
-    pub action: String,
-    pub base_generation: u64,
-    pub payload: Value,
-    pub status: PendingOperationStatus,
-    pub created_at_unix_ms: i64,
-    pub updated_at_unix_ms: i64,
+fn parse_pending_status(value: &str) -> Result<PendingOperationStatus> {
+    match value {
+        "pending" => Ok(PendingOperationStatus::Pending),
+        "needs_reconciliation" => Ok(PendingOperationStatus::NeedsReconciliation),
+        "applied" => Ok(PendingOperationStatus::Applied),
+        "rolled_back" => Ok(PendingOperationStatus::RolledBack),
+        other => Err(StoreError::corrupt_row(
+            "pending-operation status",
+            format!("unknown status `{other}`"),
+        )),
+    }
 }
 
 /// A fresh local view of saved bytes. This grants no provider, retirement,
@@ -2687,7 +2668,7 @@ impl StateStore {
                 operation.action,
                 u64_to_i64(operation.base_generation, "operation base generation")?,
                 to_json(&operation.payload)?,
-                operation.status.as_str(),
+                pending_status_name(operation.status),
                 operation.created_at_unix_ms,
                 operation.updated_at_unix_ms,
             ],
@@ -2715,7 +2696,11 @@ impl StateStore {
             "UPDATE pending_operations
              SET status = ?1, updated_at_unix_ms = ?2
              WHERE operation_id = ?3 AND status IN ('pending', 'needs_reconciliation')",
-            params![resolution.as_str(), now_unix_ms(), id.to_string()],
+            params![
+                pending_status_name(resolution),
+                now_unix_ms(),
+                id.to_string()
+            ],
         )?;
         if changed == 0 {
             return Err(invalid_state!(
@@ -2763,7 +2748,7 @@ impl StateStore {
                   OR (status = 'applied' AND ?2 = 'applied'))",
             params![
                 to_json(payload)?,
-                status.as_str(),
+                pending_status_name(status),
                 now_unix_ms(),
                 id.to_string(),
                 to_json(expected_payload)?
@@ -2836,7 +2821,7 @@ impl StateStore {
                 // Retain malformed bytes as data so one damaged payload does not
                 // hide every other operation's recovery row.
                 payload: serde_json::from_str(&payload).unwrap_or(Value::String(payload)),
-                status: PendingOperationStatus::parse(&status)?,
+                status: parse_pending_status(&status)?,
                 created_at_unix_ms: created,
                 updated_at_unix_ms: updated,
             });
@@ -2953,6 +2938,50 @@ impl StateStore {
 
     fn lock_inner(&self) -> Result<MutexGuard<'_, StoreInner>> {
         self.inner.lock().map_err(|_| StoreError::MutexPoisoned)
+    }
+}
+
+impl From<crate::repository::WorktreeJournalViolation> for StoreError {
+    fn from(violation: crate::repository::WorktreeJournalViolation) -> Self {
+        Self::InvalidState(Violation::new(violation.check, violation.message))
+    }
+}
+
+impl crate::repository::WorktreeOperationStore for StateStore {
+    type Error = StoreError;
+
+    fn begin_operation(&self, operation: &PendingOperation) -> Result<()> {
+        self.begin_operation(operation)
+    }
+
+    fn begin_operation_replacing_worktree_creations(
+        &self,
+        operation: &PendingOperation,
+        creations: &[PendingOperation],
+    ) -> Result<()> {
+        self.begin_operation_replacing_worktree_creations(operation, creations)
+    }
+
+    fn update_operation(
+        &self,
+        id: OperationId,
+        expected: &Value,
+        payload: &Value,
+        status: PendingOperationStatus,
+    ) -> Result<()> {
+        self.update_operation(id, expected, payload, status)
+    }
+
+    fn release_worktree_creation(&self, id: OperationId) -> Result<()> {
+        self.release_worktree_creation(id)
+    }
+
+    fn journaled_worktree_operations(&self) -> Result<Vec<PendingOperation>> {
+        self.journaled_worktree_operations()
+    }
+
+    fn journaled_worktree_operation(&self, id: OperationId) -> Result<Option<PendingOperation>> {
+        self.journaled_worktree_operation(id)
     }
 }
 
@@ -3260,15 +3289,6 @@ pub fn read_saved_chat_ids_with_budget(
     }
     budget.check_deadline()?;
     Ok(ids)
-}
-
-/// Saved ownership evidence from another window. Directory scopes are not
-/// project identities: callers must classify them against current shared roots.
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub enum SavedSessionOwner {
-    Project(PathBuf),
-    UnpublishedChannel { id: ChannelId, repository: PathBuf },
-    Directory(PathBuf),
 }
 
 /// One budget spans all source windows. Per-row bounds alone would allow
@@ -3744,131 +3764,6 @@ pub(crate) fn read_migration_session_at(
             "Migration inspection requires a saved native or terminal pane"
         )),
     }
-}
-
-/// Read one consistent snapshot without migrating or writing another window's
-/// database. Only open cards with explicit navigation ownership contribute.
-pub fn read_project_session_owners(path: &Path) -> Result<Vec<(TerminalId, SavedSessionOwner)>> {
-    let mut connection = Connection::open_with_flags(
-        crate::secure_file::sqlite_path(path),
-        OpenFlags::SQLITE_OPEN_READ_ONLY | OpenFlags::SQLITE_OPEN_NOFOLLOW,
-    )?;
-    connection.busy_timeout(DEFAULT_BUSY_TIMEOUT)?;
-    let transaction = connection.transaction()?;
-    let mut projects = HashMap::<ProjectId, PathBuf>::new();
-    let mut statement = transaction.prepare("SELECT project_id, repository_json FROM projects")?;
-    for row in statement.query_map([], |row| {
-        Ok((row.get::<_, String>(0)?, row.get::<_, String>(1)?))
-    })? {
-        let (id, path) = row?;
-        projects.insert(
-            parse_id("project", &id)?,
-            from_json("project repository", &path)?,
-        );
-    }
-    let mut statement =
-        transaction.prepare("SELECT workspace_id FROM workspaces WHERE workspace_id != ?1")?;
-    let ids = statement
-        .query_map([TRANSCRIPT_ARCHIVE_WORKSPACE], |row| {
-            row.get::<_, String>(0)
-        })?
-        .collect::<std::result::Result<Vec<_>, _>>()?;
-    let mut owners = Vec::new();
-    for id in ids {
-        let Some(manifest) =
-            load_workspace_manifest_connection(&transaction, parse_id("workspace", &id)?)?
-        else {
-            continue;
-        };
-        if !manifest.existence.is_open() {
-            continue;
-        }
-        // Keep conflicting saved memberships visible. UI restore normalizes
-        // them, but removal must retain every foreign ownership claim.
-        let channels: Vec<ProjectChannel> = metadata(
-            &transaction,
-            &format!("workspace:{id}:navigation:{CHANNELS_FIELD}"),
-        )?
-        .map(|value| from_json("workspace channels", &value))
-        .transpose()?
-        .unwrap_or_default();
-        for card in manifest.cards.iter().filter(|card| {
-            card.existence.is_open()
-                && matches!(
-                    card.kind,
-                    PersistedCardKind::Terminal | PersistedCardKind::Chat
-                )
-        }) {
-            let mut card_owners = Vec::new();
-            for channel in channels
-                .iter()
-                .filter(|channel| channel.cards.contains(&card.id))
-            {
-                let repository = projects.get(&channel.project_id).ok_or_else(|| {
-                    invalid_state!(
-                        "channel {} refers to missing project {}",
-                        channel.id,
-                        channel.project_id
-                    )
-                })?;
-                card_owners.push(if channel.shared {
-                    SavedSessionOwner::Project(repository.clone())
-                } else {
-                    SavedSessionOwner::UnpublishedChannel {
-                        id: channel.id,
-                        repository: repository.clone(),
-                    }
-                });
-            }
-            if card_owners.is_empty()
-                && let Some(directory) = manifest.card_scopes.get(&card.id)
-            {
-                card_owners.push(SavedSessionOwner::Directory(directory.clone()));
-            }
-            if card_owners.is_empty() {
-                continue;
-            }
-            // Identity-only reads keep unopened older window schemas readable
-            // when terminal recipes gain new fields in a later migration.
-            let ids = match card.kind {
-                PersistedCardKind::Terminal => {
-                    let id: String = transaction.query_row(
-                        "SELECT terminal_id FROM terminal_recipes WHERE card_id = ?1",
-                        [card.id.to_string()],
-                        |row| row.get(0),
-                    )?;
-                    vec![parse_id("terminal", &id)?]
-                }
-                PersistedCardKind::Chat => {
-                    #[derive(serde::Deserialize)]
-                    struct Identity {
-                        id: TerminalId,
-                    }
-                    #[derive(serde::Deserialize)]
-                    struct ChatIdentity {
-                        id: TerminalId,
-                        terminal: Option<Identity>,
-                    }
-                    let content: String = transaction.query_row(
-                        "SELECT content_json FROM cards WHERE card_id = ?1",
-                        [card.id.to_string()],
-                        |row| row.get(0),
-                    )?;
-                    let chat: ChatIdentity = from_json("chat ownership", &content)?;
-                    let mut ids = vec![chat.id];
-                    if let Some(terminal) = chat.terminal {
-                        ids.push(terminal.id);
-                    }
-                    ids
-                }
-                _ => unreachable!("only terminal and chat summaries were selected"),
-            };
-            for id in ids {
-                owners.extend(card_owners.iter().cloned().map(|owner| (id, owner)));
-            }
-        }
-    }
-    Ok(owners)
 }
 
 /// One window's transcript claims, including whether all rows could be read.
@@ -11743,7 +11638,7 @@ mod tests {
         );
         for registered in [false, true] {
             let mut ownership = crate::project_sessions::ProjectSessionOwnership::default();
-            crate::project_sessions::add_saved_owners(
+            add_saved_owners(
                 &mut ownership,
                 &project.repository,
                 Ok(vec![path.clone()]),

@@ -1,7 +1,6 @@
 //! Durable setup choices, independent of execution or UI state.
 
 use super::*;
-use crate::persistence::{Violation, invalid_state};
 
 /// Exact configuration reviewed for one creation. Execution still reloads and
 /// verifies this snapshot through `worktree_setup` before preparing commands.
@@ -30,10 +29,10 @@ pub struct WorktreeSetupIntent {
     pub copy_done: bool,
 }
 
-fn settled_setup_journal(operation: &PendingOperation) -> Result<WorktreeJournal, StoreError> {
+fn settled_setup_journal<S: WorktreeOperationStore>(
+    operation: &PendingOperation,
+) -> Result<WorktreeJournal, S::Error> {
     let creation_id = operation.id;
-    let invalid =
-        || invalid_state!("worktree creation {creation_id} is not a valid settled creation");
     let journal: WorktreeJournal = serde_json::from_value(operation.payload.clone())?;
     let paths = [
         &journal.common_dir,
@@ -76,7 +75,11 @@ fn settled_setup_journal(operation: &PendingOperation) -> Result<WorktreeJournal
         || journal.request.base.validate().is_err()
         || !journal.valid_pr_checkout_evidence()
     {
-        return Err(invalid());
+        return Err(WorktreeJournalViolation {
+            check: "worktree creation {creation_id} is not a valid settled creation",
+            message: format!("worktree creation {creation_id} is not a valid settled creation"),
+        }
+        .into());
     }
     Ok(journal)
 }
@@ -85,21 +88,19 @@ impl<E: ProcessExecutor> RepositoryService<E> {
     /// Read one settled creation without reconciling or executing effects.
     /// Missing rows return None; unsupported or identity-mismatched rows fail
     /// closed. Callers still verify current checkout identity before resuming.
-    pub fn worktree_setup_creation(
+    pub fn worktree_setup_creation<S: WorktreeOperationStore>(
         &self,
-        store: &StateStore,
+        store: &S,
         creation_id: OperationId,
-    ) -> Result<Option<WorktreeOperationReport>, StoreError> {
+    ) -> Result<Option<WorktreeOperationReport>, S::Error> {
         let Some(operation) = store.journaled_worktree_operation(creation_id)? else {
             return Ok(None);
         };
-        let journal = settled_setup_journal(&operation)?;
+        let journal = settled_setup_journal::<S>(&operation)?;
         self.validate_created_pr_checkout(&journal)
-            .map_err(|error| {
-                StoreError::InvalidState(Violation::new(
-                    "created pull request checkout failed validation",
-                    error.to_string(),
-                ))
+            .map_err(|error| WorktreeJournalViolation {
+                check: "created pull request checkout failed validation",
+                message: error.to_string(),
             })?;
         Ok(Some(journal.report(operation.created_at_unix_ms)))
     }
@@ -107,28 +108,31 @@ impl<E: ProcessExecutor> RepositoryService<E> {
     /// Update metadata on a settled creation without reconciling or executing
     /// any filesystem, Git or shell effects. The expected intent also rejects
     /// callbacks from an older setup run after an explicit resume.
-    pub fn update_worktree_setup_intent(
+    pub fn update_worktree_setup_intent<S: WorktreeOperationStore>(
         &self,
-        store: &StateStore,
+        store: &S,
         creation_id: OperationId,
         expected: Option<&WorktreeSetupIntent>,
         updated: WorktreeSetupIntent,
-    ) -> Result<WorktreeOperationReport, StoreError> {
+    ) -> Result<WorktreeOperationReport, S::Error> {
         let operation = store
             .journaled_worktree_operation(creation_id)?
-            .ok_or_else(|| invalid_state!("worktree creation {creation_id} is missing"))?;
-        let mut journal = settled_setup_journal(&operation)?;
+            .ok_or_else(|| WorktreeJournalViolation {
+                check: "worktree creation {creation_id} is missing",
+                message: format!("worktree creation {creation_id} is missing"),
+            })?;
+        let mut journal = settled_setup_journal::<S>(&operation)?;
         self.validate_created_pr_checkout(&journal)
-            .map_err(|error| {
-                StoreError::InvalidState(Violation::new(
-                    "created pull request checkout failed validation",
-                    error.to_string(),
-                ))
+            .map_err(|error| WorktreeJournalViolation {
+                check: "created pull request checkout failed validation",
+                message: error.to_string(),
             })?;
         if journal.request.setup_intent.as_ref() != expected {
-            return Err(invalid_state!(
-                "stale setup intent for worktree creation {creation_id}"
-            ));
+            return Err(WorktreeJournalViolation {
+                check: "stale setup intent for worktree creation {creation_id}",
+                message: format!("stale setup intent for worktree creation {creation_id}"),
+            }
+            .into());
         }
         journal.request.setup_intent = Some(updated);
         journal.persist(store, &operation.payload)?;

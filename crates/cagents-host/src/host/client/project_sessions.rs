@@ -5,8 +5,9 @@ use crate::{
     device_service::{PreparedWorktreeRemoval, Reply, SessionCloseScope},
     host::{chat, state::ClientId, workspace, worktree_removal::Reservation},
     model::{ProjectKind, TerminalContinuity},
+    persistence::add_saved_owners,
     project_sessions::{
-        ProjectSessionClosure, ProjectSessionOwnership, ProjectSessionScope, add_saved_owners,
+        ProjectSessionClosure, ProjectSessionOwnership, ProjectSessionScope,
         shared_project_session_scope,
     },
     repository::{CancellationToken, RepositoryService},
