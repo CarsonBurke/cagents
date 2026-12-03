@@ -6,6 +6,23 @@ use super::*;
 
 const SEND_AGAIN: &str = "Your message is kept. Send it again when it is ready.";
 
+fn is_image_attachment(attachment: &Attachment) -> bool {
+    attachment.reference.is_some() || chat::is_image_path(&attachment.path)
+}
+
+#[derive(Clone, Default)]
+pub struct ImageOmissions {
+    pub(super) refused: bool,
+    /// Dropped paths the staging worker found to be aliases for images.
+    pub(super) dropped_paths: Vec<PathBuf>,
+}
+
+#[derive(Clone, Copy)]
+enum FileOrigin {
+    Chooser,
+    Drop { omitted_images: bool },
+}
+
 impl From<Target> for admission::Target {
     fn from(target: Target) -> Self {
         Self {
@@ -257,7 +274,8 @@ impl Runtime {
                 admission::Receipt::Files(ticket.input.clone()),
                 text,
                 attachments,
-                &[]
+                &[],
+                None,
             )
             .is_none()
         );
@@ -376,9 +394,13 @@ impl Runtime {
         text: &str,
         attachments: Vec<Attachment>,
         carried: &[Attachment],
+        refused: Option<&'static str>,
     ) -> Option<draft_input::Ready> {
         let id = receipt.id();
         let applying = self.attachment_inserts.admission.begin_apply(receipt)?;
+        if refused.is_some() {
+            self.attachment_inserts.admission.cancel_send();
+        }
         let change = self.apply_attachment_insert(applying.caret(), text, attachments, carried);
         let settled = self.attachment_inserts.admission.complete_apply(
             applying,
@@ -390,6 +412,9 @@ impl Runtime {
         match settled {
             draft_input::Settled::Applied { cleanup, ready } => {
                 self.cleanup_attachment_input(cleanup);
+                if let Some(refused) = refused {
+                    self.composer_note = Some(refused.into());
+                }
                 ready
             }
             _ => None,
@@ -540,8 +565,9 @@ impl Cagents {
     fn stage_chat_attachments(
         &mut self,
         job: Work<draft_input::Files>,
-        paths: Vec<PathBuf>,
+        mut paths: Vec<PathBuf>,
         provider: Provider,
+        origin: FileOrigin,
     ) -> Task<Message> {
         let Some(runtime) = self.chat_runtime_mut(job.target()) else {
             return Task::none();
@@ -549,6 +575,29 @@ impl Cagents {
         let id = job.input.id();
         if !runtime.attachment_inserts.admission.staging_contains(id) {
             return Task::none();
+        }
+        let refuses_images =
+            provider == runtime.session.launch.provider && runtime.provider_refuses_images();
+        let mut omissions = ImageOmissions {
+            refused: matches!(
+                origin,
+                FileOrigin::Drop {
+                    omitted_images: true
+                }
+            ),
+            ..ImageOmissions::default()
+        };
+        if refuses_images {
+            let chosen = paths.len();
+            paths.retain(|path| !chat::is_image_path(path));
+            omissions.refused |= chosen != paths.len();
+        }
+        if omissions.refused {
+            if paths.is_empty() {
+                runtime.cancel_attachment_insert(id, Some(PROVIDER_REFUSES_IMAGES.into()));
+                return Task::none();
+            }
+            runtime.composer_note = Some(PROVIDER_REFUSES_IMAGES.into());
         }
         // A device can't read this computer's files: only images go to it.
         if crate::device::is_remote()
@@ -585,7 +634,26 @@ impl Cagents {
                         .sum::<u64>();
                     let mut done = 0;
                     let mut staged = Vec::new();
-                    for path in paths {
+                    for mut path in paths {
+                        worker_ticket
+                            .check()
+                            .map_err(clipboard_image::StagingError::Refused)?;
+                        // ACP classifies the resolved path. An alias with a
+                        // document extension can still point to an image.
+                        if provider.speaks_acp()
+                            && !chat::is_image_path(&path)
+                            && let Ok(resolved) = path.canonicalize()
+                            && chat::is_image_path(&resolved)
+                        {
+                            if refuses_images {
+                                omissions.refused = true;
+                                if matches!(origin, FileOrigin::Drop { .. }) {
+                                    omissions.dropped_paths.push(path);
+                                }
+                                continue;
+                            }
+                            path = resolved;
+                        }
                         let mut file_total = 0;
                         staged.push(clipboard_image::stage_file_active(
                             path,
@@ -599,12 +667,16 @@ impl Cagents {
                         )?);
                         done += file_total;
                     }
-                    Ok(staged)
+                    Ok((staged, omissions))
                 })
                 .await
                 .map_err(clipboard_image::StagingError::Failed)
                 .and_then(|r| r);
-                Message::ChatUi(Action::AttachmentsPrepared(job, result))
+                let (result, omissions) = match result {
+                    Ok((attachments, omissions)) => (Ok(attachments), omissions),
+                    Err(error) => (Err(error), ImageOmissions::default()),
+                };
+                Message::ChatUi(Action::AttachmentsPrepared(job, result, omissions))
             }
         })
     }
@@ -646,6 +718,12 @@ impl Cagents {
                     return settled;
                 };
                 let latest = runtime.latest_snapshot();
+                if latest.capabilities.refuses_image_attachments
+                    && runtime.attachments.iter().any(is_image_attachment)
+                {
+                    runtime.composer_note = Some(PROVIDER_REFUSES_IMAGES.into());
+                    return settled;
+                }
                 if !runtime.composer_submit_available()
                     || (!runtime.is_draft() && (latest.exited || latest.read_only_reason.is_some()))
                 {
@@ -705,8 +783,11 @@ impl Cagents {
                 };
                 let provider = runtime.session.launch.provider;
                 let rules = chat::AttachmentRules::for_provider(provider);
+                let refuses_images = runtime.provider_refuses_images();
                 let refusal = if image.is_none() {
                     None
+                } else if refuses_images {
+                    Some(PROVIDER_REFUSES_IMAGES)
                 } else if !runtime.accepts_draft_attachments() {
                     Some("The current model cannot accept images.")
                 } else if rules.max_count.is_some_and(|limit| {
@@ -731,7 +812,9 @@ impl Cagents {
                         let job = job.next(input);
                         return iced::clipboard::read().map(move |text| {
                             cosmic::Action::App(Message::ChatUi(match (text, refusal) {
-                                (None, Some(refusal)) => Action::PasteRefused(job.clone(), refusal),
+                                (text, Some(refusal)) if refuses_images || text.is_none() => {
+                                    Action::PasteRefused(job.clone(), refusal, text)
+                                }
                                 (text, _) => Action::PastedText(job.clone(), text),
                             }))
                         });
@@ -777,17 +860,29 @@ impl Cagents {
                         &text,
                         Vec::new(),
                         &carried,
+                        None,
                     )
                 });
                 return self.resume_attachment_send(target, ready);
             }
-            Action::PasteRefused(job, refusal) => {
+            Action::PasteRefused(job, refusal, text) => {
                 let target = job.target();
                 if let Some(runtime) = self.chat_runtime_mut(target) {
-                    runtime.fail_attachment_insert(
-                        draft_input::Receipt::Text(job.input),
-                        clipboard_image::StagingError::Refused(refusal.into()),
-                    );
+                    let receipt = draft_input::Receipt::Text(job.input);
+                    if let Some(text) = text {
+                        let _ = runtime.settle_attachment_insert(
+                            receipt,
+                            &text,
+                            Vec::new(),
+                            &[],
+                            Some(refusal),
+                        );
+                    } else {
+                        runtime.fail_attachment_insert(
+                            receipt,
+                            clipboard_image::StagingError::Refused(refusal.into()),
+                        );
+                    }
                 }
             }
             Action::ImageSaved(job, result) => {
@@ -797,19 +892,23 @@ impl Cagents {
                 };
                 let rules = chat::AttachmentRules::for_provider(runtime.session.launch.provider);
                 let receipt = draft_input::Receipt::Image(job.input);
+                let refuses_images = runtime.provider_refuses_images();
                 let ready = match result {
                     Ok(attachment)
-                        if runtime.accepts_draft_attachments()
+                        if !refuses_images
+                            && runtime.accepts_draft_attachments()
                             && rules.max_count.is_none_or(|limit| {
                                 runtime.attachments.len()
                                     + runtime.attachment_inserts.image_saves().saturating_sub(1)
                                     < limit
                             }) =>
                     {
-                        runtime.settle_attachment_insert(receipt, "", vec![attachment], &[])
+                        runtime.settle_attachment_insert(receipt, "", vec![attachment], &[], None)
                     }
                     Ok(_) => {
-                        let refusal = if runtime.accepts_draft_attachments() {
+                        let refusal = if refuses_images {
+                            PROVIDER_REFUSES_IMAGES
+                        } else if runtime.accepts_draft_attachments() {
                             "This chat has reached its attachment limit."
                         } else {
                             "The current model cannot accept images."
@@ -833,29 +932,57 @@ impl Cagents {
                     runtime.attachment_inserts.report(id, received, total);
                 }
             }
-            Action::AttachmentsPrepared(job, result) => {
+            Action::AttachmentsPrepared(job, result, mut omissions) => {
                 let target = job.target();
                 let Some(runtime) = self.chat_runtime_mut(target) else {
                     return Task::none();
                 };
                 let receipt = draft_input::Receipt::Files(job.input);
-                let ready = match result {
-                    Ok(attachments)
-                        if runtime.accepts_draft_attachments()
-                            && runtime.attachments.len() + attachments.len()
-                                <= runtime.attachment_capacity() =>
-                    {
-                        runtime.settle_attachment_insert(receipt, "", attachments, &[])
-                    }
-                    Ok(_) => {
-                        runtime.fail_attachment_insert(receipt, clipboard_image::StagingError::Refused("The model or attachment limit changed while files loaded. Attach them again.".into()));
-                        None
-                    }
+                let mut attachments = match result {
+                    Ok(attachments) => attachments,
                     Err(error) => {
                         runtime.fail_attachment_insert(receipt, error);
-                        None
+                        return Task::none();
                     }
                 };
+                if runtime.provider_refuses_images() {
+                    let staged = attachments.len();
+                    attachments.retain(|attachment| !is_image_attachment(attachment));
+                    omissions.refused |= staged != attachments.len();
+                }
+                let fallback = file_drop::Dropped::Items(
+                    omissions
+                        .dropped_paths
+                        .into_iter()
+                        .map(file_drop::Item::File)
+                        .collect(),
+                )
+                .insertion(file_drop::Spelling::Plain)
+                .text;
+                let refused = omissions.refused.then_some(PROVIDER_REFUSES_IMAGES);
+                let rejection = if omissions.refused
+                    && attachments.is_empty()
+                    && fallback.is_empty()
+                {
+                    refused
+                } else if !runtime.accepts_draft_attachments()
+                    || runtime.attachments.len() + attachments.len() > runtime.attachment_capacity()
+                {
+                    Some(
+                        "The model or attachment limit changed while files loaded. Attach them again.",
+                    )
+                } else {
+                    None
+                };
+                if let Some(rejection) = rejection {
+                    runtime.fail_attachment_insert(
+                        receipt,
+                        clipboard_image::StagingError::Refused(rejection.into()),
+                    );
+                    return Task::none();
+                }
+                let ready =
+                    runtime.settle_attachment_insert(receipt, &fallback, attachments, &[], refused);
                 return self.resume_attachment_send(target, ready);
             }
             Action::Attach(target) => {
@@ -863,6 +990,12 @@ impl Cagents {
                     return Task::none();
                 };
                 if !runtime.accepts_draft_attachments() || runtime.choosing_attachments() {
+                    return Task::none();
+                }
+                let remote = crate::device::is_remote();
+                if remote && runtime.provider_refuses_images() {
+                    runtime.composer_actions = false;
+                    runtime.composer_note = Some(PROVIDER_REFUSES_IMAGES.into());
                     return Task::none();
                 }
                 if runtime.attachment_inserts.count() >= 2 {
@@ -882,7 +1015,7 @@ impl Cagents {
                 // A device window's conversation works in a folder on the
                 // device; the chooser shows this computer, whose images are
                 // what it can send there.
-                let dialog = if crate::device::is_remote() {
+                let dialog = if remote {
                     // The XDG portal filters by MIME type; macOS's native
                     // panel only by extension.
                     #[cfg(not(target_os = "macos"))]
@@ -948,7 +1081,15 @@ impl Cagents {
                                 "This chat can attach only images (PNG, JPEG, GIF or WebP). Paste the contents of other files into your message instead.".into(),
                             )))
                         } else {
-                            (self.stage_chat_attachments(files, paths, provider), None)
+                            (
+                                self.stage_chat_attachments(
+                                    files,
+                                    paths,
+                                    provider,
+                                    FileOrigin::Chooser,
+                                ),
+                                None,
+                            )
                         }
                     }
                     (draft_input::Choice::Cancelled, Err(error)) => (
@@ -982,10 +1123,12 @@ impl Cagents {
                 // Said once the drop's own text is in, which as an edit would
                 // otherwise put it away.
                 let mut note = None;
+                let mut omitted_images = false;
                 let dropped = match payload.decode() {
                     file_drop::Dropped::Items(items) if runtime.accepts_draft_attachments() => {
                         let rules =
                             chat::AttachmentRules::for_provider(runtime.session.launch.provider);
+                        let refuses_images = runtime.provider_refuses_images();
                         let mut room = rules.max_count.map_or(usize::MAX, |limit| {
                             limit.saturating_sub(runtime.attachments.len())
                         });
@@ -999,6 +1142,13 @@ impl Cagents {
                                             .attachments
                                             .iter()
                                             .any(|attachment| attachment.path == path) => {}
+                                file_drop::Item::File(path)
+                                    if refuses_images && chat::is_image_path(&path) =>
+                                {
+                                    omitted_images = true;
+                                    note = Some(PROVIDER_REFUSES_IMAGES);
+                                    rest.push(file_drop::Item::File(path));
+                                }
                                 file_drop::Item::File(path) if room > 0 && rules.accepts(&path) => {
                                     room -= 1;
                                     files.push(path);
@@ -1055,7 +1205,12 @@ impl Cagents {
                         // prose. Capture its resulting caret before any IO.
                         let provider = runtime.session.launch.provider;
                         let job = runtime.begin_dropped_attachments(id, lease);
-                        self.stage_chat_attachments(job, files, provider)
+                        self.stage_chat_attachments(
+                            job,
+                            files,
+                            provider,
+                            FileOrigin::Drop { omitted_images },
+                        )
                     }),
                     cosmic::task::message(Message::FocusCard(target.card)),
                 ]);
