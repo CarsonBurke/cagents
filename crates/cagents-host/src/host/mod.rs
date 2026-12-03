@@ -56,6 +56,8 @@ mod update_recovery;
 mod user_fixture;
 mod work;
 mod workspace;
+#[cfg(all(test, target_os = "linux"))]
+mod workspace_initialization_tests;
 mod worktree_removal;
 
 use std::{
@@ -1165,6 +1167,7 @@ fn adopt_workspace_after_reopen(
 }
 
 /// Initialize the serving daemon under its runtime and saved-data leases.
+/// A selected Darwin daemon can repeat this before restoration starts.
 /// The returned services stay owned by the daemon until its main loop exits.
 fn initialize_serving_host(
     host: &SharedHost,
@@ -1187,18 +1190,6 @@ fn initialize_serving_host(
             %error,
             "sessions will name this version's CLI directory, which a later update does not follow"
         );
-    }
-    #[cfg(target_os = "macos")]
-    {
-        // Capture the login shell's PATH before admitting native provider
-        // launches. The bounded shell probe imports only PATH and is cached.
-        // LaunchServices and launchd can both start with a shorter PATH.
-        if let Ok(runtime) = tokio::runtime::Builder::new_current_thread()
-            .enable_all()
-            .build()
-        {
-            let _ = runtime.block_on(crate::account::probe::search_path());
-        }
     }
     let codex_listeners = chat::CodexListenerRoots::in_runtime_directory(&paths.directory);
     let native_chat_capacity = crate::native_chat_capacity::load()? as usize;
@@ -1633,7 +1624,7 @@ pub fn run(mut admission: DaemonAdmission) -> Result<(), HostError> {
     let client_capacity = ClientCapacity::new(MAX_ACTIVE_CLIENTS);
     let mut clients = Vec::new();
     #[cfg(target_os = "macos")]
-    if let Some(parked) = parked_installed {
+    let parked_activation = if let Some(parked) = parked_installed {
         let ready = ready_admission.take();
         let initialization_replay = match cutover_checkpoint.as_mut() {
             Some(crate::update::CutoverStartupCheckpoint::ParkedReady {
@@ -1667,18 +1658,39 @@ pub fn run(mut admission: DaemonAdmission) -> Result<(), HostError> {
             },
         );
         let confirmed = activated.is_ok();
-        {
+        if let Err(error) = activated {
+            let detail = format!("Could not finish activating the selected terminals: {error}");
+            host.lock()
+                .unwrap_or_else(|p| p.into_inner())
+                .retain_startup_recovery(detail.clone());
+            tracing::error!(%detail, "retained original terminal custody and checkpoint");
+        }
+        Some(confirmed)
+    } else {
+        None
+    };
+    #[cfg(target_os = "macos")]
+    {
+        let restored = host
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .startup_recovery()
+            .is_none();
+        // Login startup files can run arbitrary commands. Warm the PATH cache
+        // after crossing the restore fence, before admitting fresh launches.
+        if restored {
+            let _ = chat::macos_login_search_path();
+        }
+        if let Some(confirmed) = parked_activation {
+            // Status clients can already be connected. Keep work fenced
+            // until the login PATH is available to their first fresh launch.
             let mut state = host.lock().unwrap_or_else(|p| p.into_inner());
-            if let Err(error) = activated {
-                let detail = format!("Could not finish activating the selected terminals: {error}");
-                state.retain_startup_recovery(detail.clone());
-                tracing::error!(%detail, "retained original terminal custody and checkpoint");
-            }
             state.end_parked_update();
             state.publishing_startup = false;
-        }
-        if confirmed {
-            update_recovery::publish_archived_proof(&host);
+            drop(state);
+            if confirmed {
+                update_recovery::publish_archived_proof(&host);
+            }
         }
     }
     #[cfg(all(test, target_os = "linux"))]
