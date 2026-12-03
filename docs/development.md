@@ -844,7 +844,7 @@ one, and says which; any build run outside the sandbox creates it.
 
 Builds rarely reach their peaks together: with every share on fw16 held,
 builds' anonymous memory came to about a third of their shares' on average and
-never past 18 GiB of the 32. So two more shares follow the host's count
+never past 18 GiB of the 32. So six more shares follow the host's count
 (`CAGENTS_BUILD_EXTRA_SHARES` sets how many; none where `CAGENTS_BUILD_SLOTS`
 is set, as for a lock used as a mutex). A build takes extra shares only when
 they complete what it needs, and only while there is memory for it: its own

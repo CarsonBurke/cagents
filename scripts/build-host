@@ -78,7 +78,7 @@ Environment:
                        Shares beyond those, taken only while MemAvailable,
                        less 8 GiB, and the build slice's room hold the
                        build's shares and the extra shares others hold, and
-                       memory pressure is low (default 2, or 0 when
+                       memory pressure is low (default 6, or 0 when
                        CAGENTS_BUILD_SLOTS is set)
   CAGENTS_BUILD_PROC   Where meminfo and pressure/memory are read, for tests
                        (default /proc)
@@ -97,15 +97,18 @@ SHARE = 4 * 2**30
 # Shares beyond the host's count of them, taken only while there is memory
 # for the build: builds' peaks rarely coincide, and with every share held,
 # builds' anonymous memory on fw16 came to about a third of their shares' on
-# average and at most 57%. A build takes extra shares only
-# when they complete what it needs, and only if both the host's MemAvailable,
+# average and at most 57%. With two extra shares, fw16 held every share in a
+# five-minute sample while about 25 GiB stayed available and a quarter of its
+# CPU time idle. The checks below, not this count, are meant to be what limits
+# extra shares. A build takes extra shares only when they complete what it
+# needs, and only if both the host's MemAvailable,
 # less a floor, and what the build slice's MemoryHigh leaves above its builds'
 # anonymous memory hold the build's share memory and that of the extra shares
 # others hold, which may not be in use yet; memory PSI's "some" avg10 must be
 # at most EXTRA_PRESSURE percent too. Otherwise the build waits in line as for
 # any share. MemoryHigh, which the extra shares overcommit, throttles builds
 # whose peaks coincide after all.
-EXTRA_SHARES = 2
+EXTRA_SHARES = 6
 EXTRA_FLOOR = 8 * 2**30
 EXTRA_PRESSURE = 1.0
 # Builds go in systemd's background.slice, whose CPUWeight of 30 is below the
