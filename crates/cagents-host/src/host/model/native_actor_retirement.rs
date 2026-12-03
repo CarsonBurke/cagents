@@ -1092,16 +1092,51 @@ mod tests {
         let mut registry = Registry::at(&directory.path().join("registry")).unwrap();
         let (actor, owner, mut source, scope) = fixture(directory.path());
         source.launch.session_id = Some("11111111-1111-4111-8111-111111111111".into());
+        drop(
+            registry
+                .succeed_with_prepared_account(
+                    source.id,
+                    crate::model::TerminalId::new(),
+                    None,
+                    Some(&super::super::PreparedClaudeAccount {
+                        boot: owner.boot.clone(),
+                        scope: scope.clone(),
+                    }),
+                    |_| false,
+                )
+                .unwrap(),
+        );
         registry
-            .register_native_actor_ownership(actor, &owner, &source, Ok(&scope))
+            .register_pending_native_actor_ownership(actor, &owner, &source, Ok(&scope))
             .unwrap();
-        // The authenticated helper/caller selects this reset projection. This
-        // exercises census persistence, not provider parsing or native execution.
+        assert!(
+            registry
+                .prepared_claude_account(source.id)
+                .unwrap()
+                .is_some()
+        );
+
         let mut reset = source.clone();
         reset.launch.session_id = Some("22222222-2222-4222-8222-222222222222".into());
         registry
+            .register_native_actor_ownership(actor, &owner, &source, Ok(&scope))
+            .unwrap();
+        assert!(
+            registry
+                .prepared_claude_account(source.id)
+                .unwrap()
+                .is_some()
+        );
+
+        // A confirmed conversation reset keeps the installed allocation.
+        registry
             .register_native_actor_ownership(actor, &owner, &reset, Ok(&scope))
             .unwrap();
+        let prepared_home = registry
+            .prepared_claude_account(source.id)
+            .unwrap()
+            .unwrap();
+        assert!(prepared_home.matches_home(&scope, &owner.boot));
         assert_eq!(
             registry
                 .native_actor_ownership(actor)

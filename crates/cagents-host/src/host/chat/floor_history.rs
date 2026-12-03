@@ -19,11 +19,11 @@ thread_local! {
 }
 
 #[cfg(test)]
-struct ProcessRootGuard(Option<std::path::PathBuf>);
+pub(super) struct ProcessRootGuard(Option<std::path::PathBuf>);
 
 #[cfg(test)]
 impl ProcessRootGuard {
-    fn install(root: &std::path::Path) -> Self {
+    pub(super) fn install(root: &std::path::Path) -> Self {
         Self(RESUME_PROCESS_ROOT.with(|slot| slot.replace(Some(root.to_owned()))))
     }
 }
@@ -265,6 +265,34 @@ pub(super) fn prepare_resume(
     let conversation = source.launch.session_id.as_deref().ok_or_else(|| {
         unavailable("This pane has no recorded conversation; start a new conversation instead")
     })?;
+    let registry = if source.launch.provider == Provider::Claude {
+        let registry =
+            super::super::agent_execution::registry(host).map_err(retryable_unavailable)?;
+        let prepared = registry
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .stopped_claude_resume(source)
+            .map_err(retryable_unavailable)?;
+        if let Some(id) = prepared {
+            let successor = prepared_session(source, id);
+            pane_start::validate_known_allocation(host, &successor)?;
+            let present = {
+                let state = host.lock().unwrap_or_else(|p| p.into_inner());
+                state.native_actor_startups.contains_key(&id)
+                    || state.chats.contains_key(&id)
+                    || state.chat_spawning.contains_key(&id)
+                    || state.native_closing.contains_key(&id)
+            };
+            // An exact successor with an owner or unfinished startup must
+            // reconcile that allocation instead of checking for a new writer.
+            if present || has_native_owner(&successor)? {
+                return Ok(Some(successor));
+            }
+        }
+        Some(registry)
+    } else {
+        None
+    };
     let proof = host
         .lock()
         .unwrap_or_else(|p| p.into_inner())
@@ -299,7 +327,7 @@ pub(super) fn prepare_resume(
             "This conversation is still running, not attached; stop its earlier provider before resuming",
         ));
     }
-    if source
+    let verified_home = if source
         .proof
         .as_ref()
         .is_some_and(|old| old.boot_id == proof.boot_id)
@@ -311,48 +339,64 @@ pub(super) fn prepare_resume(
         ) {
             let retirement =
                 retained_resume::inspect_resume_retirement(host, source).map_err(unavailable)?;
-            if !retained_resume::prepare_resume_verified(host, source, retirement.verified())
-                .map_err(unavailable)?
-            {
-                return Err(unavailable(
-                    "The earlier Claude provider's end could not be proved; nothing was started",
-                ));
-            }
+            Some(
+                retained_resume::prepare_resume_verified_for_start(host, source, retirement.verified())
+                    .map_err(setup_error)?
+                    .ok_or_else(|| unavailable(
+                        "The earlier Claude provider's end could not be proved; nothing was started",
+                    ))?,
+            )
+        } else {
+            None
         }
     } else if source.launch.provider == Provider::Claude {
-        // The next ID has no ownership rows for the old account home.
-        retained_resume::ensure_prior_boot_account_for_start(host, source).map_err(setup_error)?;
-    }
+        retained_resume::prior_boot_account_for_start(host, source).map_err(setup_error)?
+    } else {
+        None
+    };
     super::super::agent_execution::stopped(host, source).map_err(unavailable)?;
-    let mut successor = source.clone();
-    successor.reset_owned_codex_listener();
-    successor.id = TerminalId::new();
-    successor.proof = None;
-    successor.terminal = None;
+    let mut successor = prepared_session(source, TerminalId::new());
+    if let Some(registry) = registry {
+        let account = verified_home.map(|scope| crate::host::model::PreparedClaudeAccount {
+            boot: proof.boot_id,
+            scope,
+        });
+        let id = registry
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .succeed_stopped_claude_resume(successor.id, source, account.as_ref(), |members| {
+                host.lock()
+                    .unwrap_or_else(|p| p.into_inner())
+                    .any_other_live(members, source.id)
+            })
+            .map_err(retryable_unavailable)?;
+        successor.id = id;
+        pane_start::validate_known_allocation(host, &successor)?;
+        return Ok(Some(successor));
+    }
     // The client starts the successor in a later request, which refuses it
     // if its pane has moved on (`pane_start::validate_known_allocation`).
-    if let Ok(registry) = super::super::agent_execution::registry(host) {
-        drop(
-            registry
-                .lock()
-                .unwrap_or_else(|p| p.into_inner())
-                .succeed(
-                    successor.id,
-                    source.id,
-                    source
-                        .terminal
-                        .as_ref()
-                        .and_then(|terminal| terminal.recovery_origin),
-                    |members| {
-                        host.lock()
-                            .unwrap_or_else(|p| p.into_inner())
-                            .any_other_live(members, source.id)
-                    },
-                )
-                .map_err(unavailable)?,
-        );
-    }
+    retained_resume::register_successor(
+        host,
+        &successor,
+        source.id,
+        source
+            .terminal
+            .as_ref()
+            .and_then(|terminal| terminal.recovery_origin),
+        verified_home,
+        &proof.boot_id,
+    )?;
     Ok(Some(successor))
+}
+
+pub(super) fn prepared_session(source: &Session, id: TerminalId) -> Session {
+    let mut prepared = source.clone();
+    prepared.reset_owned_codex_listener();
+    prepared.id = id;
+    prepared.proof = None;
+    prepared.terminal = None;
+    prepared
 }
 
 fn verify_resume_processes(

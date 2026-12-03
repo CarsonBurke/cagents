@@ -6,7 +6,9 @@ use crate::chat::protocol::SetupError;
 use crate::{
     account::scope::LaunchAccountScope,
     daemon::holder_registry::{OriginalRole, Record},
-    host::model::{ArchivedHistory, NativeActorOwnership, NativeActorRetirement},
+    host::model::{
+        ArchivedHistory, NativeActorOwnership, NativeActorRetirement, PreparedClaudeAccount,
+    },
     model::{HostSessionProof, TerminalId},
     terminal_ipc::{ProtocolError, ProtocolErrorCode},
 };
@@ -161,12 +163,17 @@ fn current_admission(
 fn same_account_home_for_start(
     source: &Session,
     captured: &LaunchAccountScope,
-) -> Result<(), SetupError> {
-    captured.revalidate_for_start().map_err(SetupError::from)?;
-    if !same_scope(captured, &selected_account_home_for_start(source)?) {
-        return Err("Claude disk resume would select a different physical account home".into());
+) -> Result<LaunchAccountScope, SetupError> {
+    captured
+        .revalidate_for_start()
+        .map_err(|error| SetupError::Unavailable(error.to_string()))?;
+    let selected = selected_account_home_for_start(source)?;
+    if !same_scope(captured, &selected) {
+        return Err(SetupError::Unavailable(
+            "Claude disk resume would select a different physical account home".into(),
+        ));
     }
-    Ok(())
+    Ok(selected)
 }
 
 /// The physical Claude account home `source`'s launch would select now.
@@ -187,6 +194,12 @@ fn selected_account_home_for_start(source: &Session) -> Result<LaunchAccountScop
             SetupError::Invalid(e.message)
         }
     })?;
+    materialized_account_home_for_start(&launch)
+}
+
+fn materialized_account_home_for_start(
+    launch: &crate::chat::Launch,
+) -> Result<LaunchAccountScope, SetupError> {
     LaunchAccountScope::resolve_for_start(
         Provider::Claude,
         &launch.recipe.working_directory,
@@ -221,7 +234,9 @@ pub(super) const PRIOR_BOOT_ACCOUNT_CHANGED: &str = "This conversation last ran 
 
 #[cfg(test)]
 pub(super) fn ensure_prior_boot_account(host: &SharedHost, source: &Session) -> Result<(), String> {
-    ensure_prior_boot_account_for_start(host, source).map_err(|error| error.to_string())
+    prior_boot_account_for_start(host, source)
+        .map(drop)
+        .map_err(|error| error.to_string())
 }
 
 /// A kernel boot change proves an earlier owner of this pane is gone, but not
@@ -231,10 +246,10 @@ pub(super) fn ensure_prior_boot_account(host: &SharedHost, source: &Session) -> 
 /// older boot's home may have been changed deliberately since, so only the
 /// newest counts. A pane with no such row, or whose newest row captured no
 /// home, has nothing to compare; the launch's own account checks still apply.
-pub(super) fn ensure_prior_boot_account_for_start(
+pub(super) fn prior_boot_account_for_start(
     host: &SharedHost,
     source: &Session,
-) -> Result<(), SetupError> {
+) -> Result<Option<LaunchAccountScope>, SetupError> {
     let boot = host
         .lock()
         .unwrap_or_else(|p| p.into_inner())
@@ -247,13 +262,13 @@ pub(super) fn ensure_prior_boot_account_for_start(
         .unwrap_or_else(|p| p.into_inner())
         .newest_native_actor_ownership_for_start(source.id, &boot)?;
     let Some(captured) = newest.as_ref().and_then(|ownership| ownership.scope().ok()) else {
-        return Ok(());
+        return Ok(None);
     };
     // The launch's own failure to select a home is its own refusal, not an
     // account change.
     let selected = selected_account_home_for_start(source)?;
     if same_home_across_boots(captured, &selected) {
-        return Ok(());
+        return Ok(Some(selected));
     }
     tracing::warn!(
         chat = %source.id,
@@ -261,7 +276,86 @@ pub(super) fn ensure_prior_boot_account_for_start(
         selected = %selected.canonical_home.display(),
         "earlier-boot Claude account home changed"
     );
-    Err(SetupError::Invalid(PRIOR_BOOT_ACCOUNT_CHANGED.to_owned()))
+    Err(SetupError::Unavailable(
+        PRIOR_BOOT_ACCOUNT_CHANGED.to_owned(),
+    ))
+}
+
+/// Verify the prepared successor against Start's actual child environment.
+/// An explicit account recovery uses its own allocation and admission.
+pub(super) fn prepared_account_for_start(
+    host: &SharedHost,
+    successor: &Session,
+    launch: Option<&crate::chat::Launch>,
+) -> Result<Option<LaunchAccountScope>, SetupError> {
+    if successor.launch.provider != Provider::Claude {
+        return Ok(None);
+    }
+    let registry = match super::super::agent_execution::registry(host) {
+        Ok(registry) => registry,
+        Err(_) if successor.launch.session_id.is_none() => return Ok(None),
+        Err(error) => return Err(SetupError::Unavailable(error)),
+    };
+    let prepared = registry
+        .lock()
+        .unwrap_or_else(|p| p.into_inner())
+        .prepared_claude_account(successor.id)
+        .map_err(SetupError::Unavailable)?;
+    let Some(prepared) = prepared else {
+        return Ok(None);
+    };
+    let changed = || {
+        SetupError::Unavailable(
+        "The Claude account home changed after Resume was prepared. Restore the original account home and retry".into(),
+    )
+    };
+    let selected = match launch {
+        Some(launch) => materialized_account_home_for_start(launch),
+        None => selected_account_home_for_start(successor),
+    }
+    .map_err(|_| changed())?;
+    let state = host.lock().unwrap_or_else(|p| p.into_inner());
+    if !prepared.matches_home(&selected, &state.proof().boot_id) {
+        return Err(changed());
+    }
+    Ok(Some(selected))
+}
+
+/// Register the successor and its verified home in the pane's advancement
+/// transaction. A Prepare that cannot persist account evidence must fail.
+pub(super) fn register_successor(
+    host: &SharedHost,
+    successor: &Session,
+    predecessor: TerminalId,
+    root: Option<TerminalId>,
+    verified_home: Option<LaunchAccountScope>,
+    boot: &crate::model::BootId,
+) -> Result<(), ProtocolError> {
+    let account = verified_home.map(|scope| PreparedClaudeAccount {
+        boot: boot.clone(),
+        scope,
+    });
+    let registry = match super::super::agent_execution::registry(host) {
+        Ok(registry) => registry,
+        Err(error) if account.is_some() => return Err(super::retryable_unavailable(error)),
+        Err(_) => return Ok(()),
+    };
+    registry
+        .lock()
+        .unwrap_or_else(|p| p.into_inner())
+        .succeed_with_prepared_account(
+            successor.id,
+            predecessor,
+            root,
+            account.as_ref(),
+            |members| {
+                host.lock()
+                    .unwrap_or_else(|p| p.into_inner())
+                    .any_other_live(members, predecessor)
+            },
+        )
+        .map(drop)
+        .map_err(super::retryable_unavailable)
 }
 
 const SURVIVOR: &str = "A process from this conversation's earlier Claude session is still running, so nothing was started in its place. Retry once it has exited";
@@ -277,7 +371,7 @@ fn abandoned_for_start(
     ownership: &NativeActorOwnership,
     source: &Session,
     proof: &HostSessionProof,
-) -> Result<(), SetupError> {
+) -> Result<LaunchAccountScope, SetupError> {
     let issued = ownership.source();
     if ownership.is_pending()
         || issued.id != source.id
@@ -698,23 +792,14 @@ pub(super) fn unnamed_conversation_for_start(
     Ok(learned)
 }
 
-/// Called only for explicit resume, before the separate Codex close reader.
-/// Returning true grants no provider start, account override or input replay.
-pub(super) fn prepare_resume_verified(
-    host: &SharedHost,
-    source: &Session,
-    verified: Option<crate::chat::runtime::VerifiedRetirement>,
-) -> Result<bool, String> {
-    prepare_resume_verified_for_start(host, source, verified).map_err(|error| error.to_string())
-}
-
+/// A matched retirement proves the selected physical home for this attempt.
 pub(super) fn prepare_resume_verified_for_start(
     host: &SharedHost,
     source: &Session,
     mut verified: Option<crate::chat::runtime::VerifiedRetirement>,
-) -> Result<bool, SetupError> {
+) -> Result<Option<LaunchAccountScope>, SetupError> {
     if source.launch.provider != Provider::Claude {
-        return Ok(false);
+        return Ok(None);
     }
     if !matches!(
         source.native_continuity,
@@ -753,7 +838,7 @@ pub(super) fn prepare_resume_verified_for_start(
     let registry =
         super::super::agent_execution::registry(host).map_err(SetupError::Unavailable)?;
     let mut after = None;
-    let mut matched = false;
+    let mut matched = None;
     let mut archived_history = None;
     loop {
         let page = registry
@@ -801,11 +886,10 @@ pub(super) fn prepare_resume_verified_for_start(
                 continue;
             }
             let Some(retirement) = retirement else {
-                abandoned_for_start(&ownership, source, &proof)?;
-                if matched {
+                let selected = abandoned_for_start(&ownership, source, &proof)?;
+                if matched.replace(selected).is_some() {
                     return Err("The saved Claude pane matches more than one ended actor".into());
                 }
-                matched = true;
                 continue;
             };
             let archived = if ownership.is_pending() || retirement.is_pending() {
@@ -847,13 +931,12 @@ pub(super) fn prepare_resume_verified_for_start(
                                 .into(),
                         );
                     }
-                    abandoned_for_start(&ownership, source, &proof)?;
-                    if matched {
+                    let selected = abandoned_for_start(&ownership, source, &proof)?;
+                    if matched.replace(selected).is_some() {
                         return Err(
                             "The saved Claude pane matches more than one ended actor".into()
                         );
                     }
-                    matched = true;
                     continue;
                 }
             };
@@ -875,13 +958,13 @@ pub(super) fn prepare_resume_verified_for_start(
                 archived.as_ref(),
             )
             .map_err(SetupError::Invalid)?;
-            if matched {
+            if matched.is_some() {
                 return Err("The saved Claude pane matches more than one retired actor".into());
             }
             let captured = evidence
                 .scope
                 .map_err(|message| SetupError::Invalid(message.into()))?;
-            same_account_home_for_start(source, captured)?;
+            let selected = same_account_home_for_start(source, captured)?;
             match (&evidence.source.terminal, evidence.paired_holder) {
                 (None, None) => {}
                 (Some(terminal), Some(pair))
@@ -905,7 +988,7 @@ pub(super) fn prepare_resume_verified_for_start(
                     );
                 }
             }
-            matched = true;
+            matched = Some(selected);
             archived_history = archived;
         }
     }

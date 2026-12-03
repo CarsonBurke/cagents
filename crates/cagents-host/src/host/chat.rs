@@ -2603,6 +2603,83 @@ impl StartPublication {
     }
 }
 
+/// A repeated Start can be the first reply a window receives. Only a
+/// daemon-recorded floor preparation can attach through its pre-start descriptor.
+fn attach_started_floor_resume(
+    host: &SharedHost,
+    client: ClientId,
+    prepared: &Session,
+) -> Result<Option<ServerResponse>, ProtocolError> {
+    if !chat::is_unstarted_resume_successor(prepared) {
+        return Ok(None);
+    }
+    {
+        let state = host.lock().unwrap_or_else(|p| p.into_inner());
+        if !state.chats.contains_key(&prepared.id)
+            || state.native_actor_startups.contains_key(&prepared.id)
+        {
+            return Ok(None);
+        }
+    }
+    let registry = super::agent_execution::registry(host).map_err(retryable_unavailable)?;
+    let source = registry
+        .lock()
+        .unwrap_or_else(|p| p.into_inner())
+        .stopped_claude_resume_source(prepared.id)
+        .map_err(retryable_unavailable)?;
+    let Some(source) = source else {
+        return Ok(None);
+    };
+    if floor_history::prepared_session(&source, prepared.id) != *prepared {
+        return Err(error(
+            "Start does not match the exact stopped conversation preparation",
+        ));
+    }
+    pane_start::validate_known_allocation(host, prepared)?;
+    let expected = prepared
+        .launch
+        .session_id
+        .as_deref()
+        .expect("named floor resume");
+    let attachment = {
+        let mut state = host.lock().unwrap_or_else(|p| p.into_inner());
+        if state.shutting_down
+            || state.chat_spawning.contains_key(&prepared.id)
+            || state.native_actor_startups.contains_key(&prepared.id)
+            || state.native_closing.contains_key(&prepared.id)
+        {
+            return Err(retryable_unavailable(
+                "The prepared conversation is still transitioning",
+            ));
+        }
+        let proof = state.proof().clone();
+        let Some(record) = state.chats.get_mut(&prepared.id) else {
+            return Ok(None);
+        };
+        let current = record.current_session();
+        if current.proof.as_ref() != Some(&proof)
+            || current.launch != prepared.launch
+            || current.terminal.is_some()
+            || record.returning_terminal
+            || record.handle.is_close_only()
+        {
+            return Err(error(
+                "The prepared conversation changed its hosted identity",
+            ));
+        }
+        match saved_conversation_status(&record.handle, expected, true) {
+            Some(Ok(())) => record.subscribe(client),
+            Some(Err(message)) => return Err(retryable_unavailable(message)),
+            None => {
+                return Err(retryable_unavailable(
+                    "The prepared conversation is still starting",
+                ));
+            }
+        }
+    };
+    current_session_snapshot(host, attachment.0, attachment.1, attachment.2).map(Some)
+}
+
 fn start_publishing(
     host: &SharedHost,
     client: ClientId,
@@ -2633,6 +2710,14 @@ fn start_publishing(
         return Err(unavailable(
             "This conversation was stopped for the update, and this start cannot continue it. Its saved files are kept; nothing was restarted.",
         ));
+    }
+    if source.is_none()
+        && pane.is_none()
+        && direct_resume.is_none()
+        && restart_launch.is_none()
+        && let Some(response) = attach_started_floor_resume(host, client, &session)?
+    {
+        return Ok(StartPublication::Attached(response, None));
     }
     // A helper may have committed installation before host publication failed.
     // Recover its durable outbox through authenticated adoption before asking
@@ -2674,8 +2759,7 @@ fn start_publishing(
         && !session.native_continuity.retains_provider()
         && super::agent_execution::registry(host).is_ok()
     {
-        retained_resume::ensure_prior_boot_account_for_start(host, &session)
-            .map_err(setup_error)?;
+        retained_resume::prior_boot_account_for_start(host, &session).map_err(setup_error)?;
     }
     // Reserve before provider/account initialization. Pending owners recovered above
     // use their own exact reservation through restore.
@@ -3117,6 +3201,36 @@ fn start_publishing(
         &process_launch.recipe.unset_environment,
         false,
     )?;
+    // A verified Resume uses the same physical home from history construction
+    // through provider creation. Keep the original launch descriptor and
+    // recovery environment available for explicit account recovery.
+    let prepared_account =
+        retained_resume::prepared_account_for_start(host, &session, Some(&process_launch))
+            .map_err(setup_error)?
+            .map(|scope| {
+                let original_selector = process_launch
+                    .recipe
+                    .environment
+                    .get("CLAUDE_CONFIG_DIR")
+                    .cloned();
+                if original_selector
+                    .as_ref()
+                    .is_some_and(|value| !value.is_empty())
+                {
+                    let canonical_home = scope.canonical_home.to_str().ok_or_else(|| {
+                        error("The verified Claude account path cannot be represented in a launch")
+                    })?;
+                    process_launch
+                        .recipe
+                        .environment
+                        .insert("CLAUDE_CONFIG_DIR".into(), canonical_home.into());
+                }
+                Ok::<_, ProtocolError>(chat::protocol::PreparedClaudeLaunch {
+                    scope,
+                    original_selector,
+                })
+            })
+            .transpose()?;
     let (mut spec, mut adapter) = if let Some(owned_socket) = owned_socket {
         chat::protocol::codex::create_with_listener_for_start(&process_launch, owned_socket)
     } else if source.is_some() {
@@ -3471,6 +3585,12 @@ fn start_publishing(
             }
         }
         spec.execution = execution.clone();
+        if let Some(account) = &prepared_account {
+            spec.execution
+                .get_or_insert_with(|| Arc::new(chat::protocol::ExecutionContext::new(None)))
+                .bind_prepared_account(account.clone())
+                .map_err(setup_error)?;
+        }
         if !matches!(spec.transport, chat::protocol::TransportSpec::History)
             && let Some(context) = &spec.execution
         {
@@ -3479,7 +3599,10 @@ fn start_publishing(
                 .map_err(setup_error)?;
         }
         spec.withhold_environment();
-        let recovery_environment = spec.environment.clone();
+        let mut recovery_environment = spec.environment.clone();
+        if let Some(account) = &prepared_account {
+            account.restore_selector(&mut recovery_environment);
+        }
         #[cfg(target_os = "linux")]
         let recovery_environment = {
             let mut environment = recovery_environment;
@@ -3534,7 +3657,7 @@ fn start_publishing(
         // Like the capability, transient: a cagents process the provider
         // starts must not take this conversation's account for the system
         // account.
-        let home_of = |name: &str| spec.environment.get(name).cloned();
+        let home_of = |name: &str| recovery_environment.get(name).cloned();
         let selection = crate::account::registry::selection_marker(home_of);
         // It must keep the Claude home the reader started cagents with,
         // though, rather than take it for the default earlier cagents
@@ -3548,6 +3671,11 @@ fn start_publishing(
         ] {
             match value {
                 Some(value) => {
+                    let value = if let Some(account) = &prepared_account {
+                        account.rewrite_marker(value)
+                    } else {
+                        value
+                    };
                     spec.environment.insert(marker.into(), value);
                 }
                 None => {
@@ -3562,7 +3690,7 @@ fn start_publishing(
                 | chat::protocol::TransportSpec::UnixWebSocket { .. }
         ) {
             let _account = crate::account::registry::authorize_spawn(
-                &spec.environment,
+                &recovery_environment,
                 None,
                 &spec.program,
                 &spec.arguments,
@@ -4663,6 +4791,11 @@ fn admit_account_recovery(
             ));
         }
     }
+    if replacement.launch.provider == Provider::Claude && replacement.launch.session_id.is_some() {
+        // Admission must fail here if Start cannot verify the allocation.
+        // Keep an automatic switch from closing its original actor first.
+        super::agent_execution::registry(host).map_err(retryable_unavailable)?;
+    }
     if !automatic {
         return Ok(None);
     }
@@ -5512,44 +5645,59 @@ fn prepare_resume(
         session.id = TerminalId::new();
         return Ok(session);
     }
-    let closed =
-        if previous_boot || unconfirmed || unstarted == Some(retained_resume::Unstarted::InLineage)
-        {
-            true
-        } else if source.launch.provider == Provider::Claude {
-            retained_resume::prepare_resume_verified_for_start(host, &source, retirement.verified())
-                .map_err(setup_error)?
-        } else {
-            // An owner lost without its receipt was closed all the same,
-            // proved while no start or close can take its allocation.
-            chat::native_holder::closed_source(&source, &proof)
-                .map_err(retryable_unavailable)?
-                .is_some_and(|(_, paired_closed)| paired_closed)
-                || match reserve_unhosted_allocation(host, &source, None) {
-                    Ok(_fence) => {
-                        require_ended_codex_execution(host, &source, &proof.boot_id).map_err(
-                            |failure| {
-                                ProtocolError::new(
-                                    ProtocolErrorCode::TerminalUnavailable,
-                                    failure.to_string(),
-                                    source.launch.provider == Provider::Codex,
-                                )
-                            },
-                        )?;
-                        true
-                    }
-                    Err(()) => false,
+    let mut verified_home = None;
+    let closed = if previous_boot {
+        if source.launch.provider == Provider::Claude {
+            // An unstarted preparation can also survive a daemon or kernel
+            // restart. Its verified identity follows the replacement.
+            verified_home = retained_resume::prepared_account_for_start(host, &source, None)
+                .map_err(setup_error)?;
+            if verified_home.is_none() {
+                verified_home = retained_resume::prior_boot_account_for_start(host, &source)
+                    .map_err(setup_error)?;
+            }
+        }
+        true
+    } else if unconfirmed {
+        true
+    } else if unstarted == Some(retained_resume::Unstarted::InLineage) {
+        verified_home = retained_resume::prepared_account_for_start(host, &source, None)
+            .map_err(setup_error)?;
+        true
+    } else if source.launch.provider == Provider::Claude {
+        verified_home = retained_resume::prepare_resume_verified_for_start(
+            host,
+            &source,
+            retirement.verified(),
+        )
+        .map_err(setup_error)?;
+        verified_home.is_some()
+    } else {
+        // An owner lost without its receipt was closed all the same,
+        // proved while no start or close can take its allocation.
+        chat::native_holder::closed_source(&source, &proof)
+            .map_err(retryable_unavailable)?
+            .is_some_and(|(_, paired_closed)| paired_closed)
+            || match reserve_unhosted_allocation(host, &source, None) {
+                Ok(_fence) => {
+                    require_ended_codex_execution(host, &source, &proof.boot_id).map_err(
+                        |failure| {
+                            ProtocolError::new(
+                                ProtocolErrorCode::TerminalUnavailable,
+                                failure.to_string(),
+                                source.launch.provider == Provider::Codex,
+                            )
+                        },
+                    )?;
+                    true
                 }
-        };
+                Err(()) => false,
+            }
+    };
     if !closed {
         return Err(retryable_unavailable(
             "The old provider owner has no confirmed close receipt. Restore its original pane and close it before reopening; no replacement was started.",
         ));
-    }
-    // A changed boot proves the old owner is gone, not that the
-    // recorded launch still selects the account home it ran under.
-    if previous_boot && source.launch.provider == Provider::Claude {
-        retained_resume::ensure_prior_boot_account_for_start(host, &source).map_err(setup_error)?;
     }
     // The old process is proved ended, as after a daemon stop: its
     // authority and unfinished runs end and its agent stays open, so
@@ -5569,19 +5717,14 @@ fn prepare_resume(
     // takes over its lineage, unless another of its sessions runs. The
     // client starts it in a later request, which refuses it if its pane
     // has moved on (`pane_start::validate_known_allocation`).
-    if let Ok(registry) = super::agent_execution::registry(host) {
-        drop(
-            registry
-                .lock()
-                .unwrap_or_else(|p| p.into_inner())
-                .succeed(session.id, predecessor, root, |members| {
-                    host.lock()
-                        .unwrap_or_else(|p| p.into_inner())
-                        .any_other_live(members, predecessor)
-                })
-                .map_err(retryable_unavailable)?,
-        );
-    }
+    retained_resume::register_successor(
+        host,
+        &session,
+        predecessor,
+        root,
+        verified_home,
+        &proof.boot_id,
+    )?;
     Ok(session)
 }
 

@@ -210,6 +210,22 @@ fn named_claude_resume_normal_close_finishes_failed_retirement_write() {
     );
 }
 
+#[test]
+#[cfg_attr(
+    target_os = "macos",
+    ignore = "the retained fixture adopts escaped descendants as a subreaper, which Darwin lacks (#4045)"
+)]
+fn named_claude_resume_stopped_update_recovers_original_successor() {
+    if crate::retained_fixture::run_isolated() {
+        return;
+    }
+    named_resume_case(
+        "named_claude_resume_stopped_update_recovers_original_successor",
+        true,
+        false,
+    );
+}
+
 fn named_resume_case(name: &str, fail_retirement: bool, finish_with_close: bool) {
     let Some(root) = isolated(name) else { return };
     let provider = root.join("bin/claude");
@@ -229,7 +245,16 @@ fn named_resume_case(name: &str, fail_retirement: bool, finish_with_close: bool)
     )
     .unwrap();
     host.lock().unwrap().notifications = Some(notifications.handle());
-    let _wire = HostClientWire::start(&host, &proof);
+    let stopped_update = name == "named_claude_resume_stopped_update_recovers_original_successor";
+    let proc = stopped_update.then(|| {
+        let path = root.join("stopped-update-procs");
+        fs::create_dir(&path).unwrap();
+        path
+    });
+    let _process_table = proc
+        .as_deref()
+        .map(floor_history::ProcessRootGuard::install);
+    let _wire = HostClientWire::start_with_dispatch(&host, &proof, false, proc);
     let initial = chat::fresh_session(
         Provider::Claude,
         TerminalId::new(),
@@ -302,11 +327,22 @@ fn named_resume_case(name: &str, fail_retirement: bool, finish_with_close: bool)
         },
     )
     .unwrap();
+    let resume_source = if stopped_update {
+        crate::upgrade::floor::Record::new(proof.clone(), vec![original.clone()], vec![])
+            .save()
+            .unwrap();
+        let mut reader = original.clone();
+        reader.reset_owned_codex_listener();
+        reader.proof.as_mut().unwrap().host_incarnation = "saved-reader".into();
+        reader
+    } else {
+        original.clone()
+    };
     let ServerResponse::ChatResumePrepared { session: requested } = process(
         &host,
         0,
         ClientRequest::ChatPrepareResume {
-            source: original.clone(),
+            source: resume_source.clone(),
         },
     )
     .unwrap() else {
@@ -322,7 +358,11 @@ fn named_resume_case(name: &str, fail_retirement: bool, finish_with_close: bool)
     }
     let connect = |intent| {
         crate::chat::client::ClientHandle::connect(
-            requested.clone(),
+            if stopped_update {
+                resume_source.clone()
+            } else {
+                requested.clone()
+            },
             intent,
             None,
             false,
@@ -523,6 +563,36 @@ fn named_resume_case(name: &str, fail_retirement: bool, finish_with_close: bool)
 
     // The exact original request is retried only after the real failed owner
     // finishes normal Close, including a previously failed retirement write.
+    if stopped_update {
+        let ServerResponse::ChatResumePrepared { session: retry } = process(
+            &host,
+            0,
+            ClientRequest::ChatPrepareResume {
+                source: resume_source.clone(),
+            },
+        )
+        .unwrap() else {
+            panic!("expected the original stopped-update preparation")
+        };
+        assert_eq!(retry, requested);
+        // Let the daemon complete the same allocation and discard the reply,
+        // as if the connection was lost just before the client received it.
+        let response = process(
+            &host,
+            0,
+            ClientRequest::ChatStart {
+                session: retry,
+                source: None,
+                terminate_source: false,
+                execution_environment: Default::default(),
+            },
+        )
+        .unwrap();
+        assert!(
+            matches!(response, ServerResponse::ChatAttached { session, .. } if session.id == requested.id)
+        );
+        assert!(host.lock().unwrap().native_actor_startups.is_empty());
+    }
     let client = connect(chat::Intent::RetryStart).unwrap();
     let resumed = client.session();
     // The adapter does not broadcast daemon change notifications. Wait for
@@ -634,17 +704,18 @@ pub(super) struct HostClientWire {
 }
 
 impl HostClientWire {
-    pub(super) fn start(host: &SharedHost, proof: &HostSessionProof) -> Self {
-        Self::start_with_dispatch(host, proof, false)
-    }
-
     /// Full client registration and delivery are needed when a regression
     /// observes presentation hydration, rather than only ordered RPC replies.
     pub(super) fn start_native(host: &SharedHost, proof: &HostSessionProof) -> Self {
-        Self::start_with_dispatch(host, proof, true)
+        Self::start_with_dispatch(host, proof, true, None)
     }
 
-    fn start_with_dispatch(host: &SharedHost, proof: &HostSessionProof, native: bool) -> Self {
+    fn start_with_dispatch(
+        host: &SharedHost,
+        proof: &HostSessionProof,
+        native: bool,
+        resume_process_root: Option<PathBuf>,
+    ) -> Self {
         use crate::terminal_ipc::{
             ClientEnvelope, ServerEnvelope, ServerMessage, read_frame, write_frame,
         };
@@ -691,7 +762,11 @@ impl HostClientWire {
                     }));
                     continue;
                 }
+                let resume_process_root = resume_process_root.clone();
                 workers.push(thread::spawn(move || {
+                    let _process_table = resume_process_root
+                        .as_deref()
+                        .map(floor_history::ProcessRootGuard::install);
                     while !stopped.load(Ordering::Acquire) {
                         let envelope: ClientEnvelope = match read_frame(&mut stream) {
                             Ok(Some(envelope)) => envelope,

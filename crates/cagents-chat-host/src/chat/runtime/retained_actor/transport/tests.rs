@@ -119,6 +119,7 @@ printf '{"type":"result","subtype":"success","is_error":false,"session_id":"%s"}
             working_directory: cwd.clone(),
             directory_fd: None,
             directory_identity: None,
+            prepared_account: None,
             mailbox_recognition: None,
             mailbox_recipients: Vec::new(),
             mailbox_batches: 0,
@@ -126,6 +127,35 @@ printf '{"type":"result","subtype":"success","is_error":false,"session_id":"%s"}
             recovery_environment: BTreeMap::new(),
         }
     };
+    let mut guarded = startup(PROTOCOL);
+    guarded.prepared_account = Some(chat::protocol::PreparedClaudeLaunch {
+        scope: crate::account::scope::LaunchAccountScope::resolve(
+            crate::agent::Provider::Claude,
+            &cwd,
+            &guarded.arguments,
+            |name| guarded.environment.get(name).map(std::ffi::OsString::from),
+        )
+        .unwrap(),
+        original_selector: guarded.environment.get("CLAUDE_CONFIG_DIR").cloned(),
+    });
+    guarded.environment.insert(
+        "CLAUDE_CONFIG_DIR".into(),
+        home.canonicalize().unwrap().to_str().unwrap().into(),
+    );
+    let parked_home = root.path().join("parked");
+    std::fs::rename(&home, &parked_home).unwrap();
+    std::fs::create_dir(&home).unwrap();
+    let error = Server::start(
+        guarded,
+        &control,
+        || panic!("account admission must precede enrollment"),
+        || panic!("account admission must precede launch"),
+    )
+    .err()
+    .expect("the retained helper accepted a different physical home");
+    assert!(error.contains("captured provider home was replaced"));
+    std::fs::remove_dir(&home).unwrap();
+    std::fs::rename(&parked_home, &home).unwrap();
     let reject = || {
         assert!(
             !marker.exists(),
@@ -334,6 +364,7 @@ while IFS= read -r frame; do :; done
         working_directory: cwd.clone(),
         directory_fd: None,
         directory_identity: None,
+        prepared_account: None,
         mailbox_recognition: None,
             mailbox_recipients: Vec::new(),
             mailbox_batches: 0,

@@ -1764,6 +1764,9 @@ for line in sys.stdin:
 #[test]
 fn missing_claude_directory_restores_a_hosted_history_reader_without_authority() {
     let (root, host, mut saved) = upgrade_fixture();
+    host.lock().unwrap().execution_registry = Some(Arc::new(std::sync::Mutex::new(
+        super::super::model::Registry::at(&root.path().join("execution.sqlite3")).unwrap(),
+    )));
     let cwd = root.path().join("deleted-project");
     let config = root.path().join("claude-config");
     let project: String = cwd
@@ -3246,6 +3249,9 @@ done
     };
     let host = Arc::new(crate::host::state::HostLock::new(HostState::new(
         proof.clone(),
+    )));
+    host.lock().unwrap().execution_registry = Some(Arc::new(std::sync::Mutex::new(
+        super::super::model::Registry::at(&directory.path().join("execution.sqlite3")).unwrap(),
     )));
     let source = Session {
         id: TerminalId::new(),

@@ -2944,8 +2944,18 @@ fn spawn_provider(
             });
         }
     };
-    let _account =
-        crate::account::registry::authorize_command(&process).map_err(|e| e.to_string())?;
+    let _account = match spec
+        .execution
+        .as_ref()
+        .and_then(|context| context.prepared_account())
+    {
+        Some(prepared) => prepared.authorize_spawn(spec),
+        None => crate::account::registry::authorize_command(&process),
+    }
+    .map_err(|error| error.to_string())?;
+    if let Some(context) = &spec.execution {
+        context.verify_prepared_account(&spec.working_directory, &spec.environment)?;
+    }
     if stop.load(Ordering::Acquire) {
         return Err("Provider startup was cancelled before process creation".into());
     }
@@ -3020,6 +3030,9 @@ fn spawn_provider(
         child.scope = scope;
         if stop.load(Ordering::Acquire) {
             return Err("Provider startup was cancelled before exec".into());
+        }
+        if let Some(context) = &spec.execution {
+            context.verify_prepared_account(&spec.working_directory, &spec.environment)?;
         }
         if let Some(temporary) = &mut child._temp {
             temporary.launched();

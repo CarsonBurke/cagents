@@ -39,6 +39,9 @@ use std::{
     time::{Duration, Instant},
 };
 const ARGUMENT: &str = "--cagents-native-actor";
+// Older binaries reject a third argument before reading the startup frame.
+// A guarded start may only run with a helper that enforces the account proof.
+const PREPARED_ACCOUNT: &str = "--prepared-claude-account";
 pub(super) const PROTOCOL: u32 = 2;
 const CAPABILITY: &str = registry::RETAINED_CLAUDE_CAPABILITY;
 #[cfg(target_os = "macos")]
@@ -361,6 +364,8 @@ struct Startup {
     working_directory: PathBuf,
     directory_fd: Option<RawFd>,
     directory_identity: Option<crate::agent_execution::DirectoryIdentity>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    prepared_account: Option<chat::protocol::PreparedClaudeLaunch>,
     mailbox_recognition: Option<crate::agent_execution::mailbox::RetainedRecognition>,
     #[serde(default)]
     mailbox_recipients: Vec<crate::model::TerminalId>,
@@ -1296,6 +1301,10 @@ impl RemoteActor {
                 .map(|context| context.directory_identity())
                 .transpose()?
                 .flatten(),
+            prepared_account: spec
+                .execution
+                .as_ref()
+                .and_then(|context| context.prepared_account().cloned()),
             mailbox_recognition: spec
                 .messages
                 .as_ref()
@@ -1315,6 +1324,9 @@ impl RemoteActor {
             .stdin(Stdio::null())
             .stdout(Stdio::null())
             .stderr(Stdio::null());
+        if request.prepared_account.is_some() {
+            command.arg(PREPARED_ACCOUNT);
+        }
         // Exec resets the process-local saved limit. Restore it before the
         // helper starts, so its provider and tools inherit the caller's limit.
         crate::descriptor_limit::inherit(&mut command);
@@ -3430,11 +3442,6 @@ impl Server {
         operational.recipe.working_directory = startup.working_directory.clone();
         operational.recipe.environment = startup.environment.clone();
         operational.recipe.unset_environment.clear();
-        let mut spec_and_adapter =
-            chat::protocol::claude::create_prepared(&operational, startup.prepared_identity)?;
-        if !matches!(spec_and_adapter.0.transport, TransportSpec::JsonLines) {
-            return Err("Retained actor requires stream-json transport".into());
-        }
         let directory = startup
             .directory_fd
             .map(|fd| unsafe { Arc::new(File::from_raw_fd(fd)) });
@@ -3445,6 +3452,20 @@ impl Server {
         execution.directory = directory.clone();
         if startup.provider_directory_observed {
             execution.observe_provider_directory(&startup.working_directory)?;
+        }
+        if let Some(scope) = startup.prepared_account {
+            execution
+                .bind_prepared_account(scope)
+                .map_err(|error| error.to_string())?;
+            execution.verify_prepared_account(
+                &operational.recipe.working_directory,
+                &operational.recipe.environment,
+            )?;
+        }
+        let mut spec_and_adapter =
+            chat::protocol::claude::create_prepared(&operational, startup.prepared_identity)?;
+        if !matches!(spec_and_adapter.0.transport, TransportSpec::JsonLines) {
+            return Err("Retained actor requires stream-json transport".into());
         }
         let spec = &mut spec_and_adapter.0;
         spec.program = startup.program;
@@ -5287,9 +5308,11 @@ pub(crate) fn run_helper_if_requested() -> Option<Result<(), String>> {
         return None;
     }
     Some((|| {
-        if arguments.len() != 2 {
-            return Err("Retained actor helper requires exactly one control descriptor".into());
-        }
+        let prepared_account = match arguments.len() {
+            2 => false,
+            3 if arguments[2] == PREPARED_ACCOUNT => true,
+            _ => return Err("Retained actor helper received invalid arguments".into()),
+        };
         let fd = arguments[1]
             .to_str()
             .and_then(|text| {
@@ -5303,6 +5326,11 @@ pub(crate) fn run_helper_if_requested() -> Option<Result<(), String>> {
         // connected Unix stream socket and is now owned by this dispatch.
         let control = unsafe { UnixStream::from_raw_fd(fd) };
         let startup: Startup = receive(&control, Duration::from_secs(30))?;
+        if startup.prepared_account.is_some() != prepared_account {
+            return Err(
+                "Retained actor helper received inconsistent verified account evidence".into(),
+            );
+        }
         authorize(
             &control,
             startup

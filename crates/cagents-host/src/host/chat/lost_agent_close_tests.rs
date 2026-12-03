@@ -848,6 +848,80 @@ fn register_owner(host: &SharedHost, source: &Session, home: &std::path::Path) {
         .unwrap();
 }
 
+fn assert_prepared_home_stays_bound(
+    host: &SharedHost,
+    fixture: &Fixture,
+    prepared: &Session,
+    selector: &std::path::Path,
+    home: &std::path::Path,
+    other: &std::path::Path,
+) {
+    // Only the daemon's durable preparation provides the account identity.
+    let reopened =
+        super::super::model::Registry::at(&fixture.directory.path().join("lost-agent.sqlite"))
+            .unwrap();
+    host.lock().unwrap().execution_registry = Some(Arc::new(std::sync::Mutex::new(reopened)));
+    let scope = retained_resume::prepared_account_for_start(host, prepared, None)
+        .unwrap()
+        .unwrap();
+    assert_eq!(scope.canonical_home, home.canonicalize().unwrap());
+    let start = || {
+        process_inner(
+            host,
+            0,
+            ClientRequest::ChatStart {
+                session: prepared.clone(),
+                source: None,
+                terminate_source: false,
+                execution_environment: Default::default(),
+            },
+        )
+    };
+    let assert_refused = |message: &str| {
+        let refusal = start().expect_err("Start must require its exact prepared account home");
+        assert_eq!(refusal.code, ProtocolErrorCode::TerminalUnavailable);
+        assert!(refusal.retryable);
+        assert!(refusal.message.contains(message), "{}", refusal.message);
+        assert!(!fixture.marker.exists());
+        assert_idle(host);
+    };
+    let registry = host.lock().unwrap().execution_registry.take().unwrap();
+    assert_refused("execution registry is unavailable");
+    host.lock().unwrap().execution_registry = Some(registry);
+
+    let select = |directory: &std::path::Path| {
+        std::fs::remove_file(selector).unwrap();
+        std::os::unix::fs::symlink(directory, selector).unwrap();
+    };
+    let history = fixture.history();
+    select(other);
+    assert_refused("Claude account home changed");
+    select(home);
+    let parked = home.with_file_name("parked-claude");
+    std::fs::rename(home, &parked).unwrap();
+    std::fs::create_dir(home).unwrap();
+    assert_refused("Claude account home changed");
+    std::fs::remove_dir(home).unwrap();
+    std::fs::write(home, "").unwrap();
+    assert_refused("Claude account home changed");
+    std::fs::remove_file(home).unwrap();
+    std::fs::rename(parked, home).unwrap();
+
+    assert!(matches!(
+        start().unwrap(),
+        ServerResponse::ChatAttached { session, .. } if session.id == prepared.id
+    ));
+    let deadline = Instant::now() + Duration::from_secs(10);
+    while !fixture.marker.exists() {
+        assert!(
+            Instant::now() < deadline,
+            "the original account did not start"
+        );
+        thread::sleep(Duration::from_millis(10));
+    }
+    assert_eq!(fixture.history(), history);
+}
+
 // Called from the stopped update flow's isolated process, where saving its
 // floor record cannot touch another test's ledger or a real installation.
 pub(super) fn stopped_update_resume_keeps_the_prior_boot_account() {
@@ -900,7 +974,8 @@ pub(super) fn stopped_update_resume_keeps_the_prior_boot_account() {
     std::fs::remove_file(&account).unwrap();
     std::os::unix::fs::symlink(&other_home, &account).unwrap();
     let refusal = prepare().expect_err("the floor reader resumed under another account home");
-    assert_eq!(refusal.code, ProtocolErrorCode::InvalidRequest);
+    assert_eq!(refusal.code, ProtocolErrorCode::TerminalUnavailable);
+    assert!(refusal.retryable);
     assert_eq!(refusal.message, retained_resume::PRIOR_BOOT_ACCOUNT_CHANGED);
     {
         let registry = registry(&host);
@@ -920,6 +995,14 @@ pub(super) fn stopped_update_resume_keeps_the_prior_boot_account() {
     assert_ne!(successor.id, source.id);
     assert_eq!(successor.launch.session_id, source.launch.session_id);
     assert!(!fixture.marker.exists(), "preparation started the provider");
+    assert_prepared_home_stays_bound(
+        &host,
+        &fixture,
+        &successor,
+        &account,
+        &original_home,
+        &other_home,
+    );
 }
 
 #[test]
@@ -1015,6 +1098,80 @@ fn an_earlier_boot_resume_keeps_the_account_home_it_ran_under() {
     );
     assert!(!fixture.marker.exists());
     assert_idle(&host);
+    // Re-preparing the unstarted successor must keep its verified scope.
+    let ServerResponse::ChatResumePrepared {
+        session: prepared_again,
+    } = process_inner(&host, 0, ClientRequest::ChatPrepareResume { source: next }).unwrap()
+    else {
+        panic!("expected a successor for the unstarted allocation");
+    };
+    assert_prepared_home_stays_bound(&host, &fixture, &prepared_again, &link, &first, &second);
+}
+
+#[test]
+fn a_prepared_relative_system_claude_resume_reads_the_child_home_without_setting_a_selector() {
+    let host = host();
+    let fixture = retained_source(&host, "earlier-boot");
+    let original_home = fixture.directory.path().join("claude");
+    let system_home = fixture.directory.path().join(".claude");
+    std::fs::rename(&original_home, &system_home).unwrap();
+    let mut source = fixture.source.clone();
+    source.launch.recipe.environment.remove("CLAUDE_CONFIG_DIR");
+    source
+        .launch
+        .recipe
+        .unset_environment
+        .insert("CLAUDE_CONFIG_DIR".into());
+    source
+        .launch
+        .recipe
+        .environment
+        .insert("HOME".into(), "..".into());
+    std::fs::write(
+        &source.launch.recipe.program,
+        format!(
+            r#"#!/bin/sh
+if /usr/bin/printenv CLAUDE_CONFIG_DIR >/dev/null; then result=set; else result=unset; fi
+printf '%s' "$result" > '{}'
+"#,
+            fixture.marker.display()
+        ),
+    )
+    .unwrap();
+    register_owner(&host, &source, &system_home);
+    let ServerResponse::ChatResumePrepared { session } =
+        process_inner(&host, 0, ClientRequest::ChatPrepareResume { source }).unwrap()
+    else {
+        panic!("expected a prepared system-account resume");
+    };
+    let id = session.id;
+    process_inner(
+        &host,
+        0,
+        ClientRequest::ChatStart {
+            session,
+            source: None,
+            terminate_source: false,
+            execution_environment: Default::default(),
+        },
+    )
+    .unwrap();
+    let selector = crate::test_timing::wait_for("the provider's selector", || {
+        std::fs::read_to_string(&fixture.marker)
+            .ok()
+            .filter(|value| !value.is_empty())
+    });
+    assert_eq!(selector, "unset");
+    let handle = host.lock().unwrap().chats[&id].handle.clone();
+    handle.set_visible(true);
+    crate::test_timing::wait_for("the saved prompt under the relative home", || {
+        handle.snapshot(None).filter(|snapshot| {
+            snapshot.items.iter().any(|item| {
+                matches!(&item.content,
+                chat::ItemContent::Text { text, .. } if text == "lost agent question")
+            })
+        })
+    });
 }
 
 #[test]

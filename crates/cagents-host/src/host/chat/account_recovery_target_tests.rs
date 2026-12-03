@@ -20,6 +20,7 @@ const CONVERSATION: &str = "12345678-1234-4234-8234-123456789abc";
 enum Target {
     Removed,
     Unreadable,
+    ExecutionUnavailable,
     Available,
 }
 
@@ -30,6 +31,10 @@ fn removed_target_preserves_the_original_actor_and_history() {
 #[test]
 fn unreadable_target_registry_preserves_the_original_actor_and_history() {
     run(Target::Unreadable);
+}
+#[test]
+fn unavailable_execution_registry_preserves_the_original_actor_and_history() {
+    run(Target::ExecutionUnavailable);
 }
 #[test]
 fn available_managed_target_recovers_the_same_conversation() {
@@ -207,6 +212,9 @@ done
     {
         let mut state = host.lock().unwrap();
         state.register_client(1);
+        state.execution_registry = Some(Arc::new(std::sync::Mutex::new(
+            super::super::model::Registry::at(&directory.path().join("execution.sqlite3")).unwrap(),
+        )));
         state.chats.insert(
             source.id,
             Record {
@@ -251,6 +259,9 @@ done
         Target::Unreadable => {
             std::fs::write(&registry_path, "not valid TOML = [").unwrap();
         }
+        Target::ExecutionUnavailable => {
+            host.lock().unwrap().execution_registry = None;
+        }
         Target::Available => {}
     }
     // This genuine system-home source never reads the damaged managed
@@ -287,21 +298,18 @@ done
         .unwrap();
     } else {
         let failure = result.unwrap_err();
-        // A missing or unreadable replacement is refused before anything
-        // changed, so it is never read as the original account's removal.
-        // The registry's own sentence still says which.
         assert_eq!(failure.code, ProtocolErrorCode::NotAdmitted);
-        let expected = check_launch_account(&replacement_launch).unwrap_err();
-        assert_eq!(
-            expected.code,
-            if matches!(target, Target::Removed) {
-                ProtocolErrorCode::AccountRemoved
-            } else {
-                ProtocolErrorCode::TerminalUnavailable
-            }
-        );
-        assert_eq!(failure.message, expected.message);
-        assert!(!failure.retryable);
+        if matches!(target, Target::ExecutionUnavailable) {
+            assert_eq!(
+                failure.message,
+                "The agent execution registry is unavailable"
+            );
+            assert!(failure.retryable);
+        } else {
+            let expected = check_launch_account(&replacement_launch).unwrap_err();
+            assert_eq!(failure.message, expected.message);
+            assert!(!failure.retryable);
+        }
         assert!(!handle.is_completed());
         assert!(
             original.is_current(),
@@ -313,8 +321,8 @@ done
         );
         assert_eq!(
             alternate_home.exists(),
-            matches!(target, Target::Unreadable),
-            "a removed target must not be recreated"
+            !matches!(target, Target::Removed),
+            "a refused switch must preserve the replacement home's initial state"
         );
         {
             let state = host.lock().unwrap();
