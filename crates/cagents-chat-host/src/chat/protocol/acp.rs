@@ -1536,6 +1536,9 @@ impl Acp {
                 has_earlier: false,
                 unfetched: None,
             });
+            // The transcript store consumes History before it reaches the
+            // snapshot. End loading after the replay has been saved.
+            step.events.push(Event::HistoryLoading(false));
         }
         self.segment = None;
         step.events.push(Event::Session {

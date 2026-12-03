@@ -70,7 +70,8 @@ def _character_end(source: str, quote: int) -> int | None:
     return cursor + 1 if source[cursor:cursor + 1] == "'" else None
 
 
-def _tokens(source: str) -> list[str]:
+def rust_tokens(source: str) -> list[str]:
+    """Return Rust tokens with comments and whitespace omitted."""
     result: list[str] = []
     cursor = 0
     while cursor < len(source):
@@ -311,7 +312,7 @@ def selected_items(source: str, names: tuple[str, ...]) -> dict[str, list[str]]:
         raise SourceError("duplicate requested declaration name")
     if any(not name.isidentifier() for name in names):
         raise SourceError("invalid requested declaration name")
-    tokens = _tokens(source)
+    tokens = rust_tokens(source)
     pairs = _delimiters(tokens)
     selected = set(names)
     result: dict[str, list[str]] = {}
@@ -334,7 +335,7 @@ def selected_items(source: str, names: tuple[str, ...]) -> dict[str, list[str]]:
 
 def protocol_version(source: str) -> int:
     """Read one literal u16 PROTOCOL_VERSION; expressions fail closed."""
-    tokens = _tokens(source)
+    tokens = rust_tokens(source)
     _delimiters(tokens)
     positions = [
         index for index in range(len(tokens) - 1)

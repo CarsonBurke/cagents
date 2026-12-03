@@ -2475,6 +2475,7 @@ fn a_resumed_conversation_replays_into_one_bounded_history() {
             has_earlier,
             unfetched,
         },
+        Event::HistoryLoading(false),
         ..,
     ] = step.events.as_slice()
     else {

@@ -301,6 +301,28 @@ while IFS=$'\t' read -r earlier apple_silicon; do
     EARLIER_COMMITS[$earlier]=$earlier_commit
     if [[ $apple_silicon == true ]]; then MACOS_READERS[$earlier_generation]=$earlier; fi
 done < <(sort -uV <<< "$candidates")
+# Read the protocol at the verified tag, never from the working tree.
+release_protocol_at() {
+    local source protocol
+    source=$(checkout_git show "$1:src/terminal/ipc.rs") || fail "$2 has no src/terminal/ipc.rs"
+    protocol=$(sed -n 's/^pub const PROTOCOL_VERSION: u16 = \([0-9]*\);$/\1/p' <<< "$source")
+    [[ $protocol =~ ^[1-9][0-9]*$ ]] || fail "cannot read the daemon protocol at $2"
+    printf '%s\n' "$protocol"
+}
+
+if ! "$VERIFY_ONLY" && ((${#EARLIER[@]})); then
+    target_protocol=$(release_protocol_at "$SOURCE_COMMIT" "$TAG")
+    source_options=(--target-protocol "$target_protocol")
+    for entry in "${EARLIER[@]}"; do
+        earlier=${entry% *}
+        earlier_protocol=$(release_protocol_at "${EARLIER_COMMITS[$earlier]}" "$earlier")
+        source_options+=(--published-source "$earlier" "$earlier_protocol")
+    done
+    checkout_git show "$SOURCE_COMMIT:src/update/source.rs" |
+        "$ROOT_DIR/scripts/check-update-sources" "${source_options[@]}" \
+        || fail "$TAG drops a published live-update source"
+fi
+
 PREVIOUS_GENERATION=1
 if ((${#EARLIER[@]})); then PREVIOUS_GENERATION=${EARLIER[-1]##* }; fi
 ((GENERATION >= PREVIOUS_GENERATION && GENERATION <= PREVIOUS_GENERATION + 1)) \
@@ -419,10 +441,8 @@ tagged_signers() {
 }
 
 check_metadata() {
-    local keys source protocol metadata_sha256
-    source=$(checkout_git show "$SOURCE_COMMIT:src/terminal/ipc.rs") || fail "$TAG has no src/terminal/ipc.rs"
-    protocol=$(sed -n 's/^pub const PROTOCOL_VERSION: u16 = \([0-9]*\);$/\1/p' <<< "$source")
-    [[ $protocol =~ ^[1-9][0-9]*$ ]] || fail "cannot read the daemon protocol at $TAG"
+    local protocol metadata_sha256
+    protocol=$(release_protocol_at "$SOURCE_COMMIT" "$TAG")
     metadata_sha256=$("$ROOT_DIR/scripts/release-metadata" check --dir "$1" --version "$VERSION" \
         --source-commit "$SOURCE_COMMIT" "${METADATA_CHECK_OPTIONS[@]}") \
         || fail 'release metadata does not match the supported schema, version, local tag commit and assets'
@@ -1013,12 +1033,11 @@ check_remote_tag
 # Publishing makes this the latest release; never above a newer one, nor a
 # second release of a version.
 published_now=$(gh api --hostname github.com --paginate "repos/$REPOSITORY/releases?per_page=100")
-if ((GENERATION > PREVIOUS_GENERATION)) && ! "$MACOS"; then
-    # A predecessor may have published the first Mac build during verification.
-    current_candidates=$(published_candidates <<< "$published_now")
-    [[ $current_candidates == "$candidates" ]] \
-        || fail "the published release inventory changed while $TAG was verified; run this again"
-fi
+# A predecessor published during verification may introduce a new source
+# protocol or a Mac reader that needs the previous generation's bridge.
+current_candidates=$(published_candidates <<< "$published_now")
+[[ $current_candidates == "$candidates" ]] \
+    || fail "the published release inventory changed while $TAG was verified; run this again"
 newer=$(jq -rs --arg id "$RELEASE_ID" '.[][] | select(.draft == false and (.id | tostring) != $id) | .tag_name' <<< "$published_now" |
     sed -n 's/^v\([0-9]*\.[0-9]*\.[0-9]*\)$/\1/p' |
     while IFS= read -r published; do
