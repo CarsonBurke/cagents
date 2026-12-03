@@ -3794,6 +3794,8 @@ mod tests {
                     let update = if connected {
                         crate::app::workspace_model_sync::test_server::connected(model)
                     } else {
+                        // The refresh fills in rows of an already observed registry.
+                        app.workspace_model.identity = model.identity;
                         ModelUpdate::Read(model)
                     };
                     drop(app.update(Message::WorkspaceModelObserved(update)));
