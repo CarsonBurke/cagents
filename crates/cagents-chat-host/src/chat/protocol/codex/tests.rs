@@ -5552,15 +5552,20 @@ fn codex_does_not_delegate_from_unconfirmed_turn_settings() {
         .unwrap();
         assert!(chat.delegation_mode().unwrap().is_err());
 
-        chat.pending.insert(
-            "attach".into(),
+        let mut attach = Step::default();
+        let source_order = chat.next_id + 1;
+        chat.call(
+            &mut attach,
+            "thread/resume",
+            json!({"threadId":"thread-exact"}),
             Pending::Attach {
                 renamed: None,
-                source_order: 0,
+                source_order,
             },
-        );
+        )
+        .unwrap();
         chat.receive(json!({
-            "id":"attach","result":{
+            "id":attach.writes[0]["id"],"result":{
                 "thread":{"id":"thread-exact","status":{"type":status},"canAcceptDirectInput":true},
                 "approvalPolicy":"never","sandbox":{"type":"dangerFullAccess"}
             }
