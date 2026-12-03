@@ -1,5 +1,11 @@
 //! Shared library fixtures that still need a real window store.
 
+#![allow(
+    dead_code,
+    unused_imports,
+    reason = "the shared unit tests use only part of the window store's public interface"
+)]
+
 #[cfg(any(feature = "ui", test))]
 #[path = "../crates/cagents-window-store/src/persistence/chat_terminal_handoff.rs"]
 mod chat_terminal_handoff;

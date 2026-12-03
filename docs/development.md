@@ -2148,7 +2148,9 @@ command; `--clippy` also lints the lane once they pass
 The `host` lane runs the daemon's tests (`-p cagents-host`), `chat-host` the
 native chat's (`-p cagents-chat-host`), `terminal-host` the terminal worker's
 (`-p cagents-terminal-host`), and
-`shared-host` the shared library's tests under `--features host`. The `ui` lane
+`shared-host` the shared library's tests under `--features host`. The
+`storage-host` and `storage-ui` lanes test the window database separately under
+the host and UI features. The `ui` lane
 runs the application's tests (`-p cagents-ui`), `ui-kit`
 the widgets' and views' tests (`-p cagents-ui-kit`), `ui-transcript` the chat
 pane's rendering leaves' tests (`-p cagents-ui-transcript`), which build
