@@ -1532,6 +1532,10 @@ impl Phase {
     }
 }
 
+const REPLACED_DRAFT: &str = "This draft changed in another window. Nothing was started; your draft is retained, so review it and send again.";
+
+const ALREADY_STARTED: &str = "This conversation has already started, so it can't start again here. Copy your draft into a new chat and send it there.";
+
 /// The save intent is private until this exact writer accepts it. Neither
 /// shared views nor a provider may borrow a candidate from a pending save.
 struct DraftStartCheckpoint {
@@ -14054,21 +14058,42 @@ impl Cagents {
                 .card_state(target.card)
                 .is_none_or(|state| !state.existence.is_open())
             || self.refuse_for_deleting_card(target.card)
-            || self.pane_transfer_pending(target.card)
         {
             return Task::none();
+        }
+        if self.pane_transfer_pending(target.card) {
+            return self.decline_send(
+                target,
+                "This pane is still moving to another channel. Nothing was started; your draft is retained, so send it again once the pane has moved.",
+            );
         }
         let Some(CardRuntime::Chat(runtime)) = self.cards.get(&target.card) else {
             return Task::none();
         };
-        if runtime.target != target || !runtime.choosing() || !runtime.session.is_unstarted() {
+        if runtime.target != target {
             return Task::none();
         }
+        if !runtime.choosing() {
+            return self.decline_send(
+                target,
+                "Choose files or close the file chooser, then send again.",
+            );
+        }
         let source = runtime.session.clone();
-        if !self.card_state(target.card).is_some_and(
-            |state| matches!(&state.kind, CardKind::Chat(current) if current == &source),
-        ) {
-            return Task::none();
+        let stored = match self.card_state(target.card).map(|state| &state.kind) {
+            Some(CardKind::Chat(stored)) => stored.clone(),
+            _ => {
+                return self.decline_send(
+                    target,
+                    "This pane no longer holds a chat. Nothing was started; copy your draft into a new chat and send it there.",
+                );
+            }
+        };
+        if stored != source {
+            return self.resume_replaced_draft(target, stored);
+        }
+        if !source.is_unstarted() {
+            return self.decline_send(target, ALREADY_STARTED);
         }
         let Some(writer) = self.session.as_ref() else {
             if let Some(runtime) = self.chat_card_runtime_mut(target) {
@@ -14168,6 +14193,54 @@ impl Cagents {
             };
             Message::ChatUi(Action::DraftStartCheckpointed(target, attempt, result))
         })
+    }
+
+    /// Says beside composer `target` why its message was not sent: a Send that
+    /// does nothing looks like a broken composer.
+    pub(super) fn decline_send(&mut self, target: Target, reason: &str) -> Task<Message> {
+        if let Some(runtime) = self.chat_card_runtime_mut(target) {
+            runtime.error = Some(reason.into());
+        }
+        Task::none()
+    }
+
+    /// Brings draft `target` onto `stored`, the conversation its card holds,
+    /// when the composer was left on another. Sending from the one it was left
+    /// on can never succeed, and the reader may not have seen what replaced
+    /// it, so the message stays in the composer for them to send.
+    fn resume_replaced_draft(&mut self, target: Target, stored: chat::Session) -> Task<Message> {
+        let card = target.card;
+        if !stored.is_unstarted() {
+            let declined = self.decline_send(target, ALREADY_STARTED);
+            // Nothing is attached until the shared view holds the started
+            // conversation too, so the notice mustn't promise another Send.
+            return Task::batch([declined, self.attach_draft_started_elsewhere(card, &stored)]);
+        }
+        let declined = self.decline_send(target, REPLACED_DRAFT);
+        let same_draft = matches!(
+            self.cards.get(&card),
+            Some(CardRuntime::Chat(runtime)) if runtime.session.id == stored.id
+        );
+        if same_draft {
+            let adopted = self.adopt_shared_draft_session(card, &stored);
+            // Adopting another home clears the notice with the launch's own.
+            if let Some(runtime) = self.chat_card_runtime_mut(target) {
+                runtime.error = Some(REPLACED_DRAFT.into());
+            }
+            return Task::batch([declined, adopted]);
+        }
+        self.carry_unsent_chat(card, false);
+        self.cards.remove(&card);
+        let opened = self.open_chat_draft(card, stored);
+        if let Some(CardRuntime::Chat(runtime)) = self.cards.get_mut(&card) {
+            runtime.error = Some(REPLACED_DRAFT.into());
+        }
+        Task::batch([
+            declined,
+            opened,
+            iced::widget::operation::focus(card_control_id(card, "chat-composer"))
+                .map(cosmic::Action::App),
+        ])
     }
 
     /// What a draft says when its first save failed: why, in terms of what
