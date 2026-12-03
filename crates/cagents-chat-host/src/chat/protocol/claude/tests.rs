@@ -719,7 +719,7 @@ fn child_result_settles_only_its_exact_task_without_settling_parent_or_siblings(
         Some(root_input),
         "A child result cannot overwrite the colliding root permission input"
     );
-    assert!(adapter.completed_tool(None, "failed-child"));
+    assert!(Claude::completed_tool(&adapter.tools, None, "failed-child"));
     let replay = adapter.receive(json!({"type":"assistant","uuid":"launch-failed-child","message":{"id":"message-failed-child","content":[{"type":"tool_use","id":"failed-child","name":"Agent","input":{"run_in_background":true}}]}})).unwrap();
     assert!(!replay.events.iter().any(|event| matches!(
         event,
@@ -1134,7 +1134,7 @@ fn exact_child_failure_receipts_cannot_rollback_fresh_activity_but_changed_paylo
             );
         }
         assert!(adapter.tasks.iter().any(|task| task == "task"));
-        assert_eq!(adapter.streams["child"].message, "new-child-message");
+        assert_eq!(adapter.streams.by_parent["child"].id, "new-child-message");
         assert!(adapter.busy);
         assert_eq!(adapter.attention_generation, generation);
         if source == "stream" {
@@ -16564,7 +16564,7 @@ fn a_full_spill_still_publishes_current_tool_results() {
             Event::Item(Item { id: shown, content: ItemContent::Command { command, output: text, status: ToolStatus::Succeeded, .. }, .. })
                 if shown == &id && command == "/example.txt" && text == &output
         )));
-        assert!(adapter.completed_tool(None, &id));
+        assert!(Claude::completed_tool(&adapter.tools, None, &id));
     }
     assert!(matches!(
         adapter.tools[&ScopedId::new(None, "read-3")].body,
