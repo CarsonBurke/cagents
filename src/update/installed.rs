@@ -4,9 +4,9 @@ use super::*;
 #[cfg(any(test, feature = "update-worker"))]
 mod worker;
 #[cfg(all(test, not(any(feature = "host", feature = "ui"))))]
-use worker::wait_for_daemon_start;
+use self::worker::wait_for_daemon_start;
 #[cfg(any(test, feature = "update-worker"))]
-pub(super) use worker::{Origin, perform, restore_current};
+pub(super) use self::worker::{Origin, perform, restore_current};
 
 const DAEMON_BINARY: &str = "cagentsd";
 const UI_BINARY: &str = "cagents-ui";
