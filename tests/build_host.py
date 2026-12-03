@@ -508,7 +508,7 @@ class TheBuildsEnvironment(BuildHostFixture):
         memory = os.sysconf("SC_PHYS_PAGES") * os.sysconf("SC_PAGE_SIZE")
         # /proc/meminfo's total is a little below the physical pages'.
         # Two extra shares follow the host's own.
-        self.assertIn(int(result.stdout), range(4, max(2, memory * 3 // 4 // 2**32) + 3))
+        self.assertIn(int(result.stdout), range(4, max(2, memory * 3 // 4 // 2**32) + build_host.EXTRA_SHARES + 1))
 
 
 class ExtraShares(BuildHostFixture):
@@ -679,8 +679,8 @@ class ExtraShares(BuildHostFixture):
                 self.write(stat, "file 1\n")
                 self.assertFalse(build_host.memory_allows(8 * self.GiB, str(stat)))
 
-    def test_the_host_has_two_extra_shares_unless_its_share_count_is_configured(self):
-        for env, extra in (({}, 2), ({"CAGENTS_BUILD_SLOTS": "1"}, 0),
+    def test_the_host_has_six_extra_shares_unless_its_share_count_is_configured(self):
+        for env, extra in (({}, 6), ({"CAGENTS_BUILD_SLOTS": "1"}, 0),
                            ({"CAGENTS_BUILD_SLOTS": "1", "CAGENTS_BUILD_EXTRA_SHARES": "3"}, 3)):
             with self.subTest(env=env), unittest.mock.patch.dict(os.environ, env, clear=True):
                 self.assertEqual(build_host.extra_share_count(), extra)
