@@ -1,6 +1,7 @@
 //! The account lifecycle's remote half, as the host's reservation carries it
-//! out: [`cagents::account::remote`] drives the steps and the host's
+//! out: [`crate::account::remote`] drives the steps and the host's
 //! [`Reservation`](super::account_lifecycle::Reservation) holds the lock.
+use crate::account::remote::transactions::BEFORE_RELEASE_UPDATE;
 use crate::account::remote::*;
 use crate::{
     account::{

@@ -23,6 +23,13 @@ pub mod chat {
     pub use cagents_chat_host::chat::{native_holder, protocol, runtime};
 }
 
+/// Shared accounts with lifecycle execution owned by the daemon.
+pub(crate) mod account {
+    pub use cagents::account::*;
+
+    pub(crate) mod remote;
+}
+
 pub mod host;
 
 cagents::test_binary_setup!();

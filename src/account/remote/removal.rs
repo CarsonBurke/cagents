@@ -6,11 +6,7 @@ use crate::account::{
     registry::{ArchiveState, LIST_PATIENCE, Registry, Store, patiently},
 };
 
-pub(super) fn source(
-    registry: &Registry,
-    homes: &Homes,
-    id: &AccountId,
-) -> Result<Account, LifecycleError> {
+fn source(registry: &Registry, homes: &Homes, id: &AccountId) -> Result<Account, LifecycleError> {
     if registry.is_newer() {
         return Err("The accounts were saved by a newer cagents".into());
     }
@@ -30,7 +26,7 @@ pub(super) fn source(
     Ok(account)
 }
 
-pub(super) fn target(
+fn target(
     registry: &Registry,
     homes: &Homes,
     source: &Account,
@@ -57,6 +53,18 @@ pub fn removal_plan(id: &AccountId) -> Result<serde_json::Value, LifecycleError>
     serde_json::to_value(RemovalPlan { conversations }).map_err(|error| error.to_string().into())
 }
 
+/// The homes a removal must reserve before it copies history or signs out.
+pub fn archive_accounts(
+    registry: &Registry,
+    homes: &Homes,
+    id: &AccountId,
+    move_to: Option<&AccountId>,
+) -> Result<Vec<Account>, LifecycleError> {
+    let source = source(registry, homes, id)?;
+    let target = target(registry, homes, &source, move_to)?;
+    Ok(std::iter::once(source).chain(target).collect())
+}
+
 fn inventory(account: &Account) -> Result<Inventory, LifecycleError> {
     let home = account
         .resolved_home()
@@ -64,7 +72,9 @@ fn inventory(account: &Account) -> Result<Inventory, LifecycleError> {
     Inventory::read(account.provider, &home).map_err(Into::into)
 }
 
-pub(super) fn archive(
+/// Archives an account and optionally moves its conversations under the
+/// daemon's reservation of both homes.
+pub fn archive(
     reservation: &impl Reservation,
     homes: &Homes,
     store: &Store,
