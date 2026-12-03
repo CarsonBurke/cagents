@@ -2525,15 +2525,16 @@ fn publication_refusal(
     proof: &HostSessionProof,
     reservation_id: TerminalId,
     reservation: &Session,
+    replacing_login: Option<&CloseTarget>,
 ) -> Option<ProtocolError> {
     const MESSAGE: &str = "Native startup ownership changed before attachment publication";
     let transient = state.shutting_down
         || require_unreserved_terminals(state, session).is_err()
         || state.proof() != proof
-        || state
-            .chats
-            .get(&session.id)
-            .is_some_and(|current| current.handle.owns_work());
+        || state.chats.get(&session.id).is_some_and(|current| {
+            current.handle.owns_work()
+                && !replacing_login.is_some_and(|owner| owner.replaces_completed(current))
+        });
     if transient {
         Some(retryable_unavailable(MESSAGE))
     } else if state.chat_spawning.get(&reservation_id) != Some(reservation) {
@@ -3946,6 +3947,7 @@ fn start_publishing(
             &proof,
             reservation_id,
             &reservation,
+            replacing_login,
         ) {
             let retain = state.shutting_down && remote && !state.has_committed_upgrade();
             drop(state);
