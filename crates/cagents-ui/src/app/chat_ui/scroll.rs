@@ -1211,7 +1211,9 @@ struct Context {
 impl Context {
     /// The saved rows that intersected the saved viewport.
     fn shown_rows(&self) -> impl Iterator<Item = &Row> {
-        let window = self.geometry.zip(self.top);
+        // A row outside the painted viewport cannot anchor what the reader
+        // sees, even when it overlaps the logical viewport.
+        let window = self.geometry.zip(self.top.map(f32::round));
         self.rows.iter().filter(move |row| {
             window.is_some_and(|(geometry, top)| {
                 row.bounds.y + row.bounds.height > top
@@ -1279,12 +1281,7 @@ impl Context {
             rows.iter().copied().collect();
         // Preserve the first visible surviving exchange, not the transcript's
         // total height: a page may arrive while the live answer also grows.
-        let visible = || {
-            self.rows.iter().filter(|row| {
-                row.bounds.y + row.bounds.height > top
-                    && row.bounds.y < top + previous.viewport.height
-            })
-        };
+        let visible = || self.shown_rows();
         // A row measured where the reader left it, but only a placeholder
         // now, gives an estimated place.
         fn surviving<'r>(
@@ -1344,13 +1341,14 @@ impl Context {
             // nearest surviving boundary instead of jumping to live output.
             // Its row was not in view, so mounting it would not refine
             // the reader's place.
+            let painted_top = top.round();
             self.rows
                 .iter()
                 .filter_map(surviving)
                 .min_by(|(a, ..), (b, ..)| {
-                    (a.bounds.y - top)
+                    (a.bounds.y - painted_top)
                         .abs()
-                        .total_cmp(&(b.bounds.y - top).abs())
+                        .total_cmp(&(b.bounds.y - painted_top).abs())
                 })
                 .map(|(row, bounds, _)| (row, bounds, false))
         });
@@ -1698,12 +1696,15 @@ impl Anchor {
         if landing_used {
             self.landing = None;
         }
+        // The next layout reads the native offset back. Leaving a fractional
+        // correction unapplied loses it, so repeated changes can drift by
+        // whole pixels even when the total height stays unchanged.
         Placement::Settled(
             (position.landed
                 || edge.is_some()
                 || switched
                 || freeze_reading
-                || old_bottom.is_none_or(|old| (old - bottom).abs() > 0.5))
+                || old_bottom != Some(bottom))
             .then_some(bottom),
         )
     }
@@ -1889,6 +1890,33 @@ impl Operation for ReadTop {
     }
 }
 
+/// The logical viewport top for anchoring. Both transcript and tool readers
+/// anchor their native scrollables at the bottom. The painted top is rounded
+/// for drawing and hit testing, but anchoring must keep fractional movement.
+#[derive(Default)]
+struct ReadAnchorTop(Option<f32>);
+
+impl Operation for ReadAnchorTop {
+    fn traverse(&mut self, _: &mut dyn FnMut(&mut dyn Operation)) {}
+
+    fn scrollable(
+        &mut self,
+        _: Option<&Id>,
+        bounds: Rectangle,
+        content_bounds: Rectangle,
+        translation: Vector,
+        state: &mut dyn operation::Scrollable,
+    ) {
+        self.0 = Some(
+            state
+                .absolute_offset(bounds, content_bounds)
+                .map_or(translation.y, |offset| {
+                    ((content_bounds.height - bounds.height).max(0.0) - offset.y).max(0.0)
+                }),
+        );
+    }
+}
+
 struct SetBottom(f32);
 
 impl Operation for SetBottom {
@@ -2051,7 +2079,7 @@ impl Widget<Message, cosmic::Theme, cosmic::Renderer> for Anchored<'_> {
             });
         }
         let child = &mut tree.children[0];
-        let mut top = ReadTop::default();
+        let mut top = ReadAnchorTop::default();
         let read_part = layout_part("anchored read");
         if let Some(previous) = anchor.geometry().filter(|_| !restore) {
             self.content.as_widget_mut().operate(
@@ -2149,10 +2177,11 @@ impl Widget<Message, cosmic::Theme, cosmic::Renderer> for Anchored<'_> {
                         .top
                 })
                 .filter(|top| {
+                    let top = top.round();
                     rows.iter().any(|(id, bounds)| {
                         self.preparing.contains(id)
-                            && bounds.y + bounds.height > *top
-                            && bounds.y < *top + next.viewport.height
+                            && bounds.y + bounds.height > top
+                            && bounds.y < top + next.viewport.height
                     })
                 });
             if let Some(top) = pending_window_top {
