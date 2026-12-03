@@ -424,6 +424,34 @@ fn a_message_being_taken_back_is_not_sent_now() {
     assert_eq!(adapter.send_now, Some(chat::SendNow::Requested));
 }
 
+/// A take-back Claude refuses is answered as kept, for the composer to say
+/// where the reader asked; it is not the conversation's error.
+#[test]
+fn a_refused_take_back_is_answered_as_kept_and_not_as_an_error() {
+    let mut adapter = working();
+    let id = queue(&mut adapter, "started already", PromptMode::Queue, true);
+    let asked = adapter
+        .command(Command::RemoveQueued { id: id.clone() })
+        .unwrap();
+    let request_id = string(&asked.writes[0], "request_id").to_owned();
+    let refused = adapter
+        .receive(
+            json!({"type":"control_response","response":{"subtype":"error",
+            "request_id":request_id,"error":"Message not found in queue"}}),
+        )
+        .unwrap();
+    assert!(
+        refused.events.iter().any(|event| matches!(
+            event,
+            Event::QueueRemoval(removal) if removal.id == id && !removal.removed
+        )),
+        "{:?}",
+        refused.events
+    );
+    assert!(errors(&refused).is_empty(), "{:?}", refused.events);
+    assert!(!adapter.taking_back(&id));
+}
+
 /// Claude Code's accounts of a turn it cut short, and of turns that ended on
 /// their own, which must not be taken for making way.
 #[test]

@@ -1609,20 +1609,19 @@ fn accepted_first_prompt_keeps_default_channel_pane_across_empty_reads() {
             assert!(app.durable.local_only_cards.contains(&card));
             assert!(
                 runtime(&app, card)
-                    .composer_note
-                    .as_deref()
+                    .composer_note()
                     .unwrap()
                     .contains("could not be shared")
             );
             assert!(Arc::ptr_eq(runtime(&app, card).handle().unwrap(), &handle));
             assert_eq!(runtime(&app, card).session.id, actor);
             if disconnect_before_refusal {
-                // The lost connection stays the conversation's state, and
-                // the note about this pane says how to get back to it.
+                // The lost connection stays the conversation's state, which
+                // its own Reconnect answers; the note speaks only of this
+                // pane.
                 assert!(
-                    runtime(&app, card)
-                        .composer_note
-                        .as_deref()
+                    !runtime(&app, card)
+                        .composer_note()
                         .unwrap()
                         .contains("Reconnect")
                 );

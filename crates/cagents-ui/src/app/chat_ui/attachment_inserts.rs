@@ -95,8 +95,8 @@ impl Runtime {
             .admission
             .mutate(mutation, attachment_draft::mapped);
         if measured_edit && !cleanup.cancelled.is_empty() && cleanup.retry.is_none() {
-            self.composer_note = Some(
-                "The image insertion point changed while loading. Attach the image again at the new caret.".into(),
+            self.note_attempt(
+                "The image insertion point changed while loading. Attach the image again at the new caret.",
             );
         }
         self.cleanup_attachment_input(cleanup);
@@ -105,12 +105,8 @@ impl Runtime {
     pub(super) fn cleanup_attachment_input(&mut self, cleanup: Cleanup) {
         self.attachment_inserts.forget(&cleanup);
         if cleanup.retry.is_some() {
-            self.composer_note = Some(SEND_AGAIN.into());
+            self.renew_standing(composer_note::Standing::SendAgain, SEND_AGAIN);
         }
-    }
-
-    pub(super) fn has_attachment_send_retry_note(&self) -> bool {
-        self.composer_note.as_deref() == Some(SEND_AGAIN)
     }
 }
 
@@ -310,8 +306,8 @@ impl Runtime {
     ) -> Option<(attachment_draft::Ticket, attachment_draft::Lease)> {
         let worker = attachment_draft::admit();
         if worker.is_none() {
-            self.composer_note = Some(
-                "Two attachments are already loading. Wait for them before attaching more.".into(),
+            self.note_attempt(
+                "Two attachments are already loading. Wait for them before attaching more.",
             );
         }
         worker
@@ -455,9 +451,6 @@ impl Runtime {
             }
             self.reconcile_references(inline);
         }
-        if !attachments.is_empty() && !self.has_attachment_send_retry_note() {
-            self.composer_note = None;
-        }
         self.merge_attachments(attachments);
         if !carried.is_empty() {
             self.carry_images(carried);
@@ -501,17 +494,17 @@ impl Runtime {
         let cancelled = !cleanup.cancelled.is_empty();
         self.cleanup_attachment_input(cleanup);
         if cancelled && let Some(notice) = notice {
-            self.composer_note = Some(notice);
+            self.note_attempt(notice);
         }
     }
 
     fn report_attachment_error(&mut self, error: clipboard_image::StagingError) {
         match error {
-            clipboard_image::StagingError::Refused(notice) => self.composer_note = Some(notice),
+            clipboard_image::StagingError::Refused(notice) => self.note_attempt(notice),
             clipboard_image::StagingError::Failed(error) => {
                 // The failure card now says what went wrong; an earlier
                 // refusal would read as a second, unrelated problem.
-                self.composer_note = None;
+                self.drop_attempt_note();
                 self.error = Some(error);
             }
         }
@@ -866,9 +859,8 @@ impl Cagents {
                     return Task::none();
                 }
                 if runtime.attachment_inserts.count() >= 2 {
-                    runtime.composer_note = Some(
-                        "Two attachments are already loading. Wait for them before attaching more."
-                            .into(),
+                    runtime.note_attempt(
+                        "Two attachments are already loading. Wait for them before attaching more.",
                     );
                     return Task::none();
                 }
@@ -1043,7 +1035,7 @@ impl Cagents {
                 if let Some(note) = note
                     && let Some(runtime) = self.chat_runtime_mut(target)
                 {
-                    runtime.composer_note = Some(note.into());
+                    runtime.note_attempt(note);
                 }
                 return Task::batch([
                     edited,

@@ -45,9 +45,10 @@ pub(super) struct PendingCommand {
     /// The held follow-ups this command carries, by ID. Any written while
     /// it is on its way are not among them, and wait for the next.
     pub(super) followups: Vec<u64>,
-    /// The provider's queued message this command asks back, which stops
-    /// being waited for if the request never reaches the provider.
-    pub(super) take_back: Option<String>,
+    /// The provider's queued message this command asks back or removes,
+    /// which stops being waited for if the request never reaches the
+    /// provider.
+    pub(super) recall: Option<String>,
     pub(super) id: u64,
     pub(super) request: Option<String>,
     /// The first user prompt, used to name a new channel once locally queued.
@@ -97,7 +98,7 @@ impl PendingCommand {
         };
         Self {
             followups: Vec::new(),
-            take_back: None,
+            recall: None,
             id,
             request: match command {
                 Command::Answer { request_id, .. } => Some(request_id.clone()),

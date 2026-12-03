@@ -6156,10 +6156,14 @@ impl Claude {
                     if string(&request, "subtype") == "cancel_async_message"
                         && let Some(id) = request["message_uuid"].as_str()
                     {
+                        // Claude kept the message. That answers the reader's
+                        // take-back or removal, which says so where it was
+                        // asked; the conversation itself did nothing wrong.
                         step.events.push(Event::QueueRemoval(chat::QueueRemoval {
                             id: id.into(),
                             removed: false,
                         }));
+                        return Ok(step);
                     }
                     if string(&request, "subtype") == "initialize"
                         && request.get("promptSuggestions").is_some()

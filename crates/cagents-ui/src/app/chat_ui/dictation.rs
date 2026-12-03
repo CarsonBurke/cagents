@@ -308,7 +308,6 @@ impl Runtime {
             std::time::Instant::now(),
         );
         self.revision = self.revision.wrapping_add(1);
-        self.composer_note = None;
         self.dismiss_suggestion();
         self.completion.restart(true);
         self.end_history_walk();
@@ -774,7 +773,8 @@ impl Cagents {
                 } else {
                     here
                 };
-                runtime.composer_note = None;
+                // Listening again answers a dictation that failed before.
+                runtime.drop_attempt_note();
                 runtime.dictation = Some(Pane::Session(Session {
                     id,
                     phase: Phase::Starting,
@@ -794,7 +794,7 @@ impl Cagents {
             }
             Err(message) => {
                 runtime.dictation = None;
-                runtime.composer_note = Some(message);
+                runtime.note_attempt(message);
             }
         }
         focus(target, "chat-composer")
@@ -1048,7 +1048,7 @@ impl Cagents {
             }
             Err(message) => {
                 runtime.dictation = None;
-                runtime.composer_note = Some(message);
+                runtime.note_attempt(message);
             }
         }
         Task::none()
@@ -1235,7 +1235,7 @@ impl Cagents {
                             if matches!(&runtime.dictation, Some(Pane::Downloading(m)) if m.id == model)
                             {
                                 runtime.dictation = None;
-                                runtime.composer_note = Some(message.clone());
+                                runtime.note_attempt(message.clone());
                             }
                         });
                     }
@@ -1323,7 +1323,7 @@ impl Cagents {
                     runtime.dictation = None;
                 }
                 if let Event::Error { kind, message, .. } = &event {
-                    runtime.composer_note = Some(problem(*kind, message));
+                    runtime.note_attempt(problem(*kind, message));
                 }
                 self.dictation_ended(id);
                 let idle = self.dictation_idle_later();
@@ -1357,7 +1357,7 @@ impl Cagents {
                     format!("{problem}. Your message wasn't sent.")
                 };
                 runtime.dictation = None;
-                runtime.composer_note = Some(note);
+                runtime.note_attempt(note);
             }
         }
     }
@@ -1999,7 +1999,7 @@ mod tests {
         let runtime = super::super::tests::chat_runtime(&app, card);
         assert!(runtime.dictation.is_none());
         assert_eq!(
-            runtime.composer_note.as_deref(),
+            runtime.composer_note(),
             Some("The microphone was disconnected, so dictation stopped.")
         );
     }
@@ -2050,7 +2050,7 @@ mod tests {
         for card in [card, other] {
             let runtime = super::super::tests::chat_runtime(&app, card);
             assert!(runtime.dictation.is_none());
-            assert_eq!(runtime.composer_note.as_deref(), Some(STUCK));
+            assert_eq!(runtime.composer_note(), Some(STUCK));
         }
         assert_eq!(draft(&app, card), "Hello world");
         assert!(app.chat_ui.dictation.sessions.is_empty());
@@ -2065,8 +2065,8 @@ mod tests {
         app.dictation_overdue(0);
         assert_eq!(draft(&app, card), "Hello");
         let note = super::super::tests::chat_runtime(&app, card)
-            .composer_note
-            .clone();
+            .composer_note()
+            .map(str::to_owned);
         assert!(note.is_some_and(
             |note| note.starts_with(STUCK) && note.ends_with("Your message wasn't sent.")
         ));

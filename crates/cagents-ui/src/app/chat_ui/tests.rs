@@ -290,11 +290,10 @@ fn a_refused_composer_action_is_a_note_at_the_composer_not_the_conversations_err
         let runtime = chat_runtime(app, card);
         assert!(
             runtime
-                .composer_note
-                .as_deref()
+                .composer_note()
                 .is_some_and(|note| note.contains("/permissions")),
             "{:?}",
-            runtime.composer_note
+            runtime.composer_note()
         );
         assert_eq!(runtime.error, None);
         assert_eq!(runtime.reported_errors().next(), None);
@@ -308,7 +307,7 @@ fn a_refused_composer_action_is_a_note_at_the_composer_not_the_conversations_err
         target,
         text_editor::Action::Edit(text_editor::Edit::Insert(' ')),
     ))));
-    assert_eq!(chat_runtime(&app, card).composer_note, None);
+    assert_eq!(chat_runtime(&app, card).composer_note(), None);
 
     app.chat_runtime_mut(target)
         .unwrap()
@@ -317,7 +316,7 @@ fn a_refused_composer_action_is_a_note_at_the_composer_not_the_conversations_err
         ));
     refuse(&mut app);
     drop(app.handle_chat_ui(Action::DismissComposerNote(target)));
-    assert_eq!(chat_runtime(&app, card).composer_note, None);
+    assert_eq!(chat_runtime(&app, card).composer_note(), None);
 }
 
 #[test]
@@ -1647,8 +1646,7 @@ fn combined_followup_attachment_limit_keeps_both_messages_editable() {
     assert_eq!(runtime.attachments, [Attachment::file("extra.png")]);
     assert!(
         runtime
-            .composer_note
-            .as_ref()
+            .composer_note()
             .unwrap()
             .contains("attachment limit")
     );
@@ -2968,13 +2966,7 @@ fn a_message_the_agent_started_on_is_not_taken_back() {
     let runtime = chat_runtime(&app, card);
     assert_eq!(runtime.composer.text().trim(), "draft");
     assert!(runtime.recalling.is_empty());
-    assert!(
-        runtime
-            .composer_note
-            .as_ref()
-            .unwrap()
-            .contains("already started")
-    );
+    assert!(runtime.composer_note().unwrap().contains("already started"));
 }
 
 #[test]
@@ -2990,7 +2982,14 @@ fn a_refused_take_back_leaves_the_message_waiting_and_the_composer_alone() {
     settle(&mut app, card, Err("fixture refused".into()));
     let runtime = chat_runtime(&app, card);
     assert!(runtime.recalling.is_empty());
-    assert!(runtime.error.as_ref().unwrap().contains("fixture refused"));
+    // Said where the reader asked for it back: the conversation itself did
+    // nothing wrong.
+    assert_eq!(
+        runtime.composer_note(),
+        Some("Couldn't take that message back: fixture refused.")
+    );
+    assert_eq!(runtime.error, None);
+    assert_eq!(runtime.reported_errors().next(), None);
     // Refused by the provider: the entry is still listed, and offered.
     drop(app.handle_chat_ui(Action::TakeBackQueued(target, None)));
     settle(&mut app, card, Ok(()));
@@ -2998,6 +2997,12 @@ fn a_refused_take_back_leaves_the_message_waiting_and_the_composer_alone() {
     let runtime = chat_runtime(&app, card);
     assert!(runtime.recalling.is_empty());
     assert_eq!(runtime.composer.text().trim(), "draft");
+    assert_eq!(
+        runtime.composer_note(),
+        Some("Codex couldn't take that message back, so it will still be sent.")
+    );
+    assert_eq!(runtime.error, None);
+    assert_eq!(runtime.reported_errors().next(), None);
     assert_eq!(
         runtime.newest_take_back(),
         Some(QueueEntry::Provider("queued".into()))
@@ -3012,6 +3017,175 @@ fn a_refused_take_back_leaves_the_message_waiting_and_the_composer_alone() {
         chat_runtime(&app, card).composer.text().trim(),
         "still waiting\ndraft"
     );
+}
+
+/// A refusal at the composer answers the draft it was tried on: whatever
+/// changes that draft puts it away, typed or not, and nothing else does.
+#[test]
+fn a_composer_refusal_lasts_as_long_as_the_draft_it_answered() {
+    let mut app = crate::app::tests::context_inspector_test_app(false);
+    let (card, target, _handle) = history_fixture(&mut app);
+    let refuse = |app: &mut Cagents| {
+        app.chat_runtime_mut(target)
+            .unwrap()
+            .note_attempt("fixture: refused");
+    };
+    let note = |app: &Cagents| chat_runtime(app, card).composer_note().map(str::to_owned);
+    // Reading earlier history changes nothing the note is about.
+    refuse(&mut app);
+    drop(app.chat_send(target, Command::LoadEarlier, false));
+    assert!(!chat_runtime(&app, card).commands.is_idle());
+    assert_eq!(note(&app).as_deref(), Some("fixture: refused"));
+    settle(&mut app, card, Ok(()));
+    assert_eq!(note(&app).as_deref(), Some("fixture: refused"));
+    // Recalling a sent message puts another draft in the composer.
+    app.chat_runtime_mut(target)
+        .unwrap()
+        .remember("sent before".into());
+    drop(app.handle_chat_ui(Action::ComposerUp(target)));
+    assert_eq!(
+        chat_runtime(&app, card).composer.text().trim(),
+        "sent before"
+    );
+    assert_eq!(note(&app), None);
+    // So does coming back from the walk.
+    refuse(&mut app);
+    drop(app.handle_chat_ui(Action::HistoryNewer(target)));
+    assert_eq!(note(&app), None);
+    // And taking back a message held to send later.
+    app.chat_runtime_mut(target)
+        .unwrap()
+        .hold_followup("held".into());
+    refuse(&mut app);
+    drop(app.handle_chat_ui(Action::TakeBackQueued(target, None)));
+    assert_eq!(chat_runtime(&app, card).composer.text().trim(), "held");
+    assert_eq!(note(&app), None);
+}
+
+/// Held follow-ups that can't go out as they are say so for as long as
+/// they wait unchanged, whatever is typed meanwhile. Put away, the note
+/// isn't raised again for them; changed, they are told of afresh.
+#[test]
+fn held_followups_that_cannot_go_out_say_so_until_they_change() {
+    let (mut app, card, target) = live_app(Some("followup"));
+    let handle = chat_runtime(&app, card).handle().cloned().unwrap();
+    publish(&mut app, target, &handle, |snapshot| {
+        snapshot.capabilities.permission_modes = vec!["manual".into(), "auto".into()];
+    });
+    let runtime = app.chat_runtime_mut(target).unwrap();
+    runtime.followups = vec![
+        followup(0, "/permissions allow everything", &[]),
+        followup(1, "then this", &[]),
+    ];
+    runtime.next_written = 2;
+    drop(app.dispatch_queued(target));
+    let runtime = chat_runtime(&app, card);
+    assert!(runtime.commands.is_idle(), "nothing was sent");
+    let said = runtime.composer_note().unwrap().to_owned();
+    assert!(said.contains("waiting messages can't be sent"), "{said}");
+    assert!(said.contains("/permissions"), "{said}");
+    assert_eq!(runtime.error, None);
+    // Typing is not what the note is about.
+    drop(app.update(Message::ChatUi(Action::Composer(
+        target,
+        text_editor::Action::Edit(text_editor::Edit::Insert('x')),
+    ))));
+    assert_eq!(
+        chat_runtime(&app, card).composer_note(),
+        Some(said.as_str())
+    );
+    // A refusal of something tried now comes first, and the held ones are
+    // told of again once the draft moves on from it.
+    app.chat_runtime_mut(target)
+        .unwrap()
+        .note_attempt("fixture: refused");
+    drop(app.dispatch_queued(target));
+    assert_eq!(
+        chat_runtime(&app, card).composer_note(),
+        Some("fixture: refused")
+    );
+    drop(app.update(Message::ChatUi(Action::Composer(
+        target,
+        text_editor::Action::Edit(text_editor::Edit::Insert('y')),
+    ))));
+    assert_eq!(
+        chat_runtime(&app, card).composer_note(),
+        Some(said.as_str())
+    );
+    // Put away, the next try to send them doesn't raise it again.
+    drop(app.handle_chat_ui(Action::DismissComposerNote(target)));
+    assert_eq!(chat_runtime(&app, card).composer_note(), None);
+    drop(app.dispatch_queued(target));
+    assert_eq!(chat_runtime(&app, card).composer_note(), None);
+    // Taking one back changes what waits; what is left is told of anew.
+    drop(app.handle_chat_ui(Action::TakeBackQueued(target, None)));
+    let runtime = chat_runtime(&app, card);
+    assert!(runtime.composer.text().starts_with("then this"));
+    assert_eq!(runtime.composer_note(), None);
+    drop(app.dispatch_queued(target));
+    assert!(
+        chat_runtime(&app, card)
+            .composer_note()
+            .is_some_and(|note| note.contains("waiting message can't be sent"))
+    );
+}
+
+/// Removing a message races the agent starting on it as taking it back
+/// does. A removal the provider refuses is said at the composer, not
+/// left unanswered or made the conversation's error.
+#[test]
+fn a_refused_removal_is_said_at_the_composer() {
+    let mut app = crate::app::tests::context_inspector_test_app(false);
+    let (card, target, handle) = provider_queue(
+        &mut app,
+        vec![
+            provider_message("kept", "stays"),
+            provider_message("refused", "runs"),
+            provider_message("gone", "goes"),
+        ],
+    );
+    app.chat_runtime_mut(target)
+        .unwrap()
+        .replace_draft(text_editor::Content::with_text("draft"));
+    let remove = |app: &mut Cagents, id: &str| {
+        drop(app.handle_chat_ui(Action::RemoveQueued(
+            target,
+            QueueEntry::Provider(id.into()),
+        )));
+        settle(app, card, Ok(()));
+        assert!(chat_runtime(app, card).is_recalling(id));
+    };
+    remove(&mut app, "gone");
+    provider_drops(&mut app, target, &handle, "gone", Some(true));
+    let runtime = chat_runtime(&app, card);
+    assert!(runtime.recalling.is_empty());
+    assert_eq!(runtime.composer.text().trim(), "draft");
+    assert_eq!(runtime.composer_note(), None);
+    remove(&mut app, "kept");
+    provider_drops(&mut app, target, &handle, "kept", Some(false));
+    let runtime = chat_runtime(&app, card);
+    assert!(runtime.recalling.is_empty());
+    assert_eq!(runtime.composer.text().trim(), "draft");
+    assert_eq!(
+        runtime.composer_note(),
+        Some("Codex couldn't remove that message, so it will still be sent.")
+    );
+    assert_eq!(runtime.error, None);
+    assert_eq!(runtime.reported_errors().next(), None);
+    // Refused before it reached the provider, in the refusal's words.
+    drop(app.handle_chat_ui(Action::RemoveQueued(
+        target,
+        QueueEntry::Provider("refused".into()),
+    )));
+    settle(&mut app, card, Err("fixture refused".into()));
+    let runtime = chat_runtime(&app, card);
+    assert!(runtime.recalling.is_empty());
+    assert_eq!(
+        runtime.composer_note(),
+        Some("Couldn't remove that message: fixture refused.")
+    );
+    assert_eq!(runtime.error, None);
+    assert_eq!(runtime.reported_errors().next(), None);
 }
 
 #[test]
@@ -5080,8 +5254,7 @@ fn automatic_draft_routing_keeps_launch_choices_or_leaves_the_draft_unsent() {
             assert!(!app.chat_start_pending(card));
             assert!(
                 runtime
-                    .composer_note
-                    .as_deref()
+                    .composer_note()
                     .is_some_and(|note| { note.contains("Your message wasn’t sent") })
             );
         }
@@ -5150,10 +5323,7 @@ fn antigravity_routes_a_fresh_draft_and_keeps_an_existing_chat_on_its_home() {
     assert!(!app.chat_start_pending(card));
     let runtime = chat_runtime(&app, card);
     assert!(runtime.commands.is_idle());
-    assert_eq!(
-        runtime.composer_note.as_deref(),
-        Some(ANTIGRAVITY_NEW_CHAT_NOTE)
-    );
+    assert_eq!(runtime.composer_note(), Some(ANTIGRAVITY_NEW_CHAT_NOTE));
     assert_eq!(runtime.composer.text().trim(), text);
 
     let count = app.workspace.order().count();
@@ -5246,7 +5416,7 @@ fn automatic_account_switch_names_the_subagent_holding_the_conversation() {
     drop(app.update(Message::ChatUi(Action::Submit(target, PromptMode::Send))));
     let runtime = chat_runtime(&app, card);
     assert_eq!(
-        runtime.composer_note.as_deref(),
+        runtime.composer_note(),
         Some(
             "Sending would move this conversation to another account, but it can't move while background work is still going. Background subagent \u{201c}Run the dev server\u{201d} is waiting on its own background work, which may not finish on its own. Stop it from its tab in the conversation, then send again."
         )
@@ -5753,7 +5923,7 @@ fn assert_send_taken_back(
     assert!(Arc::ptr_eq(runtime.handle().unwrap(), handle));
     assert!(!runtime.disconnected);
     assert_eq!(runtime.error, None, "the person cancelled; nothing failed");
-    assert_eq!(runtime.composer_note, None);
+    assert_eq!(runtime.composer_note(), None);
     assert!(runtime.composer_available(false));
     assert_eq!(runtime.composer.text().trim(), "Keep this message");
     assert_eq!(runtime.attachments, [Attachment::file("kept.png")]);
@@ -5939,7 +6109,7 @@ fn a_send_cancelled_after_its_switch_went_ahead_keeps_the_move_and_the_message()
         assert!(runtime.queued.is_none());
         assert_eq!(runtime.error, None);
         assert_eq!(
-            runtime.composer_note.as_deref(),
+            runtime.composer_note(),
             Some(
                 format!(
                     "Your message wasn’t sent, but this conversation had already moved to {moved_to}."
@@ -10225,7 +10395,7 @@ fn valid_empty_paste_preserves_later_native_selection_and_caret() {
 
             assert!(!runtime.attachment_inserts.admission.has_pending_send());
             assert!(runtime.commands.is_idle());
-            assert!(runtime.composer_note.is_none());
+            assert!(runtime.composer_note().is_none());
             assert!(runtime.error.is_none());
         }
     }
@@ -10395,7 +10565,7 @@ fn attach_files_refuses_a_non_image_for_an_images_only_provider() {
         assert_eq!(runtime.reported_errors().count(), 0);
         assert_eq!(runtime.conversation_status_base(false).1, "Ready");
         assert_eq!(
-            runtime.composer_note.as_deref(),
+            runtime.composer_note(),
             Some(
                 "This chat can attach only images (PNG, JPEG, GIF or WebP). Paste the contents of other files into your message instead."
             )
@@ -10444,7 +10614,7 @@ fn a_chooser_refusal_survives_a_deferred_account_change() {
     assert_eq!(runtime.reported_errors().count(), 0);
     assert_eq!(runtime.conversation_status_base(false).1, "Draft");
     assert_eq!(
-        runtime.composer_note.as_deref(),
+        runtime.composer_note(),
         Some(
             "This chat can attach only images (PNG, JPEG, GIF or WebP). Paste the contents of other files into your message instead."
         )
@@ -10490,7 +10660,7 @@ fn a_chooser_choice_is_judged_by_the_provider_the_draft_adopts() {
     assert_eq!(runtime.reported_errors().count(), 0);
     assert_eq!(runtime.conversation_status_base(false).1, "Draft");
     assert_eq!(
-        runtime.composer_note.as_deref(),
+        runtime.composer_note(),
         Some(
             "This chat can attach only images (PNG, JPEG, GIF or WebP). Paste the contents of other files into your message instead."
         )
@@ -10524,7 +10694,7 @@ fn a_paste_refusal_leaves_draft_and_ready_chat_states_unchanged() {
         )));
         let runtime = chat_runtime(&app, card);
         assert_eq!(
-            runtime.composer_note.as_deref(),
+            runtime.composer_note(),
             Some("The current model cannot accept images.")
         );
         assert!(runtime.error.is_none());
@@ -10551,7 +10721,7 @@ fn dismissing_an_attachment_refusal_preserves_the_draft_and_its_files() {
     refuse_image_paste(&mut app, target);
     drop(app.handle_chat_ui(Action::DismissComposerNote(target)));
     let runtime = chat_runtime(&app, card);
-    assert!(runtime.composer_note.is_none());
+    assert!(runtime.composer_note().is_none());
     assert!(runtime.error.is_none());
     assert_eq!(runtime.composer.text(), "keep this draft");
     assert_eq!(runtime.attachments, [kept]);
@@ -10572,7 +10742,7 @@ fn choosing_another_model_clears_an_attachment_refusal() {
     )));
     let runtime = chat_runtime(&app, card);
     assert_eq!(runtime.session.launch.provider, Provider::Claude);
-    assert!(runtime.composer_note.is_none());
+    assert!(runtime.composer_note().is_none());
     assert_eq!(runtime.composer.text(), "keep this draft");
 }
 
@@ -10593,7 +10763,7 @@ fn choosing_another_model_in_a_live_chat_clears_an_attachment_refusal() {
     let target = chat_runtime(&app, card).target;
     refuse_image_paste(&mut app, target);
     let _ = app.update(Message::ChatUi(Action::Model(target, "gpt-b".into())));
-    assert!(chat_runtime(&app, card).composer_note.is_none());
+    assert!(chat_runtime(&app, card).composer_note().is_none());
 }
 
 #[test]
@@ -10614,7 +10784,7 @@ fn the_next_successfully_staged_attachment_clears_an_attachment_refusal() {
             };
             drop(app.handle_chat_ui(action));
             let runtime = chat_runtime(&app, card);
-            assert!(runtime.composer_note.is_none());
+            assert!(runtime.composer_note().is_none());
             assert!(runtime.error.is_none());
             assert_eq!(runtime.attachments, [image.clone()]);
         }
@@ -10636,7 +10806,7 @@ fn sending_a_draft_or_live_message_clears_its_attachment_refusal() {
         refuse_image_paste(&mut app, target);
         submit(&mut app, card);
         let runtime = chat_runtime(&app, card);
-        assert!(runtime.composer_note.is_none());
+        assert!(runtime.composer_note().is_none());
         assert!(runtime.error.is_none());
         if draft {
             assert!(
@@ -10671,7 +10841,7 @@ fn an_attachment_refusal_is_not_restored_with_a_saved_draft() {
     drop(app.open_chat_draft(card, session));
     let runtime = chat_runtime(&app, card);
     assert_eq!(runtime.composer.text(), "saved draft");
-    assert!(runtime.composer_note.is_none());
+    assert!(runtime.composer_note().is_none());
     assert!(runtime.error.is_none());
 }
 
@@ -10698,19 +10868,20 @@ fn attachment_staging_refusals_are_not_reported_as_io_failures() {
                 Action::AttachmentsPrepared(runtime.begin_attachment_insert(), Err(error))
             };
             // An earlier refusal gives way to whatever this attempt says.
-            app.chat_runtime_mut(target).unwrap().composer_note =
-                Some("fixture: earlier refusal".into());
+            app.chat_runtime_mut(target)
+                .unwrap()
+                .note_attempt("fixture: earlier refusal");
             drop(app.handle_chat_ui(action));
             let runtime = chat_runtime(&app, card);
             assert_eq!(runtime.attachment_inserts.count(), 0);
             assert!(runtime.attachments.is_empty());
             if failed {
                 assert_eq!(runtime.error.as_deref(), Some(message));
-                assert!(runtime.composer_note.is_none());
+                assert!(runtime.composer_note().is_none());
                 assert_eq!(runtime.reported_errors().collect::<Vec<_>>(), [message]);
                 assert_eq!(runtime.conversation_status_base(false).1, "Error");
             } else {
-                assert_eq!(runtime.composer_note.as_deref(), Some(message));
+                assert_eq!(runtime.composer_note(), Some(message));
                 assert!(runtime.error.is_none());
                 assert_eq!(runtime.reported_errors().count(), 0);
                 assert_eq!(runtime.conversation_status_base(false).1, "Draft");
@@ -10737,7 +10908,7 @@ fn attachment_completion_refuses_a_model_change_without_marking_the_chat_failed(
         drop(app.handle_chat_ui(action));
         let runtime = chat_runtime(&app, card);
         assert_eq!(
-            runtime.composer_note.as_deref(),
+            runtime.composer_note(),
             Some(if image_saved {
                 "The current model cannot accept images."
             } else {
@@ -10787,7 +10958,7 @@ fn attach_files_stages_what_the_provider_accepts() {
 
             assert!(task.units() > 0, "{case}");
             let runtime = chat_runtime(&app, card);
-            assert!(runtime.composer_note.is_none(), "{case}");
+            assert!(runtime.composer_note().is_none(), "{case}");
             assert!(runtime.error.is_none(), "{case}");
             assert_eq!(runtime.attachment_inserts.count(), 1, "{case}");
             assert!(
@@ -10857,8 +11028,7 @@ fn cancelled_chooser_and_repeated_drops_cannot_queue_unbounded_image_staging() {
         );
         assert!(
             chat_runtime(&app, card)
-                .composer_note
-                .as_deref()
+                .composer_note()
                 .unwrap()
                 .contains("already loading")
         );
@@ -10921,7 +11091,7 @@ fn a_mixed_drop_replaces_selection_once_and_keeps_its_images_after_its_own_prose
         );
         drop(app.handle_chat_ui(Action::AttachmentsPrepared(ticket, Ok(vec![image.clone()]))));
         let runtime = chat_runtime(&app, card);
-        assert_eq!(runtime.composer_note, None);
+        assert_eq!(runtime.composer_note(), None);
         assert_eq!(runtime.error, None);
         assert_eq!(runtime.attachments, [image.clone()]);
         let text = runtime.composer.text();
@@ -10983,8 +11153,7 @@ fn conflicting_pending_image_selection_refuses_without_erasing_new_prose() {
         assert!(runtime.attachments.is_empty());
         assert!(
             runtime
-                .composer_note
-                .as_deref()
+                .composer_note()
                 .unwrap()
                 .contains("insertion point changed")
         );
@@ -11051,6 +11220,61 @@ fn a_cancelled_clipboard_selection_cannot_block_a_new_send() {
     );
 }
 
+/// A refusal answers the draft as the update that said it left it: what
+/// that update went on to change in the draft doesn't put it away, and the
+/// next change does.
+#[test]
+fn a_refusal_outlasts_the_rest_of_its_own_update() {
+    let (mut app, card, target) = draft_app();
+    let runtime = app.chat_runtime_mut(target).unwrap();
+    runtime.note_attempt("Refused.");
+    runtime.revision = runtime.revision.wrapping_add(1);
+    assert_eq!(runtime.composer_note(), Some("Refused."));
+    // The update ends; typing is the next one.
+    write(&mut app, card, "x");
+    assert_eq!(chat_runtime(&app, card).composer_note(), None);
+}
+
+#[test]
+fn a_send_given_up_again_says_so_again_after_the_last_was_put_away() {
+    let _admission = attachment_draft::test_admission();
+    let (mut app, card, target) = live_app(Some("thread"));
+    write(&mut app, card, "Keep this draft");
+    let edit = |app: &mut Cagents, character| {
+        drop(app.update(Message::ChatUi(Action::Composer(
+            target,
+            text_editor::Action::Edit(text_editor::Edit::Insert(character)),
+        ))));
+    };
+    for round in 0..2 {
+        let paste = app.chat_runtime_mut(target).unwrap().begin_text_paste();
+        drop(app.update(Message::ChatUi(Action::Submit(target, PromptMode::Send))));
+        assert!(
+            chat_runtime(&app, card)
+                .attachment_inserts
+                .admission
+                .has_pending_send()
+        );
+        // Writing on gives up the send that waited for the paste.
+        edit(&mut app, '!');
+        let runtime = chat_runtime(&app, card);
+        assert!(!runtime.attachment_inserts.admission.has_pending_send());
+        assert!(
+            runtime.composer_note().unwrap().contains("Send it again"),
+            "round {round}"
+        );
+        // It answers the send, not the keystroke, so more writing keeps it.
+        edit(&mut app, '?');
+        assert!(chat_runtime(&app, card).composer_note().is_some());
+        drop(app.update(Message::ChatUi(Action::DismissComposerNote(target))));
+        assert_eq!(chat_runtime(&app, card).composer_note(), None);
+        drop(app.update(Message::ChatUi(Action::PastedText(paste, None))));
+        let runtime = chat_runtime(&app, card);
+        assert!(runtime.commands.is_idle());
+        assert_eq!(runtime.composer_note(), None, "round {round}");
+    }
+}
+
 #[test]
 fn a_surviving_image_keeps_the_retry_notice_for_an_edited_deferred_send() {
     let _admission = attachment_draft::test_admission();
@@ -11086,7 +11310,7 @@ fn a_surviving_image_keeps_the_retry_notice_for_an_edited_deferred_send() {
         let runtime = chat_runtime(&app, card);
         assert_eq!(runtime.attachment_inserts.count(), 1);
         assert!(!runtime.attachment_inserts.admission.has_pending_send());
-        let retry = runtime.composer_note.clone().unwrap();
+        let retry = runtime.composer_note().unwrap().to_owned();
         assert!(retry.contains("Send it again"));
 
         drop(app.update(Message::ChatUi(Action::ImageSaved(
@@ -11098,13 +11322,13 @@ fn a_surviving_image_keeps_the_retry_notice_for_an_edited_deferred_send() {
         assert_eq!(runtime.attachments, [image.clone()]);
         assert!(runtime.composer.text().contains("Keep this draft!?"));
         assert!(runtime.commands.is_idle());
-        assert_eq!(runtime.composer_note, Some(retry));
+        assert_eq!(runtime.composer_note(), Some(retry.as_str()));
 
         drop(app.update(Message::ChatUi(Action::Submit(target, PromptMode::Send))));
         let runtime = chat_runtime(&app, card);
         let sent = runtime.commands.in_flight().unwrap();
         assert_eq!(sent.outgoing.as_ref().unwrap().prompt.attachments, [image]);
-        assert!(runtime.composer_note.is_none());
+        assert!(runtime.composer_note().is_none());
     });
 }
 
@@ -11134,7 +11358,7 @@ fn deferred_send_settles_attachments_under_updated_shell_gates() {
         assert!(runtime.commands.is_idle());
         assert_eq!(runtime.attachments, [result.clone()]);
         assert_eq!(runtime.composer.text().trim_end(), "describe the image");
-        assert!(runtime.composer_note.as_deref().unwrap().contains("again"));
+        assert!(runtime.composer_note().unwrap().contains("again"));
 
         app.settings_reset_confirm = false;
         app.update_prepared = false;
@@ -11202,13 +11426,7 @@ fn deferred_idle_send_keeps_the_draft_when_a_new_turn_accepts_work_first() {
         runtime.composer.text(),
         "wait until the paste arrives until it does"
     );
-    assert!(
-        runtime
-            .composer_note
-            .as_deref()
-            .unwrap()
-            .contains("turn changed")
-    );
+    assert!(runtime.composer_note().unwrap().contains("turn changed"));
 
     republish(&handle, |snapshot| snapshot.busy = false);
     drop(app.update(Message::ChatUi(Action::Wake(target, Wake::Changed))));
@@ -11252,13 +11470,7 @@ fn deferred_send_keeps_the_draft_when_the_source_stops_or_becomes_read_only() {
         assert!(!runtime.attachment_inserts.admission.has_pending_send());
         assert!(runtime.commands.is_idle());
         assert!(runtime.followups.is_empty());
-        assert!(
-            runtime
-                .composer_note
-                .as_deref()
-                .unwrap()
-                .contains("Send it again")
-        );
+        assert!(runtime.composer_note().unwrap().contains("Send it again"));
 
         drop(app.update(Message::ChatUi(Action::PastedText(paste, None))));
         let runtime = chat_runtime(&app, card);
@@ -11283,13 +11495,7 @@ fn deferred_steer_cannot_enter_a_new_turn() {
     let runtime = chat_runtime(&app, card);
     assert!(runtime.commands.is_idle());
     assert_eq!(runtime.composer.text(), "intended for the previous turn");
-    assert!(
-        runtime
-            .composer_note
-            .as_deref()
-            .unwrap()
-            .contains("turn changed")
-    );
+    assert!(runtime.composer_note().unwrap().contains("turn changed"));
 }
 
 #[test]
@@ -11343,7 +11549,7 @@ fn a_device_window_opens_its_image_chooser_and_settles_its_reply() {
     assert!(!runtime.choosing_attachments());
     assert_eq!(runtime.attachment_inserts.count(), 0);
     assert_eq!(
-        runtime.composer_note.as_deref(),
+        runtime.composer_note(),
         Some(clipboard_image::remote_file_refusal(&file).as_str())
     );
 
@@ -11441,7 +11647,8 @@ fn an_image_the_chat_cannot_take_falls_back_to_clipboard_text() {
     )));
     let runtime = chat_runtime(&app, card);
     assert_eq!(
-        runtime.composer_note, None,
+        runtime.composer_note(),
+        None,
         "the clipboard text is read first"
     );
     assert_eq!(runtime.error, None);
@@ -11456,7 +11663,7 @@ fn an_image_the_chat_cannot_take_falls_back_to_clipboard_text() {
         Some("pasted cell".into()),
     )));
     let runtime = chat_runtime(&app, card);
-    assert_eq!(runtime.composer_note, None);
+    assert_eq!(runtime.composer_note(), None);
     assert_eq!(runtime.error, None);
     assert_eq!(runtime.attachment_inserts.count(), 0);
     assert!(runtime.attachments.is_empty());
@@ -11474,7 +11681,7 @@ fn an_image_the_chat_cannot_take_falls_back_to_clipboard_text() {
     let runtime = chat_runtime(&app, card);
     assert_eq!(runtime.attachment_inserts.count(), 0);
     assert_eq!(
-        runtime.composer_note.as_deref(),
+        runtime.composer_note(),
         Some("The current model cannot accept images.")
     );
 }
@@ -11567,7 +11774,7 @@ fn refuse_image_paste(app: &mut Cagents, target: Target) {
     assert!(
         app.chat_runtime_mut(target)
             .unwrap()
-            .composer_note
+            .composer_note()
             .is_some()
     );
 }
@@ -19475,7 +19682,7 @@ fn a_draft_whose_start_failed_keeps_its_message_and_can_move() {
         runtime.error.as_deref(),
         Some("fixture: executable unavailable")
     );
-    assert!(runtime.composer_note.is_none());
+    assert!(runtime.composer_note().is_none());
     assert_eq!(
         runtime.reported_errors().collect::<Vec<_>>(),
         ["fixture: executable unavailable"]

@@ -3916,6 +3916,16 @@ fn a_queue_removal_is_answered_as_removed_or_refused() {
             event,
             Event::QueueRemoval(removal) if removal.id == "q1" && removal.removed == removed
         )));
+        // A refusal answers the take-back where it was asked for, and is
+        // not the conversation's error.
+        assert!(
+            !step
+                .events
+                .iter()
+                .any(|event| matches!(event, Event::Error { .. })),
+            "{:?}",
+            step.events
+        );
         // Either way the listing is read again rather than assumed.
         assert!(
             step.writes

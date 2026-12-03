@@ -442,7 +442,7 @@ fn attachment_refusal_is_an_inline_composer_notice_with_only_dismiss() {
     use iced::advanced::{Layout, layout, mouse, widget::Tree};
     let (mut runtime, _handle) = frame_cost::live_runtime(&[]);
     let notice = "Codex can attach only images";
-    runtime.composer_note = Some(notice.into());
+    runtime.note_attempt(notice);
     assert!(runtime.attachments.is_empty());
     assert!(runtime.error.is_none());
     let target = runtime.target;
@@ -526,7 +526,7 @@ fn the_antigravity_composer_note_offers_to_copy_the_draft_to_a_new_chat() {
     use iced::advanced::{Layout, mouse};
 
     let (mut runtime, _handle) = frame_cost::live_runtime(&[]);
-    runtime.composer_note = Some(ANTIGRAVITY_NEW_CHAT_NOTE.into());
+    runtime.note_attempt(ANTIGRAVITY_NEW_CHAT_NOTE);
     let renderer = crate::app::tests::headless_renderer();
     let viewport = iced::Rectangle::with_size(iced::Size::new(360.0, 800.0));
     let mut element = runtime.composer_note_view(None, true).unwrap();
@@ -579,7 +579,7 @@ fn the_full_attachment_refusal_wraps_clear_of_dismiss_in_a_narrow_row() {
 
     let (mut runtime, _handle) = frame_cost::live_runtime(&[]);
     let notice = "This chat can attach only images (PNG, JPEG, GIF or WebP). Paste the contents of other files into your message instead.";
-    runtime.composer_note = Some(notice.into());
+    runtime.note_attempt(notice);
     let renderer = crate::app::tests::headless_renderer();
     let mut element = runtime.composer_note_view(None, true).unwrap();
     let (tree, node) = laid_out(&mut element, &renderer, iced::Size::new(360.0, 800.0));
