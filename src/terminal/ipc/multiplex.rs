@@ -532,5 +532,8 @@ fn chunk_amount(bytes: &[u8]) -> Result<u32, FlowError> {
     Ok((bytes.len() + CHUNK_OVERHEAD) as u32)
 }
 
+#[cfg(all(test, any(feature = "host", feature = "ui")))]
+mod reconnect;
+
 #[cfg(test)]
 mod tests;
