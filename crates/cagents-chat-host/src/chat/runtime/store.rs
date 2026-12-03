@@ -2126,8 +2126,9 @@ impl Store {
     /// of a window's rows and bytes go before it, and never so many that its
     /// own first row is left out, so the item is in the window even when it
     /// or the items around it are large, with room both ways to
-    /// read on before the next page. Where the latest window holds it, this is
-    /// the latest window. Either way the reader is somewhere other than the
+    /// read on before the next page. Where the window shown reaches the
+    /// conversation's end and holds it, that window stays as it is, and where
+    /// the latest window holds it, this is the latest window. Either way the reader is somewhere other than the
     /// conversation's end, so the window stays with them as it grows
     /// ([`Reading::Held`]); the newest window shown is kept as it was.
     pub fn seek(&mut self, index: u64) -> Result<bool, String> {
@@ -2135,6 +2136,25 @@ impl Store {
         let total = self.item_count;
         if total == 0 {
             return Err("No cached transcript is available".into());
+        }
+        // The window shown reaches the conversation's end, and the item is in
+        // it, or arrived after it: the reader moved within that window, which
+        // stays as it is. Rebuilt around the item, a window would start a
+        // quarter of a window before it, and when the item is a message too
+        // long for one window, it would end inside that message, short of the
+        // end the reader was just reading.
+        if self.end.is_none()
+            && self.forward.is_none()
+            && !self.paging
+            && let Some((ordinal, _)) = self.first
+            && index
+                >= self
+                    .window_rank
+                    .before(&self.db, ordinal)
+                    .map_err(|e| e.to_string())?
+        {
+            self.hold();
+            return Ok(true);
         }
         // The latest window holds the newest items whose rows fit it whole.
         let latest = self.fitting(
@@ -3907,6 +3927,46 @@ mod tests {
         let following = store.window().unwrap();
         assert!(!following.has_later);
         assert_eq!(following.items.last().unwrap().id, "row-999");
+    }
+
+    /// A reader who scrolls up within a message too long for one window, at
+    /// the end of the conversation, keeps the part they are reading. Rebuilt
+    /// around that message, the window went back to its start and ended
+    /// inside it, so newer history was left unloaded below the reader.
+    #[test]
+    fn a_seek_within_a_long_newest_message_holds_the_window_shown() {
+        let mut store = Store::at(std::env::temp_dir()).unwrap();
+        for n in 0..10 {
+            store
+                .apply(Event::Item(history_item(&format!("row-{n:03}"), "step")))
+                .unwrap();
+        }
+        let long = "a long line of output\n".repeat(WINDOW_BYTES / 16);
+        store
+            .apply(Event::Item(history_item("long", &long)))
+            .unwrap();
+        let shown = store.window().unwrap();
+        assert!(!shown.has_later);
+        assert_eq!(shown.history.before, 10, "only the long message is shown");
+        let ids: Vec<_> = shown.items.iter().map(|item| item.id.clone()).collect();
+        assert_ne!(
+            ids[0], "long",
+            "the window ends with the message's last parts"
+        );
+        // The UI holds the window on its newest item when the reader leaves
+        // the end.
+        assert!(store.seek(10).unwrap());
+        assert!(!store.dirty, "holding the window shown rebuilds nothing");
+        let held = store.window().unwrap();
+        assert_eq!(
+            held.items
+                .iter()
+                .map(|item| item.id.clone())
+                .collect::<Vec<_>>(),
+            ids
+        );
+        assert!(!held.has_later);
+        assert_eq!(held.history.after, 0);
     }
 
     /// A held window with room for what arrives shows it, and the reader's

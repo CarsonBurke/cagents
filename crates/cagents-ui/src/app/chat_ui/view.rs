@@ -2597,7 +2597,7 @@ impl Runtime {
     /// from when it is opened.
     pub(super) fn unloaded_history(&self) -> Unloaded {
         let history = self.snapshot.history;
-        let (before, after) = (history.earlier(), history.after);
+        let (before, after) = (history.earlier(), self.later_history());
         if before == 0 && after == 0 {
             return Unloaded::default();
         }
@@ -2610,6 +2610,18 @@ impl Runtime {
             before: super::unloaded::height(before, estimate.per_item()),
             after: super::unloaded::height(after, estimate.per_item()),
         }
+    }
+
+    /// How many items stand for the history after the loaded window. A
+    /// window can end inside a message too long for one window, the
+    /// conversation's newest included, and the rest of that message is
+    /// still to load: it stands for one item, so the space for later
+    /// history, which reaching loads it, is there whenever any is.
+    fn later_history(&self) -> u64 {
+        self.snapshot
+            .history
+            .after
+            .max(u64::from(self.snapshot.has_later))
     }
 
     /// Where `scroll` has the reader in history outside the loaded window.
@@ -2625,15 +2637,17 @@ impl Runtime {
         if scroll.unloaded.before > 0.0 && history.earlier() > 0 && scroll.at_top() {
             return Some(Sought::Start);
         }
-        if scroll.unloaded.after > 0.0 && history.after > 0 && scroll.at_bottom() {
+        let after = self.later_history();
+        if scroll.unloaded.after > 0.0 && after > 0 && scroll.at_bottom() {
             return Some(Sought::Latest);
         }
         let unseen = scroll.unseen()?;
+        let window_items = self.window_items().count();
         let (first, count, fraction) = match unseen {
             Unseen::Before(fraction) => (0, history.earlier(), fraction),
             Unseen::After(fraction) => (
-                unfetched + history.before + self.window_items().count() as u64,
-                history.after,
+                unfetched + history.before + window_items as u64,
+                after,
                 fraction,
             ),
         };
@@ -2646,6 +2660,11 @@ impl Runtime {
         let Some(index) = (first + offset).checked_sub(unfetched) else {
             return Some(Sought::Unfetched);
         };
+        // Past the newest cached item is the rest of the newest message,
+        // which the window ends inside of, and which the newest window shows.
+        if index >= history.total(window_items) {
+            return Some(Sought::Latest);
+        }
         let within = (position - offset as f64) as f32 * self.history_estimate.get().per_item();
         Some(Sought::Cached {
             index,
@@ -4161,9 +4180,8 @@ impl Runtime {
                     move || super::unloaded::space(height),
                 );
             } else if snapshot.has_earlier {
-                transcript.push(paging_view(
+                transcript.push(earlier_history_view(
                     target,
-                    Page::Earlier,
                     self.paging() == Some(Page::Earlier),
                     self.disconnected || self.paging().is_some(),
                 ));
@@ -4254,13 +4272,6 @@ impl Runtime {
                     0.0,
                     move || super::unloaded::space(height),
                 );
-            } else if snapshot.has_later {
-                transcript.push(paging_view(
-                    target,
-                    Page::Newer,
-                    self.paging() == Some(Page::Newer),
-                    self.disconnected || self.paging().is_some(),
-                ));
             }
             if let Some(queued) = &self.queued {
                 transcript.push(self.queued_view(queued));
@@ -9249,18 +9260,13 @@ fn generic_permission_mode_label(mode: &str) -> &str {
     }
 }
 
-/// What sits at the end of the loaded window while the conversation
-/// carries on past it.
+/// What sits at the start of the loaded window while the provider still
+/// holds earlier history and cannot say how much.
 ///
-/// Gestures toward this edge request a page. Its control also gives fitting
+/// Gestures toward this edge request a page. The control also gives fitting
 /// transcripts and failed requests an explicit way to navigate. The loading
 /// state stays at the edge where the requested rows will appear.
-fn paging_view(
-    target: Target,
-    page: Page,
-    loading: bool,
-    blocked: bool,
-) -> Element<'static, Message> {
+fn earlier_history_view(target: Target, loading: bool, blocked: bool) -> Element<'static, Message> {
     let row = vec![
         widget::container(if loading {
             crate::ui_controls::activity_spinner(
@@ -9272,13 +9278,9 @@ fn paging_view(
         })
         .center(Length::Fixed(f32::from(design::COMPACT_ICON_SIZE)))
         .into(),
-        design::caption(match page {
-            Page::Earlier => "Load earlier history",
-            Page::Newer => "Load newer history",
-            Page::Latest => "Loading recent history…",
-        })
-        .class(cosmic::theme::Text::Custom(design::muted_text))
-        .into(),
+        design::caption("Load earlier history")
+            .class(cosmic::theme::Text::Custom(design::muted_text))
+            .into(),
     ];
     widget::container(
         widget::button::custom(
@@ -9287,13 +9289,7 @@ fn paging_view(
                 .align_y(Alignment::Center),
         )
         .class(crate::ui_controls::control_style(false, None))
-        .on_press_maybe((!blocked).then(|| {
-            action(match page {
-                Page::Earlier => Action::Command(target, Command::LoadEarlier),
-                Page::Newer => Action::Command(target, Command::LoadLater),
-                Page::Latest => Action::Latest(target),
-            })
-        })),
+        .on_press_maybe((!blocked).then(|| action(Action::Command(target, Command::LoadEarlier)))),
     )
     .center_x(Length::Fill)
     .padding(step::GAP_S)

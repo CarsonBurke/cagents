@@ -3419,6 +3419,110 @@ fn a_reader_off_the_end_holds_the_window_until_they_return() {
     );
 }
 
+/// A reader held off the end who comes to rest at it without a gesture, as
+/// a page arriving or a wider pane can bring them there, follows the
+/// conversation again at the next update, even one in which what arrived
+/// was left out of the full held window. Nothing else would ask for it, and
+/// the newest history would stay unloaded below them.
+#[test]
+fn a_reader_resting_at_a_held_windows_end_follows_the_conversation_again() {
+    for dropped in [false, true] {
+        let (mut app, card, target, handle) = history_app();
+        publish(&mut app, target, &handle, |snapshot| {
+            snapshot.has_earlier = false;
+            snapshot.history = chat::HistoryExtent {
+                before: 200,
+                after: 0,
+                unfetched: Some(0),
+            };
+            snapshot.items = vec![presentation_text("step", "Ran 2 commands")];
+        });
+        let unloaded = view::Unloaded {
+            before: 20_000.0,
+            after: 0.0,
+        };
+        let scroll = |top| view::Scroll::new(top, 21_000.0, 400.0).with_unloaded(unloaded);
+        scrolled(
+            &mut app,
+            target,
+            scroll(20_300.0),
+            Some(view::Page::Earlier),
+        );
+        settle(&mut app, card, Ok(()));
+        assert!(chat_runtime(&app, card).window_held);
+        // Updates while the reader is away leave the window held.
+        republish(&handle, |_| {});
+        drop(app.handle_chat_ui(Action::Wake(target, Wake::Changed)));
+        assert!(chat_runtime(&app, card).commands.is_idle());
+        // The layout brings the reader to the end, which the view shares
+        // without a model update.
+        chat_runtime(&app, card)
+            .observed_scroll
+            .borrow_mut()
+            .insert(None, scroll(20_600.0));
+        republish(&handle, |snapshot| {
+            if dropped {
+                snapshot.has_later = true;
+                snapshot.history.after = 1;
+            }
+        });
+        drop(app.handle_chat_ui(Action::Wake(target, Wake::Changed)));
+        let runtime = chat_runtime(&app, card);
+        assert!(!runtime.window_held, "dropped: {dropped}");
+        assert_eq!(
+            runtime.commands.in_flight().unwrap().page,
+            Some(view::Page::Latest),
+            "dropped: {dropped}"
+        );
+    }
+}
+
+/// A window can end inside the conversation's newest message, when that
+/// message is too long for one window. The rest of it is space standing for
+/// later history, as any later history is, rather than a control to press,
+/// and reaching that space's end, or flinging into it, takes the reader to
+/// the newest window.
+#[test]
+fn the_rest_of_a_long_newest_message_is_space_the_reader_reaches() {
+    let (mut app, card, target, handle) = history_app();
+    publish(&mut app, target, &handle, |snapshot| {
+        snapshot.has_earlier = false;
+        snapshot.has_later = true;
+        snapshot.history = chat::HistoryExtent {
+            before: 199,
+            after: 0,
+            unfetched: Some(0),
+        };
+        snapshot.items = vec![presentation_text("long", "Final report line 000001")];
+    });
+    let runtime = chat_runtime(&app, card);
+    let unloaded = runtime.unloaded_history();
+    assert!(unloaded.after > 0.0, "{unloaded:?}");
+    let content = unloaded.before + 600.0 + unloaded.after;
+    let scroll = |top| view::Scroll::new(top, content, 100.0).with_unloaded(unloaded);
+    // Flung into the space, short of its end, and at its end, the reader is
+    // at the newest history, not past every cached item.
+    assert!(!scroll(content - 150.0).at_bottom());
+    for top in [content - 150.0, content - 100.0] {
+        assert_eq!(
+            runtime.history_index(scroll(top)),
+            Some(view::Sought::Latest),
+            "{top}"
+        );
+    }
+    scrolled(
+        &mut app,
+        target,
+        scroll(content - 100.0),
+        Some(view::Page::Newer),
+    );
+    let runtime = chat_runtime(&app, card);
+    assert_eq!(
+        runtime.commands.in_flight().unwrap().page,
+        Some(view::Page::Latest)
+    );
+}
+
 /// A fling past the loaded rows into the space standing for unloaded
 /// history still moves the window to the reader rather than only holding
 /// it.
