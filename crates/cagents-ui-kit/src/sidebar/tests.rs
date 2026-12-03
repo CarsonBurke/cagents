@@ -14853,6 +14853,53 @@ fn attention_rows_hold_still_under_the_pointer() {
     assert!(!state.list_held());
 }
 
+/// While the pointer holds the Attention list, a row that comes to have
+/// unread news waits for it to leave, even one ordered above the row under
+/// the pointer, so that row keeps its place (#4770). A question still joins
+/// at once; see `attention_rows_hold_still_under_the_pointer`.
+#[test]
+fn unread_news_under_the_pointer_waits_rather_than_pushing_held_rows_down() {
+    use crate::agent::{Activity, ActivityState, Provider};
+    let mut model = SidebarModel::ready(SidebarMode::Expanded, vec![project()]);
+    let project = project_id(1);
+    let main = model.projects[0].worktrees[0].clone();
+    let feature = model.projects[0].worktrees[1].clone();
+    let earlier = CardId::from_uuid(Uuid::from_u128(84));
+    let held = CardId::from_uuid(Uuid::from_u128(85));
+    // Settled, the feature checkout's pane sorts first.
+    let durable = pane_workspace(&[(earlier, &feature.path), (held, &main.path)]);
+    let activity = |state| Activity {
+        provider: Provider::Codex,
+        state,
+    };
+    let mut state = expanded_worktree_state();
+    state.apply(&SidebarAction::SetFilter(SidebarFilter::Attention));
+    state.set_agent_activity(held, project, main.id, activity(ActivityState::Waiting));
+    refresh_attention(&mut state, &mut model, &durable);
+    let before = vec![SelectionRow::Project(project), SelectionRow::Card(held)];
+    assert_eq!(visible_selection_rows(&model, &state, false), before);
+
+    state.hover_list(&model, false, true);
+    state.observe_agent_update(earlier, project, feature.id);
+    refresh_attention(&mut state, &mut model, &durable);
+    state.follow_list(&model, false);
+    assert_eq!(
+        visible_selection_rows(&model, &state, false),
+        before,
+        "the unread row waits for the pointer"
+    );
+    state.hover_list(&model, false, false);
+    assert_eq!(
+        visible_selection_rows(&model, &state, false),
+        vec![
+            SelectionRow::Project(project),
+            SelectionRow::Card(earlier),
+            SelectionRow::Card(held),
+        ],
+        "and lands in its place once the pointer leaves"
+    );
+}
+
 /// Work that starts while the pointer is on the list joins In progress after
 /// the rows held there.
 #[test]
@@ -14945,16 +14992,133 @@ fn compact_rail_rows_hold_still_under_the_pointer() {
     assert!(shows(&model, &state), "a row whose work ended stays drawn");
     state.release_list_hold();
     assert!(!shows(&model, &state), "and goes once released");
-    // Work starting under the pointer shows at once, and stays drawn once
-    // it ends while the pointer is still there.
+    // Work starting under the pointer waits for it to leave: the rail is in
+    // list order, so the row would join above others and push them down.
     state.hover_list(&model, true, true);
     model.projects[0].channels[0].activity = Some(crate::agent::ActivityState::Working);
+    state.follow_list(&model, true);
+    assert!(
+        !shows(&model, &state),
+        "ordinary work waits for the pointer"
+    );
+    // A question does not wait, and stays drawn once answered while the
+    // pointer is still there.
+    model.projects[0].channels[0].activity = Some(crate::agent::ActivityState::Question);
     assert!(shows(&model, &state));
     state.follow_list(&model, true);
     model.projects[0].channels[0].activity = None;
     assert!(shows(&model, &state));
     state.hover_list(&model, true, false);
     assert!(!shows(&model, &state));
+}
+
+/// A worktree's agent works or replies while the pointer holds the rail:
+/// the worktree waits for the pointer rather than joining among held rows,
+/// unless its agent asks the user something (#4770).
+#[test]
+fn compact_rail_worktree_news_waits_for_the_pointer_unless_it_asks() {
+    use crate::agent::{Activity, ActivityState, Provider};
+    let model = SidebarModel::ready(SidebarMode::Compact, vec![project()]);
+    let project = project_id(1);
+    let worktree = &model.projects[0].worktrees[1];
+    let card = CardId::new();
+    let mut state = SidebarState::default();
+    let activity = |state: ActivityState| Activity {
+        provider: Provider::Codex,
+        state,
+    };
+    state.hover_list(&model, true, true);
+    assert!(!compact_rail_shows_worktree(&state, project, worktree));
+    state.observe_agent_update(card, project, worktree.id);
+    state.set_agent_activity(card, project, worktree.id, activity(ActivityState::Working));
+    assert!(
+        !compact_rail_shows_worktree(&state, project, worktree),
+        "work waits for the pointer"
+    );
+    state.set_agent_activity(
+        card,
+        project,
+        worktree.id,
+        activity(ActivityState::Approval),
+    );
+    assert!(
+        compact_rail_shows_worktree(&state, project, worktree),
+        "an approval does not"
+    );
+    state.set_agent_activity(card, project, worktree.id, activity(ActivityState::Working));
+    state.release_list_hold();
+    assert!(
+        compact_rail_shows_worktree(&state, project, worktree),
+        "and the work shows once the pointer leaves"
+    );
+}
+
+/// While the pointer holds the rail, a channel ordered before a held one
+/// that comes to have news waits for the pointer, so the held row under it
+/// keeps its place; one asking the user joins at once (#4770).
+#[test]
+fn compact_rail_keeps_held_rows_in_place_as_earlier_channels_start() {
+    let mut model = SidebarModel::ready(SidebarMode::Compact, vec![project()]);
+    let channel = |id: u128, title: &str, ordinal, activity| {
+        SidebarChannel::new(
+            ChannelId::from_uuid(Uuid::from_u128(id)),
+            title.into(),
+            false,
+            activity,
+            false,
+            1,
+            true,
+            ordinal,
+        )
+    };
+    model.projects[0]
+        .channels
+        .push(channel(98, "Earlier", 1, None));
+    model.projects[0].channels.push(channel(
+        99,
+        "Held",
+        2,
+        Some(crate::agent::ActivityState::Working),
+    ));
+    let mut state = SidebarState::default();
+    let drawn = |model: &SidebarModel, state: &SidebarState| {
+        model.projects[0]
+            .channels
+            .iter()
+            .filter(|channel| compact_rail_shows_channel(state, channel))
+            .map(|channel| channel.title.clone())
+            .collect::<Vec<_>>()
+    };
+    assert_eq!(drawn(&model, &state), ["Held"]);
+    state.hover_list(&model, true, true);
+    for activity in [
+        crate::agent::ActivityState::Working,
+        crate::agent::ActivityState::Idle,
+    ] {
+        model.projects[0].channels[0].activity = Some(activity);
+        state.follow_list(&model, true);
+        assert_eq!(drawn(&model, &state), ["Held"], "{activity:?} waits");
+    }
+    model.projects[0].channels[0] =
+        channel(98, "Earlier", 1, None).with_attention(AttentionSummary::card(None, true, false));
+    state.follow_list(&model, true);
+    assert_eq!(drawn(&model, &state), ["Held"], "unread news waits");
+    model.projects[0].channels[0].activity = Some(crate::agent::ActivityState::Approval);
+    model.projects[0].channels[0] =
+        model.projects[0].channels[0]
+            .clone()
+            .with_attention(AttentionSummary::card(
+                Some(crate::agent::ActivityState::Approval),
+                true,
+                false,
+            ));
+    assert_eq!(
+        drawn(&model, &state),
+        ["Earlier", "Held"],
+        "an approval does not"
+    );
+    state.hover_list(&model, true, false);
+    assert_eq!(drawn(&model, &state), ["Earlier", "Held"]);
 }
 
 fn progress_hold_fixture() -> (SidebarModel, SidebarState, SelectionRow) {

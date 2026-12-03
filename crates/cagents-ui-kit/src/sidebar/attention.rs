@@ -235,6 +235,12 @@ impl Summary {
         self.waiting != 0 || self.failed != 0 || self.limited != 0 || self.unread != 0
     }
 
+    /// Whether an agent is held up until the user does something: an
+    /// approval, a question, a plan to review or an unnamed wait.
+    pub fn waits_on_user(self) -> bool {
+        self.waiting != 0
+    }
+
     /// The part of the summary that needs the user, without work in
     /// progress. Where a row is listed for what needs the user, a spinner
     /// would claim the row is listed for its work instead.

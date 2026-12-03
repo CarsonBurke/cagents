@@ -4287,6 +4287,7 @@ impl SidebarState {
         self.held_in_list(
             row,
             card.attention.needs_attention() || self.retained_in_attention(row),
+            card.attention.waits_on_user(),
         )
     }
 
@@ -4296,20 +4297,27 @@ impl SidebarState {
         self.held_in_list(
             row,
             channel.needs_attention() || self.retained_in_attention(row),
+            channel.attention.waits_on_user(),
         )
     }
 
     /// Whether the Attention list's main section lists `row`, which `live`
     /// says it would now. While the pointer holds the list, a row it listed
     /// stays, and one held in In progress keeps its slot there, whatever its
-    /// agent has done since. Anything else that needs the user joins at
-    /// once: a new approval or question must not wait for the pointer.
-    fn held_in_list(&self, row: SelectionRow, live: bool) -> bool {
+    /// agent has done since. A row whose agent `asks` the user for something
+    /// joins at once: a new approval or question must not wait for the
+    /// pointer. Other news, such as an unread reply, waits for the pointer to
+    /// leave, since the list is ordered by place rather than arrival and it
+    /// would otherwise land above the row under the pointer and push it down
+    /// (#4770); the header's attention control counts it meanwhile.
+    fn held_in_list(&self, row: SelectionRow, live: bool, asks: bool) -> bool {
         match self.list_hold.get() {
             // A folded In progress section shows no slot to keep.
             Some(hold) => {
                 hold.listed.contains(&row)
-                    || (live && (self.in_progress_collapsed || !hold.in_progress.contains(&row)))
+                    || (live
+                        && asks
+                        && (self.in_progress_collapsed || !hold.in_progress.contains(&row)))
             }
             None => live,
         }
@@ -14437,25 +14445,36 @@ fn navigation_search_ranks(
 /// rows the Attention list keeps in place. Drawing and keyboard order both
 /// ask this, so the two cannot disagree about which rows exist.
 fn compact_rail_shows_channel(state: &SidebarState, channel: &SidebarChannel) -> bool {
+    let row = SelectionRow::Channel(channel.id);
     // The Attention list holds only channels worth a glance.
     state.filter == SidebarFilter::Attention
         || compact_rail_searching(state)
         || channel.selected
-        || channel.needs_attention()
-        || channel.activity.is_some()
         || channel.deletion.is_some()
-        || state.retained_in_attention(SelectionRow::Channel(channel.id))
-        || held_on_rail(state, SelectionRow::Channel(channel.id))
+        || rail_holds(
+            state,
+            row,
+            channel.needs_attention()
+                || channel.activity.is_some()
+                || state.retained_in_attention(row),
+            channel.attention.waits_on_user()
+                || channel
+                    .activity
+                    .is_some_and(crate::agent::ActivityState::waits_on_user),
+        )
 }
 
-/// Whether the rail keeps `row` because the pointer holds it: a row it drew
-/// stays drawn until the pointer leaves, though what put it there is over.
-fn held_on_rail(state: &SidebarState, row: SelectionRow) -> bool {
-    !compact_rail_searching(state)
-        && state
-            .list_hold
-            .get()
-            .is_some_and(|hold| hold.rail.contains(&row))
+/// Whether the rail draws `row`, which `news` says is worth a glance now.
+/// While the pointer holds the rail, a row it drew stays drawn though what
+/// put it there is over, and a row whose agent `asks` the user for something
+/// joins at once. Other news waits for the pointer to leave: the rail keeps
+/// its rows in list order, so a row joining above the one under the pointer
+/// would push that one down (#4770).
+fn rail_holds(state: &SidebarState, row: SelectionRow, news: bool, asks: bool) -> bool {
+    match state.list_hold.get() {
+        Some(hold) if !compact_rail_searching(state) => hold.rail.contains(&row) || (news && asks),
+        _ => news,
+    }
 }
 
 /// [`compact_rail_shows_channel`], for a worktree. A worktree with open panes
@@ -14465,17 +14484,21 @@ fn compact_rail_shows_worktree(
     project: ProjectId,
     worktree: &SidebarWorktree,
 ) -> bool {
+    let activity = state.agent_activity(project, worktree.id);
     compact_rail_searching(state)
         || state.drawn_selection()
             == Some(SidebarSelection::Worktree {
                 project_id: project,
                 worktree_id: worktree.id,
             })
-        || state.has_agent_update(project, worktree.id)
         || state.worktree_has_panes(project, worktree.id)
-        || state.agent_activity(project, worktree.id).is_some()
         || worktree.deletion.is_some()
-        || held_on_rail(state, SelectionRow::Worktree(project, worktree.id))
+        || rail_holds(
+            state,
+            SelectionRow::Worktree(project, worktree.id),
+            state.has_agent_update(project, worktree.id) || activity.is_some(),
+            activity.is_some_and(crate::agent::ActivityState::waits_on_user),
+        )
 }
 
 /// The rail searches only while its popover holds the query.
@@ -14794,6 +14817,9 @@ fn cards_in_display_order<'a>(
 /// finishes or asks something, and a rail row stays drawn. Work that starts
 /// meanwhile joins In progress after the held rows. Anything else waits for
 /// the pointer to leave; the header's attention control still counts it.
+/// The one exception is a row whose agent asks the user for something, an
+/// approval, plan, question or wait: it joins at once, even above a held
+/// row, since hiding a request costs more than a row moving (#4770).
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 struct ListHold {
     /// The rows the Attention list's main section listed.
