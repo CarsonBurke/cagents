@@ -20081,6 +20081,69 @@ fn a_forgotten_antigravity_chat_waits_for_its_original_home_to_be_relinked() {
 }
 
 #[test]
+fn a_forgotten_antigravity_draft_can_relink_and_send_its_first_message() {
+    let provider = Provider::Antigravity;
+    let (mut app, card, target) = draft_app_for(provider);
+    let directory = tempfile::tempdir().unwrap();
+    let home = directory.path().canonicalize().unwrap();
+    let mut registry = crate::account::registry::Registry::default();
+    let link = |registry: &mut crate::account::registry::Registry| {
+        registry
+            .link(provider, uuid::Uuid::new_v4(), home.clone(), None, None, 1)
+            .unwrap()
+    };
+    let original = link(&mut registry);
+    app.account_ui.set_registry(registry.clone());
+    let account = Account::linked(provider, original, home.clone()).id();
+    drop(app.update(Message::ChatUi(Action::ChooseAccount(target, account))));
+    let runtime = chat_runtime_mut(&mut app, card);
+    assert_eq!(chat_account_home(&runtime.session), home.to_str());
+    let attachment = Attachment::file("draft.png");
+    runtime.attachments.push(attachment.clone());
+    write(&mut app, card, "Keep this draft");
+
+    registry.unregister(original).unwrap();
+    app.account_ui.set_registry(registry.clone());
+    submit(&mut app, card);
+    let attempt = chat_runtime_attempt(&app, card);
+    fail_start(
+        &mut app,
+        attempt,
+        "This Antigravity account was removed.",
+        chat::Recovery::Account,
+    );
+
+    assert_eq!(app.antigravity_recovery_home(card), home.to_str());
+    let labels = visible_text(&app, card);
+    assert!(labels.iter().any(|line| line == "Relink original home"));
+    assert!(labels.iter().any(|line| line == home.to_str().unwrap()));
+    submit(&mut app, card);
+    assert!(!app.chat_start_pending(card));
+    let runtime = chat_runtime(&app, card);
+    assert_eq!(runtime.composer.text(), "Keep this draft");
+    assert_eq!(runtime.attachments, [attachment.clone()]);
+
+    let key = link(&mut registry);
+    drop(
+        app.update(Message::AccountUi(account_ui::Action::LinkReady {
+            key,
+            result: Ok(registry),
+        })),
+    );
+    assert!(
+        !app.chat_start_pending(card),
+        "linking never sends the draft"
+    );
+    assert!(app.account_recovery_controls(card).is_none());
+    submit(&mut app, card);
+    let pending = app.chat_ui.attempt(card).unwrap();
+    assert_eq!(chat_account_home(&pending.session), home.to_str());
+    let queued = chat_runtime(&app, card).queued.as_ref().unwrap();
+    assert_eq!(queued.prompt.source.text(), "Keep this draft");
+    assert_eq!(queued.prompt.attachments, [attachment]);
+}
+
+#[test]
 fn a_chat_view_reads_its_account_choices_without_resolving_account_homes() {
     let (mut app, card, _) = live_app(Some(KNOWN_THREAD));
     let work = app.account_ui.add_managed_fixture(Provider::Codex, 106);

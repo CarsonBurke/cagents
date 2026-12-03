@@ -118,6 +118,10 @@ pub(in crate::app) fn link_id() -> widget::Id {
     widget::Id::new("accounts.link-home")
 }
 
+pub(super) fn scroll_id() -> widget::Id {
+    widget::Id::new("accounts.scroll")
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum Column {
     Plan,
@@ -579,6 +583,7 @@ fn table(app: &Cagents, width: f32) -> Element<'_, Message> {
         .padding(Padding::from([space::L, GUTTER]))
         .center_x(Length::Fill),
     )
+    .id(scroll_id())
     .direction(iced::widget::scrollable::Direction::Vertical(
         design::scrollbar(),
     ))

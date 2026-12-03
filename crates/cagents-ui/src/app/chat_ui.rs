@@ -1580,6 +1580,7 @@ fn unnamed_agent_conversation(session: &chat::Session) -> String {
 const ANTIGRAVITY_ORIGINAL_HOME_NOTE: &str =
     "Your message wasn’t sent. Antigravity keeps this conversation in its original account home.";
 const ANTIGRAVITY_NEW_CHAT_NOTE: &str = "Your message wasn’t sent. Antigravity keeps this conversation in its original account home. You can copy your draft to a new chat on another account.";
+const RELINK_DRAFT_NOTE: &str = "Relink the original account home, then send your draft.";
 
 /// Why sending cannot move a conversation to another account yet: a
 /// background subagent holds it, which the daemon would refuse to close.
@@ -10555,8 +10556,8 @@ impl Cagents {
         })
     }
 
-    /// Antigravity's saved conversation remains at its original account
-    /// home. Wait for that home to be relinked before retrying the start.
+    /// The Antigravity home refused at start still needs to be linked before
+    /// retrying this launch.
     pub(super) fn antigravity_recovery_home(&self, card: CardId) -> Option<&str> {
         if !self.chat_ui.removed_accounts.contains(&card) {
             return None;
@@ -10564,10 +10565,11 @@ impl Cagents {
         let CardKind::Chat(source) = &self.card_state(card)?.kind else {
             return None;
         };
-        if source.launch.provider != Provider::Antigravity {
+        if source.launch.provider != Provider::Antigravity
+            || (source.launch.session_id.is_none() && !source.is_unstarted())
+        {
             return None;
         }
-        source.launch.session_id.as_ref()?;
         if self.chat_account_is_listed(Provider::Antigravity, &source.launch.recipe) {
             return None;
         }
@@ -10581,11 +10583,14 @@ impl Cagents {
         let Some(CardKind::Chat(source)) = self.card_state(card).map(|state| &state.kind) else {
             return None;
         };
-        source.launch.session_id.as_ref()?;
         let pending = self.chat_start_pending(card);
         let restorable = self.chat_ui.restorable_accounts.get(&card);
         let antigravity = source.launch.provider == Provider::Antigravity;
         let home = self.antigravity_recovery_home(card);
+        let draft = source.is_unstarted();
+        if source.launch.session_id.is_none() && !(draft && home.is_some()) {
+            return None;
+        }
         if antigravity && home.is_none() && restorable.is_none() {
             // The account is listed again. Retry starts this same chat.
             return None;
@@ -10628,9 +10633,11 @@ impl Cagents {
             if content.is_empty() {
                 let home = home?;
                 content.extend([
-                    design::caption(
-                        "Relink the original account home, then retry this conversation.",
-                    )
+                    design::caption(if draft {
+                        RELINK_DRAFT_NOTE
+                    } else {
+                        "Relink the original account home, then retry this conversation."
+                    })
                     .into(),
                     widget::selectable_text(self.account_ui.display_home_path(home))
                         .wrapping(iced::widget::text::Wrapping::WordOrGlyph)
@@ -14248,6 +14255,7 @@ impl Cagents {
     /// anything an earlier start of this card may have left in the daemon.
     fn start_chat_draft(&mut self, target: Target) -> Task<Message> {
         if self.chat_start_pending(target.card)
+            || self.antigravity_recovery_home(target.card).is_some()
             || self
                 .card_state(target.card)
                 .is_none_or(|state| !state.existence.is_open())
@@ -17296,13 +17304,28 @@ impl Cagents {
                         // an identity of its own.
                         // Each refusal follows the reader's own send, so
                         // each one asks for its account to be restored.
+                        let account_refused = failure.recovery == chat::Recovery::Account
+                            && attempt.session.launch.provider == Provider::Antigravity
+                            && chat_account_home(&attempt.session).is_some();
+                        if account_refused {
+                            // The local account list can still be catching up
+                            // with the daemon's refusal.
+                            self.chat_ui.removed_accounts.insert(target.card);
+                        }
+                        let needs_link = account_refused
+                            && !self.chat_account_is_listed(
+                                Provider::Antigravity,
+                                &attempt.session.launch.recipe,
+                            );
                         if let Some(CardRuntime::Chat(runtime)) = self.cards.get_mut(&target.card) {
                             runtime.unqueue();
                             runtime.capacity_refusal = (failure.recovery
                                 == chat::Recovery::Capacity)
                                 .then(|| failure.message.clone());
                             runtime.start_blocked = blocked_recovery::Reopen::of(failure.recovery);
-                            runtime.error = Some(failure.message);
+                            // The relink controls explain this refusal and
+                            // disappear when the home becomes available again.
+                            runtime.error = (!needs_link).then_some(failure.message);
                         }
                         let restore = match failure.recovery {
                             chat::Recovery::Account => {

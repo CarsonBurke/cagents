@@ -4768,9 +4768,15 @@ impl Runtime {
         // the moment the preference changed. The steering and queueing modes
         // still say so, because there the mode is not what a reader expects
         // Enter to do.
-        let unsendable = self
-            .start_blocked
-            .map(|reopen| reopen.unsendable(fresh_available));
+        let unsendable = waiting_for_account_home
+            .then_some(blocked_recovery::Unsendable {
+                placeholder: "Relink to send",
+                reason: "relink the original account home before sending",
+            })
+            .or_else(|| {
+                self.start_blocked
+                    .map(|reopen| reopen.unsendable(fresh_available))
+            });
         let placeholder = composer_hint(
             transitioning,
             unsendable,
@@ -5060,6 +5066,7 @@ impl Runtime {
                         .on_press_maybe(
                             (available
                                 && !self.start_blocked.is_some()
+                                && !waiting_for_account_home
                                 && !self.provider_coming_up())
                             .then(|| action(Action::SubmitControl(target, mode))),
                         )

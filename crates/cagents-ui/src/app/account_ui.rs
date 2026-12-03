@@ -211,6 +211,10 @@ impl OmpRecord {
 }
 
 impl State {
+    pub(super) fn link_home_input(&self) -> Option<widget::Id> {
+        self.table.link.as_ref().map(|_| table::link_id())
+    }
+
     /// The managed home at `path`, of an account the daemon just refused
     /// because its account list does not name it, when that home may still
     /// be on its device: one a lost or reset account list stranded, which
@@ -5110,13 +5114,21 @@ impl Cagents {
                 widget::text_input::focus(table::link_id())
             }
             Action::RelinkAntigravityHome(path) => {
-                let open = self.update_account_ui(Action::OpenPane);
                 if self.account_ui.table.linking {
-                    return open;
+                    return self.update_account_ui(Action::OpenPane);
                 }
                 self.account_ui.table.close_popups();
                 self.account_ui.table.link = Some((Provider::Antigravity, path));
-                Task::batch([open, widget::text_input::focus(table::link_id())])
+                // Set up the form first so opening Accounts focuses its input.
+                let open = self.update_account_ui(Action::OpenPane);
+                Task::batch([
+                    open,
+                    iced::widget::operation::snap_to(
+                        table::scroll_id(),
+                        iced::widget::scrollable::RelativeOffset::START,
+                    )
+                    .map(cosmic::Action::App),
+                ])
             }
             Action::LinkInput(path) => {
                 if !self.account_ui.table.linking
@@ -15757,7 +15769,7 @@ mod app_tests {
     }
 
     #[test]
-    fn relinking_a_chat_opens_accounts_with_the_saved_home_prefilled() {
+    fn relinking_a_chat_opens_accounts_with_the_saved_home_prefilled_and_focused() {
         let mut app = context_inspector_test_app(false);
         let home = "/fixture/accounts/agy/original".to_owned();
         let _ = app.update(Message::AccountUi(Action::RelinkAntigravityHome(
@@ -15767,6 +15779,13 @@ mod app_tests {
         assert_eq!(
             app.account_ui.table.link.as_ref(),
             Some(&(Provider::Antigravity, home))
+        );
+        // The pane's own focus operation must land on the path input. A
+        // separate request would compete with the pane taking the keyboard.
+        let focus = app.open_utility_card(CardKind::Accounts);
+        assert_eq!(
+            crate::app::tests::focused(&app, focus),
+            Some(table::link_id())
         );
     }
 

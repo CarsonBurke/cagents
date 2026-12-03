@@ -10549,6 +10549,10 @@ impl Cagents {
             // Arriving at settings means looking for one, so the keyboard
             // lands in its search field.
             Some(CardRuntime::Settings) => crate::settings_widgets::search_id(),
+            Some(CardRuntime::Accounts) => self
+                .account_ui
+                .link_home_input()
+                .unwrap_or_else(|| self.card_header_widget_id(card)),
             // An ended card without its final screen answers the keyboard
             // with its primary action, which Enter then presses.
             Some(CardRuntime::Completed) if self.ended_terminal(card).is_some() => {
