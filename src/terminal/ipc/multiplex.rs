@@ -26,6 +26,8 @@ use thiserror::Error;
 use super::{FrameCodec, FrameError};
 
 #[cfg(any(feature = "host", feature = "ui"))]
+pub mod carrier;
+#[cfg(any(feature = "host", feature = "ui"))]
 pub mod driver;
 pub mod negotiation;
 
@@ -287,28 +289,8 @@ impl Flow {
     }
 
     pub fn queue_data(&mut self, id: StreamId, bytes: &[u8]) -> Result<(), FlowError> {
-        let amount = chunk_amount(bytes)?;
         let stream = self.streams.get_mut(&id).ok_or(FlowError::UnknownStream)?;
-        if stream.send != SendState::Open {
-            return Err(FlowError::StreamClosed);
-        }
-        if bytes.len() > stream.traffic.max_chunk_bytes() {
-            return Err(FlowError::ChunkSize);
-        }
-        let (byte_limit, chunk_limit) = match stream.traffic {
-            Traffic::Control => (MAX_QUEUED_BYTES, MAX_QUEUED_CHUNKS),
-            Traffic::Bulk => (
-                MAX_QUEUED_BYTES - CONTROL_RESERVE,
-                MAX_QUEUED_CHUNKS - RESERVED_CONTROL_CHUNKS,
-            ),
-        };
-        if amount > stream.send_credit
-            || self.queued_bytes + amount as usize > byte_limit
-            || self.queued_chunks >= chunk_limit
-        {
-            return Err(FlowError::WouldBlock);
-        }
-
+        let amount = Self::admit_data(stream, bytes.len(), self.queued_bytes, self.queued_chunks)?;
         stream.send_credit -= amount;
         self.queued_bytes += amount as usize;
         self.queued_chunks += 1;
@@ -319,6 +301,42 @@ impl Flow {
             self.ready(traffic).push_back(id);
         }
         Ok(())
+    }
+
+    #[cfg(any(feature = "host", feature = "ui"))]
+    fn check_send(&self, id: StreamId, length: usize) -> Result<(), FlowError> {
+        let stream = self.streams.get(&id).ok_or(FlowError::UnknownStream)?;
+        Self::admit_data(stream, length, self.queued_bytes, self.queued_chunks).map(|_| ())
+    }
+
+    fn admit_data(
+        stream: &Stream,
+        length: usize,
+        queued_bytes: usize,
+        queued_chunks: usize,
+    ) -> Result<u32, FlowError> {
+        if stream.send != SendState::Open {
+            return Err(FlowError::StreamClosed);
+        }
+        if length == 0 || length > stream.traffic.max_chunk_bytes() {
+            return Err(FlowError::ChunkSize);
+        }
+        let amount = (length + CHUNK_OVERHEAD) as u32;
+        let (byte_limit, chunk_limit) = match stream.traffic {
+            Traffic::Control => (MAX_QUEUED_BYTES, MAX_QUEUED_CHUNKS),
+            Traffic::Bulk => (
+                MAX_QUEUED_BYTES - CONTROL_RESERVE,
+                MAX_QUEUED_CHUNKS - RESERVED_CONTROL_CHUNKS,
+            ),
+        };
+        if amount > stream.send_credit
+            || queued_bytes + amount as usize > byte_limit
+            || queued_chunks >= chunk_limit
+        {
+            return Err(FlowError::WouldBlock);
+        }
+
+        Ok(amount)
     }
 
     /// Order completion behind the stream's accepted data. The peer may

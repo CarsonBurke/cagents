@@ -8,12 +8,13 @@
 use std::{
     collections::BTreeMap,
     io::{self, Read},
+    sync::Arc,
 };
 
 use thiserror::Error;
 use tokio::{
     net::UnixStream,
-    sync::{mpsc, oneshot},
+    sync::{Notify, mpsc, oneshot},
 };
 
 use super::{
@@ -75,6 +76,7 @@ impl Drop for LaneChunk {
 pub struct Lane {
     id: StreamId,
     traffic: Traffic,
+    epoch: Arc<()>,
     commands: mpsc::Sender<Command>,
     mailbox: mpsc::Receiver<LaneEvent>,
     cancellation: Option<mpsc::UnboundedSender<Cancellation>>,
@@ -87,11 +89,53 @@ impl Lane {
         if bytes.is_empty() || bytes.len() > self.traffic.max_chunk_bytes() {
             return Err(FlowError::ChunkSize.into());
         }
-        self.apply(|| Operation::Queue(bytes.to_vec())).await
+        self.apply(|| Operation::Queue {
+            bytes: bytes.to_vec(),
+            wake: None,
+        })
+        .await
     }
 
     pub async fn finish(&self) -> Result<(), LaneError> {
-        self.apply(|| Operation::Finish).await
+        self.apply(|| Operation::Finish(None)).await
+    }
+
+    pub(super) fn traffic(&self) -> Traffic {
+        self.traffic
+    }
+
+    pub(super) fn epoch(&self) -> &Arc<()> {
+        &self.epoch
+    }
+
+    pub(super) async fn queue_wait(
+        &mut self,
+        bytes: &[u8],
+        wake: &Arc<Notify>,
+    ) -> Result<(), LaneError> {
+        loop {
+            let result = self
+                .apply(|| Operation::Queue {
+                    bytes: bytes.to_vec(),
+                    wake: Some(Arc::clone(wake)),
+                })
+                .await;
+            match result {
+                Err(LaneError::Flow(FlowError::WouldBlock)) => {
+                    tokio::select! {
+                        () = wake.notified() => {}
+                        () = self.commands.closed() => return Err(LaneError::Closed),
+                    }
+                }
+                result => return result,
+            }
+        }
+    }
+
+    pub(super) async fn finish_flushed(&mut self) -> Result<(), LaneError> {
+        let (finished, completion) = oneshot::channel();
+        self.apply(|| Operation::Finish(Some(finished))).await?;
+        completion.await.map_err(|_| LaneError::Closed)
     }
 
     /// Queue cancellation of both directions and wait for local admission.
@@ -143,8 +187,11 @@ impl Drop for Lane {
 }
 
 enum Operation {
-    Queue(Vec<u8>),
-    Finish,
+    Queue {
+        bytes: Vec<u8>,
+        wake: Option<Arc<Notify>>,
+    },
+    Finish(Option<oneshot::Sender<()>>),
 }
 
 struct Command {
@@ -166,6 +213,8 @@ pub struct Driver {
     cancellations: mpsc::UnboundedReceiver<Cancellation>,
     return_credit: mpsc::UnboundedSender<Chunk>,
     returned_credits: mpsc::UnboundedReceiver<Chunk>,
+    waiting: BTreeMap<StreamId, (usize, Arc<Notify>)>,
+    finishing: BTreeMap<StreamId, oneshot::Sender<()>>,
 }
 
 impl Driver {
@@ -175,6 +224,7 @@ impl Driver {
         admitted: impl IntoIterator<Item = (StreamId, Traffic)>,
     ) -> Result<(Self, BTreeMap<StreamId, Lane>), FlowError> {
         let mut flow = Flow::with_receive_budget(budget);
+        let epoch = Arc::new(());
         let (sender, commands) = mpsc::channel(PENDING_COMMANDS);
         // A non-cloneable Lane can enqueue one cancellation, and a returned
         // chunk keeps its receive reservation until the driver consumes it.
@@ -194,6 +244,7 @@ impl Driver {
                 Lane {
                     id,
                     traffic,
+                    epoch: Arc::clone(&epoch),
                     commands: sender.clone(),
                     mailbox,
                     cancellation: Some(cancel.clone()),
@@ -209,6 +260,8 @@ impl Driver {
                 cancellations,
                 return_credit,
                 returned_credits,
+                waiting: BTreeMap::new(),
+                finishing: BTreeMap::new(),
             },
             lanes,
         ))
@@ -236,8 +289,12 @@ impl Driver {
                     readiness?;
                     match reader.read(&mut SocketReader(&self.socket)) {
                         Ok(Some(frame)) => {
+                            let may_unblock = matches!(&frame, Frame::Credit { .. } | Frame::Cancel { .. });
                             let received = self.flow.receive(frame)?;
                             self.deliver(received, &mut outbound)?;
+                            if may_unblock {
+                                self.wake_writers();
+                            }
                         }
                         Ok(None) => return Err(DriverError::Disconnected),
                         Err(FrameError::Io(error)) if error.kind() == io::ErrorKind::WouldBlock => {}
@@ -255,9 +312,18 @@ impl Driver {
                             self.flow.consumed(chunk);
                         }
                         let Some(frame) = self.flow.next_frame() else { continue; };
+                        if matches!(&frame, Frame::Data { .. }) {
+                            self.wake_writers();
+                        }
                         outbound.stage(frame, &mut writer)?;
                     }
                     outbound.write(&self.socket)?;
+                    if !outbound.pending()
+                        && let Some(id) = outbound.finished_lane.take()
+                        && let Some(finished) = self.finishing.remove(&id)
+                    {
+                        let _ = finished.send(());
+                    }
                 }
             }
         }
@@ -270,10 +336,34 @@ impl Driver {
             completed,
         } = command;
         let result = match operation {
-            Operation::Queue(bytes) => self.flow.queue_data(id, &bytes),
-            Operation::Finish => self.flow.finish(id),
+            Operation::Queue { bytes, wake } => {
+                let result = self.flow.queue_data(id, &bytes);
+                if matches!(result, Err(FlowError::WouldBlock))
+                    && let Some(wake) = wake
+                {
+                    self.waiting.insert(id, (bytes.len(), wake));
+                }
+                result
+            }
+            Operation::Finish(flushed) => self.flow.finish(id).map(|()| {
+                if let Some(flushed) = flushed {
+                    self.finishing.insert(id, flushed);
+                }
+            }),
         };
         let _ = completed.send(result);
+    }
+
+    fn wake_writers(&mut self) {
+        let flow = &self.flow;
+        self.waiting.retain(|id, (length, wake)| {
+            if matches!(flow.check_send(*id, *length), Err(FlowError::WouldBlock)) {
+                true
+            } else {
+                wake.notify_one();
+                false
+            }
+        });
     }
 
     fn cancel_waiting(&mut self, outbound: &mut Outbound) -> Result<(), FlowError> {
@@ -299,11 +389,15 @@ impl Driver {
 
     fn retire_lane(&mut self, id: StreamId, outbound: &mut Outbound) -> Result<(), FlowError> {
         self.mailboxes.remove(&id);
+        self.finishing.remove(&id);
         outbound.discard_data(id);
-        match self.flow.cancel(id) {
-            Ok(()) | Err(FlowError::UnknownStream) => Ok(()),
-            Err(error) => Err(error),
+        if let Err(error) = self.flow.cancel(id)
+            && error != FlowError::UnknownStream
+        {
+            return Err(error);
         }
+        self.wake_writers();
+        Ok(())
     }
 
     fn deliver(&mut self, received: Received, outbound: &mut Outbound) -> Result<(), DriverError> {
@@ -318,6 +412,7 @@ impl Driver {
             ),
             Received::Finished(id) => (id, LaneEvent::Finished, true),
             Received::Cancelled(id) => {
+                self.finishing.remove(&id);
                 outbound.discard_data(id);
                 (id, LaneEvent::Cancelled, true)
             }
@@ -345,6 +440,7 @@ struct Outbound {
     wire: Vec<u8>,
     written: usize,
     data_lane: Option<StreamId>,
+    finished_lane: Option<StreamId>,
 }
 
 impl Outbound {
@@ -357,6 +453,10 @@ impl Outbound {
         self.written = 0;
         self.data_lane = match &frame {
             Frame::Data { stream, .. } => Some(*stream),
+            _ => None,
+        };
+        self.finished_lane = match &frame {
+            Frame::Finish { stream } => Some(*stream),
             _ => None,
         };
         writer.write(&mut self.wire, &frame)
