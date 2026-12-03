@@ -3,7 +3,7 @@
 use super::{
     ClientId, CloseTarget, DirectResume, Handle, ProtocolError, Provider, ResumeExecution,
     ServerResponse, Session, SharedHost, attached, direct_resume_account, error, paired_close,
-    require_same_resume_account, resume_direct, retryable_unavailable, validate_proof,
+    require_same_resume_account, resume_direct_request, retryable_unavailable, validate_proof,
 };
 use crate::{account::scope::LaunchAccountScope, chat::ANTIGRAVITY_BYPASS, model::LaunchRecipe};
 
@@ -99,7 +99,7 @@ pub(super) fn restart(
     }
     // Resume under the stopped writer's exact recovery environment, not the
     // window's launcher or most recently selected account.
-    resume_direct(host, client, source, Default::default(), None)
+    resume_direct_request(host, client, source, Default::default(), None, true)
 }
 
 /// Carry the provider's last model selection into its private replacement

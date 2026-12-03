@@ -34,8 +34,6 @@ fn antigravity_restarts_under_asking_with_an_exact_saved_identity() {
         project,
         "--surface",
         "chat",
-        "--permission-mode",
-        ANTIGRAVITY_BYPASS,
         "--prompt",
         "Initialize the conversation",
     ]);
@@ -90,6 +88,14 @@ fn antigravity_restarts_under_asking_with_an_exact_saved_identity() {
         handoff.unwrap_err().message.contains("Finish that restart"),
         "a stopped source must never hand off its old bypass policy"
     );
+    assert!(
+        wire.try_request(ClientRequest::ChatResumeDirect {
+            source: source.clone(),
+            execution_environment: Default::default(),
+        })
+        .is_err(),
+        "the asking receipt is only used by the operation that owns its dispatch gate"
+    );
     fs::remove_file(signed_out).unwrap();
 
     let ServerResponse::ChatAttached { session, snapshot } = wire.request(request.clone()) else {
@@ -138,8 +144,8 @@ fn antigravity_restarts_under_asking_with_an_exact_saved_identity() {
     assert_eq!(sent["run"]["state"], "Succeeded", "{sent}");
     fixture.cli(&["agent", "close", agent]);
 
-    // Reopen by the original saved launch, including its obsolete bypass
-    // flag. The remembered asking policy has priority over it.
+    // Reopen with the original saved launch while its account still always
+    // proceeds by default. The conversation remembers asking.
     let reopened = start(
         &mut wire,
         Session {

@@ -4052,6 +4052,7 @@ fn start_publishing(
                     });
                 if let Err(failure) = pair {
                     drop(state);
+                    drop(publication_store);
                     let _ = record.handle.close();
                     return Err(failure);
                 }
@@ -4062,6 +4063,7 @@ fn start_publishing(
                 .filter(|resume| **resume == *requested)
             else {
                 drop(state);
+                drop(publication_store);
                 let _ = record.handle.close();
                 return Err(retryable_unavailable(
                     "The stopped conversation changed before its replacement was installed",
@@ -5180,6 +5182,24 @@ pub(in crate::host) fn resume_direct(
     execution_environment: crate::terminal_ipc::ChatExecutionEnvironment,
     retry_origin: Option<&Origin>,
 ) -> Result<ServerResponse, ProtocolError> {
+    resume_direct_request(
+        host,
+        client,
+        source,
+        execution_environment,
+        retry_origin,
+        false,
+    )
+}
+
+fn resume_direct_request(
+    host: &SharedHost,
+    client: ClientId,
+    source: Session,
+    execution_environment: crate::terminal_ipc::ChatExecutionEnvironment,
+    retry_origin: Option<&Origin>,
+    asking_restart: bool,
+) -> Result<ServerResponse, ProtocolError> {
     let (current, ended, resume) = {
         let mut state = host.lock().unwrap_or_else(|p| p.into_inner());
         validate_proof(source.proof.as_ref(), state.proof())?;
@@ -5195,6 +5215,9 @@ pub(in crate::host) fn resume_direct(
             ));
         }
         let record = state.chats.get(&source.id).ok_or_else(changed)?;
+        if !asking_restart && record.handle.asking_restart_armed() {
+            return Err(changed());
+        }
         let execution = if record.handle.is_completed() {
             ResumeExecution::Stopped(record.execution_instance)
         } else {
@@ -5205,7 +5228,14 @@ pub(in crate::host) fn resume_direct(
             .get(&source.id)
             .filter(|resume| resume.source == source && resume.execution == execution)
             .cloned()
-            .or_else(|| stopped_login::candidate(&state, &source))
+            .or_else(|| {
+                if asking_restart {
+                    None
+                } else {
+                    stopped_login::candidate(&state, &source)
+                }
+            })
+            .filter(|resume| resume.asking_restart == asking_restart)
             .ok_or_else(changed)?;
         let current = record.current_session();
         let mut expected = source.clone();
@@ -5282,7 +5312,7 @@ pub(in crate::host) fn resume_direct(
         Some((&ended, &resume, retry_origin)),
     )?
     .into_response(host)?;
-    if let ServerResponse::ChatAttached { session, .. } = &response {
+    if !asking_restart && let ServerResponse::ChatAttached { session, .. } = &response {
         super::agent_execution::follow_restart(host, session);
     }
     Ok(response)
