@@ -3990,6 +3990,7 @@ impl Cagents {
         // Capture before alias or canonical removal can detach a pane. All
         // views in this snapshot share one final camera/visibility projection.
         let viewport = self.workspace.capture_viewport_anchor();
+        self.revalidate_writable_reopening_attachments();
         let presentation = matches!(projection, ViewProjection::Selected(_));
         debug_assert_eq!(
             topology.is_none(),
@@ -5060,13 +5061,19 @@ impl Cagents {
                 tasks.push(pending);
                 current.extend(saved_copy);
             }
-            self.return_to_shared_chat_admission(pane.id);
-            self.prepare_shared_chat_upgrade(pane);
-            if self.chat_awaiting_admission(pane.id) {
-                let (task, saved_copy) = self.admit_shared_chat(pane);
-                tasks.push(task);
-                current.extend(saved_copy);
-            }
+            let retaining_attachment =
+                if let Some(task) = self.admit_reopening_attachment(&view.scope, pane) {
+                    tasks.push(task);
+                    true
+                } else {
+                    self.prepare_shared_chat_upgrade(pane);
+                    if self.chat_awaiting_admission(pane.id) {
+                        let (task, saved_copy) = self.admit_shared_chat(pane);
+                        tasks.push(task);
+                        current.extend(saved_copy);
+                    }
+                    false
+                };
             let keep_live = self.observe_terminal_save(pane);
             if !keep_live {
                 let title_changed =
@@ -5159,7 +5166,8 @@ impl Cagents {
                     // window started before that start replies. The start owns
                     // the card's runtime, with its transcript and draft, and
                     // puts the conversation in the card itself once it is saved.
-                    let resuming = matches!(&pane.kind, CardKind::Chat(session) if self.chat_resume_in_flight(pane.id, session));
+                    let preserves_chat = retaining_attachment
+                        || matches!(&pane.kind, CardKind::Chat(session) if self.chat_resume_in_flight(pane.id, session));
                     if *saved != pane.kind
                         && matches!(self.cards.get(&pane.id), Some(CardRuntime::Repository(runtime)) if runtime.is_dirty() || runtime.is_saving())
                     {
@@ -5168,7 +5176,7 @@ impl Cagents {
                         ));
                         continue;
                     }
-                    if *saved != pane.kind && !resuming {
+                    if *saved != pane.kind && !preserves_chat {
                         // Runtime metadata can change, but an exact live actor
                         // remains attached unless the session identity changes.
                         let same_session = match (&*saved, &pane.kind) {
@@ -5236,7 +5244,7 @@ impl Cagents {
                     let changed = self.card_state(pane.id).is_some_and(|current| {
                         (!reported && !keep_live && current.title != pane.title)
                             || !keep_live && current.width_fraction != pane.width_fraction
-                            || (!resuming && current.kind != *kind)
+                            || (!preserves_chat && current.kind != *kind)
                     });
                     if changed && let Some(current) = self.card_state_mut(pane.id) {
                         if !reported && !keep_live {
@@ -5245,7 +5253,7 @@ impl Cagents {
                         if !keep_live {
                             current.width_fraction = pane.width_fraction;
                         }
-                        if !resuming {
+                        if !preserves_chat {
                             current.kind = kind.into_owned();
                         }
                     }
@@ -5255,7 +5263,7 @@ impl Cagents {
                     // replacing it would discard the first start's reply.
                     // A different canonical descriptor still needs attachment.
                     let starting = matches!(&pane.kind, CardKind::Chat(session) if self.chat_start_matches(pane.id, session));
-                    if resuming || self.holds_reopen(pane.id) {
+                    if preserves_chat || self.holds_reopen(pane.id) {
                         // Its start attaches the card, or the close it waits
                         // behind does once it has stopped its conversation.
                     } else if !self.cards.contains_key(&pane.id) && !starting {

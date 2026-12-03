@@ -471,6 +471,7 @@ pub enum Action {
     Switch(CardId),
     Ready(Target, Ready),
     ReopeningReady(Target, Ready),
+    ReopeningCommitted(Target, Result<(), String>),
     ReadyAfterExitedQueue(Target, TerminalId, Arc<Vec<chat::QueuedMessage>>, Ready),
     AccountCommitted(Target, Ready, Result<(), String>),
     UpgradeCommitted(Target, Ready, Result<(), String>),
@@ -1127,6 +1128,7 @@ impl Action {
             Self::Switch(..) => "Switch",
             Self::Ready(..) => "Ready",
             Self::ReopeningReady(..) => "ReopeningReady",
+            Self::ReopeningCommitted(..) => "ReopeningCommitted",
             Self::ReadyAfterExitedQueue(..) => "ReadyAfterExitedQueue",
             Self::AccountCommitted(..) => "AccountCommitted",
             Self::UpgradeCommitted(..) => "UpgradeCommitted",
@@ -1333,6 +1335,7 @@ impl Action {
             self,
             Self::Ready(..)
                 | Self::ReopeningReady(..)
+                | Self::ReopeningCommitted(..)
                 | Self::ReadyAfterExitedQueue(..)
                 | Self::DraftStartCheckpointed(..)
                 | Self::DraftPermissionResolved(..)
@@ -4024,7 +4027,7 @@ pub(super) struct Runtime {
     pub(super) target: Target,
     pub(super) session: chat::Session,
     connection: Connection,
-    reopening: Option<(crate::workspace_model::views::Scope, chat::Session)>,
+    reopening: Option<pending_admission::ReopeningAttachment>,
     /// Set only by exact shared-view retirement, independently of transport failure.
     closed_elsewhere: bool,
     /// The usage limit stopping the conversation, as the daemon judges it.
@@ -11783,6 +11786,16 @@ impl Cagents {
                 }
                 _ => None,
             })
+            .chain(self.cards.iter().filter_map(|(card, runtime)| {
+                match runtime {
+                    CardRuntime::Chat(runtime) => runtime
+                        .reopening
+                        .as_ref()
+                        .and_then(pending_admission::ReopeningAttachment::pending_source)
+                        .map(|source| (*card, source)),
+                    _ => None,
+                }
+            }))
             .collect::<HashMap<_, _>>();
         let writer_identity = self
             .session
@@ -17221,6 +17234,10 @@ impl Cagents {
                     self.finish_reopening_chat(target, result)
                 });
             }
+            Action::ReopeningCommitted(target, result) => {
+                self.finish_reopening_chat_commit(target, result);
+                return Task::none();
+            }
             Action::Ready(target, ready) => {
                 let result = ready.0.lock().ok().and_then(|mut ready| ready.take());
                 let Some(result) = result else {
@@ -18448,8 +18465,12 @@ impl Cagents {
                         || handle.session() != runtime.session)
                 {
                     // Losing an attach-only reader cannot authorize a new actor.
-                    runtime.end_reopening_attachment();
-                    return Task::none();
+                    self.detach_reopening_chat_attachment(target.card);
+                    return if self.workspace_write_held() {
+                        Task::none()
+                    } else {
+                        self.reconcile_shared_views()
+                    };
                 }
                 runtime.refresh_session();
                 let lost = matches!(wake, Wake::Disconnected(_));

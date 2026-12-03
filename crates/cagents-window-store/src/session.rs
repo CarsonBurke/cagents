@@ -2622,9 +2622,21 @@ impl PendingWrites {
             )
         };
         if !self.chat_rebindings.is_empty() && snapshot.cards.iter().any(needs_translation) {
-            for state in &mut Arc::make_mut(snapshot).cards {
+            let snapshot = Arc::make_mut(snapshot);
+            for state in &mut snapshot.cards {
                 if needs_translation(state) {
-                    state.kind = CardKind::Chat(self.chat_rebindings[&state.id].1.clone());
+                    let (source, replacement) = &self.chat_rebindings[&state.id];
+                    state.kind = CardKind::Chat(replacement.clone());
+                    // A remote retirement can leave an inert draft here while
+                    // the earlier rebind commits. Its admission marker must
+                    // follow the translated card or startup may restore it.
+                    if snapshot.local_only_cards.contains(&state.id)
+                        && snapshot.pending_chat_admissions.get(&state.id) == Some(source)
+                    {
+                        snapshot
+                            .pending_chat_admissions
+                            .insert(state.id, replacement.clone());
+                    }
                 }
             }
         }

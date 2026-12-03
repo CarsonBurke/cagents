@@ -2811,12 +2811,11 @@ impl Cagents {
                 Task::none()
             }
             ModelUpdate::Unavailable(error) => {
+                self.detach_reopening_chat_attachments();
                 if self.shared_views.reopening.is_some() {
                     self.set_workspace_reopening(Some(
                         super::shared_views::WorkspaceReopening::Unverified,
                     ));
-                    let model = self.workspace_model.clone();
-                    self.validate_reopening_chat_attachments(&model, &[], None);
                     return Task::none();
                 }
                 tracing::debug!(%error, "this daemon has no shared workspace model");
