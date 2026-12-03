@@ -2871,14 +2871,24 @@ impl Cagents {
         self.install_workspace_model_snapshot(model);
         self.shared_views.closed.extend(closed);
         let closed = self.apply_closed_project_tombstones();
+        // Let the verified snapshot admit matching scopes before saving and
+        // offering seeds. Publishing first would seed even an authoritative
+        // empty view and strand its selected default behind that receipt.
+        let reconciled = self.reconcile_workspace_model();
         if let Some(old_seed_refusals) = old_seed_refusals {
-            // Joining offers a previously refused seed once to the new
-            // writer. Its basis must be the installed registry, and its
-            // visible refusal stays until that new attempt answers.
-            self.persist();
-            self.shared_views.seed_failures.extend(old_seed_refusals);
+            // Reconciliation offered unsettled seeds once against the new
+            // registry. Keep the previous notice only where a view still
+            // needs admitting, and keep any newer refusal that already won.
+            for (scope, error) in old_seed_refusals {
+                if !self.shared_views.scope_settled(&scope) {
+                    self.shared_views
+                        .seed_failures
+                        .entry(scope)
+                        .or_insert(error);
+                }
+            }
         }
-        Task::batch([closed, self.reconcile_workspace_model()])
+        Task::batch([closed, reconciled])
     }
 
     /// Installs one observed change and projects it once. A publishing window
