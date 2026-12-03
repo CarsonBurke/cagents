@@ -158,8 +158,7 @@ pub fn daemon_transitioning(error: &io::Error) -> bool {
 }
 /// The selected device's daemon speaks another protocol than this computer's
 /// executables, so no window or command here can use it. Which side is older
-/// decides the fix: an older device is brought to this build with
-/// `cagents device update`; a newer one is never downgraded.
+/// decides which installation needs updating.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Incompatible {
     pub device: String,
@@ -167,11 +166,24 @@ pub struct Incompatible {
     pub actual: u16,
 }
 impl Incompatible {
-    /// Whether the device runs the older build, which this computer can update.
+    /// Whether the device runs an older build.
     pub fn device_is_older(&self) -> bool {
         self.actual < crate::terminal_ipc::PROTOCOL_VERSION
     }
 }
+/// Whether this version requires the older daemon to be stopped before updating.
+pub fn requires_offline_update(protocol: u16) -> bool {
+    protocol < crate::terminal_ipc::PROTOCOL_VERSION
+        && !crate::update::source::is_qualified_source(protocol)
+}
+
+/// The next step for a device whose running daemon cannot transfer its sessions.
+pub fn offline_update_instructions(device: &str) -> String {
+    format!(
+        "Save your work and quit every Cagents window on {device}. Then stop its cagents daemon and update cagents there before reconnecting."
+    )
+}
+
 impl std::fmt::Display for Incompatible {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         let Self { device, actual } = self;
@@ -179,8 +191,16 @@ impl std::fmt::Display for Incompatible {
         if self.device_is_older() {
             write!(
                 f,
-                "{device} runs an older cagents (protocol {actual}) than this computer (protocol {ours}). Run `cagents device update {device}` to install this computer's version there; its terminals keep running."
-            )
+                "{device} runs an older cagents (protocol {actual}) than this computer (protocol {ours}). "
+            )?;
+            if requires_offline_update(*actual) {
+                f.write_str(&offline_update_instructions(device))
+            } else {
+                write!(
+                    f,
+                    "Run `cagents device update {device}` to review and install this computer's version there."
+                )
+            }
         } else {
             write!(
                 f,

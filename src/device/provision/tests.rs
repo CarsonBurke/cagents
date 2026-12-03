@@ -287,11 +287,16 @@ fn a_mismatch_says_which_side_to_update() {
         }
         .to_string()
     };
-    let older = message(PROTOCOL_VERSION - 1);
+    let qualified = crate::update::source::RELEASED_SOURCES[0].protocol;
+    let older = message(qualified);
     assert!(
         older.contains("`cagents device update build-host`"),
         "{older}"
     );
+    let retired = message(263);
+    assert!(retired.contains("stop its cagents daemon"), "{retired}");
+    assert!(!retired.contains("device update"), "{retired}");
+    assert!(!retired.contains("keep running"), "{retired}");
     let newer = message(PROTOCOL_VERSION + 1);
     assert!(newer.contains("Update cagents on this computer"), "{newer}");
     assert!(!newer.contains("device update"), "{newer}");

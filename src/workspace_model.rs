@@ -11,6 +11,7 @@
 
 pub mod delta;
 pub mod metadata;
+pub mod removal;
 pub mod views;
 
 use std::path::{Path, PathBuf};

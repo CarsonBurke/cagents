@@ -6,7 +6,7 @@ mod surviving_darwin;
 #[cfg(any(feature = "host", feature = "ui"))]
 use crate::lineage_birth::LineageBirth;
 use crate::model::HostSessionProof;
-use crate::model::{LaunchRecipe, TerminalSession};
+use crate::model::{BootId, LaunchRecipe, TerminalSession};
 #[cfg(any(feature = "host", feature = "ui", test))]
 use std::fs;
 #[cfg(any(feature = "host", feature = "ui"))]
@@ -174,15 +174,16 @@ pub enum SurvivorLink {
 
 /// A process of this user whose lineage markers could not be read. No known
 /// conversation argument or other process evidence ties it to the terminal.
-#[cfg(any(feature = "host", feature = "ui"))]
-#[derive(Debug, Clone, PartialEq, Eq)]
+///
+/// Ungated, because a device window sends the ones its person chose to leave
+/// running to the device's daemon, and the daemon names the ones in the way.
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 pub struct UnreadableProcess {
     pub pid: u32,
-    /// Kernel start ticks in the current boot. Along with the PID they name
-    /// one process lifetime.
+    /// Kernel start ticks in the observed boot.
     start: Option<u64>,
-    #[cfg(target_os = "macos")]
-    boot: Option<crate::model::BootId>,
+    /// The device's kernel boot ID. A PID and start time can recur after reboot.
+    boot: BootId,
     /// The kernel's short name for it, unless it exited during the scan.
     pub name: Option<String>,
     /// Its unified-hierarchy cgroup, which anyone can read.
@@ -197,8 +198,7 @@ impl UnreadableProcess {
         Self {
             pid,
             start: Some(start),
-            #[cfg(target_os = "macos")]
-            boot: None,
+            boot: BootId::new("fixture-boot"),
             name: Some(name.into()),
             cgroup: None,
         }
@@ -225,17 +225,15 @@ impl UnreadableProcess {
     }
 
     /// Whether it can be told apart from a later process given its PID.
-    #[cfg(feature = "ui")]
     pub fn identified(&self) -> bool {
-        self.start.is_some()
+        self.start.is_some() && !self.boot.as_str().is_empty()
     }
 
     fn same_process(&self, other: &Self) -> bool {
-        #[cfg(target_os = "macos")]
-        if self.boot != other.boot {
-            return false;
-        }
-        self.pid == other.pid && self.start.is_some() && self.start == other.start
+        self.identified()
+            && self.boot == other.boot
+            && self.pid == other.pid
+            && self.start == other.start
     }
 }
 
@@ -680,7 +678,9 @@ fn scan_for_survivor(
     namespace: Option<String>,
 ) -> Result<Option<SurvivingProcess>, ScanError> {
     let table = settle(|| ProcessTable::read(proc_root)).map_err(ScanError::Incomplete)?;
-    let scan = Scan::new(session, proc_root, &table);
+    let boot = crate::daemon::read_boot_id()
+        .map_err(|error| ScanError::Incomplete(process_error(error)))?;
+    let scan = Scan::new(session, proc_root, &table, boot);
     let mut incomplete = None;
     let mut unreadable = Vec::new();
     let mut pids: Vec<_> = table.parents.keys().copied().collect();
@@ -727,6 +727,7 @@ struct Scan<'a> {
     session: &'a TerminalSession,
     proc_root: &'a Path,
     table: &'a ProcessTable,
+    boot: BootId,
     #[cfg(target_os = "linux")]
     manager: Option<UserManagerSession>,
     evidence: SurvivorEvidence,
@@ -735,11 +736,17 @@ struct Scan<'a> {
 
 #[cfg(any(feature = "host", feature = "ui"))]
 impl<'a> Scan<'a> {
-    fn new(session: &'a TerminalSession, proc_root: &'a Path, table: &'a ProcessTable) -> Self {
+    fn new(
+        session: &'a TerminalSession,
+        proc_root: &'a Path,
+        table: &'a ProcessTable,
+        boot: BootId,
+    ) -> Self {
         Self {
             session,
             proc_root,
             table,
+            boot,
             #[cfg(target_os = "linux")]
             manager: UserManagerSession::connect(),
             evidence: SurvivorEvidence::new(session),
@@ -878,21 +885,7 @@ impl<'a> Scan<'a> {
                 if let Some(error) = executable_error {
                     return Err(process_error(error));
                 }
-                if self.in_user_manager(pid) || self.in_unmarked_session(pid) {
-                    return Ok(Inspected::Unrelated);
-                }
-                return Ok(Inspected::Unreadable(UnreadableProcess {
-                    pid,
-                    start: self.table.starts.get(&pid).copied(),
-                    #[cfg(target_os = "macos")]
-                    boot: None,
-                    name: process_name(&path),
-                    cgroup: fs::read_to_string(path.join("cgroup"))
-                        .ok()
-                        .and_then(|listing| {
-                            crate::lineage_birth::unified_cgroup(&listing).map(str::to_owned)
-                        }),
-                }));
+                return self.inspect_unreadable(pid, &path);
             }
             Err(error) => return Err(process_error(error)),
         };
@@ -935,6 +928,45 @@ impl<'a> Scan<'a> {
         // detached browsers and services. Neither proves ownership of this
         // session. Recovery lineage and exact agent identities do.
         Ok(Inspected::Unrelated)
+    }
+
+    fn inspect_unreadable(&self, pid: u32, path: &Path) -> Result<Inspected, String> {
+        let start = self.table.starts.get(&pid).copied();
+        let observation =
+            if start.is_some() && (self.in_user_manager(pid) || self.in_unmarked_session(pid)) {
+                Inspected::Unrelated
+            } else {
+                Inspected::Unreadable(UnreadableProcess {
+                    pid,
+                    start,
+                    boot: self.boot.clone(),
+                    name: process_name(path),
+                    cgroup: start.and_then(|_| {
+                        let listing = fs::read_to_string(path.join("cgroup")).ok()?;
+                        crate::lineage_birth::unified_cgroup(&listing).map(str::to_owned)
+                    }),
+                })
+            };
+        // Check after reading the session and cgroup. If the PID was recycled
+        // since the table snapshot, neither old consent nor those exclusions
+        // can establish that this process is unrelated.
+        let stat = match fs::read_to_string(path.join("stat")) {
+            Ok(stat) => stat,
+            Err(error) if error.kind() == io::ErrorKind::NotFound => {
+                return Ok(Inspected::Unrelated);
+            }
+            Err(error) => return Err(process_error(error)),
+        };
+        let Some(fields) = stat_fields(&stat) else {
+            return Err(format!("cannot inspect process identity ({pid})"));
+        };
+        let observed_start = fields
+            .get(stat_field::START)
+            .and_then(|value| value.parse::<u64>().ok());
+        if observed_start != start {
+            return Err(format!("process identity changed during recovery ({pid})"));
+        }
+        Ok(observation)
     }
 
     /// Whether `pid` sits in another process's POSIX session whose leader is
@@ -3480,8 +3512,25 @@ pub struct Abandoned {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::model::{BootId, HostIncarnation, HostSessionId, TerminalContinuity, TerminalId};
+    use crate::model::{HostIncarnation, HostSessionId, TerminalContinuity, TerminalId};
     use handoff::{Carried, Checkpoint, Phase, Store, Terminal};
+
+    #[test]
+    fn unreadable_process_has_one_wire_layout_on_all_platforms() {
+        let process = UnreadableProcess {
+            pid: 7,
+            start: Some(70),
+            boot: BootId::new("boot"),
+            name: Some("agent".into()),
+            cgroup: Some("/scope".into()),
+        };
+        let wire = b"\x07\x01\x46\x04boot\x01\x05agent\x01\x06/scope";
+        assert_eq!(postcard::to_allocvec(&process).unwrap(), wire);
+        assert_eq!(
+            postcard::from_bytes::<UnreadableProcess>(wire).unwrap(),
+            process
+        );
+    }
 
     #[cfg(all(target_os = "macos", feature = "ui"))]
     #[test]
@@ -4587,6 +4636,15 @@ mod tests {
             Ok(None)
         );
 
+        // PID and start ticks can recur across reboots.
+        assert_eq!(seen[0].boot, crate::daemon::read_boot_id().unwrap());
+        let mut previous_boot = seen.clone();
+        previous_boot[0].boot = BootId::new("previous-boot");
+        assert_eq!(
+            surviving_process(&source, u32::MAX, directory.path(), &previous_boot),
+            Err(ScanError::Unreadable(seen.clone()))
+        );
+
         // The PID now names a later process.
         protected_process(directory.path(), pid, "ssh-agent", pid, 101);
         assert!(matches!(
@@ -4616,6 +4674,43 @@ mod tests {
             panic!("the process must be unreadable");
         };
         assert!(surviving_process(&source, u32::MAX, directory.path(), &unstarted).is_err());
+    }
+
+    #[cfg(any(feature = "host", feature = "ui"))]
+    #[test]
+    fn an_unreadable_process_reusing_a_snapshotted_pid_cannot_inherit_its_identity() {
+        let directory = tempfile::tempdir().unwrap();
+        let root = directory.path();
+        let source = checkpoint(root).terminals.remove(0).source;
+        let pid = u32::MAX - 1;
+        protected_process(root, pid, "ssh-agent", pid, 100);
+        let table = ProcessTable::read(root).unwrap();
+        let scan = Scan::new(&source, root, &table, BootId::new("current-boot"));
+        assert!(matches!(
+            scan.inspect(pid),
+            Ok(Inspected::Unreadable(process)) if process.start == Some(100)
+        ));
+
+        protected_process(root, pid, "ssh-agent", pid, 200);
+        assert!(matches!(scan.inspect(pid), Err(error) if error.contains("identity changed")));
+    }
+
+    #[cfg(any(feature = "host", feature = "ui"))]
+    #[test]
+    fn an_unreadable_process_reusing_a_snapshotted_pid_cannot_inherit_its_session_exclusion() {
+        let directory = tempfile::tempdir().unwrap();
+        let root = directory.path();
+        let source = checkpoint(root).terminals.remove(0).source;
+        let pid = u32::MAX - 1;
+        let leader = pid - 1;
+        readable_process(root, leader, "S", "PATH=/bin\0", 50);
+        protected_process(root, pid, "ssh-agent", leader, 100);
+        let table = ProcessTable::read(root).unwrap();
+        let scan = Scan::new(&source, root, &table, BootId::new("current-boot"));
+        assert!(matches!(scan.inspect(pid), Ok(Inspected::Unrelated)));
+
+        protected_process(root, pid, "ssh-agent", pid, 200);
+        assert!(matches!(scan.inspect(pid), Err(error) if error.contains("identity changed")));
     }
 
     /// #2365: what the lineage's records prove rules an unreadable process out,

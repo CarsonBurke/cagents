@@ -702,14 +702,14 @@ fn observe_records(
 /// this record is the only evidence of one. Any live record counts: a holder of
 /// another version, application or kind can't be adopted, but it is still alive.
 /// A record that can't be read is an error, not an absence.
-#[cfg(feature = "ui")]
+#[cfg(any(feature = "ui", feature = "host"))]
 pub fn holding_process(terminal: TerminalId, kind: Kind) -> io::Result<Option<i32>> {
     let directory = directory(kind).map_err(io::Error::other)?;
     crate::secure_file::reject_symlink_components(&directory)?;
     holding_process_in(&directory, terminal)
 }
 
-#[cfg(feature = "ui")]
+#[cfg(any(feature = "ui", feature = "host"))]
 fn holding_process_in(directory: &Path, terminal: TerminalId) -> io::Result<Option<i32>> {
     match read(&socket(directory, terminal).with_extension("json")) {
         Ok(record) => Ok([record.holder, record.root]

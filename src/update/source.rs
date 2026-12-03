@@ -1145,6 +1145,10 @@ pub(crate) const RETIRED_SOURCES: &[(u16, &str)] = &[
         263,
         "the intermediate protocol from #5940 has no release qualified for live update",
     ),
+    (
+        264,
+        "the intermediate protocol from #6008 has no release qualified for live update",
+    ),
 ];
 
 #[cfg(any(test, feature = "test-support"))]

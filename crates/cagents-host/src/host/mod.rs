@@ -1053,6 +1053,7 @@ fn initialize_serving_host(
         state.chat_deliveries = chat_deliveries;
         state.prompt_cache = prompt_cache;
         state.enable_holder_recovery();
+        state.recovery_socket = Some(paths.socket.clone());
     }
     // A daemon that cannot open the shared-model store still hosts terminals.
     // The model is reported unavailable to the clients that ask for it, which is

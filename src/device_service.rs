@@ -104,6 +104,14 @@ pub enum Operation {
     /// displaying it, staged in this device's image store once whole.
     /// Appended wire tag.
     StageImagePart(image_upload::ImagePart),
+    /// A device window's Close asks whether the terminal of a pane it shows is
+    /// gone from this device, which only this device's daemon can prove: the
+    /// recovery lease, the holders it didn't adopt and the process table are
+    /// this computer's. Answered with [`Reply::TerminalCloseProof`] and
+    /// changes nothing, except closing a lost agent's own conversation once
+    /// every check has let its pane go. Appended wire tag.
+    CloseTerminalProof(Box<crate::close_proof::CloseProofRequest>),
+    CloseTerminalRetained(Box<crate::close_proof::RetainedCloseRequest>),
 }
 /// Removing a project preserves independently owned sessions. Deleting a
 /// checkout closes all sessions inside the directory that is going away.
@@ -221,6 +229,10 @@ pub enum Reply {
         received: u64,
         attachment: Option<crate::chat::Attachment>,
     },
+    /// This device's answer to [`Operation::CloseTerminalProof`]. Appended
+    /// wire tag.
+    TerminalCloseProof(crate::close_proof::CloseProofReply),
+    TerminalRetainedClosed,
 }
 
 /// Daemon-resolved directories used for workspace navigation. No displaying
@@ -279,6 +291,9 @@ pub fn execute(operation: Operation) -> Result<Reply, String> {
     use std::fs;
     match operation {
         Operation::CloseSessions(_) => Err("Session closure requires daemon admission".into()),
+        Operation::CloseTerminalProof(_) | Operation::CloseTerminalRetained(_) => {
+            Err("A terminal's absence is proven under daemon admission".into())
+        }
         Operation::AccountReset { .. } => Err("Account resets require daemon admission".into()),
         Operation::RemoveMergedWorktree { .. } => {
             Err("Automatic cleanup requires the daemon lifecycle fence".into())
@@ -1281,6 +1296,60 @@ mod tests {
         assert_eq!(
             postcard::to_allocvec(&Operation::Repository(String::new())).unwrap(),
             [20, 0]
+        );
+    }
+
+    /// A device that asks another's daemon to prove a terminal gone depends on
+    /// both ends numbering the appended variants alike, and on the question and
+    /// its answer surviving the wire whole.
+    #[test]
+    fn a_terminal_close_proof_keeps_its_appended_wire_tags_and_round_trips() {
+        use crate::{
+            close_proof::{CloseProofReply, CloseProofRequest, KeptPane},
+            model::{LaunchRecipe, TerminalContinuity, TerminalExit, TerminalId, TerminalSession},
+            workspace_model::removal::TerminalCleanupAuthority,
+        };
+        let request = CloseProofRequest {
+            session: TerminalSession {
+                owned_codex_listener: None,
+                recovery_origin: None,
+                predecessor: None,
+                id: TerminalId::new(),
+                launch: LaunchRecipe::shell(PathBuf::from("/")).unwrap(),
+                transcript_path: None,
+                resume_hint: None,
+                continuity: TerminalContinuity::Exited {
+                    last_exit: TerminalExit {
+                        code: Some(0),
+                        signal: None,
+                        occurred_at_unix_ms: 1,
+                    },
+                },
+            },
+            leave: Vec::new(),
+            authority: TerminalCleanupAuthority::Local,
+        };
+        let operation = Operation::CloseTerminalProof(Box::new(request));
+        let encoded = postcard::to_allocvec(&operation).unwrap();
+        assert_eq!(encoded[0], 24, "after StageImagePart");
+        assert_eq!(
+            postcard::from_bytes::<Operation>(&encoded).unwrap(),
+            operation
+        );
+        let staging = Reply::ImageStaging {
+            received: 0,
+            attachment: None,
+        };
+        let reply = Reply::TerminalCloseProof(CloseProofReply::Kept(KeptPane::from("kept")));
+        let encoded_reply = postcard::to_allocvec(&reply).unwrap();
+        assert_eq!(
+            encoded_reply[0],
+            postcard::to_allocvec(&staging).unwrap()[0] + 1,
+            "after ImageStaging"
+        );
+        assert_eq!(
+            postcard::from_bytes::<Reply>(&encoded_reply).unwrap(),
+            reply
         );
     }
 
@@ -2917,6 +2986,79 @@ pub fn request_for_reader(operation: Operation) -> Result<Reply, String> {
         || crate::terminal::ipc::daemon_socket_path().map_err(|error| error.to_string()),
         ready_client,
         reader_message,
+    )
+}
+
+/// Asks the selected device's daemon whether the terminal of a pane is gone
+/// from that device, so Close can retire the pane (see [`crate::close_proof`]).
+/// `Err` is the sentence for the person: the question got no answer, and the
+/// pane stays.
+#[cfg(feature = "ui")]
+pub fn prove_terminal_gone(
+    request: crate::close_proof::CloseProofRequest,
+) -> Result<crate::close_proof::CloseProofReply, String> {
+    match terminal_close_operation(Operation::CloseTerminalProof(Box::new(request)))? {
+        Reply::TerminalCloseProof(reply) => Ok(reply),
+        _ => Err(unexpected_close_reply()),
+    }
+}
+
+#[cfg(feature = "ui")]
+pub fn close_retained_terminal(
+    request: crate::close_proof::RetainedCloseRequest,
+) -> Result<(), String> {
+    match terminal_close_operation(Operation::CloseTerminalRetained(Box::new(request)))? {
+        Reply::TerminalRetainedClosed => Ok(()),
+        _ => Err(unexpected_close_reply()),
+    }
+}
+
+#[cfg(feature = "ui")]
+fn unexpected_close_reply() -> String {
+    proof_failure_text(
+        crate::device::selected().map(|device| device.name.as_str()),
+        "it answered with something else",
+    )
+}
+
+#[cfg(feature = "ui")]
+fn terminal_close_operation(operation: Operation) -> Result<Reply, String> {
+    let device = crate::device::selected().map(|device| device.name.clone());
+    let authority = crate::agent_execution::Authority::from_environment();
+    let failed = |error| proof_failure(device.as_deref(), error);
+    let socket = crate::terminal::existing_daemon_socket_path()
+        .map_err(|error| proof_failure_text(device.as_deref(), &error.to_string()))?;
+    let mut client = crate::control::ControlClient::connect(&socket).map_err(failed)?;
+    client.authenticate(authority).map_err(failed)?;
+    client.device_operation(operation).map_err(failed)
+}
+
+/// Why no proof came back from the device, which keeps the pane. A device on
+/// another protocol cannot take the question at all, and says which side
+/// updates.
+#[cfg(feature = "ui")]
+fn proof_failure(device: Option<&str>, error: crate::control::ControlError) -> String {
+    use crate::control::ControlError;
+    match (&error, device) {
+        (ControlError::UnsupportedVersion { actual }, Some(device)) => format!(
+            "The pane was kept because {device} can't be asked whether the terminal is still running. {}",
+            crate::device::Incompatible {
+                device: device.to_owned(),
+                actual: *actual,
+            }
+        ),
+        // The device words its own refusal for the person.
+        (ControlError::Remote { message, .. }, _) => message.clone(),
+        _ => proof_failure_text(device, &error.to_string()),
+    }
+}
+
+#[cfg(feature = "ui")]
+fn proof_failure_text(device: Option<&str>, detail: &str) -> String {
+    let device = device.unwrap_or("This computer's daemon");
+    tracing::warn!(%detail, "a terminal's absence could not be asked of its daemon");
+    format!(
+        "Cagents couldn't ask {device} whether the terminal is still running, so the pane was kept. Close it again once {device} is back."
     )
 }
 

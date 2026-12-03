@@ -7269,10 +7269,15 @@ impl Cagents {
         tracing::debug!(target: "cagents::pane_open", stage = "start_dispatched", ?card);
         let config = self.terminal_config(visible);
         let sender = self.terminal_wake_tx.clone();
-        let terminal = session.id;
         let shared = self.attaches_as_shared(card);
         let reservation = self.terminal_save_reservation(card);
         let reserved = reservation.is_some();
+        let shared_retry = self.pane_is_shared(card) && explicit_retry && !reserved;
+        let terminal = if shared_retry && session.continuity.live_proof().is_none() {
+            session.predecessor.unwrap_or(session.id)
+        } else {
+            session.id
+        };
         if reservation.as_ref().is_some_and(
             |reservation| !matches!(&reservation.pane.kind, CardKind::Terminal(current) if current.id == session.id),
         ) {
@@ -7282,6 +7287,18 @@ impl Cagents {
                 result: Err(SHARED_TERMINAL_DISCONNECTED.into()),
             });
         }
+        let retry_source = if shared_retry {
+            let Some(capture) = self.capture_shared_terminal_retry(card, terminal) else {
+                return cosmic::task::message(Message::TerminalStarted {
+                    card,
+                    terminal,
+                    result: Err(SHARED_TERMINAL_DISCONNECTED.into()),
+                });
+            };
+            Some(capture)
+        } else {
+            None
+        };
         cosmic::task::future(async move {
             let result = tokio::task::spawn_blocking(move || {
                 if existing_only {
@@ -7317,7 +7334,8 @@ impl Cagents {
                     recover_terminal(session, explicit_retry)?
                 };
                 tracing::debug!(target: "cagents::pane_open", stage = "recovered", ?card, shared, terminal = %recovered.session.id);
-                let mut started = open_terminal(card, recovered, mode, config, sender, created)?;
+                let mut started =
+                    open_terminal(card, recovered, mode, config, sender, created, retry_source)?;
                 started.save_failure = save_failure;
                 tracing::debug!(target: "cagents::pane_open", stage = "attached", ?card, terminal = %started.session.id);
                 Ok(started)
@@ -7362,7 +7380,7 @@ impl Cagents {
                 let Some((recovered, mode)) = restored_attachment(shared, session, connect)? else {
                     return Ok(None);
                 };
-                open_terminal(card, recovered, mode, config, sender, false).map(Some)
+                open_terminal(card, recovered, mode, config, sender, false, None).map(Some)
             })
             .await
             .map_err(|error| format!("terminal worker join failed: {error}"))
@@ -11030,6 +11048,15 @@ impl Cagents {
             return self.inspect_saved_terminal(card);
         }
         self.saved_terminals.entries.remove(&card);
+        if matches!(state.kind, CardKind::Terminal(_))
+            && self.pane_is_shared(card)
+            && self.workspace_model.identity == crate::workspace_model::NO_REGISTRY
+        {
+            self.status = Some(TransientNotice::warning(
+                "Cagents needs to reach this pane's shared workspace before it can retry the terminal. Reconnect, then try again.",
+            ));
+            return Task::none();
+        }
         let retry_details = self.terminal_details(card);
         let terminal_replacement = if self.pending_terminal_reservation(card).is_none()
             && let CardKind::Terminal(session) = &mut state.kind
@@ -11049,12 +11076,17 @@ impl Cagents {
         } else {
             None
         };
+        // The old shared pane is the authority for the relaunch. Publish the
+        // new identity only after the daemon accepts and attaches its worker.
+        let shared_retry = terminal_replacement.is_some() && self.pane_is_shared(card);
+        let terminal_replacement = terminal_replacement.filter(|_| !shared_retry);
         let epoch = unix_millis().max(1) as u64;
         let exposure = self.exposure(card);
         self.register_presence(card, exposure, Residency::Hydrating { epoch });
-        if self
-            .card_state(card)
-            .is_some_and(|durable_state| durable_state.kind != state.kind)
+        if !shared_retry
+            && self
+                .card_state(card)
+                .is_some_and(|durable_state| durable_state.kind != state.kind)
             && let Some(durable_state) = self.card_state_mut(card)
         {
             durable_state.kind = state.kind.clone();
@@ -22545,6 +22577,7 @@ fn open_terminal(
     config: TerminalConfig,
     sender: async_channel::Sender<TerminalWakeup>,
     created: bool,
+    retry_source: Option<crate::workspace_model::views::CapturedTerminalSource>,
 ) -> Result<StartedTerminal, String> {
     let recovery_lease = recovered.recovery_lease;
     let session = recovered.session;
@@ -22577,13 +22610,24 @@ fn open_terminal(
         TerminalStartMode::Spawn(recipe) => {
             let mut session = session.clone();
             session.launch = recipe;
-            HostedTerminalHandle::attach_or_spawn_at(
-                socket,
-                session,
-                config,
-                recovered.expected_host,
-                wake,
-            )
+            if let Some(capture) = retry_source {
+                HostedTerminalHandle::retry_shared_at(
+                    socket,
+                    session,
+                    config,
+                    recovered.expected_host,
+                    capture,
+                    wake,
+                )
+            } else {
+                HostedTerminalHandle::attach_or_spawn_at(
+                    socket,
+                    session,
+                    config,
+                    recovered.expected_host,
+                    wake,
+                )
+            }
         }
     }
     .map_err(|error| error.to_string())?;

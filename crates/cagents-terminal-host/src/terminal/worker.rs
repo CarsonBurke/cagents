@@ -1491,6 +1491,10 @@ impl RenderStreamFixture {
         self.handle.inner.published.emit_event(&self.events, event);
     }
 
+    pub fn complete(&self) {
+        self.handle.inner.published.mark_completed();
+    }
+
     pub fn acknowledged_generation(&self) -> u64 {
         self.handle
             .inner

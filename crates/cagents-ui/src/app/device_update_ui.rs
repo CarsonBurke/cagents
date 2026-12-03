@@ -23,6 +23,8 @@ pub enum Need {
     Install,
     /// It has an older cagents; its daemon speaks this protocol, if it said.
     Update(Option<u16>),
+    /// The live daemon cannot transfer its sessions to this version.
+    UpdateWhenStopped(u16),
     /// It has a newer cagents, which this computer never replaces.
     Newer(u16),
 }
@@ -30,7 +32,9 @@ pub enum Need {
 impl Need {
     /// The need a daemon of protocol `actual` implies.
     pub(super) fn of_protocol(actual: u16) -> Self {
-        if actual < crate::terminal_ipc::PROTOCOL_VERSION {
+        if crate::device::requires_offline_update(actual) {
+            Self::UpdateWhenStopped(actual)
+        } else if actual < crate::terminal_ipc::PROTOCOL_VERSION {
             Self::Update(Some(actual))
         } else {
             Self::Newer(actual)
@@ -38,8 +42,8 @@ impl Need {
     }
 
     /// Whether this computer's cagents fixes it.
-    fn sendable(&self) -> bool {
-        !matches!(self, Self::Newer(_))
+    pub(super) fn sendable(&self) -> bool {
+        matches!(self, Self::Install | Self::Update(_))
     }
 }
 
@@ -333,11 +337,19 @@ pub(super) fn strip<'a, M: Clone + 'static>(
     let running = matches!(status, Some(RunStatus::Running(_)));
     let (heading, detail): (String, Option<String>) = match (status, need) {
         (Some(RunStatus::Running(line)), _) => (
-            if installing { format!("Installing cagents on {device}") } else { format!("Updating {device}") },
+            if installing {
+                format!("Installing cagents on {device}")
+            } else {
+                format!("Updating {device}")
+            },
             Some(line.clone()),
         ),
         (Some(RunStatus::Failed { error, .. }), _) => (
-            if installing { format!("Could not install cagents on {device}") } else { format!("Could not update {device}") },
+            if installing {
+                format!("Could not install cagents on {device}")
+            } else {
+                format!("Could not update {device}")
+            },
             Some(error.clone()),
         ),
         (None, Need::Install) => (
@@ -351,10 +363,13 @@ pub(super) fn strip<'a, M: Clone + 'static>(
                 ),
                 None => format!("{device} runs an older cagents than this computer"),
             },
-            Some(
-                "Update it to this computer's version to connect. Its terminals keep running, and conversations there finish their turn first."
-                    .to_owned(),
+            Some("Update it to this computer's version to connect.".to_owned()),
+        ),
+        (None, Need::UpdateWhenStopped(actual)) => (
+            format!(
+                "{device} runs an older cagents (protocol {actual}) than this computer (protocol {ours})"
             ),
+            Some(crate::device::offline_update_instructions(device)),
         ),
         (None, Need::Newer(actual)) => (
             format!(
@@ -576,6 +591,7 @@ pub(super) fn checked(output: &str) -> Option<Checked> {
     let need = match data["state"].as_str()? {
         "install" => Some(Need::Install),
         "update" => Some(Need::Update(protocol)),
+        "update_when_stopped" => Some(Need::UpdateWhenStopped(protocol?)),
         "newer" => Some(Need::Newer(protocol?)),
         _ => None,
     };

@@ -459,7 +459,9 @@ use crate::{
 /// (`instance::GRAPHICAL_SESSION_VARIABLES`) to the native agents it starts,
 /// which an older daemon refuses as unrelated to the agent. The messages are
 /// unchanged, so an older client is served as before.
-pub const PROTOCOL_VERSION: u16 = 264;
+/// Version 265 appends the terminal Close proof and retained-close device
+/// operations and a spawn bound to the shared terminal pane being retried.
+pub const PROTOCOL_VERSION: u16 = 265;
 /// The first protocol whose daemon takes `Operation::SuspendForUpdate`. An
 /// update from an older source stops agent runs as an interrupt does.
 pub const UPDATE_SUSPENSION_PROTOCOL: u16 = 257;
@@ -1121,6 +1123,12 @@ pub enum ClientRequest {
     /// opened: see [`crate::browser_agent`]. Answered with
     /// [`ServerResponse::Browser`].
     Browser(crate::browser_agent::Request),
+    /// Start a replacement only while this exact source still owns its pane.
+    SpawnTerminalRetry {
+        capture: Box<crate::workspace_model::views::CapturedTerminalSource>,
+        session: TerminalSession,
+        options: TerminalSpawnOptions,
+    },
 }
 
 /// Read-only invalidations for the SSH bridge and the desktop's phone control. They do not confer window

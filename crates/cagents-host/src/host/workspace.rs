@@ -251,6 +251,7 @@ fn edit_then_guarded<T, G>(
             }
             let state = host.lock().unwrap_or_else(|p| p.into_inner());
             state.validate_view_removal(&edit)?;
+            let recovery = state.try_absent_removal_lease(&edit)?;
             if let ModelEdit::ChangeView {
                 change: Change::RemoveSource { before, .. },
                 ..
@@ -273,7 +274,7 @@ fn edit_then_guarded<T, G>(
                     return Err(EditError::RemovalConflict);
                 }
             }
-            Ok(Some(state))
+            Ok(Some((state, recovery)))
         })?
     } else {
         apply_delta_guarded(
