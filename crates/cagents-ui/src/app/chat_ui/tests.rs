@@ -4742,22 +4742,17 @@ fn automatic_draft_routing_waits_for_untouched_send_and_same_account_choice_pins
         ),
         (alternate.clone(), account::UsageStatus::Ok),
     ] {
-        let (owner, ticket) =
+        let ticket =
             app.account_ui
                 .begin_probe_for_test(&id, crate::account::schedule::Trigger::Focus, now);
-        let _ = app.update(Message::AccountUi(crate::app::account_ui::Action::Probed {
-            owner,
-            ticket,
-            id,
-            outcome: account::probe::Outcome::Answered {
+        let _ = app.update(Message::AccountUi(crate::app::account_ui::Action::ProbeFinished(ticket.answered(account::probe::Outcome::Answered {
                 identity: None,
                 catalog: None,
                 snapshot: Box::new(account::codex::parse_rate_limits(
                     &serde_json::json!({"ordinaryUsageAllowed": status == account::UsageStatus::Ok}),
                     now,
                 )),
-            },
-        }));
+            }, false))));
     }
     let runtime = app.chat_runtime_mut(target).unwrap();
     runtime.replace_draft(text_editor::Content::with_text(
@@ -4846,23 +4841,25 @@ fn automatic_draft_routing_keeps_launch_choices_or_leaves_the_draft_unsent() {
             ),
             (alternate.clone(), account::UsageStatus::Ok),
         ] {
-            let (owner, ticket) = app.account_ui.begin_probe_for_test(
+            let ticket = app.account_ui.begin_probe_for_test(
                 &id,
                 crate::account::schedule::Trigger::Focus,
                 now,
             );
             let mut snapshot = account::UsageSnapshot::state(status, "", now);
             snapshot.ordinary_usage_allowed = Some(status == account::UsageStatus::Ok);
-            drop(app.update(Message::AccountUi(account_ui::Action::Probed {
-                id,
-                owner,
-                ticket,
-                outcome: account::probe::Outcome::Answered {
-                    identity: None,
-                    catalog: None,
-                    snapshot: Box::new(snapshot),
-                },
-            })));
+            drop(
+                app.update(Message::AccountUi(account_ui::Action::ProbeFinished(
+                    ticket.answered(
+                        account::probe::Outcome::Answered {
+                            identity: None,
+                            catalog: None,
+                            snapshot: Box::new(snapshot),
+                        },
+                        false,
+                    ),
+                ))),
+            );
         }
         let draft = "Keep the message and its launch settings";
         let attachment = Attachment::file("retained.png");
@@ -4950,21 +4947,23 @@ fn antigravity_routes_a_fresh_draft_and_keeps_an_existing_chat_on_its_home() {
         (original.clone(), account::UsageStatus::NeedsLogin),
         (alternate.clone(), account::UsageStatus::Ok),
     ] {
-        let (owner, ticket) =
+        let ticket =
             app.account_ui
                 .begin_probe_for_test(&id, crate::account::schedule::Trigger::Focus, now);
         let mut snapshot = account::UsageSnapshot::state(status, "", now);
         snapshot.ordinary_usage_allowed = Some(status == account::UsageStatus::Ok);
-        drop(app.update(Message::AccountUi(account_ui::Action::Probed {
-            owner,
-            ticket,
-            id,
-            outcome: account::probe::Outcome::Answered {
-                identity: None,
-                catalog: None,
-                snapshot: Box::new(snapshot),
-            },
-        })));
+        drop(
+            app.update(Message::AccountUi(account_ui::Action::ProbeFinished(
+                ticket.answered(
+                    account::probe::Outcome::Answered {
+                        identity: None,
+                        catalog: None,
+                        snapshot: Box::new(snapshot),
+                    },
+                    false,
+                ),
+            ))),
+        );
     }
 
     let text = "Keep this unsent message";
@@ -5045,22 +5044,22 @@ fn limited_automatic_chat(app: &mut Cagents, draft: &str) -> (CardId, Target) {
         (Account::system(Provider::Codex).id(), false),
         (alternate.clone(), true),
     ] {
-        let (owner, ticket) =
+        let ticket =
             app.account_ui
                 .begin_probe_for_test(&id, crate::account::schedule::Trigger::Focus, now);
-        let _ = app.update(Message::AccountUi(crate::app::account_ui::Action::Probed {
-            owner,
-            ticket,
-            id,
-            outcome: account::probe::Outcome::Answered {
-                identity: None,
-                catalog: None,
-                snapshot: Box::new(account::codex::parse_rate_limits(
-                    &serde_json::json!({"ordinaryUsageAllowed": allowed}),
-                    now,
-                )),
-            },
-        }));
+        let _ = app.update(Message::AccountUi(
+            crate::app::account_ui::Action::ProbeFinished(ticket.answered(
+                account::probe::Outcome::Answered {
+                    identity: None,
+                    catalog: None,
+                    snapshot: Box::new(account::codex::parse_rate_limits(
+                        &serde_json::json!({"ordinaryUsageAllowed": allowed}),
+                        now,
+                    )),
+                },
+                false,
+            )),
+        ));
     }
     let runtime = app.chat_runtime_mut(target).unwrap();
     runtime
@@ -15474,25 +15473,25 @@ fn a_conversations_account_report_reaches_its_account() {
     };
     let now = crate::chat::now_ms().unwrap();
     // Live figures refine a reading the account already has.
-    let (owner, ticket) = app.account_ui.begin_probe_for_test(
+    let ticket = app.account_ui.begin_probe_for_test(
         &account,
         crate::account::schedule::Trigger::Focus,
         now,
     );
-    let _ = app.update(Message::AccountUi(crate::app::account_ui::Action::Probed {
-        owner,
-        ticket,
-        id: account.clone(),
-        outcome: crate::account::probe::Outcome::Answered {
-            catalog: None,
-            identity: None,
-            snapshot: Box::new(crate::account::UsageSnapshot::state(
-                crate::account::UsageStatus::Ok,
-                "",
-                now - 1,
-            )),
-        },
-    }));
+    let _ = app.update(Message::AccountUi(
+        crate::app::account_ui::Action::ProbeFinished(ticket.answered(
+            crate::account::probe::Outcome::Answered {
+                catalog: None,
+                identity: None,
+                snapshot: Box::new(crate::account::UsageSnapshot::state(
+                    crate::account::UsageStatus::Ok,
+                    "",
+                    now - 1,
+                )),
+            },
+            false,
+        )),
+    ));
     assert!(handle.push_account_usage_for_test(report(20), now));
     // The wake it sent lands while the start is still pending, which
     // leaves the report to the attachment.
@@ -15557,15 +15556,12 @@ fn a_new_chat_limit_without_usage_frames_forces_one_read_with_usage_views_closed
     let handle = runtime.handle().unwrap().clone();
     let id = crate::account::Account::system(Provider::Codex).id();
     let now = crate::chat::now_ms().unwrap();
-    let (owner, ticket) =
+    let ticket =
         app.account_ui
             .begin_probe_for_test(&id, crate::account::schedule::Trigger::Tick, now);
-    drop(
-        app.update(Message::AccountUi(crate::app::account_ui::Action::Probed {
-            id: id.clone(),
-            owner,
-            ticket,
-            outcome: crate::account::probe::Outcome::Answered {
+    drop(app.update(Message::AccountUi(
+        crate::app::account_ui::Action::ProbeFinished(ticket.answered(
+            crate::account::probe::Outcome::Answered {
                 identity: None,
                 catalog: None,
                 snapshot: Box::new(crate::account::UsageSnapshot::state(
@@ -15574,8 +15570,9 @@ fn a_new_chat_limit_without_usage_frames_forces_one_read_with_usage_views_closed
                     now,
                 )),
             },
-        })),
-    );
+            false,
+        )),
+    )));
     assert!(app.utility_card(&CardKind::Accounts).is_none());
     republish(&handle, |next| {
         next.error = Some("Usage limit reached for this plan".into())
@@ -15606,12 +15603,9 @@ fn a_new_chat_limit_without_usage_frames_forces_one_read_with_usage_views_closed
                 .same(&first)
         );
     }
-    drop(
-        app.update(Message::AccountUi(crate::app::account_ui::Action::Probed {
-            id: id.clone(),
-            owner,
-            ticket: first,
-            outcome: crate::account::probe::Outcome::Answered {
+    drop(app.update(Message::AccountUi(
+        crate::app::account_ui::Action::ProbeFinished(first.answered(
+            crate::account::probe::Outcome::Answered {
                 identity: None,
                 catalog: None,
                 snapshot: Box::new(crate::account::UsageSnapshot::state(
@@ -15620,8 +15614,9 @@ fn a_new_chat_limit_without_usage_frames_forces_one_read_with_usage_views_closed
                     now + 1,
                 )),
             },
-        })),
-    );
+            false,
+        )),
+    )));
     assert!(
         app.account_ui.pending_probe_for_test(&id).is_none(),
         "duplicate wakes left no queued read"
@@ -15790,14 +15785,10 @@ fn revealing_a_cold_disconnected_current_limit_refreshes_once_without_another_cl
             active
         );
         if active {
-            let owner = app.account_ui.probe_owner(&id).unwrap();
             let ticket = app.account_ui.pending_probe_for_test(&id).unwrap();
-            drop(
-                app.update(Message::AccountUi(crate::app::account_ui::Action::Probed {
-                    id: id.clone(),
-                    owner,
-                    ticket,
-                    outcome: crate::account::probe::Outcome::Answered {
+            drop(app.update(Message::AccountUi(
+                crate::app::account_ui::Action::ProbeFinished(ticket.answered(
+                    crate::account::probe::Outcome::Answered {
                         identity: None,
                         catalog: None,
                         snapshot: Box::new(crate::account::UsageSnapshot::state(
@@ -15806,8 +15797,9 @@ fn revealing_a_cold_disconnected_current_limit_refreshes_once_without_another_cl
                             crate::chat::now_ms().unwrap(),
                         )),
                     },
-                })),
-            );
+                    false,
+                )),
+            )));
         }
         let observed = chat_runtime(&app, card).failure_ui.limit_occurrence;
         app.set_workspace_surfaces_visible(false);
@@ -24734,28 +24726,30 @@ fn auth_recovery_changed_identity_keeps_sign_in_but_fences_resume() {
             false,
         ),
     ] {
-        let (owner, ticket) =
+        let ticket =
             app.account_ui
                 .begin_probe_for_test(&id, crate::account::schedule::Trigger::Focus, now);
-        drop(app.update(Message::AccountUi(account_ui::Action::Probed {
-            owner,
-            ticket,
-            id: id.clone(),
-            outcome: account::probe::Outcome::Answered {
-                identity: Some(account::Identity {
-                    email: Some(email),
-                    organization: None,
-                    plan: None,
-                    disputed_by: None,
-                }),
-                catalog: None,
-                snapshot: Box::new(account::UsageSnapshot::state(
-                    account::UsageStatus::Ok,
-                    "",
-                    now,
-                )),
-            },
-        })));
+        drop(
+            app.update(Message::AccountUi(account_ui::Action::ProbeFinished(
+                ticket.answered(
+                    account::probe::Outcome::Answered {
+                        identity: Some(account::Identity {
+                            email: Some(email),
+                            organization: None,
+                            plan: None,
+                            disputed_by: None,
+                        }),
+                        catalog: None,
+                        snapshot: Box::new(account::UsageSnapshot::state(
+                            account::UsageStatus::Ok,
+                            "",
+                            now,
+                        )),
+                    },
+                    false,
+                ),
+            ))),
+        );
         assert!(
             app.chat_auth_recovery_enabled(target),
             "Sign in may recover the expected login"

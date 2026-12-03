@@ -126,23 +126,7 @@ const SHELL_SCRUBBED_ENVIRONMENT: &[&str] = &[
     "WAYLAND_DISPLAY",
 ];
 
-/// What a probe learned.
-#[derive(Debug, Clone, PartialEq, serde::Serialize, serde::Deserialize)]
-pub enum Outcome {
-    /// The account's state, which may be "signed out" or "not installed".
-    Answered {
-        identity: Option<Identity>,
-        snapshot: Box<UsageSnapshot>,
-        /// The models the CLI listed while it was asked, which a cached
-        /// answer does not repeat: the cache holds its own list.
-        catalog: Option<CatalogObservation>,
-    },
-    /// The CLI gave no usable answer. The message is cagents' own summary of
-    /// the failure, never the CLI's output.
-    Failed(String),
-    /// Another window is probing this provider right now.
-    Busy,
-}
+pub use super::observations::{Outcome, cli_name};
 
 /// Probes `account`, sharing the answer with other windows through `cache`.
 ///
@@ -566,16 +550,6 @@ fn observed_catalog(models: Vec<Model>, observed_at: u64) -> Option<CatalogObser
 async fn after_close<T>(result: T, close: impl std::future::Future<Output = ()>) -> T {
     close.await;
     result
-}
-
-pub fn cli_name(provider: Provider) -> &'static str {
-    match provider {
-        Provider::Claude => "Claude Code",
-        Provider::Codex => "Codex",
-        Provider::Omp => "Omp",
-        Provider::Antigravity => "Antigravity",
-        Provider::Muse => "Muse",
-    }
 }
 
 fn now_ms() -> u64 {

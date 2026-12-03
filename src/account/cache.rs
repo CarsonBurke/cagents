@@ -27,7 +27,9 @@ use std::{
 
 use serde::{Deserialize, Serialize};
 
-use super::{Identity, UsageSnapshot, codex, resets::may_act_for, schedule::CLOCK_SLACK};
+pub use super::observations::{Catalog, CatalogObservation, Entry};
+
+use super::{Identity, codex, resets::may_act_for, schedule::CLOCK_SLACK};
 use crate::{agent::Provider, chat::Model};
 
 const FILE_NAME: &str = "account-usage.json";
@@ -39,15 +41,6 @@ const MAX_BYTES: u64 = 1024 * 1024;
 /// How long an entry no configured account refers to is kept, in unix
 /// milliseconds.
 const ORPHAN_AFTER: u64 = 7 * 24 * 3_600_000;
-
-/// What is remembered about one account.
-#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
-pub struct Entry {
-    pub identity: Option<Identity>,
-    pub snapshot: UsageSnapshot,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub inventory_observed_at: Option<u64>,
-}
 
 impl Entry {
     fn retain_newer_observations(&mut self, other: &Self, now: u64) -> bool {
@@ -159,20 +152,6 @@ pub(super) fn model_levels(catalog: &CatalogObservation) -> BTreeMap<String, Vec
         .collect()
 }
 
-/// The models a provider last listed.
-#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
-pub struct Catalog {
-    pub models: Vec<Model>,
-    /// Unix milliseconds at which the provider listed them.
-    pub observed_at: u64,
-    /// Last model explicitly advertised as the provider's default.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub default_model: Option<String>,
-    /// Advertised defaults, separate from a conversation's chosen override.
-    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
-    pub reasoning_defaults: BTreeMap<String, String>,
-}
-
 impl Catalog {
     pub fn default_effort(&self, selected: Option<&str>) -> Option<&str> {
         let model = selected.or(self.default_model.as_deref())?;
@@ -199,34 +178,6 @@ impl Catalog {
                     .or_insert_with(|| effort.clone());
             }
         }
-    }
-}
-
-/// A catalog together with the provider observations supporting its ACP
-/// reasoning lists. An absent model has yet to report its levels. A present
-/// model can report an empty list, which replaces its previously known levels.
-#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
-pub struct CatalogObservation {
-    #[serde(flatten)]
-    pub catalog: Catalog,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub reasoning_observed_at: Option<std::sync::Arc<BTreeMap<String, u64>>>,
-}
-
-impl From<Catalog> for CatalogObservation {
-    fn from(catalog: Catalog) -> Self {
-        Self {
-            catalog,
-            reasoning_observed_at: None,
-        }
-    }
-}
-
-impl std::ops::Deref for CatalogObservation {
-    type Target = Catalog;
-
-    fn deref(&self) -> &Catalog {
-        &self.catalog
     }
 }
 
@@ -1169,6 +1120,7 @@ fn read_document(path: &Path) -> Option<Document> {
 
 #[cfg(test)]
 mod tests {
+    use super::super::UsageSnapshot;
     use super::*;
     use crate::account::{UsageSource, UsageStatus};
     use std::{fs, os::unix::fs::PermissionsExt};
