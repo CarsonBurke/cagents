@@ -10,8 +10,8 @@
 //! the agent reads, writes and runs commands with its own tools, under its
 //! own permission mode, and asks cagents only for approval. A conversation
 //! goes `initialize`, then `session/new` or, to resume, `session/load`, then
-//! the launch's model, reasoning and mode through the session's config
-//! options; only then does it take prompts. Each prompt is one
+//! reconciles the session's model, reasoning and mode with the launch
+//! settings before taking prompts. Each prompt is one
 //! `session/prompt` request whose reply ends the turn.
 //!
 //! A message queued while a turn runs waits in this adapter. After applying
@@ -530,6 +530,9 @@ struct Acp {
     profile: &'static Profile,
     cwd: String,
     resume: Option<String>,
+    /// A saved Muse chat carries old launch flags. A live terminal handoff
+    /// carries its current launch flags and applies them instead.
+    prefer_loaded_model: bool,
     stage: Stage,
     next_request: u64,
     pending: HashMap<u64, Pending>,
@@ -590,6 +593,7 @@ impl Acp {
             profile,
             cwd: String::new(),
             resume: None,
+            prefer_loaded_model: false,
             stage: Stage::Initializing,
             next_request: 0,
             pending: HashMap::new(),
@@ -1836,6 +1840,12 @@ impl Acp {
         }
         self.config.learn(result);
         self.config.retain_models(self.profile.offers_model);
+        if self.prefer_loaded_model && self.resume.is_some() && self.config.has_current_model() {
+            // The saved model's own effort is bound to it. Keep enforcing
+            // the launch's permission mode before any prompt is admitted.
+            self.settings
+                .retain(|setting| matches!(setting, Setting::Mode(_)));
+        }
         self.configuration_changed(step, result["configOptions"].is_array());
         self.stage = Stage::Configuring;
         self.advance_settings(step);
