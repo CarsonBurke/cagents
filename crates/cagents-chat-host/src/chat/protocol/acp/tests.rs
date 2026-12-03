@@ -6145,6 +6145,9 @@ fn an_antigravity_resume_restores_the_confirmed_mode_from_its_own_home() {
         (false, Some("default".into()))
     );
 
+    assert!(records.save_permission_mode(&session, "plan").unwrap());
+    assert_eq!(resume(&saved, &records, true), (false, Some("plan".into())));
+
     assert!(records.save_permission_mode(&session, BYPASS).unwrap());
     assert_eq!(resume(&saved, &records, true), (false, Some("auto".into())));
     saved.recipe.arguments.clear();

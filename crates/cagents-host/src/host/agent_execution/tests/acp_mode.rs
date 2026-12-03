@@ -456,12 +456,6 @@ fn stopped_named_acp_load_resumes_with_the_exact_identity_and_account() {
     let provider = install_fixture_provider(root, "agy", "agy");
     let home = root.join("home/.gemini");
     std::fs::create_dir_all(home.join("antigravity-cli")).unwrap();
-    let saved_id = uuid::Uuid::new_v4().to_string();
-    std::fs::create_dir_all(provider.join("sessions")).unwrap();
-    std::fs::write(
-        provider.join("sessions").join(format!("{saved_id}.jsonl")),
-        "{\"sessionUpdate\":\"user_message_chunk\",\"content\":{\"type\":\"text\",\"text\":\"Earlier prompt\"}}\n",
-    ).unwrap();
     let marker = provider.join("signed-out");
     let mut session = chat::fresh_session(
         Provider::Antigravity,
@@ -470,7 +464,6 @@ fn stopped_named_acp_load_resumes_with_the_exact_identity_and_account() {
         &crate::account::Account::system(Provider::Antigravity),
     )
     .unwrap();
-    session.launch.session_id = Some(saved_id.clone());
     session.launch.recipe.arguments = vec!["--mode".into(), "plan".into()];
     let request = |request| crate::host::chat::process(&host, 17, request);
     let start = |session| ClientRequest::ChatStart {
@@ -479,19 +472,32 @@ fn stopped_named_acp_load_resumes_with_the_exact_identity_and_account() {
         terminate_source: false,
         execution_environment: Default::default(),
     };
-    // A previous run confirmed Plan, narrower than the issued Auto recipe
-    // that the pane uses to restore its saved conversation.
     request(start(session.clone())).unwrap();
     let seed = host.lock().unwrap().chats[&session.id].handle.clone();
     eventually(|| seed.is_ready(), "the Plan fixture did not open");
     assert_eq!(seed.permission_mode().as_deref(), Some("plan"));
+    let saved_id = seed.confirmed_session_id().unwrap();
+    request(ClientRequest::ChatCommand {
+        chat_id: session.id,
+        command: Command::Prompt {
+            text: "Earlier prompt".into(),
+            attachments: Vec::new(),
+            mode: PromptMode::Send,
+        },
+    })
+    .unwrap();
+    let transcript = provider.join("sessions").join(format!("{saved_id}.jsonl"));
+    eventually(
+        || seed.is_idle() && transcript.is_file(),
+        "the fixture did not record its first turn",
+    );
     request(ClientRequest::ChatClose {
         chat_id: session.id,
     })
     .unwrap();
     session.id = TerminalId::new();
     session.proof = Some(host.lock().unwrap().proof().clone());
-    session.launch.recipe.arguments = vec!["--mode".into(), "auto".into()];
+    session.launch.session_id = Some(saved_id.clone());
     std::fs::write(&marker, "").unwrap();
     request(start(session.clone())).unwrap();
     let failed = host.lock().unwrap().chats[&session.id].handle.clone();
@@ -608,6 +614,17 @@ fn stopped_antigravity_recovers_a_mode_confirmed_after_readiness() {
             command,
         })
     };
+    command(Command::Prompt {
+        text: "Record an opening turn".into(),
+        attachments: Vec::new(),
+        mode: PromptMode::Send,
+    });
+    let saved_id = old.confirmed_session_id().unwrap();
+    let transcript = provider.join("sessions").join(format!("{saved_id}.jsonl"));
+    eventually(
+        || old.is_idle() && transcript.is_file(),
+        "the fixture did not record its opening turn",
+    );
     command(Command::SetPermissionMode {
         mode: "plan".into(),
     });
@@ -618,8 +635,9 @@ fn stopped_antigravity_recovers_a_mode_confirmed_after_readiness() {
     let signed_out = provider.join("signed-out");
     std::fs::write(&signed_out, "").unwrap();
     std::fs::write(provider.join("exit-after-auth-refusal"), "").unwrap();
+    let refused = "A prompt refused for sign-in";
     command(Command::Prompt {
-        text: "A prompt refused for sign-in".into(),
+        text: refused.into(),
         attachments: Vec::new(),
         mode: PromptMode::Send,
     });
@@ -650,7 +668,8 @@ fn stopped_antigravity_recovers_a_mode_confirmed_after_readiness() {
     assert_eq!(
         frames(&provider)
             .iter()
-            .filter(|frame| frame["method"] == "session/prompt")
+            .filter(|frame| frame["method"] == "session/prompt"
+                && frame["params"]["prompt"][0]["text"] == refused)
             .count(),
         1
     );
