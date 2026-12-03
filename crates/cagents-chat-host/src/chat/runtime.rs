@@ -4793,7 +4793,7 @@ impl Actor {
                         // The courier delivers the messages after the turn
                         // instead; the conversation has nothing to show.
                         tracing::debug!(%message, "the provider refused a courier steer");
-                    } else if !side_question {
+                    } else if !side_question && login_recovery.is_none() {
                         self.apply(Event::Error {
                             message: message.clone(),
                             fatal: false,

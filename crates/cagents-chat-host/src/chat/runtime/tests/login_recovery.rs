@@ -89,6 +89,37 @@ fn an_antigravity_chat_checks_its_file_sign_in_without_replaying_the_prompt() {
         Provider::Antigravity,
         &failure
     ));
+    assert_eq!(
+        refused
+            .items
+            .iter()
+            .filter(|item| {
+                item.role == Role::User
+                    && matches!(
+                        &item.content,
+                        ItemContent::Text { text, .. } if text == "Keeper message"
+                    )
+            })
+            .count(),
+        1,
+    );
+    assert!(
+        handle
+            .command(Command::ResumeAfterLogin {
+                failure: failure.clone(),
+                expected: Some(crate::account::Identity {
+                    email: Some("not-confirmed@example.invalid".into()),
+                    organization: None,
+                    plan: None,
+                    disputed_by: None,
+                }),
+            })
+            .is_err()
+    );
+    assert_eq!(
+        handle.snapshot(None).unwrap().error.as_deref(),
+        Some(failure.as_str()),
+    );
 
     let verify = || {
         handle
