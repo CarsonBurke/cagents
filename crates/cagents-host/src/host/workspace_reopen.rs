@@ -13,6 +13,7 @@ use std::{
 
 const FIRST_RETRY: Duration = Duration::from_millis(250);
 const MAX_RETRY: Duration = Duration::from_secs(5);
+const WORKER: &str = "cagents-workspace-reopen";
 
 /// The daemon joins this worker before releasing its saved-state claim.
 pub(super) struct Retry {
@@ -27,57 +28,28 @@ impl Retry {
         let (begin, admitted) = mpsc::channel();
         let cancelled = Arc::new(AtomicBool::new(false));
         let stop = Arc::clone(&cancelled);
-        let mut backoff = service::Backoff::new(FIRST_RETRY);
-        let mut wait = FIRST_RETRY;
-        let mut admitted = Some(admitted);
-        let mut published = false;
-        let thread = service::spawn("cagents-workspace-reopen", FIRST_RETRY, move || {
-            if let Some(admitted) = admitted.take()
-                && admitted.recv().is_err()
-            {
-                return service::Next::Stop;
+        let thread = thread::Builder::new().name(WORKER.into()).spawn(move || {
+            if admitted.recv().is_err() {
+                return;
             }
-            thread::park_timeout(wait);
-            if stop.load(Ordering::Acquire) {
-                return service::Next::Stop;
-            }
-            if published {
-                if host
-                    .lock()
-                    .unwrap_or_else(|p| p.into_inner())
-                    .startup_recovery()
-                    .is_some()
-                {
-                    // Leave unresolved custody to the ordinary recovery
-                    // path. Reopening the database is no proof of ownership.
-                    return service::Next::Stop;
+            let mut backoff = service::Backoff::new(FIRST_RETRY);
+            let mut wait = FIRST_RETRY;
+            loop {
+                thread::park_timeout(wait);
+                if stop.load(Ordering::Acquire) || crate::daemon::termination_requested() {
+                    break;
                 }
-                let terminals = super::state::reconcile_reopened_terminal_authority(&host);
-                let native = super::chat::reconcile_reopened_authority(&host);
-                return match terminals.and(native) {
-                    Ok(()) => service::Next::Stop,
+                match service::attempt(WORKER, || reopen_step(&host, &stop)) {
+                    Ok(Step::Finished) => break,
+                    Ok(Step::Reopened) => {
+                        backoff.succeed();
+                        wait = Duration::ZERO;
+                    }
+                    Ok(Step::AwaitingAdmission) => wait = backoff.fail().min(MAX_RETRY),
                     Err(error) => {
                         wait = backoff.fail().min(MAX_RETRY);
-                        tracing::warn!(%error, "cannot publish deferred session authority yet");
-                        service::Next::Continue
+                        tracing::warn!(%error, "workspace reopening work is still pending; retrying");
                     }
-                };
-            }
-            match open_workspace(false, true) {
-                Ok((workspace, _)) => {
-                    published = adopt_workspace_after_reopen(&host, workspace, &stop);
-                    wait = if published {
-                        backoff.succeed();
-                        Duration::ZERO
-                    } else {
-                        backoff.fail().min(MAX_RETRY)
-                    };
-                    service::Next::Continue
-                }
-                Err(error) => {
-                    wait = backoff.fail().min(MAX_RETRY);
-                    tracing::warn!(%error, "the shared workspace is still unavailable; retrying");
-                    service::Next::Continue
                 }
             }
         })?;
@@ -93,6 +65,40 @@ impl Retry {
             let _ = begin.send(());
         }
     }
+}
+
+enum Step {
+    Reopened,
+    AwaitingAdmission,
+    Finished,
+}
+
+fn reopen_step(host: &SharedHost, stop: &AtomicBool) -> Result<Step, String> {
+    let reopening = {
+        let state = host.lock().unwrap_or_else(|p| p.into_inner());
+        // Reopening the database is no proof of ownership. Leave unresolved
+        // custody to the ordinary recovery path once writers are available.
+        if state.is_shutting_down()
+            || (!state.workspace_reopening && state.startup_recovery().is_some())
+        {
+            return Ok(Step::Finished);
+        }
+        state.workspace_reopening
+    };
+    if reopening {
+        let (workspace, _) = open_workspace(false, true).map_err(|error| error.to_string())?;
+        return Ok(if !adopt_workspace_after_reopen(host, workspace, stop) {
+            Step::AwaitingAdmission
+        } else if super::workspace_reopening(host) {
+            // Shutdown won admission before the writers were installed.
+            Step::Finished
+        } else {
+            Step::Reopened
+        });
+    }
+    let terminals = super::state::reconcile_reopened_terminal_authority(host);
+    let native = super::chat::reconcile_reopened_authority(host);
+    terminals.and(native).map(|()| Step::Finished)
 }
 
 impl Drop for Retry {
