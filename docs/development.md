@@ -1026,9 +1026,9 @@ Once the newest checked commit compiles, the sentinel starts its release
 prebuild and runs every lane's tests on that commit in the ordinary test
 profile on the sentinel's warm build directory:
 `scripts/cargo-gate test --locked --all-targets --no-fail-fast` for the CLI,
-the shared library with `host` and the daemon, the shared library and application with `ui`, the same
-with the integrated browser (`cagents-ui/browser-protocol-fixture`, which
-gives the shared library its `full` identity and browser paths), `-p ceditor`
+the shared library with `host` and the daemon, the shared library and application with `ui`,
+the application, UI kit and Settings with the integrated browser
+(`cagents-ui/browser-protocol-fixture`), `-p ceditor`
 and the dictation helper: at least what each `mise run test:*` lane runs. The
 UI and browser lanes run two test threads (#2058), the others one per CPU, and
 a caller's `CAGENTS_TEST_*`, `RUST_TEST_*` and compiler-flag variables are
@@ -1036,7 +1036,9 @@ not passed on. These are the test targets a release once ran itself, now in
 the test profile, with debug assertions on and workspace crates unoptimized
 (Cargo.toml optimizes the few dependencies tests spend their time in); the
 release smoke checks the packaged
-artifacts' production identity.
+artifacts' production identity. The integrated application exercises the
+browser engine's thread guard through its integration contracts. The shared
+library, transcript and Git watcher test targets run in the browserless lane.
 `verdicts/SHA.json` in the state directory records each lane's exit status and
 time, and `logs/SHA-test-LANE.log` its output. Main moves faster than the tests
 run, so only the newest checked commit is tested, when it compiled; while main
