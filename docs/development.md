@@ -1492,6 +1492,17 @@ workspace crate moves out that crate's incremental cache and retries the
 compiler once, suppressing repeated diagnostics. The compiler fix is tracked in
 [rust-lang/rust#159287](https://github.com/rust-lang/rust/pull/159287).
 
+Set `CAGENTS_METADATA_SHADOW=1` on an ordinary offloaded check to observe
+debug library metadata compiles of `cagents-git-watch` through this wrapper.
+An eligible successful compile can append fingerprints, compile duration and
+observation duration to the slot's private `metadata-shadow.jsonl`, capped at
+1 MiB per slot. Comparable candidate fingerprints can be checked against the
+recorded metadata and diagnostic digests from other slots. The input
+fingerprints describe files observed after rustc completes. Each command
+still runs its compiler and uses its own incremental state. If a sample
+cannot be read or written, the compiler result stands. Compare the accepted
+samples as a pilot cohort. Leave the variable unset to skip the observer.
+
 A checkout's gate defers to the installed one, `/var/tmp/cagents-cargo-gate`
 (`CAGENTS_BUILD_INSTALLED_GATE`; empty disables this), when the installed
 `gate_version` is newer, so a worktree that has fallen behind `main` still
