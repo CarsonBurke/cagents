@@ -304,9 +304,14 @@ pub fn credential_overrides(provider: Provider) -> &'static [&'static str] {
             "OPENAI_IDENTITY_TOKEN_FILE",
             "OPENAI_WORKLOAD_IDENTITY_CONTEXT",
         ],
-        // Only their system account exists, so no credential outranks one
-        // cagents selected.
-        Provider::Omp | Provider::Antigravity | Provider::Muse => &[],
+        Provider::Antigravity => &[
+            "GEMINI_API_KEY",
+            "GOOGLE_API_KEY",
+            "GOOGLE_APPLICATION_CREDENTIALS",
+            "GOOGLE_CLOUD_PROJECT",
+            "GOOGLE_CLOUD_LOCATION",
+        ],
+        Provider::Omp | Provider::Muse => &[],
     }
 }
 
@@ -542,6 +547,16 @@ pub fn launch_credential_overrides(
     recipe: &crate::model::LaunchRecipe,
 ) -> std::collections::BTreeSet<String> {
     let mut names = recipe.unset_environment.clone();
+    if Provider::from_program(&recipe.program) == Some(Provider::Antigravity)
+        && crate::agent::antigravity::selected_home(&recipe.arguments)
+            .is_ok_and(|home| home.is_some())
+    {
+        names.extend(
+            credential_overrides(Provider::Antigravity)
+                .iter()
+                .map(|name| (*name).into()),
+        );
+    }
     if let Some(dirs) = crate::instance::project_dirs() {
         let root = dirs.data_dir().join("accounts");
         for provider in Account::PROVIDERS {

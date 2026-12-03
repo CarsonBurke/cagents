@@ -924,14 +924,16 @@ impl LocalHandle {
                     if matches!(
                         spec.transport,
                         TransportSpec::JsonLines | TransportSpec::OwnedUnixWebSocket { .. }
-                    ) && (source.launch.provider == crate::agent::Provider::Muse
-                        || source
-                            .launch
-                            .recipe
-                            .environment
-                            .get(crate::account::routing::AUTOMATIC_MARKER)
-                            .map(String::as_str)
-                            == Some("1")) =>
+                    ) && (matches!(
+                        source.launch.provider,
+                        crate::agent::Provider::Muse | crate::agent::Provider::Antigravity
+                    ) || source
+                        .launch
+                        .recipe
+                        .environment
+                        .get(crate::account::routing::AUTOMATIC_MARKER)
+                        .map(String::as_str)
+                        == Some("1")) =>
                 {
                     Some(source.launch.provider)
                 }
@@ -1054,6 +1056,10 @@ impl LocalHandle {
             idle_frame_buffer_capacity: idle_frame_buffer_capacity.clone(),
         });
         let launch_context = spec.execution.clone();
+        let scoped_antigravity = crate::agent::Provider::from_program(&spec.program)
+            == Some(crate::agent::Provider::Antigravity)
+            && crate::agent::antigravity::selected_home(&spec.arguments)
+                .is_ok_and(|home| home.is_some());
         let (begin, ready_to_begin) = crossbeam_channel::bounded(1);
         let (started, startup) = crossbeam_channel::bounded(1);
         let worker = thread::Builder::new()
@@ -1242,10 +1248,17 @@ impl LocalHandle {
                             kind: crate::notifications::Kind::Interrupted,
                         }
                     });
+                    let stderr = String::from_utf8_lossy(actor.stderr.make_contiguous());
+                    let unsupported = scoped_antigravity
+                        && (crate::agent::antigravity::rejects_home_option(&stderr)
+                            || crate::agent::antigravity::rejects_home_option(&error));
+                    let error = if unsupported {
+                        crate::agent::antigravity::ACCOUNT_HOME_UNSUPPORTED.to_owned()
+                    } else {
+                        error
+                    };
                     *failure.lock().unwrap_or_else(|p| p.into_inner()) = Some(error.clone());
-                    let stderr =
-                        String::from_utf8_lossy(actor.stderr.make_contiguous()).into_owned();
-                    let message = if stderr.is_empty() {
+                    let message = if unsupported || stderr.is_empty() {
                         error
                     } else {
                         format!("{error}\nProvider stderr (last 16 KiB): {stderr}")

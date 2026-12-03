@@ -5,7 +5,7 @@ use std::{ops::Range, path::Path};
 use super::{Provider, ProviderAdapter};
 
 pub const HOME_OPTION: &str = "--gemini_dir";
-const ACP_HOME_ALIAS: &str = "--gemini-dir";
+pub const ACP_HOME_ALIAS: &str = "--gemini-dir";
 const HOME_PATH_ERROR: &str = "Antigravity needs an absolute account home";
 
 fn home_options(arguments: &[String]) -> impl Iterator<Item = (Range<usize>, Option<&str>)> {
@@ -67,6 +67,9 @@ fn validate_home(value: Option<&str>) -> Result<&Path, &'static str> {
 pub fn selected_home(arguments: &[String]) -> Result<Option<&Path>, &'static str> {
     let mut selected = None;
     for (_, value) in home_options(arguments) {
+        if selected.is_some() {
+            return Err("Antigravity needs exactly one selected account home");
+        }
         selected = Some(validate_home(value)?);
     }
     Ok(selected)
@@ -105,6 +108,15 @@ pub fn bind_home(arguments: &mut Vec<String>, home: Option<&Path>) -> Result<(),
     rewritten.extend_from_slice(&arguments[offset..]);
     *arguments = rewritten;
     Ok(())
+}
+
+pub const ACCOUNT_HOME_UNSUPPORTED: &str = "This Antigravity CLI cannot open a separate account home. Update Antigravity to 1.5.22 or later and retry.";
+
+pub fn rejects_home_option(message: &str) -> bool {
+    (message.contains("gemini_dir") || message.contains("gemini-dir"))
+        && (message.contains("flag provided but not defined")
+            || message.contains("flags provided but not defined")
+            || message.contains("unknown flag"))
 }
 
 /// The variable that has Antigravity keep its sign-in in a file of its home,
