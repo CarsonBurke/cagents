@@ -415,6 +415,9 @@ struct Turn {
     /// The turn runs a slash command, such as `/compact`, rather than a
     /// conversation the agent can be told more in.
     command: bool,
+    /// The turn runs `/compact`: the agent is compacting the conversation
+    /// until it ends, which is all ACP says of a compaction.
+    compaction: bool,
     /// The agent has said all it will until the commands it left running in
     /// the background finish.
     on_background: bool,
@@ -1297,6 +1300,7 @@ impl Acp {
             cancelling: false,
             run: None,
             command: false,
+            compaction: false,
             on_background: false,
         });
         step.events.extend(items.into_iter().map(Event::Item));
@@ -1512,6 +1516,9 @@ impl Acp {
         let Some(turn) = self.turn.take() else {
             return;
         };
+        if turn.compaction {
+            step.events.push(Event::Compacting(false));
+        }
         self.segment = None;
         let (kind, notice) = match outcome {
             Ok(result) => match result["stopReason"].as_str() {
@@ -2995,9 +3002,16 @@ impl Adapter for Acp {
                 }
                 Ok(step)
             }
-            Command::Compact if self.compacts() => self.command(Command::Slash {
-                command: "/compact".into(),
-            }),
+            Command::Compact if self.compacts() => {
+                let mut step = self.command(Command::Slash {
+                    command: "/compact".into(),
+                })?;
+                if let Some(turn) = &mut self.turn {
+                    turn.compaction = true;
+                    step.events.push(Event::Compacting(true));
+                }
+                Ok(step)
+            }
             Command::Compact => Err(format!(
                 "{label} does not offer a way to compact this conversation."
             )),

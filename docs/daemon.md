@@ -139,7 +139,8 @@ protocols before 166, a subagent waiting on its own background work reads as
 running, on protocols before 199, an agent waiting for approval or for
 an answer reads as waiting, and on protocols before 201, a conversation's
 usage leaves out where it auto-compacts. On protocols before 258, a plan an agent proposes is sent as an approval with the same actions. On protocols before 261, a sent message's receipt leaves out how the live conversation it was handed to took it, which that CLI tells by the message's state and the recipient's: it is sent a steer as delivered to a working recipient, a prompt as delivered to an idle one, and a hand-over the conversation has yet to confirm as still waiting. On protocols before 262, an agent waiting for its plan to be reviewed reads as waiting for approval, and so does its notification. On protocols before 263, a pull request leaves out when and as whom GitHub was read. A snapshot sent before protocol 225 also
-leaves out its count of the history outside the loaded window.
+leaves out its count of the history outside the loaded window, and one sent
+before protocol 267 whether the provider is compacting the conversation.
 An admitted CLI from before protocol 179 receives store contention as a
 retryable `Internal` error so it can decode the reply. One from before protocol 188
 receives a refusal that came before anything changed (`not_admitted`) as

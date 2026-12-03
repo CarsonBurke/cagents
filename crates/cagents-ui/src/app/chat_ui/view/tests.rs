@@ -13455,7 +13455,8 @@ fn a_held_queue_row_has_its_own_glyph() {
 }
 
 /// While a Send now is under way, each queued row says when its message
-/// goes as the heading does, rather than at the turn's end.
+/// goes as the heading does, rather than at the turn's end, and that it
+/// waits for a compaction the provider reports.
 #[test]
 fn queued_rows_follow_a_send_now_under_way() {
     use chat::QueueDelivery::{NextStep, NextTurn};
@@ -13463,32 +13464,51 @@ fn queued_rows_follow_a_send_now_under_way() {
     let timing = QueueTiming::of_provider_message;
     for delivery in [NextStep, NextTurn] {
         assert_eq!(
-            timing(delivery, false, false, Some(Delivering)),
+            timing(delivery, false, false, Some(Delivering), false),
             QueueTiming::NextStep
         );
-        for state in [Requested, Stopped] {
+        assert_eq!(
+            timing(delivery, false, false, Some(Delivering), true),
+            QueueTiming::AfterCompaction
+        );
+        for (state, compacting) in [Requested, Stopped]
+            .into_iter()
+            .flat_map(|state| [(state, false), (state, true)])
+        {
             assert_eq!(
-                timing(delivery, false, false, Some(state)),
+                timing(delivery, false, false, Some(state), compacting),
                 QueueTiming::Leaving
             );
         }
         // One on its way back is leaving whatever Send now does.
         assert_eq!(
-            timing(delivery, true, false, Some(Delivering)),
+            timing(delivery, true, false, Some(Delivering), true),
             QueueTiming::Leaving
         );
     }
-    // Declined, or none asked for, leaves each as it was queued.
+    // Declined, or none asked for, leaves each as it was queued; one for
+    // the next step waits for a compaction too.
     for send_now in [None, Some(Declined)] {
         assert_eq!(
-            timing(NextTurn, false, false, send_now),
+            timing(NextTurn, false, false, send_now, false),
             QueueTiming::NextTurn
         );
         assert_eq!(
-            timing(NextStep, false, false, send_now),
+            timing(NextTurn, false, false, send_now, true),
+            QueueTiming::NextTurn
+        );
+        assert_eq!(
+            timing(NextStep, false, false, send_now, false),
             QueueTiming::NextStep
         );
-        assert_eq!(timing(NextTurn, false, true, send_now), QueueTiming::Held);
+        assert_eq!(
+            timing(NextStep, false, false, send_now, true),
+            QueueTiming::AfterCompaction
+        );
+        assert_eq!(
+            timing(NextTurn, false, true, send_now, false),
+            QueueTiming::Held
+        );
     }
 }
 
@@ -13602,6 +13622,52 @@ fn a_disabled_send_now_says_why_on_hover() {
         )
         .iter()
         .any(|text| text == "Queued · 1 · goes in at Claude Code's next step")
+    );
+
+    // A snapshot that carries the compaction says the message waits for it,
+    // on the heading, the control and the row.
+    drop(element);
+    Arc::make_mut(&mut runtime.snapshot).compacting = true;
+    assert!(
+        texts(
+            &mut runtime.queue_view().unwrap(),
+            iced::Size::new(900.0, 400.0)
+        )
+        .iter()
+        .any(|text| text == "Queued · 1 · goes in when Claude Code finishes compacting")
+    );
+    let mut element = runtime.queue_view().unwrap();
+    let (tree, node) = laid_out(&mut element, &renderer, size);
+    let accessible =
+        element
+            .as_widget()
+            .a11y_nodes(Layout::new(&node), &tree, mouse::Cursor::Unavailable);
+    let send_now = a11y_nodes(&accessible)
+        .find(|node| node.node().label() == Some("Send the queued message now"))
+        .unwrap();
+    assert_eq!(
+        send_now.node().description(),
+        Some("It goes in when Claude Code finishes compacting the conversation.")
+    );
+    assert_eq!(
+        QueueTiming::AfterCompaction.mark(),
+        Some((
+            Icon::Send,
+            "Goes in when the agent finishes compacting the conversation"
+        ))
+    );
+
+    // A Stop under way says that instead: the turn takes nothing more.
+    drop(element);
+    Arc::make_mut(&mut runtime.snapshot).detail = chat::TURN_STOPPING.into();
+    assert!(!runtime.compaction_holds_queue());
+    assert!(
+        texts(
+            &mut runtime.queue_view().unwrap(),
+            iced::Size::new(900.0, 400.0)
+        )
+        .iter()
+        .any(|text| text == "Queued · 1 · waiting for the turn to stop")
     );
 }
 

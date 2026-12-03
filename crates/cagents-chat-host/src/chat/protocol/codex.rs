@@ -538,6 +538,7 @@ fn create_inner(
             notification_revision: 0,
             busy: false,
             compaction_starting: false,
+            compacting: false,
             tracked_compaction: None,
             compaction_attribution_lost: false,
             lifecycle_revision: 0,
@@ -936,6 +937,9 @@ struct Codex {
     /// The server acknowledges submission before its turn starts. Keep
     /// admission closed until the turn is visible or the request is refused.
     compaction_starting: bool,
+    /// Codex has started a context compaction item in this conversation,
+    /// by itself or for a compact request, and not completed it.
+    compacting: bool,
     tracked_compaction: Option<TrackedCompaction>,
     /// Separate starts with empty RPC replies cannot be re-associated after
     /// an ambiguous retry. The thread remains writable without attribution.
@@ -1107,6 +1111,14 @@ impl Drop for Codex {
     }
 }
 impl Codex {
+    /// Whether Codex is compacting the conversation, which the snapshot
+    /// carries beside the compaction item.
+    fn set_compacting(&mut self, compacting: bool, step: &mut Step) {
+        if self.compacting != compacting {
+            self.compacting = compacting;
+            step.events.push(Event::Compacting(compacting));
+        }
+    }
     /// Announces `id`'s start once, whichever of its notification or RPC
     /// reply arrives first. Returns whether this step announced it.
     fn observe_turn_start(&mut self, id: &str, step: &mut Step) -> bool {
@@ -3429,6 +3441,7 @@ impl Codex {
                 {
                     self.busy = false;
                     self.turn = None;
+                    self.set_compacting(false, &mut step);
                     step.events.push(Event::Waiting(false));
                     step.events.push(Event::Status {
                         busy: false,
@@ -4042,6 +4055,7 @@ impl Codex {
                         if !self.busy || self.turn.as_deref() == Some(id) {
                             self.busy = false;
                             self.turn = None;
+                            self.set_compacting(false, &mut step);
                             step.events.push(Event::Status {
                                 busy: false,
                                 detail: turn_detail(&completed["status"]),
@@ -4530,6 +4544,8 @@ impl Codex {
                         return Ok(step);
                     }
                     self.compaction_starting = false;
+                    // A turn that starts is past any compaction before it.
+                    self.set_compacting(false, &mut step);
                     if thread.is_some()
                         && !self.compaction_attribution_lost
                         && let Some(compaction) = &mut self.tracked_compaction
@@ -4602,6 +4618,9 @@ impl Codex {
                     self.complete_compaction_turn(turn_id, turn, &mut step);
                 }
                 if method == "turn/completed" && current {
+                    // Its compaction is over with it, whether or not Codex
+                    // completed the item.
+                    self.set_compacting(false, &mut step);
                     use crate::notifications::Kind;
                     let outcome = match turn["status"].as_str() {
                         Some("completed") => Some(Kind::Succeeded),
@@ -4770,6 +4789,15 @@ impl Codex {
             }
             "item/started" | "item/completed" => {
                 let done = method == "item/completed";
+                // A stale turn's compaction starts nothing here, as its
+                // other events say nothing; one that ends is over wherever it
+                // ran.
+                if thread.is_some()
+                    && params["item"]["type"] == "contextCompaction"
+                    && (done || !step.suppress_current_notification)
+                {
+                    self.set_compacting(!done, &mut step);
+                }
                 if thread.is_some()
                     && let Some(compaction) = &mut self.tracked_compaction
                     && compaction
@@ -5015,6 +5043,7 @@ impl Codex {
                 let interrupted = self.busy;
                 self.busy = false;
                 self.compaction_starting = false;
+                self.set_compacting(false, &mut step);
                 if thread.is_some()
                     && self
                         .tracked_compaction
