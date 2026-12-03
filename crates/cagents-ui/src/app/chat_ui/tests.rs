@@ -21297,6 +21297,83 @@ fn a_chat_view_reads_its_account_choices_without_resolving_account_homes() {
 }
 
 #[test]
+fn an_antigravity_draft_keeps_restore_controls_when_its_cached_account_is_listed() {
+    let provider = Provider::Antigravity;
+    let (mut app, card, target) = draft_app_for(provider);
+    let directory = tempfile::tempdir().unwrap();
+    let homes = crate::account::home::Homes::at(directory.path().join("accounts"));
+    let (key, home) = homes.create(provider, None).unwrap();
+    app.account_ui.use_homes(homes.clone());
+    let mut registry = crate::account::registry::Registry::default();
+    assert!(
+        registry
+            .restore(
+                crate::account::registry::Registered {
+                    key,
+                    provider,
+                    linked_home: None,
+                    label: None,
+                    email: Some("fixture@example.invalid".into()),
+                    organization: None,
+                    added_at: 1,
+                },
+                &[],
+                &homes,
+            )
+            .is_none()
+    );
+    app.account_ui.set_registry(registry);
+    let account = Account::managed(provider, key, home.clone());
+    drop(app.update(Message::ChatUi(Action::ChooseAccount(target, account.id()))));
+    assert_eq!(
+        chat_account_home(&chat_runtime(&app, card).session),
+        home.to_str()
+    );
+    write(&mut app, card, "Keep this draft");
+    submit(&mut app, card);
+    let attempt = chat_runtime_attempt(&app, card);
+    fail_start(
+        &mut app,
+        attempt,
+        "The daemon lost this account.",
+        chat::Recovery::Account(Some(RemovedAccount {
+            provider,
+            key,
+            restorable_home: true,
+        })),
+    );
+    assert!(app.antigravity_recovery_home(card).is_none());
+    assert!(app.antigravity_account_recovery_required(card));
+    let controls = |app: &Cagents| {
+        texts(
+            app.account_recovery_controls(card)
+                .expect("typed restore controls"),
+            iced::Size::new(900.0, 980.0),
+        )
+    };
+    assert!(
+        controls(&app)
+            .iter()
+            .any(|line| line == "Checking the account's sign-in…")
+    );
+
+    let request = app.chat_ui.restorable_accounts[&card].request.unwrap();
+    let reason = "Antigravity could not check the sign-in.";
+    drop(app.update(Message::ChatUi(Action::AccountRestored(
+        card,
+        request,
+        Err(reason.into()),
+    ))));
+    let labels = controls(&app);
+    assert!(labels.iter().any(|line| line == reason));
+    assert!(labels.iter().any(|line| line == "Try again"));
+    assert!(!labels.iter().any(|line| line == "Relink original home"));
+    submit(&mut app, card);
+    assert!(!app.chat_start_pending(card));
+    assert_eq!(chat_runtime(&app, card).composer.text(), "Keep this draft");
+}
+
+#[test]
 fn a_conversation_whose_account_list_lost_its_kept_home_offers_to_restore_it() {
     let mut app = crate::app::tests::context_inspector_test_app(false);
     app.account_ui.alias_addresses_for_test();
@@ -21382,7 +21459,7 @@ fn a_conversation_whose_account_list_lost_its_kept_home_offers_to_restore_it() {
         app.chat_ui.restorable_accounts.get(&card).map(|offer| (
             offer.provider,
             offer.key,
-            offer.restoring
+            offer.request.is_some()
         )),
         Some((Provider::Codex, key, true)),
         "the first refusal asks the device to restore the account at once"
@@ -21391,15 +21468,17 @@ fn a_conversation_whose_account_list_lost_its_kept_home_offers_to_restore_it() {
     let _ = app.update(Message::ChatUi(Action::RestoreAccount(card)));
     // The device refuses - its provider reports no sign-in, say. The
     // offer stays, with what refused it.
+    let request = app.chat_ui.restorable_accounts[&card].request.unwrap();
     let _ = app.update(Message::ChatUi(Action::AccountRestored(
         card,
+        request,
         Err("Codex reports no sign-in for this account, so it was not restored.".into()),
     )));
     assert_eq!(
         app.chat_ui.restorable_accounts.get(&card).map(|offer| (
             offer.provider,
             offer.key,
-            offer.restoring
+            offer.request.is_some()
         )),
         Some((Provider::Codex, key, false))
     );
@@ -21419,13 +21498,15 @@ fn a_conversation_whose_account_list_lost_its_kept_home_offers_to_restore_it() {
         app.chat_ui.restorable_accounts.get(&card).map(|offer| (
             offer.provider,
             offer.key,
-            offer.restoring
+            offer.request.is_some()
         )),
         Some((Provider::Codex, key, true)),
         "asking again shows the check under way"
     );
+    let request = app.chat_ui.restorable_accounts[&card].request.unwrap();
     let _ = app.update(Message::ChatUi(Action::AccountRestored(
         card,
+        request,
         Ok(crate::account::remote::RestoredHome {
             registry: restored(),
             restored: crate::account::registry::Restored::Listed,
@@ -21494,7 +21575,7 @@ fn a_draft_whose_account_list_lost_its_kept_home_restores_it_and_sends() {
         app.chat_ui.restorable_accounts.get(&card).map(|offer| (
             offer.provider,
             offer.key,
-            offer.restoring
+            offer.request.is_some()
         )),
         Some((Provider::Codex, key, true)),
         "the refusal asks the device to restore the account at once"
@@ -21502,8 +21583,10 @@ fn a_draft_whose_account_list_lost_its_kept_home_restores_it_and_sends() {
     let retirement = retired(&mut app, card);
     let _ = app.update(Message::ChatUi(Action::Retired(retirement, Ok(()))));
     let reason = "Codex reports no sign-in for this account, so it was not restored.";
+    let request = app.chat_ui.restorable_accounts[&card].request.unwrap();
     let _ = app.update(Message::ChatUi(Action::AccountRestored(
         card,
+        request,
         Err(reason.into()),
     )));
     assert!(
@@ -21521,8 +21604,10 @@ fn a_draft_whose_account_list_lost_its_kept_home_restores_it_and_sends() {
         storage.path().join("restored-draft.sqlite3"),
         "restored-draft-test",
     );
+    let request = app.chat_ui.restorable_accounts[&card].request.unwrap();
     let task = app.update(Message::ChatUi(Action::AccountRestored(
         card,
+        request,
         Ok(crate::account::remote::RestoredHome {
             registry: crate::account::registry::Registry::default(),
             restored: crate::account::registry::Restored::AlreadyRegistered,
@@ -21546,6 +21631,102 @@ fn a_draft_whose_account_list_lost_its_kept_home_restores_it_and_sends() {
         "on the account the draft names"
     );
     drop(app.session.take());
+}
+
+#[test]
+fn an_older_restore_reply_cannot_finish_a_different_draft_account() {
+    let provider = Provider::Codex;
+    let (mut app, card, target) = draft_app_for(provider);
+    let directory = tempfile::tempdir().unwrap();
+    let homes = crate::account::home::Homes::at(directory.path().join("accounts"));
+    let (first, first_home) = homes.create(provider, None).unwrap();
+    let (second, second_home) = homes.create(provider, None).unwrap();
+    app.account_ui.use_homes(homes.clone());
+    let first_account = Account::managed(provider, first, first_home);
+    let second_account = Account::managed(provider, second, second_home);
+    let refuse = |app: &mut Cagents, key| {
+        let attempt = chat_runtime_attempt(app, card);
+        fail_start(
+            app,
+            attempt,
+            "The daemon lost this account.",
+            chat::Recovery::Account(Some(RemovedAccount {
+                provider,
+                key,
+                restorable_home: true,
+            })),
+        );
+        let request = app.chat_ui.restorable_accounts[&card].request.unwrap();
+        let retirement = retired(app, card);
+        drop(app.update(Message::ChatUi(Action::Retired(retirement, Ok(())))));
+        request
+    };
+
+    drop(
+        app.select_chat_draft_account(target, &first_account, false)
+            .unwrap(),
+    );
+    write(&mut app, card, "Keep this draft");
+    submit(&mut app, card);
+    let first_request = refuse(&mut app, first);
+    let target = chat_runtime(&app, card).target;
+    drop(
+        app.select_chat_draft_account(target, &second_account, false)
+            .unwrap(),
+    );
+    assert!(!app.chat_ui.restorable_accounts.contains_key(&card));
+    submit(&mut app, card);
+    let second_request = refuse(&mut app, second);
+    assert_ne!(second_request, first_request);
+    let second_offer = app.chat_ui.restorable_accounts[&card].clone();
+    let second_error = chat_runtime(&app, card).error.clone();
+
+    let mut registry = crate::account::registry::Registry::default();
+    assert!(
+        registry
+            .restore(
+                crate::account::registry::Registered {
+                    key: first,
+                    provider,
+                    linked_home: None,
+                    label: None,
+                    email: Some("first@example.invalid".into()),
+                    organization: None,
+                    added_at: 1,
+                },
+                &[],
+                &homes,
+            )
+            .is_none()
+    );
+    for result in [
+        Err("The older account's sign-in check failed.".into()),
+        Ok(crate::account::remote::RestoredHome {
+            registry,
+            restored: crate::account::registry::Restored::Listed,
+        }),
+    ] {
+        drop(app.update(Message::ChatUi(Action::AccountRestored(
+            card,
+            first_request,
+            result,
+        ))));
+        assert_eq!(app.chat_ui.restorable_accounts[&card], second_offer);
+        assert_eq!(chat_runtime(&app, card).error, second_error);
+        assert_eq!(chat_runtime(&app, card).composer.text(), "Keep this draft");
+        assert!(!app.chat_start_pending(card));
+        assert!(app.known_account(&first_account.id()).is_none());
+    }
+    let reason = "The second account's sign-in check failed.";
+    drop(app.update(Message::ChatUi(Action::AccountRestored(
+        card,
+        second_request,
+        Err(reason.into()),
+    ))));
+    assert_eq!(
+        app.chat_ui.restorable_accounts[&card].failure.as_deref(),
+        Some(reason)
+    );
 }
 
 #[test]
@@ -21584,8 +21765,10 @@ fn a_draft_restored_before_its_refused_start_retires_still_sends_once() {
         "restored-draft-order-test",
     );
     // The device answers the restore before the refused start's cleanup.
+    let request = app.chat_ui.restorable_accounts[&card].request.unwrap();
     let task = app.update(Message::ChatUi(Action::AccountRestored(
         card,
+        request,
         Ok(crate::account::remote::RestoredHome {
             registry: crate::account::registry::Registry::default(),
             restored: crate::account::registry::Restored::Listed,
@@ -21650,8 +21833,10 @@ fn a_refused_draft_the_reader_changed_is_not_sent_when_its_account_is_restored()
         let _ = app.update(Message::ChatUi(Action::Retired(retirement, Ok(()))));
         let runtime = chat_runtime_mut(&mut app, card);
         apply(runtime, &other);
+        let request = app.chat_ui.restorable_accounts[&card].request.unwrap();
         let _ = app.update(Message::ChatUi(Action::AccountRestored(
             card,
+            request,
             Ok(crate::account::remote::RestoredHome {
                 registry: crate::account::registry::Registry::default(),
                 restored: crate::account::registry::Restored::Listed,
